@@ -771,3 +771,32 @@ PR #456 added ingest for provider-signed entries. It accepts only `WORKLOAD_LIFE
 ### Open questions
 
 - Should `PROVIDER_ATTESTED` entries carry ADR-050 composite signatures? Today they are dropped at ingest, as for all provider-signed entries.
+
+## Amendment 2 — snapshots for the provider-attested class (Accepted 2026-12-22, decided by the coordinator under Florian's delegation)
+
+This amendment answers issue #213 for one class. It supersedes §8's deferral of `SnapshotInterval`
+for `PROVIDER_ATTESTED` only. `WORKLOAD_LIFECYCLE` keeps its terminal-snapshot trigger.
+
+1. **Trigger.** A provider's chain takes a snapshot once `ProviderSnapshotInterval` (256) entries
+   have been appended since its last snapshot. The interval is a constant in code, not a tunable.
+   The count comes from sequences alone: the sequence of the last snapshot and the sequence of the
+   newest entry. No counter is persisted.
+2. **Shape.** `event_type` is `SNAPSHOT`, in the same `PROVIDER_ATTESTED` subject as the entries it
+   covers. It is signed by the provider's Agent key, like every attested entry. Its payload is
+   `{covered_sequence, covered_event_id, anchor_sequence}`, with unknown fields refused.
+   `covered_sequence` is the entry the snapshot follows, `covered_event_id` is that entry's event id,
+   and `anchor_sequence` names the entry whose lease anchor the snapshot reuses.
+3. **Anchor.** The snapshot carries the chain anchor of the entry at `anchor_sequence`, and that
+   entry is the last covered entry that carries one. The anchor proves that this lease existed at a
+   finalized block. It does not prove the whole chain.
+4. **Control Plane check on receipt.** `SubmitProviderSigned` refuses a snapshot unless
+   `covered_sequence` and `covered_event_id` match the entry just before it, the snapshot chains from
+   that entry, and its anchor equals the anchor at `anchor_sequence`. A refused snapshot is recorded as
+   a rejection.
+5. **Verifier.** `attestationverify` checks each snapshot in an export against the entries it names
+   (`VerifyProviderSnapshots`). A snapshot whose covered or anchor entry is missing is refused.
+6. **Pruning.** Pruning a provider-attested chain is refused in code (`ErrProviderChainPruneBlocked`)
+   until the external-witness ack path (EW1) exists. A snapshot therefore bounds nothing yet. It
+   makes a chain resumable, and pruning waits for EW1.
+7. **Agent emitter.** The Agent emits the snapshot on its own branch, through the same pending queue
+   as other attestations, so a crash cannot lose it. That work follows this amendment.

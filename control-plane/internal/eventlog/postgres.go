@@ -429,6 +429,11 @@ func (r *PostgresRepository) RecordWitnessAck(ctx context.Context, eventID [32]b
 // Returns 0 rows deleted (not an error) whenever no eligible witnessed
 // snapshot exists yet.
 func (r *PostgresRepository) Prune(ctx context.Context, subjectType SubjectType, subjectID []byte, retentionWindow time.Duration) (int64, error) {
+	// Blocked in code until the external-witness ack path (EW1) exists, not
+	// only in the ADR text.
+	if subjectType == SubjectProviderAttested {
+		return 0, ErrProviderChainPruneBlocked
+	}
 	if !r.hasControlPlaneKey {
 		return 0, ErrControlPlaneKeyUnset
 	}
@@ -534,6 +539,31 @@ func (r *PostgresRepository) SubmitProviderSigned(ctx context.Context, providerI
 	default:
 		return reject(ErrSubjectTypeNotProviderSignable)
 	}
+	if entry.SubjectType == SubjectProviderAttested && entry.EventType == providerSnapshotEventType {
+		// ADR-039 Amendment 2: the snapshot must match the entries it names,
+		// checked on receipt. A database error is not a rejection.
+		payload, err := DecodeProviderSnapshotPayload(entry.Payload)
+		if err != nil {
+			return reject(err)
+		}
+		covered, found, err := r.entryAtSequence(ctx, entry.SubjectType, entry.SubjectID, payload.CoveredSequence)
+		if err != nil {
+			return fmt.Errorf("eventlog: load the entry a snapshot covers: %w", err)
+		}
+		if !found {
+			return reject(fmt.Errorf("%w: sequence %d is not in the log", ErrSnapshotCheck, payload.CoveredSequence))
+		}
+		anchored, found, err := r.entryAtSequence(ctx, entry.SubjectType, entry.SubjectID, payload.AnchorSequence)
+		if err != nil {
+			return fmt.Errorf("eventlog: load the anchor entry of a snapshot: %w", err)
+		}
+		if !found {
+			return reject(fmt.Errorf("%w: anchor sequence %d is not in the log", ErrSnapshotCheck, payload.AnchorSequence))
+		}
+		if err := CheckProviderSnapshot(entry, payload, covered, anchored); err != nil {
+			return reject(err)
+		}
+	}
 	if entry.ChainAnchor != nil {
 		if r.anchors == nil {
 			return ErrAnchorCheckUnavailable
@@ -567,4 +597,19 @@ func (r *PostgresRepository) SubmitProviderSigned(ctx context.Context, providerI
 		return fmt.Errorf("eventlog: commit provider-signed append: %w", err)
 	}
 	return nil
+}
+
+// entryAtSequence loads the entry at one sequence of a subject, if it exists.
+func (r *PostgresRepository) entryAtSequence(ctx context.Context, subjectType SubjectType, subjectID []byte, sequence uint64) (Entry, bool, error) {
+	if sequence == 0 {
+		return Entry{}, false, nil
+	}
+	entries, err := r.ExportSubject(ctx, subjectType, subjectID, sequence-1, 1)
+	if err != nil {
+		return Entry{}, false, err
+	}
+	if len(entries) == 0 || entries[0].Sequence != sequence {
+		return Entry{}, false, nil
+	}
+	return entries[0], true, nil
 }
