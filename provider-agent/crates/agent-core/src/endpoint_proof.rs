@@ -187,6 +187,7 @@ pub fn verify(public_key: &[u8], challenge: &Challenge, sig: &[u8]) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     /// Test helper: every lease of the set published at one address.
     fn pub_map(leases: &HashSet<u64>, address: &str) -> std::collections::HashMap<u64, String> {
         leases.iter().map(|l| (*l, address.to_string())).collect()
