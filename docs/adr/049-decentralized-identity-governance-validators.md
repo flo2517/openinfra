@@ -1189,3 +1189,40 @@ block is not a member after it is reinstated, and has to be admitted.
 
 `controlplane-admin` decides that a chain is a development chain from the name the node reports, which
 a node can choose. It is a development tool: never give it the keys of real validators.
+
+## Amendment 6: the identity stays, the signing key rotates (Accepted, 2026-12-22)
+
+Status: **accepted by the coordinator under Florian's delegation** (technical). It replaces the sentence
+of Decision §4 by which a validator's record, stake and set entry move to the new account. No code
+exists; security reads the design before any is written.
+
+### The rule
+
+An identity is the account that first held the role. Every record stays keyed by it, for providers,
+validators and tenants alike, so a rotation migrates nothing: bond, stake, unbonding position, place in
+`ActiveValidatorSet`, reputation, leases, escrow, disputes and governance membership are where they
+were. There is no multi-map move that can be left incomplete.
+
+### Shape
+
+- A new `pallet-keys`, at reserved pallet index 27, holds the present key of each identity that has
+  rotated, the reverse map, the retired keys, a rotation counter and the key history.
+- `act_as(identity, call)`, signed by the present key, dispatches `call` as the identity, under the base
+  call filter. It refuses `act_as` and `sudo` inside it.
+- `rotate` (signed by the identity's present key) and `rotate_by_signature` (submitted by anyone, carrying
+  that key's signature) both need the new key's own signature over the genesis hash, the identity, the
+  present key, the new key, the counter and a bounded deadline. Signatures are sr25519 or Ed25519.
+- A retired key signs no extrinsic (a transaction extension that adds no bytes) and may not be used
+  again. A key that acts for an identity signs only `act_as` and balance transfers, and holds no role of
+  its own.
+
+### Scope
+
+Runtime, Agent and network-validator daemon together are what v3.0 needs. The Control Plane, `tenantctl`
+and the SDKs follow in pull requests of their own, and until then rotation is documented as not usable
+for a provider behind a Control Plane.
+
+### Limits that stay
+
+A stolen key can rotate first and lock its owner out (ADR-012 §4 allows no recovery path; governance can
+still suspend). A key lost without a prior rotation is unrecoverable.
