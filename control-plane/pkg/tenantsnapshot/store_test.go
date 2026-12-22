@@ -44,6 +44,10 @@ func bridge(t *testing.T) string {
 	t.Helper()
 	bin := os.Getenv("OPENINFRA_ARCHIVE_TO_FILE")
 	if bin == "" {
+		// In CI the bridge is mandatory: a skipped drill would report as a pass.
+		if os.Getenv("OPENINFRA_REQUIRE_ARCHIVE_TO_FILE") == "1" {
+			t.Fatal("OPENINFRA_ARCHIVE_TO_FILE is not set but the job requires the bridge")
+		}
 		t.Skip("OPENINFRA_ARCHIVE_TO_FILE not set")
 	}
 	if _, err := os.Stat(bin); err != nil {
