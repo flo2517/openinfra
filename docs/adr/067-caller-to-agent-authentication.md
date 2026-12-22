@@ -85,11 +85,12 @@ Added during review of the implementation (PR #466). It strengthens §1.2 and §
 
 Status: Accepted by the repository owner, 2026-12-21, via the project's decision card.
 
-## Amendment 2: the tenant listener (Proposed, 2026-12-21)
+## Amendment 2: the tenant listener (Accepted, 2026-12-22)
 
-Status: **Proposed**. Opening the Agent to unauthenticated peers is a security choice that stays
-with the repository owner. The code is ready and off by default, and it goes to the owner after the
-security review of the caller-authentication pass.
+Status: Accepted by the repository owner, 2026-12-22, via the project's decision card (answer: yes to
+the tenant port). The listener stays off by default, and the repository owner's own machine and
+router stay closed. The code is ready and off by default; the security review of the
+caller-authentication pass covered it.
 
 **Context.** §1 requires the caller to pin the Agent's key, and it needs the Agent to present a
 certificate carrying that key. The Agent's Portal listener requires a client certificate on every
