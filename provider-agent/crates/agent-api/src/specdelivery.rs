@@ -98,9 +98,28 @@ pub struct SpecDeliveryHandler {
     verifier: Arc<dyn ChainVerifier>,
     local_state: Arc<LocalState>,
     functions: Option<Arc<dyn agent_core::invocation_service::FunctionRegistry>>,
+    /// Caps on delivered functions, when set (required when there is no static lease).
+    delivered_caps: Option<DeliveredCaps>,
+    /// Serializes the admission of function deliveries, so two deliveries cannot both
+    /// pass the cap check before either is stored.
+    function_gate: tokio::sync::Mutex<()>,
+}
+
+/// The caps on delivered functions (ADR-061 Stage 1, config `functions`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeliveredCaps {
+    pub max_count: u32,
+    pub max_memory_mb: u64,
 }
 
 impl SpecDeliveryHandler {
+    /// Turns on the caps on delivered functions. A delivery past either cap is
+    /// refused before it is stored or registered.
+    pub fn with_delivered_caps(mut self, caps: DeliveredCaps) -> Self {
+        self.delivered_caps = Some(caps);
+        self
+    }
+
     /// Turns on function specs (ADR-045 Amendment 5). Without it a spec with a
     /// function block is refused, never run as a workload.
     pub fn with_functions(
@@ -123,6 +142,8 @@ impl SpecDeliveryHandler {
             verifier,
             local_state,
             functions: None,
+            delivered_caps: None,
+            function_gate: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -184,6 +205,30 @@ impl SpecDeliveryHandler {
                 "lease {lease_id} is confirmed on chain but no stored function for it is visible \
                  (lost state or a foreign confirmation): refusing to register it again"
             ));
+        }
+        // Admission: the caps count what is stored now, excluding this lease, so the
+        // share of a lease that ended is free again once its record is removed.
+        let _admission = self.function_gate.lock().await;
+        if let Some(caps) = self.delivered_caps {
+            let held = self
+                .local_state
+                .functions()
+                .map_err(|error| format!("local state read failed: {error}"))?;
+            let others: Vec<_> = held.iter().filter(|r| r.lease_id != lease_id).collect();
+            if others.len() as u64 + 1 > u64::from(caps.max_count) {
+                return Err(format!(
+                    "delivered functions are at their cap of {} on this Agent: lease {lease_id} refused",
+                    caps.max_count
+                ));
+            }
+            let total: u64 = others.iter().map(|r| u64::from(r.memory_mb)).sum::<u64>()
+                + u64::from(block.memory_mb);
+            if total > caps.max_memory_mb {
+                return Err(format!(
+                    "delivered functions would total {total} MB on this Agent, over its cap of {} MB: lease {lease_id} refused",
+                    caps.max_memory_mb
+                ));
+            }
         }
         let end = estimates_lease_end(chain_now_ms, head_number, lease.end);
         let end_unix = u64::try_from(end.seconds).unwrap_or(0);
@@ -543,8 +588,12 @@ mod tests {
     }
 
     fn verified(spec: Vec<u8>) -> VerifiedSpec {
+        verified_on(4294967303, spec)
+    }
+
+    fn verified_on(lease_id: u64, spec: Vec<u8>) -> VerifiedSpec {
         VerifiedSpec {
-            lease_id: 4294967303,
+            lease_id,
             spec_bytes: spec,
             lease: Lease {
                 provider: [0x11; 32],
@@ -727,6 +776,102 @@ mod tests {
             registered[0].2,
             1_700_000_000 + 4900 * BLOCK_TIME_MILLIS / 1000
         );
+    }
+
+    /// The delivered-function cap by count: a delivery past it is refused before it
+    /// is stored or registered.
+    #[tokio::test]
+    async fn delivered_functions_are_capped_by_count() {
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let registry = Arc::new(RecordingRegistry::default());
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let handler = handler
+            .with_functions(Arc::clone(&registry) as Arc<_>)
+            .with_delivered_caps(DeliveredCaps {
+                max_count: 1,
+                max_memory_mb: 4096,
+            });
+        handler
+            .on_verified_spec(verified_on(1, function_spec(&pinned('a'), 128, 0)))
+            .await
+            .expect("the first function fits the cap");
+        let err = handler
+            .on_verified_spec(verified_on(2, function_spec(&pinned('b'), 128, 0)))
+            .await
+            .expect_err("the second is over the count cap");
+        assert!(err.contains("cap of 1"), "{err}");
+        assert_eq!(
+            registry.registered.lock().unwrap().len(),
+            1,
+            "nothing is registered past the cap"
+        );
+    }
+
+    /// The delivered-function cap by total memory: a function that would take the
+    /// total over the cap, or that is over it alone, is refused.
+    #[tokio::test]
+    async fn delivered_functions_are_capped_by_total_memory() {
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let registry = Arc::new(RecordingRegistry::default());
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let handler = handler
+            .with_functions(Arc::clone(&registry) as Arc<_>)
+            .with_delivered_caps(DeliveredCaps {
+                max_count: 10,
+                max_memory_mb: 300,
+            });
+        handler
+            .on_verified_spec(verified_on(1, function_spec(&pinned('a'), 256, 0)))
+            .await
+            .expect("256 MB fits 300 MB");
+        let err = handler
+            .on_verified_spec(verified_on(2, function_spec(&pinned('b'), 128, 0)))
+            .await
+            .expect_err("256 + 128 is over 300 MB");
+        assert!(err.contains("over its cap of 300"), "{err}");
+        let alone = handler
+            .on_verified_spec(verified_on(3, function_spec(&pinned('c'), 400, 0)))
+            .await
+            .expect_err("one function over the total cap is refused by itself");
+        assert!(alone.contains("over its cap of 300"), "{alone}");
+        assert_eq!(registry.registered.lock().unwrap().len(), 1);
+    }
+
+    /// A lease that ends frees its share: the sweep removes its stored record, and the
+    /// next delivery then fits the cap.
+    #[tokio::test]
+    async fn the_share_of_an_ended_lease_is_free_again() {
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let registry = Arc::new(RecordingRegistry::default());
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let handler = handler
+            .with_functions(Arc::clone(&registry) as Arc<_>)
+            .with_delivered_caps(DeliveredCaps {
+                max_count: 1,
+                max_memory_mb: 4096,
+            });
+        handler
+            .on_verified_spec(verified_on(1, function_spec(&pinned('a'), 128, 0)))
+            .await
+            .expect("the first fits");
+        assert!(handler
+            .on_verified_spec(verified_on(2, function_spec(&pinned('b'), 128, 0)))
+            .await
+            .is_err());
+        handler
+            .local_state
+            .remove_function(1)
+            .expect("the sweep removes the ended lease's record");
+        handler
+            .on_verified_spec(verified_on(2, function_spec(&pinned('b'), 128, 0)))
+            .await
+            .expect("the freed share admits the next function");
     }
 
     #[tokio::test]
