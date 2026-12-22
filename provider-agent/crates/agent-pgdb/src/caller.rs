@@ -256,6 +256,56 @@ pub async fn place(
     }
 }
 
+/// DP14 part 2: undoes a database placed for this lease, when the workload's own deploy under the same
+/// lease fails. The container is stopped, the volume is removed, the secrets are erased, and the record
+/// holds no slot. Nothing is undone silently: any step that fails returns an error, and the caller
+/// must not report the placement as undone. Returns whether a database existed to withdraw.
+pub async fn withdraw(
+    engine: &dyn ContainerEngine,
+    store: &SecretStore,
+    path: &DatabasePath<'_>,
+    tenant: &TenantAccount,
+    lease_id: &str,
+) -> Result<bool, PgError> {
+    use agent_core::local_state::WorkloadPhase;
+    let id = crate::database_secret_key(database_key(tenant, lease_id));
+    let Ok(mut record) = path.state.workload(&id) else {
+        return Ok(false);
+    };
+    if let Some(container) = record.container_id.clone() {
+        engine.stop(&container).await.map_err(|error| {
+            PgError::Refused(format!("the database could not be stopped: {error}"))
+        })?;
+    }
+    let volume = path
+        .state
+        .volume_retentions()
+        .map_err(|error| PgError::Refused(format!("the volumes are not read: {error}")))?
+        .into_iter()
+        .find(|(entry_id, _)| entry_id == &id)
+        .map(|(_, entry)| entry.volume_name);
+    if let Some(volume) = volume {
+        engine
+            .remove_volume_securely(&volume)
+            .await
+            .map_err(|error| {
+                PgError::Refused(format!("the database volume could not be removed: {error}"))
+            })?;
+        path.state
+            .end_volume_retention(&id)
+            .map_err(|error| PgError::Refused(format!("the retention is not recorded: {error}")))?;
+    }
+    store.erase(&id).map_err(|error| {
+        PgError::Refused(format!("the database secrets could not be erased: {error}"))
+    })?;
+    record.container_id = None;
+    record.phase = WorkloadPhase::Stopped;
+    path.state
+        .store_workload(&record)
+        .map_err(|error| PgError::Refused(format!("the database is not recorded: {error}")))?;
+    Ok(true)
+}
+
 /// DP15: re-checks the write gate for every live database of this Agent, against a fresh read of the
 /// finalized epoch. A database whose Agent is no longer the writer, or whose epoch cannot be read, is
 /// stopped. Its volume is kept for the retention: the writer that follows may need the data. The caller

@@ -101,6 +101,12 @@ pub async fn decide_database_block(
 ) -> Result<(), String> {
     match (admission, block) {
         (_, None) => Ok(()),
+        // ADR-075 Amendment 1: reuse of a retained volume is refused until its path is accepted.
+        (_, Some(block)) if !block.reuse_lease_id.is_empty() => Err(
+            "this spec asks to reuse a retained database volume (ADR-075 Amendment 1); reuse is \
+             refused until its path is accepted, so nothing was created"
+                .into(),
+        ),
         (None, Some(_)) => Err(
             "this spec carries a managed database block (ADR-058): the database path is not \
              enabled on this Agent, so nothing was created"
@@ -974,6 +980,27 @@ mod database_admission_tests {
             rec.withdrawn.lock().unwrap().as_slice(),
             &["11".to_string()]
         );
+    }
+
+    /// ADR-075 Amendment 1: a block that names a lease to reuse is refused before any admission sees it,
+    /// even when an admission is wired.
+    #[tokio::test]
+    async fn a_reuse_request_is_refused_before_the_admission() {
+        let rec = Recording {
+            withdrawn: Mutex::new(Vec::new()),
+            seen: Mutex::new(Vec::new()),
+            answer: Ok(()),
+        };
+        let block = DatabaseBlock {
+            reuse_lease_id: "lease-old".into(),
+            ..DatabaseBlock::default()
+        };
+        assert!(
+            decide_database_block(Some(&rec), Some(&block), &lease("11"))
+                .await
+                .is_err()
+        );
+        assert!(rec.seen.lock().unwrap().is_empty());
     }
 }
 

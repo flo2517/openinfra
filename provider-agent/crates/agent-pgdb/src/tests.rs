@@ -37,6 +37,10 @@ impl ContainerEngine for FakeEngine {
         self.calls.lock().unwrap().push("stop".into());
         Ok(())
     }
+    async fn remove_volume_securely(&self, _name: &str) -> Result<(), ExecutorError> {
+        self.calls.lock().unwrap().push("remove_volume".into());
+        Ok(())
+    }
     async fn inspect(&self, _id: &str) -> Result<ContainerObservation, ExecutorError> {
         Ok(ContainerObservation {
             running: false,
@@ -850,7 +854,8 @@ mod backup_job_tests {
 mod caller_tests {
     use super::*;
     use crate::caller::{
-        database_key, gate, place, recheck_write_gate, spec_from_block, DatabasePath, EpochReader,
+        database_key, gate, place, recheck_write_gate, spec_from_block, withdraw, DatabasePath,
+        EpochReader,
     };
     use agent_api::proto::DatabaseBlock;
     use agent_core::local_state::{LocalState, WorkloadPhase};
@@ -1081,6 +1086,53 @@ mod caller_tests {
         .await;
         assert!(r.is_err());
         assert!(engine.calls.lock().unwrap().is_empty());
+    }
+
+    /// DP14 part 2: withdrawing a placement stops it, removes its volume and secrets, and holds no slot.
+    #[tokio::test]
+    async fn a_withdrawn_placement_is_stopped_wiped_and_holds_nothing() {
+        let engine = FakeEngine::default();
+        let st = store("caller-withdraw");
+        let mine = Epoch(Ok(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 10,
+        }));
+        let a = policy_on();
+        let state = fresh_state();
+        let p = DatabasePath {
+            state,
+            ..path(true, &mine, &a)
+        };
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed");
+        let key = crate::database_secret_key(database_key(&tenant, "lease-1"));
+        assert!(withdraw(&engine, &st, &p, &tenant, "lease-1")
+            .await
+            .expect("withdraw"));
+        let calls = engine.calls.lock().unwrap().clone();
+        assert!(calls.contains(&"stop".to_string()));
+        assert!(calls.contains(&"remove_volume".to_string()));
+        assert!(state
+            .volume_retentions()
+            .expect("read")
+            .iter()
+            .all(|(id, _)| id != &key));
+        let record = state.workload(&key).expect("record");
+        assert!(!record.phase.consumes_capacity());
+        // Withdrawing again finds nothing left to undo once it is done.
+        assert!(withdraw(&engine, &st, &p, &tenant, "lease-1").await.is_ok());
     }
 
     /// DP15: a live database stops, and keeps its volume, once this Agent is no longer the writer.
