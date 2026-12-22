@@ -84,6 +84,35 @@ row_note[K9]="pas de suite qui reconstruit l'état depuis la chaîne et le journ
 # can fail sets k9_note and returns 1; nothing here calls `fail`, so the
 # report below is always written and the failure lands in row K9 only.
 k9_note=""
+# --- K9 diagnostics -----------------------------------------------------------
+# A failed K9 command keeps its own stdout and stderr in the report folder, and
+# its note carries the last stderr line. The Control Plane's last log lines go
+# to the suite log too. Secrets are removed: API keys, and any line that names a
+# password, token, key or DATABASE_URL.
+k9_diag_dir="${E2E_REPORT_DIR:-$repo_root/tests/e2e/reports}/k9-diagnostics-$E2E_RUN_ID"
+k9_cp_tail() {
+  "${compose[@]}" logs --no-color --tail=100 control-plane 2>/dev/null \
+    | sed -E 's/oiu_[0-9a-f]{64}/oiu_<redacted>/g' \
+    | grep -viE 'secret|password|token|api_key|private|DATABASE_URL' || true
+}
+# k9_cmd_failed <label> <stdout file> <stderr file>: copy both into the report
+# folder, set k9_note to the label and the stderr's last line, print the CP tail.
+k9_cmd_failed() {
+  local label="$1" out="$2" err="$3" last
+  mkdir -p "$k9_diag_dir"
+  cp -f "$out" "$k9_diag_dir/$label.stdout" 2>/dev/null || true
+  cp -f "$err" "$k9_diag_dir/$label.stderr" 2>/dev/null || true
+  last="$(grep -v '^[[:space:]]*$' "$err" 2>/dev/null | tail -n 1 | sed -E 's/oiu_[0-9a-f]{64}/oiu_<redacted>/g')"
+  k9_note="$label failed: ${last:-no stderr} (stdout and stderr in $k9_diag_dir/$label.*)"
+  {
+    echo "----- $label stderr (last 40 lines) -----"
+    tail -n 40 "$err" 2>/dev/null | sed -E 's/oiu_[0-9a-f]{64}/oiu_<redacted>/g' || true
+    echo "----- Control Plane log, last 100 lines (redacted) -----"
+    k9_cp_tail
+    echo "----- end -----"
+  } | tee "$k9_diag_dir/$label.cp-tail.txt" >&2
+}
+
 k9_observe_without_cp() {
   local user_out user_id api_key image_ref submit_out workload_id
   local get_out state provider_id container_id trust_key log_file view_file
@@ -94,8 +123,12 @@ k9_observe_without_cp() {
     k9_note="could not build cmd/observe (see $sub_log_dir/k9-build.log)"; return 1
   fi
 
-  user_out="$("$E2E_BIN_DIR/controlplane-admin" create-user "e2e-kill-cp-k9")" \
-    || { k9_note="controlplane-admin create-user failed"; return 1; }
+  mkdir -p "$sub_log_dir"
+  if ! user_out="$("$E2E_BIN_DIR/controlplane-admin" create-user "e2e-kill-cp-k9" 2>"$sub_log_dir/k9-create-user.err")"; then
+    printf '%s\n' "$user_out" >"$sub_log_dir/k9-create-user.out"
+    k9_cmd_failed k9-create-user "$sub_log_dir/k9-create-user.out" "$sub_log_dir/k9-create-user.err"
+    return 1
+  fi
   user_id="$(sed -n 's/^user_id: //p' <<<"$user_out")"
   api_key="$(sed -n 's/^api_key: //p' <<<"$user_out" | awk '{print $1}')"
   [[ "$user_id" =~ ^[0-9a-f-]{36}$ && "$api_key" =~ ^oiu_[0-9a-f]{64}$ ]] \
@@ -134,8 +167,8 @@ k9_observe_without_cp() {
   view_file="$sub_log_dir/k9-view.json"
   # Keep the command's own error: the report must say why the export failed,
   # not just that it did. The full stderr stays in the suite's log directory.
-  if ! "$E2E_BIN_DIR/controlplane-admin" export-workload-log "$workload_id" "$log_file" >/dev/null 2>"$sub_log_dir/k9-export.err"; then
-    k9_note="controlplane-admin export-workload-log failed for $workload_id: $(tail -n 1 "$sub_log_dir/k9-export.err" 2>/dev/null) (full stderr: $sub_log_dir/k9-export.err)"
+  if ! "$E2E_BIN_DIR/controlplane-admin" export-workload-log "$workload_id" "$log_file" >"$sub_log_dir/k9-export.out" 2>"$sub_log_dir/k9-export.err"; then
+    k9_cmd_failed k9-export-workload-log "$sub_log_dir/k9-export.out" "$sub_log_dir/k9-export.err"
     return 1
   fi
   trust_key="$("${compose[@]}" logs --no-color control-plane 2>/dev/null \
@@ -148,7 +181,8 @@ k9_observe_without_cp() {
   register_cleanup "${compose[*]} start control-plane >/dev/null 2>&1 || true"
 
   if ! "$E2E_BIN_DIR/observe" -log "$log_file" -trust "$trust_key" >"$view_file" 2>"$sub_log_dir/k9-observe.err"; then
-    k9_note="observe rejected the exported log under the CP's key: $(tr '\n' ' ' <"$sub_log_dir/k9-observe.err")"; return 1
+    k9_cmd_failed k9-observe "$view_file" "$sub_log_dir/k9-observe.err"
+    k9_note="observe rejected the exported log under the CP's key: ${k9_note}"; return 1
   fi
   state_in_view="$(sed -n 's/^  "state": "\(.*\)",\{0,1\}$/\1/p' "$view_file")"
   workload_in_view="$(sed -n 's/^  "workload_id": "\(.*\)",\{0,1\}$/\1/p' "$view_file")"
