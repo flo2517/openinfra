@@ -8,10 +8,11 @@
 //! ledger's; the caller runs both. Nothing here reads the chain or writes the ledger:
 //! the caller passes in the lease facts it read at a finalized block.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Mutex;
 
-use crate::order::{verify_order, Expected, OrderError, SnapshotOrder};
+use crate::ledger::ReplayLedger;
+use crate::order::{check_replay, verify_order, Expected, OrderError, SnapshotOrder};
 
 /// What the Agent stored in the workload record when the spec was delivered: the
 /// tenant key it verified against the lease, the consumer account that delivery was
@@ -59,6 +60,8 @@ pub enum Refusal {
     Order(OrderError),
     /// A pass on this volume is running. Not queued: the tenant may send the order again.
     VolumeBusy,
+    /// The lease had a pass started less than the minimum interval ago. Temporary.
+    TooSoon { next_block: u64 },
 }
 
 /// The tenant key a record can bind orders to. A record without a key, or with an
@@ -103,6 +106,120 @@ pub fn admit<'a>(
     )
     .map_err(Refusal::Order)?;
     Ok(binding)
+}
+
+/// At least `min_blocks` finalized blocks between two passes of one lease, so one
+/// tenant cannot keep the Agent reading its volume. Recorded when a pass starts.
+pub struct LeaseCooldown {
+    min_blocks: u64,
+    last_start: BTreeMap<u64, u64>,
+}
+
+impl LeaseCooldown {
+    pub fn new(min_blocks: u64) -> Self {
+        Self {
+            min_blocks,
+            last_start: BTreeMap::new(),
+        }
+    }
+
+    pub fn check(&self, lease_id: u64, now_block: u64) -> Result<(), Refusal> {
+        match self.last_start.get(&lease_id) {
+            Some(&last) if now_block < last.saturating_add(self.min_blocks) => {
+                Err(Refusal::TooSoon {
+                    next_block: last.saturating_add(self.min_blocks),
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub fn record(&mut self, lease_id: u64, now_block: u64) {
+        self.last_start.insert(lease_id, now_block);
+    }
+}
+
+/// Orders waiting for the Agent, served round-robin by tenant so that one tenant's
+/// backlog cannot starve another tenant's order.
+pub struct FairQueue<T> {
+    turn: VecDeque<[u8; 32]>,
+    by_tenant: BTreeMap<[u8; 32], VecDeque<T>>,
+}
+
+impl<T> Default for FairQueue<T> {
+    fn default() -> Self {
+        Self {
+            turn: VecDeque::new(),
+            by_tenant: BTreeMap::new(),
+        }
+    }
+}
+
+impl<T> FairQueue<T> {
+    pub fn push(&mut self, tenant: [u8; 32], item: T) {
+        let queue = self.by_tenant.entry(tenant).or_default();
+        if queue.is_empty() {
+            self.turn.push_back(tenant);
+        }
+        queue.push_back(item);
+    }
+
+    /// The next order: the first tenant in turn gives one order, then goes to the back.
+    pub fn pop_next(&mut self) -> Option<([u8; 32], T)> {
+        let tenant = self.turn.pop_front()?;
+        let queue = self.by_tenant.get_mut(&tenant)?;
+        let item = queue.pop_front()?;
+        if queue.is_empty() {
+            self.by_tenant.remove(&tenant);
+        } else {
+            self.turn.push_back(tenant);
+        }
+        Some((tenant, item))
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_tenant.values().map(VecDeque::len).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Why an admitted order did not produce a pass: a refusal before the volume is
+/// read, or the pass's own error.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ServeError<E> {
+    Refused(Refusal),
+    Pass(E),
+}
+
+/// Runs one order through every rule, in the order the ADR gives, then the pass.
+/// Admission (binding, lease, order checks, consumer), the replay check, the
+/// per-lease interval and the volume lock come before the pass. The interval is
+/// recorded only when the pass starts, so a refused order does not use the slot.
+#[allow(clippy::too_many_arguments)]
+pub fn serve<T, E>(
+    order: &SnapshotOrder,
+    binding: Option<&TenantBinding>,
+    lease: &LeaseFacts,
+    identity: &AgentIdentity,
+    now_block: u64,
+    ledger: &dyn ReplayLedger,
+    cooldown: &mut LeaseCooldown,
+    locks: &VolumeLocks,
+    pass: impl FnOnce(&TenantBinding) -> Result<T, E>,
+) -> Result<T, ServeError<E>> {
+    let binding = admit(order, binding, lease, identity, now_block).map_err(ServeError::Refused)?;
+    check_replay(ledger, order).map_err(|e| ServeError::Refused(Refusal::Order(e)))?;
+    cooldown
+        .check(order.lease_id, now_block)
+        .map_err(ServeError::Refused)?;
+    let _guard = locks
+        .try_take(&binding.volume_name)
+        .map_err(ServeError::Refused)?;
+    cooldown.record(order.lease_id, now_block);
+    pass(binding).map_err(ServeError::Pass)
 }
 
 /// One pass at a time per volume. A second order for a busy volume is refused.
@@ -340,5 +457,259 @@ mod tests {
         );
         drop(first);
         assert!(locks.try_take("pg-data").is_ok(), "the volume stayed busy");
+    }
+}
+
+#[cfg(test)]
+mod serve_tests {
+    use super::*;
+    use crate::ledger::MemoryLedger;
+    use crate::order::ORDER_CONTEXT;
+    use agent_core::composite::{CompositeKeyPair, ParamSet};
+
+    const CHAIN: [u8; 32] = [1; 32];
+    const PROVIDER: [u8; 32] = [2; 32];
+    const CONSUMER: [u8; 32] = [3; 32];
+    const VOLUME: [u8; 32] = [4; 32];
+    const NOW: u64 = 1_000;
+
+    fn identity() -> AgentIdentity {
+        AgentIdentity {
+            chain_genesis: CHAIN,
+            provider_id: PROVIDER,
+        }
+    }
+
+    fn live() -> LeaseFacts {
+        LeaseFacts {
+            consumer: CONSUMER,
+            live: true,
+            assigned_here: true,
+        }
+    }
+
+    fn tenant_key() -> CompositeKeyPair {
+        CompositeKeyPair::generate(ParamSet::Composite65).unwrap()
+    }
+
+    fn binding(key: &CompositeKeyPair, lease_id: u64) -> TenantBinding {
+        TenantBinding {
+            lease_id,
+            volume_id: VOLUME,
+            volume_name: format!("vol-{lease_id}"),
+            workload_id: "w1".into(),
+            tenant_key: key.public_key(),
+            consumer: CONSUMER,
+        }
+    }
+
+    fn signed(key: &CompositeKeyPair, lease_id: u64, sequence: u64) -> SnapshotOrder {
+        let mut o = SnapshotOrder {
+            chain_genesis: CHAIN,
+            provider_id: PROVIDER,
+            lease_id,
+            volume_id: VOLUME,
+            snapshot_id: [9; 32],
+            sequence,
+            consistency: crate::order::CONSISTENCY_CRASH,
+            expires_at_block: NOW + 500,
+            dek_wrapper: vec![5; 16],
+            tenant_public_key: key.public_key(),
+            signature: Vec::new(),
+        };
+        o.signature = key.sign(ORDER_CONTEXT, &o.signed_message()).unwrap();
+        o
+    }
+
+    #[test]
+    fn an_admitted_order_runs_its_pass_once_and_records_the_interval() {
+        let key = tenant_key();
+        let b = binding(&key, 7);
+        let ledger = MemoryLedger::default();
+        let mut cooldown = LeaseCooldown::new(100);
+        let locks = VolumeLocks::new();
+        let o = signed(&key, 7, 1);
+        let out = serve(
+            &o,
+            Some(&b),
+            &live(),
+            &identity(),
+            NOW,
+            &ledger,
+            &mut cooldown,
+            &locks,
+            |_| Ok::<_, ()>(42),
+        );
+        assert_eq!(out, Ok(42));
+        assert_eq!(
+            cooldown.check(7, NOW + 1),
+            Err(Refusal::TooSoon {
+                next_block: NOW + 100
+            })
+        );
+    }
+
+    #[test]
+    fn a_second_order_on_the_same_lease_inside_the_interval_is_refused() {
+        let key = tenant_key();
+        let b = binding(&key, 7);
+        let ledger = MemoryLedger::default();
+        let mut cooldown = LeaseCooldown::new(100);
+        let locks = VolumeLocks::new();
+        let first = signed(&key, 7, 1);
+        serve(
+            &first,
+            Some(&b),
+            &live(),
+            &identity(),
+            NOW,
+            &ledger,
+            &mut cooldown,
+            &locks,
+            |_| Ok::<_, ()>(()),
+        )
+        .unwrap();
+        let second = signed(&key, 7, 2);
+        let out = serve(
+            &second,
+            Some(&b),
+            &live(),
+            &identity(),
+            NOW + 99,
+            &ledger,
+            &mut cooldown,
+            &locks,
+            |_| Ok::<_, ()>(()),
+        );
+        assert_eq!(
+            out,
+            Err(ServeError::Refused(Refusal::TooSoon {
+                next_block: NOW + 100
+            }))
+        );
+    }
+
+    #[test]
+    fn a_refused_order_does_not_use_the_lease_interval() {
+        let key = tenant_key();
+        let b = binding(&key, 7);
+        let ledger = MemoryLedger::default();
+        let mut cooldown = LeaseCooldown::new(100);
+        let locks = VolumeLocks::new();
+        let mut bad = signed(&key, 7, 1);
+        bad.signature[0] ^= 1;
+        let out = serve(
+            &bad,
+            Some(&b),
+            &live(),
+            &identity(),
+            NOW,
+            &ledger,
+            &mut cooldown,
+            &locks,
+            |_| Ok::<_, ()>(()),
+        );
+        assert!(matches!(out, Err(ServeError::Refused(Refusal::Order(_)))));
+        assert!(cooldown.check(7, NOW).is_ok());
+    }
+
+    #[test]
+    fn a_replayed_sequence_is_refused_before_the_interval_or_the_pass() {
+        let key = tenant_key();
+        let b = binding(&key, 7);
+        let mut ledger = MemoryLedger::default();
+        ledger.record(7, 5).unwrap();
+        let mut cooldown = LeaseCooldown::new(100);
+        let locks = VolumeLocks::new();
+        let o = signed(&key, 7, 5);
+        let mut ran = false;
+        let out = serve(
+            &o,
+            Some(&b),
+            &live(),
+            &identity(),
+            NOW,
+            &ledger,
+            &mut cooldown,
+            &locks,
+            |_| {
+                ran = true;
+                Ok::<_, ()>(())
+            },
+        );
+        assert!(matches!(
+            out,
+            Err(ServeError::Refused(Refusal::Order(
+                OrderError::Replay { .. }
+            )))
+        ));
+        assert!(!ran);
+    }
+
+    #[test]
+    fn an_order_for_a_busy_volume_is_refused_and_takes_no_interval() {
+        let key = tenant_key();
+        let b = binding(&key, 7);
+        let ledger = MemoryLedger::default();
+        let mut cooldown = LeaseCooldown::new(100);
+        let locks = VolumeLocks::new();
+        let _held = locks.try_take(&b.volume_name).unwrap();
+        let o = signed(&key, 7, 1);
+        let out = serve(
+            &o,
+            Some(&b),
+            &live(),
+            &identity(),
+            NOW,
+            &ledger,
+            &mut cooldown,
+            &locks,
+            |_| Ok::<_, ()>(()),
+        );
+        assert_eq!(out, Err(ServeError::Refused(Refusal::VolumeBusy)));
+        assert!(cooldown.check(7, NOW).is_ok());
+    }
+
+    #[test]
+    fn the_interval_is_per_lease_not_global() {
+        let mut cooldown = LeaseCooldown::new(100);
+        cooldown.record(7, NOW);
+        assert!(cooldown.check(8, NOW).is_ok());
+        assert!(cooldown.check(7, NOW + 100).is_ok());
+    }
+
+    #[test]
+    fn the_fair_queue_serves_tenants_in_turn_not_first_come() {
+        let mut q = FairQueue::default();
+        for n in 0..3 {
+            q.push([1; 32], ("a", n));
+        }
+        q.push([2; 32], ("b", 0));
+        q.push([2; 32], ("b", 1));
+        let order: Vec<&str> = std::iter::from_fn(|| q.pop_next().map(|(_, (t, _))| t)).collect();
+        assert_eq!(order, vec!["a", "b", "a", "b", "a"]);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn a_pass_error_is_reported_as_a_pass_error_not_a_refusal() {
+        let key = tenant_key();
+        let b = binding(&key, 7);
+        let ledger = MemoryLedger::default();
+        let mut cooldown = LeaseCooldown::new(100);
+        let locks = VolumeLocks::new();
+        let o = signed(&key, 7, 1);
+        let out = serve(
+            &o,
+            Some(&b),
+            &live(),
+            &identity(),
+            NOW,
+            &ledger,
+            &mut cooldown,
+            &locks,
+            |_| Err::<(), _>("disk"),
+        );
+        assert_eq!(out, Err(ServeError::Pass("disk")));
     }
 }
