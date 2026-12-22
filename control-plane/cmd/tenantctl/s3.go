@@ -206,6 +206,7 @@ func runS3Serve(args []string, stderr io.Writer) error {
 	gateway, err := s3gateway.New(s3gateway.Config{
 		Credentials: credentials,
 		Directory:   *buckets,
+		Root:        root,
 		Nodes:       nodes,
 		Log:         log.New(stderr, "tenantctl s3: ", log.LstdFlags),
 		Open: func(index string) (s3gateway.Bucket, error) {

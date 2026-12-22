@@ -62,8 +62,14 @@ func verify(body io.Reader, payload string, header http.Header) (io.Reader, *api
 	verified := &verifiedBody{source: body}
 	switch {
 	case payload == "UNSIGNED-PAYLOAD":
+	case payload == streamingUnsigned:
+		decoded, refused := newChunkedBody(body, header)
+		if refused != nil {
+			return nil, refused
+		}
+		verified.source = decoded
 	case strings.HasPrefix(payload, "STREAMING-"):
-		return nil, errNotImplemented("chunked upload signing is not supported: " + payload)
+		return nil, errNotImplemented("signed chunked uploads are not supported: " + payload)
 	default:
 		want, err := hex.DecodeString(payload)
 		if err != nil || len(want) != sha256.Size {
@@ -73,7 +79,8 @@ func verify(body io.Reader, payload string, header http.Header) (io.Reader, *api
 	}
 	for name := range header {
 		algorithm, ok := strings.CutPrefix(strings.ToLower(name), "x-amz-checksum-")
-		if !ok {
+		// These three say how a checksum is made; they are not one.
+		if !ok || algorithm == "algorithm" || algorithm == "mode" || algorithm == "type" {
 			continue
 		}
 		create, known := checksums[algorithm]

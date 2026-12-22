@@ -107,6 +107,12 @@ func (b *memoryBucket) Get(_ context.Context, name, destination string) ([]tenan
 	return nil, os.WriteFile(destination, b.objects[name], 0o600)
 }
 
+func (b *memoryBucket) GetRange(_ context.Context, object tenantobjects.Object, offset, length uint64,
+	sink io.Writer) ([]tenantobjects.NodeFailure, error) {
+	_, err := sink.Write(b.objects[object.Name][offset : offset+length])
+	return nil, err
+}
+
 func (b *memoryBucket) Remove(_ context.Context, name string) ([]tenantobjects.NodeFailure, error) {
 	if _, ok := b.objects[name]; !ok {
 		return nil, tenantobjects.ErrNoSuchObject
@@ -153,20 +159,32 @@ type fixture struct {
 	gateway   *Gateway
 	bucket    *memoryBucket
 	directory string
+	root      *tenantsecrets.Root
 }
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	f := &fixture{t: t, bucket: &memoryBucket{objects: map[string][]byte{}}, directory: t.TempDir()}
-	gateway, err := New(Config{
-		Credentials: testCredentials, Directory: f.directory,
-		Open: func(string) (Bucket, error) { return f.bucket, nil },
-	})
+	root, err := tenantsecrets.GenerateRoot()
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.gateway = gateway
+	f.root = root
+	f.restart()
 	return f
+}
+
+// restart replaces the gateway with a new one over the same directory.
+func (f *fixture) restart() {
+	f.t.Helper()
+	gateway, err := New(Config{
+		Credentials: testCredentials, Directory: f.directory, Root: f.root,
+		Open: func(string) (Bucket, error) { return f.bucket, nil },
+	})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.gateway = gateway
 }
 
 func (f *fixture) do(method, target, body string, headers ...string) *httptest.ResponseRecorder {
@@ -242,13 +260,25 @@ func TestWhatIsNotServedSaysSoAndChangesNothing(t *testing.T) {
 		{http.MethodHead, "/bucket", nil},
 		{http.MethodGet, "/bucket", nil},
 		{http.MethodGet, "/bucket?list-type=2&delimiter=%2F", nil},
-		{http.MethodPost, "/bucket/k?uploads", nil},
+		{http.MethodGet, "/bucket?uploads", nil},
+		{http.MethodGet, "/bucket/k?uploadId=00000000000000000000000000000000", nil},
+		{http.MethodGet, "/bucket/k?partNumber=1", nil},
 		{http.MethodPost, "/bucket?delete", nil},
 		{http.MethodGet, "/bucket/k?acl", nil},
 		{http.MethodGet, "/bucket/k?versionId=1", nil},
 		{http.MethodPut, "/bucket/k?tagging", nil},
 		{http.MethodDelete, "/bucket/k?tagging", nil},
-		{http.MethodGet, "/bucket/k", []string{"Range", "bytes=0-0"}},
+		{http.MethodGet, "/bucket/k", []string{"Range", "bytes=0-0,1-1"}},
+		{http.MethodGet, "/bucket/k", []string{"Range", "lines=0-0"}},
+		{http.MethodPut, "/bucket/k", []string{"Range", "bytes=0-0"}},
+		{http.MethodHead, "/bucket/k", []string{"Range", "bytes=0-0"}},
+		{http.MethodHead, "/bucket/k", []string{"If-Match", "*"}},
+		{http.MethodDelete, "/bucket/k", []string{"If-Match", "*"}},
+		{http.MethodGet, "/bucket/k", []string{"If-None-Match", "*"}},
+		{http.MethodPut, "/bucket/k?partNumber=1&uploadId=00000000000000000000000000000000",
+			[]string{"X-Amz-Copy-Source", "bucket/other"}},
+		{http.MethodPut, "/bucket/k", []string{"X-Amz-Trailer", "x-amz-checksum-crc32"}},
+		{http.MethodPut, "/bucket/k", []string{"Content-Encoding", "aws-chunked"}},
 		{http.MethodPut, "/bucket/k", []string{"X-Amz-Copy-Source", "bucket/other"}},
 		{http.MethodPut, "/bucket/k", []string{"X-Amz-Meta-Owner", "a"}},
 		{http.MethodPut, "/bucket/k", []string{"X-Amz-Server-Side-Encryption", "AES256"}},
