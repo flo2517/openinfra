@@ -236,8 +236,18 @@ pub async fn place(
         Err(error) => {
             // Nothing is kept for a failed create: its volume, if any, goes, and the record holds
             // no slot (Failed without a container).
-            let _ = engine.remove_volume_securely(&spec.volume_name).await;
-            let _ = path.state.end_volume_retention(&key);
+            // DP13: a volume that cannot be removed keeps its entry with a deadline, so it still counts
+            // against the cap and the disk, and the wipe pass retries it.
+            match engine.remove_volume_securely(&spec.volume_name).await {
+                Ok(()) => {
+                    let _ = path.state.end_volume_retention(&key);
+                }
+                Err(_) => {
+                    let until = (now_ms / 1000) as i64
+                        + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS;
+                    let _ = path.state.retain_volume_until(&key, until);
+                }
+            }
             let mut record = record;
             record.phase = WorkloadPhase::Failed;
             let _ = path.state.store_workload(&record);

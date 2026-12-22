@@ -2397,11 +2397,15 @@ impl DockerExecutor {
             .unwrap_or(0);
         let mut wiped = Vec::new();
         for (workload_id, entry) in self.state.volume_retentions()? {
-            let Some(until) = entry.retained_until else {
-                continue;
-            };
-            if now_unix < until {
-                continue;
+            match entry.retained_until {
+                Some(until) if now_unix >= until => {}
+                Some(_) => continue,
+                // DP13: a pending entry whose record is Stopped or Failed belongs to no live database,
+                // so its volume goes in this same pass.
+                None => match self.state.workload(&workload_id).map(|record| record.phase) {
+                    Ok(WorkloadPhase::Stopped | WorkloadPhase::Failed) => {}
+                    _ => continue,
+                },
             }
             match self.engine.remove_volume_securely(&entry.volume_name).await {
                 Ok(()) => {}
@@ -6259,6 +6263,39 @@ mod tests {
             .workload(&workload_id.to_string())
             .expect("record");
         assert_eq!(record.phase, WorkloadPhase::Stopped);
+    }
+
+    /// DP13: a pending volume entry whose record is Failed is wiped by the pass, like any other.
+    #[tokio::test]
+    async fn a_pending_volume_of_a_failed_database_is_wiped_by_the_pass() {
+        use agent_core::local_state::VolumeRetention;
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let workload_id = Uuid::new_v4().to_string();
+        let executor = executor(engine.clone(), directory.path(), 2);
+        let request = request(workload_id.parse().expect("uuid"), Uuid::new_v4());
+        executor.deploy(request).await.expect("deploy");
+        let mut record = executor.state.workload(&workload_id).expect("record");
+        record.phase = WorkloadPhase::Failed;
+        executor.state.store_workload(&record).expect("store");
+        executor
+            .state
+            .begin_volume_retention(
+                &workload_id,
+                &VolumeRetention {
+                    tenant: [7u8; 32],
+                    volume_name: "openinfra-pgdata-failed".into(),
+                    retained_until: None,
+                    volume_bytes: 1 << 30,
+                },
+            )
+            .expect("pending retention");
+        let wiped = executor
+            .wipe_retained_volumes(std::time::SystemTime::now())
+            .await
+            .expect("wipe");
+        assert_eq!(wiped, vec![workload_id.clone()]);
+        assert!(executor.state.volume_retentions().expect("read").is_empty());
     }
 
     /// ADR-075 Amendment 1: a database's lease end keeps its volume until the retention ends, and
