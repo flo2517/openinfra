@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -264,5 +265,65 @@ func TestARecordedRefusalClosesTheOldRoute(t *testing.T) {
 				t.Fatal("a recorded refusal left the old route listed (GJ6)")
 			}
 		})
+	}
+}
+
+// The real caller and the real revision store across a restart. The join is
+// memory only, so it starts empty; the store refuses an older revision, and the
+// newest declaration, presented again, opens the route (GR6c).
+func TestRestartWithTheRealCallerAndStore(t *testing.T) {
+	ctx := context.Background()
+	key := ingressKey(t)
+	d, err := Sign(key, ingressDraft())
+	if err != nil {
+		t.Fatal(err)
+	}
+	facts := activeFacts()
+	facts.Consumer = d.Account
+	path := filepath.Join(t.TempDir(), "rev.log")
+	clk := &storeClock{t: time.Unix(1, 0)}
+	open := func() (*RevisionStore, *IngressCaller) {
+		store, err := OpenRevisionStore(path, clk.now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store.minInterval = 0
+		c, err := NewIngressCaller(callerGateway, ingressDraft().Genesis, &fakeLeases{facts: facts, found: true}, store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return store, c
+	}
+
+	store, c := open()
+	joined := NewDeclared()
+	if dec, err := joined.Decide(ctx, c, d, 100); err != nil || !dec.Open {
+		t.Fatalf("before restart: %+v, %v; want open", dec, err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	store, c = open()
+	defer store.Close()
+	joined = NewDeclared()
+
+	older := d
+	older.Revision = d.Revision - 1
+	if older, err = Sign(key, older); err != nil {
+		t.Fatal(err)
+	}
+	if dec, _ := joined.Decide(ctx, c, older, 100); dec.Open {
+		t.Fatal("after a restart an older revision opened a route")
+	}
+	if v := joinedView(t, joined, 100); len(v.Targets) != 0 {
+		t.Fatal("after a restart an older revision listed a route")
+	}
+
+	if dec, err := joined.Decide(ctx, c, d, 100); err != nil || !dec.Open {
+		t.Fatalf("the newest declaration presented again: %+v, %v; want open", dec, err)
+	}
+	if v := joinedView(t, joined, 100); len(v.Targets) != 1 {
+		t.Fatal("the newest declaration presented again did not route")
 	}
 }
