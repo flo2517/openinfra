@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"strconv"
 	"strings"
@@ -18,14 +19,16 @@ import (
 // for the same lease and gateway, and it is not the same declaration.
 var ErrIngressRevision = errors.New("ingress revision is not newer than the last recorded, and is not the same declaration")
 
-// ErrStoreBusy is returned when a pair wrote too recently (GR6, write limit).
-var ErrStoreBusy = errors.New("revision store: this lease and gateway wrote too recently")
-
 // ErrStoreLocked is returned when another process holds the store (GR6d).
 var ErrStoreLocked = errors.New("revision store is held by another process")
 
+// ErrStoreBroken is returned once a write failed in a way the store cannot undo.
+// The gateway must be restarted; the store then reloads what is on disk.
+var ErrStoreBroken = errors.New("revision store is broken: restart the gateway")
+
 // DefaultMinWriteInterval limits how often one (lease, gateway) pair may write
-// (proposed: 10 s). It bounds disk writes from a flood of declarations.
+// to disk (proposed: 10 s). A newer revision is still in memory at once, so a
+// withdrawal closes its route immediately; only the disk write waits (review).
 const DefaultMinWriteInterval = 10 * time.Second
 
 // compactAfter is the number of log lines beyond the live entries at which the
@@ -45,16 +48,22 @@ type recorded struct {
 // RevisionStore keeps, per (lease, gateway) pair, the last recorded revision and
 // its digest (GR6, GR6b). It is an append-only log that is compacted now and then.
 // An exclusive lock on a sidecar file keeps a second process from sharing it.
+//
+// Crash semantics: a revision that is only in memory (inside the write interval)
+// is lost on a crash, so the previous declaration is accepted again after a
+// restart until its own expiry. That window is at most one write interval per pair.
 type RevisionStore struct {
 	mu          sync.Mutex
 	path        string
 	lock        *os.File
 	log         *os.File
 	live        map[pairKey]recorded
+	dirty       map[pairKey]struct{} // in memory, not yet on disk
 	lastWrite   map[pairKey]time.Time
 	lines       int
 	minInterval time.Duration
 	now         func() time.Time
+	broken      bool
 }
 
 // OpenRevisionStore opens or creates the store at path. It takes the lock first,
@@ -69,7 +78,7 @@ func OpenRevisionStore(path string, now func() time.Time) (*RevisionStore, error
 		return nil, ErrStoreLocked
 	}
 	s := &RevisionStore{
-		path: path, lock: lock, live: map[pairKey]recorded{},
+		path: path, lock: lock, live: map[pairKey]recorded{}, dirty: map[pairKey]struct{}{},
 		lastWrite: map[pairKey]time.Time{}, minInterval: DefaultMinWriteInterval, now: now,
 	}
 	if err := s.load(); err != nil {
@@ -85,7 +94,8 @@ func OpenRevisionStore(path string, now func() time.Time) (*RevisionStore, error
 	return s, nil
 }
 
-// Close releases the log and the lock.
+// Close releases the log and the lock. Revisions still in memory are not written:
+// the caller should FlushDue first when it wants them on disk.
 func (s *RevisionStore) Close() error {
 	if s.log != nil {
 		s.log.Close()
@@ -98,13 +108,18 @@ func (s *RevisionStore) Close() error {
 }
 
 // Accept records a declaration for (lease, gateway). It is idempotent: the same
-// revision with the same digest is accepted again, after a restart (GR6c), with
-// no write. A newer revision is written before Accept returns.
+// revision with the same digest is accepted again, with no write (GR6c). A newer
+// revision is in memory before Accept returns, so it takes effect at once; it is
+// written to disk now, or by FlushDue when the pair's write interval has passed.
 func (s *RevisionStore) Accept(lease uint64, gateway [32]byte, revision uint64, digest [32]byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.broken {
+		return ErrStoreBroken
+	}
 	k := pairKey{lease, gateway}
-	if prev, ok := s.live[k]; ok {
+	prev, had := s.live[k]
+	if had {
 		if revision == prev.revision && digest == prev.digest {
 			return nil
 		}
@@ -113,23 +128,69 @@ func (s *RevisionStore) Accept(lease uint64, gateway [32]byte, revision uint64, 
 		}
 	}
 	now := s.now()
+	s.live[k] = recorded{revision: revision, digest: digest}
 	if t, ok := s.lastWrite[k]; ok && now.Sub(t) < s.minInterval {
-		return ErrStoreBusy
+		s.dirty[k] = struct{}{}
+		return nil
 	}
-	line := fmt.Sprintf("A %d %s %d %s\n", lease, hex.EncodeToString(gateway[:]), revision, hex.EncodeToString(digest[:]))
+	if err := s.writeLocked(k, now); err != nil {
+		if had {
+			s.live[k] = prev
+		} else {
+			delete(s.live, k)
+		}
+		return err
+	}
+	return nil
+}
+
+// FlushDue writes, for every pair that has a revision in memory, the newest one,
+// once the pair's write interval has passed. The caller runs it before a decision.
+func (s *RevisionStore) FlushDue() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.broken {
+		return ErrStoreBroken
+	}
+	now := s.now()
+	var first error
+	for k := range s.dirty {
+		if t, ok := s.lastWrite[k]; ok && now.Sub(t) < s.minInterval {
+			continue
+		}
+		if err := s.writeLocked(k, now); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
+}
+
+// writeLocked appends the newest revision of k to the log and syncs it. A failed
+// write leaves the file in an unknown state, so the store becomes broken rather
+// than appending after a partial line.
+func (s *RevisionStore) writeLocked(k pairKey, now time.Time) error {
+	r := s.live[k]
+	line := fmt.Sprintf("A %d %s %d %s\n", k.lease, hex.EncodeToString(k.gateway[:]), r.revision, hex.EncodeToString(r.digest[:]))
 	if _, err := s.log.WriteString(line); err != nil {
+		s.broken = true
 		return err
 	}
 	if err := s.log.Sync(); err != nil {
+		s.broken = true
 		return err
 	}
-	s.live[k] = recorded{revision: revision, digest: digest}
-	s.lastWrite[k] = now
 	s.lines++
-	return s.maybeCompact()
+	s.lastWrite[k] = now
+	delete(s.dirty, k)
+	if err := s.maybeCompact(); err != nil {
+		// The revision is on disk. The compaction is retried at the next write,
+		// since the same size condition still holds then.
+		log.Printf("gateway: revision store compaction failed, retried at the next write: %v", err)
+	}
+	return nil
 }
 
-// Last returns the recorded revision of a pair.
+// Last returns the recorded revision of a pair, including one not yet on disk.
 func (s *RevisionStore) Last(lease uint64, gateway [32]byte) (uint64, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -141,6 +202,9 @@ func (s *RevisionStore) Last(lease uint64, gateway [32]byte) (uint64, bool) {
 func (s *RevisionStore) Forget(lease uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.broken {
+		return ErrStoreBroken
+	}
 	found := false
 	for k := range s.live {
 		if k.lease == lease {
@@ -151,21 +215,30 @@ func (s *RevisionStore) Forget(lease uint64) error {
 		return nil
 	}
 	if _, err := s.log.WriteString(fmt.Sprintf("L %d\n", lease)); err != nil {
+		s.broken = true
 		return err
 	}
 	if err := s.log.Sync(); err != nil {
+		s.broken = true
 		return err
 	}
 	for k := range s.live {
 		if k.lease == lease {
 			delete(s.live, k)
 			delete(s.lastWrite, k)
+			delete(s.dirty, k)
 		}
 	}
 	s.lines++
-	return s.maybeCompact()
+	if err := s.maybeCompact(); err != nil {
+		log.Printf("gateway: revision store compaction failed, retried at the next write: %v", err)
+	}
+	return nil
 }
 
+// load reads the log. An unterminated final line is a write cut short by a crash:
+// it was never acknowledged, so it is truncated and the rest loads. A damaged line
+// anywhere else fails the load.
 func (s *RevisionStore) load() error {
 	raw, err := os.ReadFile(s.path)
 	if os.IsNotExist(err) {
@@ -174,7 +247,15 @@ func (s *RevisionStore) load() error {
 	if err != nil {
 		return err
 	}
-	sc := bufio.NewScanner(bytes.NewReader(raw))
+	data := raw
+	if len(raw) > 0 && raw[len(raw)-1] != '\n' {
+		cut := bytes.LastIndexByte(raw, '\n') + 1
+		if err := os.Truncate(s.path, int64(cut)); err != nil {
+			return err
+		}
+		data = raw[:cut]
+	}
+	sc := bufio.NewScanner(bytes.NewReader(data))
 	for sc.Scan() {
 		f := strings.Fields(sc.Text())
 		s.lines++
@@ -210,7 +291,9 @@ func (s *RevisionStore) load() error {
 	return sc.Err()
 }
 
-// maybeCompact rewrites the log as one line per live pair, when it has grown.
+// maybeCompact rewrites the log as one line per live pair, when it has grown. The
+// snapshot holds the newest revision of every pair, so it also writes every
+// pending revision in memory.
 func (s *RevisionStore) maybeCompact() error {
 	if s.lines < compactAfter || s.lines < 2*len(s.live) {
 		return nil
@@ -219,16 +302,26 @@ func (s *RevisionStore) maybeCompact() error {
 	for k, r := range s.live {
 		fmt.Fprintf(&b, "A %d %s %d %s\n", k.lease, hex.EncodeToString(k.gateway[:]), r.revision, hex.EncodeToString(r.digest[:]))
 	}
+	// Before the rename nothing has changed, so a failure here is only a retry.
 	if err := writeAtomic(s.path, b.Bytes()); err != nil {
 		return err
 	}
+	// After the rename the old handle points at the replaced file. Appending to it
+	// would lose lines, so the store is broken until it is reopened.
 	s.log.Close()
 	log, err := os.OpenFile(s.path, os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
+		s.broken = true
 		return err
 	}
 	s.log = log
 	s.lines = len(s.live)
+	for k := range s.dirty {
+		delete(s.dirty, k)
+	}
+	for k := range s.live {
+		s.lastWrite[k] = s.now()
+	}
 	return nil
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -279,21 +280,44 @@ func TestTheStoreIsLockedAgainstASecondProcess(t *testing.T) {
 	}
 }
 
-func TestWritesAreRateLimitedPerPair(t *testing.T) {
+func TestWritesAreRateLimitedPerPairButAWithdrawalCountsAtOnce(t *testing.T) {
 	c := &storeClock{t: time.Unix(1, 0)}
-	s := openStore(t, filepath.Join(t.TempDir(), "rev.log"), c)
-	defer s.Close()
+	path := filepath.Join(t.TempDir(), "rev.log")
+	s := openStore(t, path, c)
 	s.minInterval = 10 * time.Second
 	gw := [32]byte{9}
 	if err := s.Accept(7, gw, 1, [32]byte{1}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Accept(7, gw, 2, [32]byte{2}); !errors.Is(err, ErrStoreBusy) {
-		t.Fatalf("a second write inside the interval was accepted: %v", err)
+	// A newer revision inside the interval takes effect in memory at once.
+	if err := s.Accept(7, gw, 2, [32]byte{2}); err != nil {
+		t.Fatalf("a newer revision inside the interval was refused: %v", err)
+	}
+	if last, _ := s.Last(7, gw); last != 2 {
+		t.Fatalf("the newer revision is not in effect: %d", last)
+	}
+	// Not on disk yet: a crash now would reload revision 1.
+	s.Close()
+	s2 := openStore(t, path, c)
+	if last, _ := s2.Last(7, gw); last != 1 {
+		t.Fatalf("the disk write did not wait for its interval: %d", last)
+	}
+	s2.Close()
+
+	s = openStore(t, path, c)
+	s.minInterval = 10 * time.Second
+	if err := s.Accept(7, gw, 2, [32]byte{2}); err != nil {
+		t.Fatal(err)
 	}
 	c.t = c.t.Add(11 * time.Second)
-	if err := s.Accept(7, gw, 2, [32]byte{2}); err != nil {
-		t.Fatalf("a write after the interval was refused: %v", err)
+	if err := s.FlushDue(); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s3 := openStore(t, path, c)
+	defer s3.Close()
+	if last, _ := s3.Last(7, gw); last != 2 {
+		t.Fatalf("the flushed revision did not reach the disk: %d", last)
 	}
 }
 
@@ -347,5 +371,67 @@ func TestTheLogIsCompactedAndStillLoads(t *testing.T) {
 	}
 	if s2.lines > compactAfter {
 		t.Fatalf("the log was not compacted: %d lines", s2.lines)
+	}
+}
+
+// A torn last line (a crash during a write) is dropped; the rest loads.
+func TestATornFinalLineIsTruncatedAndTheRestLoads(t *testing.T) {
+	c := &storeClock{t: time.Unix(1, 0)}
+	path := filepath.Join(t.TempDir(), "rev.log")
+	gw := [32]byte{9}
+	good := fmt.Sprintf("A 7 %s 1 %s\n", hex.EncodeToString(gw[:]), hex.EncodeToString(make([]byte, 32)))
+	if err := os.WriteFile(path, []byte(good+"A 7 0909"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := openStore(t, path, c)
+	defer s.Close()
+	if last, ok := s.Last(7, gw); !ok || last != 1 {
+		t.Fatalf("the acknowledged line did not load: %d %v", last, ok)
+	}
+	raw, _ := os.ReadFile(path)
+	if string(raw) != good {
+		t.Fatalf("the torn line was not truncated: %q", raw)
+	}
+}
+
+// A damaged line anywhere but the end still fails the load.
+func TestADamagedLineInTheMiddleFailsTheLoad(t *testing.T) {
+	c := &storeClock{t: time.Unix(1, 0)}
+	path := filepath.Join(t.TempDir(), "rev.log")
+	if err := os.WriteFile(path, []byte("garbage line\nA 7 00 1 00\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenRevisionStore(path, c.now); err == nil {
+		t.Fatal("a damaged line in the middle loaded")
+	}
+}
+
+// A failed compaction after a write does not fail the accepted revision: it is
+// retried at the next write.
+func TestAFailedCompactionStillReportsTheRevisionRecorded(t *testing.T) {
+	c := &storeClock{t: time.Unix(1, 0)}
+	path := filepath.Join(t.TempDir(), "rev.log")
+	s := openStore(t, path, c)
+	defer s.Close()
+	// Make the rename in the compaction fail: the path becomes a directory.
+	for i := uint64(1); i < compactAfter-1; i++ {
+		if err := s.Accept(i, [32]byte{9}, 1, [32]byte{byte(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Accept(5000, [32]byte{9}, 1, [32]byte{0xEE}); err != nil {
+		t.Fatalf("a recorded revision was reported as failed: %v", err)
+	}
+	if last, ok := s.Last(5000, [32]byte{9}); !ok || last != 1 {
+		t.Fatal("the revision is not recorded")
+	}
+	if s.broken {
+		t.Fatal("a compaction that never replaced the log broke the store")
 	}
 }

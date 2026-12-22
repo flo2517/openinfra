@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"strconv"
 )
@@ -66,6 +67,10 @@ func NewIngressCaller(gateway, ownGenesis [32]byte, reader LeaseReader, store *R
 // (lease, gateway) before the lease and expiry checks, so an older one cannot
 // reopen the route.
 func (c *IngressCaller) Decide(ctx context.Context, d IngressDeclaration, head uint64) (Decision, error) {
+	// Writes that waited out their interval reach the disk first (review item 5).
+	if err := c.store.FlushDue(); err != nil {
+		log.Printf("gateway: revision store write failed: %v", err)
+	}
 	// GR8: a declaration for another chain opens nothing and records nothing.
 	if d.Genesis != c.ownGenesis {
 		return Decision{Reason: "the declaration is for another chain"}, ErrIngressRefused
@@ -103,10 +108,7 @@ func (c *IngressCaller) Decide(ctx context.Context, d IngressDeclaration, head u
 		return refused("declaration does not encode", err)
 	}
 	if err := c.store.Accept(d.Lease, c.gateway, d.Revision, digest); err != nil {
-		if errors.Is(err, ErrStoreBusy) {
-			return refused("revision store is busy; route unchanged", ErrIngressDecision)
-		}
-		return refused("revision is not newer than the last recorded", err)
+		return refused("revision is not newer than the last recorded, or the store is broken", err)
 	}
 	recorded = true
 	// 4. The lease is Active at the finalized block.
@@ -125,8 +127,9 @@ func (c *IngressCaller) Decide(ctx context.Context, d IngressDeclaration, head u
 	if err != nil {
 		return refused("published endpoint does not parse", ErrIngressRefused)
 	}
+	// Range-checked before the conversion: 65537 must not become port 1 (review).
 	p, err := strconv.Atoi(port)
-	if err != nil || uint16(p) != d.Port {
+	if err != nil || p < 1 || p > 65535 || uint16(p) != d.Port {
 		return refused("declared port is not the port published for this lease", ErrIngressRefused)
 	}
 	return Decision{Open: true, Endpoint: facts.Published}, nil

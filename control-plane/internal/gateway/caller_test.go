@@ -226,3 +226,17 @@ func TestARecordedRevisionClosesTheOldRouteEvenWhenRefused(t *testing.T) {
 		t.Fatalf("refused newer revision: %+v, %v; want closed and Recorded", dec, err)
 	}
 }
+
+// Review: a published port outside 1 to 65535 must not wrap to a declared port.
+func TestAPublishedPortOutsideTheRangeIsRefused(t *testing.T) {
+	draft := ingressDraft()
+	draft.Port = 1
+	d, err := Sign(ingressKey(t), draft)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, _, _, _, _ := callerFixture(t, LeaseFacts{Active: true, Published: "127.0.0.1:65537"})
+	if dec, err := c.Decide(context.Background(), d, 100); err == nil || dec.Open {
+		t.Fatalf("port 65537 wrapped to port 1 and opened: %+v, %v", dec, err)
+	}
+}

@@ -151,6 +151,9 @@ func (p *Prober) Probe(ctx context.Context, endpoint string, key []byte, c Chall
 	if !p.recentlyHealthy(endpoint, now) {
 		fb.failures++
 	}
+	// Read again under the lock: another probe may have recorded state while
+	// this one was in flight, and a stale pointer would overwrite its back-off.
+	b = p.state[k]
 	if b == nil {
 		b = &backoff{}
 		p.state[k] = b
