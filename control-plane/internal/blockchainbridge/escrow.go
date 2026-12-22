@@ -478,11 +478,18 @@ func escrowStorageKey(leaseID uint64) string {
 // was never funded, or never existed) -- a state the relay must handle,
 // not an error.
 func (r *Registrar) finalizedEscrow(ctx context.Context, leaseID uint64) (onchainEscrow, bool, error) {
-	head, err := r.rpc.FinalizedHead(ctx)
+	return FinalizedEscrowAt(ctx, r.rpc, leaseID)
+}
+
+// FinalizedEscrowAt reads pallet-escrow's Escrows[lease_id] at the finalized
+// head, for callers that hold only the RPC client (tenant tooling, which has no
+// Registrar). found=false means the lease has no escrow.
+func FinalizedEscrowAt(ctx context.Context, rpc *RPCClient, leaseID uint64) (onchainEscrow, bool, error) {
+	head, err := rpc.FinalizedHead(ctx)
 	if err != nil {
 		return onchainEscrow{}, false, err
 	}
-	value, found, err := r.rpc.Storage(ctx, escrowStorageKey(leaseID), head)
+	value, found, err := rpc.Storage(ctx, escrowStorageKey(leaseID), head)
 	if err != nil || !found {
 		return onchainEscrow{}, found, err
 	}
@@ -1458,4 +1465,14 @@ func (r *SettlementRelay) failRow(ctx context.Context, settlement EscrowSettleme
 	slog.Error("settlement relay: row failed terminally (operator action required)",
 		"settlement_id", settlement.SettlementID, "lease_id", settlement.LeaseID, "note", note)
 	return outcomeFailedTerminal, r.store.setStatus(ctx, settlement.SettlementID, settlementStatusFailedTerminal, note)
+}
+
+// FinalizedEscrowStateAt is FinalizedEscrowAt reduced to the state name
+// ("Funded", "Completed", ...); found=false means the lease has no escrow.
+func FinalizedEscrowStateAt(ctx context.Context, rpc *RPCClient, leaseID uint64) (string, bool, error) {
+	escrow, found, err := FinalizedEscrowAt(ctx, rpc, leaseID)
+	if err != nil || !found {
+		return "", found, err
+	}
+	return escrow.stateName(), true, nil
 }

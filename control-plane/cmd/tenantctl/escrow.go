@@ -1,0 +1,302 @@
+package main
+
+// tenantctl escrow: the tenant pays for a lease by funding its escrow
+// (pallet-escrow fund_escrow, ADR-029 §3). The call is signed by the tenant's
+// key only, and the Control Plane never signs it: the payer of an escrow is
+// the signer, and the Control Plane is not the tenant.
+//
+//	tenantctl escrow fund   --wallet <seed> --chain <rpc> --lease <id> --provider <hex>
+//	                        --max-charge <units> --price-cpu <n> --price-ram <n>
+//	                        --price-storage <n> --price-network <n> --schema <n> [--yes] [--wait-secs <n>]
+//	tenantctl escrow status --chain <rpc> --lease <id>
+//
+// fund prints the escrow it is about to create and asks for confirmation on
+// stdin before signing (--yes skips the prompt, for scripts). It refuses a lease
+// whose consumer is not the signer, a lease that is not on chain, and a lease
+// that already has an escrow.
+//
+// The encoding lives in one place: blockchainbridge.EncodeFundEscrowCall. The
+// escrow patches for ADR-029 Amendment 1 add a usage-limits argument to
+// fund_escrow; when that lands, only that encoder and the flags feeding it change.
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/pkg/tenantclient"
+)
+
+// escrowFundRequest is the parsed `escrow fund` input.
+type escrowFundRequest struct {
+	wallet      string
+	chain       string
+	lease       uint64
+	provider    [32]byte
+	maxCharge   uint64
+	price       blockchainbridge.OnchainPriceSchedule
+	schema      uint16
+	yes         bool
+	waitSeconds int
+}
+
+func runEscrow(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("usage: tenantctl escrow <fund|status> ...")
+	}
+	switch args[0] {
+	case "fund":
+		req, err := parseEscrowFund(args[1:], stderr)
+		if err != nil {
+			return err
+		}
+		return runEscrowFund(context.Background(), req, stdin, stdout)
+	case "status":
+		chain, lease, err := parseEscrowStatus(args[1:], stderr)
+		if err != nil {
+			return err
+		}
+		return runEscrowStatus(context.Background(), chain, lease, stdout)
+	default:
+		return fmt.Errorf("unknown escrow command %q (want fund or status)", args[0])
+	}
+}
+
+func parseEscrowFund(args []string, stderr io.Writer) (escrowFundRequest, error) {
+	var req escrowFundRequest
+	fs := flag.NewFlagSet("escrow fund", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var lease, provider, maxCharge, cpu, ram, storage, network, schema string
+	fs.StringVar(&req.wallet, "wallet", "", "tenant wallet seed (the payer)")
+	fs.StringVar(&req.chain, "chain", "", "chain RPC endpoint")
+	fs.StringVar(&lease, "lease", "", "lease id (u64)")
+	fs.StringVar(&provider, "provider", "", "provider account, 64 hex characters (the lease's provider)")
+	fs.StringVar(&maxCharge, "max-charge", "", "most the escrow may pay out, in chain units (u64)")
+	fs.StringVar(&cpu, "price-cpu", "", "price per CPU core-second (u64)")
+	fs.StringVar(&ram, "price-ram", "", "price per RAM MB-second (u64)")
+	fs.StringVar(&storage, "price-storage", "", "price per storage GB-second (u64)")
+	fs.StringVar(&network, "price-network", "", "price per network MB (u64)")
+	fs.StringVar(&schema, "schema", "", "metering schema version (u16)")
+	fs.BoolVar(&req.yes, "yes", false, "sign without asking for confirmation (scripts)")
+	fs.IntVar(&req.waitSeconds, "wait-secs", 120, "seconds to wait for the escrow to appear in finalized state")
+	if err := fs.Parse(args); err != nil {
+		return req, err
+	}
+	var missing []string
+	for name, value := range map[string]string{
+		"--wallet": req.wallet, "--chain": req.chain, "--lease": lease, "--provider": provider,
+		"--max-charge": maxCharge, "--price-cpu": cpu, "--price-ram": ram,
+		"--price-storage": storage, "--price-network": network, "--schema": schema,
+	} {
+		if value == "" {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) > 0 {
+		return req, fmt.Errorf("escrow fund: missing %s", strings.Join(missing, ", "))
+	}
+	var err error
+	if req.lease, err = strconv.ParseUint(lease, 10, 64); err != nil {
+		return req, fmt.Errorf("--lease %q is not a u64", lease)
+	}
+	if req.provider, err = decode32Hex(provider); err != nil {
+		return req, fmt.Errorf("--provider: %w", err)
+	}
+	if req.maxCharge, err = strconv.ParseUint(maxCharge, 10, 64); err != nil || req.maxCharge == 0 {
+		return req, fmt.Errorf("--max-charge %q must be a positive u64", maxCharge)
+	}
+	for name, dst := range map[string]*uint64{
+		"--price-cpu": &req.price.CPUCoreSecond, "--price-ram": &req.price.RAMMBSecond,
+		"--price-storage": &req.price.StorageGBSecond, "--price-network": &req.price.NetworkMB,
+	} {
+		value := map[string]string{"--price-cpu": cpu, "--price-ram": ram, "--price-storage": storage, "--price-network": network}[name]
+		if *dst, err = strconv.ParseUint(value, 10, 64); err != nil {
+			return req, fmt.Errorf("%s %q is not a u64", name, value)
+		}
+	}
+	parsed, err := strconv.ParseUint(schema, 10, 16)
+	if err != nil {
+		return req, fmt.Errorf("--schema %q is not a u16", schema)
+	}
+	req.schema = uint16(parsed)
+	if req.waitSeconds <= 0 {
+		return req, errors.New("--wait-secs must be positive")
+	}
+	return req, nil
+}
+
+func parseEscrowStatus(args []string, stderr io.Writer) (string, uint64, error) {
+	fs := flag.NewFlagSet("escrow status", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var chain, lease string
+	fs.StringVar(&chain, "chain", "", "chain RPC endpoint")
+	fs.StringVar(&lease, "lease", "", "lease id (u64)")
+	if err := fs.Parse(args); err != nil {
+		return "", 0, err
+	}
+	if chain == "" || lease == "" {
+		return "", 0, errors.New("escrow status: --chain and --lease are required")
+	}
+	id, err := strconv.ParseUint(lease, 10, 64)
+	if err != nil {
+		return "", 0, fmt.Errorf("--lease %q is not a u64", lease)
+	}
+	return chain, id, nil
+}
+
+// checkFundable returns the reason a lease cannot be funded by signer, or nil.
+// It is a pure check on what the chain reported at the finalized head.
+func checkFundable(leaseFound bool, consumer, signer [32]byte, escrowState string, escrowFound bool) error {
+	if !leaseFound {
+		return errors.New("the lease is not on chain at the finalized head")
+	}
+	if consumer != signer {
+		return errors.New("the lease's consumer is not this wallet: only the tenant that leased it can fund its escrow")
+	}
+	if escrowFound {
+		return fmt.Errorf("the lease already has an escrow (state %s); it cannot be funded twice", escrowState)
+	}
+	return nil
+}
+
+// confirmEscrowFund reads the answer to the confirmation prompt: y or yes.
+func confirmEscrowFund(stdin io.Reader, stdout io.Writer) (bool, error) {
+	fmt.Fprint(stdout, "sign and submit this fund_escrow call? [y/N] ")
+	line, err := bufio.NewReader(stdin).ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false, err
+	}
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "y", "yes":
+		return true, nil
+	}
+	return false, nil
+}
+
+func runEscrowFund(ctx context.Context, req escrowFundRequest, stdin io.Reader, stdout io.Writer) error {
+	seed, err := loadWalletSeed(req.wallet)
+	if err != nil {
+		return fmt.Errorf("load wallet: %w", err)
+	}
+	client, err := tenantclient.NewClient(req.chain, seed, &http.Client{Timeout: 30 * time.Second})
+	if err != nil {
+		return err
+	}
+	signer := client.Account()
+	lease, leaseFound, err := client.Lease(ctx, req.lease)
+	if err != nil {
+		return fmt.Errorf("read lease %d: %w", req.lease, err)
+	}
+	escrowState, escrowFound, err := blockchainbridge.FinalizedEscrowStateAt(ctx, client.RPC(), req.lease)
+	if err != nil {
+		return fmt.Errorf("read escrow for lease %d: %w", req.lease, err)
+	}
+	if err := checkFundable(leaseFound, lease.Consumer, signer, escrowState, escrowFound); err != nil {
+		return fmt.Errorf("refusing to fund lease %d: %w", req.lease, err)
+	}
+	if lease.Provider != req.provider {
+		return fmt.Errorf("refusing to fund lease %d: its provider is %x, not the --provider given", req.lease, lease.Provider)
+	}
+
+	fmt.Fprintf(stdout, "escrow to create for lease %d\n", req.lease)
+	fmt.Fprintf(stdout, "  payer (this wallet):  %x\n", signer)
+	fmt.Fprintf(stdout, "  provider:             %x\n", req.provider)
+	fmt.Fprintf(stdout, "  max charge:           %d\n", req.maxCharge)
+	fmt.Fprintf(stdout, "  price per cpu-s:      %d\n", req.price.CPUCoreSecond)
+	fmt.Fprintf(stdout, "  price per ram-MB-s:   %d\n", req.price.RAMMBSecond)
+	fmt.Fprintf(stdout, "  price per storage-GB-s: %d\n", req.price.StorageGBSecond)
+	fmt.Fprintf(stdout, "  price per network-MB: %d\n", req.price.NetworkMB)
+	fmt.Fprintf(stdout, "  metering schema:      %d\n", req.schema)
+	if !req.yes {
+		ok, err := confirmEscrowFund(stdin, stdout)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return errors.New("not confirmed: nothing was signed")
+		}
+	}
+
+	version, err := client.RuntimeVersion(ctx)
+	if err != nil {
+		return err
+	}
+	if err := client.EnsureVersion(ctx); err != nil {
+		return err
+	}
+	genesis, err := client.GenesisHash(ctx)
+	if err != nil {
+		return err
+	}
+	nonce, err := client.AccountNonce(ctx)
+	if err != nil {
+		return err
+	}
+	call := blockchainbridge.EncodeFundEscrowCall(req.lease, req.provider, req.maxCharge, req.price, req.schema)
+	hash, err := client.SignAndSubmit(ctx, call, nonce, version, genesis)
+	if err != nil {
+		return fmt.Errorf("submit fund_escrow: %w", err)
+	}
+	fmt.Fprintf(stdout, "fund_escrow submitted (%s); waiting for the escrow in finalized state\n", hash)
+
+	deadline := time.Now().Add(time.Duration(req.waitSeconds) * time.Second)
+	for {
+		state, found, err := blockchainbridge.FinalizedEscrowStateAt(ctx, client.RPC(), req.lease)
+		if err != nil {
+			return fmt.Errorf("read escrow: %w", err)
+		}
+		if found {
+			fmt.Fprintf(stdout, "escrow for lease %d is %s in finalized state\n", req.lease, state)
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the escrow for lease %d is not in finalized state after %ds (submitted %s); check the chain before retrying", req.lease, req.waitSeconds, hash)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(3 * time.Second):
+		}
+	}
+}
+
+func runEscrowStatus(ctx context.Context, chain string, lease uint64, stdout io.Writer) error {
+	rpc, err := blockchainbridge.NewRPCClient(chain, &http.Client{Timeout: 30 * time.Second})
+	if err != nil {
+		return err
+	}
+	state, found, err := blockchainbridge.FinalizedEscrowStateAt(ctx, rpc, lease)
+	if err != nil {
+		return err
+	}
+	if !found {
+		fmt.Fprintf(stdout, "lease %d: no escrow (finalized head)\n", lease)
+		return nil
+	}
+	fmt.Fprintf(stdout, "lease %d: escrow %s (finalized head)\n", lease, state)
+	return nil
+}
+
+func decode32Hex(value string) ([32]byte, error) {
+	var out [32]byte
+	clean := strings.TrimPrefix(value, "0x")
+	if len(clean) != 64 {
+		return out, fmt.Errorf("%q is not 64 hex characters", value)
+	}
+	for i := 0; i < 32; i++ {
+		b, err := strconv.ParseUint(clean[2*i:2*i+2], 16, 8)
+		if err != nil {
+			return out, fmt.Errorf("%q is not hex", value)
+		}
+		out[i] = byte(b)
+	}
+	return out, nil
+}
