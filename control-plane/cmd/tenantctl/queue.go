@@ -20,6 +20,7 @@ import (
 
 	"github.com/openinfra/network/internal/callerauth"
 	"github.com/openinfra/network/internal/hybridkem"
+	"github.com/openinfra/network/internal/queueregistry"
 	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
 )
 
@@ -110,6 +111,12 @@ func runQueueReceive(args []string, out io.Writer) error {
 	queueIDHex := fs.String("queue-id-hex", "", "the queue id as hex (use this for queues made by `queue create` and `queue send`)")
 	consumerPrivate := fs.String("consumer-private-file", "", "the consumer's hybrid private key (hex, mode 600): opens the payload and prints it")
 	producerPub := fs.String("producer-pub-file", "", "the producer's composite public key, pinned by the consumer (hex): required with --consumer-private-file")
+	src := quorumSource{timeout: defaultReplicaTimeout}
+	fs.StringVar(&src.bundlePath, "bundle", "", "the owner's setup bundle: reads from the policy's replicas and delivers only on a write quorum (ADR-060 Amendment 5)")
+	fs.StringVar(&src.chainURL, "chain-rpc", "", "the chain's JSON-RPC URL, to confirm the bundle at the finalized head")
+	fs.StringVar(&src.pallet, "pallet", queueregistry.DefaultPallet, "the queue-registry pallet's name in the runtime")
+	fs.DurationVar(&src.timeout, "replica-timeout", defaultReplicaTimeout, "how long to wait for each replica in a quorum read")
+	fs.Var(&src.addresses, "replica", "the address of a replica of the policy: provider-hex@host:port (quorum read; one per replica)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -149,6 +156,12 @@ func runQueueReceive(args []string, out io.Writer) error {
 			return err
 		}
 	}
+	if src.bundlePath != "" {
+		if !open {
+			return errors.New("a quorum read opens the entry: pass --consumer-private-file and --producer-pub-file")
+		}
+		return receiveQuorum(out, &f, queueBytes, req, src, sk, pinned)
+	}
 	var resp queuev1.ReceiveResponse
 	if err := callQueue(&f, "Receive", req, &resp); err != nil {
 		return err
@@ -160,18 +173,25 @@ func runQueueReceive(args []string, out io.Writer) error {
 		})
 	}
 	producer := [32]byte(req.ProducerKey)
-	plaintext, err := openReceived(&resp, queueBytes, producer, pinned, sk)
+	return recordAndOpen(out, consumerRecordPath(f.wallet, queueBytes), queueBytes, producer, &resp, pinned, sk)
+}
+
+// recordAndOpen opens a received entry, checks that it continues the consumer's
+// record, records the delivery and prints the plaintext. The delivery is
+// recorded before anything is printed, so an ack can only follow it.
+func recordAndOpen(out io.Writer, recPath string, queueBytes []byte, producer [32]byte,
+	resp *queuev1.ReceiveResponse, pinned []byte, sk *hybridkem.PrivateKey) error {
+	plaintext, err := openReceived(resp, queueBytes, producer, pinned, sk)
 	if err != nil {
 		// Nothing is printed, and nothing is acknowledged.
 		return fmt.Errorf("refused: %w", err)
 	}
 	// The entry must continue this consumer's acknowledged chain. The delivery
 	// is recorded before anything is printed, so an ack can only follow it.
-	eh, err := receivedEntryHash(&resp, queueBytes, producer)
+	eh, err := receivedEntryHash(resp, queueBytes, producer)
 	if err != nil {
 		return fmt.Errorf("refused: %w", err)
 	}
-	recPath := consumerRecordPath(f.wallet, queueBytes)
 	rec, err := loadConsumerRecord(recPath, queueBytes, producer)
 	if err != nil {
 		return fmt.Errorf("refused: %w", err)
