@@ -911,6 +911,11 @@ a lease it never started.
 Once a dispute has lapsed, the Agent sends the closing statement or `release_payout` itself, which
 applies the lapse.
 
+The watch has a cost: each minute, for every running workload with an escrow, one container
+measurement, two flushed writes to local state and about six finalized reads. A sample of the watch
+and one of the hourly settlement can also reach the meter out of order. The meter then reads the
+older one as a counter reset and bills nothing for the gap between the two, a negligible amount.
+
 Known limits:
 
 - A delivered function is checked when it is registered, and is not removed when its escrow runs
@@ -918,3 +923,10 @@ Known limits:
 - The Control Plane's settlement relay holds its rows while an escrow reads as `Disputed`, and does
   not work out a lapse itself: a call of one of the parties applies it first.
 - A dispute opened before this change has no deadline and holds no deposit.
+
+### 7. Which leases have an escrow
+
+Decided by the coordinator under the owner's delegation. For v3.0 the tenant funds the escrow of its
+own lease, on the path where it signs itself (`tenantctl escrow fund`). A lease the Control Plane
+creates in its own name has no on-chain escrow. That is the older custodial path, not the v3.0 one,
+and not a gap in it. A provider that sets `chain.payment` therefore runs only funded leases.

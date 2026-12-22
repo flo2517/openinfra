@@ -543,11 +543,8 @@ impl AgentGrpcServer {
     /// Whether nothing can run on this lease again: the workload is closed for
     /// good here, or the lease's term is over in finalized state. A chain that
     /// cannot be read says no. With `chain_mode = off` there is no chain to
-    /// ask, and no lease that a statement could end.
+    /// ask: only another running workload of the lease says no.
     async fn may_sign_final(&self, workload_id: &str, lease_id: &str) -> bool {
-        let Some(chain) = self.chain.as_ref() else {
-            return true;
-        };
         // A final statement ends the lease under anything else running on it.
         let others_run = self
             .local_state
@@ -560,6 +557,9 @@ impl AgentGrpcServer {
         if others_run {
             return false;
         }
+        let Some(chain) = self.chain.as_ref() else {
+            return true;
+        };
         if matches!(self.local_state.is_retired(workload_id), Ok(true)) {
             return true;
         }
@@ -4272,6 +4272,22 @@ mod tests {
         assert!(server.may_sign_final("workload-7", "7").await);
 
         // Another workload of the lease still runs.
+        server
+            .local_state
+            .reserve_workload(
+                &workload_record("workload-7b", "7", WorkloadPhase::Running),
+                4,
+            )
+            .expect("reserve");
+        assert!(!server.may_sign_final("workload-7", "7").await);
+    }
+
+    #[tokio::test]
+    async fn without_a_chain_a_statement_is_not_final_while_the_lease_runs_elsewhere() {
+        let (identity, _dir) = test_identity();
+        let (server, _receiver, _state_dir) =
+            verify_test_server(identity, None, None, AgentConfig::default());
+        assert!(server.may_sign_final("workload-7", "7").await);
         server
             .local_state
             .reserve_workload(
