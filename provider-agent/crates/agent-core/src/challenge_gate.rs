@@ -69,6 +69,8 @@ pub enum GateError {
     NotForThisAgent,
     #[error("the challenge's finalized block is outside the freshness window")]
     Stale,
+    #[error("the challenge's finalized block is at or below this Agent's startup head")]
+    BeforeStartup,
     #[error("the gateway is not registered")]
     Unregistered,
     #[error("the gateway's signature does not verify")]
@@ -100,6 +102,13 @@ pub struct ChallengeGate {
     total: u32,
     max_age_blocks: u64,
     future_skew_blocks: u64,
+    /// GP3e: the highest finalized head the gate has seen. Pruning and freshness
+    /// use it, so a lower head reported later cannot drop nonces or make an
+    /// older challenge look fresh.
+    highest_head: u64,
+    /// GP3e: the head at startup, when the nonces of the last run are lost. A
+    /// challenge at or below it is refused, since its replay cannot be seen.
+    startup_head: Option<u64>,
     window: Duration,
     budgets: HashMap<[u8; 32], (Instant, u32)>,
     total_start: Option<Instant>,
@@ -127,10 +136,20 @@ impl ChallengeGate {
             total_start: None,
             total_count: 0,
             seen_nonces: HashMap::new(),
+            highest_head: 0,
+            startup_head: None,
         }
     }
 
     /// Sets how far ahead of the Agent's head a challenge's block may be (GP3d).
+    /// GP3e: records the head at startup. Nonces do not survive a restart, so
+    /// every challenge at or below this block is refused from the start.
+    pub fn with_startup_head(mut self, head: u64) -> Self {
+        self.startup_head = Some(head);
+        self.highest_head = self.highest_head.max(head);
+        self
+    }
+
     pub fn with_future_skew(mut self, blocks: u64) -> Self {
         self.future_skew_blocks = blocks;
         self
@@ -160,8 +179,17 @@ impl ChallengeGate {
             return Err(GateError::NotForThisAgent);
         }
 
+        // GP3e: the head used for every check is the highest seen, never lower.
+        self.highest_head = self.highest_head.max(head);
+        let head = self.highest_head;
+
         // Step 2: freshness. A challenge from the future or too old is refused,
         // and nonces older than the window can no longer matter, so they go.
+        if let Some(start) = self.startup_head {
+            if challenge.finalized_block <= start {
+                return Err(GateError::BeforeStartup);
+            }
+        }
         if challenge.finalized_block > head.saturating_add(self.future_skew_blocks) {
             return Err(GateError::Stale);
         }
@@ -602,8 +630,10 @@ mod tests {
             ..challenge(10)
         };
         let sig_f = sign(&gw.1, &gw.0, &far_future);
+        // A fresh gate: the highest head seen is only 10 here.
+        let mut fresh = gate(10);
         assert_eq!(
-            g.admit(entry(&gw), &gw.0, &far_future, &sig_f, 10, t0),
+            fresh.admit(entry(&gw), &gw.0, &far_future, &sig_f, 10, t0),
             Err(GateError::Stale)
         );
     }
@@ -665,6 +695,53 @@ mod tests {
         assert_eq!(
             g.admit(entry(&a), &a.0, &c3, &sign(&a.1, &a.0, &c3), 10, t0),
             Err(GateError::OverTotal)
+        );
+    }
+
+    /// GP3e: a head reported lower than one already seen cannot drop a nonce
+    /// that is still fresh, so the replay is refused.
+    #[test]
+    fn a_lower_reported_head_cannot_drop_a_nonce() {
+        let gw = gateway(5);
+        let mut g = gate(10);
+        let t0 = Instant::now();
+        let c = Challenge {
+            finalized_block: 40,
+            ..challenge(11)
+        };
+        let sig = sign(&gw.1, &gw.0, &c);
+        assert_eq!(g.admit(entry(&gw), &gw.0, &c, &sig, 50, t0), Ok(()));
+        // A stale read reports head 10. The nonce must still be remembered.
+        assert_eq!(
+            g.admit(entry(&gw), &gw.0, &c, &sig, 10, t0),
+            Err(GateError::Replay)
+        );
+    }
+
+    /// GP3e: after a restart the nonces are gone, so challenges at or below the
+    /// startup head are refused; newer ones are judged as usual.
+    #[test]
+    fn challenges_at_or_below_the_startup_head_are_refused() {
+        let gw = gateway(5);
+        let mut g = gate(10).with_startup_head(100);
+        let t0 = Instant::now();
+        let old = Challenge {
+            finalized_block: 100,
+            ..challenge(12)
+        };
+        let sig_old = sign(&gw.1, &gw.0, &old);
+        assert_eq!(
+            g.admit(entry(&gw), &gw.0, &old, &sig_old, 100, t0),
+            Err(GateError::BeforeStartup)
+        );
+        let newer = Challenge {
+            finalized_block: 101,
+            ..challenge(13)
+        };
+        let sig_new = sign(&gw.1, &gw.0, &newer);
+        assert_eq!(
+            g.admit(entry(&gw), &gw.0, &newer, &sig_new, 101, t0),
+            Ok(())
         );
     }
 }
