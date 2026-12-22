@@ -2289,7 +2289,7 @@ mod tests {
 
         let directory = tempfile::tempdir().expect("temp dir");
         let key_path = directory.path().join("identity.key");
-        std::fs::write(&key_path, [0x02u8; 32]).expect("write fixed key");
+        agent_core::keyfile::write_private_key(&key_path, &[0x02u8; 32]).expect("write fixed key");
         let identity = Ed25519IdentityManager::new(key_path).expect("load fixed-seed identity");
         let public_key = identity.get_public_key().await.expect("public key");
         let signature = identity.sign(&signed).await.expect("sign fixture");

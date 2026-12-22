@@ -2,6 +2,8 @@
 
 The local Compose stack runs the Provider Agent as a near-unprivileged service: `cap_drop: ALL` plus one capability added back, `CAP_NET_ADMIN` (see "Host network privilege" below). `make dev-up` creates development-only certificates, then Compose builds the digest-pinned image. On its first start the entrypoint creates a mode `0600` Ed25519 seed and `config.yaml` under `deployments/local/agent/`, joins the Control Plane over mTLS, and starts signed heartbeats. The directory persists the identity, assigned provider ID, heartbeat sequence, and exact workload-to-container mappings across restarts.
 
+**Key file permissions.** The Agent creates `identity.key`, `identity.key.mldsa` and `encryption.key` with mode `0600`, and refuses to load any of them if the group or others have any access to it. The error names the file and the command that fixes it (`chmod 600 <file>`). This matters when you copy or restore a key: a plain copy, a Kubernetes secret mount at its default mode, or a Windows drive mounted in WSL without metadata shows a wider mode.
+
 The Agent listens on `127.0.0.1:50052` at the host boundary and advertises `https://provider-agent:50052` inside the Compose network. It starts only after the Control Plane and Docker proxy are healthy. Its healthcheck verifies persistent initialization and the local gRPC listener; application RPCs remain protected by mandatory mTLS.
 
 ## Which Portals the Agent obeys

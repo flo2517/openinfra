@@ -23,6 +23,7 @@ pub mod identity;
 pub mod image_signature;
 pub mod invocation;
 pub mod invocation_service;
+pub mod keyfile;
 pub mod local_state;
 pub mod observation;
 pub mod portal_keys;

@@ -3246,7 +3246,7 @@ mod tests {
 
         let directory = tempfile::tempdir().expect("temp dir");
         let key_path = directory.path().join("identity.key");
-        std::fs::write(&key_path, [0x01u8; 32]).expect("write fixed key");
+        agent_core::keyfile::write_private_key(&key_path, &[0x01u8; 32]).expect("write fixed key");
         let identity = Ed25519IdentityManager::new(key_path).expect("load fixed-seed identity");
         let public_key = identity.get_public_key().await.expect("public key");
         let signature = identity.sign(&signed).await.expect("sign fixture payload");
@@ -3455,7 +3455,7 @@ mod tests {
         let seed = [0x35u8; 32];
         let dir = tempfile::tempdir().expect("tempdir");
         let key_path = dir.path().join("identity.key");
-        std::fs::write(&key_path, seed).expect("write seed key");
+        agent_core::keyfile::write_private_key(&key_path, &seed).expect("write seed key");
         let identity = Ed25519IdentityManager::new(key_path).expect("identity from seed");
         let account = chain_account_from_identity(&identity)
             .await
