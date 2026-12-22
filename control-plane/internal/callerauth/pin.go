@@ -8,6 +8,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/openinfra/network/internal/pki"
 	"google.golang.org/grpc/credentials"
 )
 
@@ -35,7 +36,8 @@ func PinnedTLSConfig(pinned ed25519.PublicKey, now func() time.Time) (*tls.Confi
 		now = time.Now
 	}
 	return &tls.Config{
-		MinVersion: tls.VersionTLS13,
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: pki.CurvePreferences(),
 		// The CA check is replaced by the pin in VerifyPeerCertificate below.
 		InsecureSkipVerify: true,
 		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {

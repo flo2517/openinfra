@@ -10,6 +10,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/openinfra/network/internal/pki"
 )
 
 // selfSigned returns a TLS certificate for key that is valid in [from, to].
@@ -33,7 +35,7 @@ func selfSigned(t *testing.T, key ed25519.PrivateKey, from, to time.Time) tls.Ce
 // serve starts a TLS listener presenting cert and returns its address.
 func serve(t *testing.T, cert tls.Certificate) string {
 	t.Helper()
-	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13})
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13, CurvePreferences: pki.CurvePreferences()})
 	if err != nil {
 		t.Fatal(err)
 	}
