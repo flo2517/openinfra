@@ -260,7 +260,8 @@ type govProposal struct {
 // blocks on every chain_getFinalizedHead read, so time passes as the client
 // polls; extrinsics take effect (and are "finalized") at once.
 type govTestChain struct {
-	t *testing.T
+	onChainScheduling bool
+	t                 *testing.T
 
 	mu      sync.Mutex
 	chain   string
@@ -475,6 +476,11 @@ func (c *govTestChain) storage(key string) (any, error) {
 		return append(twox128([]byte(pallet)), twox128([]byte(item))...)
 	}
 	switch {
+	case bytes.Equal(raw, pfx("Scheduling", "OnChainSchedulingEnabled")):
+		if c.onChainScheduling {
+			return "0x01", nil
+		}
+		return nil, nil
 	case bytes.Equal(raw, pfx("Governance", "NextProposalId")):
 		return "0x" + hex.EncodeToString(binary.LittleEndian.AppendUint32(nil, c.nextID)), nil
 	case bytes.Equal(raw, pfx("NetworkValidator", "ActiveValidatorSet")):
@@ -627,6 +633,9 @@ func (c *govTestChain) applyGovernance(record *govSubmission, signer [32]byte, c
 		}
 		delete(c.proposals, id)
 		inner := p.call
+		if len(inner) == 3 && inner[0] == schedulingPalletIndex && inner[1] == setOnChainSchedulingCallIndex && !c.failExecuteCall {
+			c.onChainScheduling = inner[2] == 1
+		}
 		if len(inner) == 2+32+1 && inner[0] == providerRegistryPalletIndex && inner[1] == setStatusCallIndex && !c.failExecuteCall {
 			var target [32]byte
 			copy(target[:], inner[2:34])
@@ -1114,5 +1123,32 @@ func TestVerifyProviderHonoursAContextDeadline(t *testing.T) {
 	_, err := VerifyProvider(ctx, f.rpc, f.opts)
 	if err == nil || time.Since(start) > 5*time.Second {
 		t.Fatalf("the context deadline must bound the run: err=%v after %s", err, time.Since(start))
+	}
+}
+
+func TestOnChainSchedulingIsFlippedThroughGovernance(t *testing.T) {
+	f := newGovFixture(t, 3)
+	run := GovernanceRun{Validators: f.signers, MaxTimelockWait: 5 * time.Minute}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	already, state, err := EnsureOnChainScheduling(ctx, f.rpc, true, run)
+	if err != nil || already || !state.Enabled {
+		t.Fatalf("enable = (already %t, %+v, %v), want the flag flipped", already, state, err)
+	}
+	if n := len(f.chain.submissions("sudo")); n != 0 {
+		t.Fatalf("%d sudo submissions, want none", n)
+	}
+	for kind, want := range map[string]int{"propose": 1, "vote": 2, "execute": 1} {
+		if got := len(f.chain.submissions(kind)); got != want {
+			t.Fatalf("%d %s submissions, want %d", got, kind, want)
+		}
+	}
+
+	// A rerun submits nothing.
+	before := len(f.chain.submissions(""))
+	already, _, err = EnsureOnChainScheduling(ctx, f.rpc, true, run)
+	if err != nil || !already || len(f.chain.submissions("")) != before {
+		t.Fatalf("rerun = (already %t, %v), want a no-op", already, err)
 	}
 }

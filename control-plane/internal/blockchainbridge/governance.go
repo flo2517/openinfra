@@ -418,11 +418,17 @@ func (v finalizedView) nextProposalID(ctx context.Context) (uint32, error) {
 	return ReadNextProposalID(ctx, v.rpc, v.head)
 }
 
-// verifier carries one VerifyProvider run.
+// errEffectMissing: the proposal was executed and its call changed nothing.
+var errEffectMissing = errors.New("executed call had no effect")
+
+// verifier carries one governance run.
 type verifier struct {
 	rpc  *RPCClient
 	opts VerifyProviderOptions
-	call []byte // the proposed set_status(provider, Verified) call
+	call []byte // the proposed call
+	what string // names the call in progress lines and errors
+	// landed reports whether the executed call's effect is in the view.
+	landed func(context.Context, finalizedView) (bool, error)
 	// admitted maps each supplied validator to the first proposal id it may
 	// vote on.
 	admitted map[[32]byte]uint32
@@ -476,7 +482,18 @@ func VerifyProvider(ctx context.Context, rpc *RPCClient, opts VerifyProviderOpti
 		return VerifyProviderResult{}, fmt.Errorf("%w: the chain reports spec name %q (dev specs: openinfra-dev / openinfra-local); on a real network the validators propose and vote with their own tooling (ADR-049)", ErrNotDevChain, chainName)
 	}
 
-	v := &verifier{rpc: rpc, opts: opts, call: EncodeVerifyProviderCall(opts.Provider)}
+	var observed string
+	v := &verifier{
+		rpc:  rpc,
+		opts: opts,
+		call: EncodeVerifyProviderCall(opts.Provider),
+		what: fmt.Sprintf("ProviderRegistry.set_status(%x, Verified)", opts.Provider),
+		landed: func(ctx context.Context, view finalizedView) (bool, error) {
+			status, found, err := view.providerStatus(ctx, opts.Provider)
+			observed = fmt.Sprintf("provider %x still reads status %d (found=%t)", opts.Provider, status, found)
+			return found && (status == statusVerified || status == statusActive), err
+		},
+	}
 
 	view, err := newFinalizedView(ctx, rpc)
 	if err != nil {
@@ -499,23 +516,41 @@ func VerifyProvider(ctx context.Context, rpc *RPCClient, opts VerifyProviderOpti
 		return VerifyProviderResult{}, fmt.Errorf("%w: provider %x has on-chain status %d (only Registered can be verified)", ErrProviderNotVerifiable, opts.Provider, status)
 	}
 
-	required, err := v.checkValidators(ctx, view)
+	proposalID, evidence, err := v.run(ctx, view)
+	if errors.Is(err, errEffectMissing) {
+		return VerifyProviderResult{}, fmt.Errorf("%w: %s", err, observed)
+	}
 	if err != nil {
 		return VerifyProviderResult{}, err
 	}
-
-	proposalID, err := v.ensureProposal(ctx, view)
+	after, _, err := evidence.providerStatus(ctx, opts.Provider)
 	if err != nil {
 		return VerifyProviderResult{}, err
+	}
+	opts.logf("provider %x reads back status %d from finalized head %d", opts.Provider, after, evidence.number)
+	return VerifyProviderResult{Outcome: VerifyOutcomeVerified, ProposalID: proposalID, Status: after, Head: evidence.head, HeadNumber: evidence.number}, nil
+}
+
+// run takes v.call through governance and returns the proposal's id and the
+// finalized view in which its effect was read.
+func (v *verifier) run(ctx context.Context, view finalizedView) (uint32, finalizedView, error) {
+	required, err := v.checkValidators(ctx, view)
+	if err != nil {
+		return 0, finalizedView{}, err
+	}
+	proposalID, err := v.ensureProposal(ctx, view)
+	if err != nil {
+		return 0, finalizedView{}, err
 	}
 	executableAt, expiresAt, err := v.ensureApproved(ctx, proposalID, required)
 	if err != nil {
-		return VerifyProviderResult{}, err
+		return 0, finalizedView{}, err
 	}
 	if err := v.waitTimelock(ctx, proposalID, executableAt, expiresAt); err != nil {
-		return VerifyProviderResult{}, err
+		return 0, finalizedView{}, err
 	}
-	return v.execute(ctx, proposalID)
+	evidence, err := v.execute(ctx, proposalID)
+	return proposalID, evidence, err
 }
 
 // checkValidators reads the finalized ActiveValidatorSet and who in it was
@@ -589,13 +624,13 @@ func (v *verifier) ensureProposal(ctx context.Context, view finalizedView) (uint
 	if id, ok, err := v.findProposal(ctx, view, 0, next, nil); err != nil {
 		return 0, err
 	} else if ok {
-		v.opts.logf("resuming live proposal %d for this provider (already proposed)", id)
+		v.opts.logf("resuming live proposal %d (%s is already proposed)", id, v.what)
 		return id, nil
 	}
 
 	proposeCall := encodeGovernanceProposeCall(v.call)
 	var proposalID uint32
-	v.opts.logf("proposing Governance.propose(ProviderRegistry.set_status(%x, Verified)) as validator %x", v.opts.Provider, proposer.Account())
+	v.opts.logf("proposing Governance.propose(%s) as validator %x", v.what, proposer.Account())
 	err = v.submitUntil(ctx, "propose", proposer, proposeCall, func(ctx context.Context) (bool, error) {
 		now, err := newFinalizedView(ctx, v.rpc)
 		if err != nil {
@@ -777,8 +812,9 @@ func (v *verifier) waitTimelock(ctx context.Context, id, executableAt, expiresAt
 	}
 }
 
-// execute submits execute(id, bound) and reports the read-back status.
-func (v *verifier) execute(ctx context.Context, id uint32) (VerifyProviderResult, error) {
+// execute submits execute(id, bound) and returns the finalized view in which
+// the call's effect was read.
+func (v *verifier) execute(ctx context.Context, id uint32) (finalizedView, error) {
 	executor := v.opts.Validators[0]
 	v.opts.logf("executing proposal %d (permissionless; signed by validator %x)", id, executor.Account())
 	err := v.submitUntil(ctx, fmt.Sprintf("execute proposal %d", id), executor, encodeGovernanceExecuteCall(id, v.opts.ExecuteWeightBound), func(ctx context.Context) (bool, error) {
@@ -790,36 +826,83 @@ func (v *verifier) execute(ctx context.Context, id uint32) (VerifyProviderResult
 		return !found, err
 	})
 	if err != nil {
-		return VerifyProviderResult{}, err
+		return finalizedView{}, err
 	}
-	// The proposal is consumed whatever the call's own result was: the provider's
-	// status, read at ONE finalized head, is the evidence.
+	// The proposal is consumed whatever the call's own result was: the state the
+	// call changes, read at ONE finalized head, is the evidence.
 	deadline := time.Now().Add(v.opts.StepTimeout)
 	for {
 		view, err := newFinalizedView(ctx, v.rpc)
 		if err != nil {
-			return VerifyProviderResult{}, err
+			return finalizedView{}, err
 		}
-		status, found, err := view.providerStatus(ctx, v.opts.Provider)
+		ok, err := v.landed(ctx, view)
 		if err != nil {
-			return VerifyProviderResult{}, err
+			return finalizedView{}, err
 		}
-		if found && (status == statusVerified || status == statusActive) {
-			v.opts.logf("provider %x reads back status %d from finalized head %d", v.opts.Provider, status, view.number)
-			return VerifyProviderResult{Outcome: VerifyOutcomeVerified, ProposalID: id, Status: status, Head: view.head, HeadNumber: view.number}, nil
+		if ok {
+			return view, nil
 		}
-		// The proposal is already gone at this or an earlier head, so a status
-		// that is still Registered means the dispatched call failed (see the
+		// The proposal is already gone at this or an earlier head, so an effect
+		// that is still missing means the dispatched call failed (see the
 		// Governance.Executed event's result) or the view lags by a block.
 		if time.Now().After(deadline) {
-			return VerifyProviderResult{}, fmt.Errorf("proposal %d was executed but provider %x still reads status %d (found=%t) at finalized head %d: the dispatched set_status failed (see the Governance.Executed event's result)", id, v.opts.Provider, status, found, view.number)
+			return finalizedView{}, fmt.Errorf("%w: proposal %d was executed but the effect of %s is not in finalized storage at head %d: the dispatched call failed (see the Governance.Executed event's result)", errEffectMissing, id, v.what, view.number)
 		}
 		select {
 		case <-ctx.Done():
-			return VerifyProviderResult{}, ctx.Err()
+			return finalizedView{}, ctx.Err()
 		case <-time.After(v.opts.PollInterval):
 		}
 	}
+}
+
+// GovernanceRun is one call to take through governance with the dev
+// validators' keys.
+type GovernanceRun struct {
+	Validators []*Registrar
+	Call       []byte
+	// What names the call in progress lines and errors.
+	What string
+	// Landed reports whether the call's effect is in finalized storage at head.
+	// Nil when the call's effect is not read back: the proposal being executed
+	// is then all that is reported.
+	Landed          func(ctx context.Context, head string) (bool, error)
+	MaxTimelockWait time.Duration
+	Progress        func(format string, args ...any)
+}
+
+// RunGovernanceCall proposes run.Call, votes it with the supplied validator
+// keys, waits out the timelock and executes it (ADR-049 §1). Only for a dev
+// chain: on a real network the validators use their own tooling. The caller
+// checks the chain.
+func RunGovernanceCall(ctx context.Context, rpc *RPCClient, run GovernanceRun) (uint32, error) {
+	if rpc == nil {
+		return 0, errors.New("a Substrate RPC client is required")
+	}
+	if len(run.Validators) == 0 {
+		return 0, errors.New("at least one validator signing key is required")
+	}
+	opts := VerifyProviderOptions{Validators: run.Validators, MaxTimelockWait: run.MaxTimelockWait, Progress: run.Progress}
+	opts.applyDefaults()
+	v := &verifier{
+		rpc:  rpc,
+		opts: opts,
+		call: run.Call,
+		what: run.What,
+		landed: func(ctx context.Context, view finalizedView) (bool, error) {
+			if run.Landed == nil {
+				return true, nil
+			}
+			return run.Landed(ctx, view.head)
+		},
+	}
+	view, err := newFinalizedView(ctx, rpc)
+	if err != nil {
+		return 0, err
+	}
+	id, _, err := v.run(ctx, view)
+	return id, err
 }
 
 // submitUntil submits call signed by signer and waits for done() to hold in

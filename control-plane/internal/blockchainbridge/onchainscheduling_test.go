@@ -27,8 +27,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"golang.org/x/crypto/blake2b"
 )
 
 // --- the encoding's golden vectors -----------------------------------------
@@ -513,34 +511,6 @@ type schedulingTestChain struct {
 	// flagValue nil => no storage entry (the ValueQuery default false);
 	// otherwise the stored byte.
 	flagValue *byte
-	// landOnSubmit flips flagValue to the submitted call's bool as soon as
-	// the extrinsic is submitted.
-	landOnSubmit bool
-	// rejectSubmissions makes author_submitExtrinsic fail (stands in for
-	// the pool rejecting a stale nonce -- the bridge key's contention the
-	// tool's retry loop exists for).
-	rejectSubmissions bool
-
-	submissions [][]byte
-}
-
-func (c *schedulingTestChain) recordLocked(raw []byte) error {
-	c.submissions = append(c.submissions, raw)
-	if c.rejectSubmissions {
-		return fmt.Errorf("Invalid transaction: StaleNonce")
-	}
-	if c.landOnSubmit {
-		enabled, err := decodeSchedulingTestCall(raw)
-		if err != nil {
-			return err
-		}
-		value := byte(0)
-		if enabled {
-			value = 1
-		}
-		c.flagValue = &value
-	}
-	return nil
 }
 
 func (c *schedulingTestChain) handler() http.HandlerFunc {
@@ -604,72 +574,8 @@ func (c *schedulingTestChain) dispatch(method string, params []json.RawMessage) 
 			return nil, nil
 		}
 		return "0x" + hex.EncodeToString([]byte{*c.flagValue}), nil
-	case "author_submitExtrinsic":
-		if len(params) != 1 {
-			return nil, fmt.Errorf("author_submitExtrinsic expects 1 param, got %d", len(params))
-		}
-		var encoded string
-		if err := json.Unmarshal(params[0], &encoded); err != nil {
-			return nil, err
-		}
-		raw, err := decodeHex(encoded)
-		if err != nil {
-			return nil, err
-		}
-		if err := c.recordLocked(raw); err != nil {
-			return nil, err
-		}
-		hash := blake2b.Sum256(raw)
-		return "0x" + hex.EncodeToString(hash[:]), nil
 	default:
 		return nil, fmt.Errorf("unexpected RPC method %q", method)
-	}
-}
-
-// decodeSchedulingTestCall extracts the `enabled` bool from a submitted
-// sudo-wrapped set_on_chain_scheduling extrinsic, failing on ANY shape
-// other than exactly [sudoPalletIndex, sudoCallIndex, 19, 3, 0x00|0x01].
-func decodeSchedulingTestCall(raw []byte) (bool, error) {
-	_, lenOffset, err := decodeCompactUint(raw)
-	if err != nil {
-		return false, fmt.Errorf("decode extrinsic length prefix: %w", err)
-	}
-	body := raw[lenOffset:]
-	const fixedPrefix = 1 + 1 + 32 + 1 + 64 // version + signerType + account + sigType + signature
-	if len(body) < fixedPrefix {
-		return false, fmt.Errorf("extrinsic body shorter than its fixed-size prefix: %d bytes", len(body))
-	}
-	extra := body[fixedPrefix:]
-	if len(extra) < 2 {
-		return false, errors.New("extrinsic body has no extra field")
-	}
-	// MORTAL era: 2 bytes (the runtime refuses Immortal -- CheckMortalEra).
-	afterEra := extra[2:]
-	_, nonceLen, err := decodeCompactUint(afterEra)
-	if err != nil {
-		return false, fmt.Errorf("decode nonce from extra: %w", err)
-	}
-	_, tipLen, err := decodeCompactUint(afterEra[nonceLen:])
-	if err != nil {
-		return false, fmt.Errorf("decode tip from extra: %w", err)
-	}
-	call := body[fixedPrefix+2+nonceLen+tipLen:]
-	want := []byte{sudoPalletIndex, sudoCallIndex, schedulingPalletIndex, setOnChainSchedulingCallIndex}
-	if len(call) != len(want)+1 {
-		return false, fmt.Errorf("call is %x, want the %d-byte sudo(set_on_chain_scheduling(bool)) shape", call, len(want)+1)
-	}
-	for i, b := range want {
-		if call[i] != b {
-			return false, fmt.Errorf("call is %x, want the %s-prefixed sudo(set_on_chain_scheduling(bool)) shape", call, hex.EncodeToString(want))
-		}
-	}
-	switch call[len(want)] {
-	case 0:
-		return false, nil
-	case 1:
-		return true, nil
-	default:
-		return false, fmt.Errorf("set_on_chain_scheduling's argument is 0x%02x, not a SCALE bool", call[len(want)])
 	}
 }
 
@@ -745,9 +651,9 @@ func TestEnsureOnChainSchedulingIsANoOpWhenAlreadyInTheRequestedState(t *testing
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			value := c.stored
-			chain := &schedulingTestChain{t: t, flagValue: &value, landOnSubmit: true}
+			chain := &schedulingTestChain{t: t, flagValue: &value}
 			registrar := newSchedulingTestRegistrar(t, chain)
-			already, verified, err := registrar.EnsureOnChainScheduling(context.Background(), c.enable)
+			already, verified, err := EnsureOnChainScheduling(context.Background(), registrar.rpc, c.enable, GovernanceRun{})
 			if err != nil {
 				t.Fatalf("EnsureOnChainScheduling(%t): %v", c.enable, err)
 			}
@@ -757,92 +663,6 @@ func TestEnsureOnChainSchedulingIsANoOpWhenAlreadyInTheRequestedState(t *testing
 			if verified.Enabled != c.enable || !verified.Present {
 				t.Fatalf("verified = %+v, want Enabled:%t Present:true", verified, c.enable)
 			}
-			chain.mu.Lock()
-			defer chain.mu.Unlock()
-			if len(chain.submissions) != 0 {
-				t.Fatalf("expected no submissions for the already-%t state, got %d", c.enable, len(chain.submissions))
-			}
 		})
-	}
-}
-
-func TestEnsureOnChainSchedulingSubmitsTheSudoWrappedCallAndVerifiesReadBack(t *testing.T) {
-	for _, c := range []struct {
-		name   string
-		stored *byte
-		enable bool
-	}{
-		{"off to on", nil, true},
-		{"on to off", func() *byte { v := byte(0x01); return &v }(), false},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			chain := &schedulingTestChain{t: t, flagValue: c.stored, landOnSubmit: true}
-			registrar := newSchedulingTestRegistrar(t, chain)
-			already, verified, err := registrar.EnsureOnChainScheduling(context.Background(), c.enable)
-			if err != nil {
-				t.Fatalf("EnsureOnChainScheduling(%t): %v", c.enable, err)
-			}
-			if already {
-				t.Fatal("alreadySet = true, want false (a submission was required)")
-			}
-			if verified.Enabled != c.enable || !verified.Present {
-				t.Fatalf("verified = %+v, want Enabled:%t Present:true (the read-back IS the evidence)", verified, c.enable)
-			}
-			chain.mu.Lock()
-			defer chain.mu.Unlock()
-			if len(chain.submissions) != 1 {
-				t.Fatalf("expected exactly 1 submission, got %d", len(chain.submissions))
-			}
-			enabled, err := decodeSchedulingTestCall(chain.submissions[0])
-			if err != nil {
-				t.Fatalf("the submitted extrinsic is not the expected sudo(set_on_chain_scheduling) shape: %v", err)
-			}
-			if enabled != c.enable {
-				t.Fatalf("submitted set_on_chain_scheduling(%t), want %t", enabled, c.enable)
-			}
-		})
-	}
-}
-
-func TestEnsureOnChainSchedulingFailsWhenTheFlagNeverLands(t *testing.T) {
-	// The submission is accepted but the flag never changes (a dropped
-	// extrinsic, a chain that will not include it): the bounded wait must
-	// end in a loud error naming the actual finalized value -- never a
-	// silent success.
-	chain := &schedulingTestChain{t: t}
-	registrar := newSchedulingTestRegistrar(t, chain)
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	_, _, err := registrar.EnsureOnChainScheduling(ctx, true)
-	if err == nil {
-		t.Fatal("EnsureOnChainScheduling succeeded although the flag never reached the requested state")
-	}
-	// Two error shapes are possible depending on where the deadline lands:
-	// the wait loop's select (the clean "never reached" error naming the
-	// stuck value) or an in-flight RPC read (context.DeadlineExceeded
-	// wrapped by the RPC client). Both are the bounded failure this test
-	// exists for -- what must NEVER happen is a nil error.
-	if !strings.Contains(err.Error(), "never reached true") && !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("error is neither the stuck-value report nor the deadline itself: %v", err)
-	}
-	chain.mu.Lock()
-	defer chain.mu.Unlock()
-	if len(chain.submissions) != 1 {
-		t.Fatalf("expected the submission to have been made (then waited on), got %d", len(chain.submissions))
-	}
-}
-
-func TestEnsureOnChainSchedulingSurfacesSubmissionRejection(t *testing.T) {
-	// The pool rejects (the bridge key's nonce contention -- the #311
-	// review's note): the error must surface for the caller's retry loop,
-	// never be swallowed into a success.
-	chain := &schedulingTestChain{t: t, rejectSubmissions: true}
-	registrar := newSchedulingTestRegistrar(t, chain)
-	_, _, err := registrar.EnsureOnChainScheduling(context.Background(), true)
-	if err == nil {
-		t.Fatal("EnsureOnChainScheduling succeeded although every submission was rejected")
-	}
-	if !strings.Contains(err.Error(), "submit sudo(Scheduling.set_on_chain_scheduling(true))") {
-		t.Fatalf("error does not name the submit step: %v", err)
 	}
 }

@@ -14,15 +14,11 @@
 //     dashboard operator (or is demoted back to tenant). Same trust
 //     boundary as create-user/issue-key -- there is no self-service way
 //     for a user to grant themselves elevated dashboard access.
-//   - resolve-dispute (ADR-013 slice 5, issue #78): pallet-network-
-//     validator's resolve_dispute extrinsic is SuspensionOrigin-gated
-//     (EnsureRoot in this runtime) -- only the Control Plane's own
-//     bridge/sudo account can call it (a sudo use ADR-049 Amendment 3
-//     leaves in place: it is not on the provider-join path, where
-//     EnsureActive is read-only). This is
-//     why it lives here and not in cmd/networkvalidator, which
-//     deliberately only ever signs with an ordinary validator's own
-//     account.
+//   - resolve-dispute (ADR-013 slice 5, issue #78): DEV TOOL. A dispute is
+//     ruled by a governance proposal (ADR-049 §5): with the dev validators'
+//     keys it proposes pallet-network-validator's resolve_dispute, votes,
+//     waits out the timelock and executes. This is why it lives here and not
+//     in cmd/networkvalidator. Refuses any chain that is not a dev spec.
 //   - revoke-provider (ADR-027 §4, issue #13): the only way a provider's
 //     status becomes REVOKED -- immediate scheduling exclusion (the
 //     existing providers.status = ACTIVE scheduling filter, no new
@@ -45,16 +41,13 @@
 //     by cmd/networkvalidator itself, which deliberately only ever signs
 //     with an ordinary validator's own account.
 //   - set-on-chain-scheduling (issue #281, owner decision 2026-12-10):
-//     flips pallet-scheduling's OnChainSchedulingEnabled flag --
-//     ADR-038 §8's root act, SchedulingModeOrigin-gated (EnsureRoot in
-//     this runtime), so it is reachable over RPC only sudo-wrapped
-//     through the same bridge/sudo key fund-account uses. Refuses any
-//     chain whose system_chain is not a dev spec unless
-//     --i-know-this-is-not-dev is passed (on a real network the flip is
-//     governance's call); waits for finalization and reports the
-//     read-back value from finalized storage, never an assumed success.
-//     make dev-up wires `--enable` in after the dev funding step,
-//     idempotently.
+//     flips pallet-scheduling's OnChainSchedulingEnabled flag, a governance
+//     act (ADR-049 §8) taken with the dev validators' keys like
+//     verify-provider. Refuses any chain whose system_chain is not a dev spec
+//     unless --i-know-this-is-not-dev is passed; waits for finalization and
+//     reports the read-back value from finalized storage, never an assumed
+//     success. make dev-up wires `--enable` in after the dev validators are
+//     registered, idempotently.
 //   - set-escrow-pause (ADR-049 §7): the emergency circuit breaker on
 //     pallet-escrow, sent with the sudo key. --finality-stalled is for a
 //     chain that stopped finalizing, where a call signed from the finalized
@@ -452,56 +445,89 @@ func setQuota(ctx context.Context, repository *projects.PostgresRepository, proj
 	return nil
 }
 
-// runResolveDispute settles a dispute pallet-network-validator's
-// resolve_dispute -- see the package doc comment for why this, uniquely
-// among this session's Network Validator tooling, must run with the
-// Control Plane's own bridge/sudo credentials rather than a validator's.
+// runResolveDispute takes pallet-network-validator's resolve_dispute through
+// governance with the dev validators' keys (ADR-049 §5). A DEV tool: it refuses
+// any chain that is not a dev spec.
 func runResolveDispute(ctx context.Context, args []string) error {
-	if len(args) != 5 {
-		return errors.New("usage: controlplane-admin resolve-dispute <provider-hex> <round> <dimension> <uphold|reject>")
+	const usage = "usage: controlplane-admin resolve-dispute <provider-hex> <round> <dimension> <uphold|reject> --validator-key <pem-file> [--validator-key <pem-file> ...]"
+	rest, keyFiles, err := splitValidatorKeys(args[1:])
+	if err != nil {
+		return fmt.Errorf("%w -- %s", err, usage)
+	}
+	if len(rest) != 4 || len(keyFiles) == 0 {
+		return errors.New(usage)
+	}
+	provider, err := parseAccountHex(rest[0])
+	if err != nil {
+		return fmt.Errorf("parse provider: %w", err)
+	}
+	round, err := strconv.ParseUint(rest[1], 10, 64)
+	if err != nil {
+		return fmt.Errorf("parse round: %w", err)
+	}
+	dimension, err := blockchainbridge.ParseScoreDimension(rest[2])
+	if err != nil {
+		return err
+	}
+	uphold, err := parseUpholdOrReject(rest[3])
+	if err != nil {
+		return err
 	}
 	rpcURL := os.Getenv("SUBSTRATE_RPC_URL")
 	if rpcURL == "" {
 		return errors.New("SUBSTRATE_RPC_URL is required")
 	}
-	signerKeyFile := os.Getenv("SUBSTRATE_SIGNER_KEY_FILE")
-	if signerKeyFile == "" {
-		return errors.New("SUBSTRATE_SIGNER_KEY_FILE is required (the Control Plane's own bridge/sudo key -- resolve_dispute is SuspensionOrigin-gated, an ordinary validator's key cannot call it)")
-	}
-	provider, err := parseAccountHex(args[1])
-	if err != nil {
-		return fmt.Errorf("parse provider: %w", err)
-	}
-	round, err := strconv.ParseUint(args[2], 10, 64)
-	if err != nil {
-		return fmt.Errorf("parse round: %w", err)
-	}
-	dimension, err := blockchainbridge.ParseScoreDimension(args[3])
-	if err != nil {
-		return err
-	}
-	uphold, err := parseUpholdOrReject(args[4])
-	if err != nil {
-		return err
-	}
-
 	chain, err := blockchainbridge.NewRPCClient(rpcURL, &http.Client{})
 	if err != nil {
 		return fmt.Errorf("configure Substrate RPC client: %w", err)
 	}
-	registrar, err := blockchainbridge.NewRegistrarFromPKCS8File(chain, signerKeyFile)
+	chainName, err := chain.SystemChain(ctx)
 	if err != nil {
-		return fmt.Errorf("configure bridge signer: %w", err)
+		return fmt.Errorf("read the chain spec name (system_chain): %w", err)
 	}
-	if err := registrar.ResolveDispute(ctx, provider, round, dimension, uphold); err != nil {
+	if !blockchainbridge.IsDevChainSpecName(chainName) {
+		return fmt.Errorf("REFUSING to vote: the chain reports spec name %q, which is not a dev spec; on a real network the validators propose and vote with their own tooling (ADR-049)", chainName)
+	}
+	signers, err := blockchainbridge.ParseValidatorSigners(chain, keyFiles)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, governanceCommandTimeout)
+	defer cancel()
+	proposal, err := blockchainbridge.ResolveDispute(ctx, chain, blockchainbridge.GovernanceRun{
+		Validators: signers,
+		Progress:   governanceProgress("resolve-dispute"),
+	}, provider, round, dimension, uphold)
+	if err != nil {
 		return fmt.Errorf("resolve_dispute: %w", err)
 	}
-	verb := "rejected (round's aggregate re-applied)"
-	if uphold {
-		verb = "upheld (rollback to the pre-round score kept)"
-	}
-	fmt.Printf("resolve_dispute submitted for provider=%s round=%d dimension=%s: %s\n", args[1], round, dimension, verb)
+	fmt.Printf("governance proposal %d executed for provider=%s round=%d dimension=%s uphold=%t; its Governance.Executed event carries the call's result\n", proposal, rest[0], round, dimension, uphold)
 	return nil
+}
+
+// governanceCommandTimeout bounds one propose-vote-execute command.
+const governanceCommandTimeout = 10 * time.Minute
+
+func governanceProgress(command string) func(format string, args ...any) {
+	return func(format string, args ...any) {
+		fmt.Fprintf(os.Stderr, "controlplane-admin: "+command+": "+format+"\n", args...)
+	}
+}
+
+// splitValidatorKeys takes every `--validator-key <file>` out of args.
+func splitValidatorKeys(args []string) (rest, keyFiles []string, err error) {
+	for i := 0; i < len(args); i++ {
+		if args[i] != "--validator-key" {
+			rest = append(rest, args[i])
+			continue
+		}
+		if i+1 >= len(args) {
+			return nil, nil, errors.New("--validator-key needs a value")
+		}
+		i++
+		keyFiles = append(keyFiles, args[i])
+	}
+	return rest, keyFiles, nil
 }
 
 // runFundAccount submits a plain balances transfer from whichever
@@ -551,32 +577,27 @@ func runFundAccount(ctx context.Context, args []string) error {
 }
 
 // runSetOnChainScheduling flips pallet-scheduling's OnChainSchedulingEnabled
-// flag -- issue #281's tool, owner decision 2026-12-10. The flip is
-// ADR-038 §8's root act: set_on_chain_scheduling's origin is
-// SchedulingModeOrigin (EnsureRoot in this runtime), reachable over RPC
-// only sudo-wrapped, signed by the bridge/sudo key (on the dev chain the
-// sudo key IS the bridge key -- chain_spec.rs endows sudo.key from the
-// same public half the Compose stack mounts; see
-// internal/blockchainbridge/onchainscheduling.go's header for the full
-// verified mechanism).
+// flag -- issue #281's tool, owner decision 2026-12-10. The flip is a
+// governance act (ADR-049 §8), taken through pallet-governance with the dev
+// validators' keys.
 //
-// The tool's contract, per the owner's decision: wait for finalization,
-// then read OnChainSchedulingEnabled back from FINALIZED storage and
-// report the actual value -- never an assumed success. It refuses any
-// chain whose system_chain is not a dev spec (openinfra-dev /
-// openinfra-local) unless --i-know-this-is-not-dev is passed: on a real
-// network this flip is governance's call. make dev-up runs
-// `--enable` after the dev funding step (the flip signs with the same
-// bridge key the funding script just used -- the #311 review's
-// nonce-contention note), and the already-in-target-state path is a
-// no-op, so reruns are idempotent.
+// The tool waits for finalization, reads OnChainSchedulingEnabled back from
+// FINALIZED storage and reports the actual value. It refuses any chain whose
+// system_chain is not a dev spec (openinfra-dev / openinfra-local) unless
+// --i-know-this-is-not-dev is passed. make dev-up runs `--enable` after the dev
+// validators are registered; the already-in-target-state path is a no-op, so
+// reruns are idempotent.
 func runSetOnChainScheduling(ctx context.Context, args []string) error {
 	var (
 		enable               bool
 		enableOrDisableGiven bool
 		notDevAcknowledged   bool
 	)
-	for _, arg := range args[1:] {
+	rest, keyFiles, err := splitValidatorKeys(args[1:])
+	if err != nil {
+		return err
+	}
+	for _, arg := range rest {
 		switch arg {
 		case "--enable":
 			if enableOrDisableGiven {
@@ -593,21 +614,16 @@ func runSetOnChainScheduling(ctx context.Context, args []string) error {
 		case "--i-know-this-is-not-dev":
 			notDevAcknowledged = true
 		default:
-			return fmt.Errorf("unknown argument %q -- usage: controlplane-admin set-on-chain-scheduling --enable|--disable [--i-know-this-is-not-dev]", arg)
+			return fmt.Errorf("unknown argument %q -- usage: controlplane-admin set-on-chain-scheduling --enable|--disable --validator-key <pem-file> ... [--i-know-this-is-not-dev]", arg)
 		}
 	}
-	if !enableOrDisableGiven {
-		return errors.New("usage: controlplane-admin set-on-chain-scheduling --enable|--disable [--i-know-this-is-not-dev]")
+	if !enableOrDisableGiven || len(keyFiles) == 0 {
+		return errors.New("usage: controlplane-admin set-on-chain-scheduling --enable|--disable --validator-key <pem-file> [--validator-key <pem-file> ...] [--i-know-this-is-not-dev]")
 	}
 	rpcURL := os.Getenv("SUBSTRATE_RPC_URL")
 	if rpcURL == "" {
 		return errors.New("SUBSTRATE_RPC_URL is required")
 	}
-	signerKeyFile := os.Getenv("SUBSTRATE_SIGNER_KEY_FILE")
-	if signerKeyFile == "" {
-		return errors.New("SUBSTRATE_SIGNER_KEY_FILE is required (the Control Plane's own bridge/sudo key -- set_on_chain_scheduling is EnsureRoot-gated, reachable over RPC only sudo-wrapped, and the dev chain's sudo key IS the bridge key)")
-	}
-
 	chain, err := blockchainbridge.NewRPCClient(rpcURL, &http.Client{})
 	if err != nil {
 		return fmt.Errorf("configure Substrate RPC client: %w", err)
@@ -628,62 +644,21 @@ func runSetOnChainScheduling(ctx context.Context, args []string) error {
 		fmt.Fprintf(os.Stderr, "controlplane-admin: WARNING -- the chain at %s reports spec name %q, which is not a dev spec; proceeding only because --i-know-this-is-not-dev was passed (on a real network this flip is governance's call, ADR-038 §8)\n", rpcURL, chainName)
 	}
 
-	registrar, err := blockchainbridge.NewRegistrarFromPKCS8File(chain, signerKeyFile)
+	signers, err := blockchainbridge.ParseValidatorSigners(chain, keyFiles)
 	if err != nil {
-		return fmt.Errorf("configure bridge signer: %w", err)
+		return err
 	}
-
-	state, err := blockchainbridge.ReadOnChainSchedulingEnabled(ctx, chain)
+	ctx, cancel := context.WithTimeout(ctx, governanceCommandTimeout)
+	defer cancel()
+	already, verified, err := blockchainbridge.EnsureOnChainScheduling(ctx, chain, enable, blockchainbridge.GovernanceRun{
+		Validators: signers,
+		Progress:   governanceProgress("set-on-chain-scheduling"),
+	})
 	if err != nil {
-		return fmt.Errorf("read OnChainSchedulingEnabled: %w", err)
-	}
-	presentNote := ""
-	if !state.Present {
-		presentNote = " (no storage entry -- the ValueQuery default)"
-	}
-	fmt.Printf("OnChainSchedulingEnabled (finalized head %s): %t%s\n", state.Head, state.Enabled, presentNote)
-
-	// Bounded retries for the bridge key's nonce contention with the
-	// Control Plane's own submissions (the #311 review's note -- the same
-	// discipline fund-dev-providers.sh carries): every attempt re-reads
-	// finalized state first, so a flip that landed between attempts turns
-	// the next attempt into the idempotent no-op instead of a duplicate
-	// submission -- and set_on_chain_scheduling is an idempotent boolean
-	// set, so a duplicate would be harmless anyway.
-	const maxAttempts = 5
-	const attemptTimeout = 60 * time.Second
-	var (
-		already  bool
-		verified blockchainbridge.OnChainSchedulingState
-	)
-	for attempt := 1; ; attempt++ {
-		attemptCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
-		already, verified, err = registrar.EnsureOnChainScheduling(attemptCtx, enable)
-		cancel()
-		if err == nil {
-			break
-		}
-		if attempt >= maxAttempts {
-			return fmt.Errorf("set_on_chain_scheduling(%t) failed after %d attempts: %w", enable, maxAttempts, err)
-		}
-		fmt.Fprintf(os.Stderr, "controlplane-admin: attempt %d failed (%v) -- retrying in 3s\n", attempt, err)
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(3 * time.Second):
-		}
-	}
-	// The read-back IS the evidence: never report the requested value,
-	// only the one finalized storage carries. (EnsureOnChainScheduling
-	// already guarantees this; the check makes the guarantee explicit
-	// rather than implied.)
-	if verified.Enabled != enable {
-		return fmt.Errorf("internal inconsistency: the flag read back as %t but %t was requested", verified.Enabled, enable)
+		return fmt.Errorf("set_on_chain_scheduling(%t): %w", enable, err)
 	}
 	if already {
 		fmt.Printf("OnChainSchedulingEnabled is already %t -- nothing submitted (idempotent no-op)\n", enable)
-	} else {
-		fmt.Printf("submitted sudo(Scheduling.set_on_chain_scheduling(%t)) via the bridge/sudo key\n", enable)
 	}
 	fmt.Printf("OnChainSchedulingEnabled = %t (read back from finalized storage, head %s)\n", verified.Enabled, verified.Head)
 	return nil
@@ -893,5 +868,5 @@ func parseUpholdOrReject(value string) (bool, error) {
 }
 
 func usageError() error {
-	return errors.New("usage: controlplane-admin <create-user <display-name> | issue-key <user-id> | revoke-key <key-id> | grant-role <user-id> <tenant|operator_readonly|operator_admin> | create-project <name> <owner-user-id> | set-quota <project-id> <max-cpu-millicores> <max-ram-mb> <max-storage-gb> <max-workloads> | revoke-provider <provider-id> | resolve-dispute <provider-hex> <round> <dimension> <uphold|reject> | fund-account <account-hex> <amount> | set-on-chain-scheduling --enable|--disable [--i-know-this-is-not-dev] | set-escrow-pause --pause [--finality-stalled] | --resume | verify-provider <provider-hex> --validator-key <pem-file> [--validator-key <pem-file> ...] [--timeout <duration>] [--timelock-wait <duration>] | portal-key [agent-client-certificate.pem]>")
+	return errors.New("usage: controlplane-admin <create-user <display-name> | issue-key <user-id> | revoke-key <key-id> | grant-role <user-id> <tenant|operator_readonly|operator_admin> | create-project <name> <owner-user-id> | set-quota <project-id> <max-cpu-millicores> <max-ram-mb> <max-storage-gb> <max-workloads> | revoke-provider <provider-id> | resolve-dispute <provider-hex> <round> <dimension> <uphold|reject> --validator-key <pem-file> ... | fund-account <account-hex> <amount> | set-on-chain-scheduling --enable|--disable --validator-key <pem-file> ... [--i-know-this-is-not-dev] | set-escrow-pause --pause [--finality-stalled] | --resume | verify-provider <provider-hex> --validator-key <pem-file> [--validator-key <pem-file> ...] [--timeout <duration>] [--timelock-wait <duration>] | portal-key [agent-client-certificate.pem]>")
 }
