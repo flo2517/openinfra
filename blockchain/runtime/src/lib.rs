@@ -888,6 +888,10 @@ parameter_types! {
     // ADR-029 §4.4/§7: mirrors ValidatorDisputeWindow -- ~30 minutes to
     // contest a settled escrow.
     pub const EscrowDisputeWindow: u32 = 30 * MINUTES;
+    // ADR-029 Amendment 2: the time governance has to rule on a dispute, and
+    // the deposit of whoever opens one.
+    pub const EscrowDisputeLapse: u32 = 7 * DAYS;
+    pub const EscrowDisputeDeposit: u64 = 10;
     // ADR-029 §1/§6: safety cap on a single evidence record's claimed
     // period_end - period_start, mirroring MaxProofAge's shape. Not the
     // expected reporting cadence (that is #20's own, much shorter,
@@ -2470,9 +2474,9 @@ impl pallet_escrow::ProviderKeyLookup<interface::AccountId> for ProviderKeyLooku
     }
 }
 
-/// Read-only view of a lease for escrow (ADR-029 Amendment 1): its parties
-/// from `pallet-lease`, and the reserved resources from `pallet-scheduling`
-/// when the lease was placed on-chain.
+/// View of a lease for escrow (ADR-029 Amendments 1 and 2): its parties and
+/// term from `pallet-lease`, the reserved resources from `pallet-scheduling`
+/// when the lease was placed on-chain, and the block it became terminal.
 pub struct EscrowLeaseInspectorBridge;
 impl pallet_escrow::LeaseInspector<interface::AccountId> for EscrowLeaseInspectorBridge {
     fn lease(
@@ -2487,11 +2491,30 @@ impl pallet_escrow::LeaseInspector<interface::AccountId> for EscrowLeaseInspecto
                     storage_gb: record.storage,
                 }
             });
+        use pallet_openinfra_lease::pallet::LeaseState;
+        let now = frame_system::Pallet::<Runtime>::block_number();
+        let over_since = match lease.state {
+            // A lease made terminal before the chain recorded that block
+            // counts as over since it began.
+            LeaseState::Completed | LeaseState::Expired => Some(
+                pallet_scheduling::TerminalLeaseBlocks::<Runtime>::get(lease_id)
+                    .map_or(lease.start, |block| block.min(lease.end)),
+            ),
+            LeaseState::Created | LeaseState::Active | LeaseState::Disputed => {
+                (now >= lease.end).then_some(lease.end)
+            }
+        };
         Some(pallet_escrow::LeaseView {
             provider: lease.provider,
             consumer: lease.consumer,
             resources,
+            started: lease.state != LeaseState::Created,
+            over_since: over_since.map(u64::from),
         })
+    }
+
+    fn complete_on_closing(lease_id: pallet_escrow::LeaseId) {
+        pallet_openinfra_lease::Pallet::<Runtime>::complete_on_closing(lease_id)
     }
 }
 
@@ -2627,6 +2650,11 @@ impl pallet_escrow::Config for Runtime {
     type MinEscrowAmount = MinEscrowAmount;
     type ReliabilityPenaltyBps = EscrowReliabilityPenaltyBps;
     type MaxFeeBasisPoints = EscrowMaxFeeBasisPoints;
+    type BlockTimeMillis = frame::traits::ConstU64<BLOCK_TIME_MS>;
+    type DisputeLapse = EscrowDisputeLapse;
+    type DisputeDeposit = EscrowDisputeDeposit;
+    type DepositHolds = Balances;
+    type RuntimeHoldReason = RuntimeHoldReason;
     type WeightInfo = EscrowWeightInfo;
 }
 
@@ -3771,9 +3799,9 @@ mod tests {
     /// `schedule_workload` -> Created -> Active -> the provider's own
     /// `confirm_deployed_by_provider` (ADR-044 §2/§3) -> the tenant funds
     /// the escrow (ADR-029/045) -> `complete_and_payout` at block 10 with
-    /// provider-signed evidence (charge 20 at the 2/cpu rate) -> the
-    /// tenant's own `request_completion` at block 20 (ADR-045 §5, firing
-    /// #252's hook: the terminal block is recorded). Returns the ext and
+    /// provider-signed evidence (charge 20 at the 2/cpu rate), a closing that
+    /// completes the lease (ADR-029 Amendment 2, firing #252's hook: the
+    /// terminal block is recorded). Returns the ext and
     /// the fixture; the caller advances the block past the dispute window
     /// (settled at 10 + `EscrowDisputeWindow`) and settles.
     fn settle_eligible_lease() -> (sp_io::TestExternalities, SettleFixture) {
@@ -3929,16 +3957,18 @@ mod tests {
                 lease_id,
                 evidence
             ));
-            // Block 20: the tenant stops its OWN workload (ADR-045 §5) --
-            // the terminal arm records the terminal block (#252's hook,
+            // The accepted closing completed the lease (ADR-029 Amendment 2),
+            // and the terminal arm recorded the terminal block (#252's hook,
             // §4's duration end point).
-            System::set_block_number(20);
-            assert_ok!(
-                pallet_openinfra_lease::Pallet::<Runtime>::request_completion(
-                    RuntimeOrigin::signed(tenant.clone()),
-                    lease_id
-                )
+            assert_eq!(
+                pallet_openinfra_lease::Leases::<Runtime>::get(lease_id).map(|lease| lease.state),
+                Some(pallet_openinfra_lease::LeaseState::Completed)
             );
+            assert_eq!(
+                pallet_scheduling::TerminalLeaseBlocks::<Runtime>::get(lease_id),
+                Some(10)
+            );
+            System::set_block_number(20);
             SettleFixture {
                 lease_id,
                 provider,
@@ -3959,11 +3989,11 @@ mod tests {
     /// `complete_and_payout`.
     ///
     /// The expected points, from the fixture's inputs: resource units
-    /// 1_000 + 100 + 10 = 1_110; duration = terminal (20) - confirmed
-    /// (1) = 19 (one-shot: no clip); reputation = no stored score -> 0
+    /// 1_000 + 100 + 10 = 1_110; duration = terminal (10, the closing) - confirmed
+    /// (1) = 9 (one-shot: no clip); reputation = no stored score -> 0
     /// (the neutral 1.0x); availability = the default vector's 500 ->
-    /// 5_000 bps -> 50 percent. 1_110 * 19 * 1_000 * 50 / 100_000 =
-    /// 10_545.
+    /// 5_000 bps -> 50 percent. 1_110 * 9 * 1_000 * 50 / 100_000 =
+    /// 4_995.
     #[test]
     fn settle_provider_reward_settles_a_real_lease_for_the_provider_not_the_caller() {
         use frame_support::{assert_noop, assert_ok};
@@ -3986,7 +4016,7 @@ mod tests {
             );
             assert_eq!(
                 pallet_openinfra_rewards::RewardBalances::<Runtime>::get(&fixture.provider),
-                10_545
+                4_995
             );
             assert_eq!(
                 pallet_openinfra_rewards::RewardBalances::<Runtime>::get(&fixture.third_party),
@@ -3995,7 +4025,7 @@ mod tests {
             );
             assert_eq!(
                 pallet_openinfra_rewards::ProcessedLeases::<Runtime>::get(fixture.lease_id),
-                Some(10_545)
+                Some(4_995)
             );
             let found = System::events().into_iter().any(|record| {
                 matches!(
@@ -4003,7 +4033,7 @@ mod tests {
                     RuntimeEvent::Rewards(pallet_openinfra_rewards::Event::RewardSettled {
                         lease_id,
                         provider,
-                        points: 10_545,
+                        points: 4_995,
                     }) if lease_id == fixture.lease_id && provider == fixture.provider
                 )
             });
@@ -4042,7 +4072,7 @@ mod tests {
     ///    after the hook at each block.
     /// 2. Rewards settle with no operator. Past the dispute window, a
     ///    third party with no role in the lease calls
-    ///    `settle_provider_reward`. The points (10_545, the same
+    ///    `settle_provider_reward`. The points (4_995, the same
     ///    arithmetic as the sibling test) go to the provider, and the
     ///    second call is refused.
     ///
@@ -4103,7 +4133,7 @@ mod tests {
             );
             assert_eq!(
                 pallet_openinfra_rewards::RewardBalances::<Runtime>::get(&fixture.provider),
-                10_545
+                4_995
             );
             assert_noop!(
                 pallet_openinfra_rewards::Pallet::<Runtime>::settle_provider_reward(

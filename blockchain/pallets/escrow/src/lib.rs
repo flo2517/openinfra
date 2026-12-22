@@ -254,7 +254,10 @@ extern crate alloc;
 pub use pallet::*;
 
 use frame_support::{
-    traits::{BalanceStatus, ConstU32, Currency, EnsureOrigin, Get, ReservableCurrency, UnixTime},
+    traits::{
+        tokens::{fungible::hold::Mutate as MutateHold, Fortitude, Precision},
+        BalanceStatus, ConstU32, Currency, EnsureOrigin, Get, ReservableCurrency, UnixTime,
+    },
     weights::Weight,
     BoundedVec, Hashable,
 };
@@ -331,13 +334,18 @@ pub struct LeaseResources {
     pub storage_gb: u64,
 }
 
-/// What [`Pallet::fund_escrow`] needs to know about a lease: its two
-/// parties and, for a scheduled lease, its committed resources.
+/// What this pallet needs to know about a lease: its two parties, for a
+/// scheduled lease its committed resources, and where it stands in its term.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LeaseView<AccountId> {
     pub provider: AccountId,
     pub consumer: AccountId,
     pub resources: Option<LeaseResources>,
+    /// Whether the lease ever started (it is no longer `Created`).
+    pub started: bool,
+    /// Once the term is over, the block it ended at: the earlier of the end
+    /// block and of the block the lease became terminal. `None` while it runs.
+    pub over_since: Option<u64>,
 }
 
 /// Narrow, read-only view of a lease, so this pallet keeps no compile
@@ -345,6 +353,10 @@ pub struct LeaseView<AccountId> {
 /// knows no lease, so an unwired runtime can fund nothing.
 pub trait LeaseInspector<AccountId> {
     fn lease(lease_id: LeaseId) -> Option<LeaseView<AccountId>>;
+
+    /// The provider's closing statement was accepted: an `Active` lease is
+    /// complete. Does nothing for any other lease, and cannot fail.
+    fn complete_on_closing(_lease_id: LeaseId) {}
 }
 
 impl<AccountId> LeaseInspector<AccountId> for () {
@@ -536,7 +548,7 @@ pub mod pallet {
     use frame_support::pallet_prelude::*;
     use frame_system::pallet_prelude::*;
     use pallet_provider_registry::ProviderBondInspector;
-    use sp_runtime::traits::{Saturating, Zero};
+    use sp_runtime::traits::{SaturatedConversion, Saturating, Zero};
 
     pub type BalanceOf<T> =
         <<T as Config>::Currency as Currency<<T as frame_system::Config>::AccountId>>::Balance;
@@ -657,7 +669,30 @@ pub mod pallet {
         /// materially higher-friction, more visible second action.
         #[pallet::constant]
         type MaxFeeBasisPoints: Get<u16>;
+        /// The block time, to date in chain seconds the block a lease ended at.
+        #[pallet::constant]
+        type BlockTimeMillis: Get<u64>;
+        /// How long governance has to rule on a dispute before it lapses.
+        #[pallet::constant]
+        type DisputeLapse: Get<BlockNumberFor<Self>>;
+        /// Held from whoever opens a dispute, and lost if ruled against.
+        #[pallet::constant]
+        type DisputeDeposit: Get<BalanceOf<Self>>;
+        /// Holds the deposit. A hold with its own reason, never
+        /// `Currency::reserve` (ADR-046 §3).
+        type DepositHolds: MutateHold<
+            Self::AccountId,
+            Reason = Self::RuntimeHoldReason,
+            Balance = BalanceOf<Self>,
+        >;
+        type RuntimeHoldReason: From<HoldReason>;
         type WeightInfo: WeightInfo;
+    }
+
+    #[pallet::composite_enum]
+    pub enum HoldReason {
+        /// The deposit of an open escrow dispute.
+        DisputeDeposit,
     }
 
     /// Per-escrow, integer, `u64`-denominated rate card, agreed off-chain
@@ -808,6 +843,30 @@ pub mod pallet {
         /// disputable within `DisputeWindow`, exactly like `Completed`/
         /// `Refunded`.
         Degraded,
+    }
+
+    /// A dispute waiting for a ruling.
+    #[derive(
+        Clone, Decode, DecodeWithMemTracking, Encode, Eq, MaxEncodedLen, PartialEq, Debug, TypeInfo,
+    )]
+    pub struct OpenDispute<AccountId, Balance, BlockNumber> {
+        pub opener: AccountId,
+        pub since: BlockNumber,
+        /// The state the escrow returns to if the dispute lapses.
+        pub from: EscrowState,
+        /// Held on `opener`.
+        pub deposit: Balance,
+    }
+
+    /// The last dispute of an escrow that lapsed without a ruling.
+    #[derive(
+        Clone, Decode, DecodeWithMemTracking, Encode, Eq, MaxEncodedLen, PartialEq, Debug, TypeInfo,
+    )]
+    pub struct LapsedDispute<AccountId, BlockNumber> {
+        /// Has used up its right to dispute this escrow.
+        pub opener: AccountId,
+        /// Every deadline of the escrow starts again from here.
+        pub lapsed_at: BlockNumber,
     }
 
     #[derive(
@@ -1151,6 +1210,33 @@ pub mod pallet {
     #[pallet::storage]
     pub type EscrowPaused<T: Config> = StorageValue<_, bool, ValueQuery>;
 
+    /// The block the last emergency pause was lifted at. Every deadline that
+    /// was running then starts again from it, so that paused time counts for
+    /// none.
+    #[pallet::storage]
+    pub type ResumedAt<T: Config> = StorageValue<_, BlockNumberFor<T>, OptionQuery>;
+
+    /// The open dispute of each `Disputed` escrow. An escrow disputed before
+    /// this map existed has no entry: it never lapses and holds no deposit.
+    #[pallet::storage]
+    pub type Disputes<T: Config> = StorageMap<
+        _,
+        Blake2_128Concat,
+        LeaseId,
+        OpenDispute<T::AccountId, BalanceOf<T>, BlockNumberFor<T>>,
+        OptionQuery,
+    >;
+
+    /// The last lapsed dispute of each escrow that had one.
+    #[pallet::storage]
+    pub type LapsedDisputes<T: Config> = StorageMap<
+        _,
+        Blake2_128Concat,
+        LeaseId,
+        LapsedDispute<T::AccountId, BlockNumberFor<T>>,
+        OptionQuery,
+    >;
+
     /// Count of this account's escrows currently holding reserved funds as
     /// `payer` (state `Funded`, or `Disputed` reached directly from
     /// `Funded` -- i.e. an escrow whose `max_charge` is still actually
@@ -1401,6 +1487,23 @@ pub mod pallet {
             lease_id: LeaseId,
             paid_out: BalanceOf<T>,
         },
+        /// No ruling came in time: the escrow is back in the state it was
+        /// disputed from, and the usual rules finish it.
+        DisputeLapsed {
+            lease_id: LeaseId,
+            opened_by: T::AccountId,
+        },
+        DisputeDepositReturned {
+            lease_id: LeaseId,
+            who: T::AccountId,
+            amount: BalanceOf<T>,
+        },
+        /// The ruling went against the account that opened the dispute.
+        DisputeDepositBurned {
+            lease_id: LeaseId,
+            who: T::AccountId,
+            amount: BalanceOf<T>,
+        },
     }
 
     #[pallet::error]
@@ -1526,6 +1629,14 @@ pub mod pallet {
         NothingToRelease,
         /// Held charges wait for the dispute to be resolved.
         PayoutUnderDispute,
+        /// The lease never started: nothing can be charged.
+        LeaseNotStarted,
+        /// The lease's term is over: only a final statement is accepted.
+        LeaseOver,
+        /// A started lease is refunded only once its term is over.
+        LeaseStillRunning,
+        /// The time to rule on this dispute has passed.
+        DisputeLapsed,
     }
 
     #[pallet::call]
@@ -1645,17 +1756,20 @@ pub mod pallet {
             ensure!(evidence.final_statement, Error::<T>::StatementNotFinal);
 
             let mut escrow = Escrows::<T>::get(lease_id).ok_or(Error::<T>::EscrowNotFound)?;
+            Self::lapse_if_due(lease_id, &mut escrow)?;
             ensure!(
                 escrow.state == EscrowState::Funded,
                 Error::<T>::EscrowNotFunded
             );
+            let lease = T::LeaseInspector::lease(lease_id).ok_or(Error::<T>::LeaseDoesNotExist)?;
+            ensure!(lease.started, Error::<T>::LeaseNotStarted);
 
             // Shared with `stream_settle`: schema check, signature
             // verification, sequence-replay and period-bound/overlap
             // checks, and the charge for what the totals add -- see
             // `verify_and_charge`'s own doc comment.
             let (requested_amount, settled) =
-                Self::verify_and_charge(lease_id, &escrow, &evidence)?;
+                Self::verify_and_charge(lease_id, &escrow, &evidence, lease.over_since)?;
             let remaining_cap = escrow.max_charge.saturating_sub(escrow.cumulative_charged);
             // Capped like `stream_settle`: one closing statement charges
             // what the partial ones it covers would have.
@@ -1664,7 +1778,7 @@ pub mod pallet {
             // Refuse a settlement that could not be paid out later (no
             // treasury configured) now, while nothing has changed.
             Self::split_fee(charged_amount)?;
-            Self::release_matured(lease_id, &escrow)?;
+            Self::try_release_matured(lease_id, &escrow);
             Self::hold_charge(lease_id, charged_amount);
             SettledUsage::<T>::insert(lease_id, settled);
 
@@ -1705,6 +1819,8 @@ pub mod pallet {
                 Self::decrement_payer_open_count(&escrow.payer);
             }
             Escrows::<T>::insert(lease_id, escrow);
+            // Only an accepted closing ends the lease.
+            T::LeaseInspector::complete_on_closing(lease_id);
 
             Self::deposit_event(Event::EscrowSettled {
                 lease_id,
@@ -1735,22 +1851,28 @@ pub mod pallet {
             ensure!(!EscrowPaused::<T>::get(), Error::<T>::Paused);
             let mut escrow = Escrows::<T>::get(lease_id).ok_or(Error::<T>::EscrowNotFound)?;
             ensure!(who == escrow.payer, Error::<T>::NotPayer);
+            Self::lapse_if_due(lease_id, &mut escrow)?;
             ensure!(
                 escrow.state == EscrowState::Funded,
                 Error::<T>::EscrowNotFunded
             );
             let now = frame_system::Pallet::<T>::block_number();
-            // Streaming (issue #51): the liveness anchor is the last
-            // accepted `stream_settle` call, not `funded_at`, whenever
-            // streaming has actually happened -- an actively-streamed
-            // escrow keeps resetting its own refund-eligibility clock, so a
-            // payer cannot self-refund out from under a provider who is
-            // verifiably still delivering service. Falls back to
-            // `funded_at` when `last_streamed_at` is `None`, i.e. identical
-            // to the pre-streaming behavior for an escrow that never
-            // streamed.
-            let liveness_anchor = escrow.last_streamed_at.unwrap_or(escrow.funded_at);
-            let unlock_at = liveness_anchor.saturating_add(T::RefundWindow::get());
+            // A started lease is refunded only once its term is over, one
+            // window after its end alone (ADR-029 Amendment 2): no statement
+            // moves that date. A lease that never started, or is unknown,
+            // keeps the window from funding or from the last streamed charge.
+            let anchor = match T::LeaseInspector::lease(lease_id) {
+                Some(lease) if lease.started => {
+                    let over: BlockNumberFor<T> = lease
+                        .over_since
+                        .ok_or(Error::<T>::LeaseStillRunning)?
+                        .saturated_into();
+                    over.max(escrow.funded_at)
+                }
+                _ => escrow.last_streamed_at.unwrap_or(escrow.funded_at),
+            };
+            let unlock_at =
+                Self::counted_from(lease_id, anchor).saturating_add(T::RefundWindow::get());
             ensure!(now >= unlock_at, Error::<T>::RefundWindowNotElapsed);
 
             // Streaming: only the unstreamed remainder is still genuinely
@@ -1809,9 +1931,18 @@ pub mod pallet {
                 who == escrow.payer || who == escrow.provider,
                 Error::<T>::NotPartyToEscrow
             );
+            Self::lapse_if_due(lease_id, &mut escrow)?;
+            // A lapsed dispute used up only its opener's right.
+            let lapsed_own =
+                LapsedDisputes::<T>::get(lease_id).is_some_and(|lapsed| lapsed.opener == who);
 
             match escrow.state {
-                EscrowState::Funded => {}
+                EscrowState::Funded => {
+                    ensure!(
+                        !escrow.disputed_once && !lapsed_own,
+                        Error::<T>::EscrowAlreadyDisputedOnce
+                    );
+                }
                 EscrowState::Completed | EscrowState::Refunded | EscrowState::Degraded => {
                     // Root-cause fix for the dispute re-arming finding: a
                     // second dispute of an escrow that already used its one
@@ -1824,10 +1955,14 @@ pub mod pallet {
                     // terminal, and disputing "the cap-cutoff was unfair"
                     // deserves the same one-shot post-settlement window as
                     // any other settled outcome.
-                    ensure!(!escrow.disputed_once, Error::<T>::EscrowAlreadyDisputedOnce);
+                    ensure!(
+                        !escrow.disputed_once && !lapsed_own,
+                        Error::<T>::EscrowAlreadyDisputedOnce
+                    );
                     let settled_at = escrow.settled_at.unwrap_or(escrow.funded_at);
                     let now = frame_system::Pallet::<T>::block_number();
-                    let deadline = settled_at.saturating_add(T::DisputeWindow::get());
+                    let deadline = Self::counted_from(lease_id, settled_at)
+                        .saturating_add(T::DisputeWindow::get());
                     ensure!(now <= deadline, Error::<T>::DisputeWindowElapsed);
                 }
                 EscrowState::Disputed => return Err(Error::<T>::AlreadyDisputed.into()),
@@ -1836,9 +1971,20 @@ pub mod pallet {
             // What is past its release date is no longer contested: pay it
             // out before freezing the rest. Best effort, so that an escrow
             // whose payment fails can still be brought to governance.
-            let _ = frame_support::storage::with_storage_layer(|| {
-                Self::release_matured(lease_id, &escrow)
-            });
+            Self::try_release_matured(lease_id, &escrow);
+
+            let deposit = T::DisputeDeposit::get();
+            T::DepositHolds::hold(&HoldReason::DisputeDeposit.into(), &who, deposit)
+                .map_err(|_| Error::<T>::InsufficientFreeBalance)?;
+            Disputes::<T>::insert(
+                lease_id,
+                OpenDispute {
+                    opener: who.clone(),
+                    since: frame_system::Pallet::<T>::block_number(),
+                    from: escrow.state,
+                    deposit,
+                },
+            );
 
             escrow.state = EscrowState::Disputed;
             escrow.disputed_once = true;
@@ -1868,6 +2014,32 @@ pub mod pallet {
                 escrow.state == EscrowState::Disputed,
                 Error::<T>::NotDisputed
             );
+            // Before any balance is read: the deposit leaves the opener's
+            // held funds here.
+            if let Some(dispute) = Disputes::<T>::take(lease_id) {
+                ensure!(
+                    frame_system::Pallet::<T>::block_number() < Self::lapses_at(&dispute),
+                    Error::<T>::DisputeLapsed
+                );
+                // Returned when the ruling gives the opener more than the
+                // signed statements alone would.
+                let measured = escrow.cumulative_charged;
+                let upheld = match &outcome {
+                    DisputeOutcome::RefundPayer => dispute.opener == escrow.payer,
+                    DisputeOutcome::PayProvider(amount) => {
+                        if dispute.opener == escrow.provider {
+                            *amount > measured
+                        } else {
+                            *amount < measured
+                        }
+                    }
+                };
+                if upheld {
+                    Self::return_deposit(lease_id, &dispute)?;
+                } else {
+                    Self::burn_deposit(lease_id, &dispute)?;
+                }
+            }
             let max_charge = escrow.max_charge;
             let held = Self::held_amount(lease_id);
             // What has already reached the provider (or the fee treasury).
@@ -1999,6 +2171,9 @@ pub mod pallet {
         #[pallet::weight(T::WeightInfo::set_paused())]
         pub fn set_paused(origin: OriginFor<T>, paused: bool) -> DispatchResult {
             T::PauseOrigin::ensure_origin(origin)?;
+            if !paused && EscrowPaused::<T>::get() {
+                ResumedAt::<T>::put(frame_system::Pallet::<T>::block_number());
+            }
             EscrowPaused::<T>::put(paused);
             Self::deposit_event(Event::EscrowPausedSet { paused });
             Ok(())
@@ -2066,12 +2241,17 @@ pub mod pallet {
             ensure!(!evidence.final_statement, Error::<T>::StatementIsFinal);
 
             let mut escrow = Escrows::<T>::get(lease_id).ok_or(Error::<T>::EscrowNotFound)?;
+            Self::lapse_if_due(lease_id, &mut escrow)?;
             ensure!(
                 escrow.state == EscrowState::Funded,
                 Error::<T>::EscrowNotFunded
             );
+            let lease = T::LeaseInspector::lease(lease_id).ok_or(Error::<T>::LeaseDoesNotExist)?;
+            ensure!(lease.started, Error::<T>::LeaseNotStarted);
+            ensure!(lease.over_since.is_none(), Error::<T>::LeaseOver);
 
-            let (period_charge, settled) = Self::verify_and_charge(lease_id, &escrow, &evidence)?;
+            let (period_charge, settled) =
+                Self::verify_and_charge(lease_id, &escrow, &evidence, None)?;
             let remaining_cap = escrow.max_charge.saturating_sub(escrow.cumulative_charged);
 
             // Explicit degradation (module doc comment): cap the payout at
@@ -2088,7 +2268,7 @@ pub mod pallet {
             };
 
             Self::split_fee(this_charge)?;
-            Self::release_matured(lease_id, &escrow)?;
+            Self::try_release_matured(lease_id, &escrow);
             Self::hold_charge(lease_id, this_charge);
             SettledUsage::<T>::insert(lease_id, settled);
 
@@ -2232,7 +2412,8 @@ pub mod pallet {
         pub fn release_payout(origin: OriginFor<T>, lease_id: LeaseId) -> DispatchResult {
             let _submitter = ensure_signed(origin)?;
             ensure!(!EscrowPaused::<T>::get(), Error::<T>::Paused);
-            let escrow = Escrows::<T>::get(lease_id).ok_or(Error::<T>::EscrowNotFound)?;
+            let mut escrow = Escrows::<T>::get(lease_id).ok_or(Error::<T>::EscrowNotFound)?;
+            Self::lapse_if_due(lease_id, &mut escrow)?;
             ensure!(
                 escrow.state != EscrowState::Disputed,
                 Error::<T>::PayoutUnderDispute
@@ -2336,6 +2517,7 @@ pub mod pallet {
             lease_id: LeaseId,
             escrow: &EscrowRecord<T>,
             evidence: &MeteringSummary,
+            over_since: Option<u64>,
         ) -> Result<(BalanceOf<T>, UsageTotals), DispatchError> {
             ensure!(
                 evidence.metering_schema_version == escrow.metering_schema_version,
@@ -2386,12 +2568,11 @@ pub mod pallet {
             ensure!(totals.covers(&settled), Error::<T>::TotalBelowSettled);
 
             // The limits cover all the time since funding, so a statement
-            // that catches up on skipped ones is bounded like them.
+            // that catches up on skipped ones is bounded like them. No usage
+            // counts after the lease's end.
             let mut billable = totals;
             if let Some(terms) = EscrowTerms::<T>::get(lease_id) {
-                let elapsed = T::UnixTime::now()
-                    .as_secs()
-                    .saturating_sub(terms.funded_at_secs);
+                let elapsed = Self::billable_until(over_since).saturating_sub(terms.funded_at_secs);
                 billable.bound(&terms.limits, elapsed);
             }
             // The bound only grows with time; `max` keeps the stored totals
@@ -2402,6 +2583,125 @@ pub mod pallet {
                 Self::compute_charge(&escrow.price, &billed.since(&settled))?,
                 billed,
             ))
+        }
+
+        /// Chain seconds up to which usage counts: now, or the end of a term
+        /// that is over, dated back from now at one block time a block.
+        /// Blocks that were never produced make this later than the true end,
+        /// never earlier, so honest usage is not cut.
+        fn billable_until(over_since: Option<u64>) -> u64 {
+            let now_secs = T::UnixTime::now().as_secs();
+            let Some(over) = over_since else {
+                return now_secs;
+            };
+            let now: u64 = frame_system::Pallet::<T>::block_number().saturated_into();
+            let since_end = now
+                .saturating_sub(over)
+                .saturating_mul(T::BlockTimeMillis::get())
+                / 1_000;
+            now_secs.saturating_sub(since_end)
+        }
+
+        /// The block an escrow's deadlines last started again at: the end of
+        /// a pause or of a lapsed dispute.
+        fn reopened_at(lease_id: LeaseId) -> Option<BlockNumberFor<T>> {
+            ResumedAt::<T>::get()
+                .max(LapsedDisputes::<T>::get(lease_id).map(|lapsed| lapsed.lapsed_at))
+        }
+
+        /// Where a deadline counted from `anchor` starts, so that paused and
+        /// disputed time counts for none.
+        fn counted_from(lease_id: LeaseId, anchor: BlockNumberFor<T>) -> BlockNumberFor<T> {
+            Self::reopened_at(lease_id).map_or(anchor, |at| anchor.max(at))
+        }
+
+        /// The block an open dispute lapses at without a ruling.
+        fn lapses_at(
+            dispute: &OpenDispute<T::AccountId, BalanceOf<T>, BlockNumberFor<T>>,
+        ) -> BlockNumberFor<T> {
+            ResumedAt::<T>::get()
+                .map_or(dispute.since, |at| dispute.since.max(at))
+                .saturating_add(T::DisputeLapse::get())
+        }
+
+        /// Apply the lapse of a dispute nobody ruled on in time. There is no
+        /// block hook: the next call that needs the escrow does it, and a
+        /// call that then fails leaves it to the one after.
+        fn lapse_if_due(lease_id: LeaseId, escrow: &mut EscrowRecord<T>) -> DispatchResult {
+            if escrow.state != EscrowState::Disputed {
+                return Ok(());
+            }
+            let Some(dispute) = Disputes::<T>::get(lease_id) else {
+                return Ok(());
+            };
+            let lapsed_at = Self::lapses_at(&dispute);
+            if frame_system::Pallet::<T>::block_number() < lapsed_at {
+                return Ok(());
+            }
+            Self::return_deposit(lease_id, &dispute)?;
+            Disputes::<T>::remove(lease_id);
+            // The second party to see its dispute lapse was the last one.
+            escrow.disputed_once = LapsedDisputes::<T>::contains_key(lease_id);
+            escrow.state = dispute.from;
+            LapsedDisputes::<T>::insert(
+                lease_id,
+                LapsedDispute {
+                    opener: dispute.opener.clone(),
+                    lapsed_at,
+                },
+            );
+            Escrows::<T>::insert(lease_id, escrow.clone());
+            Self::deposit_event(Event::DisputeLapsed {
+                lease_id,
+                opened_by: dispute.opener,
+            });
+            Ok(())
+        }
+
+        fn return_deposit(
+            lease_id: LeaseId,
+            dispute: &OpenDispute<T::AccountId, BalanceOf<T>, BlockNumberFor<T>>,
+        ) -> DispatchResult {
+            let amount = T::DepositHolds::release(
+                &HoldReason::DisputeDeposit.into(),
+                &dispute.opener,
+                dispute.deposit,
+                Precision::BestEffort,
+            )?;
+            Self::deposit_event(Event::DisputeDepositReturned {
+                lease_id,
+                who: dispute.opener.clone(),
+                amount,
+            });
+            Ok(())
+        }
+
+        fn burn_deposit(
+            lease_id: LeaseId,
+            dispute: &OpenDispute<T::AccountId, BalanceOf<T>, BlockNumberFor<T>>,
+        ) -> DispatchResult {
+            let amount = T::DepositHolds::burn_held(
+                &HoldReason::DisputeDeposit.into(),
+                &dispute.opener,
+                dispute.deposit,
+                Precision::BestEffort,
+                Fortitude::Force,
+            )?;
+            Self::deposit_event(Event::DisputeDepositBurned {
+                lease_id,
+                who: dispute.opener.clone(),
+                amount,
+            });
+            Ok(())
+        }
+
+        /// Pay what is due, if it can be paid. A payment that fails (an
+        /// account that does not exist) is undone and tried again later: it
+        /// refuses neither a new statement nor a dispute.
+        fn try_release_matured(lease_id: LeaseId, escrow: &EscrowRecord<T>) {
+            let _ = frame_support::storage::with_storage_layer(|| {
+                Self::release_matured(lease_id, escrow)
+            });
         }
 
         /// The sum of an escrow's held charges.
@@ -2456,12 +2756,15 @@ pub mod pallet {
                 return Ok(Zero::zero());
             };
             let now = frame_system::Pallet::<T>::block_number();
-            if now <= hold.older.release_at {
+            // A pause or a lapsed dispute gives a full window again.
+            let not_before = Self::reopened_at(lease_id)
+                .map_or_else(Zero::zero, |at| at.saturating_add(T::DisputeWindow::get()));
+            if now <= hold.older.release_at.max(not_before) {
                 return Ok(Zero::zero());
             }
             let mut due = hold.older.amount;
             let kept = match hold.newer {
-                Some(newer) if now > newer.release_at => {
+                Some(newer) if now > newer.release_at.max(not_before) => {
                     due = due.saturating_add(newer.amount);
                     None
                 }

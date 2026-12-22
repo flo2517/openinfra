@@ -28,6 +28,7 @@ impl frame_system::Config for Test {
 
 #[derive_impl(pallet_balances::config_preludes::TestDefaultConfig)]
 impl pallet_balances::Config for Test {
+    type RuntimeHoldReason = RuntimeHoldReason;
     type ExistentialDeposit = ConstU64<1>;
     type AccountStore = System;
 }
@@ -181,14 +182,23 @@ impl crate::LeaseInspector<u64> for TestLeaseInspector {
                     provider: PROVIDER,
                     consumer: PAYER,
                     resources: None,
+                    started: true,
+                    over_since: None,
                 }),
         )
+    }
+
+    fn complete_on_closing(lease_id: LeaseId) {
+        CLOSINGS.with(|cell| cell.borrow_mut().push(lease_id));
     }
 }
 
 thread_local! {
+    static CLOSINGS: std::cell::RefCell<std::vec::Vec<LeaseId>> =
+        const { std::cell::RefCell::new(std::vec::Vec::new()) };
     static LEASES: std::cell::RefCell<std::collections::BTreeMap<LeaseId, LeaseView<u64>>> =
         const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    static DEPOSIT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FIXED_NOW: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static RUNNING_NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -213,6 +223,23 @@ impl frame_support::traits::UnixTime for TestTime {
 
 fn set_now(secs: u64) {
     FIXED_NOW.set(Some(secs));
+}
+
+/// The deposit is nothing unless a test is about it, so that the balances of
+/// every other test stay those of the escrow alone.
+pub struct TestDisputeDeposit;
+impl frame_support::traits::Get<u64> for TestDisputeDeposit {
+    fn get() -> u64 {
+        DEPOSIT.get()
+    }
+}
+
+/// The lease's term ends now.
+fn end_lease(lease_id: LeaseId) {
+    let mut view =
+        <TestLeaseInspector as crate::LeaseInspector<u64>>::lease(lease_id).expect("a lease");
+    view.over_since = Some(System::block_number());
+    set_lease(lease_id, view);
 }
 
 fn set_lease_exists(value: bool) {
@@ -257,8 +284,10 @@ fn penalties() -> Vec<(u64, u16)> {
 fn reset_fixtures() {
     set_lease_exists(true);
     LEASES.with(|leases| leases.borrow_mut().clear());
+    CLOSINGS.with(|cell| cell.borrow_mut().clear());
     FIXED_NOW.set(None);
     RUNNING_NOW.set(0);
+    DEPOSIT.set(0);
     PENALTIES.with(|cell| cell.borrow_mut().clear());
     REGISTERED_VALIDATORS.with(|set| set.borrow_mut().clear());
     BONDED_PROVIDERS.with(|set| set.borrow_mut().clear());
@@ -268,6 +297,7 @@ fn reset_fixtures() {
 parameter_types! {
     pub const RefundWindow: u64 = 10;
     pub const DisputeWindow: u64 = 10;
+    pub const DisputeLapse: u64 = 100;
     // Unix seconds since #234 (the evidence period is the Agent's signed
     // Unix-second window). 3600 mirrors agent-api's
     // MAX_METERING_PERIOD_SECONDS -- the producing side's own bound -- so
@@ -297,6 +327,11 @@ impl crate::Config for Test {
     type MinEscrowAmount = MinEscrowAmount;
     type ReliabilityPenaltyBps = ReliabilityPenaltyBps;
     type MaxFeeBasisPoints = MaxFeeBasisPoints;
+    type BlockTimeMillis = frame_support::traits::ConstU64<3_000>;
+    type DisputeLapse = DisputeLapse;
+    type DisputeDeposit = TestDisputeDeposit;
+    type DepositHolds = Balances;
+    type RuntimeHoldReason = RuntimeHoldReason;
     type WeightInfo = ();
 }
 
@@ -466,6 +501,8 @@ fn fund_escrow_rejects_insufficient_free_balance() {
                 provider: PROVIDER,
                 consumer: UNFUNDED,
                 resources: None,
+                started: true,
+                over_since: None,
             },
         );
         assert_noop!(
@@ -773,6 +810,8 @@ fn complete_and_payout_rejects_unregistered_provider() {
                 provider: OTHER,
                 consumer: PAYER,
                 resources: None,
+                started: true,
+                over_since: None,
             },
         );
         // Fund an escrow naming a provider ProviderKeyLookup has no key for.
@@ -890,6 +929,7 @@ fn complete_and_payout_blocked_while_disputed() {
 fn refund_escrow_rejects_before_window_elapses() {
     new_test_ext().execute_with(|| {
         assert_ok!(fund(200));
+        end_lease(LEASE);
         assert_noop!(
             Escrow::refund_escrow(RuntimeOrigin::signed(PAYER), LEASE),
             crate::Error::<Test>::RefundWindowNotElapsed
@@ -901,6 +941,7 @@ fn refund_escrow_rejects_before_window_elapses() {
 fn refund_escrow_succeeds_after_window_elapses() {
     new_test_ext().execute_with(|| {
         assert_ok!(fund(200));
+        end_lease(LEASE);
         System::set_block_number(1 + RefundWindow::get());
         assert_ok!(Escrow::refund_escrow(RuntimeOrigin::signed(PAYER), LEASE));
         assert_eq!(Balances::reserved_balance(PAYER), 0);
@@ -1517,6 +1558,7 @@ fn complete_and_payout_decrements_payer_open_escrow_count() {
 fn refund_escrow_decrements_payer_open_escrow_count() {
     new_test_ext().execute_with(|| {
         assert_ok!(fund(200));
+        end_lease(LEASE);
         System::set_block_number(1 + RefundWindow::get());
         assert_ok!(Escrow::refund_escrow(RuntimeOrigin::signed(PAYER), LEASE));
         assert_eq!(crate::PayerOpenEscrowCount::<Test>::get(PAYER), 0);
@@ -1620,6 +1662,7 @@ fn reserve_contamination_strands_escrow_until_writeoff() {
             Escrow::complete_and_payout(RuntimeOrigin::signed(OTHER), LEASE, normal_evidence()),
             crate::Error::<Test>::ReserveAccountingInconsistent
         );
+        end_lease(LEASE);
         System::set_block_number(1 + RefundWindow::get());
         assert_noop!(
             Escrow::refund_escrow(RuntimeOrigin::signed(PAYER), LEASE),
@@ -1870,6 +1913,7 @@ fn dispute_of_normally_refunded_escrow_does_not_drain_unrelated_escrow() {
     new_test_ext().execute_with(|| {
         // Escrow A (LEASE) self-refunds normally.
         assert_ok!(fund(200));
+        end_lease(LEASE);
         System::set_block_number(1 + RefundWindow::get());
         assert_ok!(Escrow::refund_escrow(RuntimeOrigin::signed(PAYER), LEASE));
         assert_eq!(Balances::reserved_balance(PAYER), 0);
@@ -2211,6 +2255,7 @@ fn refund_escrow_never_touches_the_fee_path() {
             TREASURY
         ));
         assert_ok!(fund(20_000));
+        end_lease(LEASE);
         System::set_block_number(1 + RefundWindow::get());
         assert_ok!(Escrow::refund_escrow(RuntimeOrigin::signed(PAYER), LEASE));
         assert_eq!(Balances::free_balance(PAYER), 1_000_000);
@@ -2756,6 +2801,8 @@ fn stream_settle_rejects_unregistered_provider() {
                 provider: OTHER,
                 consumer: PAYER,
                 resources: None,
+                started: true,
+                over_since: None,
             },
         );
         assert_ok!(Escrow::fund_escrow(
@@ -2863,6 +2910,7 @@ fn a_dispute_after_everything_was_paid_says_that_it_moved_nothing() {
             stream_evidence(LEASE, 1, 0, 10, 10) // charge = 20
         ));
         release(LEASE);
+        end_lease(LEASE);
         System::set_block_number(System::block_number() + RefundWindow::get() + 1);
         assert_ok!(Escrow::refund_escrow(RuntimeOrigin::signed(PAYER), LEASE));
         assert_ok!(Escrow::dispute_escrow(
@@ -3104,6 +3152,7 @@ fn refund_escrow_after_streaming_refunds_only_the_unstreamed_remainder() {
             LEASE,
             stream_evidence(LEASE, 1, 0, 10, 10) // charge 20
         ));
+        end_lease(LEASE);
         System::set_block_number(1 + RefundWindow::get());
         assert_ok!(Escrow::refund_escrow(RuntimeOrigin::signed(PAYER), LEASE));
         // The charge already made stays reserved for the provider.
@@ -3128,6 +3177,7 @@ fn refund_escrow_emits_amount_equal_to_the_unstreamed_remainder() {
             LEASE,
             stream_evidence(LEASE, 1, 0, 10, 10)
         ));
+        end_lease(LEASE);
         System::set_block_number(1 + RefundWindow::get());
         assert_ok!(Escrow::refund_escrow(RuntimeOrigin::signed(PAYER), LEASE));
         let found = System::events().into_iter().any(|record| {
@@ -3148,31 +3198,37 @@ fn refund_escrow_emits_amount_equal_to_the_unstreamed_remainder() {
 }
 
 #[test]
-fn refund_escrow_liveness_window_resets_on_each_stream_settle() {
-    // Demonstrates the fix described in the module doc comment: without
-    // it, a payer could self-refund out from under a provider who is
-    // actively, verifiably still streaming, simply because `RefundWindow`
-    // had elapsed since the *original* funding block.
+fn a_running_lease_is_never_refunded_and_nothing_partial_is_taken_once_over() {
     new_test_ext().execute_with(|| {
         assert_ok!(fund(1_000));
-        // Stream shortly before the window (anchored at funded_at = 1)
-        // would have elapsed under the old, pre-streaming behavior.
         System::set_block_number(5);
         assert_ok!(Escrow::stream_settle(
             RuntimeOrigin::signed(OTHER),
             LEASE,
             stream_evidence(LEASE, 1, 0, 10, 1)
         ));
-        // Old anchor (funded_at = 1) would allow refund at block 1 +
-        // RefundWindow = 11. The new anchor (last_streamed_at = 5) must
-        // still block it here.
-        System::set_block_number(1 + RefundWindow::get());
+        // However long the provider stays silent.
+        System::set_block_number(5 + 100 * RefundWindow::get());
+        assert_noop!(
+            Escrow::refund_escrow(RuntimeOrigin::signed(PAYER), LEASE),
+            crate::Error::<Test>::LeaseStillRunning
+        );
+        end_lease(LEASE);
+        let over = System::block_number();
+        assert_noop!(
+            Escrow::stream_settle(
+                RuntimeOrigin::signed(OTHER),
+                LEASE,
+                stream_evidence(LEASE, 2, 10, 20, 2)
+            ),
+            crate::Error::<Test>::LeaseOver
+        );
+        System::set_block_number(over + RefundWindow::get() - 1);
         assert_noop!(
             Escrow::refund_escrow(RuntimeOrigin::signed(PAYER), LEASE),
             crate::Error::<Test>::RefundWindowNotElapsed
         );
-        // Once RefundWindow has elapsed since the *last* stream, it opens.
-        System::set_block_number(5 + RefundWindow::get());
+        System::set_block_number(over + RefundWindow::get());
         assert_ok!(Escrow::refund_escrow(RuntimeOrigin::signed(PAYER), LEASE));
     });
 }
@@ -3476,6 +3532,7 @@ fn invariant_streaming_conserves_total_balance_across_scenarios() {
                 LEASE,
                 stream_evidence(LEASE, 1, 0, 10, 10)
             ));
+            end_lease(LEASE);
             System::set_block_number(1 + RefundWindow::get());
             assert_ok!(Escrow::refund_escrow(RuntimeOrigin::signed(PAYER), LEASE));
         },
@@ -4570,6 +4627,7 @@ fn refund_escrow_does_not_move_last_period_end_block() {
             stream_evidence(LEASE, 1, 0, 10, 10) // charge 20
         ));
         // RefundWindow (10 blocks) since last_streamed_at (3).
+        end_lease(LEASE);
         System::set_block_number(13);
         assert_ok!(Escrow::refund_escrow(RuntimeOrigin::signed(PAYER), LEASE));
         let escrow = Escrow::escrows(LEASE).unwrap();
@@ -4669,6 +4727,8 @@ fn fund_escrow_takes_a_scheduled_leases_own_resources() {
                     ram_mb: 10,
                     storage_gb: 2,
                 }),
+                started: true,
+                over_since: None,
             },
         );
         for wrong in [
@@ -5158,6 +5218,7 @@ fn a_refund_leaves_held_charges_for_the_provider() {
     new_test_ext().execute_with(|| {
         assert_ok!(fund(1_000));
         assert_ok!(stream(stream_evidence(LEASE, 1, 0, 10, 10)));
+        end_lease(LEASE);
         System::set_block_number(1 + RefundWindow::get());
         assert_ok!(Escrow::refund_escrow(RuntimeOrigin::signed(PAYER), LEASE));
         assert_eq!(Balances::reserved_balance(PAYER), 20);
@@ -5225,4 +5286,295 @@ fn genesis_refuses_a_written_fee_with_no_treasury() {
 #[should_panic(expected = "the fee is above MaxFeeBasisPoints")]
 fn genesis_refuses_a_fee_above_the_cap() {
     genesis(Some(9), Some(2_001));
+}
+
+// ---------------------------------------------------------------------
+// ADR-029 Amendment 2: the lease's end, lapsing disputes, deposits
+// ---------------------------------------------------------------------
+
+fn final_evidence(sequence: u64, cpu: u64) -> MeteringSummary {
+    signed_evidence(
+        &provider_pair(),
+        LEASE,
+        sequence,
+        0,
+        10,
+        cpu,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+    )
+}
+
+fn stream_cpu(sequence: u64, cpu: u64) -> sp_runtime::DispatchResult {
+    Escrow::stream_settle(
+        RuntimeOrigin::signed(OTHER),
+        LEASE,
+        stream_evidence(LEASE, sequence, (sequence - 1) * 10, sequence * 10, cpu),
+    )
+}
+
+fn dispute(who: u64) -> sp_runtime::DispatchResult {
+    Escrow::dispute_escrow(RuntimeOrigin::signed(who), LEASE, [7; 32])
+}
+
+fn refund() -> sp_runtime::DispatchResult {
+    Escrow::refund_escrow(RuntimeOrigin::signed(PAYER), LEASE)
+}
+
+fn release_payout() -> sp_runtime::DispatchResult {
+    Escrow::release_payout(RuntimeOrigin::signed(OTHER), LEASE)
+}
+
+fn resolve(outcome: DisputeOutcome<u64>) -> sp_runtime::DispatchResult {
+    Escrow::resolve_dispute(RuntimeOrigin::root(), LEASE, outcome)
+}
+
+fn escrow_state() -> EscrowState {
+    crate::Escrows::<Test>::get(LEASE).expect("escrow").state
+}
+
+#[test]
+fn nothing_is_charged_on_a_lease_that_never_started() {
+    new_test_ext().execute_with(|| {
+        set_lease(
+            LEASE,
+            LeaseView {
+                provider: PROVIDER,
+                consumer: PAYER,
+                resources: None,
+                started: false,
+                over_since: None,
+            },
+        );
+        assert_ok!(fund(1_000));
+        assert_noop!(stream_cpu(1, 10), crate::Error::<Test>::LeaseNotStarted);
+        assert_noop!(
+            Escrow::complete_and_payout(RuntimeOrigin::signed(OTHER), LEASE, final_evidence(1, 10)),
+            crate::Error::<Test>::LeaseNotStarted
+        );
+        // Its refund keeps the window from funding.
+        System::set_block_number(1 + RefundWindow::get());
+        assert_ok!(refund());
+    });
+}
+
+#[test]
+fn only_an_accepted_closing_completes_the_lease() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        assert_ok!(stream_cpu(1, 10));
+        assert!(CLOSINGS.with(|cell| cell.borrow().is_empty()));
+        assert_ok!(Escrow::complete_and_payout(
+            RuntimeOrigin::signed(OTHER),
+            LEASE,
+            signed_evidence(&provider_pair(), LEASE, 2, 10, 20, 15, 0, 0, 0, 0, 0, 1)
+        ));
+        assert_eq!(CLOSINGS.with(|cell| cell.borrow().clone()), vec![LEASE]);
+    });
+}
+
+#[test]
+fn no_usage_counts_after_the_leases_end() {
+    new_test_ext().execute_with(|| {
+        set_now(1_000);
+        assert_ok!(Escrow::fund_escrow(
+            RuntimeOrigin::signed(PAYER),
+            LEASE,
+            PROVIDER,
+            10_000,
+            price(),
+            1,
+            UsageLimits {
+                cpu_millicores: 1_000,
+                ..unlimited()
+            },
+        ));
+        System::set_block_number(101);
+        end_lease(LEASE);
+        // 100 blocks of 3 s after the end, 600 s after funding.
+        System::set_block_number(201);
+        set_now(1_600);
+        assert_ok!(Escrow::complete_and_payout(
+            RuntimeOrigin::signed(OTHER),
+            LEASE,
+            final_evidence(1, 1_000_000)
+        ));
+        let escrow = crate::Escrows::<Test>::get(LEASE).expect("escrow");
+        assert_eq!(escrow.cumulative_charged, 300 * 2);
+    });
+}
+
+#[test]
+fn a_payment_that_fails_refuses_no_new_statement() {
+    new_test_ext().execute_with(|| {
+        // The fee goes to an account that does not exist: a fee under the
+        // existential deposit cannot create it.
+        assert_ok!(Escrow::set_treasury_account(RuntimeOrigin::root(), 999));
+        <Balances as Currency<u64>>::make_free_balance_be(&999, 0);
+        assert_ok!(Escrow::set_fee_basis_points(RuntimeOrigin::root(), 0));
+        assert_ok!(fund(20_000));
+        assert_ok!(stream_cpu(1, 100));
+        // The payout itself fails from here on: the provider's account is gone.
+        <Balances as Currency<u64>>::make_free_balance_be(&PROVIDER, 0);
+        pass_dispute_window();
+        assert_noop!(
+            release_payout(),
+            crate::Error::<Test>::ReserveAccountingInconsistent
+        );
+        assert_ok!(stream_cpu(2, 200));
+        let hold = crate::PayoutHolds::<Test>::get(LEASE).expect("held");
+        assert_eq!(
+            hold.older.amount + hold.newer.map_or(0, |tranche| tranche.amount),
+            400
+        );
+    });
+}
+
+#[test]
+fn a_dispute_nobody_rules_on_lapses_and_every_deadline_starts_again() {
+    new_test_ext().execute_with(|| {
+        DEPOSIT.set(10);
+        assert_ok!(fund(1_000));
+        assert_ok!(stream_cpu(1, 10));
+        System::set_block_number(5);
+        end_lease(LEASE);
+        assert_ok!(dispute(PAYER));
+        assert_eq!(Balances::free_balance(PAYER), 1_000_000 - 1_000 - 10);
+        assert_noop!(dispute(PROVIDER), crate::Error::<Test>::AlreadyDisputed);
+
+        System::set_block_number(104);
+        assert_noop!(refund(), crate::Error::<Test>::EscrowNotFunded);
+        // From block 105 it has lapsed: no ruling any more, and the windows
+        // start there, so the payer cannot take the rest at once.
+        System::set_block_number(105);
+        assert_noop!(
+            resolve(DisputeOutcome::RefundPayer),
+            crate::Error::<Test>::DisputeLapsed
+        );
+        assert_noop!(refund(), crate::Error::<Test>::RefundWindowNotElapsed);
+        assert_eq!(escrow_state(), EscrowState::Disputed);
+        System::set_block_number(105 + RefundWindow::get());
+        assert_ok!(refund());
+        assert_eq!(escrow_state(), EscrowState::Refunded);
+        // The deposit came back with the rest of the escrow.
+        assert_eq!(Balances::free_balance(PAYER), 1_000_000 - 20);
+        System::assert_has_event(RuntimeEvent::Escrow(crate::Event::DisputeLapsed {
+            lease_id: LEASE,
+            opened_by: PAYER,
+        }));
+        // What was measured is still the provider's, a window later.
+        assert_noop!(release_payout(), crate::Error::<Test>::NothingToRelease);
+        System::set_block_number(106 + DisputeWindow::get());
+        assert_ok!(release_payout());
+
+        // The opener used its right; the other party still has its own.
+        assert_noop!(
+            dispute(PAYER),
+            crate::Error::<Test>::EscrowAlreadyDisputedOnce
+        );
+        assert_ok!(dispute(PROVIDER));
+        System::set_block_number(System::block_number() + DisputeLapse::get() + 20);
+        assert_noop!(
+            dispute(PROVIDER),
+            crate::Error::<Test>::EscrowAlreadyDisputedOnce
+        );
+        assert_noop!(
+            dispute(PAYER),
+            crate::Error::<Test>::EscrowAlreadyDisputedOnce
+        );
+    });
+}
+
+#[test]
+fn a_provider_collects_from_a_lapsed_dispute_with_no_call_of_the_payers() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        assert_ok!(stream_cpu(1, 10));
+        assert_ok!(dispute(PAYER));
+        let lapsed = 1 + DisputeLapse::get();
+        System::set_block_number(lapsed);
+        assert_noop!(release_payout(), crate::Error::<Test>::NothingToRelease);
+        System::set_block_number(lapsed + DisputeWindow::get() + 1);
+        assert_ok!(release_payout());
+        assert_eq!(escrow_state(), EscrowState::Funded);
+        assert_eq!(Balances::free_balance(PROVIDER), 1_000_000 + 20);
+    });
+}
+
+#[test]
+fn the_deposit_is_returned_or_burned_by_who_the_ruling_favours() {
+    // (opener, ruling, returned); the statements alone give the provider 20.
+    for (opener, outcome, returned) in [
+        (PAYER, DisputeOutcome::RefundPayer, true),
+        (PAYER, DisputeOutcome::PayProvider(19), true),
+        (PAYER, DisputeOutcome::PayProvider(20), false),
+        (PAYER, DisputeOutcome::PayProvider(30), false),
+        (PROVIDER, DisputeOutcome::RefundPayer, false),
+        (PROVIDER, DisputeOutcome::PayProvider(20), false),
+        (PROVIDER, DisputeOutcome::PayProvider(21), true),
+    ] {
+        new_test_ext().execute_with(|| {
+            System::set_block_number(1);
+            DEPOSIT.set(10);
+            assert_ok!(fund(1_000));
+            assert_ok!(stream_cpu(1, 10));
+            let issuance = <Balances as Currency<u64>>::total_issuance();
+            assert_ok!(dispute(opener));
+            assert_ok!(resolve(outcome));
+            assert_eq!(
+                issuance - <Balances as Currency<u64>>::total_issuance(),
+                if returned { 0 } else { 10 },
+                "{opener} {outcome:?}"
+            );
+            assert_eq!(Balances::reserved_balance(PAYER), 0);
+            assert_eq!(Balances::reserved_balance(PROVIDER), 0);
+        });
+    }
+}
+
+#[test]
+fn a_dispute_needs_the_deposit() {
+    new_test_ext().execute_with(|| {
+        DEPOSIT.set(10_000_000);
+        assert_ok!(fund(1_000));
+        assert_noop!(
+            dispute(PAYER),
+            crate::Error::<Test>::InsufficientFreeBalance
+        );
+    });
+}
+
+#[test]
+fn every_deadline_starts_again_when_a_pause_ends() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        assert_ok!(stream_cpu(1, 10));
+        end_lease(LEASE);
+        assert_ok!(Escrow::set_paused(RuntimeOrigin::root(), true));
+        System::set_block_number(500);
+        assert_ok!(Escrow::set_paused(RuntimeOrigin::root(), false));
+        System::set_block_number(499 + RefundWindow::get());
+        assert_noop!(refund(), crate::Error::<Test>::RefundWindowNotElapsed);
+        assert_noop!(release_payout(), crate::Error::<Test>::NothingToRelease);
+        System::set_block_number(501 + DisputeWindow::get());
+        assert_ok!(release_payout());
+        assert_ok!(refund());
+    });
+}
+
+#[test]
+fn a_pause_does_not_count_toward_a_disputes_lapse() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(1_000));
+        assert_ok!(dispute(PAYER));
+        assert_ok!(Escrow::set_paused(RuntimeOrigin::root(), true));
+        System::set_block_number(500);
+        assert_ok!(Escrow::set_paused(RuntimeOrigin::root(), false));
+        System::set_block_number(499 + DisputeLapse::get());
+        assert_ok!(resolve(DisputeOutcome::RefundPayer));
+    });
 }
