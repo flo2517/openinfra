@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/openinfra/network/internal/blockchainbridge"
 )
 
 // The tenant's call vocabulary, read back. DecodeCall takes the encoded call
@@ -310,14 +312,14 @@ func plainText(b []byte) (string, error) {
 // after the same runtime and genesis checks the other signed calls make. It
 // does not wait for finality: the caller shows the returned extrinsic hash.
 func (c *Client) SubmitCall(ctx context.Context, call []byte) (string, error) {
+	// The runtime pair is checked here and signed as the constants, so the signature covers
+	// the pair that was checked, not a second read. The genesis is the pinned one: signingGenesis
+	// refuses a node that differs from the pin.
 	if err := c.EnsureVersion(ctx); err != nil {
 		return "", err
 	}
-	version, err := c.RuntimeVersion(ctx)
-	if err != nil {
-		return "", err
-	}
-	genesis, err := c.GenesisHash(ctx)
+	version := blockchainbridge.RuntimeVersion{SpecVersion: SupportedSpecVersion, TransactionVersion: SupportedTransactionVersion}
+	genesis, err := c.signingGenesis(ctx)
 	if err != nil {
 		return "", err
 	}
