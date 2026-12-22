@@ -105,15 +105,8 @@ const (
 // runtime renumbers and this pair does not follow).
 // 19/11 after ADR-047 slice 6/6 removed calculate_reward and RewardOrigin:
 // a call removal moves transaction_version, so this pair moves with it.
-// 26/16 after ADR-045 Amendment 2 (issue #337): pallet-lease lost
-// update_lease_state and gained the signed lease calls.
-// 27/16 after ADR-049 Amendment 3 (issue #337): provider verification moves to
-// governance (VerificationOrigin) and StatusOrigin is deleted -- no call is
-// added, removed or re-encoded, so only spec_version moves.
-const (
-	SupportedSpecVersion        = 27
-	SupportedTransactionVersion = 16
-)
+// SupportedSpecVersion and SupportedTransactionVersion are generated into
+// runtime_version_generated.go (make sdk-sync), from the runtime metadata.
 
 // Errors, all named refusals.
 var (
