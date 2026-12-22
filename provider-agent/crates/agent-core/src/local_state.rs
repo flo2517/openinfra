@@ -1487,3 +1487,12 @@ mod rotation_binding_tests {
         assert_eq!(state.rotation_binding("never-deployed").unwrap(), None);
     }
 }
+
+/// The prefix of a database's record id (DP10): a tenant's workload id is always a plain UUID, so
+/// no record with this prefix is one of a lease's workloads.
+pub const DATABASE_RECORD_PREFIX: &str = "pgdb-";
+
+/// Whether a local-state record belongs to a managed database rather than a workload.
+pub fn is_database_record_id(workload_id: &str) -> bool {
+    workload_id.starts_with(DATABASE_RECORD_PREFIX)
+}

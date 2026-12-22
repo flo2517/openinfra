@@ -85,6 +85,10 @@ pub trait DatabaseAdmission: Send + Sync {
         block: &DatabaseBlock,
         lease: &VerifiedDatabaseLease,
     ) -> Result<(), String>;
+
+    /// Undoes an admission whose workload deploy failed (DP14): the database placed for this lease
+    /// is stopped and its volume is removed, or it is refused if it cannot be undone.
+    async fn withdraw(&self, lease: &VerifiedDatabaseLease) -> Result<(), String>;
 }
 
 /// The decision for a spec's database block. `None` in the spec means nothing to decide. A block
@@ -250,10 +254,15 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             .read_confirmation(lease_id)
             .await
             .map_err(|error| format!("chain read failed: {error}"))?;
-        let records = self
+        // DP14: a database recorded under this lease is not one of the lease's workloads, so it
+        // neither blocks the workload nor stands in for it.
+        let records: Vec<_> = self
             .local_state
             .workloads_for_lease(&request.lease_id)
-            .map_err(|error| format!("local state read failed: {error}"))?;
+            .map_err(|error| format!("local state read failed: {error}"))?
+            .into_iter()
+            .filter(|record| !agent_core::local_state::is_database_record_id(&record.workload_id))
+            .collect();
         if confirmation != 0
             && !records
                 .iter()
@@ -296,11 +305,25 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         // path does: the executor persisted the lease_id -> container
         // record BEFORE returning, so the submission can never precede the
         // durable mapping.
-        let container_id = self
+        let container_id = match self
             .executor
             .deploy_for_tenant(request.clone(), tenant)
             .await
-            .map_err(|error| format!("executor refused the deploy: {error}"))?;
+        {
+            Ok(container_id) => container_id,
+            Err(error) => {
+                // DP14: a database placed for this spec is undone when the workload's deploy fails,
+                // so a retry starts from nothing.
+                if let (Some(admission), Some(_)) =
+                    (self.database.as_deref(), request.database.as_ref())
+                {
+                    if let Err(undo) = admission.withdraw(&database_lease).await {
+                        return Err(format!("executor refused the deploy: {error}; the database could not be withdrawn: {undo}"));
+                    }
+                }
+                return Err(format!("executor refused the deploy: {error}"));
+            }
+        };
         info!(
             lease_id,
             workload_id = %request.workload_id,
@@ -851,12 +874,18 @@ mod database_admission_tests {
     use std::sync::Mutex;
 
     struct Recording {
+        withdrawn: Mutex<Vec<String>>,
         seen: Mutex<Vec<(String, [u8; 32])>>,
         answer: Result<(), String>,
     }
 
     #[async_trait]
     impl DatabaseAdmission for Recording {
+        async fn withdraw(&self, lease: &VerifiedDatabaseLease) -> Result<(), String> {
+            self.withdrawn.lock().unwrap().push(lease.lease_id.clone());
+            Ok(())
+        }
+
         async fn admit(
             &self,
             _block: &DatabaseBlock,
@@ -885,6 +914,7 @@ mod database_admission_tests {
     #[tokio::test]
     async fn no_block_decides_nothing_and_no_admission_is_asked() {
         let rec = Recording {
+            withdrawn: Mutex::new(Vec::new()),
             seen: Mutex::new(Vec::new()),
             answer: Ok(()),
         };
@@ -904,6 +934,7 @@ mod database_admission_tests {
     #[tokio::test]
     async fn a_wired_admission_gets_the_block_with_the_verified_tenant() {
         let rec = Recording {
+            withdrawn: Mutex::new(Vec::new()),
             seen: Mutex::new(Vec::new()),
             answer: Ok(()),
         };
@@ -920,6 +951,7 @@ mod database_admission_tests {
     #[tokio::test]
     async fn a_refusal_from_the_admission_is_returned_unchanged() {
         let rec = Recording {
+            withdrawn: Mutex::new(Vec::new()),
             seen: Mutex::new(Vec::new()),
             answer: Err("no network".into()),
         };
@@ -927,6 +959,20 @@ mod database_admission_tests {
         assert_eq!(
             decide_database_block(Some(&rec), Some(&block), &lease("11")).await,
             Err("no network".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_withdrawal_is_handed_to_the_admission_by_its_lease() {
+        let rec = Recording {
+            withdrawn: Mutex::new(Vec::new()),
+            seen: Mutex::new(Vec::new()),
+            answer: Ok(()),
+        };
+        rec.withdraw(&lease("11")).await.unwrap();
+        assert_eq!(
+            rec.withdrawn.lock().unwrap().as_slice(),
+            &["11".to_string()]
         );
     }
 }
