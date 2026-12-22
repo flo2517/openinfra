@@ -551,6 +551,11 @@ func (n *Node) doReceive(msg []byte, caller callerauth.Request) (proto.Message, 
 	}, nil
 }
 
+// DeadLetterPageBytes caps the bodies in one DeadLetterRead page. A page always
+// holds at least one entry, and an entry is at most queuestore.MaxEntryBytes,
+// so one page stays well under the 4 MiB gRPC message limit.
+const DeadLetterPageBytes = 2 << 20
+
 // doDeadLetterRead returns the caller's own dead-lettered entries with their
 // bodies. It is read-only and uses the same checks as DeadLetters: the caller
 // must be the consumer on the policy and the consumer of the lease.
@@ -571,11 +576,22 @@ func (n *Node) doDeadLetterRead(msg []byte, caller callerauth.Request) (proto.Me
 	var pk [32]byte
 	copy(pk[:], b.ProducerKey)
 	out := &queuev1.DeadLetterReadResponse{}
+	size := 0
 	for _, seq := range n.cfg.Store.DeadLetters(b.QueueId, pk, caller.Account) {
+		if seq <= b.AfterSequence {
+			continue
+		}
 		st, err := n.cfg.Store.Get(b.QueueId, pk, seq)
 		if err != nil {
 			return nil, status.Error(codes.NotFound, err.Error())
 		}
+		cost := len(st.Ciphertext) + len(st.Signature)
+		if len(out.Entries) > 0 && size+cost > DeadLetterPageBytes {
+			out.More = true
+			break
+		}
+		size += cost
+		out.NextAfter = seq
 		out.Entries = append(out.Entries, &queuev1.ReceiveResponse{
 			Sequence:       st.Entry.Sequence,
 			Ciphertext:     st.Ciphertext,
@@ -627,7 +643,15 @@ func (n *Node) doAck(msg []byte, caller callerauth.Request) (proto.Message, erro
 		}
 		return &queuev1.AckResponse{Result: "dead-lettered"}, nil
 	}
-	if err := n.cfg.Store.Ack(b.QueueId, pk, caller.Account, b.Sequence); err != nil {
+	// QA3b: every ack carries the entry hash, which the node checks against the
+	// stored entry. A client that sends none is an older one and is refused
+	// clearly, so it cannot be mistaken for a lost acknowledgement.
+	if len(b.EntryHash) != 32 {
+		return nil, status.Error(codes.InvalidArgument, "this ack needs a 32-byte entry_hash; an older client that sends none is refused, so upgrade tenantctl")
+	}
+	var eh [32]byte
+	copy(eh[:], b.EntryHash)
+	if err := n.cfg.Store.AckVerified(b.QueueId, pk, caller.Account, b.Sequence, eh); err != nil {
 		return nil, status.Error(codes.NotFound, err.Error())
 	}
 	return &queuev1.AckResponse{Result: "acked"}, nil

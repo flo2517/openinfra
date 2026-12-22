@@ -118,12 +118,89 @@ fn spec_carries_the_password_path_and_never_the_password() {
     assert_eq!(cs.pids_limit, 256);
 }
 
+fn good_placement() -> Placement {
+    Placement {
+        quota: DiskQuota::Enforced,
+        tenant_network: Some("openinfra-tenant-1".to_string()),
+    }
+}
+
+fn instance_for(s: &PgSpec) -> PgInstance {
+    PgInstance {
+        container_id: "c-1".into(),
+        workload_id: s.workload_id,
+    }
+}
+
 #[tokio::test]
-async fn provision_stores_the_password_as_a_file_and_creates_once() {
+async fn provision_is_refused_until_the_tenant_network_can_be_attached() {
+    // A valid placement still stops here: nothing reaches the engine, nothing is stored.
     let engine = FakeEngine::default();
     let st = store("prov");
     let s = spec();
-    let inst = provision(&engine, &st, &s, "pw-secret-value")
+    assert!(matches!(
+        provision(&engine, &st, &s, "pw-secret-value", &good_placement()).await,
+        Err(PgError::NotImplemented(_))
+    ));
+    assert!(engine.calls.lock().unwrap().is_empty());
+    assert!(!st.dir_for(&s.workload_id.to_string()).exists());
+}
+
+#[test]
+fn a_database_without_an_enforced_quota_outside_development_is_refused() {
+    let outside = Placement {
+        quota: DiskQuota::Waived { development: false },
+        tenant_network: Some("openinfra-tenant-1".into()),
+    };
+    assert!(matches!(
+        check_placement(&outside),
+        Err(PgError::Refused(_))
+    ));
+    let dev = Placement {
+        quota: DiskQuota::Waived { development: true },
+        tenant_network: Some("openinfra-tenant-1".into()),
+    };
+    assert!(check_placement(&dev).is_ok());
+    assert!(check_placement(&good_placement()).is_ok());
+}
+
+#[test]
+fn a_database_without_its_tenant_network_is_refused() {
+    let none = Placement {
+        quota: DiskQuota::Enforced,
+        tenant_network: None,
+    };
+    assert!(matches!(check_placement(&none), Err(PgError::Refused(_))));
+    let empty = Placement {
+        quota: DiskQuota::Enforced,
+        tenant_network: Some(String::new()),
+    };
+    assert!(matches!(check_placement(&empty), Err(PgError::Refused(_))));
+}
+
+#[tokio::test]
+async fn a_refused_placement_writes_no_secret_and_reaches_no_engine() {
+    let engine = FakeEngine::default();
+    let st = store("refused-placement");
+    let s = spec();
+    let waived = Placement {
+        quota: DiskQuota::Waived { development: false },
+        tenant_network: Some("openinfra-tenant-1".into()),
+    };
+    assert!(matches!(
+        provision(&engine, &st, &s, "pw-secret-value", &waived).await,
+        Err(PgError::Refused(_))
+    ));
+    assert!(engine.calls.lock().unwrap().is_empty());
+    assert!(!st.dir_for(&s.workload_id.to_string()).exists());
+}
+
+#[tokio::test]
+async fn the_container_step_stores_the_password_as_a_file_and_creates_once() {
+    let engine = FakeEngine::default();
+    let st = store("prov");
+    let s = spec();
+    let inst = create_database(&engine, &st, &s, "pw-secret-value")
         .await
         .unwrap();
     assert_eq!(inst.container_id, "c-1");
@@ -140,7 +217,7 @@ async fn a_tag_image_never_reaches_the_engine() {
     let mut s = spec();
     s.image = "postgres:16".into();
     assert!(matches!(
-        provision(&engine, &store("tag"), &s, "pw").await,
+        provision(&engine, &store("tag"), &s, "pw", &good_placement()).await,
         Err(PgError::Refused(_))
     ));
     assert!(engine.calls.lock().unwrap().is_empty());
@@ -149,9 +226,9 @@ async fn a_tag_image_never_reaches_the_engine() {
 #[tokio::test]
 async fn start_is_refused_when_the_fence_forbids_writes() {
     let engine = FakeEngine::default();
-    let st = store("fence");
+    let _st = store("fence");
     let s = spec();
-    let inst = provision(&engine, &st, &s, "pw").await.unwrap();
+    let inst = instance_for(&s);
     // No verified epoch at all: the start must not reach the engine.
     let empty = EpochFence::new("agent-a".to_string(), 10_000);
     assert!(matches!(
@@ -166,7 +243,7 @@ async fn start_proceeds_for_the_named_writer_and_stop_cleans_up() {
     let engine = FakeEngine::default();
     let st = store("ok");
     let s = spec();
-    let inst = provision(&engine, &st, &s, "pw").await.unwrap();
+    let inst = create_database(&engine, &st, &s, "pw").await.unwrap();
     start(&engine, &fence_writer(2), &inst, 1).await.unwrap();
     stop(&engine, &st, &inst).await.unwrap();
     let calls = engine.calls.lock().unwrap().clone();
@@ -305,7 +382,9 @@ mod hardening {
             fail_volume: true,
             ..Default::default()
         };
-        assert!(provision(&engine, &s, &spec, "pw-123-abc").await.is_err());
+        assert!(create_database(&engine, &s, &spec, "pw-123-abc")
+            .await
+            .is_err());
         assert!(
             !s.dir_for(&spec.workload_id.to_string()).exists(),
             "a failed provision must leave no secret on disk"

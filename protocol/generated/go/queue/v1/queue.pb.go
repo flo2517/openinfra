@@ -586,9 +586,11 @@ func (x *DeadLettersResponse) GetSequences() []uint64 {
 }
 
 type DeadLetterReadRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	QueueId       []byte                 `protobuf:"bytes,1,opt,name=queue_id,json=queueId,proto3" json:"queue_id,omitempty"`
-	ProducerKey   []byte                 `protobuf:"bytes,2,opt,name=producer_key,json=producerKey,proto3" json:"producer_key,omitempty"`
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	QueueId     []byte                 `protobuf:"bytes,1,opt,name=queue_id,json=queueId,proto3" json:"queue_id,omitempty"`
+	ProducerKey []byte                 `protobuf:"bytes,2,opt,name=producer_key,json=producerKey,proto3" json:"producer_key,omitempty"`
+	// Return only dead letters after this sequence. Zero starts from the first.
+	AfterSequence uint64 `protobuf:"varint,3,opt,name=after_sequence,json=afterSequence,proto3" json:"after_sequence,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -637,11 +639,22 @@ func (x *DeadLetterReadRequest) GetProducerKey() []byte {
 	return nil
 }
 
+func (x *DeadLetterReadRequest) GetAfterSequence() uint64 {
+	if x != nil {
+		return x.AfterSequence
+	}
+	return 0
+}
+
 // The caller's dead-lettered entries, in sequence order, with their bodies as
 // stored. The consumer opens them with its own keys; nothing is processed.
+// A page holds at most about 2 MiB of bodies, so it fits the gRPC message
+// limit. When more is set, ask again with after_sequence = next_after.
 type DeadLetterReadResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Entries       []*ReceiveResponse     `protobuf:"bytes,1,rep,name=entries,proto3" json:"entries,omitempty"`
+	More          bool                   `protobuf:"varint,2,opt,name=more,proto3" json:"more,omitempty"`
+	NextAfter     uint64                 `protobuf:"varint,3,opt,name=next_after,json=nextAfter,proto3" json:"next_after,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -681,6 +694,20 @@ func (x *DeadLetterReadResponse) GetEntries() []*ReceiveResponse {
 		return x.Entries
 	}
 	return nil
+}
+
+func (x *DeadLetterReadResponse) GetMore() bool {
+	if x != nil {
+		return x.More
+	}
+	return false
+}
+
+func (x *DeadLetterReadResponse) GetNextAfter() uint64 {
+	if x != nil {
+		return x.NextAfter
+	}
+	return 0
 }
 
 // HeldEntryRequest asks one node what it holds at one sequence of one
@@ -901,12 +928,16 @@ const file_openinfra_queue_v1_queue_proto_rawDesc = "" +
 	"\bqueue_id\x18\x01 \x01(\fR\aqueueId\x12!\n" +
 	"\fproducer_key\x18\x02 \x01(\fR\vproducerKey\"3\n" +
 	"\x13DeadLettersResponse\x12\x1c\n" +
-	"\tsequences\x18\x01 \x03(\x04R\tsequences\"U\n" +
+	"\tsequences\x18\x01 \x03(\x04R\tsequences\"|\n" +
 	"\x15DeadLetterReadRequest\x12\x19\n" +
 	"\bqueue_id\x18\x01 \x01(\fR\aqueueId\x12!\n" +
-	"\fproducer_key\x18\x02 \x01(\fR\vproducerKey\"W\n" +
+	"\fproducer_key\x18\x02 \x01(\fR\vproducerKey\x12%\n" +
+	"\x0eafter_sequence\x18\x03 \x01(\x04R\rafterSequence\"\x8a\x01\n" +
 	"\x16DeadLetterReadResponse\x12=\n" +
-	"\aentries\x18\x01 \x03(\v2#.openinfra.queue.v1.ReceiveResponseR\aentries\"\x9e\x02\n" +
+	"\aentries\x18\x01 \x03(\v2#.openinfra.queue.v1.ReceiveResponseR\aentries\x12\x12\n" +
+	"\x04more\x18\x02 \x01(\bR\x04more\x12\x1d\n" +
+	"\n" +
+	"next_after\x18\x03 \x01(\x04R\tnextAfter\"\x9e\x02\n" +
 	"\x10HeldEntryRequest\x12\x19\n" +
 	"\bqueue_id\x18\x01 \x01(\fR\aqueueId\x12!\n" +
 	"\fproducer_key\x18\x02 \x01(\fR\vproducerKey\x12\x1a\n" +

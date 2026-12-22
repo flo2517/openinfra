@@ -83,7 +83,7 @@ func queueHex32(name, s string) ([32]byte, error) {
 
 func runQueue(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: tenantctl queue create|setup|send|receive|ack|dead-letters|recover [flags]")
+		return errors.New("usage: tenantctl queue create|setup|consumer-key|genesis|version|send|receive|ack|dead-letters|recover [flags]")
 	}
 	switch args[0] {
 	case "receive":
@@ -100,6 +100,12 @@ func runQueue(args []string, out io.Writer) error {
 		return runQueueRecover(args[1:], out)
 	case "dead-letters":
 		return runQueueDeadLetters(args[1:], out)
+	case "consumer-key":
+		return runQueueConsumerKey(args[1:], out)
+	case "genesis":
+		return runQueueGenesis(args[1:], out)
+	case "version":
+		return runQueueVersion(args[1:], out)
 	}
 	return fmt.Errorf("unknown queue command %q", args[0])
 }
@@ -259,7 +265,12 @@ func runQueueAck(args []string, out io.Writer) error {
 	if rec.Delivered == nil || rec.Delivered.Sequence != *sequence {
 		return fmt.Errorf("sequence %d was not opened by this consumer; open it with --consumer-private-file and --producer-pub-file first", *sequence)
 	}
-	req := &queuev1.AckRequest{QueueId: queueBytes, ProducerKey: producer[:], Sequence: *sequence}
+	// QA3b: the ack carries the hash the consumer delivered; the node checks it.
+	eh, err := hex.DecodeString(rec.Delivered.EntryHash)
+	if err != nil || len(eh) != 32 {
+		return errors.New("the consumer record has no entry hash for the opened sequence; refusing")
+	}
+	req := &queuev1.AckRequest{QueueId: queueBytes, ProducerKey: producer[:], Sequence: *sequence, EntryHash: eh}
 	var resp queuev1.AckResponse
 	if err := callQueue(&f, "Ack", req, &resp); err != nil {
 		return err
@@ -374,7 +385,6 @@ func runQueueDeadLetters(args []string, out io.Writer) error {
 // consumer's dead letters and prints each sequence once, opened.
 func readDeadLetters(out io.Writer, f *queueFlags, queueBytes []byte, producer [32]byte,
 	sk *hybridkem.PrivateKey, pinned []byte, replicas []replicaRef) error {
-	req := &queuev1.DeadLetterReadRequest{QueueId: queueBytes, ProducerKey: producer[:]}
 	type target struct {
 		flags queueFlags
 	}
@@ -390,23 +400,51 @@ func readDeadLetters(out io.Writer, f *queueFlags, queueBytes []byte, producer [
 	}
 	seen := map[uint64]bool{}
 	for _, t := range targets {
-		var resp queuev1.DeadLetterReadResponse
-		if err := callQueue(&t.flags, "DeadLetterRead", req, &resp); err != nil {
-			return fmt.Errorf("dead letters from %s: %w", t.flags.agent, err)
-		}
-		for _, e := range resp.Entries {
-			if seen[e.Sequence] {
-				continue
+		var after uint64
+		for {
+			req := &queuev1.DeadLetterReadRequest{QueueId: queueBytes, ProducerKey: producer[:], AfterSequence: after}
+			var resp queuev1.DeadLetterReadResponse
+			if err := callQueue(&t.flags, "DeadLetterRead", req, &resp); err != nil {
+				return fmt.Errorf("dead letters from %s: %w", t.flags.agent, err)
 			}
-			plaintext, err := openReceived(e, queueBytes, producer, pinned, sk)
+			for _, e := range resp.Entries {
+				if seen[e.Sequence] {
+					continue
+				}
+				plaintext, err := openReceived(e, queueBytes, producer, pinned, sk)
+				if err != nil {
+					return fmt.Errorf("dead letter %d does not open: %w", e.Sequence, err)
+				}
+				seen[e.Sequence] = true
+				if err := writeOpened(out, e.Sequence, plaintext); err != nil {
+					return err
+				}
+			}
+			next, done, err := nextDeadLetterPage(after, &resp)
 			if err != nil {
-				return fmt.Errorf("dead letter %d does not open: %w", e.Sequence, err)
+				return fmt.Errorf("dead letters from %s: %w", t.flags.agent, err)
 			}
-			seen[e.Sequence] = true
-			if err := writeOpened(out, e.Sequence, plaintext); err != nil {
-				return err
+			if done {
+				break
 			}
+			after = next
 		}
 	}
 	return nil
+}
+
+// nextDeadLetterPage decides whether to ask for another page. It refuses a
+// page that says more follow but has no entries, and a page whose cursor does
+// not move past the one asked for, so a faulty node cannot make the read loop.
+func nextDeadLetterPage(after uint64, resp *queuev1.DeadLetterReadResponse) (next uint64, done bool, err error) {
+	if !resp.More {
+		return 0, true, nil
+	}
+	if len(resp.Entries) == 0 {
+		return 0, false, errors.New("a page is empty but says more follow; refusing")
+	}
+	if resp.NextAfter <= after {
+		return 0, false, errors.New("the page did not advance")
+	}
+	return resp.NextAfter, false, nil
 }

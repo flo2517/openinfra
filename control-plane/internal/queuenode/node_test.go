@@ -234,7 +234,7 @@ func TestHappyPathAppendReceiveAck(t *testing.T) {
 	if string(rresp.Ciphertext) != "ciphertext-1" || rresp.Sequence != 1 {
 		t.Fatalf("receive returned %+v", &rresp)
 	}
-	ar := &queuev1.AckRequest{QueueId: f.queueID, ProducerKey: e.ProducerKey[:], Sequence: 1}
+	ar := &queuev1.AckRequest{QueueId: f.queueID, ProducerKey: e.ProducerKey[:], Sequence: 1, EntryHash: entryHashOf(t, e)}
 	if err := f.signed(t, PathAck, ar, &queuev1.AckResponse{}, f.caller, 7); err != nil {
 		t.Fatalf("ack: %v", err)
 	}
@@ -319,7 +319,7 @@ func TestReplayRefusedAfterRestart(t *testing.T) {
 	if err := f.signed(t, PathReceive, rr, &queuev1.ReceiveResponse{}, f.caller, 7); err != nil {
 		t.Fatalf("receive before ack: %v", err)
 	}
-	ar := &queuev1.AckRequest{QueueId: f.queueID, ProducerKey: e.ProducerKey[:], Sequence: 1}
+	ar := &queuev1.AckRequest{QueueId: f.queueID, ProducerKey: e.ProducerKey[:], Sequence: 1, EntryHash: entryHashOf(t, e)}
 	body, _ := proto.Marshal(ar)
 	sreq, _ := callerauth.Sign(f.caller, f.genesis, f.provider, PathAck, 7, [16]byte{8}, uint64(f.now.Add(time.Minute).Unix()), frameOf(body))
 	if err := f.send(t, PathAck, sreq, body, &queuev1.AckResponse{}); err != nil {
@@ -407,4 +407,14 @@ func TestExpiredKeysPrunedWhileRunning(t *testing.T) {
 	if len(c.seen) != 2 {
 		t.Fatalf("want 2 live keys, got %d", len(c.seen))
 	}
+}
+
+// entryHashOf is the entry hash the node stores for e, as a consumer sends it in an ack.
+func entryHashOf(t *testing.T, e queueentry.Entry) []byte {
+	t.Helper()
+	h, err := queueentry.EntryHash(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h[:]
 }

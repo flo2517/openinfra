@@ -96,8 +96,8 @@ func sealObject(sink io.Writer, source io.Reader, key tenantsecrets.DEK,
 	for index := uint64(0); ; index++ {
 		filled := 0
 		if !ended {
-			n, readErr := io.ReadFull(buffered, chunk)
-			if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+			n, readErr := fill(buffered, chunk)
+			if readErr != nil {
 				return 0, nil, fmt.Errorf("tenantobjects: read the object: %w", readErr)
 			}
 			filled = n
@@ -129,6 +129,21 @@ func sealObject(sink io.Writer, source io.Reader, key tenantsecrets.DEK,
 			return size, leaves, nil
 		}
 	}
+}
+
+// fill reads until chunk is full or source ends. Only io.EOF is an end: a
+// source cut short (io.ErrUnexpectedEOF) is an error, which io.ReadFull would
+// not let the caller tell apart from a short last chunk.
+func fill(source io.Reader, chunk []byte) (filled int, err error) {
+	for filled < len(chunk) && err == nil {
+		var n int
+		n, err = source.Read(chunk[filled:])
+		filled += n
+	}
+	if err == io.EOF {
+		return filled, nil
+	}
+	return filled, err
 }
 
 // openChunk opens leaf index of a blob of count leaves.

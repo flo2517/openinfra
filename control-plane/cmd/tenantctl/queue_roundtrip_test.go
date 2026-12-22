@@ -142,7 +142,15 @@ func TestRoundTripThroughTheNodeWithCrashAndResend(t *testing.T) {
 
 	// Ack it, then sequence 2 is next.
 	var ack queuev1.AckResponse
-	if err := callQueue(qf, "Ack", &queuev1.AckRequest{QueueId: queueID, ProducerKey: producer[:], Sequence: 1}, &ack); err != nil {
+	rec, err := loadConsumerRecord(consumerRecordPath(qf.wallet, queueID), queueID, producer)
+	if err != nil || rec.Delivered == nil {
+		t.Fatalf("the delivery must be recorded before the ack: %v", err)
+	}
+	eh, err := hex.DecodeString(rec.Delivered.EntryHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := callQueue(qf, "Ack", &queuev1.AckRequest{QueueId: queueID, ProducerKey: producer[:], Sequence: 1, EntryHash: eh}, &ack); err != nil {
 		t.Fatal(err)
 	}
 	if ack.Result == "" {

@@ -211,7 +211,7 @@ func ackAll(t *testing.T, s *Store, consumers ...[32]byte) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := s.Ack(queueID, producer(), con, st.Entry.Sequence); err != nil {
+			if err := ackAt(t, s, queueID, producer(), con, st.Entry.Sequence); err != nil {
 				t.Fatal(err)
 			}
 		}
