@@ -638,8 +638,10 @@ ensure_chainverify_tool() {
     log "go mod download for chainverify failed (attempt $attempt of 3)"
     sleep $((attempt * 10))
   done
-  ( cd "$repo_root/tests/e2e/tools/chainverify" && go build -o "$E2E_BIN_DIR/chainverify" . ) || {
-    log "go build of chainverify failed (see the go error above)"
+  # -buildvcs=false: a test-only tool needs no VCS stamp, and the stamp is the one step
+  # that reads the checkout's git state (ownership, safe.directory) during the build.
+  ( cd "$repo_root/tests/e2e/tools/chainverify" && go build -buildvcs=false -o "$E2E_BIN_DIR/chainverify" . ) || {
+    log "go build of chainverify failed (see the go error above); uid=$(id -u), bin dir: $(ls -ld "$E2E_BIN_DIR" 2>&1)"
     return 1
   }
 }

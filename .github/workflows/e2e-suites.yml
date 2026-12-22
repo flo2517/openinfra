@@ -130,8 +130,18 @@ jobs:
               df -h /tmp | tail -n 1
               exit 1
             fi
-            (cd "$tool" && go build -o /dev/null .) || { echo "::error::go build failed for $tool"; exit 1; }
-            echo "built $tool"
+            # The same build as ensure_chainverify_tool (-buildvcs=false: no VCS stamp, so a
+            # checkout's git ownership or state cannot fail the build), into a real directory.
+            bin_dir="$(mktemp -d)"
+            if ! (cd "$tool" && go build -buildvcs=false -o "$bin_dir/chainverify" .); then
+              echo "::error::go build failed for $tool (exit $?)"
+              id -u
+              ls -ld "$bin_dir" "$tool" || true
+              go env GOFLAGS GOTOOLCHAIN GOPROXY GOCACHE || true
+              df -h /tmp / | tail -n 2
+              exit 1
+            fi
+            echo "built $tool into $bin_dir"
           done
 
       - name: Bring up the dev stack
