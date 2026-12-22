@@ -13,14 +13,27 @@ import (
 // MLDSASeedSize is the size of the ML-DSA half of a composite seed file.
 const MLDSASeedSize = SeedSize - 32
 
-// ReadSeedFile opens path and returns the 32-byte ML-DSA seed it holds, after
-// checking the mode and size of the file it actually opened (fstat, not a
+// ReadSeedFile opens path and returns the 32-byte ML-DSA seed it holds (the
+// ML-DSA half of a composite seed file, written by LoadOrCreateSeedFile).
+func ReadSeedFile(path string) ([]byte, error) {
+	return readSeedFile(path, MLDSASeedSize)
+}
+
+// ReadCompositeSeedFile opens path and returns the full 64-byte composite seed
+// (ed25519_seed || mldsa_seed) a tenant's TSI key is derived from. It applies
+// the same checks as ReadSeedFile.
+func ReadCompositeSeedFile(path string) ([]byte, error) {
+	return readSeedFile(path, SeedSize)
+}
+
+// readSeedFile opens path and returns exactly size bytes from it, after
+// checking the mode and type of the file it actually opened (fstat, not a
 // path-based stat, so the file cannot be swapped between the check and the
 // read). A missing file is os.ErrNotExist. The file must be a regular file with
 // no group or other permission bits (like ssh refusing a world-readable private
 // key): the seed is as sensitive as the Ed25519 key it extends, so a loosely
 // protected one is treated as already disclosed rather than used.
-func ReadSeedFile(path string) ([]byte, error) {
+func readSeedFile(path string, size int) ([]byte, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -39,12 +52,13 @@ func ReadSeedFile(path string) ([]byte, error) {
 	if perm := info.Mode().Perm(); perm&0o077 != 0 {
 		return nil, fmt.Errorf("ML-DSA seed file %s has mode %#o: it must not be accessible by group or others (chmod 600)", path, perm)
 	}
-	seed, err := io.ReadAll(io.LimitReader(file, 64))
+	// One byte past the size, so a longer file is seen as too long, not cut.
+	seed, err := io.ReadAll(io.LimitReader(file, int64(size)+1))
 	if err != nil {
-		return nil, fmt.Errorf("read ML-DSA seed file: %w", err)
+		return nil, fmt.Errorf("read seed file: %w", err)
 	}
-	if len(seed) != MLDSASeedSize {
-		return nil, fmt.Errorf("ML-DSA seed file must be exactly %d bytes, got %d", MLDSASeedSize, len(seed))
+	if len(seed) != size {
+		return nil, fmt.Errorf("seed file must be exactly %d bytes, got %d", size, len(seed))
 	}
 	return seed, nil
 }

@@ -43,7 +43,15 @@ message ReceiveRequest {
 message ReceiveResponse {
   uint64 sequence = 1;
   bytes ciphertext = 2;
-  bytes signature = 3;
+  bytes signature = 3;             // the producer's composite signature over the entry core
+  // Entry fields the consumer needs to rebuild the signed core and to open the
+  // payload (ADR-060 Amendment 3). The consumer checks all of them; the node is
+  // not trusted for any of them.
+  bytes payload_hash = 4;          // 32 bytes
+  bytes prev_entry_hash = 5;       // 32 bytes
+  bytes group = 6;
+  bytes ciphertext_hash = 7;       // 32 bytes, sha256 of ciphertext
+  uint64 deadline = 8;             // finalized block number
 }
 
 message AckRequest {

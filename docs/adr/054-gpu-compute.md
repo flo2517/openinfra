@@ -405,6 +405,14 @@ skipping them (`AGENTS.md`):
 - Provider plaintext visibility: not applicable to the GPU proof data itself; no decision here beyond the threat model already in the ADR.
 - Q1 (GPU classes, decided by the owner 2026-12-21): a short list of named models, extended as providers bring other cards. At launch: `nvidia-t4`, `nvidia-rtx-4090`, `nvidia-a100-80g`, `nvidia-h100-80g`. An unlisted model has no class and is not offered. An offer carries one class, so a host with mixed classes declares no GPU. The Agent's mapping is `agent-inventory::gpu_class`.
 
+## Implementation status
+
+- Slice 1 (inventory and announcement): done. `driver_version` (§3.2) is not sent.
+- Slice 2 (on-chain capacity): not merged; it is a runtime change.
+- Slice 3: when `executor.gpu_passthrough` is on (off by default), the Agent assigns GPUs, passes them to the container and refuses a lease it cannot satisfy; `tenantctl submit --gpu-count` asks for them. Nothing places by GPU yet, and the `workloadapi` rejection stays. Not exercised on GPU hardware.
+- Slice 4 (measurement): waits for #146; `gpu_seconds` is still 0.
+- Slice 5 (proof): waits for #57.
+
 ## Open questions for the accepting reviewer
 
 1. **Which GPU classes are offered at launch**, and what are the `gpu_class` identifiers? Decided, see §"Decisions".
