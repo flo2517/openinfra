@@ -782,4 +782,74 @@ mod tests {
         .unwrap();
         fs::write(GO_SEALED_PATH, encode_sealed(&sealed)).unwrap();
     }
+
+    const GO_STORAGE_DIR: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../control-plane/pkg/tenantobjects/testdata/agent-written"
+    );
+
+    fn hex_of(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Writes the Agent's own output, as the objects the Agent would put, for the Go
+    /// end-to-end test: `cargo test -p agent-chain write_go_storage_fixture -- --ignored`.
+    /// Test keys only. The batches carry a declared gap, sequence 1, with 6 dropped bytes.
+    #[test]
+    #[ignore = "regenerates control-plane/pkg/tenantobjects/testdata/agent-written"]
+    fn write_go_storage_fixture() {
+        let out = std::path::PathBuf::from(GO_STORAGE_DIR);
+        let _ = fs::remove_dir_all(&out);
+        fs::create_dir_all(&out).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        create_stream(dir.path(), LEASE, Stream::Stdout).unwrap();
+        let recipient = crate::hybridkem::PrivateKey::from_seed(&[0x11; 32])
+            .unwrap()
+            .public_key();
+        let signer = CompositeKeyPair::from_seed(ParamSet::Composite65, &[0x22; 64]).unwrap();
+        let signer_public = signer.public_key();
+        let store = std::sync::Arc::new(MemoryStore::new());
+        let mut writer = BatchWriter::open(
+            std::sync::Arc::clone(&store),
+            dir.path().to_path_buf(),
+            true,
+            recipient,
+            GENESIS,
+            signer,
+        )
+        .unwrap();
+        let gap = GapRecord {
+            stream: Stream::Stdout,
+            first_sequence: 1,
+            last_sequence: 1,
+            dropped_records: 1,
+            dropped_bytes: 6,
+        };
+        writer
+            .write(header(0, 2), &[record(0), record(2)], &[gap])
+            .unwrap();
+        writer
+            .write(header(3, 4), &[record(3), record(4)], &[])
+            .unwrap();
+        writer.write(header(5, 5), &[record(5)], &[]).unwrap();
+
+        let mut objects = Vec::new();
+        for name in store.names() {
+            let file = name.replace('/', "_");
+            fs::write(out.join(&file), store.get(&name).unwrap().unwrap()).unwrap();
+            objects.push(serde_json::json!({ "name": name, "file": file }));
+        }
+        let keys = serde_json::json!({
+            "genesis_hex": hex_of(&GENESIS),
+            "recipient_seed_hex": hex_of(&[0x11; 32]),
+            "signer_public_key_hex": hex_of(&signer_public),
+            "lease_id": LEASE,
+            "objects": objects,
+        });
+        fs::write(
+            out.join("keys.json"),
+            serde_json::to_string_pretty(&keys).unwrap(),
+        )
+        .unwrap();
+    }
 }
