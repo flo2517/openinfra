@@ -1190,14 +1190,14 @@ mod caller_tests {
     }
 
     #[tokio::test]
-    async fn a_tenant_with_two_retained_volumes_gets_no_third_and_nothing_is_created() {
+    async fn a_tenant_at_the_cap_of_four_database_volumes_gets_no_fifth_and_nothing_is_created() {
         use agent_core::local_state::VolumeRetention;
         let engine = FakeEngine::default();
         let st = store("caller-cap");
         let (e, a) = (live_epoch(), policy_on());
         let p = path(true, &e, &a);
         let tenant = TenantAccount::from_committed_lease([7u8; 32]);
-        for n in 0..2 {
+        for n in 0..4 {
             let id = format!("retained-{n}");
             p.state
                 .begin_volume_retention(

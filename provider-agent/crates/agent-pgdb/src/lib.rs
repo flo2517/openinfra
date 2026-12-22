@@ -28,6 +28,9 @@ pub const DATA_DIR: &str = "/var/lib/postgresql/data";
 
 #[derive(Debug, Error)]
 pub enum PgError {
+    /// The same spec for the same lease was already placed (DP14): nothing new is created.
+    #[error("the same spec for this lease was already placed; nothing new was created")]
+    AlreadyPlaced,
     #[error("refused: {0}")]
     Refused(String),
     #[error("write fence refused the start: {0:?}")]

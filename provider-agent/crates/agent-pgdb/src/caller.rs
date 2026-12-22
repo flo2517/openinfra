@@ -113,8 +113,10 @@ pub fn spec_from_block(
     })
 }
 
-/// ADR-075 Amendment 1: how many retained volumes one tenant may keep on one provider.
-pub const MAX_RETAINED_VOLUMES_PER_TENANT: usize = 2;
+/// ADR-075 Amendment 1 (as amended for DP12): how many database volumes one tenant may hold on one
+/// provider, live and retained together. Counting both at placement means leases that end together
+/// cannot take the tenant past this number.
+pub const MAX_DATABASE_VOLUMES_PER_TENANT: usize = 4;
 
 /// The key the database's volume, container and secret directory are named from.
 pub fn database_key(tenant: &TenantAccount, lease_id: &str) -> Uuid {
@@ -169,18 +171,18 @@ pub async fn place(
     let placement = Placement::for_verified_tenant(path.policy, tenant)?;
     // DP8/DP9: the database takes its capacity slot and its lease end before anything is created.
     // A refused reservation creates nothing.
-    // ADR-075 Amendment 1: at most two retained volumes per tenant on this provider, so a tenant
-    // cannot get free storage by chaining short leases.
-    let retained = path
+    // ADR-075 Amendment 1 (DP12): live and retained volumes of one tenant on this provider, together,
+    // at most four. Nothing is created past the cap.
+    let held_by_tenant = path
         .state
         .volume_retentions()
-        .map_err(|error| PgError::Refused(format!("the retained volumes are not read: {error}")))?
+        .map_err(|error| PgError::Refused(format!("the volumes are not read: {error}")))?
         .iter()
-        .filter(|(_, entry)| entry.tenant == tenant.account() && entry.retained_until.is_some())
+        .filter(|(_, entry)| entry.tenant == tenant.account())
         .count();
-    if retained >= MAX_RETAINED_VOLUMES_PER_TENANT {
+    if held_by_tenant >= MAX_DATABASE_VOLUMES_PER_TENANT {
         return Err(PgError::Refused(
-            "this tenant already keeps the maximum of retained database volumes on this provider \
+            "this tenant already holds the maximum of database volumes on this provider \
              (ADR-075 Amendment 1)"
                 .into(),
         ));
@@ -203,11 +205,9 @@ pub async fn place(
         .map_err(|error| PgError::Refused(format!("the database is not recorded: {error}")))?
     {
         Reservation::New => {}
-        Reservation::Existing => {
-            return Err(PgError::Refused(
-                "a database for this lease is already recorded on this Agent".into(),
-            ))
-        }
+        // DP14: the same spec for the same lease was placed before. Nothing new is created; the
+        // admission treats this as already done.
+        Reservation::Existing => return Err(PgError::AlreadyPlaced),
     }
     // The volume is named before anything is created, so a lease-end stop can find and keep it.
     let key = record.workload_id.clone();
