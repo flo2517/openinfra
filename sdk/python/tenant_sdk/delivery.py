@@ -13,9 +13,10 @@ The RPC is injected, and the HTTP PUT uses the standard library, so the tests ru
 from __future__ import annotations
 
 import hashlib
+import time
 import urllib.error
 import urllib.request
-from typing import Optional
+from typing import Callable, Optional
 
 from .calls import ScheduleParams, encode_schedule_workload
 from .hpke_seal import PUBLIC_KEY_SIZE
@@ -103,3 +104,71 @@ def sealing_key_for_lease(rpc: RpcCall, lease_id: int) -> tuple[bytes, bytes]:
     if len(value) != PUBLIC_KEY_SIZE:
         raise DeliveryError(f"EncryptionKeys is {len(value)} bytes, expected {PUBLIC_KEY_SIZE}")
     return lease.provider, value
+
+
+SCHEDULING_PALLET = b"Scheduling"
+SCHEDULED_WORKLOADS_ITEM = b"ScheduledWorkloads"
+
+
+def scheduled_workloads_storage_key(spec_hash: bytes) -> bytes:
+    """The full storage key of Scheduling::ScheduledWorkloads[spec_hash] (blake2_128_concat)."""
+    if len(spec_hash) != 32:
+        raise DeliveryError("the spec hash is 32 bytes")
+    digest = hashlib.blake2b(spec_hash, digest_size=16).digest()
+    return twox128(SCHEDULING_PALLET) + twox128(SCHEDULED_WORKLOADS_ITEM) + digest + spec_hash
+
+
+def wait_for_scheduled_workload(
+    rpc: RpcCall,
+    spec_hash: bytes,
+    consumer_public: bytes,
+    timeout: float = 120.0,
+    poll: float = 1.0,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> int:
+    """The lease id the finalized schedule decided for this spec, after the consumer check.
+
+    Polls ScheduledWorkloads at the finalized head, as tenantclient does: a relay acknowledgement is not evidence,
+    the finalized index is. A decision naming another consumer is refused, so the caller never seals a spec for a
+    lease that is not its own. A timeout is loud; the same spec is the same request (ADR-038's idempotency), so
+    re-running returns the same decision.
+    """
+    if len(consumer_public) != 32:
+        raise DeliveryError("the consumer account is 32 bytes")
+    key = scheduled_workloads_storage_key(spec_hash).hex()
+    deadline = clock() + timeout
+    while True:
+        head = rpc("chain_getFinalizedHead", [])
+        raw = rpc("state_getStorage", ["0x" + key, head])
+        if raw is not None:
+            if not isinstance(raw, str) or not raw.startswith("0x"):
+                raise DeliveryError("state_getStorage returned a value that is not 0x-hex")
+            value = bytes.fromhex(raw[2:])
+            if len(value) != 40:
+                raise DeliveryError(f"ScheduledWorkloads is {len(value)} bytes, expected 40")
+            lease_id = int.from_bytes(value[:8], "little")
+            if value[8:] != consumer_public:
+                raise DeliveryError("the finalized schedule names another consumer for this spec; refusing to seal")
+            return lease_id
+        if clock() >= deadline:
+            raise DeliveryError(
+                "the scheduling decision did not finalize in time; the request was submitted, and re-running "
+                "with the same spec is the same request"
+            )
+        sleep(poll)
+
+
+def sealing_target(
+    rpc: RpcCall,
+    spec_hash: bytes,
+    consumer_public: bytes,
+    timeout: float = 120.0,
+    poll: float = 1.0,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> tuple[int, bytes, bytes]:
+    """(lease id, provider, provider key) for a spec this consumer submitted, all from finalized state."""
+    lease_id = wait_for_scheduled_workload(rpc, spec_hash, consumer_public, timeout, poll, sleep, clock)
+    provider, key = sealing_key_for_lease(rpc, lease_id)
+    return lease_id, provider, key
