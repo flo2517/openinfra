@@ -2684,6 +2684,7 @@ impl DockerExecutor {
                 // (`tenant`) is set by the tenant-aware deploy, which decides the
                 // network from it; it is not written here.
                 tenant: None,
+                tenant_network: false,
                 tenant_key: (!request.tenant_public_key.is_empty())
                     .then(|| request.tenant_public_key.clone()),
                 workload_id: request.workload_id.clone(),
@@ -2741,7 +2742,8 @@ impl DockerExecutor {
                     if observation.running {
                         // ADR-079 §6: a change of the setting or of the excluded
                         // accounts does not move a running container.
-                        let recorded = record.tenant.map(TenantAccount::from_committed_lease);
+                        let recorded =
+                            tenant_on_its_network(&record).map(TenantAccount::from_committed_lease);
                         if recorded.is_some() && self.tenant_policy.grant(recorded).is_none() {
                             warn!(
                                 workload_id = %record.workload_id,
@@ -2969,6 +2971,11 @@ pub async fn collect_workload_bandwidth(
     readings
 }
 
+/// The account whose own network the workload's container is on, if any.
+fn tenant_on_its_network(record: &WorkloadRecord) -> Option<[u8; 32]> {
+    record.tenant.filter(|_| record.tenant_network)
+}
+
 impl DockerExecutor {
     async fn deploy_locked(
         &self,
@@ -2976,10 +2983,8 @@ impl DockerExecutor {
         tenant: Option<TenantAccount>,
     ) -> Result<String> {
         let (mut candidate, mut spec) = self.deployment(&request)?;
-        candidate.tenant = self
-            .tenant_policy
-            .grant(tenant)
-            .map(|grant| grant.tenant().account());
+        candidate.tenant = tenant.map(|tenant| tenant.account());
+        candidate.tenant_network = self.tenant_policy.grant(tenant).is_some();
         self.refuse_volumes_being_deleted(&candidate.volume_mounts)?;
         let reservation = self
             .state
@@ -2996,6 +3001,14 @@ impl DockerExecutor {
                 record.workload_id
             ))
             .into());
+        }
+        // A record from before the account was kept takes it now. A container
+        // that exists stays on the network it was created on.
+        if record.tenant.is_none() {
+            record.tenant = candidate.tenant;
+            if record.container_id.is_none() {
+                record.tenant_network = candidate.tenant_network;
+            }
         }
         if reservation == Reservation::Existing
             && record.phase == WorkloadPhase::Stopped
@@ -3049,17 +3062,17 @@ impl DockerExecutor {
         // ADR-079: nothing is created or started on a host that does not
         // enforce the network policy. The record, not this call, says which
         // network the workload is on.
-        let recorded = record.tenant.map(TenantAccount::from_committed_lease);
+        let recorded = tenant_on_its_network(&record).map(TenantAccount::from_committed_lease);
         let grant = self.tenant_policy.grant(recorded);
         // The record predates a change of the setting or of the excluded
         // accounts. Without a container yet, the shared network is stricter; an
         // existing one is on the tenant's network and is not started there.
         if recorded.is_some() && grant.is_none() && record.container_id.is_none() {
-            record.tenant = None;
+            record.tenant_network = false;
         }
         let isolation = match grant {
             Some(grant) => self.engine.ensure_tenant_network(&grant).await.map(Some),
-            None if record.tenant.is_some() => Err(ExecutorError::InvalidRequest(format!(
+            None if record.tenant_network => Err(ExecutorError::InvalidRequest(format!(
                 "workload {} is on a network its account no longer gets: stop it and deploy \
                  it again",
                 record.workload_id
@@ -3251,7 +3264,9 @@ impl DockerExecutor {
             }
         };
         for record in records {
-            if record.tenant != Some(account) || record.phase == WorkloadPhase::Stopped {
+            if tenant_on_its_network(&record) != Some(account)
+                || record.phase == WorkloadPhase::Stopped
+            {
                 continue;
             }
             let Some(container_id) = record.container_id else {
@@ -3289,7 +3304,7 @@ impl DockerExecutor {
     }
 
     fn tenant_of_workload(&self, workload_id: &str) -> Option<[u8; 32]> {
-        self.state.workload(workload_id).ok()?.tenant
+        tenant_on_its_network(&self.state.workload(workload_id).ok()?)
     }
 }
 
@@ -4371,6 +4386,25 @@ mod tests {
             .await
             .expect("no container yet");
         assert_eq!(networks_of(&engine).last(), Some(&None));
+    }
+
+    #[tokio::test]
+    async fn the_lease_account_is_recorded_without_a_tenant_network() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 2);
+        let request = new_request();
+        executor
+            .deploy_for_tenant(request.clone(), tenant(1))
+            .await
+            .expect("deploy");
+        let record = executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        assert_eq!(record.tenant, Some(tenant(1).account()));
+        assert!(!record.tenant_network);
+        assert_eq!(networks_of(&engine), [None]);
     }
 
     #[tokio::test]
@@ -5531,6 +5565,7 @@ mod tests {
         let workload_id = Uuid::new_v4().to_string();
         let candidate = agent_core::local_state::WorkloadRecord {
             tenant: None,
+            tenant_network: false,
             tenant_key: None,
             gpu_devices: Vec::new(),
             workload_id: workload_id.clone(),
@@ -8215,6 +8250,7 @@ mod routing_tests {
     fn record(workload_id: &str, runtime: WorkloadRuntime) -> WorkloadRecord {
         WorkloadRecord {
             tenant: None,
+            tenant_network: false,
             tenant_key: None,
             gpu_devices: Vec::new(),
             workload_id: workload_id.to_string(),

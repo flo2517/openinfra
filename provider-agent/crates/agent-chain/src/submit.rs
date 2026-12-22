@@ -1109,6 +1109,7 @@ mod tests {
     ) -> agent_core::local_state::WorkloadRecord {
         agent_core::local_state::WorkloadRecord {
             tenant: None,
+            tenant_network: false,
             tenant_key: None,
             gpu_devices: Vec::new(),
             workload_id: workload_id.to_string(),
