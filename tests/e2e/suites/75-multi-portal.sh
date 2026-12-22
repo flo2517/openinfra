@@ -187,9 +187,15 @@ chain_spec_path="$test_dir/chain-spec-dev.json"
 export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/30333/p2p/$peer_id" \
   || fail "chain spec export for openinfra-dev failed"
 
+# With on-chain scheduling (a run that includes suite 60 or 70 turns it on) the
+# chain picks the provider and its candidate set has no liveness, so Agents left
+# by earlier suites stay candidates. A zone unique to this run leaves this Agent
+# as the only one (see suite 60's note on placement zones).
+zone_75="e2e-75-$(date +%s)-$RANDOM"
+
 agent_dir="$(mktemp -d)"
 agent_port=50130
-provider_id="$(start_chain_verify_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid")" \
+provider_id="$(E2E_AGENT_ZONE="$zone_75" start_chain_verify_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid")" \
   || fail "verify-mode agent failed to join/start"
 
 # Probe: a push naming a lease that never existed is refused lease_absent once
@@ -227,7 +233,7 @@ docker pull -q "$deploy_image" >/dev/null
 deploy_image_ref="$(docker inspect --format='{{index .RepoDigests 0}}' "$deploy_image")"
 
 cd "$repo_root"
-submit_output="$(OPENINFRA_API_KEY="$api_key" "$E2E_BIN_DIR/workloadctl" submit "$deploy_image_ref" 0.1 64 0 3600)"
+submit_output="$(OPENINFRA_API_KEY="$api_key" "$E2E_BIN_DIR/workloadctl" submit "$deploy_image_ref" 0.1 64 0 3600 --zone "$zone_75")"
 workload_id="$(sed -n 's/^workload_id: //p' <<<"$submit_output")"
 [[ "$workload_id" =~ ^[0-9a-f-]{36}$ ]] || fail "submit did not return a workload_id"
 register_cleanup "psql_exec \"DELETE FROM workloads WHERE workload_id='$workload_id';\" >/dev/null 2>&1 || true"
@@ -252,6 +258,9 @@ if ! wait_until 180 2 "the verify-mode agent deploys the workload" \
 fi
 wait_until 60 2 "workload $workload_id is RUNNING" workload_state_is "$workload_id" RUNNING \
   || fail "workload $workload_id is not RUNNING (state: $(workload_state "$workload_id"))"
+placed_on="$(psql_exec "SELECT provider_id FROM workloads WHERE workload_id='$workload_id';" | tr -d '[:space:]')"
+[[ "$placed_on" == "$provider_id" ]] \
+  || { placement_dump; fail "the workload was placed on $placed_on, not on this suite's verify agent $provider_id (zone $zone_75)"; }
 
 lease_id="$(psql_exec "SELECT lease_id FROM workloads WHERE workload_id='$workload_id';" | tr -d '[:space:]')"
 [[ "$lease_id" =~ ^[0-9]+$ ]] || fail "the workload has no on-chain lease_id (lease_id='$lease_id')"
