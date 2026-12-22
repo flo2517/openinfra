@@ -58,9 +58,23 @@ func TestPushedLayerComesBackWithItsDigestWhenANodeIsDownAndAnotherLies(t *testi
 		t.Fatalf("manifest: %+v", manifest)
 	}
 
-	// One holder down, one serving damaged bytes.
-	f.nodes[0].server.Stop()
-	f.nodes[1].set(func() { f.nodes[1].damage = true })
+	// The read meets the holders in index order. The first holder serves damaged
+	// bytes and the second is stopped, so the read must meet both before the third.
+	objects, err := f.store.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var holders []string
+	for _, object := range objects {
+		if object.Name == "layers/"+hexDigest {
+			holders = object.Holders
+		}
+	}
+	if len(holders) != 3 {
+		t.Fatalf("want three holders, got %v", holders)
+	}
+	f.node(holders[0]).set(func() { f.node(holders[0]).damage = true })
+	f.node(holders[1]).server.Stop()
 
 	out := filepath.Join(t.TempDir(), "layer")
 	failed, err := f.store.Get(context.Background(), "layers/"+hexDigest, out)
@@ -75,8 +89,9 @@ func TestPushedLayerComesBackWithItsDigestWhenANodeIsDownAndAnotherLies(t *testi
 	if hex.EncodeToString(got[:]) != hexDigest {
 		t.Fatalf("the layer that came back does not match its digest")
 	}
-	// Which holders the read tried is the store's choice; the invariant is the digest.
-	_ = failed
+	if len(failed) != 2 {
+		t.Fatalf("the damaged and the stopped holder must both be reported, got %v", failed)
+	}
 	if !strings.HasPrefix(manifest.Layers[0].Digest, "sha256:") {
 		t.Fatalf("manifest digest: %+v", manifest.Layers[0])
 	}
