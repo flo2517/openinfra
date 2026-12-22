@@ -192,6 +192,36 @@ func (g *Gateway) Record(obs replicaroute.Observation) bool {
 
 // Refused reports how many connections were closed because no replica was
 // routable.
+// SetRoutes replaces the group and endpoints the gateway routes to. Every
+// endpoint passes the same address policy as at start-up. A refused endpoint
+// leaves the previous routes in place and returns the error, so a bad view
+// cannot widen the routes.
+func (g *Gateway) SetRoutes(group []uint64, endpoints map[uint64]string) error {
+	own := ownAddresses()
+	for lease, ep := range endpoints {
+		if err := validateEndpoint(ep, g.cfg.AllowLoopbackEndpoints, own); err != nil {
+			return fmt.Errorf("lease %d: %w", lease, err)
+		}
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.group = make(map[uint64]bool, len(group))
+	for _, l := range group {
+		g.group[l] = true
+	}
+	g.cfg.Group = append([]uint64(nil), group...)
+	g.cfg.Endpoints = make(map[uint64]string, len(endpoints))
+	for lease, ep := range endpoints {
+		g.cfg.Endpoints[lease] = ep
+	}
+	return nil
+}
+
+// Forget drops all observations of a lease, so it stops routing at once.
+func (g *Gateway) Forget(lease uint64) int {
+	return g.table.Forget(lease)
+}
+
 func (g *Gateway) Refused() uint64 {
 	g.mu.Lock()
 	defer g.mu.Unlock()
