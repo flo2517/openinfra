@@ -896,6 +896,32 @@ impl Default for ExecutorSettings {
     }
 }
 
+/// Tenant observation (ADR-053 Amendment 4). Off by default.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct ObservationSettings {
+    /// Set only once a store backend is built into the Agent. Until then, startup
+    /// refuses `enabled = true` rather than run without an observation store.
+    pub enabled: bool,
+    /// Records the queue holds per stream. A full queue drops and declares the record.
+    pub queue_capacity: usize,
+    /// Records per sealed batch.
+    pub batch_records: usize,
+    /// Milliseconds before a partly filled batch is written anyway.
+    pub flush_interval_ms: u64,
+}
+
+impl Default for ObservationSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            queue_capacity: 1024,
+            batch_records: 64,
+            flush_interval_ms: 1000,
+        }
+    }
+}
+
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
@@ -1168,29 +1194,5 @@ mod secret_sync_settings_tests {
         value.as_mapping_mut().expect("map").remove("secret_sync");
         let loaded: AgentConfig = serde_yaml::from_value(value).expect("loads");
         assert!(!loaded.secret_sync.enabled);
-    }
-/// Tenant observation (ADR-053 Amendment 4). Off by default.
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(default, deny_unknown_fields)]
-pub struct ObservationSettings {
-    /// Set only once a store backend is built into the Agent. Until then, startup
-    /// refuses `enabled = true` rather than run without an observation store.
-    pub enabled: bool,
-    /// Records the queue holds per stream. A full queue drops and declares the record.
-    pub queue_capacity: usize,
-    /// Records per sealed batch.
-    pub batch_records: usize,
-    /// Milliseconds before a partly filled batch is written anyway.
-    pub flush_interval_ms: u64,
-}
-
-impl Default for ObservationSettings {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            queue_capacity: 1024,
-            batch_records: 64,
-            flush_interval_ms: 1000,
-        }
     }
 }
