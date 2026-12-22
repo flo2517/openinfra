@@ -438,6 +438,16 @@ jobs:
         if: steps.guard.outputs.run == 'true'
         working-directory: protocol
         run: buf lint
+      - name: Breaking-change check against the base branch
+        # A pull request is compared with the base branch's protos, so a renumbered or removed
+        # field fails the job. Pushes to main have no base to compare with and skip this step.
+        if: steps.guard.outputs.run == 'true' && github.event_name == 'pull_request'
+        working-directory: protocol
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          buf breaking --against "../.git#ref=${BASE_SHA},subdir=protocol"
       - name: Regenerate bindings
         if: steps.guard.outputs.run == 'true'
         working-directory: protocol

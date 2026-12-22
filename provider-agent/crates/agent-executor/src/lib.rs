@@ -1,9 +1,11 @@
 mod bandwidth;
+pub mod container_stats;
 pub mod gpu_assignment;
 pub mod observation_logs;
 mod rate_limit;
 mod secret_store;
 mod security_group;
+pub mod usage_meter;
 pub mod vm;
 
 use agent_api::proto::{get_workload_status_response::State, DeployRequest};
@@ -17,7 +19,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 pub use bandwidth::WorkloadBandwidth;
 use bollard::container::{
-    Config, CreateContainerOptions, RemoveContainerOptions, StopContainerOptions,
+    Config, CreateContainerOptions, MemoryStatsStats, RemoveContainerOptions, StopContainerOptions,
 };
 use bollard::image::CreateImageOptions;
 use bollard::models::{DeviceRequest, HostConfig};
@@ -147,6 +149,18 @@ pub struct ContainerObservation {
     pub status: String,
 }
 
+/// #146: one container's cumulative counters, as Docker's stats report them at
+/// the moment of the sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContainerUsage {
+    /// Total CPU time the container has used, in nanoseconds.
+    pub cpu_total_ns: u64,
+    /// Working set now, in bytes: usage minus reclaimable file cache, never
+    /// below zero (see `usage_counters`). `None` when Docker reports no cache
+    /// breakdown, so memory is not billed for that sample.
+    pub memory_bytes: Option<u64>,
+}
+
 #[async_trait]
 pub trait ContainerEngine: Send + Sync {
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError>;
@@ -158,6 +172,15 @@ pub trait ContainerEngine: Send + Sync {
     /// from the host side of its veth pair. See `bandwidth::read_bandwidth`
     /// for the exact mechanism.
     async fn bandwidth(&self, container_id: &str) -> Result<WorkloadBandwidth, ExecutorError>;
+    /// #146: one sample of this container's CPU and memory counters. `None`
+    /// means the engine cannot sample (the default, so test fakes need no
+    /// change); the caller then bills nothing for the interval.
+    async fn usage_counters(
+        &self,
+        _container_id: &str,
+    ) -> Result<Option<ContainerUsage>, ExecutorError> {
+        Ok(None)
+    }
     /// ADR-025 §3: applies this workload's reserved egress rate as a host-
     /// side `tc` ceiling against its veth pair. Callers must only invoke
     /// this when `egress_mbps > 0` (see `RateLimiter::apply`'s doc
@@ -833,6 +856,45 @@ impl ContainerEngine for BollardEngine {
         bandwidth::read_bandwidth(Path::new("/"), pid, started_at)
     }
 
+    async fn usage_counters(
+        &self,
+        container_id: &str,
+    ) -> Result<Option<ContainerUsage>, ExecutorError> {
+        // One-shot, non-streaming: a single cumulative reading per call.
+        let options = bollard::container::StatsOptions {
+            stream: false,
+            one_shot: true,
+        };
+        let mut stats = self.docker.stats(container_id, Some(options));
+        let Some(reading) = futures_util::StreamExt::next(&mut stats).await else {
+            return Ok(None);
+        };
+        let reading = reading.map_err(container_error)?;
+        // Billing rule (to confirm by Florian): memory is the working set,
+        // usage minus reclaimable file cache, so the kernel's page cache is
+        // never billed to a tenant. Without the cache breakdown nothing is
+        // recorded for memory, and the gap is reported instead.
+        let memory_bytes = match (reading.memory_stats.usage, reading.memory_stats.stats) {
+            (Some(usage), Some(MemoryStatsStats::V1(v1))) => {
+                Some(usage.saturating_sub(v1.total_inactive_file))
+            }
+            (Some(usage), Some(MemoryStatsStats::V2(v2))) => {
+                Some(usage.saturating_sub(v2.inactive_file))
+            }
+            _ => {
+                warn!(
+                    container_id,
+                    "memory cache breakdown missing; memory not metered for this sample"
+                );
+                None
+            }
+        };
+        Ok(Some(ContainerUsage {
+            cpu_total_ns: reading.cpu_stats.cpu_usage.total_usage,
+            memory_bytes,
+        }))
+    }
+
     async fn rate_limit(&self, container_id: &str, egress_mbps: i32) -> Result<(), ExecutorError> {
         let pid = self.container_pid(container_id).await?;
         self.rate_limiter.apply(Path::new("/"), pid, egress_mbps)
@@ -1068,6 +1130,10 @@ pub struct DockerExecutor {
     operation_lock: Mutex<()>,
     /// Volumes whose deletion is in progress: no deploy may mount them.
     deleting_volumes: VolumeSet,
+    /// #146: per-workload usage accumulators between `usage_summary` calls.
+    /// Held in memory only: a restart re-baselines, which bills nothing for
+    /// the gap (bounded loss, never billed upward).
+    usage_meters: std::sync::Mutex<HashMap<String, usage_meter::UsageMeter>>,
 }
 
 type VolumeSet = Arc<std::sync::Mutex<HashSet<String>>>;
@@ -1116,6 +1182,7 @@ impl DockerExecutor {
             gpu_devices: Vec::new(),
             operation_lock: Mutex::new(()),
             deleting_volumes: VolumeSet::default(),
+            usage_meters: Default::default(),
         };
         executor.recover().await?;
         Ok(executor)
@@ -1136,6 +1203,7 @@ impl DockerExecutor {
             gpu_devices: Vec::new(),
             operation_lock: Mutex::new(()),
             deleting_volumes: VolumeSet::default(),
+            usage_meters: Default::default(),
         })
     }
 
@@ -2130,16 +2198,13 @@ impl Executor for DockerExecutor {
     /// agent-api's `executor_status_error` maps it to `NotFound`, the
     /// same way `get_status` already does for a missing workload.
     ///
-    /// **The five usage counters below are honest zero stubs** -- see
-    /// `UsageSample`'s own doc comment. No per-container CPU/RAM/storage
-    /// metric source exists anywhere in this codebase yet (bollard's
-    /// container stats API -- `Docker::stats` -- is not called by
-    /// `ContainerEngine`/`BollardEngine` today), and this workload's
-    /// live network byte counters (`bandwidth::read_bandwidth`) need a
-    /// container PID this method has no cheap way to obtain without a
-    /// second Docker inspect call per invocation -- deliberately left
-    /// for the real-collection follow-up issue named in the implementing
-    /// PR's description, rather than half-wiring one dimension now.
+    /// #146 (ADR-078): CPU and RAM come from Docker's container stats,
+    /// metered by `usage_meter` with the cumulative floors ADR-078 requires.
+    /// A failed sample bills nothing now and is billed by the next
+    /// successful one, since its usage is inside that sample's delta.
+    ///
+    /// Still zero: storage (no per-container disk metric yet) and network
+    /// and GPU (bandwidth needs a container PID per call, a separate slice).
     async fn usage_summary(
         &self,
         workload_id: &str,
@@ -2150,13 +2215,41 @@ impl Executor for DockerExecutor {
         let period = self
             .state
             .next_metering_period(workload_id, now, max_period_seconds)?;
+        let sampled = match record.container_id.as_deref() {
+            Some(container_id) => match self.engine.usage_counters(container_id).await {
+                Ok(counters) => counters,
+                Err(error) => {
+                    warn!(workload_id, error = %error, "usage sample failed; billing deferred to the next sample");
+                    None
+                }
+            },
+            None => None,
+        };
+        let usage = match sampled {
+            Some(counters) => {
+                let mut meters = self
+                    .usage_meters
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let previous = meters.get(workload_id).copied();
+                let (meter, usage) = usage_meter::observe(
+                    previous,
+                    now,
+                    counters.cpu_total_ns,
+                    counters.memory_bytes,
+                );
+                meters.insert(workload_id.to_string(), meter);
+                usage
+            }
+            None => usage_meter::PeriodUsage::default(),
+        };
         Ok(UsageSample {
             lease_id: record.lease_id,
             sequence: period.sequence,
             period_start: period.period_start,
             period_end: period.period_end,
-            cpu_core_seconds: 0,
-            ram_mb_seconds: 0,
+            cpu_core_seconds: usage.cpu_core_seconds,
+            ram_mb_seconds: usage.ram_mb_seconds,
             storage_gb_seconds: 0,
             network_egress_mb: 0,
             network_ingress_mb: 0,
@@ -5244,6 +5337,7 @@ mod routing_tests {
             lease_id: Uuid::new_v4().to_string(),
             tsi_public_key: Vec::new(),
             image_layers: None,
+            database: None,
             image:
                 "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111"
                     .to_string(),
@@ -5273,6 +5367,7 @@ mod routing_tests {
             lease_id: Uuid::new_v4().to_string(),
             tsi_public_key: Vec::new(),
             image_layers: None,
+            database: None,
             image: String::new(),
             limits: Some(agent_api::proto::ResourceLimits {
                 gpu_count: 0,

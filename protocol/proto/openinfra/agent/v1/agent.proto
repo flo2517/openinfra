@@ -214,6 +214,28 @@ message DeployRequest {
   // that does not support it refuses the spec. Present, not yet supported by the
   // Agent, until the mirror is wired.
   ImageLayers image_layers = 17;
+  // ADR-058 (tenant side, amendment 3), section 1: a managed PostgreSQL database. Field 18 is
+  // reserved for the function block, which lands separately. Until the Agent's database path is
+  // enabled, an Agent refuses a spec or a push-path request that sets this field.
+  DatabaseBlock database = 19;
+}
+
+// ADR-058 (tenant side, amendment 3), section 1: one single-member PostgreSQL database. Stage 1
+// accepts only engine "postgresql", version 18 and members 1.
+message DatabaseBlock {
+  string engine = 1;
+  uint32 version = 2;
+  // Repository plus digest: "<repo>@sha256:<64 lowercase hex>". A tag is refused.
+  string image = 3;
+  uint32 members = 4;
+  uint64 storage_bytes = 5;
+  int64 memory_bytes = 6;
+  int64 nano_cpus = 7;
+  int64 pids_limit = 8;
+  string username = 9;
+  string database = 10;
+  // The tenant's server public key, 32 bytes. Pinned by clients.
+  bytes server_key = 11;
 }
 
 // The layers of one image, named by the digest of its manifest. The manifest
