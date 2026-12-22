@@ -9,10 +9,10 @@
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
-use bollard::container::{ListContainersOptions, StartContainerOptions};
+use bollard::container::ListContainersOptions;
 use bollard::Docker;
 
-use crate::pause::{Gate, Mount, Runtime, StartMounts, CONTAINER_GONE};
+use crate::pause::{Gate, Mount, Runtime, CONTAINER_GONE};
 
 /// The label the executor puts on every container it runs.
 pub const MANAGED_LABEL: &str = "openinfra.managed";
@@ -78,19 +78,11 @@ impl DockerRuntime {
         self.tokio.block_on(self.docker.ping()).is_ok()
     }
 
-    /// Starts a container for the Agent's own start path. The caller passes the
-    /// container's mounts. A container held by a snapshot pass, or one that mounts a
-    /// volume a pass is reading, is refused until the pass ends.
-    pub fn start(&self, container: &str, mounts: StartMounts) -> Result<(), String> {
-        self.gate
-            .check_start(container, mounts.names())
-            .map_err(|e| e.to_string())?;
-        self.tokio
-            .block_on(
-                self.docker
-                    .start_container(container, None::<StartContainerOptions<String>>),
-            )
-            .map_err(|e| e.to_string())
+    /// The gate the passes hold volumes in. The Agent's container engine is built
+    /// with this same gate, and it is the one start path: nothing else starts a
+    /// container.
+    pub fn gate(&self) -> &Gate {
+        &self.gate
     }
 
     fn inspect(&self, id: &str) -> Result<bollard::models::ContainerInspectResponse, String> {
@@ -247,7 +239,7 @@ impl Runtime for DockerRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pause::VolumeRef;
+    use crate::pause::{StartMounts, VolumeRef};
 
     #[test]
     fn the_pause_record_sits_beside_the_state_file() {
@@ -356,7 +348,7 @@ mod tests {
                 config,
             ))
             .expect("create the test container");
-        rt.start(&created.id, StartMounts::NoVolumes)
+        start_via_engine(&rt, &created.id, StartMounts::NoVolumes)
             .expect("start the test container");
 
         let record_dir = std::env::temp_dir().join(format!("pause-docker-rec-{nanos}"));
@@ -402,6 +394,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&record_dir);
     }
 
+    /// Starts a container through the Agent's engine, the one start path, with the
+    /// runtime's gate.
+    fn start_via_engine(rt: &DockerRuntime, id: &str, mounts: StartMounts) -> Result<(), String> {
+        let engine = agent_executor::BollardEngine::connect_with_gate(rt.gate().clone())
+            .map_err(|e| e.to_string())?;
+        rt.tokio
+            .block_on(agent_executor::ContainerEngine::start(&engine, id, mounts))
+            .map_err(|e| e.to_string())
+    }
+
     /// Starts a managed container for the real-daemon tests and returns its id. The
     /// caller checks the daemon and the image first.
     fn managed_container(rt: &DockerRuntime, image: &str, host: &str, name: &str) -> String {
@@ -428,7 +430,7 @@ mod tests {
                 config,
             ))
             .expect("create the test container");
-        rt.start(&created.id, StartMounts::NoVolumes)
+        start_via_engine(rt, &created.id, StartMounts::NoVolumes)
             .expect("start the test container");
         created.id
     }
@@ -522,9 +524,8 @@ mod tests {
             ))
             .expect("create the test container");
         rt.gate.hold(&["some-other".to_string()], "pg-data");
-        let refused = rt
-            .start(&created.id, StartMounts::Volumes(&["pg-data"]))
-            .unwrap_err();
+        let refused =
+            start_via_engine(&rt, &created.id, StartMounts::Volumes(&["pg-data"])).unwrap_err();
         assert!(refused.contains("snapshot pass"), "{refused}");
         rt.gate.release_all(&["some-other".to_string()], "pg-data");
         let _ = rt.tokio.block_on(rt.docker.remove_container(
@@ -572,7 +573,7 @@ mod tests {
                 config,
             ))
             .expect("create the test container");
-        rt.start(&created.id, StartMounts::NoVolumes)
+        start_via_engine(&rt, &created.id, StartMounts::NoVolumes)
             .expect("start the test container");
         let found = rt.mounts(&dir).expect("list the writers");
         let _ = rt.tokio.block_on(rt.docker.remove_container(

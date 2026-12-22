@@ -16,3 +16,6 @@ tracing = "0.1"
 rand = "0.8"
 bollard = "0.15"
 tokio = { version = "1.0", features = ["rt-multi-thread", "macros"] }
+
+[dev-dependencies]
+agent-executor = { path = "../agent-executor" }
