@@ -136,6 +136,14 @@ func TestSecretUpdateRunsTheWholeCommandAgainstAFakeNodeAndMailbox(t *testing.T)
 	if err := run("", "1500"); err == nil || !strings.Contains(err.Error(), "not active") {
 		t.Fatalf("an inactive lease must be refused: %v", err)
 	}
+	// SV4: an Active lease whose end is at or before the finalized head is refused.
+	ended := leaseRecord(consumer, leaseStateActive)
+	endedRecord, _ := hex.DecodeString(strings.TrimPrefix(ended, "0x"))
+	binary.LittleEndian.PutUint32(endedRecord[100:], 1000)
+	node.lease = "0x" + hex.EncodeToString(endedRecord)
+	if err := run("", "1500"); err == nil || !strings.Contains(err.Error(), "ended at block") {
+		t.Fatalf("an Active lease past its end must be refused: %v", err)
+	}
 	if sent() != 0 {
 		t.Fatalf("a refused command sent %d request(s)", sent())
 	}
