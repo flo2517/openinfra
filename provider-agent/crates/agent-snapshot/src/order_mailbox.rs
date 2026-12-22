@@ -24,6 +24,12 @@
 //!
 //! A hostile mailbox costs at most a timeout and a body cap per fetch, and at most
 //! [`MAX_FETCHES_PER_ROUND`] fetches per round.
+//!
+//! Invariant (SR1): a sequence carries a single order forever. The tenant never signs a second
+//! order at a sequence it has used, even when the first has expired. The scan may pass a dead
+//! sequence and record the advance, and once it has passed one it never reads that sequence
+//! again. Showing an old entry again, or writing a new one at a used sequence, would lose the
+//! new order; the tenant takes the next sequence instead.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -249,8 +255,10 @@ fn check_position(
     }
     // SO4: the pass opens the wrapper after the interval is spent; an order whose wrapper the
     // provider cannot open is skipped here instead.
-    if run::unwrap_dek(key, &decoded).is_err() {
-        return Ok(Position::Skip);
+    // SR4: the DEK opened for this check is wiped at once; the pass opens its own copy later.
+    match run::unwrap_dek(key, &decoded) {
+        Ok(mut dek) => zeroize::Zeroize::zeroize(&mut dek),
+        Err(_) => return Ok(Position::Skip),
     }
     Ok(Position::Order(Box::new(decoded)))
 }
@@ -266,7 +274,23 @@ fn scan(
     budget: usize,
     deadline: Instant,
 ) -> (Result<Scan, MailboxError>, usize) {
-    let mut sequence = t.last_sequence.map_or(1, |last| last.saturating_add(1));
+    // SR3: the start is checked, never saturated: after u64::MAX nothing can follow, and the
+    // scan must not fetch a sequence at or below the ledger's last.
+    let mut sequence = match t.last_sequence {
+        None => 1,
+        Some(last) => match last.checked_add(1) {
+            Some(next) => next,
+            None => {
+                return (
+                    Ok(Scan {
+                        order: None,
+                        advance_to: None,
+                    }),
+                    0,
+                )
+            }
+        },
+    };
     let mut used = 0usize;
     let mut stepped = 0u64;
     let mut dead_through: Option<u64> = None;
@@ -560,7 +584,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lease_whose_window_is_only_expired_gets_a_new_order_on_a_later_round() {
+    fn a_dead_sequence_is_not_read_again_once_the_scan_has_advanced_past_it() {
         let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
         let (public, private) = provider();
         let key = tenant.public_key();
@@ -582,14 +606,16 @@ mod tests {
                 advance_to: Some(1)
             }
         );
-        // The tenant writes a new order at the same sequence; the ledger was not written,
-        // so sequence 1 is still free.
-        let fresh = live_order(&tenant, 7, 1);
-        let (addr, _r) = server(vec![ok(&sealed_order(&public, &fresh))]);
-        let got = read_next_order_by(&mailbox(addr), &private, &target(&key, None))
-            .unwrap()
-            .expect("the new order at the same sequence");
-        assert_eq!(got.sequence, 1);
+        // SR1: a sequence carries one order forever. The caller records the advance, so the
+        // next scan starts past sequence 1 and never asks for it again; a new order the tenant
+        // might write at 1 is not read, and the lease goes on at 2.
+        let (addr, requests) = server(vec![not_found(); MAX_LOOKAHEAD as usize]);
+        let got = read_next_order_by(&mailbox(addr), &private, &target(&key, Some(1))).unwrap();
+        assert_eq!(got, None);
+        assert_eq!(
+            requests.recv().unwrap(),
+            "GET /v1/snapshot-orders/7/2 HTTP/1.1"
+        );
     }
 
     #[test]
