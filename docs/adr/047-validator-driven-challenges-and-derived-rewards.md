@@ -404,14 +404,19 @@ dispute it does not depend on what has been pruned since.
 
 ### 2. A dispute carries a bond
 
-- `dispute_round` reserves `DisputeBond` (100 units) from the disputer. An upheld dispute returns
-  it. A rejected dispute burns it.
-- One dispute may be open per provider and dimension.
-- A suspended validator cannot dispute, whatever seat it held in the round.
+- `dispute_round` reserves `DisputeBond` (100 units) from the disputer. It is burned only when
+  governance rules against the dispute, and returned otherwise.
 - Governance has `DisputeResolutionPeriod` blocks to rule (two voting periods, the timelock and
-  the execution window). After that anyone may call `expire_dispute` (`call_index` 9), which
-  rejects the dispute, bond included. A disputer whom governance does not answer therefore loses
-  the bond.
+  the execution window). After that it cannot rule any more, and anyone may call `expire_dispute`
+  (`call_index` 9), which rejects the dispute and **returns the bond**. The owner decided on
+  2026-12-22 that a disputer does not pay for governance's silence.
+- An account may have at most 3 disputes open (owner, 2026-12-22), and one per provider and
+  dimension. Several accounts may contest the same provider and dimension at once, each on a
+  different round: a single shared slot would let one party hold it for free until it expired.
+  This replaces the earlier rule of one open dispute per provider and dimension.
+- What an unruled dispute still costs others: the submitters' stake stays held while it is open,
+  and a disputed latest score stays rolled back until the next round closes.
+- A suspended validator cannot dispute, whatever seat it held in the round.
 
 ### 3. Stake stays held while a round can be challenged
 
@@ -433,7 +438,7 @@ settled without one.
 ### Tests required
 
 Set changes during a round leave its seats unchanged; the bond is reserved, returned, burned and
-required; one open dispute per provider and dimension; expiry only after the period; the score
+required; the two limits on open disputes; no ruling after the period, and expiry only then; the score
 under newer and older rounds; withdrawal refused while held and accepted afterwards; the
 migration runs once.
 

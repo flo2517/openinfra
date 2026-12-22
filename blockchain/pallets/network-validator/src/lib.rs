@@ -54,11 +54,12 @@
 //! that round's seats; it counts from the next round on.
 //!
 //! **Disputes carry a bond** (ADR-047 Amendment 3). Opening one reserves
-//! [`Config::DisputeBond`] from the disputer; it is returned if the dispute
-//! is upheld and burned if it is rejected, including the rejection that
-//! [`Pallet::expire_dispute`] applies once governance has not ruled within
-//! [`Config::DisputeResolutionPeriod`]. One dispute may be open per
-//! (provider, dimension). While a validator's accepted submission can still
+//! [`Config::DisputeBond`] from the disputer; it is burned only if governance
+//! rules against the dispute, and returned otherwise. Once governance has not
+//! ruled within [`Config::DisputeResolutionPeriod`] it can no longer do so,
+//! and [`Pallet::expire_dispute`] rejects the dispute and returns the bond. An
+//! account may have one dispute open per (provider, dimension) and at most
+//! [`Config::MaxOpenDisputesPerAccount`] in all. While a validator's accepted submission can still
 //! be disputed, or is under dispute, its stake cannot be withdrawn
 //! ([`ValidatorHolds`]).
 //!
@@ -336,20 +337,32 @@ pub mod pallet {
         /// slash more than that regardless of this value.
         #[pallet::constant]
         type SlashAmount: Get<BalanceOf<Self>>;
-        /// Reserved from whoever opens a dispute: returned if the dispute
-        /// is upheld, burned if it is rejected or expires.
+        /// Reserved from whoever opens a dispute: burned if governance rules
+        /// against it, returned if it is upheld or expires.
         #[pallet::constant]
         type DisputeBond: Get<BalanceOf<Self>>;
-        /// Blocks governance has to rule on a dispute. After that anyone
-        /// may call [`Pallet::expire_dispute`], which rejects it. Must be
+        /// Blocks governance has to rule on a dispute. After that it cannot,
+        /// and anyone may call [`Pallet::expire_dispute`]. Must be
         /// longer than a proposal's voting period plus its timelock.
         #[pallet::constant]
         type DisputeResolutionPeriod: Get<BlockNumberFor<Self>>;
+        /// How many disputes one account may have open at once.
+        #[pallet::constant]
+        type MaxOpenDisputesPerAccount: Get<u32>;
         type WeightInfo: WeightInfo;
     }
 
     pub type BalanceOf<T> =
         <<T as Config>::Currency as Currency<<T as frame_system::Config>::AccountId>>::Balance;
+
+    /// How a dispute ends.
+    #[derive(Clone, Copy)]
+    enum Ruling {
+        Upheld,
+        Rejected,
+        /// Governance did not rule in time.
+        Unruled,
+    }
 
     /// 1: [`RoundValidators`] added, seeded for the rounds in flight by
     /// the runtime's migration.
@@ -577,22 +590,33 @@ pub mod pallet {
         Clone, Encode, Decode, DecodeWithMemTracking, Eq, MaxEncodedLen, PartialEq, Debug, TypeInfo,
     )]
     pub struct OpenDispute<AccountId, Balance, BlockNumber> {
-        pub round: u64,
         pub disputer: AccountId,
         pub bond: Balance,
         /// First block at which `expire_dispute` is admitted.
         pub expires_at: BlockNumber,
     }
 
+    /// The open dispute on a round, keyed by provider then (round, dimension).
     #[pallet::storage]
     pub type OpenDisputes<T: Config> = StorageDoubleMap<
         _,
         Blake2_128Concat,
         T::AccountId,
         Twox64Concat,
-        ScoreDimension,
+        (u64, ScoreDimension),
         OpenDispute<T::AccountId, BalanceOf<T>, BlockNumberFor<T>>,
         OptionQuery,
+    >;
+
+    /// The (provider, dimension) pairs each account has a dispute open on: one
+    /// per pair and at most [`Config::MaxOpenDisputesPerAccount`].
+    #[pallet::storage]
+    pub type DisputesOf<T: Config> = StorageMap<
+        _,
+        Blake2_128Concat,
+        T::AccountId,
+        BoundedVec<(T::AccountId, ScoreDimension), T::MaxOpenDisputesPerAccount>,
+        ValueQuery,
     >;
 
     /// What currently keeps a validator's stake from being withdrawn.
@@ -848,8 +872,13 @@ pub mod pallet {
         /// a bonded provider and a Network Validator would otherwise share
         /// one untagged reserved balance.
         CallerIsBondedProvider,
-        /// Another round of this (provider, dimension) is under dispute.
+        /// The caller already has a dispute open on this (provider,
+        /// dimension).
         DisputeAlreadyOpen,
+        /// The caller has [`Config::MaxOpenDisputesPerAccount`] disputes open.
+        TooManyOpenDisputes,
+        /// The resolution period is over: the dispute can only expire.
+        DisputeDeadlinePassed,
         /// The dispute's resolution period has not elapsed.
         DisputeNotExpired,
         /// A round this validator was counted in is under dispute.
@@ -1263,18 +1292,23 @@ pub mod pallet {
                     None => Self::is_assigned(&provider, round, &who),
                 };
             ensure!(entitled, Error::<T>::NotEntitledToDispute);
+            let mut open = DisputesOf::<T>::get(&who);
             ensure!(
-                !OpenDisputes::<T>::contains_key(&provider, dimension),
+                !open
+                    .iter()
+                    .any(|(other, on)| *other == provider && *on == dimension),
                 Error::<T>::DisputeAlreadyOpen
             );
+            open.try_push((provider.clone(), dimension))
+                .map_err(|_| Error::<T>::TooManyOpenDisputes)?;
 
             let bond = T::DisputeBond::get();
             T::Currency::reserve(&who, bond).map_err(|_| Error::<T>::InsufficientFreeBalance)?;
+            DisputesOf::<T>::insert(&who, open);
             OpenDisputes::<T>::insert(
                 &provider,
-                dimension,
+                (round, dimension),
                 OpenDispute {
-                    round,
                     disputer: who.clone(),
                     bond,
                     expires_at: now.saturating_add(T::DisputeResolutionPeriod::get()),
@@ -1314,7 +1348,7 @@ pub mod pallet {
         /// slashes (ADR-018) every validator whose submission survived
         /// trimming into the round's wrong aggregate; rejecting burns the
         /// bond, re-applies the aggregate if no newer round has closed, and
-        /// slashes no one.
+        /// slashes no one. Refused once the resolution period is over.
         #[pallet::call_index(8)]
         #[pallet::weight(T::WeightInfo::resolve_dispute())]
         pub fn resolve_dispute(
@@ -1325,11 +1359,23 @@ pub mod pallet {
             uphold: bool,
         ) -> DispatchResult {
             T::SuspensionOrigin::ensure_origin(origin)?;
-            Self::settle_dispute(provider, round, dimension, uphold)
+            if let Some(dispute) = OpenDisputes::<T>::get(&provider, (round, dimension)) {
+                ensure!(
+                    frame_system::Pallet::<T>::block_number() < dispute.expires_at,
+                    Error::<T>::DisputeDeadlinePassed
+                );
+            }
+            let ruling = if uphold {
+                Ruling::Upheld
+            } else {
+                Ruling::Rejected
+            };
+            Self::settle_dispute(provider, round, dimension, ruling)
         }
 
         /// Reject a dispute that governance has not ruled on within
-        /// [`Config::DisputeResolutionPeriod`]. Permissionless.
+        /// [`Config::DisputeResolutionPeriod`] and return its bond.
+        /// Permissionless.
         #[pallet::call_index(9)]
         #[pallet::weight(T::WeightInfo::expire_dispute())]
         pub fn expire_dispute(
@@ -1339,8 +1385,7 @@ pub mod pallet {
             dimension: ScoreDimension,
         ) -> DispatchResult {
             let _ = ensure_signed(origin)?;
-            let dispute = OpenDisputes::<T>::get(&provider, dimension)
-                .filter(|dispute| dispute.round == round)
+            let dispute = OpenDisputes::<T>::get(&provider, (round, dimension))
                 .ok_or(Error::<T>::NotDisputed)?;
             ensure!(
                 frame_system::Pallet::<T>::block_number() >= dispute.expires_at,
@@ -1351,7 +1396,7 @@ pub mod pallet {
                 round,
                 dimension,
             });
-            Self::settle_dispute(provider, round, dimension, false)
+            Self::settle_dispute(provider, round, dimension, Ruling::Unruled)
         }
     }
 
@@ -1540,16 +1585,16 @@ pub mod pallet {
             provider: T::AccountId,
             round: u64,
             dimension: ScoreDimension,
-            uphold: bool,
+            ruling: Ruling,
         ) -> DispatchResult {
+            let uphold = matches!(ruling, Ruling::Upheld);
             let mut result =
                 Rounds::<T>::get((&provider, round, dimension)).ok_or(Error::<T>::RoundNotFound)?;
             ensure!(
                 matches!(result.status, RoundStatus::Disputed),
                 Error::<T>::NotDisputed
             );
-            let dispute = OpenDisputes::<T>::get(&provider, dimension)
-                .filter(|dispute| dispute.round == round);
+            let dispute = OpenDisputes::<T>::get(&provider, (round, dimension));
             let latest = LatestClosedRound::<T>::get(&provider, dimension);
 
             if uphold {
@@ -1571,12 +1616,20 @@ pub mod pallet {
             }
 
             if let Some(dispute) = dispute {
-                if uphold {
-                    T::Currency::unreserve(&dispute.disputer, dispute.bond);
-                } else {
+                if matches!(ruling, Ruling::Rejected) {
                     let (burned, _) = T::Currency::slash_reserved(&dispute.disputer, dispute.bond);
                     drop(burned);
+                } else {
+                    T::Currency::unreserve(&dispute.disputer, dispute.bond);
                 }
+                DisputesOf::<T>::mutate_exists(&dispute.disputer, |open| {
+                    if let Some(entries) = open {
+                        entries.retain(|(other, on)| *other != provider || *on != dimension);
+                        if entries.is_empty() {
+                            *open = None;
+                        }
+                    }
+                });
                 for validator in RoundSubmitters::<T>::get((&provider, round, dimension)).iter() {
                     ValidatorHolds::<T>::mutate(validator, |hold| {
                         if let Some(hold) = hold {
@@ -1584,7 +1637,7 @@ pub mod pallet {
                         }
                     });
                 }
-                OpenDisputes::<T>::remove(&provider, dimension);
+                OpenDisputes::<T>::remove(&provider, (round, dimension));
             }
             Rounds::<T>::insert((&provider, round, dimension), result);
 

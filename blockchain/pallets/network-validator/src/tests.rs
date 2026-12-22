@@ -197,7 +197,9 @@ parameter_types! {
     // across more than one incident.
     pub const SlashAmount: u64 = 40;
     pub const DisputeBond: u64 = 30;
-    pub const DisputeResolutionPeriod: u64 = 50;
+    // Longer than a round, as in the runtime.
+    pub const DisputeResolutionPeriod: u64 = 250;
+    pub const MaxOpenDisputesPerAccount: u32 = 3;
 }
 
 impl crate::Config for Test {
@@ -219,6 +221,7 @@ impl crate::Config for Test {
     type SlashAmount = SlashAmount;
     type DisputeBond = DisputeBond;
     type DisputeResolutionPeriod = DisputeResolutionPeriod;
+    type MaxOpenDisputesPerAccount = MaxOpenDisputesPerAccount;
     type WeightInfo = ();
 }
 
@@ -2363,7 +2366,7 @@ fn a_closed_round_keeps_its_committee_for_disputes() {
 }
 
 #[test]
-fn a_dispute_reserves_a_bond_returned_if_upheld_and_burned_if_rejected() {
+fn a_dispute_bond_is_returned_if_upheld_and_burned_if_ruled_against() {
     new_test_ext().execute_with(|| {
         clear_recorded();
         register_validators(6);
@@ -2399,11 +2402,11 @@ fn a_dispute_needs_the_bond() {
 }
 
 #[test]
-fn one_dispute_may_be_open_per_provider_and_dimension() {
+fn an_account_has_one_open_dispute_per_provider_and_dimension() {
     new_test_ext().execute_with(|| {
         clear_recorded();
         register_validators(6);
-        close(ROUND, 9_000);
+        let seats = close(ROUND, 9_000);
         close(ROUND + 1, 8_000);
         // Both windows are open at this block in a runtime with a window
         // longer than a round; here, rewind to the first one's.
@@ -2413,8 +2416,79 @@ fn one_dispute_may_be_open_per_provider_and_dimension() {
             dispute(PROVIDER, ROUND + 1),
             crate::Error::<Test>::DisputeAlreadyOpen
         );
+        // Someone else's dispute is not crowded out.
+        let other = seats[0];
+        let committee =
+            crate::RoundCommittee::<Test>::get((PROVIDER, ROUND + 1, DIMENSION)).expect("closed");
+        let other = if committee.contains(&other) {
+            other
+        } else {
+            committee[0]
+        };
+        assert_ok!(dispute(other, ROUND + 1));
         assert_ok!(resolve(ROUND, false));
-        assert_ok!(dispute(PROVIDER, ROUND + 1));
+        assert!(crate::DisputesOf::<Test>::get(PROVIDER).is_empty());
+        assert_eq!(crate::DisputesOf::<Test>::get(other).len(), 1);
+    });
+}
+
+#[test]
+fn an_account_has_at_most_three_open_disputes() {
+    new_test_ext().execute_with(|| {
+        clear_recorded();
+        register_validators(6);
+        let rounds = [
+            ScoreDimension::Compute,
+            ScoreDimension::Storage,
+            ScoreDimension::Network,
+        ];
+        for dimension in rounds {
+            close_round_at(dimension, 5_000);
+            assert_ok!(NetworkValidator::dispute_round(
+                RuntimeOrigin::signed(PROVIDER),
+                PROVIDER,
+                ROUND,
+                dimension
+            ));
+        }
+        close_round_at(ScoreDimension::Availability, 5_000);
+        let fourth = || {
+            NetworkValidator::dispute_round(
+                RuntimeOrigin::signed(PROVIDER),
+                PROVIDER,
+                ROUND,
+                ScoreDimension::Availability,
+            )
+        };
+        assert_noop!(fourth(), crate::Error::<Test>::TooManyOpenDisputes);
+        assert_eq!(Balances::reserved_balance(PROVIDER), 3 * DisputeBond::get());
+        // Settling one frees a slot.
+        assert_ok!(NetworkValidator::resolve_dispute(
+            RuntimeOrigin::root(),
+            PROVIDER,
+            ROUND,
+            ScoreDimension::Compute,
+            true
+        ));
+        assert_ok!(fourth());
+    });
+}
+
+#[test]
+fn governance_cannot_rule_after_the_resolution_period() {
+    new_test_ext().execute_with(|| {
+        clear_recorded();
+        register_validators(6);
+        close(ROUND, 9_000);
+        assert_ok!(dispute(PROVIDER, ROUND));
+        System::set_block_number(System::block_number() + DisputeResolutionPeriod::get());
+        for uphold in [true, false] {
+            assert_noop!(
+                resolve(ROUND, uphold),
+                crate::Error::<Test>::DisputeDeadlinePassed
+            );
+        }
+        assert_ok!(expire(2, ROUND));
     });
 }
 
@@ -2437,10 +2511,12 @@ fn an_unruled_dispute_is_rejected_after_the_resolution_period() {
         assert_eq!(result.status, crate::RoundStatus::DisputeRejected);
         assert_eq!(current_score(PROVIDER, DIMENSION), 9_000);
         assert_eq!(Balances::reserved_balance(PROVIDER), 0);
-        assert_eq!(Balances::free_balance(PROVIDER), 1_000 - DisputeBond::get());
+        assert_eq!(Balances::free_balance(PROVIDER), 1_000);
         assert!(!crate::OpenDisputes::<Test>::contains_key(
-            PROVIDER, DIMENSION
+            PROVIDER,
+            (ROUND, DIMENSION)
         ));
+        assert!(crate::DisputesOf::<Test>::get(PROVIDER).is_empty());
         assert_eq!(
             crate::ValidatorHolds::<Test>::get(counted(ROUND))
                 .expect("still inside the hold record")
@@ -2627,6 +2703,7 @@ mod zero_round_length {
         type SlashAmount = super::SlashAmount;
         type DisputeBond = super::DisputeBond;
         type DisputeResolutionPeriod = super::DisputeResolutionPeriod;
+        type MaxOpenDisputesPerAccount = super::MaxOpenDisputesPerAccount;
         type WeightInfo = ();
     }
 

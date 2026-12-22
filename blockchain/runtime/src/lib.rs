@@ -877,6 +877,7 @@ parameter_types! {
     // ADR-047 Amendment 3: the bond a dispute reserves, the same order as
     // one upheld dispute's slash.
     pub const ValidatorDisputeBond: u64 = 100;
+    pub const ValidatorMaxOpenDisputes: u32 = 3;
     // ADR-047 Amendment 3: how long governance has to rule before the
     // dispute can be rejected by anyone. A full proposal (voting,
     // timelock, execution window) with one voting period to put it forward.
@@ -2286,6 +2287,7 @@ impl pallet_network_validator::Config for Runtime {
     type PointsPerAcceptedSubmission = ValidatorPointsPerAcceptedSubmission;
     type SlashAmount = ValidatorSlashAmount;
     type DisputeBond = ValidatorDisputeBond;
+    type MaxOpenDisputesPerAccount = ValidatorMaxOpenDisputes;
     type DisputeResolutionPeriod = ValidatorDisputeResolutionPeriod;
     type WeightInfo = ();
 }
