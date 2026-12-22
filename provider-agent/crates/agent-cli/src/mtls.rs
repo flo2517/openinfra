@@ -157,9 +157,12 @@ impl LivePortalKeys {
         self.read().keys.len()
     }
 
-    /// True once the set is too old to be honoured.
+    /// True once a set that names keys is too old to be honoured. An empty
+    /// set, such as the tenant listener's, has nothing to expire.
     pub fn is_stale(&self) -> bool {
-        Instant::now().saturating_duration_since(self.read().read_at) >= PORTAL_KEYS_STALE_AFTER
+        let pinned = self.read();
+        !pinned.keys.is_empty()
+            && Instant::now().saturating_duration_since(pinned.read_at) >= PORTAL_KEYS_STALE_AFTER
     }
 
     fn contains_at(&self, key: &[u8; 32], now: Instant) -> bool {
