@@ -5669,11 +5669,51 @@ fn a_lapse_with_nothing_to_pay_is_applied_to_a_degraded_escrow() {
 
 // --- ADR-045 Amendment 7: a cancelled lease ------------------------------
 
+/// The lease as a cancel leaves it: never started, and over.
+fn cancel_lease() {
+    set_lease(
+        LEASE,
+        LeaseView {
+            provider: PROVIDER,
+            consumer: PAYER,
+            resources: None,
+            started: false,
+            over_since: Some(1),
+        },
+    );
+}
+
+#[test]
+fn a_cancel_closes_nothing_for_a_lease_that_started_or_is_not_over() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(fund(500));
+        for (started, over_since) in [(true, None), (true, Some(1)), (false, None)] {
+            set_lease(
+                LEASE,
+                LeaseView {
+                    provider: PROVIDER,
+                    consumer: PAYER,
+                    resources: None,
+                    started,
+                    over_since,
+                },
+            );
+            assert_ok!(Escrow::close_for_cancelled_lease(LEASE));
+            assert_eq!(Balances::reserved_balance(PAYER), 500);
+            assert_eq!(
+                crate::Escrows::<Test>::get(LEASE).unwrap().state,
+                crate::EscrowState::Funded
+            );
+        }
+    });
+}
+
 #[test]
 fn a_cancelled_lease_refunds_its_escrow_without_the_refund_window() {
     new_test_ext().execute_with(|| {
         assert_ok!(fund(500));
         assert_eq!(Balances::reserved_balance(PAYER), 500);
+        cancel_lease();
 
         assert_ok!(Escrow::close_for_cancelled_lease(LEASE));
 
@@ -5697,6 +5737,7 @@ fn a_cancel_leaves_a_disputed_escrow_to_its_ruling() {
             LEASE,
             [1u8; 32]
         ));
+        cancel_lease();
 
         assert_ok!(Escrow::close_for_cancelled_lease(LEASE));
 
@@ -5714,6 +5755,7 @@ fn a_cancel_moves_no_money_while_paused_or_without_an_escrow() {
         assert_ok!(Escrow::close_for_cancelled_lease(LEASE));
         assert_ok!(fund(500));
         assert_ok!(Escrow::set_paused(RuntimeOrigin::root(), true));
+        cancel_lease();
         assert_ok!(Escrow::close_for_cancelled_lease(LEASE));
         assert_eq!(Balances::reserved_balance(PAYER), 500);
     });

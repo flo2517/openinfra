@@ -123,6 +123,12 @@ func runStop(args []string) error {
 	if _, err := resolveSigningGenesis(ctx, client, *walletPath, *genesisOpts, os.Stderr); err != nil {
 		return err
 	}
+	// Said before anything is signed: Stop first waits for the lease to
+	// start, so there is time to interrupt.
+	if lease, found, err := client.Lease(ctx, *leaseID); err == nil && found && lease.State == tenantclient.LeaseStateCreated {
+		fmt.Fprintf(os.Stderr, "lease %d has not started. If it still has not after a short wait, this cancels it: within %d blocks of scheduling, cancelling burns %d units of the scheduling deposit.\n",
+			*leaseID, tenantclient.CancelFeeWindowBlocks, tenantclient.CancelFeeUnits)
+	}
 	outcome, err := client.Stop(ctx, *leaseID, time.Duration(*waitSecs)*time.Second)
 	if err != nil {
 		return err

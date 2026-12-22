@@ -31,6 +31,8 @@ const (
 	// CancelFeeWindowBlocks is the runtime's CancelFeeWindow: a cancel this soon
 	// after scheduling burns the base scheduling deposit.
 	CancelFeeWindowBlocks = 200
+	// CancelFeeUnits is what such a cancel burns: the runtime's SchedulingDeposit.
+	CancelFeeUnits = 10
 )
 
 // EncodeCancelUnstartedLeaseCall encodes cancel_unstarted_lease(lease_id).

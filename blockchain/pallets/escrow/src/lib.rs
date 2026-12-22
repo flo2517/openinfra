@@ -2417,7 +2417,9 @@ pub mod pallet {
         /// cancelled, without waiting for `RefundWindow`. A runtime entry
         /// point, not an extrinsic. A disputed escrow is left to its ruling,
         /// and a paused pallet moves no money (the payer can still refund
-        /// after the window).
+        /// after the window). It does nothing unless the lease never started
+        /// and is over: any other caller would skip the refund window of a
+        /// lease that can still owe the provider a statement.
         pub fn close_for_cancelled_lease(lease_id: LeaseId) -> DispatchResult {
             if EscrowPaused::<T>::get() {
                 return Ok(());
@@ -2426,6 +2428,11 @@ pub mod pallet {
                 return Ok(());
             };
             if escrow.state != EscrowState::Funded {
+                return Ok(());
+            }
+            if !T::LeaseInspector::lease(lease_id)
+                .is_some_and(|lease| !lease.started && lease.over_since.is_some())
+            {
                 return Ok(());
             }
             Self::close_by_refund(lease_id, escrow, frame_system::Pallet::<T>::block_number())
