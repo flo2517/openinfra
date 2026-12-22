@@ -595,6 +595,9 @@ mod tests {
                 workload_id: Some("w1".into()),
             }])
         }
+        fn agent_owned(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
         fn is_paused(&self, _: &str) -> Result<bool, String> {
             Ok(self.paused.load(std::sync::atomic::Ordering::SeqCst))
         }

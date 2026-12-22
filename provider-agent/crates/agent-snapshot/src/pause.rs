@@ -43,6 +43,9 @@ pub struct Mount {
 pub trait Runtime: Send + Sync {
     fn mounts(&self, volume: &Path) -> Result<Vec<Mount>, String>;
     fn is_paused(&self, container: &str) -> Result<bool, String>;
+    /// Whether the container is one this Agent runs (its managed label). Recovery
+    /// resumes only those: a record that names another container is never acted on.
+    fn agent_owned(&self, container: &str) -> Result<bool, String>;
     fn pause(&self, container: &str) -> Result<(), String>;
     fn unpause(&self, container: &str) -> Result<(), String>;
 }
@@ -178,8 +181,17 @@ fn release(
     for id in ids {
         match rt.is_paused(id) {
             Ok(false) => {}
-            Ok(true) => match rt.unpause(id) {
-                Ok(()) => {}
+            Ok(true) => match rt.agent_owned(id) {
+                // Not ours: a record naming it is wrong, and it is never resumed.
+                Ok(false) => tracing::error!(
+                    container = %id,
+                    "a snapshot pause record names a container this Agent does not run; not resumed"
+                ),
+                Ok(true) => match rt.unpause(id) {
+                    Ok(()) => {}
+                    Err(e) if e == CONTAINER_GONE => {}
+                    Err(e) => failed.push(format!("{id}: {e}")),
+                },
                 Err(e) if e == CONTAINER_GONE => {}
                 Err(e) => failed.push(format!("{id}: {e}")),
             },
@@ -296,12 +308,16 @@ pub fn read_in_one_moment<T, E: Display>(
         let (cancel, cancelled) = mpsc::channel::<()>();
         let expired_ref = &expired;
         let guard_ref = &guard;
+        let ids_ref = &ids;
         // The clock starts before the first pause, so a pause call that hangs is
         // bounded too. A cancel or the end of the pass disconnects the channel.
         s.spawn(move || {
             if let Err(RecvTimeoutError::Timeout) = cancelled.recv_timeout(ceiling) {
                 expired_ref.store(true, Ordering::SeqCst);
                 let _ = guard_ref.unpause_only();
+                // The pass has failed and publishes nothing, so the volume and its
+                // containers are released now, even if the read is still running.
+                gate.release_all(ids_ref, volume_name);
             }
         });
         let body = pause_then_read(rt, flush, volume, &ids, &expired, read);
@@ -408,6 +424,7 @@ mod tests {
         fail_unpause: Mutex<BTreeSet<String>>,
         pause_delay: Duration,
         pause_calls: Mutex<Vec<String>>,
+        not_owned: Mutex<BTreeSet<String>>,
     }
 
     impl Fake {
@@ -443,6 +460,9 @@ mod tests {
     impl Runtime for Fake {
         fn mounts(&self, _: &Path) -> Result<Vec<Mount>, String> {
             Ok(self.mounts.clone())
+        }
+        fn agent_owned(&self, c: &str) -> Result<bool, String> {
+            Ok(!self.not_owned.lock().unwrap().contains(c))
         }
         fn is_paused(&self, c: &str) -> Result<bool, String> {
             self.state
@@ -1189,5 +1209,59 @@ mod tests {
             "got {err:?}"
         );
         assert!(rt.paused_now().is_empty());
+    }
+
+    #[test]
+    fn recovery_never_resumes_a_container_the_agent_does_not_run() {
+        let (_d, record, _volume) = setup();
+        let rt = Fake::with(&["foreign"], &["foreign"]);
+        rt.not_owned.lock().unwrap().insert("foreign".into());
+        record.write(&["foreign".into()]).unwrap();
+        assert!(recover_at_start(rt.as_ref(), &record));
+        assert!(
+            rt.unpause_calls.lock().unwrap().is_empty(),
+            "a foreign container was resumed"
+        );
+        assert!(!record.exists(), "a wrong record stayed for ever");
+    }
+
+    #[test]
+    fn pz6_the_volume_is_released_at_the_ceiling_even_while_the_read_runs() {
+        let (_d, record, volume) = setup();
+        let gate = Gate::new();
+        let rt = Fake::with(&["db"], &[]);
+        let flush = FlushSeen {
+            rt: rt.clone(),
+            all_paused: AtomicBool::new(false),
+        };
+        let gate_in_read = gate.clone();
+        let released_while_reading = AtomicBool::new(false);
+        let err = read_in_one_moment(
+            rt.as_ref(),
+            &flush,
+            &gate,
+            &record,
+            VolumeRef {
+                name: "vol",
+                path: &volume,
+                workload_id: "w1",
+            },
+            Duration::from_millis(100),
+            || {
+                // The read outlives the ceiling; the watchdog has already failed the pass.
+                std::thread::sleep(Duration::from_millis(400));
+                released_while_reading.store(
+                    gate_in_read.check_start("new", &["vol"]).is_ok(),
+                    Ordering::SeqCst,
+                );
+                Ok::<_, String>(())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, PauseError::CeilingExceeded(_)), "got {err:?}");
+        assert!(
+            released_while_reading.load(Ordering::SeqCst),
+            "a stuck read held the volume after the ceiling"
+        );
     }
 }

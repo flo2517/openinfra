@@ -43,23 +43,31 @@ impl DockerRuntime {
 
     /// Resolves a named volume to the mountpoint its data sits at. A pass calls this
     /// once, just before it reads, and the caller takes the result as the volume's
+    /// path. The volume folder comes from the daemon's own data root, not a fixed
     /// path. A volume that does not exist, or that fails the checks, is refused.
     pub fn resolve_volume(&self, name: &str) -> Result<PathBuf, String> {
+        let info = self
+            .tokio
+            .block_on(self.docker.info())
+            .map_err(|e| format!("volume {name}: {e}"))?;
+        let root = PathBuf::from(
+            info.docker_root_dir
+                .ok_or_else(|| format!("volume {name}: the daemon reports no data root"))?,
+        )
+        .join("volumes");
         let volume = self
             .tokio
             .block_on(self.docker.inspect_volume(name))
             .map_err(|e| format!("volume {name}: {e}"))?;
-        let mountpoint = check_local_volume(
-            &volume.driver,
-            Path::new(&volume.mountpoint),
-            Path::new(DOCKER_VOLUME_ROOT),
-        )
-        .map_err(|e| format!("volume {name}: {e}"))?;
-        // A symlink inside the directory must not lead the read elsewhere.
+        refuse_bind_options(&volume.options).map_err(|e| format!("volume {name}: {e}"))?;
+        let mountpoint = check_local_volume(&volume.driver, Path::new(&volume.mountpoint), &root)
+            .map_err(|e| format!("volume {name}: {e}"))?;
+        // A symlink inside the folder must not lead the read elsewhere.
         let real = std::fs::canonicalize(&mountpoint).map_err(|e| format!("volume {name}: {e}"))?;
-        if !real.starts_with(DOCKER_VOLUME_ROOT) {
+        if !real.starts_with(&root) {
             return Err(format!(
-                "volume {name}: its data resolves outside {DOCKER_VOLUME_ROOT}"
+                "volume {name}: its data resolves outside {}",
+                root.display()
             ));
         }
         Ok(real)
@@ -134,6 +142,17 @@ pub fn recover_pauses_at_start(state_path: &Path, gate: Gate) -> bool {
 /// under it.
 pub const DOCKER_VOLUME_ROOT: &str = "/var/lib/docker/volumes";
 
+/// A local volume whose options name a device or a type is a bind of some other
+/// path, not a folder under Docker's directory, so the pass refuses it.
+pub fn refuse_bind_options(options: &HashMap<String, String>) -> Result<(), String> {
+    if options.contains_key("device") || options.contains_key("type") {
+        return Err(
+            "its options name a device or a type; only a plain local volume is read".into(),
+        );
+    }
+    Ok(())
+}
+
 /// The checks a named volume must pass before a pass reads it: a local driver, and a
 /// mountpoint strictly under `root`, with no `..` in it. Returns the mountpoint. The
 /// canonical path is checked again at resolve time, which needs the file system.
@@ -201,6 +220,12 @@ impl Runtime for DockerRuntime {
         Ok(out)
     }
 
+    fn agent_owned(&self, container: &str) -> Result<bool, String> {
+        let info = self.inspect(container)?;
+        let labels = info.config.and_then(|c| c.labels).unwrap_or_default();
+        Ok(labels.get(MANAGED_LABEL).map(String::as_str) == Some("true"))
+    }
+
     fn is_paused(&self, container: &str) -> Result<bool, String> {
         let info = self.inspect(container)?;
         Ok(info.state.and_then(|s| s.paused).unwrap_or(false))
@@ -230,6 +255,17 @@ mod tests {
             pause_record_path(Path::new("/var/lib/openinfra/state")),
             PathBuf::from("/var/lib/openinfra/state-pause-record")
         );
+    }
+
+    #[test]
+    fn a_volume_whose_options_name_a_device_or_a_type_is_refused() {
+        let plain: HashMap<String, String> = HashMap::new();
+        assert!(refuse_bind_options(&plain).is_ok());
+        let bind = HashMap::from([
+            ("type".to_string(), "none".to_string()),
+            ("device".to_string(), "/srv/data".to_string()),
+        ]);
+        assert!(refuse_bind_options(&bind).is_err());
     }
 
     #[test]
