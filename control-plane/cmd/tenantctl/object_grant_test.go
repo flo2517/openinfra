@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -53,10 +54,21 @@ func (uploadSink) PutBlob(stream storagev1.StorageNodeService_PutBlobServer) err
 	}
 }
 
+// fakeLease is the record pallet-lease keeps.
+func fakeLease(provider [32]byte, end uint32, state byte) string {
+	record := make([]byte, 105)
+	copy(record, provider[:])
+	binary.LittleEndian.PutUint32(record[100:], end)
+	record[104] = state
+	return "0x" + hex.EncodeToString(record)
+}
+
 // startChainAndNode serves three provider accounts from one node, and the JSON
-// RPC that registers them and answers the genesis hash. It returns the RPC's
-// address and the --nodes value.
-func startChainAndNode(t *testing.T, genesis [32]byte) (string, string) {
+// RPC that registers them and answers the genesis hash. The finalized head is
+// block 1000; lease 7 of the first account runs long, lease 8 one hour and 20
+// blocks, lease 9 is over and lease 10 ends within the margin. It returns the
+// RPC's address, the --nodes value and the accounts' registered key.
+func startChainAndNode(t *testing.T, genesis [32]byte) (string, string, []byte) {
 	t.Helper()
 	public, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -91,6 +103,15 @@ func startChainAndNode(t *testing.T, genesis [32]byte) (string, string) {
 		records[blockchainbridge.MapStorageKey("ProviderRegistry", "Providers", account[:])] = "0x" + hex.EncodeToString(record)
 		nodes = append(nodes, tenantobjects.NodeAddress{Account: account, HostPort: listener.Addr().String()}.String())
 	}
+	first := [32]byte{1}
+	for id, lease := range map[uint64]string{
+		7:  fakeLease(first, 1000+1_000_000, 1),
+		8:  fakeLease(first, 1000+20+1200, 0),
+		9:  fakeLease(first, 1000+1_000_000, 2),
+		10: fakeLease(first, 1000+20, 1),
+	} {
+		records[blockchainbridge.LeaseStorageKey(id)] = lease
+	}
 	rpc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
 			ID     any    `json:"id"`
@@ -107,19 +128,23 @@ func startChainAndNode(t *testing.T, genesis [32]byte) (string, string) {
 			result = "0x" + hex.EncodeToString(genesis[:])
 		case "chain_getFinalizedHead":
 			result = "0x" + strings.Repeat("ab", 32)
+		case "chain_getHeader":
+			result = map[string]string{"number": "0x3e8"}
 		case "state_getStorage":
 			key, _ := request.Params[0].(string)
-			result = records[key]
+			if record, ok := records[key]; ok {
+				result = record
+			}
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": result})
 	}))
 	t.Cleanup(rpc.Close)
-	return rpc.URL, strings.Join(nodes, ",")
+	return rpc.URL, strings.Join(nodes, ","), public
 }
 
 func TestObjectGrantNamesTheReaderAndTheObjects(t *testing.T) {
 	genesis := [32]byte{0xaa}
-	rpc, nodes := startChainAndNode(t, genesis)
+	rpc, nodes, agentKey := startChainAndNode(t, genesis)
 	dir := t.TempDir()
 	path := func(name string) string { return filepath.Join(dir, name) }
 	if err := os.WriteFile(path("storage.key"), bytes.Repeat([]byte{1}, 32), 0o600); err != nil {
@@ -146,9 +171,9 @@ func TestObjectGrantNamesTheReaderAndTheObjects(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	reader := strings.Repeat("33", 32)
+	reader := hex.EncodeToString(agentKey)
 	grantArgs := func(extra ...string) []string {
-		args := append([]string{"grant", "--reader", reader, "--lease", "7", "--out", path("grant")}, common...)
+		args := append([]string{"grant", "--lease", "7", "--out", path("grant")}, common...)
 		return append(args, extra...)
 	}
 
@@ -169,13 +194,18 @@ func TestObjectGrantNamesTheReaderAndTheObjects(t *testing.T) {
 	}
 
 	for what, args := range map[string][]string{
-		"an unknown name": grantArgs("--name", "layer-c"),
-		"no name":         grantArgs(),
-		"a short reader":  grantArgs("--name", "layer-a", "--reader", "33"),
-		"a bad lease":     grantArgs("--name", "layer-a", "--lease", "-1"),
-		"too long a ttl":  grantArgs("--name", "layer-a", "--ttl", "721h"),
-		"no ttl":          grantArgs("--name", "layer-a", "--ttl", "0s"),
-		"another genesis": grantArgs("--name", "layer-a", "--genesis", strings.Repeat("bb", 32)),
+		"an unknown name":      grantArgs("--name", "layer-c"),
+		"no name":              grantArgs(),
+		"a short reader":       grantArgs("--name", "layer-a", "--reader", "33"),
+		"another reader":       grantArgs("--name", "layer-a", "--reader", strings.Repeat("33", 32)),
+		"an unknown lease":     grantArgs("--name", "layer-a", "--lease", "11"),
+		"a lease that is over": grantArgs("--name", "layer-a", "--lease", "9"),
+		"a lease about to end": grantArgs("--name", "layer-a", "--lease", "10"),
+		"a ttl past the lease": grantArgs("--name", "layer-a", "--lease", "8", "--ttl", "2h"),
+		"a bad lease":          grantArgs("--name", "layer-a", "--lease", "-1"),
+		"too long a ttl":       grantArgs("--name", "layer-a", "--ttl", "721h"),
+		"no ttl":               grantArgs("--name", "layer-a", "--ttl", "0s"),
+		"another genesis":      grantArgs("--name", "layer-a", "--genesis", strings.Repeat("bb", 32)),
 	} {
 		if _, err := run(args...); err == nil {
 			t.Errorf("%s: accepted", what)
@@ -185,7 +215,16 @@ func TestObjectGrantNamesTheReaderAndTheObjects(t *testing.T) {
 		}
 	}
 
-	out, err := run(grantArgs("--name", "layer-a", "--name", "layer,b", "--genesis", hex.EncodeToString(genesis[:]))...)
+	// Without --ttl a grant ends with a lease that has less than a day left.
+	if _, err := run(grantArgs("--name", "layer-a", "--lease", "8")...); err != nil {
+		t.Fatal(err)
+	}
+	if left := time.Until(grantExpiry(t, path("grant"))); left < 59*time.Minute || left > time.Hour {
+		t.Fatalf("a grant of a one-hour lease expires in %s", left)
+	}
+
+	out, err := run(grantArgs("--name", "layer-a", "--name", "layer,b", "--reader", reader,
+		"--genesis", hex.EncodeToString(genesis[:]))...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,4 +257,21 @@ func TestObjectGrantNamesTheReaderAndTheObjects(t *testing.T) {
 	if left := time.Until(time.Unix(int64(body.NotAfterUnix), 0)); left < 23*time.Hour || left > 24*time.Hour {
 		t.Fatalf("expires in %s", left)
 	}
+}
+
+func grantExpiry(t *testing.T, path string) time.Time {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant := &storagev1.ReadGrant{}
+	body := &storagev1.ReadGrantBody{}
+	if err := proto.Unmarshal(data, grant); err != nil {
+		t.Fatal(err)
+	}
+	if err := proto.Unmarshal(grant.Body, body); err != nil {
+		t.Fatal(err)
+	}
+	return time.Unix(int64(body.NotAfterUnix), 0) //nolint:gosec // a time
 }

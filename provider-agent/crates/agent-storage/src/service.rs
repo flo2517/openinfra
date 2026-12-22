@@ -16,6 +16,7 @@ use tonic::{Request, Response, Status, Streaming};
 use crate::grant::{self, Allowances, GrantError, Granted};
 use crate::limit::{PerKey, Place};
 use crate::merkle::{Hash, LEAF_BYTES};
+use crate::readers::ReaderState;
 use crate::server::Peer;
 use crate::storagev1::storage_node_service_server::StorageNodeService;
 use crate::storagev1::{
@@ -37,6 +38,9 @@ pub struct Timeouts {
     /// How long a connection of a key that is no tenant may stay without
     /// presenting a grant that verifies.
     pub reader_grace: Duration,
+    /// How long such a connection stays after a grant last got something. No
+    /// shorter than `download`, which it must not cut.
+    pub reader_idle: Duration,
 }
 
 impl Default for Timeouts {
@@ -45,7 +49,8 @@ impl Default for Timeouts {
             idle: Duration::from_secs(30),
             upload: Duration::from_secs(15 * 60),
             download: Duration::from_secs(15 * 60),
-            reader_grace: Duration::from_secs(30),
+            reader_grace: Duration::from_secs(5),
+            reader_idle: Duration::from_secs(16 * 60),
         }
     }
 }
@@ -65,6 +70,8 @@ struct Permit {
 struct Read {
     tenant: TenantKey,
     granted: Option<Granted>,
+    /// The state of the connection, if it is a reader's.
+    reader: Option<Arc<ReaderState>>,
     permit: Permit,
 }
 
@@ -130,6 +137,7 @@ impl Service {
             return Ok(Read {
                 tenant,
                 granted: None,
+                reader: None,
                 permit: self.permit(tenant)?,
             });
         };
@@ -137,13 +145,22 @@ impl Service {
             .extensions()
             .get::<Peer>()
             .ok_or_else(|| Status::permission_denied("no client key was presented"))?;
+        // A connection that forged a grant has no other looked at.
+        if peer.reader.as_ref().is_some_and(|state| state.is_refused()) {
+            return Err(Status::permission_denied("the connection is closing"));
+        }
         let granted = grant::check(grant, &peer.key, blob, self.store.grant_keys(), now())
-            .map_err(refusal)?;
-        peer.granted();
+            .map_err(|error| {
+                if let Some(state) = peer.reader.as_ref().filter(|_| error.is_forged()) {
+                    state.refuse();
+                }
+                refusal(error)
+            })?;
         let busy = || Status::resource_exhausted("the node is serving too many calls");
         Ok(Read {
             tenant: granted.tenant,
             granted: Some(granted),
+            reader: peer.reader.clone(),
             permit: Permit {
                 _caller: self.calls_of_reader.take(peer.key).ok_or_else(busy)?,
                 _readers: Some(
@@ -160,13 +177,16 @@ impl Service {
 
     /// Counts what is about to be served against the grant, if there is one.
     fn charge(&self, read: &Read, bytes: u64) -> Result<(), Status> {
-        match &read.granted {
-            Some(granted) => self
-                .allowances
-                .charge(granted, bytes, now())
-                .map_err(refusal),
-            None => Ok(()),
+        let Some(granted) = &read.granted else {
+            return Ok(());
+        };
+        self.allowances
+            .charge(granted, bytes, now())
+            .map_err(refusal)?;
+        if let Some(state) = &read.reader {
+            state.granted();
         }
+        Ok(())
     }
 
     fn permit(&self, tenant: TenantKey) -> Result<Permit, Status> {
@@ -354,12 +374,20 @@ impl StorageNodeService for Service {
     ) -> Result<Response<ChallengeBlobResponse>, Status> {
         let id = hash(&request.get_ref().blob_id)?;
         let read = self.reader(&request, request.get_ref().grant.as_ref(), &id)?;
+        let index = request.get_ref().leaf_index;
+        // Charged before the leaf is read, so that a spent grant reads nothing.
+        if read.granted.is_some() {
+            let size = self.store.size(&read.tenant, &id).await.map_err(status)?;
+            let leaf = size
+                .saturating_sub(index.saturating_mul(LEAF_BYTES as u64))
+                .min(LEAF_BYTES as u64);
+            self.charge(&read, leaf.max(1))?;
+        }
         let (leaf, path) = self
             .store
-            .challenge(&read.tenant, &id, request.get_ref().leaf_index)
+            .challenge(&read.tenant, &id, index)
             .await
             .map_err(status)?;
-        self.charge(&read, leaf.len() as u64)?;
         Ok(Response::new(ChallengeBlobResponse {
             leaf,
             path: path.iter().map(|node| node.to_vec()).collect(),

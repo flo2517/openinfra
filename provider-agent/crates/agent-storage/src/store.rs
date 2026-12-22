@@ -384,6 +384,12 @@ impl Store {
     }
 
     /// One leaf and its inclusion path (ADR-068 §7).
+    /// The stored size of a blob, without reading it.
+    pub async fn size(&self, tenant: &TenantKey, id: &Hash) -> Result<u64, StoreError> {
+        let file = self.open_file(tenant, id).await?;
+        Ok(file.metadata().await?.len())
+    }
+
     pub async fn challenge(
         &self,
         tenant: &TenantKey,

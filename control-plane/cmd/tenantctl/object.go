@@ -14,15 +14,17 @@ package main
 //	tenantctl object prune                          ask again for unconfirmed deletions
 //	tenantctl object seal                           list an index written by an earlier version and, once confirmed, authenticate it
 //	tenantctl object grant-key --key storage.key    make the ML-DSA half of the grant key and print the id the node operators list
-//	tenantctl object grant  --reader <hex> --lease N --name N [--name N]... --ttl 24h --out F
-//	                                                let one reader, and no other, read those objects until then (ADR-068 Amendment 1)
+//	tenantctl object grant  --lease N --name N [--name N]... [--ttl 1h] --out F
+//	                                                let the Agent of that lease, and no other, read those objects until then,
+//	                                                the lease's end at the latest (ADR-068 Amendment 1)
 //
 // All but `key` and `grant-key` take --index; all that reach a node take --key
-// and --chain (`grant` reads the chain's genesis from it); put, get and grant
+// and --chain (`grant` reads the genesis and the lease from it); put, get and grant
 // take --root (`tenantctl secrets init`).
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/hex"
@@ -58,7 +60,7 @@ const objectUsage = `usage: tenantctl object key    --key <file>
    or: tenantctl object prune  --index <file> --root <file> --key <file> --chain <json-rpc>
    or: tenantctl object seal   --index <file> --root <file>
    or: tenantctl object grant-key --key <file>
-   or: tenantctl object grant  --index <file> --root <file> --key <file> --chain <json-rpc> --reader <agent key> --lease <id> --name <name> [--name <name>]... --out <file> [--ttl 24h] [--genesis <hex>]`
+   or: tenantctl object grant  --index <file> --root <file> --key <file> --chain <json-rpc> --lease <id> --name <name> [--name <name>]... --out <file> [--ttl <duration>] [--reader <agent key>] [--genesis <hex>]`
 
 type objectFlags struct {
 	index, root, key, chain, nodes, name, file, out string
@@ -66,6 +68,7 @@ type objectFlags struct {
 	reader, lease, genesis                          string
 	names                                           nameList
 	ttl                                             time.Duration
+	ttlSet                                          bool
 }
 
 // nameList is --name, which `grant` takes once per object. The other commands
@@ -92,7 +95,7 @@ var objectRequired = map[string][]string{
 	"repair": {"index", "root", "key", "chain", "nodes", "name"},
 
 	"grant-key": {"key"},
-	"grant":     {"index", "root", "key", "chain", "reader", "lease", "name", "out"},
+	"grant":     {"index", "root", "key", "chain", "lease", "name", "out"},
 }
 
 func runObject(args []string, stdout, stderr io.Writer) error {
@@ -119,14 +122,15 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 	flags.Var(&f.names, "name", "the object's name (`grant`: once per object)")
 	flags.StringVar(&f.file, "file", "", "the file to store")
 	flags.StringVar(&f.out, "out", "", "where to write the object, or the grant")
-	flags.StringVar(&f.reader, "reader", "", "`grant`: the reader's Ed25519 key, 64 hex digits (the Agent's identity key)")
+	flags.StringVar(&f.reader, "reader", "", "`grant`: the key the lease's Agent must have, 64 hex digits; by default the one its provider registered")
 	flags.StringVar(&f.lease, "lease", "", "`grant`: the lease the reader serves")
 	flags.StringVar(&f.genesis, "genesis", "", "`grant`: the genesis hash the chain at --chain must have")
-	flags.DurationVar(&f.ttl, "ttl", 24*time.Hour, "`grant`: how long the grant lasts, 720h at most")
+	flags.DurationVar(&f.ttl, "ttl", defaultGrantTTL, "`grant`: how long the grant lasts, up to the lease's end; by default the shorter of 24h and what is left of the lease")
 	flags.BoolVar(&f.replace, "replace", false, "replace an object of the same name")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
+	flags.Visit(func(set *flag.Flag) { f.ttlSet = f.ttlSet || set.Name == "ttl" })
 	if flags.NArg() > 0 {
 		return fmt.Errorf("unexpected argument %q", flags.Arg(0))
 	}
@@ -343,20 +347,26 @@ func confirmSeal(stdout io.Writer) func(tenantobjects.SealReport) bool {
 // storage key.
 func grantSeedPath(keyPath string) string { return keyPath + ".mldsa" }
 
+// defaultGrantTTL is how long a grant lasts when the lease has longer to run.
+const defaultGrantTTL = 24 * time.Hour
+
 // writeGrant signs a read grant for the named objects and writes it to --out.
-// Only the grant is written: what the reader needs to open the objects belongs
-// in a sealed spec, which this command does not make.
+// The lease read from the chain names the reader and bounds the expiry. Only
+// the grant is written: what the reader needs to open the objects belongs in a
+// sealed spec, which this command does not make.
 func writeGrant(ctx context.Context, store *tenantobjects.Store, rpc *blockchainbridge.RPCClient, storage ed25519.PrivateKey, f objectFlags, stdout io.Writer) error {
 	terms := tenantobjects.GrantTerms{}
-	reader, err := hex.DecodeString(strings.TrimPrefix(f.reader, "0x"))
-	if err != nil || len(reader) != len(terms.Reader) {
-		return errors.New("--reader must be the reader's Ed25519 key, 64 hex digits")
-	}
-	copy(terms.Reader[:], reader)
+	var err error
 	if terms.Lease, err = strconv.ParseUint(f.lease, 10, 64); err != nil {
 		return fmt.Errorf("--lease: %q is not a lease id", f.lease)
 	}
-	if f.ttl <= 0 || f.ttl > tenantobjects.MaxGrantLifetime {
+	var named []byte
+	if f.reader != "" {
+		if named, err = hex.DecodeString(strings.TrimPrefix(f.reader, "0x")); err != nil || len(named) != len(terms.Reader) {
+			return errors.New("--reader must be the reader's Ed25519 key, 64 hex digits")
+		}
+	}
+	if f.ttlSet && (f.ttl <= 0 || f.ttl > tenantobjects.MaxGrantLifetime) {
 		return fmt.Errorf("--ttl must be above 0 and %s at most", tenantobjects.MaxGrantLifetime)
 	}
 
@@ -394,7 +404,22 @@ func writeGrant(ctx context.Context, store *tenantobjects.Store, rpc *blockchain
 		}
 	}
 	terms.Genesis = *genesis
-	terms.NotAfter = time.Now().Add(f.ttl)
+
+	lease, err := tenantobjects.Registry{RPC: rpc}.Lease(ctx, terms.Lease)
+	if err != nil {
+		return err
+	}
+	if named != nil && !bytes.Equal(named, lease.Reader[:]) {
+		return fmt.Errorf("--reader is not the key of the provider of lease %d, which is %x", terms.Lease, lease.Reader)
+	}
+	terms.Reader = lease.Reader
+	ttl := f.ttl
+	if !f.ttlSet {
+		ttl = min(defaultGrantTTL, lease.Remaining)
+	} else if ttl > lease.Remaining {
+		return fmt.Errorf("--ttl %s goes past the end of lease %d, which has %s left", ttl, terms.Lease, lease.Remaining)
+	}
+	terms.NotAfter = time.Now().Add(ttl)
 
 	grant, objects, err := store.Delegate(f.names, grantKey, terms)
 	if err != nil {

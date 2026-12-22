@@ -11,7 +11,10 @@
 # replaces; put, get, list, delete, multipart upload and byte range through
 # `tenantctl s3 serve`; a read and a
 # 2-of-3 write with one node's Agent stopped; a storage
-# key the operators did not list is refused; `rm` leaves no blob on any node.
+# key the operators did not list is refused; a key that is not listed reads an
+# object under the tenant's read grant (ADR-068 Amendment 1), and is refused
+# with an expired grant, with another key's and for an object outside it; `rm`
+# leaves no blob on any node.
 #
 # Needs the Compose stack (`make dev-up`). Not in CI, like the other suites
 # that need it.
@@ -39,8 +42,14 @@ done
 tenant_key="$("$tenantctl" object key --key "$work/storage.key" 2>/dev/null)"
 [[ "$tenant_key" =~ ^[0-9a-f]{64}$ ]] || fail "no storage public key"
 "$tenantctl" secrets init --root "$work/root.seed" >/dev/null
+# What the operators list so that the tenant may grant reads.
+grant_key_id="$("$tenantctl" object grant-key --key "$work/storage.key")"
+[[ "$grant_key_id" =~ ^[0-9a-f]{64}$ ]] || fail "no grant key id"
+# Who reads under a grant: the Agent of a lease, and a key that is not it.
+(umask 077 && head -c 32 /dev/urandom >"$work/stranger.key")
 
 nodes=()
+accounts=()
 for i in 1 2 3; do
   cat >"$work/storage-$i.yaml" <<YAML
 storage:
@@ -50,11 +59,13 @@ storage:
   tenants:
     - public_key: "$tenant_key"
       quota_bytes: 500000000
+      grant_key_id: "$grant_key_id"
 YAML
   provider_id="$(start_provider_agent "$work/node-$i" "$((50183 + i))" "$work/storage-$i.yaml")" \
     || fail "storage node $i did not join: $provider_id"
   account="$(cd "$work/node-$i" && "$E2E_BIN_DIR/agent-cli" account)"
   [[ "$account" =~ ^[0-9a-f]{64}$ ]] || fail "no account for node $i"
+  accounts+=("$account")
   nodes+=("$account@127.0.0.1:$((50180 + i))")
 done
 node_list="$(IFS=,; echo "${nodes[*]}")"
@@ -109,6 +120,40 @@ for name in empty small big; do
 done
 grep -q "does not match" "$work/repair.log" || fail "repair did not notice the damaged copy"
 log "a lost copy and a damaged one were detected and restored"
+
+# A read grant: the reader is no tenant of the nodes. It is node 3's Agent, on
+# whose identity key a lease of one hour is made.
+e2e_reader() {
+  # e2e_reader <test> <what it is for> -- with its E2E_* variables already set.
+  E2E_CHAIN="$chain" go test -C "$repo_root/control-plane" -tags e2e -count=1 -run "^$1\$" \
+    ./pkg/tenantobjects/ >"$work/grant.log" 2>&1 || fail "$2: $(cat "$work/grant.log")"
+}
+lease=$((9000000000 + RANDOM))
+E2E_BRIDGE_KEY="$repo_root/deployments/local/certs/bridge-key.pem" E2E_PROVIDER="${accounts[2]}" \
+  E2E_LEASE="$lease" e2e_reader TestE2ECreateLease "no lease for node 3"
+(umask 077 && cp "$work/node-3/identity.key" "$work/reader.key")
+
+grant() {
+  # grant <file> <object> <ttl>
+  "$tenantctl" object grant --index "$work/index.json" --root "$work/root.seed" --key "$work/storage.key" \
+    --chain "$chain" --lease "$lease" --name "$2" --ttl "$3" --out "$work/$1" >/dev/null
+}
+read_under() {
+  # read_under <reader> <grant> <grant naming the blob> <ok|refused>
+  E2E_NODE="${nodes[1]}" E2E_READER_KEY="$work/$1.key" E2E_GRANT="$work/$2" E2E_BLOB_OF="$work/$3" \
+    E2E_EXPECT="$4" e2e_reader TestE2EGrantedRead "$1 reading with $2 a blob of $3, expected $4"
+}
+wait_until 60 2 "the lease to be finalized" grant big.grant big 10m || fail "grant big"
+grant small.grant small 10m || fail "grant small"
+grant short.grant big 2s || fail "grant a short time"
+grant long.grant big 2h 2>/dev/null && fail "a grant past the end of the lease was made"
+read_under reader big.grant big.grant ok
+read_under reader small.grant small.grant ok
+sleep 3
+read_under reader short.grant big.grant refused
+read_under stranger big.grant big.grant refused
+read_under reader big.grant small.grant refused
+log "a granted read works; an expired grant, another key and another object are refused"
 
 # The S3 gateway over the same nodes, driven by curl's own request signing.
 "$tenantctl" s3 credentials --out "$work/s3.credentials" >/dev/null

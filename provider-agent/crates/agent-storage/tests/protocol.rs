@@ -688,11 +688,16 @@ async fn a_reader_reads_what_it_is_granted_and_nothing_else() {
             sign_grant(&other_key, &reader, unix_now() + 600, &[(withheld, 100)]),
         ),
     ];
+    // Each on a connection of its own: a forged grant ends the one it came on.
+    drop(client);
     for (what, id, grant) in &denied {
-        for outcome in [
-            read_under(&mut client, *id, grant).await,
-            challenge_under(&mut client, *id, grant).await,
-        ] {
+        for get in [true, false] {
+            let mut fresh = connect(&node, Some(identity(&reader.key))).await.unwrap();
+            let outcome = if get {
+                read_under(&mut fresh, *id, grant).await
+            } else {
+                challenge_under(&mut fresh, *id, grant).await
+            };
             assert_eq!(
                 outcome.unwrap_err().code(),
                 Code::PermissionDenied,
@@ -700,6 +705,9 @@ async fn a_reader_reads_what_it_is_granted_and_nothing_else() {
             );
         }
     }
+    // The connections just dropped give up their places.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut client = connect(&node, Some(identity(&reader.key))).await.unwrap();
 
     // Without a grant the reader is nobody, and a grant never writes.
     assert_eq!(
@@ -780,11 +788,11 @@ async fn raw(node: &Node, key: &KeyPair) -> TlsStream<TcpStream> {
 }
 
 #[tokio::test]
-async fn a_reader_connection_that_shows_no_grant_is_closed_and_they_are_few() {
+async fn a_reader_connection_that_shows_no_grant_is_closed_or_gives_way() {
     let (tenant, key) = granting_tenant(4);
     let reader = Tenant::new();
     let timeouts = Timeouts {
-        reader_grace: Duration::from_millis(500),
+        reader_grace: Duration::from_secs(2),
         ..Timeouts::default()
     };
     let node = node_with_grant_keys(
@@ -798,18 +806,20 @@ async fn a_reader_connection_that_shows_no_grant_is_closed_and_they_are_few() {
     // A silent reader is closed; a silent tenant is not.
     let mut silent = raw(&node, &reader.key).await;
     let mut owner_link = raw(&node, &tenant.key).await;
-    assert!(closed_within(&mut silent, Duration::from_secs(5)).await);
+    assert!(closed_within(&mut silent, Duration::from_secs(10)).await);
     assert!(!closed_within(&mut owner_link, Duration::from_secs(1)).await);
 
-    // Two connections for one reader key; the third is closed at once.
-    let _first = raw(&node, &reader.key).await;
-    let _second = raw(&node, &reader.key).await;
-    let mut third = raw(&node, &reader.key).await;
-    assert!(closed_within(&mut third, Duration::from_millis(300)).await);
-    drop((_first, _second, third));
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    // Two connections for one reader key: a third takes the place of the
+    // first, which has shown nothing, and not of the second.
+    let mut first = raw(&node, &reader.key).await;
+    let mut second = raw(&node, &reader.key).await;
+    let _third = raw(&node, &reader.key).await;
+    assert!(closed_within(&mut first, Duration::from_millis(500)).await);
+    assert!(!closed_within(&mut second, Duration::from_millis(100)).await);
+    drop((first, second, _third));
+    tokio::time::sleep(Duration::from_millis(300)).await;
 
-    // Once it has shown a grant, a connection stays.
+    // Once it has shown a grant, a connection stays past the grace.
     let mut owner = connect(&node, Some(identity(&tenant.key))).await.unwrap();
     let (bytes, id, _) = blob(100, 0);
     put(&mut owner, &bytes, id).await.unwrap();
@@ -819,9 +829,42 @@ async fn a_reader_connection_that_shows_no_grant_is_closed_and_they_are_few() {
         .await
         .unwrap();
     read_under(&mut client, id, &grant).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(900)).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
     read_under(&mut client, id, &grant).await.unwrap();
     assert_eq!(dials.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn a_forged_grant_ends_the_connection_and_no_other_is_looked_at() {
+    let (tenant, key) = granting_tenant(5);
+    let reader = Tenant::new();
+    let node = node_with_grant_keys(
+        &[&tenant],
+        HashMap::from([(tenant.public_key(), key.short_id())]),
+        8,
+        Timeouts::default(),
+    )
+    .await;
+    let mut owner = connect(&node, Some(identity(&tenant.key))).await.unwrap();
+    let (bytes, id, _) = blob(100, 0);
+    put(&mut owner, &bytes, id).await.unwrap();
+
+    let good = sign_grant(&key, &reader, unix_now() + 600, &[(id, 100)]);
+    let mut forged = good.clone();
+    forged.signature[0] ^= 1;
+    let dials = Arc::new(AtomicUsize::new(0));
+    let mut client = connect_counting(&node, Some(identity(&reader.key)), Arc::clone(&dials))
+        .await
+        .unwrap();
+    for grant in [&forged, &good] {
+        let status = read_under(&mut client, id, grant).await.unwrap_err();
+        assert_eq!(status.code(), Code::PermissionDenied);
+    }
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // The first call after it may find the old connection gone.
+    let _ = read_under(&mut client, id, &good).await;
+    read_under(&mut client, id, &good).await.unwrap();
+    assert_eq!(dials.load(Ordering::Relaxed), 2);
 }
 
 #[tokio::test]

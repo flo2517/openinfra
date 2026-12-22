@@ -47,16 +47,16 @@ Another key can read named objects, read only, until a date ([ADR-068 Amendment 
 tenantctl object grant-key --key storage.key   # creates storage.key.mldsa and prints the grant key id
 ```
 
-Ask each node operator to list that id as your `grant_key_id` ([node setup](provider-agent.md#storage-node-adr-068)). Then, for each reader:
+Ask each node operator to list that id as your `grant_key_id` ([node setup](provider-agent.md#storage-node-adr-068)). Then, for each lease:
 
 ```bash
 tenantctl object grant $base --root root.seed \
-  --reader <the Agent's identity key, hex> --lease <lease id> \
-  --name <object> --name <object> --ttl 24h --out read.grant
+  --lease <lease id> --name <object> --name <object> --out read.grant
 ```
 
-- The grant names the reader's key, the objects, the lease and an expiry (24 h by default, 30 days at most). Only the holder of that key can use it, and never to write or delete.
-- **A grant cannot be withdrawn**, and what a reader has downloaded stays with them. A node serves at most four times the bytes named, counted again after a restart, until the grant expires or you remove your `grant_key_id` from it.
+- The lease is read from `--chain`: it names the reader, which is the Agent of its provider (the registered key; `--reader` makes the command check it), and it must still be running.
+- The grant expires after `--ttl`, at the end of the lease at the latest and 30 days at most. Without `--ttl` it lasts the shorter of 24 h and what is left of the lease. Only the holder of the reader's key can use it, and never to write or delete.
+- **A grant cannot be withdrawn**, and what a reader has downloaded stays with them. A lease stopped early does not end it: give a short `--ttl` if that matters. A node serves at most four times the bytes named, counted again after a restart, until the grant expires or its operator removes your `grant_key_id`.
 - The file does not contain the data keys: without them the reader gets ciphertext. Passing them sealed to the reader is the work of the client that deploys the workload, not of this command.
 - Keep `storage.key.mldsa` with `storage.key`. It is not encrypted, even when the key is a password-protected keystore. It signs nothing without the storage key. If you lose it, run `grant-key` again and give operators the new id.
 - The genesis hash in the grant is read from `--chain`; `--genesis` makes the command refuse any other.

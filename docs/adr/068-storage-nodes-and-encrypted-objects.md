@@ -215,7 +215,8 @@ Tests 6 and 11 of ADR-055 need the Portal or the signed manifest, and wait for t
 
 ## Amendment 1: a read grant for an Agent that runs a tenant's image (Accepted 2026-12-22, by the repository owner)
 
-Refs #58, #345.
+Refs #58, #345. Points 4 and 6 and the costs were made precise the same day, after the security review of
+the code and before it was merged: a grant ends with the lease at the latest, and the bounds on readers.
 
 ### Why
 
@@ -239,12 +240,23 @@ read that image's layers. Giving it the storage key or the index would give it e
    grant. Nothing is stored on the node.
 4. **Bounds.** A node serves under one grant at most four times the bytes it names (counted in memory, so a
    restart resets it). Readers have their own connection and call limits, so that they do not use up the
-   tenant's, and a reader's connection that shows no valid grant within 30 seconds is closed.
+   tenant's. A reader's connection has 5 seconds to show a valid grant, and when the places are taken a new
+   one replaces the oldest that has shown none. A grant that is malformed, for another reader, under a key
+   the node does not list or badly signed ends the connection it came on. A connection whose grants have
+   stopped getting anything is closed after 16 minutes.
 5. **Data keys.** The keys of the granted objects travel in a sealed part of the workload spec that only
    the lease's Agent opens, under the spec commitment with the image's layer list. The Agent uses them to
    decrypt. They are never mounted in the workload and never put in its environment.
-6. **Life of a grant.** The Agent checks that the grant's chain and lease are the ones it serves. A renewed
-   lease needs a new grant. At the end of the lease the Agent deletes its copies and the keys.
+6. **Life of a grant.** A grant ends with its lease at the latest. The tenant's tool reads the lease on the
+   chain: it names the registered key of the lease's provider as the reader, refuses a lease that is over or
+   disputed and an expiry past its end (less a margin for finality), and by default makes the grant last the
+   shorter of 24 hours and what is left of the lease. The Agent checks that the grant's chain and lease are
+   the ones it serves. A renewed lease needs a new grant. At the end of the lease the Agent deletes its
+   copies and the keys.
+
+   **A lease that ends early** (stopped, failed) does not end the grant: nodes read no chain, so it stays
+   valid until its expiry. Its reader can then only read again what it had already been given, since a blob's
+   identifier is the hash of its content. A tenant who wants that window short asks for a short lifetime.
 
 ### What it costs
 
@@ -252,8 +264,10 @@ read that image's layers. Giving it the storage key or the index would give it e
   and the deletion at the end of the lease limit later reads and traffic, not what the provider knows.
 - A grant that leaks is useless without the reader's private key.
 - A node that lists a `grant_key_id` accepts TLS connections from keys it does not know, within the reader
-  limits. Strangers can fill those and delay an image fetch. Tenants' own calls are not affected.
+  limits. Strangers opening connections fast enough can still push a reader out before it has shown its
+  grant, and so delay an image fetch. Tenants' own calls are not affected.
 - The node cannot tell whether a lease has ended: it reads no chain. The expiry is its only bound.
+- There is no revocation of one grant: an operator ends all of a tenant's by removing its `grant_key_id`.
 
 ### Tests required
 

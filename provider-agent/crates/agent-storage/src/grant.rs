@@ -56,6 +56,18 @@ pub enum GrantError {
     TooMany,
 }
 
+impl GrantError {
+    /// Whether no honest reader presents such a grant: the node closes the
+    /// connection that did. Expiry, the blob list and the allowance can catch
+    /// an honest one.
+    pub fn is_forged(&self) -> bool {
+        matches!(
+            self,
+            Self::Malformed | Self::OtherReader | Self::UnknownKey | Self::BadSignature
+        )
+    }
+}
+
 /// A grant that verified, for one blob.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Granted {
@@ -93,7 +105,7 @@ pub fn check(
     if body.blobs.len() > MAX_BLOBS || body.genesis_hash.len() != 32 {
         return Err(GrantError::Malformed);
     }
-    // The cheap refusals come before the signature.
+    // The cheap refusals come before the signatures.
     if body.reader_key.as_slice() != reader {
         return Err(GrantError::OtherReader);
     }
@@ -101,8 +113,6 @@ pub fn check(
     if grant.public_key[..32] != tenant || composite::short_id(&grant.public_key) != *listed {
         return Err(GrantError::UnknownKey);
     }
-    composite::verify(&grant.public_key, CONTEXT, &grant.body, &grant.signature)
-        .map_err(|_| GrantError::BadSignature)?;
     if now >= body.not_after_unix {
         return Err(GrantError::Expired);
     }
@@ -112,6 +122,8 @@ pub fn check(
     if !body.blobs.iter().any(|granted| granted.blob_id == blob) {
         return Err(GrantError::NotGranted);
     }
+    composite::verify(&grant.public_key, CONTEXT, &grant.body, &grant.signature)
+        .map_err(|_| GrantError::BadSignature)?;
     let named = body
         .blobs
         .iter()
