@@ -18,7 +18,8 @@
 //
 //	tenantctl submit --wallet tenant.key --chain http://127.0.0.1:9944 \
 //	    --mailboxes http://127.0.0.1:8081[,http://backup.example:8081] \
-//	    --image docker.io/library/busybox:1.36 \
+//	    --image public.ecr.aws/docker/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662 \
+//	    (busybox:1.36, pinned by digest)
 //	    --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
 //	    --duration-blocks 5000 [--profile 1] [--zone eu] [--workload-id ID] \
 //	    [--salt-hex HEX] [--wait-secs 120]
