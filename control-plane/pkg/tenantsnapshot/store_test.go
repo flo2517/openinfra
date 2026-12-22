@@ -114,7 +114,7 @@ func TestRoundTripRustArchiveToRestoreAndBack(t *testing.T) {
 	stream := rustArchive(t, bin, src)
 	st := newLocalStore()
 	tn := makeTenant(t, 9)
-	if _, err := Create(context.Background(), st.put, tn.params, stream); err != nil {
+	if _, err := Create(context.Background(), newTestVault(t), st.put, tn.params, stream); err != nil {
 		t.Fatalf("create: %v", err)
 	}
 	if err := Verify(context.Background(), st.get, tn.anchor()); err != nil {
@@ -138,7 +138,7 @@ func TestFailsOnMissingChunk(t *testing.T) {
 	stream := rustArchive(t, bin, sampleTree(t))
 	st := newLocalStore()
 	tn := makeTenant(t, 9)
-	if _, err := Create(context.Background(), st.put, tn.params, stream); err != nil {
+	if _, err := Create(context.Background(), newTestVault(t), st.put, tn.params, stream); err != nil {
 		t.Fatal(err)
 	}
 	delete(st.objs, PackedObjectName(tn.params.SnapshotID, 0))
@@ -162,7 +162,7 @@ func TestFailsOnSwappedChunk(t *testing.T) {
 	}
 	st := newLocalStore()
 	tn := makeTenant(t, 9)
-	m, err := Create(context.Background(), st.put, tn.params, buf.Bytes())
+	m, err := Create(context.Background(), newTestVault(t), st.put, tn.params, buf.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +184,7 @@ func TestFailsOnManifestFromAnotherTenant(t *testing.T) {
 	stream := rustArchive(t, bin, sampleTree(t))
 	st := newLocalStore()
 	alice := makeTenant(t, 9)
-	if _, err := Create(context.Background(), st.put, alice.params, stream); err != nil {
+	if _, err := Create(context.Background(), newTestVault(t), st.put, alice.params, stream); err != nil {
 		t.Fatal(err)
 	}
 	bob := makeTenant(t, 9) // same snapshot ID, other key

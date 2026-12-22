@@ -179,17 +179,14 @@ func createDurable(path string, b []byte) error {
 	}
 	if _, err := f.Write(b); err != nil {
 		f.Close()
-		os.Remove(tmp)
-		return err
+		return errors.Join(err, overwriteAndRemove(tmp))
 	}
 	if err := f.Sync(); err != nil {
 		f.Close()
-		os.Remove(tmp)
-		return err
+		return errors.Join(err, overwriteAndRemove(tmp))
 	}
 	if err := f.Close(); err != nil {
-		os.Remove(tmp)
-		return err
+		return errors.Join(err, overwriteAndRemove(tmp))
 	}
 	if err := os.Link(tmp, path); err != nil {
 		if errors.Is(err, fs.ErrExist) {
@@ -247,6 +244,10 @@ type ErasureReport struct {
 func Forget(ctx context.Context, v *KeyVault, remove func(context.Context, string) error,
 	id [32]byte, chunks uint32) (ErasureReport, error) {
 	rep := ErasureReport{NotConfirmed: append([]string(nil), NotConfirmed...)}
+	if chunks > maxManifestChunks {
+		// Refused before any erasure: no real snapshot has this many chunks.
+		return rep, fmt.Errorf("tenantsnapshot: chunk count %d is above the manifest maximum %d", chunks, maxManifestChunks)
+	}
 	if err := v.Erase(id); err != nil {
 		return rep, err
 	}

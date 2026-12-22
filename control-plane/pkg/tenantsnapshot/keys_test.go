@@ -12,6 +12,14 @@ import (
 	"github.com/openinfra/network/internal/tenantsecrets"
 )
 
+// newTestVault is a fresh vault in its own directory, for tests that only need
+// Create to store a key.
+func newTestVault(t *testing.T) *KeyVault {
+	t.Helper()
+	v, _ := newVault(t)
+	return v
+}
+
 func newVault(t *testing.T) (*KeyVault, *tenantsecrets.Root) {
 	t.Helper()
 	root, err := tenantsecrets.GenerateRoot()

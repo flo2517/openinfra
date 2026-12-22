@@ -3,6 +3,7 @@ package tenantsnapshot
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 
 	"github.com/openinfra/network/internal/compositesig"
@@ -20,10 +21,19 @@ type CreateParams struct {
 	Consistency    uint8
 }
 
-// Create seals an ARCHIVE_V1 stream, uploads its chunks packed, then the signed
-// manifest and its signature. The stream must parse as ARCHIVE_V1.
-func Create(ctx context.Context, put ObjectPut, p CreateParams, stream []byte) (ManifestV1, error) {
+// Create saves the snapshot's key in the vault first, so the key exists before
+// any ciphertext does, and an ID already in the vault is refused there (the
+// exclusive create is the reuse gate). Then it seals an ARCHIVE_V1 stream,
+// uploads its chunks packed, and uploads the signed manifest and its signature.
+// The stream must parse as ARCHIVE_V1.
+func Create(ctx context.Context, vault *KeyVault, put ObjectPut, p CreateParams, stream []byte) (ManifestV1, error) {
+	if vault == nil {
+		return ManifestV1{}, errors.New("tenantsnapshot: Create needs the key vault")
+	}
 	if _, err := ParseArchiveV1(stream); err != nil {
+		return ManifestV1{}, err
+	}
+	if err := vault.Save(p.SnapshotID, p.DEK); err != nil {
 		return ManifestV1{}, err
 	}
 	ciphers := map[uint32][]byte{}
