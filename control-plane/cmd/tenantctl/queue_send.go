@@ -53,6 +53,9 @@ type producerState struct {
 	Sequence      uint64       `json:"sequence"`
 	PrevEntryHash string       `json:"prev_entry_hash"`
 	Pending       *pendingSend `json:"pending,omitempty"`
+	// Abandoned keeps entries that no replica can accept any more (ADR-060
+	// Amendment 4), with their bytes, so the abandon can be checked later.
+	Abandoned []pendingSend `json:"abandoned,omitempty"`
 }
 
 type pendingSend struct {
@@ -268,6 +271,7 @@ func runQueueSend(args []string, out io.Writer) error {
 	walletPath := fs.String("wallet", "", "tenant wallet seed file or keystore (the producer's Ed25519 key)")
 	agent := fs.String("agent", "", "the Agent's loopback address (the queue RPCs are forwarded there)")
 	genesisHex := fs.String("genesis-hex", "", "the chain's genesis hash, 32 bytes of hex")
+	acceptGenesis := fs.Bool("accept-genesis", false, "re-pin this wallet to --genesis-hex (only when you mean to use that network)")
 	providerHex := fs.String("provider-hex", "", "the provider's account, 32 bytes of hex")
 	leaseID := fs.Uint64("lease-id", 0, "the lease the caller holds")
 	queueIDHex := fs.String("queue-id-hex", "", "the queue id from `queue create`, hex")
@@ -318,7 +322,19 @@ func runQueueSend(args []string, out io.Writer) error {
 		}
 		defer clearBytes(plaintext)
 	} else {
-		fmt.Fprintf(out, "sequence %d is pending: resending it; the payload file is not read\n", st.Pending.Sequence)
+		if *payloadFile != "" {
+			// Nothing is sent for this payload: refuse, so a script does not read success.
+			return fmt.Errorf("sequence %d is pending: the new --payload-file was not sent; run again without it to resend the pending entry", st.Pending.Sequence)
+		}
+		fmt.Fprintf(out, "sequence %d is pending: resending it\n", st.Pending.Sequence)
+	}
+
+	genesis, err := queueHex32("--genesis-hex", *genesisHex)
+	if err != nil {
+		return err
+	}
+	if err := checkStoredGenesis(*walletPath, genesis, *acceptGenesis); err != nil {
+		return err
 	}
 
 	var passphrase tenantwallet.PassphraseFunc = memoPassphrase(promptPassphrase)
@@ -340,7 +356,7 @@ func runQueueSend(args []string, out io.Writer) error {
 	}
 
 	producerKey := compositesig.ShortID(ck.PublicKey())
-	qf := &queueFlags{wallet: *walletPath, agent: *agent, genesisHex: *genesisHex,
+	qf := &queueFlags{wallet: *walletPath, agent: *agent, genesisHex: *genesisHex, acceptGenesis: *acceptGenesis,
 		providerHex: *providerHex, leaseID: *leaseID, ttl: *ttl,
 		queueID: *queueIDHex, producerHex: hex.EncodeToString(producerKey[:])}
 	if err := qf.check(); err != nil {

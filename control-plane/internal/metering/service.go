@@ -182,10 +182,20 @@ type Rejection struct {
 type Service struct {
 	repository Repository
 	now        func() time.Time
+	// epoch gates billing (ADR-078): the zero value is unset, so an
+	// unconfigured service records evidence but charges nothing.
+	epoch Epoch
 }
 
 func NewService(repository Repository) *Service {
 	return &Service{repository: repository, now: time.Now}
+}
+
+// WithEpoch sets the metering epoch that gates charging and returns the
+// service for chaining. The default, unset epoch charges nothing.
+func (s *Service) WithEpoch(epoch Epoch) *Service {
+	s.epoch = epoch
+	return s
 }
 
 // RecordUsage verifies and accepts (or quarantines) one Agent-signed
@@ -275,7 +285,8 @@ func (s *Service) RecordUsage(ctx context.Context, providerID string, response *
 		return s.reject(ctx, providerID, summary, summary.Sequence, OutcomeUnknownPriceVersion,
 			fmt.Sprintf("current price version %d has no schedule", CurrentPriceVersion))
 	}
-	charge, err := ComputeCharge(schedule, summary.CpuCoreSeconds, summary.RamMbSeconds, summary.StorageGbSeconds, summary.NetworkEgressMb, summary.NetworkIngressMb)
+	periodStart := time.Unix(int64(summary.PeriodStart), 0).UTC()
+	charge, err := ChargeForPeriod(s.epoch, periodStart, schedule, summary.CpuCoreSeconds, summary.RamMbSeconds, summary.StorageGbSeconds, summary.NetworkEgressMb, summary.NetworkIngressMb)
 	if err != nil {
 		return s.reject(ctx, providerID, summary, summary.Sequence, OutcomeChargeOverflow, err.Error())
 	}

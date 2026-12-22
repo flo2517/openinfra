@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Funds and registers each Network Validator signing key that
-# generate-dev-certs.sh generated (ADR-011/013) against whichever
-# networkvalidator* Compose services are actually running -- the default
-# stack's single `networkvalidator`, plus `networkvalidator-2`/
-# `networkvalidator-3` when the opt-in "multi-node" Compose profile is
-# enabled (COMPOSE_PROFILES=multi-node). Run by `make dev-up` after
+# Funds and registers EACH of the three Network Validator signing keys that
+# generate-dev-certs.sh generated (ADR-011/013), whether or not its daemon
+# container runs. ADR-049 Amendment 3: provider verification is a governance
+# proposal that needs >= 3 ACTIVE validators (GovernanceMinActiveValidators =
+# ValidatorMinQuorum = 3), and `controlplane-admin verify-provider` plays the
+# dev validators with those keys. register_validator is a plain signed
+# extrinsic from the key (stake reserved from a funded balance) -- it needs
+# only the key and the chain, never a running daemon -- so the default stack
+# (a single `networkvalidator` daemon; `networkvalidator-2`/`-3` are in the
+# opt-in "multi-node" Compose profile, COMPOSE_PROFILES=multi-node) registers
+# all three. The two extra registrations are keys without a daemon: they vote
+# only through verify-provider, and (no liveness slashing exists, only
+# ADR-018's dispute-driven slashing of round submitters) cost nothing. Run by `make dev-up` after
 # `docker compose ... up -d --wait`, i.e. only once the chain and
 # Control Plane are already healthy -- unlike cert/key generation, this
 # step needs a live chain to submit extrinsics against, so it cannot run
@@ -25,14 +32,17 @@ cd "$repo_root"
 GO=${GO:-go}
 SUBSTRATE_RPC_URL=${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}
 # Twice pallet-network-validator's MinStake (blockchain/runtime/src/
-# lib.rs: MinValidatorStake=1_000), plus a small buffer above the exact
-# reserved amount so ExistentialDeposit headroom is never in question --
-# this runtime has no pallet-transaction-payment (AGENTS.md's no-floats,
-# narrow-integer-balances design; confirmed directly: not present in
-# blockchain/runtime/src/lib.rs), so there are no transaction fees to
-# additionally cover here.
+# lib.rs: MinValidatorStake=1_000). The stake is reserved; what is left of
+# FUND_AMOUNT below is the fee float (ADR-046 wired transaction payment, so
+# every extrinsic costs a few units).
 VALIDATOR_STAKE=${VALIDATOR_STAKE:-2000}
-FUND_AMOUNT=$((VALIDATOR_STAKE + 50))
+# The free balance left after the stake reservation pays the fees of the
+# validator's own register/evidence/close_round calls and, since ADR-049
+# Amendment 3, the governance propose/vote/execute extrinsics `controlplane-admin
+# verify-provider` signs with these keys (a few units each). 500 is a generous
+# float against the funder's 1,000,000-unit genesis balance.
+VALIDATOR_FEE_FLOAT=${VALIDATOR_FEE_FLOAT:-500}
+FUND_AMOUNT=$((VALIDATOR_STAKE + VALIDATOR_FEE_FLOAT))
 
 # Issue #312 (bridge-signer nonce contention): the funding transfers below
 # sign with the dev FUNDER key -- the dedicated genesis-endowed account
@@ -66,9 +76,8 @@ if [[ "$chain_ready" -ne 1 ]]; then
   exit 1
 fi
 
-# Only the services Compose actually started -- so this script adapts to
-# whichever profile `make dev-up` was run with, instead of hard-coding a
-# validator count that would drift from docker-compose.yml.
+# All three generated validator keys are bootstrapped regardless of which
+# daemon containers run (see the header): governance needs the whole set Active.
 running_services=$(docker compose "${compose_args[@]}" ps --status running --services)
 
 # go_status runs `networkvalidator status` for key_file and prints its
@@ -82,19 +91,32 @@ go_status() {
     "$GO" run ./cmd/networkvalidator status 2>&1
 }
 
-# is_registered treats any failure to even run `status` (a transient RPC
-# hiccup, not just "not registered yet") as "not registered": the safe
-# direction to be wrong in is under-reporting registration and re-
-# attempting funding/registration (harmless -- a repeat transfer costs
-# the funder account a negligible amount of its 1,000,000-unit genesis
-# balance, and a repeat register_validator fails harmlessly as
-# AlreadyRegistered, see pallet-network-validator's register_validator),
-# never over-reporting it and silently skipping a validator that in fact
-# still needs bootstrapping.
+# is_registered reads the exit code of the built networkvalidator binary (see
+# build_networkvalidator), not the text it prints: 0 means this signer has a
+# validator record on the finalized chain, 3 means it does not (exitNotRegistered
+# in cmd/networkvalidator). Any other failure, including a transient RPC error,
+# counts as not registered. That is the safe direction to be wrong in: it
+# under-reports registration and re-attempts funding or registration, which is
+# harmless (a repeat transfer costs the funder a negligible amount, and a repeat
+# register_validator fails as AlreadyRegistered, see pallet-network-validator's
+# register_validator).
+
+build_networkvalidator() {
+  if [[ -n "${NETWORKVALIDATOR_BIN:-}" ]]; then
+    return 0
+  fi
+  local bin
+  bin=$(mktemp -d)/networkvalidator || return 1
+  "$GO" build -o "$bin" ./cmd/networkvalidator || return 1
+  NETWORKVALIDATOR_BIN=$bin
+}
+
 is_registered() {
-  local key_file=$1 output
-  output=$(go_status "$key_file") || return 1
-  ! grep -q "not registered" <<<"$output"
+  local key_file=$1 rc=0
+  build_networkvalidator || return 1
+  SUBSTRATE_RPC_URL="$SUBSTRATE_RPC_URL" VALIDATOR_SIGNER_KEY_FILE="$key_file" \
+    "$NETWORKVALIDATOR_BIN" status >/dev/null 2>&1 || rc=$?
+  [[ $rc -eq 0 ]]
 }
 
 bootstrap_one() {
@@ -137,7 +159,21 @@ bootstrap_one() {
       sleep 3
     done
     if [[ "$funded" -ne 1 ]]; then
-      echo "bootstrap-network-validators: $service funding failed after $attempt attempts; last \`fund-account\` output:" >&2
+      # Name the actual error, not just the attempt count: the last
+      # matching line is the RPC or runtime reason; the full output follows
+      # for anything the pattern misses. The runtime version is printed
+      # too, because a spec/transaction version mismatch between the
+      # Control Plane and the running runtime fails every attempt the same
+      # way.
+      local last_error runtime_version
+      last_error=$(grep -iE 'error|unsupported|refus|inability|banned|priority|invalid|failed' <<<"$fund_output" | tail -n 1 || true)
+      runtime_version=$(curl --silent --max-time 5 -H 'content-type: application/json' \
+        --data '{"jsonrpc":"2.0","id":1,"method":"state_getRuntimeVersion","params":[]}' \
+        "$SUBSTRATE_RPC_URL/" 2>/dev/null | grep -oE '"specVersion":[0-9]+|"transactionVersion":[0-9]+' | tr '\n' ' ' || true)
+      echo "bootstrap-network-validators: $service funding failed after $attempt attempts" >&2
+      echo "bootstrap-network-validators: last error: ${last_error:-<no matching line; see full output below>}" >&2
+      echo "bootstrap-network-validators: chain runtime: ${runtime_version:-<state_getRuntimeVersion unavailable>}" >&2
+      echo "bootstrap-network-validators: full last \`fund-account\` output:" >&2
       echo "$fund_output" >&2
       exit 1
     fi
@@ -194,11 +230,10 @@ bootstrap_one() {
 for entry in "networkvalidator:validator" "networkvalidator-2:validator-2" "networkvalidator-3:validator-3"; do
   service=${entry%%:*}
   key_name=${entry#*:}
-  if echo "$running_services" | grep -qx "$service"; then
-    bootstrap_one "$service" "$key_name"
-  else
-    echo "bootstrap-network-validators: $service is not running, skipping"
+  if ! echo "$running_services" | grep -qx "$service"; then
+    echo "bootstrap-network-validators: $service has no running daemon (opt-in multi-node profile) -- registering its key anyway: ADR-049 governance needs >= 3 active validators"
   fi
+  bootstrap_one "$service" "$key_name"
 done
 
 echo "bootstrap-network-validators: done"

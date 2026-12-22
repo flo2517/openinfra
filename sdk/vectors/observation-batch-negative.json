@@ -1,0 +1,14 @@
+{
+  "description": "ADR-053 Amendment 4 observation batch plaintext (OB1). 'base' must decode in both readers; each 'refused' case must be refused by both as malformed. Read by control-plane/internal/observationbatch and provider-agent/crates/agent-chain.",
+  "base": "0801102a18012802320910011a0568656c6c6f3a0a0801100118012001280442200000000000000000000000000000000000000000000000000000000000000000",
+  "refused": [
+    {
+      "name": "unknown field 99 (varint 1)",
+      "hex": "0801102a18012802320910011a0568656c6c6f3a0a0801100118012001280442200000000000000000000000000000000000000000000000000000000000000000980601"
+    },
+    {
+      "name": "records field 6 as a varint (wrong wire type)",
+      "hex": "0801102a18012802320910011a0568656c6c6f3a0a08011001180120012804422000000000000000000000000000000000000000000000000000000000000000003001"
+    }
+  ]
+}

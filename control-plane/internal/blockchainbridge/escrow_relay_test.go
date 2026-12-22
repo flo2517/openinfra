@@ -1071,8 +1071,8 @@ func TestRelayDisputedEscrowHoldsRowQueuedWithoutSpendingAttempts(t *testing.T) 
 	if status != settlementStatusQueued {
 		t.Fatalf("status = %s, want queued (held)", status)
 	}
-	if attempts != 0 {
-		t.Fatalf("attempts = %d, want 0 (a hold must not spend the attempt budget)", attempts)
+	if attempts != 1 {
+		t.Fatalf("attempts = %d, want 1 (the hold undoes this claim's increment and keeps the count; never zero)", attempts)
 	}
 	if lastError == nil || !strings.Contains(*lastError, "Disputed") {
 		t.Fatalf("last_error = %s, want a Disputed note", pointerText(lastError))

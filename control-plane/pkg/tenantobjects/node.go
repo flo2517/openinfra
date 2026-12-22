@@ -79,11 +79,15 @@ type Registry struct {
 // An unregistered, suspended or removed provider is refused, and so is any
 // read that fails.
 func (r Registry) NodeKey(ctx context.Context, account [32]byte) ([32]byte, error) {
-	var key [32]byte
 	head, err := r.RPC.FinalizedHead(ctx)
 	if err != nil {
-		return key, fmt.Errorf("read the finalized head: %w", err)
+		return [32]byte{}, fmt.Errorf("read the finalized head: %w", err)
 	}
+	return r.keyAt(ctx, account, head)
+}
+
+func (r Registry) keyAt(ctx context.Context, account [32]byte, head string) ([32]byte, error) {
+	var key [32]byte
 	record, found, err := r.RPC.Storage(ctx,
 		blockchainbridge.MapStorageKey("ProviderRegistry", "Providers", account[:]), head)
 	if err != nil {
@@ -274,23 +278,30 @@ func (n *node) rest(ctx context.Context, id Hash, leaves []Hash, size, index uin
 	return nil
 }
 
-// challenge asks for one leaf and checks its path (ADR-068 §7).
-func (n *node) challenge(ctx context.Context, id Hash, index, count uint64) error {
+// leaf asks for one leaf of a blob of count leaves and checks its path, which
+// ties it to id.
+func (n *node) leaf(ctx context.Context, id Hash, index, count uint64) ([]byte, error) {
 	response, err := n.client.ChallengeBlob(ctx, &storagev1.ChallengeBlobRequest{BlobId: id[:], LeafIndex: index})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	path := make([]Hash, len(response.Path))
 	for i, sibling := range response.Path {
 		if len(sibling) != len(Hash{}) {
-			return ErrCorrupt
+			return nil, ErrCorrupt
 		}
 		copy(path[i][:], sibling)
 	}
 	if !verifyPath(id, response.Leaf, index, count, path) {
-		return ErrCorrupt
+		return nil, ErrCorrupt
 	}
-	return nil
+	return response.Leaf, nil
+}
+
+// challenge asks for one leaf and checks its path (ADR-068 §7).
+func (n *node) challenge(ctx context.Context, id Hash, index, count uint64) error {
+	_, err := n.leaf(ctx, id, index, count)
+	return err
 }
 
 func (n *node) delete(ctx context.Context, id Hash) error {

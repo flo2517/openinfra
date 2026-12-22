@@ -23,7 +23,9 @@ pub struct Peer {
     pub public_key: Key,
     pub slot: u8,
     pub endpoint: Option<SocketAddr>,
-    pub preshared_key: Option<Key>,
+    /// Never optional: every pair of members has one (ADR-065 §4), and the
+    /// helper brings up no peer without it.
+    pub preshared_key: Key,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

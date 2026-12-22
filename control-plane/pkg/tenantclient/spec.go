@@ -39,12 +39,13 @@ import (
 	"errors"
 	"fmt"
 	"github.com/openinfra/network/internal/compositesig"
+	"github.com/openinfra/network/internal/specdomain"
+	"regexp"
 
 	"github.com/google/uuid"
 	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/hybridkem"
 	"github.com/openinfra/network/internal/tenantsecrets"
 )
@@ -53,7 +54,7 @@ import (
 const MaxGPUsPerWorkload = 16
 
 // SaltLen is ADR-045 §2's salt size (32 bytes).
-const SaltLen = 32
+const SaltLen = specdomain.SaltBytes
 
 // SpecInputs is the workload the tenant wants run: the spec's deploy-relevant
 // fields (the chain-sourced lease_id/lease_end are NOT inputs -- the Agent
@@ -91,6 +92,47 @@ type SpecInputs struct {
 	// consumer signed, and it lets the Agent verify later SecretUpdates. Empty
 	// means the workload cannot rotate.
 	TSIPublicKey []byte
+	// Function, when set, makes this a serverless function spec (ADR-045 Amendment 5,
+	// ADR-061 Stage 1): one function under one reserved lease. The image is then
+	// carried by the function block, so Image must be empty, and deploy-time secrets
+	// are not accepted (Stage 1 has none).
+	Function *FunctionInputs
+}
+
+// FunctionInputs is the function block of a serverless spec (ADR-045 Amendment 5).
+type FunctionInputs struct {
+	// ImageDigest is the image as name@sha256:<64 lowercase hex>. A tag is refused (ADR-061 §3).
+	ImageDigest string
+	// MemoryMB is 1..=MaxFunctionMemoryMB (ADR-061 Q3).
+	MemoryMB uint32
+	// MaxDurationMs is 0 (the Agent's default) or at most MaxFunctionDurationMs.
+	MaxDurationMs uint64
+}
+
+// MaxFunctionMemoryMB and MaxFunctionDurationMs are the Stage 1 limits (ADR-061 Q3, §5).
+const (
+	MaxFunctionMemoryMB   = 512
+	MaxFunctionDurationMs = 300_000
+)
+
+// ErrInvalidFunction is returned for a function block the Agent would refuse.
+var ErrInvalidFunction = errors.New("tenantclient: invalid function block")
+
+var digestRef = regexp.MustCompile(`^[a-z0-9]+([._/:-][a-z0-9]+)*@sha256:[0-9a-f]{64}$`)
+
+// ValidateFunction checks a function block before anything is signed or sent, with the
+// limits the Agent enforces (the Agent checks them again).
+func ValidateFunction(f FunctionInputs) error {
+	if !digestRef.MatchString(f.ImageDigest) {
+		return fmt.Errorf("%w: the image must be name@sha256:<64 lowercase hex>; a tag is refused", ErrInvalidFunction)
+	}
+	if f.MemoryMB < 1 || f.MemoryMB > MaxFunctionMemoryMB {
+		return fmt.Errorf("%w: memory must be 1..=%d MiB, got %d", ErrInvalidFunction, MaxFunctionMemoryMB, f.MemoryMB)
+	}
+	if f.MaxDurationMs > MaxFunctionDurationMs {
+		return fmt.Errorf("%w: max duration must be 0 (the default) or at most %d ms, got %d", ErrInvalidFunction, MaxFunctionDurationMs, f.MaxDurationMs)
+	}
+	return nil
 }
 
 // ErrSpecTooLarge is returned when a spec carrying secrets would not fit one
@@ -128,7 +170,17 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 	if err := ValidateWorkloadID(inputs.WorkloadID); err != nil {
 		return nil, err
 	}
-	if inputs.Image == "" {
+	if inputs.Function != nil {
+		if inputs.Image != "" {
+			return nil, fmt.Errorf("tenantclient: a function spec carries its image in the function block, not in Image")
+		}
+		if len(inputs.Secrets) > 0 {
+			return nil, fmt.Errorf("tenantclient: a function spec takes no deploy-time secrets in Stage 1")
+		}
+		if err := ValidateFunction(*inputs.Function); err != nil {
+			return nil, err
+		}
+	} else if inputs.Image == "" {
 		return nil, fmt.Errorf("tenantclient: the spec needs an image")
 	}
 	if inputs.GPUCount < 0 || inputs.GPUCount > MaxGPUsPerWorkload {
@@ -156,6 +208,13 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 		// lease_id / lease_end / scheduling_block_hash: deliberately empty
 		// -- the Agent overwrites them from the finalized chain (the module
 		// doc's chain-fills-the-lease-sourced-fields rule).
+	}
+	if inputs.Function != nil {
+		request.Function = &agentv1.FunctionSpec{
+			ImageDigest:   inputs.Function.ImageDigest,
+			MemoryMb:      inputs.Function.MemoryMB,
+			MaxDurationMs: inputs.Function.MaxDurationMs,
+		}
 	}
 	if len(inputs.Secrets) > 0 {
 		if err := tenantsecrets.ValidateSet(inputs.Secrets); err != nil {
@@ -197,6 +256,6 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 // (blockchainbridge.CanonicalSpecHashV2) and the cross-language vectors pin.
 // This is the value schedule_workload's workload_id_hash carries and the
 // lease's resource_hash becomes.
-func SpecHash(specBytes []byte) [32]byte {
-	return blockchainbridge.CanonicalSpecHashV2(specBytes)
+func SpecHash(specBytes []byte) ([32]byte, error) {
+	return specdomain.Commitment(specBytes)
 }

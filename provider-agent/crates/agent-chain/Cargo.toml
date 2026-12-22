@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+prost = "0.13"
 agent-core = { path = "../agent-core" }
 anyhow = "1.0"
 thiserror = "1.0"
@@ -129,3 +130,7 @@ rustls-pemfile = "2"
 [dev-dependencies]
 tokio = { version = "1.0", features = ["full", "test-util"] }
 tempfile = "3"
+
+[build-dependencies]
+tonic-build = "0.12"
+protoc-bin-vendored = "3"

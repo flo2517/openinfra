@@ -40,3 +40,6 @@ polkadot-sdk = { version = "=2606.0.0", features = ["substrate-build-script-util
 [features]
 default = ["std"]
 std = ["openinfra-runtime/std", "polkadot-sdk/std"]
+# Local testnet image only (ADR-049 Amendment 3): forwards the runtime's
+# `fast-governance`. Never enabled for release or the public testnet.
+fast-governance = ["openinfra-runtime/fast-governance"]

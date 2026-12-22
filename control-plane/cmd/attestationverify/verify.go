@@ -76,6 +76,9 @@ func verifyExport(envelopes []*sharedv1.EventEnvelope, providerID string, pinned
 		if err := eventlog.VerifyChain(entries); err != nil {
 			return report, fmt.Errorf("subject %q: %w", subject, err)
 		}
+		if err := eventlog.VerifyProviderSnapshots(entries); err != nil {
+			return report, fmt.Errorf("subject %q: %w", subject, err)
+		}
 		last := entries[len(entries)-1]
 		report.Subjects = append(report.Subjects, SubjectReport{
 			SubjectID: subject,

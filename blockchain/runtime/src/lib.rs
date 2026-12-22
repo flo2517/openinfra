@@ -398,7 +398,21 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // (call_index 2, retired) with its root-gated RegistrationOrigin: a
     // provider registers itself with `register_provider`. A call was REMOVED,
     // so the transaction encoding changes.
-    spec_version: 25,
+    // Issue #337 (ADR-045 Amendment 2): bumped 25 -> 26; transaction_version
+    // 15 -> 16. pallet-lease loses `update_lease_state` (call_index 1,
+    // retired) with its root-gated origin, and gains the signed
+    // lifecycle: `activate_lease` (3, the provider), `expire_lease` (4,
+    // anyone after the deadline), `dispute_lease` (5, the consumer) and
+    // `resolve_lease_dispute` (6, governance). A call was removed and four
+    // were added, so the transaction encoding changes.
+    // Issue #337 (ADR-049 Amendment 3): bumped 26 -> 27. pallet-provider-registry
+    // loses `Config::StatusOrigin`: `Registered -> Verified` moves to
+    // `VerificationOrigin` (governance or root, rollback release) and
+    // `set_status(Verified -> Active)` is refused for every origin (the
+    // provider's own `activate()` is the only way). No call is added,
+    // removed or re-encoded, so transaction_version stays 16. Also adds the
+    // `fast-governance` Cargo feature (off by default).
+    spec_version: 27,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -560,7 +574,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // vocabulary the bridge does not speak. No EXISTING call is
     // re-encoded. The agent-chain build constants are synced to 20/12 in
     // this same PR.
-    transaction_version: 15,
+    transaction_version: 16,
     system_version: 1,
 };
 
@@ -1371,10 +1385,13 @@ impl pallet_provider_registry::WeightInfo for ProviderRegistryWeightInfo {
 }
 
 impl pallet_provider_registry::Config for Runtime {
-    // ADR-049 stage C (issue #335): the CP-delegated edges only --
-    // Registered -> Verified and (rollback release) Verified -> Active.
-    // The provider activates itself through `activate`.
-    type StatusOrigin = frame_system::EnsureRoot<Self::AccountId>;
+    // ADR-049 Amendment 3 (issue #337): Registered -> Verified is a
+    // governance act (two thirds of the active validators + the timelock);
+    // root stays for one release as the rollback arm (ADR-049 §8).
+    // `StatusOrigin` is gone, and with it the Control Plane's root arm on
+    // Verified -> Active: the provider activates itself through `activate`
+    // and `set_status` refuses that edge for every origin.
+    type VerificationOrigin = GovernanceOrRoot;
     // ADR-049 stage C: Active -> Suspended, Suspended -> Active, -> Removed
     // go to governance (root stays one release, the rollback arm).
     type AdjudicationOrigin = GovernanceOrRoot;
@@ -1544,6 +1561,9 @@ impl pallet_scheduling::LeaseCreator<interface::AccountId, BlockNumberFor<Runtim
         // seam -- scheduling never touches pallet-lease's storage
         // directly, this bridge is the one read.
         pallet_openinfra_lease::Leases::<Runtime>::get(lease_id).map(|lease| lease.state)
+    }
+    fn close_unstarted_lease(lease_id: u64) {
+        pallet_openinfra_lease::Pallet::<Runtime>::close_unstarted(lease_id);
     }
 }
 
@@ -1737,10 +1757,13 @@ impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
         //     1R + 1W, or the removal when the set empties).
         // RE-FIT from the first Benchmarks CI run including this change
         // (named in the PR; #291/#296's same-PR derived-bump precedent).
+        //
+        // +1R +1W DERIVED: abandonment closes the never-started lease
+        // (Leases read and write). Same re-fit note as above.
         let db = <Runtime as frame_system::Config>::DbWeight::get();
         Weight::from_parts(29_195_000, 457)
-            .saturating_add(db.reads(16))
-            .saturating_add(db.writes(10))
+            .saturating_add(db.reads(17))
+            .saturating_add(db.writes(11))
     }
 
     fn confirm_deployed() -> Weight {
@@ -1790,7 +1813,7 @@ impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
 }
 
 /// `pallet-lease`'s WeightInfo -- issue #253 item 2 (PR #272 review O-2):
-/// `update_lease_state` carries the MEASURED terminal-path weight -- the
+/// the (since removed, ADR-045 Amendment 2) `update_lease_state` carried the MEASURED terminal-path weight -- the
 /// Active -> Completed transition with a real scheduling record behind it,
 /// fired through the runtime's REAL `OnLeaseTerminal` bridge (the suite
 /// dispatches at T = Runtime, so no mock stands in for the hook): CI run
@@ -1837,21 +1860,39 @@ impl pallet_openinfra_lease::WeightInfo for LeaseWeightInfo {
         Weight::zero()
     }
 
-    fn update_lease_state() -> Weight {
-        // Measured terminal path (CI run 48224883320: reads 8, writes 5)
-        // + issue #229 slice 2 (ADR-045 §4): the hook's third effect --
-        // the DeliveryLocators removal -- adds ONE unconditional storage
-        // kill (FRAME's map removal does not check existence first:
-        // +1 write, +0 reads). + issue #230 (ADR-046 §3/§4): the hook's
-        // fourth effect (release_scheduling: the deposit release +
-        // pending-slot removal) -- see the struct doc's derivation
-        // (+9 reads, +6 writes worst case). DERIVED until the suite's
-        // next measurement lands (named in the PR). ref_time/proof
-        // unchanged pending that re-fit.
+    fn activate_lease() -> Weight {
+        // DERIVED (ADR-045 Amendment 2, issue #337): one Leases read and
+        // write plus the LeaseStateChanged event; no hook fires on
+        // Created -> Active. The terminal-path ref_time/proof anchor is
+        // an upper bound for it. Re-fit from the lease benchmark suite's
+        // first measurement (named in the PR).
         let db = <Runtime as frame_system::Config>::DbWeight::get();
         Weight::from_parts(35_087_000, 618)
-            .saturating_add(db.reads(17))
-            .saturating_add(db.writes(12))
+            .saturating_add(db.reads(1))
+            .saturating_add(db.writes(2))
+    }
+
+    fn expire_lease() -> Weight {
+        // DERIVED: the same terminal arm as request_completion below
+        // (Active -> Expired runs the identical OnLeaseTerminal hook), so
+        // it carries the same terminal-path figures.
+        Self::request_completion()
+    }
+
+    fn dispute_lease() -> Weight {
+        // DERIVED: one Leases read and write plus two events
+        // (LeaseStateChanged, LeaseDisputed); Active -> Disputed fires no
+        // hook.
+        let db = <Runtime as frame_system::Config>::DbWeight::get();
+        Weight::from_parts(35_087_000, 618)
+            .saturating_add(db.reads(1))
+            .saturating_add(db.writes(3))
+    }
+
+    fn resolve_lease_dispute() -> Weight {
+        // DERIVED: Disputed -> Completed runs the terminal arm, same
+        // figures as request_completion.
+        Self::request_completion()
     }
 
     fn request_completion() -> Weight {
@@ -1893,7 +1934,7 @@ impl pallet_scheduling::Config for Runtime {
     type Reputation = SchedulingReputationBridge;
     type LeaseCreator = SchedulingLeaseBridge;
     // ADR-038 §8's rollback flag + the deploy-confirmation report share
-    // this origin: the same root trust class pallet-lease's LeaseOrigin
+    // this origin: the same root trust class pallet-lease's former root origin
     // already carries for lease transitions. schedule_workload itself is
     // permissionless inside the pallet.
     // ADR-049 stage B (issue #334): governance OR root (rollback release).
@@ -1963,7 +2004,13 @@ impl pallet_openinfra_lease::ProviderLookup<interface::AccountId> for ActiveProv
 }
 
 impl pallet_openinfra_lease::Config for Runtime {
-    type LeaseOrigin = frame_system::EnsureRoot<Self::AccountId>;
+    // ADR-045 Amendment 2: the root lease origin is gone. A lease moves by the
+    // signature of the party each transition concerns (provider activates,
+    // consumer stops or disputes, anyone expires after the deadline); only
+    // the exit from `Disputed` is an adjudication, and it uses the same
+    // governance origin as escrow's `DisputeOrigin` (root arm kept for the
+    // one-release rollback window, ADR-049 §8).
+    type DisputeResolutionOrigin = GovernanceOrRoot;
     type ProviderLookup = ActiveProviderLookup;
     // ADR-038 §4's terminal-transition hook (issue #252): release the
     // lease's committed capacity + record its terminal block on every
@@ -2275,13 +2322,30 @@ impl pallet_governance::ValidatorSet<interface::AccountId> for GovernanceValidat
     }
 }
 
+/// ADR-049 §1 (owner decision 2026-12-08): ~3 hours at 6 s blocks.
+const GOVERNANCE_VOTING_PERIOD_BLOCKS: u32 = 1_800;
+/// ADR-049 §1 (owner decision 2026-12-08): ~1 day at 6 s blocks -- the
+/// repo's "~1 day" convention shared by ValidatorUnbondingPeriod,
+/// ProviderUnbondingPeriod and SlashAppealWindow.
+const GOVERNANCE_EXECUTION_DELAY_BLOCKS: u32 = 14_400;
+/// ADR-049 Amendment 3 (issue #337): the `fast-governance` feature shortens
+/// both periods so the local development stack and the E2E suites can verify
+/// a provider in about a minute instead of a day. It exists ONLY for the
+/// local testnet image (`deployments/docker-compose.yml` builds the node with
+/// it); the default and release builds never enable it, the public testnet
+/// compose does not pass it, and a runtime test pins the default constants.
+#[cfg(feature = "fast-governance")]
+const GOVERNANCE_VOTING_PERIOD: u32 = 30;
+#[cfg(not(feature = "fast-governance"))]
+const GOVERNANCE_VOTING_PERIOD: u32 = GOVERNANCE_VOTING_PERIOD_BLOCKS;
+#[cfg(feature = "fast-governance")]
+const GOVERNANCE_EXECUTION_DELAY: u32 = 5;
+#[cfg(not(feature = "fast-governance"))]
+const GOVERNANCE_EXECUTION_DELAY: u32 = GOVERNANCE_EXECUTION_DELAY_BLOCKS;
+
 parameter_types! {
-    // ADR-049 §1 (owner decision 2026-12-08): ~3 hours at 6 s blocks.
-    pub const GovernanceVotingPeriod: u32 = 1_800;
-    // ADR-049 §1 (owner decision 2026-12-08): ~1 day at 6 s blocks -- the
-    // repo's "~1 day" convention shared by ValidatorUnbondingPeriod,
-    // ProviderUnbondingPeriod and SlashAppealWindow.
-    pub const GovernanceExecutionDelay: u32 = 14_400;
+    pub const GovernanceVotingPeriod: u32 = GOVERNANCE_VOTING_PERIOD;
+    pub const GovernanceExecutionDelay: u32 = GOVERNANCE_EXECUTION_DELAY;
     // An implementation bound ADR-049 does not set (see the PR notes): an
     // approval is executable for one more day after the timelock, then the
     // proposal can only expire.
@@ -2813,6 +2877,120 @@ mod tests {
     use codec::Encode;
     use polkadot_sdk::sp_runtime::traits::TxBaseImplication;
 
+    /// ADR-049 Amendment 3's pin: the DEFAULT build carries ADR-049 §1's
+    /// governance periods (about 3 hours of voting, about 1 day of timelock).
+    /// Only the `fast-governance` feature, built into the local testnet image,
+    /// may shorten them.
+    #[cfg(not(feature = "fast-governance"))]
+    #[test]
+    fn the_default_build_pins_the_adr_049_governance_periods() {
+        assert_eq!(GovernanceVotingPeriod::get(), 1_800);
+        assert_eq!(GovernanceExecutionDelay::get(), 14_400);
+    }
+
+    /// The local testnet build verifies a provider in a few blocks.
+    #[cfg(feature = "fast-governance")]
+    #[test]
+    fn fast_governance_shortens_the_periods_to_a_few_blocks() {
+        assert!(GovernanceVotingPeriod::get() <= 60);
+        assert!(GovernanceExecutionDelay::get() <= 10);
+        assert!(
+            GovernanceExecutionDelay::get() > 0,
+            "the timelock never reaches zero"
+        );
+    }
+
+    /// ADR-045 Amendment 2's required test 6: the retired lease call (call
+    /// index 1) no longer exists in the runtime's call vocabulary, and the
+    /// root lease origin no longer appears in this file's code, comments
+    /// aside.
+    #[test]
+    fn the_retired_lease_call_is_gone_from_the_runtime() {
+        use codec::Decode;
+        // Pallet 12, the retired call_index 1, lease 7, state Active: the
+        // exact bytes the old call encoded. It must not decode as a call.
+        let mut retired = vec![12_u8, 1];
+        retired.extend_from_slice(&7_u64.to_le_bytes());
+        retired.push(1);
+        assert!(
+            RuntimeCall::decode(&mut &retired[..]).is_err(),
+            "call_index 1 of pallet-lease is retired and must not decode"
+        );
+        // The four signed calls decode at their indices.
+        for (index, args) in [
+            (3_u8, 7_u64.to_le_bytes().to_vec()),
+            (4, 7_u64.to_le_bytes().to_vec()),
+            (6, 7_u64.to_le_bytes().to_vec()),
+        ] {
+            let mut bytes = vec![12_u8, index];
+            bytes.extend_from_slice(&args);
+            assert!(
+                RuntimeCall::decode(&mut &bytes[..]).is_ok(),
+                "lease call_index {index} must decode"
+            );
+        }
+        let mut dispute = vec![12_u8, 5];
+        dispute.extend_from_slice(&7_u64.to_le_bytes());
+        dispute.extend_from_slice(&[9_u8; 32]);
+        assert!(RuntimeCall::decode(&mut &dispute[..]).is_ok());
+        // No code line names the retired call or its origin.
+        let code_hits: Vec<&str> = include_str!("lib.rs")
+            .lines()
+            .filter(|line| {
+                let t = line.trim_start();
+                !t.starts_with("//")
+            })
+            .filter(|line| {
+                line.contains(concat!("Lease", "Origin"))
+                    || line.contains(concat!("update_lease", "_state"))
+            })
+            .collect();
+        assert!(
+            code_hits.is_empty(),
+            "retired lease surface in code: {code_hits:?}"
+        );
+    }
+
+    /// Drives a lease to `to` through the SIGNED calls of ADR-045
+    /// Amendment 2, each from the account the ADR names (the provider
+    /// activates, the consumer stops or disputes, anyone expires,
+    /// governance resolves -- here as the root arm of `GovernanceOrRoot`).
+    /// The pre-amendment tests moved every lease with one root call; this
+    /// keeps their intent while every move goes through its real
+    /// authorization.
+    fn drive_lease(
+        lease_id: u64,
+        to: pallet_openinfra_lease::LeaseState,
+    ) -> polkadot_sdk::sp_runtime::DispatchResult {
+        use pallet_openinfra_lease::{LeaseState, Pallet as Lease};
+        let lease = pallet_openinfra_lease::Leases::<Runtime>::get(lease_id)
+            .ok_or(pallet_openinfra_lease::Error::<Runtime>::LeaseNotFound)?;
+        match (lease.state, to) {
+            (_, LeaseState::Active) => {
+                Lease::<Runtime>::activate_lease(RuntimeOrigin::signed(lease.provider), lease_id)
+            }
+            (_, LeaseState::Expired) => Lease::<Runtime>::expire_lease(
+                RuntimeOrigin::signed(interface::AccountId::from([0xEE; 32])),
+                lease_id,
+            ),
+            (_, LeaseState::Disputed) => Lease::<Runtime>::dispute_lease(
+                RuntimeOrigin::signed(lease.consumer),
+                lease_id,
+                [0xD1; 32],
+            ),
+            (LeaseState::Disputed, LeaseState::Completed) => {
+                Lease::<Runtime>::resolve_lease_dispute(RuntimeOrigin::root(), lease_id)
+            }
+            (_, LeaseState::Completed) => Lease::<Runtime>::request_completion(
+                RuntimeOrigin::signed(lease.consumer),
+                lease_id,
+            ),
+            (_, LeaseState::Created) => {
+                Err(pallet_openinfra_lease::Error::<Runtime>::InvalidStateTransition.into())
+            }
+        }
+    }
+
     /// ADR-038 end-to-end on the real pallets: register + bond + activate
     /// a provider, announce an offer, flip §8's rollback flag, and let a
     /// permissionless schedule_workload have the chain pick the provider --
@@ -2857,10 +3035,8 @@ mod tests {
                 provider.clone(),
                 pallet_provider_registry::ProviderStatus::Verified
             ));
-            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-                RuntimeOrigin::root(),
-                provider.clone(),
-                pallet_provider_registry::ProviderStatus::Active
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::activate(
+                RuntimeOrigin::signed(provider.clone())
             ));
 
             // Announce an offer -- the mirror admits the provider (the
@@ -3048,8 +3224,20 @@ mod tests {
             // confirmed is refused by BOTH writers with the dedicated
             // error, and no marker is written.
 
-            // (1) The in-life confirmation.
+            // (1) The in-life confirmation: the provider activates the
+            // lease, then confirms it (a `Created` lease is refused).
             System::set_block_number(5);
+            assert_noop!(
+                pallet_scheduling::Pallet::<Runtime>::confirm_deployed_by_provider(
+                    RuntimeOrigin::signed(provider.clone()),
+                    lease_id
+                ),
+                pallet_scheduling::Error::<Runtime>::LeaseNotStarted
+            );
+            assert_ok!(drive_lease(
+                lease_id,
+                pallet_openinfra_lease::LeaseState::Active
+            ));
             assert_ok!(
                 pallet_scheduling::Pallet::<Runtime>::confirm_deployed_by_provider(
                     RuntimeOrigin::signed(provider.clone()),
@@ -3063,24 +3251,14 @@ mod tests {
 
             // (2) Terminalization, then the late retries: Ok no-ops,
             // the marker keeps the first (valid, in-life) confirmation.
-            assert_ok!(
-                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
-                    RuntimeOrigin::root(),
-                    lease_id,
-                    pallet_openinfra_lease::LeaseState::Active
-                )
-            );
             let end = pallet_openinfra_lease::Leases::<Runtime>::get(lease_id)
                 .expect("the lease exists")
                 .end;
             System::set_block_number(end);
-            assert_ok!(
-                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
-                    RuntimeOrigin::root(),
-                    lease_id,
-                    pallet_openinfra_lease::LeaseState::Expired
-                )
-            );
+            assert_ok!(drive_lease(
+                lease_id,
+                pallet_openinfra_lease::LeaseState::Expired
+            ));
             // ADR-038 §4's hook (issue #252) fired on this terminal
             // transition against the REAL ledger: the committed capacity
             // is released back to zero, and ADR-047 §4's terminal block
@@ -3134,24 +3312,18 @@ mod tests {
             let lease_id2 = pallet_scheduling::ScheduledWorkloads::<Runtime>::get(hash2)
                 .map(|w| w.lease_id)
                 .expect("the second decision is recorded");
-            assert_ok!(
-                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
-                    RuntimeOrigin::root(),
-                    lease_id2,
-                    pallet_openinfra_lease::LeaseState::Active
-                )
-            );
+            assert_ok!(drive_lease(
+                lease_id2,
+                pallet_openinfra_lease::LeaseState::Active
+            ));
             let end2 = pallet_openinfra_lease::Leases::<Runtime>::get(lease_id2)
                 .expect("the second lease exists")
                 .end;
             System::set_block_number(end2);
-            assert_ok!(
-                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
-                    RuntimeOrigin::root(),
-                    lease_id2,
-                    pallet_openinfra_lease::LeaseState::Expired
-                )
-            );
+            assert_ok!(drive_lease(
+                lease_id2,
+                pallet_openinfra_lease::LeaseState::Expired
+            ));
             // The second lease's terminal transition released its
             // capacity too: the ledger is back to zero (the first
             // lease's release above already drained the first
@@ -3235,10 +3407,8 @@ mod tests {
                 provider.clone(),
                 pallet_provider_registry::ProviderStatus::Verified
             ));
-            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-                RuntimeOrigin::root(),
-                provider.clone(),
-                pallet_provider_registry::ProviderStatus::Active
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::activate(
+                RuntimeOrigin::signed(provider.clone())
             ));
             assert_ok!(pallet_resource_market::Pallet::<Runtime>::announce_offer(
                 RuntimeOrigin::signed(provider.clone()),
@@ -3290,21 +3460,15 @@ mod tests {
             );
 
             // Arm 1 -- Active -> Completed, at block 10.
-            assert_ok!(
-                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
-                    RuntimeOrigin::root(),
-                    lease_ids[0],
-                    pallet_openinfra_lease::LeaseState::Active
-                )
-            );
+            assert_ok!(drive_lease(
+                lease_ids[0],
+                pallet_openinfra_lease::LeaseState::Active
+            ));
             System::set_block_number(10);
-            assert_ok!(
-                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
-                    RuntimeOrigin::root(),
-                    lease_ids[0],
-                    pallet_openinfra_lease::LeaseState::Completed
-                )
-            );
+            assert_ok!(drive_lease(
+                lease_ids[0],
+                pallet_openinfra_lease::LeaseState::Completed
+            ));
             assert_eq!(
                 pallet_resource_market::Committed::<Runtime>::get(&provider),
                 pallet_resource_market::CapacityCommitment {
@@ -3324,33 +3488,24 @@ mod tests {
             // Disputed is NOT terminal (the hook must not fire on
             // Active -> Disputed), Completed is, and this arm releases
             // too.
-            assert_ok!(
-                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
-                    RuntimeOrigin::root(),
-                    lease_ids[1],
-                    pallet_openinfra_lease::LeaseState::Active
-                )
-            );
-            assert_ok!(
-                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
-                    RuntimeOrigin::root(),
-                    lease_ids[1],
-                    pallet_openinfra_lease::LeaseState::Disputed
-                )
-            );
+            assert_ok!(drive_lease(
+                lease_ids[1],
+                pallet_openinfra_lease::LeaseState::Active
+            ));
+            assert_ok!(drive_lease(
+                lease_ids[1],
+                pallet_openinfra_lease::LeaseState::Disputed
+            ));
             assert_eq!(
                 pallet_scheduling::TerminalLeaseBlocks::<Runtime>::get(lease_ids[1]),
                 None,
                 "Active -> Disputed is not terminal: nothing recorded"
             );
             System::set_block_number(20);
-            assert_ok!(
-                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
-                    RuntimeOrigin::root(),
-                    lease_ids[1],
-                    pallet_openinfra_lease::LeaseState::Completed
-                )
-            );
+            assert_ok!(drive_lease(
+                lease_ids[1],
+                pallet_openinfra_lease::LeaseState::Completed
+            ));
             assert_eq!(
                 pallet_resource_market::Committed::<Runtime>::get(&provider),
                 pallet_resource_market::CapacityCommitment {
@@ -3366,24 +3521,18 @@ mod tests {
             );
 
             // Arm 3 -- Active -> Expired, at the lease's end block.
-            assert_ok!(
-                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
-                    RuntimeOrigin::root(),
-                    lease_ids[2],
-                    pallet_openinfra_lease::LeaseState::Active
-                )
-            );
+            assert_ok!(drive_lease(
+                lease_ids[2],
+                pallet_openinfra_lease::LeaseState::Active
+            ));
             let end = pallet_openinfra_lease::Leases::<Runtime>::get(lease_ids[2])
                 .expect("the third lease exists")
                 .end;
             System::set_block_number(end);
-            assert_ok!(
-                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
-                    RuntimeOrigin::root(),
-                    lease_ids[2],
-                    pallet_openinfra_lease::LeaseState::Expired
-                )
-            );
+            assert_ok!(drive_lease(
+                lease_ids[2],
+                pallet_openinfra_lease::LeaseState::Expired
+            ));
             assert_eq!(
                 pallet_resource_market::Committed::<Runtime>::get(&provider),
                 pallet_resource_market::CapacityCommitment::default(),
@@ -3409,21 +3558,15 @@ mod tests {
                     100
                 )
             );
-            assert_ok!(
-                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
-                    RuntimeOrigin::root(),
-                    recordless,
-                    pallet_openinfra_lease::LeaseState::Active
-                )
-            );
+            assert_ok!(drive_lease(
+                recordless,
+                pallet_openinfra_lease::LeaseState::Active
+            ));
             System::set_block_number(160);
-            assert_ok!(
-                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
-                    RuntimeOrigin::root(),
-                    recordless,
-                    pallet_openinfra_lease::LeaseState::Completed
-                )
-            );
+            assert_ok!(drive_lease(
+                recordless,
+                pallet_openinfra_lease::LeaseState::Completed
+            ));
             assert_eq!(
                 pallet_resource_market::Committed::<Runtime>::get(&provider),
                 pallet_resource_market::CapacityCommitment::default(),
@@ -3505,10 +3648,8 @@ mod tests {
                 provider.clone(),
                 pallet_provider_registry::ProviderStatus::Verified
             ));
-            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-                RuntimeOrigin::root(),
-                provider.clone(),
-                pallet_provider_registry::ProviderStatus::Active
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::activate(
+                RuntimeOrigin::signed(provider.clone())
             ));
             assert_ok!(pallet_resource_market::Pallet::<Runtime>::announce_offer(
                 RuntimeOrigin::signed(provider.clone()),
@@ -3554,13 +3695,10 @@ mod tests {
             let lease_id = pallet_scheduling::ScheduledWorkloads::<Runtime>::get([0x47_u8; 32])
                 .expect("the decision is recorded")
                 .lease_id;
-            assert_ok!(
-                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
-                    RuntimeOrigin::root(),
-                    lease_id,
-                    pallet_openinfra_lease::LeaseState::Active
-                )
-            );
+            assert_ok!(drive_lease(
+                lease_id,
+                pallet_openinfra_lease::LeaseState::Active
+            ));
             // The provider confirms its own deployment (the marker is
             // written at block 1 -- §4's duration starts here).
             assert_ok!(
@@ -4099,10 +4237,8 @@ mod tests {
                 provider.clone(),
                 pallet_provider_registry::ProviderStatus::Verified
             ));
-            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-                RuntimeOrigin::root(),
-                provider.clone(),
-                pallet_provider_registry::ProviderStatus::Active
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::activate(
+                RuntimeOrigin::signed(provider.clone())
             ));
             assert_ok!(pallet_resource_market::Pallet::<Runtime>::announce_offer(
                 RuntimeOrigin::signed(provider.clone()),
@@ -4194,21 +4330,21 @@ mod tests {
             );
 
             // Arm 1 -- Active -> Completed removes the locators.
-            assert_ok!(
-                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
-                    RuntimeOrigin::root(),
-                    lease_1,
-                    pallet_openinfra_lease::LeaseState::Active
-                )
-            );
+            assert_ok!(drive_lease(
+                lease_1,
+                pallet_openinfra_lease::LeaseState::Active
+            ));
             System::set_block_number(10);
-            assert_ok!(
-                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
-                    RuntimeOrigin::root(),
-                    lease_1,
-                    pallet_openinfra_lease::LeaseState::Completed
-                )
-            );
+            // lease_2 starts now, while its term is still running (a provider
+            // cannot activate a lease at or after its `end`, ADR-045 Amendment 2).
+            assert_ok!(drive_lease(
+                lease_2,
+                pallet_openinfra_lease::LeaseState::Active
+            ));
+            assert_ok!(drive_lease(
+                lease_1,
+                pallet_openinfra_lease::LeaseState::Completed
+            ));
             assert_eq!(
                 pallet_scheduling::DeliveryLocators::<Runtime>::get(lease_1),
                 None,
@@ -4218,33 +4354,24 @@ mod tests {
             // Arm 2 -- Disputed -> Completed: NOT removed at the
             // non-terminal Active -> Disputed step, removed at the exit.
             let lease_3 = sched(0xD4);
-            assert_ok!(
-                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
-                    RuntimeOrigin::root(),
-                    lease_3,
-                    pallet_openinfra_lease::LeaseState::Active
-                )
-            );
-            assert_ok!(
-                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
-                    RuntimeOrigin::root(),
-                    lease_3,
-                    pallet_openinfra_lease::LeaseState::Disputed
-                )
-            );
+            assert_ok!(drive_lease(
+                lease_3,
+                pallet_openinfra_lease::LeaseState::Active
+            ));
+            assert_ok!(drive_lease(
+                lease_3,
+                pallet_openinfra_lease::LeaseState::Disputed
+            ));
             assert_eq!(
                 pallet_scheduling::DeliveryLocators::<Runtime>::get(lease_3),
                 Some(delivery.clone()),
                 "Active -> Disputed is not terminal: the locators stay"
             );
             System::set_block_number(20);
-            assert_ok!(
-                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
-                    RuntimeOrigin::root(),
-                    lease_3,
-                    pallet_openinfra_lease::LeaseState::Completed
-                )
-            );
+            assert_ok!(drive_lease(
+                lease_3,
+                pallet_openinfra_lease::LeaseState::Completed
+            ));
             assert_eq!(
                 pallet_scheduling::DeliveryLocators::<Runtime>::get(lease_3),
                 None,
@@ -4253,24 +4380,18 @@ mod tests {
 
             // Arm 3 -- Active -> Expired removes the locators.
             let lease_4 = sched(0xD5);
-            assert_ok!(
-                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
-                    RuntimeOrigin::root(),
-                    lease_4,
-                    pallet_openinfra_lease::LeaseState::Active
-                )
-            );
+            assert_ok!(drive_lease(
+                lease_4,
+                pallet_openinfra_lease::LeaseState::Active
+            ));
             let end = pallet_openinfra_lease::Leases::<Runtime>::get(lease_4)
                 .expect("the fourth lease exists")
                 .end;
             System::set_block_number(end);
-            assert_ok!(
-                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
-                    RuntimeOrigin::root(),
-                    lease_4,
-                    pallet_openinfra_lease::LeaseState::Expired
-                )
-            );
+            assert_ok!(drive_lease(
+                lease_4,
+                pallet_openinfra_lease::LeaseState::Expired
+            ));
             assert_eq!(
                 pallet_scheduling::DeliveryLocators::<Runtime>::get(lease_4),
                 None,
@@ -4281,13 +4402,10 @@ mod tests {
             // the same removal. request_completion is Active-only
             // (ADR-045 §5's strict transition), so activate first.
             let lease_5 = sched(0xD6);
-            assert_ok!(
-                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
-                    RuntimeOrigin::root(),
-                    lease_5,
-                    pallet_openinfra_lease::LeaseState::Active
-                )
-            );
+            assert_ok!(drive_lease(
+                lease_5,
+                pallet_openinfra_lease::LeaseState::Active
+            ));
             assert_ok!(
                 pallet_openinfra_lease::Pallet::<Runtime>::request_completion(
                     RuntimeOrigin::signed(caller.clone()),
@@ -4303,21 +4421,11 @@ mod tests {
             // The empty-delivery (custodial v1) lease terminalizes
             // uniformly inert: the hook's third effect is an idempotent
             // no-op where there are no locators.
-            assert_ok!(
-                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
-                    RuntimeOrigin::root(),
-                    lease_2,
-                    pallet_openinfra_lease::LeaseState::Active
-                )
-            );
             System::set_block_number(130);
-            assert_ok!(
-                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
-                    RuntimeOrigin::root(),
-                    lease_2,
-                    pallet_openinfra_lease::LeaseState::Completed
-                )
-            );
+            assert_ok!(drive_lease(
+                lease_2,
+                pallet_openinfra_lease::LeaseState::Completed
+            ));
             assert_eq!(
                 pallet_scheduling::DeliveryLocators::<Runtime>::get(lease_2),
                 None,
@@ -4405,10 +4513,8 @@ mod tests {
                 provider.clone(),
                 pallet_provider_registry::ProviderStatus::Verified
             ));
-            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-                RuntimeOrigin::root(),
-                provider.clone(),
-                pallet_provider_registry::ProviderStatus::Active
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::activate(
+                RuntimeOrigin::signed(provider.clone())
             ));
             assert_ok!(pallet_resource_market::Pallet::<Runtime>::announce_offer(
                 RuntimeOrigin::signed(provider.clone()),
@@ -4431,7 +4537,9 @@ mod tests {
                     min_reputation_bps: 0,
                     requires_vm: false,
                 },
-                100,
+                // Longer than DeploymentTimeout: the term is still running
+                // when the lease is abandoned.
+                10_000,
                 pallet_scheduling::SPEC_VERSION_V1,
                 delivery_two_locators(),
             ));
@@ -4441,6 +4549,14 @@ mod tests {
             assert!(
                 pallet_scheduling::DeliveryLocators::<Runtime>::get(lease_id).is_some(),
                 "the scheduled lease holds its locators"
+            );
+            // A lease that has not been activated cannot be confirmed.
+            assert_noop!(
+                pallet_scheduling::Pallet::<Runtime>::confirm_deployed_by_provider(
+                    RuntimeOrigin::signed(provider.clone()),
+                    lease_id
+                ),
+                pallet_scheduling::Error::<Runtime>::LeaseNotStarted
             );
             let now = System::block_number();
             System::set_block_number(now.saturating_add(DeploymentTimeout::get()));
@@ -4458,6 +4574,15 @@ mod tests {
                 pallet_scheduling::DeliveryLocators::<Runtime>::get(lease_id),
                 None,
                 "abandonment removed the delivery locators with the record"
+            );
+            // ADR-045 Amendment 2: after abandonment there is no lease left
+            // to activate.
+            assert_noop!(
+                pallet_openinfra_lease::Pallet::<Runtime>::activate_lease(
+                    RuntimeOrigin::signed(provider.clone()),
+                    lease_id
+                ),
+                pallet_openinfra_lease::Error::<Runtime>::LeaseEnded
             );
         });
     }
@@ -4568,10 +4693,8 @@ mod tests {
             provider.clone(),
             pallet_provider_registry::ProviderStatus::Verified
         ));
-        assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-            RuntimeOrigin::root(),
-            provider.clone(),
-            pallet_provider_registry::ProviderStatus::Active
+        assert_ok!(pallet_provider_registry::Pallet::<Runtime>::activate(
+            RuntimeOrigin::signed(provider.clone())
         ));
         assert_ok!(pallet_resource_market::Pallet::<Runtime>::announce_offer(
             RuntimeOrigin::signed(provider.clone()),
@@ -4915,13 +5038,10 @@ mod tests {
 
             // Active (the root-gated custodial lever -- the state a
             // running workload is in).
-            assert_ok!(
-                pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
-                    RuntimeOrigin::root(),
-                    lease_id,
-                    pallet_openinfra_lease::LeaseState::Active
-                )
-            );
+            assert_ok!(drive_lease(
+                lease_id,
+                pallet_openinfra_lease::LeaseState::Active
+            ));
             assert_eq!(
                 pallet_resource_market::Committed::<Runtime>::get(&provider),
                 pallet_resource_market::CapacityCommitment {
@@ -5057,8 +5177,8 @@ mod tests {
         // weight is measured + wired (non-zero), and create_lease keeps
         // its documented pre-existing zero stub.
         assert!(
-            LeaseWeightInfo::update_lease_state().ref_time() > 0,
-            "update_lease_state carries the measured terminal-path weight"
+            LeaseWeightInfo::request_completion().ref_time() > 0,
+            "the terminal-path lease calls carry the terminal-path weight"
         );
         assert_eq!(LeaseWeightInfo::create_lease(), Weight::zero());
     }
@@ -6022,11 +6142,7 @@ mod tests {
                 provider.clone(),
                 pallet_provider_registry::ProviderStatus::Verified
             ));
-            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-                RuntimeOrigin::root(),
-                provider.clone(),
-                pallet_provider_registry::ProviderStatus::Active
-            ));
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::activate(RuntimeOrigin::signed(provider.clone())));
             assert_ok!(pallet_resource_market::Pallet::<Runtime>::announce_offer(
                 RuntimeOrigin::signed(provider.clone()),
                 100_000, // cpu millicores -- room for the 16-lease cap test
@@ -6125,6 +6241,10 @@ mod tests {
                 pallet_scheduling::ScheduledWorkloads::<Runtime>::get([43_u8; 32])
                     .map(|w| w.lease_id)
                     .expect("recorded");
+            assert_ok!(drive_lease(
+                confirmed_lease,
+                pallet_openinfra_lease::LeaseState::Active
+            ));
             assert_ok!(pallet_scheduling::Pallet::<Runtime>::confirm_deployed_by_provider(
                 RuntimeOrigin::signed(provider.clone()),
                 confirmed_lease
@@ -6145,20 +6265,12 @@ mod tests {
                 pallet_scheduling::ScheduledWorkloads::<Runtime>::get([44_u8; 32])
                     .map(|w| w.lease_id)
                     .expect("recorded");
-            assert_ok!(pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
-                RuntimeOrigin::root(),
-                terminal_lease,
-                pallet_openinfra_lease::LeaseState::Active
-            ));
+            assert_ok!(drive_lease(terminal_lease, pallet_openinfra_lease::LeaseState::Active));
             let end = pallet_openinfra_lease::Leases::<Runtime>::get(terminal_lease)
                 .expect("the lease exists")
                 .end;
             System::set_block_number(end);
-            assert_ok!(pallet_openinfra_lease::Pallet::<Runtime>::update_lease_state(
-                RuntimeOrigin::root(),
-                terminal_lease,
-                pallet_openinfra_lease::LeaseState::Expired
-            ));
+            assert_ok!(drive_lease(terminal_lease, pallet_openinfra_lease::LeaseState::Expired));
             assert_eq!(
                 pallet_scheduling::SchedulingDeposits::<Runtime>::get(terminal_lease),
                 None,
@@ -6233,10 +6345,8 @@ mod tests {
                 provider.clone(),
                 pallet_provider_registry::ProviderStatus::Verified
             ));
-            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-                RuntimeOrigin::root(),
-                provider.clone(),
-                pallet_provider_registry::ProviderStatus::Active
+            assert_ok!(pallet_provider_registry::Pallet::<Runtime>::activate(
+                RuntimeOrigin::signed(provider.clone())
             ));
             assert_ok!(pallet_resource_market::Pallet::<Runtime>::announce_offer(
                 RuntimeOrigin::signed(provider.clone()),
@@ -6272,6 +6382,10 @@ mod tests {
             let lease_id = pallet_scheduling::ScheduledWorkloads::<Runtime>::get([42_u8; 32])
                 .map(|w| w.lease_id)
                 .expect("recorded");
+            assert_ok!(drive_lease(
+                lease_id,
+                pallet_openinfra_lease::LeaseState::Active
+            ));
 
             // The first confirmation: the duty refund.
             let first = pallet_scheduling::Pallet::<Runtime>::confirm_deployed_by_provider(
@@ -6309,15 +6423,14 @@ mod tests {
 
     /// ADR-049 stage A (issue #333), end to end on the REAL runtime: the
     /// governance pallet sits at index 21 (appended -- no existing index
-    /// moved), its membership is the real `ActiveValidatorSet`, and it is
-    /// INERT. Four active validators propose, approve at exactly two
-    /// thirds (3 of 4), wait out the real `ExecutionDelay`, and execute a
-    /// call gated on `EnsureRoot` (`ProviderRegistry::set_status`) -- which
-    /// the governance origin does NOT satisfy: the proposal is consumed,
-    /// `Executed` reports `BadOrigin`, and the provider's status is
-    /// untouched. The sudo key's `Root` is still what that call needs.
+    /// moved) and its membership is the real `ActiveValidatorSet`. Four
+    /// active validators propose, approve at exactly two thirds (3 of 4),
+    /// wait out the real `ExecutionDelay` (refused with `TimelockActive`
+    /// before it), and execute `ProviderRegistry::set_status(Verified)`.
+    /// ADR-049 Amendment 3 (issue #337): that edge's `VerificationOrigin`
+    /// accepts the governance origin, so the provider becomes `Verified`.
     #[test]
-    fn governance_is_inert_on_the_real_runtime() {
+    fn governance_verifies_a_provider_on_the_real_runtime() {
         use frame_support::{assert_noop, assert_ok, BoundedVec};
         use polkadot_sdk::sp_runtime::BuildStorage;
 
@@ -6420,6 +6533,16 @@ mod tests {
             };
             assert_eq!(executable_at, 1 + GovernanceExecutionDelay::get());
 
+            // Before the timelock the proposal cannot run.
+            System::set_block_number(executable_at - 1);
+            assert_noop!(
+                Governance::execute(
+                    RuntimeOrigin::signed(interface::AccountId::from([77u8; 32])),
+                    0,
+                    Weight::MAX,
+                ),
+                pallet_governance::Error::<Runtime>::TimelockActive
+            );
             System::set_block_number(executable_at);
             assert_ok!(Governance::execute(
                 RuntimeOrigin::signed(interface::AccountId::from([77u8; 32])),
@@ -6427,29 +6550,24 @@ mod tests {
                 Weight::MAX,
             ));
 
-            // The call ran with the governance origin and was refused.
+            // ADR-049 Amendment 3: the call ran with the governance origin
+            // and VerificationOrigin accepted it.
             assert!(System::events().iter().any(|record| matches!(
                 &record.event,
-                RuntimeEvent::Governance(pallet_governance::Event::Executed {
-                    result: Err(DispatchError::BadOrigin),
-                    ..
-                })
+                RuntimeEvent::Governance(pallet_governance::Event::Executed { result: Ok(()), .. })
             )));
+            assert_eq!(
+                status_before,
+                pallet_provider_registry::ProviderStatus::Registered
+            );
             assert_eq!(
                 pallet_provider_registry::Providers::<Runtime>::get(&provider)
                     .expect("registered")
                     .status,
-                status_before,
-                "stage A is inert: the governance origin moved nothing"
+                pallet_provider_registry::ProviderStatus::Verified,
+                "the executed proposal verified the provider"
             );
             assert!(pallet_governance::Proposals::<Runtime>::get(0).is_none());
-
-            // Root is still the authority the call needs.
-            assert_ok!(ProviderRegistry::set_status(
-                RuntimeOrigin::root(),
-                provider.clone(),
-                pallet_provider_registry::ProviderStatus::Verified,
-            ));
         });
     }
 
@@ -6658,7 +6776,7 @@ mod tests {
                 RuntimeOrigin::signed(provider.clone()),
                 [3u8; 32]
             ));
-            // The CP-delegated edge stays on StatusOrigin (transitional).
+            // Registered -> Verified: root is the rollback arm of VerificationOrigin.
             assert_ok!(ProviderRegistry::set_status(
                 RuntimeOrigin::root(),
                 provider.clone(),
@@ -6708,19 +6826,37 @@ mod tests {
                 pallet_provider_registry::Error::<Runtime>::InsufficientBondForActive
             );
 
-            // Governance does not stand in for the CP's attestation edge.
+            // ADR-049 Amendment 3: governance IS what verifies a provider
+            // (Registered -> Verified); the Control Plane's old root arm is
+            // gone, and nobody -- root and governance included -- can make a
+            // Verified provider Active through `set_status`.
             assert_ok!(ProviderRegistry::register_provider(
                 RuntimeOrigin::signed(outsider.clone()),
                 [4u8; 32]
             ));
             assert_noop!(
                 ProviderRegistry::set_status(
-                    governance_origin(),
+                    RuntimeOrigin::signed(provider.clone()),
                     outsider.clone(),
                     pallet_provider_registry::ProviderStatus::Verified
                 ),
                 sp_runtime::DispatchError::BadOrigin
             );
+            assert_ok!(ProviderRegistry::set_status(
+                governance_origin(),
+                outsider.clone(),
+                pallet_provider_registry::ProviderStatus::Verified
+            ));
+            for origin in [RuntimeOrigin::root(), governance_origin()] {
+                assert_noop!(
+                    ProviderRegistry::set_status(
+                        origin,
+                        outsider.clone(),
+                        pallet_provider_registry::ProviderStatus::Active
+                    ),
+                    pallet_provider_registry::Error::<Runtime>::ActivationIsSelfService
+                );
+            }
         });
     }
 
