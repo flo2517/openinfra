@@ -360,4 +360,137 @@ mod tests {
         let _ = std::fs::remove_dir_all(&volume);
         let _ = std::fs::remove_dir_all(&record_dir);
     }
+
+    /// Starts a managed container for the real-daemon tests and returns its id. The
+    /// caller checks the daemon and the image first.
+    fn managed_container(rt: &DockerRuntime, image: &str, host: &str, name: &str) -> String {
+        let config = bollard::container::Config {
+            image: Some(image.to_string()),
+            cmd: Some(vec!["sleep".to_string(), "600".to_string()]),
+            labels: Some(HashMap::from([(
+                MANAGED_LABEL.to_string(),
+                "true".to_string(),
+            )])),
+            host_config: Some(bollard::models::HostConfig {
+                binds: Some(vec![format!("{host}:/data")]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let created = rt
+            .tokio
+            .block_on(rt.docker.create_container(
+                Some(bollard::container::CreateContainerOptions {
+                    name: name.to_string(),
+                    platform: None,
+                }),
+                config,
+            ))
+            .expect("create the test container");
+        rt.start(&created.id, StartMounts::NoVolumes)
+            .expect("start the test container");
+        created.id
+    }
+
+    /// Opens the real daemon and the pinned image, or skips the test.
+    fn daemon_and_image() -> Option<(DockerRuntime, String)> {
+        let rt = DockerRuntime::connect(Gate::new()).ok()?;
+        if !rt.available() {
+            eprintln!("skipped: the Docker daemon does not answer");
+            return None;
+        }
+        let Ok(image) = std::env::var("OPENINFRA_PAUSE_TEST_IMAGE") else {
+            eprintln!("skipped: set OPENINFRA_PAUSE_TEST_IMAGE to a pulled image");
+            return None;
+        };
+        Some((rt, image))
+    }
+
+    #[test]
+    fn docker_crash_recovery_resumes_the_paused_container_and_the_next_pass_runs() {
+        let Some((rt, image)) = daemon_and_image() else {
+            return;
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("pause-crash-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = dir.to_string_lossy().to_string();
+        let id = managed_container(&rt, &image, &host, &format!("oi-crash-{nanos}"));
+        // The Agent died mid-pass: the container is paused and its record is on disk.
+        rt.pause(&id).expect("pause");
+        let record = crate::pause::PauseRecord::new(dir.join("pause-record"));
+        record.write(std::slice::from_ref(&id)).unwrap();
+        assert!(
+            crate::pause::recover_at_start(&rt, &record),
+            "recovery failed"
+        );
+        assert!(!record.exists(), "the record stayed after recovery");
+        assert!(!rt.is_paused(&id).unwrap(), "the container stayed paused");
+        // The next pass runs: no record stands in its way.
+        let gate = Gate::new();
+        let out = crate::pause::read_in_one_moment(
+            &rt,
+            &crate::pause::SyncFs,
+            &gate,
+            &crate::pause::PauseRecord::new(dir.join("pause-record")),
+            VolumeRef {
+                name: "vol",
+                path: &dir,
+            },
+            crate::pause::DEFAULT_PAUSE_CEILING,
+            || Ok::<_, String>(7),
+        )
+        .expect("the next pass after recovery");
+        assert_eq!(out, 7);
+        let _ = rt.tokio.block_on(rt.docker.remove_container(
+            &id,
+            Some(bollard::container::RemoveContainerOptions {
+                force: true,
+                ..Default::default()
+            }),
+        ));
+    }
+
+    #[test]
+    fn docker_start_of_a_container_mounting_a_held_volume_is_refused_before_docker_is_called() {
+        let Some((rt, image)) = daemon_and_image() else {
+            return;
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        // A new container, created but not started, that mounts the held volume by name.
+        let config = bollard::container::Config {
+            image: Some(image),
+            cmd: Some(vec!["sleep".to_string(), "600".to_string()]),
+            ..Default::default()
+        };
+        let created = rt
+            .tokio
+            .block_on(rt.docker.create_container(
+                Some(bollard::container::CreateContainerOptions {
+                    name: format!("oi-held-{nanos}"),
+                    platform: None,
+                }),
+                config,
+            ))
+            .expect("create the test container");
+        rt.gate.hold(&["some-other".to_string()], "pg-data");
+        let refused = rt
+            .start(&created.id, StartMounts::Volumes(&["pg-data"]))
+            .unwrap_err();
+        assert!(refused.contains("snapshot pass"), "{refused}");
+        rt.gate.release_all(&["some-other".to_string()], "pg-data");
+        let _ = rt.tokio.block_on(rt.docker.remove_container(
+            &created.id,
+            Some(bollard::container::RemoveContainerOptions {
+                force: true,
+                ..Default::default()
+            }),
+        ));
+    }
 }
