@@ -24,6 +24,10 @@ pub enum ProofError {
     ForeignAddress { challenged: String, own: String },
     #[error("lease {0} is not this Agent's")]
     ForeignLease(u64),
+    #[error("the challenge names another chain's genesis")]
+    ForeignGenesis,
+    #[error("the challenge names another account")]
+    ForeignAccount,
     #[error("endpoint ownership proof refused")]
     Refused,
     #[error("the address is longer than 65535 bytes")]
@@ -62,13 +66,23 @@ impl Challenge {
     }
 }
 
-/// The responder's side. Signs only for its own address and its own leases.
+/// The responder's side. Signs only for its own address, its own leases, and
+/// its own chain genesis and account (GP2): lease ids are per chain, so a key
+/// must not vouch for another chain's lease of the same number.
 pub fn answer(
     key: &CompositeKeyPair,
     own_address: &str,
     own_leases: &HashSet<u64>,
+    own_genesis: &[u8; 32],
+    own_account: &[u8; 32],
     challenge: &Challenge,
 ) -> Result<Vec<u8>, ProofError> {
+    if &challenge.genesis != own_genesis {
+        return Err(ProofError::ForeignGenesis);
+    }
+    if &challenge.account != own_account {
+        return Err(ProofError::ForeignAccount);
+    }
     if challenge.address != own_address {
         return Err(ProofError::ForeignAddress {
             challenged: challenge.address.clone(),
@@ -83,34 +97,82 @@ pub fn answer(
         .map_err(|_| ProofError::Refused)
 }
 
-/// Bounds the challenges one source may make this Agent answer in a window.
-/// A challenge from an arbitrary party must not make the Agent sign at will.
+/// Bounds the challenges this Agent answers per window, per source (IPv6 keyed
+/// by /64) and in total (GP3). A challenge from an arbitrary party must not
+/// make the Agent sign at will. A refused challenge counts against its source.
 pub struct ChallengeLimiter {
-    max: u32,
+    per_source: u32,
+    total: u32,
     window: std::time::Duration,
     counts: std::collections::HashMap<String, (std::time::Instant, u32)>,
+    total_start: Option<std::time::Instant>,
+    total_count: u32,
 }
 
 impl ChallengeLimiter {
-    pub fn new(max: u32, window: std::time::Duration) -> Self {
+    pub fn new(per_source: u32, total: u32, window: std::time::Duration) -> Self {
         Self {
-            max,
+            per_source,
+            total,
             window,
             counts: Default::default(),
+            total_start: None,
+            total_count: 0,
         }
     }
 
-    /// Records one challenge from `source` and reports whether it may be answered.
+    /// Records one challenge from `source` ("ip" or "ip:port") and reports
+    /// whether it may be answered.
     pub fn allow(&mut self, source: &str, now: std::time::Instant) -> bool {
+        match self.total_start {
+            Some(t) if now.duration_since(t) < self.window => {}
+            _ => {
+                self.total_start = Some(now);
+                self.total_count = 0;
+            }
+        }
         if self.counts.len() > 10_000 {
             self.counts.clear();
         }
-        let entry = self.counts.entry(source.to_string()).or_insert((now, 0));
+        let key = source_key(source);
+        let entry = self.counts.entry(key).or_insert((now, 0));
         if now.duration_since(entry.0) >= self.window {
             *entry = (now, 0);
         }
         entry.1 += 1;
-        entry.1 <= self.max
+        if entry.1 > self.per_source || self.total_count >= self.total {
+            return false;
+        }
+        self.total_count += 1;
+        true
+    }
+}
+
+/// An IPv4 source is keyed by its address without the port. An IPv6 source is
+/// keyed by its /64, so one subnet cannot take the per-source allowance many times.
+fn source_key(source: &str) -> String {
+    let host = match source.rsplit_once(':') {
+        Some((h, port))
+            if port.chars().all(|c| c.is_ascii_digit())
+                && !h.is_empty()
+                && !source.starts_with('[') =>
+        {
+            h
+        }
+        _ => source
+            .trim_start_matches('[')
+            .split(']')
+            .next()
+            .unwrap_or(source),
+    };
+    match host.parse::<std::net::Ipv6Addr>() {
+        Ok(ip) => {
+            let o = ip.octets();
+            let mut masked = [0u8; 16];
+            masked[..8].copy_from_slice(&o[..8]);
+            format!("{}/64", std::net::Ipv6Addr::from(masked))
+        }
+        Err(_) => host.to_string(),
     }
 }
 
@@ -175,7 +237,7 @@ mod tests {
         let k = key();
         let c = fixed_challenge();
         let leases: HashSet<u64> = [c.lease].into_iter().collect();
-        let sig = answer(&k, &c.address, &leases, &c).unwrap();
+        let sig = answer(&k, &c.address, &leases, &c.genesis, &c.account, &c).unwrap();
         verify(&k.public_key(), &c, &sig).unwrap();
         let mut other = c.clone();
         other.nonce[0] ^= 1;
@@ -191,12 +253,12 @@ mod tests {
         let c = fixed_challenge();
         let leases: HashSet<u64> = [c.lease].into_iter().collect();
         assert!(matches!(
-            answer(&k, "1.1.1.1:443", &leases, &c),
+            answer(&k, "1.1.1.1:443", &leases, &c.genesis, &c.account, &c),
             Err(ProofError::ForeignAddress { .. })
         ));
         let other: HashSet<u64> = [99].into_iter().collect();
         assert_eq!(
-            answer(&k, &c.address, &other, &c),
+            answer(&k, &c.address, &other, &c.genesis, &c.account, &c),
             Err(ProofError::ForeignLease(c.lease))
         );
     }
@@ -242,7 +304,7 @@ mod tests {
     /// with `cargo test -p agent-core write_rust_vector -- --ignored`.
     #[test]
     fn the_challenge_limit_is_per_source_and_per_window() {
-        let mut l = ChallengeLimiter::new(2, std::time::Duration::from_secs(60));
+        let mut l = ChallengeLimiter::new(2, 1000, std::time::Duration::from_secs(60));
         let t0 = std::time::Instant::now();
         assert!(l.allow("a", t0) && l.allow("a", t0));
         assert!(
@@ -257,12 +319,48 @@ mod tests {
     }
 
     #[test]
+    fn a_foreign_genesis_or_account_is_refused() {
+        let k = key();
+        let c = fixed_challenge();
+        let leases: HashSet<u64> = [c.lease].into_iter().collect();
+        let mut foreign_genesis = c.genesis;
+        foreign_genesis[0] ^= 0xff;
+        assert_eq!(
+            answer(&k, &c.address, &leases, &foreign_genesis, &c.account, &c),
+            Err(ProofError::ForeignGenesis)
+        );
+        let mut foreign_account = c.account;
+        foreign_account[0] ^= 0xff;
+        assert_eq!(
+            answer(&k, &c.address, &leases, &c.genesis, &foreign_account, &c),
+            Err(ProofError::ForeignAccount)
+        );
+    }
+
+    #[test]
+    fn the_total_cap_holds_across_distinct_sources_and_ipv6_is_keyed_by_64() {
+        let mut l = ChallengeLimiter::new(5, 100, std::time::Duration::from_secs(60));
+        let t0 = std::time::Instant::now();
+        let allowed = (0..20_000)
+            .filter(|i| l.allow(&format!("198.51.{}.{}:1", i / 256, i % 256), t0))
+            .count();
+        assert_eq!(allowed, 100, "the total cap must hold for distinct sources");
+
+        let mut v6 = ChallengeLimiter::new(2, 1000, std::time::Duration::from_secs(60));
+        assert!(v6.allow("[2001:db8:1:1::1]:1", t0) && v6.allow("[2001:db8:1:1::2]:1", t0));
+        assert!(
+            !v6.allow("[2001:db8:1:1::3]:1", t0),
+            "one /64 shares its allowance"
+        );
+    }
+
+    #[test]
     #[ignore]
     fn write_rust_vector() {
         let k = key();
         let c = fixed_challenge();
         let leases: HashSet<u64> = [c.lease].into_iter().collect();
-        let sig = answer(&k, &c.address, &leases, &c).unwrap();
+        let sig = answer(&k, &c.address, &leases, &c.genesis, &c.account, &c).unwrap();
         let v = serde_json::json!({
             "public_key_hex": hex::encode(k.public_key()),
             "nonce_hex": hex::encode(c.nonce),

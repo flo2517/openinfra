@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"testing"
@@ -58,7 +59,7 @@ func TestMessageGoldenVector(t *testing.T) {
 func TestHonestAnswerProvesTheEndpoint(t *testing.T) {
 	k := testKey(t)
 	c := testChallenge(t, "8.8.8.8:443", 9)
-	sig, err := Answer(k, "8.8.8.8:443", map[uint64]bool{9: true}, c)
+	sig, err := Answer(k, "8.8.8.8:443", map[uint64]bool{9: true}, c.Genesis, c.Account, c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,10 +71,10 @@ func TestHonestAnswerProvesTheEndpoint(t *testing.T) {
 func TestTheResponderSignsOnlyItsOwnAddressAndLeases(t *testing.T) {
 	k := testKey(t)
 	c := testChallenge(t, "8.8.8.8:443", 9)
-	if _, err := Answer(k, "1.1.1.1:443", map[uint64]bool{9: true}, c); !errors.Is(err, ErrProofRefused) {
+	if _, err := Answer(k, "1.1.1.1:443", map[uint64]bool{9: true}, c.Genesis, c.Account, c); !errors.Is(err, ErrProofRefused) {
 		t.Fatalf("a foreign address must be refused, got %v", err)
 	}
-	if _, err := Answer(k, "8.8.8.8:443", map[uint64]bool{10: true}, c); !errors.Is(err, ErrProofRefused) {
+	if _, err := Answer(k, "8.8.8.8:443", map[uint64]bool{10: true}, c.Genesis, c.Account, c); !errors.Is(err, ErrProofRefused) {
 		t.Fatalf("a foreign lease must be refused, got %v", err)
 	}
 }
@@ -81,7 +82,7 @@ func TestTheResponderSignsOnlyItsOwnAddressAndLeases(t *testing.T) {
 func TestAnAnswerDoesNotProveAnyOtherChallenge(t *testing.T) {
 	k := testKey(t)
 	c := testChallenge(t, "8.8.8.8:443", 9)
-	sig, _ := Answer(k, "8.8.8.8:443", map[uint64]bool{9: true}, c)
+	sig, _ := Answer(k, "8.8.8.8:443", map[uint64]bool{9: true}, c.Genesis, c.Account, c)
 
 	mutations := map[string]func(Challenge) Challenge{
 		"fresh nonce (replay)": func(x Challenge) Challenge { x.Nonce[0] ^= 1; return x },
@@ -103,7 +104,7 @@ func TestAnotherKeyCannotProve(t *testing.T) {
 	k := testKey(t)
 	other, _ := compositesig.NewPrivateKey(compositesig.Composite65, bytes.Repeat([]byte{9}, compositesig.SeedSize))
 	c := testChallenge(t, "8.8.8.8:443", 9)
-	sig, _ := Answer(other, "8.8.8.8:443", map[uint64]bool{9: true}, c)
+	sig, _ := Answer(other, "8.8.8.8:443", map[uint64]bool{9: true}, c.Genesis, c.Account, c)
 	if err := Verify(k.PublicKey(), c, sig); !errors.Is(err, ErrProofRefused) {
 		t.Fatalf("a signature by another key must be refused, got %v", err)
 	}
@@ -112,11 +113,34 @@ func TestAnotherKeyCannotProve(t *testing.T) {
 // The probe runs over one connection: the challenge goes out and the answer
 // comes back on the same connection. A responder on a different connection is
 // not an answer.
+// tcpPair returns a client connection and the server side, over loopback, so the
+// connection's remote address is a real ip:port.
+func tcpPair(t *testing.T) (client net.Conn, server net.Conn, addr string) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			accepted <- c
+		}
+	}()
+	client, err = net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { client.Close() })
+	return client, <-accepted, ln.Addr().String()
+}
+
 func TestProbeReadsTheAnswerOnTheSameConnection(t *testing.T) {
 	k := testKey(t)
-	c := testChallenge(t, "8.8.8.8:443", 9)
-	client, server := net.Pipe()
-	defer client.Close()
+	client, server, addr := tcpPair(t)
+	c := testChallenge(t, addr, 9)
 	go func() {
 		defer server.Close()
 		l := make([]byte, 2)
@@ -135,9 +159,8 @@ func TestProbeReadsTheAnswerOnTheSameConnection(t *testing.T) {
 
 func TestProbeRefusesASilentResponder(t *testing.T) {
 	k := testKey(t)
-	c := testChallenge(t, "8.8.8.8:443", 9)
-	client, server := net.Pipe()
-	defer client.Close()
+	client, server, addr := tcpPair(t)
+	c := testChallenge(t, addr, 9)
 	go func() {
 		defer server.Close()
 		l := make([]byte, 2)
@@ -148,6 +171,88 @@ func TestProbeRefusesASilentResponder(t *testing.T) {
 	}()
 	if err := Probe(context.Background(), client, k.PublicKey(), c, 200*time.Millisecond); !errors.Is(err, ErrProofRefused) {
 		t.Fatalf("no answer must be refused, got %v", err)
+	}
+}
+
+// GP1, relay case: a challenge naming host A must not be sent over a connection
+// to host B. The probe refuses before any answer is read.
+func TestProbeRefusesAChallengeRelayedToAnotherHost(t *testing.T) {
+	k := testKey(t)
+	client, _, _ := tcpPair(t)
+	c := testChallenge(t, "127.0.0.1:1", 9) // names some other host
+	if err := Probe(context.Background(), client, k.PublicKey(), c, time.Second); !errors.Is(err, ErrProofRefused) {
+		t.Fatalf("a challenge for another host must be refused on this connection, got %v", err)
+	}
+}
+
+// GP1, relay case at the prober: a challenge for A is never dialled to B.
+func TestProberRefusesAChallengeForAnotherEndpointWithoutDialing(t *testing.T) {
+	dialed := make(chan struct{}, 1)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		if c, err := ln.Accept(); err == nil {
+			dialed <- struct{}{}
+			c.Close()
+		}
+	}()
+	p := NewProber(time.Now, true, map[string]bool{})
+	c := testChallenge(t, "127.0.0.1:1", 9)
+	err = p.Probe(context.Background(), ln.Addr().String(), testKey(t).PublicKey(), c)
+	if !errors.Is(err, ErrProofRefused) {
+		t.Fatalf("a mismatched endpoint must be refused, got %v", err)
+	}
+	select {
+	case <-dialed:
+		t.Fatal("the probe dialled the endpoint despite the mismatch")
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// GP2: a responder refuses a genesis or account that is not its own.
+func TestResponderRefusesAForeignGenesisOrAccount(t *testing.T) {
+	k := testKey(t)
+	c := testChallenge(t, "8.8.8.8:443", 9)
+	leases := map[uint64]bool{9: true}
+	if _, err := Answer(k, c.Address, leases, [32]byte{0xEE}, c.Account, c); !errors.Is(err, ErrProofRefused) {
+		t.Fatalf("a foreign genesis must be refused, got %v", err)
+	}
+	if _, err := Answer(k, c.Address, leases, c.Genesis, [32]byte{0xEE}, c); !errors.Is(err, ErrProofRefused) {
+		t.Fatalf("a foreign account must be refused, got %v", err)
+	}
+	if _, err := Answer(k, c.Address, leases, c.Genesis, c.Account, c); err != nil {
+		t.Fatalf("its own genesis and account must be answered: %v", err)
+	}
+}
+
+// GP3: a total cap per window holds even when every source is distinct.
+func TestChallengeLimiterTotalCapHoldsAcrossSources(t *testing.T) {
+	clk := time.Unix(1_700_000_000, 0)
+	l := NewChallengeLimiter(func() time.Time { return clk }, 5, 100, time.Minute)
+	allowed := 0
+	for i := 0; i < 20000; i++ {
+		if l.Allow(fmt.Sprintf("198.51.%d.%d:1", i/256, i%256)) {
+			allowed++
+		}
+	}
+	if allowed != 100 {
+		t.Fatalf("20000 distinct sources must get exactly the total of 100, got %d", allowed)
+	}
+}
+
+// GP3: IPv6 sources are keyed by /64, so one /64 cannot take the per-source
+// allowance many times over.
+func TestChallengeLimiterKeysIPv6By64(t *testing.T) {
+	clk := time.Unix(1_700_000_000, 0)
+	l := NewChallengeLimiter(func() time.Time { return clk }, 2, 1000, time.Minute)
+	if !l.Allow("[2001:db8:1:1::1]:1") || !l.Allow("[2001:db8:1:1::2]:1") {
+		t.Fatal("two challenges from one /64 are within its allowance")
+	}
+	if l.Allow("[2001:db8:1:1::3]:1") {
+		t.Fatal("a third address in the same /64 must share the allowance")
 	}
 }
 
@@ -223,7 +328,7 @@ func TestWriteGoCrossVector(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := vectorChallenge()
-	sig, err := Answer(k, c.Address, map[uint64]bool{c.Lease: true}, c)
+	sig, err := Answer(k, c.Address, map[uint64]bool{c.Lease: true}, c.Genesis, c.Account, c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +379,7 @@ func challengeFromVector(t *testing.T, v proofVector) Challenge {
 
 func TestProberRefusesABadPolicyTargetWithoutDialing(t *testing.T) {
 	p := NewProber(time.Now, false, map[string]bool{})
-	err := p.Probe(context.Background(), "169.254.169.254:80", nil, Challenge{})
+	err := p.Probe(context.Background(), "169.254.169.254:80", nil, Challenge{Address: "169.254.169.254:80"})
 	if !errors.Is(err, ErrEndpointRefused) {
 		t.Fatalf("a metadata address must be refused before any dial, got %v", err)
 	}
@@ -299,7 +404,7 @@ func TestProberBacksOffAfterAFailure(t *testing.T) {
 	}()
 	p := NewProber(now, true, map[string]bool{})
 	ep := silent.Addr().String()
-	c := vectorChallenge()
+	c := testChallenge(t, ep, 9)
 	k := testKey(t)
 	if err := p.Probe(context.Background(), ep, k.PublicKey(), c); err == nil {
 		t.Fatal("a silent endpoint must fail the probe")
@@ -318,7 +423,7 @@ func TestProberBacksOffAfterAFailure(t *testing.T) {
 
 func TestChallengeLimiterBoundsOneSource(t *testing.T) {
 	clk := time.Unix(1_700_000_000, 0)
-	l := NewChallengeLimiter(func() time.Time { return clk }, 2, time.Minute)
+	l := NewChallengeLimiter(func() time.Time { return clk }, 2, 1000, time.Minute)
 	if !l.Allow("a") || !l.Allow("a") {
 		t.Fatal("two challenges per window must be answered")
 	}

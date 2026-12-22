@@ -55,6 +55,11 @@ func backoffFor(failures int) time.Duration {
 // literal address with the dial-time check, and runs the ownership exchange on
 // that one connection.
 func (p *Prober) Probe(ctx context.Context, endpoint string, key []byte, c Challenge) error {
+	// GP1: the challenge must name the endpoint it is sent to. The caller is not
+	// trusted to pass the same string twice.
+	if c.Address != endpoint {
+		return fmt.Errorf("%w: challenge names %q, the probe dials %q", ErrProofRefused, c.Address, endpoint)
+	}
 	if err := validateEndpoint(endpoint, p.allowLoopback, p.own); err != nil {
 		return err
 	}
@@ -103,35 +108,54 @@ func (p *Prober) Failures(endpoint string) int {
 	return 0
 }
 
-// ChallengeLimiter bounds the challenges one source may make an Agent answer
-// per window. It is the responder-side limit (a challenge from an arbitrary
-// party must not make the Agent sign at will).
+// ChallengeLimiter bounds the challenges an Agent answers per window, per
+// source (IPv6 keyed by /64) and in total (GP3). It is the responder-side limit:
+// a challenge from an arbitrary party must not make the Agent sign at will.
 type ChallengeLimiter struct {
-	mu     sync.Mutex
-	now    func() time.Time
-	max    int
-	window time.Duration
-	counts map[string]*srcWindow
+	mu         sync.Mutex
+	now        func() time.Time
+	perSource  int
+	total      int
+	window     time.Duration
+	counts     map[string]*srcWindow
+	totalStart time.Time
+	totalCount int
 }
 
-// NewChallengeLimiter allows max challenges per source per window.
-func NewChallengeLimiter(now func() time.Time, max int, window time.Duration) *ChallengeLimiter {
-	return &ChallengeLimiter{now: now, max: max, window: window, counts: make(map[string]*srcWindow)}
+// NewChallengeLimiter allows perSource challenges per source, and total in all,
+// per window.
+func NewChallengeLimiter(now func() time.Time, perSource, total int, window time.Duration) *ChallengeLimiter {
+	return &ChallengeLimiter{now: now, perSource: perSource, total: total, window: window,
+		counts: make(map[string]*srcWindow)}
 }
 
-// Allow records one challenge from source and reports whether it may be answered.
+// Allow records one challenge from source ("ip" or "ip:port") and reports
+// whether it may be answered. A refused challenge still counts against its
+// source, and nothing is signed for it.
 func (l *ChallengeLimiter) Allow(source string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
-	w := l.counts[source]
+	if now.Sub(l.totalStart) >= l.window {
+		l.totalStart = now
+		l.totalCount = 0
+	}
+	key := sourceKey(source)
+	w := l.counts[key]
 	if w == nil || now.Sub(w.start) >= l.window {
 		if len(l.counts) > 10000 {
 			l.counts = make(map[string]*srcWindow)
 		}
 		w = &srcWindow{start: now}
-		l.counts[source] = w
+		l.counts[key] = w
 	}
 	w.count++
-	return w.count <= l.max
+	if w.count > l.perSource {
+		return false
+	}
+	if l.totalCount >= l.total {
+		return false
+	}
+	l.totalCount++
+	return true
 }

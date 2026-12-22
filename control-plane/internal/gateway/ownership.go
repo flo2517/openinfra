@@ -86,7 +86,22 @@ func Verify(finalizedKey []byte, c Challenge, answer []byte) error {
 // Answer is the responder's side: it signs a challenge only for its own
 // address and its own leases, so the Agent cannot be made to vouch for another
 // host or another lease.
-func Answer(key *compositesig.PrivateKey, ownAddress string, ownLeases map[uint64]bool, c Challenge) ([]byte, error) {
+//
+// GP2: the responder also refuses a genesis or an account that is not its own.
+// Lease ids are per chain, so without this the same key would vouch for another
+// chain's lease of the same number.
+//
+// GP4 (wiring, not this slice): the composite public key the gateway verifies
+// with comes from finalized chain state, never from the responder. The Ed25519
+// half must equal the on-chain identity key, and the ML-DSA half must come from
+// a trusted record.
+func Answer(key *compositesig.PrivateKey, ownAddress string, ownLeases map[uint64]bool, ownGenesis, ownAccount [32]byte, c Challenge) ([]byte, error) {
+	if c.Genesis != ownGenesis {
+		return nil, fmt.Errorf("%w: challenge names another chain's genesis", ErrProofRefused)
+	}
+	if c.Account != ownAccount {
+		return nil, fmt.Errorf("%w: challenge names another account", ErrProofRefused)
+	}
 	if c.Address != ownAddress {
 		return nil, fmt.Errorf("%w: challenge names %q, this Agent serves %q", ErrProofRefused, c.Address, ownAddress)
 	}
@@ -100,7 +115,13 @@ func Answer(key *compositesig.PrivateKey, ownAddress string, ownLeases map[uint6
 // connection. Frames are a 2-byte big-endian length and the bytes. The read
 // and write are bounded by timeout; an answer is valid only here, so nothing
 // is cached.
+//
+// GP1: the probe refuses unless the connection is to the address the challenge
+// names, so a challenge cannot be relayed to a different host.
 func Probe(ctx context.Context, conn net.Conn, finalizedKey []byte, c Challenge, timeout time.Duration) error {
+	if conn.RemoteAddr() == nil || conn.RemoteAddr().String() != c.Address {
+		return fmt.Errorf("%w: connection is to %v, the challenge names %q", ErrProofRefused, conn.RemoteAddr(), c.Address)
+	}
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 	msg := c.Message()
 	frame := make([]byte, 2, 2+len(msg))
