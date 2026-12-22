@@ -863,6 +863,13 @@ fn is_sled_db_lock_contention(err: &LocalStateError) -> bool {
     matches!(err, LocalStateError::Storage(_)) && err.to_string().contains("could not acquire lock")
 }
 
+/// Whether `err` means another process holds the state directory's lock. The
+/// running Agent holds it for its whole life, so a bond step that finds it held
+/// knows the Agent is there to record the marker on its next tick.
+pub fn is_lock_held_elsewhere(err: &LocalStateError) -> bool {
+    is_sled_db_lock_contention(err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
