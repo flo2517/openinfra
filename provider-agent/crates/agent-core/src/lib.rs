@@ -720,6 +720,21 @@ pub struct ChainSettings {
     /// verify|pull` only.
     #[serde(default = "default_exhausted_stop_secs")]
     pub exhausted_stop_secs: u64,
+    /// ADR-029 Amendment 1: how long the Agent leaves the escrow of a stopped,
+    /// failed or lost workload open before it closes it itself. A failed or
+    /// lost workload is removed for good at that point, so this is also how
+    /// long it can still be retried.
+    #[serde(default = "default_close_escrow_wait_secs")]
+    pub close_escrow_wait_secs: u64,
+    /// ADR-029 Amendment 2: how often the Agent sends a partial statement
+    /// (`stream_settle`) for each running lease, one hour by default. It pays
+    /// one fee each time and collects what was measured so far. `0` sends none.
+    #[serde(default = "default_partial_statement_secs")]
+    pub partial_statement_secs: u64,
+    /// A partial statement that would collect less than this is not sent. Keep
+    /// it above the fee of the call.
+    #[serde(default = "default_partial_statement_min_charge")]
+    pub partial_statement_min_charge: u64,
 }
 
 fn default_exhausted_stop_secs() -> u64 {
@@ -757,6 +772,18 @@ fn default_accepted_schema_version() -> u16 {
 
 fn default_payout_release_daily_limit() -> u32 {
     20
+}
+
+fn default_close_escrow_wait_secs() -> u64 {
+    3600
+}
+
+fn default_partial_statement_secs() -> u64 {
+    3600
+}
+
+fn default_partial_statement_min_charge() -> u64 {
+    10
 }
 
 fn default_encryption_key_path() -> PathBuf {
@@ -827,6 +854,9 @@ impl Default for ChainSettings {
             payout_release_daily_limit: default_payout_release_daily_limit(),
             payment: None,
             exhausted_stop_secs: default_exhausted_stop_secs(),
+            close_escrow_wait_secs: default_close_escrow_wait_secs(),
+            partial_statement_secs: default_partial_statement_secs(),
+            partial_statement_min_charge: default_partial_statement_min_charge(),
         }
     }
 }

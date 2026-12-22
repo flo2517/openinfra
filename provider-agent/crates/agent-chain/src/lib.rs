@@ -50,6 +50,7 @@ pub mod observation_chain;
 pub mod observation_pipeline;
 pub mod observation_seal;
 pub mod offer;
+pub mod partial;
 pub mod payout;
 pub mod pull;
 pub mod register;

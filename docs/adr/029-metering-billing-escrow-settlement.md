@@ -746,7 +746,7 @@ charge is paid.
 ### 4. The signed summary says whether it is final
 
 `MeteringSummary` gains `final_statement`, set by the Provider Agent on the last statement of a
-stopped workload. `complete_and_payout` requires it to be true (`StatementNotFinal`) and
+workload that can run no more (§6). `complete_and_payout` requires it to be true (`StatementNotFinal`) and
 `stream_settle` requires it to be false (`StatementIsFinal`). The flag is part of the signed bytes,
 appended after `gpu_seconds`, and the signing domain becomes `openinfra-metering-v2`. A statement
 signed under v1 is no longer accepted.
@@ -784,10 +784,26 @@ The six counters of `MeteringSummary` are totals since the lease began, not figu
   pass the settled ones.
 - The Control Plane refuses a total below the highest one it accepted for the lease and its
   workload, and the invoice line prices what a statement adds.
-- The closing call does not depend on one sender. When the escrow of a stopped workload is still
-  open an hour after the Agent first sees it, the Agent (`chain_mode` `verify` or `pull`) signs a
-  final statement of the totals and calls `complete_and_payout` itself. It tries five times, one hour
-  apart, then logs an error. `chain.payout_release_daily_limit = 0` disables this too.
+- The closing call does not depend on one sender. When the escrow of a stopped, failed or lost
+  workload is still open after `chain.close_escrow_wait_secs` (one hour by default), the Agent
+  (`chain_mode` `verify` or `pull`) signs a final statement of the totals and calls
+  `complete_and_payout` itself. It tries five times, one hour apart, then logs an error. These calls
+  and `release_payout` share the daily budget of `chain.payout_release_daily_limit`, and `0` disables
+  both.
+- A final statement is signed only once nothing can run on the lease again. The Agent first closes
+  the workload for good: its identifier is recorded as closed and refused from then on, and the
+  lease is refused to any other workload once its closing statement is signed. This ends the retries
+  of the Control Plane. A lost workload whose container still runs is left alone. A statement the
+  Control Plane asks for is marked final only for such a workload, or when the lease's term is over;
+  any other stop gets a partial statement (with `chain_mode = off`, a stop still gets a final one).
+- While a workload runs, the Agent sends a partial statement itself (`stream_settle`) every
+  `chain.partial_statement_secs` (one hour, `0` off), each lease at its own point of the period. It
+  is skipped when it would collect less than `chain.partial_statement_min_charge` (10, above the
+  call's fee), when the escrow is paused or disputed, and once the lease is over. The provider pays
+  the fee: it is collecting its own pay.
+- Usage counts up to the last real sample. A failed or lost workload is not sampled, and one that
+  recovers starts from a new baseline.
+- A charge too large for the balance type is capped like any other charge above `max_charge`.
 
 Known limits:
 
@@ -798,17 +814,21 @@ Known limits:
 - Usage above the locked `max_charge` or the funded limits is not paid.
 - An Agent that lost its local state loses the usage it had not settled, and does not close escrows
   of workloads it no longer has a record of.
+- A machine that dies for good is paid what the chain had accepted: at most the usage since its last
+  partial statement is lost.
 - With `chain_mode = off` the Agent closes nothing: a closing statement that the Control Plane fails
   to deliver stays undelivered until someone submits it.
-- A workload that failed rather than stopped signs no final statement: its escrow stays open until
-  the payer refunds it or a dispute is ruled.
+- The Agent notices a failed or lost container when it restarts or when an operation on it fails.
+  A container that disappears under a workload still recorded as running is not closed this way.
+- A host restart that leaves containers stopped marks them failed: without a retry within the wait,
+  their leases are closed.
 
 ## Amendment 2 (2026-12-22): disputes, exhausted escrows, early stops
 
 ### Status
 
-Accepted by the repository owner on 2026-12-22. Nothing here is implemented by this text. It
-supersedes the parts of §4 named below.
+Accepted by the repository owner on 2026-12-22. It supersedes the parts of §4 named below. §5 was
+accepted the same day, decided by the coordinator under the owner's delegation.
 
 ### 1. A dispute nobody rules on ends after 7 days
 
@@ -844,7 +864,24 @@ A provider that ends a healthy lease early loses only its future income: the cha
 failure from a choice. A penalty for a breach is taken from the bond (ADR-036). The provider's other
 payments continue.
 
-### 5. What the Provider Agent does (`chain_mode` `verify` or `pull`)
+### 5. An escrow follows the lease's term
+
+The tenant could take everything back while the workload still ran, and a provider could be paid for
+a lease it never started.
+
+- Neither settlement call takes a statement for a lease still `Created` (`LeaseNotStarted`).
+- Once the lease is over (terminal, or its end block reached), `stream_settle` is refused
+  (`LeaseOver`) and only the closing statement is taken.
+- No usage counts after the lease's end. The chain dates an end from its block number, at one block
+  time a block: blocks that were never produced make it later than the true end, never earlier.
+- `refund_escrow` waits for the end of a started lease (`LeaseStillRunning`), and counts its refund
+  window from that end. For a lease still `Created` the window runs from funding, as before.
+- An accepted closing statement moves an `Active` lease to `Completed`, with the usual terminal
+  effects. It cannot fail, and it leaves a lease in any other state alone.
+- `expire_lease` also takes a `Disputed` lease once its end block has passed. This amends ADR-045
+  Amendment 2, under which only an adjudication left that state.
+
+### 6. What the Provider Agent does (`chain_mode` `verify` or `pull`)
 
 - `chain.payment`, unset by default, states the provider's minimum prices, the statement schema it
   accepts and `min_funded_secs` (one hour). Set, the Agent reads the escrow in finalized state and
@@ -857,6 +894,13 @@ payments continue.
   started again. A lease with no escrow is not concerned. The limits are fixed at funding, so only
   the state is read again while it runs. The wait restarts with the Agent.
 
-Known limit: a delivered function is checked when it is registered, and is not removed when its
-escrow runs out later.
+Once a dispute has lapsed, the Agent sends the closing statement or `release_payout` itself, which
+applies the lapse.
 
+Known limits:
+
+- A delivered function is checked when it is registered, and is not removed when its escrow runs
+  out later.
+- The Control Plane's settlement relay holds its rows while an escrow reads as `Disputed`, and does
+  not work out a lapse itself: a call of one of the parties applies it first.
+- A dispute opened before this change has no deadline and holds no deposit.

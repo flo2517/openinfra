@@ -51,6 +51,11 @@ pub const RESUBMIT_AFTER_BLOCKS: u64 = 64;
 pub const MAX_ATTEMPTS: u32 = 3;
 /// One day of 3 s blocks: the slow retry cadence and the budget window.
 pub const DAY_BLOCKS: u64 = 28_800;
+/// The runtime's `EscrowDisputeWindow`: a pause or a lapsed dispute gives a
+/// held charge this long again.
+pub const DISPUTE_WINDOW_BLOCKS: u64 = DAY_BLOCKS / 48;
+/// The runtime's `EscrowDisputeLapse`: a dispute nobody rules on ends.
+pub const DISPUTE_LAPSE_BLOCKS: u64 = 7 * DAY_BLOCKS;
 /// Amounts below this would not cover the call's own fee.
 pub const MIN_RELEASE_AMOUNT: u64 = 5;
 
@@ -252,6 +257,131 @@ pub fn decode_escrow_facts(bytes: &[u8]) -> Result<EscrowFacts, CodecError> {
     })
 }
 
+/// What a dispute or an emergency pause changes for an escrow (ADR-029
+/// Amendment 2), read from finalized state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Standing {
+    /// A dispute is open and has not lapsed: nothing moves.
+    pub disputed: bool,
+    /// The escrow takes statements: it is `Funded`, or a lapsed dispute
+    /// returns it to that state with the next call.
+    pub takes_statements: bool,
+    /// Every deadline of the escrow starts again from this block.
+    pub reopened_at: Option<u64>,
+}
+
+impl Standing {
+    /// The first block after which a held charge can be paid again.
+    pub fn payouts_not_before(&self) -> u64 {
+        self.reopened_at
+            .map_or(0, |at| at.saturating_add(DISPUTE_WINDOW_BLOCKS))
+    }
+}
+
+pub fn resumed_at_storage_key() -> Vec<u8> {
+    let mut key = codec::twox128(ESCROW_PALLET_NAME.as_bytes()).to_vec();
+    key.extend_from_slice(&codec::twox128(b"ResumedAt"));
+    key
+}
+
+pub fn dispute_storage_key(lease_id: u64) -> Vec<u8> {
+    codec::map_storage_key(
+        ESCROW_PALLET_NAME,
+        "Disputes",
+        &codec::encode_u64_key(lease_id),
+    )
+}
+
+pub fn lapsed_dispute_storage_key(lease_id: u64) -> Vec<u8> {
+    codec::map_storage_key(
+        ESCROW_PALLET_NAME,
+        "LapsedDisputes",
+        &codec::encode_u64_key(lease_id),
+    )
+}
+
+/// `(since, returns to Funded)` of a `Disputes` value.
+fn decode_open_dispute(bytes: &[u8]) -> Result<(u32, bool), CodecError> {
+    let mut reader = Reader {
+        bytes,
+        what: "Disputes value",
+    };
+    reader.take(32)?; // opener
+    let since = reader.u32()?;
+    let from = reader.u8()?;
+    reader.u64()?; // deposit
+    reader.finish()?;
+    Ok((since, from == 0))
+}
+
+/// `lapsed_at` of a `LapsedDisputes` value.
+fn decode_lapsed_dispute(bytes: &[u8]) -> Result<u32, CodecError> {
+    let mut reader = Reader {
+        bytes,
+        what: "LapsedDisputes value",
+    };
+    reader.take(32)?; // opener
+    let lapsed_at = reader.u32()?;
+    reader.finish()?;
+    Ok(lapsed_at)
+}
+
+/// The escrow's standing at the finalized block `head`. A call built on `head`
+/// is included later, so a dispute that is due here has lapsed for it.
+pub async fn read_standing(
+    verifier: &dyn ChainVerifier,
+    lease_id: u64,
+    escrow: &EscrowFacts,
+    head: u64,
+) -> Result<Standing, ReleaseError> {
+    let resumed_at = match verifier
+        .read_storage_finalized(&resumed_at_storage_key())
+        .await?
+    {
+        Some(bytes) => {
+            let mut reader = Reader {
+                bytes: &bytes,
+                what: "ResumedAt value",
+            };
+            let block = reader.u32()?;
+            reader.finish()?;
+            Some(u64::from(block))
+        }
+        None => None,
+    };
+    let lapsed_at = verifier
+        .read_storage_finalized(&lapsed_dispute_storage_key(lease_id))
+        .await?
+        .map(|bytes| decode_lapsed_dispute(&bytes))
+        .transpose()?
+        .map(u64::from);
+    let mut standing = Standing {
+        disputed: escrow.disputed,
+        takes_statements: escrow.funded,
+        reopened_at: resumed_at.max(lapsed_at),
+    };
+    if !escrow.disputed {
+        return Ok(standing);
+    }
+    // No entry: a dispute from before the lapse existed, which never ends.
+    let Some(bytes) = verifier
+        .read_storage_finalized(&dispute_storage_key(lease_id))
+        .await?
+    else {
+        return Ok(standing);
+    };
+    let (since, to_funded) = decode_open_dispute(&bytes)?;
+    let lapses_at = u64::from(since)
+        .max(resumed_at.unwrap_or(0))
+        .saturating_add(DISPUTE_LAPSE_BLOCKS);
+    if head >= lapses_at {
+        standing.disputed = false;
+        standing.takes_statements = to_funded;
+        standing.reopened_at = standing.reopened_at.max(Some(lapses_at));
+    }
+    Ok(standing)
+}
+
 /// What the tenant committed at funding, for the check the Agent makes before
 /// it starts a workload (`crate::terms`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -451,6 +581,7 @@ pub fn decide_release(
     paused: bool,
     head: u64,
     previous: Option<&PayoutAttempt>,
+    not_before: u64,
 ) -> ReleasePlan {
     let (Some(escrow), Some(hold)) = (escrow, hold) else {
         return ReleasePlan::NothingHeld;
@@ -465,12 +596,12 @@ pub fn decide_release(
         return ReleasePlan::Disputed;
     }
     let release_at = hold.older.release_at;
-    if head <= u64::from(release_at) {
+    if head <= u64::from(release_at).max(not_before) {
         return ReleasePlan::NotDue { release_at };
     }
     let mut amount = hold.older.amount;
     if let Some(newer) = hold.newer {
-        if head > u64::from(newer.release_at) {
+        if head > u64::from(newer.release_at).max(not_before) {
             amount = amount.saturating_add(newer.amount);
         }
     }
@@ -497,6 +628,10 @@ pub enum ReleaseError {
     Codec(#[from] CodecError),
     #[error("local state: {0}")]
     LocalState(#[from] LocalStateError),
+    #[error("could not remove the workload before closing: {0}")]
+    Retire(String),
+    #[error("could not measure the workload: {0}")]
+    Sample(String),
 }
 
 /// What [`release_once`] did for one lease.
@@ -550,6 +685,14 @@ pub async fn release_once(
     let head = verifier.finalized_head().await?.number;
     let genesis = verifier.signing_genesis_hash().await?;
     let previous = local_state.payout_attempt(&genesis, lease_id)?;
+    let (escrow, not_before) = match escrow {
+        Some(mut facts) => {
+            let standing = read_standing(verifier, lease_id, &facts, head).await?;
+            facts.disputed = standing.disputed;
+            (Some(facts), standing.payouts_not_before())
+        }
+        None => (None, 0),
+    };
 
     let plan = decide_release(
         account,
@@ -558,6 +701,7 @@ pub async fn release_once(
         paused,
         head,
         previous.as_ref(),
+        not_before,
     );
     let ReleasePlan::Submit { release_at, amount } = plan else {
         return Ok(ReleaseOutcome::Waiting(plan));
@@ -727,6 +871,8 @@ pub fn spawn_payout_loop(
     account: [u8; 32],
     local_state: Arc<LocalState>,
     daily_limit: u32,
+    close_wait_secs: u64,
+    retirer: Arc<dyn crate::closing::Retire>,
 ) {
     if daily_limit == 0 {
         info!("chain.payout_release_daily_limit = 0: this Agent neither calls release_payout nor closes escrows");
@@ -754,17 +900,17 @@ pub fn spawn_payout_loop(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|duration| duration.as_secs())
                 .unwrap_or(0);
-            if let Err(error) = crate::closing::sweep(
-                &*verifier,
-                &*identity,
-                &account,
-                &local_state,
-                now,
-                &timing,
-                &mut closed,
-            )
-            .await
-            {
+            let closer = crate::closing::Closer {
+                verifier: &*verifier,
+                identity: &*identity,
+                account: &account,
+                local_state: &local_state,
+                retirer: &*retirer,
+                wait_blocks: crate::closing::wait_blocks(close_wait_secs),
+                daily_limit,
+                timing: &timing,
+            };
+            if let Err(error) = crate::closing::sweep(&closer, now, &mut closed).await {
                 warn!(%error, "closing sweep skipped; retried later");
             }
             tokio::time::sleep(PAYOUT_CHECK_INTERVAL).await;
@@ -892,7 +1038,8 @@ mod tests {
                 release_at: 300,
             }),
         };
-        let plan = |head| decide_release(&account, Some(&escrow), Some(&held), false, head, None);
+        let plan =
+            |head| decide_release(&account, Some(&escrow), Some(&held), false, head, None, 0);
         assert_eq!(plan(200), ReleasePlan::NotDue { release_at: 200 });
         assert_eq!(
             plan(201),
@@ -909,16 +1056,83 @@ mod tests {
             }
         );
         assert_eq!(
-            decide_release(&[2; 32], Some(&escrow), Some(&held), false, 301, None),
+            decide_release(&[2; 32], Some(&escrow), Some(&held), false, 301, None, 0),
             ReleasePlan::NotOurs
         );
         assert_eq!(
-            decide_release(&account, Some(&escrow), Some(&held), true, 301, None),
+            decide_release(&account, Some(&escrow), Some(&held), true, 301, None, 0),
             ReleasePlan::Paused
         );
         assert_eq!(
-            decide_release(&account, Some(&escrow), Some(&hold(4, 1)), false, 9, None),
+            decide_release(
+                &account,
+                Some(&escrow),
+                Some(&hold(4, 1)),
+                false,
+                9,
+                None,
+                0
+            ),
             ReleasePlan::BelowMinimum { amount: 4 }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lapsed_dispute_or_a_pause_starts_the_deadlines_again() {
+        let chain = TestChain::new();
+        let put = |key: Vec<u8>, value: Vec<u8>| {
+            chain.storage.lock().unwrap().insert(key, value);
+        };
+        let account = [1u8; 32];
+        let disputed = EscrowFacts {
+            provider: account,
+            last_evidence_sequence: 0,
+            last_period_end: 0,
+            funded: false,
+            disputed: true,
+        };
+        let chain_ref = &chain;
+        let standing = move |facts: EscrowFacts, head| async move {
+            read_standing(chain_ref, 7, &facts, head).await
+        };
+        // A dispute from before the lapse existed never ends.
+        assert!(standing(disputed, u64::MAX).await.unwrap().disputed);
+
+        let mut entry = vec![0x22; 32];
+        entry.extend_from_slice(&50u32.to_le_bytes());
+        entry.push(0);
+        entry.extend_from_slice(&10u64.to_le_bytes());
+        put(dispute_storage_key(7), entry);
+        let lapses_at = 50 + DISPUTE_LAPSE_BLOCKS;
+        assert!(standing(disputed, lapses_at - 1).await.unwrap().disputed);
+        let lapsed = standing(disputed, lapses_at).await.unwrap();
+        assert!(!lapsed.disputed && lapsed.takes_statements);
+        assert_eq!(
+            lapsed.payouts_not_before(),
+            lapses_at + DISPUTE_WINDOW_BLOCKS
+        );
+
+        // Time under a pause does not count toward the lapse.
+        put(resumed_at_storage_key(), 200u32.to_le_bytes().to_vec());
+        assert!(standing(disputed, lapses_at).await.unwrap().disputed);
+        let funded = EscrowFacts {
+            funded: true,
+            disputed: false,
+            ..disputed
+        };
+        assert_eq!(standing(funded, 300).await.unwrap().reopened_at, Some(200));
+
+        // A held charge waits a full window from there.
+        let held = hold(40, 100);
+        let plan =
+            |head| decide_release(&account, Some(&funded), Some(&held), false, head, None, 800);
+        assert_eq!(plan(800), ReleasePlan::NotDue { release_at: 100 });
+        assert_eq!(
+            plan(801),
+            ReleasePlan::Submit {
+                release_at: 100,
+                amount: 40
+            }
         );
     }
 
@@ -946,6 +1160,7 @@ mod tests {
                 false,
                 head,
                 Some(&previous),
+                0,
             )
         };
         assert_eq!(

@@ -494,6 +494,46 @@ impl VmExecutor {
         Ok(())
     }
 
+    /// The VM form of `Executor::retire`.
+    pub async fn retire(&self, workload_id: &str) -> Result<bool, ExecutorError> {
+        let _guard = self.operation_lock.lock().await;
+        let mut record = match self.state.workload(workload_id) {
+            Ok(record) => record,
+            Err(LocalStateError::WorkloadNotFound(_)) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        match record.phase {
+            WorkloadPhase::Stopped => {
+                self.state.retire_workload(workload_id)?;
+                return Ok(true);
+            }
+            WorkloadPhase::Failed => {}
+            WorkloadPhase::Lost => {
+                if let Some(handle) = record.vm_handle.as_deref() {
+                    if matches!(self.engine.inspect(handle).await, Ok(seen) if seen.running) {
+                        return Ok(false);
+                    }
+                }
+            }
+            _ => return Ok(false),
+        }
+        self.state.retire_workload(workload_id)?;
+        if let Some(handle) = record.vm_handle.as_deref() {
+            match self.shut_down(handle).await {
+                Ok(()) | Err(ExecutorError::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+            match self.engine.remove(handle).await {
+                Ok(()) | Err(ExecutorError::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        record.vm_handle = None;
+        record.phase = WorkloadPhase::Stopped;
+        self.state.store_workload(&record)?;
+        Ok(true)
+    }
+
     async fn shut_down(&self, handle: &str) -> Result<(), ExecutorError> {
         self.engine.stop(handle).await?;
         if self.engine.inspect(handle).await?.running {
@@ -713,6 +753,10 @@ impl Executor for VmExecutor {
 
     async fn stop(&self, workload_id: &str) -> anyhow::Result<()> {
         self.stop(workload_id).await.map_err(Into::into)
+    }
+
+    async fn retire(&self, workload_id: &str) -> anyhow::Result<bool> {
+        self.retire(workload_id).await.map_err(Into::into)
     }
 
     async fn get_status(&self, workload_id: &str) -> anyhow::Result<WorkloadStatus> {

@@ -224,6 +224,12 @@ pub trait Executor: Send + Sync {
     async fn delete_volume(&self, _volume_id: &str) -> anyhow::Result<()> {
         anyhow::bail!("this executor does not support Cinder volumes")
     }
+    /// Makes a stopped, failed or lost workload final, before its lease is
+    /// closed (ADR-029 Amendment 1): nothing may run it again. `true` once it
+    /// is final, `false` when it still runs.
+    async fn retire(&self, _workload_id: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
 }
 
 pub struct AgentGrpcServer {
@@ -527,6 +533,41 @@ impl AgentGrpcServer {
     /// (ADR-044 §1.2 -- the same 32-byte key the Control Plane bridge
     /// registered the provider under, so check 1 compares the lease's
     /// `provider` against the Agent's own identity).
+    /// Whether nothing can run on this lease again: the workload is closed for
+    /// good here, or the lease's term is over in finalized state. A chain that
+    /// cannot be read says no. With `chain_mode = off` there is no chain to
+    /// ask, and no lease that a statement could end.
+    async fn may_sign_final(&self, workload_id: &str, lease_id: &str) -> bool {
+        let Some(chain) = self.chain.as_ref() else {
+            return true;
+        };
+        if matches!(self.local_state.is_retired(workload_id), Ok(true)) {
+            return true;
+        }
+        let Ok(lease_id) = lease_id.parse::<u64>() else {
+            return false;
+        };
+        let read = async {
+            let head = chain.finalized_head().await?;
+            let lease = chain.read_lease(lease_id).await?;
+            Ok::<_, agent_chain::verifier::ChainError>(lease.is_some_and(|lease| {
+                use agent_chain::codec::LeaseState;
+                matches!(lease.state, LeaseState::Completed | LeaseState::Expired)
+                    || head.number >= u64::from(lease.end)
+            }))
+        };
+        match tokio::time::timeout(METERING_FLOOR_TIMEOUT, read).await {
+            Ok(Ok(over)) => over,
+            _ => {
+                warn!(
+                    workload_id,
+                    "could not read the lease; signing a partial statement"
+                );
+                false
+            }
+        }
+    }
+
     async fn chain_account(&self) -> Result<[u8; 32], Status> {
         let public_key = self
             .identity_manager
@@ -971,6 +1012,12 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
             .await
             .map_err(executor_status_error)?;
 
+        // A final statement ends the lease on chain (ADR-029 Amendment 2): a
+        // stopped workload that may still be started again gets a partial one.
+        let final_statement = sample.final_statement
+            && self
+                .may_sign_final(&req.workload_id, &sample.lease_id)
+                .await;
         let summary = MeteringSummary {
             workload_id: req.workload_id,
             lease_id: sample.lease_id,
@@ -984,7 +1031,7 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
             network_egress_mb: sample.network_egress_mb,
             network_ingress_mb: sample.network_ingress_mb,
             gpu_seconds: sample.gpu_seconds,
-            final_statement: sample.final_statement,
+            final_statement,
         };
         let signed = metering_signed_bytes(&summary);
         let signature = self
@@ -1409,6 +1456,21 @@ async fn run_predeploy_verification(
             "lease state is {:?}: only a Created or Active lease authorizes deployment",
             lease.state
         )));
+    }
+    // The closing statement of this lease is signed: nothing runs on it again,
+    // also before the chain has taken the statement.
+    let genesis = chain
+        .signing_genesis_hash()
+        .await
+        .map_err(verification_error)?;
+    if local_state
+        .closing_attempt(&genesis, lease_id)
+        .map_err(verification_error)?
+        .is_some_and(|attempt| attempt.attempts > 0)
+    {
+        return Err(PreDeployRefusal::LeaseNotLive(
+            "this Agent has signed the closing statement of this lease".to_string(),
+        ));
     }
     if head.number >= u64::from(lease.end) {
         return Err(PreDeployRefusal::LeaseExpired {
@@ -4133,6 +4195,62 @@ mod tests {
             .add_metering_usage("workload-7", "7", Default::default())
             .expect("totals");
         assert_eq!(totals.cpu_core_seconds, 900);
+    }
+
+    #[tokio::test]
+    async fn a_statement_is_final_only_once_nothing_can_run_on_the_lease() {
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let chain = Arc::new(MockChain::new());
+        let (server, _receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(Arc::clone(&chain) as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        server
+            .local_state
+            .reserve_workload(
+                &workload_record("workload-7", "7", WorkloadPhase::Stopped),
+                4,
+            )
+            .expect("reserve");
+        let lease = |state| agent_chain::codec::Lease {
+            provider: account,
+            consumer: [0x22; 32],
+            resource_hash: [0x33; 32],
+            start: 1,
+            end: u32::MAX,
+            state,
+        };
+        let set = |lease: agent_chain::codec::Lease| {
+            chain
+                .storage
+                .lock()
+                .unwrap()
+                .insert(agent_chain::codec::leases_storage_key(7), lease.encode());
+        };
+        use agent_chain::codec::LeaseState;
+
+        // Unknown or running: a stop may be followed by a new start.
+        assert!(!server.may_sign_final("workload-7", "7").await);
+        set(lease(LeaseState::Active));
+        assert!(!server.may_sign_final("workload-7", "7").await);
+
+        set(lease(LeaseState::Completed));
+        assert!(server.may_sign_final("workload-7", "7").await);
+        set(agent_chain::codec::Lease {
+            end: 0,
+            ..lease(LeaseState::Active)
+        });
+        assert!(server.may_sign_final("workload-7", "7").await);
+
+        set(lease(LeaseState::Active));
+        server
+            .local_state
+            .retire_workload("workload-7")
+            .expect("retire");
+        assert!(server.may_sign_final("workload-7", "7").await);
     }
 
     /// A `pallet_escrow::EscrowRecord` of lease 7 paying `provider`, in `state`.

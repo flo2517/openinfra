@@ -2117,6 +2117,46 @@ impl DockerExecutor {
         Ok(())
     }
 
+    async fn retire_locked(&self, workload_id: &str) -> Result<bool> {
+        let mut record = match self.state.workload(workload_id) {
+            Ok(record) => record,
+            Err(LocalStateError::WorkloadNotFound(_)) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        match record.phase {
+            WorkloadPhase::Stopped => {
+                self.state.retire_workload(workload_id)?;
+                return Ok(true);
+            }
+            WorkloadPhase::Failed => {}
+            // Lost means the container could not be read. One that answers
+            // and runs is not lost: leave it.
+            WorkloadPhase::Lost => {
+                if let Some(container_id) = record.container_id.as_deref() {
+                    if matches!(self.engine.inspect(container_id).await, Ok(seen) if seen.running) {
+                        return Ok(false);
+                    }
+                }
+            }
+            _ => return Ok(false),
+        }
+        // Final before anything is removed: a crash here leaves a workload
+        // that is refused, never one that runs again.
+        self.state.retire_workload(workload_id)?;
+        if let Some(container_id) = record.container_id.as_deref() {
+            match self.engine.remove(container_id).await {
+                Ok(()) | Err(ExecutorError::NotFound(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        self.erase_secrets(workload_id);
+        record.container_id = None;
+        record.phase = WorkloadPhase::Stopped;
+        self.state.store_workload(&record)?;
+        info!(%workload_id, "removed a failed or lost workload for good before closing its lease");
+        Ok(true)
+    }
+
     /// Turns on the layer records (ADR-077). Without this call nothing is removed.
     pub fn with_image_layers(mut self, layers: ImageLayerRecords) -> Self {
         self.image_layers = Some(layers);
@@ -3462,6 +3502,15 @@ impl Executor for DockerExecutor {
         result
     }
 
+    async fn retire(&self, workload_id: &str) -> Result<bool> {
+        let _guard = self.operation_lock.lock().await;
+        let retired = self.retire_locked(workload_id).await;
+        if matches!(retired, Ok(true)) {
+            self.release_image_layers(workload_id).await;
+        }
+        retired
+    }
+
     async fn get_status(&self, workload_id: &str) -> Result<WorkloadStatus> {
         let record = self.state.workload(workload_id)?;
         if record.phase == WorkloadPhase::Stopped {
@@ -3535,7 +3584,22 @@ impl Executor for DockerExecutor {
         let period = self
             .state
             .next_metering_period(workload_id, now, max_period_seconds)?;
-        let sampled = match record.container_id.as_deref() {
+        // Usage counts up to the last real sample, never for time after a
+        // failure. Without its meters, a workload that recovers starts from a
+        // new baseline and the gap is not billed.
+        let failed = matches!(record.phase, WorkloadPhase::Failed | WorkloadPhase::Lost);
+        if failed {
+            self.usage_meters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(workload_id);
+            self.network_meters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(workload_id);
+        }
+        let sampled_container = record.container_id.as_deref().filter(|_| !failed);
+        let sampled = match sampled_container {
             Some(container_id) => match self.engine.usage_counters(container_id).await {
                 Ok(counters) => counters,
                 Err(error) => {
@@ -3547,7 +3611,7 @@ impl Executor for DockerExecutor {
         };
         // Egress comes from the workload's veth byte counter (the same host-side read the
         // bandwidth limiter uses).
-        let egress_bytes = match record.container_id.as_deref() {
+        let egress_bytes = match sampled_container {
             Some(container_id) => match self.engine.bandwidth(container_id).await {
                 Ok(bandwidth) => Some(bandwidth.egress_bytes_total),
                 Err(error) => {
@@ -3748,6 +3812,11 @@ impl Executor for RoutingExecutor {
     async fn stop(&self, workload_id: &str) -> Result<()> {
         let runtime = self.runtime_of(workload_id);
         self.executor_for(runtime)?.stop(workload_id).await
+    }
+
+    async fn retire(&self, workload_id: &str) -> Result<bool> {
+        let runtime = self.runtime_of(workload_id);
+        self.executor_for(runtime)?.retire(workload_id).await
     }
 
     async fn get_status(&self, workload_id: &str) -> Result<WorkloadStatus> {
@@ -6749,6 +6818,106 @@ mod tests {
             .await
             .expect("sample");
         assert_eq!(sample.network_egress_mb, 6);
+    }
+
+    fn set_phase(executor: &DockerExecutor, workload_id: &str, phase: WorkloadPhase) {
+        let mut record = executor.state.workload(workload_id).expect("record");
+        record.phase = phase;
+        executor.state.store_workload(&record).expect("store");
+    }
+
+    #[tokio::test]
+    async fn retiring_a_failed_workload_removes_it_and_refuses_it_from_then_on() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 2);
+        let workload = request(Uuid::new_v4(), Uuid::new_v4());
+        let workload_id = workload.workload_id.clone();
+        let container = executor.deploy(workload.clone()).await.expect("deploy");
+
+        // A running workload is not retired.
+        assert!(!executor.retire(&workload_id).await.expect("running"));
+        set_phase(&executor, &workload_id, WorkloadPhase::Failed);
+        assert!(executor.retire(&workload_id).await.expect("failed"));
+        assert_eq!(*engine.removed.lock().unwrap(), vec![container]);
+        assert_eq!(phase(&executor, &workload_id), WorkloadPhase::Stopped);
+
+        // Refused again, also if something puts the record back to Failed.
+        let created = engine.created.lock().unwrap().len();
+        executor
+            .deploy(workload.clone())
+            .await
+            .expect_err("closed workload");
+        set_phase(&executor, &workload_id, WorkloadPhase::Failed);
+        executor
+            .deploy(workload)
+            .await
+            .expect_err("closed workload");
+        assert_eq!(engine.created.lock().unwrap().len(), created);
+    }
+
+    #[tokio::test]
+    async fn a_lost_workload_whose_container_runs_is_not_retired() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 2);
+        let workload = request(Uuid::new_v4(), Uuid::new_v4());
+        let workload_id = workload.workload_id.clone();
+        let container = executor.deploy(workload).await.expect("deploy");
+        set_phase(&executor, &workload_id, WorkloadPhase::Lost);
+
+        assert!(!executor.retire(&workload_id).await.expect("still runs"));
+        assert!(engine.removed.lock().unwrap().is_empty());
+
+        engine.observations.lock().unwrap().remove(&container);
+        assert!(executor.retire(&workload_id).await.expect("gone"));
+        assert_eq!(phase(&executor, &workload_id), WorkloadPhase::Stopped);
+    }
+
+    #[tokio::test]
+    async fn a_failed_workload_adds_no_usage() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 2);
+        let workload = request(Uuid::new_v4(), Uuid::new_v4());
+        let workload_id = workload.workload_id.clone();
+        let container = executor.deploy(workload).await.expect("deploy");
+        let mb = 1024 * 1024;
+        let read = |egress_bytes_total: u64| {
+            engine
+                .bandwidth_readings
+                .lock()
+                .expect("bandwidth readings lock")
+                .insert(
+                    container.clone(),
+                    Ok(WorkloadBandwidth {
+                        ingress_bytes_total: 0,
+                        egress_bytes_total,
+                        window_started_at: std::time::UNIX_EPOCH,
+                    }),
+                );
+        };
+        let now = 1_700_000_000;
+        let egress = |sample: UsageSample| sample.network_egress_mb;
+        read(0);
+        executor
+            .usage_summary(&workload_id, now, 3600)
+            .await
+            .expect("baseline");
+        read(3 * mb);
+        let sample = executor.usage_summary(&workload_id, now + 60, 3600).await;
+        assert_eq!(egress(sample.expect("sample")), 3);
+
+        set_phase(&executor, &workload_id, WorkloadPhase::Failed);
+        read(50 * mb);
+        let sample = executor.usage_summary(&workload_id, now + 120, 3600).await;
+        assert_eq!(egress(sample.expect("sample")), 3);
+
+        // Running again: a new baseline, so the gap is not billed.
+        set_phase(&executor, &workload_id, WorkloadPhase::Running);
+        read(60 * mb);
+        let sample = executor.usage_summary(&workload_id, now + 180, 3600).await;
+        assert_eq!(egress(sample.expect("sample")), 3);
     }
 
     #[tokio::test]

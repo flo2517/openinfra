@@ -47,6 +47,8 @@ const METERING_TOTALS_TREE: &str = "metering-totals-v1";
 // ADR-029 Amendment 1: how often the Agent tried to close an escrow itself,
 // per chain genesis and lease.
 const CLOSING_TREE: &str = "closing-statements-v1";
+/// Workloads that must never run again: their lease is being closed.
+const RETIRED_TREE: &str = "retired-workloads-v1";
 // ADR-029 Amendment 1: the Agent's own record of the release_payout calls it
 // sent, so a restart neither re-sends one that may still land nor resets the
 // fee budget. Keys are scoped to the chain's genesis.
@@ -78,6 +80,8 @@ pub enum LocalStateError {
     Serialization(#[from] serde_json::Error),
     #[error("workload {0} was not found")]
     WorkloadNotFound(String),
+    #[error("workload {0} is closed and cannot run again")]
+    WorkloadRetired(String),
     #[error("workload {0} already exists with another specification")]
     WorkloadConflict(String),
     #[error("maximum active workload count ({0}) reached")]
@@ -533,6 +537,7 @@ pub struct LocalState {
     pending_attestations: sled::Tree,
     metering_totals: sled::Tree,
     closing: sled::Tree,
+    retired: sled::Tree,
     payouts: sled::Tree,
     workload_lock: Mutex<()>,
 }
@@ -549,6 +554,7 @@ impl LocalState {
         let pending_attestations = database.open_tree(PENDING_ATTESTATION_TREE)?;
         let metering_totals = database.open_tree(METERING_TOTALS_TREE)?;
         let closing = database.open_tree(CLOSING_TREE)?;
+        let retired = database.open_tree(RETIRED_TREE)?;
         let payouts = database.open_tree(PAYOUT_TREE)?;
         Ok(Self {
             database,
@@ -561,6 +567,7 @@ impl LocalState {
             pending_attestations,
             metering_totals,
             closing,
+            retired,
             payouts,
             workload_lock: Mutex::new(()),
         })
@@ -854,6 +861,39 @@ impl LocalState {
         }
     }
 
+    /// Makes the workload final: it is refused from now on by
+    /// [`Self::reserve_workload`], whatever its phase. Persisted before the
+    /// caller removes anything or sends the lease's closing call.
+    pub fn retire_workload(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        self.retired.insert(workload_id.as_bytes(), &[1u8])?;
+        self.retired.flush()?;
+        Ok(())
+    }
+
+    pub fn is_retired(&self, workload_id: &str) -> Result<bool, LocalStateError> {
+        Ok(self.retired.contains_key(workload_id.as_bytes())?)
+    }
+
+    /// Forgets a wait that has not sent anything yet: the workload runs again.
+    pub fn clear_pending_close(
+        &self,
+        genesis: &[u8; 32],
+        lease_id: u64,
+    ) -> Result<(), LocalStateError> {
+        if self
+            .closing_attempt(genesis, lease_id)?
+            .is_some_and(|attempt| attempt.attempts == 0)
+        {
+            self.closing.remove(payout_key(genesis, Some(lease_id)))?;
+            self.closing.flush()?;
+        }
+        Ok(())
+    }
+
     pub fn closing_attempt(
         &self,
         genesis_hash: &[u8; 32],
@@ -890,15 +930,13 @@ impl LocalState {
             .transpose()
     }
 
-    /// Records a `release_payout` call durably, BEFORE it is sent: a crash
-    /// in between costs one attempt, never a second fee. Returns `false`, and
-    /// records nothing, once `limit` calls were recorded in the current
-    /// window of `window_blocks`. The payout loop is the only writer.
-    pub fn record_payout_submission(
+    /// Counts one fee-paying call of the payout loop, a release or a closing,
+    /// durably and BEFORE it is sent. Returns `false`, and counts nothing,
+    /// once `limit` calls were counted in the current window of
+    /// `window_blocks`. The payout loop is the only writer.
+    pub fn spend_fee_budget(
         &self,
         genesis_hash: &[u8; 32],
-        lease_id: u64,
-        release_at: u32,
         block: u64,
         window_blocks: u64,
         limit: u32,
@@ -921,6 +959,28 @@ impl LocalState {
             return Ok(false);
         }
         budget.sent += 1;
+        self.payouts
+            .insert(budget_key, serde_json::to_vec(&budget)?)?;
+        self.payouts.flush()?;
+        Ok(true)
+    }
+
+    /// Records a `release_payout` call durably, BEFORE it is sent: a crash
+    /// in between costs one attempt, never a second fee. Returns `false`, and
+    /// records nothing, once `limit` calls were recorded in the current
+    /// window of `window_blocks`. The payout loop is the only writer.
+    pub fn record_payout_submission(
+        &self,
+        genesis_hash: &[u8; 32],
+        lease_id: u64,
+        release_at: u32,
+        block: u64,
+        window_blocks: u64,
+        limit: u32,
+    ) -> Result<bool, LocalStateError> {
+        if !self.spend_fee_budget(genesis_hash, block, window_blocks, limit)? {
+            return Ok(false);
+        }
         let previous = self.payout_attempt(genesis_hash, lease_id)?;
         let attempts = match previous {
             Some(previous) if previous.release_at == release_at => {
@@ -933,8 +993,6 @@ impl LocalState {
             attempts,
             submitted_at_block: block,
         };
-        self.payouts
-            .insert(budget_key, serde_json::to_vec(&budget)?)?;
         self.payouts.insert(
             payout_key(genesis_hash, Some(lease_id)),
             serde_json::to_vec(&attempt)?,
@@ -1050,6 +1108,11 @@ impl LocalState {
             .workload_lock
             .lock()
             .map_err(|_| LocalStateError::LockPoisoned)?;
+        if self.is_retired(&candidate.workload_id)? {
+            return Err(LocalStateError::WorkloadRetired(
+                candidate.workload_id.clone(),
+            ));
+        }
         if let Some(encoded) = self.workloads.get(candidate.workload_id.as_bytes())? {
             let existing: WorkloadRecord = serde_json::from_slice(&encoded)?;
             if existing.spec_hash != candidate.spec_hash {

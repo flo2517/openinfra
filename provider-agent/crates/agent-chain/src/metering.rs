@@ -30,6 +30,8 @@ pub const METERING_SCHEMA_VERSION: u32 = 1;
 pub const MAX_METERING_PERIOD_SECONDS: u64 = 3600;
 /// `complete_and_payout`'s call index in `pallet-escrow`.
 pub const COMPLETE_AND_PAYOUT_CALL_INDEX: u8 = 1;
+/// `stream_settle`'s call index in `pallet-escrow`.
+pub const STREAM_SETTLE_CALL_INDEX: u8 = 8;
 
 const DOMAIN: &[u8] = b"openinfra-metering-v2\0";
 
@@ -78,7 +80,17 @@ impl Statement<'_> {
 
     /// The `complete_and_payout` call carrying this statement.
     pub fn complete_and_payout_call(&self, lease_id: u64, signature: &[u8; 64]) -> Vec<u8> {
-        let mut call = vec![ESCROW_PALLET_INDEX, COMPLETE_AND_PAYOUT_CALL_INDEX];
+        self.settlement_call(COMPLETE_AND_PAYOUT_CALL_INDEX, lease_id, signature)
+    }
+
+    /// The `stream_settle` call carrying this statement.
+    pub fn stream_settle_call(&self, lease_id: u64, signature: &[u8; 64]) -> Vec<u8> {
+        self.settlement_call(STREAM_SETTLE_CALL_INDEX, lease_id, signature)
+    }
+
+    /// Both settlement calls take the lease id and the statement.
+    fn settlement_call(&self, call_index: u8, lease_id: u64, signature: &[u8; 64]) -> Vec<u8> {
+        let mut call = vec![ESCROW_PALLET_INDEX, call_index];
         call.extend_from_slice(&lease_id.to_le_bytes());
         call.extend_from_slice(&codec::compact_encode(self.workload_id.len() as u64));
         call.extend_from_slice(self.workload_id.as_bytes());
