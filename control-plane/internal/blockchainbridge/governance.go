@@ -400,10 +400,11 @@ func (v finalizedView) providerStatus(ctx context.Context, provider [32]byte) (b
 	if err != nil || !found {
 		return 0, false, err
 	}
-	if len(value) != 65 || !equal32(value[:32], provider[:]) || !equal32(value[32:64], provider[:]) {
-		return 0, false, errors.New("provider registry returned an invalid identity record")
+	status, err := decodeProviderRecord(provider, value)
+	if err != nil {
+		return 0, false, err
 	}
-	return value[64], true, nil
+	return status, true, nil
 }
 
 func (v finalizedView) proposal(ctx context.Context, id uint32) (GovernanceProposal, bool, error) {

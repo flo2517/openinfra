@@ -1257,10 +1257,11 @@ func (r *Registrar) finalizedProvider(ctx context.Context, provider [32]byte) (b
 	if !found {
 		return 0, false, headBytes, number, nil
 	}
-	if len(value) != 65 || !equal32(value[:32], provider[:]) || !equal32(value[32:64], provider[:]) {
-		return 0, false, nil, 0, errors.New("provider registry returned an invalid identity record")
+	status, err := decodeProviderRecord(provider, value)
+	if err != nil {
+		return 0, false, nil, 0, err
 	}
-	return value[64], true, headBytes, number, nil
+	return status, true, headBytes, number, nil
 }
 
 func providerStorageKey(provider [32]byte) string {
