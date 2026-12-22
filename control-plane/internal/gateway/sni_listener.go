@@ -15,6 +15,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -30,7 +31,8 @@ type SNIConfig struct {
 	// HelloTimeout bounds the ClientHello read. Zero means five seconds.
 	HelloTimeout time.Duration
 	// MaxHellos bounds connections that have not finished their hello, in total
-	// and per source (SN2). Zero means 128 and 8.
+	// and per source (SN2, SN5). Zero means 128 and 4: sixteen sources can hold at
+	// most 64 of the 128 slots, so they cannot keep every hello slot busy.
 	MaxHellos, MaxHellosPerSource int
 	// MaxConns bounds live connections in total and per source. Zero means 256 and 16.
 	MaxConns, MaxConnsPerSource int
@@ -38,6 +40,13 @@ type SNIConfig struct {
 
 // Lifetime, idle and dial policy come from each route's Gateway configuration, so
 // a route keeps one set of limits whether it is reached by name or not.
+
+var (
+	// ErrGatewayNotBuilt is returned for a route whose gateway did not come from New (SN6).
+	ErrGatewayNotBuilt = errors.New("the route's gateway must be built by New")
+	// ErrListenerStopped is returned by a second Serve on a listener that has stopped.
+	ErrListenerStopped = errors.New("the SNI listener has stopped and cannot serve again")
+)
 
 // defaultSNIMaxLifetime caps a connection until its route is known. It matches
 // the gateway default.
@@ -80,7 +89,7 @@ func NewSNIListener(cfg SNIConfig) (*SNIListener, error) {
 		cfg.MaxHellos = 128
 	}
 	if cfg.MaxHellosPerSource == 0 {
-		cfg.MaxHellosPerSource = 8
+		cfg.MaxHellosPerSource = 4
 	}
 	if cfg.MaxConns == 0 {
 		cfg.MaxConns = 256
@@ -104,10 +113,15 @@ func NewSNIListener(cfg SNIConfig) (*SNIListener, error) {
 }
 
 // SetRoute sends connections for an exact name to gw. The name must be a plain
-// lower-case DNS name. Setting an existing name changes its replicas without
-// closing its live connections.
+// lower-case DNS name, and gw must come from New, which sets its limits (SN6).
+// Setting an existing name changes its replicas without closing its live
+// connections. Routing by name also tells a routed name from an unrouted one by
+// the answer: a routed name gets a reply, an unrouted one a close (SN7).
 func (l *SNIListener) SetRoute(name string, gw *Gateway) error {
-	if gw == nil || !plainHostName([]byte(name)) {
+	if gw == nil || !gw.fromNew {
+		return ErrGatewayNotBuilt
+	}
+	if !plainHostName([]byte(name)) {
 		return ErrHostNameRefused
 	}
 	l.mu.Lock()
@@ -169,6 +183,12 @@ func (l *SNIListener) Addr() net.Addr {
 func (l *SNIListener) Serve(ctx context.Context) error {
 	if !l.cfg.Enabled {
 		return ErrDisabled
+	}
+	l.mu.Lock()
+	stopped := l.stopped
+	l.mu.Unlock()
+	if stopped {
+		return ErrListenerStopped
 	}
 	ln, err := net.Listen("tcp", l.cfg.ListenAddr)
 	if err != nil {
