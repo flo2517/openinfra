@@ -107,6 +107,9 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "escrow" {
 		return runEscrow(args[1:], os.Stdin, os.Stdout, os.Stderr)
 	}
+	if len(args) > 0 && args[0] == "functions" {
+		return runFunctions(args[1:], os.Stdout)
+	}
 	if len(args) == 0 || args[0] != "submit" {
 		fmt.Fprintln(os.Stderr, `usage: tenantctl submit --wallet <seed-file> --chain <json-rpc> --mailboxes <url[,url]> --image <ref> --cpu-millicores <n> --ram-mb <n> --storage-gb <n> --duration-blocks <n> [flags]`)
 		fmt.Fprintln(os.Stderr, "   or: tenantctl account --wallet <seed-file>   (prints the tenant's chain account -- fund it first: deployments/scripts/fund-dev-providers.sh)")

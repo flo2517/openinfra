@@ -4,6 +4,7 @@ mod float;
 mod mtls;
 mod pki;
 mod storage;
+mod tenant_listener;
 
 use agent_api::{
     openinfra::{controlplane::v1 as controlplanev1, shared::v1 as sharedv1},
@@ -783,6 +784,10 @@ async fn handle_start(dev: bool) -> Result<()> {
     } else {
         None
     };
+    // ADR-061 Stage 1: one invocation service per process, empty unless functions are enabled.
+    let function_service = Arc::new(agent_core::invocation_service::InvocationService::new(
+        Vec::new(),
+    ));
     let executor: Arc<dyn Executor> = Arc::new(agent_executor::RoutingExecutor::new(
         docker_executor,
         vm_executor.map(|vm| vm as Arc<dyn Executor>),
@@ -823,12 +828,36 @@ async fn handle_start(dev: bool) -> Result<()> {
             }
             let delivery = match encryption_keypair {
                 Some((private, _public)) => {
-                    let handler = Arc::new(agent_api::specdelivery::SpecDeliveryHandler::new(
+                    // ADR-061 Stage 1 / ADR-045 Amendment 5: one invocation service for the whole
+                    // process. A verified function spec registers into it; the tenant listener serves it.
+                    let mut handler = agent_api::specdelivery::SpecDeliveryHandler::new(
                         Arc::clone(&executor),
                         confirmation_submitter.clone(),
                         Arc::clone(verifier),
                         Arc::clone(&local_state),
-                    ));
+                    );
+                    if config.functions.enabled {
+                        let docker = agent_executor::function_target::connect().map_err(|e| {
+                            anyhow::anyhow!("connect to Docker for the functions: {e}")
+                        })?;
+                        handler = handler.with_functions(Arc::new(
+                            agent_executor::function_target::DockerFunctionRegistry::new(
+                                docker,
+                                Arc::clone(&function_service),
+                            ),
+                        ));
+                        if config.functions.max_delivered > 0
+                            && config.functions.max_delivered_memory_mb > 0
+                        {
+                            handler = handler.with_delivered_caps(
+                                agent_api::specdelivery::DeliveredCaps {
+                                    max_count: config.functions.max_delivered,
+                                    max_memory_mb: config.functions.max_delivered_memory_mb,
+                                },
+                            );
+                        }
+                    }
+                    let handler = Arc::new(handler);
                     Some(Arc::new(
                         agent_chain::delivery::SpecDelivery::with_options(
                             Arc::clone(verifier),
@@ -900,6 +929,11 @@ async fn handle_start(dev: bool) -> Result<()> {
     }
 
     let addr: SocketAddr = config.agent.listen_address.parse()?;
+    let functions_settings = config.functions.clone();
+    let tenant_listener_settings = config.tenant_listener.clone();
+    let tenant_seed = identity_manager.ed25519_seed();
+    // The function sweep reads finalized lease state through the same verifier.
+    let function_sweep_chain = chain_verifier.clone();
     let server = AgentGrpcServer {
         config,
         event_bus,
@@ -956,17 +990,142 @@ async fn handle_start(dev: bool) -> Result<()> {
         info!(%addr, portal_keys = portals.len(), "gRPC server listening with mandatory mTLS (pinned Portal keys and active Network Validator keys)");
         // One gate around the whole router: every registered service sits behind
         // it, and a method reaches a handler only if a policy table lists it.
-        // ADR-067: one caller gate around the whole router. Tenant RPCs are
-        // listed in TENANT_RPCS; with tenant_callers off, none is listed.
+        // ADR-061 Stage 1: reserved-lease functions. Off by default. They are
+        // served only here, behind the tenant gate, never on the plaintext listener.
+        // ADR-061 Stage 1 and ADR-067 Amendment 2: reserved-lease functions are
+        // served only on the tenant listener, which is off by default. The
+        // Portal listener keeps its own surface and mounts no function RPC.
+        let invocation_core = if functions_settings.enabled {
+            agent_core::validate_functions(&functions_settings).map_err(anyhow::Error::msg)?;
+            if tenant_gate.is_none() {
+                anyhow::bail!(
+                    "functions.enabled needs tenant_callers.enabled: invocations arrive through the tenant gate"
+                );
+            }
+            let docker = agent_executor::function_target::connect()
+                .map_err(|e| anyhow::anyhow!("connect to Docker for the functions: {e}"))?;
+            let mut reserved = Vec::new();
+            for f in &functions_settings.reserved {
+                let target = agent_executor::function_target::DockerFunctionTarget::new(
+                    docker.clone(),
+                    f.image.clone(),
+                    f.memory_mb,
+                );
+                reserved.push(
+                    agent_core::invocation_service::ReservedFunction::new(
+                        f.lease_id,
+                        f.memory_mb,
+                        Arc::new(target),
+                    )
+                    .map_err(anyhow::Error::msg)?,
+                );
+            }
+            for function in reserved {
+                function_service.register(function);
+            }
+            // ADR-045 Amendment 5 / ADR-061: a function is removed when its lease
+            // ends. The cadence matches the lease-expiry sweep (15 s).
+            // Restart recovery: re-register every stored function. A lease that ended
+            // while the Agent was down is removed by the first expiry pass below.
+            {
+                use agent_core::invocation_service::FunctionRegistry as _;
+                let registry = agent_executor::function_target::DockerFunctionRegistry::new(
+                    docker.clone(),
+                    Arc::clone(&function_service),
+                );
+                for stored in local_state.functions()? {
+                    let declaration = agent_core::invocation_service::FunctionDeclaration {
+                        image_digest: stored.image_digest.clone(),
+                        memory_mb: stored.memory_mb,
+                        max_duration_ms: stored.max_duration_ms,
+                    };
+                    registry
+                        .register(stored.lease_id, &declaration, stored.lease_end_unix)
+                        .map_err(anyhow::Error::msg)?;
+                }
+            }
+            let expiry = Arc::clone(&function_service);
+            let expiry_state = Arc::clone(&local_state);
+            let sweep_chain = function_sweep_chain.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                    let now = agent_api::specdelivery::now_unix();
+                    // Finalized lease state first: a lease that ended for any reason is removed
+                    // at once, and a live one marks its function live. Without a verifier (push
+                    // mode) nothing marks a function live, so its calls are refused.
+                    let swept = match sweep_chain.as_ref() {
+                        Some(chain) => agent_api::functionsweep::sweep_once(
+                            &expiry,
+                            &expiry_state,
+                            chain.as_ref(),
+                            now,
+                        )
+                        .await
+                        .map_err(anyhow::Error::msg),
+                        None => Ok(Default::default()),
+                    };
+                    match swept {
+                        Ok(report) if !report.removed.is_empty() => {
+                            info!(?report.removed, "function leases ended on chain: functions removed");
+                        }
+                        Ok(_) => {}
+                        Err(error) => error!(%error, "function lease sweep failed"),
+                    }
+                    // The lease end the spec carried is a backstop for a lease the chain can no
+                    // longer be read for.
+                    for lease_id in expiry.expire(now) {
+                        if let Err(error) = expiry_state.remove_function(lease_id) {
+                            error!(lease_id, %error, "removing an ended function from the store failed");
+                        }
+                        info!(lease_id, "function removed at its lease end");
+                    }
+                }
+            });
+            info!("reserved-lease functions are enabled (ADR-061 Stage 1)");
+            Some(Arc::clone(&function_service))
+        } else {
+            None
+        };
+        let tenant_gate = tenant_gate.map(Arc::new);
         let mut layer = authz::GateLayer::new(portals, validator_allowlist);
-        if let Some(gate) = tenant_gate {
-            layer = layer.with_shared_tenant_gate(Arc::new(gate));
+        if let Some(gate) = &tenant_gate {
+            layer = layer.with_shared_tenant_gate(gate.clone());
         }
-        tonic::transport::Server::builder()
+        let router = tonic::transport::Server::builder()
             .layer(layer)
-            .add_service(service)
-            .serve_with_incoming(incoming)
-            .await?;
+            .add_service(service);
+        if tenant_listener_settings.enabled {
+            agent_core::validate_tenant_listener(&tenant_listener_settings)
+                .map_err(anyhow::Error::msg)?;
+            let (Some(core), Some(gate)) = (invocation_core, tenant_gate) else {
+                anyhow::bail!(
+                    "tenant_listener.enabled needs functions.enabled and tenant_callers.enabled"
+                );
+            };
+            let (certificate, key) = tenant_listener::tenant_certificate(
+                &tenant_seed,
+                std::time::SystemTime::now(),
+                tenant_listener_settings.certificate_days,
+            )?;
+            let tenant_layer = authz::GateLayer::new(
+                agent_core::PortalKeys::default(),
+                mtls::ValidatorAllowlist::default(),
+            )
+            .with_shared_tenant_gate(gate);
+            let settings = tenant_listener_settings.clone();
+            let functions = agent_api::functions::FunctionGrpc::new(core);
+            info!(address = %settings.address, "tenant listener enabled (ADR-067 Amendment 2)");
+            tokio::spawn(async move {
+                if let Err(error) =
+                    tenant_listener::serve(&settings, &certificate, &key, tenant_layer, functions)
+                        .await
+                {
+                    tracing::error!(?error, "tenant listener stopped");
+                }
+            });
+        }
+        router.serve_with_incoming(incoming).await?;
     }
     Ok(())
 }

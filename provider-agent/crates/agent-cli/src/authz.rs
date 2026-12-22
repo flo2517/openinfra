@@ -7,12 +7,12 @@
 //! added later is Portal-only until it is listed here.
 
 use crate::mtls::{extract_ed25519_raw_public_key, ValidatorAllowlist};
-use agent_core::callerauth::VerifiedTenant;
 use agent_core::callerauth::TENANT_MAX_BODY_BYTES;
 use agent_core::callerauth::{
     authorize_tenant, source_key, validate_rpc_policy, Authorizer, CallerAuthError, CallerRequest,
     CallerVerifier, FailureLimiter, FinalizedLeases, PolicyError, SourceKey, NONCE_LEN,
 };
+use agent_core::invocation_service::VerifiedTenant;
 use agent_core::{AgentConfig, ChainMode, PortalKeys};
 use anyhow::{Context as _, Result};
 #[cfg(test)]
@@ -209,7 +209,7 @@ impl TenantGate {
 /// authenticates tenant callers only; Control Plane authentication is
 /// unchanged. Its handler reads the verified account from the request
 /// extensions, never from the body (C7).
-pub const TENANT_RPCS: &[&str] = &[];
+pub const TENANT_RPCS: &[&str] = &["/openinfra.functions.v1.FunctionService/Invoke"];
 
 /// Builds the tenant gate from the chain (ADR-067). The genesis hash and the
 /// finalized lease reads come from the same chain source as the rest of the

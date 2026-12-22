@@ -1,4 +1,5 @@
 mod bandwidth;
+pub mod function_target;
 pub mod gpu_assignment;
 pub mod observation_logs;
 mod rate_limit;
@@ -5217,6 +5218,7 @@ mod routing_tests {
             workload_definition: Vec::new(),
             scheduling_block_hash: Vec::new(),
             secrets: Vec::new(),
+            function: None,
         }
     }
 
@@ -5248,6 +5250,7 @@ mod routing_tests {
             workload_definition: Vec::new(),
             scheduling_block_hash: Vec::new(),
             secrets: Vec::new(),
+            function: None,
         }
     }
 

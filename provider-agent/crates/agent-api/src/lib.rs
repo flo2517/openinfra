@@ -19,6 +19,11 @@ pub mod openinfra {
             tonic::include_proto!("openinfra.agent.v1");
         }
     }
+    pub mod functions {
+        pub mod v1 {
+            tonic::include_proto!("openinfra.functions.v1");
+        }
+    }
     pub mod controlplane {
         pub mod v1 {
             tonic::include_proto!("openinfra.controlplane.v1");
@@ -26,6 +31,8 @@ pub mod openinfra {
     }
 }
 
+pub mod functions;
+pub mod functionsweep;
 pub mod secrets;
 pub mod specdelivery;
 
