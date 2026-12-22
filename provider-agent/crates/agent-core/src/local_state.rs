@@ -35,6 +35,7 @@ const LEGACY_BOND_SATISFIED_KEY: &[u8] = b"bond_satisfied_observed";
 const WORKLOAD_TREE: &str = "workloads-v1";
 const EVENT_HEAD_TREE: &str = "event_heads";
 const PENDING_ATTESTATION_TREE: &str = "pending_attestations";
+const EVENT_OUTBOX_TREE: &str = "event_outbox";
 const METERING_TREE: &str = "metering-cursors-v1";
 const FUNCTION_TREE: &str = "functions-v1";
 /// ADR-051 §4: per-lease rotation binding (TSI public key and secret names),
@@ -359,6 +360,7 @@ pub struct LocalState {
     functions: sled::Tree,
     rotations: sled::Tree,
     event_heads: sled::Tree,
+    event_outbox: sled::Tree,
     pending_attestations: sled::Tree,
     workload_lock: Mutex<()>,
 }
@@ -371,6 +373,7 @@ impl LocalState {
         let functions = database.open_tree(FUNCTION_TREE)?;
         let rotations = database.open_tree(ROTATION_TREE)?;
         let event_heads = database.open_tree(EVENT_HEAD_TREE)?;
+        let event_outbox = database.open_tree(EVENT_OUTBOX_TREE)?;
         let pending_attestations = database.open_tree(PENDING_ATTESTATION_TREE)?;
         Ok(Self {
             database,
@@ -379,6 +382,7 @@ impl LocalState {
             functions,
             rotations,
             event_heads,
+            event_outbox,
             pending_attestations,
             workload_lock: Mutex::new(()),
         })
@@ -405,6 +409,65 @@ impl LocalState {
         let mut event_id = [0u8; 32];
         event_id.copy_from_slice(&value[8..]);
         Ok(Some((u64::from_be_bytes(sequence), event_id)))
+    }
+
+    /// Stores the one signed entry of a subject that the Control Plane has
+    /// not acknowledged yet, with the bytes that were signed. The Agent signs
+    /// no further entry for the subject until this is cleared, and every
+    /// resend sends these same bytes. Durable when it returns.
+    pub fn put_event_outbox(
+        &self,
+        subject_type: &str,
+        subject_id: &[u8],
+        record: &[u8],
+    ) -> Result<(), LocalStateError> {
+        self.event_outbox
+            .insert(event_head_key(subject_type, subject_id), record)?;
+        self.database.flush()?;
+        Ok(())
+    }
+
+    /// The unacknowledged signed entry of a subject, if there is one.
+    pub fn event_outbox(
+        &self,
+        subject_type: &str,
+        subject_id: &[u8],
+    ) -> Result<Option<Vec<u8>>, LocalStateError> {
+        Ok(self
+            .event_outbox
+            .get(event_head_key(subject_type, subject_id))?
+            .map(|value| value.to_vec()))
+    }
+
+    /// Clears the unacknowledged entry of a subject. Durable when it returns.
+    pub fn clear_event_outbox(
+        &self,
+        subject_type: &str,
+        subject_id: &[u8],
+    ) -> Result<(), LocalStateError> {
+        self.event_outbox
+            .remove(event_head_key(subject_type, subject_id))?;
+        self.database.flush()?;
+        Ok(())
+    }
+
+    /// Sets the head to an entry the Control Plane holds and that the Agent
+    /// has verified as its own signature. Used only when local state is
+    /// missing or behind after a restore; the caller has checked the proof.
+    pub fn adopt_event_head(
+        &self,
+        subject_type: &str,
+        subject_id: &[u8],
+        sequence: u64,
+        event_id: [u8; 32],
+    ) -> Result<(), LocalStateError> {
+        let mut value = Vec::with_capacity(8 + 32);
+        value.extend_from_slice(&sequence.to_be_bytes());
+        value.extend_from_slice(&event_id);
+        self.event_heads
+            .insert(event_head_key(subject_type, subject_id), value)?;
+        self.database.flush()?;
+        Ok(())
     }
 
     /// Persists one attestation request before it is queued, so a crash

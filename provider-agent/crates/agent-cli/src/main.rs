@@ -1218,6 +1218,11 @@ async fn handle_start(dev: bool) -> Result<()> {
                 }),
                 local_state.clone(),
                 Arc::new(agent_api::providerevents::ChainLeaseAnchors::new(verifier)),
+                Arc::new(event_emit::ControlPlaneHeadSource {
+                    config: config.clone(),
+                    dev,
+                    state: Arc::clone(&local_state),
+                }),
             ),
         )),
         _ => None,
@@ -2851,7 +2856,10 @@ async fn main() -> Result<()> {
 }
 
 /// OPENINFRA_AGENT_ATTESTATION_ENABLED=true turns on the provider-signed
-/// deploy and stop entries (ADR-076). Anything else leaves them off.
+/// deploy and stop entries (ADR-039 Amendment 1, ADR-076). Anything else
+/// leaves them off. This stays off until the Control Plane serves
+/// GetProviderSubjectHead (PR #677): the Agent reads that head at start and
+/// before its first signature for a workload, so it must be in place first.
 fn provider_events_enabled() -> bool {
     provider_events_flag(
         std::env::var("OPENINFRA_AGENT_ATTESTATION_ENABLED")

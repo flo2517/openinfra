@@ -1729,12 +1729,23 @@ mod tests {
         let local_state = Arc::new(
             agent_core::local_state::LocalState::open(state_dir.path()).expect("open state"),
         );
+        struct NoStoredHead;
+        #[async_trait::async_trait]
+        impl crate::providerevents::ProviderHeadSource for NoStoredHead {
+            async fn stored_head(
+                &self,
+                _subject_id: &[u8],
+            ) -> anyhow::Result<Option<crate::openinfra::shared::v1::EventEnvelope>> {
+                Ok(None)
+            }
+        }
         let emitter = Arc::new(crate::providerevents::ProviderEventEmitter::new(
             identity.clone(),
             "provider-a".to_string(),
             events,
             local_state.clone(),
             anchors,
+            Arc::new(NoStoredHead),
         ));
         let server = AgentGrpcServer {
             config: AgentConfig::default(),
