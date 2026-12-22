@@ -89,10 +89,8 @@ pub fn observe(
     let ram_floor = byte_ms_total / BYTE_MS_PER_MB_SECOND;
 
     let usage = PeriodUsage {
-        cpu_core_seconds: u64::try_from(cpu_floor.saturating_sub(prev.cpu_floor_billed))
-            .unwrap_or(u64::MAX),
-        ram_mb_seconds: u64::try_from(ram_floor.saturating_sub(prev.ram_floor_billed))
-            .unwrap_or(u64::MAX),
+        cpu_core_seconds: interval_units("cpu", cpu_floor, prev.cpu_floor_billed),
+        ram_mb_seconds: interval_units("ram", ram_floor, prev.ram_floor_billed),
     };
 
     (
@@ -106,6 +104,19 @@ pub fn observe(
         },
         usage,
     )
+}
+
+/// The units billed for one interval: the growth of the cumulative floor. If the growth
+/// does not fit in a u64, bill 0 for the interval and log it. Never bill upward on overflow.
+fn interval_units(kind: &str, floor: u128, billed: u128) -> u64 {
+    let delta = floor.saturating_sub(billed);
+    match u64::try_from(delta) {
+        Ok(units) => units,
+        Err(_) => {
+            tracing::warn!(kind, "usage interval does not fit in u64; billing 0 for it");
+            0
+        }
+    }
 }
 
 #[cfg(test)]
@@ -177,5 +188,19 @@ mod tests {
         // The sample at t=10 never happened; t=20 carries the full 3 core-seconds.
         let (_, usage) = observe(Some(m1), 20, 3 * SECOND_NS, Some(0));
         assert_eq!(usage.cpu_core_seconds, 3);
+    }
+
+    #[test]
+    fn an_interval_that_does_not_fit_bills_zero_not_the_maximum() {
+        let too_big = u128::from(u64::MAX) + 1;
+        assert_eq!(interval_units("cpu", too_big, 0), 0);
+        assert_eq!(interval_units("ram", too_big + 7, 7), 0);
+    }
+
+    #[test]
+    fn an_interval_that_fits_bills_its_growth() {
+        assert_eq!(interval_units("cpu", 10, 4), 6);
+        assert_eq!(interval_units("cpu", 4, 10), 0);
+        assert_eq!(interval_units("ram", u128::from(u64::MAX), 0), u64::MAX);
     }
 }
