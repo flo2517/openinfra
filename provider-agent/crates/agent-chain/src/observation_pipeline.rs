@@ -878,17 +878,25 @@ mod tests {
             &slots(),
         )
         .unwrap();
-        for sequence in 0..40 {
-            running.sender.offer(record(sequence));
-            thread::sleep(Duration::from_millis(3));
-        }
-        // Wait until the freeze is observed, then until the retry clock clears it, and only
-        // then send records that reach the writer. Records dropped while frozen are declared
-        // with the next accepted record.
+        // The first record is sealed alone; its answer is lost, so the stream freezes. Wait for
+        // that observed event before the busy phase, so the freeze is certain to be in place.
+        running.sender.offer(record(0));
         let deadline = Instant::now() + Duration::from_secs(5);
         while running.sender.health().refusals == 0 && Instant::now() < deadline {
             thread::sleep(FLUSH);
         }
+        assert!(
+            running.sender.health().refusals > 0,
+            "the lost answer was observed as a refusal"
+        );
+        // Busy phase while frozen: records keep arriving 3 ms apart. Records dropped while
+        // frozen are declared by the next accepted record.
+        for sequence in 1..40 {
+            running.sender.offer(record(sequence));
+            thread::sleep(Duration::from_millis(3));
+        }
+        // Wait for the observed thaw, then send records that reach the writer.
+        let deadline = Instant::now() + Duration::from_secs(5);
         while running.sender.health().frozen && Instant::now() < deadline {
             thread::sleep(FLUSH);
         }
@@ -900,7 +908,6 @@ mod tests {
             running.sender.offer(record(sequence));
             thread::sleep(Duration::from_millis(3));
         }
-        thread::sleep(Duration::from_millis(100));
         running.finish();
 
         let names = store.inner.names();
@@ -1060,7 +1067,15 @@ mod tests {
 
         // The store takes writes again. Nothing later arrives, so nothing is declared.
         store.open.store(true, Ordering::SeqCst);
-        thread::sleep(Duration::from_millis(100));
+        // Wait for the observed thaw, not a fixed time.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while running.sender.health().frozen && Instant::now() < deadline {
+            thread::sleep(FLUSH);
+        }
+        assert!(
+            !running.sender.health().frozen,
+            "the store took writes again and the stream thawed"
+        );
         running.finish();
         assert_eq!(
             store.inner.names().len(),

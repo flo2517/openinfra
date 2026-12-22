@@ -4,7 +4,7 @@
 // Mirrors control-plane/pkg/tenantclient SigningPayload and BuildSignedExtrinsic.
 
 import { blake2b256 } from "./blake2b.js";
-import { concat, u32le } from "./bytes.js";
+import { checkedBigInt, concat, u32le } from "./bytes.js";
 import { compact } from "./scale.js";
 
 /** The extrinsic format version the runtime accepts (client.go RuntimeExtrinsicVersion). */
@@ -25,6 +25,7 @@ export interface EraAnchor {
 
 /** The two-byte mortal era (period 64), with the phase of the anchor. */
 export function encodeMortalEra(anchorNumber: bigint): Uint8Array {
+  checkedBigInt("anchor block number", anchorNumber, 0n, (1n << 32n) - 1n);
   const phase = anchorNumber % MORTAL_ERA_PERIOD;
   // trailing_zeros(64) - 1 = 5, clamped to [1, 15] as the Go encoder does.
   const low = 5n;
@@ -51,8 +52,8 @@ export function signingPayload(
   const payload = concat(
     call,
     mortalExtra(nonce, anchor),
-    u32le(version.specVersion),
-    u32le(version.transactionVersion),
+    u32le("specVersion", version.specVersion),
+    u32le("transactionVersion", version.transactionVersion),
     genesis,
     anchor.hash,
   );

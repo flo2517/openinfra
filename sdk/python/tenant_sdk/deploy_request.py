@@ -12,6 +12,8 @@ import math
 import struct
 from dataclasses import dataclass, field
 
+from .bounds import checked_int
+
 RUNTIME_UNSPECIFIED = 0
 RUNTIME_CONTAINER = 1
 RUNTIME_VM = 2
@@ -20,6 +22,8 @@ _WIRE_VARINT = 0
 _WIRE_FIXED32 = 5
 _WIRE_LEN = 2
 _U64 = (1 << 64) - 1
+_I32_MIN, _I32_MAX = -(1 << 31), (1 << 31) - 1
+_I64_MIN, _I64_MAX = -(1 << 63), (1 << 63) - 1
 
 
 @dataclass(frozen=True)
@@ -82,10 +86,12 @@ def _float_field(number: int, value: float) -> bytes:
 
 
 def _resource_limits(p: SpecPayloadInputs) -> bytes:
+    # Refused before encoding: a value past its wire width would be masked or
+    # wrapped into a different limit.
     return (
         _float_field(1, p.cpu_cores)
-        + _varint_field(2, p.memory_mb)
-        + _varint_field(3, p.egress_mbps)
+        + _varint_field(2, checked_int("memory_mb", p.memory_mb, _I64_MIN, _I64_MAX))
+        + _varint_field(3, checked_int("egress_mbps", p.egress_mbps, _I32_MIN, _I32_MAX))
     )
 
 
@@ -100,7 +106,7 @@ def encode_spec_payload(p: SpecPayloadInputs) -> bytes:
     out += _string_field(3, p.image)
     # limits is a message field: present even when every value is a default.
     out += _length_delimited(4, _resource_limits(p))
-    out += _varint_field(6, p.runtime)
+    out += _varint_field(6, checked_int("runtime", p.runtime, _I32_MIN, _I32_MAX))
     for secret in p.secrets:
         out += _length_delimited(12, _secret_file(secret))
     return bytes(out)

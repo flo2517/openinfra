@@ -24,6 +24,9 @@ The obligations, stated so that implementations don't rediscover them:
 - Modifying smoldot itself, or adding another GPL dependency anywhere, needs a new owner decision.
   This acceptance does not extend to them.
 
+**Amendment 6 (Accepted, 2026-12-22)** reads the "stopped" and "failed" acknowledgement criterion as what exists
+and names the failure-after-confirmation gap as open (see "Amendment 6" below).
+
 **Amendment 2 (Accepted, 2026-12-19)** sets the rollout end state, `pull` as the default, behind exit criteria
 (see "Amendment 2" below). The repository owner accepted it explicitly, in-session on 2026-12-19: *« Oui »*, to the
 question whether Agents run in `pull` by default.
@@ -550,3 +553,54 @@ The Agent reads no other gateway state and writes nothing to the chain. If the r
 - `warn` below the minimum: readiness passes and a warning is logged.
 - `refuse` below the minimum: readiness fails with `ECLIPSE_RISK`, and a pushed `DeployRequest` is refused by name.
 - `refuse` with a running workload: the workload is untouched and a signed stop still completes.
+
+## Amendment 6 — what the "stopped" and "failed" acknowledgements require (Accepted, 2026-12-22)
+
+Decided by the coordinator under Florian's delegation of technical acceptances (his « Oui » of 2026-12-21; technical scope only, the money rules stay with Florian and stay open below).
+
+### The gap
+
+Issue #228's acceptance criteria say the Agent "signs its own acknowledgements on-chain (deployment
+confirmed, stopped, failed)". §2 lists only `confirm_deployed_by_provider` and, for Phase B, "a
+provider-signed failure report on an unconfirmed lease", whose shape it left to the implementation
+(open question 4). Nobody owned the "stopped" and "failed" acknowledgements, and the criterion has
+been read as a promise of two new calls. This amendment says what it requires.
+
+### The rule
+
+1. **Confirmed** is `confirm_deployed_by_provider`. `RUNNING` is recorded only after the finalized
+   confirmation. Unchanged.
+2. **Failed before confirmation** is `abandon_unstarted_lease`, which is permissionless. The Agent
+   submits it itself after `DeploymentTimeout` (§4, `abandon.rs`). This is §2's "failure report", in
+   the shape question 4 allowed. No new call.
+3. **Stopped** has no provider-signed call. An `Active` lease ends by the tenant's
+   `request_completion`, by `expire_lease` (anyone, after the term) or by `dispute_lease`. The Agent
+   reads the finalized lease and stops the container when it is terminal or disputed (the pull
+   watcher's sweep, #438). A signed "stopped" would decide nothing the lease state does not already
+   say.
+4. **No new extrinsic, no new storage read.** The Agent's write set stays that of §2 and
+   Amendment 1.
+
+### What is not solved
+
+**A workload that fails after its confirmation is still a gap.** If the container dies or is lost
+while the lease is `Active`, the chain is not told. The lease stays `Active` until the tenant
+completes or disputes it, or the term ends, and the provider's committed capacity stays held until
+then. The Agent can stop charging for usage it did not measure, but it cannot end the lease.
+
+A provider-signed "failed" call would give the provider a way to end a lease early. Whether it may,
+what the tenant pays up to that point, what the provider's bond and reputation lose, and who may
+close the escrow depend on the money rules that have not been decided (issue #152 and the escrow
+closing notes). This amendment does not add that call and does not close the gap; it is tracked with
+#152 and must be designed together with the answer on those rules.
+
+### Effect on #228
+
+The criterion is met by items 1 to 3 above. The gap in "What is not solved" is not part of #228 and
+is not a reason to keep it open once the remaining exit criteria of Amendment 2 and the eclipse rule
+are met.
+
+### Tests required (additions)
+
+None new. The rows already cover the three cases: suite 60 (confirm, restart), suite 70 (K5, the
+Agent removes the container of a lease the tenant completed) and the `abandon` tests in `pull.rs`.
