@@ -29,6 +29,11 @@ jobs:
   e2e:
     name: E2E suites on one stack
     runs-on: ubuntu-24.04
+    env:
+      # Build argument of the node image (blockchain/Dockerfile). It is part of
+      # the node cache key so two builds with different features never share
+      # a node cache. Empty on main, where the Dockerfile takes no feature flag.
+      NODE_FEATURES: ""
     timeout-minutes: 240
     steps:
       - name: Check out repository
@@ -73,15 +78,26 @@ jobs:
             control-plane/go.sum
             protocol/generated/go/go.sum
 
-      - name: Restore the BuildKit build cache
+      - name: Restore the node image cache (exact key)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/buildx-node-cache
+          # Exact key, no restore-keys: the node is compiled from blockchain/
+          # and its build arguments only. A hit means the node image is the
+          # same build; a Go or suite change never changes this key.
+          key: buildx-node-v1-${{ hashFiles('blockchain/**') }}-${{ env.NODE_FEATURES }}
+
+      - name: Restore the other images' build cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ runner.temp }}/buildx-cache
-          # Exact key only, never a partial restore: a hit means every input that
-          # goes into the images is unchanged. tests/ is not in the key, so a
-          # change to a suite never rebuilds the node. The version check still
-          # runs after dev-up, on the stack the cached images produced.
-          key: buildx-cache-v2-${{ hashFiles('blockchain/**', 'control-plane/**', 'provider-agent/**', 'protocol/**', 'deployments/**', '**/Cargo.lock', '**/go.sum') }}
+          # Partial restore is allowed here: BuildKit matches layers by content,
+          # so an older cache only saves work. The Rust target cache is a
+          # BuildKit cache mount that this workflow does not save, so no stale
+          # cargo state can come back through this cache.
+          key: buildx-cache-v2-${{ hashFiles('control-plane/**', 'provider-agent/**', 'protocol/**', 'deployments/**', '**/Cargo.lock', '**/go.sum') }}
+          restore-keys: |
+            buildx-cache-v2-
 
       - name: Disk before the build
         run: |
@@ -92,6 +108,7 @@ jobs:
         uses: ./.github/actions/dev-stack
         with:
           buildx-cache-dir: ${{ runner.temp }}/buildx-cache
+          node-cache-dir: ${{ runner.temp }}/buildx-node-cache
           onchain-scheduling: ${{ steps.plan.outputs.onchain }}
 
       - name: Check the runtime version served by the node
