@@ -349,6 +349,32 @@ func (r *PostgresRepository) ExportSubject(ctx context.Context, subjectType Subj
 	return entries, rows.Err()
 }
 
+// LatestEntry returns the stored entry with the highest sequence of one
+// subject, if the subject has any entries.
+func (r *PostgresRepository) LatestEntry(ctx context.Context, subjectType SubjectType, subjectID []byte) (Entry, bool, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT event_id, subject_id, sequence, prev_event_hash, event_type, payload, payload_hash,
+		       chain_anchor_lease_id, chain_anchor_block_hash, signer_public_key, signature, composite_signature, recorded_at
+		FROM event_log
+		WHERE subject_type=$1 AND subject_id=$2
+		ORDER BY sequence DESC
+		LIMIT 1`,
+		string(subjectType), subjectID,
+	)
+	if err != nil {
+		return Entry{}, false, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return Entry{}, false, rows.Err()
+	}
+	entry, err := scanEntry(rows, subjectType)
+	if err != nil {
+		return Entry{}, false, err
+	}
+	return entry, true, rows.Err()
+}
+
 // ExportSince pages through every subject_id of subjectType whose
 // sequence=1 event was recorded after sinceRecordedAt, for a witness
 // discovering subjects it has not seen before -- ExportSubject alone
