@@ -67,7 +67,7 @@
 #      with the delivery argument and bumped the pair; tenantctl's constants
 #      track main at merge time and #295 -- in flight toward 14/7 -- would
 #      resync them again if it merges first; see
-#      internal/tenantclient/client.go). The gate reads
+#      pkg/tenantclient/client.go). The gate reads
 #      state_getRuntimeVersion and fails with both pairs named.
 #   2. OnChainSchedulingEnabled is ON (the root flip -- ADR-038 §8; since
 #      issue #281's tool, `make dev-up` enables it -- idempotently, after
@@ -147,13 +147,13 @@ chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
 # --- prerequisite 1: the delivery runtime is deployed -----------------------
 # tenantctl encodes schedule_workload WITH the delivery argument (ADR-045
 # §4): the pair below must be the chain's, or the call decode refuses.
-tenant_spec_version="$(grep -oE 'SupportedSpecVersion\s*=\s*[0-9]+' "$repo_root/control-plane/internal/tenantclient/client.go" | grep -oE '[0-9]+')"
-tenant_tx_version="$(grep -oE 'SupportedTransactionVersion\s*=\s*[0-9]+' "$repo_root/control-plane/internal/tenantclient/client.go" | grep -oE '[0-9]+')"
+tenant_spec_version="$(grep -oE 'SupportedSpecVersion\s*=\s*[0-9]+' "$repo_root/control-plane/pkg/tenantclient/client.go" | grep -oE '[0-9]+')"
+tenant_tx_version="$(grep -oE 'SupportedTransactionVersion\s*=\s*[0-9]+' "$repo_root/control-plane/pkg/tenantclient/client.go" | grep -oE '[0-9]+')"
 chain_version_json="$(curl -s -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"state_getRuntimeVersion","params":[]}' "$chain_rpc")"
 chain_spec_version="$(grep -oE '"specVersion":[0-9]+' <<<"$chain_version_json" | grep -oE '[0-9]+')"
 chain_tx_version="$(grep -oE '"transactionVersion":[0-9]+' <<<"$chain_version_json" | grep -oE '[0-9]+')"
 if [[ "$chain_spec_version" != "$tenant_spec_version" || "$chain_tx_version" != "$tenant_tx_version" ]]; then
-  fail "the chain's runtime version (spec=$chain_spec_version tx=$chain_tx_version) is not the pair tenantctl encodes against (spec=$tenant_spec_version tx=$tenant_tx_version): the delivery runtime (#296 -- schedule_workload's delivery argument + DeliveryLocators) is not deployed to this stack -- rebuild/redeploy the node image from main, and sync tenantctl's constants in lockstep if main renumbered again (internal/tenantclient/client.go)"
+  fail "the chain's runtime version (spec=$chain_spec_version tx=$chain_tx_version) is not the pair tenantctl encodes against (spec=$tenant_spec_version tx=$tenant_tx_version): the delivery runtime (#296 -- schedule_workload's delivery argument + DeliveryLocators) is not deployed to this stack -- rebuild/redeploy the node image from main, and sync tenantctl's constants in lockstep if main renumbered again (pkg/tenantclient/client.go)"
 fi
 log "runtime version gate passed (spec=$chain_spec_version tx=$chain_tx_version -- the delivery runtime)"
 
@@ -172,7 +172,7 @@ log "runtime version gate passed (spec=$chain_spec_version tx=$chain_tx_version 
 # request: workload_id must be a UUID"), row 1 never deployed. (Named
 # follow-up, not this suite's to make: tenantctl could refuse a non-UUID
 # --workload-id at submit time instead of failing at the Agent's deploy
-# gate -- internal/tenantclient is another flow's territory.)
+# gate -- pkg/tenantclient is another flow's territory.)
 row1_workload="$(uuidgen)"
 row1_image="docker.io/library/busybox:1.36"
 tenant_out="$test_dir/tenant-row1.out"
