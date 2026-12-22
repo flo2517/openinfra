@@ -108,5 +108,18 @@ func (j *Joined) FinalizedView(ctx context.Context, commitment [32]byte) (Finali
 		kept[lease] = t
 	}
 	view.Targets = kept
+	j.declared.expire(view.Number)
 	return view, true, nil
+}
+
+// expire closes the open routes whose declaration ended at or before block, and
+// drops their endpoint and expiry. The revision floor stays: an older revision
+// can outlive a newer withdrawal, so the floor is what keeps GJ1 true (GJ4).
+// Callers hold d.mu.
+func (d *Declared) expire(block uint64) {
+	for lease, r := range d.routes {
+		if r.open && r.expiry <= block {
+			d.routes[lease] = declaredRoute{revision: r.revision}
+		}
+	}
 }

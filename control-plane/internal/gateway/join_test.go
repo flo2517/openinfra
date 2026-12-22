@@ -213,3 +213,24 @@ func TestASlowCallerDoesNotBlockTheRouteSource(t *testing.T) {
 	close(slow.release)
 	<-done
 }
+
+// GJ4: an expired opening drops its endpoint and expiry, but keeps the revision
+// floor, so an older opening that arrives later still cannot reopen the route.
+func TestAnExpiredOpeningIsDroppedButItsFloorKeepsGJ1(t *testing.T) {
+	c, _, d, _, _ := callerFixture(t, activeFacts())
+	joined := NewDeclared()
+	open, _ := joined.Decide(context.Background(), c, d, 100)
+
+	joinedView(t, joined, d.Expiry) // the view's block ends the declaration
+
+	joined.mu.Lock()
+	r := joined.routes[7]
+	joined.record(d, open) // a replay of the same revision
+	joined.mu.Unlock()
+	if r.open || r.endpoint != "" || r.expiry != 0 || r.revision != d.Revision {
+		t.Fatalf("expired entry = %+v; want closed, no endpoint, floor kept", r)
+	}
+	if got := joined.routes[7]; got.open {
+		t.Fatal("a replay of the floor revision reopened the expired route")
+	}
+}
