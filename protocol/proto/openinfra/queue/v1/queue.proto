@@ -13,6 +13,10 @@ service QueueService {
   rpc Receive(ReceiveRequest) returns (ReceiveResponse);
   rpc Ack(AckRequest) returns (AckResponse);
   rpc DeadLetters(DeadLettersRequest) returns (DeadLettersResponse);
+  // ADR-060 Amendment 5: read-only, the caller's own dead-lettered entries with their bodies.
+  rpc DeadLetterRead(DeadLetterReadRequest) returns (DeadLetterReadResponse);
+  // ADR-060 Amendment 4: read-only, signed by the producer, never the payload.
+  rpc HeldEntry(HeldEntryRequest) returns (HeldEntryResponse);
 }
 
 message AppendRequest {
@@ -58,6 +62,12 @@ message AckRequest {
   bytes queue_id = 1;
   bytes producer_key = 2;
   uint64 sequence = 3;
+  // dead_letter asks the node to move the sequence to this consumer's dead
+  // letters instead of acknowledging it (ADR-060 Amendment 5). Only the
+  // consumer's own record decides when to send it; the node checks the hash.
+  bool dead_letter = 4;
+  // entry_hash is the 32-byte entry hash the consumer delivered. Required with dead_letter.
+  bytes entry_hash = 5;
 }
 
 message AckResponse {
@@ -71,4 +81,43 @@ message DeadLettersRequest {
 
 message DeadLettersResponse {
   repeated uint64 sequences = 1;
+}
+
+message DeadLetterReadRequest {
+  bytes queue_id = 1;
+  bytes producer_key = 2;
+  // Return only dead letters after this sequence. Zero starts from the first.
+  uint64 after_sequence = 3;
+}
+
+// The caller's dead-lettered entries, in sequence order, with their bodies as
+// stored. The consumer opens them with its own keys; nothing is processed.
+// A page holds at most about 2 MiB of bodies, so it fits the gRPC message
+// limit. When more is set, ask again with after_sequence = next_after.
+message DeadLetterReadResponse {
+  repeated ReceiveResponse entries = 1;
+  bool more = 2;
+  uint64 next_after = 3;
+}
+
+// HeldEntryRequest asks one node what it holds at one sequence of one
+// producer's chain. The producer's composite signature covers the node's
+// genesis and provider, the queue, the producer, the sequence and valid_until.
+message HeldEntryRequest {
+  bytes queue_id = 1;
+  bytes producer_key = 2;          // 32-byte short id of the producer
+  uint64 sequence = 3;
+  bytes genesis = 4;               // 32 bytes: the node must be on this chain
+  bytes provider = 5;              // 32 bytes: the node's provider account
+  uint64 valid_until = 6;          // unix seconds; at most 300 seconds ahead
+  bytes composite_public_key = 7;  // must hash to producer_key
+  bytes query_signature = 8;
+}
+
+// HeldEntryResponse answers with the stored entry's digest or nothing. It
+// never carries the payload, the ciphertext or the signature.
+message HeldEntryResponse {
+  bool held = 1;
+  bytes entry_digest = 2;          // 32 bytes when held
+  uint64 finalized_height = 3;
 }

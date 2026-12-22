@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -38,7 +39,8 @@ type fakeNode struct {
 	received bytes.Buffer
 	clients  []ed25519.PublicKey
 
-	refusePuts bool
+	refusePuts    bool
+	refuseDeletes bool
 	// cutAfter ends a download as the node's time bound does, after that many
 	// leaves. Zero: never.
 	cutAfter int
@@ -211,6 +213,12 @@ func inclusionPath(leaves []Hash, index int) []Hash {
 }
 
 func (n *fakeNode) DeleteBlob(ctx context.Context, request *storagev1.DeleteBlobRequest) (*storagev1.DeleteBlobResponse, error) {
+	n.mu.Lock()
+	refuse := n.refuseDeletes
+	n.mu.Unlock()
+	if refuse {
+		return nil, status.Error(codes.Unavailable, "not now")
+	}
 	n.record(ctx, request)
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -495,6 +503,222 @@ func TestGetFetchesTheRestOfACutDownloadLeafByLeaf(t *testing.T) {
 	}
 }
 
+func TestWhatCouldNotBeDeletedIsKeptAndPruned(t *testing.T) {
+	f := newFixture(t, 3)
+	ctx := context.Background()
+	result, err := f.store.Put(ctx, "n", strings.NewReader("first"), f.addresses(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	down := f.node(result.Holders[0])
+	down.set(func() { down.refuseDeletes = true })
+	failed, err := f.store.Remove(ctx, "n")
+	if err != nil || len(failed) != 1 {
+		t.Fatalf("%v, %v", failed, err)
+	}
+	pruned, err := f.store.Prune(ctx)
+	if err != nil || pruned.Cleared != 0 || len(pruned.Failures) != 1 {
+		t.Fatalf("%+v, %v", pruned, err)
+	}
+	down.set(func() { down.refuseDeletes = false })
+	pruned, err = f.store.Prune(ctx)
+	if err != nil || pruned.Cleared != 1 || len(pruned.Failures) != 0 {
+		t.Fatalf("%+v, %v", pruned, err)
+	}
+	if held := down.count(); held != 0 {
+		t.Fatalf("%d blobs left", held)
+	}
+	// Nothing is left to ask for, and a stored object is never pruned.
+	if _, err := f.store.Put(ctx, "kept", strings.NewReader("second"), f.addresses(), false); err != nil {
+		t.Fatal(err)
+	}
+	pruned, err = f.store.Prune(ctx)
+	if err != nil || pruned.Cleared != 0 || down.count() != 1 {
+		t.Fatalf("%+v, %v", pruned, err)
+	}
+}
+
+// forge rewrites the index on disk the way someone with access to the file
+// could, without the secrets root.
+func (f *fixture) forge(t *testing.T, change func(*index)) {
+	t.Helper()
+	loaded, err := loadIndex(f.store.indexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	change(&loaded)
+	if err := loaded.save(f.store.indexPath); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// forgeAuthentic changes the index and tags it as the root's holder could.
+func (f *fixture) forgeAuthentic(t *testing.T, change func(*index)) {
+	t.Helper()
+	loaded, err := loadIndex(f.store.indexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	change(&loaded)
+	if err := f.store.save(&loaded); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAnEntryTheRootDidNotWriteIsRefused(t *testing.T) {
+	f := newFixture(t, 3)
+	ctx := context.Background()
+	for _, name := range []string{"a", "b"} {
+		if _, err := f.store.Put(ctx, name, strings.NewReader("content of "+name), f.addresses(), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	original, err := loadIndex(f.store.indexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for what, change := range map[string]func(*index){
+		"another object under the name": func(i *index) { i.Objects["a"] = i.Objects["b"] },
+		"another size":                  func(i *index) { e := i.Objects["a"]; e.Size++; i.Objects["a"] = e },
+		"another blob":                  func(i *index) { e := i.Objects["a"]; e.BlobID = i.Objects["b"].BlobID; i.Objects["a"] = e },
+		"no tag":                        func(i *index) { e := i.Objects["a"]; e.Tag = nil; i.Objects["a"] = e },
+	} {
+		// Even under a tag the root made for the whole index, the entry is
+		// refused on its own.
+		f.forgeAuthentic(t, change)
+		if _, _, err := f.get(t, "a"); !errors.Is(err, ErrIndexEntry) {
+			t.Errorf("%s: get: %v", what, err)
+		}
+		if _, err := f.store.List(); !errors.Is(err, ErrIndexEntry) {
+			t.Errorf("%s: list: %v", what, err)
+		}
+		f.forgeAuthentic(t, func(i *index) { i.Objects["a"] = original.Objects["a"] })
+	}
+}
+
+// Whatever the file says that the root did not write is refused before
+// anything is read, asked for or deleted.
+func TestAnIndexTheRootDidNotWriteIsRefused(t *testing.T) {
+	f := newFixture(t, 3)
+	ctx := context.Background()
+	for _, name := range []string{"a", "b"} {
+		if _, err := f.store.Put(ctx, name, strings.NewReader("content of "+name), f.addresses(), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	original, err := os.ReadFile(f.store.indexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := func() (blobs int) {
+		for _, node := range f.nodes {
+			blobs += node.count()
+		}
+		return blobs
+	}
+	before := held()
+	refused := func(what string) {
+		t.Helper()
+		checks := map[string]func() error{
+			"list": func() error { _, err := f.store.List(); return err },
+			"get":  func() error { _, _, err := f.get(t, "a"); return err },
+			"put": func() error {
+				_, err := f.store.Put(ctx, "c", strings.NewReader("x"), f.addresses(), false)
+				return err
+			},
+			"rm":     func() error { _, err := f.store.Remove(ctx, "a"); return err },
+			"prune":  func() error { _, err := f.store.Prune(ctx); return err },
+			"repair": func() error { _, err := f.store.Repair(ctx, "a", f.addresses()); return err },
+		}
+		for command, run := range checks {
+			if err := run(); !errors.Is(err, ErrIndex) {
+				t.Errorf("%s: %s: %v", what, command, err)
+			}
+		}
+		if held() != before {
+			t.Fatalf("%s: a node was asked to store or delete", what)
+		}
+	}
+	for what, change := range map[string]func(*index){
+		"a leftover naming another blob": func(i *index) {
+			i.setLeftover(i.Objects["b"].BlobID, i.Objects["b"].Holders)
+			delete(i.Objects, "b")
+		},
+		"a removed entry":     func(i *index) { delete(i.Objects, "b") },
+		"another holder":      func(i *index) { e := i.Objects["a"]; e.Holders = e.Holders[:1]; i.Objects["a"] = e },
+		"another write count": func(i *index) { i.Sequence++ },
+		"no tag":              func(i *index) { i.Tag = nil },
+	} {
+		f.forge(t, change)
+		refused(what)
+		if err := os.WriteFile(f.store.indexPath, original, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// An authentic index under another file name is another bucket's.
+	path := f.store.indexPath
+	f.store.indexPath = filepath.Join(f.dir, "other.json")
+	if err := os.WriteFile(f.store.indexPath, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	refused("another file name")
+	f.store.indexPath = path
+	if _, err := f.store.List(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSealAsksBeforeVouching(t *testing.T) {
+	f := newFixture(t, 3)
+	ctx := context.Background()
+	for _, name := range []string{"a", "b"} {
+		if _, err := f.store.Put(ctx, name, strings.NewReader("content of "+name), f.addresses(), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	asked := 0
+	accept := func(SealReport) bool { asked++; return true }
+	// Nothing to do on an index the root already vouches for.
+	if n, err := f.store.Seal(accept); err != nil || n != 2 || asked != 0 {
+		t.Fatal(n, err, asked)
+	}
+	f.forge(t, func(i *index) { i.Sequence++ })
+	if _, err := f.store.Seal(accept); !errors.Is(err, ErrIndex) || asked != 0 {
+		t.Fatal("a changed index was offered for sealing", err, asked)
+	}
+	// An index written before tags: no index tag, and an entry without one.
+	f.forge(t, func(i *index) {
+		i.Tag = nil
+		e := i.Objects["a"]
+		e.Tag = nil
+		i.Objects["a"] = e
+		i.setLeftover(bytes.Repeat([]byte{7}, 32), []string{"somewhere"})
+	})
+	old, err := os.ReadFile(f.store.indexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, refuse := range []func(SealReport) bool{nil, func(SealReport) bool { return false }} {
+		if _, err := f.store.Seal(refuse); !errors.Is(err, ErrNotSealed) {
+			t.Fatal(err)
+		}
+	}
+	if now, err := os.ReadFile(f.store.indexPath); err != nil || !bytes.Equal(now, old) {
+		t.Fatal("a refused seal wrote", err)
+	}
+	var seen SealReport
+	if n, err := f.store.Seal(func(report SealReport) bool { seen = report; return true }); err != nil || n != 2 {
+		t.Fatal(n, err)
+	}
+	if len(seen.Objects) != 2 || seen.Objects[0].Name != "a" || len(seen.Objects[0].Holders) != 3 ||
+		len(seen.Leftovers) != 1 || seen.Leftovers[0].Nodes[0] != "somewhere" {
+		t.Fatalf("%+v", seen)
+	}
+	if back, _, err := f.get(t, "a"); err != nil || string(back) != "content of a" {
+		t.Fatalf("%q, %v", back, err)
+	}
+}
+
 func TestAuditSeesALossAndRepairUndoesIt(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t, 4)
@@ -567,6 +791,74 @@ func TestParseNodeAddress(t *testing.T) {
 	for _, bad := range []string{"", "node:1", "abcd@node:1", account + "@node", account + "@:5", account + "@node:0", account + "@node:70000"} {
 		if _, err := ParseNodeAddress(bad); err == nil {
 			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+// failingSource gives all of data and then reports err, as a body that does
+// not match its digest does: only its end tells. With last, the error comes
+// with the final bytes instead of after them.
+type failingSource struct {
+	data []byte
+	err  error
+	last bool
+}
+
+func (s *failingSource) Read(p []byte) (int, error) {
+	if len(s.data) == 0 {
+		return 0, s.err
+	}
+	n := copy(p, s.data)
+	s.data = s.data[n:]
+	if s.last && len(s.data) == 0 {
+		return n, s.err
+	}
+	return n, nil
+}
+
+// A source that fails at its end leaves the index, the nodes and the directory
+// as they were: nothing is committed before the whole source has been read.
+func TestPutOfASourceThatFailsAtItsEndChangesNothing(t *testing.T) {
+	f := newFixture(t, 3)
+	ctx := context.Background()
+	if _, err := f.store.Put(ctx, "kept", bytes.NewReader([]byte("first")), f.addresses(), false); err != nil {
+		t.Fatal(err)
+	}
+	state := func() (index []byte, files []string, blobs int) {
+		index, err := os.ReadFile(filepath.Join(f.dir, "index.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries, err := os.ReadDir(f.dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			files = append(files, entry.Name())
+		}
+		for _, node := range f.nodes {
+			blobs += node.count()
+		}
+		return index, files, blobs
+	}
+	index, files, blobs := state()
+	broken := errors.New("the body does not match its digest")
+	// Sizes around a chunk, where the end of a chunk and of the source meet.
+	for _, size := range []int{0, 1, plainChunk - 1, plainChunk, plainChunk + 1, 2 * plainChunk} {
+		for _, last := range []bool{false, true} {
+			if last && size == 0 {
+				continue
+			}
+			for _, name := range []string{"kept", "new"} {
+				_, err := f.store.Put(ctx, name, &failingSource{pattern(size), broken, last}, f.addresses(), true)
+				if !errors.Is(err, broken) {
+					t.Fatalf("%d bytes, with the last %v: %v", size, last, err)
+				}
+				after, filesAfter, blobsAfter := state()
+				if !bytes.Equal(after, index) || !slices.Equal(filesAfter, files) || blobsAfter != blobs {
+					t.Fatalf("%d bytes, with the last %v: the put changed something: %v", size, last, filesAfter)
+				}
+			}
 		}
 	}
 }

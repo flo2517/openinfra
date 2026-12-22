@@ -18,7 +18,8 @@
 //
 //	tenantctl submit --wallet tenant.key --chain http://127.0.0.1:9944 \
 //	    --mailboxes http://127.0.0.1:8081[,http://backup.example:8081] \
-//	    --image docker.io/library/busybox:1.36 \
+//	    --image public.ecr.aws/docker/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662 \
+//	    (busybox:1.36, pinned by digest)
 //	    --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
 //	    --duration-blocks 5000 [--profile 1] [--zone eu] [--workload-id ID] \
 //	    [--salt-hex HEX] [--wait-secs 120]
@@ -82,6 +83,9 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "object" {
 		return runObject(args[1:], os.Stdout, os.Stderr)
 	}
+	if len(args) > 0 && args[0] == "s3" {
+		return runS3(args[1:], os.Stdout, os.Stderr)
+	}
 	if len(args) > 0 && args[0] == "put-envelope" {
 		return runPutEnvelope(args[1:])
 	}
@@ -97,6 +101,9 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "queue" {
 		return runQueue(args[1:], os.Stdout)
 	}
+	if len(args) > 0 && args[0] == "snapshot" {
+		return runSnapshot(args[1:], os.Stdout, os.Stderr)
+	}
 	if len(args) == 0 || args[0] != "submit" {
 		fmt.Fprintln(os.Stderr, `usage: tenantctl submit --wallet <seed-file> --chain <json-rpc> --mailboxes <url[,url]> --image <ref> --cpu-millicores <n> --ram-mb <n> --storage-gb <n> --duration-blocks <n> [flags]`)
 		fmt.Fprintln(os.Stderr, "   or: tenantctl account --wallet <seed-file>   (prints the tenant's chain account -- fund it first: deployments/scripts/fund-dev-providers.sh)")
@@ -106,9 +113,11 @@ func run(args []string) error {
 		fmt.Fprintln(os.Stderr, "   or: tenantctl stop --wallet <seed-file> --chain <json-rpc> --lease-id <n>   (the tenant's own signed request_completion, ADR-045 §5 / K5)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl keystore new --out <file> | tenantctl keystore migrate --wallet <seed-file>   (encrypted wallet keystore, ADR-062 §3.2)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl secrets init|phrase|recover --root <seed-file>   (the tenant secrets root of ADR-051: create it, show its recovery phrase, or rebuild it from the phrase)")
-		fmt.Fprintln(os.Stderr, "   or: tenantctl object key|put|get|ls|rm|audit|repair   (encrypted objects on providers' storage nodes, ADR-068)")
+		fmt.Fprintln(os.Stderr, "   or: tenantctl object key|put|get|ls|rm|audit|repair|prune|seal   (encrypted objects on providers' storage nodes, ADR-068)")
+		fmt.Fprintln(os.Stderr, "   or: tenantctl s3 credentials|serve   (S3 gateway on this machine over the same objects, loopback only, ADR-068 §8)")
+		fmt.Fprintln(os.Stderr, "   or: tenantctl snapshot keygen|create|verify|restore|run|prune   (tenant snapshots and backups, ADR-057)")
 		if len(args) > 0 {
-			return fmt.Errorf("unknown subcommand %q (only `submit`, `account`, `login-sign`, `put-envelope`, `status`, `stop`, `keystore`, `secrets` and `object` exist)", args[0])
+			return fmt.Errorf("unknown subcommand %q (only `submit`, `account`, `login-sign`, `put-envelope`, `status`, `stop`, `keystore`, `secrets`, `object`, `queue` and `snapshot` exist)", args[0])
 		}
 		return errors.New("a subcommand is required (`submit`, `account`, `login-sign`, `put-envelope`, `keystore` or `secrets`)")
 	}

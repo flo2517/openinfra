@@ -53,6 +53,9 @@ type producerState struct {
 	Sequence      uint64       `json:"sequence"`
 	PrevEntryHash string       `json:"prev_entry_hash"`
 	Pending       *pendingSend `json:"pending,omitempty"`
+	// Abandoned keeps entries that no replica can accept any more (ADR-060
+	// Amendment 4), with their bytes, so the abandon can be checked later.
+	Abandoned []pendingSend `json:"abandoned,omitempty"`
 }
 
 type pendingSend struct {
@@ -318,7 +321,11 @@ func runQueueSend(args []string, out io.Writer) error {
 		}
 		defer clearBytes(plaintext)
 	} else {
-		fmt.Fprintf(out, "sequence %d is pending: resending it; the payload file is not read\n", st.Pending.Sequence)
+		if *payloadFile != "" {
+			// Nothing is sent for this payload: refuse, so a script does not read success.
+			return fmt.Errorf("sequence %d is pending: the new --payload-file was not sent; run again without it to resend the pending entry", st.Pending.Sequence)
+		}
+		fmt.Fprintf(out, "sequence %d is pending: resending it\n", st.Pending.Sequence)
 	}
 
 	var passphrase tenantwallet.PassphraseFunc = memoPassphrase(promptPassphrase)

@@ -28,6 +28,7 @@ class Lease:
     start: int
     end: int
     state: int
+    consumer: bytes = b""
 
     @property
     def state_name(self) -> str:
@@ -51,6 +52,7 @@ def decode_lease(value: bytes) -> Lease:
         raise ValueError(f"Leases entry is {len(value)} bytes, expected exactly {LEASE_VALUE_LEN}")
     return Lease(
         provider=value[0:32],
+        consumer=value[32:64],
         resource_hash=value[64:96],
         start=int.from_bytes(value[96:100], "little"),
         end=int.from_bytes(value[100:104], "little"),

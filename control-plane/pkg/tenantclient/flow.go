@@ -114,7 +114,10 @@ func Submit(ctx context.Context, c *Client, opts SubmitOptions) (SubmitResult, e
 		return result, err
 	}
 	result.SpecBytes = specBytes
-	result.SpecHash = SpecHash(specBytes)
+	result.SpecHash, err = SpecHash(specBytes)
+	if err != nil {
+		return result, err
+	}
 	opts.Params.SpecHash = result.SpecHash
 
 	call, err := EncodeScheduleWorkloadCall(opts.Params)
