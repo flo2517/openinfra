@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"time"
 
@@ -80,10 +81,13 @@ func NewRouteBuilder(gw *Gateway, src RouteSource, prober EndpointProber, group 
 func (b *RouteBuilder) Refresh(ctx context.Context) error {
 	view, found, err := b.src.FinalizedView(ctx, b.group)
 	if err != nil {
-		b.clear()
+		// A failed read keeps the last proven routes. Their observations expire
+		// at ttl, which is the revocation bound, so a revoked tenant cannot
+		// outlive it even if the chain stays unreadable.
 		return fmt.Errorf("%w: %v", ErrNoFinalizedView, err)
 	}
 	if !found {
+		// A definitive answer: the group is gone. Routes end now.
 		b.clear()
 		return ErrNoFinalizedView
 	}
@@ -98,9 +102,17 @@ func (b *RouteBuilder) Refresh(ctx context.Context) error {
 	// group must hold every candidate before any probe is recorded. Routing
 	// still uses only leases with a passing observation, so an unproven
 	// candidate is never routed.
+	// A target outside the address policy is skipped and logged. The rest of
+	// the group still routes, so one bad provider cannot take a tenant's site down.
 	candidates := make([]uint64, 0, len(view.Targets))
 	eps := make(map[uint64]string, len(view.Targets))
+	own := ownAddresses()
 	for lease, t := range view.Targets {
+		if err := validateEndpoint(t.Endpoint, b.gw.cfg.AllowLoopbackEndpoints, own); err != nil {
+			log.Printf("gateway: lease %d skipped, endpoint refused by policy: %v", lease, err)
+			b.drop(lease)
+			continue
+		}
 		candidates = append(candidates, lease)
 		eps[lease] = t.Endpoint
 	}
@@ -110,13 +122,15 @@ func (b *RouteBuilder) Refresh(ctx context.Context) error {
 		return err
 	}
 
-	for lease, t := range view.Targets {
+	for _, lease := range candidates {
+		t := view.Targets[lease]
 		c, err := b.challenge(lease, t, view)
 		if err != nil {
 			b.drop(lease)
 			continue
 		}
 		if err := b.prober.Probe(ctx, t.Endpoint, t.Key, c); err != nil {
+			log.Printf("gateway: lease %d skipped, proof refused: %v", lease, err)
 			b.drop(lease)
 			continue
 		}
@@ -140,6 +154,37 @@ func (b *RouteBuilder) publish() error {
 		eps[l] = b.endpoints[l]
 	}
 	return b.gw.SetRoutes(group, eps)
+}
+
+// Default refresh timing from ADR-069's revocation bound: a revoked lease
+// stops routing within 2 finalized blocks (3 s slots) plus one refresh.
+const (
+	DefaultRefreshInterval = 10 * time.Second
+	DefaultRouteTTL        = DefaultRefreshInterval + 2*3*time.Second
+)
+
+// Jittered spreads a base interval by up to 10% either way, so gateways do not
+// all probe at the same instant. r is a uniform value in [0, 1).
+func Jittered(base time.Duration, r float64) time.Duration {
+	f := 0.9 + 0.2*r
+	return time.Duration(float64(base) * f)
+}
+
+// Run refreshes the group at a jittered interval until ctx ends. A failed
+// refresh is logged and the loop continues: routes still end at ttl.
+func (b *RouteBuilder) Run(ctx context.Context, interval time.Duration, rnd func() float64) error {
+	for {
+		if err := b.Refresh(ctx); err != nil {
+			log.Printf("gateway: refresh failed: %v", err)
+		}
+		t := time.NewTimer(Jittered(interval, rnd()))
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
 }
 
 // Routed returns the leases the last refresh proved.
