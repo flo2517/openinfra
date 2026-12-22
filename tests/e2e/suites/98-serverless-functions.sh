@@ -112,7 +112,8 @@ agent_pid_file="$test_dir/agent.pid"
 # The Agent declares a per-run zone, and the function's lease asks for it: no other provider can
 # take the lease, and step 1 checks the lease's provider is this Agent.
 run_zone="e2e98-$(date +%s)-$RANDOM"
-provider_id="$(start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_pid_file" "pull" "http://127.0.0.1:${mailbox_port}" "$section" "$run_zone")" \
+export E2E_AGENT_ZONE="$run_zone"
+provider_id="$(start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_pid_file" "pull" "http://127.0.0.1:${mailbox_port}" "$section")" \
   || fail "the functions Agent did not join and report a heartbeat"
 [[ "$provider_id" =~ ^[0-9a-f]{64}$ ]] || fail "the Agent reported no provider id"
 log "functions Agent joined as $provider_id (pull mode, tenant listener 127.0.0.1:$tenant_port)"
