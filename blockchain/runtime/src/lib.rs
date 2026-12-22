@@ -5911,7 +5911,7 @@ mod tests {
                 "a zero-tip spammer must never outrank a tipped request of equal weight"
             );
             // One block: the highest priority first, as the pool selects.
-            pool.sort_by(|a, b| b.0.cmp(&a.0));
+            pool.sort_by_key(|a| std::cmp::Reverse(a.0));
             let block: Vec<u8> = pool.iter().take(BLOCK_SLOTS).map(|(_, s)| *s).collect();
             assert!(
                 block.contains(&tenant),
