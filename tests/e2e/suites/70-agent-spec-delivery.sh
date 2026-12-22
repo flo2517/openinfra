@@ -346,6 +346,12 @@ fi
 row1_lease="$(sed -n 's/^lease: *//p' "$tenant_out" | head -1)"
 row1_provider="$(sed -n 's/^provider: *//p' "$tenant_out" | head -1)"
 [[ "$row1_lease" =~ ^[0-9]+$ ]] || fail "row 1: tenantctl did not report a lease id (see $tenant_out)"
+# The lease must name THIS pull Agent. A lease placed on another provider is
+# never delivered here (the watcher only handles leases naming its own account),
+# so fail at once with the two accounts instead of waiting for a deploy that
+# cannot happen.
+[[ "$row1_provider" == "$provider_id" ]] \
+  || fail "row 1: the lease landed on provider $row1_provider, not on this suite's pull Agent $provider_id (zone $zone_70) -- the zone did not steer the chain's choice (see the tenantctl output in $tenant_out)"
 grep -q "delivery:.*HTTP 200" "$tenant_out" || fail "row 1: the envelope was not delivered (HTTP 200 expected; see $tenant_out)"
 log "row 1: tenant submitted + delivered (lease $row1_lease, provider $row1_provider) with NO Control Plane running"
 
