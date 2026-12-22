@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -221,5 +222,38 @@ func TestThePauseIsNotLiftedWhileFinalityIsStalled(t *testing.T) {
 	}
 	if len(node.extrinsics) != 0 {
 		t.Fatal("a call was submitted")
+	}
+}
+
+func TestAProposalMatchesOnlyItsOwnCode(t *testing.T) {
+	code := []byte{0, 'a', 's', 'm', 1}
+	proposal := GovernanceProposal{Call: encodeAuthorizeUpgradeCall(UpgradeCodeHash(code))}
+	if !ProposesUpgrade(proposal, code) {
+		t.Fatal("the proposed code does not match")
+	}
+	if ProposesUpgrade(proposal, []byte{0, 'a', 's', 'm', 2}) {
+		t.Fatal("another code matches")
+	}
+}
+
+func TestOnlyABlockAnswerMayExceedTheResponseBound(t *testing.T) {
+	large := strings.Repeat("0", maxRPCResponseBytes+1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct{ ID uint64 }
+		_ = json.NewDecoder(r.Body).Decode(&request)
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": map[string]any{
+			"block": map[string]any{"header": map[string]any{"number": "0x1"}, "extrinsics": []string{large}},
+		}})
+	}))
+	t.Cleanup(server.Close)
+	rpc, err := NewRPCClient(server.URL, &http.Client{})
+	if err != nil {
+		t.Fatalf("configure RPC: %v", err)
+	}
+	if _, err := rpc.Block(context.Background(), "0x00"); err != nil {
+		t.Fatalf("a block that carries a runtime upgrade: %v", err)
+	}
+	if _, err := rpc.RuntimeVersion(context.Background()); err == nil {
+		t.Fatal("another answer past the bound was accepted")
 	}
 }
