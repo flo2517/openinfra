@@ -243,5 +243,20 @@ A gateway learns: the label and suffix (the public name), the port, the lease, t
 - **Option A: the tenant's own domain (#55).** The name sits in a domain the tenant controls, so the gateway cannot obtain the certificate without the tenant's cooperation. This needs decentralized DNS and does not exist yet.
 - **Option B: the client checks the tenant's key.** The workload proves its TLS key with the tenant's composite key, and the client checks that the key hashes to the name's suffix. This works for SDK and CLI clients. A browser cannot do it, so browser traffic keeps the gap.
 
-**Decided 2026-12-22 by Florian: Option A, as the coordinator recommended.** Sensitive sites use a name in the tenant's own domain. Names the platform provides are kept for trials, and every place that lets a user pick a provided name (the tenant tool and the docs) shows a clear warning that a dishonest gateway can read the content of such a site. Option B stays as an extra check for the platform's own SDK and CLI clients, where it is cheap; it is not a substitute for Option A, and browsers keep the honest-gateway guarantee until Option A exists. The tool and docs changes are not in this PR: they follow once the declaration and the routes are on main.
+**Decided 2026-12-22 by Florian: Option A, as the coordinator recommended.** Sensitive sites use a name in the tenant's own domain. Names the platform provides are kept for trials, and every place that lets a user pick a provided name (the tenant tool and the docs) shows a clear warning that a dishonest gateway can read the content of such a site. Option B will be an extra check for the platform's own SDK and CLI clients, where it is cheap. Nothing does that check yet. It is not a substitute for Option A, and browsers keep the honest-gateway guarantee until Option A exists. The tool and docs changes are not in this PR: they follow once the declaration and the routes are on main.
+
+**What Option A protects, and the exact step (GR7b).** The protection holds only if a CAA record stops anyone but the tenant from getting a certificate for the name. Without it, a gateway operator who controls the name's zone can obtain a browser-trusted certificate and end TLS itself. The CAA record must limit issuance to the tenant's own ACME account, and to DNS validation (RFC 8657, the `accounturi` and `validationmethods` parameters). The steps:
+
+1. Keep the zone under DNS that the gateway's operator does not run.
+2. Create an ACME account with your certificate authority, and note its account URI.
+3. Publish these records at the zone apex, with your own account URI in place of the example one:
+
+```
+example.com.  IN CAA 0 issue "letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/123456789; validationmethods=dns-01"
+example.com.  IN CAA 0 issuewild ";"
+```
+
+4. Check with `dig +short CAA example.com`, and confirm that your certificate authority enforces the RFC 8657 parameters before you rely on it.
+
+Without the zone and the record, Option A is not in force, and the sensitive site keeps the honest-gateway guarantee only.
 

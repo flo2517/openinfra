@@ -526,3 +526,52 @@ func TestAFailedCompactionStillReportsTheRevisionRecorded(t *testing.T) {
 		t.Fatal("a compaction that never replaced the log broke the store")
 	}
 }
+
+// GR6g: a compaction must not reset or use up another tenant's write allowance,
+// and a withdrawal that waits for its allowance is still written by the snapshot.
+func TestACompactionDoesNotUseUpAnotherTenantsAllowance(t *testing.T) {
+	c := &storeClock{t: time.Unix(1, 0)}
+	path := filepath.Join(t.TempDir(), "rev.log")
+	s := openStore(t, path, c)
+	defer s.Close()
+	fake := &fakeTimers{}
+	s.minInterval, s.schedule = 10*time.Second, fake.schedule
+	gwA, gwB := [32]byte{1}, [32]byte{2}
+	keyA, keyB := pairKey{1, gwA}, pairKey{2, gwB}
+
+	// Tenant B spends its burst and has a withdrawal waiting for its allowance.
+	for r := uint64(1); r <= 4; r++ {
+		if err := s.Accept(2, gwB, r, [32]byte{byte(r), 0xB}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := *s.buckets[keyB]
+
+	// Tenant A's next write is the one that compacts the log.
+	s.lines = compactAfter - 1
+	if err := s.Accept(1, gwA, 1, [32]byte{0xA}); err != nil {
+		t.Fatal(err)
+	}
+	if s.lines != len(s.live) {
+		t.Fatal("the compaction did not run")
+	}
+
+	after := *s.buckets[keyB]
+	if after.tokens != before.tokens || !after.last.Equal(before.last) {
+		t.Fatalf("a compaction changed tenant B's allowance: %+v -> %+v", before, after)
+	}
+	// Tenant A paid for its own write, and its allowance was not refreshed by the compaction.
+	if got := s.buckets[keyA].tokens; got != float64(DefaultWriteBurst-1) {
+		t.Fatalf("tenant A's allowance was refreshed by the compaction: %v", got)
+	}
+	// Tenant B's waiting withdrawal went to disk in the snapshot, with no timer.
+	found := false
+	for _, l := range diskLines(t, path) {
+		if strings.HasPrefix(l, "A 2 ") && lineRevision(t, l) == 4 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("tenant B's waiting withdrawal is not on disk after the compaction")
+	}
+}
