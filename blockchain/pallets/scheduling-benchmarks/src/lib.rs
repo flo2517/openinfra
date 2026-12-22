@@ -91,6 +91,11 @@ pub trait Config:
     /// A governance proposal call of `len` remark bytes, as the runtime's
     /// call type (the SCALE-encoded size is what the suite varies).
     fn remark_proposal(len: u32) -> <Self as pallet_governance::Config>::Proposal;
+
+    /// The origin of an executed governance proposal. Not `try_successful_origin`:
+    /// that needs frame-support's `runtime-benchmarks`, which this crate does
+    /// not enable.
+    fn governance_origin() -> <Self as frame_system::Config>::RuntimeOrigin;
 }
 
 /// ADR-046 §3 (issue #230): the benchmark endowment -- far above the

@@ -568,7 +568,7 @@ mod provider_registry {
     }
 }
 
-/// `pallet-governance`'s four extrinsics (ADR-049 §1 / §8 stage A, issue
+/// `pallet-governance`'s extrinsics (ADR-049 §1 / §8 stage A, issue
 /// #333). Registered by the runtime under the pallet's own name
 /// (`define_benchmarks!` entry `[pallet_governance, GovernanceBench::<Runtime>]`),
 /// so the CLI surface is `benchmark pallet --pallet=pallet_governance`.
@@ -665,6 +665,43 @@ mod governance {
             .enumerate()
             .map(|(i, who)| (who.clone(), (i as u32) < approvals))
             .collect()
+    }
+
+    #[benchmark]
+    fn admit_validator() {
+        // The full active set, all admitted but the one being admitted.
+        let set = seed_validators::<T>();
+        let joining = set[set.len() - 1].clone();
+        pallet_governance::Members::<T>::remove(&joining);
+        let origin = T::governance_origin();
+
+        #[extrinsic_call]
+        _(
+            origin as <T as frame_system::Config>::RuntimeOrigin,
+            joining.clone(),
+        );
+
+        assert!(pallet_governance::Members::<T>::contains_key(&joining));
+    }
+
+    #[benchmark]
+    fn remove_member() {
+        // A full membership: all but one active, plus the suspended member
+        // being removed. The floor check walks the whole set.
+        let mut set = validators::<T>();
+        set.pop();
+        T::seed_active_validators(&set);
+        let leaving: T::AccountId = account("suspended", 0, 0);
+        pallet_governance::Members::<T>::insert(&leaving, 0);
+        let origin = T::governance_origin();
+
+        #[extrinsic_call]
+        _(
+            origin as <T as frame_system::Config>::RuntimeOrigin,
+            leaving.clone(),
+        );
+
+        assert!(!pallet_governance::Members::<T>::contains_key(&leaving));
     }
 
     #[benchmark]

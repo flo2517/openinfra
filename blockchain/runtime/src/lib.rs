@@ -2878,6 +2878,10 @@ impl pallet_scheduling_benchmarks::Config for Runtime {
         }
     }
 
+    fn governance_origin() -> RuntimeOrigin {
+        pallet_governance::GovernanceOrigin::Governance.into()
+    }
+
     fn remark_proposal(len: u32) -> RuntimeCall {
         frame_system::Call::<Runtime>::remark {
             remark: alloc::vec![0u8; len as usize],
