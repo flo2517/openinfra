@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -46,6 +47,7 @@ type escrowFundRequest struct {
 	schema      uint16
 	yes         bool
 	waitSeconds int
+	genesis     genesisOptions
 }
 
 func runEscrow(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
@@ -87,9 +89,11 @@ func parseEscrowFund(args []string, stderr io.Writer) (escrowFundRequest, error)
 	fs.StringVar(&schema, "schema", "", "metering schema version (u16)")
 	fs.BoolVar(&req.yes, "yes", false, "sign without asking for confirmation (scripts)")
 	fs.IntVar(&req.waitSeconds, "wait-secs", 120, "seconds to wait for the escrow to appear in finalized state")
+	genesisOpts := genesisFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return req, err
 	}
+	req.genesis = *genesisOpts
 	var missing []string
 	for name, value := range map[string]string{
 		"--wallet": req.wallet, "--chain": req.chain, "--lease": lease, "--provider": provider,
@@ -224,6 +228,10 @@ func runEscrowFund(ctx context.Context, req escrowFundRequest, stdin io.Reader, 
 		return err
 	}
 	signer := client.Account()
+	genesis, err := resolveSigningGenesis(ctx, client, req.wallet, req.genesis, os.Stderr)
+	if err != nil {
+		return err
+	}
 	lease, leaseFound, err := client.Lease(ctx, req.lease)
 	if err != nil {
 		return fmt.Errorf("read lease %d: %w", req.lease, err)
@@ -260,10 +268,6 @@ func runEscrowFund(ctx context.Context, req escrowFundRequest, stdin io.Reader, 
 		return err
 	}
 	if err := client.EnsureVersion(ctx); err != nil {
-		return err
-	}
-	genesis, err := client.GenesisHash(ctx)
-	if err != nil {
 		return err
 	}
 	nonce, err := client.AccountNonce(ctx)
