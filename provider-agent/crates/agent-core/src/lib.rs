@@ -1,6 +1,8 @@
 pub mod function_tie;
 pub mod image_layers_switch;
+pub mod layer_dir_source;
 pub mod layer_fetch;
+pub mod layer_liveness;
 pub mod lease_layers;
 pub mod lease_mirror;
 pub mod oci_mirror;
@@ -27,6 +29,7 @@ pub mod keyfile;
 pub mod local_state;
 pub mod observation;
 pub mod portal_keys;
+pub mod provider_snapshot;
 pub mod queue_entry;
 pub mod secret_pull;
 pub mod secret_rotation;
@@ -605,6 +608,20 @@ pub struct ChainSettings {
     /// The wall-clock half of the lag gate, seconds (default 60).
     #[serde(default = "default_max_finality_stale_secs")]
     pub max_finality_stale_secs: u64,
+    /// ADR-044 Amendment 5 (eclipse rule): the minimum number of distinct
+    /// boot peers the light source's chain spec must list (default 2).
+    #[serde(default = "default_min_boot_peers")]
+    pub min_boot_peers: usize,
+    /// ADR-044 Amendment 5: `warn` (default in this release) logs when below
+    /// the minimum; `refuse` refuses new deployments until the minimum and a
+    /// pin are met. Running workloads are never stopped by either.
+    #[serde(default)]
+    pub eclipse_enforcement: EclipseEnforcement,
+    /// ADR-044 Amendment 5: the sha256 (hex, optionally `0x`-prefixed) of the
+    /// chain spec file. A mismatch refuses the source at start; absent means
+    /// unpinned, which counts as below the rule.
+    #[serde(default)]
+    pub chain_spec_sha256: Option<String>,
     /// Bounded sub-budget for one verification, seconds (design §3.4).
     #[serde(default = "default_verification_timeout_secs")]
     pub verification_timeout_secs: u64,
@@ -705,6 +722,23 @@ fn default_max_finality_stale_secs() -> u64 {
     DEFAULT_MAX_FINALITY_STALE_SECS
 }
 
+/// ADR-044 Amendment 5: two distinct boot peers, so one compromised peer
+/// cannot be the Agent's only way to the chain.
+fn default_min_boot_peers() -> usize {
+    2
+}
+
+/// ADR-044 Amendment 5: what the Agent does while below the eclipse rule.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EclipseEnforcement {
+    /// Log loudly and keep taking new work (this release's default).
+    #[default]
+    Warn,
+    /// Refuse new deployments on both paths until the rule is met.
+    Refuse,
+}
+
 fn default_verification_timeout_secs() -> u64 {
     DEFAULT_VERIFICATION_TIMEOUT_SECS
 }
@@ -723,6 +757,9 @@ impl Default for ChainSettings {
             operator_node_tls_ca_path: PathBuf::new(),
             max_finality_lag: default_max_finality_lag(),
             max_finality_stale_secs: default_max_finality_stale_secs(),
+            min_boot_peers: default_min_boot_peers(),
+            eclipse_enforcement: EclipseEnforcement::default(),
+            chain_spec_sha256: None,
             verification_timeout_secs: default_verification_timeout_secs(),
             float_threshold: default_float_threshold(),
             mailboxes: Vec::new(),
@@ -773,6 +810,16 @@ pub struct ExecutorSettings {
     /// Control Plane endpoint is a loopback or private address.
     #[serde(default)]
     pub allow_unenforced_disk_quota_dev: bool,
+    /// ADR-079: gives the workloads of one verified tenant a network of
+    /// their own, on which they reach each other. Off by default: every
+    /// workload is then isolated from every other.
+    #[serde(default)]
+    pub tenant_networks: bool,
+    /// ADR-079: accounts (32-byte hex) whose workloads never get a tenant
+    /// network, typically those that submit for several people. Must be
+    /// present, even empty, when `tenant_networks` is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_network_denied_accounts: Option<Vec<String>>,
     /// ADR-033 §6/§7: the VM-workload ceiling, independent of
     /// `max_workloads` -- VMs carry meaningfully heavier per-instance
     /// overhead (a full guest kernel and its own memory footprint before
@@ -906,6 +953,8 @@ impl Default for ExecutorSettings {
             max_container_disk_mb: default_max_disk_mb(),
             max_volume_disk_mb: default_max_disk_mb(),
             allow_unenforced_disk_quota_dev: false,
+            tenant_networks: false,
+            tenant_network_denied_accounts: None,
             // ADR-033 §7: VM support is off by default, full stop --
             // even on hardware that would otherwise pass the KVM probe.
             max_vm_workloads: 0,

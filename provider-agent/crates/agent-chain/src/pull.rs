@@ -1017,6 +1017,8 @@ mod tests {
             .reserve_workload(
                 &agent_core::local_state::WorkloadRecord {
                     tenant: None,
+                    tenant_network: false,
+                    volume_uuid: None,
                     tenant_key: None,
                     gpu_devices: Vec::new(),
                     workload_id: workload_id.to_string(),
@@ -1258,13 +1260,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_running_workload_whose_finalized_lease_ended_is_stopped_once() {
-        // ADR-043 K5: Completed, Expired and a Created lease at or past its
-        // end (abandoned) stop the container; a lease still in its term keeps
+        // ADR-043 K5: Completed, Expired, Disputed (ADR-044 Amendment 6) and a
+        // Created lease at or past its end (abandoned) stop the container; a lease still in its term keeps
         // it running. A stopped record is never stopped again. The mock's
         // finalized head is block 100.
         for (lease_id, state, end, expect_stop) in [
             (7u64, LeaseState::Completed, 5000, true),
             (8, LeaseState::Expired, 5000, true),
+            (4, LeaseState::Disputed, 5000, true),
             (9, LeaseState::Active, 5000, false),
             (6, LeaseState::Created, 100, true),
             (5, LeaseState::Created, 101, false),
@@ -1275,6 +1278,8 @@ mod tests {
                 .reserve_workload(
                     &agent_core::local_state::WorkloadRecord {
                         tenant: None,
+                        tenant_network: false,
+                        volume_uuid: None,
                         tenant_key: None,
                         workload_id: workload_id.clone(),
                         lease_id: lease_id.to_string(),

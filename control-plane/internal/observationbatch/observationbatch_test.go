@@ -470,3 +470,39 @@ func TestDecodeRefusesAShortPreviousDigest(t *testing.T) {
 		t.Fatalf("err = %v, want ErrMalformed", err)
 	}
 }
+
+// The sequence rule, checked directly: a later batch must start right after the last one.
+func TestSequenceFollowsRule(t *testing.T) {
+	if !sequenceFollows(false, 0, 7) {
+		t.Fatal("a stream's first batch may start anywhere (mid-stream starting point)")
+	}
+	if !sequenceFollows(true, 2, 3) {
+		t.Fatal("the batch after sequence 2 starts at 3")
+	}
+	if sequenceFollows(true, 2, 4) || sequenceFollows(true, 2, 2) {
+		t.Fatal("a jump or a repeat after sequence 2 must be refused")
+	}
+}
+
+// A batch that does not follow the verified sequence is refused by the chain, even when
+// its link matches: a cut or a re-sealed range never gets in as verified coverage.
+func TestChainRefusesABatchThatDoesNotFollow(t *testing.T) {
+	v, sk, genesis, signer := loadVector(t)
+	var chain Chain
+	if _, err := chain.Accept(sk, genesis, signer, sealedOf(t, v.Batches[0])); err != nil {
+		t.Fatalf("first batch: %v", err)
+	}
+	// The chain has verified through sequence 2. Batch 2 starts at 3, so it follows.
+	if _, err := chain.Accept(sk, genesis, signer, sealedOf(t, v.Batches[2])); err != nil {
+		t.Fatalf("the following batch: %v", err)
+	}
+	// Batch 2 again starts at 3, but the chain is now at 3: it must be refused, and it
+	// must leave the chain where it was.
+	before, _, _ := chain.Verified()
+	if _, err := chain.Accept(sk, genesis, signer, sealedOf(t, v.Batches[2])); err != ErrChainBreak {
+		t.Fatalf("a batch that does not follow must be refused, got %v", err)
+	}
+	if after, _, _ := chain.Verified(); after != before {
+		t.Fatal("a refused batch moved the verified point")
+	}
+}

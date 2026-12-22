@@ -1,6 +1,8 @@
 mod authz;
 mod channel_binding;
 mod disk_waiver;
+#[allow(dead_code)] // wired by the deploy/stop emission change, see event_emit.rs
+mod event_emit;
 mod float;
 mod mtls;
 mod network_policy;
@@ -259,11 +261,23 @@ async fn handle_bond(amount: Option<u64>) -> Result<()> {
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     let account = chain_account_from_identity(&identity).await?;
     let bond_amount = bond_amount_for(&config, amount)?;
+    // The state is opened to record the bond-satisfied marker, never to decide
+    // whether the bond is placed: a running Agent holds the directory's lock for
+    // its whole life, and a local-file problem must not refuse a chain action.
+    let access = open_bond_state_access(&config.executor.state_path);
     // Any mode, `off` included (rule 3 / required test 5): the configured
     // source is built directly. An unconfigured or remote source is a loud
     // config error here exactly as on the mode-gated path.
     let verifier = agent_chain::build_verifier_any_mode(&config.chain).await?;
-    run_bond_once(&config, &identity, &account, bond_amount, verifier.as_ref()).await
+    run_bond_once(
+        &config,
+        &identity,
+        &account,
+        bond_amount,
+        verifier.as_ref(),
+        &access,
+    )
+    .await
 }
 
 /// ADR-049 stage D's one-shot registration (`agent-cli register`): works in ANY
@@ -380,6 +394,7 @@ async fn run_bond_once(
     account: &[u8; 32],
     bond_amount: u64,
     verifier: &dyn agent_chain::ChainVerifier,
+    access: &BondStateAccess,
 ) -> Result<()> {
     use agent_chain::bond::{BondError, BondOutcome, ReleasePolicy};
     match agent_chain::bond::bond_once(
@@ -394,7 +409,7 @@ async fn run_bond_once(
     .await
     {
         Ok(BondOutcome::Bonded { requested, stake }) => {
-            record_bond_marker_best_effort(config, verifier, stake).await;
+            record_bond_marker_or_say(access, config.chain.chain_mode, verifier, stake).await;
             println!(
                 "Bonded {requested}: the finalized chain now carries this provider's bond \
                  (stake {stake} >= MinProviderStake {}); the Control Plane activates once it \
@@ -404,7 +419,7 @@ async fn run_bond_once(
             Ok(())
         }
         Ok(BondOutcome::AlreadyBonded { stake }) => {
-            record_bond_marker_best_effort(config, verifier, stake).await;
+            record_bond_marker_or_say(access, config.chain.chain_mode, verifier, stake).await;
             println!(
                 "Already bonded: the finalized chain carries stake {stake} >= MinProviderStake \
                  {}; nothing submitted (ADR-044 Amendment 1 rule 2: never a top-up beyond the \
@@ -444,6 +459,84 @@ async fn run_bond_once(
     }
 }
 
+/// How this process reaches the Agent's local state for a bond step.
+enum BondStateAccess {
+    /// This process holds the state and writes the marker itself.
+    Writer(LocalState),
+    /// A running Agent holds the state directory for its whole life. It records
+    /// the marker itself on its next auto-bond tick, once it sees the bond.
+    HeldByAgent,
+    /// The state could not be opened for another reason. The message carries it.
+    Unavailable(String),
+}
+
+/// Opens the state for a bond step without refusing the bond. A lock held by a
+/// running Agent is the normal case in the stack, so it is named, not an error.
+fn open_bond_state_access(path: &std::path::Path) -> BondStateAccess {
+    match LocalState::open_bounded(path) {
+        Ok(state) => BondStateAccess::Writer(state),
+        Err(error) if agent_core::local_state::is_lock_held_elsewhere(&error) => {
+            BondStateAccess::HeldByAgent
+        }
+        Err(error) => BondStateAccess::Unavailable(error.to_string()),
+    }
+}
+
+/// What `bond` (and the join's bond step) tells the operator when this process
+/// cannot write the marker. The bond itself is already placed; the notice says
+/// who records the marker and what a release would do.
+fn bond_marker_notice(mode: agent_core::ChainMode, access: &BondStateAccess) -> Option<String> {
+    let watching = matches!(
+        mode,
+        agent_core::ChainMode::Verify | agent_core::ChainMode::Pull
+    );
+    match access {
+        BondStateAccess::Writer(_) => None,
+        BondStateAccess::HeldByAgent if watching => Some(
+            "the bond is placed. A running Agent holds this state directory and records the \
+             bond-satisfied marker on its next auto-bond tick (about 30 seconds). Do not \
+             release the bond before then."
+                .to_string(),
+        ),
+        BondStateAccess::HeldByAgent => Some(
+            "the bond is placed. A running Agent holds this state directory, but in off mode \
+             nothing records the bond-satisfied marker. If the bond is released and the Agent \
+             is later switched to verify, that switch places the bond again."
+                .to_string(),
+        ),
+        BondStateAccess::Unavailable(error) if watching => Some(format!(
+            "the bond is placed, but this process could not record the bond-satisfied marker: \
+             {error}. Nothing records it until the state directory is fixed and the Agent runs \
+             in verify or pull mode; a release before then would be placed again."
+        )),
+        BondStateAccess::Unavailable(error) => Some(format!(
+            "the bond is placed, but this process could not record the bond-satisfied marker: \
+             {error}. In off mode nothing records it; switching to verify after a release would \
+             place the bond again."
+        )),
+    }
+}
+
+/// Records the marker when this process holds the state, and says so when it
+/// does not. Never refuses or fails the bond.
+async fn record_bond_marker_or_say(
+    access: &BondStateAccess,
+    mode: agent_core::ChainMode,
+    verifier: &dyn agent_chain::ChainVerifier,
+    stake: u64,
+) {
+    match access {
+        BondStateAccess::Writer(state) => {
+            record_bond_marker_best_effort(state, verifier, stake).await;
+        }
+        other => {
+            if let Some(notice) = bond_marker_notice(mode, other) {
+                println!("{notice}");
+            }
+        }
+    }
+}
+
 /// Records the durable bond-satisfied marker (owner directive 2026-12-09,
 /// ADR-044 Amendment 1) after an EXPLICIT bond action placed or observed a
 /// bond satisfying MinProviderStake -- so a LATER daemon start never
@@ -460,7 +553,7 @@ async fn run_bond_once(
 /// Issue #331: the marker is keyed by the chain's genesis hash, so it is
 /// read from the verifier (the chain the bond landed on).
 async fn record_bond_marker_best_effort(
-    config: &AgentConfig,
+    state: &LocalState,
     verifier: &dyn agent_chain::ChainVerifier,
     stake: u64,
 ) {
@@ -478,23 +571,83 @@ async fn record_bond_marker_best_effort(
             return;
         }
     };
-    match LocalState::open(&config.executor.state_path) {
-        Ok(state) => {
-            if let Err(error) = state.record_bond_satisfied_observed(&genesis) {
-                warn!(
-                    %error,
-                    "the bond is on chain, but the durable bond-satisfied marker could not \
-                     be recorded: a future automatic tick after an operator release might \
-                     re-bond -- fix the Agent's local state (owner directive 2026-12-09)"
-                );
-            }
-        }
-        Err(error) => warn!(
+    if let Err(error) = state.record_bond_satisfied_observed(&genesis) {
+        warn!(
             %error,
-            "could not open the Agent's local state to record the durable bond-satisfied \
-             marker: a future automatic tick after an operator release might re-bond (owner \
-             directive 2026-12-09)"
-        ),
+            "the bond is on chain, but the durable bond-satisfied marker could not \
+             be recorded: a future automatic tick after an operator release might \
+             re-bond -- fix the Agent's local state (owner directive 2026-12-09)"
+        );
+    }
+}
+/// ADR-077 start-up switch. LS1: a source directory does not make start-up believe a layer
+/// source is wired. With the switch on, the directory is checked so a bad path is named, and the
+/// switch is told no source is configured, so the start is refused. The download that uses the
+/// directory is a later change.
+fn image_layers_switch_for_start(
+    enabled: bool,
+    pull_mode: bool,
+    bind: &str,
+    source_dir: Option<&str>,
+    disk_limit_bytes: Option<u64>,
+) -> Result<Option<agent_core::image_layers_switch::ImageLayersSettings>, String> {
+    if enabled {
+        if let Some(dir) = source_dir {
+            agent_core::layer_dir_source::DirLayerSource::new(PathBuf::from(dir))
+                .map_err(|error| format!("image layers source: {error}"))?;
+        }
+    }
+    agent_core::image_layers_switch::check_switch(agent_core::image_layers_switch::SwitchInputs {
+        enabled,
+        pull_mode,
+        bind,
+        source_configured: false,
+        disk_limit_bytes,
+    })
+}
+
+#[cfg(test)]
+mod image_layers_start_tests {
+    use super::*;
+
+    #[test]
+    fn a_source_directory_with_the_switch_on_still_refuses_to_start() {
+        let dir = tempfile::tempdir().expect("dir");
+        let source = dir.path().to_str().expect("utf8");
+        let refused = image_layers_switch_for_start(
+            true,
+            true,
+            "127.0.0.1:5055",
+            Some(source),
+            Some(1 << 30),
+        )
+        .expect_err("LS1: no source is wired, so the start is refused");
+        assert!(refused.contains("source"), "{refused}");
+    }
+
+    #[test]
+    fn a_missing_source_directory_is_named_when_the_switch_is_on() {
+        let refused = image_layers_switch_for_start(
+            true,
+            true,
+            "127.0.0.1:5055",
+            Some("/nonexistent/openinfra-layers"),
+            Some(1 << 30),
+        )
+        .expect_err("refused");
+        assert!(refused.contains("image layers source"), "{refused}");
+    }
+
+    #[test]
+    fn with_the_switch_off_nothing_is_read_or_refused() {
+        let ok = image_layers_switch_for_start(
+            false,
+            true,
+            "127.0.0.1:5055",
+            Some("/nonexistent"),
+            None,
+        );
+        assert!(matches!(ok, Ok(None)));
     }
 }
 
@@ -516,14 +669,14 @@ async fn start_image_layers_mirror(
     let disk_limit_bytes = parse_env::<u64>("OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES")?;
     // ADR-077 switch: every requirement is checked before anything starts. No layer source
     // exists yet, so an on switch refuses to start here.
-    let settings = agent_core::image_layers_switch::check_switch(
-        agent_core::image_layers_switch::SwitchInputs {
-            enabled,
-            pull_mode,
-            bind: &bind,
-            source_configured: false,
-            disk_limit_bytes,
-        },
+    let settings = image_layers_switch_for_start(
+        enabled,
+        pull_mode,
+        &bind,
+        env::var(agent_core::layer_dir_source::SOURCE_DIR_ENV)
+            .ok()
+            .as_deref(),
+        disk_limit_bytes,
     )
     .map_err(|reason| anyhow::anyhow!("image layers: {reason}"))?;
     let Some(settings) = settings else {
@@ -1200,6 +1353,36 @@ async fn handle_start(dev: bool) -> Result<()> {
     let tenant_seed = identity_manager.ed25519_seed();
     // The function sweep reads finalized lease state through the same verifier.
     let function_sweep_chain = chain_verifier.clone();
+    // ADR-039 Amendment 1 (issue #339): attest deploy and stop outcomes on this
+    // Agent's own chain, once it has joined. Before join there is no provider id
+    // to sign for. Each attestation names a lease that is on chain, so without a
+    // chain verifier there is nothing to anchor to and nothing is attested.
+    // Off by default: the Agent sends nothing new until the flag is set.
+    let provider_events = match (
+        provider_events_enabled(),
+        config.agent.id.clone(),
+        chain_verifier.clone(),
+    ) {
+        (true, Some(provider_id), Some(verifier)) => Some(Arc::new(
+            agent_api::providerevents::ProviderEventEmitter::new(
+                identity_manager.clone(),
+                provider_id,
+                Arc::new(event_emit::ControlPlaneSubmitter {
+                    config: config.clone(),
+                    dev,
+                    state: Arc::clone(&local_state),
+                }),
+                local_state.clone(),
+                Arc::new(agent_api::providerevents::ChainLeaseAnchors::new(verifier)),
+                Arc::new(event_emit::ControlPlaneHeadSource {
+                    config: config.clone(),
+                    dev,
+                    state: Arc::clone(&local_state),
+                }),
+            ),
+        )),
+        _ => None,
+    };
     let server = AgentGrpcServer {
         config,
         event_bus,
@@ -1214,6 +1397,7 @@ async fn handle_start(dev: bool) -> Result<()> {
         chain: chain_verifier,
         confirmations: confirmation_submitter,
         local_state: Arc::clone(&local_state),
+        provider_events,
     };
 
     // tonic's default per-message limit (4 MiB, both directions) predates
@@ -1472,6 +1656,10 @@ async fn handle_start(dev: bool) -> Result<()> {
 async fn handle_join(dev: bool) -> Result<()> {
     let mut config = load_config()?;
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
+    // The bond step records the marker through one handle when it can get one
+    // (issue #283 class: never two handles in one process). A running Agent
+    // holding the directory does not stop the join from placing the bond.
+    let bond_access = open_bond_state_access(&config.executor.state_path);
     let public_key = hex::decode(identity.get_public_key().await?)?;
     // ADR-050 stage 1: the composite Ed25519 + ML-DSA-65 identity built on
     // the same Ed25519 key (provider id unchanged). A Control Plane that
@@ -1727,7 +1915,13 @@ async fn handle_join(dev: bool) -> Result<()> {
                                         *stake
                                     }
                                 };
-                                record_bond_marker_best_effort(&config, &**verifier, stake).await;
+                                record_bond_marker_or_say(
+                                    &bond_access,
+                                    config.chain.chain_mode,
+                                    &**verifier,
+                                    stake,
+                                )
+                                .await;
                                 info!(
                                     ?outcome,
                                     "join bond step: the Agent placed its own bond (ADR-044 \
@@ -1844,7 +2038,12 @@ async fn handle_join(dev: bool) -> Result<()> {
             .map(|timestamp| timestamp.seconds)
             .ok_or_else(|| anyhow::anyhow!("Control Plane issued a certificate with no expiry"))?;
         let serial = pki::leaf_certificate_serial(&joined.certificate_pem)?;
-        let state = LocalState::open(&config.executor.state_path)?;
+        // The leaf certificate is the join's own write: it reuses the bond step's
+        // handle when there is one, and otherwise opens the state as before.
+        let state = match bond_access {
+            BondStateAccess::Writer(state) => state,
+            _ => LocalState::open_bounded(&config.executor.state_path)?,
+        };
         state.store_leaf_certificate(&LeafCertificate {
             private_key_pem: keypair.private_key_pem.clone(),
             certificate_pem: joined.certificate_pem.clone(),
@@ -2497,6 +2696,14 @@ fn apply_executor_env_overrides(config: &mut AgentConfig) -> Result<()> {
     if let Some(value) = parse_env("OPENINFRA_AGENT_ALLOW_UNENFORCED_DISK_QUOTA_DEV")? {
         config.executor.allow_unenforced_disk_quota_dev = value;
     }
+    if let Some(value) = parse_env("OPENINFRA_AGENT_TENANT_NETWORKS")? {
+        config.executor.tenant_networks = value;
+    }
+    if let Some(list) = parse_env::<String>("OPENINFRA_AGENT_TENANT_NETWORK_DENIED_ACCOUNTS")?
+        .and_then(|raw| parse_denied_accounts(&raw))
+    {
+        config.executor.tenant_network_denied_accounts = Some(list);
+    }
     // ADR-051 §3/§5: where workload secrets are materialized (must be tmpfs).
     if let Some(value) = parse_env::<std::path::PathBuf>("OPENINFRA_AGENT_SECRETS_DIR")? {
         config.executor.secrets_dir = value;
@@ -2534,6 +2741,21 @@ where
         Err(env::VarError::NotPresent) => Ok(None),
         Err(error) => Err(anyhow::anyhow!("{name} is set but unreadable: {error}")),
     }
+}
+
+/// Comma-separated accounts, or `none` for an explicitly empty list. A blank
+/// value counts as not set, because Compose passes one for an unset variable.
+fn parse_denied_accounts(raw: &str) -> Option<Vec<String>> {
+    if raw.trim() == "none" {
+        return Some(Vec::new());
+    }
+    let accounts: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|account| !account.is_empty())
+        .map(String::from)
+        .collect();
+    (!accounts.is_empty()).then_some(accounts)
 }
 
 fn persist_config(config: &AgentConfig) -> Result<()> {
@@ -2892,8 +3114,52 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// OPENINFRA_AGENT_ATTESTATION_ENABLED=true turns on the provider-signed
+/// deploy and stop entries (ADR-039 Amendment 1, ADR-076). Anything else
+/// leaves them off. This stays off until the Control Plane serves
+/// GetProviderSubjectHead (PR #677): the Agent reads that head at start and
+/// before its first signature for a workload, so it must be in place first.
+fn provider_events_enabled() -> bool {
+    provider_events_flag(
+        std::env::var("OPENINFRA_AGENT_ATTESTATION_ENABLED")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// Only the exact value "true" turns the flag on.
+fn provider_events_flag(value: Option<&str>) -> bool {
+    value == Some("true")
+}
+
+#[cfg(test)]
+mod provider_events_flag_tests {
+    use super::provider_events_flag;
+
+    #[test]
+    fn attestation_is_off_unless_the_flag_is_exactly_true() {
+        assert!(!provider_events_flag(None));
+        assert!(!provider_events_flag(Some("")));
+        assert!(!provider_events_flag(Some("1")));
+        assert!(!provider_events_flag(Some("TRUE")));
+        assert!(provider_events_flag(Some("true")));
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_blank_denied_list_is_not_set_and_none_is_empty() {
+        for blank in ["", "  ", ","] {
+            assert_eq!(super::parse_denied_accounts(blank), None, "{blank:?}");
+        }
+        assert_eq!(super::parse_denied_accounts("none"), Some(Vec::new()));
+        assert_eq!(
+            super::parse_denied_accounts(" aa, bb ,"),
+            Some(vec!["aa".to_string(), "bb".to_string()])
+        );
+    }
+
     use super::*;
     use std::sync::Mutex;
 
@@ -3554,15 +3820,25 @@ mod tests {
         let verifier = agent_chain::build_verifier_any_mode(&config.chain)
             .await
             .expect("the one-shot builds the configured source in off mode");
+        // One handle for the one-shot, as in production: the marker is read
+        // back through the same handle, never through a reopened directory.
+        let access = BondStateAccess::Writer(
+            LocalState::open_bounded(&config.executor.state_path)
+                .expect("open the one-shot's local state"),
+        );
         run_bond_once(
             &config,
             &identity,
             &account,
             agent_chain::bond::MIN_PROVIDER_STAKE,
             &*verifier,
+            &access,
         )
         .await
         .expect("the off-mode one-shot bonds");
+        let BondStateAccess::Writer(state) = &access else {
+            panic!("the one-shot holds its own state in this test");
+        };
 
         let submissions = node.submissions.lock().unwrap().clone();
         assert_eq!(submissions.len(), 1, "exactly one extrinsic submitted");
@@ -3590,22 +3866,7 @@ mod tests {
         assert!(node.bond.lock().unwrap().is_some());
         // Owner directive 2026-12-09: the one-shot recorded the durable
         // bond-satisfied marker (a later daemon start never auto-re-bonds a
-        // bond this one-shot placed). Reopen bounded on sled's async lock
-        // release (the #283 flake class -- agent-core's test twin).
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let state = loop {
-            match LocalState::open(&config.executor.state_path) {
-                Ok(state) => break state,
-                Err(error) if error.to_string().contains("could not acquire lock") => {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "sled db lock still held after 10s: {error}"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                Err(error) => panic!("open local state: {error}"),
-            }
-        };
+        // bond this one-shot placed).
         assert!(
             state
                 .bond_satisfied_observed(&[0xbbu8; 32])
@@ -3662,5 +3923,56 @@ mod tests {
             !is_activation_bond_precondition(&internal),
             "code must match too"
         );
+    }
+}
+
+#[cfg(test)]
+mod bond_state_access_tests {
+    use super::*;
+
+    #[test]
+    fn a_state_held_by_a_running_agent_is_named_and_does_not_refuse_the_bond() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state");
+        // The running Agent keeps its handle for its whole life.
+        let _agent = LocalState::open_bounded(&path).expect("the running Agent's handle");
+        let access = open_bond_state_access(&path);
+        assert!(
+            matches!(access, BondStateAccess::HeldByAgent),
+            "a lock held by the Agent must not be an error"
+        );
+        let verify = bond_marker_notice(agent_core::ChainMode::Verify, &access)
+            .expect("a notice when the marker is not written here");
+        assert!(verify.contains("the bond is placed"), "{verify}");
+        assert!(verify.contains("next auto-bond tick"), "{verify}");
+        assert!(verify.contains("Do not release"), "{verify}");
+        let pull = bond_marker_notice(agent_core::ChainMode::Pull, &access).expect("a notice");
+        assert!(pull.contains("next auto-bond tick"), "{pull}");
+        let off = bond_marker_notice(agent_core::ChainMode::Off, &access).expect("a notice");
+        assert!(off.contains("off mode"), "{off}");
+        assert!(off.contains("places the bond again"), "{off}");
+    }
+
+    #[test]
+    fn a_state_that_cannot_be_opened_is_named_and_does_not_refuse_the_bond() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("not-a-directory");
+        std::fs::write(&path, b"x").expect("write");
+        let access = open_bond_state_access(&path);
+        assert!(
+            matches!(access, BondStateAccess::Unavailable(_)),
+            "an unopenable state is named, not a refusal"
+        );
+        let notice = bond_marker_notice(agent_core::ChainMode::Pull, &access).expect("a notice");
+        assert!(notice.contains("could not record"), "{notice}");
+    }
+
+    #[test]
+    fn an_open_state_writes_the_marker_here_and_has_no_notice() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state");
+        let access = open_bond_state_access(&path);
+        assert!(matches!(access, BondStateAccess::Writer(_)));
+        assert!(bond_marker_notice(agent_core::ChainMode::Off, &access).is_none());
     }
 }

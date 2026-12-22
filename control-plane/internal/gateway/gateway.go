@@ -97,6 +97,8 @@ type Config struct {
 
 // Gateway serves one route on a loopback listener.
 type Gateway struct {
+	// fromNew is true only for a Gateway built by New, which sets its limits (SN6).
+	fromNew  bool
 	cfg      Config
 	table    *replicaroute.Table
 	group    map[uint64]bool
@@ -183,7 +185,7 @@ func New(cfg Config) (*Gateway, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Gateway{cfg: cfg, table: table, group: group, observer: observers,
+	return &Gateway{fromNew: true, cfg: cfg, table: table, group: group, observer: observers,
 		perSrc: make(map[string]int), perWide: make(map[string]int), srcRate: make(map[string]*srcWindow)}, nil
 }
 

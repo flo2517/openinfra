@@ -70,6 +70,10 @@ var pinnedImage = regexp.MustCompile(`^[a-z0-9]+([._-]+[a-z0-9]+)*(:[0-9]+)?(/[a
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "tenantctl:", err)
+		var exit exitCodeError
+		if errors.As(err, &exit) {
+			os.Exit(exit.code)
+		}
 		os.Exit(1)
 	}
 }
@@ -92,6 +96,9 @@ func run(args []string) error {
 	}
 	if len(args) > 0 && args[0] == "put-envelope" {
 		return runPutEnvelope(args[1:])
+	}
+	if len(args) > 0 && args[0] == "secret-update" {
+		return runSecretUpdate(args[1:])
 	}
 	if len(args) > 0 && args[0] == "status" {
 		return runStatus(args[1:])
@@ -120,6 +127,9 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "functions" {
 		return runFunctions(args[1:], os.Stdout)
 	}
+	if len(args) > 0 && args[0] == "image-key" {
+		return runImageKey(args[1:], os.Stdout)
+	}
 	if len(args) == 0 || args[0] != "submit" {
 		fmt.Fprintln(os.Stderr, `usage: tenantctl submit --wallet <seed-file> --chain <json-rpc> --mailboxes <url[,url]> --image <ref> --cpu-millicores <n> --ram-mb <n> --storage-gb <n> --duration-blocks <n> [flags]`)
 		fmt.Fprintln(os.Stderr, "   or: tenantctl account --wallet <seed-file>   (prints the tenant's chain account -- fund it first: deployments/scripts/fund-dev-providers.sh)")
@@ -129,6 +139,7 @@ func run(args []string) error {
 		fmt.Fprintln(os.Stderr, "   or: tenantctl stop --wallet <seed-file> --chain <json-rpc> --lease-id <n>   (the tenant's own signed request_completion, ADR-045 §5 / K5)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl call --call-hex <hex> --wallet <seed-file> --chain <json-rpc>   (decodes a call against the tenant manifest, shows it, signs and submits only after you type yes)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl keystore new --out <file> | tenantctl keystore migrate --wallet <seed-file>   (encrypted wallet keystore, ADR-062 §3.2)")
+		fmt.Fprintln(os.Stderr, "   or: tenantctl image-key new --out <file>   (the tenant's composite key for signing workload images -- ADR-052 §4)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl secrets init|phrase|recover --root <seed-file>   (the tenant secrets root of ADR-051: create it, show its recovery phrase, or rebuild it from the phrase)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl object key|put|get|ls|rm|audit|repair|prune|seal   (encrypted objects on providers' storage nodes, ADR-068)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl s3 credentials|serve   (S3 gateway on this machine over the same objects, loopback only, ADR-068 §8)")
@@ -142,6 +153,7 @@ func run(args []string) error {
 	flags := flag.NewFlagSet("tenantctl submit", flag.ExitOnError)
 	genesisOpts := genesisFlags(flags)
 	walletPath := flags.String("wallet", "", "the tenant's 32-byte Ed25519 seed file (the wallet that signs the request and becomes the lease's consumer)")
+	imageKeyPath := flags.String("image-key", "", "optional: the composite image signing key (tenantctl image-key new); signs the image digest into the spec (ADR-052 §4)")
 	chainRPC := flags.String("chain", "", "the chain's JSON-RPC endpoint; a comma-separated list is tried in order with bounded failover (ADR-064 §4)")
 	mailboxesRaw := flags.String("mailboxes", "", "comma-separated mailbox locators (at most two, ADR-045 §4): the delivery argument AND the PUT targets")
 	image := flags.String("image", "", "the workload image, pinned as name@sha256:<digest> (a tag is refused)")
@@ -277,6 +289,18 @@ func run(args []string) error {
 		}
 	}
 
+	var imageSignatures []*agentv1.ImageSignature
+	if *imageKeyPath != "" {
+		imageKey, err := tenantclient.LoadImageSigningKey(*imageKeyPath)
+		if err != nil {
+			return err
+		}
+		signature, err := tenantclient.SignImageDigest(imageKey, *image)
+		if err != nil {
+			return err
+		}
+		imageSignatures = append(imageSignatures, signature)
+	}
 	secrets, err := readSecretFlags(secretFlags)
 	if err != nil {
 		return err
@@ -338,29 +362,61 @@ func run(args []string) error {
 		return fmt.Errorf("the spec salt must be %d bytes", tenantclient.SaltLen)
 	}
 
+	// Each value is checked against the width the wire carries it in, so an
+	// out-of-range flag is refused here and never truncated into another value.
+	cpu, err := checkedUint("--cpu-millicores", uint64(*cpuMillicores), 1<<32-1)
+	if err != nil {
+		return err
+	}
+	profileV, err := checkedUint("--profile", uint64(*profile), 1<<8-1)
+	if err != nil {
+		return err
+	}
+	reputation, err := checkedUint("--min-reputation-bps", uint64(*minReputation), 1<<16-1)
+	if err != nil {
+		return err
+	}
+	duration, err := checkedUint("--duration-blocks", uint64(*durationBlocks), 1<<32-1)
+	if err != nil {
+		return err
+	}
+	ramV, err := asInt64("--ram-mb", *ramMB)
+	if err != nil {
+		return err
+	}
+	egress, err := checkedInt("--egress-mbps", int64(*egressMbps), 0, 1<<31-1)
+	if err != nil {
+		return err
+	}
+	gpus, err := checkedInt("--gpu-count", int64(*gpuCount), 0, 1<<31-1)
+	if err != nil {
+		return err
+	}
+
 	result, err := tenantclient.Submit(ctx, client, tenantclient.SubmitOptions{
 		Spec: tenantclient.SpecInputs{
-			WorkloadID:   workload,
-			Image:        *image,
-			Function:     function,
-			CPUCores:     float32(*cpuMillicores) / 1000.0,
-			MemoryMB:     int64(*ramMB),
-			EgressMbps:   int32(*egressMbps),
-			GPUCount:     int32(*gpuCount),
-			Runtime:      agentv1.Runtime_RUNTIME_CONTAINER,
-			Secrets:      secrets,
-			TSIPublicKey: tsiPublicKey,
+			WorkloadID:      workload,
+			Image:           *image,
+			Function:        function,
+			CPUCores:        float32(*cpuMillicores) / 1000.0,
+			MemoryMB:        ramV,
+			EgressMbps:      int32(egress),
+			GPUCount:        int32(gpus),
+			Runtime:         agentv1.Runtime_RUNTIME_CONTAINER,
+			Secrets:         secrets,
+			TSIPublicKey:    tsiPublicKey,
+			ImageSignatures: imageSignatures,
 		},
 		Salt: salt,
 		Params: tenantclient.ScheduleParams{
-			Profile:          uint8(*profile),
-			CPUMillicores:    uint32(*cpuMillicores),
+			Profile:          uint8(profileV),
+			CPUMillicores:    uint32(cpu),
 			RAMMB:            *ramMB,
 			StorageGB:        *storageGB,
 			Zone:             *zone,
-			MinReputationBps: uint16(*minReputation),
+			MinReputationBps: uint16(reputation),
 			RequiresVM:       *requiresVM,
-			DurationBlocks:   uint32(*durationBlocks),
+			DurationBlocks:   uint32(duration),
 			DeliveryLocators: locators,
 		},
 		WaitTimeout:  time.Duration(*waitSeconds) * time.Second,
