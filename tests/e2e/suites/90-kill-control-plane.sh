@@ -204,13 +204,23 @@ else
 fi
 # Tolerant reads: a missing or short result file must never abort this suite
 # with set -e (that is how an earlier run exited 2 with no message).
-k67_fact() { [[ -f "$k67_results" ]] || return 0; sed -n "s/^$1=//p" "$k67_results" 2>/dev/null | tail -1 || true; }
-sub70_status="$(k67_fact SUITE70_STATUS || true)"
+# shellcheck source=tests/e2e/lib/k67_results.sh
+. "$repo_root/tests/e2e/lib/k67_results.sh"
+sub70_status="$(k67_fact "$k67_results" SUITE70_STATUS)"
 [[ -n "$sub70_status" ]] || sub70_status="fail"
-row_status[K6]="$(k67_fact K6_STATUS)"; row_note[K6]="$(k67_fact K6_NOTE)"
-row_status[K7]="$(k67_fact K7_STATUS)"; row_note[K7]="$(k67_fact K7_NOTE)"
-[[ -n "${row_status[K6]}" ]] || { row_status[K6]="non disponible"; row_note[K6]="suite 91 n'a pas produit de résultat ; journal : $sub_log"; }
-[[ -n "${row_status[K7]}" ]] || { row_status[K7]="non disponible"; row_note[K7]="suite 91 n'a pas produit de résultat ; journal : $sub_log"; }
+row_status[K6]="$(k67_fact "$k67_results" K6_STATUS)"; row_note[K6]="$(k67_fact "$k67_results" K6_NOTE)"
+row_status[K7]="$(k67_fact "$k67_results" K7_STATUS)"; row_note[K7]="$(k67_fact "$k67_results" K7_NOTE)"
+# A missing or incomplete result from suite 91 is a failure of K6 and K7, never a
+# success and never silently "non disponible": suite 90 then exits non-zero.
+if ! k67_complete "$k67_results"; then
+  echo "[suite 90] FAIL: the result file of suite 91 is missing or incomplete: $k67_results" >&2
+  for r in K6 K7; do
+    if [[ -z "${row_status[$r]}" ]]; then
+      row_status[$r]="fail"
+      row_note[$r]="résultat de la suite 91 absent ou incomplet ($k67_results) ; journal : $sub_log"
+    fi
+  done
+fi
 
 if [[ "$sub70_status" == "pass" ]]; then
   row_status[K2]="pass"; row_note[K2]="suite 70 ligne 1 : soumission tenant sans Control Plane (tenantctl, escrow)"

@@ -53,11 +53,13 @@ if [[ "$sub70_status" == "fail" ]]; then
   echo "----- end of suite 70 output -----" >&2
 fi
 
-fact() { sed -n "s/^$1=//p" "$result_file" 2>/dev/null | tail -1 || true; }
-k6_status="$(fact K6_STATUS)"; k6_note="$(fact K6_NOTE)"
-k7_status="$(fact K7_STATUS)"; k7_note="$(fact K7_NOTE)"
-[[ -n "$k6_status" ]] || { k6_status="non disponible"; k6_note="le hook n'a pas tourné : suite 70 a échoué avant ; journal : $sub70_log"; }
-[[ -n "$k7_status" ]] || { k7_status="non disponible"; k7_note="le hook n'a pas tourné : suite 70 a échoué avant ; journal : $sub70_log"; }
+# shellcheck source=tests/e2e/lib/k67_results.sh
+. "$repo_root/tests/e2e/lib/k67_results.sh"
+k6_status="$(k67_fact "$result_file" K6_STATUS)"; k6_note="$(k67_fact "$result_file" K6_NOTE)"
+k7_status="$(k67_fact "$result_file" K7_STATUS)"; k7_note="$(k67_fact "$result_file" K7_NOTE)"
+# A missing fact is a failure, never a success: the hook must write both rows.
+[[ -n "$k6_status" ]] || { k6_status="fail"; k6_note="le hook n'a écrit aucun résultat K6 (suite 70 arrêtée avant le hook, ou hook en échec) ; journal : $sub70_log"; }
+[[ -n "$k7_status" ]] || { k7_status="fail"; k7_note="le hook n'a écrit aucun résultat K7 (suite 70 arrêtée avant le hook, ou hook en échec) ; journal : $sub70_log"; }
 
 report_dir="${E2E_REPORT_DIR:-$repo_root/tests/e2e/reports}"
 mkdir -p "$report_dir"
