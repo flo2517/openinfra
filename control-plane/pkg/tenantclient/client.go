@@ -533,11 +533,17 @@ type FinalizedLease struct {
 // Lease reads pallet_lease::Leases[lease_id] at the finalized head (the
 // 105-byte fixed layout the Rust codec and registrar.go pin).
 func (c *Client) Lease(ctx context.Context, leaseID uint64) (FinalizedLease, bool, error) {
-	var lease FinalizedLease
 	head, err := c.rpc.FinalizedHead(ctx)
 	if err != nil {
-		return lease, false, err
+		return FinalizedLease{}, false, err
 	}
+	return c.LeaseAt(ctx, leaseID, head)
+}
+
+// LeaseAt reads Leases[lease_id] at the given block hash, so a caller that
+// reads several items can pin them all to one head (SV5).
+func (c *Client) LeaseAt(ctx context.Context, leaseID uint64, head string) (FinalizedLease, bool, error) {
+	var lease FinalizedLease
 	value, found, err := c.rpc.Storage(ctx, blockchainbridge.LeaseStorageKey(leaseID), head)
 	if err != nil || !found {
 		return lease, false, err
@@ -563,6 +569,11 @@ func (c *Client) EncryptionKey(ctx context.Context, provider [32]byte) ([]byte, 
 	if err != nil {
 		return nil, false, err
 	}
+	return c.EncryptionKeyAt(ctx, provider, head)
+}
+
+// EncryptionKeyAt reads EncryptionKeys[provider] at the given block hash (SV5).
+func (c *Client) EncryptionKeyAt(ctx context.Context, provider [32]byte, head string) ([]byte, bool, error) {
 	value, found, err := c.rpc.Storage(ctx, blockchainbridge.EncryptionKeysStorageKey(provider), head)
 	if err != nil || !found {
 		return nil, false, err

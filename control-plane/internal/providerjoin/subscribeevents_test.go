@@ -73,7 +73,7 @@ func TestSubscribeEventsFailsLoudlyWithoutAnExporter(t *testing.T) {
 	// explicit "not configured" error, never a stream that looks like a
 	// complete (empty) history.
 	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
-	stream := &fakeSubscribeStream{ctx: context.Background()}
+	stream := &fakeSubscribeStream{ctx: wildcardScopeCtx()}
 
 	err := service.SubscribeEvents(&controlplanev1.SubscribeEventsRequest{
 		SubjectType: "workload",
@@ -96,7 +96,7 @@ func TestSubscribeEventsRequiresBothSubjectArguments(t *testing.T) {
 		{SubjectType: "workload"},                      // missing subject_id
 		{SubjectType: "workload", SubjectId: []byte{}}, // empty subject_id
 	} {
-		stream := &fakeSubscribeStream{ctx: context.Background()}
+		stream := &fakeSubscribeStream{ctx: wildcardScopeCtx()}
 		err := service.SubscribeEvents(request, stream)
 		if code := status.Code(err); code != codes.InvalidArgument {
 			t.Fatalf("request %+v must fail with InvalidArgument, got %v (%v)", request, code, err)
@@ -125,7 +125,7 @@ func TestSubscribeEventsStreamsTheFullEnvelopeAndForwardsQuery(t *testing.T) {
 	}
 	exporter := &fakeEventExporter{entries: []eventlog.Entry{entry}}
 	service := newSubscribeTestService(t, exporter)
-	stream := &fakeSubscribeStream{ctx: context.Background()}
+	stream := &fakeSubscribeStream{ctx: wildcardScopeCtx()}
 
 	err := service.SubscribeEvents(&controlplanev1.SubscribeEventsRequest{
 		SubjectType:   "workload",
@@ -178,7 +178,7 @@ func TestSubscribeEventsStreamsWithoutAChainAnchor(t *testing.T) {
 	}
 	exporter := &fakeEventExporter{entries: []eventlog.Entry{entry}}
 	service := newSubscribeTestService(t, exporter)
-	stream := &fakeSubscribeStream{ctx: context.Background()}
+	stream := &fakeSubscribeStream{ctx: wildcardScopeCtx()}
 
 	if err := service.SubscribeEvents(&controlplanev1.SubscribeEventsRequest{
 		SubjectType: "workload",
@@ -194,7 +194,7 @@ func TestSubscribeEventsStreamsWithoutAChainAnchor(t *testing.T) {
 func TestSubscribeEventsPropagatesExporterFailure(t *testing.T) {
 	exporter := &fakeEventExporter{err: errors.New("database is on fire")}
 	service := newSubscribeTestService(t, exporter)
-	stream := &fakeSubscribeStream{ctx: context.Background()}
+	stream := &fakeSubscribeStream{ctx: wildcardScopeCtx()}
 
 	err := service.SubscribeEvents(&controlplanev1.SubscribeEventsRequest{
 		SubjectType: "workload",
@@ -212,7 +212,7 @@ func TestSubscribeEventsStopsWhenTheClientDisconnects(t *testing.T) {
 	}
 	exporter := &fakeEventExporter{entries: entries}
 	service := newSubscribeTestService(t, exporter)
-	stream := &fakeSubscribeStream{ctx: context.Background(), sendErr: errors.New("client went away")}
+	stream := &fakeSubscribeStream{ctx: wildcardScopeCtx(), sendErr: errors.New("client went away")}
 
 	err := service.SubscribeEvents(&controlplanev1.SubscribeEventsRequest{
 		SubjectType: "workload",

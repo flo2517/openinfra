@@ -267,6 +267,123 @@ func (x *SubmitProviderEventResponse) GetEventId() string {
 	return ""
 }
 
+type GetProviderSubjectHeadRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Must equal the identity on the caller's verified mTLS client certificate.
+	ProviderId string `protobuf:"bytes,1,opt,name=provider_id,json=providerId,proto3" json:"provider_id,omitempty"`
+	// Must be PROVIDER_ATTESTED.
+	SubjectType string `protobuf:"bytes,2,opt,name=subject_type,json=subjectType,proto3" json:"subject_type,omitempty"`
+	// Must be "<provider_id>:<workload_id>" for the caller.
+	SubjectId     []byte `protobuf:"bytes,3,opt,name=subject_id,json=subjectId,proto3" json:"subject_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetProviderSubjectHeadRequest) Reset() {
+	*x = GetProviderSubjectHeadRequest{}
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetProviderSubjectHeadRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetProviderSubjectHeadRequest) ProtoMessage() {}
+
+func (x *GetProviderSubjectHeadRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetProviderSubjectHeadRequest.ProtoReflect.Descriptor instead.
+func (*GetProviderSubjectHeadRequest) Descriptor() ([]byte, []int) {
+	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *GetProviderSubjectHeadRequest) GetProviderId() string {
+	if x != nil {
+		return x.ProviderId
+	}
+	return ""
+}
+
+func (x *GetProviderSubjectHeadRequest) GetSubjectType() string {
+	if x != nil {
+		return x.SubjectType
+	}
+	return ""
+}
+
+func (x *GetProviderSubjectHeadRequest) GetSubjectId() []byte {
+	if x != nil {
+		return x.SubjectId
+	}
+	return nil
+}
+
+type GetProviderSubjectHeadResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// False when the Control Plane holds no entry for the subject yet.
+	Found bool `protobuf:"varint,1,opt,name=found,proto3" json:"found,omitempty"`
+	// The stored entry with the highest sequence, as signed by the Agent.
+	Envelope      *v1.EventEnvelope `protobuf:"bytes,2,opt,name=envelope,proto3" json:"envelope,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetProviderSubjectHeadResponse) Reset() {
+	*x = GetProviderSubjectHeadResponse{}
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetProviderSubjectHeadResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetProviderSubjectHeadResponse) ProtoMessage() {}
+
+func (x *GetProviderSubjectHeadResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetProviderSubjectHeadResponse.ProtoReflect.Descriptor instead.
+func (*GetProviderSubjectHeadResponse) Descriptor() ([]byte, []int) {
+	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *GetProviderSubjectHeadResponse) GetFound() bool {
+	if x != nil {
+		return x.Found
+	}
+	return false
+}
+
+func (x *GetProviderSubjectHeadResponse) GetEnvelope() *v1.EventEnvelope {
+	if x != nil {
+		return x.Envelope
+	}
+	return nil
+}
+
 type SubscribeEventsRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// "WORKLOAD_LIFECYCLE" | "LEASE_CORRELATION" | "METERING_EVIDENCE"
@@ -281,7 +398,7 @@ type SubscribeEventsRequest struct {
 
 func (x *SubscribeEventsRequest) Reset() {
 	*x = SubscribeEventsRequest{}
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[2]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -293,7 +410,7 @@ func (x *SubscribeEventsRequest) String() string {
 func (*SubscribeEventsRequest) ProtoMessage() {}
 
 func (x *SubscribeEventsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[2]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -306,7 +423,7 @@ func (x *SubscribeEventsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SubscribeEventsRequest.ProtoReflect.Descriptor instead.
 func (*SubscribeEventsRequest) Descriptor() ([]byte, []int) {
-	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{2}
+	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *SubscribeEventsRequest) GetSubjectType() string {
@@ -339,7 +456,7 @@ type SubscribeEventsResponse struct {
 
 func (x *SubscribeEventsResponse) Reset() {
 	*x = SubscribeEventsResponse{}
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[3]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -351,7 +468,7 @@ func (x *SubscribeEventsResponse) String() string {
 func (*SubscribeEventsResponse) ProtoMessage() {}
 
 func (x *SubscribeEventsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[3]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -364,7 +481,7 @@ func (x *SubscribeEventsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SubscribeEventsResponse.ProtoReflect.Descriptor instead.
 func (*SubscribeEventsResponse) Descriptor() ([]byte, []int) {
-	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{3}
+	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *SubscribeEventsResponse) GetEvent() *v1.EventEnvelope {
@@ -398,7 +515,7 @@ type BeginJoinRequest struct {
 
 func (x *BeginJoinRequest) Reset() {
 	*x = BeginJoinRequest{}
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[4]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -410,7 +527,7 @@ func (x *BeginJoinRequest) String() string {
 func (*BeginJoinRequest) ProtoMessage() {}
 
 func (x *BeginJoinRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[4]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -423,7 +540,7 @@ func (x *BeginJoinRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BeginJoinRequest.ProtoReflect.Descriptor instead.
 func (*BeginJoinRequest) Descriptor() ([]byte, []int) {
-	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{4}
+	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *BeginJoinRequest) GetRequestId() string {
@@ -486,7 +603,7 @@ type BeginJoinResponse struct {
 
 func (x *BeginJoinResponse) Reset() {
 	*x = BeginJoinResponse{}
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[5]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -498,7 +615,7 @@ func (x *BeginJoinResponse) String() string {
 func (*BeginJoinResponse) ProtoMessage() {}
 
 func (x *BeginJoinResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[5]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -511,7 +628,7 @@ func (x *BeginJoinResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BeginJoinResponse.ProtoReflect.Descriptor instead.
 func (*BeginJoinResponse) Descriptor() ([]byte, []int) {
-	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{5}
+	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *BeginJoinResponse) GetChallengeId() string {
@@ -583,7 +700,7 @@ type CompleteJoinRequest struct {
 
 func (x *CompleteJoinRequest) Reset() {
 	*x = CompleteJoinRequest{}
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[6]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -595,7 +712,7 @@ func (x *CompleteJoinRequest) String() string {
 func (*CompleteJoinRequest) ProtoMessage() {}
 
 func (x *CompleteJoinRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[6]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -608,7 +725,7 @@ func (x *CompleteJoinRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompleteJoinRequest.ProtoReflect.Descriptor instead.
 func (*CompleteJoinRequest) Descriptor() ([]byte, []int) {
-	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{6}
+	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *CompleteJoinRequest) GetRequestId() string {
@@ -679,7 +796,7 @@ type CompleteJoinResponse struct {
 
 func (x *CompleteJoinResponse) Reset() {
 	*x = CompleteJoinResponse{}
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[7]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -691,7 +808,7 @@ func (x *CompleteJoinResponse) String() string {
 func (*CompleteJoinResponse) ProtoMessage() {}
 
 func (x *CompleteJoinResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[7]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -704,7 +821,7 @@ func (x *CompleteJoinResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompleteJoinResponse.ProtoReflect.Descriptor instead.
 func (*CompleteJoinResponse) Descriptor() ([]byte, []int) {
-	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{7}
+	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *CompleteJoinResponse) GetProviderId() string {
@@ -784,7 +901,7 @@ type RenewCertificateRequest struct {
 
 func (x *RenewCertificateRequest) Reset() {
 	*x = RenewCertificateRequest{}
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[8]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -796,7 +913,7 @@ func (x *RenewCertificateRequest) String() string {
 func (*RenewCertificateRequest) ProtoMessage() {}
 
 func (x *RenewCertificateRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[8]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -809,7 +926,7 @@ func (x *RenewCertificateRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RenewCertificateRequest.ProtoReflect.Descriptor instead.
 func (*RenewCertificateRequest) Descriptor() ([]byte, []int) {
-	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{8}
+	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *RenewCertificateRequest) GetRequestId() string {
@@ -872,7 +989,7 @@ type RenewCertificateResponse struct {
 
 func (x *RenewCertificateResponse) Reset() {
 	*x = RenewCertificateResponse{}
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[9]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -884,7 +1001,7 @@ func (x *RenewCertificateResponse) String() string {
 func (*RenewCertificateResponse) ProtoMessage() {}
 
 func (x *RenewCertificateResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[9]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -897,7 +1014,7 @@ func (x *RenewCertificateResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RenewCertificateResponse.ProtoReflect.Descriptor instead.
 func (*RenewCertificateResponse) Descriptor() ([]byte, []int) {
-	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{9}
+	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *RenewCertificateResponse) GetCertificatePem() string {
@@ -933,7 +1050,7 @@ type ReportHeartbeatRequest struct {
 
 func (x *ReportHeartbeatRequest) Reset() {
 	*x = ReportHeartbeatRequest{}
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[10]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -945,7 +1062,7 @@ func (x *ReportHeartbeatRequest) String() string {
 func (*ReportHeartbeatRequest) ProtoMessage() {}
 
 func (x *ReportHeartbeatRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[10]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -958,7 +1075,7 @@ func (x *ReportHeartbeatRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportHeartbeatRequest.ProtoReflect.Descriptor instead.
 func (*ReportHeartbeatRequest) Descriptor() ([]byte, []int) {
-	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{10}
+	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *ReportHeartbeatRequest) GetPayload() *HeartbeatSigningPayload {
@@ -1012,7 +1129,7 @@ type HeartbeatSigningPayload struct {
 
 func (x *HeartbeatSigningPayload) Reset() {
 	*x = HeartbeatSigningPayload{}
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[11]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1024,7 +1141,7 @@ func (x *HeartbeatSigningPayload) String() string {
 func (*HeartbeatSigningPayload) ProtoMessage() {}
 
 func (x *HeartbeatSigningPayload) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[11]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1037,7 +1154,7 @@ func (x *HeartbeatSigningPayload) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HeartbeatSigningPayload.ProtoReflect.Descriptor instead.
 func (*HeartbeatSigningPayload) Descriptor() ([]byte, []int) {
-	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{11}
+	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *HeartbeatSigningPayload) GetRequestId() string {
@@ -1114,7 +1231,7 @@ type WorkloadStatusSummary struct {
 
 func (x *WorkloadStatusSummary) Reset() {
 	*x = WorkloadStatusSummary{}
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[12]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1126,7 +1243,7 @@ func (x *WorkloadStatusSummary) String() string {
 func (*WorkloadStatusSummary) ProtoMessage() {}
 
 func (x *WorkloadStatusSummary) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[12]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1139,7 +1256,7 @@ func (x *WorkloadStatusSummary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkloadStatusSummary.ProtoReflect.Descriptor instead.
 func (*WorkloadStatusSummary) Descriptor() ([]byte, []int) {
-	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{12}
+	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *WorkloadStatusSummary) GetWorkloadId() string {
@@ -1201,7 +1318,7 @@ type WorkloadBandwidthUsage struct {
 
 func (x *WorkloadBandwidthUsage) Reset() {
 	*x = WorkloadBandwidthUsage{}
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[13]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1213,7 +1330,7 @@ func (x *WorkloadBandwidthUsage) String() string {
 func (*WorkloadBandwidthUsage) ProtoMessage() {}
 
 func (x *WorkloadBandwidthUsage) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[13]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1226,7 +1343,7 @@ func (x *WorkloadBandwidthUsage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkloadBandwidthUsage.ProtoReflect.Descriptor instead.
 func (*WorkloadBandwidthUsage) Descriptor() ([]byte, []int) {
-	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{13}
+	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *WorkloadBandwidthUsage) GetWorkloadId() string {
@@ -1273,7 +1390,7 @@ type ReportHeartbeatResponse struct {
 
 func (x *ReportHeartbeatResponse) Reset() {
 	*x = ReportHeartbeatResponse{}
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[14]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1285,7 +1402,7 @@ func (x *ReportHeartbeatResponse) String() string {
 func (*ReportHeartbeatResponse) ProtoMessage() {}
 
 func (x *ReportHeartbeatResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[14]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1298,7 +1415,7 @@ func (x *ReportHeartbeatResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportHeartbeatResponse.ProtoReflect.Descriptor instead.
 func (*ReportHeartbeatResponse) Descriptor() ([]byte, []int) {
-	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{14}
+	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *ReportHeartbeatResponse) GetStatus() v1.NodeStatus {
@@ -1353,7 +1470,7 @@ type SubmitWorkloadRequest struct {
 
 func (x *SubmitWorkloadRequest) Reset() {
 	*x = SubmitWorkloadRequest{}
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[15]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1365,7 +1482,7 @@ func (x *SubmitWorkloadRequest) String() string {
 func (*SubmitWorkloadRequest) ProtoMessage() {}
 
 func (x *SubmitWorkloadRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[15]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1378,7 +1495,7 @@ func (x *SubmitWorkloadRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SubmitWorkloadRequest.ProtoReflect.Descriptor instead.
 func (*SubmitWorkloadRequest) Descriptor() ([]byte, []int) {
-	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{15}
+	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *SubmitWorkloadRequest) GetRequestId() string {
@@ -1420,7 +1537,7 @@ type SubmitWorkloadResponse struct {
 
 func (x *SubmitWorkloadResponse) Reset() {
 	*x = SubmitWorkloadResponse{}
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[16]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1432,7 +1549,7 @@ func (x *SubmitWorkloadResponse) String() string {
 func (*SubmitWorkloadResponse) ProtoMessage() {}
 
 func (x *SubmitWorkloadResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[16]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1445,7 +1562,7 @@ func (x *SubmitWorkloadResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SubmitWorkloadResponse.ProtoReflect.Descriptor instead.
 func (*SubmitWorkloadResponse) Descriptor() ([]byte, []int) {
-	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{16}
+	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *SubmitWorkloadResponse) GetWorkloadId() string {
@@ -1478,7 +1595,7 @@ type GetWorkloadRequest struct {
 
 func (x *GetWorkloadRequest) Reset() {
 	*x = GetWorkloadRequest{}
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[17]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1490,7 +1607,7 @@ func (x *GetWorkloadRequest) String() string {
 func (*GetWorkloadRequest) ProtoMessage() {}
 
 func (x *GetWorkloadRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[17]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1503,7 +1620,7 @@ func (x *GetWorkloadRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetWorkloadRequest.ProtoReflect.Descriptor instead.
 func (*GetWorkloadRequest) Descriptor() ([]byte, []int) {
-	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{17}
+	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *GetWorkloadRequest) GetWorkloadId() string {
@@ -1529,7 +1646,7 @@ type GetWorkloadResponse struct {
 
 func (x *GetWorkloadResponse) Reset() {
 	*x = GetWorkloadResponse{}
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[18]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1541,7 +1658,7 @@ func (x *GetWorkloadResponse) String() string {
 func (*GetWorkloadResponse) ProtoMessage() {}
 
 func (x *GetWorkloadResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[18]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1554,7 +1671,7 @@ func (x *GetWorkloadResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetWorkloadResponse.ProtoReflect.Descriptor instead.
 func (*GetWorkloadResponse) Descriptor() ([]byte, []int) {
-	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{18}
+	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *GetWorkloadResponse) GetWorkloadId() string {
@@ -1623,7 +1740,7 @@ type StopWorkloadRequest struct {
 
 func (x *StopWorkloadRequest) Reset() {
 	*x = StopWorkloadRequest{}
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[19]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1635,7 +1752,7 @@ func (x *StopWorkloadRequest) String() string {
 func (*StopWorkloadRequest) ProtoMessage() {}
 
 func (x *StopWorkloadRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[19]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1648,7 +1765,7 @@ func (x *StopWorkloadRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StopWorkloadRequest.ProtoReflect.Descriptor instead.
 func (*StopWorkloadRequest) Descriptor() ([]byte, []int) {
-	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{19}
+	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *StopWorkloadRequest) GetRequestId() string {
@@ -1676,7 +1793,7 @@ type StopWorkloadResponse struct {
 
 func (x *StopWorkloadResponse) Reset() {
 	*x = StopWorkloadResponse{}
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[20]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1688,7 +1805,7 @@ func (x *StopWorkloadResponse) String() string {
 func (*StopWorkloadResponse) ProtoMessage() {}
 
 func (x *StopWorkloadResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[20]
+	mi := &file_openinfra_controlplane_v1_control_plane_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1701,7 +1818,7 @@ func (x *StopWorkloadResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StopWorkloadResponse.ProtoReflect.Descriptor instead.
 func (*StopWorkloadResponse) Descriptor() ([]byte, []int) {
-	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{20}
+	return file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *StopWorkloadResponse) GetWorkloadId() string {
@@ -1735,7 +1852,16 @@ const file_openinfra_controlplane_v1_control_plane_proto_rawDesc = "" +
 	"providerId\x12>\n" +
 	"\benvelope\x18\x02 \x01(\v2\".openinfra.shared.v1.EventEnvelopeR\benvelope\"8\n" +
 	"\x1bSubmitProviderEventResponse\x12\x19\n" +
-	"\bevent_id\x18\x01 \x01(\tR\aeventId\"\x81\x01\n" +
+	"\bevent_id\x18\x01 \x01(\tR\aeventId\"\x82\x01\n" +
+	"\x1dGetProviderSubjectHeadRequest\x12\x1f\n" +
+	"\vprovider_id\x18\x01 \x01(\tR\n" +
+	"providerId\x12!\n" +
+	"\fsubject_type\x18\x02 \x01(\tR\vsubjectType\x12\x1d\n" +
+	"\n" +
+	"subject_id\x18\x03 \x01(\fR\tsubjectId\"v\n" +
+	"\x1eGetProviderSubjectHeadResponse\x12\x14\n" +
+	"\x05found\x18\x01 \x01(\bR\x05found\x12>\n" +
+	"\benvelope\x18\x02 \x01(\v2\".openinfra.shared.v1.EventEnvelopeR\benvelope\"\x81\x01\n" +
 	"\x16SubscribeEventsRequest\x12!\n" +
 	"\fsubject_type\x18\x01 \x01(\tR\vsubjectType\x12\x1d\n" +
 	"\n" +
@@ -1884,7 +2010,7 @@ const file_openinfra_controlplane_v1_control_plane_proto_rawDesc = "" +
 	"\x15WORKLOAD_STATE_FAILED\x10\b\x12\x1b\n" +
 	"\x17WORKLOAD_STATE_STOPPING\x10\t\x12\x1a\n" +
 	"\x16WORKLOAD_STATE_STOPPED\x10\n" +
-	"2\xbe\b\n" +
+	"2\xce\t\n" +
 	"\x13ControlPlaneService\x12f\n" +
 	"\tBeginJoin\x12+.openinfra.controlplane.v1.BeginJoinRequest\x1a,.openinfra.controlplane.v1.BeginJoinResponse\x12o\n" +
 	"\fCompleteJoin\x12..openinfra.controlplane.v1.CompleteJoinRequest\x1a/.openinfra.controlplane.v1.CompleteJoinResponse\x12x\n" +
@@ -1894,7 +2020,8 @@ const file_openinfra_controlplane_v1_control_plane_proto_rawDesc = "" +
 	"\vGetWorkload\x12-.openinfra.controlplane.v1.GetWorkloadRequest\x1a..openinfra.controlplane.v1.GetWorkloadResponse\x12o\n" +
 	"\fStopWorkload\x12..openinfra.controlplane.v1.StopWorkloadRequest\x1a/.openinfra.controlplane.v1.StopWorkloadResponse\x12z\n" +
 	"\x0fSubscribeEvents\x121.openinfra.controlplane.v1.SubscribeEventsRequest\x1a2.openinfra.controlplane.v1.SubscribeEventsResponse0\x01\x12\x84\x01\n" +
-	"\x13SubmitProviderEvent\x125.openinfra.controlplane.v1.SubmitProviderEventRequest\x1a6.openinfra.controlplane.v1.SubmitProviderEventResponseBSZQgithub.com/openinfra/network/protocol/generated/go/controlplane/v1;controlplanev1b\x06proto3"
+	"\x13SubmitProviderEvent\x125.openinfra.controlplane.v1.SubmitProviderEventRequest\x1a6.openinfra.controlplane.v1.SubmitProviderEventResponse\x12\x8d\x01\n" +
+	"\x16GetProviderSubjectHead\x128.openinfra.controlplane.v1.GetProviderSubjectHeadRequest\x1a9.openinfra.controlplane.v1.GetProviderSubjectHeadResponseBSZQgithub.com/openinfra/network/protocol/generated/go/controlplane/v1;controlplanev1b\x06proto3"
 
 var (
 	file_openinfra_controlplane_v1_control_plane_proto_rawDescOnce sync.Once
@@ -1909,87 +2036,92 @@ func file_openinfra_controlplane_v1_control_plane_proto_rawDescGZIP() []byte {
 }
 
 var file_openinfra_controlplane_v1_control_plane_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_openinfra_controlplane_v1_control_plane_proto_msgTypes = make([]protoimpl.MessageInfo, 21)
+var file_openinfra_controlplane_v1_control_plane_proto_msgTypes = make([]protoimpl.MessageInfo, 23)
 var file_openinfra_controlplane_v1_control_plane_proto_goTypes = []any{
-	(AgentWorkloadPhase)(0),             // 0: openinfra.controlplane.v1.AgentWorkloadPhase
-	(WorkloadState)(0),                  // 1: openinfra.controlplane.v1.WorkloadState
-	(*SubmitProviderEventRequest)(nil),  // 2: openinfra.controlplane.v1.SubmitProviderEventRequest
-	(*SubmitProviderEventResponse)(nil), // 3: openinfra.controlplane.v1.SubmitProviderEventResponse
-	(*SubscribeEventsRequest)(nil),      // 4: openinfra.controlplane.v1.SubscribeEventsRequest
-	(*SubscribeEventsResponse)(nil),     // 5: openinfra.controlplane.v1.SubscribeEventsResponse
-	(*BeginJoinRequest)(nil),            // 6: openinfra.controlplane.v1.BeginJoinRequest
-	(*BeginJoinResponse)(nil),           // 7: openinfra.controlplane.v1.BeginJoinResponse
-	(*CompleteJoinRequest)(nil),         // 8: openinfra.controlplane.v1.CompleteJoinRequest
-	(*CompleteJoinResponse)(nil),        // 9: openinfra.controlplane.v1.CompleteJoinResponse
-	(*RenewCertificateRequest)(nil),     // 10: openinfra.controlplane.v1.RenewCertificateRequest
-	(*RenewCertificateResponse)(nil),    // 11: openinfra.controlplane.v1.RenewCertificateResponse
-	(*ReportHeartbeatRequest)(nil),      // 12: openinfra.controlplane.v1.ReportHeartbeatRequest
-	(*HeartbeatSigningPayload)(nil),     // 13: openinfra.controlplane.v1.HeartbeatSigningPayload
-	(*WorkloadStatusSummary)(nil),       // 14: openinfra.controlplane.v1.WorkloadStatusSummary
-	(*WorkloadBandwidthUsage)(nil),      // 15: openinfra.controlplane.v1.WorkloadBandwidthUsage
-	(*ReportHeartbeatResponse)(nil),     // 16: openinfra.controlplane.v1.ReportHeartbeatResponse
-	(*SubmitWorkloadRequest)(nil),       // 17: openinfra.controlplane.v1.SubmitWorkloadRequest
-	(*SubmitWorkloadResponse)(nil),      // 18: openinfra.controlplane.v1.SubmitWorkloadResponse
-	(*GetWorkloadRequest)(nil),          // 19: openinfra.controlplane.v1.GetWorkloadRequest
-	(*GetWorkloadResponse)(nil),         // 20: openinfra.controlplane.v1.GetWorkloadResponse
-	(*StopWorkloadRequest)(nil),         // 21: openinfra.controlplane.v1.StopWorkloadRequest
-	(*StopWorkloadResponse)(nil),        // 22: openinfra.controlplane.v1.StopWorkloadResponse
-	(*v1.EventEnvelope)(nil),            // 23: openinfra.shared.v1.EventEnvelope
-	(*timestamppb.Timestamp)(nil),       // 24: google.protobuf.Timestamp
-	(*v1.ResourceCapability)(nil),       // 25: openinfra.shared.v1.ResourceCapability
-	(v1.NodeStatus)(0),                  // 26: openinfra.shared.v1.NodeStatus
-	(*v1.WorkloadDefinition)(nil),       // 27: openinfra.shared.v1.WorkloadDefinition
+	(AgentWorkloadPhase)(0),                // 0: openinfra.controlplane.v1.AgentWorkloadPhase
+	(WorkloadState)(0),                     // 1: openinfra.controlplane.v1.WorkloadState
+	(*SubmitProviderEventRequest)(nil),     // 2: openinfra.controlplane.v1.SubmitProviderEventRequest
+	(*SubmitProviderEventResponse)(nil),    // 3: openinfra.controlplane.v1.SubmitProviderEventResponse
+	(*GetProviderSubjectHeadRequest)(nil),  // 4: openinfra.controlplane.v1.GetProviderSubjectHeadRequest
+	(*GetProviderSubjectHeadResponse)(nil), // 5: openinfra.controlplane.v1.GetProviderSubjectHeadResponse
+	(*SubscribeEventsRequest)(nil),         // 6: openinfra.controlplane.v1.SubscribeEventsRequest
+	(*SubscribeEventsResponse)(nil),        // 7: openinfra.controlplane.v1.SubscribeEventsResponse
+	(*BeginJoinRequest)(nil),               // 8: openinfra.controlplane.v1.BeginJoinRequest
+	(*BeginJoinResponse)(nil),              // 9: openinfra.controlplane.v1.BeginJoinResponse
+	(*CompleteJoinRequest)(nil),            // 10: openinfra.controlplane.v1.CompleteJoinRequest
+	(*CompleteJoinResponse)(nil),           // 11: openinfra.controlplane.v1.CompleteJoinResponse
+	(*RenewCertificateRequest)(nil),        // 12: openinfra.controlplane.v1.RenewCertificateRequest
+	(*RenewCertificateResponse)(nil),       // 13: openinfra.controlplane.v1.RenewCertificateResponse
+	(*ReportHeartbeatRequest)(nil),         // 14: openinfra.controlplane.v1.ReportHeartbeatRequest
+	(*HeartbeatSigningPayload)(nil),        // 15: openinfra.controlplane.v1.HeartbeatSigningPayload
+	(*WorkloadStatusSummary)(nil),          // 16: openinfra.controlplane.v1.WorkloadStatusSummary
+	(*WorkloadBandwidthUsage)(nil),         // 17: openinfra.controlplane.v1.WorkloadBandwidthUsage
+	(*ReportHeartbeatResponse)(nil),        // 18: openinfra.controlplane.v1.ReportHeartbeatResponse
+	(*SubmitWorkloadRequest)(nil),          // 19: openinfra.controlplane.v1.SubmitWorkloadRequest
+	(*SubmitWorkloadResponse)(nil),         // 20: openinfra.controlplane.v1.SubmitWorkloadResponse
+	(*GetWorkloadRequest)(nil),             // 21: openinfra.controlplane.v1.GetWorkloadRequest
+	(*GetWorkloadResponse)(nil),            // 22: openinfra.controlplane.v1.GetWorkloadResponse
+	(*StopWorkloadRequest)(nil),            // 23: openinfra.controlplane.v1.StopWorkloadRequest
+	(*StopWorkloadResponse)(nil),           // 24: openinfra.controlplane.v1.StopWorkloadResponse
+	(*v1.EventEnvelope)(nil),               // 25: openinfra.shared.v1.EventEnvelope
+	(*timestamppb.Timestamp)(nil),          // 26: google.protobuf.Timestamp
+	(*v1.ResourceCapability)(nil),          // 27: openinfra.shared.v1.ResourceCapability
+	(v1.NodeStatus)(0),                     // 28: openinfra.shared.v1.NodeStatus
+	(*v1.WorkloadDefinition)(nil),          // 29: openinfra.shared.v1.WorkloadDefinition
 }
 var file_openinfra_controlplane_v1_control_plane_proto_depIdxs = []int32{
-	23, // 0: openinfra.controlplane.v1.SubmitProviderEventRequest.envelope:type_name -> openinfra.shared.v1.EventEnvelope
-	23, // 1: openinfra.controlplane.v1.SubscribeEventsResponse.event:type_name -> openinfra.shared.v1.EventEnvelope
-	24, // 2: openinfra.controlplane.v1.BeginJoinResponse.expires_at:type_name -> google.protobuf.Timestamp
-	25, // 3: openinfra.controlplane.v1.CompleteJoinRequest.capabilities:type_name -> openinfra.shared.v1.ResourceCapability
-	26, // 4: openinfra.controlplane.v1.CompleteJoinResponse.status:type_name -> openinfra.shared.v1.NodeStatus
-	24, // 5: openinfra.controlplane.v1.CompleteJoinResponse.registered_at:type_name -> google.protobuf.Timestamp
-	24, // 6: openinfra.controlplane.v1.CompleteJoinResponse.certificate_expires_at:type_name -> google.protobuf.Timestamp
-	24, // 7: openinfra.controlplane.v1.RenewCertificateRequest.timestamp:type_name -> google.protobuf.Timestamp
-	24, // 8: openinfra.controlplane.v1.RenewCertificateResponse.certificate_expires_at:type_name -> google.protobuf.Timestamp
-	13, // 9: openinfra.controlplane.v1.ReportHeartbeatRequest.payload:type_name -> openinfra.controlplane.v1.HeartbeatSigningPayload
-	24, // 10: openinfra.controlplane.v1.HeartbeatSigningPayload.observed_at:type_name -> google.protobuf.Timestamp
-	25, // 11: openinfra.controlplane.v1.HeartbeatSigningPayload.capabilities:type_name -> openinfra.shared.v1.ResourceCapability
-	15, // 12: openinfra.controlplane.v1.HeartbeatSigningPayload.workload_bandwidth:type_name -> openinfra.controlplane.v1.WorkloadBandwidthUsage
-	14, // 13: openinfra.controlplane.v1.HeartbeatSigningPayload.workload_status:type_name -> openinfra.controlplane.v1.WorkloadStatusSummary
-	0,  // 14: openinfra.controlplane.v1.WorkloadStatusSummary.phase:type_name -> openinfra.controlplane.v1.AgentWorkloadPhase
-	24, // 15: openinfra.controlplane.v1.WorkloadBandwidthUsage.window_started_at:type_name -> google.protobuf.Timestamp
-	26, // 16: openinfra.controlplane.v1.ReportHeartbeatResponse.status:type_name -> openinfra.shared.v1.NodeStatus
-	24, // 17: openinfra.controlplane.v1.ReportHeartbeatResponse.accepted_at:type_name -> google.protobuf.Timestamp
-	27, // 18: openinfra.controlplane.v1.SubmitWorkloadRequest.definition:type_name -> openinfra.shared.v1.WorkloadDefinition
-	1,  // 19: openinfra.controlplane.v1.SubmitWorkloadResponse.state:type_name -> openinfra.controlplane.v1.WorkloadState
-	24, // 20: openinfra.controlplane.v1.SubmitWorkloadResponse.created_at:type_name -> google.protobuf.Timestamp
-	1,  // 21: openinfra.controlplane.v1.GetWorkloadResponse.state:type_name -> openinfra.controlplane.v1.WorkloadState
-	24, // 22: openinfra.controlplane.v1.GetWorkloadResponse.created_at:type_name -> google.protobuf.Timestamp
-	24, // 23: openinfra.controlplane.v1.GetWorkloadResponse.updated_at:type_name -> google.protobuf.Timestamp
-	1,  // 24: openinfra.controlplane.v1.StopWorkloadResponse.state:type_name -> openinfra.controlplane.v1.WorkloadState
-	24, // 25: openinfra.controlplane.v1.StopWorkloadResponse.updated_at:type_name -> google.protobuf.Timestamp
-	6,  // 26: openinfra.controlplane.v1.ControlPlaneService.BeginJoin:input_type -> openinfra.controlplane.v1.BeginJoinRequest
-	8,  // 27: openinfra.controlplane.v1.ControlPlaneService.CompleteJoin:input_type -> openinfra.controlplane.v1.CompleteJoinRequest
-	12, // 28: openinfra.controlplane.v1.ControlPlaneService.ReportHeartbeat:input_type -> openinfra.controlplane.v1.ReportHeartbeatRequest
-	10, // 29: openinfra.controlplane.v1.ControlPlaneService.RenewCertificate:input_type -> openinfra.controlplane.v1.RenewCertificateRequest
-	17, // 30: openinfra.controlplane.v1.ControlPlaneService.SubmitWorkload:input_type -> openinfra.controlplane.v1.SubmitWorkloadRequest
-	19, // 31: openinfra.controlplane.v1.ControlPlaneService.GetWorkload:input_type -> openinfra.controlplane.v1.GetWorkloadRequest
-	21, // 32: openinfra.controlplane.v1.ControlPlaneService.StopWorkload:input_type -> openinfra.controlplane.v1.StopWorkloadRequest
-	4,  // 33: openinfra.controlplane.v1.ControlPlaneService.SubscribeEvents:input_type -> openinfra.controlplane.v1.SubscribeEventsRequest
-	2,  // 34: openinfra.controlplane.v1.ControlPlaneService.SubmitProviderEvent:input_type -> openinfra.controlplane.v1.SubmitProviderEventRequest
-	7,  // 35: openinfra.controlplane.v1.ControlPlaneService.BeginJoin:output_type -> openinfra.controlplane.v1.BeginJoinResponse
-	9,  // 36: openinfra.controlplane.v1.ControlPlaneService.CompleteJoin:output_type -> openinfra.controlplane.v1.CompleteJoinResponse
-	16, // 37: openinfra.controlplane.v1.ControlPlaneService.ReportHeartbeat:output_type -> openinfra.controlplane.v1.ReportHeartbeatResponse
-	11, // 38: openinfra.controlplane.v1.ControlPlaneService.RenewCertificate:output_type -> openinfra.controlplane.v1.RenewCertificateResponse
-	18, // 39: openinfra.controlplane.v1.ControlPlaneService.SubmitWorkload:output_type -> openinfra.controlplane.v1.SubmitWorkloadResponse
-	20, // 40: openinfra.controlplane.v1.ControlPlaneService.GetWorkload:output_type -> openinfra.controlplane.v1.GetWorkloadResponse
-	22, // 41: openinfra.controlplane.v1.ControlPlaneService.StopWorkload:output_type -> openinfra.controlplane.v1.StopWorkloadResponse
-	5,  // 42: openinfra.controlplane.v1.ControlPlaneService.SubscribeEvents:output_type -> openinfra.controlplane.v1.SubscribeEventsResponse
-	3,  // 43: openinfra.controlplane.v1.ControlPlaneService.SubmitProviderEvent:output_type -> openinfra.controlplane.v1.SubmitProviderEventResponse
-	35, // [35:44] is the sub-list for method output_type
-	26, // [26:35] is the sub-list for method input_type
-	26, // [26:26] is the sub-list for extension type_name
-	26, // [26:26] is the sub-list for extension extendee
-	0,  // [0:26] is the sub-list for field type_name
+	25, // 0: openinfra.controlplane.v1.SubmitProviderEventRequest.envelope:type_name -> openinfra.shared.v1.EventEnvelope
+	25, // 1: openinfra.controlplane.v1.GetProviderSubjectHeadResponse.envelope:type_name -> openinfra.shared.v1.EventEnvelope
+	25, // 2: openinfra.controlplane.v1.SubscribeEventsResponse.event:type_name -> openinfra.shared.v1.EventEnvelope
+	26, // 3: openinfra.controlplane.v1.BeginJoinResponse.expires_at:type_name -> google.protobuf.Timestamp
+	27, // 4: openinfra.controlplane.v1.CompleteJoinRequest.capabilities:type_name -> openinfra.shared.v1.ResourceCapability
+	28, // 5: openinfra.controlplane.v1.CompleteJoinResponse.status:type_name -> openinfra.shared.v1.NodeStatus
+	26, // 6: openinfra.controlplane.v1.CompleteJoinResponse.registered_at:type_name -> google.protobuf.Timestamp
+	26, // 7: openinfra.controlplane.v1.CompleteJoinResponse.certificate_expires_at:type_name -> google.protobuf.Timestamp
+	26, // 8: openinfra.controlplane.v1.RenewCertificateRequest.timestamp:type_name -> google.protobuf.Timestamp
+	26, // 9: openinfra.controlplane.v1.RenewCertificateResponse.certificate_expires_at:type_name -> google.protobuf.Timestamp
+	15, // 10: openinfra.controlplane.v1.ReportHeartbeatRequest.payload:type_name -> openinfra.controlplane.v1.HeartbeatSigningPayload
+	26, // 11: openinfra.controlplane.v1.HeartbeatSigningPayload.observed_at:type_name -> google.protobuf.Timestamp
+	27, // 12: openinfra.controlplane.v1.HeartbeatSigningPayload.capabilities:type_name -> openinfra.shared.v1.ResourceCapability
+	17, // 13: openinfra.controlplane.v1.HeartbeatSigningPayload.workload_bandwidth:type_name -> openinfra.controlplane.v1.WorkloadBandwidthUsage
+	16, // 14: openinfra.controlplane.v1.HeartbeatSigningPayload.workload_status:type_name -> openinfra.controlplane.v1.WorkloadStatusSummary
+	0,  // 15: openinfra.controlplane.v1.WorkloadStatusSummary.phase:type_name -> openinfra.controlplane.v1.AgentWorkloadPhase
+	26, // 16: openinfra.controlplane.v1.WorkloadBandwidthUsage.window_started_at:type_name -> google.protobuf.Timestamp
+	28, // 17: openinfra.controlplane.v1.ReportHeartbeatResponse.status:type_name -> openinfra.shared.v1.NodeStatus
+	26, // 18: openinfra.controlplane.v1.ReportHeartbeatResponse.accepted_at:type_name -> google.protobuf.Timestamp
+	29, // 19: openinfra.controlplane.v1.SubmitWorkloadRequest.definition:type_name -> openinfra.shared.v1.WorkloadDefinition
+	1,  // 20: openinfra.controlplane.v1.SubmitWorkloadResponse.state:type_name -> openinfra.controlplane.v1.WorkloadState
+	26, // 21: openinfra.controlplane.v1.SubmitWorkloadResponse.created_at:type_name -> google.protobuf.Timestamp
+	1,  // 22: openinfra.controlplane.v1.GetWorkloadResponse.state:type_name -> openinfra.controlplane.v1.WorkloadState
+	26, // 23: openinfra.controlplane.v1.GetWorkloadResponse.created_at:type_name -> google.protobuf.Timestamp
+	26, // 24: openinfra.controlplane.v1.GetWorkloadResponse.updated_at:type_name -> google.protobuf.Timestamp
+	1,  // 25: openinfra.controlplane.v1.StopWorkloadResponse.state:type_name -> openinfra.controlplane.v1.WorkloadState
+	26, // 26: openinfra.controlplane.v1.StopWorkloadResponse.updated_at:type_name -> google.protobuf.Timestamp
+	8,  // 27: openinfra.controlplane.v1.ControlPlaneService.BeginJoin:input_type -> openinfra.controlplane.v1.BeginJoinRequest
+	10, // 28: openinfra.controlplane.v1.ControlPlaneService.CompleteJoin:input_type -> openinfra.controlplane.v1.CompleteJoinRequest
+	14, // 29: openinfra.controlplane.v1.ControlPlaneService.ReportHeartbeat:input_type -> openinfra.controlplane.v1.ReportHeartbeatRequest
+	12, // 30: openinfra.controlplane.v1.ControlPlaneService.RenewCertificate:input_type -> openinfra.controlplane.v1.RenewCertificateRequest
+	19, // 31: openinfra.controlplane.v1.ControlPlaneService.SubmitWorkload:input_type -> openinfra.controlplane.v1.SubmitWorkloadRequest
+	21, // 32: openinfra.controlplane.v1.ControlPlaneService.GetWorkload:input_type -> openinfra.controlplane.v1.GetWorkloadRequest
+	23, // 33: openinfra.controlplane.v1.ControlPlaneService.StopWorkload:input_type -> openinfra.controlplane.v1.StopWorkloadRequest
+	6,  // 34: openinfra.controlplane.v1.ControlPlaneService.SubscribeEvents:input_type -> openinfra.controlplane.v1.SubscribeEventsRequest
+	2,  // 35: openinfra.controlplane.v1.ControlPlaneService.SubmitProviderEvent:input_type -> openinfra.controlplane.v1.SubmitProviderEventRequest
+	4,  // 36: openinfra.controlplane.v1.ControlPlaneService.GetProviderSubjectHead:input_type -> openinfra.controlplane.v1.GetProviderSubjectHeadRequest
+	9,  // 37: openinfra.controlplane.v1.ControlPlaneService.BeginJoin:output_type -> openinfra.controlplane.v1.BeginJoinResponse
+	11, // 38: openinfra.controlplane.v1.ControlPlaneService.CompleteJoin:output_type -> openinfra.controlplane.v1.CompleteJoinResponse
+	18, // 39: openinfra.controlplane.v1.ControlPlaneService.ReportHeartbeat:output_type -> openinfra.controlplane.v1.ReportHeartbeatResponse
+	13, // 40: openinfra.controlplane.v1.ControlPlaneService.RenewCertificate:output_type -> openinfra.controlplane.v1.RenewCertificateResponse
+	20, // 41: openinfra.controlplane.v1.ControlPlaneService.SubmitWorkload:output_type -> openinfra.controlplane.v1.SubmitWorkloadResponse
+	22, // 42: openinfra.controlplane.v1.ControlPlaneService.GetWorkload:output_type -> openinfra.controlplane.v1.GetWorkloadResponse
+	24, // 43: openinfra.controlplane.v1.ControlPlaneService.StopWorkload:output_type -> openinfra.controlplane.v1.StopWorkloadResponse
+	7,  // 44: openinfra.controlplane.v1.ControlPlaneService.SubscribeEvents:output_type -> openinfra.controlplane.v1.SubscribeEventsResponse
+	3,  // 45: openinfra.controlplane.v1.ControlPlaneService.SubmitProviderEvent:output_type -> openinfra.controlplane.v1.SubmitProviderEventResponse
+	5,  // 46: openinfra.controlplane.v1.ControlPlaneService.GetProviderSubjectHead:output_type -> openinfra.controlplane.v1.GetProviderSubjectHeadResponse
+	37, // [37:47] is the sub-list for method output_type
+	27, // [27:37] is the sub-list for method input_type
+	27, // [27:27] is the sub-list for extension type_name
+	27, // [27:27] is the sub-list for extension extendee
+	0,  // [0:27] is the sub-list for field type_name
 }
 
 func init() { file_openinfra_controlplane_v1_control_plane_proto_init() }
@@ -2003,7 +2135,7 @@ func file_openinfra_controlplane_v1_control_plane_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_openinfra_controlplane_v1_control_plane_proto_rawDesc), len(file_openinfra_controlplane_v1_control_plane_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   21,
+			NumMessages:   23,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

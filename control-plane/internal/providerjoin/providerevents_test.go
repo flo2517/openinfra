@@ -310,3 +310,98 @@ func TestSubmitProviderEventMapsAnchorCheckOutageToUnavailable(t *testing.T) {
 	_, err := service.SubmitProviderEvent(authenticatedContext(t, ca, "p"), &controlplanev1.SubmitProviderEventRequest{ProviderId: "p", Envelope: validEnvelope(1)})
 	requireCode(t, err, codes.Unavailable)
 }
+
+type fakeHeadSource struct {
+	entry eventlog.Entry
+	found bool
+	err   error
+	calls int
+}
+
+func (f *fakeHeadSource) LatestEntry(_ context.Context, _ eventlog.SubjectType, _ []byte) (eventlog.Entry, bool, error) {
+	f.calls++
+	return f.entry, f.found, f.err
+}
+
+func headRequest(providerID string, subjectID string) *controlplanev1.GetProviderSubjectHeadRequest {
+	return &controlplanev1.GetProviderSubjectHeadRequest{
+		ProviderId:  providerID,
+		SubjectType: string(eventlog.SubjectProviderAttested),
+		SubjectId:   []byte(subjectID),
+	}
+}
+
+func TestGetProviderSubjectHeadRequiresAuthenticatedCertificate(t *testing.T) {
+	service, _ := newProviderEventService(t, activeIdentity(1), nil, nil)
+	service.SetProviderHeadSource(&fakeHeadSource{})
+	_, err := service.GetProviderSubjectHead(context.Background(), headRequest("provider-a", "provider-a:w1"))
+	requireCode(t, err, codes.Unauthenticated)
+}
+
+func TestGetProviderSubjectHeadRefusesAnotherProvidersChain(t *testing.T) {
+	service, ca := newProviderEventService(t, activeIdentity(1), nil, nil)
+	source := &fakeHeadSource{found: true}
+	service.SetProviderHeadSource(source)
+	_, err := service.GetProviderSubjectHead(authenticatedContext(t, ca, "provider-a"), headRequest("provider-a", "provider-b:w1"))
+	requireCode(t, err, codes.PermissionDenied)
+	if source.calls != 0 {
+		t.Fatalf("the store was read %d times for another provider's chain, want 0", source.calls)
+	}
+}
+
+func TestGetProviderSubjectHeadRefusesAnotherProviderNamedInTheBody(t *testing.T) {
+	service, ca := newProviderEventService(t, activeIdentity(1), nil, nil)
+	service.SetProviderHeadSource(&fakeHeadSource{found: true})
+	_, err := service.GetProviderSubjectHead(authenticatedContext(t, ca, "provider-a"), headRequest("provider-b", "provider-b:w1"))
+	requireCode(t, err, codes.Unauthenticated)
+}
+
+func TestGetProviderSubjectHeadRefusesOtherSubjectTypes(t *testing.T) {
+	service, ca := newProviderEventService(t, activeIdentity(1), nil, nil)
+	service.SetProviderHeadSource(&fakeHeadSource{found: true})
+	request := headRequest("provider-a", "provider-a:w1")
+	request.SubjectType = string(eventlog.SubjectWorkloadLifecycle)
+	_, err := service.GetProviderSubjectHead(authenticatedContext(t, ca, "provider-a"), request)
+	requireCode(t, err, codes.InvalidArgument)
+}
+
+func TestGetProviderSubjectHeadReturnsTheOwnStoredHead(t *testing.T) {
+	service, ca := newProviderEventService(t, activeIdentity(1), nil, nil)
+	stored := eventlog.Entry{
+		EventID:     [32]byte{0x01},
+		SubjectType: eventlog.SubjectProviderAttested,
+		SubjectID:   []byte("provider-a:w1"),
+		Sequence:    7,
+		EventType:   "RUNNING",
+		Payload:     []byte(`{"state":"RUNNING"}`),
+	}
+	service.SetProviderHeadSource(&fakeHeadSource{entry: stored, found: true})
+	response, err := service.GetProviderSubjectHead(authenticatedContext(t, ca, "provider-a"), headRequest("provider-a", "provider-a:w1"))
+	if err != nil {
+		t.Fatalf("GetProviderSubjectHead() = %v", err)
+	}
+	if !response.GetFound() || response.GetEnvelope().GetSequence() != 7 {
+		t.Fatalf("response = %+v, want the stored head at sequence 7", response)
+	}
+	if response.GetEnvelope().GetEventId() != hex.EncodeToString(stored.EventID[:]) {
+		t.Fatalf("event id = %s, want the stored event id", response.GetEnvelope().GetEventId())
+	}
+}
+
+func TestGetProviderSubjectHeadAnswersNotFoundForAnEmptyChain(t *testing.T) {
+	service, ca := newProviderEventService(t, activeIdentity(1), nil, nil)
+	service.SetProviderHeadSource(&fakeHeadSource{found: false})
+	response, err := service.GetProviderSubjectHead(authenticatedContext(t, ca, "provider-a"), headRequest("provider-a", "provider-a:w1"))
+	if err != nil {
+		t.Fatalf("GetProviderSubjectHead() = %v", err)
+	}
+	if response.GetFound() || response.GetEnvelope() != nil {
+		t.Fatalf("response = %+v, want not found and no envelope", response)
+	}
+}
+
+func TestGetProviderSubjectHeadRequiresTheSource(t *testing.T) {
+	service, ca := newProviderEventService(t, activeIdentity(1), nil, nil)
+	_, err := service.GetProviderSubjectHead(authenticatedContext(t, ca, "provider-a"), headRequest("provider-a", "provider-a:w1"))
+	requireCode(t, err, codes.Unavailable)
+}
