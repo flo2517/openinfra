@@ -6,7 +6,7 @@ Accepted by the repository owner (2026-12-21): a default network policy and a re
 with the quota waivable for development only. Extends [ADR-006](006-docker-runtime.md). The
 mechanisms below are this ADR's.
 
-Implementation: §1 to §3 are one change, §4 and §5 the next.
+Implementation: §1 to §3 are one change, §4 and §5 the next, §6 a third.
 
 ## Context
 
@@ -90,6 +90,28 @@ Not bounded by this decision: the number of files (the limits count blocks, so o
 still use up the file system's inodes), the number of named volumes a request mounts, and the size
 of pulled images.
 
+### 6. A tenant's own workloads
+
+With `executor.tenant_networks` (`OPENINFRA_AGENT_TENANT_NETWORKS`, default `false`), the workloads
+of one tenant on one provider sit on a network of their own and reach each other on it, by address or
+as `openinfra-<workload_id>`. Nobody else reaches them there, and §1 applies to them unchanged.
+
+**Who the tenant is.** The `consumer` of the lease read at a finalized block, for a spec delivered to
+the Agent ([ADR-045](045-tenant-identity-and-spec-delivery.md)) whose hash is the lease's
+commitment: the account that signed that commitment. No request field names a tenant, and a lease the
+Control Plane pushes never has one, because the account on such a lease is the Control Plane's own.
+A workload without a verified tenant stays on the shared network of §1. An account that commits specs
+for several people is one tenant.
+
+**The networks.** One Docker bridge per tenant, labelled with the account, IPv6 disabled, on one of
+16 interface names (`oinfra1` to `oinfra16`). The nftables table covers every `oinfra*` interface:
+traffic stays on its own bridge, and nothing crosses from one workload bridge to another, whatever
+ranges the operator opened. The probe of §3 runs on the tenant's network itself. The network is
+created with the tenant's first workload and removed with the last, also after an Agent restart.
+
+**When there is no room.** If all 16 names are taken, or Docker has no address range left, the deploy
+fails. It is not moved to the shared network, where the tenant's application would not work.
+
 ## Consequences
 
 - **Upgrade:** the policy must be loaded and the disk set up before the next deploy. The volume limit applies to volumes
@@ -98,9 +120,9 @@ of pulled images.
 - Containers created before the change stay on the old `openinfra-workloads` network until they end.
 - A workload that needs a private address needs the operator to open it.
 - A workload cannot reach a port another workload publishes through the provider's private
-  addresses. Networks between a tenant's own workloads stay the job of the overlay
-  ([ADR-065](065-p2p-wireguard-mesh.md)): its interface lives in the workload's namespace and its
-  encrypted traffic leaves from the host, so this policy does not apply to it.
+  addresses. §6 connects a tenant's workloads on one provider only; between providers it stays the
+  job of the overlay ([ADR-065](065-p2p-wireguard-mesh.md)): its interface lives in the workload's
+  namespace and its encrypted traffic leaves from the host, so this policy does not apply to it.
 - After a firewall flush, running workloads are unfiltered until the next reload.
 - **Scope:** container workloads. The VM backend stays disabled by default and gets the same policy
   on its tap interfaces before that changes: until then the Agent does not start with it enabled
@@ -108,6 +130,7 @@ of pulled images.
 
 ## Alternatives
 
+- **A tenant named in the request.** It would only be a claim by whoever sends it.
 - **Rules installed by the Agent itself.** Needs the host network namespace and `CAP_NET_ADMIN` in
   the process that faces the network.
 - **Docker `internal` networks.** They remove internet access too.
