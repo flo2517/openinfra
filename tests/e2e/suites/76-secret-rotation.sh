@@ -200,7 +200,7 @@ secret_not_after=$(( head_number_hex + 2000 ))
 # The lease's delivery locator is this suite's loopback mailbox. Locators the tenant names
 # on chain are refused as non-public unless the dev opt-in is set (chain.allow_non_public_
 # locators_dev, default false, never for production). Set it for this suite's Agent only.
-sed -i '/^  mailboxes: /a\  allow_non_public_locators_dev: true' "$agent_dir/config.yaml"
+sed -i '/^chain:/a\  allow_non_public_locators_dev: true' "$agent_dir/config.yaml"
 grep -q "^  allow_non_public_locators_dev: true$" "$agent_dir/config.yaml" \
   || { grep -n "mailboxes\|chain:" "$agent_dir/config.yaml" >&2 || true; fail "config.yaml: the dev locator opt-in was not written for this suite's Agent"; }
 export OPENINFRA_SECRET_SYNC_ENABLED=true
