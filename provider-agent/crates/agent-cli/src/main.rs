@@ -882,12 +882,15 @@ async fn handle_start(dev: bool) -> Result<()> {
                 }
                 None => None,
             };
-            agent_chain::pull::PullWatcher::spawn_with_delivery(
+            // ADR-043 K5: the terminal-lease sweep stops containers through the
+            // same executor the gRPC Stop uses.
+            agent_chain::pull::PullWatcher::spawn_with_terminal_stop(
                 Arc::clone(verifier),
                 account,
                 Arc::clone(&local_state),
                 abandon_submitter,
                 delivery,
+                Some(Arc::new(ExecutorTerminalStop(Arc::clone(&executor)))),
             );
             info!(
                 mailboxes = config.chain.mailboxes.len(),
@@ -2309,6 +2312,20 @@ fn control_plane_client_identity(state: &LocalState) -> Result<Option<(String, S
     Ok(state
         .leaf_certificate()?
         .map(|leaf| (leaf.certificate_pem, leaf.private_key_pem)))
+}
+
+/// ADR-043 K5: the pull watcher's terminal-lease sweep stops a container
+/// through the executor (the same stop the gRPC Stop path runs).
+struct ExecutorTerminalStop(Arc<dyn agent_api::Executor>);
+
+#[async_trait::async_trait]
+impl agent_chain::pull::TerminalStop for ExecutorTerminalStop {
+    async fn stop_workload(&self, workload_id: &str) -> Result<(), String> {
+        self.0
+            .stop(workload_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
 }
 
 #[tokio::main]

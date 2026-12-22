@@ -166,8 +166,14 @@ impl FinalityTracker {
 /// Issue #337 (ADR-049 §2 slice 1): 23/13 -> 24/14 -- resource-market loses
 /// its three root-gated `_for` calls (call_index 2, 3, 5); this Agent now
 /// signs its own `announce_offer`.
-pub const EXPECTED_SPEC_VERSION: u32 = 25;
-pub const EXPECTED_TRANSACTION_VERSION: u32 = 15;
+/// ADR-045 Amendment 2 (issue #337, the signed lease lifecycle): 25/15 -> 26/16 --
+/// pallet-lease loses the root-gated `update_lease_state` (call_index 1, retired)
+/// and gains the provider-signed `activate_lease` (call_index 3, `Created ->
+/// Active`), plus `expire_lease` (4), `dispute_lease` (5) and
+/// `resolve_lease_dispute` (6). This Agent now signs `activate_lease` itself
+/// ([`crate::submit::activate_lease_call`]).
+pub const EXPECTED_SPEC_VERSION: u32 = 26;
+pub const EXPECTED_TRANSACTION_VERSION: u32 = 16;
 
 /// The runtime version pair an Agent build was compiled for (see
 /// [`EXPECTED_SPEC_VERSION`]/[`EXPECTED_TRANSACTION_VERSION`]): what a source

@@ -128,7 +128,7 @@ func TestDeployingDispatchPopulatesVolumesFromRealAttachedCinderVolumes(t *testi
 		t.Fatalf("attached.State = %q, want %q", attached.State, cinder.StateInUse)
 	}
 
-	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: providerID, AgentEndpoint: "https://agent:50052"}}
+	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: providerID, AgentEndpoint: "https://agent:50052", PublicKey: make([]byte, 32)}}
 	dispatcher := &capturingDispatcher{}
 	worker := NewWorker(workloadRepo, staticDirectory{provider}, successfulLeases{}, dispatcher, testRanker())
 	worker.SetVolumeAttachments(cinderRepo)

@@ -73,6 +73,8 @@ rcgen = "0.13"
 # already extracts reproduces that exact decimal string without hand-
 # rolling base-256-to-base-10 conversion.
 num-bigint = "0.4"
+# ADR-043 K5: the terminal-lease sweep stop (agent-chain TerminalStop trait).
+async-trait = "0.1"
 
 [dev-dependencies]
 ed25519-dalek = { version = "2.1" }

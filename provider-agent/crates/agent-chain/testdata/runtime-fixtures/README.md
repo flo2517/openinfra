@@ -14,6 +14,7 @@ workspaces cannot share Rust types, so the fixture files are the contract.
 | `deploy_confirmation.bin`               | 4     | SCALE(`DeployConfirmations` value = the runtime's BlockNumber)         |
 | `call_confirm_deployed_by_provider.bin` | 10    | SCALE(`RuntimeCall::Scheduling(Call::confirm_deployed_by_provider{..})`)|
 | `call_abandon_unstarted_lease.bin`      | 10    | SCALE(`RuntimeCall::Scheduling(Call::abandon_unstarted_lease{..})`)    |
+| `call_activate_lease.bin`               | 10    | SCALE(`RuntimeCall::Lease(Call::activate_lease{..})`) (ADR-045 Amendment 2: `[12, 3] ++ lease_id` LE) |
 | `map_prefix_leases.bin`                 | 32    | `twox_128("Lease") ++ twox_128("Leases")`                              |
 | `map_prefix_scheduled_leases.bin`       | 32    | `twox_128("Scheduling") ++ twox_128("ScheduledLeases")`                |
 | `map_prefix_deploy_confirmations.bin`   | 32    | `twox_128("Scheduling") ++ twox_128("DeployConfirmations")`            |
