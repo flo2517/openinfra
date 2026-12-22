@@ -95,6 +95,10 @@ type Config struct {
 	ReplayDir string
 	// Now is injected for tests. Nil means time.Now.
 	Now func() time.Time
+	// Height reads the chain's finalized height. Append needs it for the
+	// deadline rule (ADR-060 Amendment 4): an entry at or past its deadline is
+	// refused. A nil Height or a failed read refuses every Append.
+	Height func() (uint64, error)
 }
 
 // Node serves the four queue operations over loopback gRPC.
@@ -359,6 +363,18 @@ func (n *Node) doAppend(msg []byte, _ callerauth.Request) (proto.Message, error)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	// ADR-060 Amendment 4: an entry whose deadline is at or below the finalized
+	// height is refused, so no node can accept it after that.
+	if n.cfg.Height == nil {
+		return nil, status.Error(codes.Unavailable, "no finalized height is configured; refusing")
+	}
+	height, err := n.cfg.Height()
+	if err != nil {
+		return nil, status.Error(codes.Unavailable, "the finalized height cannot be read; refusing")
+	}
+	if e.Deadline <= height {
+		return nil, status.Error(codes.FailedPrecondition, "the entry's deadline has passed")
+	}
 	// E3: the full composite key must hash to the producer's short id.
 	if compositesig.ShortID(b.CompositePublicKey) != e.ProducerKey {
 		return nil, status.Error(codes.PermissionDenied, "producer key does not match the composite public key")
@@ -426,9 +442,14 @@ func (n *Node) doReceive(msg []byte, caller callerauth.Request) (proto.Message, 
 		return nil, status.Error(codes.NotFound, err.Error())
 	}
 	return &queuev1.ReceiveResponse{
-		Sequence:   st.Entry.Sequence,
-		Ciphertext: st.Ciphertext,
-		Signature:  st.Signature,
+		Sequence:       st.Entry.Sequence,
+		Ciphertext:     st.Ciphertext,
+		Signature:      st.Signature,
+		PayloadHash:    st.Entry.PayloadHash[:],
+		PrevEntryHash:  st.Entry.PrevEntryHash[:],
+		Group:          st.Entry.Group,
+		CiphertextHash: st.Entry.CiphertextHash[:],
+		Deadline:       st.Entry.Deadline,
 	}, nil
 }
 

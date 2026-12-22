@@ -38,6 +38,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"github.com/openinfra/network/internal/compositesig"
 
 	"github.com/google/uuid"
 	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
@@ -47,6 +48,9 @@ import (
 	"github.com/openinfra/network/internal/hybridkem"
 	"github.com/openinfra/network/internal/tenantsecrets"
 )
+
+// MaxGPUsPerWorkload mirrors the offer's ceiling (ADR-054 §3.4).
+const MaxGPUsPerWorkload = 16
 
 // SaltLen is ADR-045 §2's salt size (32 bytes).
 const SaltLen = 32
@@ -66,6 +70,10 @@ type SpecInputs struct {
 	CPUCores   float32
 	MemoryMB   int64
 	EgressMbps int32
+	// GPUCount asks the Agent for whole GPUs (ADR-054 §4); 0 means none and
+	// leaves the encoded spec unchanged. Scheduling does not place by GPU
+	// yet, so a provider without enough free GPUs refuses the lease.
+	GPUCount int32
 	// Runtime selects the execution backend (v1: container; the VM/volumes/
 	// security_context fields ride the same serialization whenever a
 	// producer fills them).
@@ -78,6 +86,11 @@ type SpecInputs struct {
 	// because the whole sealed spec must fit one mailbox envelope, against the
 	// room the envelope's own overhead leaves (ErrSpecTooLarge).
 	Secrets []tenantsecrets.Secret
+	// TSIPublicKey is the tenant's composite TSI public key (ADR-051 §3, ADR-050
+	// §1). It rides the sealed spec, so the Agent learns it only from a spec the
+	// consumer signed, and it lets the Agent verify later SecretUpdates. Empty
+	// means the workload cannot rotate.
+	TSIPublicKey []byte
 }
 
 // ErrSpecTooLarge is returned when a spec carrying secrets would not fit one
@@ -118,6 +131,9 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 	if inputs.Image == "" {
 		return nil, fmt.Errorf("tenantclient: the spec needs an image")
 	}
+	if inputs.GPUCount < 0 || inputs.GPUCount > MaxGPUsPerWorkload {
+		return nil, fmt.Errorf("tenantclient: the GPU count must be between 0 and %d, got %d", MaxGPUsPerWorkload, inputs.GPUCount)
+	}
 	if len(salt) == 0 {
 		salt = make([]byte, SaltLen)
 		if _, err := rand.Read(salt); err != nil {
@@ -134,6 +150,7 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 			CpuCores:   inputs.CPUCores,
 			MemoryMb:   inputs.MemoryMB,
 			EgressMbps: inputs.EgressMbps,
+			GpuCount:   inputs.GPUCount,
 		},
 		Runtime: inputs.Runtime,
 		// lease_id / lease_end / scheduling_block_hash: deliberately empty
@@ -150,6 +167,12 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 				Value: secret.Value,
 			})
 		}
+	}
+	if len(inputs.TSIPublicKey) > 0 {
+		if want := compositesig.Composite65.PublicKeySize(); len(inputs.TSIPublicKey) != want {
+			return nil, fmt.Errorf("tenantclient: the TSI public key must be a %d-byte composite key, got %d bytes", want, len(inputs.TSIPublicKey))
+		}
+		request.TsiPublicKey = append([]byte(nil), inputs.TSIPublicKey...)
 	}
 	payload, err := proto.Marshal(request)
 	if err != nil {

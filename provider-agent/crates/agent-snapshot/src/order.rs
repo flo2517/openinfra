@@ -1,0 +1,166 @@
+//! The tenant-signed snapshot order (ADR-057 §4.1). Only the tenant's composite
+//! key can request a snapshot. The signature binds the order to one chain, one
+//! provider, one lease and one volume, and to the sealed DEK wrapper, so a relay
+//! cannot move the order to another target or attach its own key. The Agent
+//! refuses an expired order and a sequence it has already used for the lease.
+//!
+//! The byte encoding is not fixed by ADR-057. This module defines it as
+//! `ORDER_DOMAIN ‖ chain_genesis ‖ provider_id ‖ lease_id (u64 LE) ‖ volume_id ‖
+//! snapshot_id ‖ sequence (u64 LE) ‖ consistency (u8) ‖ expires_at_block (u64 LE)
+//! ‖ SHA-256(dek_wrapper)`, signed with the composite key under `ORDER_CONTEXT`.
+//! The field set is a design choice for the owner or coordinator to review.
+
+use agent_core::composite::{self, ParamSet};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+use crate::ledger::ReplayLedger;
+
+pub const ORDER_DOMAIN: &[u8] = b"openinfra-snapshot-order-v2\0";
+pub const ORDER_CONTEXT: &str = "openinfra-snapshot-order-v2";
+/// The archive is taken from the running volume (ADR-057 §6 default).
+pub const CONSISTENCY_CRASH: u8 = 1;
+/// Pauses the workload for the pass. Not implemented (ADR-057 §9 stage 3).
+pub const CONSISTENCY_QUIESCED: u8 = 2;
+/// The chain's block time: Aura's slot duration, twice the 1500 ms minimum
+/// period (blockchain/runtime, `SlotDuration = MinimumPeriodTimesTwo`).
+pub const BLOCK_TIME_SECS: u64 = 3;
+/// The longest an order may stay valid after the Agent sees it: 12 hours at
+/// the block time above. A design choice for the owner's review.
+pub const MAX_ORDER_LIFETIME_BLOCKS: u64 = 12 * 3600 / BLOCK_TIME_SECS;
+/// The label of the DEK wrapper (security review O3): its own domain, bound to
+/// the chain, lease, volume and snapshot, so no other envelope opens as one.
+pub const DEK_WRAP_DOMAIN: &[u8] = b"openinfra-snapshot-dek-wrap-v1\0";
+
+/// The HPKE info of an order's DEK wrapper.
+pub fn dek_wrap_info(
+    chain_genesis: &[u8; 32],
+    lease_id: u64,
+    volume_id: &[u8; 32],
+    snapshot_id: &[u8; 32],
+) -> Vec<u8> {
+    let mut info = Vec::with_capacity(DEK_WRAP_DOMAIN.len() + 32 * 3 + 8);
+    info.extend_from_slice(DEK_WRAP_DOMAIN);
+    info.extend_from_slice(chain_genesis);
+    info.extend_from_slice(&lease_id.to_le_bytes());
+    info.extend_from_slice(volume_id);
+    info.extend_from_slice(snapshot_id);
+    info
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum OrderError {
+    #[error("order is not signed by the lease's tenant key")]
+    WrongTenant,
+    #[error("order names another chain, provider, lease or volume")]
+    WrongTarget,
+    #[error("order expired at block {expires_at}, now {now}")]
+    Expired { expires_at: u64, now: u64 },
+    #[error("order is valid for more than {MAX_ORDER_LIFETIME_BLOCKS} blocks from now")]
+    ExpiryTooFar,
+    #[error("order signature is invalid")]
+    BadSignature,
+    #[error("order sequence {got} is not above the last used sequence {last} for this lease")]
+    Replay { got: u64, last: u64 },
+    #[error("ledger: {0}")]
+    Ledger(String),
+    #[error("unknown consistency mode {0}")]
+    UnknownConsistency(u8),
+    #[error("malformed tenant public key")]
+    MalformedKey,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotOrder {
+    pub chain_genesis: [u8; 32],
+    pub provider_id: [u8; 32],
+    pub lease_id: u64,
+    pub volume_id: [u8; 32],
+    pub snapshot_id: [u8; 32],
+    pub sequence: u64,
+    pub consistency: u8,
+    pub expires_at_block: u64,
+    /// The snapshot DEK, sealed to this provider. Bound by hash.
+    pub dek_wrapper: Vec<u8>,
+    pub tenant_public_key: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
+impl SnapshotOrder {
+    /// The exact bytes the tenant signs.
+    pub fn signed_message(&self) -> Vec<u8> {
+        let wrapper_hash: [u8; 32] = Sha256::digest(&self.dek_wrapper).into();
+        let mut m = Vec::with_capacity(ORDER_DOMAIN.len() + 32 * 5 + 8 * 3 + 1 + 32);
+        m.extend_from_slice(ORDER_DOMAIN);
+        m.extend_from_slice(&self.chain_genesis);
+        m.extend_from_slice(&self.provider_id);
+        m.extend_from_slice(&self.lease_id.to_le_bytes());
+        m.extend_from_slice(&self.volume_id);
+        m.extend_from_slice(&self.snapshot_id);
+        m.extend_from_slice(&self.sequence.to_le_bytes());
+        m.push(self.consistency);
+        m.extend_from_slice(&self.expires_at_block.to_le_bytes());
+        m.extend_from_slice(&wrapper_hash);
+        m
+    }
+}
+
+/// What the Agent knows independently of the order: its own chain and provider,
+/// the lease and volume this pass is for, the lease's tenant key, and the
+/// finalized block height it observes now.
+#[derive(Clone, Copy, Debug)]
+pub struct Expected<'a> {
+    pub chain_genesis: [u8; 32],
+    pub provider_id: [u8; 32],
+    pub lease_id: u64,
+    pub volume_id: [u8; 32],
+    pub lease_tenant_key: &'a [u8],
+    pub now_block: u64,
+}
+
+/// Checks an order against what the Agent expects. Does not record the sequence;
+/// see [`ReplayLedger`].
+pub fn verify_order(order: &SnapshotOrder, exp: &Expected<'_>) -> Result<(), OrderError> {
+    ParamSet::of_public_key(exp.lease_tenant_key).map_err(|_| OrderError::MalformedKey)?;
+    if order.tenant_public_key != exp.lease_tenant_key {
+        return Err(OrderError::WrongTenant);
+    }
+    if order.chain_genesis != exp.chain_genesis
+        || order.provider_id != exp.provider_id
+        || order.lease_id != exp.lease_id
+        || order.volume_id != exp.volume_id
+    {
+        return Err(OrderError::WrongTarget);
+    }
+    if order.consistency != CONSISTENCY_CRASH && order.consistency != CONSISTENCY_QUIESCED {
+        return Err(OrderError::UnknownConsistency(order.consistency));
+    }
+    if order.expires_at_block < exp.now_block {
+        return Err(OrderError::Expired {
+            expires_at: order.expires_at_block,
+            now: exp.now_block,
+        });
+    }
+    if order.expires_at_block > exp.now_block.saturating_add(MAX_ORDER_LIFETIME_BLOCKS) {
+        return Err(OrderError::ExpiryTooFar);
+    }
+    composite::verify(
+        exp.lease_tenant_key,
+        ORDER_CONTEXT,
+        &order.signed_message(),
+        &order.signature,
+    )
+    .map_err(|_| OrderError::BadSignature)
+}
+
+/// Refuses a sequence that is not above the last one used for this lease. The
+/// sequence is strictly increasing per lease, whatever the snapshot ID.
+pub fn check_replay(ledger: &dyn ReplayLedger, order: &SnapshotOrder) -> Result<(), OrderError> {
+    match ledger.last_sequence(order.lease_id) {
+        Some(last) if order.sequence <= last => Err(OrderError::Replay {
+            got: order.sequence,
+            last,
+        }),
+        _ => Ok(()),
+    }
+}

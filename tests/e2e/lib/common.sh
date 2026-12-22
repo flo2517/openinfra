@@ -297,13 +297,15 @@ EOF
 # further for any suite to remember.
 eval "$(agent_client_tls_env)"
 
-# start_provider_agent <work_dir> <listen_port> -- inits and starts a full
+# start_provider_agent <work_dir> <listen_port> [storage_section_file]
+# -- inits and starts a full
 # `agent-cli start` daemon (background heartbeat + live mTLS gRPC server),
 # registers its cleanup (kill the process, remove Postgres/Redis rows and
 # the temp dir), and leaves $work_dir/start.log for debugging. Echoes the
 # joined provider_id on success, returns non-zero on failure (join
 # timeout/rejection) -- callers must check the exit code, not just look
-# for empty output.
+# for empty output. The daemon's pid is left in $work_dir/agent.pid. A third
+# argument replaces the config's `storage:` section (ADR-068, suite 95).
 # agent_join_with_retry <work_dir> -- runs `agent-cli join` from within
 # work_dir, retrying up to 5 times (each attempt capped at E2E_JOIN_TIMEOUT, default 150s: a bonded join waits for the bond to finalize) and
 # echoing the command's stdout on success. Every caller that runs
@@ -450,7 +452,7 @@ prepare_agent_for_bonded_join() {
 }
 
 start_provider_agent() {
-  local work_dir="$1" listen_port="$2"
+  local work_dir="$1" listen_port="$2" storage_section="${3:-}"
   mkdir -p "$work_dir"
   register_cleanup "rm -rf \"$work_dir\""
   (
@@ -459,6 +461,13 @@ start_provider_agent() {
     sed -i "s/^  listen_address: .*/  listen_address: 0.0.0.0:${listen_port}/" config.yaml
     sed -i "s#^  advertised_endpoint: ''#  advertised_endpoint: https://host.docker.internal:${listen_port}#" config.yaml
   )
+
+  if [[ -n "$storage_section" ]]; then
+    # `storage:` is the last section agent-cli writes.
+    sed -i '/^storage:/,$d' "$work_dir/config.yaml"
+    cat "$storage_section" >>"$work_dir/config.yaml"
+    grep -q "^  enabled: true$" "$work_dir/config.yaml" || { log "the storage section was not written"; return 1; }
+  fi
 
   # ADR-036 §1 / ADR-049: becoming ACTIVE needs the provider's own bond, which
   # only the Agent's own key can place -- so even this chain_mode=off suite agent
@@ -498,6 +507,7 @@ start_provider_agent() {
     exec "$E2E_BIN_DIR/agent-cli" start >"$work_dir/start.log" 2>&1
   ) &
   local agent_pid=$!
+  echo "$agent_pid" >"$work_dir/agent.pid"
   register_cleanup "kill $agent_pid >/dev/null 2>&1 || true; wait $agent_pid 2>/dev/null || true"
 
   if ! wait_until 15 1 "heartbeat TTL for $provider_id" heartbeat_ttl_positive "$provider_id"; then
