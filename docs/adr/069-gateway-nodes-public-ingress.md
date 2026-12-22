@@ -115,6 +115,13 @@ Replica routing (ADR-056 §2–§3) needs exactly this role: a public address fo
 2. The provider's Agent answers with a composite signature (ADR-050: Ed25519 and ML-DSA-65) over a domain-separated message that contains the challenge, the chain's genesis hash, the provider's account, the lease id, the exact endpoint string, and the block number the key was read at.
 3. The gateway verifies the answer against the provider key that is finalized at that block. Only then does it send traffic to the address.
 
+**Who chooses what.**
+- The block, and so the key, is chosen by the gateway at a finalized block it reads. A block named by the responder is never used.
+- The Agent signs only its own configured address and its own leases. The gateway compares the signed address with the address it actually called, and refuses on any difference.
+- The challenge comes from a registered gateway, or is rate-limited per source, so that an arbitrary party cannot make an Agent sign.
+- The probe follows the GW1 address policy (literal, public, not the gateway's own address) and backs off after a failure, so a failing endpoint cannot be used to hammer a host.
+- An answer is valid only on the connection that carried its challenge. There is no cache of answers.
+
 **Why each part is there.**
 - *Fresh challenge:* an old answer cannot be replayed to a new gateway or a new route.
 - *Genesis hash:* the same key on another chain cannot answer.
@@ -123,10 +130,16 @@ Replica routing (ADR-056 §2–§3) needs exactly this role: a public address fo
 - *Finalized key at the named block:* key rotation takes effect at a finalized block; an answer under a rotated-out key is refused.
 - *Refresh at each route rebuild:* a lost endpoint or a rotated key stops routing within the revocation bound (open question 2).
 
+**Remaining limits, stated plainly.**
+- An address can change between two refreshes. A host that loses its address keeps its route until the next refresh, within the revocation bound.
+- A proven host can forward elsewhere. The proof shows that the address is the provider's, not that the provider's service behind it is honest. Tenant TLS end to end (section 2) is what protects the content.
+
 **Not in this amendment.**
 - Whether the bond or slashing also applies to an endpoint that fails the proof (a security and money choice; open questions 1 and 3).
 - The revocation bound (open question 2).
 - Whether the gateway verifies the proof before or after the TLS handshake of the tenant's traffic. Both are possible; the choice changes what a gateway learns when it probes an address.
 
-**Gate.** Needed before any public listener, and before routes come from chain state for a caller other than tests (GW2 to GW4 and GW1b).
+**Gate.** Needed before any public listener, and before routes come from chain state for a caller other than tests (GW2 to GW4 and GW1b). For the public listener slice, also limit IPv6 to global unicast, and add a second cap per wider IPv6 prefix than /64.
+
+**Decided 2026-12-22 by the owner (open question 1, bond).** The gateway bond starts at 100, in the same unit as the validator dispute bond. Governance can change it. The owner's reasoning: a gateway can disrupt traffic but holds no data, so it is priced below a provider's stake of 1,000.
 
