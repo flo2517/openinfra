@@ -513,3 +513,35 @@ The Agent may read, from finalized state only, one entry of `pallet-gateway::Gat
 The pallet has no suspended or unbonding state. A gateway is either registered with its bond held, or it is not in the map. If a status field is added to the pallet later, this amendment must be revised before the Agent reads it.
 
 The Agent reads no other gateway state and writes nothing to the chain. If the registry cannot be read or does not decode, the Agent refuses every challenge. It keeps no cache of entries and does not fall back to an unsigned answer.
+
+## Amendment 5 — the eclipse rule for the light client source (Proposed, 2026-12-22)
+
+**Status: Proposed.** The coordinator approved the rule's shape on 2026-12-22. Security reads it before merge; it is not yet accepted.
+
+**Context.** The light source verifies GRANDPA finality and every storage read against the finalized state root (§1, §2). A boot peer therefore cannot forge state or finality. It can still withhold blocks, and if every peer an Agent dials is controlled by one party, that party can keep the Agent on a stale view that is still valid. The wall-clock bound in the readiness gate (§5, `FinalityStalled`) already refuses new work once the finalized head stops moving. This amendment raises the cost of the remaining attack, an eclipse by a few boot peers.
+
+**Rule.**
+
+1. **Census.** At source construction the Agent counts the boot peers in the chain spec's ADR-048-compliant `bootNodes`. An entry counts as distinct only if neither its peer id nor its address (the multiaddr without the `/p2p/` part) was already counted. Duplicates by either key count once.
+2. **Pin.** The config names the chain spec's sha256 (`chain.chain_spec_sha256`, hex). A spec whose bytes do not match the pin is refused at start, as any invalid spec is. An Agent with no pin is *unpinned*.
+3. **Minimum.** `chain.min_boot_peers` defaults to 2. An Agent is below the minimum when its census is smaller, or when it is unpinned.
+4. **Enforcement.** `chain.eclipse_enforcement` is `warn` or `refuse`, and defaults to `warn` in this release.
+   - `warn`: the Agent logs a warning at start, and again each time the readiness gate runs while below the minimum. It takes new work as before.
+   - `refuse`: while below the minimum, the readiness gate fails with the named reason `ECLIPSE_RISK`. The existing gate then refuses new deployments on both paths: the pushed `DeployRequest` verification (agent-api) and the pull watcher's scan. Nothing else changes.
+5. **Staleness.** Unchanged: §5's `FinalityStalled` bound applies in every mode and refuses new work on its own.
+
+**What running workloads see.** Neither mode stops a running workload, and signed stops are never refused by this rule.
+
+**What the rule does not prove.** Two configured peers do not prove two honest ones. Finality proofs protect against forged state. The census only makes keeping an Agent on stale state more expensive.
+
+**Rollout.**
+- This release ships `warn` as the default, so no Agent stops taking leases on upgrade.
+- `refuse` becomes the default once the public testnet's chain spec lists at least two boot peers. Adding one is an operator change: take a second authority node's multiaddr (`/ip4/…/tcp/30333/p2p/…`), add it to the spec's `bootNodes`, regenerate the spec, and update `chain.chain_spec_sha256` in each Agent's config. Nothing on the public testnet changes in this PR.
+- Local dev (one node) runs in `warn`. There is no separate opt-out.
+
+**Tests required.**
+- Census: a duplicate peer id, a duplicate address, and two distinct entries.
+- Pin: a spec whose bytes differ from the pin is refused at start.
+- `warn` below the minimum: readiness passes and a warning is logged.
+- `refuse` below the minimum: readiness fails with `ECLIPSE_RISK`, and a pushed `DeployRequest` is refused by name.
+- `refuse` with a running workload: the workload is untouched and a signed stop still completes.
