@@ -95,7 +95,7 @@ Replica routing (ADR-056 §2–§3) needs exactly this role: a public address fo
 
 ## Open questions for the accepting reviewer
 
-1. **Gateway registry shape**: a new pallet with a bond (recommended), or a field on the provider registry? Recommendation: new pallet, to keep the provider and gateway roles separate.
+1. **Gateway registry shape** (bond amount decided 2026-12-22, see the decision note after Amendment 1): a new pallet with a bond (recommended), or a field on the provider registry? Recommendation: new pallet, to keep the provider and gateway roles separate.
 2. **Revocation bound**: confirm "2 finalized blocks plus one table refresh", or give a number.
 3. **Metadata**: accept that a gateway sees the SNI or route key, or require ECH (not yet standard for every client)?
 4. **Gate order**: *Settled by the coordinator, 2026-12-21:* ADR-065 is accepted, so G1 needs only this ADR accepted.
@@ -103,7 +103,7 @@ Replica routing (ADR-056 §2–§3) needs exactly this role: a public address fo
 
 ## Amendment 1 (Proposed): proof of endpoint ownership at the address (GW1b)
 
-*Proposed 2026-12-22. Not accepted. Replaces an earlier draft that the security read found unsound.*
+*Accepted 2026-12-22, decided by the coordinator under Florian's delegation of technical acceptances (his answer "Oui" of 2026-12-21, 22:14 UTC). It is a technical choice that only tightens the design. It replaces an earlier draft that the security read found unsound.*
 
 **Problem.** A bonded gateway can register a public address as a replica endpoint. The gateway would then relay a caller's connection to a host the Agent does not run, from the gateway's own address. Section 4's claim that the gateway "cannot be used to reach a third party" needs proof that the endpoint belongs to the provider who owns the replica.
 
@@ -141,5 +141,5 @@ Replica routing (ADR-056 §2–§3) needs exactly this role: a public address fo
 
 **Gate.** Needed before any public listener, and before routes come from chain state for a caller other than tests (GW2 to GW4 and GW1b). For the public listener slice, also limit IPv6 to global unicast, and add a second cap per wider IPv6 prefix than /64.
 
-**Decided 2026-12-22 by the owner (open question 1, bond).** The gateway bond starts at 100, in the same unit as the validator dispute bond. Governance can change it. The owner's reasoning: a gateway can disrupt traffic but holds no data, so it is priced below a provider's stake of 1,000.
+**Decided 2026-12-22 by the owner (open question 1, bond).** The gateway bond starts at 100, in the same unit as the validator dispute bond. Governance can change it. Reasoning: a gateway can disrupt traffic but holds no data, so it is priced below a provider's stake of 1,000. The amount is the owner's decision.
 
