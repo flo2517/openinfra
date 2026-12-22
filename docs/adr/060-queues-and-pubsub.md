@@ -564,3 +564,16 @@ Status: **Proposed**. Built on `claude/queue-create` after the text is in, in it
 **Ack.** Acknowledging is still a single-node call in this slice. The ack quorum is a later slice. Until it exists, an ack reaches only the replica the consumer names, and the text says so.
 
 **What this does not prove.** W agreeing replicas are the protection. A read that finds fewer than W does not prove that the message does not exist. A lying majority can still deliver a false entry, as Amendment 3 already states.
+
+**Acknowledgement across replicas (Proposed, 2026-12-22).**
+
+- **Send.** After it opens and records a delivery, the consumer sends the acknowledgement of that sequence to every replica of the policy, each with its own signed request. A replica accepts the ack only when the request verifies under the consumer's key and the consumer holds a lease on that sequence there.
+- **Done at a quorum.** The sequence counts as acknowledged once W replicas have accepted it. The consumer then advances its record. The record is the reference: a replica's state does not move it.
+- **Late replicas.** A replica that did not confirm is written into the consumer record as owed. The next run of the consumer retries each owed ack before it reads anything new. A late replica that comes back still holding the entry does not deliver it again: it returns it only to a consumer whose lease on it is not acked, and the consumer's record already says that sequence is acknowledged. Delivery stays at least once, and the record is the place where it is decided.
+- **Space.** A replica frees the storage of a segment only when retention has passed and every entry in it is acked by every consumer on the policy's list, on a signed ack that it verified. A replica with no consumer list frees nothing. Retention alone no longer frees unacked data.
+
+**What the owner sees when an entry stays below quorum.** The consumer reports "held by N of M at sequence S; not delivered", names the replicas that disagree, and exits non-zero. Nothing after S on that producer's chain is delivered, because the consumer never moves past an unacknowledged entry. Other producer chains of the same queue are not affected. The blocked chain stays blocked and visible: the owner sees the sequence and the count in the consumer's report, and does not see it cleared by time.
+
+**Exits.** Two, and no others. (1) Before the deadline, the producer resends the same signed bytes, through `queue recover` (Amendment 4): once W replicas hold them, the sequence is sent and the chain moves. (2) After the deadline, the owner publishes a new policy version with a fresh producer key (Amendment 4, "Way out for a stuck producer"). The new key starts a new chain, which the consumer reads with its own record. The old chain stays blocked at S: the protocol has no skip, since a skip would be a gap the consumer cannot tell from a withheld entry. Retiring the old chain is a decision for the owner and is not built here.
+
+**Not built yet.** The owner-facing report is the consumer's own output; there is no queue status command. Sweep is not scheduled at runtime, so the space rule is tested but not yet exercised by a running node.
