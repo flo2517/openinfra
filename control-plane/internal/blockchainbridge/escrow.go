@@ -1476,3 +1476,32 @@ func FinalizedEscrowStateAt(ctx context.Context, rpc *RPCClient, leaseID uint64)
 	}
 	return escrow.stateName(), true, nil
 }
+
+// EscrowView is the part of a finalized escrow record a tenant needs to check
+// what was funded: who paid, for which provider, the cap, the prices and the
+// metering schema, plus the state name.
+type EscrowView struct {
+	Payer     [32]byte
+	Provider  [32]byte
+	MaxCharge uint64
+	Price     OnchainPriceSchedule
+	Schema    uint16
+	State     string
+}
+
+// FinalizedEscrowView reads Escrows[lease_id] at the finalized head as an
+// EscrowView. found=false means the lease has no escrow.
+func FinalizedEscrowView(ctx context.Context, rpc *RPCClient, leaseID uint64) (EscrowView, bool, error) {
+	escrow, found, err := FinalizedEscrowAt(ctx, rpc, leaseID)
+	if err != nil || !found {
+		return EscrowView{}, found, err
+	}
+	return EscrowView{
+		Payer:     escrow.Payer,
+		Provider:  escrow.Provider,
+		MaxCharge: escrow.MaxCharge,
+		Price:     escrow.Price,
+		Schema:    escrow.MeteringSchemaVersion,
+		State:     escrow.stateName(),
+	}, true, nil
+}

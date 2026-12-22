@@ -152,17 +152,49 @@ func parseEscrowStatus(args []string, stderr io.Writer) (string, uint64, error) 
 	return chain, id, nil
 }
 
-// checkFundable returns the reason a lease cannot be funded by signer, or nil.
-// It is a pure check on what the chain reported at the finalized head.
-func checkFundable(leaseFound bool, consumer, signer [32]byte, escrowState string, escrowFound bool) error {
+// leaseStateName names pallet-lease's LeaseState variants, in declaration order.
+var leaseStateNames = []string{"Created", "Active", "Completed", "Expired", "Disputed"}
+
+// checkFundable returns the reason a lease cannot be funded by signer for
+// provider, or nil. It is a pure check on what the chain reported at the
+// finalized head. Only a Created or Active lease can take an escrow: a lease
+// that is Completed, Expired or Disputed is refused here before anything is
+// signed.
+func checkFundable(leaseFound bool, lease tenantclient.FinalizedLease, signer, provider [32]byte, escrow blockchainbridge.EscrowView, escrowFound bool) error {
 	if !leaseFound {
 		return errors.New("the lease is not on chain at the finalized head")
 	}
-	if consumer != signer {
+	if lease.Consumer != signer {
 		return errors.New("the lease's consumer is not this wallet: only the tenant that leased it can fund its escrow")
 	}
+	if lease.Provider != provider {
+		return fmt.Errorf("the lease's provider is %x, not the --provider given", lease.Provider)
+	}
+	if lease.State != 0 && lease.State != 1 {
+		return fmt.Errorf("the lease is %s; only a Created or Active lease can be funded", leaseStateLabel(lease.State))
+	}
 	if escrowFound {
-		return fmt.Errorf("the lease already has an escrow (state %s); it cannot be funded twice", escrowState)
+		return fmt.Errorf("the lease already has an escrow, payer %x, state %s; it cannot be funded twice", escrow.Payer, escrow.State)
+	}
+	return nil
+}
+
+func leaseStateLabel(state byte) string {
+	if int(state) < len(leaseStateNames) {
+		return leaseStateNames[state]
+	}
+	return fmt.Sprintf("unknown state %d", state)
+}
+
+// verifyEscrowMatches reads the escrow back and compares it with what was
+// signed (EF1). A node or a third party can fund the lease first, so a
+// successful submission alone proves nothing about whose escrow now exists.
+func verifyEscrowMatches(got blockchainbridge.EscrowView, signer [32]byte, req escrowFundRequest) error {
+	if got.Payer != signer {
+		return fmt.Errorf("the escrow on chain belongs to payer %x, not this wallet (%x); it is not the escrow this command funded", got.Payer, signer)
+	}
+	if got.Provider != req.provider || got.MaxCharge != req.maxCharge || got.Price != req.price || got.Schema != req.schema {
+		return fmt.Errorf("the escrow on chain differs from what was signed (provider %x, max charge %d, prices %+v, schema %d)", got.Provider, got.MaxCharge, got.Price, got.Schema)
 	}
 	return nil
 }
@@ -196,18 +228,15 @@ func runEscrowFund(ctx context.Context, req escrowFundRequest, stdin io.Reader, 
 	if err != nil {
 		return fmt.Errorf("read lease %d: %w", req.lease, err)
 	}
-	escrowState, escrowFound, err := blockchainbridge.FinalizedEscrowStateAt(ctx, client.RPC(), req.lease)
+	existing, escrowFound, err := blockchainbridge.FinalizedEscrowView(ctx, client.RPC(), req.lease)
 	if err != nil {
 		return fmt.Errorf("read escrow for lease %d: %w", req.lease, err)
 	}
-	if err := checkFundable(leaseFound, lease.Consumer, signer, escrowState, escrowFound); err != nil {
+	if err := checkFundable(leaseFound, lease, signer, req.provider, existing, escrowFound); err != nil {
 		return fmt.Errorf("refusing to fund lease %d: %w", req.lease, err)
 	}
-	if lease.Provider != req.provider {
-		return fmt.Errorf("refusing to fund lease %d: its provider is %x, not the --provider given", req.lease, lease.Provider)
-	}
 
-	fmt.Fprintf(stdout, "escrow to create for lease %d\n", req.lease)
+	fmt.Fprintf(stdout, "escrow to create for lease %d (lease state %s, end block %d)\n", req.lease, leaseStateLabel(lease.State), lease.End)
 	fmt.Fprintf(stdout, "  payer (this wallet):  %x\n", signer)
 	fmt.Fprintf(stdout, "  provider:             %x\n", req.provider)
 	fmt.Fprintf(stdout, "  max charge:           %d\n", req.maxCharge)
@@ -250,12 +279,19 @@ func runEscrowFund(ctx context.Context, req escrowFundRequest, stdin io.Reader, 
 
 	deadline := time.Now().Add(time.Duration(req.waitSeconds) * time.Second)
 	for {
-		state, found, err := blockchainbridge.FinalizedEscrowStateAt(ctx, client.RPC(), req.lease)
+		_, found, err := blockchainbridge.FinalizedEscrowView(ctx, client.RPC(), req.lease)
 		if err != nil {
 			return fmt.Errorf("read escrow: %w", err)
 		}
 		if found {
-			fmt.Fprintf(stdout, "escrow for lease %d is %s in finalized state\n", req.lease, state)
+			got, _, err := blockchainbridge.FinalizedEscrowView(ctx, client.RPC(), req.lease)
+			if err != nil {
+				return fmt.Errorf("read escrow back: %w", err)
+			}
+			if err := verifyEscrowMatches(got, signer, req); err != nil {
+				return fmt.Errorf("lease %d: %w", req.lease, err)
+			}
+			fmt.Fprintf(stdout, "escrow for lease %d is %s in finalized state, and matches what was signed\n", req.lease, got.State)
 			return nil
 		}
 		if time.Now().After(deadline) {
@@ -274,7 +310,7 @@ func runEscrowStatus(ctx context.Context, chain string, lease uint64, stdout io.
 	if err != nil {
 		return err
 	}
-	state, found, err := blockchainbridge.FinalizedEscrowStateAt(ctx, rpc, lease)
+	escrow, found, err := blockchainbridge.FinalizedEscrowView(ctx, rpc, lease)
 	if err != nil {
 		return err
 	}
@@ -282,7 +318,10 @@ func runEscrowStatus(ctx context.Context, chain string, lease uint64, stdout io.
 		fmt.Fprintf(stdout, "lease %d: no escrow (finalized head)\n", lease)
 		return nil
 	}
-	fmt.Fprintf(stdout, "lease %d: escrow %s (finalized head)\n", lease, state)
+	fmt.Fprintf(stdout, "lease %d: escrow %s (finalized head)\n", lease, escrow.State)
+	fmt.Fprintf(stdout, "  payer:      %x\n", escrow.Payer)
+	fmt.Fprintf(stdout, "  provider:   %x\n", escrow.Provider)
+	fmt.Fprintf(stdout, "  max charge: %d\n", escrow.MaxCharge)
 	return nil
 }
 

@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+
+	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/pkg/tenantclient"
 )
 
 func escrowFundArgs(overrides map[string]string) []string {
@@ -62,17 +65,59 @@ func TestParseEscrowFundRefusesMissingAndBadFlags(t *testing.T) {
 func TestCheckFundableRefusesWhatTheChainWouldRefuse(t *testing.T) {
 	tenant := [32]byte{1}
 	other := [32]byte{2}
-	if err := checkFundable(true, tenant, tenant, "", false); err != nil {
-		t.Fatalf("tenant's own lease with no escrow must pass: %v", err)
+	provider := [32]byte{9}
+	active := tenantclient.FinalizedLease{Consumer: tenant, Provider: provider, State: 1}
+	none := blockchainbridge.EscrowView{}
+	if err := checkFundable(true, active, tenant, provider, none, false); err != nil {
+		t.Fatalf("tenant's own active lease with no escrow must pass: %v", err)
 	}
-	if err := checkFundable(false, tenant, tenant, "", false); err == nil {
+	created := tenantclient.FinalizedLease{Consumer: tenant, Provider: provider, State: 0}
+	if err := checkFundable(true, created, tenant, provider, none, false); err != nil {
+		t.Errorf("a Created lease must pass: %v", err)
+	}
+	if err := checkFundable(false, active, tenant, provider, none, false); err == nil {
 		t.Error("a lease not on chain must be refused")
 	}
-	if err := checkFundable(true, other, tenant, "", false); err == nil || !strings.Contains(err.Error(), "consumer") {
+	if err := checkFundable(true, tenantclient.FinalizedLease{Consumer: other, Provider: provider, State: 1}, tenant, provider, none, false); err == nil || !strings.Contains(err.Error(), "consumer") {
 		t.Errorf("another tenant's lease must be refused, got %v", err)
 	}
-	if err := checkFundable(true, tenant, tenant, "Funded", true); err == nil || !strings.Contains(err.Error(), "already") {
-		t.Errorf("a funded lease must be refused, got %v", err)
+	if err := checkFundable(true, active, tenant, [32]byte{8}, none, false); err == nil || !strings.Contains(err.Error(), "provider") {
+		t.Errorf("a wrong provider must be refused, got %v", err)
+	}
+	for state, name := range map[byte]string{2: "Completed", 3: "Expired", 4: "Disputed"} {
+		terminal := tenantclient.FinalizedLease{Consumer: tenant, Provider: provider, State: state}
+		if err := checkFundable(true, terminal, tenant, provider, none, false); err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("a %s lease must be refused, got %v", name, err)
+		}
+	}
+	funded := blockchainbridge.EscrowView{Payer: other, State: "Funded"}
+	if err := checkFundable(true, active, tenant, provider, funded, true); err == nil || !strings.Contains(err.Error(), "already") || !strings.Contains(err.Error(), "payer") {
+		t.Errorf("a funded lease must be refused and name the payer, got %v", err)
+	}
+}
+
+func TestVerifyEscrowMatchesRejectsAnotherPayersEscrow(t *testing.T) {
+	signer := [32]byte{1}
+	other := [32]byte{2}
+	provider := [32]byte{9}
+	price := blockchainbridge.OnchainPriceSchedule{CPUCoreSecond: 1, RAMMBSecond: 2, StorageGBSecond: 3, NetworkMB: 4}
+	req := escrowFundRequest{provider: provider, maxCharge: 5000, price: price, schema: 1}
+	match := blockchainbridge.EscrowView{Payer: signer, Provider: provider, MaxCharge: 5000, Price: price, Schema: 1, State: "Funded"}
+	if err := verifyEscrowMatches(match, signer, req); err != nil {
+		t.Fatalf("the escrow that was signed must match: %v", err)
+	}
+	if err := verifyEscrowMatches(blockchainbridge.EscrowView{Payer: other, Provider: provider, MaxCharge: 5000, Price: price, Schema: 1}, signer, req); err == nil || !strings.Contains(err.Error(), "belongs to payer") {
+		t.Errorf("another payer's escrow must be named and refused, got %v", err)
+	}
+	for name, got := range map[string]blockchainbridge.EscrowView{
+		"provider": {Payer: signer, Provider: [32]byte{8}, MaxCharge: 5000, Price: price, Schema: 1},
+		"cap":      {Payer: signer, Provider: provider, MaxCharge: 1, Price: price, Schema: 1},
+		"price":    {Payer: signer, Provider: provider, MaxCharge: 5000, Price: blockchainbridge.OnchainPriceSchedule{}, Schema: 1},
+		"schema":   {Payer: signer, Provider: provider, MaxCharge: 5000, Price: price, Schema: 2},
+	} {
+		if err := verifyEscrowMatches(got, signer, req); err == nil {
+			t.Errorf("a different %s must be refused", name)
+		}
 	}
 }
 
