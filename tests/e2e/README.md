@@ -18,9 +18,11 @@ The manual workflow builds the images once (BuildKit cache, shared with the
 nightly run through `.github/actions/dev-stack`), checks that the node serves
 the runtime `spec_version` the source declares, runs the chosen suites in the
 order given on one stack, uploads the reports and compose log tail (7 days),
-and tears the stack down. It never reads a secret: the only secret-free input
-is the suite list, which is checked against the allowlist before any shell
-runs. The token has read-only `contents` permission. One run at a time per
+and tears the stack down. Before upload, only *.log, *.md, *.err, *.out and
+*.json files are copied, and `tests/e2e/tools/scan_artifact.sh` scans the
+contents for private keys, labelled passwords, tokens and seeds; it prints file
+and rule names, never the matched text, and a match refuses the upload. The
+suite list is checked against the allowlist before any shell runs. The token has read-only `contents` permission. One run at a time per
 branch; a second run waits.
 
 The on-chain scheduling flag (`OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED`)

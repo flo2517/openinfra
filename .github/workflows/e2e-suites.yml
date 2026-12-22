@@ -126,6 +126,8 @@ jobs:
               ! -iname '*key*' ! -iname '*token*' ! -iname '*secret*' ! -iname '*config*' ! -iname '*.env*' ! -iname '*wallet*' \
               -exec cp --parents {} "$out/" \;
           done
+          # The compose tail is written before any check, so it is checked too.
+          docker compose --env-file .env -f deployments/docker-compose.yml logs --no-color --tail=500 > "$out/compose-tail.log" 2>&1 || true
           # Refuse to upload anything else, or anything credential-like.
           if find "$out" -type f ! \( -name '*.log' -o -name '*.md' -o -name '*.err' -o -name '*.out' -o -name '*.json' \) | grep -q .; then
             echo "e2e-suites: a file outside the allowed extensions reached the artifact folder" >&2; exit 1
@@ -133,7 +135,9 @@ jobs:
           if find "$out" -type f \( -iname '*key*' -o -iname '*token*' -o -iname '*secret*' -o -iname '*config*' -o -iname '*.env*' -o -iname '*wallet*' \) | grep -q .; then
             echo "e2e-suites: a credential-like file reached the artifact folder" >&2; exit 1
           fi
-          docker compose --env-file .env -f deployments/docker-compose.yml logs --no-color --tail=500 > "$out/compose-tail.log" 2>&1 || true
+          # Content scan: private keys, labelled passwords, tokens and seeds. Prints
+          # file names and rule names only, never the matched text.
+          bash tests/e2e/tools/scan_artifact.sh "$out"
           find "$out" -type f | sort
 
       - name: Upload the logs
