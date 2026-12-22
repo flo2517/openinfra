@@ -24,7 +24,7 @@ use agent_chain::codec::{
     self, decode_deploy_confirmation, Lease, LeaseState, SchedulingRecord, LEASE_ENCODED_LEN,
     SCHEDULING_RECORD_ENCODED_LEN,
 };
-use agent_chain::submit::confirm_deployed_call;
+use agent_chain::submit::{activate_lease_call, confirm_deployed_call};
 
 /// The fixture lease id both call fixtures encode (runtime side:
 /// `fixture_values::FIXTURE_LEASE_ID`).
@@ -130,7 +130,33 @@ fn deploy_confirmation_fixture_decodes_to_the_runtime_layout() {
     assert_eq!(decode_deploy_confirmation(&bytes).expect("decode"), 1234);
 }
 
-/// BOTH provider-signed call encodings (issue #276 / #255: "the fixture must
+/// The provider-signed `activate_lease` call encoding (ADR-045 Amendment 2:
+/// pallet-lease is runtime pallet 12, `activate_lease` call_index 3, a plain
+/// 8-byte little-endian u64 lease_id): the bytes the RUNTIME's `RuntimeCall`
+/// SCALE encoding produces must be exactly what the Agent's call builder
+/// signs.
+#[test]
+fn activate_lease_fixture_matches_the_agents_call_builder() {
+    let activate = fixture("call_activate_lease.bin");
+    assert_eq!(
+        activate,
+        activate_lease_call(FIXTURE_LEASE_ID),
+        "the runtime's activate_lease encoding must equal the Agent's activate_lease_call \
+         (pallet 12, call index 3, plain-u64 lease_id)"
+    );
+    assert_eq!(
+        activate,
+        [12u8, 3u8]
+            .iter()
+            .copied()
+            .chain(FIXTURE_LEASE_ID.to_le_bytes())
+            .collect::<Vec<u8>>(),
+        "the explicit pinned shape: [12, 3, lease_id LE]"
+    );
+    assert_eq!(activate.len(), 10);
+}
+
+/// BOTH scheduling call encodings (issue #276 / #255: "the fixture must
 /// cover the 2 call encodings"): the bytes the RUNTIME's `RuntimeCall` SCALE
 /// encoding produces for `confirm_deployed_by_provider` and
 /// `abandon_unstarted_lease` must be exactly the bytes the Agent's call

@@ -17,8 +17,10 @@ tracing-subscriber = "0.3"
 serde_yaml = "0.9"
 tokio = { version = "1.0", features = ["full"] }
 tonic = { version = "0.12", features = ["tls"] }
+tower = "0.5"
 uuid = { version = "1", features = ["v4"] }
 hex = "0.4"
+http-body-util = "0.1"
 prost = "0.13"
 prost-types = "0.13"
 # ADR-013 §3: the Agent's mTLS server accepts a second client class (an
@@ -71,8 +73,11 @@ rcgen = "0.13"
 # already extracts reproduces that exact decimal string without hand-
 # rolling base-256-to-base-10 conversion.
 num-bigint = "0.4"
+# ADR-043 K5: the terminal-lease sweep stop (agent-chain TerminalStop trait).
+async-trait = "0.1"
 
 [dev-dependencies]
+ed25519-dalek = { version = "2.1" }
 # Test-only: a fixed-seed identity key file for the ADR-025 §2
 # cross-language heartbeat wire-bytes fixture.
 tempfile = "3"
