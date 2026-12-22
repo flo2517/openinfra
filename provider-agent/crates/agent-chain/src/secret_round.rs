@@ -346,6 +346,10 @@ fn combine(
 ///
 /// A failing lease never stops the others. The caller decides the backoff from
 /// [`LeaseFailures`].
+/// Leases synced at the same time. One slow mailbox must not hold up the other
+/// leases (SU3): each lease's fetches run on their own OS thread.
+const SYNC_THREADS: usize = 8;
+
 pub async fn sync_pass<C: ChainFacts + ?Sized>(
     chain: &C,
     configured_genesis: [u8; 32],
@@ -356,45 +360,101 @@ pub async fn sync_pass<C: ChainFacts + ?Sized>(
     mount_for: &(dyn Fn(u64) -> Box<dyn agent_core::secret_rotation::SecretMount> + Sync),
 ) -> Vec<(u64, LeasePass)> {
     let mut results = Vec::with_capacity(bindings.len());
+    let mut prepared = Vec::with_capacity(bindings.len());
     for (lease_id, binding) in bindings {
         let lease_sources = sources.remove(lease_id).unwrap_or_default();
-        let round = match lease_round(chain, configured_genesis, *lease_id, binding).await {
-            Ok(round) => round,
-            Err(error) => {
-                results.push((*lease_id, LeasePass::Skipped(error)));
-                continue;
-            }
-        };
-        let context = round.context();
-        let mount = mount_for(*lease_id);
-        let entries = binding
-            .secret_names
-            .iter()
-            .map(|name| {
-                let outcomes = lease_sources
+        match lease_round(chain, configured_genesis, *lease_id, binding).await {
+            Ok(round) => prepared.push((*lease_id, binding, round, lease_sources)),
+            Err(error) => results.push((*lease_id, LeasePass::Skipped(error))),
+        }
+    }
+    // The fetches block on the mailbox, so they run off the async workers.
+    let synced = off_the_async_workers(|| {
+        std::thread::scope(|scope| {
+            let mut out = Vec::with_capacity(prepared.len());
+            for chunk in prepared.chunks(SYNC_THREADS) {
+                let handles: Vec<_> = chunk
                     .iter()
-                    .map(|source| {
-                        agent_core::secret_rotation::sync_secret(
-                            &context,
-                            source.as_ref(),
-                            versions,
-                            opener,
-                            mount.as_ref(),
-                            *lease_id,
-                            name,
-                        )
+                    .map(|(lease_id, binding, round, lease_sources)| {
+                        let lease_id = *lease_id;
+                        let handle = scope.spawn(move || {
+                            LeasePass::Synced(sync_lease(
+                                round,
+                                binding,
+                                lease_sources,
+                                versions,
+                                opener,
+                                mount_for,
+                            ))
+                        });
+                        (lease_id, handle)
                     })
                     .collect();
-                PassEntry {
-                    lease_id: *lease_id,
-                    secret_name: name.clone(),
-                    outcome: combine(outcomes),
+                for (lease_id, handle) in handles {
+                    let pass = handle.join().unwrap_or_else(|_| {
+                        LeasePass::Skipped(RoundError::Chain {
+                            lease: lease_id,
+                            reason: "the sync thread failed".to_string(),
+                        })
+                    });
+                    out.push((lease_id, pass));
                 }
-            })
-            .collect();
-        results.push((*lease_id, LeasePass::Synced(entries)));
-    }
+            }
+            out
+        })
+    });
+    results.extend(synced);
+    // Binding order, as the caller expects, whichever leases were skipped.
+    results.sort_by_key(|(lease, _)| bindings.iter().position(|(id, _)| id == lease));
     results
+}
+
+/// One lease's secrets, each synced from every source of the lease.
+fn sync_lease(
+    round: &LeaseRound,
+    binding: &agent_core::local_state::RotationBinding,
+    lease_sources: &[Box<dyn agent_core::secret_rotation::UpdateSource + Send + Sync>],
+    versions: &(dyn agent_core::secret_rotation::VersionStore + Sync),
+    opener: &(dyn agent_core::secret_rotation::EnvelopeOpener + Sync),
+    mount_for: &(dyn Fn(u64) -> Box<dyn agent_core::secret_rotation::SecretMount> + Sync),
+) -> Vec<PassEntry> {
+    let context = round.context();
+    let mount = mount_for(round.lease_id);
+    binding
+        .secret_names
+        .iter()
+        .map(|name| {
+            let outcomes = lease_sources
+                .iter()
+                .map(|source| {
+                    agent_core::secret_rotation::sync_secret(
+                        &context,
+                        source.as_ref(),
+                        versions,
+                        opener,
+                        mount.as_ref(),
+                        round.lease_id,
+                        name,
+                    )
+                })
+                .collect();
+            PassEntry {
+                lease_id: round.lease_id,
+                secret_name: name.clone(),
+                outcome: combine(outcomes),
+            }
+        })
+        .collect()
+}
+
+/// Runs blocking work without stalling the async workers when the runtime allows it.
+fn off_the_async_workers<T>(work: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(work)
+        }
+        _ => work(),
+    }
 }
 
 #[cfg(test)]
@@ -717,6 +777,81 @@ mod tests {
                 assert_eq!(entries[0].outcome, SyncOutcome::SourceUnavailable);
             }
             other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    /// A source that waits for the other lease's fetch: it passes only when the two
+    /// leases fetch at the same time, as one slow mailbox must not hold up another.
+    struct Rendezvous {
+        mine: std::sync::mpsc::Sender<()>,
+        other: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl agent_core::secret_rotation::UpdateSource for Rendezvous {
+        fn fetch(
+            &self,
+            _lease_id: u64,
+            _secret_id: &[u8; 32],
+        ) -> Result<Option<agent_core::secret_rotation::Update>, agent_core::secret_rotation::Failed>
+        {
+            let _ = self.mine.send(());
+            let other = self
+                .other
+                .lock()
+                .map_err(|_| agent_core::secret_rotation::Failed)?;
+            match other.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(()) => Ok(None),
+                Err(_) => Err(agent_core::secret_rotation::Failed),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn two_leases_fetch_at_the_same_time_not_one_after_the_other() {
+        // SU3: lease 1 cannot finish its fetch until lease 2 has started its own.
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let mut leases = LeaseSources::new();
+        leases.insert(
+            1,
+            vec![Box::new(Rendezvous {
+                mine: tx1,
+                other: std::sync::Mutex::new(rx2),
+            })
+                as Box<
+                    dyn agent_core::secret_rotation::UpdateSource + Send + Sync,
+                >],
+        );
+        leases.insert(
+            2,
+            vec![Box::new(Rendezvous {
+                mine: tx2,
+                other: std::sync::Mutex::new(rx1),
+            })
+                as Box<
+                    dyn agent_core::secret_rotation::UpdateSource + Send + Sync,
+                >],
+        );
+        let versions = MemoryVersions::default();
+        let results = sync_pass(
+            &chain(Some(GENESIS), Ok(5)),
+            GENESIS,
+            &[(1, binding(&[1])), (2, binding(&[1]))],
+            leases,
+            &versions,
+            &NoOpener,
+            &|_| Box::new(NullMount) as Box<dyn SecretMount>,
+        )
+        .await;
+        for (lease, pass) in &results {
+            match pass {
+                LeasePass::Synced(entries) => assert_eq!(
+                    entries[0].outcome,
+                    SyncOutcome::NothingPending,
+                    "lease {lease} waited for the other lease instead of running with it"
+                ),
+                other => panic!("lease {lease}: {other:?}"),
+            }
         }
     }
 
