@@ -697,8 +697,14 @@ async fn handle_start(dev: bool) -> Result<()> {
     tokio::spawn(async move {
         run_renewal_loop(renewal_config, dev, renewal_state, renewal_identity).await;
     });
-    let docker_executor =
-        Arc::new(DockerExecutor::connect(Arc::clone(&local_state), config.executor.clone()).await?);
+    let docker_executor = Arc::new(
+        DockerExecutor::connect(Arc::clone(&local_state), config.executor.clone())
+            .await?
+            .with_gpu_devices(enumerated_gpu_refs(
+                &config.executor,
+                &agent_inventory::NvidiaSmiProbe,
+            )),
+    );
     // ADR-028 §3: reuses the same 15s cadence as the heartbeat loop above
     // (no new timer). Runs unconditionally, connected or not -- see
     // DockerExecutor::enforce_lease_expiry's own doc comment for why this
@@ -1856,6 +1862,26 @@ fn resource_capability(
     }
 }
 
+/// ADR-054 §5: the devices the executor may assign. Probes only when
+/// passthrough is enabled; a failed probe leaves no assignable GPU.
+fn enumerated_gpu_refs(
+    settings: &agent_core::ExecutorSettings,
+    probe: &dyn agent_inventory::GpuProbe,
+) -> Vec<String> {
+    if !settings.gpu_passthrough {
+        return Vec::new();
+    }
+    let inventory = agent_inventory::gpu_inventory(probe);
+    if let Some(error) = &inventory.error {
+        warn!(%error, "GPU passthrough enabled but discovery failed; no GPU is assignable");
+    }
+    inventory
+        .devices
+        .into_iter()
+        .map(|device| device.device_ref)
+        .collect()
+}
+
 /// ADR-054 §3.2: `count` is authoritative and equals `devices.len()`.
 fn gpu_capability(gpu: &agent_inventory::GpuInventory) -> sharedv1::GpuCapability {
     if let Some(error) = &gpu.error {
@@ -2454,6 +2480,45 @@ mod tests {
         fn drop(&mut self) {
             env::remove_var(self.name);
         }
+    }
+
+    struct FakeGpus(Option<Vec<agent_inventory::GpuDevice>>);
+
+    impl agent_inventory::GpuProbe for FakeGpus {
+        fn list_devices(
+            &self,
+        ) -> Result<Vec<agent_inventory::GpuDevice>, agent_inventory::gpu::GpuProbeError> {
+            self.0.clone().ok_or_else(|| {
+                agent_inventory::gpu::GpuProbeError::CommandUnavailable("fake".to_string())
+            })
+        }
+    }
+
+    fn fake_gpu(device_ref: &str) -> agent_inventory::GpuDevice {
+        agent_inventory::GpuDevice {
+            model: "Tesla T4".to_string(),
+            vram_total_mb: 15_360,
+            device_ref: device_ref.to_string(),
+        }
+    }
+
+    #[test]
+    fn gpus_are_assignable_only_when_passthrough_is_on_and_the_probe_succeeds() {
+        let mut settings = agent_core::ExecutorSettings::default();
+        let found = FakeGpus(Some(vec![fake_gpu("0"), fake_gpu("1")]));
+        assert!(enumerated_gpu_refs(&settings, &found).is_empty());
+        settings.gpu_passthrough = true;
+        assert_eq!(enumerated_gpu_refs(&settings, &found), ["0", "1"]);
+        assert!(enumerated_gpu_refs(&settings, &FakeGpus(None)).is_empty());
+    }
+
+    #[test]
+    fn the_advertised_count_matches_the_devices() {
+        let inventory = agent_inventory::gpu_inventory(&FakeGpus(Some(vec![fake_gpu("0")])));
+        let capability = gpu_capability(&inventory);
+        assert_eq!(capability.count, 1);
+        assert_eq!(capability.devices.len(), 1);
+        assert_eq!(capability.devices[0].device_ref, "0");
     }
 
     #[test]

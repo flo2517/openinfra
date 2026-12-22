@@ -213,6 +213,10 @@ pub struct WorkloadRecord {
     /// fabricate" principle for locally-synthesized authority.
     #[serde(default)]
     pub lease_end: Option<i64>,
+    /// ADR-054 §4: the Agent-local GPU refs assigned to this workload. They
+    /// stay held until the record is `Stopped` or `Failed`.
+    #[serde(default)]
+    pub gpu_devices: Vec<String>,
     /// ADR-034 §3/§7: the Cinder volumes this workload's container was
     /// deployed with, mirroring `DeployRequest.volumes`. Used by
     /// `recover()` to detect drift after an Agent restart (does each
@@ -1019,6 +1023,7 @@ mod tests {
     fn workload_mapping_survives_reopen_and_enforces_conflicts() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let record = WorkloadRecord {
+            gpu_devices: Vec::new(),
             workload_id: "workload-1".to_string(),
             lease_id: "lease-1".to_string(),
             image: "example@sha256:digest".to_string(),
@@ -1063,6 +1068,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let state = LocalState::open(directory.path()).expect("open state");
         let record = |workload_id: &str, lease_id: &str| WorkloadRecord {
+            gpu_devices: Vec::new(),
             workload_id: workload_id.to_string(),
             lease_id: lease_id.to_string(),
             image: "example@sha256:digest".to_string(),
@@ -1105,6 +1111,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let state = LocalState::open(directory.path()).expect("open state");
         let record = |id: &str, phase: WorkloadPhase| WorkloadRecord {
+            gpu_devices: Vec::new(),
             workload_id: id.to_string(),
             lease_id: "lease".to_string(),
             image: "example:tag".to_string(),
@@ -1160,6 +1167,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let state = LocalState::open(directory.path()).expect("open state");
         let container_record = |id: &str| WorkloadRecord {
+            gpu_devices: Vec::new(),
             workload_id: id.to_string(),
             lease_id: "lease".to_string(),
             image: "example:tag".to_string(),
@@ -1176,6 +1184,7 @@ mod tests {
             security_groups_applied: false,
         };
         let vm_record = |id: &str| WorkloadRecord {
+            gpu_devices: Vec::new(),
             workload_id: id.to_string(),
             lease_id: "lease".to_string(),
             image: "https://example.com/image.qcow2".to_string(),

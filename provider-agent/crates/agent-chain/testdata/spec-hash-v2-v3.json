@@ -1,0 +1,18 @@
+{
+  "version": "spec-hash-v2-v3",
+  "note": "plain: sha256(v2 domain || spec); database: sha256(v3 domain || spec)",
+  "cases": [
+    {
+      "name": "plain spec stays v2",
+      "spec_hex": "0a0461707031",
+      "has_database": false,
+      "hash": "335235e0da45e853908cbe9ad11b444a9904570c1e4dd4c9ebd92902d70f6350"
+    },
+    {
+      "name": "database spec uses v3",
+      "spec_hex": "0a04617070319a0a0a0a",
+      "has_database": true,
+      "hash": "7612bc9ceb28acfd266a8a67fe23fe0695bd605079ea884b2d11e3e05c07f29a"
+    }
+  ]
+}

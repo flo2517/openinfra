@@ -79,6 +79,9 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "secrets" {
 		return runSecrets(args[1:], os.Stdin, os.Stdout, os.Stderr)
 	}
+	if len(args) > 0 && args[0] == "object" {
+		return runObject(args[1:], os.Stdout, os.Stderr)
+	}
 	if len(args) > 0 && args[0] == "put-envelope" {
 		return runPutEnvelope(args[1:])
 	}
@@ -106,8 +109,9 @@ func run(args []string) error {
 		fmt.Fprintln(os.Stderr, "   or: tenantctl stop --wallet <seed-file> --chain <json-rpc> --lease-id <n>   (the tenant's own signed request_completion, ADR-045 §5 / K5)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl keystore new --out <file> | tenantctl keystore migrate --wallet <seed-file>   (encrypted wallet keystore, ADR-062 §3.2)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl secrets init|phrase|recover --root <seed-file>   (the tenant secrets root of ADR-051: create it, show its recovery phrase, or rebuild it from the phrase)")
+		fmt.Fprintln(os.Stderr, "   or: tenantctl object key|put|get|ls|rm|audit|repair   (encrypted objects on providers' storage nodes, ADR-068)")
 		if len(args) > 0 {
-			return fmt.Errorf("unknown subcommand %q (only `submit`, `account`, `login-sign`, `put-envelope`, `status`, `stop`, `keystore` and `secrets` exist)", args[0])
+			return fmt.Errorf("unknown subcommand %q (only `submit`, `account`, `login-sign`, `put-envelope`, `status`, `stop`, `keystore`, `secrets` and `object` exist)", args[0])
 		}
 		return errors.New("a subcommand is required (`submit`, `account`, `login-sign`, `put-envelope`, `keystore` or `secrets`)")
 	}
@@ -127,6 +131,7 @@ func run(args []string) error {
 	minReputation := flags.Uint("min-reputation-bps", 0, "the reputation floor in basis points (0 = none)")
 	requiresVM := flags.Bool("requires-vm", false, "require a VM-capable provider (fail-closed candidate set)")
 	egressMbps := flags.Int("egress-mbps", 0, "the egress limit the Agent enforces (Mbps)")
+	gpuCount := flags.Int("gpu-count", 0, "whole GPUs the Agent must assign (0 = none). Scheduling does not place by GPU yet: a provider without enough free GPUs refuses the lease")
 	saltHex := flags.String("salt-hex", "", "the spec's 32-byte salt in hex (default: generated; PASS THE ORIGINAL ON RETRY -- the same bytes are the same request)")
 	waitSeconds := flags.Int("wait-secs", 120, "how long to wait for the finalized scheduling decision")
 	trustRPC := flags.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint whose answers are NOT verified against finalized headers (ADR-062 §4 Stage A; prints a warning on every run)")
@@ -167,6 +172,10 @@ func run(args []string) error {
 	}
 	if *durationBlocks == 0 {
 		missing = append(missing, "--duration-blocks")
+	}
+	// Checked on the int itself, before the int32 conversion could wrap it.
+	if *gpuCount < 0 || *gpuCount > tenantclient.MaxGPUsPerWorkload {
+		return fmt.Errorf("--gpu-count must be between 0 and %d", tenantclient.MaxGPUsPerWorkload)
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf("missing required flags: %s", strings.Join(missing, ", "))
@@ -276,6 +285,7 @@ func run(args []string) error {
 			CPUCores:     float32(*cpuMillicores) / 1000.0,
 			MemoryMB:     int64(*ramMB),
 			EgressMbps:   int32(*egressMbps),
+			GPUCount:     int32(*gpuCount),
 			Runtime:      agentv1.Runtime_RUNTIME_CONTAINER,
 			Secrets:      secrets,
 			TSIPublicKey: tsiPublicKey,
