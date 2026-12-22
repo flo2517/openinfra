@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -24,6 +25,11 @@ type suNode struct {
 	mu    sync.Mutex
 	lease string
 	enc   string
+	// Every finalized-head call issues a new hash, and a storage read is answered only
+	// at a hash this node issued. readAt records the hash each storage read asked for.
+	heads  int
+	issued map[string]bool
+	readAt []string
 }
 
 func (n *suNode) serve(t *testing.T, genesis [32]byte, provider [32]byte) *httptest.Server {
@@ -44,11 +50,22 @@ func (n *suNode) serve(t *testing.T, genesis [32]byte, provider [32]byte) *httpt
 		case "chain_getBlockHash":
 			result = "0x" + hex.EncodeToString(genesis[:])
 		case "chain_getFinalizedHead":
-			result = "0x" + strings.Repeat("ab", 32)
+			n.heads++
+			hash := fmt.Sprintf("0x%064x", n.heads)
+			if n.issued == nil {
+				n.issued = map[string]bool{}
+			}
+			n.issued[hash] = true
+			result = hash
 		case "chain_getHeader":
-			result = map[string]string{"number": "0x3e8"} // block 1000
+			result = map[string]string{"number": "0x3e8"} // block 1000 at every head
 		case "state_getStorage":
 			key, _ := request.Params[0].(string)
+			at, _ := request.Params[1].(string)
+			n.readAt = append(n.readAt, at)
+			if !n.issued[at] {
+				t.Errorf("storage read %s asked for a block hash this node never issued: %q", key, at)
+			}
 			switch key {
 			case blockchainbridge.LeaseStorageKey(7):
 				result = n.lease
@@ -103,6 +120,22 @@ func TestSecretUpdateRunsTheWholeCommandAgainstAFakeNodeAndMailbox(t *testing.T)
 	}))
 	t.Cleanup(mailbox.Close)
 
+	// Every chain read of one run must be pinned to one finalized head (SV5): the
+	// storage reads of a run all ask for the same block hash.
+	pinned := func(t *testing.T) {
+		t.Helper()
+		node.mu.Lock()
+		defer node.mu.Unlock()
+		if len(node.readAt) == 0 {
+			t.Fatal("the run read no storage at all")
+		}
+		for _, at := range node.readAt {
+			if at != node.readAt[0] {
+				t.Fatalf("storage reads used different heads in one run: %v", node.readAt)
+			}
+		}
+		node.readAt = nil
+	}
 	run := func(provider string, notAfter string) error {
 		args := []string{
 			"--wallet", path("wallet"), "--tsi-seed", path("tsi"),
@@ -113,7 +146,9 @@ func TestSecretUpdateRunsTheWholeCommandAgainstAFakeNodeAndMailbox(t *testing.T)
 		if provider != "" {
 			args = append(args, "--provider", provider)
 		}
-		return runSecretUpdate(args)
+		err := runSecretUpdate(args)
+		pinned(t)
+		return err
 	}
 	sent := func() int { mu.Lock(); defer mu.Unlock(); return len(puts) }
 	providerHex := hex.EncodeToString(provider[:])
