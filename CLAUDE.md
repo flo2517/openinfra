@@ -82,8 +82,10 @@ User -> Control Plane (Go) -- gRPC (protocol/proto) --> Provider Agent (Rust) ->
               +-> Blockchain Bridge -- JSON-RPC --> Substrate runtime (blockchain/)
 ```
 
-The Provider Agent **never** talks to the chain directly in the MVP — all on-chain reads/writes go
-through the Control Plane's `blockchainbridge` package. `protocol/proto/` is the single source of
+The Provider Agent talks to the chain only in the scope ADR-044 §2 accepts: finalized reads of the
+listed storage (such as `pallet-lease::Leases`) and the listed provider-signed extrinsics, through
+`agent-chain`. Any other chain read or write by the Agent needs its own accepted ADR (see AGENTS.md).
+Control-plane chain access still goes through the Control Plane's `blockchainbridge` package. `protocol/proto/` is the single source of
 truth for every cross-process message and RPC; generated Go lives in `protocol/generated/go`,
 generated Rust bindings are produced at build time in `provider-agent`. Never hand-declare a struct
 that duplicates a proto message — regenerate via `make proto` instead.
