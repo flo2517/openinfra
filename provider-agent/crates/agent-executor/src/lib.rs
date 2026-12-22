@@ -4,7 +4,7 @@ pub mod gpu_assignment;
 pub mod isolation;
 pub mod observation_logs;
 mod rate_limit;
-mod secret_store;
+pub mod secret_store;
 mod security_group;
 pub mod usage_meter;
 pub mod vm;
@@ -187,7 +187,11 @@ pub struct ContainerUsage {
 #[async_trait]
 pub trait ContainerEngine: Send + Sync {
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError>;
-    async fn start(&self, container_id: &str) -> Result<(), ExecutorError>;
+    async fn start(
+        &self,
+        container_id: &str,
+        mounts: agent_core::gate::StartMounts<'_>,
+    ) -> Result<(), ExecutorError>;
     async fn stop(&self, container_id: &str) -> Result<(), ExecutorError>;
     async fn inspect(&self, container_id: &str) -> Result<ContainerObservation, ExecutorError>;
     async fn remove(&self, container_id: &str) -> Result<(), ExecutorError>;
@@ -503,11 +507,20 @@ pub struct BollardEngine {
     probe_image: String,
     rate_limiter: RateLimiter,
     security_group_enforcer: SecurityGroupEnforcer,
+    /// Shared with the snapshot pass: a container that mounts a volume being read
+    /// cannot start until the pass ends.
+    gate: agent_core::gate::Gate,
 }
 
 impl BollardEngine {
     pub fn connect() -> Result<Self, ExecutorError> {
+        Self::connect_with_gate(agent_core::gate::Gate::new())
+    }
+
+    /// Connects with the gate the snapshot passes hold volumes in.
+    pub fn connect_with_gate(gate: agent_core::gate::Gate) -> Result<Self, ExecutorError> {
         Ok(Self {
+            gate,
             docker: connect_docker().map_err(|error| ExecutorError::Engine(error.to_string()))?,
             probe_image: agent_core::default_isolation_probe_image(),
             rate_limiter: RateLimiter::new(Arc::new(SystemCommandRunner)),
@@ -1066,7 +1079,14 @@ impl ContainerEngine for BollardEngine {
         }
     }
 
-    async fn start(&self, container_id: &str) -> Result<(), ExecutorError> {
+    async fn start(
+        &self,
+        container_id: &str,
+        mounts: agent_core::gate::StartMounts<'_>,
+    ) -> Result<(), ExecutorError> {
+        self.gate
+            .check_start(container_id, mounts.names())
+            .map_err(|e| ExecutorError::Engine(e.to_string()))?;
         self.docker
             .start_container::<String>(container_id, None)
             .await
@@ -1459,10 +1479,21 @@ impl DockerExecutor {
         state: Arc<LocalState>,
         settings: ExecutorSettings,
     ) -> Result<Self, ExecutorError> {
+        Self::connect_with_gate(state, settings, agent_core::gate::Gate::new()).await
+    }
+
+    /// Connects with the gate the snapshot passes hold volumes in, so a container
+    /// that mounts a volume being read cannot start until the pass ends.
+    pub async fn connect_with_gate(
+        state: Arc<LocalState>,
+        settings: ExecutorSettings,
+        gate: agent_core::gate::Gate,
+    ) -> Result<Self, ExecutorError> {
         Self::validate_settings(&settings)?;
         let executor = Self {
             engine: Arc::new(
-                BollardEngine::connect()?.with_probe_image(settings.isolation_probe_image.clone()),
+                BollardEngine::connect_with_gate(gate)?
+                    .with_probe_image(settings.isolation_probe_image.clone()),
             ),
             state,
             secret_store: SecretStore::new(settings.secrets_dir.clone()),
@@ -2388,7 +2419,18 @@ impl Executor for DockerExecutor {
             record.phase = WorkloadPhase::Starting;
             self.state.store_workload(&record)?;
         }
-        if let Err(error) = self.engine.start(&container_id).await {
+        // The workload's own named volumes: a pass that reads one holds it.
+        let volume_names: Vec<&str> = record
+            .volume_mounts
+            .iter()
+            .map(|mount| mount.volume_name.as_str())
+            .collect();
+        let mounts = if volume_names.is_empty() {
+            agent_core::gate::StartMounts::NoVolumes
+        } else {
+            agent_core::gate::StartMounts::Volumes(&volume_names)
+        };
+        if let Err(error) = self.engine.start(&container_id, mounts).await {
             self.discard_container(&mut record).await;
             record.phase = WorkloadPhase::Failed;
             self.state.store_workload(&record)?;
@@ -2852,7 +2894,11 @@ mod tests {
             Ok(id)
         }
 
-        async fn start(&self, container_id: &str) -> Result<(), ExecutorError> {
+        async fn start(
+            &self,
+            container_id: &str,
+            _mounts: agent_core::gate::StartMounts<'_>,
+        ) -> Result<(), ExecutorError> {
             if is_set(&self.fail_start) {
                 return Err(ExecutorError::Engine("start failed".to_string()));
             }
@@ -6303,5 +6349,32 @@ mod env_guard_tests {
         assert!(check_env(&["A-B=1".to_string()]).is_err());
         assert!(check_env(&["A=1".to_string(), "B=2".to_string()]).is_ok());
         assert!(check_env(&[]).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod start_gate_tests {
+    use super::*;
+    use agent_core::gate::{Gate, StartMounts};
+
+    // The gate answers before any Docker call, so these need no daemon.
+    #[tokio::test]
+    async fn a_start_on_a_volume_being_read_is_refused_and_another_is_not_gated() {
+        let gate = Gate::new();
+        gate.hold(&["db".to_string()], "pg-data");
+        let engine = BollardEngine::connect_with_gate(gate.clone()).expect("connect");
+        let refused = engine
+            .start("new", StartMounts::Volumes(&["pg-data"]))
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("snapshot pass"), "{refused}");
+        let elsewhere = engine
+            .start("new", StartMounts::Volumes(&["other"]))
+            .await
+            .unwrap_err();
+        assert!(
+            !elsewhere.to_string().contains("snapshot pass"),
+            "{elsewhere}"
+        );
     }
 }
