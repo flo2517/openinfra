@@ -11,7 +11,7 @@ use agent_api::proto::SecretFile;
 use agent_core::epoch_fence::{EpochFence, Refusal};
 use agent_core::local_state::VolumeMount;
 use agent_executor::{
-    ContainerEngine, ContainerSpec, ExecutorError, SecretStore, SECRETS_MOUNT_PATH,
+    ContainerEngine, ContainerSpec, ExecutorError, SecretStore, TenantNetwork, SECRETS_MOUNT_PATH,
 };
 use std::collections::HashMap;
 use thiserror::Error;
@@ -154,8 +154,9 @@ pub enum DiskQuota {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Placement {
     pub quota: DiskQuota,
-    /// The tenant network name from `ensure_tenant_network`. `None` is refused.
-    pub tenant_network: Option<String>,
+    /// The tenant's network: `TenantNetworkPolicy::grant`, then `ensure_tenant_network`.
+    /// `None` is refused.
+    pub tenant_network: Option<TenantNetwork>,
 }
 
 /// Refuses a placement that would run a database without a quota outside development, or
@@ -170,7 +171,7 @@ pub fn check_placement(placement: &Placement) -> Result<(), PgError> {
             ))
         }
     }
-    if placement.tenant_network.as_deref().unwrap_or("").is_empty() {
+    if placement.tenant_network.is_none() {
         return Err(PgError::Refused(
             "a database needs its tenant's own network (ADR-079 §6); the shared network is refused"
                 .into(),
@@ -182,9 +183,8 @@ pub fn check_placement(placement: &Placement) -> Result<(), PgError> {
 /// Provision: validate, check the placement, store the password as a secret, ensure the volume,
 /// create the container. The container is not started here.
 ///
-/// The tenant network is not yet attached to the container: that needs the `network` field of
-/// `ContainerSpec` from ADR-079 patch 0005, which is not on main. Until it is, a valid placement
-/// is refused with `NotImplemented`, so no database can be created on the shared network.
+/// The tenant network is not yet attached to the container. Until it is, a valid placement is
+/// refused with `NotImplemented`, so no database can be created on the shared network.
 pub async fn provision(
     engine: &dyn ContainerEngine,
     store: &SecretStore,
@@ -258,7 +258,7 @@ pub async fn start(
     now_ms: u64,
 ) -> Result<(), PgError> {
     fence.check_write(now_ms).map_err(PgError::Fenced)?;
-    engine.verify_isolation().await?;
+    // The engine probes the network the container is on before starting it.
     engine
         .start(
             &instance.container_id,
