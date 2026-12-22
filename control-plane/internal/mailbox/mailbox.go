@@ -288,6 +288,10 @@ type ChainValidator interface {
 	// signed message's cross-chain-replay binding (the node's own metadata,
 	// chain_getBlockHash(0), not a storage read).
 	Genesis(ctx context.Context) ([32]byte, error)
+	// FinalizedBlock returns the finalized head's block number. Orders are
+	// stamped with it on receipt and dropped once an order could no longer be
+	// live (see SnapshotOrderStore.Put).
+	FinalizedBlock(ctx context.Context) (uint64, error)
 }
 
 // RPCValidator validates against a real chain over JSON-RPC (the same
@@ -358,6 +362,23 @@ func (v *RPCValidator) Confirmed(ctx context.Context, leaseID uint64) (bool, err
 // signed message binds it, so a Put cannot be verified without it: a node
 // that cannot answer is a refused Put (fail closed, like every other chain
 // failure on the acceptance path).
+// FinalizedBlock reads the finalized head's block number.
+func (v *RPCValidator) FinalizedBlock(ctx context.Context) (uint64, error) {
+	hash, err := v.rpc.FinalizedHead(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("%w: finalized head: %v", ErrChainUnavailable, err)
+	}
+	header, err := v.rpc.HeaderAt(ctx, hash)
+	if err != nil {
+		return 0, fmt.Errorf("%w: finalized header: %v", ErrChainUnavailable, err)
+	}
+	number, err := header.BlockNumber()
+	if err != nil {
+		return 0, fmt.Errorf("%w: %v", ErrChainUnavailable, err)
+	}
+	return number, nil
+}
+
 func (v *RPCValidator) Genesis(ctx context.Context) ([32]byte, error) {
 	var genesis [32]byte
 	genesisHex, err := v.rpc.BlockHash(ctx, 0)

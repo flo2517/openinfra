@@ -131,7 +131,7 @@ func TestSnapshotOrderPerLeaseCountAndByteCaps(t *testing.T) {
 	server, validator, _, _ := testServer(t)
 	validator.withLease(7, LeaseStateActive, false)
 	h := server.Handler()
-	for seq := uint64(0); seq < MaxSnapshotOrdersPerLease; seq++ {
+	for seq := uint64(1); seq <= MaxSnapshotOrdersPerLease; seq++ {
 		body := []byte(fmt.Sprintf("order-%d", seq))
 		if rec := putSnapshotOrderReq(h, 7, seq, body, consumerOrderSig(7, seq, body)); rec.Code != http.StatusOK {
 			t.Fatalf("order %d = %d", seq, rec.Code)
@@ -139,7 +139,7 @@ func TestSnapshotOrderPerLeaseCountAndByteCaps(t *testing.T) {
 	}
 	// The count cap is reached; the next sequence is inside the gap but full.
 	body := []byte("one-more")
-	seq := uint64(MaxSnapshotOrdersPerLease)
+	seq := uint64(MaxSnapshotOrdersPerLease + 1)
 	if rec := putSnapshotOrderReq(h, 7, seq, body, consumerOrderSig(7, seq, body)); rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("order past the count cap = %d, want 429", rec.Code)
 	}
@@ -168,5 +168,110 @@ func TestSnapshotOrderChainUnavailableRefuses(t *testing.T) {
 	rec := putSnapshotOrderReq(server.Handler(), 7, 1, body, consumerOrderSig(7, 1, body))
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("chain down = %d, want 503", rec.Code)
+	}
+}
+
+func TestSnapshotOrderDroppedOnceNoLongerLive(t *testing.T) {
+	server, validator, _, _ := testServer(t)
+	validator.withLease(7, LeaseStateActive, false)
+	validator.setHead(100)
+	h := server.Handler()
+	body := validEnvelope()
+	if rec := putSnapshotOrderReq(h, 7, 1, body, consumerOrderSig(7, 1, body)); rec.Code != http.StatusOK {
+		t.Fatalf("PUT = %d", rec.Code)
+	}
+	validator.setHead(100 + snapshotOrderLifetimeBlocks - 1)
+	server.SweepOnce(t.Context())
+	if _, ok := server.orders.Get(7, 1); !ok {
+		t.Fatal("order dropped one block before it could no longer be live")
+	}
+	validator.setHead(100 + snapshotOrderLifetimeBlocks)
+	server.SweepOnce(t.Context())
+	if _, ok := server.orders.Get(7, 1); ok {
+		t.Fatal("order kept after it could no longer be live")
+	}
+}
+
+func TestSnapshotOrderCapCountsOnlyWhatIsStillHeld(t *testing.T) {
+	server, validator, _, _ := testServer(t)
+	validator.withLease(7, LeaseStateActive, false)
+	validator.setHead(100)
+	h := server.Handler()
+	for seq := uint64(1); seq <= MaxSnapshotOrdersPerLease; seq++ {
+		body := []byte(fmt.Sprintf("order-%d", seq))
+		if rec := putSnapshotOrderReq(h, 7, seq, body, consumerOrderSig(7, seq, body)); rec.Code != http.StatusOK {
+			t.Fatalf("order %d = %d", seq, rec.Code)
+		}
+	}
+	// A day later the old ones are dead, so a new order at the next sequence fits.
+	validator.setHead(100 + snapshotOrderLifetimeBlocks)
+	seq := uint64(MaxSnapshotOrdersPerLease + 1)
+	body := []byte("after-the-cap")
+	if rec := putSnapshotOrderReq(h, 7, seq, body, consumerOrderSig(7, seq, body)); rec.Code != http.StatusOK {
+		t.Fatalf("order after the old ones expired = %d, want 200 (%q)", rec.Code, rec.Body.String())
+	}
+	// The highest seen is kept: the earlier sequences stay used after their drops.
+	if got := server.orders.highestFor(7); got != seq {
+		t.Fatalf("highest seen = %d after the drops, want %d", got, seq)
+	}
+}
+
+func TestSnapshotOrderLowestHeldIsServed(t *testing.T) {
+	server, validator, _, _ := testServer(t)
+	validator.withLease(7, LeaseStateActive, false)
+	validator.setHead(100)
+	h := server.Handler()
+	if rec := getLowestReq(h, 7); rec.Code != http.StatusNotFound {
+		t.Fatalf("lowest on an empty lease = %d, want 404", rec.Code)
+	}
+	for _, seq := range []uint64{2, 3} {
+		body := []byte(fmt.Sprintf("o-%d", seq))
+		if rec := putSnapshotOrderReq(h, 7, seq, body, consumerOrderSig(7, seq, body)); rec.Code != http.StatusOK {
+			t.Fatalf("PUT %d = %d", seq, rec.Code)
+		}
+	}
+	rec := getLowestReq(h, 7)
+	if rec.Code != http.StatusOK || rec.Body.String() != "2" {
+		t.Fatalf("lowest = %d %q, want 200 \"2\"", rec.Code, rec.Body.String())
+	}
+	raw := httptest.NewRecorder()
+	h.ServeHTTP(raw, httptest.NewRequest(http.MethodGet, snapshotOrdersPathBase+"07", nil))
+	if raw.Code != http.StatusBadRequest {
+		t.Fatalf("non-canonical lease = %d, want 400", raw.Code)
+	}
+}
+
+func getLowestReq(h http.Handler, leaseID uint64) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, snapshotOrdersPathBase+strconv.FormatUint(leaseID, 10), nil))
+	return rec
+}
+
+func TestSnapshotOrderSequenceNeverReusedAfterItsEntryIsDropped(t *testing.T) {
+	server, validator, _, _ := testServer(t)
+	validator.withLease(7, LeaseStateActive, false)
+	validator.setHead(100)
+	h := server.Handler()
+	old := validEnvelope()
+	if rec := putSnapshotOrderReq(h, 7, 1, old, consumerOrderSig(7, 1, old)); rec.Code != http.StatusOK {
+		t.Fatalf("PUT 1 = %d", rec.Code)
+	}
+	validator.setHead(100 + snapshotOrderLifetimeBlocks)
+	server.SweepOnce(t.Context())
+	if _, ok := server.orders.Get(7, 1); ok {
+		t.Fatal("expired entry still held")
+	}
+	// A new order at the same sequence is refused, even with different bytes.
+	fresh := append(append([]byte(nil), old...), 0x02)
+	if rec := putSnapshotOrderReq(h, 7, 1, fresh, consumerOrderSig(7, 1, fresh)); rec.Code != http.StatusConflict {
+		t.Fatalf("new order at a dropped sequence = %d, want 409", rec.Code)
+	}
+	// The next sequence is accepted.
+	if rec := putSnapshotOrderReq(h, 7, 2, fresh, consumerOrderSig(7, 2, fresh)); rec.Code != http.StatusOK {
+		t.Fatalf("next sequence = %d, want 200", rec.Code)
+	}
+	// Sequence 0 is never an order.
+	if rec := putSnapshotOrderReq(h, 7, 0, fresh, consumerOrderSig(7, 0, fresh)); rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("sequence 0 = %d, want 422", rec.Code)
 	}
 }

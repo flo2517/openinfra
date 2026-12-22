@@ -127,16 +127,18 @@ func newSealFixture(t *testing.T) sealFixture {
 	}
 	return sealFixture{
 		plan: OrderPlan{
-			ChainGenesis:   fill(0x11),
-			ProviderID:     fill(0x22),
-			LeaseID:        7,
-			VolumeID:       fill(0x33),
-			SnapshotID:     fill(0x44),
-			Sequence:       3,
-			Consistency:    ConsistencyCrash,
-			ExpiresAtBlock: 1000 + 600,
-			DEK:            fill(0x55),
-			ProviderEncKey: pub.Bytes(),
+			ChainGenesis:     fill(0x11),
+			ProviderID:       fill(0x22),
+			LeaseID:          7,
+			VolumeID:         fill(0x33),
+			SnapshotID:       fill(0x44),
+			Sequence:         3,
+			HasPrevious:      true,
+			PreviousSequence: 2,
+			Consistency:      ConsistencyCrash,
+			ExpiresAtBlock:   1000 + 600,
+			DEK:              fill(0x55),
+			ProviderEncKey:   pub.Bytes(),
 		},
 		facts:     PinnedFacts{Head: 1000, LeaseActive: true, LeaseEnd: 9000, Provider: fill(0x22)},
 		tenant:    tenant,
@@ -182,6 +184,8 @@ func TestSealOrderRefusesBeforeAnyBytes(t *testing.T) {
 		{"expiry at the head", func(f *sealFixture) { f.plan.ExpiresAtBlock = f.facts.Head }, ErrExpiryNotFuture},
 		{"expiry past the lifetime cap", func(f *sealFixture) { f.plan.ExpiresAtBlock = f.facts.Head + MaxOrderLifetimeBlocks + 1 }, ErrExpiryTooFar},
 		{"quiesced mode", func(f *sealFixture) { f.plan.Consistency = 2 }, ErrConsistency},
+		{"reusing a signed sequence", func(f *sealFixture) { f.plan.Sequence = f.plan.PreviousSequence }, ErrSequenceNotNext},
+		{"skipping a sequence", func(f *sealFixture) { f.plan.Sequence = f.plan.PreviousSequence + 2 }, ErrSequenceNotNext},
 	}
 	for _, c := range cases {
 		f := base

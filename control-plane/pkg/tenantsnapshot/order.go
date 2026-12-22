@@ -126,6 +126,19 @@ type OrderPlan struct {
 	DEK            [32]byte
 	// ProviderEncKey is the provider's hybrid encryption public key, read from the chain.
 	ProviderEncKey []byte
+	// HasPrevious and PreviousSequence are the last sequence this tenant signed for the
+	// lease, kept by the tenant. A sequence carries one order forever, so the next one is
+	// PreviousSequence+1 (or 1 when the tenant has signed none for the lease).
+	HasPrevious      bool
+	PreviousSequence uint64
+}
+
+// nextSequence is the one sequence a tenant may sign next for the lease.
+func nextSequence(plan OrderPlan) uint64 {
+	if !plan.HasPrevious {
+		return 1
+	}
+	return plan.PreviousSequence + 1
 }
 
 // PinnedFacts is what the client read at one finalized block. Everything the
@@ -144,6 +157,7 @@ var (
 	ErrExpiryNotFuture = errors.New("snapshot order: the expiry is not after the pinned finalized head")
 	ErrExpiryTooFar    = errors.New("snapshot order: the expiry is more than the allowed lifetime past the pinned finalized head")
 	ErrConsistency     = errors.New("snapshot order: only the crash-consistent mode is supported")
+	ErrSequenceNotNext = errors.New("snapshot order: the sequence is not the one after the last signed for this lease")
 	ErrFieldTooLarge   = errors.New("snapshot order: a signed field is over its cap")
 )
 
@@ -162,6 +176,8 @@ func SealOrder(plan OrderPlan, facts PinnedFacts, tenant *compositesig.PrivateKe
 		return nil, Order{}, ErrExpiryNotFuture
 	case plan.Consistency != ConsistencyCrash:
 		return nil, Order{}, ErrConsistency
+	case plan.Sequence != nextSequence(plan):
+		return nil, Order{}, ErrSequenceNotNext
 	case plan.ExpiresAtBlock-facts.Head > MaxOrderLifetimeBlocks:
 		return nil, Order{}, ErrExpiryTooFar
 	}
