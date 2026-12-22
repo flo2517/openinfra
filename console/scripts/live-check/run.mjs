@@ -28,11 +28,15 @@ const fail = (message) => {
 };
 
 // 1. The node answers system_health (RPC on loopback, published by the dev stack).
-const health = await fetch('http://127.0.0.1:9944', {
+const rpcUrl = 'http://127.0.0.1:9944';
+console.log(`check: RPC (HTTP) ${rpcUrl}, boot node ws://127.0.0.1:${wsPort}, page http://127.0.0.1:${servePort}`);
+const health = await fetch(rpcUrl, {
   method: 'POST',
   headers: { 'content-type': 'application/json' },
   body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'system_health', params: [] }),
-}).catch((error) => fail('the dev node does not answer system_health: ' + error.message));
+}).catch((error) => fail(`the dev node does not answer system_health at ${rpcUrl}: ${error.cause?.message || error.message}`));
+const healthBody = await health.text();
+console.log(`check: system_health HTTP ${health.status}: ${healthBody}`);
 if (!health.ok) fail('system_health returned HTTP ' + health.status);
 
 // 2. The chain spec: the node's raw spec with the dev node as its one boot node.
@@ -68,7 +72,21 @@ try {
   const page = await browser.newPage();
   const pageErrors = [];
   page.on('pageerror', (error) => pageErrors.push(error.message));
+  // Raw socket probe from the same browser and network: a ws refusal, a timeout or an
+  // open socket each mean something different, and smoldot hides them all.
   await page.goto(`http://127.0.0.1:${servePort}/index.html`);
+  const probe = await page.evaluate(
+    (url) =>
+      new Promise((resolve) => {
+        const socket = new WebSocket(url);
+        const timer = setTimeout(() => { socket.close(); resolve('no open/close within 10 s'); }, 10_000);
+        socket.onopen = () => { clearTimeout(timer); socket.close(); resolve('open'); };
+        socket.onerror = () => { clearTimeout(timer); resolve('error event (refused, TLS or origin)'); };
+        socket.onclose = (event) => { clearTimeout(timer); resolve(`closed code ${event.code}`); };
+      }),
+    `ws://127.0.0.1:${wsPort}`,
+  );
+  console.log(`check: raw WebSocket probe ws://127.0.0.1:${wsPort}: ${probe}`);
   await page.waitForSelector('#catalogue-body tr', { timeout: 180_000 }).catch(() => {});
   const rows = await page.locator('#catalogue-body tr').count();
   const state = await page.getAttribute('#status', 'data-state');
@@ -76,6 +94,9 @@ try {
   console.log(`catalogue: ${await page.textContent('#catalogue-status')}`);
   console.log(`rows: ${rows}`);
   if (pageErrors.length) console.log('page errors: ' + pageErrors.join(' | '));
+  const diagnostics = (await page.evaluate(() => window.openinfraDiagnostics || [])).slice(-60);
+  console.log(`smoldot and console log (last ${diagnostics.length}):`);
+  for (const line of diagnostics) console.log('  ' + line);
   if (rows < 1) console.error('FAIL: no provider offer appeared in the catalogue');
   else if (state === 'error' || pageErrors.length) console.error('FAIL: the page reported an error');
   else {

@@ -17,8 +17,15 @@ const REQUEST_TIMEOUT_MS = 15_000; // every request is bounded (ADR-063 §4)
 // waits for the chain to be ready and times out after REQUEST_TIMEOUT_MS.
 // onNotification(message) receives subscription notifications (no id, has method).
 // onError(message) reports connection failures.
-export function connectChain({ chainSpec, onNotification, onError }) {
-  const client = smoldot.start({ forbidTcp: true, logCallback: () => {} });
+// onLog({ level, target, message }) receives smoldot's own logs (1 error .. 5 trace).
+// They are the only view into peer dialling and sync, so the live check records them.
+export function connectChain({ chainSpec, onNotification, onError, onLog = () => {} }) {
+  const client = smoldot.start({
+    forbidTcp: true,
+    logCallback: (level, target, message) => {
+      if (level <= 4) onLog({ level, target, message: String(message) });
+    },
+  });
   const pending = new Map();
   let nextId = 1;
   let stopped = false;
@@ -103,10 +110,11 @@ export function connectChain({ chainSpec, onNotification, onError }) {
 
 // startFinalizedHeadWatch keeps the status line fed: subscribes to finalized heads
 // and calls onHead({ number, seenAtMs }) for each well-formed one. Returns a stop().
-export function startFinalizedHeadWatch({ chainSpec, onHead, onError, now = () => Date.now() }) {
+export function startFinalizedHeadWatch({ chainSpec, onHead, onError, onLog, now = () => Date.now() }) {
   const connection = connectChain({
     chainSpec,
     onError,
+    onLog,
     onNotification: (message) => {
       if (message.method !== 'chain_finalizedHead') return;
       const head = parseFinalizedHeader(message.params && message.params.result);
