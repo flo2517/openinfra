@@ -187,9 +187,12 @@ func tick(ctx context.Context, cfg LoopConfig, self [32]byte, done map[roundKey]
 	if err != nil {
 		return err
 	}
-	providers, err := cfg.Chain.FinalizedProviderAccounts(ctx)
+	providers, skippedKeys, err := cfg.Chain.FinalizedProviderAccountsCounted(ctx)
 	if err != nil {
 		return err
+	}
+	if skippedKeys > 0 {
+		cfg.Logger.Warn("networkvalidator: skipped provider keys that do not decode", "skipped", skippedKeys)
 	}
 
 	assignments := AssignedWork(self, providers, round, activeValidators, cfg.TargetCommitteeSize, roundSeed, done)
