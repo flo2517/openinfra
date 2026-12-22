@@ -108,7 +108,7 @@ func TestRestoreDrillBackupEraseRestore(t *testing.T) {
 	if err := vault.Save(tn.params.SnapshotID, tn.params.DEK); err != nil {
 		t.Fatal(err)
 	}
-	m, err := Create(ctx, rs.put, tn.params, original)
+	m, err := Create(ctx, newTestVault(t), rs.put, tn.params, original)
 	if err != nil {
 		t.Fatalf("backup: %v", err)
 	}
