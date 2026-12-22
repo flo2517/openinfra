@@ -15,6 +15,11 @@ const MaxRuntime = agentv1.Runtime_RUNTIME_VM
 // spec carries its memory in the function block, so its MemoryMB is not checked.
 // The table in sdk/vectors/spec-acceptance.json holds the accepted and refused cases.
 func ValidateSpecLimits(in SpecInputs) error {
+	// The upper bounds on CPU and memory depend on each Agent's settings, so the
+	// client cannot check them; it checks only that they are above zero.
+	if in.Function == nil && !(in.CPUCores > 0) {
+		return fmt.Errorf("tenantclient: cpu_cores must be above 0, got %g", in.CPUCores)
+	}
 	if in.Function == nil && in.MemoryMB < 1 {
 		return fmt.Errorf("tenantclient: memory_mb must be at least 1, got %d", in.MemoryMB)
 	}

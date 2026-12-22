@@ -13,8 +13,14 @@ from .bounds import checked_int
 MAX_RUNTIME = 2
 
 
-def check_spec_limits(memory_mb: int, egress_mbps: int, runtime: int, *, is_function: bool = False) -> None:
+def check_spec_limits(
+    cpu_cores: float, memory_mb: int, egress_mbps: int, runtime: int, *, is_function: bool = False
+) -> None:
+    # The upper bounds on CPU and memory depend on each Agent's settings, so the
+    # client cannot check them; it checks only that they are above zero.
     if not is_function:
+        if not cpu_cores > 0:
+            raise ValueError(f"cpu_cores must be above 0, got {cpu_cores}")
         checked_int("memory_mb", memory_mb, 1, (1 << 63) - 1)
     checked_int("egress_mbps", egress_mbps, 0, (1 << 31) - 1)
     checked_int("runtime", runtime, 0, MAX_RUNTIME)

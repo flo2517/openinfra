@@ -13,12 +13,13 @@ import (
 )
 
 type acceptanceCase struct {
-	Name       string `json:"name"`
-	MemoryMB   string `json:"memory_mb"`
-	EgressMbps int64  `json:"egress_mbps"`
-	Runtime    int32  `json:"runtime"`
-	Expect     string `json:"expect"`
-	Field      string `json:"field"`
+	Name       string  `json:"name"`
+	MemoryMB   string  `json:"memory_mb"`
+	CPUCores   float64 `json:"cpu_cores"`
+	EgressMbps int64   `json:"egress_mbps"`
+	Runtime    int32   `json:"runtime"`
+	Expect     string  `json:"expect"`
+	Field      string  `json:"field"`
 }
 
 // The shared table is read by the Go, TypeScript and Python tests alike.
@@ -39,7 +40,7 @@ func TestSpecAcceptanceTableMatchesTheCheck(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: memory_mb: %v", c.Name, err)
 		}
-		in := SpecInputs{WorkloadID: "w", Image: "i", MemoryMB: mem, EgressMbps: int32(c.EgressMbps), Runtime: agentv1.Runtime(c.Runtime)}
+		in := SpecInputs{WorkloadID: "w", Image: "i", CPUCores: float32(c.CPUCores), MemoryMB: mem, EgressMbps: int32(c.EgressMbps), Runtime: agentv1.Runtime(c.Runtime)}
 		err = ValidateSpecLimits(in)
 		switch c.Expect {
 		case "accept":

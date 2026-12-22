@@ -1,47 +1,53 @@
 {
-  "description": "One table of accepted and refused spec limits, read by the Go, TypeScript and Python tests. expect accept means the check passes; refuse means it fails and the error names the field. Runtime 0 (unspecified, Docker by default) and 1 (container) are accepted, 2 (VM) is accepted, and values above 2 are refused. Memory must be at least 1 MiB for a container spec; a function spec carries its memory elsewhere and is not checked here. memory_mb is a decimal string, so the int64 bound survives JSON.",
+  "description": "One table of accepted and refused spec limits, read by the Go, TypeScript and Python tests. expect accept means the check passes; refuse means it fails and the error names the field. Runtime 0 (unspecified, Docker by default) and 1 (container) are accepted, 2 (VM) is accepted, and values above 2 are refused. Memory and CPU must be above zero for a container spec; the upper bounds depend on each Agent's settings and are not checked by the client; a function spec carries its memory elsewhere and is not checked here. memory_mb is a decimal string, so the int64 bound survives JSON.",
   "cases": [
     {
       "name": "container-minimal",
       "memory_mb": "1",
       "egress_mbps": 0,
       "runtime": 1,
-      "expect": "accept"
+      "expect": "accept",
+      "cpu_cores": 1.0
     },
     {
       "name": "container-typical",
       "memory_mb": "2048",
       "egress_mbps": 100,
       "runtime": 1,
-      "expect": "accept"
+      "expect": "accept",
+      "cpu_cores": 1.0
     },
     {
       "name": "runtime-unspecified-is-docker",
       "memory_mb": "1",
       "egress_mbps": 0,
       "runtime": 0,
-      "expect": "accept"
+      "expect": "accept",
+      "cpu_cores": 1.0
     },
     {
       "name": "vm-runtime-accepted",
       "memory_mb": "1",
       "egress_mbps": 0,
       "runtime": 2,
-      "expect": "accept"
+      "expect": "accept",
+      "cpu_cores": 1.0
     },
     {
       "name": "memory-int64-max",
       "memory_mb": "9223372036854775807",
       "egress_mbps": 0,
       "runtime": 1,
-      "expect": "accept"
+      "expect": "accept",
+      "cpu_cores": 1.0
     },
     {
       "name": "egress-int32-max",
       "memory_mb": "1",
       "egress_mbps": 2147483647,
       "runtime": 1,
-      "expect": "accept"
+      "expect": "accept",
+      "cpu_cores": 1.0
     },
     {
       "name": "memory-zero-refused",
@@ -49,7 +55,8 @@
       "egress_mbps": 0,
       "runtime": 1,
       "expect": "refuse",
-      "field": "memory_mb"
+      "field": "memory_mb",
+      "cpu_cores": 1.0
     },
     {
       "name": "memory-negative-refused",
@@ -57,7 +64,8 @@
       "egress_mbps": 0,
       "runtime": 1,
       "expect": "refuse",
-      "field": "memory_mb"
+      "field": "memory_mb",
+      "cpu_cores": 1.0
     },
     {
       "name": "egress-negative-refused",
@@ -65,7 +73,8 @@
       "egress_mbps": -1,
       "runtime": 1,
       "expect": "refuse",
-      "field": "egress_mbps"
+      "field": "egress_mbps",
+      "cpu_cores": 1.0
     },
     {
       "name": "runtime-3-refused",
@@ -73,7 +82,8 @@
       "egress_mbps": 0,
       "runtime": 3,
       "expect": "refuse",
-      "field": "runtime"
+      "field": "runtime",
+      "cpu_cores": 1.0
     },
     {
       "name": "runtime-negative-refused",
@@ -81,7 +91,26 @@
       "egress_mbps": 0,
       "runtime": -1,
       "expect": "refuse",
-      "field": "runtime"
+      "field": "runtime",
+      "cpu_cores": 1.0
+    },
+    {
+      "name": "cpu-zero-refused",
+      "memory_mb": "1",
+      "egress_mbps": 0,
+      "cpu_cores": 0.0,
+      "runtime": 1,
+      "expect": "refuse",
+      "field": "cpu_cores"
+    },
+    {
+      "name": "cpu-negative-refused",
+      "memory_mb": "1",
+      "egress_mbps": 0,
+      "cpu_cores": -0.5,
+      "runtime": 1,
+      "expect": "refuse",
+      "field": "cpu_cores"
     }
   ]
 }

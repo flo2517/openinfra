@@ -13,7 +13,7 @@ TABLE = json.loads((ROOT / "sdk" / "vectors" / "spec-acceptance.json").read_text
 
 @pytest.mark.parametrize("case", TABLE["cases"], ids=lambda c: c["name"])
 def test_spec_acceptance_table(case):
-    args = (int(case["memory_mb"]), case["egress_mbps"], case["runtime"])
+    args = (case["cpu_cores"], int(case["memory_mb"]), case["egress_mbps"], case["runtime"])
     if case["expect"] == "accept":
         check_spec_limits(*args)
     else:
@@ -22,4 +22,4 @@ def test_spec_acceptance_table(case):
 
 
 def test_function_spec_memory_is_not_checked_here():
-    check_spec_limits(0, 0, 1, is_function=True)
+    check_spec_limits(0.0, 0, 0, 1, is_function=True)
