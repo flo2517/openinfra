@@ -2901,22 +2901,43 @@ fn an_unresponsive_provider_releases_its_capacity_for_the_next_workload() {
 }
 
 #[test]
-#[ignore = "defect candidate for #50: confirm_deployed_by_provider does not check the provider is still schedulable; ignored until the owner decides"]
-fn a_provider_removed_from_the_schedulable_set_cannot_confirm_its_lease() {
+fn a_provider_removed_from_the_schedulable_set_still_honours_its_scheduled_lease() {
+    // ADR-038 §2/§7: the eligibility set only gates NEW decisions. A decision
+    // already finalized is honoured: the confirmation is gated by the lease's
+    // state, not by the provider's current status, so a provider suspended
+    // or removed after the decision can still confirm the deployment it runs.
     reset_fakes();
     new_test_ext().execute_with(|| {
         System::set_block_number(1);
         seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
-        let lease_id = schedule_for_provider_1(&[124u8; 32]);
+        let hash = [124u8; 32];
+        let lease_id = schedule_for_provider_1(&hash);
         // The provider leaves the active set between decision and deployment.
         STATE.with(|s| s.borrow_mut().active.remove(&1));
         assert_ok!(Scheduling::on_eligibility_changed(&1));
-        System::set_block_number(7);
-        assert!(
-            Scheduling::confirm_deployed_by_provider(RuntimeOrigin::signed(1), lease_id).is_err(),
-            "a provider that is no longer schedulable must not confirm a deployment"
+        // A new decision no longer picks it.
+        System::set_block_number(6);
+        assert_noop!(
+            Scheduling::schedule_workload(
+                RuntimeOrigin::signed(43),
+                [125u8; 32],
+                PROFILE_COMPUTE_INTENSIVE,
+                req(100, 10, 1),
+                no_constraints(),
+                10,
+                SPEC_VERSION_V1,
+                BoundedDelivery::default(),
+            ),
+            pallet_scheduling::Error::<Test>::NoEligibleProvider
         );
-        assert_eq!(Scheduling::deploy_confirmation(lease_id), 0);
+        // The scheduled lease is honoured: its provider can confirm and it stays committed.
+        System::set_block_number(7);
+        assert_ok!(Scheduling::confirm_deployed_by_provider(
+            RuntimeOrigin::signed(1),
+            lease_id
+        ));
+        assert_eq!(Scheduling::deploy_confirmation(lease_id), 7);
+        assert_eq!(committed(1), (1000, 100, 10));
     });
 }
 
@@ -3037,5 +3058,94 @@ fn the_pending_bound_refuses_one_account_past_the_cap_and_leaves_others_unaffect
             SPEC_VERSION_V1,
             BoundedDelivery::default(),
         ));
+    });
+}
+
+// --- Issue #230 (ADR-046 §7): a tenant under spam from many funded accounts ---
+// Pallet-level only: block inclusion and priority are runtime and tx-pool
+// properties, covered by the runtime's fee tests. This pins the per-account
+// bound that makes the tenant's request reachable under spam.
+
+#[test]
+fn a_tenant_still_schedules_while_many_funded_accounts_fill_their_own_bounds() {
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        seed_provider(1, (4000, 4096, 4096), (4000, 4096, 4096), b"", false, None);
+        // Fifty spam accounts, each at its own pending bound of 16.
+        for spammer in 2..=51u64 {
+            for i in 0..16u8 {
+                assert_ok!(Scheduling::schedule_workload(
+                    RuntimeOrigin::signed(spammer),
+                    [
+                        spammer as u8,
+                        i,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1
+                    ],
+                    PROFILE_COMPUTE_INTENSIVE,
+                    req(1, 1, 1),
+                    no_constraints(),
+                    100,
+                    SPEC_VERSION_V1,
+                    BoundedDelivery::default(),
+                ));
+            }
+        }
+        // Each spammer is refused past its own bound...
+        assert_noop!(
+            Scheduling::schedule_workload(
+                RuntimeOrigin::signed(2),
+                [0xEE; 32],
+                PROFILE_COMPUTE_INTENSIVE,
+                req(1, 1, 1),
+                no_constraints(),
+                100,
+                SPEC_VERSION_V1,
+                BoundedDelivery::default(),
+            ),
+            pallet_scheduling::Error::<Test>::TooManyPendingLeases
+        );
+        // ...and the tenant's own request is still accepted and placed.
+        assert_ok!(Scheduling::schedule_workload(
+            RuntimeOrigin::signed(52),
+            [0x77; 32],
+            PROFILE_COMPUTE_INTENSIVE,
+            req(1, 1, 1),
+            no_constraints(),
+            100,
+            SPEC_VERSION_V1,
+            BoundedDelivery::default(),
+        ));
+        assert_eq!(last_scheduled(&[0x77; 32]).1, 1);
     });
 }
