@@ -16,7 +16,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # Each push to main gets its own group, so pushes don't queue behind each
+  # other's whole run (Benchmarks alone can take 2 h). PRs and manual runs keep
+  # one group per PR or ref.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.sha) || github.ref }}
   # Cancel superseded runs on PRs only. Runs on main are never cancelled:
   # a cancelled run skips its post-job Rust cache save, so main had no warm
   # cache for PRs to restore, and Blockchain / Substrate's clippy step
@@ -844,6 +847,11 @@ jobs:
     name: Blockchain / Benchmarks
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    # Benchmark runs on main share one job-level group, so they still run one
+    # at a time without holding up the required jobs of the next push.
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'ci-benchmarks-main' || github.run_id }}
+      cancel-in-progress: false
     # Not a required check, and ~24 min on a cold-ish runner, so it no
     # longer runs on every PR touching blockchain/**. It runs on pushes to
     # main (the baseline the weights come from), on manual dispatch, and on
