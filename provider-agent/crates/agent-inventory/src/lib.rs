@@ -4,8 +4,10 @@ use sysinfo::{Disks, System};
 use thiserror::Error;
 
 pub mod gpu;
+pub mod gpu_class;
 pub mod kvm;
 pub use gpu::{gpu_inventory, GpuDevice, GpuInventory, GpuProbe, NvidiaSmiProbe};
+pub use gpu_class::{gpu_class, offered_gpus, MAX_GPUS_PER_OFFER};
 pub use kvm::{virtualization_capable, KvmProbe, KvmProbeError, SystemKvmProbe};
 
 pub struct InventoryManager;

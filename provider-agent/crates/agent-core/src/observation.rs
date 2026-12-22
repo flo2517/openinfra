@@ -139,6 +139,10 @@ impl LeaseBuffer {
         self.bytes
     }
 
+    pub fn byte_cap(&self) -> usize {
+        self.limits.max_bytes
+    }
+
     pub fn is_terminated(&self) -> bool {
         self.terminated
     }

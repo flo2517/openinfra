@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"errors"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -11,11 +10,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
-
-// errNotYetImplemented marks the apply path. The schema and the secret
-// guards land first, so the plan and state shape can be reviewed before any
-// request is signed.
-var errNotYetImplemented = errors.New("openinfra_workload: the apply path is not implemented in this slice (ADR-062 Stage E); plan and schema only")
 
 // WorkloadResource is openinfra_workload: one lease per instance (ADR-062 §7).
 type WorkloadResource struct{}
@@ -95,20 +89,4 @@ func (r *WorkloadResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 			},
 		},
 	}
-}
-
-func (r *WorkloadResource) Create(_ context.Context, _ resource.CreateRequest, resp *resource.CreateResponse) {
-	resp.Diagnostics.AddError("openinfra_workload create", errNotYetImplemented.Error())
-}
-
-func (r *WorkloadResource) Read(_ context.Context, _ resource.ReadRequest, _ *resource.ReadResponse) {
-	// Nothing to refresh until Create can produce a lease.
-}
-
-func (r *WorkloadResource) Update(_ context.Context, _ resource.UpdateRequest, resp *resource.UpdateResponse) {
-	resp.Diagnostics.AddError("openinfra_workload update", errNotYetImplemented.Error())
-}
-
-func (r *WorkloadResource) Delete(_ context.Context, _ resource.DeleteRequest, resp *resource.DeleteResponse) {
-	resp.Diagnostics.AddError("openinfra_workload delete", errNotYetImplemented.Error())
 }

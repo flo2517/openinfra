@@ -328,6 +328,14 @@ DROP TABLE IF EXISTS provider_join_challenges;
 DROP TABLE IF EXISTS providers;
 ```
 
+## 000030_provider_attested_subject.sql
+```sql
+DELETE FROM event_log WHERE subject_type = 'PROVIDER_ATTESTED';
+ALTER TABLE event_log DROP CONSTRAINT IF EXISTS event_log_subject_type_check;
+ALTER TABLE event_log ADD CONSTRAINT event_log_subject_type_check
+    CHECK (subject_type IN ('WORKLOAD_LIFECYCLE', 'LEASE_CORRELATION', 'METERING_EVIDENCE'));
+```
+
 ## schema_migrations
 Not a numbered migration -- `migrations.Apply` creates this ledger table
 itself, outside the embedded `.sql` files. A full rollback (all of the above,

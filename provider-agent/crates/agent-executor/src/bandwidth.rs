@@ -9,6 +9,8 @@
 
 use crate::ExecutorError;
 use std::fs;
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -133,8 +135,29 @@ fn read_counter(sys_root: &Path, iface: &str, stat: &str) -> Result<u64, Executo
     read_u64(&path)
 }
 
+/// More than any decimal u64 and its newline.
+const MAX_COUNTER_BYTES: u64 = 32;
+
+/// Reads one sysfs file: a small regular file, never through a final
+/// symlink.
+fn read_bounded(path: &Path) -> std::io::Result<String> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    let mut contents = String::new();
+    file.take(MAX_COUNTER_BYTES).read_to_string(&mut contents)?;
+    Ok(contents)
+}
+
 fn read_u64(path: &Path) -> Result<u64, ExecutorError> {
-    fs::read_to_string(path)
+    read_bounded(path)
         .map_err(|error| ExecutorError::Engine(format!("read {}: {error}", path.display())))?
         .trim()
         .parse::<u64>()
@@ -187,6 +210,20 @@ mod tests {
             "container egress must come from the host side's rx_bytes"
         );
         assert_eq!(reading.window_started_at, UNIX_EPOCH);
+    }
+
+    #[test]
+    fn counters_are_read_only_from_small_regular_files() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        write(&root.join("value"), "17\n");
+        std::os::unix::fs::symlink(root.join("value"), root.join("link")).expect("link");
+        write(&root.join("long"), &"1".repeat(4096));
+
+        assert_eq!(read_u64(&root.join("value")).expect("value"), 17);
+        assert!(read_u64(&root.join("link")).is_err());
+        assert!(read_u64(&root.join("long")).is_err());
+        assert!(read_u64(Path::new("/dev/zero")).is_err());
     }
 
     #[test]

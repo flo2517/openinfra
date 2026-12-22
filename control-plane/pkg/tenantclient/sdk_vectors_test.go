@@ -57,11 +57,19 @@ type envelopeVector struct {
 	Signature string `json:"signature"`
 }
 
+type specSaltVector struct {
+	Seed       string `json:"seed"`
+	Genesis    string `json:"genesis"`
+	WorkloadID string `json:"workload_id"`
+	Salt       string `json:"salt"`
+}
+
 type sdkVectors struct {
 	Compact           []compactVector           `json:"compact"`
 	RequestCompletion []requestCompletionVector `json:"request_completion"`
 	ScheduleWorkload  []scheduleVector          `json:"schedule_workload"`
 	Envelope          []envelopeVector          `json:"envelope"`
+	SpecSalt          []specSaltVector          `json:"spec_salt"`
 }
 
 func sdkVectorsPath(t *testing.T) string {
@@ -146,6 +154,19 @@ func buildSDKVectors(t *testing.T) sdkVectors {
 		Digest:    hex.EncodeToString(digest[:]),
 		Signature: hex.EncodeToString(wire),
 	}}
+
+	for _, id := range []string{"11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"} {
+		salt, err := DeriveSpecSalt(seed, genesis, id)
+		if err != nil {
+			t.Fatalf("spec salt %s: %v", id, err)
+		}
+		out.SpecSalt = append(out.SpecSalt, specSaltVector{
+			Seed:       hex.EncodeToString(seed),
+			Genesis:    hex.EncodeToString(genesis[:]),
+			WorkloadID: id,
+			Salt:       hex.EncodeToString(salt),
+		})
+	}
 	return out
 }
 

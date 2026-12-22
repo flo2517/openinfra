@@ -34,6 +34,7 @@ var (
 // would hold entries it cannot serve.
 type Record struct {
 	Entry      queueentry.Entry
+	Signature  []byte // the producer's signature over the entry
 	Ciphertext []byte
 }
 
@@ -95,14 +96,14 @@ type Result struct {
 //
 // The ciphertext must hash to e.CiphertextHash. A mismatch is refused before
 // any replica is contacted, so replicas can never split on the bytes.
-func (p *Producer) Append(ctx context.Context, e queueentry.Entry, ciphertext []byte) (Result, error) {
+func (p *Producer) Append(ctx context.Context, e queueentry.Entry, signature, ciphertext []byte) (Result, error) {
 	if err := e.Validate(); err != nil {
 		return Result{}, err
 	}
 	if sha256.Sum256(ciphertext) != e.CiphertextHash {
 		return Result{}, errors.New("ciphertext does not match ciphertext_hash; nothing was sent")
 	}
-	rec := Record{Entry: e, Ciphertext: ciphertext}
+	rec := Record{Entry: e, Signature: signature, Ciphertext: ciphertext}
 	type outcome struct {
 		id  string
 		err error

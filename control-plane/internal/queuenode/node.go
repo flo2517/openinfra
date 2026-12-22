@@ -1,0 +1,451 @@
+// Package queuenode is the loopback queue node of ADR-060 Amendment 2.
+//
+// The Agent is the only tenant-facing listener. It forwards the original
+// signed gRPC request to this node over loopback, and this node runs the same
+// checks again (ADR-060 §3): the caller signature over the exact gRPC frame
+// (ADR-067, package callerauth), freshness, the RPC path the request was signed
+// for, the lease consumer on finalized chain state, and for Append the composite
+// producer signature (ADR-050, package compositesig) against the producer's
+// short id.
+//
+// The wire is protobuf (protocol/proto/openinfra/queue/v1). The node keeps the
+// message bytes it receives and rebuilds the gRPC frame from them (1-byte
+// compression flag, 4-byte big-endian length, message), so the signature is
+// checked over the same bytes the caller signed. A caller that encodes its
+// message non-canonically has the Agent re-encode it, and the node then refuses
+// the signature. That fails closed.
+//
+// The node is off by default. It listens only on a loopback address and holds
+// no Control Plane credential (ADR-060 §8). No endpoint is exposed to tenants
+// from this package: the Agent gate (C5 to C7) is a separate change.
+package queuenode
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net"
+	"strconv"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/encoding"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/openinfra/network/internal/callerauth"
+	"github.com/openinfra/network/internal/compositesig"
+	"github.com/openinfra/network/internal/queueentry"
+	"github.com/openinfra/network/internal/queuestore"
+	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
+)
+
+// The RPC paths. The caller signs the path (ADR-067), so each route accepts
+// exactly the one path it serves.
+const (
+	ServiceName      = "openinfra.queue.v1.QueueService"
+	PathAppend       = "/" + ServiceName + "/Append"
+	PathReceive      = "/" + ServiceName + "/Receive"
+	PathAck          = "/" + ServiceName + "/Ack"
+	PathDeadLetters  = "/" + ServiceName + "/DeadLetters"
+	appendContext    = "openinfra-queue-entry-v1"
+	maxMessageBytes  = 1 << 20
+	frameHeaderBytes = 5
+)
+
+// Caller metadata headers, as the Agent gate forwards them (see authz.rs).
+const (
+	hdrAccount   = "x-openinfra-caller-account"
+	hdrProvider  = "x-openinfra-caller-provider"
+	hdrLeaseID   = "x-openinfra-caller-lease-id"
+	hdrNonce     = "x-openinfra-caller-nonce"
+	hdrExpiresAt = "x-openinfra-caller-expires-at"
+	hdrSignature = "x-openinfra-caller-signature"
+)
+
+// replayPaths are the operations that consume a signed request.
+var replayPaths = map[string]bool{PathReceive: true, PathAck: true}
+
+// LeaseChecker reads the consumer of a lease from finalized chain state. The
+// production implementation is a bounded chain reader with the node's own RPC
+// configuration; tests inject a fake.
+type LeaseChecker interface {
+	Consumer(leaseID uint64) ([32]byte, bool)
+}
+
+// Config configures the node. The zero value is disabled.
+type Config struct {
+	// Enabled must be true for Start to bind anything (E6).
+	Enabled bool
+	// ListenAddr must be a loopback address such as 127.0.0.1:0.
+	ListenAddr string
+	Store      *queuestore.Store
+	Leases     LeaseChecker
+	// Genesis is the chain's genesis hash (no cross-chain replay).
+	Genesis [32]byte
+	// Provider is the receiving Agent's provider account (audience).
+	Provider [32]byte
+	// ReplayDir holds the replay cache for Receive and Ack. It must be set;
+	// the cache survives restarts.
+	ReplayDir string
+	// Now is injected for tests. Nil means time.Now.
+	Now func() time.Time
+}
+
+// Node serves the four queue operations over loopback gRPC.
+type Node struct {
+	cfg      Config
+	replay   *replayCache
+	listener net.Listener
+	server   *grpc.Server
+}
+
+var (
+	ErrDisabled    = errors.New("queuenode: disabled (ADR-060 Amendment 2: off by default)")
+	ErrNotLoopback = errors.New("queuenode: listen address must be loopback")
+	ErrNoStore     = errors.New("queuenode: store and lease checker are required")
+	ErrNoReplayDir = errors.New("queuenode: a replay directory is required")
+)
+
+// rawCodec is the node's codec. Unmarshal into *[]byte keeps the exact message
+// bytes; a proto message is handled normally. The name is "proto" so the
+// default client encoding is accepted.
+type rawCodec struct{}
+
+func (rawCodec) Name() string { return "proto" }
+
+func (rawCodec) Marshal(v any) ([]byte, error) {
+	switch m := v.(type) {
+	case []byte:
+		return m, nil
+	case proto.Message:
+		return proto.Marshal(m)
+	}
+	return nil, fmt.Errorf("queuenode: cannot marshal %T", v)
+}
+
+func (rawCodec) Unmarshal(data []byte, v any) error {
+	switch m := v.(type) {
+	case *[]byte:
+		*m = append([]byte(nil), data...)
+		return nil
+	case proto.Message:
+		return proto.Unmarshal(data, m)
+	}
+	return fmt.Errorf("queuenode: cannot unmarshal into %T", v)
+}
+
+// RawCodec returns the codec clients must use to call the node with raw
+// message bytes. The default proto codec is equivalent for proto messages.
+func RawCodec() encoding.Codec { return rawCodec{} }
+
+// New validates the config and returns a node that is not yet listening.
+func New(cfg Config) (*Node, error) {
+	if !cfg.Enabled {
+		return nil, ErrDisabled
+	}
+	if cfg.Store == nil || cfg.Leases == nil {
+		return nil, ErrNoStore
+	}
+	host, _, err := net.SplitHostPort(cfg.ListenAddr)
+	if err != nil {
+		return nil, fmt.Errorf("queuenode: listen address: %w", err)
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return nil, ErrNotLoopback
+	}
+	if cfg.ReplayDir == "" {
+		return nil, ErrNoReplayDir
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	rc, err := openReplayCache(cfg.ReplayDir, uint64(cfg.Now().Unix()))
+	if err != nil {
+		return nil, fmt.Errorf("queuenode: replay cache: %w", err)
+	}
+	return &Node{cfg: cfg, replay: rc}, nil
+}
+
+// Start binds the loopback listener and serves in the background.
+func (n *Node) Start() error {
+	ln, err := net.Listen("tcp", n.cfg.ListenAddr)
+	if err != nil {
+		return err
+	}
+	srv := grpc.NewServer(grpc.ForceServerCodec(rawCodec{}))
+	srv.RegisterService(n.serviceDesc(), n)
+	n.listener = ln
+	n.server = srv
+	go func() { _ = srv.Serve(ln) }()
+	return nil
+}
+
+// Addr returns the bound address after Start.
+func (n *Node) Addr() string {
+	if n.listener == nil {
+		return ""
+	}
+	return n.listener.Addr().String()
+}
+
+// Close stops the listener and the replay cache.
+func (n *Node) Close() error {
+	if n.server != nil {
+		n.server.Stop()
+	}
+	if n.replay != nil {
+		return n.replay.close()
+	}
+	return nil
+}
+
+func (n *Node) serviceDesc() *grpc.ServiceDesc {
+	return &grpc.ServiceDesc{
+		ServiceName: ServiceName,
+		// The node is not a generated server type: each method reads its raw
+		// message bytes first, so any interface is accepted here.
+		HandlerType: (*any)(nil),
+		Methods: []grpc.MethodDesc{
+			{MethodName: "Append", Handler: n.unary(PathAppend, n.doAppend)},
+			{MethodName: "Receive", Handler: n.unary(PathReceive, n.doReceive)},
+			{MethodName: "Ack", Handler: n.unary(PathAck, n.doAck)},
+			{MethodName: "DeadLetters", Handler: n.unary(PathDeadLetters, n.doDeadLetters)},
+		},
+	}
+}
+
+// unary runs the checks every route shares, then the operation: the RPC path
+// must be this route's (E5), the request must be fresh, the caller signature
+// must verify over the exact frame (E1), and a Receive or Ack must not be a
+// replay. Only then does the operation run.
+func (n *Node) unary(path string, op func(msg []byte, caller callerauth.Request) (proto.Message, error)) grpc.MethodHandler {
+	return func(_ any, ctx context.Context, dec func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
+		var msg []byte
+		if err := dec(&msg); err != nil {
+			return nil, status.Error(codes.InvalidArgument, "malformed message")
+		}
+		if len(msg) > maxMessageBytes {
+			return nil, status.Error(codes.InvalidArgument, "message too large")
+		}
+		req, err := callerFromContext(ctx)
+		if err != nil {
+			return nil, status.Error(codes.PermissionDenied, err.Error())
+		}
+		// The signed method is the route's RPC path.
+		req.Method = path
+		if req.Provider != n.cfg.Provider {
+			return nil, status.Error(codes.PermissionDenied, "request is for a different provider")
+		}
+		if uint64(n.cfg.Now().Unix()) >= req.ExpiresAt {
+			return nil, status.Error(codes.PermissionDenied, "request expired")
+		}
+		frame := frameOf(msg)
+		req.BodyHash = sha256.Sum256(frame)
+		if err := callerauth.Verify(req, n.cfg.Genesis, frame); err != nil {
+			return nil, status.Error(codes.PermissionDenied, err.Error())
+		}
+		if replayPaths[path] {
+			if err := n.replay.take(replayKey(req), req.ExpiresAt, uint64(n.cfg.Now().Unix())); err != nil {
+				return nil, status.Error(codes.PermissionDenied, err.Error())
+			}
+		}
+		return op(msg, req)
+	}
+}
+
+// callerFromContext builds the signed request from the Agent's forwarded
+// headers. Account, provider, nonce and signature are hex; lease id and expiry
+// are decimal. The method and body hash are set by the caller.
+func callerFromContext(ctx context.Context) (callerauth.Request, error) {
+	var req callerauth.Request
+	md, ok := metadata.FromIncomingContext(ctx)
+	if !ok {
+		return req, errors.New("no caller metadata")
+	}
+	get := func(k string) (string, error) {
+		v := md.Get(k)
+		if len(v) != 1 {
+			return "", fmt.Errorf("missing or repeated %s", k)
+		}
+		return v[0], nil
+	}
+	fields := []struct {
+		key string
+		dst []byte
+	}{
+		{hdrAccount, req.Account[:]},
+		{hdrProvider, req.Provider[:]},
+		{hdrNonce, req.Nonce[:]},
+	}
+	for _, f := range fields {
+		s, err := get(f.key)
+		if err != nil {
+			return req, err
+		}
+		b, err := hex.DecodeString(s)
+		if err != nil || len(b) != len(f.dst) {
+			return req, fmt.Errorf("bad %s", f.key)
+		}
+		copy(f.dst, b)
+	}
+	lease, err := get(hdrLeaseID)
+	if err != nil {
+		return req, err
+	}
+	if req.LeaseID, err = strconv.ParseUint(lease, 10, 64); err != nil {
+		return req, fmt.Errorf("bad %s", hdrLeaseID)
+	}
+	exp, err := get(hdrExpiresAt)
+	if err != nil {
+		return req, err
+	}
+	if req.ExpiresAt, err = strconv.ParseUint(exp, 10, 64); err != nil {
+		return req, fmt.Errorf("bad %s", hdrExpiresAt)
+	}
+	sig, err := get(hdrSignature)
+	if err != nil {
+		return req, err
+	}
+	if req.Signature, err = hex.DecodeString(sig); err != nil {
+		return req, fmt.Errorf("bad %s", hdrSignature)
+	}
+	return req, nil
+}
+
+// frameOf rebuilds the gRPC frame the caller signed: an uncompressed flag, the
+// 4-byte big-endian length, then the message.
+func frameOf(msg []byte) []byte {
+	out := make([]byte, frameHeaderBytes+len(msg))
+	out[0] = 0
+	binary.BigEndian.PutUint32(out[1:frameHeaderBytes], uint32(len(msg)))
+	copy(out[frameHeaderBytes:], msg)
+	return out
+}
+
+func (n *Node) doAppend(msg []byte, _ callerauth.Request) (proto.Message, error) {
+	var b queuev1.AppendRequest
+	if err := proto.Unmarshal(msg, &b); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	e, err := entryOf(&b)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	// E3: the full composite key must hash to the producer's short id.
+	if compositesig.ShortID(b.CompositePublicKey) != e.ProducerKey {
+		return nil, status.Error(codes.PermissionDenied, "producer key does not match the composite public key")
+	}
+	core, err := queueentry.CoreBytes(e)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	// E2: a missing or short component fails here.
+	if err := compositesig.Verify(b.CompositePublicKey, appendContext, core, b.ProducerSignature); err != nil {
+		return nil, status.Error(codes.PermissionDenied, err.Error())
+	}
+	if err := n.cfg.Store.Append(e, b.ProducerSignature, b.Ciphertext); err != nil {
+		switch {
+		case errors.Is(err, queuestore.ErrAlreadyStored):
+			return &queuev1.AppendResponse{Result: "already_stored"}, nil
+		case errors.Is(err, queuestore.ErrFork):
+			return nil, status.Error(codes.AlreadyExists, err.Error())
+		case errors.Is(err, queuestore.ErrResourceExhausted):
+			return nil, status.Error(codes.ResourceExhausted, err.Error())
+		default:
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+	}
+	return &queuev1.AppendResponse{Result: "stored"}, nil
+}
+
+func entryOf(b *queuev1.AppendRequest) (queueentry.Entry, error) {
+	var e queueentry.Entry
+	if len(b.ProducerKey) != 32 || len(b.PrevEntryHash) != 32 || len(b.PayloadHash) != 32 || len(b.CiphertextHash) != 32 {
+		return e, errors.New("hash fields must be 32 bytes")
+	}
+	e = queueentry.Entry{
+		QueueID:  b.QueueId,
+		Sequence: b.Sequence,
+		Group:    b.Group,
+		Deadline: b.Deadline,
+	}
+	copy(e.ProducerKey[:], b.ProducerKey)
+	copy(e.PrevEntryHash[:], b.PrevEntryHash)
+	copy(e.PayloadHash[:], b.PayloadHash)
+	copy(e.CiphertextHash[:], b.CiphertextHash)
+	if err := e.Validate(); err != nil {
+		return e, err
+	}
+	// The ciphertext must match its declared hash before the store sees it.
+	if sha256.Sum256(b.Ciphertext) != e.CiphertextHash {
+		return e, errors.New("ciphertext does not match ciphertext_hash")
+	}
+	return e, nil
+}
+
+func (n *Node) doReceive(msg []byte, caller callerauth.Request) (proto.Message, error) {
+	var b queuev1.ReceiveRequest
+	if err := proto.Unmarshal(msg, &b); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if err := n.leaseConsumer(caller); err != nil {
+		return nil, status.Error(codes.PermissionDenied, err.Error())
+	}
+	var pk [32]byte
+	copy(pk[:], b.ProducerKey)
+	st, err := n.cfg.Store.Receive(b.QueueId, pk, caller.Account, b.VisibilityBlocks, b.MaxReceives)
+	if err != nil {
+		return nil, status.Error(codes.NotFound, err.Error())
+	}
+	return &queuev1.ReceiveResponse{
+		Sequence:   st.Entry.Sequence,
+		Ciphertext: st.Ciphertext,
+		Signature:  st.Signature,
+	}, nil
+}
+
+// leaseConsumer enforces E4: the caller must be the lease's consumer on
+// finalized chain state, even when the gate passed.
+func (n *Node) leaseConsumer(req callerauth.Request) error {
+	consumer, ok := n.cfg.Leases.Consumer(req.LeaseID)
+	if !ok || consumer != req.Account {
+		return errors.New("caller is not the consumer of this lease")
+	}
+	return nil
+}
+
+func (n *Node) doAck(msg []byte, caller callerauth.Request) (proto.Message, error) {
+	var b queuev1.AckRequest
+	if err := proto.Unmarshal(msg, &b); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if err := n.leaseConsumer(caller); err != nil {
+		return nil, status.Error(codes.PermissionDenied, err.Error())
+	}
+	var pk [32]byte
+	copy(pk[:], b.ProducerKey)
+	if err := n.cfg.Store.Ack(b.QueueId, pk, caller.Account, b.Sequence); err != nil {
+		return nil, status.Error(codes.NotFound, err.Error())
+	}
+	return &queuev1.AckResponse{Result: "acked"}, nil
+}
+
+func (n *Node) doDeadLetters(msg []byte, caller callerauth.Request) (proto.Message, error) {
+	var b queuev1.DeadLettersRequest
+	if err := proto.Unmarshal(msg, &b); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if err := n.leaseConsumer(caller); err != nil {
+		return nil, status.Error(codes.PermissionDenied, err.Error())
+	}
+	var pk [32]byte
+	copy(pk[:], b.ProducerKey)
+	return &queuev1.DeadLettersResponse{Sequences: n.cfg.Store.DeadLetters(b.QueueId, pk, caller.Account)}, nil
+}
