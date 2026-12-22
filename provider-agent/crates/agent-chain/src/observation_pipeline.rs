@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_core::observation::{GapRecord, Record, Stream};
 use tracing::{info, warn};
@@ -93,11 +93,30 @@ impl Drop for Slot {
     }
 }
 
-/// Dropped records and bytes not yet declared in a batch, shared with the producers.
+/// The longest wait between two retries of a frozen batch.
+pub const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+
+/// The wait after the next refused retry: doubled, between the flush interval and the cap.
+pub fn next_retry_delay(current: Duration, flush_interval: Duration) -> Duration {
+    (current * 2).clamp(flush_interval, MAX_RETRY_DELAY)
+}
+
+/// Dropped records and bytes not yet declared in a batch, shared with the producers, and
+/// the stream's health for the caller to report.
 #[derive(Debug, Default)]
 struct Drops {
     records: AtomicU64,
     bytes: AtomicU64,
+    frozen: AtomicBool,
+    refusals: AtomicU64,
+}
+
+/// A stream's health: whether a batch is frozen waiting for the store, and how many
+/// writes the store has refused in total. The caller exports these as status and metric.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamHealth {
+    pub frozen: bool,
+    pub refusals: u64,
 }
 
 /// The result of [`PipelineSender::offer`].
@@ -138,6 +157,14 @@ impl PipelineSender {
                     .fetch_add(record.payload.len() as u64, Ordering::Relaxed);
                 Offer::Dropped
             }
+        }
+    }
+
+    /// The stream's health: a frozen batch waiting for the store, and refusals so far.
+    pub fn health(&self) -> StreamHealth {
+        StreamHealth {
+            frozen: self.drops.frozen.load(Ordering::SeqCst),
+            refusals: self.drops.refusals.load(Ordering::Relaxed),
         }
     }
 
@@ -223,6 +250,9 @@ struct Pending {
     /// True once a write of this batch was attempted. Its bytes are then fixed: they are
     /// retried as they are, and records arriving meanwhile are counted as dropped.
     frozen: bool,
+    /// The earliest time the frozen batch is retried, and the current wait between retries.
+    next_retry: Option<Instant>,
+    retry_delay: Duration,
 }
 
 impl Pending {
@@ -291,6 +321,8 @@ impl Worker {
         }
 
         if !pending.is_empty() {
+            // Shutdown makes one attempt now, whatever the retry schedule says.
+            pending.next_retry = None;
             self.flush(&mut writer, &mut pending);
         }
         if !pending.is_empty() {
@@ -361,6 +393,9 @@ impl Worker {
     fn flush<S: BatchStore>(&self, writer: &mut BatchWriter<S>, pending: &mut Pending) {
         let Some(first) = pending.first else { return };
         if pending.frozen {
+            if pending.next_retry.is_some_and(|at| Instant::now() < at) {
+                return;
+            }
             match writer.finish_pending() {
                 Ok(true) => {
                     info!(
@@ -368,14 +403,20 @@ impl Worker {
                         last = pending.last,
                         "attempted observation batch written with its own bytes"
                     );
+                    self.drops.frozen.store(false, Ordering::SeqCst);
                     *pending = Pending::default();
                 }
                 Ok(false) => {
                     // Nothing reached disk, so nothing was attempted: it can be sealed.
+                    self.drops.frozen.store(false, Ordering::SeqCst);
                     pending.frozen = false;
                 }
                 Err(error) => {
-                    warn!(%error, first, "attempted observation batch still refused; retrying its own bytes");
+                    self.drops.refusals.fetch_add(1, Ordering::Relaxed);
+                    pending.retry_delay =
+                        next_retry_delay(pending.retry_delay, self.config.flush_interval);
+                    pending.next_retry = Some(Instant::now() + pending.retry_delay);
+                    warn!(%error, first, retry_in = ?pending.retry_delay, "frozen observation batch still refused; the stream stops sealing until the store takes its own bytes");
                 }
             }
             return;
@@ -390,7 +431,11 @@ impl Worker {
             Ok(_) => *pending = Pending::default(),
             Err(error) => {
                 warn!(%error, first, last = pending.last, "observation batch write refused; frozen until it is written");
+                self.drops.refusals.fetch_add(1, Ordering::Relaxed);
+                self.drops.frozen.store(true, Ordering::SeqCst);
                 pending.frozen = true;
+                pending.retry_delay = self.config.flush_interval;
+                pending.next_retry = Some(Instant::now() + pending.retry_delay);
             }
         }
     }
@@ -604,6 +649,55 @@ mod tests {
         assert_eq!(second.gaps[0].dropped_records, 2);
         assert_eq!(second.gaps[0].dropped_bytes, 7);
         assert_no_silent_gap(&f, &store, &names, 5);
+    }
+
+    #[test]
+    fn the_retry_wait_doubles_from_the_flush_interval_and_stops_at_the_cap() {
+        let flush = Duration::from_millis(100);
+        assert_eq!(next_retry_delay(flush, flush), Duration::from_millis(200));
+        let mut wait = flush;
+        for _ in 0..20 {
+            wait = next_retry_delay(wait, flush);
+        }
+        assert_eq!(wait, MAX_RETRY_DELAY);
+        assert_eq!(next_retry_delay(Duration::ZERO, flush), flush);
+    }
+
+    #[test]
+    fn a_refusal_is_visible_as_frozen_until_the_store_takes_the_bytes() {
+        let f = fixture();
+        let store = Arc::new(FlakyStore {
+            inner: MemoryStore::new(),
+            failures: AtomicU32::new(2),
+        });
+        let running = spawn(
+            writer(&f, Arc::clone(&store)),
+            marker(&f),
+            LEASE,
+            Stream::Stdout,
+            config(2),
+        )
+        .unwrap();
+        running.sender.offer(record(0));
+        running.sender.offer(record(1));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while running.sender.health().refusals == 0 && Instant::now() < deadline {
+            thread::sleep(FLUSH);
+        }
+        assert!(running.sender.health().frozen, "a refused batch is visible");
+        while (running.sender.health().frozen || store.inner.names().is_empty())
+            && Instant::now() < deadline
+        {
+            thread::sleep(FLUSH);
+        }
+        assert!(!running.sender.health().frozen);
+        assert_eq!(running.sender.health().refusals, 2);
+        assert_eq!(
+            store.inner.names().len(),
+            1,
+            "one object, from the same bytes"
+        );
+        running.finish();
     }
 
     #[test]
