@@ -463,14 +463,14 @@ mod version_tests {
 
     /// The committed metadata declares the runtime version that the SDKs pin.
     #[test]
-    fn the_committed_metadata_declares_spec_25_and_transaction_15() {
+    fn the_committed_metadata_declares_spec_27_and_transaction_16() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../../sdk/metadata/runtime-metadata.hex"
         );
         let metadata = load(path);
         let out = runtime_version(&metadata);
-        assert!(out.contains("\"spec_version\": 25"), "{out}");
-        assert!(out.contains("\"transaction_version\": 15"), "{out}");
+        assert!(out.contains("\"spec_version\": 27"), "{out}");
+        assert!(out.contains("\"transaction_version\": 16"), "{out}");
     }
 }
