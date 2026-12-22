@@ -201,3 +201,19 @@ func TestProgressAcceptsRetentionThatRemovedTheRememberedRange(t *testing.T) {
 		t.Fatalf("retention removed the remembered range; the option must accept it: %v\n%s", err, alerts)
 	}
 }
+
+// With the option, a later start prints a line on stderr: the tenant sees the move.
+func TestAcceptedLaterStartPrintsALine(t *testing.T) {
+	batches, sk, genesis, signer, lease := agentBatches(t)
+	progress := filepath.Join(t.TempDir(), "provider.pin.progress")
+	if err, _ := readAndCheck(t, progress, batches, sk, genesis, signer, lease); err != nil {
+		t.Fatal(err)
+	}
+	err, alerts := readAndCheckWith(t, progress, batches[1:], sk, genesis, signer, lease, true)
+	if err != nil {
+		t.Fatalf("accepted read: %v", err)
+	}
+	if strings.Contains(alerts, "ALERT:") || !strings.Contains(alerts, "accepted: the stream starts at sequence 3") {
+		t.Fatalf("an accepted move is a line, not an alert:\n%s", alerts)
+	}
+}
