@@ -142,8 +142,11 @@ X25519_OUT="$("${CLIENT[@]}" "printf 'Q' | openssl s_client -connect $NAME:5432 
 echo "$X25519_OUT" | grep -q "Cipher is TLS_" || fail "positive control: an X25519 client did not complete the handshake"
 ok "positive control: X25519 client completes the handshake"
 if echo "$P256_OUT" | grep -q "Cipher is TLS_"; then fail "a P-256-only client completed the handshake"; fi
-docker logs "pgdb-server-$$" 2>&1 | grep -qi "ssl\|handshake\|no shared\|group\|ECDH" \
-  || fail "no TLS refusal line in the server log for the P-256 attempt"
+if ! docker logs "pgdb-server-$$" 2>&1 | grep -qi "could not accept SSL\|SSL error\|no shared\|ECDH\|curve\|group"; then
+  echo "--- server log after the P-256 attempt ---" >&2
+  docker logs "pgdb-server-$$" 2>&1 | tail -15 >&2
+  fail "no TLS refusal line in the server log for the P-256 attempt"
+fi
 ok "P-256-only client refused, with the server's own refusal line in its log"
 
 # One common driver besides psql: psycopg (Python), installed in the client, verify-full with the root certificate.
