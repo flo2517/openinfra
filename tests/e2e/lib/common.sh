@@ -944,7 +944,8 @@ start_chain_mode_agent() {
   genesis_matches_agent "$work_dir/start.log" || return 1
 
   if ! wait_until 15 1 "heartbeat TTL for $provider_id" heartbeat_ttl_positive "$provider_id"; then
-    log "${mode} agent in $work_dir never reported a live heartbeat"
+    log "${mode} agent in $work_dir never reported a live heartbeat; last lines of its log:"
+    tail -n 80 "$work_dir/start.log" >&2 || true
     return 1
   fi
 
