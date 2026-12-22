@@ -163,6 +163,18 @@ pub struct SecurityGroupRule {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkloadRecord {
     pub workload_id: String,
+    /// The verified tenant whose network the workload's container is on
+    /// (ADR-079). `None`: the shared network, where it reaches no other
+    /// workload. Also the lease's consumer account that the snapshot order
+    /// caller checks (ADR-057 Amendment 4, addition rule 6). Optional so a record
+    /// written before this field still loads.
+    #[serde(default)]
+    pub tenant: Option<[u8; 32]>,
+    /// The tenant key the Agent verified against the finalized lease when the spec
+    /// was delivered (ADR-057 Amendment 4, addition rule 5). `None` for a record
+    /// delivered earlier: the snapshot order caller refuses its orders.
+    #[serde(default)]
+    pub tenant_key: Option<Vec<u8>>,
     pub lease_id: String,
     pub image: String,
     pub spec_hash: [u8; 32],
@@ -1070,6 +1082,8 @@ mod tests {
     fn workload_mapping_survives_reopen_and_enforces_conflicts() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let record = WorkloadRecord {
+            tenant: None,
+            tenant_key: None,
             gpu_devices: Vec::new(),
             workload_id: "workload-1".to_string(),
             lease_id: "lease-1".to_string(),
@@ -1115,6 +1129,8 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let state = LocalState::open(directory.path()).expect("open state");
         let record = |workload_id: &str, lease_id: &str| WorkloadRecord {
+            tenant: None,
+            tenant_key: None,
             gpu_devices: Vec::new(),
             workload_id: workload_id.to_string(),
             lease_id: lease_id.to_string(),
@@ -1158,6 +1174,8 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let state = LocalState::open(directory.path()).expect("open state");
         let record = |id: &str, phase: WorkloadPhase| WorkloadRecord {
+            tenant: None,
+            tenant_key: None,
             gpu_devices: Vec::new(),
             workload_id: id.to_string(),
             lease_id: "lease".to_string(),
@@ -1214,6 +1232,8 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let state = LocalState::open(directory.path()).expect("open state");
         let container_record = |id: &str| WorkloadRecord {
+            tenant: None,
+            tenant_key: None,
             gpu_devices: Vec::new(),
             workload_id: id.to_string(),
             lease_id: "lease".to_string(),
@@ -1231,6 +1251,8 @@ mod tests {
             security_groups_applied: false,
         };
         let vm_record = |id: &str| WorkloadRecord {
+            tenant: None,
+            tenant_key: None,
             gpu_devices: Vec::new(),
             workload_id: id.to_string(),
             lease_id: "lease".to_string(),

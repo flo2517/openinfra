@@ -405,6 +405,15 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             }
         }
 
+        // -- ADR-057 Amendment 4, rule 5: the tenant's composite key (field 20),
+        // when the spec carries one, is checked against the finalized lease's
+        // consumer before the deploy. The spec's commitment already binds the
+        // key's bytes. An account whose key is not Ed25519 (sr25519, multisig)
+        // cannot match and is refused with that reason.
+        if !request.tenant_public_key.is_empty() {
+            verify_tenant_key(&request.tenant_public_key, &lease.consumer)?;
+        }
+
         // -- Deploy through the SAME executor the push path uses (its own
         // validations -- limits required, lease_end required, capacity --
         // run unchanged), then queue the confirmation exactly as the push
@@ -429,8 +438,37 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                 queued, "deploy confirmation enqueued (single-flight queue)"
             );
         }
+        // -- The verified key is stored in the record when the executor creates it
+        // (before the first start), so a restart reads the same key. The consumer
+        // account is not written here: the record's `tenant` picks the workload's
+        // network, and a value set after the first start would move the workload
+        // on the next restart. It is set by the tenant-aware deploy, before a start.
         Ok(())
     }
+}
+
+/// ADR-057 Amendment 4, rule 5: the spec's tenant key must be the composite
+/// Ed25519 + ML-DSA-65 key (Composite65), and its Ed25519 half (the first 32
+/// bytes) must equal the lease's consumer account. Returns the key bytes to
+/// store in the record.
+pub fn verify_tenant_key(key: &[u8], consumer: &[u8; 32]) -> Result<Vec<u8>, String> {
+    let set = agent_core::composite::ParamSet::of_public_key(key).map_err(|_| {
+        format!(
+            "tenant_public_key is {} bytes, not a composite public key",
+            key.len()
+        )
+    })?;
+    if set != agent_core::composite::ParamSet::Composite65 {
+        return Err("tenant_public_key is not the Ed25519 + ML-DSA-65 composite key".into());
+    }
+    if key[..32] != consumer[..] {
+        return Err(
+            "the tenant key's Ed25519 half is not the lease consumer account: snapshots need an \
+             Ed25519 tenant account (sr25519 or multisig tenants cannot use them yet)"
+                .into(),
+        );
+    }
+    Ok(key.to_vec())
 }
 
 /// Check 3's on-chain bound for the pull path: the spec's limits against the
@@ -712,6 +750,96 @@ mod tests {
             ),
             dir,
         )
+    }
+
+    /// A successful delivery queues exactly one deploy confirmation; a refused delivery
+    /// queues none. The on-chain confirmation is what marks a pulled deployment as done.
+    #[tokio::test]
+    async fn a_delivery_queues_one_confirmation_and_a_refused_one_queues_none() {
+        use agent_chain::submit::SubmitTiming;
+        let timing = SubmitTiming {
+            finality_wait: std::time::Duration::from_secs(600),
+            poll_interval: std::time::Duration::from_secs(600),
+            max_attempts: 1,
+            retry_backoff: std::time::Duration::from_secs(600),
+        };
+        let identity_dir = tempfile::tempdir().expect("identity dir");
+        let identity: Arc<dyn agent_core::identity::IdentityManager> = Arc::new(
+            agent_core::identity::Ed25519IdentityManager::generate(
+                identity_dir.path().join("identity.key"),
+            )
+            .expect("identity"),
+        );
+        let submitter_for = |identity: Arc<dyn agent_core::identity::IdentityManager>| {
+            Arc::new(ConfirmationSubmitter::with_timing(
+                Arc::new(ConfirmationChain { confirmation: 0 }),
+                identity,
+                [0u8; 32],
+                timing.clone(),
+            ))
+        };
+
+        // A valid delivery: one confirmation is queued.
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let submitter = submitter_for(identity.clone());
+        let (state, _dir) = local_state();
+        let handler = SpecDeliveryHandler::new(
+            Arc::clone(&executor) as Arc<dyn Executor>,
+            Some(Arc::clone(&submitter)),
+            Arc::new(ConfirmationChain { confirmation: 0 }),
+            state,
+        );
+        let handler_ref: &dyn VerifiedSpecHandler = &handler;
+        handler_ref
+            .on_verified_spec(verified(spec_bytes("tenant-wl-confirm-1", 1.0, 256)))
+            .await
+            .expect("the valid delivery succeeds");
+        assert_eq!(executor.deploys.lock().unwrap().len(), 1);
+        assert_eq!(
+            submitter.pending(),
+            1,
+            "a successful delivery queues one confirmation"
+        );
+
+        // A refused delivery (a tenant key that is not this lease's consumer): nothing is queued.
+        let refused_executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let refused_submitter = submitter_for(identity.clone());
+        let (refused_state, _refused_dir) = local_state();
+        let refused_handler = SpecDeliveryHandler::new(
+            Arc::clone(&refused_executor) as Arc<dyn Executor>,
+            Some(Arc::clone(&refused_submitter)),
+            Arc::new(ConfirmationChain { confirmation: 0 }),
+            refused_state,
+        );
+        let key = agent_core::composite::CompositeKeyPair::generate(
+            agent_core::composite::ParamSet::Composite65,
+        )
+        .expect("key")
+        .public_key();
+        let mut payload = DeployRequest {
+            workload_id: "tenant-wl-confirm-2".to_string(),
+            image: "docker.io/library/nginx:latest".to_string(),
+            tenant_public_key: key,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let mut spec = vec![0x5a; SPEC_SALT_LEN];
+        spec.append(&mut payload);
+        let refused_handler_ref: &dyn VerifiedSpecHandler = &refused_handler;
+        refused_handler_ref
+            .on_verified_spec(verified(spec))
+            .await
+            .expect_err("a key that is not the consumer's is refused");
+        assert!(refused_executor.deploys.lock().unwrap().is_empty());
+        assert_eq!(
+            refused_submitter.pending(),
+            0,
+            "a refused delivery queues no confirmation"
+        );
     }
 
     #[tokio::test]
@@ -1205,5 +1333,33 @@ mod tests {
         // head >= end (a term that ran): "now", never a past time.
         let ts = estimates_lease_end(1_000_000, 300, 200);
         assert_eq!(ts.seconds, 1_000_000 / 1000);
+    }
+}
+
+#[cfg(test)]
+mod tenant_key_tests {
+    use super::verify_tenant_key;
+    use agent_core::composite::{CompositeKeyPair, ParamSet};
+
+    #[test]
+    fn a_composite_key_whose_ed25519_half_is_the_consumer_is_accepted() {
+        let pair = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let key = pair.public_key();
+        let consumer: [u8; 32] = key[..32].try_into().unwrap();
+        assert_eq!(verify_tenant_key(&key, &consumer).unwrap(), key);
+    }
+
+    #[test]
+    fn a_key_for_another_account_is_refused() {
+        let pair = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let other = [9u8; 32];
+        let err = verify_tenant_key(&pair.public_key(), &other).unwrap_err();
+        assert!(err.contains("not the lease consumer account"), "{err}");
+    }
+
+    #[test]
+    fn a_key_of_the_wrong_length_is_refused() {
+        let err = verify_tenant_key(&[1u8; 40], &[0u8; 32]).unwrap_err();
+        assert!(err.contains("not a composite public key"), "{err}");
     }
 }

@@ -253,8 +253,29 @@ func TestHoldQueuedUndoesTheAttemptIncrement(t *testing.T) {
 	if stored.Status != settlementStatusQueued {
 		t.Fatalf("held row status = %s, want queued", stored.Status)
 	}
-	if stored.Attempts != 0 {
-		t.Fatalf("held row attempts = %d, want 0 (a hold must not consume the attempt budget)", stored.Attempts)
+	if stored.Attempts != 1 {
+		t.Fatalf("held row attempts = %d, want 1 (the hold undoes this claim's increment and keeps the earlier attempt)", stored.Attempts)
+	}
+}
+
+func TestHoldQueuedKeepsTheCountAndTheBackoffFloor(t *testing.T) {
+	ctx, f := newSettlementFixture(t)
+	settlementID := f.seedSettlement(t, 43, 1, settlementKindStream, settlementStatusSubmitting, 3, 0)
+
+	store := &settlementStore{pool: f.pool}
+	if err := store.holdQueued(ctx, settlementID, "disputed"); err != nil {
+		t.Fatalf("holdQueued: %v", err)
+	}
+	stored := f.settlement(t, settlementID)
+	if stored.Attempts != 2 {
+		t.Fatalf("held row attempts = %d, want 2 (never reset to zero)", stored.Attempts)
+	}
+	claimed, err := store.claimQueued(ctx, 10, time.Hour)
+	if err != nil {
+		t.Fatalf("claimQueued: %v", err)
+	}
+	if len(claimed) != 0 {
+		t.Fatalf("a held row was re-claimed inside the backoff floor (%d claimed)", len(claimed))
 	}
 }
 
