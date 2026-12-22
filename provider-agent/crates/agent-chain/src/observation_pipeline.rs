@@ -55,8 +55,6 @@ pub const MAX_RECORD_BYTES: usize = 64 * 1024;
 /// Pipelines one Agent process may run at once (OW4).
 pub const MAX_PIPELINES: usize = 64;
 
-static RUNNING_PIPELINES: AtomicUsize = AtomicUsize::new(0);
-
 /// Refusals from [`spawn`].
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum PipelineError {
@@ -64,32 +62,53 @@ pub enum PipelineError {
     TooMany,
 }
 
-/// One running pipeline's place in the process-wide count. Released when its worker ends.
-struct Slot;
+/// The running pipelines of one Agent process, counted against a limit. The caller makes
+/// one, usually with [`MAX_PIPELINES`], and passes it to every [`spawn`].
+#[derive(Debug, Clone)]
+pub struct PipelineSlots {
+    running: Arc<AtomicUsize>,
+    max: usize,
+}
 
-impl Slot {
-    fn take() -> Option<Slot> {
-        let mut current = RUNNING_PIPELINES.load(Ordering::SeqCst);
+impl PipelineSlots {
+    pub fn new(max: usize) -> Self {
+        Self {
+            running: Arc::new(AtomicUsize::new(0)),
+            max,
+        }
+    }
+
+    fn take(&self) -> Option<Slot> {
+        let mut current = self.running.load(Ordering::SeqCst);
         loop {
-            if current >= MAX_PIPELINES {
+            if current >= self.max {
                 return None;
             }
-            match RUNNING_PIPELINES.compare_exchange(
+            match self.running.compare_exchange(
                 current,
                 current + 1,
                 Ordering::SeqCst,
                 Ordering::SeqCst,
             ) {
-                Ok(_) => return Some(Slot),
+                Ok(_) => {
+                    return Some(Slot {
+                        running: Arc::clone(&self.running),
+                    })
+                }
                 Err(seen) => current = seen,
             }
         }
     }
 }
 
+/// One running pipeline's place in its [`PipelineSlots`]. Released when its worker ends.
+struct Slot {
+    running: Arc<AtomicUsize>,
+}
+
 impl Drop for Slot {
     fn drop(&mut self) {
-        RUNNING_PIPELINES.fetch_sub(1, Ordering::SeqCst);
+        self.running.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -204,18 +223,19 @@ impl<S: BatchStore> Running<S> {
 }
 
 /// Starts one stream's pipeline: the bounded queue and its worker thread. Refused when
-/// [`MAX_PIPELINES`] are already running.
+/// the `slots` are all taken.
 pub fn spawn<S>(
     writer: BatchWriter<S>,
     marker: PathBuf,
     lease_id: u64,
     stream: Stream,
     config: PipelineConfig,
+    slots: &PipelineSlots,
 ) -> Result<Running<S>, PipelineError>
 where
     S: BatchStore + Send + 'static,
 {
-    let slot = Slot::take().ok_or(PipelineError::TooMany)?;
+    let slot = slots.take().ok_or(PipelineError::TooMany)?;
     let (tx, rx) = mpsc::sync_channel(config.queue_capacity.max(1));
     let drops = Arc::new(Drops::default());
     let offered = Arc::new(AtomicU64::new(0));
@@ -620,6 +640,7 @@ mod tests {
             LEASE,
             Stream::Stdout,
             config(2),
+            &slots(),
         )
         .unwrap();
         // Records 3 and 4 were dropped by the queue: the producer counted them.
@@ -684,6 +705,7 @@ mod tests {
             LEASE,
             Stream::Stdout,
             config(2),
+            &slots(),
         )
         .unwrap();
         running.sender.offer(record(0));
@@ -732,6 +754,7 @@ mod tests {
             LEASE,
             Stream::Stdout,
             config(2),
+            &slots(),
         )
         .unwrap();
         running.sender.offer(record(0));
@@ -756,6 +779,45 @@ mod tests {
         running.finish();
     }
 
+    fn slots() -> PipelineSlots {
+        PipelineSlots::new(MAX_PIPELINES)
+    }
+
+    #[test]
+    fn a_pipeline_over_the_count_is_refused_and_a_finished_one_frees_its_place() {
+        let f = fixture();
+        let slots = PipelineSlots::new(1);
+        let first = spawn(
+            writer(&f, MemoryStore::new()),
+            marker(&f),
+            LEASE,
+            Stream::Stdout,
+            config(2),
+            &slots,
+        )
+        .unwrap();
+        let refused = spawn(
+            writer(&f, MemoryStore::new()),
+            marker(&f),
+            LEASE,
+            Stream::Stdout,
+            config(2),
+            &slots,
+        );
+        assert_eq!(refused.err(), Some(PipelineError::TooMany));
+        first.finish();
+        let again = spawn(
+            writer(&f, MemoryStore::new()),
+            marker(&f),
+            LEASE,
+            Stream::Stdout,
+            config(2),
+            &slots,
+        );
+        assert!(again.is_ok(), "the finished pipeline freed its place");
+        again.unwrap().finish();
+    }
+
     #[test]
     fn a_record_over_the_size_cap_is_dropped_and_counted_not_queued() {
         let f = fixture();
@@ -765,6 +827,7 @@ mod tests {
             LEASE,
             Stream::Stdout,
             config(2),
+            &slots(),
         )
         .unwrap();
         let mut big = record(0);
@@ -793,6 +856,7 @@ mod tests {
             LEASE,
             Stream::Stdout,
             config(2),
+            &slots(),
         )
         .unwrap();
         for sequence in [0, 1] {
@@ -830,6 +894,7 @@ mod tests {
             LEASE,
             Stream::Stdout,
             config(8),
+            &slots(),
         )
         .unwrap();
         for sequence in [0, 1] {
@@ -844,6 +909,7 @@ mod tests {
             LEASE,
             Stream::Stdout,
             config(8),
+            &slots(),
         )
         .unwrap();
         for sequence in [0, 1, 2] {
@@ -873,6 +939,7 @@ mod tests {
             LEASE,
             Stream::Stdout,
             config(2),
+            &slots(),
         )
         .unwrap();
         for sequence in 0..=4 {
@@ -894,6 +961,7 @@ mod tests {
             LEASE,
             Stream::Stdout,
             config(2),
+            &slots(),
         )
         .unwrap();
         running.sender.offer(record(5));

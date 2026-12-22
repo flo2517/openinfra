@@ -1037,3 +1037,47 @@ async fn a_put_is_accepted_when_two_of_three_nodes_hold_it_and_refused_below_tha
         }
     ));
 }
+
+#[tokio::test]
+async fn a_node_that_accepts_and_never_answers_is_refused_within_the_timeout() {
+    use agent_storage::client::{
+        put_replicated_within, ClientError, ClientIdentity as Identity, NodeTarget,
+    };
+
+    // A listener that takes every connection and says nothing on it.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let silent = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+
+    let tenant = Tenant::new();
+    let (certificate, key) = identity(&tenant.key);
+    let who = Identity { certificate, key };
+    let target = NodeTarget {
+        address,
+        public_key: [7; 32],
+    };
+    let (bytes, _, _) = blob(LEAF_BYTES + 1, 5);
+
+    let started = std::time::Instant::now();
+    let error = put_replicated_within(&[target], &who, &bytes, Duration::from_millis(300))
+        .await
+        .unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the call ends at its timeout, not when the node would answer"
+    );
+    assert!(matches!(
+        error,
+        ClientError::TooFewAccepted {
+            accepted: 0,
+            total: 1,
+            required: 2
+        }
+    ));
+    silent.abort();
+}

@@ -73,6 +73,16 @@ pub async fn put_replicated(
     identity: &ClientIdentity,
     bytes: &[u8],
 ) -> Result<PutReport, ClientError> {
+    put_replicated_within(targets, identity, bytes, STORE_CALL_TIMEOUT).await
+}
+
+/// [`put_replicated`] with the longest a single node call may take given explicitly.
+pub async fn put_replicated_within(
+    targets: &[NodeTarget],
+    identity: &ClientIdentity,
+    bytes: &[u8],
+    call_timeout: Duration,
+) -> Result<PutReport, ClientError> {
     if bytes.is_empty() {
         return Err(ClientError::Empty);
     }
@@ -82,7 +92,7 @@ pub async fn put_replicated(
     let mut accepted = Vec::new();
     let mut refused = Vec::new();
     for target in targets {
-        match put_one(target, identity, bytes, blob_id).await {
+        match put_one(target, identity, bytes, blob_id, call_timeout).await {
             Ok(()) => accepted.push(target.address.clone()),
             Err(reason) => refused.push((target.address.clone(), reason)),
         }
@@ -91,7 +101,7 @@ pub async fn put_replicated(
     if accepted.len() < WRITE_QUORUM {
         // Remove the copies that were written, as far as the nodes allow.
         for target in targets.iter().filter(|t| accepted.contains(&t.address)) {
-            let _ = delete_one(target, identity, blob_id).await;
+            let _ = delete_one(target, identity, blob_id, call_timeout).await;
         }
         return Err(ClientError::TooFewAccepted {
             accepted: accepted.len(),
@@ -111,8 +121,11 @@ async fn put_one(
     identity: &ClientIdentity,
     bytes: &[u8],
     blob_id: Hash,
+    call_timeout: Duration,
 ) -> Result<(), String> {
-    let mut client = connect(target, identity).await.map_err(|e| e.to_string())?;
+    let mut client = connect(target, identity, call_timeout)
+        .await
+        .map_err(|e| e.to_string())?;
     let mut messages = vec![PutBlobRequest {
         part: Some(put_blob_request::Part::Header(PutBlobHeader {
             blob_id: blob_id.to_vec(),
@@ -122,24 +135,24 @@ async fn put_one(
     messages.extend(bytes.chunks(LEAF_BYTES).map(|leaf| PutBlobRequest {
         part: Some(put_blob_request::Part::Data(leaf.to_vec())),
     }));
-    tokio::time::timeout(
-        STORE_CALL_TIMEOUT,
-        client.put_blob(tokio_stream::iter(messages)),
-    )
-    .await
-    .map_err(|_| "the node did not answer in time".to_string())?
-    .map(|_| ())
-    .map_err(|status| status.message().to_string())
+    tokio::time::timeout(call_timeout, client.put_blob(tokio_stream::iter(messages)))
+        .await
+        .map_err(|_| "the node did not answer in time".to_string())?
+        .map(|_| ())
+        .map_err(|status| status.message().to_string())
 }
 
 async fn delete_one(
     target: &NodeTarget,
     identity: &ClientIdentity,
     blob_id: Hash,
+    call_timeout: Duration,
 ) -> Result<(), String> {
-    let mut client = connect(target, identity).await.map_err(|e| e.to_string())?;
+    let mut client = connect(target, identity, call_timeout)
+        .await
+        .map_err(|e| e.to_string())?;
     tokio::time::timeout(
-        STORE_CALL_TIMEOUT,
+        call_timeout,
         client.delete_blob(DeleteBlobRequest {
             blob_id: blob_id.to_vec(),
         }),
@@ -258,10 +271,11 @@ fn tls_client(
 async fn connect(
     target: &NodeTarget,
     identity: &ClientIdentity,
+    call_timeout: Duration,
 ) -> Result<StorageNodeServiceClient<Channel>, Box<dyn std::error::Error + Send + Sync>> {
     let config = tls_client(target, identity)?;
     let channel = tokio::time::timeout(
-        STORE_CALL_TIMEOUT,
+        call_timeout,
         Endpoint::from_shared(format!("http://{}", target.address))?
             .connect_with_connector(Connector { config }),
     )
