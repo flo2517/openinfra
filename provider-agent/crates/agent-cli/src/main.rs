@@ -1,3 +1,4 @@
+mod authz;
 mod channel_binding;
 mod float;
 mod mtls;
@@ -424,6 +425,14 @@ async fn handle_start(dev: bool) -> Result<()> {
     // bond and never a config that only fails later at bond time.
     let bond_amount = agent_chain::bond::resolve_bond_amount(config.chain.bond_amount)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
+    // ADR-027 Amendment 1: who may command this Agent is resolved before
+    // anything starts, so a missing or malformed key is a start-up refusal.
+    // The --dev listener is loopback plaintext and identifies no caller.
+    let portals = if dev {
+        agent_core::PortalKeys::default()
+    } else {
+        authz::startup_portal_keys(&config)?
+    };
     // Issue #228 Phase A (ADR-044 §8, design §7.2/§7.3): build the chain
     // verifier from config at startup. `chain_mode = off` (the default)
     // builds nothing and changes nothing -- today's behaviour exactly
@@ -891,21 +900,24 @@ async fn handle_start(dev: bool) -> Result<()> {
     // agent_api::MAX_BANDWIDTH_PROBE_BYTES (8 MiB) plus a fixed margin for
     // protobuf/gRPC framing overhead beyond the raw payload bytes.
     const BANDWIDTH_MESSAGE_SIZE_LIMIT: usize = agent_api::MAX_BANDWIDTH_PROBE_BYTES + 64 * 1024;
-    let router = tonic::transport::Server::builder().add_service(
-        ProviderAgentServiceServer::new(server)
-            .max_decoding_message_size(BANDWIDTH_MESSAGE_SIZE_LIMIT)
-            .max_encoding_message_size(BANDWIDTH_MESSAGE_SIZE_LIMIT),
-    );
+    let service = ProviderAgentServiceServer::new(server)
+        .max_decoding_message_size(BANDWIDTH_MESSAGE_SIZE_LIMIT)
+        .max_encoding_message_size(BANDWIDTH_MESSAGE_SIZE_LIMIT);
     if dev {
         if !addr.ip().is_loopback() {
             anyhow::bail!("plaintext development Agent requires a loopback listen address")
         }
         info!(%addr, "gRPC server listening in loopback plaintext development mode");
-        router.serve(addr).await?;
+        tonic::transport::Server::builder()
+            .add_service(service)
+            .serve(addr)
+            .await?;
     } else {
         let certificate = fs::read(env::var("AGENT_TLS_CERT_FILE")?)?;
         let private_key = fs::read(env::var("AGENT_TLS_KEY_FILE")?)?;
-        let client_ca = fs::read(env::var("AGENT_TLS_CLIENT_CA_FILE")?)?;
+        if env::var_os("AGENT_TLS_CLIENT_CA_FILE").is_some() {
+            info!("AGENT_TLS_CLIENT_CA_FILE is no longer used: callers are identified by key");
+        }
         // ADR-013 §3: tonic's ServerTlsConfig has no hook for a custom
         // rustls ClientCertVerifier, so this builds the rustls::ServerConfig
         // by hand (mtls::build_server_config) and drives the listener
@@ -916,12 +928,19 @@ async fn handle_start(dev: bool) -> Result<()> {
             addr,
             &certificate,
             &private_key,
-            &client_ca,
-            validator_allowlist,
+            portals.clone(),
+            validator_allowlist.clone(),
         )
         .await?;
-        info!(%addr, "gRPC server listening with mandatory mTLS (Control Plane CA or allowlisted Network Validator key)");
-        router.serve_with_incoming(incoming).await?;
+        info!(%addr, portal_keys = portals.len(), "gRPC server listening with mandatory mTLS (pinned Portal keys and active Network Validator keys)");
+        tonic::transport::Server::builder()
+            .add_service(authz::Authorized::new(
+                service,
+                portals,
+                validator_allowlist,
+            ))
+            .serve_with_incoming(incoming)
+            .await?;
     }
     Ok(())
 }
@@ -1867,6 +1886,9 @@ fn load_config() -> Result<AgentConfig> {
         .validate()
         .map_err(|reason| anyhow::anyhow!("invalid config.yaml: {reason}"))?;
     apply_executor_env_overrides(&mut config)?;
+    if let Some(path) = parse_env::<std::path::PathBuf>("OPENINFRA_AGENT_PORTAL_KEYS_FILE")? {
+        config.control_plane.portal_keys_file = Some(path);
+    }
     Ok(config)
 }
 

@@ -15,6 +15,7 @@ from .envelope import public_key_from_seed
 from .extrinsic import EraAnchor, RuntimeVersion, blake2b256, build_signed_extrinsic, sign_payload, signing_payload
 from .rpc import RpcError
 from .runtime_version import SPEC_VERSION, TRANSACTION_VERSION
+from .ss58 import ss58_encode
 
 POOL_ALREADY_IMPORTED = 1013
 
@@ -47,7 +48,8 @@ def submit_call(rpc: RpcCall, seed: bytes, call: bytes, expected_genesis: bytes)
     """Signs and submits the call; returns the extrinsic hash as 0x-hex."""
     version = preflight(rpc, expected_genesis)
     account = public_key_from_seed(seed)
-    nonce = int(rpc("system_accountNextIndex", ["0x" + account.hex()]))
+    # The pool's next index, for the account in SS58 form (a node refuses hex here).
+    nonce = int(rpc("system_accountNextIndex", [ss58_encode(account)]))
     anchor = finalized_anchor(rpc)
     payload = signing_payload(call, nonce, version, expected_genesis, anchor)
     signature = sign_payload(seed, payload)

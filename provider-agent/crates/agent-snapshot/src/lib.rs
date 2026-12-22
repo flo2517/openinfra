@@ -11,8 +11,10 @@
 //! Linux only. Extended attributes are refused in v1 (Amendment 1 §A).
 
 pub mod archive;
+pub mod docker;
 pub mod hash;
 pub mod ledger;
 pub mod order;
+pub mod pause;
 pub mod run;
 pub mod seal;

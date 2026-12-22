@@ -39,3 +39,17 @@ ADR-058 §5 needs one rule that stops two copies of the same database from accep
 - Pallet placement: accepted as a dedicated `pallet-epoch` (recommended option).
 - ADR-044 scope change: Amendment 3 (accepted 2026-12-21, see ADR-044).
 - Mesh gate (ADR-065): accepted by the owner, merging via PR #502.
+
+## Amendment 1: deposit on each epoch record
+
+Status: Accepted by the repository owner, 2026-12-22 (answer to the decision card on the deposit, "ok pour tout"). Refs #350, #58.
+
+1. **Deposit.** Each epoch record for a database or a volume holds a deposit of 10 base units, taken from the tenant's account when the record is created.
+2. **Return.** The deposit is returned in full when the resource is removed through its clean removal path.
+3. **No slashing.** The deposit is never slashed. Nothing in the protocol takes it from the tenant for a failure, a late epoch or a misbehaving member.
+4. **Locked, not lost.** The deposit stays locked while the record exists. It stays locked if the database is never removed, and it stays locked if the tenant loses the key that signs the removal. Recovery of a lost key is not part of Stage 1.
+5. **Runtime.** This amendment changes no runtime order. The epoch pallet keeps its place at the end of the runtime order, behind the storage and queue work, and its code still waits for its own gate and its queue turn.
+
+### Tenant-facing statement
+
+Creating a database or a volume locks a deposit of 10 base units. Removing the resource through the Agent returns the whole deposit. If the database is never removed, or the key that signs its removal is lost, the deposit stays locked on chain, and no one can recover it on the tenant's behalf.

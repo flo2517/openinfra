@@ -16,7 +16,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -39,27 +39,6 @@ jobs:
             control-plane/go.sum
             protocol/generated/go/go.sum
 
-      - name: Prepare environment file
-        run: |
-          local_uid="$(id -u)"
-          local_gid="$(id -g)"
-          echo "LOCAL_UID=$local_uid" >> "$GITHUB_ENV"
-          echo "LOCAL_GID=$local_gid" >> "$GITHUB_ENV"
-          # Match the runner UID/GID so services can read 0600 bridge keys.
-          sed \
-            -e "s/^LOCAL_UID=.*/LOCAL_UID=$local_uid/" \
-            -e "s/^LOCAL_GID=.*/LOCAL_GID=$local_gid/" \
-            .env.example > .env
-
-      # Image builds compile the Substrate node, the Control Plane and the Agent
-      # from source (the slow part of this job). A docker-container builder is
-      # needed to export a BuildKit local cache; the runner's default driver
-      # cannot. Built-in buildx only, so no third-party action (#338).
-      - name: Set up a BuildKit builder with a local cache exporter
-        run: |
-          docker buildx create --name ci --driver docker-container --use
-          docker buildx inspect --bootstrap
-
       - name: Restore the BuildKit build cache
         id: buildx-cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -70,16 +49,9 @@ jobs:
             buildx-cache-
 
       - name: Bring up the dev stack
-        env:
-          BUILDX_CACHE_DIR: ${{ runner.temp }}/buildx-cache
-          # Compose 5 builds through bake by default, and bake refuses the
-          # local cache directory without an fs entitlement (run 50854086793:
-          # "additional privileges requested"). Classic `docker buildx build`
-          # takes the same cache flags without that entitlement.
-          COMPOSE_BAKE: "false"
-        run: |
-          mkdir -p "$BUILDX_CACHE_DIR"
-          make dev-up COMPOSE_EXTRA="-f deployments/docker-compose.ci-cache.yml"
+        uses: ./.github/actions/dev-stack
+        with:
+          buildx-cache-dir: ${{ runner.temp }}/buildx-cache
 
       - name: Run suite 90 (K1-K9, row by row)
         run: |
@@ -87,13 +59,25 @@ jobs:
           E2E_REPORT_DIR="$RUNNER_TEMP/kill-cp-reports" tests/e2e/run.sh 90-kill-control-plane
 
       - name: Copy the report into the workspace
+        id: collect
         if: always()
         run: |
+          set -euo pipefail
           mkdir -p tests/e2e/reports
-          cp "$RUNNER_TEMP"/kill-cp-reports/*.md tests/e2e/reports/ 2>/dev/null || true
+          # The repository is public, so the artifact is too: only these
+          # extensions are copied, then the contents are scanned for credential
+          # material before anything is uploaded.
+          if [[ -d "$RUNNER_TEMP/kill-cp-reports" ]]; then
+            find "$RUNNER_TEMP/kill-cp-reports" -type f \( -name '*.md' -o -name '*.log' -o -name '*.err' -o -name '*.out' -o -name '*.json' \) \
+              ! -iname '*key*' ! -iname '*token*' ! -iname '*secret*' ! -iname '*config*' ! -iname '*.env*' ! -iname '*wallet*' \
+              -exec cp {} tests/e2e/reports/ \;
+          fi
+          bash tests/e2e/tools/scan_artifact.sh tests/e2e/reports
 
+      # always() keeps the upload after a failed suite, but only a folder the scan
+      # passed is published.
       - name: Upload the K1-K9 report
-        if: always()
+        if: always() && steps.collect.outcome == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: kill-control-plane-report-${{ github.run_id }}

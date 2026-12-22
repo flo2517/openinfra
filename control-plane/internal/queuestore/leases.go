@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+
+	"github.com/openinfra/network/internal/queueentry"
 )
 
 // ADR-071 §3: a consumer receives a message under a lease that expires at a
@@ -253,8 +255,35 @@ func (s *Store) Receive(queueID []byte, producer, consumer [32]byte, visibilityB
 	return Stored{}, ErrNotFound
 }
 
-// Ack records that a consumer has processed a sequence. It is final.
-func (s *Store) Ack(queueID []byte, producer, consumer [32]byte, sequence uint64) error {
+// Peek returns the oldest message this consumer has neither acked nor
+// dead-lettered. It takes no lease and counts no receive, so a read that
+// delivers nothing leaves no trace (Amendment 5, QA1). The lease is taken at
+// the ack, by Receive.
+func (s *Store) Peek(queueID []byte, producer, consumer [32]byte) (Stored, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	qh, key := chainKey(queueID, producer)
+	c := s.chains[key]
+	if c == nil || c.tipSeq == 0 {
+		return Stored{}, ErrNotFound
+	}
+	for seq := c.firstSeq; seq <= c.tipSeq; seq++ {
+		st := s.leases[leaseKey{queue: qh, producer: producer, consumer: consumer, seq: seq}]
+		if st != nil && (st.acked || st.dead) {
+			continue
+		}
+		return s.readLoc(c.locs[seq-c.firstSeq])
+	}
+	return Stored{}, ErrNotFound
+}
+
+// DeadLetterAck moves one sequence to this consumer's dead letters (ADR-060
+// Amendment 5). No lease is needed (QA3b): entryHash must be the hash of the
+// entry the store holds, and a forged or wrong hash is refused. A
+// sequence this consumer already acknowledged is refused, so a replayed
+// dead-letter cannot undo an ack. Repeating a dead-letter is idempotent. The
+// node counts no deliveries: the consumer's own record decides when to send it.
+func (s *Store) DeadLetterAck(queueID []byte, producer, consumer [32]byte, sequence uint64, entryHash [32]byte) error {
 	if s.cfg.BlockHeight == nil {
 		return ErrNoBlockSource
 	}
@@ -266,9 +295,45 @@ func (s *Store) Ack(queueID []byte, producer, consumer [32]byte, sequence uint64
 		return ErrNotFound
 	}
 	lk := leaseKey{queue: qh, producer: producer, consumer: consumer, seq: sequence}
+	if err := s.checkEntryHash(c, sequence, entryHash); err != nil {
+		return err
+	}
 	st := s.leases[lk]
 	if st == nil {
-		return errors.New("ack without a lease")
+		st = &leaseState{}
+	}
+	if st.acked {
+		return errors.New("message is already acknowledged for this consumer; it cannot be dead-lettered")
+	}
+	if st.dead {
+		return nil
+	}
+	return s.writeLease(lk, leaseKindDead, *st)
+}
+
+// AckVerified acknowledges one sequence for this consumer when entryHash is the
+// hash of the entry the store holds at that sequence (ADR-060 Amendment 5,
+// QA3b). It needs no lease: the hash is the proof that the caller means this
+// entry, and an acknowledgement only frees the caller's own space. A repeated
+// ack of the same sequence is idempotent. A dead-lettered sequence is refused.
+func (s *Store) AckVerified(queueID []byte, producer, consumer [32]byte, sequence uint64, entryHash [32]byte) error {
+	if s.cfg.BlockHeight == nil {
+		return ErrNoBlockSource
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	qh, key := chainKey(queueID, producer)
+	c := s.chains[key]
+	if c == nil || sequence < c.firstSeq || sequence > c.tipSeq {
+		return ErrNotFound
+	}
+	lk := leaseKey{queue: qh, producer: producer, consumer: consumer, seq: sequence}
+	if err := s.checkEntryHash(c, sequence, entryHash); err != nil {
+		return err
+	}
+	st := s.leases[lk]
+	if st == nil {
+		st = &leaseState{}
 	}
 	if st.dead {
 		return errors.New("message is dead-lettered for this consumer")
@@ -277,6 +342,22 @@ func (s *Store) Ack(queueID []byte, producer, consumer [32]byte, sequence uint64
 		return nil
 	}
 	return s.writeLease(lk, leaseKindAcked, *st)
+}
+
+// checkEntryHash refuses unless entryHash is the hash of the entry stored at sequence.
+func (s *Store) checkEntryHash(c *chain, sequence uint64, entryHash [32]byte) error {
+	stored, err := s.readLoc(c.locs[sequence-c.firstSeq])
+	if err != nil {
+		return err
+	}
+	got, err := queueentry.EntryHash(stored.Entry)
+	if err != nil {
+		return err
+	}
+	if got != entryHash {
+		return errors.New("entry hash does not match the stored entry; refused")
+	}
+	return nil
 }
 
 // DeadLetters lists the sequences moved to this consumer's dead letters, in

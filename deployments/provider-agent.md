@@ -4,6 +4,16 @@ The local Compose stack runs the Provider Agent as a near-unprivileged service: 
 
 The Agent listens on `127.0.0.1:50052` at the host boundary and advertises `https://provider-agent:50052` inside the Compose network. It starts only after the Control Plane and Docker proxy are healthy. Its healthcheck verifies persistent initialization and the local gRPC listener; application RPCs remain protected by mandatory mTLS.
 
+## Which Portals the Agent obeys
+
+The Agent takes commands only from the Portal keys its operator configured, and from active Network Validators for their challenge RPCs ([ADR-027 Amendment 1](../docs/adr/027-mtls-pki-enrollment-rotation-revocation.md)). A certificate from the Control Plane's CA is not enough.
+
+- Ask each Portal operator for the Portal key: `controlplane-admin portal-key` on the Portal host (it reads `AGENT_CLIENT_TLS_CERT_FILE`; the Control Plane also logs the key at start). With only the certificate file, `openssl x509 -in client.crt -noout -pubkey | openssl pkey -pubin -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n'` gives the same value.
+- List it in `config.yaml` under `control_plane.portal_keys`, or put one key per line in a file named by `control_plane.portal_keys_file` or `OPENINFRA_AGENT_PORTAL_KEYS_FILE`.
+- To rotate, add the new key beside the old one, restart the Agent, switch the Portal's certificate, then remove the old key.
+
+**Upgrading an existing Agent:** add the key before restarting on the new version. Without one, an Agent in `chain_mode: off` or `verify` refuses to start, and one in `pull` mode refuses every Portal command. `AGENT_TLS_CLIENT_CA_FILE` is no longer read. The local Compose stack needs nothing: `make dev-up` writes `deployments/local/certs/portal-public.hex` and the Agents read it.
+
 ## Host network privilege
 
 ADR-025 §3 gives the Agent process `CAP_NET_ADMIN` (`cap_add: [NET_ADMIN]` in `docker-compose.yml`, added back after `cap_drop: ALL`) so it can run `tc qdisc replace ... tbf` against the host side of a workload's veth pair, enforcing that workload's reserved egress rate as a fourth quota alongside the CPU/memory/PID limits Docker's own `HostConfig` already applies. This is a standing capability increase for the Agent's own process, explicitly signed off (see the ADR's Status line) rather than self-accepted, because it is new privilege over host networking, not just the Docker socket access the Agent already had via the proxy. It does **not** extend to the workload containers the Agent creates: their own `HostConfig` keeps `cap_drop: ALL` / `no-new-privileges` independently, applied by `agent-executor` per container, unaffected by this Compose-level grant to the Agent's own process.
@@ -101,6 +111,16 @@ storage:
 - The node shares the Agent's process, so it bounds itself: 8 connections and, with several tenants, half of the streams per tenant; 128 connections in total; 8 pending handshakes per source (an IPv4 address or an IPv6 /64). Tenants behind one source share that last limit.
 - Blobs are files under `<path>/blobs/<tenant key>/<blob id>`. Removing a tenant from the list stops serving their blobs but does not delete them: delete the tenant's directory to reclaim the space.
 - To turn it off, set `enabled: false` and restart.
+
+## Secrets directory (ADR-051 §5)
+
+The Agent writes tenant secrets under `OPENINFRA_AGENT_SECRETS_DIR` (default `/run/openinfra/secrets`).
+The directory must be memory-backed, and it must be owner-only: the Agent refuses a base that group or
+others can access. If you mount a tmpfs there by hand, give it the owner-only mode:
+
+    tmpfs /run/openinfra/secrets tmpfs size=16m,mode=0700 0 0
+
+An existing base with a wider mode is refused with the same message; fix it with `chmod 700 <base>`.
 
 ## GPU passthrough (ADR-054)
 
