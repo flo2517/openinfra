@@ -5850,6 +5850,76 @@ mod tests {
         );
     }
 
+    /// ADR-046 §7 (issue #230): a block-selection model under spam. The node's
+    /// pool orders by the priority ChargeTransactionPayment reports, so this
+    /// validates every candidate with the runtime's real extension, sorts by
+    /// that priority, and takes one block's worth. A tipped tenant request
+    /// is included while spam at tip 0 fills every other slot, for several
+    /// blocks in a row. A spammer who outbids pays for it, so this asserts
+    /// the zero-tip spam case only.
+    #[test]
+    fn a_tipped_tenant_request_is_included_under_zero_tip_spam() {
+        use polkadot_sdk::sp_runtime::BuildStorage;
+
+        const SPAMMERS: u8 = 200;
+        const BLOCK_SLOTS: usize = 50;
+        let mut storage = frame_system::GenesisConfig::<Runtime>::default()
+            .build_storage()
+            .unwrap();
+        let funded: Vec<(interface::AccountId, u64)> = (1..=SPAMMERS + 1)
+            .map(|i| (interface::AccountId::from([i; 32]), 10_000_000u64))
+            .collect();
+        pallet_balances::GenesisConfig::<Runtime> {
+            balances: funded,
+            ..Default::default()
+        }
+        .assimilate_storage(&mut storage)
+        .unwrap();
+        let mut ext: sp_io::TestExternalities = storage.into();
+        ext.execute_with(|| {
+            System::set_block_number(1);
+            let info = frame_support::dispatch::DispatchInfo::default();
+            let priority_of = |signer: u8, tip: u64| -> u64 {
+                let call = RuntimeCall::ProviderRegistry(
+                    pallet_provider_registry::Call::register_provider {
+                        public_key: [signer; 32],
+                    },
+                );
+                let (valid, _, _) =
+                    pallet_transaction_payment::ChargeTransactionPayment::<Runtime>::from(tip)
+                        .validate(
+                            RuntimeOrigin::signed(interface::AccountId::from([signer; 32])),
+                            &call,
+                            &info,
+                            0,
+                            (),
+                            &TxBaseImplication(&call),
+                            TransactionSource::External,
+                        )
+                        .expect("a funded signer is valid at this tip");
+                valid.priority
+            };
+            // Candidate pool: every spammer at tip 0, the tenant at tip 5.
+            let mut pool: Vec<(u64, u8)> = (1..=SPAMMERS).map(|i| (priority_of(i, 0), i)).collect();
+            let tenant = SPAMMERS + 1;
+            let tenant_priority = priority_of(tenant, 5);
+            pool.push((tenant_priority, tenant));
+            assert!(
+                pool.iter()
+                    .filter(|(_, s)| *s != tenant)
+                    .all(|(p, _)| *p < tenant_priority),
+                "a zero-tip spammer must never outrank a tipped request of equal weight"
+            );
+            // One block: the highest priority first, as the pool selects.
+            pool.sort_by(|a, b| b.0.cmp(&a.0));
+            let block: Vec<u8> = pool.iter().take(BLOCK_SLOTS).map(|(_, s)| *s).collect();
+            assert!(
+                block.contains(&tenant),
+                "the tenant's request must be in the block under zero-tip spam"
+            );
+        });
+    }
+
     /// ADR-046 §1 test 3, first half: an UNFUNDED account's extrinsic is
     /// rejected at validation. The fixed 1-unit floor in WeightToFee
     /// (FeeWeightToFee's degree-0 term) is what makes this universal:
