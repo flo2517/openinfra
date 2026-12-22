@@ -11,6 +11,7 @@ const DIGEST: &str =
 struct FakeEngine {
     created: Mutex<Vec<ContainerSpec>>,
     calls: Mutex<Vec<String>>,
+    fail_volume: bool,
 }
 
 #[async_trait]
@@ -45,6 +46,9 @@ impl ContainerEngine for FakeEngine {
         Ok(())
     }
     async fn ensure_volume(&self, _name: &str) -> Result<(), ExecutorError> {
+        if self.fail_volume {
+            return Err(ExecutorError::InvalidRequest("volume refused".into()));
+        }
         Ok(())
     }
 }
@@ -271,6 +275,112 @@ mod rotation {
         assert!(rotate(&admin, &p, "tenant", "").await.is_err());
         assert!(!p.password_file.exists());
         assert!(admin.calls.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+mod hardening {
+    use super::*;
+    use crate::rotate::{rotate, RoleAdmin, RotationPaths};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use hmac::{Hmac, Mac};
+
+    #[derive(Default)]
+    struct Capture(Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl RoleAdmin for Capture {
+        async fn alter_password(&self, _user: &str, verifier: &str) -> Result<(), PgError> {
+            self.0.lock().unwrap().push(verifier.to_string());
+            Ok(())
+        }
+        async fn end_sessions(&self, _user: &str) -> Result<(), PgError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn provision_erases_the_secret_when_the_volume_step_fails() {
+        let s = store("provision-fails");
+        let spec = spec();
+        let engine = FakeEngine {
+            fail_volume: true,
+            ..Default::default()
+        };
+        assert!(provision(&engine, &s, &spec, "pw-123-abc").await.is_err());
+        assert!(
+            !s.dir_for(&spec.workload_id.to_string()).exists(),
+            "a failed provision must leave no secret on disk"
+        );
+    }
+
+    #[test]
+    fn the_password_file_is_read_only_and_never_widened() {
+        let dir = std::env::temp_dir().join(format!("pgpw-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("postgres_password");
+        crate::rotate::write_password_atomic(&path, "pw-123-abc").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, crate::rotate::PASSWORD_FILE_MODE);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "pw-123-abc");
+        assert!(!path.with_extension("tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scram_verifier_matches_the_rfc_7677_example() {
+        // RFC 7677, SCRAM-SHA-256 example: user, password "pencil".
+        let salt = STANDARD.decode("W22ZaJ0SNY7soEsUEjb6gQ==").unwrap();
+        let (stored, server) = crate::rotate::scram_keys("pencil", &salt, 4096);
+        let auth = "n=user,r=rOprNGfwEbeRWgbNEkqO,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096,c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0";
+        type H = Hmac<sha2::Sha256>;
+        let mut sig = H::new_from_slice(&server).unwrap();
+        sig.update(auth.as_bytes());
+        assert_eq!(
+            STANDARD.encode(sig.finalize().into_bytes()),
+            "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
+        );
+        // The client proof recovers ClientKey, and SHA-256 of ClientKey is the stored key.
+        let mut sign = H::new_from_slice(&stored).unwrap();
+        sign.update(auth.as_bytes());
+        let signature: [u8; 32] = sign.finalize().into_bytes().into();
+        let proof = STANDARD
+            .decode("dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=")
+            .unwrap();
+        let client_key: Vec<u8> = proof
+            .iter()
+            .zip(signature.iter())
+            .map(|(p, s)| p ^ s)
+            .collect();
+        use sha2::Digest;
+        assert_eq!(sha2::Sha256::digest(&client_key).as_slice(), &stored[..]);
+    }
+
+    #[test]
+    fn a_verifier_refuses_a_password_that_sasl_prep_would_change() {
+        assert!(crate::rotate::scram_verifier("pä", &[1; 16], 4096).is_err());
+        assert!(crate::rotate::scram_verifier("has space", &[1; 16], 4096).is_err());
+        assert!(crate::rotate::scram_verifier("", &[1; 16], 4096).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_role_admin_gets_a_verifier_and_never_the_clear_password() {
+        let dir =
+            std::path::PathBuf::from("/dev/shm").join(format!("pgrot-verifier-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = RotationPaths {
+            password_file: dir.join("pw"),
+            state_file: dir.join("state"),
+        };
+        let admin = Capture::default();
+        rotate(&admin, &paths, "tenant", "pw-XYZ-123")
+            .await
+            .unwrap();
+        let sent = admin.0.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].starts_with("SCRAM-SHA-256$4096:"));
+        assert!(!sent[0].contains("pw-XYZ-123"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

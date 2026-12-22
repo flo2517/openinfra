@@ -571,6 +571,39 @@ impl BollardEngine {
     }
 }
 
+/// Environment names the Agent sets itself. A spec may not name them.
+const AGENT_ENV_NAMES: &[&str] = &["NVIDIA_VISIBLE_DEVICES"];
+
+/// Refuses an environment that the Agent's own guard could be overridden with: an entry without
+/// `=`, a name the Agent sets, or a duplicate name. Docker keeps the last duplicate, so a
+/// duplicate would let a spec win over the guard.
+pub(crate) fn check_env(env: &[String]) -> Result<(), ExecutorError> {
+    let mut seen = std::collections::HashSet::new();
+    for entry in env {
+        let Some((name, _)) = entry.split_once('=') else {
+            return Err(ExecutorError::InvalidRequest(
+                "environment entries must be NAME=value".to_string(),
+            ));
+        };
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err(ExecutorError::InvalidRequest(
+                "environment names are ASCII letters, digits and underscores".to_string(),
+            ));
+        }
+        if AGENT_ENV_NAMES.contains(&name) {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "{name} is set by the Agent and cannot be given in a spec"
+            )));
+        }
+        if !seen.insert(name) {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "environment name {name} is given twice"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The create request for one workload container.
 fn container_config(spec: &ContainerSpec, mut host_config: HostConfig) -> Config<String> {
     // The device request and the visibility variable are set together so
@@ -666,6 +699,7 @@ impl ContainerEngine for BollardEngine {
             },
             ..Default::default()
         };
+        check_env(&spec.env)?;
         let config = container_config(spec, host_config);
         let options = CreateContainerOptions {
             name: spec.name.clone(),
@@ -5377,5 +5411,21 @@ mod routing_tests {
 
         assert_eq!(docker.stopped.lock().expect("lock").len(), 1);
         assert!(vm.stopped.lock().expect("lock").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod env_guard_tests {
+    use super::*;
+
+    #[test]
+    fn a_spec_cannot_name_the_gpu_guard_or_repeat_a_name() {
+        assert!(check_env(&["NVIDIA_VISIBLE_DEVICES=all".to_string()]).is_err());
+        assert!(check_env(&["A=1".to_string(), "A=2".to_string()]).is_err());
+        assert!(check_env(&["NOEQUALS".to_string()]).is_err());
+        assert!(check_env(&["=value".to_string()]).is_err());
+        assert!(check_env(&["A-B=1".to_string()]).is_err());
+        assert!(check_env(&["A=1".to_string(), "B=2".to_string()]).is_ok());
+        assert!(check_env(&[]).is_ok());
     }
 }

@@ -11,6 +11,9 @@ agent-executor = { path = "../agent-executor" }
 async-trait = "0.1"
 uuid = { version = "1", features = ["v4"] }
 rand = "0.8"
+hmac = "0.12"
+base64 = "0.22"
+sha2 = "0.10"
 hex = "0.4"
 thiserror = "1.0"
 tokio = { version = "1.0", features = ["full"] }

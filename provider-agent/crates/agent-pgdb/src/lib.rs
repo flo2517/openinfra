@@ -152,12 +152,22 @@ pub async fn provision(
             }],
         )
         .map_err(PgError::Engine)?;
-    engine.ensure_volume(&spec.volume_name).await?;
-    let container_id = engine.create(&container_spec(spec, secrets_dir)).await?;
-    Ok(PgInstance {
-        container_id,
-        workload_id: spec.workload_id,
-    })
+    let outcome: Result<String, PgError> = async {
+        engine.ensure_volume(&spec.volume_name).await?;
+        Ok(engine.create(&container_spec(spec, secrets_dir)).await?)
+    }
+    .await;
+    match outcome {
+        Ok(container_id) => Ok(PgInstance {
+            container_id,
+            workload_id: spec.workload_id,
+        }),
+        Err(error) => {
+            // A failed provision leaves no secret on disk: the container never existed.
+            let _ = store.erase(&spec.workload_id.to_string());
+            Err(error)
+        }
+    }
 }
 
 /// Start only when the fence allows writes now. A refused fence never reaches the engine.

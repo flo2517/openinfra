@@ -4,7 +4,7 @@
 //! The admin role and its password come from env PGADMIN_PASSWORD (test harness only).
 //! With a pause, the process sleeps after ALTER ROLE returns and before the step is
 //! recorded, so the harness can kill -9 it in that window.
-use agent_pgdb::rotate::{rotate, RotationPaths, RoleAdmin};
+use agent_pgdb::rotate::{rotate, RoleAdmin, RotationPaths};
 use agent_pgdb::PgError;
 use async_trait::async_trait;
 use std::io::Write;
@@ -19,17 +19,41 @@ struct PsqlAdmin {
 
 fn run_sql(a: &PsqlAdmin, sql: &str) -> Result<String, PgError> {
     let mut child = Command::new("psql")
-        .args(["-h", &a.socket_dir, "-p", &a.port, "-U", "admin", "-d", "postgres", "-tAq", "-v", "ON_ERROR_STOP=1"])
-        .env("PGPASSWORD", std::env::var("PGADMIN_PASSWORD").unwrap_or_default())
+        .args([
+            "-h",
+            &a.socket_dir,
+            "-p",
+            &a.port,
+            "-U",
+            "admin",
+            "-d",
+            "postgres",
+            "-tAq",
+            "-v",
+            "ON_ERROR_STOP=1",
+        ])
+        .env(
+            "PGPASSWORD",
+            std::env::var("PGADMIN_PASSWORD").unwrap_or_default(),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| PgError::Refused(e.to_string()))?;
-    child.stdin.as_mut().unwrap().write_all(sql.as_bytes()).map_err(|e| PgError::Refused(e.to_string()))?;
-    let out = child.wait_with_output().map_err(|e| PgError::Refused(e.to_string()))?;
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(sql.as_bytes())
+        .map_err(|e| PgError::Refused(e.to_string()))?;
+    let out = child
+        .wait_with_output()
+        .map_err(|e| PgError::Refused(e.to_string()))?;
     if !out.status.success() {
-        return Err(PgError::Refused(String::from_utf8_lossy(&out.stderr).into_owned()));
+        return Err(PgError::Refused(
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -58,7 +82,10 @@ async fn main() -> Result<(), PgError> {
         std::process::exit(2);
     }
     let dir = PathBuf::from(&args[1]);
-    let paths = RotationPaths { password_file: dir.join("password"), state_file: dir.join("state") };
+    let paths = RotationPaths {
+        password_file: dir.join("password"),
+        state_file: dir.join("state"),
+    };
     let admin = PsqlAdmin {
         socket_dir: args[2].clone(),
         port: args[3].clone(),
