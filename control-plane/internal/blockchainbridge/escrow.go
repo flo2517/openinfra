@@ -680,14 +680,16 @@ func (s *settlementStore) setStatus(ctx context.Context, id, status, note string
 }
 
 // holdQueued returns a row to queued WITHOUT consuming its attempt
-// budget (the claim's increment is undone): a disputed escrow can become
-// settleable again the moment resolve_dispute lands, and burning the
-// bounded attempt budget on a hold would fail_terminal a row that was
-// never given a fair chance (design §3.6).
+// budget: the claim's increment is undone, but never below one. A row that
+// reached 'submitting' has already used an attempt, so a hold must not reset
+// the count to zero. Zero would make the row claimable on every poll, skipping
+// the backoff floor (attempts=0 rows are always claimable). A disputed escrow
+// can become settleable again once resolve_dispute lands, so the hold keeps the
+// row's earlier attempts (design §3.6).
 func (s *settlementStore) holdQueued(ctx context.Context, id, note string) error {
 	return s.execGuarded(ctx, `
 		UPDATE escrow_settlements
-		SET status = $2, attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
+		SET status = $2, attempts = CASE WHEN attempts > 1 THEN attempts - 1 ELSE attempts END,
 		    last_error = $3, updated_at = now()
 		WHERE settlement_id = $1 AND status = $4`,
 		id, settlementStatusQueued, note, settlementStatusSubmitting)

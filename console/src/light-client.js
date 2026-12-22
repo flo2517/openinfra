@@ -17,8 +17,15 @@ const REQUEST_TIMEOUT_MS = 15_000; // every request is bounded (ADR-063 §4)
 // waits for the chain to be ready and times out after REQUEST_TIMEOUT_MS.
 // onNotification(message) receives subscription notifications (no id, has method).
 // onError(message) reports connection failures.
-export function connectChain({ chainSpec, onNotification, onError }) {
-  const client = smoldot.start({ forbidTcp: true, logCallback: () => {} });
+// onLog({ level, target, message }) receives smoldot's own logs (1 error .. 5 trace).
+// They are the only view into peer dialling and sync, so the live check records them.
+export function connectChain({ chainSpec, onNotification, onError, onLog = () => {} }) {
+  const client = smoldot.start({
+    forbidTcp: true,
+    logCallback: (level, target, message) => {
+      if (level <= 4) onLog({ level, target, message: String(message) });
+    },
+  });
   const pending = new Map();
   let nextId = 1;
   let stopped = false;
@@ -32,35 +39,55 @@ export function connectChain({ chainSpec, onNotification, onError }) {
     pending.clear();
   };
 
+  // handle takes one reply or notification from the chain and settles or forwards it.
+  const handle = (raw) => {
+    let message;
+    try {
+      message = JSON.parse(raw);
+    } catch {
+      onError('réponse non JSON du client léger');
+      return;
+    }
+    if (message.id !== undefined && pending.has(message.id)) {
+      const entry = pending.get(message.id);
+      pending.delete(message.id);
+      clearTimeout(entry.timer);
+      if (message.error) entry.reject(new Error('erreur RPC : ' + String(message.error.message || 'inconnue')));
+      else entry.resolve(message.result);
+      return;
+    }
+    if (message.method) onNotification(message);
+  };
+
+  // smoldot 3.x has no response callback: addChain ignores a jsonRpcCallback option,
+  // and replies and notifications are only handed out by nextJsonRpcResponse(). So
+  // this loop pulls them until the chain is removed or the client stops.
+  const pump = async (current) => {
+    for (;;) {
+      let raw;
+      try {
+        raw = await current.nextJsonRpcResponse();
+      } catch (error) {
+        if (!stopped) {
+          onError('client léger arrêté : ' + error.message);
+          failAll('chaîne indisponible');
+        }
+        return;
+      }
+      if (stopped) return;
+      handle(raw);
+    }
+  };
+
   const ready = client
-    .addChain({
-      chainSpec,
-      jsonRpcCallback: (raw) => {
-        if (stopped) return;
-        let message;
-        try {
-          message = JSON.parse(raw);
-        } catch {
-          onError('réponse non JSON du client léger');
-          return;
-        }
-        if (message.id !== undefined && pending.has(message.id)) {
-          const entry = pending.get(message.id);
-          pending.delete(message.id);
-          clearTimeout(entry.timer);
-          if (message.error) entry.reject(new Error('erreur RPC : ' + String(message.error.message || 'inconnue')));
-          else entry.resolve(message.result);
-          return;
-        }
-        if (message.method) onNotification(message);
-      },
-    })
+    .addChain({ chainSpec })
     .then((created) => {
       if (stopped) {
         created.remove();
         throw new Error('arrêté');
       }
       chain = created;
+      pump(created);
       return created;
     });
 
@@ -103,10 +130,11 @@ export function connectChain({ chainSpec, onNotification, onError }) {
 
 // startFinalizedHeadWatch keeps the status line fed: subscribes to finalized heads
 // and calls onHead({ number, seenAtMs }) for each well-formed one. Returns a stop().
-export function startFinalizedHeadWatch({ chainSpec, onHead, onError, now = () => Date.now() }) {
+export function startFinalizedHeadWatch({ chainSpec, onHead, onError, onLog, now = () => Date.now() }) {
   const connection = connectChain({
     chainSpec,
     onError,
+    onLog,
     onNotification: (message) => {
       if (message.method !== 'chain_finalizedHead') return;
       const head = parseFinalizedHeader(message.params && message.params.result);
