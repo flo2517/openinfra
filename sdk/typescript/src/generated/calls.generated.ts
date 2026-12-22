@@ -4,9 +4,17 @@
 import { compact } from "../scale.js";
 import { concat } from "../bytes.js";
 
-function leBytes(value: number | bigint, width: number): Uint8Array {
+function leBytes(value: number | bigint, width: number, name: string): Uint8Array {
+  // Refused before any byte is written: a fractional, unsafe, negative or oversized value
+  // would otherwise wrap into a different argument.
+  if (typeof value === "number" && !Number.isSafeInteger(value)) {
+    throw new RangeError(`${name} must be a safe integer, got ${value}`);
+  }
+  const max = (1n << BigInt(8 * width)) - 1n;
+  const big = BigInt(value);
+  if (big < 0n || big > max) throw new RangeError(`${name} must be an integer from 0 to ${max}, got ${big}`);
   const bytes = new Uint8Array(width);
-  let rest = BigInt(value);
+  let rest = big;
   for (let i = 0; i < width; i++) {
     bytes[i] = Number(rest & 0xffn);
     rest >>= 8n;
@@ -30,7 +38,7 @@ export interface Args134 {
 }
 
 export function encodeArgs134(value: Args134): Uint8Array {
-  return concatAll([leBytes(value.cpuMillicores, 4), leBytes(value.ramMb, 8), leBytes(value.storageGb, 8)]);
+  return concatAll([leBytes(value.cpuMillicores, 4, "value.cpuMillicores"), leBytes(value.ramMb, 8, "value.ramMb"), leBytes(value.storageGb, 8, "value.storageGb")]);
 }
 
 export interface Args135 {
@@ -40,7 +48,7 @@ export interface Args135 {
 }
 
 export function encodeArgs135(value: Args135): Uint8Array {
-  return concatAll([concatAll([compact(BigInt(value.requiredZone.length)), value.requiredZone]), leBytes(value.minReputationBps, 2), Uint8Array.of(value.requiresVm ? 1 : 0)]);
+  return concatAll([concatAll([compact(BigInt(value.requiredZone.length)), value.requiredZone]), leBytes(value.minReputationBps, 2, "value.minReputationBps"), Uint8Array.of(value.requiresVm ? 1 : 0)]);
 }
 
 /** Scheduling::schedule_workload: pallet 19, call 0. */
@@ -48,11 +56,11 @@ export function encodeSchedulingScheduleWorkloadCall(args: { workloadIdHash: Uin
   return concatAll([
     Uint8Array.of(19, 0),
     fixedBytes(args.workloadIdHash, 32),
-    leBytes(args.profile, 1),
-    concatAll([leBytes(args.requirements.cpuMillicores, 4), leBytes(args.requirements.ramMb, 8), leBytes(args.requirements.storageGb, 8)]),
-    concatAll([concatAll([compact(BigInt(args.constraints.requiredZone.length)), args.constraints.requiredZone]), leBytes(args.constraints.minReputationBps, 2), Uint8Array.of(args.constraints.requiresVm ? 1 : 0)]),
-    leBytes(args.duration, 4),
-    leBytes(args.specVersion, 1),
+    leBytes(args.profile, 1, "profile"),
+    concatAll([leBytes(args.requirements.cpuMillicores, 4, "requirements.cpuMillicores"), leBytes(args.requirements.ramMb, 8, "requirements.ramMb"), leBytes(args.requirements.storageGb, 8, "requirements.storageGb")]),
+    concatAll([concatAll([compact(BigInt(args.constraints.requiredZone.length)), args.constraints.requiredZone]), leBytes(args.constraints.minReputationBps, 2, "constraints.minReputationBps"), Uint8Array.of(args.constraints.requiresVm ? 1 : 0)]),
+    leBytes(args.duration, 4, "duration"),
+    leBytes(args.specVersion, 1, "specVersion"),
     concatAll([compact(BigInt(args.delivery.length)), concatAll(args.delivery.map((item: Uint8Array) => fixedBytes(item, 128)))]),
   ]);
 }
@@ -61,7 +69,7 @@ export function encodeSchedulingScheduleWorkloadCall(args: { workloadIdHash: Uin
 export function encodeSchedulingAbandonUnstartedLeaseCall(args: { leaseId: bigint }): Uint8Array {
   return concatAll([
     Uint8Array.of(19, 1),
-    leBytes(args.leaseId, 8),
+    leBytes(args.leaseId, 8, "leaseId"),
   ]);
 }
 
@@ -69,7 +77,7 @@ export function encodeSchedulingAbandonUnstartedLeaseCall(args: { leaseId: bigin
 export function encodeSchedulingConfirmDeployedCall(args: { leaseId: bigint }): Uint8Array {
   return concatAll([
     Uint8Array.of(19, 2),
-    leBytes(args.leaseId, 8),
+    leBytes(args.leaseId, 8, "leaseId"),
   ]);
 }
 
@@ -85,7 +93,7 @@ export function encodeSchedulingSetOnChainSchedulingCall(args: { enabled: boolea
 export function encodeSchedulingConfirmDeployedByProviderCall(args: { leaseId: bigint }): Uint8Array {
   return concatAll([
     Uint8Array.of(19, 4),
-    leBytes(args.leaseId, 8),
+    leBytes(args.leaseId, 8, "leaseId"),
   ]);
 }
 
@@ -93,10 +101,10 @@ export function encodeSchedulingConfirmDeployedByProviderCall(args: { leaseId: b
 export function encodeLeaseCreateLeaseCall(args: { leaseId: bigint; provider: Uint8Array; resourceHash: Uint8Array; duration: number }): Uint8Array {
   return concatAll([
     Uint8Array.of(12, 0),
-    leBytes(args.leaseId, 8),
+    leBytes(args.leaseId, 8, "leaseId"),
     fixedBytes(args.provider, 32),
     fixedBytes(args.resourceHash, 32),
-    leBytes(args.duration, 4),
+    leBytes(args.duration, 4, "duration"),
   ]);
 }
 
@@ -104,7 +112,7 @@ export function encodeLeaseCreateLeaseCall(args: { leaseId: bigint; provider: Ui
 export function encodeLeaseActivateLeaseCall(args: { leaseId: bigint }): Uint8Array {
   return concatAll([
     Uint8Array.of(12, 3),
-    leBytes(args.leaseId, 8),
+    leBytes(args.leaseId, 8, "leaseId"),
   ]);
 }
 
@@ -112,7 +120,7 @@ export function encodeLeaseActivateLeaseCall(args: { leaseId: bigint }): Uint8Ar
 export function encodeLeaseExpireLeaseCall(args: { leaseId: bigint }): Uint8Array {
   return concatAll([
     Uint8Array.of(12, 4),
-    leBytes(args.leaseId, 8),
+    leBytes(args.leaseId, 8, "leaseId"),
   ]);
 }
 
@@ -120,7 +128,7 @@ export function encodeLeaseExpireLeaseCall(args: { leaseId: bigint }): Uint8Arra
 export function encodeLeaseDisputeLeaseCall(args: { leaseId: bigint; reasonHash: Uint8Array }): Uint8Array {
   return concatAll([
     Uint8Array.of(12, 5),
-    leBytes(args.leaseId, 8),
+    leBytes(args.leaseId, 8, "leaseId"),
     fixedBytes(args.reasonHash, 32),
   ]);
 }
@@ -129,7 +137,7 @@ export function encodeLeaseDisputeLeaseCall(args: { leaseId: bigint; reasonHash:
 export function encodeLeaseResolveLeaseDisputeCall(args: { leaseId: bigint }): Uint8Array {
   return concatAll([
     Uint8Array.of(12, 6),
-    leBytes(args.leaseId, 8),
+    leBytes(args.leaseId, 8, "leaseId"),
   ]);
 }
 
@@ -137,7 +145,7 @@ export function encodeLeaseResolveLeaseDisputeCall(args: { leaseId: bigint }): U
 export function encodeLeaseRequestCompletionCall(args: { leaseId: bigint }): Uint8Array {
   return concatAll([
     Uint8Array.of(12, 2),
-    leBytes(args.leaseId, 8),
+    leBytes(args.leaseId, 8, "leaseId"),
   ]);
 }
 
