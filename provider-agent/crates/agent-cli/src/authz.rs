@@ -475,12 +475,6 @@ impl GateLayer {
             tenant: None,
         }
     }
-
-    #[cfg(test)]
-    pub fn with_tenant_gate(mut self, gate: TenantGate) -> Self {
-        self.tenant = Some(Arc::new(gate));
-        self
-    }
 }
 
 impl GateLayer {
@@ -1223,8 +1217,12 @@ mod transport_tests {
     }
 
     async fn serve() -> SocketAddr {
+        serve_gate(Arc::new(serving_gate())).await
+    }
+
+    fn serving_gate() -> TenantGate {
         let consumer = caller().verifying_key().to_bytes();
-        let gate = TenantGate::new(
+        TenantGate::new(
             CallerVerifier::new(
                 CallerAuthConfig {
                     enabled: true,
@@ -1242,11 +1240,14 @@ mod transport_tests {
             GENESIS,
             &[PATH],
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    async fn serve_gate(gate: Arc<TenantGate>) -> SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let layer = GateLayer::new(PortalKeys::default(), ValidatorAllowlist::default())
-            .with_tenant_gate(gate);
+            .with_shared_tenant_gate(gate);
         tokio::spawn(
             Server::builder()
                 .layer(layer)
@@ -1268,6 +1269,57 @@ mod transport_tests {
             .connect()
             .await
             .unwrap();
+        call_on(channel, account, nonce, expires_at, signature).await
+    }
+
+    /// Opens a connection from a chosen local address, so the gate sees that source.
+    async fn connect_from(addr: SocketAddr, local: std::net::IpAddr) -> tonic::transport::Channel {
+        let connector = tower::service_fn(move |_uri: http::Uri| async move {
+            let socket = tokio::net::TcpSocket::new_v4()?;
+            socket.bind(std::net::SocketAddr::new(local, 0))?;
+            let stream = socket.connect(addr).await?;
+            Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
+        });
+        tonic::transport::Endpoint::from_static("http://agent.test")
+            .connect_with_connector(connector)
+            .await
+            .unwrap()
+    }
+
+    /// A tenant call whose body never ends: headers are sent, the body is not.
+    async fn stalled_call(
+        channel: tonic::transport::Channel,
+        nonce: [u8; 16],
+        expires_at: u64,
+    ) -> Result<(), tonic::Status> {
+        let account = caller().verifying_key().to_bytes();
+        let signature = sign(&EMPTY_FRAME, nonce, expires_at);
+        let mut grpc = tonic::client::Grpc::new(channel);
+        grpc.ready().await.unwrap();
+        let mut request = tonic::Request::new(tokio_stream::pending::<Empty>());
+        let metadata = request.metadata_mut();
+        metadata.insert(CALLER_ACCOUNT, hex::encode(account).parse().unwrap());
+        metadata.insert(CALLER_PROVIDER, hex::encode(AGENT).parse().unwrap());
+        metadata.insert(CALLER_LEASE_ID, "7".parse().unwrap());
+        metadata.insert(CALLER_NONCE, hex::encode(nonce).parse().unwrap());
+        metadata.insert(CALLER_EXPIRES_AT, expires_at.to_string().parse().unwrap());
+        metadata.insert(CALLER_SIGNATURE, signature.parse().unwrap());
+        grpc.client_streaming(
+            request,
+            http::uri::PathAndQuery::from_static(PATH),
+            ProstCodec::<Empty, Empty>::default(),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn call_on(
+        channel: tonic::transport::Channel,
+        account: [u8; 32],
+        nonce: [u8; 16],
+        expires_at: u64,
+        signature: &str,
+    ) -> Result<(), tonic::Status> {
         let mut grpc = tonic::client::Grpc::new(channel);
         grpc.ready().await.unwrap();
         let mut request = tonic::Request::new(Empty {});
@@ -1311,5 +1363,53 @@ mod transport_tests {
         let signature = sign(&[1, 0, 0, 0, 0], nonce, expires);
         let result = call(addr, account, nonce, expires, &signature).await;
         assert_eq!(result.unwrap_err().code(), tonic::Code::PermissionDenied);
+    }
+
+    /// N1 and N2 over a real connection: 32 stalled bodies from one source (the whole
+    /// pre-authentication pool before the fix) must not stop a legitimate tenant from
+    /// another source, and every read slot is free once the calls are over.
+    #[tokio::test]
+    async fn a_stalled_source_does_not_block_a_legitimate_tenant_over_tcp() {
+        let gate = Arc::new(serving_gate());
+        let addr = serve_gate(Arc::clone(&gate)).await;
+        let expires = now_secs() + 60;
+
+        let stalled_from = connect_from(addr, "127.0.0.1".parse().unwrap()).await;
+        let mut stalls = Vec::new();
+        for n in 0..32u8 {
+            stalls.push(tokio::spawn(stalled_call(
+                stalled_from.clone(),
+                [0x60 + n; 16],
+                expires,
+            )));
+        }
+        // Let the stalled requests reach the gate before the legitimate one.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        let legit_from = connect_from(addr, "127.0.0.2".parse().unwrap()).await;
+        let account = caller().verifying_key().to_bytes();
+        let nonce = [0x70u8; 16];
+        let signature = sign(&EMPTY_FRAME, nonce, expires);
+        let started = std::time::Instant::now();
+        call_on(legit_from, account, nonce, expires, &signature)
+            .await
+            .expect("a legitimate tenant is served while another source stalls");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "served at once, not after the stalls end"
+        );
+
+        for stall in stalls {
+            assert_eq!(
+                stall.await.unwrap().unwrap_err().code(),
+                tonic::Code::PermissionDenied,
+                "a stalled body is refused at its deadline"
+            );
+        }
+        assert_eq!(
+            gate.pre_auth.available_permits(),
+            PRE_AUTH_READS,
+            "every read slot is free again"
+        );
     }
 }
