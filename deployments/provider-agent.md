@@ -39,6 +39,24 @@ refuses to deploy until the policy is loaded on the Docker host.
 The Agent probes with a small pinned busybox image (`executor.isolation_probe_image`), pulled on
 first use. A host without registry access needs it loaded beforehand.
 
+## Networks between one tenant's workloads
+
+Off by default. With `OPENINFRA_AGENT_TENANT_NETWORKS=true`, the workloads of one tenant reach each
+other on a network of their own, by address or as `openinfra-<workload_id>` (ADR-079 §6). Only
+specs delivered to the Agent have a tenant (chain mode `pull`): pushed deployments stay isolated.
+
+- A tenant is an account, not a person. List in
+  `OPENINFRA_AGENT_TENANT_NETWORK_DENIED_ACCOUNTS` (32-byte hex, comma-separated) every account that
+  submits workloads for several people, such as a Control Plane or a reseller that delivers specs
+  under its own account: their workloads then stay isolated from each other. With tenant networks
+  on, the Agent does not start until the list is set: put the Control Plane's account in it, or
+  `none` (`[]` in the configuration file) if no such account exists.
+- A host holds 16 such networks, one per tenant. Docker's default address pools hold about 31
+  networks in all, shared with anything else on the host; `default-address-pools` in `daemon.json`
+  raises that.
+- Reload the network policy with the current Agent first (`network-policy apply`): an older one does
+  not cover these networks, and the deploy is refused.
+
 ## Disk quota
 
 Every workload gets a size limit on its filesystem and on each of its volumes

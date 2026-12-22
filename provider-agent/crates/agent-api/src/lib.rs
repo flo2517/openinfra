@@ -204,6 +204,16 @@ pub struct UsageSample {
 #[async_trait]
 pub trait Executor: Send + Sync {
     async fn deploy(&self, req: DeployRequest) -> anyhow::Result<String>;
+    /// `deploy` for a request whose tenant the Agent verified itself
+    /// (`VerifiedSpec::tenant`). The default ignores the tenant, so the
+    /// workload is treated like any other.
+    async fn deploy_for_tenant(
+        &self,
+        req: DeployRequest,
+        _tenant: agent_core::TenantAccount,
+    ) -> anyhow::Result<String> {
+        self.deploy(req).await
+    }
     async fn stop(&self, workload_id: &str) -> anyhow::Result<()>;
     async fn get_status(&self, workload_id: &str) -> anyhow::Result<WorkloadStatus>;
     /// `now`/`max_period_seconds` are passed down rather than read
@@ -2609,6 +2619,7 @@ mod tests {
     fn workload_record(workload_id: &str, lease_id: &str, phase: WorkloadPhase) -> WorkloadRecord {
         WorkloadRecord {
             tenant: None,
+            tenant_network: false,
             volume_uuid: None,
             tenant_key: None,
             gpu_devices: Vec::new(),
