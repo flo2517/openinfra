@@ -245,10 +245,10 @@ A gateway learns: the label and suffix (the public name), the port, the lease, t
 
 **Decided 2026-12-22 by Florian: Option A, as the coordinator recommended.** Sensitive sites use a name in the tenant's own domain. Names the platform provides are kept for trials, and every place that lets a user pick a provided name (the tenant tool and the docs) shows a clear warning that a dishonest gateway can read the content of such a site. Option B will be an extra check for the platform's own SDK and CLI clients, where it is cheap. Nothing does that check yet. It is not a substitute for Option A, and browsers keep the honest-gateway guarantee until Option A exists. The tool and docs changes are not in this PR: they follow once the declaration and the routes are on main.
 
-**What Option A protects, and the exact step (GR7b).** The protection holds only if a CAA record stops anyone but the tenant from getting a certificate for the name. Without it, a gateway operator who controls the name's zone can obtain a browser-trusted certificate and end TLS itself. The CAA record must limit issuance to the tenant's own ACME account, and to DNS validation (RFC 8657, the `accounturi` and `validationmethods` parameters). The steps:
+**What Option A protects, and the exact step (GR7b).** A dishonest gateway does not need to control the zone. The name points to the gateway's address, so the gateway receives the certificate authority's HTTP or TLS validation itself, and can end TLS with a certificate it obtains. Your own domain therefore does not close the gap by itself: a CAA record must stop issuance to anyone but the tenant. The record must limit issuance to the tenant's own ACME account (`accounturi`) and to DNS validation (`validationmethods=dns-01`), which the gateway cannot answer for a name it does not control. Both parameters are defined by RFC 8657. The steps:
 
-1. Keep the zone under DNS that the gateway's operator does not run.
-2. Create an ACME account with your certificate authority, and note its account URI.
+1. Create an ACME account with your certificate authority, and note its account URI.
+2. Point the name at your own host with address records (A and AAAA). Do not make it a CNAME to a name the gateway's operator controls: the authority follows the alias and checks the CAA record of the target, not yours. A CNAME is allowed only to a target in a zone you control, or in a zone the operator does not run.
 3. Publish these records at the zone apex, with your own account URI in place of the example one:
 
 ```
@@ -258,5 +258,7 @@ example.com.  IN CAA 0 issuewild ";"
 
 4. Check with `dig +short CAA example.com`, and confirm that your certificate authority enforces the RFC 8657 parameters before you rely on it.
 
-Without the zone and the record, Option A is not in force, and the sensitive site keeps the honest-gateway guarantee only.
+Without the record, Option A is not in force, and the sensitive site keeps the honest-gateway guarantee only.
+
+*Status of this text:* written without access to RFC 8659 (section 3, the CNAME rule) or to the certificate authority's CAA page. The sandbox could not reach either. The CNAME rule, the parameter names and the example must be checked against both sources before this text is relied on. Links to be added: RFC 8659 and the authority's CAA page.
 
