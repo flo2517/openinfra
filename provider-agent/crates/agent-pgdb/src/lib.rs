@@ -180,6 +180,63 @@ pub fn volumes_to_erase_for_share(
     erase
 }
 
+/// The PostgreSQL major version the image is pinned to (DP16 revision 4, section 5).
+pub const PG_MAJOR: &str = "18";
+
+/// What a start of the database's container does with its data directory (DP16 revision 4, section 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartMode {
+    /// The data directory does not exist yet: the entrypoint runs init, with the init script mounted.
+    FirstStart,
+    /// The data directory exists and belongs to this lease and major version: init never runs again.
+    Restart,
+}
+
+/// What the Agent knows about the data directory before a start.
+pub struct DataDirFacts<'a> {
+    /// Whether the data directory exists on the volume.
+    pub present: bool,
+    /// The contents of the data directory's PG_VERSION file, if there is one.
+    pub pg_version: Option<&'a str>,
+    /// The lease the Agent recorded for this database's volume.
+    pub recorded_lease: Option<&'a str>,
+    /// The lease of the spec being started.
+    pub spec_lease: &'a str,
+}
+
+/// Decides the start mode from the data directory (section 6). A directory from another major version,
+/// or one recorded for another lease, is refused: it is never started, and never initialised over.
+pub fn start_mode(facts: &DataDirFacts) -> Result<StartMode, PgError> {
+    if !facts.present {
+        return Ok(StartMode::FirstStart);
+    }
+    match facts.pg_version.map(str::trim) {
+        Some(version) if version == PG_MAJOR => {}
+        Some(other) => {
+            return Err(PgError::Refused(format!(
+                "the data directory is PostgreSQL major {other}, not {PG_MAJOR}; it is not started"
+            )))
+        }
+        None => {
+            return Err(PgError::Refused(
+                "the data directory has no version file; it is not started or initialised over"
+                    .into(),
+            ))
+        }
+    }
+    match facts.recorded_lease {
+        Some(lease) if lease == facts.spec_lease => Ok(StartMode::Restart),
+        _ => Err(PgError::Refused(
+            "the data directory is recorded for another lease; it is not started".into(),
+        )),
+    }
+}
+
+/// Whether the init script is mounted for a start: only on a first start, so a restart never runs init (section 6).
+pub fn init_script_mounted(mode: StartMode) -> bool {
+    mode == StartMode::FirstStart
+}
+
 /// Length of the padded base64 text of `bytes` bytes.
 fn base64_len(bytes: usize) -> usize {
     bytes.div_ceil(3) * 4
@@ -780,5 +837,55 @@ mod revision_four_tests {
         let sql = init_sql("tenantdb", "tenant_app", &verifier).expect("sql");
         let last = sql.trim_end().lines().last().expect("a line");
         assert_eq!(last, format!("ALTER ROLE {ADMIN_USER} NOLOGIN;"));
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+
+    fn facts<'a>(
+        present: bool,
+        version: Option<&'a str>,
+        recorded: Option<&'a str>,
+        spec: &'a str,
+    ) -> DataDirFacts<'a> {
+        DataDirFacts {
+            present,
+            pg_version: version,
+            recorded_lease: recorded,
+            spec_lease: spec,
+        }
+    }
+
+    #[test]
+    fn an_absent_data_directory_is_a_first_start_with_the_init_script() {
+        let mode = start_mode(&facts(false, None, None, "lease-1")).expect("mode");
+        assert_eq!(mode, StartMode::FirstStart);
+        assert!(init_script_mounted(mode));
+    }
+
+    #[test]
+    fn a_restart_of_the_same_lease_and_major_never_mounts_init() {
+        let mode =
+            start_mode(&facts(true, Some("18\n"), Some("lease-1"), "lease-1")).expect("mode");
+        assert_eq!(mode, StartMode::Restart);
+        assert!(!init_script_mounted(mode));
+    }
+
+    #[test]
+    fn another_major_version_is_refused() {
+        assert!(start_mode(&facts(true, Some("17"), Some("lease-1"), "lease-1")).is_err());
+    }
+
+    #[test]
+    fn a_directory_without_a_version_file_is_refused_not_initialised_over() {
+        assert!(start_mode(&facts(true, None, Some("lease-1"), "lease-1")).is_err());
+    }
+
+    #[test]
+    fn a_directory_recorded_for_another_lease_is_refused() {
+        assert!(start_mode(&facts(true, Some("18"), Some("lease-2"), "lease-1")).is_err());
+        assert!(start_mode(&facts(true, Some("18"), None, "lease-1")).is_err());
     }
 }
