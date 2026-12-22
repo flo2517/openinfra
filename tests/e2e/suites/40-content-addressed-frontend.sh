@@ -90,6 +90,33 @@ DATABASE_URL="$database_url" bash -c \
   || fail "publish failed"
 log "published release $release_id"
 
+compose_fe() {
+  docker compose --env-file "$repo_root/.env" -f "$repo_root/deployments/docker-compose.yml" "$@"
+}
+# Recreate only the Control Plane with the given FRONTEND_RELEASE_PUBLIC_KEY
+# (empty = no trust root). Compose takes the shell's value over .env.
+recreate_control_plane() {
+  FRONTEND_RELEASE_PUBLIC_KEY="$1" compose_fe up -d --no-deps control-plane >/dev/null || return 1
+  wait_service_healthy control-plane 120
+}
+
+# --- 3a) before any trusted key: /.well-known/openinfra-frontend fails closed
+# The Compose default leaves FRONTEND_RELEASE_PUBLIC_KEY empty, so the Control
+# Plane has no release trust root and must refuse to serve a release (503), not
+# serve whatever Postgres holds. This proof is kept as its own step.
+closed_status="$(curl -s -o "$work_dir/wellknown-closed.json" -w '%{http_code}' "http://${control_plane_http}/.well-known/openinfra-frontend")"
+[[ "$closed_status" == "503" ]] || fail ".well-known without a trusted key = HTTP $closed_status, want 503 (fail closed)"
+grep -q "no trusted release-signing public key" "$work_dir/wellknown-closed.json" || fail "the 503 does not name the missing trust root"
+log ".well-known fails closed (503) while no release-signing key is configured"
+
+# --- 3b) restart the Control Plane with the suite's own public key ----------
+# Restored at the end, and on failure, by the cleanup below.
+register_cleanup "FRONTEND_RELEASE_PUBLIC_KEY= docker compose --env-file '$repo_root/.env' -f '$repo_root/deployments/docker-compose.yml' up -d --no-deps control-plane >/dev/null 2>&1 || true"
+trusted_key_hex="$(tr -d '[:space:]' < "$key_path.pub.hex")"
+[[ "$trusted_key_hex" =~ ^[0-9a-f]{64}$ ]] || fail "the generated public key is not 32 hex bytes"
+recreate_control_plane "$trusted_key_hex" || fail "control-plane did not come back healthy with the suite's release key"
+log "control-plane restarted with the suite's release-signing key"
+
 # --- 3) GET /.well-known/openinfra-frontend serves it, verbatim ---------
 wellknown_body="$(curl -fsS "http://${control_plane_http}/.well-known/openinfra-frontend")"
 served_cid="$(python3 -c "import json,sys; print(json.load(sys.stdin)['cid'])" <<<"$wellknown_body")"
@@ -102,7 +129,7 @@ log ".well-known/openinfra-frontend serves the just-published release's signed m
 # unit test double.
 allowed_status="$(curl -s -o /dev/null -w '%{http_code}' \
   -H 'Origin: https://e2e-40-allowed.example.org' "http://${control_plane_http}/api/v1/me")"
-[[ "$allowed_status" == "401" ]] || fail "an allowlisted origin's credentialed request = HTTP $allowed_status, want 401 (unauthenticated, but past the CORS gate -- 403 would mean CORS itself blocked it)"
+[[ "$allowed_status" == "401" ]] || fail "an allowlisted origin's credentialed request = HTTP $allowed_status, want 401 (unauthenticated, but past the CORS gate -- 403 would mean CORS itself refused it)"
 log "the just-published release's allowed_login_origins is live: allowed origin reached the real handler"
 
 disallowed_status="$(curl -s -o /dev/null -w '%{http_code}' \
@@ -110,4 +137,25 @@ disallowed_status="$(curl -s -o /dev/null -w '%{http_code}' \
 [[ "$disallowed_status" == "403" ]] || fail "a disallowed origin's credentialed request = HTTP $disallowed_status, want 403"
 log "a disallowed origin was rejected by the CORS allowlist before reaching the handler"
 
-log "ADR-037 §11(a)/(b)/(d) passed: pinning+gateway, signed-manifest trust root, and live CORS enforcement all verified against the real stack"
+# --- 5) takedown (ADR-037 §7): revoking the release stops serving and trusting it
+DATABASE_URL="$database_url" bash -c \
+  "cd '$repo_root/control-plane' && go run ./cmd/frontendrelease revoke -release-id '$release_id' -reason 'e2e-40 takedown'" \
+  || fail "revoke failed"
+after_status="$(curl -s -o "$work_dir/wellknown-revoked.json" -w '%{http_code}' "http://${control_plane_http}/.well-known/openinfra-frontend")"
+if [[ "$after_status" == "200" ]]; then
+  after_cid="$(python3 -c "import json,sys; print(json.load(sys.stdin)['cid'])" < "$work_dir/wellknown-revoked.json")"
+  [[ "$after_cid" != "$cid" ]] || fail "a revoked release is still served by .well-known"
+elif [[ "$after_status" != "404" ]]; then
+  fail ".well-known after the takedown = HTTP $after_status, want 404 (nothing left) or another release"
+fi
+revoked_origin_status="$(curl -s -o /dev/null -w '%{http_code}' \
+  -H 'Origin: https://e2e-40-allowed.example.org' "http://${control_plane_http}/api/v1/me")"
+[[ "$revoked_origin_status" == "403" ]] || fail "after the takedown the revoked release's origin = HTTP $revoked_origin_status, want 403 (no longer trusted)"
+log "takedown: the revoked release is no longer served, and its login origin is no longer trusted"
+
+# --- not covered here, stated rather than skipped ---------------------------
+# Two gateways: the Compose stack runs one kubo node. A second gateway needs a
+# second IPFS service peered with the first, which this suite does not add.
+# Offline cache and stale-cache behaviour (ADR-037 §10, §11(e)) run in a real
+# browser's Service Worker; this shell harness cannot exercise them.
+log "ADR-037 §11(a)/(b)/(d) and the takedown passed against the real stack; §11(c) two gateways and §11(e) browser behaviour are not run by this suite"
