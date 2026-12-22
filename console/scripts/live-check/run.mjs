@@ -103,6 +103,32 @@ try {
     console.log('PASS: first offer: ' + (await page.locator('#catalogue-body tr').first().textContent()));
     exitCode = 0;
   }
+  // Two more checks on the same page, each proving one stage C0 page on the stack:
+  // the deploy preview prepares a call and shows it (never signs), and the lease page
+  // answers for a lease id, with a status or the detail, never an empty result.
+  const checks = [];
+  if (exitCode === 0) {
+    await page.fill('#deploy-form [name=specHashHex]', 'ab'.repeat(32));
+    await page.fill('#deploy-form [name=cpuMillicores]', '1000');
+    await page.fill('#deploy-form [name=ramMB]', '512');
+    await page.fill('#deploy-form [name=storageGB]', '1');
+    await page.fill('#deploy-form [name=durationBlocks]', '100');
+    await page.click('#deploy-form button[type=submit]');
+    const call = (await page.textContent('#deploy-call')).trim();
+    const errorsHidden = await page.getAttribute('#deploy-errors', 'hidden');
+    const callOk = /^(0x)?[0-9a-f]{20,}$/i.test(call) && errorsHidden !== null;
+    checks.push(['deploy preview', callOk, callOk ? 'call ' + call.slice(0, 24) + '…' : 'no call shown (call: "' + call + '")']);
+
+    await page.fill('#lease-form [name=leaseId]', '1');
+    await page.click('#lease-form button[type=submit]');
+    await page.waitForFunction(() => document.getElementById('lease-status').textContent.trim() !== 'Lecture en cours…', null, { timeout: 60_000 }).catch(() => {});
+    const leaseStatus = (await page.textContent('#lease-status')).trim();
+    const leaseDetailShown = (await page.getAttribute('#lease-detail', 'hidden')) === null;
+    const leaseOk = leaseDetailShown || leaseStatus.length > 0 && !/Lecture en cours/.test(leaseStatus);
+    checks.push(['lease detail', leaseOk, leaseDetailShown ? 'detail shown' : 'status: ' + leaseStatus]);
+    for (const [name, ok, detail] of checks) console.log(`${ok ? 'PASS' : 'FAIL'}: ${name}: ${detail}`);
+    if (checks.some(([, ok]) => !ok)) exitCode = 1;
+  }
 } finally {
   await browser.close();
   server.close();
