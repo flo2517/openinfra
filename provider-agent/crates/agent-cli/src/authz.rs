@@ -15,8 +15,10 @@ use agent_core::callerauth::{
 use agent_core::invocation_service::VerifiedTenant;
 use agent_core::{AgentConfig, ChainMode, PortalKeys};
 use anyhow::{Context as _, Result};
+use http_body::{Body, Frame};
 #[cfg(test)]
 use std::convert::Infallible;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -75,54 +77,138 @@ pub fn startup_portal_keys(config: &AgentConfig) -> Result<PortalKeys> {
         }
         warn!("no Portal key is configured: every Portal RPC will be refused. To accept a Portal, {HOW}");
     }
+    for key in portals.iter() {
+        info!(portal_key = %fingerprint(key), "Portal key pinned");
+    }
     Ok(portals)
 }
 
 /// How often a running Agent re-reads its Portal keys.
 const RELOAD_INTERVAL: Duration = Duration::from_secs(5);
 
+/// How long one read may take before the keys are dropped.
+const RELOAD_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The server-streaming RPCs, where a caller keeps receiving after the check
+/// made when the request started.
+const STREAMING_RPCS: [&str; 1] = ["/openinfra.agent.v1.ProviderAgentService/StreamMetrics"];
+
 /// Longest request path written to the log.
 const LOGGED_PATH_CHARS: usize = 128;
 
-/// Applies one re-read of the configuration to the running set. A source that
-/// cannot be read or parsed empties the set until the next good read: an
-/// operator removing a key must never keep it active because of a typo
-/// elsewhere in the same file. `last_error` keeps each problem to one log line.
+/// Enough of a public key to tell it apart in a log.
+fn fingerprint(key: &[u8; 32]) -> String {
+    hex::encode(&key[..8])
+}
+
+/// Applies one re-read of the configuration to the running set, naming each key
+/// it adds or removes: a change to who commands the node must be visible. A
+/// source that cannot be read or parsed empties the set until the next good
+/// read, so that an operator removing a key never keeps it active because of a
+/// typo elsewhere in the same file. `last_error` keeps each problem to one log
+/// line.
 fn apply_reload(
     portals: &LivePortalKeys,
     loaded: Result<PortalKeys>,
     last_error: &mut Option<String>,
 ) {
-    match loaded {
+    let keys = match loaded {
         Ok(keys) => {
             *last_error = None;
-            if portals.replace(keys) {
-                info!(portal_keys = portals.len(), "Portal keys changed");
-            }
+            keys
         }
         Err(problem) => {
-            portals.replace(PortalKeys::default());
             let problem = format!("{problem:#}");
             if last_error.as_ref() != Some(&problem) {
                 error!(error = %problem, "cannot read the Portal keys: every Portal RPC is refused until this is fixed");
                 *last_error = Some(problem);
             }
+            PortalKeys::default()
         }
+    };
+    let change = portals.replace(keys);
+    for key in &change.added {
+        warn!(portal_key = %fingerprint(key), "Portal key added");
+    }
+    for key in &change.removed {
+        warn!(portal_key = %fingerprint(key), "Portal key removed");
     }
 }
 
 /// Keeps `portals` in step with what `load` reads.
 pub fn spawn_reload(
     portals: LivePortalKeys,
-    load: impl Fn() -> Result<PortalKeys> + Send + 'static,
+    load: impl Fn() -> Result<PortalKeys> + Send + Sync + 'static,
 ) {
-    tokio::spawn(async move {
-        let mut last_error = None;
-        loop {
-            tokio::time::sleep(RELOAD_INTERVAL).await;
-            apply_reload(&portals, load(), &mut last_error);
+    tokio::spawn(reload_loop(
+        portals,
+        Arc::new(load),
+        RELOAD_INTERVAL,
+        RELOAD_TIMEOUT,
+    ));
+}
+
+/// Each read runs on a blocking thread, so that one that hangs or panics is
+/// seen here and empties the set. If this loop itself stops, the set expires
+/// (`LivePortalKeys`).
+async fn reload_loop(
+    portals: LivePortalKeys,
+    load: Arc<dyn Fn() -> Result<PortalKeys> + Send + Sync>,
+    interval: Duration,
+    timeout: Duration,
+) {
+    let mut last_error = None;
+    loop {
+        let reader = Arc::clone(&load);
+        let mut read = tokio::task::spawn_blocking(move || reader());
+        match tokio::time::timeout(timeout, &mut read).await {
+            Ok(joined) => {
+                let loaded = joined
+                    .unwrap_or_else(|failed| Err(anyhow::anyhow!("the read failed: {failed}")));
+                apply_reload(&portals, loaded, &mut last_error);
+                tokio::time::sleep(interval).await;
+            }
+            Err(_) => {
+                let stuck = anyhow::anyhow!("a read has not returned after {timeout:?}");
+                apply_reload(&portals, Err(stuck), &mut last_error);
+                // One stuck read at a time: wait for it, and drop its late answer.
+                let _ = read.await;
+            }
         }
-    });
+    }
+}
+
+/// A response stream that ends as soon as its caller loses access.
+struct WhileAuthorized {
+    inner: BoxBody,
+    permitted: Box<dyn Fn() -> bool + Send>,
+    ended: bool,
+}
+
+impl Body for WhileAuthorized {
+    type Data = <BoxBody as Body>::Data;
+    type Error = <BoxBody as Body>::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if self.ended {
+            return Poll::Ready(None);
+        }
+        // Checked before each item is taken from the handler.
+        if !(self.permitted)() {
+            self.ended = true;
+            let status = Status::permission_denied("caller is no longer authorized");
+            let mut trailers = http::HeaderMap::new();
+            return Poll::Ready(Some(
+                status
+                    .add_header(&mut trailers)
+                    .map(|()| Frame::trailers(trailers)),
+            ));
+        }
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
 }
 
 /// Settings for tenant-signed RPCs (ADR-067). Without one, tenant RPCs are
@@ -423,15 +509,24 @@ impl<S> Authorized<S> {
         self
     }
 
-    /// Both key sets are read on every request, so a removed Portal key or a
-    /// validator that leaves the active set loses access on connections it
-    /// already holds.
     fn permits(&self, caller: Option<[u8; 32]>, path: &str) -> bool {
-        match caller {
-            Some(key) if self.portals.contains(&key) => PORTAL_RPCS.contains(&path),
-            Some(key) if self.validators.contains(&key) => VALIDATOR_RPCS.contains(&path),
-            _ => false,
-        }
+        key_permits(&self.portals, &self.validators, caller, path)
+    }
+}
+
+/// Both key sets are read on every check, so a removed Portal key or a
+/// validator that leaves the active set loses access on connections it already
+/// holds.
+fn key_permits(
+    portals: &LivePortalKeys,
+    validators: &ValidatorAllowlist,
+    caller: Option<[u8; 32]>,
+    path: &str,
+) -> bool {
+    match caller {
+        Some(key) if portals.contains(&key) => PORTAL_RPCS.contains(&path),
+        Some(key) if validators.contains(&key) => VALIDATOR_RPCS.contains(&path),
+        _ => false,
     }
 }
 
@@ -522,20 +617,39 @@ where
                 }
             });
         }
-        if self.permits(caller_key(&request), request.uri().path()) {
-            let fut = self.inner.call(request);
-            return Box::pin(async move { fut.await.map_err(Into::into) });
+        let caller = caller_key(&request);
+        if !self.permits(caller, request.uri().path()) {
+            // The path is the caller's text: log a bounded prefix of it.
+            let path: String = request
+                .uri()
+                .path()
+                .chars()
+                .take(LOGGED_PATH_CHARS)
+                .collect();
+            warn!(%path, stale_portal_keys = self.portals.is_stale(), "RPC refused: caller not authorized");
+            return Box::pin(async {
+                Ok(Status::permission_denied("caller is not authorized for this RPC").into_http())
+            });
         }
-        // The path is the caller's text: log a bounded prefix of it.
-        let path: String = request
-            .uri()
-            .path()
-            .chars()
-            .take(LOGGED_PATH_CHARS)
-            .collect();
-        warn!(%path, "RPC refused: caller not authorized");
-        Box::pin(async {
-            Ok(Status::permission_denied("caller is not authorized for this RPC").into_http())
+        let Some(rpc) = STREAMING_RPCS
+            .into_iter()
+            .find(|rpc| *rpc == request.uri().path())
+        else {
+            let response = self.inner.call(request);
+            return Box::pin(async move { response.await.map_err(Into::into) });
+        };
+        let portals = self.portals.clone();
+        let validators = self.validators.clone();
+        let response = self.inner.call(request);
+        Box::pin(async move {
+            let response = response.await.map_err(Into::into)?;
+            Ok(response.map(|inner| {
+                tonic::body::boxed(WhileAuthorized {
+                    inner,
+                    permitted: Box::new(move || key_permits(&portals, &validators, caller, rpc)),
+                    ended: false,
+                })
+            }))
         })
     }
 }
@@ -915,7 +1029,7 @@ mod tests {
         let load = || settings.load_portal_keys().map_err(anyhow::Error::from);
         let write = |keys: &[&Client]| {
             let lines: Vec<String> = keys.iter().map(|c| hex::encode(c.raw_key)).collect();
-            std::fs::write(&file, lines.join("\n")).unwrap();
+            write_key_file(&file, &lines.join("\n"));
         };
 
         write(&[&old]);
@@ -942,7 +1056,7 @@ mod tests {
         assert_eq!(call(&new_channel, &rpc).await, Code::Unimplemented);
 
         // An unreadable source keeps nobody, and a repaired one restores.
-        std::fs::write(&file, "not a key").unwrap();
+        write_key_file(&file, "not a key");
         apply_reload(&portals, load(), &mut last_error);
         assert_eq!(call(&new_channel, &rpc).await, Code::PermissionDenied);
         assert!(last_error.is_some());
@@ -950,6 +1064,116 @@ mod tests {
         apply_reload(&portals, load(), &mut last_error);
         assert_eq!(call(&new_channel, &rpc).await, Code::Unimplemented);
         assert!(last_error.is_none());
+    }
+
+    fn write_key_file(path: &std::path::Path, contents: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, contents).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    async fn wait_until(what: &str, condition: impl Fn() -> bool) {
+        for _ in 0..200 {
+            if condition() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting until {what}");
+    }
+
+    /// A read that hangs or panics must not leave the last key set in force.
+    #[tokio::test]
+    async fn a_read_that_hangs_or_panics_drops_the_keys_until_one_succeeds() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        const GOOD: u8 = 0;
+        const HANG: u8 = 1;
+        const PANIC: u8 = 2;
+        let key = [5; 32];
+        let mode = Arc::new(AtomicU8::new(GOOD));
+        let portals = LivePortalKeys::from(PortalKeys::from_iter([key]));
+        let read_mode = Arc::clone(&mode);
+        let task = tokio::spawn(reload_loop(
+            portals.clone(),
+            Arc::new(move || {
+                match read_mode.load(Ordering::SeqCst) {
+                    HANG => {
+                        while read_mode.load(Ordering::SeqCst) == HANG {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                    PANIC => panic!("broken read"),
+                    _ => {}
+                }
+                Ok(PortalKeys::from_iter([key]))
+            }),
+            Duration::from_millis(10),
+            Duration::from_millis(100),
+        ));
+
+        for broken in [HANG, PANIC] {
+            mode.store(broken, Ordering::SeqCst);
+            wait_until("the keys are dropped", || !portals.contains(&key)).await;
+            mode.store(GOOD, Ordering::SeqCst);
+            wait_until("the keys are back", || portals.contains(&key)).await;
+        }
+        task.abort();
+    }
+
+    /// A body that never runs out, like a metrics stream.
+    struct Endless;
+
+    impl Body for Endless {
+        type Data = <BoxBody as Body>::Data;
+        type Error = <BoxBody as Body>::Error;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            Poll::Ready(Some(Ok(Frame::data(Default::default()))))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_open_stream_ends_when_its_key_is_removed() {
+        let key = [9; 32];
+        let portals = LivePortalKeys::from(PortalKeys::from_iter([key]));
+        let validators = ValidatorAllowlist::new();
+        let live = portals.clone();
+        let mut body = WhileAuthorized {
+            inner: tonic::body::boxed(Endless),
+            permitted: Box::new(move || {
+                key_permits(&live, &validators, Some(key), STREAMING_RPCS[0])
+            }),
+            ended: false,
+        };
+        for _ in 0..3 {
+            assert!(next_frame(&mut body).await.unwrap().unwrap().is_data());
+        }
+        portals.replace(PortalKeys::default());
+        let last = next_frame(&mut body).await.unwrap().unwrap();
+        assert_eq!(last.into_trailers().unwrap()["grpc-status"], "7");
+        assert!(next_frame(&mut body).await.is_none());
+    }
+
+    async fn next_frame(
+        body: &mut WhileAuthorized,
+    ) -> Option<Result<Frame<<BoxBody as Body>::Data>, Status>> {
+        std::future::poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx)).await
+    }
+
+    #[test]
+    fn every_streaming_rpc_of_the_contract_is_rechecked() {
+        let streaming: Vec<String> =
+            include_str!("../../../../protocol/proto/openinfra/agent/v1/agent.proto")
+                .lines()
+                .filter(|line| line.contains("returns (stream "))
+                .filter_map(|line| line.trim().strip_prefix("rpc "))
+                .filter_map(|rest| rest.split('(').next())
+                .map(|name| format!("/{SERVICE}/{}", name.trim()))
+                .collect();
+        assert_eq!(streaming, STREAMING_RPCS);
     }
 }
 

@@ -170,7 +170,7 @@ async fn handle_init(chain_spec: Option<PathBuf>) -> Result<()> {
     let key_path = config.security.key_path.clone();
     info!(?key_path, "generating agent identity");
     let _identity = Ed25519IdentityManager::generate(key_path)?;
-    fs::write("config.yaml", serde_yaml::to_string(&config)?)?;
+    persist_config(&config)?;
     info!("agent initialized");
     Ok(())
 }
@@ -440,7 +440,13 @@ async fn record_bond_marker_best_effort(
 }
 
 async fn handle_start(dev: bool) -> Result<()> {
-    let config = load_config()?;
+    // The mTLS Agent takes its Portal keys from config.yaml, so it starts only
+    // on one that no other account can write.
+    let config = if dev {
+        load_config()?
+    } else {
+        load_trusted_config()?
+    };
     // FI1: read before config is moved below.
     let tenant_listener_on = config.tenant_listener.enabled;
     // ADR-044 Amendment 1 rule 2 / required test 4: the configured bond
@@ -1089,7 +1095,7 @@ async fn handle_start(dev: bool) -> Result<()> {
         .await?;
         // A removed or added key applies without a restart.
         authz::spawn_reload(portals.clone(), || {
-            Ok(load_config()?.control_plane.load_portal_keys()?)
+            Ok(load_trusted_config()?.control_plane.load_portal_keys()?)
         });
         info!(%addr, portal_keys = portals.len(), "gRPC server listening with mandatory mTLS (pinned Portal keys and active Network Validator keys)");
         // One gate around the whole router: every registered service sits behind
@@ -2171,9 +2177,23 @@ fn gpu_capability(gpu: &agent_inventory::GpuInventory) -> sharedv1::GpuCapabilit
     }
 }
 
+/// Upper bound on a `config.yaml` read through `load_trusted_config`.
+const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+
 fn load_config() -> Result<AgentConfig> {
-    let contents = fs::read_to_string("config.yaml")?;
-    let mut config: AgentConfig = serde_yaml::from_str(&contents)?;
+    parse_config(&fs::read_to_string("config.yaml")?)
+}
+
+/// `load_config`, refusing a file that another account can write.
+fn load_trusted_config() -> Result<AgentConfig> {
+    parse_config(&agent_core::trusted_file::read_trusted(
+        std::path::Path::new("config.yaml"),
+        MAX_CONFIG_BYTES,
+    )?)
+}
+
+fn parse_config(contents: &str) -> Result<AgentConfig> {
+    let mut config: AgentConfig = serde_yaml::from_str(contents)?;
     config
         .control_plane
         .validate()
@@ -2248,7 +2268,23 @@ where
 fn persist_config(config: &AgentConfig) -> Result<()> {
     let temporary = "config.yaml.tmp";
     fs::write(temporary, serde_yaml::to_string(config)?)?;
+    drop_shared_write(temporary)?;
     fs::rename(temporary, "config.yaml")?;
+    Ok(())
+}
+
+/// Whatever the umask, the Agent's own config.yaml must pass
+/// `load_trusted_config`. Other permission bits are left alone.
+#[cfg(unix)]
+fn drop_shared_write(path: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(path)?.permissions().mode();
+    fs::set_permissions(path, fs::Permissions::from_mode(mode & !0o022))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn drop_shared_write(_: &str) -> Result<()> {
     Ok(())
 }
 
