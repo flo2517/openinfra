@@ -114,11 +114,18 @@ pub fn pause_record_path(state_path: &Path) -> PathBuf {
 /// Recovers a pause record a crash left, before the Agent starts any container. It
 /// connects to Docker only when a record exists. Never raises (see `recover_at_start`).
 pub fn recover_pauses_at_start(state_path: &Path, gate: Gate) -> bool {
+    // PZ9: recovery and a snapshot pass in this process take the same lock. While a
+    // pass runs, recovery leaves its record and containers alone and waits for the
+    // next tick; it returns ok because nothing failed.
+    let _pass = match gate.begin_pass() {
+        Some(guard) => guard,
+        None => return true,
+    };
     let record = crate::pause::PauseRecord::new(pause_record_path(state_path));
     if !record.exists() {
         return true;
     }
-    match DockerRuntime::connect(gate) {
+    match DockerRuntime::connect(gate.clone()) {
         Ok(rt) => crate::pause::recover_at_start(&rt, &record),
         Err(e) => {
             tracing::error!(
@@ -239,6 +246,29 @@ impl Runtime for DockerRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PZ9: the recovery timer does nothing while a pass runs in this process, so a
+    /// running pass's record and containers are left to the pass.
+    #[test]
+    fn the_recovery_timer_waits_while_a_pass_runs_in_this_process() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("timer-pz9-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("state.json");
+        let record = crate::pause::PauseRecord::new(pause_record_path(&state));
+        record.write(&["app".to_string()]).unwrap();
+        let gate = Gate::new();
+        let _pass = gate.begin_pass().expect("the running pass holds the lock");
+        assert!(recover_pauses_at_start(&state, gate.clone()));
+        assert!(
+            record.exists(),
+            "the timer left the running pass's record alone"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use crate::pause::{StartMounts, VolumeRef};
 
     #[test]

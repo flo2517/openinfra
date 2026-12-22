@@ -11,7 +11,7 @@ on:
       suites:
         description: >-
           Suite numbers to run, in order, separated by spaces. Allowed:
-          60 70 75 80 90 95 97. Suite 90 needs no extra setup; 60 and 70 need the
+          60 70 75 80 86 90 95 97 98. Suite 90 needs no extra setup; 60 and 70 need the
           on-chain scheduling flag, which this workflow sets for the whole run.
         required: true
         default: "60 70"
@@ -48,7 +48,7 @@ jobs:
           REQUESTED: ${{ inputs.suites }}
         run: |
           set -euo pipefail
-          allowed="60 70 75 76 80 90 95 97 98"
+          allowed="60 70 75 76 80 86 90 95 97 98"
           names=()
           for token in $REQUESTED; do
             case " $allowed " in
@@ -62,7 +62,7 @@ jobs:
           [[ ${#names[@]} -gt 0 ]] || { echo "e2e-suites: no suites requested" >&2; exit 1; }
           onchain=false
           for n in "${names[@]}"; do
-            case "$n" in 60-*|70-*) onchain=true ;; esac
+            case "$n" in 60-*|70-*|86-*) onchain=true ;; esac
           done
           {
             echo "names=${names[*]}"
