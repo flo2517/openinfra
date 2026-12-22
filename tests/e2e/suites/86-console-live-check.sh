@@ -44,7 +44,8 @@ export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/30333/p2p/$peer_id"
   || fail "chain spec export for openinfra-dev failed"
 agent_dir="$(mktemp -d)"
 agent_port=50186
-provider_id="$(start_chain_verify_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid")" \
+# The helper logs to stdout too, so the provider id is its last line only.
+provider_id="$(start_chain_verify_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" | tail -n 1)" \
   || fail "the verify Agent failed to join/start"
 [[ "$provider_id" =~ ^[0-9a-f]{64}$ ]] || fail "the verify Agent's provider id is not 64-hex: '$provider_id'"
 log "verify Agent joined as $provider_id (chain_mode: verify, light_client, port $agent_port)"
