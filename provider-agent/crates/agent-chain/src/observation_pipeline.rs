@@ -976,7 +976,13 @@ mod tests {
         for sequence in 0..300 {
             running.sender.offer(record(sequence));
         }
-        thread::sleep(Duration::from_millis(300));
+        // Wait for the observed tries, not a fixed time: a loaded runner may start the worker late.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while TRIES - store.failures.load(Ordering::SeqCst) < 2
+            && std::time::Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
         let tried = TRIES - store.failures.load(Ordering::SeqCst);
         assert!(
             tried >= 2,
