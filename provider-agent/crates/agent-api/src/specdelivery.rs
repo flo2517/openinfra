@@ -456,6 +456,45 @@ mod tests {
     use crate::proto::SecretFile;
     use agent_chain::codec::{Lease, LeaseState, SchedulingRecord};
 
+    /// The shared vector the tenant builder (Go) produced for a function spec decodes
+    /// here with its function block: the Rust decoder and the Go encoder agree on
+    /// field 18, and the commitment is the one the chain will hold.
+    #[test]
+    fn a_tenant_built_function_spec_decodes_with_its_block() {
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../agent-chain/testdata/spec-commitment-vectors.json"
+        ))
+        .unwrap();
+        let case = doc["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| {
+                c["name"]
+                    .as_str()
+                    .is_some_and(|n| n.starts_with("v3: the tenant builder"))
+            })
+            .expect("the builder's function vector");
+        let spec = hex::decode(case["spec_hex"].as_str().unwrap()).unwrap();
+        let request = DeployRequest::decode(&spec[SPEC_SALT_LEN..]).expect("the payload decodes");
+        let block = request.function.expect("the function block (field 18)");
+        assert_eq!(
+            block.image_digest,
+            "registry.example/fn:1@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(block.memory_mb, 128);
+        assert_eq!(block.max_duration_ms, 5000);
+        assert_eq!(request.workload_id, "67e55044-10b1-426f-9247-bb680e5fe0c8");
+        assert!(
+            request.image.is_empty(),
+            "a function carries no workload image"
+        );
+        assert_eq!(
+            hex::encode(agent_chain::codec::spec_commitment(&spec).unwrap()),
+            case["hash"].as_str().unwrap()
+        );
+    }
+
     /// A recording executor double: captures every DeployRequest, returns a
     /// fixed container id. The REAL executor's validations are the push
     /// path's own (tested there); this double isolates THIS hook's logic.

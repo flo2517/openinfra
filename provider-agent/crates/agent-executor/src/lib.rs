@@ -5200,6 +5200,7 @@ mod routing_tests {
             tsi_public_key: Vec::new(),
             image_layers: None,
             database: None,
+            function: None,
             image: "busybox:1.36".to_string(),
             limits: Some(agent_api::proto::ResourceLimits {
                 gpu_count: 0,
@@ -5229,6 +5230,7 @@ mod routing_tests {
             tsi_public_key: Vec::new(),
             image_layers: None,
             database: None,
+            function: None,
             image: String::new(),
             limits: Some(agent_api::proto::ResourceLimits {
                 gpu_count: 0,

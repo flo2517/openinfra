@@ -150,6 +150,9 @@ func run(args []string) error {
 	trustRPC := flags.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint whose answers are NOT verified against finalized headers (ADR-062 §4 Stage A; prints a warning on every run)")
 	noDeliver := flags.Bool("no-deliver", false, "schedule + wait + seal, but skip the mailbox PUTs (test/tooling mode: the envelope is printed; result.Locators stays empty)")
 	tsiSeedPath := flags.String("tsi-seed", "", "the tenant's 64-byte composite TSI seed file (ADR-050 §1); its public key is sealed into the spec so the Agent can verify SecretUpdates for this workload")
+	functionImage := flags.String("function-image", "", "a serverless function (ADR-061 Stage 1): the image as name@sha256:<64 hex>; replaces --image")
+	functionMemoryMB := flags.Uint("function-memory-mb", 0, "the function's memory, 1..=512 MiB (ADR-061 Q3)")
+	functionMaxDurationMs := flags.Uint64("function-max-duration-ms", 0, "the function's max duration in ms (0 = the Agent's default, at most 300000)")
 	var secretFlags repeatedFlag
 	flags.Var(&secretFlags, "secret", "a deploy-time secret NAME=FILE (repeatable, ADR-051): the file's bytes are written to the workload's read-only secret mount; at most 16, 64 KiB each, and the sealed spec must fit one 256 KiB envelope")
 	flags.Usage = func() {
@@ -171,7 +174,33 @@ func run(args []string) error {
 	if *mailboxesRaw == "" {
 		missing = append(missing, "--mailboxes")
 	}
-	if *image == "" {
+	var function *tenantclient.FunctionInputs
+	if *functionImage != "" || *functionMemoryMB != 0 || *functionMaxDurationMs != 0 {
+		// A function spec: its image is the digest-pinned function image, and --image is not used.
+		if *image != "" {
+			return fmt.Errorf("a function takes --function-image, not --image")
+		}
+		if *functionImage == "" {
+			missing = append(missing, "--function-image")
+		}
+		if *functionMemoryMB == 0 {
+			missing = append(missing, "--function-memory-mb")
+		}
+		if *functionMemoryMB > tenantclient.MaxFunctionMemoryMB {
+			return fmt.Errorf("--function-memory-mb must be 1..=%d", tenantclient.MaxFunctionMemoryMB)
+		}
+		function = &tenantclient.FunctionInputs{
+			ImageDigest:   *functionImage,
+			MemoryMB:      uint32(*functionMemoryMB),
+			MaxDurationMs: *functionMaxDurationMs,
+		}
+		// Refused here, before the wallet is read and anything is dialled.
+		if len(missing) == 0 {
+			if err := tenantclient.ValidateFunction(*function); err != nil {
+				return fmt.Errorf("--function-*: %w", err)
+			}
+		}
+	} else if *image == "" {
 		missing = append(missing, "--image")
 	}
 	if *cpuMillicores == 0 {
@@ -295,6 +324,7 @@ func run(args []string) error {
 		Spec: tenantclient.SpecInputs{
 			WorkloadID:   workload,
 			Image:        *image,
+			Function:     function,
 			CPUCores:     float32(*cpuMillicores) / 1000.0,
 			MemoryMB:     int64(*ramMB),
 			EgressMbps:   int32(*egressMbps),
