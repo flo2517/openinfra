@@ -802,3 +802,42 @@ Known limits:
   to deliver stays undelivered until someone submits it.
 - A workload that failed rather than stopped signs no final statement: its escrow stays open until
   the payer refunds it or a dispute is ruled.
+
+## Amendment 2 (2026-12-22): disputes, exhausted escrows, early stops
+
+### Status
+
+Accepted by the repository owner on 2026-12-22. Nothing here is implemented by this text. It
+supersedes the parts of §4 named below.
+
+### 1. A dispute nobody rules on ends after 7 days
+
+`resolve_dispute` had no deadline, so a dispute could hold both sides' money for ever. A dispute
+with no ruling after 7 days lapses: the provider is paid for what its accepted statements measured
+and the payer gets the rest. The escrow returns to the state it had before the dispute, and the
+usual rules finish it. The next `refund_escrow`, `release_payout` or settlement call applies the
+lapse, so there is no new call and no block hook.
+
+- Time spent under a dispute counts toward no deadline (refund, dispute window, payout hold), and
+  time under the emergency pause counts toward none either.
+- A lapsed dispute uses up only the opener's right to dispute that escrow. The other side may still
+  dispute it once.
+
+### 2. Opening a dispute costs a deposit
+
+`dispute_escrow` holds 10 tokens of the caller (a balances hold with its own reason, ADR-046 §3).
+The deposit is lost only when the ruling goes against the caller, so it comes back when the dispute
+lapses.
+
+### 3. An exhausted escrow
+
+The tenant is warned and the Provider Agent stops the container one hour later. The warning is the
+chain's record of the escrow (`Degraded`) and the Agent's log. A chain that cannot be read stops
+nothing.
+
+### 4. An early stop
+
+A provider that ends a healthy lease early loses only its future income: the chain cannot tell a
+failure from a choice. A penalty for a breach is taken from the bond (ADR-036). The provider's other
+payments continue.
+
