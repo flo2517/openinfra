@@ -360,6 +360,9 @@ func runAccount(args []string) error {
 	if len(args) > 0 && args[0] == "public-key" {
 		return runAccountPublicKey(args[1:], os.Stdout)
 	}
+	if len(args) > 0 && args[0] == "balance" {
+		return runAccountBalance(args[1:], os.Stdout)
+	}
 	flags := flag.NewFlagSet("tenantctl account", flag.ExitOnError)
 	walletPath := flags.String("wallet", "", "the tenant's 32-byte Ed25519 seed file")
 	flags.Usage = func() {

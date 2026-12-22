@@ -83,7 +83,7 @@ func queueHex32(name, s string) ([32]byte, error) {
 
 func runQueue(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: tenantctl queue create|setup|consumer-key|genesis|send|receive|ack|dead-letters|recover [flags]")
+		return errors.New("usage: tenantctl queue create|setup|consumer-key|genesis|version|send|receive|ack|dead-letters|recover [flags]")
 	}
 	switch args[0] {
 	case "receive":
@@ -104,6 +104,8 @@ func runQueue(args []string, out io.Writer) error {
 		return runQueueConsumerKey(args[1:], out)
 	case "genesis":
 		return runQueueGenesis(args[1:], out)
+	case "version":
+		return runQueueVersion(args[1:], out)
 	}
 	return fmt.Errorf("unknown queue command %q", args[0])
 }
