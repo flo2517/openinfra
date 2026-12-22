@@ -17,6 +17,7 @@
 pub mod grant;
 pub mod lease;
 mod limit;
+pub mod client;
 pub mod merkle;
 mod readers;
 pub mod server;
