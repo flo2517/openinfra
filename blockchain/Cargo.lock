@@ -8640,6 +8640,7 @@ dependencies = [
  "pallet-availability",
  "pallet-escrow",
  "pallet-governance",
+ "pallet-keys",
  "pallet-network-validator",
  "pallet-openinfra-lease",
  "pallet-openinfra-rewards",

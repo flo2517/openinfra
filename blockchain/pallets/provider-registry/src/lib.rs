@@ -139,6 +139,19 @@ impl<AccountId> ProviderBondInspector<AccountId> for () {
     }
 }
 
+/// Whether `public_key` is `owner`'s own key (ADR-049 Amendment 6): nobody may
+/// register a key that only another account can sign with. The `()` default
+/// accepts any key, for mocks whose accounts are not keys.
+pub trait KeyOwnership<AccountId> {
+    fn is_own_key(owner: &AccountId, public_key: &[u8; 32]) -> bool;
+}
+
+impl<AccountId> KeyOwnership<AccountId> for () {
+    fn is_own_key(_: &AccountId, _: &[u8; 32]) -> bool {
+        true
+    }
+}
+
 pub trait WeightInfo {
     fn register_provider() -> Weight;
     fn set_status() -> Weight;
@@ -230,6 +243,8 @@ pub mod pallet {
 
     #[pallet::config]
     pub trait Config: frame_system::Config<RuntimeEvent: From<Event<Self>>> {
+        /// See [`KeyOwnership`].
+        type KeyOwnership: KeyOwnership<Self::AccountId>;
         /// Origin for `Registered -> Verified` in [`Pallet::set_status`]
         /// (ADR-049 Amendment 3, issue #337): provider verification is a
         /// governance act -- a proposal approved by two thirds of the
@@ -483,6 +498,8 @@ pub mod pallet {
         /// is refused for every origin. A provider becomes `Active` only by
         /// calling [`Pallet::activate`] itself, with its bond in place.
         ActivationIsSelfService,
+        /// The statement key is not the signer's own account.
+        PublicKeyNotOwnAccount,
     }
 
     #[pallet::call]
@@ -775,8 +792,36 @@ pub mod pallet {
     }
 
     impl<T: Config> Pallet<T> {
+        /// Replaces the statement key of `owner` when it is `outgoing`, and does
+        /// nothing otherwise. A runtime entry point for key rotation.
+        pub fn rotate_public_key(
+            owner: &T::AccountId,
+            outgoing: [u8; 32],
+            public_key: [u8; 32],
+        ) -> DispatchResult {
+            let Some(mut provider) = Providers::<T>::get(owner) else {
+                return Ok(());
+            };
+            if provider.public_key != outgoing {
+                return Ok(());
+            }
+            ensure!(
+                !ProviderByKey::<T>::contains_key(public_key),
+                Error::<T>::PublicKeyAlreadyRegistered
+            );
+            ProviderByKey::<T>::remove(outgoing);
+            ProviderByKey::<T>::insert(public_key, owner);
+            provider.public_key = public_key;
+            Providers::<T>::insert(owner, provider);
+            Ok(())
+        }
+
         fn do_register_provider(owner: T::AccountId, public_key: [u8; 32]) -> DispatchResult {
             ensure!(public_key != [0; 32], Error::<T>::InvalidPublicKey);
+            ensure!(
+                T::KeyOwnership::is_own_key(&owner, &public_key),
+                Error::<T>::PublicKeyNotOwnAccount
+            );
             ensure!(
                 !Providers::<T>::contains_key(&owner),
                 Error::<T>::AlreadyRegistered
