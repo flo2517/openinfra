@@ -25,12 +25,15 @@ Multipart upload is not supported, and most clients switch to it (and to ranged 
 ```ini
 # ~/.aws/config
 [profile openinfra]
+request_checksum_calculation = when_required
 s3 =
   multipart_threshold = 256MB
 ```
 
+The first line is for the AWS CLI 2, whose uploads otherwise use the chunked encoding, which answers `501`.
+
 - Use path-style addressing with an IP address or `localhost`. Clients do this by themselves for an IP endpoint.
-- Tried with boto3 1.43 and the AWS CLI 1.46. Other clients are untested.
+- Tried with boto3 and the AWS CLI 1.46. Other clients are untested.
 
 ## Operations
 
