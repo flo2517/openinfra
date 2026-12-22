@@ -827,74 +827,66 @@ impl LocalState {
     }
 }
 
+/// Longest `LocalState::open_bounded` waits for sled's asynchronous release
+/// of the database-file lock before it returns the contention error (#283).
+const LOCK_RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Pause between retries while the database-file lock is still held.
+const LOCK_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
+
+impl LocalState {
+    /// Opens the store like [`LocalState::open`], but waits a bounded time for
+    /// sled's asynchronous release of the database-file lock (#283).
+    ///
+    /// sled releases its exclusive lock on the db file only after a queued
+    /// write task finishes, so a drop-then-reopen in the same process can see
+    /// `WouldBlock` for a moment. Only that contention error is retried, and
+    /// only until [`LOCK_RELEASE_WAIT`]. Every other error, and a lock that is
+    /// never released, is returned at once. One handle per process remains
+    /// the real fix; this is the safety net for the paths that still reopen.
+    ///
+    /// The retry blocks the calling thread, so keep it off busy async paths.
+    pub fn open_bounded(path: impl AsRef<Path>) -> Result<Self, LocalStateError> {
+        let path = path.as_ref();
+        let deadline = std::time::Instant::now() + LOCK_RELEASE_WAIT;
+        loop {
+            match Self::open(path) {
+                Ok(state) => return Ok(state),
+                Err(err)
+                    if is_sled_db_lock_contention(&err) && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(LOCK_RETRY_PAUSE);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+/// The contention signal sled surfaces through `LocalStateError`: its failed
+/// `try_lock_exclusive` reads `could not acquire lock on "<path>": ... WouldBlock`,
+/// wrapped as `local state storage failed: ...`. The inner `io::Error` has no
+/// discriminating kind, so the text is the only precise signal. If sled rewords
+/// it, the retry never engages and the open fails as before; it cannot fail silently.
+fn is_sled_db_lock_contention(err: &LocalStateError) -> bool {
+    matches!(err, LocalStateError::Storage(_)) && err.to_string().contains("could not acquire lock")
+}
+
+/// Whether `err` means another process holds the state directory's lock. The
+/// running Agent holds it for its whole life, so a bond step that finds it held
+/// knows the Agent is there to record the marker on its next tick.
+pub fn is_lock_held_elsewhere(err: &LocalStateError) -> bool {
+    is_sled_db_lock_contention(err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Issue #283: opens the sled-backed `LocalState` at `path`, waiting
-    /// bounded on sled's *asynchronous* release of the database-file lock.
-    ///
-    /// sled's drop path never joins its global write threadpool: the last
-    /// `Arc<File>` -- and with it the exclusive `fs2` lock on the db file
-    /// -- can still be held by a queued `write_to_log` task for a sliver
-    /// after the final `Db` handle is dropped. A restart-shaped test that
-    /// drops one `LocalState` and immediately reopens the same directory
-    /// can therefore meet sled's non-blocking `try_lock_exclusive` still
-    /// holding `WouldBlock` under CI load -- the #283 flake class, observed
-    /// in CI (run 48224883320, job "Provider Agent / Rust") on
-    /// `workload_mapping_survives_reopen_and_enforces_conflicts` below
-    /// (`could not acquire lock on "/tmp/.tmp3aetrc/db": WouldBlock`), and
-    /// reproduced under load on `renewal_nonce_survives_reopen...` here.
-    ///
-    /// The retry engages only for that exact contention error and is
-    /// bounded by a hard deadline, so no assertion is weakened: every
-    /// other storage error -- and a lock that is genuinely never released
-    /// -- still fails the test loudly. (sled's own `testing` feature makes
-    /// the same trade for the same reason: it blocks on `lock_exclusive`
-    /// instead of `try_lock_exclusive` "because during testing there are
-    /// many filesystem race condition[s] ... causing locks to be held for
-    /// long periods of time".) The brief `thread::sleep` only ever blocks
-    /// the current test thread while that contention window is open.
-    ///
-    /// This is the canonical, regression-tested copy of the helper (see
-    /// `open_local_state_waits_out_a_briefly_held_db_lock` below); the
-    /// agent-executor test suite carries a deliberate twin
-    /// (`tests::open_local_state`) because `cfg(test)` items do not cross
-    /// crate boundaries, and promoting test-only logic into agent-core's
-    /// production API was rejected: production opens `LocalState` once per
-    /// process and `flock` is per-fd, so a same-process drop->reopen is the
-    /// only shape that can hit this race.
+    /// Test wrapper over the production [`LocalState::open_bounded`] (#283):
+    /// reopens of a just-dropped directory wait out sled's lock release.
     fn open_local_state(path: &Path) -> LocalState {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            match LocalState::open(path) {
-                Ok(state) => return state,
-                Err(err) if is_sled_db_lock_contention(&err) => {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "sled db lock at {} still held after 10s: {err}",
-                        path.display()
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                Err(err) => panic!("open local state at {}: {err}", path.display()),
-            }
-        }
-    }
-
-    /// The contention signal sled surfaces through `LocalStateError`:
-    /// its failed `try_lock_exclusive` is an `io::Error` whose Display
-    /// reads `could not acquire lock on "<path>": ... WouldBlock ...`
-    /// (wrapped by sled as `IO error: ...`, then by `LocalStateError` as
-    /// `local state storage failed: ...`). The inner `io::Error` carries
-    /// no discriminating kind (`ErrorKind::Other` around the formatted
-    /// message), so the text is the only precise signal; the matcher is
-    /// kept byte-identical to the agent-executor twin's. Should sled ever
-    /// reword it, the retry simply never engages and the test behaves
-    /// exactly as before; it can never fail silently.
-    fn is_sled_db_lock_contention(err: &LocalStateError) -> bool {
-        matches!(err, LocalStateError::Storage(_))
-            && err.to_string().contains("could not acquire lock")
+        LocalState::open_bounded(path).expect("open local state")
     }
 
     /// Regression guard for [`open_local_state`]'s retry path (#283): the
@@ -950,6 +942,42 @@ mod tests {
                 .next_heartbeat_sequence()
                 .expect("heartbeat survives reopen"),
             3
+        );
+    }
+
+    /// #283 / join-and-bond in one process: the bond-satisfied marker and the
+    /// leaf certificate are written through ONE handle (as `agent-cli` does
+    /// now), and both survive a bounded reopen. Before the fix the join
+    /// dropped the marker's handle and reopened the directory while sled's
+    /// lock was still releasing, which failed with "could not acquire lock".
+    #[test]
+    fn bond_marker_and_leaf_store_share_one_handle_in_one_process() {
+        const GENESIS: [u8; 32] = [0xddu8; 32];
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let certificate = LeafCertificate {
+            private_key_pem: "-----BEGIN PRIVATE KEY-----\nfake\n-----END PRIVATE KEY-----\n"
+                .to_string(),
+            certificate_pem: "-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----\n"
+                .to_string(),
+            serial: "424242".to_string(),
+            expires_at_unix: 1_700_200_000,
+        };
+        {
+            let state = LocalState::open_bounded(directory.path()).expect("open once");
+            state
+                .record_bond_satisfied_observed(&GENESIS)
+                .expect("bond marker through the one handle");
+            state
+                .store_leaf_certificate(&certificate)
+                .expect("leaf store through the same handle");
+        }
+        let reopened = LocalState::open_bounded(directory.path()).expect("bounded reopen");
+        assert!(reopened
+            .bond_satisfied_observed(&GENESIS)
+            .expect("read marker after reopen"));
+        assert_eq!(
+            reopened.leaf_certificate().expect("read leaf after reopen"),
+            Some(certificate)
         );
     }
 
@@ -1441,7 +1469,7 @@ mod rotation_binding_tests {
                 Err(LocalStateError::RotationBindingConflict(_))
             ));
         }
-        let reopened = LocalState::open(&path).expect("reopen");
+        let reopened = LocalState::open_bounded(&path).expect("reopen local state");
         assert_eq!(
             reopened.rotation_binding("lease-1").unwrap(),
             Some(binding(7))
