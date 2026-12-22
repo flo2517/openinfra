@@ -442,23 +442,57 @@ async fn record_bond_marker_best_effort(
 /// ADR-077: starts the loopback OCI mirror when `OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR`
 /// is true. The bind must be loopback (default 127.0.0.1:5055). Until the layer fetch
 /// fills a store (piece 4), the mirror serves no blobs.
-async fn start_image_layers_mirror() -> Result<Option<tokio::task::JoinHandle<()>>> {
+async fn start_image_layers_mirror(
+    blob_dir: PathBuf,
+    pull_mode: bool,
+) -> Result<
+    Option<(
+        tokio::task::JoinHandle<()>,
+        agent_executor::ImageLayerRecords,
+    )>,
+> {
     let enabled = parse_env::<bool>("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR")?.unwrap_or(false);
     let bind = env::var("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR_BIND")
         .unwrap_or_else(|_| "127.0.0.1:5055".to_string());
+    let disk_limit_bytes = parse_env::<u64>("OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES")?;
+    // ADR-077 switch: every requirement is checked before anything starts. No layer source
+    // exists yet, so an on switch refuses to start here.
+    let settings = agent_core::image_layers_switch::check_switch(
+        agent_core::image_layers_switch::SwitchInputs {
+            enabled,
+            pull_mode,
+            bind: &bind,
+            source_configured: false,
+            disk_limit_bytes,
+        },
+    )
+    .map_err(|reason| anyhow::anyhow!("image layers: {reason}"))?;
+    let Some(settings) = settings else {
+        return Ok(None);
+    };
     let listener = agent_core::lease_mirror::listener_config(enabled, &bind)
         .map_err(|error| anyhow::anyhow!("image layers mirror: {error:?}"))?;
     if !listener.enabled {
         return Ok(None);
     }
-    let leases = Arc::new(std::sync::RwLock::new(agent_core::lease_layers::LeaseLayers::new()));
+    let leases = Arc::new(std::sync::RwLock::new(
+        agent_core::lease_layers::LeaseLayers::new(),
+    ));
     let blobs: Arc<dyn agent_core::lease_mirror::BlobStore> =
         Arc::new(agent_core::lease_mirror::NoBlobs);
-    let (address, task) = agent_core::lease_mirror::serve(leases, blobs, listener)
+    let (address, task) = agent_core::lease_mirror::serve(leases.clone(), blobs, listener)
         .await
         .map_err(|error| anyhow::anyhow!("image layers mirror: {error:?}"))?;
     info!("image layers mirror listening on {address} (loopback only)");
-    Ok(Some(task))
+    std::fs::create_dir_all(&blob_dir)
+        .map_err(|error| anyhow::anyhow!("image layers folder: {error}"))?;
+    let records = agent_executor::ImageLayerRecords {
+        records: leases,
+        mirror: address.to_string(),
+        blob_dir,
+        disk_limit_bytes: settings.disk_limit_bytes,
+    };
+    Ok(Some((task, records)))
 }
 
 async fn handle_start(dev: bool) -> Result<()> {
@@ -492,7 +526,14 @@ async fn handle_start(dev: bool) -> Result<()> {
     // §5 amending ADR-028 §2: the chain is the anchor for new work).
     let chain_verifier = agent_chain::build_verifier(&config.chain).await?;
     // ADR-077: the loopback OCI mirror starts only when the owner turns it on.
-    let _image_layers_mirror = start_image_layers_mirror().await?;
+    let image_layers_dir = config
+        .executor
+        .state_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("image-layers");
+    let pull_mode = matches!(config.chain.chain_mode, agent_core::ChainMode::Pull);
+    let image_layers = start_image_layers_mirror(image_layers_dir, pull_mode).await?;
     let identity_manager = Arc::new(Ed25519IdentityManager::new(
         config.security.key_path.clone(),
     )?);
@@ -803,8 +844,8 @@ async fn handle_start(dev: bool) -> Result<()> {
             }
         });
     }
-    let docker_executor = Arc::new(
-        DockerExecutor::connect_with_gate(
+    let docker_executor = {
+        let executor = DockerExecutor::connect_with_gate(
             Arc::clone(&local_state),
             config.executor.clone(),
             pause_gate.clone(),
@@ -813,8 +854,18 @@ async fn handle_start(dev: bool) -> Result<()> {
         .with_gpu_devices(enumerated_gpu_refs(
             &config.executor,
             &agent_inventory::NvidiaSmiProbe,
-        )),
-    );
+        ));
+        // ADR-077: with the mirror on, lease end removes its references, and start-up
+        // removes the stale ones (J5). A failure here is logged, not a start-up refusal.
+        let executor = match image_layers.as_ref() {
+            Some((_, records)) => executor.with_image_layers(records.clone()),
+            None => executor,
+        };
+        if let Err(error) = executor.reconcile_image_layers().await {
+            warn!(%error, "image layers: start-up cleanup failed");
+        }
+        Arc::new(executor)
+    };
     // ADR-028 §3: reuses the same 15s cadence as the heartbeat loop above
     // (no new timer). Runs unconditionally, connected or not -- see
     // DockerExecutor::enforce_lease_expiry's own doc comment for why this
