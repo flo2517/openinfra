@@ -152,7 +152,10 @@ func New(cfg Config) (*Gateway, error) {
 	if len(cfg.Group) == 0 {
 		return nil, errors.New("a route needs at least one replica")
 	}
-	own := ownAddresses()
+	own, err := ownAddresses()
+	if err != nil {
+		return nil, err
+	}
 	group := make(map[uint64]bool, len(cfg.Group))
 	for _, lease := range cfg.Group {
 		ep, ok := cfg.Endpoints[lease]
@@ -197,7 +200,10 @@ func (g *Gateway) Record(obs replicaroute.Observation) bool {
 // leaves the previous routes in place and returns the error, so a bad view
 // cannot widen the routes.
 func (g *Gateway) SetRoutes(group []uint64, endpoints map[uint64]string) error {
-	own := ownAddresses()
+	own, err := ownAddresses()
+	if err != nil {
+		return err
+	}
 	for lease, ep := range endpoints {
 		if err := validateEndpoint(ep, g.cfg.AllowLoopbackEndpoints, own); err != nil {
 			return fmt.Errorf("lease %d: %w", lease, err)

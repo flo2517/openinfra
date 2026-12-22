@@ -21,7 +21,28 @@ type Prober struct {
 	state         map[string]*backoff
 	lastOK        map[string]time.Time // last successful probe, kept across back-off
 	timeout       time.Duration
+	// GE4: a host that fails backs off on every port, and a provider account has
+	// a budget of failed probes per window, so one provider cannot make the
+	// gateway dial its hosts over and over through many endpoints.
+	hosts        map[string]*backoff
+	accountFails map[[32]byte]*failBudget
 }
+
+// failBudget counts a provider account's failed probes in one window.
+type failBudget struct {
+	windowStart time.Time
+	failures    int
+}
+
+// ProviderFailureBudget is how many failed probes one provider account may cause
+// per ProviderFailureWindow before the gateway stops probing it (GE4). Local policy.
+const (
+	ProviderFailureBudget = 20
+	ProviderFailureWindow = 10 * time.Minute
+)
+
+// ErrProbeBudget is returned while a provider account has used its failure budget.
+var ErrProbeBudget = errors.New("provider account has used its failed-probe budget")
 
 type backoff struct {
 	failures     int       // consecutive failures, all kinds
@@ -51,7 +72,8 @@ const defaultProbeTimeout = 5 * time.Second
 // tests need no network.
 func NewProber(now func() time.Time, allowLoopback bool, own map[string]bool) *Prober {
 	return &Prober{now: now, allowLoopback: allowLoopback, own: own,
-		state: make(map[string]*backoff), lastOK: make(map[string]time.Time), timeout: defaultProbeTimeout}
+		state: make(map[string]*backoff), lastOK: make(map[string]time.Time), timeout: defaultProbeTimeout,
+		hosts: make(map[string]*backoff), accountFails: make(map[[32]byte]*failBudget)}
 }
 
 // backoffFor is 1s after the first failure, doubling, capped at 10 minutes.
@@ -78,11 +100,24 @@ func (p *Prober) Probe(ctx context.Context, endpoint string, key []byte, c Chall
 	if err := validateEndpoint(endpoint, p.allowLoopback, p.own); err != nil {
 		return err
 	}
+	host, _, _ := net.SplitHostPort(endpoint)
 	p.mu.Lock()
 	b := p.state[endpoint]
 	if b != nil && p.now().Before(b.next) {
 		p.mu.Unlock()
 		return fmt.Errorf("%w until %v", ErrBackingOff, b.next)
+	}
+	// A recently healthy endpoint keeps its own restart retry (restart note), so
+	// the host's growing back-off does not stop it: the restart cost stays one
+	// minute, and the account budget still bounds the rate.
+	if hb := p.hosts[host]; hb != nil && p.now().Before(hb.next) && !p.recentlyHealthy(endpoint, p.now()) {
+		p.mu.Unlock()
+		return fmt.Errorf("%w: host %s until %v", ErrBackingOff, host, hb.next)
+	}
+	if fb := p.accountFails[c.Account]; fb != nil && p.now().Sub(fb.windowStart) < ProviderFailureWindow &&
+		fb.failures >= ProviderFailureBudget {
+		p.mu.Unlock()
+		return ErrProbeBudget
 	}
 	p.mu.Unlock()
 
@@ -93,8 +128,22 @@ func (p *Prober) Probe(ctx context.Context, endpoint string, key []byte, c Chall
 	now := p.now()
 	if err == nil {
 		delete(p.state, endpoint)
+		delete(p.hosts, host)
 		p.lastOK[endpoint] = now
 		return nil
+	}
+	if !p.recentlyHealthy(endpoint, now) {
+		p.recordHostFailure(host, now)
+	}
+	fb := p.accountFails[c.Account]
+	if fb == nil || now.Sub(fb.windowStart) >= ProviderFailureWindow {
+		fb = &failBudget{windowStart: now}
+		p.accountFails[c.Account] = fb
+	}
+	// Restart retries of a recently healthy endpoint are bounded per endpoint and
+	// do not spend the account's budget; every other failure does.
+	if !p.recentlyHealthy(endpoint, now) {
+		fb.failures++
 	}
 	if b == nil {
 		b = &backoff{}
@@ -114,6 +163,24 @@ func (p *Prober) Probe(ctx context.Context, endpoint string, key []byte, c Chall
 	b.slowFailures++
 	b.next = now.Add(backoffFor(b.slowFailures))
 	return err
+}
+
+// recentlyHealthy reports whether the endpoint answered within RecentlyHealthy.
+// Callers hold p.mu.
+func (p *Prober) recentlyHealthy(endpoint string, now time.Time) bool {
+	last, ok := p.lastOK[endpoint]
+	return ok && now.Sub(last) <= RecentlyHealthy
+}
+
+// recordHostFailure grows the host's back-off with its own failure count.
+func (p *Prober) recordHostFailure(host string, now time.Time) {
+	hb := p.hosts[host]
+	if hb == nil {
+		hb = &backoff{}
+		p.hosts[host] = hb
+	}
+	hb.failures++
+	hb.next = now.Add(backoffFor(hb.failures))
 }
 
 func (p *Prober) probeOnce(ctx context.Context, endpoint string, key []byte, c Challenge) error {

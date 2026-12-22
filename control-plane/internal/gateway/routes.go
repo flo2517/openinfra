@@ -107,7 +107,10 @@ func (b *RouteBuilder) Refresh(ctx context.Context) error {
 	// the group still routes, so one bad provider cannot take a tenant's site down.
 	candidates := make([]uint64, 0, len(view.Targets))
 	eps := make(map[uint64]string, len(view.Targets))
-	own := ownAddresses()
+	own, err := ownAddresses()
+	if err != nil {
+		return err
+	}
 	for lease, t := range view.Targets {
 		if err := validateEndpoint(t.Endpoint, b.gw.cfg.AllowLoopbackEndpoints, own); err != nil {
 			log.Printf("gateway: lease %d skipped, endpoint refused by policy: %v", lease, err)

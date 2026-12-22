@@ -84,20 +84,37 @@ func checkTarget(ip net.IP, allowLoopback bool) error {
 	return nil
 }
 
+// ErrNoOwnAddresses is returned when the gateway cannot tell its own addresses.
+// Without them an endpoint that points back at the gateway would pass, so the
+// gateway refuses to route at all rather than fail open (GE5).
+var ErrNoOwnAddresses = errors.New("the gateway's own addresses are unknown")
+
 // ownAddresses returns the gateway host's own interface addresses, so an
 // endpoint that points back at the gateway is refused.
-func ownAddresses() map[string]bool {
-	own := map[string]bool{}
+func ownAddresses() (map[string]bool, error) {
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {
-		return own
+		return nil, fmt.Errorf("%w: %v", ErrNoOwnAddresses, err)
 	}
+	return ownFrom(addrs)
+}
+
+// ownFrom takes the exact address of each interface, never its network: a range
+// such as 10.0.0.0/8 is not an address of this host, so it is not added, and no
+// other host in that range is refused for being our own. An empty result fails.
+func ownFrom(addrs []net.Addr) (map[string]bool, error) {
+	own := map[string]bool{}
 	for _, a := range addrs {
-		if ipn, ok := a.(*net.IPNet); ok && !ipn.IP.IsLoopback() {
-			own[ipn.IP.String()] = true
+		ipn, ok := a.(*net.IPNet)
+		if !ok || ipn.IP.IsLoopback() {
+			continue
 		}
+		own[ipn.IP.String()] = true
 	}
-	return own
+	if len(own) == 0 {
+		return nil, fmt.Errorf("%w: no non-loopback address", ErrNoOwnAddresses)
+	}
+	return own, nil
 }
 
 // validateEndpoint accepts only a literal IP and a port, and refuses targets

@@ -125,6 +125,8 @@ GP3c (added with #629): the Agent first checks that a challenge targets it (gene
 
 GP3e (replay across a head that reads lower, and across a restart): the Agent keeps the highest finalized head it has seen, so a head that reads lower again cannot drop a kept nonce. Nonces are kept in memory only, so after a restart the Agent refuses every challenge whose finalized block is at or below its startup head plus the lag margin (20 blocks). A challenge admitted just before a restart therefore cannot be replayed after it. The startup head is required by the gate's constructor, so no gate runs without one.
 - The probe follows the GW1 address policy (literal, public, not the gateway's own address) and backs off after a failure, so a failing endpoint cannot be used to hammer a host.
+- GE4: a failing host backs off on every one of its ports, and each provider account has a budget of failed probes per window (20 per 10 minutes, local policy). Restart retries of a recently healthy endpoint keep their own 5 s schedule and do not spend the budget, so a restart is not slowed by the host back-off.
+- GE5: the gateway's own addresses are the exact addresses of its interfaces, never a network range. If none can be read, or none is non-loopback, the gateway refuses to route at all rather than accept every endpoint.
 - An answer is valid only on the connection that carried its challenge. There is no cache of answers.
 
 **Why each part is there.**
@@ -206,6 +208,8 @@ A failed check opens no route. A newer revision that was recorded (check 6) clos
 ### 4. The limit of the first link
 
 **GR2: the provider's proof.** The registry holds one 32-byte key per provider. The proof of Amendment 1 is composite (Ed25519 and ML-DSA-65), but the ML-DSA half of a provider's key is not on chain, so no finalized state can anchor it. Until it is, a gateway checks the Ed25519 half against the registry, and the ML-DSA half is not checked against any chain record. Three conditions make that acceptable for now: (i) no text in this ADR or elsewhere says the link is post-quantum protected; (ii) the reader compares the first 32 bytes of the Agent's composite key with the registry key; (iii) the full composite signature is still verified. The cheap anchor (not built) is the Agent's on-chain host and port record for a lease: it can carry the fingerprint (BLAKE2b-256) of the Agent's composite key at no extra write, and the gateway then compares the composite key against that fingerprint. The answer stays bound to the address, the lease, the genesis, the account and the port, so the Ed25519 half alone cannot make a proof for another place. Where the ML-DSA key comes from is a decision for the provider-key work (ADR-050 stage 2 onward). Until then, the text of Amendment 1 must not say the composite key comes from the registry.
+
+*GE6:* the fingerprint of Amendment 3 gives no post-quantum protection by itself. The record is authorised by the provider's classical Ed25519 signature on the extrinsic, so a quantum attacker who forges that signature can write a record, and the fingerprint then names a key of the attacker's choosing. The composite signature on the challenge is what the fingerprint is compared against, so it protects a route only as far as the record is trusted.
 
 **The same for tenants.** The consumer's account is its Ed25519 key. Its ML-DSA half is bound only through the route suffix (§5).
 
