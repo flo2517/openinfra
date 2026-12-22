@@ -141,7 +141,7 @@ container_db() { docker cp "openinfra-$1:/run/openinfra/secrets/db" - 2>/dev/nul
 # registry.k8s.io/pause, not busybox: the workload carries no command, so busybox's
 # default `sh` reads EOF and exits at once, and the container is then not running.
 # pause stays up, as suite 70's row 1 does.
-# tenantctl submit pins --image by digest (name@sha256:...), the same pin suite 70 uses.
+# tenantctl submit pins --image by digest, the same pin suite 70 uses.
 docker pull -q registry.k8s.io/pause:3.9 >/dev/null
 row1_image="$(docker inspect --format='{{index .RepoDigests 0}}' registry.k8s.io/pause:3.9)"
 row1_workload="$(uuidgen)"
