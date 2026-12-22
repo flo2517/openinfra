@@ -208,11 +208,16 @@ ChainAnchor { lease_id: u64, block_hash: [u8; 32] }
 
 `event_id` (the acceptance criterion's "deterministic event ID") is **not** a random UUID — it is
 `sha256("openinfra-eventlog-v1\x00" || subject_type || be_u32(len(subject_id)) || subject_id ||
-be_u64(sequence) || prev_event_hash || event_type || payload_hash)`, the same domain-separated,
+be_u64(sequence) || prev_event_hash || be_u32(len(event_type)) || event_type || payload_hash)`, the same domain-separated,
 hand-rolled canonical encoding `internal/metering/signing.go`'s `signedBytes` already establishes
 for exactly this reason (byte-identical across Go and Rust regardless of each language's proto
 marshal implementation). Two independently-constructed replicas that received the same event
 compute the same `event_id` without coordinating — the definition of deterministic.
+
+> **Erratum (issue #211, 2026-12-22).** The formula above previously omitted the `be_u32(len(event_type))`
+> length prefix before `event_type`. The shipped `internal/eventlog.CoreBytes` has always written it, so the
+> code is correct and this text is what changed. Go and Rust must match the shipped encoding byte for byte.
+> `SignedBytes` covers a strict superset (core bytes, then `chain_anchor` and `signer_public_key`), as the code documents.
 
 This directly answers the "is this CRDT-friendly, or does the write pattern argue for something
 simpler" instruction: it argues for something simpler, and the simpler thing is what this codebase
