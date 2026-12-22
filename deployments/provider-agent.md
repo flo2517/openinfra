@@ -62,6 +62,9 @@ sudo systemctl start docker
 `executor.allow_unenforced_disk_quota_dev`, which lets an ext4 host run workloads. The Agent ignores
 it unless every Control Plane endpoint is local.
 
+In a workload, `/etc/hosts`, `/etc/hostname` and `/etc/resolv.conf` are read-only: Docker keeps them
+outside the quota. An image that rewrites them at start fails.
+
 ## Docker boundary
 
 The Agent does **not** mount `/var/run/docker.sock`. A dedicated, digest-pinned socket proxy exposes only Docker container, image, info, version, ping, and required `POST` endpoints on the internal `docker-executor` network. Only the Agent joins that network; the Control Plane and other services cannot reach the proxy. The proxy alone mounts the socket. This reduces accidental API exposure but is not a complete authorization boundary: Docker container creation can still imply host-level impact, and access to the Docker socket remains root-equivalent. The proxy also needs a writable container layer to render its HAProxy configuration at boot. Do not expose port `2375`, reuse this development configuration on an untrusted host, or attach unrelated services to `docker-executor`.

@@ -54,7 +54,9 @@ operator with root on their own host can change them.
 
 Each workload container gets a size limit on its writable layer (`executor.max_container_disk_mb`),
 each volume the Agent creates one (`executor.max_volume_disk_mb`), including the anonymous volumes
-an image declares, and container logs are capped in size and number. Failed containers and their
+an image declares, and container logs are capped in size and number. The three files Docker mounts
+from its own data directory (`/etc/hosts`, `/etc/hostname`, `/etc/resolv.conf`), where no limit
+applies, are read-only in the container. Failed containers and their
 anonymous volumes are removed.
 
 Docker accepts a size option on setups that do not enforce it, so the Agent checks by writing past a
@@ -83,6 +85,10 @@ quota still gets one: the waiver only matters when the probe fails.
 
 What a workload can write is bounded by its container limit, plus one volume limit per volume it
 mounts (an image may declare at most 4), plus its capped logs.
+
+Not bounded by this decision: the number of files (the limits count blocks, so one workload can
+still use up the file system's inodes), the number of named volumes a request mounts, and the size
+of pulled images.
 
 ## Consequences
 

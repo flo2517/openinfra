@@ -99,6 +99,20 @@ pub struct DiskQuota {
 /// quota, so their number bounds what one workload can write.
 const MAX_IMAGE_VOLUMES: usize = 4;
 
+/// What a workload container sees but cannot write. Docker's own list, which
+/// setting one replaces, plus the three files it mounts from its data
+/// directory: they are outside the container's and the volumes' limits.
+const READONLY_PATHS: [&str; 8] = [
+    "/proc/bus",
+    "/proc/fs",
+    "/proc/irq",
+    "/proc/sys",
+    "/proc/sysrq-trigger",
+    "/etc/hosts",
+    "/etc/hostname",
+    "/etc/resolv.conf",
+];
+
 /// Container logs on the provider's disk: size of one file, and how many.
 const LOG_MAX_SIZE: &str = "10m";
 const LOG_MAX_FILES: &str = "3";
@@ -933,6 +947,7 @@ impl ContainerEngine for BollardEngine {
             pids_limit: Some(spec.pids_limit),
             security_opt: Some(vec!["no-new-privileges:true".to_string()]),
             cap_drop: Some(vec!["ALL".to_string()]),
+            readonly_paths: Some(READONLY_PATHS.map(String::from).to_vec()),
             init: Some(true),
             // Issue #174: replaces implicit membership in Docker's
             // default bridge (zero inter-container isolation) with the
@@ -5757,6 +5772,35 @@ mod tests {
                 };
                 assert_eq!(code == 0, fits, "{megabytes} MiB in {directory}/");
             }
+        }
+        // Docker mounts these three from its own data directory, where neither
+        // limit applies, so the workload must not write them at all.
+        for file in ["/etc/hosts", "/etc/hostname", "/etc/resolv.conf"] {
+            let exec = docker
+                .create_exec(
+                    &container_id,
+                    bollard::exec::CreateExecOptions {
+                        cmd: Some(vec![
+                            "sh".to_string(),
+                            "-c".to_string(),
+                            format!("echo x >> {file}"),
+                        ]),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("create exec");
+            docker.start_exec(&exec.id, None).await.expect("start exec");
+            let code = loop {
+                let state = docker.inspect_exec(&exec.id).await.expect("inspect exec");
+                if state.running != Some(true) {
+                    if let Some(code) = state.exit_code {
+                        break code;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            };
+            assert_ne!(code, 0, "{file} is writable");
         }
 
         let inspected = docker
