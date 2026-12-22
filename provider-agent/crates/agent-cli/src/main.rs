@@ -2,6 +2,7 @@ mod authz;
 mod channel_binding;
 mod float;
 mod mtls;
+mod network_policy;
 mod pki;
 mod storage;
 
@@ -131,6 +132,10 @@ enum Commands {
     /// to answer "which account do I fund?" for the dev funding script
     /// (deployments/scripts/fund-dev-providers.sh).
     Account,
+    /// ADR-079: the network policy that keeps workloads away from the host,
+    /// its local network and cloud metadata.
+    #[command(subcommand)]
+    NetworkPolicy(network_policy::NetworkPolicyCommand),
 }
 
 /// The config `init` writes (ADR-044 Amendment 2). `pull` is the default
@@ -180,7 +185,24 @@ async fn handle_doctor() -> Result<()> {
     println!("Identity: {}", if identity_ok { "OK" } else { "MISSING" });
     println!("Config: {}", if config_ok { "OK" } else { "MISSING" });
     println!("Docker: {}", if docker_ok { "OK" } else { "UNAVAILABLE" });
+    println!("Network isolation: {}", isolation_status().await);
     Ok(())
+}
+
+/// ADR-079: runs the same probe a deploy runs.
+async fn isolation_status() -> String {
+    use agent_executor::ContainerEngine;
+    let image = load_config()
+        .map(|config| config.executor.isolation_probe_image)
+        .unwrap_or_else(|_| agent_core::default_isolation_probe_image());
+    let outcome = match agent_executor::BollardEngine::connect() {
+        Ok(engine) => engine.with_probe_image(image).verify_isolation().await,
+        Err(error) => Err(error),
+    };
+    match outcome {
+        Ok(()) => "OK".to_string(),
+        Err(error) => format!("NOT ENFORCED ({error})"),
+    }
 }
 
 /// Derives the Agent's 32-byte chain account from its identity key: the
@@ -428,11 +450,11 @@ async fn handle_start(dev: bool) -> Result<()> {
     // ADR-027 Amendment 1: who may command this Agent is resolved before
     // anything starts, so a missing or malformed key is a start-up refusal.
     // The --dev listener is loopback plaintext and identifies no caller.
-    let portals = if dev {
+    let portals = mtls::LivePortalKeys::from(if dev {
         agent_core::PortalKeys::default()
     } else {
         authz::startup_portal_keys(&config)?
-    };
+    });
     // Issue #228 Phase A (ADR-044 §8, design §7.2/§7.3): build the chain
     // verifier from config at startup. `chain_mode = off` (the default)
     // builds nothing and changes nothing -- today's behaviour exactly
@@ -852,6 +874,25 @@ async fn handle_start(dev: bool) -> Result<()> {
                 }
                 None => None,
             };
+            // ADR-051 §4: the secret-sync pass, off by default. It shares the
+            // delivery component (on-chain locators) and the Agent's X-Wing key.
+            if config.secret_sync.enabled {
+                match (delivery.clone(), sync_key.clone()) {
+                    (Some(sync_delivery), Some(key)) => {
+                        spawn_secret_sync(
+                            Arc::clone(verifier),
+                            sync_delivery,
+                            key,
+                            Arc::clone(&local_state),
+                            &config,
+                        )?;
+                    }
+                    _ => warn!(
+                        "secret_sync.enabled is set, but this Agent has no encryption key or \
+                         delivery component: the secret-sync pass is not running"
+                    ),
+                }
+            }
             // ADR-043 K5: the terminal-lease sweep stops containers through the
             // same executor the gRPC Stop uses.
             // ADR-051 §4: the secret-sync pass, off by default. It shares the
@@ -978,6 +1019,10 @@ async fn handle_start(dev: bool) -> Result<()> {
             validator_allowlist.clone(),
         )
         .await?;
+        // A removed or added key applies without a restart.
+        authz::spawn_reload(portals.clone(), || {
+            Ok(load_config()?.control_plane.load_portal_keys()?)
+        });
         info!(%addr, portal_keys = portals.len(), "gRPC server listening with mandatory mTLS (pinned Portal keys and active Network Validator keys)");
         // One gate around the whole router: every registered service sits behind
         // it, and a method reaches a handler only if a policy table lists it.
@@ -2345,6 +2390,7 @@ async fn main() -> Result<()> {
         Commands::Bond { amount } => handle_bond(amount).await?,
         Commands::Register => handle_register().await?,
         Commands::Account => handle_account().await?,
+        Commands::NetworkPolicy(command) => network_policy::run(command).await?,
         Commands::Status => error!("status is not implemented"),
     }
     Ok(())

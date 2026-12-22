@@ -159,6 +159,15 @@ pub struct VerifiedSpec {
     pub head_hash: [u8; 32],
 }
 
+impl VerifiedSpec {
+    /// The tenant the workload belongs to: the account that committed this
+    /// spec, read from the finalized lease whose `resource_hash` the spec
+    /// matches.
+    pub fn tenant(&self) -> agent_core::TenantAccount {
+        agent_core::TenantAccount::from_committed_lease(self.lease.consumer)
+    }
+}
+
 /// The deploy hook: implemented above this crate (agent-api's
 /// `specdelivery`), because deploying needs the executor, the proto types
 /// and the confirmation queue -- none of which belong in the chain-access
@@ -1525,6 +1534,36 @@ mod tests {
         assert!(matches!(outcome, DeliveryOutcome::Nothing), "{outcome:?}");
         assert!(started.elapsed() <= DELIVERY_ATTEMPT_TIMEOUT + Duration::from_secs(1));
         assert!(handler.specs.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_verified_spec_names_the_lease_consumer_as_its_tenant() {
+        let lease_id = 7u64;
+        // A payload that scans as proto3: field 1, 62 bytes.
+        let mut spec = vec![0xa5u8; 32];
+        spec.extend_from_slice(&[0x0a, 62]);
+        spec.extend_from_slice(&[b'x'; 62]);
+        let (chain, private, envelope) = scheduled_lease(lease_id, &spec);
+        let port = spawn_mailbox("200 OK", envelope).await;
+        let handler = Arc::new(RecordingHandler {
+            specs: Mutex::new(Vec::new()),
+        });
+        let delivery = SpecDelivery::new(
+            chain as Arc<dyn ChainVerifier>,
+            private,
+            vec![format!("http://127.0.0.1:{port}")],
+            Arc::clone(&handler) as Arc<dyn VerifiedSpecHandler>,
+        )
+        .expect("delivery builds");
+
+        delivery.try_deliver(lease_id).await.expect("attempt");
+
+        let specs = handler.specs.lock().unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(
+            specs[0].tenant(),
+            agent_core::TenantAccount::from_committed_lease([0x22; 32])
+        );
     }
 
     /// The minimal HTTP/1.1 responder (the pull.rs fixture's shape): every

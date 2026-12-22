@@ -205,6 +205,8 @@ async fn create_database(
     if password.is_empty() {
         return Err(PgError::Refused("an empty password is refused".into()));
     }
+    // ADR-079: the same checks as a workload deploy, before anything is written.
+    engine.verify_isolation().await?;
     let secrets_dir = store
         .materialize(
             &spec.workload_id.to_string(),
@@ -240,6 +242,7 @@ pub async fn start(
     now_ms: u64,
 ) -> Result<(), PgError> {
     fence.check_write(now_ms).map_err(PgError::Fenced)?;
+    engine.verify_isolation().await?;
     engine.start(&instance.container_id).await?;
     Ok(())
 }

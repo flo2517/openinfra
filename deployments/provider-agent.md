@@ -10,13 +10,29 @@ The Agent takes commands only from the Portal keys its operator configured, and 
 
 - Ask each Portal operator for the Portal key: `controlplane-admin portal-key` on the Portal host (it reads `AGENT_CLIENT_TLS_CERT_FILE`; the Control Plane also logs the key at start). With only the certificate file, `openssl x509 -in client.crt -noout -pubkey | openssl pkey -pubin -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n'` gives the same value.
 - List it in `config.yaml` under `control_plane.portal_keys`, or put one key per line in a file named by `control_plane.portal_keys_file` or `OPENINFRA_AGENT_PORTAL_KEYS_FILE`.
-- To rotate, add the new key beside the old one, restart the Agent, switch the Portal's certificate, then remove the old key.
+- To rotate, add the new key beside the old one, switch the Portal's certificate, then remove the old key. The running Agent re-reads its keys every 5 seconds; to revoke a key, remove it. An unreadable or malformed source pins no key until it is fixed. If the key file is bind-mounted alone into a container, edit it in place: replacing it leaves the container on the old file.
+- Every listed Portal has the same rights over the node, including stopping workloads and deleting volumes that another Portal placed.
 
 **Upgrading an existing Agent:** add the key before restarting on the new version. Without one, an Agent in `chain_mode: off` or `verify` refuses to start, and one in `pull` mode refuses every Portal command. `AGENT_TLS_CLIENT_CA_FILE` is no longer read. The local Compose stack needs nothing: `make dev-up` writes `deployments/local/certs/portal-public.hex` and the Agents read it.
 
 ## Host network privilege
 
 ADR-025 §3 gives the Agent process `CAP_NET_ADMIN` (`cap_add: [NET_ADMIN]` in `docker-compose.yml`, added back after `cap_drop: ALL`) so it can run `tc qdisc replace ... tbf` against the host side of a workload's veth pair, enforcing that workload's reserved egress rate as a fourth quota alongside the CPU/memory/PID limits Docker's own `HostConfig` already applies. This is a standing capability increase for the Agent's own process, explicitly signed off (see the ADR's Status line) rather than self-accepted, because it is new privilege over host networking, not just the Docker socket access the Agent already had via the proxy. It does **not** extend to the workload containers the Agent creates: their own `HostConfig` keeps `cap_drop: ALL` / `no-new-privileges` independently, applied by `agent-executor` per container, unaffected by this Compose-level grant to the Agent's own process.
+
+## Workload network isolation
+
+Workloads reach the internet, not the provider: by default the host, private and link-local ranges
+(cloud metadata included) are refused ([ADR-079](../docs/adr/079-workload-isolation.md)). The Agent
+refuses to deploy until the policy is loaded on the Docker host.
+
+- **Compose:** the `workload-network-policy` service loads it and reloads it every 10 seconds. Open
+  ranges with `PROVIDER_AGENT_WORKLOAD_ALLOW` in `.env` (comma-separated CIDRs).
+- **Agent run natively:** `sudo openinfra-agent network-policy apply --watch 10`, under your service
+  manager. `--allow CIDR` (repeatable) opens a range; `network-policy print` shows the rules.
+- **Check:** `openinfra-agent doctor` prints `Network isolation: OK`.
+
+The Agent probes with a small pinned busybox image (`executor.isolation_probe_image`), pulled on
+first use. A host without registry access needs it loaded beforehand.
 
 ## Docker boundary
 
