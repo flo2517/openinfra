@@ -1,8 +1,10 @@
 package networkvalidator
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"log/slog"
@@ -22,28 +24,22 @@ import (
 // production, not react within a fraction of a block.
 const DefaultPollInterval = 3 * time.Second
 
-// DefaultCloseAttemptDelay is how long this validator waits after
-// submitting its own evidence before making its first close_round
-// attempt for that (provider, round, dimension). This validator has no
-// visibility into how many *other* committee members have submitted
-// (reading Evidence's submission count is explicitly out of scope for
-// this slice -- see the package doc comment on CloseRound in
-// blockchainbridge), so this delay is a blunt, generous guess at "other
-// committee members' own polling loops have probably had a chance to
-// submit by now," not a quorum check. 30s is ten poll intervals at the
-// default cadence.
+// DefaultCloseAttemptDelay is the shortest wait between this validator's
+// own evidence submission and its first close_round attempt for that
+// (provider, round, dimension). With rounds of the default length it has
+// long elapsed by the time the round ends; it matters for short rounds.
 const DefaultCloseAttemptDelay = 30 * time.Second
 
-// DefaultCloseAttemptRetryInterval and DefaultMaxCloseAttempts bound how
-// hard this validator retries close_round for one key before giving up.
-// Most attempts before quorum is reached will legitimately dispatch-fail
-// with QuorumNotReached (an RPC-accepted, dispatch-rejected outcome this
-// validator cannot directly observe -- see CloseRound's doc comment) --
-// this is expected, not a bug, and is why retries are bounded rather than
-// either infinite or single-shot.
+// DefaultCloseTurnBlocks and DefaultMaxCloseAttempts order and bound
+// close_round attempts. Every failed call costs the validator its fee, so
+// the validators that submitted evidence take turns, this many finalized
+// blocks apart (about 30s at a ~3s block time, enough for the previous
+// turn's call to be included and finalized), and each one reads the chain
+// first: nobody calls for a round that is already closed or that has no
+// quorum.
 const (
-	DefaultCloseAttemptRetryInterval = 20 * time.Second
-	DefaultMaxCloseAttempts          = 5
+	DefaultCloseTurnBlocks  uint64 = 10
+	DefaultMaxCloseAttempts        = 5
 )
 
 // DefaultUnscoredRetryInterval bounds how often this validator re-attempts
@@ -54,9 +50,8 @@ const (
 // than that cadence cannot possibly see it sooner, so this backs off
 // instead of re-running a full MeasureBandwidth probe round (real mTLS
 // traffic, several MiB each way) on every PollInterval tick for as long
-// as the round stays open. 20s mirrors DefaultCloseAttemptRetryInterval:
-// both are "nothing relevant changes faster than this" bounds, not a
-// precisely tuned value.
+// as the round stays open. 20s is a "nothing relevant changes faster than
+// this" bound, not a precisely tuned value.
 const DefaultUnscoredRetryInterval = 20 * time.Second
 
 // LoopConfig configures Run. Chain and Registrar are required; the rest
@@ -70,10 +65,9 @@ type LoopConfig struct {
 	TargetCommitteeSize uint32
 	PollInterval        time.Duration
 
-	CloseAttemptDelay         time.Duration
-	CloseAttemptRetryInterval time.Duration
-	MaxCloseAttempts          int
-	UnscoredRetryInterval     time.Duration
+	CloseAttemptDelay     time.Duration
+	MaxCloseAttempts      int
+	UnscoredRetryInterval time.Duration
 
 	Logger *slog.Logger
 }
@@ -88,9 +82,6 @@ func (cfg *LoopConfig) applyDefaults() {
 	if cfg.CloseAttemptDelay == 0 {
 		cfg.CloseAttemptDelay = DefaultCloseAttemptDelay
 	}
-	if cfg.CloseAttemptRetryInterval == 0 {
-		cfg.CloseAttemptRetryInterval = DefaultCloseAttemptRetryInterval
-	}
 	if cfg.MaxCloseAttempts == 0 {
 		cfg.MaxCloseAttempts = DefaultMaxCloseAttempts
 	}
@@ -103,11 +94,13 @@ func (cfg *LoopConfig) applyDefaults() {
 }
 
 // pendingClose tracks one (provider, round, dimension) this process has
-// evidenced and is periodically attempting to close.
+// evidenced and may still have to close.
 type pendingClose struct {
 	evidencedAt time.Time
-	lastAttempt time.Time
-	attempts    int
+	// nextBlock is the finalized block before which there is nothing to
+	// do: this validator's next turn to call close_round.
+	nextBlock uint64
+	attempts  int
 }
 
 // Run polls the finalized head on cfg.PollInterval until ctx is
@@ -198,7 +191,7 @@ func tick(ctx context.Context, cfg LoopConfig, self [32]byte, done map[roundKey]
 		challengeAndSubmit(ctx, cfg, key, done, pending, lastUnscored)
 	}
 
-	attemptPendingCloses(ctx, cfg, pending, blockNumber)
+	attemptPendingCloses(ctx, cfg, self, pending, blockNumber)
 	return nil
 }
 
@@ -265,53 +258,120 @@ func challengeAndSubmit(ctx context.Context, cfg LoopConfig, key roundKey, done 
 	pending[key] = &pendingClose{evidencedAt: time.Now()}
 }
 
-// attemptPendingCloses periodically attempts close_round for the rounds
-// this process has evidenced. ADR-047 §1 (issue #240) made the pallet
-// reject a close_round for a round that has not ended yet, so this gates
-// every attempt on the same condition the pallet checks --
+// attemptPendingCloses closes the rounds this process has evidenced, when
+// it is its turn to. ADR-047 §1 (issue #240) made the pallet reject a
+// close_round for a round that has not ended, so nothing happens before
 // `current_round() > round`, computed here with the same RoundLength the
-// chain's constant came from (see ResolveRoundLength). Attempting earlier
-// would only burn the bounded retry budget on calls the pallet is now
-// guaranteed to reject; a dispatch-level rejection is not even visible at
-// the RPC layer (see CloseRound's doc comment), so the gate is what keeps
-// the retry budget for the attempts that can actually succeed.
-func attemptPendingCloses(ctx context.Context, cfg LoopConfig, pending map[roundKey]*pendingClose, blockNumber uint64) {
-	now := time.Now()
+// chain's constant came from (see ResolveRoundLength).
+//
+// A close_round that fails is still paid for, and its dispatch outcome is
+// not visible over RPC, so the chain's state is read before each call: a
+// closed round is dropped, a round below quorum is not called (and is
+// dropped once no more evidence can arrive), and the submitters take turns
+// (see closeTurn). A later turn only calls if the earlier ones did not
+// close the round, for example because that validator is offline.
+func attemptPendingCloses(ctx context.Context, cfg LoopConfig, self [32]byte, pending map[roundKey]*pendingClose, blockNumber uint64) {
 	currentRound := cfg.RoundLength.Round(blockNumber)
 	for key, state := range pending {
 		if currentRound <= key.round {
 			// The round is still running: the pallet rejects closes of
-			// unfinished rounds (RoundNotEnded), so there is nothing to
-			// gain yet. Not an attempt -- the budget stays intact for
-			// after the boundary.
-			continue
-		}
-		if now.Sub(state.evidencedAt) < cfg.CloseAttemptDelay {
-			continue
-		}
-		if state.attempts > 0 && now.Sub(state.lastAttempt) < cfg.CloseAttemptRetryInterval {
+			// unfinished rounds (RoundNotEnded).
 			continue
 		}
 		logger := cfg.Logger.With("provider_id", providerIDHex(key.provider), "round", key.round, "dimension", key.dimension.String())
-		err := cfg.Registrar.CloseRound(ctx, key.provider, key.round, key.dimension)
-		state.attempts++
-		state.lastAttempt = now
+		if currentRound-key.round > blockchainbridge.NetworkValidatorCloseWindowRounds {
+			logger.Info("networkvalidator: the closing window of this round has passed", "attempts", state.attempts)
+			delete(pending, key)
+			continue
+		}
+		if time.Since(state.evidencedAt) < cfg.CloseAttemptDelay || blockNumber < state.nextBlock {
+			continue
+		}
+		_, closed, err := cfg.Chain.FinalizedRoundResult(ctx, key.provider, key.round, key.dimension)
 		if err != nil {
-			// Expected and common: most attempts before quorum will
-			// legitimately fail dispatch (QuorumNotReached), which this
-			// RPC call cannot distinguish from any other failure -- see
-			// CloseRound's doc comment. Logged at Info, not Error/Warn,
-			// specifically because "not ready yet" is the normal case,
-			// not a fault.
-			logger.Info("networkvalidator: close_round attempt did not succeed at the RPC level (may also fail dispatch if quorum isn't reached yet)", "attempt", state.attempts, "error", err)
+			logger.Warn("networkvalidator: could not read the round's result, will retry next tick", "error", err)
+			continue
+		}
+		if closed {
+			delete(pending, key)
+			continue
+		}
+		submissions, err := cfg.Chain.FinalizedEvidence(ctx, key.provider, key.round, key.dimension)
+		if err != nil {
+			logger.Warn("networkvalidator: could not read the round's evidence, will retry next tick", "error", err)
+			continue
+		}
+		if uint32(len(submissions)) < blockchainbridge.NetworkValidatorMinQuorum {
+			// submit_evidence still admits this round during the one
+			// after it; past that, quorum cannot be reached.
+			if currentRound-key.round > 1 {
+				logger.Info("networkvalidator: round ended without quorum, not closing it", "submissions", len(submissions))
+				delete(pending, key)
+			}
+			continue
+		}
+
+		step := closeStepBlocks(cfg.RoundLength, cfg.TargetCommitteeSize)
+		roundEnd := (key.round + 1) * cfg.RoundLength.blocks()
+		if slot := roundEnd + closeTurn(key, self, submissions)*step; blockNumber < slot {
+			state.nextBlock = slot
+			continue
+		}
+		err = cfg.Registrar.CloseRound(ctx, key.provider, key.round, key.dimension)
+		state.attempts++
+		// After a call, every other submitter gets a turn before this
+		// validator tries again.
+		state.nextBlock = blockNumber + uint64(len(submissions))*step
+		if err != nil {
+			logger.Info("networkvalidator: close_round was not accepted at the RPC level", "attempt", state.attempts, "error", err)
 		} else {
-			logger.Info("networkvalidator: close_round submitted (dispatch outcome, e.g. QuorumNotReached, is not visible via RPC)", "attempt", state.attempts)
+			logger.Info("networkvalidator: close_round submitted (its dispatch outcome is not visible via RPC)", "attempt", state.attempts)
 		}
 		if state.attempts >= cfg.MaxCloseAttempts {
 			logger.Info("networkvalidator: giving up on close_round for this round after bounded retries", "attempts", state.attempts)
 			delete(pending, key)
 		}
 	}
+}
+
+// closeTurn is this validator's place among the submitters of one round,
+// from 0. The order is a hash of the round's key and each validator, so
+// every daemon derives the same order from the same chain state, and the
+// first turn (the only one that normally pays the call) rotates between
+// validators. A validator whose own submission is not on chain comes last.
+func closeTurn(key roundKey, self [32]byte, submissions []blockchainbridge.Submission) uint64 {
+	rank := func(validator [32]byte) []byte {
+		input := append([]byte{}, key.provider[:]...)
+		input = binary.LittleEndian.AppendUint64(input, key.round)
+		input = append(input, byte(key.dimension))
+		input = append(input, validator[:]...)
+		digest := sha256.Sum256(input)
+		return digest[:]
+	}
+	own := rank(self)
+	turn := uint64(0)
+	submitted := false
+	for _, submission := range submissions {
+		if submission.Validator == self {
+			submitted = true
+			continue
+		}
+		if bytes.Compare(rank(submission.Validator), own) < 0 {
+			turn++
+		}
+	}
+	if !submitted {
+		return uint64(len(submissions))
+	}
+	return turn
+}
+
+// closeStepBlocks is the distance between two turns:
+// DefaultCloseTurnBlocks, shortened on short rounds so that a whole
+// committee's turns still fit in half a round.
+func closeStepBlocks(length RoundLength, committeeSize uint32) uint64 {
+	step := length.blocks() / (2 * uint64(max(committeeSize, 1)))
+	return min(max(step, 1), DefaultCloseTurnBlocks)
 }
 
 // providerIDHex derives the sha256-hex provider_id string from a raw
