@@ -40,6 +40,8 @@ type workloadModel struct {
 	Zone           types.String `tfsdk:"zone"`
 	LeaseID        types.Int64  `tfsdk:"lease_id"`
 	SpecHash       types.String `tfsdk:"spec_hash"`
+	Genesis        types.String `tfsdk:"genesis"`
+	AcceptGenesis  types.Bool   `tfsdk:"accept_genesis"`
 }
 
 func (r *WorkloadResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -84,11 +86,23 @@ func (r *WorkloadResource) Create(ctx context.Context, req resource.CreateReques
 		resp.Diagnostics.AddError("openinfra_workload chain client", err.Error())
 		return
 	}
-	genesis, err := client.GenesisHash(ctx)
+	node, err := client.GenesisHash(ctx)
 	if err != nil {
 		resp.Diagnostics.AddError("openinfra_workload chain", err.Error())
 		return
 	}
+	// The genesis the spec salt and the signature bind to, checked against the
+	// configuration and the wallet's pin before anything is submitted (EF4).
+	genesis, notice, err := resolveGenesis(node, m.WalletPath.ValueString(), m.Genesis.ValueString(), m.AcceptGenesis.ValueBool())
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload genesis", err.Error())
+		return
+	}
+	if notice != "" {
+		resp.Diagnostics.AddWarning("openinfra_workload genesis", notice)
+	}
+	// Submit signs for the same genesis: the client refuses any other one (tenantclient pin).
+	client.PinGenesis(genesis)
 	salt, err := currentSalt.Salt(seed, genesis, workloadID)
 	if err != nil {
 		resp.Diagnostics.AddError("openinfra_workload salt", err.Error())

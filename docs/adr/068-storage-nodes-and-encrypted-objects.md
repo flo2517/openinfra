@@ -127,8 +127,17 @@ see plaintext, against ADR-055 §3. So the S3 surface is a gateway that the tena
 (`tenantctl s3 serve`), bound to loopback, holding the tenant's keys, with a locally generated access key
 for SigV4. A Portal may only relay ciphertext through the storage protocol.
 
-It serves the operations of ADR-055 §5 and answers `NotImplemented` to every other one. `ETag` is
-`blob_id`. It has one local namespace per bucket name and no byte-range reads (ADR-055 open question 10).
+It serves the operations of ADR-055 §5 and its
+[Amendment 1](055-object-and-block-storage.md) and answers `NotImplemented` to every other one. `ETag` is
+`blob_id`. It has one local namespace per bucket name. Slice 3 shipped without byte-range reads or multipart
+upload; ADR-055 Amendment 1 (2026-12-21) added both.
+
+**Limit: the signature does not always cover the body.** The gateway verifies the SHA-256 of a body whenever
+the client signs one, and every `x-amz-checksum-*` the client sends, but it also accepts `UNSIGNED-PAYLOAD`:
+AWS clients use it by default for some uploads (the AWS CLI 2's `s3 cp`, boto3's multipart parts), and
+refusing it would shut them out. Whoever obtains such a signed request can send it again with another body
+within the 15-minute signature window. Getting one takes reading the machine's loopback traffic, which takes
+administrator rights there, or listening on the gateway's port while the gateway is not running.
 
 ### 9. Slices
 

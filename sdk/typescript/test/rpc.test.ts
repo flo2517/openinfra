@@ -4,6 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
+import { ss58Decode } from "../src/ss58.js";
 import type { AddressInfo } from "node:net";
 import { fromHex } from "../src/bytes.js";
 import { finalizedAnchor, genesisHash, nextNonce, preflight, runtimeVersion } from "../src/chain.js";
@@ -12,15 +13,28 @@ import { RpcClient, RpcError } from "../src/rpc.js";
 const GENESIS = "0x" + "ab".repeat(32);
 const HEAD = "0x" + "cd".repeat(32);
 
+function isSS58(value: unknown): boolean {
+  try {
+    ss58Decode(value as string);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function serve(answers: Record<string, unknown>): Promise<{ server: Server; url: string; seen: string[] }> {
   const seen: string[] = [];
   const server = createServer((req, res) => {
     let raw = "";
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
-      const body = JSON.parse(raw) as { id: number; method: string };
+      const body = JSON.parse(raw) as { id: number; method: string; params?: unknown[] };
       seen.push(body.method);
-      const answer = answers[body.method];
+      let answer = answers[body.method];
+      // A node takes the account in SS58 form and refuses anything else.
+      if (body.method === "system_accountNextIndex" && !isSS58(body.params?.[0])) {
+        answer = new Error("Base 58 requirement is violated");
+      }
       const reply = answer instanceof Error
         ? { jsonrpc: "2.0", id: body.id, error: { code: 1010, message: answer.message } }
         : { jsonrpc: "2.0", id: body.id, result: answer };
