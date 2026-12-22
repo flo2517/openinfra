@@ -1,0 +1,4 @@
+# Pins for the Python SDK's test run in CI (the versions the tests were run with).
+# cryptography 48 is the minimum that has ML-KEM in its bundled OpenSSL (tenant_sdk/hpke_seal.py refuses older).
+cryptography==51.0.1
+pytest==9.2.0

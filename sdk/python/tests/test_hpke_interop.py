@@ -18,6 +18,7 @@ VECTORS = pathlib.Path(__file__).resolve().parents[2] / "vectors"
 GO_ROWS = json.loads((VECTORS / "hpke-interop-go.json").read_text())
 PYTHON_ROWS = json.loads((VECTORS / "hpke-interop-python.json").read_text())
 INFO = b"openinfra-spec-envelope-v2\x00test"
+MLKEM_PK = 1184
 
 
 @pytest.mark.parametrize("row", GO_ROWS, ids=[r["name"] for r in GO_ROWS])
@@ -70,3 +71,39 @@ def test_refuses_a_malformed_public_key():
         seal(b"\x00" * 10, INFO, b"a spec")
     with pytest.raises(HpkeError):
         seal(b"\xff" * 1184 + public_key(b"\x27" * 32)[1184:], INFO, b"a spec")
+
+
+@pytest.mark.parametrize("info", [b"", None])
+def test_an_empty_info_is_refused_on_seal_and_on_open(info):
+    seed = b"\x28" * 32
+    with pytest.raises(HpkeError):
+        seal(public_key(seed), info, b"a spec")
+    envelope = seal(public_key(seed), INFO, b"a spec")
+    with pytest.raises(HpkeError):
+        open_envelope(seed, info, envelope)
+
+
+# Small-order u-coordinates (RFC 7748 and the libsodium list): zero, one, an order-8 point, and p-1.
+LOW_ORDER_X25519 = [
+    bytes(32),
+    bytes([1]) + bytes(31),
+    bytes.fromhex("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"),
+    bytes.fromhex("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+]
+
+
+@pytest.mark.parametrize("low", LOW_ORDER_X25519, ids=["zero", "one", "order8", "p-1"])
+def test_a_low_order_provider_key_is_refused_at_seal(low):
+    pk = bytearray(public_key(b"\x29" * 32))
+    pk[MLKEM_PK:] = low
+    with pytest.raises(HpkeError):
+        seal(bytes(pk), INFO, b"a spec")
+
+
+@pytest.mark.parametrize("low", LOW_ORDER_X25519, ids=["zero", "one", "order8", "p-1"])
+def test_a_low_order_envelope_part_does_not_open(low):
+    seed = b"\x2a" * 32
+    envelope = bytearray(seal(public_key(seed), INFO, b"a spec"))
+    envelope[1088:1120] = low
+    with pytest.raises(HpkeError):
+        open_envelope(seed, INFO, bytes(envelope))
