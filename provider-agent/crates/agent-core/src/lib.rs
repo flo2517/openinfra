@@ -713,6 +713,17 @@ pub struct ChainSettings {
     /// Needs `chain_mode = verify|pull`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payment: Option<PaymentSettings>,
+    /// The owner's rule for a tenant whose money ran out (ADR-029 Amendment
+    /// 2): a workload whose escrow can pay nothing more is warned about, then
+    /// stopped this long after, and is not started again. A lease with no
+    /// escrow is not concerned. `0` never stops one. `chain_mode =
+    /// verify|pull` only.
+    #[serde(default = "default_exhausted_stop_secs")]
+    pub exhausted_stop_secs: u64,
+}
+
+fn default_exhausted_stop_secs() -> u64 {
+    3_600
 }
 
 /// The provider's minimum terms (`[chain.payment]`). Prices are in the unit of
@@ -815,6 +826,7 @@ impl Default for ChainSettings {
             bond_fee_float: default_bond_fee_float(),
             payout_release_daily_limit: default_payout_release_daily_limit(),
             payment: None,
+            exhausted_stop_secs: default_exhausted_stop_secs(),
         }
     }
 }

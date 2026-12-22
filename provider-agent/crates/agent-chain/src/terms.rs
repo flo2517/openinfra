@@ -202,6 +202,26 @@ pub async fn check(
     )
 }
 
+/// Whether the lease's escrow to this provider can pay nothing more. A lease
+/// with no escrow, or one that pays someone else, is not exhausted: it never
+/// had money for this provider to run out of.
+pub async fn exhausted(
+    verifier: &dyn ChainVerifier,
+    lease_id: u64,
+    provider: &[u8; 32],
+) -> Result<bool, TermsRefusal> {
+    let Some(escrow) = verifier
+        .read_storage_finalized(&escrow_storage_key(lease_id))
+        .await
+        .map_err(|error| TermsRefusal::Unreadable(error.to_string()))?
+    else {
+        return Ok(false);
+    };
+    let terms = decode_funded_terms(&escrow)
+        .map_err(|error| TermsRefusal::Unreadable(error.to_string()))?;
+    Ok(terms.closed && terms.lease_id == lease_id && &terms.provider == provider)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,6 +256,7 @@ mod tests {
             },
             schema_version: 1,
             funded: true,
+            closed: false,
             cumulative_charged: 0,
         }
     }
@@ -436,6 +457,28 @@ mod tests {
             check(&chain, &settings, 7, &PROVIDER, &limits()).await,
             Ok(())
         );
+    }
+
+    #[tokio::test]
+    async fn only_a_closed_escrow_to_this_provider_is_exhausted() {
+        let chain = chain_with_lease();
+        assert_eq!(exhausted(&chain, 7, &PROVIDER).await, Ok(false));
+        for (state, over) in [(0u8, false), (1, true), (2, true), (3, false), (4, true)] {
+            let mut value = record_bytes(&terms());
+            // The state byte follows the sequence number.
+            value[32 + 32 + 8 * 6 + 2 + 8] = state;
+            chain
+                .storage
+                .lock()
+                .unwrap()
+                .insert(escrow_storage_key(7), value);
+            assert_eq!(exhausted(&chain, 7, &PROVIDER).await, Ok(over), "{state}");
+            assert_eq!(exhausted(&chain, 7, &[9; 32]).await, Ok(false));
+        }
+        chain
+            .fail_reads
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(exhausted(&chain, 7, &PROVIDER).await.is_err());
     }
 
     #[tokio::test]

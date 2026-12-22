@@ -845,3 +845,19 @@ A provider that ends a healthy lease early loses only its future income: the cha
 failure from a choice. A penalty for a breach is taken from the bond (ADR-036). The provider's other
 payments continue.
 
+### 5. What the Provider Agent does (`chain_mode` `verify` or `pull`)
+
+- `chain.payment`, unset by default, states the provider's minimum prices, the statement schema it
+  accepts and `min_funded_secs` (one hour). Set, the Agent reads the escrow in finalized state and
+  starts a lease only when the escrow is `Funded`, names this provider, this lease and its consumer,
+  prices every item at or above the minimum, bills limits that cover what the workload asks for, and
+  still holds `min_funded_secs` of use at those limits. A chain that cannot be read refuses the
+  start. Unset, a lease with no escrow runs as before.
+- `chain.exhausted_stop_secs` (one hour, `0` off): a running workload whose escrow is `Degraded`,
+  `Refunded` or `Completed` is warned about and stopped this long after, and such a lease is not
+  started again. A lease with no escrow is not concerned. The limits are fixed at funding, so only
+  the state is read again while it runs. The wait restarts with the Agent.
+
+Known limit: a delivered function is checked when it is registered, and is not removed when its
+escrow runs out later.
+

@@ -106,6 +106,9 @@ pub struct SpecDeliveryHandler {
     /// The provider's minimum terms and its chain account. When set, a lease
     /// starts only on an escrow that meets them.
     payment: Option<(agent_core::PaymentSettings, [u8; 32])>,
+    /// The provider's chain account, when `chain.exhausted_stop_secs` is on: a
+    /// lease whose escrow to it can pay nothing more is not started.
+    exhausted_for: Option<[u8; 32]>,
 }
 
 /// The caps on delivered functions (ADR-061 Stage 1, config `functions`).
@@ -148,6 +151,7 @@ impl SpecDeliveryHandler {
             delivered_caps: None,
             function_gate: tokio::sync::Mutex::new(()),
             payment: None,
+            exhausted_for: None,
         }
     }
 
@@ -161,6 +165,12 @@ impl SpecDeliveryHandler {
         self
     }
 
+    /// Refuses to start a lease whose money already ran out.
+    pub fn with_exhaustion_check(mut self, account: [u8; 32]) -> Self {
+        self.exhausted_for = Some(account);
+        self
+    }
+
     /// Refused while the lease's escrow does not meet the provider's terms.
     /// The delivery is tried again at the next cycle, so a tenant may fund
     /// after scheduling, up to the deployment timeout.
@@ -170,7 +180,17 @@ impl SpecDeliveryHandler {
         asked: &agent_chain::payout::Limits,
     ) -> Result<(), String> {
         let Some((settings, account)) = self.payment.as_ref() else {
-            return Ok(());
+            // No terms asked: only a lease whose money already ran out is
+            // refused. A chain that cannot be read refuses nothing here.
+            let Some(account) = self.exhausted_for.as_ref() else {
+                return Ok(());
+            };
+            return match agent_chain::terms::exhausted(&*self.verifier, lease_id, account).await {
+                Ok(true) => Err(format!(
+                    "lease {lease_id} is not started, its escrow can pay nothing more"
+                )),
+                _ => Ok(()),
+            };
         };
         agent_chain::terms::check(&*self.verifier, settings, lease_id, account, asked)
             .await

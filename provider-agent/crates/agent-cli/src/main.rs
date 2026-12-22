@@ -1211,6 +1211,22 @@ async fn handle_start(dev: bool) -> Result<()> {
         vm_executor.map(|vm| vm as Arc<dyn Executor>),
         Arc::clone(&local_state),
     ));
+    // ADR-029 Amendment 2 §3: warn, then stop, a workload whose escrow can pay
+    // nothing more.
+    if config.chain.exhausted_stop_secs > 0 {
+        if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
+            tokio::spawn(
+                agent_api::escrowwatch::EscrowWatch::new(
+                    Arc::clone(verifier),
+                    Arc::clone(&local_state),
+                    Arc::clone(&executor),
+                    account,
+                    Duration::from_secs(config.chain.exhausted_stop_secs),
+                )
+                .run(),
+            );
+        }
+    }
     // Issue #228 Phase B + ADR-045 §4 (issue #229 slice 2): the pull mode's
     // autonomous machinery, wired now that the executor exists -- the
     // fail-closed abandon submitter, the spec-delivery component (mailbox
@@ -1279,6 +1295,9 @@ async fn handle_start(dev: bool) -> Result<()> {
                                 },
                             );
                         }
+                    }
+                    if config.chain.exhausted_stop_secs > 0 {
+                        handler = handler.with_exhaustion_check(account);
                     }
                     if let Some(settings) = config.chain.payment.clone() {
                         handler = handler.with_payment_terms(settings, account);

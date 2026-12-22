@@ -264,6 +264,8 @@ pub struct FundedTerms {
     pub schema_version: u16,
     /// Open: neither completed, refunded, disputed nor degraded.
     pub funded: bool,
+    /// Completed, refunded or degraded: nothing more can ever be charged.
+    pub closed: bool,
     pub cumulative_charged: u64,
 }
 
@@ -305,7 +307,9 @@ pub fn decode_funded_terms(bytes: &[u8]) -> Result<FundedTerms, CodecError> {
     };
     let mut schema = [0u8; 2];
     schema.copy_from_slice(reader.take(2)?);
-    reader.take(8 + 1 + 4)?; // last_evidence_sequence, state, funded_at
+    reader.take(8)?; // last_evidence_sequence
+    let state = reader.u8()?;
+    reader.u32()?; // funded_at
     if reader.some()? {
         reader.u32()?; // settled_at
     }
@@ -319,6 +323,7 @@ pub fn decode_funded_terms(bytes: &[u8]) -> Result<FundedTerms, CodecError> {
         price,
         schema_version: u16::from_le_bytes(schema),
         funded: facts.funded,
+        closed: matches!(state, 1 | 2 | 4),
         cumulative_charged,
     })
 }

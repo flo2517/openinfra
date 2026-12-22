@@ -31,6 +31,7 @@ pub mod openinfra {
     }
 }
 
+pub mod escrowwatch;
 pub mod functions;
 pub mod functionsweep;
 pub mod providerevents;
@@ -462,9 +463,10 @@ impl AgentGrpcServer {
     /// The provider's minimum terms (`[chain.payment]`), for a workload not
     /// yet started. Unset lets every verified deploy through.
     async fn check_payment(&self, req: &DeployRequest) -> Result<(), Status> {
-        let Some(settings) = self.config.chain.payment.as_ref() else {
+        let payment = self.config.chain.payment.as_ref();
+        if payment.is_none() && self.config.chain.exhausted_stop_secs == 0 {
             return Ok(());
-        };
+        }
         let refused = |reason: String| {
             warn!(
                 lease_id = %req.lease_id,
@@ -478,7 +480,10 @@ impl AgentGrpcServer {
             ))
         };
         let Some(chain) = self.chain.as_ref() else {
-            return Err(refused("no chain to read the escrow from".into()));
+            return match payment {
+                Some(_) => Err(refused("no chain to read the escrow from".into())),
+                None => Ok(()),
+            };
         };
         let records = self
             .local_state
@@ -490,12 +495,22 @@ impl AgentGrpcServer {
         {
             return Ok(());
         }
-        let lease_id: u64 = req
-            .lease_id
-            .parse()
-            .map_err(|_| refused("the lease id is not a chain lease id".into()))?;
+        let lease_id: u64 = match req.lease_id.parse() {
+            Ok(lease_id) => lease_id,
+            Err(_) if payment.is_none() => return Ok(()),
+            Err(_) => return Err(refused("the lease id is not a chain lease id".into())),
+        };
         let account = self.chain_account().await?;
         let budget = Duration::from_secs(self.config.chain.verification_timeout_secs);
+        let Some(settings) = payment else {
+            // No terms asked: only a lease whose money already ran out is
+            // refused. A chain that cannot be read refuses nothing here.
+            let exhausted = agent_chain::terms::exhausted(&**chain, lease_id, &account);
+            return match tokio::time::timeout(budget, exhausted).await {
+                Ok(Ok(true)) => Err(refused("its escrow can pay nothing more".into())),
+                _ => Ok(()),
+            };
+        };
         match tokio::time::timeout(
             budget,
             agent_chain::terms::check(&**chain, settings, lease_id, &account, &asked_limits(req)),
@@ -4118,6 +4133,126 @@ mod tests {
             .add_metering_usage("workload-7", "7", Default::default())
             .expect("totals");
         assert_eq!(totals.cpu_core_seconds, 900);
+    }
+
+    /// A `pallet_escrow::EscrowRecord` of lease 7 paying `provider`, in `state`.
+    fn escrow_of_lease_7(provider: [u8; 32], state: u8) -> Vec<u8> {
+        let mut value = vec![0x22; 32];
+        value.extend_from_slice(&provider);
+        value.extend_from_slice(&7u64.to_le_bytes());
+        value.extend_from_slice(&[0; 8 + 4 * 8 + 2 + 8]);
+        value.push(state);
+        value.extend_from_slice(&[0; 4 + 1 + 1 + 8 + 8 + 1 + 1]);
+        value
+    }
+
+    #[derive(Default)]
+    struct StopRecorder {
+        stops: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl Executor for StopRecorder {
+        async fn deploy(&self, _req: DeployRequest) -> anyhow::Result<String> {
+            anyhow::bail!("not used")
+        }
+        async fn stop(&self, workload_id: &str) -> anyhow::Result<()> {
+            self.stops.lock().unwrap().push(workload_id.to_string());
+            Ok(())
+        }
+        async fn get_status(&self, _workload_id: &str) -> anyhow::Result<WorkloadStatus> {
+            anyhow::bail!("not used")
+        }
+        async fn usage_summary(
+            &self,
+            _workload_id: &str,
+            _now: u64,
+            _max_period_seconds: u64,
+        ) -> anyhow::Result<UsageSample> {
+            anyhow::bail!("not used")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_workload_with_an_exhausted_escrow_is_stopped_after_the_wait() {
+        let provider = [0x11; 32];
+        let chain = Arc::new(MockChain::new());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_state =
+            Arc::new(LocalState::open(dir.path().join("state.json")).expect("local state"));
+        for (id, lease) in [("workload-7", "7"), ("workload-free", "8")] {
+            local_state
+                .reserve_workload(&workload_record(id, lease, WorkloadPhase::Running), 4)
+                .expect("reserve");
+        }
+        let executor = Arc::new(StopRecorder::default());
+        let hour = Duration::from_secs(3_600);
+        let mut watch = escrowwatch::EscrowWatch::new(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            local_state,
+            Arc::clone(&executor) as Arc<dyn Executor>,
+            provider,
+            hour,
+        );
+        let start = std::time::Instant::now();
+        let set = |state: u8| {
+            chain.storage.lock().unwrap().insert(
+                agent_chain::payout::escrow_storage_key(7),
+                escrow_of_lease_7(provider, state),
+            );
+        };
+        let stops = || executor.stops.lock().unwrap().clone();
+
+        // Funded: nothing to do, however long it lasts.
+        set(0);
+        watch.poll(start).await;
+        watch.poll(start + 2 * hour).await;
+        assert!(stops().is_empty());
+
+        // Degraded: warned, then stopped one wait later, not before.
+        set(4);
+        watch.poll(start + 2 * hour).await;
+        watch.poll(start + 3 * hour - Duration::from_secs(1)).await;
+        assert!(stops().is_empty());
+        watch.poll(start + 3 * hour).await;
+        assert_eq!(stops(), ["workload-7"]);
+    }
+
+    /// Without any minimum terms, a lease whose money already ran out is not
+    /// started again.
+    #[tokio::test]
+    async fn a_push_on_an_exhausted_escrow_is_refused_without_terms() {
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let definition = definition(2.0, 4096, None);
+        let image =
+            "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        let chain = Arc::new(MockChain::new());
+        chain.with_lease(7, &lease_for(account, &definition, image));
+        chain.storage.lock().unwrap().insert(
+            agent_chain::payout::escrow_storage_key(7),
+            escrow_of_lease_7(account, 4),
+        );
+        let (server, mut receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(Arc::clone(&chain) as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        let request = Request::new(deploy_request(
+            "workload-7",
+            "7",
+            image,
+            definition,
+            Some(limits(2.0, 4096, 0)),
+        ));
+        let refusal = server.deploy(request).await.expect_err("refused");
+        assert!(
+            refusal.message().contains("can pay nothing more"),
+            "{}",
+            refusal.message()
+        );
+        assert!(receiver.try_recv().is_err(), "nothing reached the executor");
     }
 
     /// With minimum terms set, a verified push on a lease with no escrow is
