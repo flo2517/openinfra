@@ -45,7 +45,7 @@ func callerFixture(t *testing.T, facts LeaseFacts) (*IngressCaller, *fakeLeases,
 	}
 	t.Cleanup(func() { store.Close() })
 	store.minInterval = 0
-	c, err := NewIngressCaller(callerGateway, reader, store)
+	c, err := NewIngressCaller(callerGateway, ingressDraft().Genesis, reader, store)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,5 +187,42 @@ func TestAChainReadFailureOpensNothing(t *testing.T) {
 	}
 	if _, ok := store.Last(7, callerGateway); ok {
 		t.Fatal("a declaration was recorded without a finalized read")
+	}
+}
+
+// GR8: a declaration signed for another chain opens nothing and records nothing.
+func TestADeclarationForAnotherChainOpensAndRecordsNothing(t *testing.T) {
+	draft := ingressDraft()
+	draft.Genesis = [32]byte{0xEE}
+	d, err := Sign(ingressKey(t), draft)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, _, _, store, _ := callerFixture(t, activeFacts())
+	dec, err := c.Decide(context.Background(), d, 100)
+	if err == nil || dec.Open || dec.Recorded {
+		t.Fatalf("another chain's declaration: %+v, %v", dec, err)
+	}
+	if _, ok := store.Last(7, callerGateway); ok {
+		t.Fatal("another chain's declaration was recorded")
+	}
+}
+
+// A newer revision that is then refused still reports Recorded, so the old route
+// closes (GR6): here the port is not the published one.
+func TestARecordedRevisionClosesTheOldRouteEvenWhenRefused(t *testing.T) {
+	c, reader, d, _, key := callerFixture(t, activeFacts())
+	ctx := context.Background()
+	if dec, _ := c.Decide(ctx, d, 100); !dec.Open {
+		t.Fatal("setup: the first declaration should open")
+	}
+	newer := ingressDraft()
+	newer.Revision = 4
+	newer.Port = 8443
+	signed, _ := Sign(key, newer)
+	reader.facts.Published = "127.0.0.1:443"
+	dec, err := c.Decide(ctx, signed, 100)
+	if err == nil || dec.Open || !dec.Recorded {
+		t.Fatalf("refused newer revision: %+v, %v; want closed and Recorded", dec, err)
 	}
 }

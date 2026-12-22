@@ -27,6 +27,10 @@ type Decision struct {
 	Open     bool   // true: route to Endpoint
 	Endpoint string // host:port, set only when Open
 	Reason   string // why the route is closed or refused, for the log
+	// Recorded is true when a newer revision for (lease, gateway) was stored by
+	// this call. The old route closes even when the new declaration is then
+	// refused, so a withdrawal cannot be stopped by a refusal (GR6).
+	Recorded bool
 }
 
 // ErrIngressDecision is returned when a declaration cannot be decided, for
@@ -38,17 +42,19 @@ var ErrIngressDecision = errors.New("ingress declaration could not be decided")
 // consumer, verifies the signature, records the revision before any listing
 // check (GR6), and then opens or closes the route.
 type IngressCaller struct {
-	gateway [32]byte
-	reader  LeaseReader
-	store   *RevisionStore
+	gateway    [32]byte
+	ownGenesis [32]byte
+	reader     LeaseReader
+	store      *RevisionStore
 }
 
-// NewIngressCaller returns a caller for one gateway account.
-func NewIngressCaller(gateway [32]byte, reader LeaseReader, store *RevisionStore) (*IngressCaller, error) {
+// NewIngressCaller returns a caller for one gateway account on one chain, named
+// by its genesis hash.
+func NewIngressCaller(gateway, ownGenesis [32]byte, reader LeaseReader, store *RevisionStore) (*IngressCaller, error) {
 	if reader == nil || store == nil {
 		return nil, errors.New("ingress caller needs a lease reader and a revision store")
 	}
-	return &IngressCaller{gateway: gateway, reader: reader, store: store}, nil
+	return &IngressCaller{gateway: gateway, ownGenesis: ownGenesis, reader: reader, store: store}, nil
 }
 
 // Decide runs the checks of ADR-069 Amendment 2 §3, in the order the amendment
@@ -60,7 +66,16 @@ func NewIngressCaller(gateway [32]byte, reader LeaseReader, store *RevisionStore
 // (lease, gateway) before the lease and expiry checks, so an older one cannot
 // reopen the route.
 func (c *IngressCaller) Decide(ctx context.Context, d IngressDeclaration, head uint64) (Decision, error) {
-	closed := func(reason string) (Decision, error) { return Decision{Reason: reason}, nil }
+	// GR8: a declaration for another chain opens nothing and records nothing.
+	if d.Genesis != c.ownGenesis {
+		return Decision{Reason: "the declaration is for another chain"}, ErrIngressRefused
+	}
+
+	recorded := false
+	closed := func(reason string) (Decision, error) { return Decision{Reason: reason, Recorded: recorded}, nil }
+	refused := func(reason string, err error) (Decision, error) {
+		return Decision{Reason: reason, Recorded: recorded}, err
+	}
 
 	facts, found, err := c.reader.LeaseFacts(ctx, d.Lease)
 	if err != nil {
@@ -72,27 +87,28 @@ func (c *IngressCaller) Decide(ctx context.Context, d IngressDeclaration, head u
 
 	// 1. The key's Ed25519 half is the lease's consumer account, read at finalized state.
 	if len(d.CompositeKey) < 32 || !bytes.Equal(d.CompositeKey[:32], facts.Consumer[:]) {
-		return Decision{Reason: "the key is not the lease's consumer"}, ErrIngressRefused
+		return refused("the key is not the lease's consumer", ErrIngressRefused)
 	}
 	// 2 and 3. Suffix and signature.
 	if err := VerifyDeclaration(d); err != nil {
-		return Decision{Reason: "declaration does not verify"}, err
+		return refused("declaration does not verify", err)
 	}
 	// The declaration names one gateway. One for another gateway is not ours.
 	if d.Gateway != c.gateway {
-		return Decision{Reason: "the declaration names another gateway"}, ErrIngressRefused
+		return refused("the declaration names another gateway", ErrIngressRefused)
 	}
 	// 6 (GR6). Recorded for the pair before the remaining checks.
 	digest, err := d.Digest()
 	if err != nil {
-		return Decision{Reason: "declaration does not encode"}, err
+		return refused("declaration does not encode", err)
 	}
 	if err := c.store.Accept(d.Lease, c.gateway, d.Revision, digest); err != nil {
 		if errors.Is(err, ErrStoreBusy) {
-			return Decision{Reason: "revision store is busy; route unchanged"}, ErrIngressDecision
+			return refused("revision store is busy; route unchanged", ErrIngressDecision)
 		}
-		return Decision{Reason: "revision is not newer than the last recorded"}, err
+		return refused("revision is not newer than the last recorded", err)
 	}
+	recorded = true
 	// 4. The lease is Active at the finalized block.
 	if !facts.Active {
 		return closed("lease is not Active")
@@ -102,16 +118,16 @@ func (c *IngressCaller) Decide(ctx context.Context, d IngressDeclaration, head u
 		return closed("declaration has expired or was withdrawn")
 	}
 	if d.Expiry-head > MaxIngressExpiryBlocks {
-		return Decision{Reason: "expiry is further ahead than one day"}, ErrIngressRefused
+		return refused("expiry is further ahead than one day", ErrIngressRefused)
 	}
 	// GR1: the workload port is the one the Agent published for this lease.
 	_, port, err := net.SplitHostPort(facts.Published)
 	if err != nil {
-		return Decision{Reason: "published endpoint does not parse"}, ErrIngressRefused
+		return refused("published endpoint does not parse", ErrIngressRefused)
 	}
 	p, err := strconv.Atoi(port)
 	if err != nil || uint16(p) != d.Port {
-		return Decision{Reason: "declared port is not the port published for this lease"}, ErrIngressRefused
+		return refused("declared port is not the port published for this lease", ErrIngressRefused)
 	}
 	return Decision{Open: true, Endpoint: facts.Published}, nil
 }
