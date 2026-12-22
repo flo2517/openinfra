@@ -725,7 +725,7 @@ mod tests {
             agent_core::invocation_service::InvocationService::new(Vec::new()),
         ));
         let gate = GateLayer::new(
-            agent_core::PortalKeys::default(),
+            crate::mtls::LivePortalKeys::default(),
             crate::mtls::ValidatorAllowlist::default(),
         );
         tokio::spawn(async move {
