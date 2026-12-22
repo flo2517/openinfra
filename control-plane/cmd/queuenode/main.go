@@ -128,6 +128,14 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	last := height
 	store, err := queuestore.Open(queuestore.Config{
 		Enabled: true, Dir: filepath.Clean(*storeDir), Now: time.Now,
+		// Space is freed only after every consumer on the policy's list acks (Amendment 5).
+		Consumers: func(queueID []byte) [][32]byte {
+			a, ok := admissions.Admitted(queueID)
+			if !ok {
+				return nil
+			}
+			return a.Policy.Consumers
+		},
 		BlockHeight: func() uint64 {
 			if h, err := reader.FinalizedHeight(); err == nil {
 				last = h

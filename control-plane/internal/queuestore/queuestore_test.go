@@ -202,15 +202,35 @@ func TestRotationRebuildsIndex(t *testing.T) { // S3
 	}
 }
 
+// ackAll has each consumer receive and ack every entry of the chain on this store.
+func ackAll(t *testing.T, s *Store, consumers ...[32]byte) {
+	t.Helper()
+	for _, con := range consumers {
+		for i := 0; i < 10; i++ {
+			st, err := s.Receive(queueID, producer(), con, 10, 3)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Ack(queueID, producer(), con, st.Entry.Sequence); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
 func TestRetentionDeletesOldSealedSegmentsOnly(t *testing.T) { // S4
 	dir, c := t.TempDir(), &clock{time.Unix(1_000_000, 0)}
 	cf := cfg(dir, c)
 	cf.MaxSegmentBytes = 200
 	cf.Retention = 24 * time.Hour
+	con := [32]byte{21}
+	cf.Consumers = func([]byte) [][32]byte { return [][32]byte{con} }
+	cf.BlockHeight = func() uint64 { return 100 }
 	s, _ := Open(cf)
 	defer s.Close()
 	es, cts, sigs := seq(t, 1, 10, [32]byte{})
 	appendAll(t, s, es, cts, sigs)
+	ackAll(t, s, con)
 
 	c.t = c.t.Add(48 * time.Hour)
 	removed, err := s.Sweep()
@@ -403,5 +423,66 @@ func TestBadChecksumAtEOFIsReportedNotSilent(t *testing.T) {
 	}
 	if _, err := s2.Get(queueID, producer(), 3); !errors.Is(err, ErrNotFound) {
 		t.Fatal("the cut record must not be served")
+	}
+}
+
+// Amendment 5, "Space": an unacked entry keeps its segment, however old.
+func TestRetentionKeepsUnackedSegments(t *testing.T) {
+	dir, c := t.TempDir(), &clock{time.Unix(1_000_000, 0)}
+	cf := cfg(dir, c)
+	cf.MaxSegmentBytes = 200
+	cf.Retention = 24 * time.Hour
+	cf.Consumers = func([]byte) [][32]byte { return [][32]byte{{21}} }
+	cf.BlockHeight = func() uint64 { return 100 }
+	s, _ := Open(cf)
+	defer s.Close()
+	es, cts, sigs := seq(t, 1, 10, [32]byte{})
+	appendAll(t, s, es, cts, sigs)
+	c.t = c.t.Add(48 * time.Hour)
+	if removed, err := s.Sweep(); err != nil || removed != 0 {
+		t.Fatalf("no consumer acked: removed %d segments (%v), want 0", removed, err)
+	}
+	if _, err := s.Get(queueID, producer(), 1); err != nil {
+		t.Fatalf("unacked entry 1 must survive retention: %v", err)
+	}
+}
+
+// Amendment 5, "Space": one consumer's ack is not enough when the policy lists two.
+func TestRetentionNeedsEveryListedConsumerToAck(t *testing.T) {
+	dir, c := t.TempDir(), &clock{time.Unix(1_000_000, 0)}
+	cf := cfg(dir, c)
+	cf.MaxSegmentBytes = 200
+	cf.Retention = 24 * time.Hour
+	a, b := [32]byte{21}, [32]byte{22}
+	cf.Consumers = func([]byte) [][32]byte { return [][32]byte{a, b} }
+	cf.BlockHeight = func() uint64 { return 100 }
+	s, _ := Open(cf)
+	defer s.Close()
+	es, cts, sigs := seq(t, 1, 10, [32]byte{})
+	appendAll(t, s, es, cts, sigs)
+	ackAll(t, s, a)
+	c.t = c.t.Add(48 * time.Hour)
+	if removed, _ := s.Sweep(); removed != 0 {
+		t.Fatalf("only one of two consumers acked: removed %d, want 0", removed)
+	}
+	ackAll(t, s, b)
+	if removed, _ := s.Sweep(); removed == 0 {
+		t.Fatal("both consumers acked and retention passed: the segment must be freed")
+	}
+}
+
+// Amendment 5, "Space": without a consumer list, nothing is freed.
+func TestRetentionFreesNothingWithoutAConsumerList(t *testing.T) {
+	dir, c := t.TempDir(), &clock{time.Unix(1_000_000, 0)}
+	cf := cfg(dir, c)
+	cf.MaxSegmentBytes = 200
+	cf.Retention = 24 * time.Hour
+	s, _ := Open(cf)
+	defer s.Close()
+	es, cts, sigs := seq(t, 1, 10, [32]byte{})
+	appendAll(t, s, es, cts, sigs)
+	c.t = c.t.Add(48 * time.Hour)
+	if removed, _ := s.Sweep(); removed != 0 {
+		t.Fatalf("no consumer list: removed %d, want 0", removed)
 	}
 }

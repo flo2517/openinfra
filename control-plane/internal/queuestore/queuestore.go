@@ -56,6 +56,10 @@ type Config struct {
 	Retention       time.Duration
 	// Now is injected for tests. Nil means time.Now.
 	Now func() time.Time
+	// Consumers returns the consumer accounts the policy lists for a queue. A
+	// segment is freed only after retention has passed AND every entry in it is
+	// acked by every one of them (Amendment 5, "Space"). Nil or empty frees nothing.
+	Consumers func(queueID []byte) [][32]byte
 	// BlockHeight returns the finalized block height. Leases are measured in
 	// blocks (ADR-060 §2), never in wall time. Lease calls fail without it.
 	BlockHeight func() uint64
@@ -196,7 +200,7 @@ func (s *Store) Append(e queueentry.Entry, signature, ciphertext []byte) error {
 	qh, key := chainKey(e.QueueID, e.ProducerKey)
 	c := s.chains[key]
 	if c == nil {
-		c = &chain{firstSeq: 1}
+		c = &chain{firstSeq: 1, queueHex: qh, producerHex: hex.EncodeToString(e.ProducerKey[:])}
 		s.chains[key] = c
 	}
 	tip := c.tipSeq
@@ -289,7 +293,18 @@ func (s *Store) Sweep() (int, error) {
 	cutoff := s.cfg.Now().Add(-s.cfg.Retention).Unix()
 	removed := 0
 	for key, c := range s.chains {
-		for len(c.segs) > 1 && c.segs[0].newest < cutoff {
+		qid, perr := hex.DecodeString(c.queueHex)
+		producer, herr := hex.DecodeString(c.producerHex)
+		if perr != nil || herr != nil || len(producer) != 32 || s.cfg.Consumers == nil {
+			continue
+		}
+		var pk [32]byte
+		copy(pk[:], producer)
+		consumers := s.cfg.Consumers(qid)
+		if len(consumers) == 0 {
+			continue
+		}
+		for len(c.segs) > 1 && c.segs[0].newest < cutoff && s.segmentAckedByAll(c, pk, consumers) {
 			seg := c.segs[0]
 			if err := seg.f.Close(); err != nil {
 				return removed, err
@@ -311,6 +326,24 @@ func (s *Store) Sweep() (int, error) {
 		}
 	}
 	return removed, nil
+}
+
+// segmentAckedByAll reports whether every entry in the oldest segment of c is
+// acked by every consumer on the policy's list. It reads only the lease records
+// this store has written, so a free needs an ack that the store verified.
+func (s *Store) segmentAckedByAll(c *chain, producer [32]byte, consumers [][32]byte) bool {
+	seg := c.segs[0]
+	qh := c.queueHex
+	for i := 0; i < seg.count; i++ {
+		seq := c.firstSeq + uint64(i)
+		for _, con := range consumers {
+			st := s.leases[leaseKey{queue: qh, producer: producer, consumer: con, seq: seq}]
+			if st == nil || !st.acked {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // Close releases every file handle.
