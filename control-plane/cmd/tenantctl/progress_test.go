@@ -132,3 +132,26 @@ func TestProgressAlertsWhenTheStreamStartsLater(t *testing.T) {
 		t.Fatalf("a later start must alert: %v\n%s", err, alerts)
 	}
 }
+
+// The remembered sequence must be in some verified batch. A read that starts after it
+// has no batch that holds it, and that is an alert, not a silent pass.
+func TestProgressAlertsWhenTheRememberedSequenceIsInNoBatch(t *testing.T) {
+	batches, sk, genesis, signer, lease := agentBatches(t)
+	progress := filepath.Join(t.TempDir(), "provider.pin.progress")
+	file := progressFile{Version: progressVersion, Points: []verifiedPoint{{
+		GenesisHex:    hex.EncodeToString(genesis[:]),
+		LeaseID:       lease,
+		Stream:        "stdout",
+		FirstSequence: 0,
+		LastSequence:  4,
+		LastLinkHex:   strings.Repeat("00", 32),
+	}}}
+	if err := writeProgress(progress, file); err != nil {
+		t.Fatal(err)
+	}
+	// Only the last batch (sequence 5): it reaches past 4, but holds no batch with 4.
+	err, alerts := readAndCheck(t, progress, batches[2:], sk, genesis, signer, lease)
+	if err == nil || !strings.Contains(alerts, "is not in any verified batch") {
+		t.Fatalf("the remembered sequence must be found in a verified batch: %v\n%s", err, alerts)
+	}
+}

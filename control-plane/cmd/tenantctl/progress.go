@@ -131,7 +131,10 @@ func progressAlerts(prev *verifiedPoint, r logReport) []string {
 		alerts = append(alerts, fmt.Sprintf("the stream is shorter: it was verified through sequence %d before, and ends at %d now", prev.LastSequence, r.Last))
 	} else {
 		link, ok := linkOf(r.Spans, prev.LastSequence)
-		if ok && hex.EncodeToString(link[:]) != prev.LastLinkHex {
+		switch {
+		case !ok:
+			alerts = append(alerts, fmt.Sprintf("the remembered sequence %d is not in any verified batch", prev.LastSequence))
+		case hex.EncodeToString(link[:]) != prev.LastLinkHex:
 			alerts = append(alerts, fmt.Sprintf("the stream was sealed differently at sequence %d: its batch link is not the one verified before", prev.LastSequence))
 		}
 	}
