@@ -1,6 +1,8 @@
 pub mod function_tie;
 pub mod image_layers_switch;
+pub mod layer_dir_source;
 pub mod layer_fetch;
+pub mod layer_liveness;
 pub mod lease_layers;
 pub mod lease_mirror;
 pub mod oci_mirror;

@@ -235,11 +235,15 @@ pub fn volume_id_of(volume_uuid: &str) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// The lease facts the caller needs, from the finalized lease read. A lease that is
-/// absent or not active is not live; a lease of another provider is not assigned here.
+/// The lease facts the caller needs, from the finalized lease read. A lease is live only when
+/// it is Active and the finalized block is before its end (SO7): an Active lease past its end
+/// takes no orders. A lease that is absent is not live; a lease of another provider is not
+/// assigned here. `lease_end` is the lease's `end` field, a block number.
 pub fn facts_from_view(
     view: Option<&agent_core::callerauth::LeaseView>,
     provider_id: [u8; 32],
+    lease_end: u64,
+    now_block: u64,
 ) -> LeaseFacts {
     match view {
         None => LeaseFacts {
@@ -249,10 +253,21 @@ pub fn facts_from_view(
         },
         Some(v) => LeaseFacts {
             consumer: v.consumer,
-            live: v.active,
+            live: v.active && now_block < lease_end,
             assigned_here: v.provider == provider_id,
         },
     }
+}
+
+/// The canonical form of a UUID: 36 characters, lower-case hex, hyphens at 8, 13, 18 and 23
+/// (SO9). The volume id hashes this text, so only one spelling of a UUID may name a volume.
+pub fn is_canonical_uuid(text: &str) -> bool {
+    let b = text.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_digit() || (b'a'..=b'f').contains(c),
+        })
 }
 
 /// The binding of one workload, from its record. `None` (every order refused) when the
@@ -268,7 +283,7 @@ pub fn binding_from_record(
     let lease_id: u64 = lease_id.parse().ok()?;
     let consumer = tenant?;
     let tenant_key = binding_key(record_key)?;
-    let uuid = volume_uuid?;
+    let uuid = volume_uuid.filter(|u| is_canonical_uuid(u))?;
     Some(TenantBinding {
         lease_id,
         volume_id: volume_id_of(uuid),
@@ -520,7 +535,7 @@ mod tests {
 #[cfg(test)]
 mod adapter_tests {
     use super::*;
-    use agent_core::callerauth::LeaseView;
+    use agent_core::callerauth::{LeaseView, LeaseViewState};
 
     const PROVIDER: [u8; 32] = [2; 32];
     const OTHER: [u8; 32] = [9; 32];
@@ -528,11 +543,12 @@ mod adapter_tests {
     const UUID: &str = "6f1d2c3a-0000-4000-8000-000000000001";
 
     fn view(provider: [u8; 32], active: bool) -> LeaseView {
-        LeaseView {
-            provider,
-            consumer: CONSUMER,
-            active,
-        }
+        let state = if active {
+            LeaseViewState::Active
+        } else {
+            LeaseViewState::Ended
+        };
+        LeaseView::new(provider, CONSUMER, state)
     }
 
     #[test]
@@ -563,8 +579,8 @@ mod adapter_tests {
     }
 
     #[test]
-    fn an_active_lease_of_this_provider_is_live_and_assigned() {
-        let f = facts_from_view(Some(&view(PROVIDER, true)), PROVIDER);
+    fn an_active_lease_of_this_provider_before_its_end_is_live_and_assigned() {
+        let f = facts_from_view(Some(&view(PROVIDER, true)), PROVIDER, 100, 50);
         assert_eq!(
             (f.consumer, f.live, f.assigned_here),
             (CONSUMER, true, true)
@@ -573,19 +589,28 @@ mod adapter_tests {
 
     #[test]
     fn an_inactive_lease_is_not_live() {
-        let f = facts_from_view(Some(&view(PROVIDER, false)), PROVIDER);
+        let f = facts_from_view(Some(&view(PROVIDER, false)), PROVIDER, 100, 50);
         assert!(!f.live);
     }
 
     #[test]
+    fn an_active_lease_past_its_end_is_not_live() {
+        // SO7: Active alone is not enough; at the end block the lease is over.
+        let at_end = facts_from_view(Some(&view(PROVIDER, true)), PROVIDER, 100, 100);
+        let after = facts_from_view(Some(&view(PROVIDER, true)), PROVIDER, 100, 150);
+        assert!(!at_end.live);
+        assert!(!after.live);
+    }
+
+    #[test]
     fn a_lease_of_another_provider_is_not_assigned_here() {
-        let f = facts_from_view(Some(&view(OTHER, true)), PROVIDER);
+        let f = facts_from_view(Some(&view(OTHER, true)), PROVIDER, 100, 50);
         assert!(!f.assigned_here);
     }
 
     #[test]
     fn a_missing_lease_is_neither_live_nor_assigned() {
-        let f = facts_from_view(None, PROVIDER);
+        let f = facts_from_view(None, PROVIDER, 100, 50);
         assert!(!f.live && !f.assigned_here);
     }
 
@@ -617,6 +642,22 @@ mod adapter_tests {
     #[test]
     fn a_record_without_a_single_volume_gets_no_binding() {
         assert!(binding_from_record("7", "w1", Some(CONSUMER), Some(&[1]), None).is_none());
+    }
+
+    #[test]
+    fn a_volume_uuid_in_another_spelling_gets_no_binding() {
+        for spelled in [
+            "6F1D2C3A-0000-4000-8000-000000000001",
+            "{6f1d2c3a-0000-4000-8000-000000000001}",
+            "6f1d2c3a00004000800000000000000001",
+            "urn:uuid:6f1d2c3a-0000-4000-8000-000000000001",
+        ] {
+            assert!(
+                binding_from_record("7", "w1", Some(CONSUMER), Some(&[1]), Some(spelled)).is_none(),
+                "{spelled}"
+            );
+        }
+        assert!(is_canonical_uuid(UUID));
     }
 
     #[test]
