@@ -61,8 +61,8 @@ func (a *ackWorld) ack(t *testing.T, rec *consumerRecord, quorum int, fn func(re
 // not accept are owed.
 func TestAckAcknowledgesAtAQuorumAndOwesTheRest(t *testing.T) {
 	p := quorumProducer(t)
-	a := newAckWorld(t, p, 3, 3)
-	a.receiveOn(t, 0, 1) // replica 2 holds the entry but no lease: its ack is refused
+	a := newAckWorld(t, p, 2, 3) // replica 2 does not hold the entry: its ack is refused
+	a.receiveOn(t, 0, 1)
 	if err := a.ack(t, &a.rec, 2, nil); err != nil {
 		t.Fatalf("a quorum must acknowledge: %v", err)
 	}
@@ -77,7 +77,7 @@ func TestAckAcknowledgesAtAQuorumAndOwesTheRest(t *testing.T) {
 // A late replica is retried on the next run. Once it accepts, the debt is cleared.
 func TestLateReplicaIsRetriedOnTheNextRun(t *testing.T) {
 	p := quorumProducer(t)
-	a := newAckWorld(t, p, 3, 3)
+	a := newAckWorld(t, p, 2, 3)
 	a.receiveOn(t, 0, 1)
 	if err := a.ack(t, &a.rec, 2, nil); err != nil {
 		t.Fatal(err)
@@ -106,8 +106,8 @@ func TestLateReplicaIsRetriedOnTheNextRun(t *testing.T) {
 // run finishes it. Nothing moves past it.
 func TestBelowQuorumTheEntryStaysOpened(t *testing.T) {
 	p := quorumProducer(t)
-	a := newAckWorld(t, p, 3, 3)
-	a.receiveOn(t, 0) // only one lease, so one accepted ack
+	a := newAckWorld(t, p, 1, 3) // only replica 0 holds the entry, so one accepted ack
+	a.receiveOn(t, 0)
 	err := a.ack(t, &a.rec, 2, nil)
 	if err == nil || !strings.Contains(err.Error(), "below the write quorum") {
 		t.Fatalf("below a quorum the ack must refuse, got %v", err)
@@ -125,9 +125,9 @@ func TestBelowQuorumTheEntryStaysOpened(t *testing.T) {
 // any replica is asked for a new message.
 func TestReadIsRefusedWhileAnOpenedEntryIsUnacknowledged(t *testing.T) {
 	p := quorumProducer(t)
-	a := newAckWorld(t, p, 3, 3)
+	a := newAckWorld(t, p, 1, 3)
 	if err := a.ack(t, &a.rec, 2, nil); err == nil {
-		t.Fatal("setup: nothing holds a lease, so the ack must not reach a quorum")
+		t.Fatal("setup: only one replica holds the entry, so the ack must not reach a quorum")
 	}
 	if err := saveConsumerRecord(a.recPath, a.rec); err != nil {
 		t.Fatal(err)

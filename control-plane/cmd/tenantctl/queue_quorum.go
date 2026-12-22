@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/openinfra/network/internal/hybridkem"
@@ -87,15 +88,31 @@ func receiveFrom(f queueFlags, req *queuev1.ReceiveRequest) func(replicaRef) (*q
 	}
 }
 
-// ackFrom is the call that acknowledges one sequence on one replica.
+// ackFrom is the call that acknowledges one sequence on one replica. A replica
+// that missed the read has no lease on the sequence, so its ack is refused; it
+// then takes the lease by receiving its next message, which must be this
+// sequence, and the ack is sent again. A replica that holds other messages
+// first answers with a different sequence, and that is an error.
 func ackFrom(f queueFlags, queueBytes []byte, producer [32]byte) func(replicaRef, uint64) error {
 	return func(r replicaRef, seq uint64) error {
 		fr := f
 		fr.agent = r.addr
 		fr.providerHex = r.providerHex
-		req := &queuev1.AckRequest{QueueId: queueBytes, ProducerKey: producer[:], Sequence: seq}
-		var resp queuev1.AckResponse
-		return callQueue(&fr, "Ack", req, &resp)
+		ack := &queuev1.AckRequest{QueueId: queueBytes, ProducerKey: producer[:], Sequence: seq}
+		var ackResp queuev1.AckResponse
+		err := callQueue(&fr, "Ack", ack, &ackResp)
+		if err == nil || !strings.Contains(err.Error(), "ack without a lease") {
+			return err
+		}
+		recv := &queuev1.ReceiveRequest{QueueId: queueBytes, ProducerKey: producer[:], VisibilityBlocks: 10, MaxReceives: 3}
+		var got queuev1.ReceiveResponse
+		if rerr := callQueue(&fr, "Receive", recv, &got); rerr != nil {
+			return err
+		}
+		if got.Sequence != seq {
+			return fmt.Errorf("replica %s: its next message is %d, not %d; it cannot take the lease yet", r.providerHex, got.Sequence, seq)
+		}
+		return callQueue(&fr, "Ack", ack, &ackResp)
 	}
 }
 
