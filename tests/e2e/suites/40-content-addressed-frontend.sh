@@ -74,12 +74,20 @@ register_cleanup "docker rm -f '$node_b' >/dev/null 2>&1 || true"
 docker run -d --name "$node_b" -p "127.0.0.1:${gateway_b_port}:8080" \
   ipfs/kubo:v0.35.0@sha256:6b59935acc23eed3181a0d4684e51e0d59597f028d593cdfe1cd1ed694d53fa6 >/dev/null \
   || fail "could not start the second kubo node"
+# `ipfs id` works offline, so it proves nothing about the daemon. Ready means the
+# gateway answers (the empty identity CID needs no content) and the container is up.
 ready=0
 for _ in $(seq 1 40); do
-  if docker exec "$node_b" ipfs id >/dev/null 2>&1; then ready=1; break; fi
+  if [[ "$(docker inspect -f '{{.State.Running}}' "$node_b" 2>/dev/null)" == true ]] \
+    && curl -fsS -m 3 -o /dev/null "http://127.0.0.1:${gateway_b_port}/ipfs/bafkqaaa"; then
+    ready=1; break
+  fi
   sleep 3
 done
-(( ready == 1 )) || fail "the second kubo node never became ready"
+if (( ready != 1 )); then
+  docker logs "$node_b" 2>&1 | tail -40 >&2 || true
+  fail "the second kubo node never became ready"
+fi
 docker cp "$release_tree" "$node_b:$container_tree" || fail "could not copy the tree into the second node"
 cid_b="$(docker exec "$node_b" ipfs add -Q -r --cid-version=1 --raw-leaves "$container_tree" | tr -d '\r')"
 [[ "$cid_b" == "$cid" ]] || fail "the second node computed CID $cid_b for the same tree, want $cid"
