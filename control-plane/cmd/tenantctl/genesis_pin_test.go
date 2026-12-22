@@ -265,14 +265,15 @@ var keyPrimitives = map[string]bool{
 // nonChainKeyUses lists the functions that read the wallet key and do not bind a
 // chain genesis, with the reason. A listed function must not sign for the chain.
 var nonChainKeyUses = map[string]string{
-	"runAccount":          "prints the account derived from the wallet; signs nothing",
-	"runAccountPublicKey": "prints the public keys of the wallet; signs nothing",
-	"runAccountBalance":   "reads the account's balance from the chain; signs nothing",
-	"printAccountNotice":  "prints the account of a keystore it migrates; signs nothing",
-	"runLoginSign":        "signs a dashboard login challenge (ADR-014), not a chain message",
-	"runObject":           "signs object-storage requests with the wallet key, not chain messages",
-	"runS3Serve":          "signs S3 requests with the wallet key, not chain messages",
-	"loadCompositeKey":    "loads the snapshot's own composite key file (--snapshot-key), not the wallet",
+	"fetchObservationObjects": "reads a lease's sealed batches from storage nodes with the wallet's storage key; signs no chain call",
+	"runAccount":              "prints the account derived from the wallet; signs nothing",
+	"runAccountPublicKey":     "prints the public keys of the wallet; signs nothing",
+	"runAccountBalance":       "reads the account's balance from the chain; signs nothing",
+	"printAccountNotice":      "prints the account of a keystore it migrates; signs nothing",
+	"runLoginSign":            "signs a dashboard login challenge (ADR-014), not a chain message",
+	"runObject":               "signs object-storage requests with the wallet key, not chain messages",
+	"runS3Serve":              "signs S3 requests with the wallet key, not chain messages",
+	"loadCompositeKey":        "loads the snapshot's own composite key file (--snapshot-key), not the wallet",
 }
 
 func callName(call *ast.CallExpr) (pkg, name string) {
