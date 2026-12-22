@@ -74,8 +74,12 @@ type Config struct {
 	// MaxConnsPerSource bounds open connections per client source. IPv6 sources
 	// are keyed by /64 (GW2). Zero means 16.
 	MaxConnsPerSource int
-	// MaxNewPerSecond bounds new connections accepted per second. Zero means 50.
-	MaxNewPerSecond int
+	// MaxNewPerSecond bounds connections admitted per second in total, and
+	// MaxNewPerSecondPerSource per client source (GW2b). Attempts refused by
+	// the per-source bound do not count against the total, so one source
+	// cannot use up the total for everyone. Zero means 50 and 10.
+	MaxNewPerSecond          int
+	MaxNewPerSecondPerSource int
 }
 
 // Gateway serves one route on a loopback listener.
@@ -92,8 +96,9 @@ type Gateway struct {
 	next     uint64 // round-robin cursor over routable replicas
 	open     int
 	perSrc   map[string]int
-	winStart time.Time // start of the current one-second window
+	winStart time.Time // start of the current one-second window (total)
 	winCount int
+	srcRate  map[string]*srcWindow
 }
 
 // New validates the configuration. It does not listen.
@@ -123,6 +128,9 @@ func New(cfg Config) (*Gateway, error) {
 	}
 	if cfg.MaxNewPerSecond == 0 {
 		cfg.MaxNewPerSecond = 50
+	}
+	if cfg.MaxNewPerSecondPerSource == 0 {
+		cfg.MaxNewPerSecondPerSource = 10
 	}
 	host, _, err := net.SplitHostPort(cfg.ListenAddr)
 	if err != nil {
@@ -155,7 +163,8 @@ func New(cfg Config) (*Gateway, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Gateway{cfg: cfg, table: table, group: group, observer: observers, perSrc: make(map[string]int)}, nil
+	return &Gateway{cfg: cfg, table: table, group: group, observer: observers,
+		perSrc: make(map[string]int), srcRate: make(map[string]*srcWindow)}, nil
 }
 
 // Record passes a signed observation to the health table. It refuses leases
@@ -258,23 +267,45 @@ func sourceKey(addr string) string {
 	return ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
 }
 
+// srcWindow is one source's new-connection count in its current second.
+type srcWindow struct {
+	start time.Time
+	count int
+}
+
 // admit reserves a connection slot for a client source. It refuses when a
-// bound is reached: the total, the route, the source, or the new-connection
-// rate.
+// bound is reached: the total, the route, the source's open connections, the
+// total new-connection rate, or the source's own new-connection rate. An
+// attempt refused by the source's rate counts only against that source.
 func (g *Gateway) admit(src string) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := time.Now()
+
+	w := g.srcRate[src]
+	if w == nil || now.Sub(w.start) >= time.Second {
+		if len(g.srcRate) > 10000 {
+			g.srcRate = make(map[string]*srcWindow) // bounded memory; a reset only loosens the per-source count for one second
+		}
+		w = &srcWindow{start: now}
+		g.srcRate[src] = w
+	}
+	w.count++
+	if w.count > g.cfg.MaxNewPerSecondPerSource {
+		g.limited++
+		return false
+	}
+
 	if now.Sub(g.winStart) >= time.Second {
 		g.winStart = now
 		g.winCount = 0
 	}
-	g.winCount++
 	if g.open >= g.cfg.MaxConns || g.open >= g.cfg.MaxConnsPerRoute ||
-		g.perSrc[src] >= g.cfg.MaxConnsPerSource || g.winCount > g.cfg.MaxNewPerSecond {
+		g.perSrc[src] >= g.cfg.MaxConnsPerSource || g.winCount >= g.cfg.MaxNewPerSecond {
 		g.limited++
 		return false
 	}
+	g.winCount++
 	g.open++
 	g.perSrc[src]++
 	return true

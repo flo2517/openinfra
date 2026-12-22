@@ -16,14 +16,29 @@ var ErrEndpointRefused = errors.New("endpoint refused by the gateway's target po
 // sharedCGNAT is 100.64.0.0/10, shared address space (RFC 6598).
 var sharedCGNAT = mustCIDR("100.64.0.0/10")
 
-// reserved4 covers the IPv4 ranges not used for unicast hosts.
-var reserved4 = []*net.IPNet{
+// reserved covers ranges that are not ordinary unicast hosts, in both families:
+// IPv4 reserved and documentation blocks, IPv6 translation and tunnel prefixes
+// (which can carry traffic to an address the policy above would refuse),
+// Teredo, 6to4, documentation and benchmarking networks (GW1c).
+var reserved = []*net.IPNet{
 	mustCIDR("0.0.0.0/8"),
+	mustCIDR("192.0.0.0/24"),    // IETF protocol assignments
+	mustCIDR("192.0.2.0/24"),    // TEST-NET-1
+	mustCIDR("192.88.99.0/24"),  // 6to4 relay anycast
+	mustCIDR("198.18.0.0/15"),   // benchmarking
+	mustCIDR("198.51.100.0/24"), // TEST-NET-2
+	mustCIDR("203.0.113.0/24"),  // TEST-NET-3
 	mustCIDR("240.0.0.0/4"),
-	mustCIDR("169.254.0.0/16"),
-	mustCIDR("10.0.0.0/8"),
-	mustCIDR("172.16.0.0/12"),
-	mustCIDR("192.168.0.0/16"),
+	mustCIDR("::/128"),
+	mustCIDR("::/96"),        // IPv4-compatible (deprecated)
+	mustCIDR("64:ff9b::/96"), // NAT64 well-known prefix
+	mustCIDR("64:ff9b:1::/48"),
+	mustCIDR("100::/64"),      // discard-only
+	mustCIDR("2001::/32"),     // Teredo
+	mustCIDR("2001:2::/48"),   // benchmarking
+	mustCIDR("2001:db8::/32"), // documentation
+	mustCIDR("2002::/16"),     // 6to4
+	mustCIDR("3fff::/20"),     // documentation
 }
 
 func mustCIDR(s string) *net.IPNet {
@@ -54,7 +69,7 @@ func checkTarget(ip net.IP, allowLoopback bool) error {
 	if ip.IsPrivate() || sharedCGNAT.Contains(ip) {
 		return fmt.Errorf("%w: private or shared address", ErrEndpointRefused)
 	}
-	for _, n := range reserved4 {
+	for _, n := range reserved {
 		if n.Contains(ip) {
 			return fmt.Errorf("%w: reserved range", ErrEndpointRefused)
 		}

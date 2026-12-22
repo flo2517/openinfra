@@ -248,3 +248,39 @@ func TestAcceptErrorsDoNotStopTheGateway(t *testing.T) {
 		t.Fatalf("cancellation must return nil, got %v", err)
 	}
 }
+
+// GW1c: the special-use ranges that the first filter let through are refused.
+func TestEndpointPolicyRefusesSpecialUseRangesGW1c(t *testing.T) {
+	for _, ep := range []string{
+		"[64:ff9b::808:808]:443", // NAT64
+		"[2002:c000:204::1]:443", // 6to4
+		"[2001::1]:443",          // Teredo
+		"[2001:db8::1]:443",      // documentation
+		"[::1]:443",              // loopback
+		"[::]:443",               // unspecified
+		"192.0.2.1:443",          // TEST-NET-1
+		"198.51.100.1:443",       // TEST-NET-2
+		"203.0.113.1:443",        // TEST-NET-3
+		"198.18.0.1:443",         // benchmarking
+	} {
+		if err := validateEndpoint(ep, false, map[string]bool{}); !errors.Is(err, ErrEndpointRefused) {
+			t.Errorf("%s must be refused, got %v", ep, err)
+		}
+	}
+}
+
+// GW2b: one source at its own rate cannot use up the total for others.
+func TestOneSourceCannotShutOutAnotherGW2b(t *testing.T) {
+	g, err := New(Config{ListenAddr: "127.0.0.1:0", Group: []uint64{1},
+		Endpoints: map[uint64]string{1: "127.0.0.1:9"}, AllowLoopbackEndpoints: true,
+		Quorum: 1, Now: time.Now, MaxNewPerSecond: 5, MaxNewPerSecondPerSource: 2, MaxConnsPerSource: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 50; i++ {
+		g.admit("attacker") // refused after 2; those refusals must not use the total
+	}
+	if !g.admit("honest-1") || !g.admit("honest-2") {
+		t.Fatal("another source must still be admitted while one source is over its own rate")
+	}
+}

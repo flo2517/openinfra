@@ -100,18 +100,3 @@ Replica routing (ADR-056 §2–§3) needs exactly this role: a public address fo
 3. **Metadata**: accept that a gateway sees the SNI or route key, or require ECH (not yet standard for every client)?
 4. **Gate order**: *Settled by the coordinator, 2026-12-21:* ADR-065 is accepted, so G1 needs only this ADR accepted.
 5. **Public-facing rate limits**: values are product choices.
-
-## Amendment 1 (Proposed): endpoint ownership (GW1b)
-
-*Proposed 2026-12-22. Not accepted. Written for the coordinator's security read.*
-
-**Problem.** A bonded gateway can register any public address as a replica endpoint. The gateway would then relay a caller's connection to a host the Agent does not run, from the gateway's own address. Section 4's claim that the gateway "cannot be used to reach a third party" does not hold unless the endpoint is shown to belong to the Agent.
-
-**Protects against.** A gateway, or a provider who registers an endpoint, pointing public traffic at a third party's host (a victim of abuse) or at a service that is not the tenant's workload.
-
-**Mechanism (simplest).** Before a replica receives traffic, the Agent signs its endpoint string with the key it published on chain for that provider (the provider's registered key, read at finalized state). The gateway checks the signature against that key and refuses a route whose endpoint is not signed. The signed answer carries the lease id and the endpoint, so it cannot be reused for another lease.
-
-**Not in this amendment.** Whether the bond covers a wrong endpoint in addition (slashing is a security choice, open question 1 and 3). How often the signature is refreshed (tied to the revocation bound).
-
-**Gate.** Needed before any public listener (GW2 to GW4 and GW1b), and before routes come from chain state for a non-test caller.
-
