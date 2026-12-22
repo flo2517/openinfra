@@ -211,6 +211,12 @@ func runQueueAck(args []string, out io.Writer) error {
 	registerQueueFlags(fs, &f)
 	sequence := fs.Uint64("sequence", 0, "sequence to acknowledge (required)")
 	queueIDHex := fs.String("queue-id-hex", "", "the queue id as hex (use this for queues made by `queue create` and `queue send`)")
+	src := quorumSource{timeout: defaultReplicaTimeout}
+	fs.StringVar(&src.bundlePath, "bundle", "", "the owner's setup bundle: acknowledges at every replica and counts a write quorum (Amendment 5)")
+	fs.StringVar(&src.chainURL, "chain-rpc", "", "the chain's JSON-RPC URL, to confirm the bundle at the finalized head")
+	fs.StringVar(&src.pallet, "pallet", queueregistry.DefaultPallet, "the queue-registry pallet's name in the runtime")
+	fs.DurationVar(&src.timeout, "replica-timeout", defaultReplicaTimeout, "how long to wait for each replica")
+	fs.Var(&src.addresses, "replica", "the address of a replica of the policy: provider-hex@host:port (quorum ack; one per replica)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -232,6 +238,9 @@ func runQueueAck(args []string, out io.Writer) error {
 	producer, err := queueHex32("--producer-hex", f.producerHex)
 	if err != nil {
 		return err
+	}
+	if src.bundlePath != "" {
+		return ackQuorum(out, &f, queueBytes, producer, *sequence, src)
 	}
 	// Only an entry this consumer opened (and verified against its record) can
 	// be acknowledged. The check comes before the node is asked.

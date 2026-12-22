@@ -25,6 +25,15 @@ type consumerRecord struct {
 	AckedSequence  uint64         `json:"acked_sequence"`
 	AckedEntryHash string         `json:"acked_entry_hash"`
 	Delivered      *consumerEntry `json:"delivered,omitempty"`
+	// Owed lists replicas that have not yet accepted an ack this consumer
+	// reached a quorum on. The next run retries them before it reads (Amendment 5).
+	Owed []owedAck `json:"owed,omitempty"`
+}
+
+// owedAck is one replica that owes the ack of a sequence the consumer has acknowledged at a quorum.
+type owedAck struct {
+	Sequence uint64 `json:"sequence"`
+	Replica  string `json:"replica"`
 }
 
 type consumerEntry struct {

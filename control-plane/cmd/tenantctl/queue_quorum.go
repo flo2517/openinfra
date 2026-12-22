@@ -87,6 +87,84 @@ func receiveFrom(f queueFlags, req *queuev1.ReceiveRequest) func(replicaRef) (*q
 	}
 }
 
+// ackFrom is the call that acknowledges one sequence on one replica.
+func ackFrom(f queueFlags, queueBytes []byte, producer [32]byte) func(replicaRef, uint64) error {
+	return func(r replicaRef, seq uint64) error {
+		fr := f
+		fr.agent = r.addr
+		fr.providerHex = r.providerHex
+		req := &queuev1.AckRequest{QueueId: queueBytes, ProducerKey: producer[:], Sequence: seq}
+		var resp queuev1.AckResponse
+		return callQueue(&fr, "Ack", req, &resp)
+	}
+}
+
+// finishAck settles the consumer's acknowledgements with the replicas. It first
+// retries every owed ack, then, if an opened entry is not yet acknowledged,
+// sends its ack to every replica. The entry is acknowledged in the record only
+// once a write quorum accepted it; replicas that did not accept are owed. Below
+// a quorum the entry stays opened, so the next run finishes it and nothing moves
+// past it. Every change is saved before the function returns.
+func finishAck(recPath string, rec *consumerRecord, replicas []replicaRef, quorum int, timeout time.Duration,
+	ack func(replicaRef, uint64) error) error {
+	byName := map[string]replicaRef{}
+	for _, r := range replicas {
+		byName[r.providerHex] = r
+	}
+	var still []owedAck
+	for _, o := range rec.Owed {
+		r, ok := byName[o.Replica]
+		if !ok {
+			return fmt.Errorf("replica %s owes the ack of sequence %d and has no --replica address", o.Replica, o.Sequence)
+		}
+		if err := ack(r, o.Sequence); err != nil {
+			still = append(still, o)
+		}
+	}
+	rec.Owed = still
+
+	if rec.Delivered == nil {
+		return saveConsumerRecord(recPath, *rec)
+	}
+	seq := rec.Delivered.Sequence
+	accepted := map[string]bool{}
+	type res struct {
+		name string
+		err  error
+	}
+	ch := make(chan res, len(replicas))
+	for _, r := range replicas {
+		go func(r replicaRef) { ch <- res{r.providerHex, ack(r, seq)} }(r)
+	}
+	deadline := time.After(timeout)
+	for n := 0; n < len(replicas); n++ {
+		select {
+		case g := <-ch:
+			if g.err == nil {
+				accepted[g.name] = true
+			}
+		case <-deadline:
+			n = len(replicas)
+		}
+	}
+	if len(accepted) < quorum {
+		if err := saveConsumerRecord(recPath, *rec); err != nil {
+			return err
+		}
+		return fmt.Errorf("sequence %d is opened and acknowledged by %d of %d replicas; below the write quorum of %d; it stays opened, and the next run finishes it",
+			seq, len(accepted), len(replicas), quorum)
+	}
+	if err := rec.acknowledge(seq); err != nil {
+		return err
+	}
+	for _, r := range replicas {
+		if !accepted[r.providerHex] {
+			rec.Owed = append(rec.Owed, owedAck{Sequence: seq, Replica: r.providerHex})
+		}
+	}
+	return saveConsumerRecord(recPath, *rec)
+}
+
 // receiveQuorum runs the quorum read for the consumer. It delivers only on a
 // write quorum, records nothing and acks nothing otherwise.
 func receiveQuorum(out io.Writer, f *queueFlags, queueBytes []byte, req *queuev1.ReceiveRequest, src quorumSource,
@@ -105,6 +183,11 @@ func receiveQuorum(out io.Writer, f *queueFlags, queueBytes []byte, req *queuev1
 	if err != nil {
 		return fmt.Errorf("refused: %w", err)
 	}
+	// Owed acks and an opened entry come first: a replica that has acked a
+	// sequence no longer returns it, so the read cannot finish it.
+	if err := finishAck(recPath, &rec, replicas, pol.quorum, src.timeout, ackFrom(*f, queueBytes, producer)); err != nil {
+		return fmt.Errorf("refused: %w", err)
+	}
 	expected := rec.AckedSequence + 1
 	d, responses := quorumReceive(replicas, expected, pol.quorum, queueBytes, producer, src.timeout,
 		receiveFrom(*f, req))
@@ -116,4 +199,30 @@ func receiveQuorum(out io.Writer, f *queueFlags, queueBytes []byte, req *queuev1
 	default:
 		return fmt.Errorf("refused: %s", d.Detail)
 	}
+}
+
+// ackQuorum is the quorum form of queue ack: it acknowledges the opened sequence
+// at every replica of the confirmed policy, and settles owed acks first.
+func ackQuorum(out io.Writer, f *queueFlags, queueBytes []byte, producer [32]byte, sequence uint64, src quorumSource) error {
+	pol, err := recoverPolicyLoader(src.bundlePath, src.chainURL, src.pallet, queueBytes)
+	if err != nil {
+		return fmt.Errorf("refusing: the replica set and quorum are not confirmed by the finalized chain: %w", err)
+	}
+	replicas, err := bindReplicas(pol.replicas, src.addresses)
+	if err != nil {
+		return fmt.Errorf("refusing: %w", err)
+	}
+	recPath := consumerRecordPath(f.wallet, queueBytes)
+	rec, err := loadConsumerRecord(recPath, queueBytes, producer)
+	if err != nil {
+		return err
+	}
+	if rec.Delivered == nil || rec.Delivered.Sequence != sequence {
+		return fmt.Errorf("sequence %d was not opened by this consumer; open it with --consumer-private-file and --producer-pub-file first", sequence)
+	}
+	if err := finishAck(recPath, &rec, replicas, pol.quorum, src.timeout, ackFrom(*f, queueBytes, producer)); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "acknowledged sequence %d; owed acks: %d\n", sequence, len(rec.Owed))
+	return nil
 }
