@@ -22,7 +22,7 @@ use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use prost::Message as _;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -40,28 +40,15 @@ pub trait EventSubmitter: Send + Sync {
     async fn submit(&self, envelope: sharedv1::EventEnvelope) -> Result<()>;
 }
 
-/// Production retry delays for one entry: capped at 30 seconds, about ten
-/// minutes in total. Then the subject waits for the next start.
+/// Production retry schedule for one entry. It ramps up to a 30 second cap,
+/// and the last delay repeats: after an outage of any length, the same bytes
+/// are retried until they are accepted. Only a refusal stops a subject.
 const DEFAULT_RETRY_DELAYS: &[Duration] = &[
     Duration::from_secs(1),
     Duration::from_secs(2),
     Duration::from_secs(4),
     Duration::from_secs(8),
     Duration::from_secs(16),
-    Duration::from_secs(30),
-    Duration::from_secs(30),
-    Duration::from_secs(30),
-    Duration::from_secs(30),
-    Duration::from_secs(30),
-    Duration::from_secs(30),
-    Duration::from_secs(30),
-    Duration::from_secs(30),
-    Duration::from_secs(30),
-    Duration::from_secs(30),
-    Duration::from_secs(30),
-    Duration::from_secs(30),
-    Duration::from_secs(30),
-    Duration::from_secs(30),
     Duration::from_secs(30),
 ];
 
@@ -606,8 +593,8 @@ impl Failure {
 /// Tuning for the emitter. The defaults are the production values.
 #[derive(Clone)]
 pub struct EmitterSettings {
-    /// Delays between in-place retries of one job. After the last delay the
-    /// subject waits for the next start.
+    /// Delays between retries of one entry. The last delay repeats until the
+    /// entry is accepted; an empty list means a 30 second cap.
     pub retry_delays: Vec<Duration>,
     /// Most requests that may be pending at once. Past it, new requests are
     /// refused and logged; nothing already pending is dropped.
@@ -635,6 +622,15 @@ pub struct ProviderEventEmitter {
     queued: Arc<AtomicUsize>,
     queue_limit: usize,
     signer: Arc<Signer>,
+    /// Set on drop. The worker then stops retrying; what is pending stays
+    /// pending for the next start.
+    stopped: Arc<AtomicBool>,
+}
+
+impl Drop for ProviderEventEmitter {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::SeqCst);
+    }
 }
 
 impl ProviderEventEmitter {
@@ -699,10 +695,12 @@ impl ProviderEventEmitter {
         }
         let worker = Arc::clone(&signer);
         let worker_queued = Arc::clone(&queued);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let worker_stopped = Arc::clone(&stopped);
         let retry_delays = settings.retry_delays;
         tokio::spawn(async move {
-            // Subjects with an entry that could not be sent in this run.
-            // Their later requests wait for the next start, unsigned.
+            // Subjects stopped by a refusal in this run. Their later requests
+            // wait, unsigned, for the next start. Outages never land here.
             let mut blocked: HashSet<Vec<u8>> = HashSet::new();
             while let Some(job) = queue.recv().await {
                 let subject = worker.subject_id(&job.workload_id);
@@ -720,18 +718,22 @@ impl ProviderEventEmitter {
                         Ok(signed) => break Ok(signed),
                         Err(Failure::Refused(e)) => break Err(e),
                         Err(Failure::Transient(e)) => {
-                            if let Some(delay) = retry_delays.get(attempt) {
-                                attempt += 1;
-                                warn!(
-                                    workload_id = %job.workload_id,
-                                    attempt,
-                                    error = %e,
-                                    "attestation failed; retrying the same entry"
-                                );
-                                tokio::time::sleep(*delay).await;
-                                continue;
+                            let delay = retry_delays
+                                .get(attempt)
+                                .or(retry_delays.last())
+                                .copied()
+                                .unwrap_or(Duration::from_secs(30));
+                            if worker_stopped.load(Ordering::SeqCst) {
+                                return;
                             }
-                            break Err(e);
+                            attempt = attempt.saturating_add(1);
+                            warn!(
+                                workload_id = %job.workload_id,
+                                attempt,
+                                error = %e,
+                                "attestation not accepted yet; retrying the same entry"
+                            );
+                            tokio::time::sleep(delay).await;
                         }
                     }
                 };
@@ -747,7 +749,7 @@ impl ProviderEventEmitter {
                             workload_id = %job.workload_id,
                             event_type = %job.event_type,
                             error = %e,
-                            "attestation not sent; this workload waits for the next start"
+                            "attestation refused; this workload stops until the next start"
                         );
                         blocked.insert(subject);
                         if let Some(reply) = job.reply {
@@ -762,6 +764,7 @@ impl ProviderEventEmitter {
             queued,
             queue_limit: settings.queue_limit,
             signer,
+            stopped,
         }
     }
 
@@ -1107,6 +1110,16 @@ mod tests {
         emitter_signed_by(0x42, submitter, heads, anchors)
     }
 
+    /// Starts one attestation in the background, so a test can watch it
+    /// while the Control Plane is failing.
+    fn spawn_attest(
+        emitter: &Arc<ProviderEventEmitter>,
+        event_type: &'static str,
+    ) -> tokio::task::JoinHandle<Result<SignedEntry>> {
+        let emitter = Arc::clone(emitter);
+        tokio::spawn(async move { emitter.attest("w1", 9, event_type, b"{}").await })
+    }
+
     fn emitter_signed_by(
         seed: u8,
         submitter: Arc<RecordingSubmitter>,
@@ -1194,54 +1207,53 @@ mod tests {
     async fn a_failed_submission_keeps_the_chain_where_it_was() {
         let submitter = Arc::new(RecordingSubmitter::default());
         let heads = Arc::new(MemoryHeads::default());
-        let emitter = emitter_with(
+        *submitter.fail.lock().unwrap() = true;
+        let emitter = Arc::new(emitter_with(
             submitter.clone(),
             heads.clone(),
             Arc::new(FixedAnchors { refuse: false }),
-        );
-        *submitter.fail.lock().unwrap() = true;
-        assert!(emitter.attest("w1", 9, "RUNNING", b"{}").await.is_err());
+        ));
+        let first = spawn_attest(&emitter, "RUNNING");
+        tokio::time::sleep(Duration::from_millis(50)).await;
         // Nothing was accepted, so the head did not move.
         assert_eq!(
             heads.head(PROVIDER_ATTESTED, b"provider-a:w1").unwrap(),
             None
         );
+        assert!(submitter.sent.lock().unwrap().is_empty());
 
-        // A later start sends the same entry, at sequence 1, then the next at 2.
+        // The outage ends. The same entry at sequence 1 is accepted, then the next at 2.
         *submitter.fail.lock().unwrap() = false;
-        let restarted = emitter_with(
-            submitter.clone(),
-            heads.clone(),
-            Arc::new(FixedAnchors { refuse: false }),
-        );
-        restarted.attest("w1", 9, "RUNNING", b"{}").await.unwrap();
+        first.await.unwrap().unwrap();
+        emitter.attest("w1", 9, "RUNNING", b"{}").await.unwrap();
         let sent = submitter.sent.lock().unwrap();
         assert_eq!(sent[0].sequence, 1);
         assert_eq!(sent[1].sequence, 2);
     }
-
     #[tokio::test]
     async fn outage_between_deploy_and_stop_sends_neither_out_of_order() {
         let submitter = Arc::new(RecordingSubmitter::default());
         let heads = Arc::new(MemoryHeads::default());
-        let anchors = Arc::new(FixedAnchors { refuse: false });
         *submitter.fail.lock().unwrap() = true;
-        let emitter = emitter_with(submitter.clone(), heads.clone(), anchors.clone());
-        assert!(emitter.attest("w1", 9, "RUNNING", b"{}").await.is_err());
-        // The stop is not signed while the deploy is unacknowledged.
-        assert!(emitter.attest("w1", 9, "STOPPED", b"{}").await.is_err());
-        assert_eq!(heads.pending.lock().unwrap().len(), 2);
+        let emitter = Arc::new(emitter_with(
+            submitter.clone(),
+            heads.clone(),
+            Arc::new(FixedAnchors { refuse: false }),
+        ));
+        let deploy = spawn_attest(&emitter, "RUNNING");
+        let stop = spawn_attest(&emitter, "STOPPED");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Nothing is accepted, and the stop is not signed ahead of the deploy.
         assert!(submitter.sent.lock().unwrap().is_empty());
+        assert_eq!(
+            heads.head(PROVIDER_ATTESTED, b"provider-a:w1").unwrap(),
+            None
+        );
+        assert_eq!(heads.pending.lock().unwrap().len(), 2);
 
         *submitter.fail.lock().unwrap() = false;
-        // The restart re-queues both pending requests, oldest first.
-        let _restarted = emitter_with(submitter.clone(), heads.clone(), anchors);
-        for _ in 0..500 {
-            if submitter.sent.lock().unwrap().len() >= 2 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        deploy.await.unwrap().unwrap();
+        stop.await.unwrap().unwrap();
         let sent = submitter.sent.lock().unwrap();
         assert_eq!(sent.len(), 2);
         assert_eq!(
@@ -1253,7 +1265,6 @@ mod tests {
             (2, "STOPPED")
         );
     }
-
     #[tokio::test]
     async fn a_lost_answer_is_resent_with_the_same_bytes() {
         let submitter = Arc::new(RecordingSubmitter::default());
@@ -1362,12 +1373,13 @@ mod tests {
         let submitter = Arc::new(RecordingSubmitter::default());
         *submitter.head_fail.lock().unwrap() = true;
         let heads = Arc::new(MemoryHeads::default());
-        let emitter = emitter_with(
+        let emitter = Arc::new(emitter_with(
             submitter.clone(),
             heads.clone(),
             Arc::new(FixedAnchors { refuse: false }),
-        );
-        assert!(emitter.attest("w1", 9, "RUNNING", b"{}").await.is_err());
+        ));
+        let job = spawn_attest(&emitter, "RUNNING");
+        tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(heads
             .outbox(PROVIDER_ATTESTED, b"provider-a:w1")
             .unwrap()
@@ -1375,15 +1387,9 @@ mod tests {
         assert!(submitter.sent.lock().unwrap().is_empty());
 
         *submitter.head_fail.lock().unwrap() = false;
-        let restarted = emitter_with(
-            submitter.clone(),
-            heads,
-            Arc::new(FixedAnchors { refuse: false }),
-        );
-        restarted.attest("w1", 9, "RUNNING", b"{}").await.unwrap();
+        job.await.unwrap().unwrap();
         assert_eq!(submitter.sent.lock().unwrap()[0].sequence, 1);
     }
-
     #[tokio::test]
     async fn with_a_local_head_an_unreachable_control_plane_does_not_stop_the_chain() {
         let submitter = Arc::new(RecordingSubmitter::default());
@@ -1443,14 +1449,20 @@ mod tests {
     async fn a_refused_anchor_means_nothing_is_signed_or_sent() {
         let submitter = Arc::new(RecordingSubmitter::default());
         let heads = Arc::new(MemoryHeads::default());
-        let emitter = emitter_with(
+        let emitter = Arc::new(emitter_with(
             submitter.clone(),
             heads.clone(),
             Arc::new(FixedAnchors { refuse: true }),
-        );
-        assert!(emitter.attest("w1", 9, "RUNNING", b"{}").await.is_err());
+        ));
+        // The anchor cannot be justified, so the entry waits unsigned and is
+        // retried; nothing is signed or sent while it stays refused.
+        let attempt = spawn_attest(&emitter, "RUNNING");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!attempt.is_finished());
         assert!(submitter.sent.lock().unwrap().is_empty());
         assert!(heads.heads.lock().unwrap().is_empty());
+        assert!(heads.outbox.lock().unwrap().is_empty());
+        attempt.abort();
     }
 
     #[tokio::test]
@@ -1458,13 +1470,18 @@ mod tests {
         let submitter = Arc::new(RecordingSubmitter::default());
         let heads = Arc::new(MemoryHeads::default());
         *heads.unreadable.lock().unwrap() = true;
-        let emitter = emitter_with(
+        let emitter = Arc::new(emitter_with(
             submitter.clone(),
-            heads,
+            heads.clone(),
             Arc::new(FixedAnchors { refuse: false }),
-        );
-        assert!(emitter.attest("w1", 9, "RUNNING", b"{}").await.is_err());
+        ));
+        // An unreadable head means nothing is signed; the entry waits.
+        let attempt = spawn_attest(&emitter, "RUNNING");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!attempt.is_finished());
         assert!(submitter.sent.lock().unwrap().is_empty());
+        assert!(heads.outbox.lock().unwrap().is_empty());
+        attempt.abort();
     }
 
     /// The worker releases its handle once the emitter is dropped, which
@@ -1535,24 +1552,18 @@ mod tests {
                 state.clone(),
                 Arc::new(FixedAnchors { refuse: false }),
                 failing.clone(),
-                EmitterSettings {
-                    retry_delays: vec![Duration::ZERO, Duration::ZERO],
-                    queue_limit: DEFAULT_QUEUE_LIMIT,
-                },
+                fast_settings(),
             );
             emitter.record("w1", 9, "STOPPED", br#"{"state":"STOPPED"}"#.to_vec());
             wait_for_attempts(&failing, 3).await;
-            assert_eq!(
-                *failing.attempts.lock().unwrap(),
-                3,
-                "one try and two retries"
-            );
             assert_eq!(
                 state.pending_attestations().unwrap().len(),
                 1,
                 "kept, not dropped"
             );
         }
+        // Dropping the emitter stops its retries; the request stays pending.
+        tokio::time::sleep(Duration::from_millis(50)).await;
 
         let working = Arc::new(RecordingSubmitter::default());
         let state = Arc::new(reopen(dir.path()).await);
@@ -1567,7 +1578,6 @@ mod tests {
         assert_eq!(sent[0].event_type, "STOPPED");
         assert!(state.pending_attestations().unwrap().is_empty());
     }
-
     #[tokio::test]
     async fn a_restarted_agent_continues_the_chain_from_disk() {
         let dir = tempfile::tempdir().unwrap();
