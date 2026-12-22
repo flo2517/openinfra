@@ -1,6 +1,6 @@
 {
   "metadata_version": 14,
-  "runtime_spec_version": 25,
+  "runtime_spec_version": 26,
   "constants": {
     "ResourceMarket.MaxCapabilitiesLen": 256,
     "ResourceMarket.MaxZoneLen": 64
