@@ -94,7 +94,7 @@ def test_a_chain_on_another_genesis_is_refused_before_anything_is_submitted():
 
 
 def test_a_runtime_other_than_the_pinned_pair_is_refused_before_anything_is_submitted():
-    server, url, submitted = _serve({"spec": 26})
+    server, url, submitted = _serve({"spec": 27})
     try:
         with pytest.raises(ValueError, match="refusing to sign"):
             submit_call(JsonRpc(url).call, SEED, CALL, GENESIS)
