@@ -91,7 +91,19 @@ func (v *KeyVault) Load(id [32]byte) ([32]byte, error) {
 // longer being openable by anything that holds the root, and on the backup
 // rules in ADR-057 §4.2. Erasing an absent wrapper succeeds, so the call can be repeated.
 func (v *KeyVault) Erase(id [32]byte) error {
-	p := v.path(id)
+	// A crash between the temp file's sync and its rename can leave a copy of the
+	// wrapper under the temp name, so both names are destroyed.
+	for _, p := range []string{v.path(id), v.path(id) + ".tmp"} {
+		if err := overwriteAndRemove(p); err != nil {
+			return err
+		}
+	}
+	return syncDir(v.dir)
+}
+
+// overwriteAndRemove replaces the file's bytes with random bytes, syncs, and
+// removes it. An absent file is success.
+func overwriteAndRemove(p string) error {
 	st, err := os.Stat(p)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -118,10 +130,7 @@ func (v *KeyVault) Erase(id [32]byte) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if err := os.Remove(p); err != nil {
-		return err
-	}
-	return syncDir(v.dir)
+	return os.Remove(p)
 }
 
 // writeDurable writes b to path through a temp file, synced before the rename.
@@ -193,8 +202,10 @@ func Forget(ctx context.Context, v *KeyVault, remove func(context.Context, strin
 	rep.KeyErased = true
 	_, manifest, sig := ObjectNames(id)
 	names := []string{manifest, sig}
-	for n := uint32(0); n*ChunksPerObject < chunks; n++ {
-		names = append(names, PackedObjectName(id, n))
+	// Counted in 64 bits: a 32-bit product wraps near 2^32 chunks and would end
+	// the loop early, leaving objects behind without a word in the report.
+	for n := uint64(0); n*ChunksPerObject < uint64(chunks); n++ {
+		names = append(names, PackedObjectName(id, uint32(n)))
 	}
 	for _, name := range names {
 		if err := remove(ctx, name); err != nil {

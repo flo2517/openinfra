@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"testing"
 
@@ -157,5 +158,31 @@ func TestLoadRefusesLooseKeyFilePermissions(t *testing.T) {
 	got, err := v.Load(id)
 	if err != nil || got != dek {
 		t.Fatalf("mode 0600: Load = %v, %v; want the DEK back", got, err)
+	}
+}
+
+// A leftover temp file from an interrupted Save holds the same wrapper. Erase
+// must destroy it too, and the restore must not open it afterwards.
+func TestEraseDestroysALeftoverTempWrapper(t *testing.T) {
+	v, _ := newVault(t)
+	id, dek := [32]byte{5}, [32]byte{6}
+	if err := v.Save(id, dek); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a crash after the sync and before the rename: the wrapper is under
+	// the temp name and the final name is gone.
+	if err := os.Rename(v.path(id), v.path(id)+".tmp"); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Erase(id); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{v.path(id), v.path(id) + ".tmp"} {
+		if _, err := os.Stat(p); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("%s still exists after Erase (%v)", p, err)
+		}
+	}
+	if _, err := v.Load(id); !errors.Is(err, ErrKeyErased) {
+		t.Fatalf("Load after Erase = %v, want ErrKeyErased", err)
 	}
 }
