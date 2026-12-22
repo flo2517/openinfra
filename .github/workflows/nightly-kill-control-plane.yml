@@ -91,15 +91,21 @@ jobs:
       - name: Copy the report into the workspace
         if: always()
         run: |
-          # Everything the suite wrote goes into the artifact: the report, the
-          # K9 diagnostics folder (redacted Control Plane tail), and the full
-          # sub-suite logs (suites 91 and 70). Nothing here is a secret: API keys
-          # are redacted by the suite before they reach a file.
+          # Only plain logs and reports leave the runner: .md, .log, .out, .err and
+          # .json, found under the report and log folders. Nothing else is copied
+          # (no .env, config, key or wallet file). API keys are redacted by the
+          # suite before they reach a file.
           mkdir -p tests/e2e/reports
-          cp -r "$RUNNER_TEMP"/kill-cp-reports/. tests/e2e/reports/ 2>/dev/null || true
-          if [ -d "$RUNNER_TEMP/kill-cp-logs" ]; then
-            cp -r "$RUNNER_TEMP/kill-cp-logs" tests/e2e/reports/logs
-          fi
+          for dir in "$RUNNER_TEMP/kill-cp-reports" "$RUNNER_TEMP/kill-cp-logs"; do
+            [ -d "$dir" ] || continue
+            find "$dir" -type f \( -name '*.md' -o -name '*.log' -o -name '*.out' -o -name '*.err' -o -name '*.json' \) -print0 \
+              | while IFS= read -r -d '' f; do
+                  rel="${f#"$RUNNER_TEMP"/}"
+                  mkdir -p "tests/e2e/reports/$(dirname "$rel")"
+                  cp "$f" "tests/e2e/reports/$rel"
+                done
+          done
+          echo "Artifact files:"; find tests/e2e/reports -type f | sort
 
       - name: Upload the K1-K9 report
         if: always()
@@ -108,7 +114,7 @@ jobs:
           name: kill-control-plane-report-${{ github.run_id }}
           path: tests/e2e/reports/
           if-no-files-found: warn
-          retention-days: 30
+          retention-days: 7
 
       - name: Dump compose logs on failure
         if: failure()

@@ -100,17 +100,17 @@ k9_cp_tail() {
 k9_cmd_failed() {
   local label="$1" out="$2" err="$3" last
   mkdir -p "$k9_diag_dir"
-  cp -f "$out" "$k9_diag_dir/$label.stdout" 2>/dev/null || true
-  cp -f "$err" "$k9_diag_dir/$label.stderr" 2>/dev/null || true
+  cp -f "$out" "$k9_diag_dir/$label.out" 2>/dev/null || true
+  cp -f "$err" "$k9_diag_dir/$label.err" 2>/dev/null || true
   last="$(grep -v '^[[:space:]]*$' "$err" 2>/dev/null | tail -n 1 | sed -E 's/oiu_[0-9a-f]{64}/oiu_<redacted>/g')"
-  k9_note="$label failed: ${last:-no stderr} (stdout and stderr in $k9_diag_dir/$label.*)"
+  k9_note="$label failed: ${last:-no stderr} (stdout and stderr in $k9_diag_dir/$label.out and .err)"
   {
     echo "----- $label stderr (last 40 lines) -----"
     tail -n 40 "$err" 2>/dev/null | sed -E 's/oiu_[0-9a-f]{64}/oiu_<redacted>/g' || true
     echo "----- Control Plane log, last 100 lines (redacted) -----"
     k9_cp_tail
     echo "----- end -----"
-  } | tee "$k9_diag_dir/$label.cp-tail.txt" >&2
+  } | tee "$k9_diag_dir/$label.cp-tail.log" >&2
 }
 
 k9_observe_without_cp() {
@@ -224,7 +224,7 @@ fi
 # is still the evidence for K2-K4, and the hook drives K6 and K7 while the
 # lease and Agent are alive. Suite 91 reports its own rows through a result file.
 sub_log="$log_dir/suite-91.log"
-k67_results="$log_dir/k6-k7.env"
+k67_results="$log_dir/k6-k7-results.log"
 : >"$k67_results"
 log "running suite 91 (suite 70 for K2-K4, the K6/K7 hook) with the Control Plane stopped in its body; log: $sub_log"
 set +e
