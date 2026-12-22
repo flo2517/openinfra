@@ -156,7 +156,7 @@ Refs #54. Proposed. Security reads this text together with the code before the c
 Read-only, at one finalized block, for each lease of a group:
 
 - **(a) Lease status and consumer.** `pallet-lease` `Leases`: whether the lease is `Active`, and its consumer account. The Agent already reads this under ADR-044 §2. The consumer is the tenant's account. On a custodial lease the consumer is the Control Plane's account, so one account and key sign for every tenant it serves, and their routes share a key (see §5, custodial note).
-- **(b) Provider endpoint key and account.** `pallet-provider-registry`: the provider's account and its 32-byte key. The key is used for the endpoint proof (Amendment 1). It comes from finalized state, never from the responder (GP4). The registry holds one 32-byte key, so the ML-DSA half of the proof has no on-chain ancher yet (see §4).
+- **(b) Provider endpoint key and account.** `pallet-provider-registry`: the provider's account and its 32-byte key. The key is used for the endpoint proof (Amendment 1). It comes from finalized state, never from the responder (GP4). The registry holds one 32-byte key, so the ML-DSA half of the proof has no on-chain anchor yet (see §4).
 - **(c) The published port for the lease.** The host and port the Agent published for the lease are read from finalized state, not from the tenant (GR1, §3).
 - **(d) The tenant's ingress declaration.** §2. It is not on chain.
 
