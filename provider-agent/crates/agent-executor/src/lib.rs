@@ -1764,6 +1764,13 @@ impl DockerExecutor {
             .transpose()?;
         Ok((
             WorkloadRecord {
+                // ADR-057 Amendment 4: the verified key is stored with the record
+                // before the first start, never after it. The consumer account
+                // (`tenant`) is set by the tenant-aware deploy, which decides the
+                // network from it; it is not written here.
+                tenant: None,
+                tenant_key: (!request.tenant_public_key.is_empty())
+                    .then(|| request.tenant_public_key.clone()),
                 workload_id: request.workload_id.clone(),
                 lease_id: request.lease_id.clone(),
                 image: request.image.clone(),
@@ -3304,6 +3311,39 @@ mod tests {
         );
     }
 
+    /// ADR-057 Amendment 4: the verified tenant key is stored when the record is created,
+    /// before the first start, and a restart reads the same key. The consumer account is not
+    /// written by the deploy itself.
+    #[tokio::test]
+    async fn the_verified_tenant_key_is_stored_at_creation_and_survives_a_restart() {
+        let directory = tempfile::tempdir().expect("directory");
+        let key = vec![0x42u8; 1984];
+        let mut req = request(Uuid::new_v4(), Uuid::new_v4());
+        req.tenant_public_key = key.clone();
+        let workload_id = req.workload_id.clone();
+        {
+            let engine = Arc::new(FakeEngine::default());
+            let executor = executor(engine.clone(), directory.path(), 2);
+            executor.deploy(req).await.expect("deploy");
+            let record = executor.state.workload(&workload_id).expect("record");
+            assert_eq!(record.tenant_key.as_deref(), Some(key.as_slice()));
+            assert!(
+                record.tenant.is_none(),
+                "the deploy does not set the consumer account"
+            );
+            let created = engine.created.lock().expect("created lock");
+            assert_eq!(created.len(), 1, "one start, with the key already stored");
+        }
+        // A restart: a fresh executor on the same state directory reads the same key.
+        let restarted = executor(Arc::new(FakeEngine::default()), directory.path(), 2);
+        let record = restarted
+            .state
+            .workload(&workload_id)
+            .expect("record after restart");
+        assert_eq!(record.tenant_key.as_deref(), Some(key.as_slice()));
+        assert!(record.tenant.is_none());
+    }
+
     fn gpu_executor(
         engine: Arc<FakeEngine>,
         path: &std::path::Path,
@@ -3635,6 +3675,8 @@ mod tests {
         let executor = executor(engine, directory.path(), 1);
         let workload_id = Uuid::new_v4().to_string();
         let candidate = agent_core::local_state::WorkloadRecord {
+            tenant: None,
+            tenant_key: None,
             gpu_devices: Vec::new(),
             workload_id: workload_id.clone(),
             lease_id: Uuid::new_v4().to_string(),
@@ -5565,6 +5607,7 @@ mod routing_tests {
 
     fn container_request(workload_id: &str, runtime: i32) -> DeployRequest {
         DeployRequest {
+            tenant_public_key: Vec::new(),
             workload_id: workload_id.to_string(),
             lease_id: Uuid::new_v4().to_string(),
             tsi_public_key: Vec::new(),
@@ -5594,6 +5637,7 @@ mod routing_tests {
 
     fn vm_request(workload_id: &str) -> DeployRequest {
         DeployRequest {
+            tenant_public_key: Vec::new(),
             workload_id: workload_id.to_string(),
             lease_id: Uuid::new_v4().to_string(),
             tsi_public_key: Vec::new(),
@@ -5626,6 +5670,8 @@ mod routing_tests {
 
     fn record(workload_id: &str, runtime: WorkloadRuntime) -> WorkloadRecord {
         WorkloadRecord {
+            tenant: None,
+            tenant_key: None,
             gpu_devices: Vec::new(),
             workload_id: workload_id.to_string(),
             lease_id: Uuid::new_v4().to_string(),

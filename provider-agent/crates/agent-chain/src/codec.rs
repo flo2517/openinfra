@@ -625,7 +625,7 @@ pub fn spec_hash_v2(spec_bytes: &[u8]) -> [u8; 32] {
 
 /// Fields whose absence from an old Agent would silently drop a block (ADR-045 Amendment 6):
 /// 17 (image layers), 18 (serverless function block), 19 (database block).
-pub const MUST_UNDERSTAND_FIELDS: &[u32] = &[17, 18, 19];
+pub const MUST_UNDERSTAND_FIELDS: &[u32] = &[17, 18, 19, 20];
 
 /// The commitment of a spec (ADR-045 Amendment 6). The domain is chosen from the spec's own
 /// top-level fields: v3 when any must-understand field is present, v2 otherwise. Only the
@@ -823,6 +823,44 @@ mod spec_commitment_tests {
         salted.extend_from_slice(&[0x0a, 0x01, b'x']);
         assert_eq!(spec_commitment(&salted).unwrap(), spec_hash_v2(&salted));
         assert!(spec_commitment(&salted[..10]).is_err());
+    }
+
+    /// ADR-057 Amendment 4: field 20 (the tenant's composite public key) is a must-understand
+    /// field, so a spec that carries it commits under the v3 domain, even when it has no other
+    /// v3 field. The plain v2 domain would leave the key outside the rule.
+    #[test]
+    fn field_20_moves_a_spec_to_the_v3_domain_and_is_in_its_commitment() {
+        let plain = [0x0a, 0x01, b'x'];
+        let with_key = [0x0a, 0x01, b'x', 0xa2, 0x01, 0x03, b'a', b'b', b'c'];
+        assert!(needs_v3(&[1, 20]), "a spec carrying field 20 is v3");
+        assert_ne!(
+            bare_payload_commitment(&with_key).unwrap(),
+            spec_hash_v2(&with_key),
+            "field 20 is committed under the v3 domain, not v2"
+        );
+        let other_key = [0x0a, 0x01, b'x', 0xa2, 0x01, 0x03, b'a', b'b', b'd'];
+        assert_ne!(
+            bare_payload_commitment(&with_key).unwrap(),
+            bare_payload_commitment(&other_key).unwrap(),
+            "a different key is a different spec, so the commitment refuses an altered key"
+        );
+        assert!(!needs_v3(&top_level_fields(&plain).unwrap()));
+    }
+
+    /// Field 20 is admitted only by a build that supports it: an Agent whose supported list
+    /// lacks 20 refuses the spec as an unknown must-understand field.
+    #[test]
+    fn field_20_is_admitted_only_where_it_is_supported() {
+        let mut spec = vec![0xa5u8; SPEC_SALT_BYTES];
+        spec.extend_from_slice(&[0x0a, 0x01, b'x', 0xa2, 0x01, 0x03, b'a', b'b', b'c']);
+        let without_20 = [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16, 18];
+        let refused = admit_spec_fields(&spec, &without_20).expect_err("unsupported");
+        assert!(refused.contains("20"), "{refused}");
+        assert_eq!(
+            admit_spec_fields(&spec, crate::delivery::SUPPORTED_DEPLOY_FIELDS),
+            Ok(()),
+            "this build supports field 20"
+        );
     }
 
     /// A salt whose first bytes read as a length-delimited field covering the rest of the
