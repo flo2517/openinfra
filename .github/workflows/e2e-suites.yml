@@ -113,6 +113,27 @@ jobs:
           df -h / | tail -n 1
           docker system df || true
 
+      - name: Build the E2E Go tools before the stack
+        # A tool build that fails here shows in seconds, not after the 45-60 minute
+        # stack build. Module downloads are retried; the go error is printed in full.
+        run: |
+          for tool in tests/e2e/tools/chainverify; do
+            ok=0
+            for attempt in 1 2 3; do
+              if (cd "$tool" && go mod download); then ok=1; break; fi
+              echo "go mod download failed for $tool (attempt $attempt of 3)"
+              sleep $((attempt * 10))
+            done
+            if [ "$ok" != 1 ]; then
+              echo "::error::go mod download failed for $tool after 3 attempts"
+              go env GOPROXY GOFLAGS GOTOOLCHAIN || true
+              df -h /tmp | tail -n 1
+              exit 1
+            fi
+            (cd "$tool" && go build -o /dev/null .) || { echo "::error::go build failed for $tool"; exit 1; }
+            echo "built $tool"
+          done
+
       - name: Bring up the dev stack
         uses: ./.github/actions/dev-stack
         with:
