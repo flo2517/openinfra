@@ -47,13 +47,16 @@ func (d *Declared) Decide(ctx context.Context, c *IngressCaller, decl IngressDec
 		return Decision{}, errors.New("declared join needs an ingress caller")
 	}
 	dec, err := c.Decide(ctx, decl, head)
-	if err != nil {
-		return dec, err
+	// GJ6: a revision the caller stored is applied even when the call then
+	// returns an error (a refused port or expiry). Otherwise the old route stays
+	// listed after a newer declaration was recorded. The tenant must sign a new
+	// revision to open it again.
+	if dec.Recorded {
+		d.mu.Lock()
+		d.record(decl, dec)
+		d.mu.Unlock()
 	}
-	d.mu.Lock()
-	d.record(decl, dec)
-	d.mu.Unlock()
-	return dec, nil
+	return dec, err
 }
 
 // record applies one decision. Callers hold d.mu.

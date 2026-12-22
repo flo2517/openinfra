@@ -234,3 +234,35 @@ func TestAnExpiredOpeningIsDroppedButItsFloorKeepsGJ1(t *testing.T) {
 		t.Fatal("a replay of the floor revision reopened the expired route")
 	}
 }
+
+// GJ6: a newer revision the caller stored closes the old route even when the
+// caller then refuses it, for a port that is not the published one or an expiry
+// further away than one day. The tenant must sign a new revision to reopen.
+func TestARecordedRefusalClosesTheOldRoute(t *testing.T) {
+	refusals := map[string]func(d IngressDeclaration) IngressDeclaration{
+		"a port that is not the published one": func(d IngressDeclaration) IngressDeclaration { d.Port = 8443; return d },
+		"an expiry further than one day":       func(d IngressDeclaration) IngressDeclaration { d.Expiry = 100 + MaxIngressExpiryBlocks + 1; return d },
+	}
+	for name, change := range refusals {
+		t.Run(name, func(t *testing.T) {
+			c, _, d, _, key := callerFixture(t, activeFacts())
+			joined := NewDeclared()
+			if dec, err := joined.Decide(context.Background(), c, d, 100); err != nil || !dec.Open {
+				t.Fatalf("setup: decision = %+v, %v; want open", dec, err)
+			}
+			n := change(d)
+			n.Revision = d.Revision + 1
+			n, err := Sign(key, n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dec, err := joined.Decide(context.Background(), c, n, 100)
+			if err == nil || dec.Open || !dec.Recorded {
+				t.Fatalf("refusal = %+v, %v; want refused and recorded", dec, err)
+			}
+			if v := joinedView(t, joined, 100); len(v.Targets) != 0 {
+				t.Fatal("a recorded refusal left the old route listed (GJ6)")
+			}
+		})
+	}
+}
