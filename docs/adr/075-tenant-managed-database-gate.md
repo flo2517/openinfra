@@ -82,3 +82,29 @@ This draft was checked against `docs/adr/058-managed-databases.md` (full read), 
 `origin` (073 claimed), the Status sections of ADR-051 and ADR-068 on `main`, and GitHub PRs #447 (open)
 and #453 (merged). ADR-055 was re-read on `main` (status Accepted, gates G1 to G8). No build or test was run: this
 is a docs-only change.
+
+## Amendment 1: a database ends with its lease
+
+Status: Accepted 2026-12-22, decided by the coordinator under the owner's delegation for technical ADR
+acceptances (delegation given 2026-12-21). The 7-day retention and the cap of two retained volumes are the
+accepted values. Refs #350, #341 (findings DP8 and DP9).
+
+This amendment ties a managed database to its lease. No database may be placed for a tenant on any Agent
+until the code of items 1 to 7 and their tests are on main.
+
+1. **Stop at lease end.** When the lease ends, the database stops at once, and its secrets (the role password
+   and the server key) are wiped from the Agent's secret store.
+2. **Retained volume.** The database's volume is kept for 7 days after the lease ends, then wiped. The retention
+   period is a fixed Stage 1 value, matching the 7-day backup retention in Q6 above.
+3. **Capacity.** A retained volume still counts against the provider's disk capacity until it is wiped, so the
+   same capacity is not sold twice.
+4. **Per-tenant cap on retained volumes.** One tenant account may keep at most 2 retained volumes on one provider.
+   A tenant cannot get free storage by chaining short leases.
+5. **Same tenant only.** Within the 7 days, only the same tenant account may place a database that takes over the
+   retained volume. Any other account is refused. After 7 days the volume is wiped and the data is gone.
+6. **Restart.** The stop and the wipe are recorded on disk before they are carried out. An Agent that restarts
+   resumes both, so neither is lost to a restart.
+7. **Capacity of the database.** The database's CPU, memory and storage are counted with the workload's own
+   within the lease's on-chain commitment, and the database holds its own capacity slot on the Agent.
+
+Consequences: the first code stage for a database ships with items 1 to 7 and their tests.
