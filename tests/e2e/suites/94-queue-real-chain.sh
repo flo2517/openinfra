@@ -83,8 +83,15 @@ printf '%s\n' "${providers[@]}" >"$work/replicas.txt"
 
 queue_id="$(head -c 32 /dev/urandom | xxd -p -c 64)"
 owner="$tenant_account"
+# The policy names the producer by its composite public key and the consumer
+# by its account; `account public-key` prints both public halves (no secret).
+pk_out="$("$tenantctl" account public-key --wallet "$tenant_seed" 2>/dev/null)" \
+  || fail "tenantctl account public-key failed for the tenant wallet"
+producer_hex="$(sed -n 's/^composite_public_key: *//p' <<<"$pk_out")"
+[[ "$producer_hex" =~ ^[0-9a-f]{3968}$ ]] || fail "could not read the tenant's composite public key"
 policy="$work/policy.txt"
-printf 'owner=%s\nreplication_factor=3\nwrite_quorum=2\nretention_days=7\nmax_receives=3\n' "$owner" >"$policy"
+printf 'owner=%s\nreplication_factor=3\nwrite_quorum=2\nretention_days=7\nmax_receives=3\nproducer=%s\nconsumer=%s\n' \
+  "$owner" "$producer_hex" "$tenant_account" >"$policy"
 
 log "registering queue $queue_id on chain"
 "$tenantctl" queue create --wallet "$tenant_seed" --chain "$chain" --queue-id-hex "$queue_id" \
