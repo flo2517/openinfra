@@ -16,6 +16,7 @@ pub mod secret_pull;
 pub mod secret_rotation;
 pub mod secret_update;
 pub mod tenant_metrics;
+pub mod trusted_file;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;

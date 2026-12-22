@@ -366,8 +366,14 @@ each with its own CA. So the Agent names its Portals by key.
 3. **Several keys may be pinned at once** (at most 32). This covers several Portals and rotation:
    add the new key to the Agents, switch the Portal's certificate, then remove the old key. The
    running Agent re-reads `config.yaml` and the key file every 5 seconds, so both steps apply
-   without a restart, including to connections already open. If a source cannot be read or parsed,
-   no key is pinned until it can. A key has no expiry of its own: removing it is how it is revoked.
+   without a restart, including to connections already open and to a running metrics stream, and
+   each key added or removed is logged. If a source cannot be read or parsed, or a read hangs, no
+   key is pinned until it can; a set that is not re-read for 30 seconds expires by itself. A key has
+   no expiry of its own: removing it is how it is revoked. Revoking a Portal entirely also means
+   removing its address from `control_plane.endpoints`, because the endpoint the Agent heartbeats
+   to supplies the validator list.
+   `config.yaml` and the key file must belong to the Agent's user or root and must not be writable
+   by group or others.
 4. **No key means no Portal.** An Agent in `chain_mode: off` or `verify` with no key refuses to
    start. An Agent in `pull` mode, which takes its work from the chain (ADR-044), starts and refuses
    every Portal RPC.
