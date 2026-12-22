@@ -112,6 +112,22 @@ pub fn check_server_pin(cert_pem: &[u8], server_key: &[u8]) -> Result<(), PgErro
 /// DP16 revision 3.2: the private key matches the certificate. The check uses the same provider the
 /// Agent's TLS uses. "Unknown" (the key type cannot say what its public key is) is a refusal, never a match.
 pub fn check_server_key_pair(cert_pem: &[u8], key_pem: &[u8]) -> Result<(), PgError> {
+    // DL10: a size cap and exactly one PEM block each, with no trailing data.
+    const MAX_PEM: usize = 16 * 1024;
+    if cert_pem.len() > MAX_PEM || key_pem.len() > MAX_PEM {
+        return Err(PgError::Refused(
+            "a server secret is over the size cap".into(),
+        ));
+    }
+    for pem in [cert_pem, key_pem] {
+        let text = std::str::from_utf8(pem)
+            .map_err(|_| PgError::Refused("a server secret is not PEM text".into()))?;
+        if text.matches("-----BEGIN ").count() != 1 {
+            return Err(PgError::Refused(
+                "each server secret must hold exactly one PEM block".into(),
+            ));
+        }
+    }
     let refused =
         |why: &str| PgError::Refused(format!("the server key does not start the database: {why}"));
     let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
@@ -125,6 +141,14 @@ pub fn check_server_key_pair(cert_pem: &[u8], key_pem: &[u8]) -> Result<(), PgEr
         .map_err(|_| refused("the key is not PEM"))?
         .ok_or_else(|| refused("no private key"))?;
     let provider = agent_tls::openinfra_crypto_provider();
+    // DL1: Ed25519 only, by the algorithm the key reports, never by what the TLS library accepts.
+    let signing = provider
+        .key_provider
+        .load_private_key(key.clone_key())
+        .map_err(|_| refused("the key does not load"))?;
+    if signing.algorithm() != rustls::SignatureAlgorithm::ED25519 {
+        return Err(refused("the key is not Ed25519"));
+    }
     let certified = rustls::sign::CertifiedKey::from_der(certs, key, &provider)
         .map_err(|_| refused("the key does not load or does not match the certificate"))?;
     match certified.keys_match() {
@@ -133,6 +157,27 @@ pub fn check_server_key_pair(cert_pem: &[u8], key_pem: &[u8]) -> Result<(), PgEr
             "the key does not match the certificate, or cannot be checked",
         )),
     }
+}
+
+/// DP17 (owner's decision, 22 Dec): retained database volumes may use at most a share of the provider's
+/// disk. When the total is over the share, the retained volumes with the earliest deadline go first, one by
+/// one, until the total is within it. Live databases are never in this list. Returns the volume ids to erase.
+pub fn volumes_to_erase_for_share(
+    retained: &[(String, i64, u64)],
+    share_bytes: u64,
+) -> Vec<String> {
+    let mut total: u64 = retained.iter().map(|(_, _, bytes)| *bytes).sum();
+    let mut order: Vec<&(String, i64, u64)> = retained.iter().collect();
+    order.sort_by_key(|(id, deadline, _)| (*deadline, id.clone()));
+    let mut erase = Vec::new();
+    for (id, _, bytes) in order {
+        if total <= share_bytes {
+            break;
+        }
+        total -= bytes;
+        erase.push(id.clone());
+    }
+    erase
 }
 
 /// Length of the padded base64 text of `bytes` bytes.
@@ -157,7 +202,8 @@ pub fn init_sql(database: &str, role: &str, verifier: &str) -> Result<String, Pg
         "CREATE ROLE \"{role}\" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '{verifier}';\n\
          CREATE DATABASE \"{database}\" OWNER \"{role}\";\n\
          REVOKE CONNECT ON DATABASE \"{database}\" FROM PUBLIC;\n\
-         GRANT CONNECT ON DATABASE \"{database}\" TO \"{role}\";\n"
+         GRANT CONNECT ON DATABASE \"{database}\" TO \"{role}\";\n\
+         ALTER ROLE {ADMIN_USER} NOLOGIN;\n"
     ))
 }
 
@@ -199,6 +245,13 @@ pub fn server_command() -> Vec<String> {
         format!("ssl_cert_file={dir}/{SERVER_CERT_NAME}"),
         "-c".to_string(),
         format!("ssl_key_file={dir}/{SERVER_KEY_NAME}"),
+        "-c".to_string(),
+        "ssl_groups=X25519".to_string(),
+        "-c".to_string(),
+        "ssl_min_protocol_version=TLSv1.3".to_string(),
+        "-c".to_string(),
+        // A failing init statement must not put its text, with the verifier, in the server log (DL13).
+        "log_min_error_statement=panic".to_string(),
     ]
 }
 
@@ -646,23 +699,86 @@ mod pin_tests {
 mod key_pair_tests {
     use super::*;
 
+    /// An Ed25519 self-signed certificate and its key, as PEM (DL1: the database's keys are Ed25519).
+    fn ed25519_pair(name: &str) -> (String, String) {
+        let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("ed25519 key");
+        let params = rcgen::CertificateParams::new(vec![name.to_string()]).expect("params");
+        let cert = params.self_signed(&key_pair).expect("cert");
+        (cert.pem(), key_pair.serialize_pem())
+    }
+
     #[test]
     fn a_key_from_another_certificate_is_refused() {
-        let first = rcgen::generate_simple_self_signed(vec!["db.test".to_string()]).expect("first");
-        let second =
-            rcgen::generate_simple_self_signed(vec!["db.test".to_string()]).expect("second");
-        let cert = first.cert.pem();
-        assert!(
-            check_server_key_pair(cert.as_bytes(), first.key_pair.serialize_pem().as_bytes())
-                .is_ok()
-        );
-        assert!(
-            check_server_key_pair(cert.as_bytes(), second.key_pair.serialize_pem().as_bytes())
-                .is_err()
-        );
-        assert!(
-            check_server_key_pair(b"not pem", first.key_pair.serialize_pem().as_bytes()).is_err()
-        );
+        let (cert, key) = ed25519_pair("db.test");
+        let (_, other_key) = ed25519_pair("db.test");
+        assert!(check_server_key_pair(cert.as_bytes(), key.as_bytes()).is_ok());
+        assert!(check_server_key_pair(cert.as_bytes(), other_key.as_bytes()).is_err());
+        assert!(check_server_key_pair(b"not pem", key.as_bytes()).is_err());
         assert!(check_server_key_pair(cert.as_bytes(), b"not a key").is_err());
+    }
+
+    #[test]
+    fn a_p256_key_is_refused_even_when_it_matches() {
+        let p256 = rcgen::generate_simple_self_signed(vec!["db.test".to_string()]).expect("p256");
+        assert!(check_server_key_pair(
+            p256.cert.pem().as_bytes(),
+            p256.key_pair.serialize_pem().as_bytes()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn two_pem_blocks_in_one_secret_are_refused() {
+        let (cert, key) = ed25519_pair("db.test");
+        let doubled = format!("{cert}{cert}");
+        assert!(check_server_key_pair(doubled.as_bytes(), key.as_bytes()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod revision_four_tests {
+    use super::*;
+
+    #[test]
+    fn the_retained_share_erases_the_earliest_deadlines_first_until_within_the_share() {
+        let retained = vec![
+            ("late".to_string(), 300, 40),
+            ("early".to_string(), 100, 40),
+            ("middle".to_string(), 200, 40),
+        ];
+        assert_eq!(
+            volumes_to_erase_for_share(&retained, 80),
+            vec!["early".to_string()]
+        );
+        assert_eq!(
+            volumes_to_erase_for_share(&retained, 0),
+            vec![
+                "early".to_string(),
+                "middle".to_string(),
+                "late".to_string()
+            ]
+        );
+        assert!(volumes_to_erase_for_share(&retained, 120).is_empty());
+    }
+
+    #[test]
+    fn the_server_is_locked_to_x25519_tls13_and_keeps_failing_statements_out_of_the_log() {
+        let cmd = server_command().join(" ");
+        assert!(cmd.contains("ssl_groups=X25519"));
+        assert!(cmd.contains("ssl_min_protocol_version=TLSv1.3"));
+        assert!(cmd.contains("log_min_error_statement=panic"));
+    }
+
+    #[test]
+    fn the_superuser_is_locked_as_the_last_init_statement() {
+        let verifier = format!(
+            "SCRAM-SHA-256$4096:{}${}:{}",
+            "c2FsdHNhbHRzYWx0c2FsdA==",
+            "A".repeat(43) + "=",
+            "B".repeat(43) + "="
+        );
+        let sql = init_sql("tenantdb", "tenant_app", &verifier).expect("sql");
+        let last = sql.trim_end().lines().last().expect("a line");
+        assert_eq!(last, format!("ALTER ROLE {ADMIN_USER} NOLOGIN;"));
     }
 }
