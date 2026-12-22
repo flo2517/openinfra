@@ -15,7 +15,7 @@ import (
 
 // GW1: endpoints must be literal, public, and not the gateway's own address.
 func TestEndpointPolicyRefusesForbiddenTargets(t *testing.T) {
-	own := map[string]bool{}
+	own := OwnSet{}
 	refused := []string{
 		"db.internal:5432",     // a name, resolved per connection
 		"not an address",       // no port
@@ -45,13 +45,13 @@ func TestEndpointPolicyRefusesForbiddenTargets(t *testing.T) {
 	if err := validateEndpoint("127.0.0.1:9", true, own); err != nil {
 		t.Fatalf("loopback with the development switch must be accepted: %v", err)
 	}
-	if err := validateEndpoint("192.0.2.5:80", false, map[string]bool{"192.0.2.5": true}); !errors.Is(err, ErrEndpointRefused) {
+	if err := validateEndpoint("192.0.2.5:80", false, ownOf("192.0.2.5")); !errors.Is(err, ErrEndpointRefused) {
 		t.Fatalf("the gateway's own address must be refused, got %v", err)
 	}
 }
 
 func TestNewRefusesAnEndpointThatBreaksThePolicy(t *testing.T) {
-	_, err := New(Config{ListenAddr: "127.0.0.1:0", Group: []uint64{1},
+	_, err := New(Config{NoOwnAddresses: true, ListenAddr: "127.0.0.1:0", Group: []uint64{1},
 		Endpoints: map[uint64]string{1: "169.254.169.254:80"}, Quorum: 1, Now: time.Now})
 	if !errors.Is(err, ErrEndpointRefused) {
 		t.Fatalf("want ErrEndpointRefused, got %v", err)
@@ -72,7 +72,7 @@ func TestIPv6SourcesInOnePrefixShareOneSourceBound(t *testing.T) {
 }
 
 func TestNewConnectionRateIsBounded(t *testing.T) {
-	g, err := New(Config{ListenAddr: "127.0.0.1:0", Group: []uint64{1},
+	g, err := New(Config{NoOwnAddresses: true, ListenAddr: "127.0.0.1:0", Group: []uint64{1},
 		Endpoints: map[uint64]string{1: "127.0.0.1:9"}, AllowLoopbackEndpoints: true,
 		Quorum: 1, Now: time.Now, MaxNewPerSecond: 2, MaxConnsPerSource: 100})
 	if err != nil {
@@ -91,7 +91,7 @@ func TestNewConnectionRateIsBounded(t *testing.T) {
 
 // GW2: a route bound caps the route independently of the source bound.
 func TestRouteBoundCapsAllSources(t *testing.T) {
-	g, err := New(Config{ListenAddr: "127.0.0.1:0", Group: []uint64{1},
+	g, err := New(Config{NoOwnAddresses: true, ListenAddr: "127.0.0.1:0", Group: []uint64{1},
 		Endpoints: map[uint64]string{1: "127.0.0.1:9"}, AllowLoopbackEndpoints: true,
 		Quorum: 1, Now: time.Now, MaxConnsPerRoute: 2, MaxConnsPerSource: 100, MaxNewPerSecond: 100})
 	if err != nil {
@@ -109,7 +109,7 @@ func TestRouteBoundCapsAllSources(t *testing.T) {
 func TestLifetimeBoundEndsAConnectionThatKeepsTalking(t *testing.T) {
 	a := startReplica(t, "a")
 	clk := &clock{now: time.Unix(1_700_000_000, 0)}
-	g, _ := startGateway(t, Config{
+	g, _ := startGateway(t, Config{NoOwnAddresses: true,
 		Enabled: true, ListenAddr: "127.0.0.1:0", Group: []uint64{1},
 		Endpoints: map[uint64]string{1: a.ln.Addr().String()}, AllowLoopbackEndpoints: true,
 		AllowedObservers: []string{"obs-1"}, Quorum: 1, Now: clk.Now,
@@ -144,7 +144,7 @@ func TestLifetimeBoundEndsAConnectionThatKeepsTalking(t *testing.T) {
 // GW4: only group leases and allowed observers are recorded.
 func TestRecordRefusesOutsiderLeasesAndObservers(t *testing.T) {
 	clk := &clock{now: time.Unix(1_700_000_000, 0)}
-	g, err := New(Config{ListenAddr: "127.0.0.1:0", Group: []uint64{1},
+	g, err := New(Config{NoOwnAddresses: true, ListenAddr: "127.0.0.1:0", Group: []uint64{1},
 		Endpoints: map[uint64]string{1: "127.0.0.1:9"}, AllowLoopbackEndpoints: true,
 		AllowedObservers: []string{"obs-1"}, Quorum: 1, Now: clk.Now})
 	if err != nil {
@@ -165,7 +165,7 @@ func TestRecordRefusesOutsiderLeasesAndObservers(t *testing.T) {
 // GW4: with no allowed observers, nothing is routable.
 func TestNoAllowedObserversMeansNothingIsRoutable(t *testing.T) {
 	clk := &clock{now: time.Unix(1_700_000_000, 0)}
-	g, _ := New(Config{ListenAddr: "127.0.0.1:0", Group: []uint64{1},
+	g, _ := New(Config{NoOwnAddresses: true, ListenAddr: "127.0.0.1:0", Group: []uint64{1},
 		Endpoints: map[uint64]string{1: "127.0.0.1:9"}, AllowLoopbackEndpoints: true,
 		Quorum: 1, Now: clk.Now})
 	g.Record(replicaroute.Observation{Lease: 1, Observer: "obs-1", Sequence: 1, Healthy: true,
@@ -176,7 +176,7 @@ func TestNoAllowedObserversMeansNothingIsRoutable(t *testing.T) {
 }
 
 func TestRefusesAnIdleTimeoutThatWouldBreakTheWatcher(t *testing.T) {
-	base := Config{
+	base := Config{NoOwnAddresses: true,
 		Enabled: true, ListenAddr: "127.0.0.1:0", Group: []uint64{1},
 		Endpoints: map[uint64]string{1: "127.0.0.1:9"}, AllowLoopbackEndpoints: true,
 		Quorum: 1, Now: time.Now,
@@ -212,7 +212,7 @@ func (f *failingListener) Accept() (net.Conn, error) {
 func TestAcceptErrorsDoNotStopTheGateway(t *testing.T) {
 	a := startReplica(t, "a")
 	clk := &clock{now: time.Unix(1_700_000_000, 0)}
-	g, err := New(Config{
+	g, err := New(Config{NoOwnAddresses: true,
 		Enabled: true, ListenAddr: "127.0.0.1:0", Group: []uint64{1},
 		Endpoints: map[uint64]string{1: a.ln.Addr().String()}, AllowLoopbackEndpoints: true,
 		AllowedObservers: []string{"obs-1"}, Quorum: 1, Now: clk.Now,
@@ -263,7 +263,7 @@ func TestEndpointPolicyRefusesSpecialUseRangesGW1c(t *testing.T) {
 		"203.0.113.1:443",        // TEST-NET-3
 		"198.18.0.1:443",         // benchmarking
 	} {
-		if err := validateEndpoint(ep, false, map[string]bool{}); !errors.Is(err, ErrEndpointRefused) {
+		if err := validateEndpoint(ep, false, OwnSet{}); !errors.Is(err, ErrEndpointRefused) {
 			t.Errorf("%s must be refused, got %v", ep, err)
 		}
 	}
@@ -271,7 +271,7 @@ func TestEndpointPolicyRefusesSpecialUseRangesGW1c(t *testing.T) {
 
 // GW2b: one source at its own rate cannot use up the total for others.
 func TestOneSourceCannotShutOutAnotherGW2b(t *testing.T) {
-	g, err := New(Config{ListenAddr: "127.0.0.1:0", Group: []uint64{1},
+	g, err := New(Config{NoOwnAddresses: true, ListenAddr: "127.0.0.1:0", Group: []uint64{1},
 		Endpoints: map[uint64]string{1: "127.0.0.1:9"}, AllowLoopbackEndpoints: true,
 		Quorum: 1, Now: time.Now, MaxNewPerSecond: 5, MaxNewPerSecondPerSource: 2, MaxConnsPerSource: 100})
 	if err != nil {
