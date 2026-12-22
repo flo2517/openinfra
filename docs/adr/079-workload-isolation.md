@@ -47,6 +47,9 @@ policy refuses two canaries with "unreachable": `192.0.2.1` beyond the host and 
 host. Any other answer (connected, refused, timed out, no route) fails the deploy. `agent-cli
 doctor` runs the same probe. There is no setting that turns this off.
 
+The engine asks again at each start, on the network the container is on, and starts nothing on any
+other network.
+
 The probe shows the table is loaded in the place that matters. It does not read every rule: an
 operator with root on their own host can change them.
 
@@ -106,7 +109,8 @@ A workload without a verified tenant stays on the shared network of §1.
 service that commits specs for its customers under its own account would put them all on one network.
 The operator lists such accounts in `executor.tenant_network_denied_accounts`
 (`OPENINFRA_AGENT_TENANT_NETWORK_DENIED_ACCOUNTS`, 32-byte hex, comma-separated); their workloads
-stay on the shared network. The list applies to workloads deployed after it is set. The Agent knows no
+stay on the shared network. The list applies to workloads deployed after it is set; a container
+that would have to be started again on a tenant network its account no longer gets is refused. The Agent knows no
 Control Plane account on chain, so it adds none by itself: with tenant networks on, the list must be
 written, or the Agent does not start. It is meant to hold the Control Plane's account. An explicitly
 empty list (`[]`, or `none` in the variable) is accepted with a warning. Nothing may be granted on "same tenant"
@@ -126,7 +130,8 @@ fails. It is not moved to the shared network, where the tenant's application wou
 - **Upgrade:** the policy must be loaded and the disk set up before the next deploy. The volume limit applies to volumes
   created from then on.
 - A failed workload's container is removed, and its logs with it.
-- Containers created before the change stay on the old `openinfra-workloads` network until they end.
+- Containers created before the change stay on the old `openinfra-workloads` network until they end,
+  and are not started again.
 - A workload that needs a private address needs the operator to open it.
 - A workload cannot reach a port another workload publishes through the provider's private
   addresses. §6 connects a tenant's workloads on one provider only; between providers it stays the

@@ -1,5 +1,7 @@
 //! The Docker side of the one-moment read (ADR-057 Amendment 6): finds the
-//! containers that mount a volume, and pauses, resumes and starts them.
+//! containers that mount a volume, and pauses and resumes them. It starts none:
+//! the start path asks [`Gate::check_start`], then the executor's engine, which
+//! checks the network policy (ADR-079).
 //!
 //! Only running or paused containers can write, so only those are considered. A
 //! container is Agent-owned when it carries the executor's `openinfra.managed=true`
@@ -364,6 +366,8 @@ mod tests {
             ])),
             host_config: Some(bollard::models::HostConfig {
                 binds: Some(vec![format!("{host}:/data")]),
+                // ADR-079: the engine starts only on a covered network.
+                network_mode: Some("none".to_string()),
                 ..Default::default()
             }),
             ..Default::default()
@@ -384,7 +388,7 @@ mod tests {
         let record_dir = std::env::temp_dir().join(format!("pause-docker-rec-{nanos}"));
         std::fs::create_dir_all(&record_dir).unwrap();
         let record = crate::pause::PauseRecord::new(record_dir.join("pause-record"));
-        let gate = rt.gate.clone();
+        let gate = rt.gate().clone();
         let during = crate::pause::read_in_one_moment(
             &rt,
             &crate::pause::SyncFs,
@@ -446,6 +450,8 @@ mod tests {
             ])),
             host_config: Some(bollard::models::HostConfig {
                 binds: Some(vec![format!("{host}:/data")]),
+                // ADR-079: the engine starts only on a covered network.
+                network_mode: Some("none".to_string()),
                 ..Default::default()
             }),
             ..Default::default()
@@ -541,6 +547,10 @@ mod tests {
         let config = bollard::container::Config {
             image: Some(image),
             cmd: Some(vec!["sleep".to_string(), "600".to_string()]),
+            host_config: Some(bollard::models::HostConfig {
+                network_mode: Some("none".to_string()),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let created = rt
@@ -588,6 +598,8 @@ mod tests {
             ])),
             host_config: Some(bollard::models::HostConfig {
                 binds: Some(vec![format!("{host}:/data")]),
+                // ADR-079: the engine starts only on a covered network.
+                network_mode: Some("none".to_string()),
                 ..Default::default()
             }),
             ..Default::default()
