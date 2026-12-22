@@ -13,6 +13,9 @@ import (
 // the gateway's own addresses.
 var ErrEndpointRefused = errors.New("endpoint refused by the gateway's target policy")
 
+// globalUnicast6 is the IPv6 global unicast allocation, 2000::/3.
+var globalUnicast6 = mustCIDR("2000::/3")
+
 // sharedCGNAT is 100.64.0.0/10, shared address space (RFC 6598).
 var sharedCGNAT = mustCIDR("100.64.0.0/10")
 
@@ -65,6 +68,10 @@ func checkTarget(ip net.IP, allowLoopback bool) error {
 	}
 	if ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
 		return fmt.Errorf("%w: unspecified, multicast or link-local", ErrEndpointRefused)
+	}
+	if ip.To4() == nil && !globalUnicast6.Contains(ip) {
+		// IPv6 is limited to global unicast 2000::/3 (GW1c follow-up).
+		return fmt.Errorf("%w: IPv6 outside global unicast", ErrEndpointRefused)
 	}
 	if ip.IsPrivate() || sharedCGNAT.Contains(ip) {
 		return fmt.Errorf("%w: private or shared address", ErrEndpointRefused)

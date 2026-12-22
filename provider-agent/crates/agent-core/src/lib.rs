@@ -3,6 +3,7 @@ pub mod callerauth;
 pub mod composite;
 pub mod disconnect;
 pub mod endpoint_pool;
+pub mod endpoint_proof;
 pub mod epoch_fence;
 pub mod errors;
 pub mod eventlog;
