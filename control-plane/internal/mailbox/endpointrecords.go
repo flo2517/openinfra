@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -15,60 +16,136 @@ import (
 
 // ADR-013 amendment §2: provider-scoped endpoint records, separate from the
 // lease-scoped mailboxes. The record is provider-signed and verified here
-// before it is kept, so the mailbox cannot forge one; a validator verifies it
-// again when it reads it.
+// before it is kept; a validator verifies it again when it reads it.
 //
 //	PUT /endpoint-records/{provider_public_key_hex}   body: the wire record
 //	GET /endpoint-records/{provider_public_key_hex}   body: the newest record
 //
 // One record per provider key. Ordering is by signed_at alone: a PUT whose
-// signed_at is not newer than the stored one is refused (409), never
-// overwritten, except that the identical bytes again are accepted (204), so
-// an Agent can re-send its current record to refill a mailbox that restarted. The store is in memory, like SecretUpdateStore; providers
-// republish on a timer, so a restart costs one publication interval.
+// signed_at is not newer than the held one is refused (409), except that the
+// identical bytes again are accepted (204), so an Agent re-sending its current
+// record refills a restarted mailbox. Records expire one day after signed_at;
+// expired records are removed before the store reports itself full (KS1).
 //
-// Refusals: 400 malformed path or unreadable body, 403 the record does not
-// verify or its key is not a registered provider, 404 no record, 409 stale,
-// 413 over the size bound, 422 the record is refused by the format rules
-// (wrong chain, expired, future, bad endpoint), 503 the registry cannot be read.
+// The key must be a provider the chain has Verified or Active (KS2). Its
+// finalized status is read through a cache: 60 s for a provider found, 10 s
+// for a key not registered, so an invented key costs a registry read at most
+// every 10 s. Each source address may send 30 PUTs per minute.
+//
+// The store is in memory. Agents re-send every 300 s, which bounds how long an
+// empty store can accept an old, still valid record from anyone.
+//
+// Refusals: 400 malformed path or key mismatch, 403 the record does not verify
+// or its key is not a Verified or Active provider, 404 no record, 409 stale,
+// 413 over the size bound, 422 refused by the format rules, 429 too many PUTs
+// from one source, 503 the registry cannot be read, 507 the store is full.
 
 const (
 	endpointRecordsPathBase = "/endpoint-records/"
 	// MaxEndpointRecords bounds the store: one record per provider key.
 	MaxEndpointRecords = 4096
+	providerFoundTTL   = 60 * time.Second
+	providerMissingTTL = 10 * time.Second
+	// maxPutsPerSourcePerMinute is the per-source PUT budget.
+	maxPutsPerSourcePerMinute = 30
+	// maxTrackedSources bounds the rate-limit table.
+	maxTrackedSources = 10000
 )
 
 var (
 	ErrRecordStale     = errors.New("mailbox: the record is not newer than the one held")
 	ErrTooManyRecords  = errors.New("mailbox: the endpoint record store is full")
 	ErrProviderUnknown = errors.New("mailbox: the record's key is not a registered provider")
+	ErrProviderNotLive = errors.New("mailbox: the record's key is not a Verified or Active provider")
 	ErrRegistryDown    = errors.New("mailbox: the provider registry cannot be read")
+	ErrRecordTooLarge  = errors.New("mailbox: the endpoint record is larger than the bound")
+	ErrKeyMismatch     = errors.New("mailbox: the record's key does not match the path")
+	ErrTooManyPuts     = errors.New("mailbox: too many endpoint record PUTs from this source")
 )
 
-// ProviderRegistered reports whether key is a registered provider on chain.
-// A read failure is an error, never a "no": the caller refuses the record.
-type ProviderRegistered func(key [32]byte) (bool, error)
+// ProviderStatus values, as the ProviderRegistry pallet orders them.
+const (
+	ProviderStatusVerified uint8 = 1
+	ProviderStatusActive   uint8 = 2
+)
+
+// ProviderLookup returns the finalized ProviderStatus of key. found is false
+// for an unregistered key. A read failure is an error, never a "no".
+type ProviderLookup func(key [32]byte) (status uint8, found bool, err error)
+
+type statusEntry struct {
+	status uint8
+	found  bool
+	at     time.Time
+}
 
 // EndpointRecordStore keeps the newest verified record per provider key.
 type EndpointRecordStore struct {
 	mu           sync.Mutex
 	chainGenesis [32]byte
-	registered   ProviderRegistered
+	lookup       ProviderLookup
 	now          func() uint64
+	clock        func() time.Time
 	records      map[[32]byte][]byte
 	signedAt     map[[32]byte]uint64
+	statuses     map[[32]byte]statusEntry
+	puts         map[string][]time.Time
 }
 
-// NewEndpointRecordStore returns an empty store for one chain. registered is
-// required: with no registry the store refuses every record (fail closed).
-func NewEndpointRecordStore(chainGenesis [32]byte, registered ProviderRegistered) *EndpointRecordStore {
+// NewEndpointRecordStore returns an empty store for one chain. lookup is
+// required: with no lookup the store refuses every record (fail closed).
+func NewEndpointRecordStore(chainGenesis [32]byte, lookup ProviderLookup) *EndpointRecordStore {
 	return &EndpointRecordStore{
 		chainGenesis: chainGenesis,
-		registered:   registered,
+		lookup:       lookup,
 		now:          func() uint64 { return uint64(time.Now().Unix()) },
+		clock:        time.Now,
 		records:      map[[32]byte][]byte{},
 		signedAt:     map[[32]byte]uint64{},
+		statuses:     map[[32]byte]statusEntry{},
+		puts:         map[string][]time.Time{},
 	}
+}
+
+// providerLive reports whether key is a Verified or Active provider, through
+// the status cache. It must be called without s.mu held.
+func (s *EndpointRecordStore) providerLive(key [32]byte) (bool, error) {
+	if s.lookup == nil {
+		return false, ErrRegistryDown
+	}
+	now := s.clock()
+	s.mu.Lock()
+	entry, cached := s.statuses[key]
+	s.mu.Unlock()
+	if cached {
+		ttl := providerMissingTTL
+		if entry.found {
+			ttl = providerFoundTTL
+		}
+		if now.Sub(entry.at) < ttl {
+			return entry.found && liveStatus(entry.status), entryErr(entry.found)
+		}
+	}
+	status, found, err := s.lookup(key)
+	if err != nil {
+		return false, ErrRegistryDown
+	}
+	s.mu.Lock()
+	s.statuses[key] = statusEntry{status: status, found: found, at: now}
+	s.mu.Unlock()
+	return found && liveStatus(status), entryErr(found)
+}
+
+func liveStatus(status uint8) bool {
+	return status == ProviderStatusVerified || status == ProviderStatusActive
+}
+
+// entryErr maps a status lookup to the error a refused PUT reports.
+func entryErr(found bool) error {
+	if !found {
+		return ErrProviderUnknown
+	}
+	return nil
 }
 
 // Put verifies wire and keeps it if it is the newest for its provider key.
@@ -86,22 +163,24 @@ func (s *EndpointRecordStore) Put(wire []byte, want *[32]byte) ([32]byte, error)
 	if want != nil && *want != rec.ProviderPublicKey {
 		return zero, ErrKeyMismatch
 	}
-	if s.registered == nil {
-		return zero, ErrRegistryDown
-	}
-	known, err := s.registered(rec.ProviderPublicKey)
+	live, err := s.providerLive(rec.ProviderPublicKey)
 	if err != nil {
-		return zero, ErrRegistryDown
+		return zero, err
 	}
-	if !known {
+	if !live {
+		// An unregistered key reports ErrProviderUnknown; a registered one
+		// that is not Verified or Active reports ErrProviderNotLive.
+		s.mu.Lock()
+		entry := s.statuses[rec.ProviderPublicKey]
+		s.mu.Unlock()
+		if entry.found {
+			return zero, ErrProviderNotLive
+		}
 		return zero, ErrProviderUnknown
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if held, ok := s.signedAt[rec.ProviderPublicKey]; ok {
-		// The same bytes again are a success: an Agent re-sends its current
-		// record every few minutes, so a mailbox that lost its memory is
-		// refilled within minutes, not at the next signing.
 		if rec.SignedAt == held && bytes.Equal(s.records[rec.ProviderPublicKey], wire) {
 			return rec.ProviderPublicKey, nil
 		}
@@ -109,33 +188,77 @@ func (s *EndpointRecordStore) Put(wire []byte, want *[32]byte) ([32]byte, error)
 			return zero, ErrRecordStale
 		}
 	} else if len(s.records) >= MaxEndpointRecords {
-		return zero, ErrTooManyRecords
+		// KS1: a full store first gives up its expired records.
+		s.evictExpiredLocked(s.now())
+		if len(s.records) >= MaxEndpointRecords {
+			return zero, ErrTooManyRecords
+		}
 	}
 	s.records[rec.ProviderPublicKey] = append([]byte(nil), wire...)
 	s.signedAt[rec.ProviderPublicKey] = rec.SignedAt
 	return rec.ProviderPublicKey, nil
 }
 
-// Get returns a copy of the newest record for key, if one is held.
+// evictExpiredLocked removes records past their lifetime. Caller holds s.mu.
+func (s *EndpointRecordStore) evictExpiredLocked(now uint64) {
+	for key, signed := range s.signedAt {
+		if expired(signed, now) {
+			delete(s.records, key)
+			delete(s.signedAt, key)
+		}
+	}
+}
+
+func expired(signedAt, now uint64) bool {
+	return now > signedAt && now-signedAt > endpointrecord.MaxLifetimeSecs
+}
+
+// Get returns a copy of the newest unexpired record for key, if one is held.
 func (s *EndpointRecordStore) Get(key [32]byte) ([]byte, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	wire, ok := s.records[key]
-	if !ok {
+	if !ok || expired(s.signedAt[key], s.now()) {
 		return nil, false
 	}
 	return append([]byte(nil), wire...), true
 }
 
-// ErrRecordTooLarge reports a body over the record bound.
-var ErrRecordTooLarge = errors.New("mailbox: the endpoint record is larger than the bound")
-
-// ErrKeyMismatch reports a record PUT under another provider's path.
-var ErrKeyMismatch = errors.New("mailbox: the record's key does not match the path")
+// allowPut counts a PUT from source in the last minute and reports whether it
+// is within budget. The table is bounded: when it is full and source is new,
+// it is cleared, which loosens the limit only for a moment.
+func (s *EndpointRecordStore) allowPut(source string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.clock()
+	recent := make([]time.Time, 0, maxPutsPerSourcePerMinute)
+	for _, at := range s.puts[source] {
+		if now.Sub(at) < time.Minute {
+			recent = append(recent, at)
+		}
+	}
+	if len(recent) >= maxPutsPerSourcePerMinute {
+		s.puts[source] = recent
+		return false
+	}
+	if _, ok := s.puts[source]; !ok && len(s.puts) >= maxTrackedSources {
+		s.puts = map[string][]time.Time{}
+	}
+	s.puts[source] = append(recent, now)
+	return true
+}
 
 // EnableEndpointRecords turns the endpoint-record route on. Off by default.
-func (s *Server) EnableEndpointRecords(chainGenesis [32]byte, registered ProviderRegistered) {
-	s.endpoints = NewEndpointRecordStore(chainGenesis, registered)
+func (s *Server) EnableEndpointRecords(chainGenesis [32]byte, lookup ProviderLookup) {
+	s.endpoints = NewEndpointRecordStore(chainGenesis, lookup)
+}
+
+func sourceOf(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
 }
 
 func (s *Server) endpointRecordsHandler(w http.ResponseWriter, r *http.Request) {
@@ -157,6 +280,10 @@ func (s *Server) endpointRecordsHandler(w http.ResponseWriter, r *http.Request) 
 		w.Header().Set("Content-Type", "application/octet-stream")
 		_, _ = w.Write(wire)
 	case http.MethodPut:
+		if !s.endpoints.allowPut(sourceOf(r)) {
+			writeEndpointError(w, ErrTooManyPuts)
+			return
+		}
 		wire, err := io.ReadAll(io.LimitReader(r.Body, endpointrecord.MaxRecordBytes+1))
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "the body could not be read")
@@ -183,7 +310,10 @@ func writeEndpointError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, ErrTooManyRecords):
 		writeError(w, http.StatusInsufficientStorage, err.Error())
-	case errors.Is(err, ErrProviderUnknown), errors.Is(err, endpointrecord.ErrBadSignature), errors.Is(err, endpointrecord.ErrBadKey):
+	case errors.Is(err, ErrTooManyPuts):
+		writeError(w, http.StatusTooManyRequests, err.Error())
+	case errors.Is(err, ErrProviderUnknown), errors.Is(err, ErrProviderNotLive),
+		errors.Is(err, endpointrecord.ErrBadSignature), errors.Is(err, endpointrecord.ErrBadKey):
 		writeError(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, ErrRegistryDown):
 		writeError(w, http.StatusServiceUnavailable, err.Error())

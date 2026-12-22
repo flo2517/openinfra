@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/openinfra/network/internal/endpointrecord"
 )
@@ -47,20 +48,23 @@ func u64(v uint64) []byte {
 	return b
 }
 
-func registry(known ...[32]byte) ProviderRegistered {
-	return func(key [32]byte) (bool, error) {
+// registry reports every listed key as an Active provider, and every other key
+// as unregistered.
+func registry(known ...[32]byte) ProviderLookup {
+	return func(key [32]byte) (uint8, bool, error) {
 		for _, k := range known {
 			if k == key {
-				return true, nil
+				return ProviderStatusActive, true, nil
 			}
 		}
-		return false, nil
+		return 0, false, nil
 	}
 }
 
-func storeAt(reg ProviderRegistered) *EndpointRecordStore {
-	s := NewEndpointRecordStore(epGenesis, reg)
+func storeAt(lookup ProviderLookup) *EndpointRecordStore {
+	s := NewEndpointRecordStore(epGenesis, lookup)
 	s.now = func() uint64 { return epNow }
+	s.clock = func() time.Time { return time.Unix(int64(epNow), 0) }
 	return s
 }
 
@@ -93,7 +97,7 @@ func TestAnUnregisteredKeyIsRefused(t *testing.T) {
 
 func TestARegistryErrorRefusesTheRecord(t *testing.T) {
 	wire, _ := epRecord(t, 3, epNow-5, "a:1")
-	s := storeAt(func([32]byte) (bool, error) { return false, errors.New("chain down") })
+	s := storeAt(func([32]byte) (uint8, bool, error) { return 0, false, errors.New("chain down") })
 	if _, err := s.Put(wire, nil); !errors.Is(err, ErrRegistryDown) {
 		t.Fatalf("want ErrRegistryDown, got %v", err)
 	}
@@ -147,7 +151,7 @@ func TestTheHTTPPathMustMatchTheRecordsKey(t *testing.T) {
 	path := endpointRecordsPathBase + hex.EncodeToString(other)
 	// The record verifies and is registered, but it is filed under another
 	// key: refused as a mismatch, and nothing is stored under either key.
-	srv.endpoints.registered = registry(key, [32]byte{0xff})
+	srv.endpoints.lookup = registry(key, [32]byte{0xff})
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPut, path, bytes.NewReader(wire)))
 	if rec.Code != http.StatusBadRequest {
@@ -200,5 +204,115 @@ func TestAMailboxThatLostItsMemoryIsRefilledByTheAgentsResend(t *testing.T) {
 	}
 	if got, ok := after.Get(key); !ok || !bytes.Equal(got, wire) {
 		t.Fatal("the store must hold the resent record")
+	}
+}
+
+// KS2: a registered provider that is not Verified or Active is refused.
+func TestAProviderThatIsNotVerifiedOrActiveIsRefused(t *testing.T) {
+	wire, key := epRecord(t, 10, epNow-5, "a:1")
+	registered := func([32]byte) (uint8, bool, error) { return 0, true, nil } // Registered
+	s := storeAt(registered)
+	if _, err := s.Put(wire, nil); !errors.Is(err, ErrProviderNotLive) {
+		t.Fatalf("a Registered provider must be refused, got %v", err)
+	}
+	s.lookup = func([32]byte) (uint8, bool, error) { return 3, true, nil } // Suspended
+	s.statuses = map[[32]byte]statusEntry{}
+	if _, err := s.Put(wire, nil); !errors.Is(err, ErrProviderNotLive) {
+		t.Fatalf("a Suspended provider must be refused, got %v", err)
+	}
+	s.lookup = func([32]byte) (uint8, bool, error) { return ProviderStatusVerified, true, nil }
+	s.statuses = map[[32]byte]statusEntry{}
+	if _, err := s.Put(wire, nil); err != nil {
+		t.Fatalf("a Verified provider must be accepted, got %v", err)
+	}
+	_ = key
+}
+
+// KS2: the status is cached, so repeated PUTs for one key cost one read.
+func TestTheProviderStatusIsReadOncePerCacheWindow(t *testing.T) {
+	wire, key := epRecord(t, 11, epNow-5, "a:1")
+	reads := 0
+	s := storeAt(func(k [32]byte) (uint8, bool, error) {
+		reads++
+		return ProviderStatusActive, k == key, nil
+	})
+	for i := 0; i < 3; i++ {
+		if _, err := s.Put(wire, nil); err != nil && !errors.Is(err, ErrRecordStale) {
+			t.Fatal(err)
+		}
+	}
+	if reads != 1 {
+		t.Fatalf("want one registry read for three PUTs, got %d", reads)
+	}
+}
+
+// KS2: an unregistered key is cached as missing, for a shorter window.
+func TestAnUnknownKeyIsReadAgainOnlyAfterItsShortCacheWindow(t *testing.T) {
+	wire, _ := epRecord(t, 12, epNow-5, "a:1")
+	reads := 0
+	now := time.Unix(int64(epNow), 0)
+	s := storeAt(func([32]byte) (uint8, bool, error) { reads++; return 0, false, nil })
+	s.clock = func() time.Time { return now }
+	_, _ = s.Put(wire, nil)
+	now = now.Add(5 * time.Second)
+	_, _ = s.Put(wire, nil)
+	if reads != 1 {
+		t.Fatalf("within 10 s the miss must come from the cache, got %d reads", reads)
+	}
+	now = now.Add(10 * time.Second)
+	_, _ = s.Put(wire, nil)
+	if reads != 2 {
+		t.Fatalf("after 10 s the key must be read again, got %d reads", reads)
+	}
+}
+
+// KS1: a full store gives up its expired records before it refuses a new one.
+func TestAFullStoreEvictsExpiredRecordsBeforeRefusing(t *testing.T) {
+	wire, key := epRecord(t, 13, epNow-5, "a:1")
+	s := storeAt(registry(key))
+	for i := 0; i < MaxEndpointRecords; i++ {
+		var k [32]byte
+		k[0], k[1] = byte(i), byte(i>>8)
+		k[2] = 0xee
+		s.records[k] = []byte{1}
+		s.signedAt[k] = epNow - 90000 // past the one-day lifetime
+	}
+	if _, err := s.Put(wire, nil); err != nil {
+		t.Fatalf("expired records must make room, got %v", err)
+	}
+	if len(s.records) != 1 {
+		t.Fatalf("the expired records must be removed, %d left", len(s.records))
+	}
+}
+
+// KS1: a full store of live records still refuses a new key.
+func TestAFullStoreOfLiveRecordsStillRefuses(t *testing.T) {
+	wire, key := epRecord(t, 14, epNow-5, "a:1")
+	s := storeAt(registry(key))
+	for i := 0; i < MaxEndpointRecords; i++ {
+		var k [32]byte
+		k[0], k[1] = byte(i), byte(i>>8)
+		k[2] = 0xdd
+		s.records[k] = []byte{1}
+		s.signedAt[k] = epNow - 5
+	}
+	if _, err := s.Put(wire, nil); !errors.Is(err, ErrTooManyRecords) {
+		t.Fatalf("want ErrTooManyRecords, got %v", err)
+	}
+}
+
+// Each source has a PUT budget per minute, then is refused until it recovers.
+func TestOneSourceCannotExceedItsPutBudget(t *testing.T) {
+	s := storeAt(registry())
+	for i := 0; i < maxPutsPerSourcePerMinute; i++ {
+		if !s.allowPut("198.51.100.1") {
+			t.Fatalf("PUT %d within budget was refused", i+1)
+		}
+	}
+	if s.allowPut("198.51.100.1") {
+		t.Fatal("the PUT past the budget must be refused")
+	}
+	if !s.allowPut("198.51.100.2") {
+		t.Fatal("another source must not share the budget")
 	}
 }
