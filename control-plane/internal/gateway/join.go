@@ -7,9 +7,7 @@ import (
 )
 
 // Declared joins the ingress caller to the route builder (ADR-069 Amendment 2).
-// Decide is the only way a decision reaches the join: it runs the caller and
-// records the result under one lock, so decisions are applied in the order the
-// caller recorded them (GJ2).
+// Decide is the only way a decision reaches the join (GJ2).
 //
 // Per lease the join keeps the highest revision it has applied, open or
 // withdrawn. A decision at or below that revision changes nothing, so an
@@ -38,19 +36,23 @@ func NewDeclared() *Declared {
 // Decide runs the caller on one declaration at the given head and applies its
 // decision to the join. An error leaves the join unchanged.
 //
+// The caller does chain reads and a store write, so it runs without the join's
+// lock. Only the apply step takes the lock. Results may arrive in any order, and
+// the per-lease revision check in record puts them in revision order anyway.
+//
 // A withdrawal takes effect at the next route refresh. If the chain cannot be
 // read, the route ends at its ttl (DefaultRouteTTL), the revocation bound.
 func (d *Declared) Decide(ctx context.Context, c *IngressCaller, decl IngressDeclaration, head uint64) (Decision, error) {
 	if c == nil {
 		return Decision{}, errors.New("declared join needs an ingress caller")
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
 	dec, err := c.Decide(ctx, decl, head)
 	if err != nil {
 		return dec, err
 	}
+	d.mu.Lock()
 	d.record(decl, dec)
+	d.mu.Unlock()
 	return dec, nil
 }
 

@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"testing"
+	"time"
 )
 
 // The chain says lease 7 is Active at endpoint 127.0.0.1:443. Nothing routes
@@ -168,4 +169,47 @@ func TestDecideNeedsACaller(t *testing.T) {
 	if _, err := NewDeclared().Decide(context.Background(), nil, IngressDeclaration{}, 1); err == nil {
 		t.Fatal("Decide without a caller must be refused")
 	}
+}
+
+// blockingLeases holds every chain read until release is closed.
+type blockingLeases struct {
+	release chan struct{}
+	facts   LeaseFacts
+}
+
+func (b *blockingLeases) LeaseFacts(ctx context.Context, _ uint64) (LeaseFacts, bool, error) {
+	select {
+	case <-b.release:
+	case <-ctx.Done():
+	}
+	return b.facts, true, nil
+}
+
+// A slow chain read in the caller must not hold up the route source (GJ2 review).
+func TestASlowCallerDoesNotBlockTheRouteSource(t *testing.T) {
+	c, _, d, _, _ := callerFixture(t, activeFacts())
+	slow := &blockingLeases{release: make(chan struct{}), facts: activeFacts()}
+	slow.facts.Consumer = d.Account
+	c.reader = slow
+	joined := NewDeclared()
+
+	done := make(chan struct{})
+	go func() {
+		joined.Decide(context.Background(), c, d, 100)
+		close(done)
+	}()
+	time.Sleep(20 * time.Millisecond) // the caller is now inside its chain read
+
+	read := make(chan struct{})
+	go func() {
+		joinedView(t, joined, 100)
+		close(read)
+	}()
+	select {
+	case <-read:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the route source waited for a caller's chain read")
+	}
+	close(slow.release)
+	<-done
 }
