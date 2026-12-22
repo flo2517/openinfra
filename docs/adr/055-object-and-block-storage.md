@@ -8,6 +8,9 @@ Corrected by [ADR-068](068-storage-nodes-and-encrypted-objects.md) (accepted 202
 key is kept only in the tenant's index, not with the ciphertext (§3), and the S3 gateway runs on the tenant's
 machine (§4). ADR-068 also opens the first slices of #58.
 
+Amended by [Amendment 1](#amendment-1-multipart-upload-and-byte-ranges-on-the-s3-gateway-accepted-2026-12-21-decided-by-the-coordinator-under-florians-delegation)
+(2026-12-21): the S3 gateway also serves multipart uploads and byte ranges (§5, open questions 10 and 11).
+
 Written by Claude Code at the repository owner's request, as the gate ADR for issue #58 (S3-compatible
 object storage) and issue #59 (replicated block volumes). Both issues name the ADR gate as a blocker and
 state that no implementation starts before acceptance.
@@ -511,3 +514,62 @@ ADR-043 (§2 kill test, §1 Portal, §3 destination table, §5 gates), ADR-037 (
 the checkpoint and read-only reporting), ADR-050 (hybrid signatures and KEM stage 0), ADR-048 (NIST ban),
 ADR-051 (Proposed tenant key hierarchy, a dependency), ADR-045 (mailboxes and the content-addressed locator
 note), ADR-046 (fee gate), ADR-011 (validators as challengers), ADR-026 (availability zones).
+
+## Amendment 1: multipart upload and byte ranges on the S3 gateway (Accepted 2026-12-21, decided by the coordinator under Florian's delegation)
+
+Status: Accepted 2026-12-21. Decided by the coordinator under Florian's delegation for technical ADRs
+(Florian's "Oui", 2026-12-21 22:14 UTC). Florian's money, security and project-goal decisions are not
+covered by this delegation.
+
+**Context.** At their default settings AWS clients switch to multipart upload and to ranged downloads above
+8 MiB, and the AWS CLI 2 sends a chunked body with a trailing checksum even for a few bytes. §5 answered
+`501` to all three. A store that fails with the default settings of every AWS client is not usable.
+
+This amends §5 and settles open questions 10 and 11, for the gateway of
+[ADR-068](068-storage-nodes-and-encrypted-objects.md) §8. Nodes, the object format, the index and the
+manifest do not change.
+
+**Decision.**
+
+1. **Operations added:** `CreateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload`,
+   `AbortMultipartUpload`. `ListParts`, `ListMultipartUploads` and `UploadPartCopy` still answer `501`.
+2. **Parts stay on the tenant's machine until completion, encrypted.** Each is sealed in the format of
+   ADR-068 §4 under its own random key, wrapped to the tenant's secrets root, in a `0700` directory beside
+   the bucket indexes (files `0600`). An unfinished upload survives a restart of the gateway, and no node
+   learns of it. At completion the parts are joined into **one ordinary object**: nodes and the index see
+   nothing of the parts.
+3. **Each part is checked at completion.** The part's `ETag` is the SHA-256 of its plaintext; completion
+   requires it and verifies it over what is read back, along with any checksum the client lists and
+   `x-amz-mp-object-size`. A refused or failed completion stores nothing and keeps the parts. The object's
+   `ETag` is its `blob_id`, without S3's `-<count>` suffix.
+4. **Bounds.** The parts of one upload add up to at most 256 MiB (the object limit). At most 64 uploads are
+   open. The parts of all of them take at most 1 GiB on disk, where a part is padded as an object is. A part
+   is refused unless the free disk holds the parts arriving, then the object the completion writes, plus
+   256 MiB. Part numbers are 1 to 10000. An upload untouched for 24 hours is removed, when the gateway starts
+   or when an upload is created. S3's 5 MiB minimum part size is not enforced.
+5. **Byte ranges.** `GetObject` serves one range (`bytes=a-b`, `a-`, `-n`) with `206`, and honours
+   `If-Match` with `412`. Only the leaves of the range are fetched, each with `ChallengeBlob`, and each is
+   verified by its path against `blob_id` and by its AEAD tag; the whole range is verified before the first
+   byte of the answer. Several ranges, and `Range` on `HeadObject`, answer `501`. At most 4 downloads hold a
+   node connection at once, below the node's limit of 8 per storage key.
+6. **Chunked bodies.** `aws-chunked` with `STREAMING-UNSIGNED-PAYLOAD-TRAILER` is decoded, and its length and
+   trailing checksum are verified. The signed chunked forms still answer `501`. The limit of ADR-068 §8 on
+   unsigned bodies applies.
+7. **A long completion.** After 10 seconds the gateway answers `200` with blank lines while it stores the
+   object, then puts the result or the error in the body, as S3 does.
+
+**Kill test (ADR-043 §2).** Unchanged: all of this happens in the gateway, and nothing new depends on the
+Control Plane.
+
+**What is left.**
+
+- The parts are readable by whoever holds both the upload directory and the secrets root, who can read the
+  objects too. Their number and sizes are visible on disk.
+- A download's plaintext still passes through a private temporary directory (ADR-068 §8), now for ranges too.
+- If the answer to a completion is lost after the object is stored, the client's retry is answered
+  `NoSuchUpload`.
+- One gateway per bucket directory: a second one would remove what the first has not finished writing.
+
+**Tests** (added to the list above): `parts_wait_encrypted_and_survive_a_restart`,
+`completion_refuses_a_changed_or_unlisted_part`, `abort_leaves_nothing`, `unfinished_uploads_are_bounded`,
+`a_range_is_verified_leaf_by_leaf`, `a_chunked_body_that_does_not_match_is_not_stored`.

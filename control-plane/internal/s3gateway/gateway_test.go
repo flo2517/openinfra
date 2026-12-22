@@ -361,7 +361,7 @@ func TestABodyThatDoesNotMatchNeverReachesTheIndex(t *testing.T) {
 	}
 	directory := t.TempDir()
 	gateway, err := New(Config{
-		Credentials: testCredentials, Directory: directory, Nodes: nodes,
+		Credentials: testCredentials, Directory: directory, Root: root, Nodes: nodes,
 		Open: func(index string) (Bucket, error) {
 			return tenantobjects.Open(tenantobjects.Config{IndexPath: index, Root: root, Key: key, Keys: noNodes{}})
 		},
@@ -387,6 +387,10 @@ func TestABodyThatDoesNotMatchNeverReachesTheIndex(t *testing.T) {
 	untouched()
 	f.expect(f.do(http.MethodPut, "/bucket/k", "hello", "X-Amz-Checksum-Crc32", "AAAAAA=="),
 		http.StatusBadRequest, "BadDigest")
+	untouched()
+
+	zero := "0\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n"
+	f.expect(f.chunked("/bucket/k", "5\r\nhello\r\n"+zero, 5), http.StatusBadRequest, "BadDigest")
 	untouched()
 
 	// The same store does go to the nodes, and writes its index, for a body

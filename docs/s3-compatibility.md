@@ -20,41 +20,41 @@ aws --profile openinfra --endpoint-url http://127.0.0.1:9000 s3 cp report.pdf s3
 
 ## Client settings
 
-Multipart upload is not supported, and most clients switch to it (and to ranged downloads) above 8 MiB. Raise the threshold to the object limit:
-
-```ini
-# ~/.aws/config
-[profile openinfra]
-request_checksum_calculation = when_required
-s3 =
-  multipart_threshold = 256MB
-```
-
-The first line is for the AWS CLI 2, whose uploads otherwise use the chunked encoding, which answers `501`.
+None: boto3 and the AWS CLI (1 and 2) work at their defaults, with multipart uploads and ranged downloads.
 
 - Use path-style addressing with an IP address or `localhost`. Clients do this by themselves for an IP endpoint.
-- Tried with boto3 and the AWS CLI 1.46. Other clients are untested.
+- Tried with boto3 1.45 and the AWS CLI 1.46 and 2.44. Other clients are untested.
 
 ## Operations
 
 | Operation | Support |
 |---|---|
-| `PutObject` | One part, up to 256 MiB. Replaces an object of the same key. |
-| `GetObject` | Whole object. It is downloaded and verified before the first byte is answered. |
+| `PutObject` | Up to 256 MiB. Replaces an object of the same key. |
+| `CreateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload`, `AbortMultipartUpload` | The parts make one object of at most 256 MiB. See [Unfinished uploads](#unfinished-uploads). |
+| `GetObject` | Whole object, or one byte range; `If-Match`. What is asked is downloaded and verified before the first byte is answered. |
 | `HeadObject`, `DeleteObject` | Yes. Deleting an absent key succeeds. |
 | `ListObjectsV2` | `prefix`, `max-keys` (at most 1000), `continuation-token`, `encoding-type=url`. **No `delimiter`**, so `aws s3 ls` needs `--recursive`. |
 
 Every other operation answers `501 NotImplemented`, including:
 
-- multipart upload, `CopyObject`, `DeleteObjects`;
+- `CopyObject`, `UploadPartCopy`, `DeleteObjects`;
+- `ListParts`, `ListMultipartUploads`;
 - bucket operations: create, delete, head, list;
 - `ListObjects` (version 1);
-- byte ranges and conditional requests;
+- several ranges in one request, and conditional requests other than `If-Match` on `GetObject`;
 - versioning, ACLs, policies, tagging, object lock, lifecycle, CORS, website hosting;
-- user metadata (`x-amz-meta-*`), server-side encryption headers, storage classes, `Content-Encoding`, `Cache-Control`, `Content-Disposition`, `Expires`;
-- streaming signatures (`STREAMING-*` payloads).
+- user metadata (`x-amz-meta-*`), server-side encryption headers, storage classes, `Cache-Control`,
+  `Content-Disposition`, `Expires`, and any `Content-Encoding` but `aws-chunked`;
+- signed chunked bodies (`STREAMING-AWS4-*` payloads).
 
 Presigned URLs are refused (`403`).
+
+## Unfinished uploads
+
+The parts of a multipart upload wait in `./buckets/.uploads`, encrypted, until the upload is completed or
+aborted; they survive a restart of the gateway. At most 64 uploads are open and their parts take at most
+1 GiB; a part is also refused when the disk has no room to finish the upload. An upload untouched for 24
+hours is removed. Nothing there needs backing up. Run one gateway per `--buckets` directory.
 
 ## Where it differs from S3
 

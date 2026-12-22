@@ -363,6 +363,17 @@ func TestChunkedBodyWithATrailingChecksum(t *testing.T) {
 	}
 }
 
+func TestAPartThatDoesNotMatchIsNotKept(t *testing.T) {
+	f := newFixture(t)
+	id := f.create("/bucket/k")
+	f.expect(f.do(http.MethodPut, "/bucket/k?partNumber=1&uploadId="+id, "hello", "X-Amz-Checksum-Crc32", "AAAAAA=="),
+		http.StatusBadRequest, "BadDigest")
+	files, err := os.ReadDir(filepath.Join(f.directory, uploadsDirectory, id))
+	if err != nil || len(files) != 1 || files[0].Name() != uploadFile {
+		t.Fatal(files, err)
+	}
+}
+
 func TestByteRanges(t *testing.T) {
 	f := newFixture(t)
 	f.bucket.objects["k"] = []byte("0123456789")
