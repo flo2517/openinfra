@@ -258,6 +258,14 @@ func makeGrantVectors(t *testing.T) grantVectors {
 		}
 		g.Signature = signature
 	}))
+	// A grant for a node that does not check the lease is no grant here.
+	add("signed under the first version's context", "bad_signature", altered(func(g *storagev1.ReadGrant) {
+		signature, err := key.key.Sign("openinfra/storage-read-grant/v1", g.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		g.Signature = signature
+	}))
 	return v
 }
 

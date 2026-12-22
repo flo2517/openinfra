@@ -97,7 +97,7 @@ message ReadGrant {
   // The tenant's composite public key (ADR-050 §1): its Ed25519 storage key,
   // then an ML-DSA-65 key. The node holds its BLAKE2b-256.
   bytes public_key = 2;
-  // Composite signature over body, context "openinfra/storage-read-grant/v1".
+  // Composite signature over body, context "openinfra/storage-read-grant/v2".
   bytes signature = 3;
 }
 

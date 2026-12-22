@@ -218,7 +218,8 @@ Tests 6 and 11 of ADR-055 need the Portal or the signed manifest, and wait for t
 Refs #58, #345. Points 4 and 6 and the costs were made precise the same day, after the security review of
 the code and before it was merged: a grant ends with the lease at the latest, and the bounds on readers.
 They were then tightened so that the node itself checks the lease, which is what "during the lease only"
-means: the first version of this amendment let a grant outlive a lease that ended early.
+means: the first version of this amendment let a grant outlive a lease that ended early. The signature
+context moved to `v2` with it, so that a node built for the first version accepts no grant made since.
 
 ### Why
 
@@ -231,7 +232,7 @@ read that image's layers. Giving it the storage key or the index would give it e
 1. **The grant.** The tenant signs a statement that names: the chain (genesis), its storage key, the
    reader's key (the Agent's identity key), the lease, an expiry, and the blobs (identifier and sealed size).
    It is signed with the composite of ADR-050 §1: the Ed25519 storage key and an ML-DSA-65 key kept beside
-   it, under the context `openinfra/storage-read-grant/v1`.
+   it, under the context `openinfra/storage-read-grant/v2`.
 2. **The operator's part.** A tenant entry of the node's configuration gains an optional `grant_key_id`,
    the BLAKE2b-256 of the tenant's composite public key. Without it the node refuses every grant of that
    tenant. It is the anchor for the post-quantum half, since TLS authentication here is Ed25519 only (§3).
@@ -259,14 +260,16 @@ read that image's layers. Giving it the storage key or the index would give it e
    - **The node**, at each call under a grant, reads the lease through its Agent's chain source (ADR-044 §2,
      `pallet-lease::Leases`). The grant's chain must be that chain, the lease must be Created or Active on
      the finalized head, the newest block the source knows must be before its end, and its provider must be
-     the reader's key. An answer is reused for 6 seconds. The node refuses when it has no chain source
-     (`chain_mode = off`), when the read fails and when the source is not ready (another runtime version,
-     finality too far behind). A node's operator who wants to serve grants therefore runs the Agent with
-     `chain_mode = verify` or `pull`.
+     the reader's key. That compares the lease's provider account with the key: an Agent's account is its
+     identity key (ADR-044 §1.2), and where the registry names another key the node refuses. The provider's
+     status is not looked at. An answer is reused for 6 seconds, a failed read for 1. The node refuses
+     when it has no chain source (`chain_mode = off`), when the read fails and when the source is not
+     ready (another runtime version, finality too far behind). A node's operator who wants to serve grants
+     therefore runs the Agent with `chain_mode = verify` or `pull`.
 
    So a lease that ends early (stopped, disputed) ends the grant, once that is finalized and the 6 seconds
-   have passed. A call already started finishes. **No Agent may use grants for real workloads against a
-   node that does not make this check.** The Agent checks that the grant's chain and lease are the ones it
+   have passed. A call already started finishes. A node that verifies `v2` makes this check; one that
+   does not check cannot verify a grant the tools make. The Agent checks that the grant's chain and lease are the ones it
    serves. A renewed lease needs a new grant. At the end of the lease the Agent deletes its copies and the
    keys.
 

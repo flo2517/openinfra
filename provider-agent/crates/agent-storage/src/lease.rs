@@ -9,6 +9,8 @@ use tokio::time::Instant;
 
 /// How long an answer of the chain is reused: two blocks.
 const FRESH: Duration = Duration::from_secs(6);
+/// How long a failed read is answered without asking again.
+const FAILED: Duration = Duration::from_secs(1);
 /// The longest one read of the chain may take.
 const READ: Duration = Duration::from_secs(10);
 /// Answers kept before the stale ones are dropped.
@@ -39,8 +41,9 @@ pub(crate) enum LeaseError {
 /// A lease: the genesis of its chain, and its number.
 type Id = ([u8; 32], u64);
 
-/// The last answer for a lease: when it was read, and whose it was.
-type Answer = (Instant, Option<[u8; 32]>);
+/// The last answer for a lease: until when it holds, and whose it was, unless
+/// the read failed.
+type Answer = (Instant, Result<Option<[u8; 32]>, LeaseError>);
 
 #[derive(Default)]
 pub(crate) struct Gate {
@@ -84,29 +87,35 @@ impl Gate {
         let Some(source) = &self.source else {
             return Err(LeaseError::NoChain);
         };
-        if let Some((read, provider)) = self.answers().get(&lease) {
-            if read.elapsed() < FRESH {
-                return Ok(*provider);
+        if let Some((until, answer)) = self.answers().get(&lease) {
+            if Instant::now() < *until {
+                return *answer;
             }
         }
         // Aged from before the read, which may be slow.
         let asked = Instant::now();
-        let provider = tokio::time::timeout(READ, source.running_provider(&lease.0, lease.1))
+        let answer = tokio::time::timeout(READ, source.running_provider(&lease.0, lease.1))
             .await
             .unwrap_or_else(|_| Err("the read took too long".to_string()))
             .map_err(|reason| {
                 tracing::warn!(lease = lease.1, %reason, "the lease of a read grant cannot be read");
                 LeaseError::Unreadable
-            })?;
+            });
+        let until = match answer {
+            Ok(_) => asked + FRESH,
+            // From now: a read may have taken longer than this.
+            Err(_) => Instant::now() + FAILED,
+        };
         let mut answers = self.answers();
         if answers.len() >= KEPT {
-            answers.retain(|_, (read, _)| read.elapsed() < FRESH);
+            let now = Instant::now();
+            answers.retain(|_, (until, _)| now < *until);
             if answers.len() >= KEPT {
                 answers.clear();
             }
         }
-        answers.insert(lease, (asked, provider));
-        Ok(provider)
+        answers.insert(lease, (until, answer));
+        answer
     }
 
     fn answers(&self) -> MutexGuard<'_, HashMap<Id, Answer>> {
@@ -191,6 +200,14 @@ mod tests {
             gate.check(&[9; 32], 7, &[1; 32]).await,
             Err(LeaseError::Unreadable)
         );
+        // The failure is answered for a short time without another read.
+        chain.says(Some(Ok(Some([1; 32]))));
+        assert_eq!(
+            gate.check(&[9; 32], 7, &[1; 32]).await,
+            Err(LeaseError::Unreadable)
+        );
+        assert_eq!(chain.reads.load(Ordering::Relaxed), 2);
+        tokio::time::advance(FAILED).await;
         chain.says(None);
         assert_eq!(
             gate.check(&[9; 32], 7, &[1; 32]).await,

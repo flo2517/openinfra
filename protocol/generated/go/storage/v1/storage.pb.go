@@ -614,7 +614,7 @@ type ReadGrant struct {
 	// The tenant's composite public key (ADR-050 §1): its Ed25519 storage key,
 	// then an ML-DSA-65 key. The node holds its BLAKE2b-256.
 	PublicKey []byte `protobuf:"bytes,2,opt,name=public_key,json=publicKey,proto3" json:"public_key,omitempty"`
-	// Composite signature over body, context "openinfra/storage-read-grant/v1".
+	// Composite signature over body, context "openinfra/storage-read-grant/v2".
 	Signature     []byte `protobuf:"bytes,3,opt,name=signature,proto3" json:"signature,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

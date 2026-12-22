@@ -20,7 +20,7 @@ use crate::storagev1::{ReadGrant, ReadGrantBody};
 use crate::store::TenantKey;
 
 /// The composite signature's surface context.
-pub const CONTEXT: &str = "openinfra/storage-read-grant/v1";
+pub const CONTEXT: &str = "openinfra/storage-read-grant/v2";
 /// A grant naming more blobs, or encoded larger, is refused.
 pub const MAX_BLOBS: usize = 512;
 pub const MAX_BODY_BYTES: usize = 32 * 1024;

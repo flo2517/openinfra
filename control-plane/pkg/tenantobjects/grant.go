@@ -22,7 +22,7 @@ import (
 
 const (
 	// GrantContext is the composite signature's surface context.
-	GrantContext = "openinfra/storage-read-grant/v1"
+	GrantContext = "openinfra/storage-read-grant/v2"
 	// MaxGrantBlobs is the most blobs one grant names.
 	MaxGrantBlobs = 512
 	// MaxGrantLifetime is the longest a grant is made for. A node accepts one
