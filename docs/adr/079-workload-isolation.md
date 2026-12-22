@@ -90,7 +90,8 @@ start, because the Agent stopped in between, are installed when it returns as on
 that fails, the workload is stopped and marked failed (ADR-035 §3 covers the reapplication of rules
 already installed). On a paid lease, the Agent closes the escrow of a workload that stayed failed
 (ADR-029 Amendment 1): it first marks the workload closed, which no restart undoes, and removes its
-container, so the data is kept only until that closing.
+container and data only once the closing is final on chain. If the closing fails, the data stays
+until the stop or the lease's end.
 
 A function container (ADR-061) has a read-only root, and a function image that declares a volume is
 refused. Every container, a probe included, is created through one check in the Agent: a network the

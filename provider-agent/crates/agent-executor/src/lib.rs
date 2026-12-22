@@ -2142,7 +2142,7 @@ impl DockerExecutor {
     }
 
     async fn retire_locked(&self, workload_id: &str) -> Result<bool> {
-        let mut record = match self.state.workload(workload_id) {
+        let record = match self.state.workload(workload_id) {
             Ok(record) => record,
             Err(LocalStateError::WorkloadNotFound(_)) => return Ok(false),
             Err(error) => return Err(error.into()),
@@ -2152,21 +2152,46 @@ impl DockerExecutor {
                 self.state.retire_workload(workload_id)?;
                 return Ok(true);
             }
-            WorkloadPhase::Failed => {}
-            // Lost means the container could not be read. One that answers
-            // and runs is not lost: leave it.
-            WorkloadPhase::Lost => {
-                if let Some(container_id) = record.container_id.as_deref() {
-                    if matches!(self.engine.inspect(container_id).await, Ok(seen) if seen.running) {
-                        return Ok(false);
-                    }
-                }
-            }
+            WorkloadPhase::Failed | WorkloadPhase::Lost => {}
             _ => return Ok(false),
         }
-        // Final before anything is removed: a crash here leaves a workload
-        // that is refused, never one that runs again.
+        // Nothing of it may be running once it is final.
+        if let Some(container_id) = record.container_id.as_deref() {
+            match self.engine.inspect(container_id).await {
+                Ok(seen) if seen.running => {
+                    // Lost means the container could not be read. One that
+                    // answers and runs is not lost: leave it.
+                    if record.phase == WorkloadPhase::Lost {
+                        return Ok(false);
+                    }
+                    self.engine.stop(container_id).await?;
+                    if self.engine.inspect(container_id).await?.running {
+                        return Err(
+                            ExecutorError::StateConfirmation(container_id.to_string()).into()
+                        );
+                    }
+                }
+                Ok(_) | Err(ExecutorError::NotFound(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
         self.state.retire_workload(workload_id)?;
+        info!(%workload_id, "made a failed or lost workload final before closing its lease");
+        Ok(true)
+    }
+
+    /// What a retired workload left goes once its escrow is closed (ADR-079).
+    async fn remove_retired_locked(&self, workload_id: &str) -> Result<()> {
+        let mut record = match self.state.workload(workload_id) {
+            Ok(record) => record,
+            Err(LocalStateError::WorkloadNotFound(_)) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        if !matches!(record.phase, WorkloadPhase::Failed | WorkloadPhase::Lost)
+            || !self.state.is_retired(workload_id)?
+        {
+            return Ok(());
+        }
         if let Some(container_id) = record.container_id.as_deref() {
             match self.engine.remove(container_id).await {
                 Ok(()) | Err(ExecutorError::NotFound(_)) => {}
@@ -2174,11 +2199,12 @@ impl DockerExecutor {
             }
         }
         self.erase_secrets(workload_id);
+        self.drop_workload_volumes(workload_id).await;
         record.container_id = None;
         record.phase = WorkloadPhase::Stopped;
         self.state.store_workload(&record)?;
-        info!(%workload_id, "removed a failed or lost workload for good before closing its lease");
-        Ok(true)
+        info!(%workload_id, "removed a workload whose lease is closed");
+        Ok(())
     }
 
     /// Turns on the layer records (ADR-077). Without this call nothing is removed.
@@ -3672,11 +3698,19 @@ impl Executor for DockerExecutor {
 
     async fn retire(&self, workload_id: &str) -> Result<bool> {
         let _guard = self.operation_lock.lock().await;
-        let retired = self.retire_locked(workload_id).await;
-        if matches!(retired, Ok(true)) {
+        self.retire_locked(workload_id).await
+    }
+
+    async fn remove_retired(&self, workload_id: &str) -> Result<()> {
+        let _guard = self.operation_lock.lock().await;
+        let result = self.remove_retired_locked(workload_id).await;
+        if result.is_ok() {
+            if let Some(account) = self.tenant_of_workload(workload_id) {
+                self.release_tenant_network(account).await;
+            }
             self.release_image_layers(workload_id).await;
         }
-        retired
+        result
     }
 
     async fn get_status(&self, workload_id: &str) -> Result<WorkloadStatus> {
@@ -3989,6 +4023,13 @@ impl Executor for RoutingExecutor {
     async fn retire(&self, workload_id: &str) -> Result<bool> {
         let runtime = self.runtime_of(workload_id);
         self.executor_for(runtime)?.retire(workload_id).await
+    }
+
+    async fn remove_retired(&self, workload_id: &str) -> Result<()> {
+        let runtime = self.runtime_of(workload_id);
+        self.executor_for(runtime)?
+            .remove_retired(workload_id)
+            .await
     }
 
     async fn get_status(&self, workload_id: &str) -> Result<WorkloadStatus> {
@@ -6213,17 +6254,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_retired_workload_is_not_restarted_even_if_its_container_stays() {
+    async fn a_retired_workload_is_not_restarted_while_its_container_is_kept() {
         let directory = tempfile::tempdir().expect("directory");
         let engine = Arc::new(FakeEngine::default());
         let executor = tenant_executor(engine.clone(), directory.path());
         let (workload_id, id) = a_failed_tenant_workload(&engine, &executor, new_request()).await;
-        set(&engine.fail_remove, true);
 
-        executor
-            .retire(&workload_id)
-            .await
-            .expect_err("removal fails");
+        assert!(executor.retire(&workload_id).await.expect("retired"));
 
         let record = executor.state.workload(&workload_id).expect("record");
         assert_eq!(record.phase, WorkloadPhase::Failed);
@@ -7266,7 +7303,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retiring_a_failed_workload_removes_it_and_refuses_it_from_then_on() {
+    async fn a_retired_workload_keeps_its_data_until_it_is_removed_and_never_runs_again() {
         let directory = tempfile::tempdir().expect("directory");
         let engine = Arc::new(FakeEngine::default());
         let executor = executor(engine.clone(), directory.path(), 2);
@@ -7274,11 +7311,22 @@ mod tests {
         let workload_id = workload.workload_id.clone();
         let container = executor.deploy(workload.clone()).await.expect("deploy");
 
-        // A running workload is not retired.
+        // A running workload is not retired, nor anything of it removed.
         assert!(!executor.retire(&workload_id).await.expect("running"));
+        executor.remove_retired(&workload_id).await.expect("kept");
         set_phase(&executor, &workload_id, WorkloadPhase::Failed);
+        executor.remove_retired(&workload_id).await.expect("kept");
         assert!(executor.retire(&workload_id).await.expect("failed"));
-        assert_eq!(*engine.removed.lock().unwrap(), vec![container]);
+        // Its container was still up: stopped, and kept with its data.
+        assert!(!engine.observations.lock().unwrap()[&container].running);
+        assert!(removed(&engine).is_empty() && dropped_volumes(&engine).is_empty());
+
+        executor
+            .remove_retired(&workload_id)
+            .await
+            .expect("removed");
+        assert_eq!(removed(&engine), [container]);
+        assert_eq!(dropped_volumes(&engine), std::slice::from_ref(&workload_id));
         assert_eq!(phase(&executor, &workload_id), WorkloadPhase::Stopped);
 
         // Refused again, also if something puts the record back to Failed.
@@ -7310,6 +7358,10 @@ mod tests {
 
         engine.observations.lock().unwrap().remove(&container);
         assert!(executor.retire(&workload_id).await.expect("gone"));
+        executor
+            .remove_retired(&workload_id)
+            .await
+            .expect("removed");
         assert_eq!(phase(&executor, &workload_id), WorkloadPhase::Stopped);
     }
 

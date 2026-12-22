@@ -663,6 +663,13 @@ impl agent_chain::closing::Retire for RetireWithExecutor {
             .await
             .map_err(|error| error.to_string())
     }
+
+    async fn remove_retired(&self, workload_id: &str) -> std::result::Result<(), String> {
+        self.0
+            .remove_retired(workload_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
 }
 
 /// The partial statements' way to measure a running workload.

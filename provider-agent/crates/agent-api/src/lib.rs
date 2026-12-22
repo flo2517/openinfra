@@ -236,6 +236,11 @@ pub trait Executor: Send + Sync {
     async fn retire(&self, _workload_id: &str) -> anyhow::Result<bool> {
         Ok(false)
     }
+    /// Removes what a retired workload left, once its escrow is closed on
+    /// chain.
+    async fn remove_retired(&self, _workload_id: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 pub struct AgentGrpcServer {
