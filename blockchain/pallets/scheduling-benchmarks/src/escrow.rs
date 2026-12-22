@@ -16,15 +16,16 @@ mod suite {
     };
     use frame_benchmarking::v2::*;
     use frame_support::{
-        traits::{Get, ReservableCurrency},
+        traits::{fungible::hold::Mutate as MutateHold, Get, ReservableCurrency},
         BoundedVec,
     };
     use frame_system::{pallet_prelude::BlockNumberFor, RawOrigin};
     use pallet_escrow::{
-        BillingTerms, Call, DisputeOutcome, EscrowRecord, EscrowState, MeteringSummary, PayoutHold,
-        PriceSchedule, QuarantinedEscrow, Tranche, UsageLimits, MAX_QUARANTINED_RAW_LEN,
+        BillingTerms, Call, DisputeOutcome, EscrowRecord, EscrowState, HoldReason, MeteringSummary,
+        OpenDispute, PayoutHold, PriceSchedule, QuarantinedEscrow, Tranche, UsageLimits,
+        MAX_QUARANTINED_RAW_LEN,
     };
-    use sp_runtime::KeyTypeId;
+    use sp_runtime::{traits::Saturating, KeyTypeId};
 
     use super::EscrowBench as Pallet;
 
@@ -99,10 +100,10 @@ mod suite {
     }
 
     /// Two tranches, both past their release date once the block moves on.
-    fn matured_holds<T: Config>() {
+    fn matured_holds<T: Config>(lease_id: u64) {
         let release_at: BlockNumberFor<T> = 1u32.into();
         pallet_escrow::PayoutHolds::<T>::insert(
-            LEASE,
+            lease_id,
             PayoutHold::<BalanceOf<T>, _> {
                 older: Tranche {
                     amount: TRANCHE.into(),
@@ -117,9 +118,50 @@ mod suite {
         frame_system::Pallet::<T>::set_block_number(10u32.into());
     }
 
-    fn terms<T: Config>() {
+    /// A real scheduled lease with its delivery, started: what the statement
+    /// calls read, and what an accepted closing completes.
+    fn active_lease<T: Config>() -> u64 {
+        let (_, provider, lease_id) = scheduled_lease_with_delivery::<T>();
+        frame_support::assert_ok!(pallet_openinfra_lease::Pallet::<T>::activate_lease(
+            RawOrigin::Signed(provider).into(),
+            lease_id,
+        ));
+        lease_id
+    }
+
+    /// `opener` holds the deposit of an open dispute raised now from `from`.
+    fn open_dispute<T: Config>(lease_id: u64, opener: &T::AccountId, from: EscrowState) {
+        let deposit = <T as pallet_escrow::Config>::DisputeDeposit::get();
+        <<T as pallet_escrow::Config>::DepositHolds as MutateHold<T::AccountId>>::hold(
+            &HoldReason::DisputeDeposit.into(),
+            opener,
+            deposit,
+        )
+        .expect("the opener is endowed");
+        pallet_escrow::Disputes::<T>::insert(
+            lease_id,
+            OpenDispute {
+                opener: opener.clone(),
+                since: frame_system::Pallet::<T>::block_number(),
+                from,
+                deposit,
+            },
+        );
+    }
+
+    /// Far enough past the lapse of a dispute opened now that the call both
+    /// applies it and pays the tranches held since before.
+    fn pass_lapse<T: Config>() {
+        let block = frame_system::Pallet::<T>::block_number()
+            .saturating_add(<T as pallet_escrow::Config>::DisputeLapse::get())
+            .saturating_add(<T as pallet_escrow::Config>::DisputeWindow::get())
+            .saturating_add(1u32.into());
+        frame_system::Pallet::<T>::set_block_number(block);
+    }
+
+    fn terms<T: Config>(lease_id: u64) {
         pallet_escrow::EscrowTerms::<T>::insert(
-            LEASE,
+            lease_id,
             BillingTerms {
                 limits: UsageLimits {
                     cpu_millicores: u32::MAX,
@@ -136,10 +178,14 @@ mod suite {
         ));
     }
 
-    fn statement<T: Config>(who: &Parties<T>, final_statement: bool) -> MeteringSummary {
+    fn statement<T: Config>(
+        who: &Parties<T>,
+        lease_id: u64,
+        final_statement: bool,
+    ) -> MeteringSummary {
         let mut statement = MeteringSummary {
             workload_id: alloc::vec![b'w'; 64].try_into().expect("at the bound"),
-            lease_id: LEASE,
+            lease_id,
             sequence: 1,
             period_start: 0,
             period_end: 3_600,
@@ -161,7 +207,11 @@ mod suite {
     }
 
     fn state<T: Config>() -> Option<EscrowState> {
-        pallet_escrow::Escrows::<T>::get(LEASE).map(|escrow| escrow.state)
+        state_of::<T>(LEASE)
+    }
+
+    fn state_of<T: Config>(lease_id: u64) -> Option<EscrowState> {
+        pallet_escrow::Escrows::<T>::get(lease_id).map(|escrow| escrow.state)
     }
 
     /// An escrow on a scheduled lease, so the parties and the resources are
@@ -192,69 +242,96 @@ mod suite {
         assert!(pallet_escrow::Escrows::<T>::contains_key(lease_id));
     }
 
-    /// A statement over the remaining cap: both held tranches paid, the new
-    /// charge held, and the escrow degraded.
+    /// A statement over the remaining cap, after a lapsed dispute: the lapse
+    /// applied, both held tranches paid, the new charge held, and the escrow
+    /// degraded.
     #[benchmark]
     fn stream_settle() {
         let who = parties::<T>();
-        let record = escrow::<T>(&who, CAP - 10, 2 * TRANCHE + 10);
-        pallet_escrow::Escrows::<T>::insert(LEASE, record);
-        matured_holds::<T>();
-        terms::<T>();
-        let evidence = statement::<T>(&who, false);
+        let lease_id = active_lease::<T>();
+        let mut record = escrow::<T>(&who, CAP - 10, 2 * TRANCHE + 10);
+        record.state = EscrowState::Disputed;
+        pallet_escrow::Escrows::<T>::insert(lease_id, record);
+        matured_holds::<T>(lease_id);
+        open_dispute::<T>(lease_id, &who.payer, EscrowState::Funded);
+        pass_lapse::<T>();
+        // The lease is still in its term.
+        pallet_openinfra_lease::Leases::<T>::mutate_extant(lease_id, |lease| {
+            lease.end = frame_system::Pallet::<T>::block_number().saturating_add(100u32.into())
+        });
+        terms::<T>(lease_id);
+        let evidence = statement::<T>(&who, lease_id, false);
         let caller: T::AccountId = account("caller", 0, 0);
 
         #[extrinsic_call]
-        _(RawOrigin::Signed(caller), LEASE, evidence);
+        _(RawOrigin::Signed(caller), lease_id, evidence);
 
-        assert_eq!(state::<T>(), Some(EscrowState::Degraded));
+        assert_eq!(state_of::<T>(lease_id), Some(EscrowState::Degraded));
     }
 
-    /// The final statement: both held tranches paid, the last charge held and
-    /// the unused cap returned.
+    /// The final statement after a lapsed dispute: the lapse applied, both
+    /// held tranches paid, the last charge held, the unused cap returned and
+    /// the lease completed with all its terminal effects.
     #[benchmark]
     fn complete_and_payout() {
         let who = parties::<T>();
-        let record = escrow::<T>(&who, 15_000, 2 * TRANCHE + 5_000);
-        pallet_escrow::Escrows::<T>::insert(LEASE, record);
-        matured_holds::<T>();
-        terms::<T>();
-        let evidence = statement::<T>(&who, true);
+        let lease_id = active_lease::<T>();
+        let mut record = escrow::<T>(&who, 15_000, 2 * TRANCHE + 5_000);
+        record.state = EscrowState::Disputed;
+        pallet_escrow::Escrows::<T>::insert(lease_id, record);
+        matured_holds::<T>(lease_id);
+        open_dispute::<T>(lease_id, &who.payer, EscrowState::Funded);
+        pass_lapse::<T>();
+        terms::<T>(lease_id);
+        let evidence = statement::<T>(&who, lease_id, true);
         let caller: T::AccountId = account("caller", 0, 0);
 
         #[extrinsic_call]
-        _(RawOrigin::Signed(caller), LEASE, evidence);
+        _(RawOrigin::Signed(caller), lease_id, evidence);
 
-        assert_eq!(state::<T>(), Some(EscrowState::Completed));
+        assert_eq!(state_of::<T>(lease_id), Some(EscrowState::Completed));
+        assert_eq!(
+            pallet_openinfra_lease::Leases::<T>::get(lease_id).map(|lease| lease.state),
+            Some(pallet_openinfra_lease::pallet::LeaseState::Completed)
+        );
     }
 
-    /// Nothing held, so the refund also closes the payer's open escrow.
+    /// Nothing held, so the refund also closes the payer's open escrow, after
+    /// a lapsed dispute of a completed lease.
     #[benchmark]
     fn refund_escrow() {
         let who = parties::<T>();
-        let record = escrow::<T>(&who, 0, CAP);
-        pallet_escrow::Escrows::<T>::insert(LEASE, record);
-        let window = <T as pallet_escrow::Config>::RefundWindow::get();
-        frame_system::Pallet::<T>::set_block_number(window);
+        let lease_id = active_lease::<T>();
+        pallet_openinfra_lease::Pallet::<T>::complete_on_closing(lease_id);
+        let mut record = escrow::<T>(&who, 0, CAP);
+        record.state = EscrowState::Disputed;
+        pallet_escrow::Escrows::<T>::insert(lease_id, record);
+        open_dispute::<T>(lease_id, &who.payer, EscrowState::Funded);
+        pass_lapse::<T>();
+        let block = frame_system::Pallet::<T>::block_number()
+            .saturating_add(<T as pallet_escrow::Config>::RefundWindow::get());
+        frame_system::Pallet::<T>::set_block_number(block);
 
         #[extrinsic_call]
-        _(RawOrigin::Signed(who.payer), LEASE);
+        _(RawOrigin::Signed(who.payer), lease_id);
 
-        assert_eq!(state::<T>(), Some(EscrowState::Refunded));
+        assert_eq!(state_of::<T>(lease_id), Some(EscrowState::Refunded));
     }
 
-    /// A settled escrow still in its dispute window, with both tranches due.
+    /// The second party disputes after the first one's dispute lapsed: the
+    /// lapse applied, both tranches paid and a new deposit held.
     #[benchmark]
     fn dispute_escrow() {
         let who = parties::<T>();
         let mut record = escrow::<T>(&who, CAP, 2 * TRANCHE);
-        record.state = EscrowState::Completed;
-        matured_holds::<T>();
-        record.settled_at = Some(10u32.into());
+        record.state = EscrowState::Disputed;
         pallet_escrow::Escrows::<T>::insert(LEASE, record);
+        matured_holds::<T>(LEASE);
+        open_dispute::<T>(LEASE, &who.payer, EscrowState::Funded);
+        pass_lapse::<T>();
 
         #[extrinsic_call]
-        _(RawOrigin::Signed(who.payer), LEASE, [1; 32]);
+        _(RawOrigin::Signed(who.provider), LEASE, [1; 32]);
 
         assert_eq!(state::<T>(), Some(EscrowState::Disputed));
     }
@@ -267,7 +344,9 @@ mod suite {
         let mut record = escrow::<T>(&who, 15_000, CAP - 5_000);
         record.state = EscrowState::Disputed;
         pallet_escrow::Escrows::<T>::insert(LEASE, record);
-        matured_holds::<T>();
+        matured_holds::<T>(LEASE);
+        // Ruled against: the deposit is burned.
+        open_dispute::<T>(LEASE, &who.payer, EscrowState::Funded);
 
         #[extrinsic_call]
         _(
@@ -286,7 +365,8 @@ mod suite {
         let mut record = escrow::<T>(&who, 15_000, CAP - 5_000);
         record.state = EscrowState::Disputed;
         pallet_escrow::Escrows::<T>::insert(LEASE, record);
-        matured_holds::<T>();
+        matured_holds::<T>(LEASE);
+        open_dispute::<T>(LEASE, &who.provider, EscrowState::Funded);
 
         #[extrinsic_call]
         resolve_dispute(RawOrigin::Root, LEASE, DisputeOutcome::RefundPayer);
@@ -323,12 +403,15 @@ mod suite {
         assert!(!pallet_escrow::LegacyQuarantine::<T>::contains_key(LEASE));
     }
 
+    /// Lifting the pause, which also records when.
     #[benchmark]
     fn set_paused() {
-        #[extrinsic_call]
-        _(RawOrigin::Root, true);
+        pallet_escrow::EscrowPaused::<T>::put(true);
 
-        assert!(pallet_escrow::EscrowPaused::<T>::get());
+        #[extrinsic_call]
+        _(RawOrigin::Root, false);
+
+        assert!(!pallet_escrow::EscrowPaused::<T>::get());
     }
 
     #[benchmark]
@@ -378,7 +461,7 @@ mod suite {
                 },
                 metering_schema_version: 1,
                 last_evidence_sequence: 2,
-                state: EscrowState::Completed,
+                state: EscrowState::Disputed,
                 funded_at: zero,
                 settled_at: Some(zero),
                 disputed_once: false,
@@ -402,7 +485,8 @@ mod suite {
             },
         );
         pallet_escrow::PayerOpenEscrowCount::<T>::insert(&payer, 1);
-        frame_system::Pallet::<T>::set_block_number(10u32.into());
+        open_dispute::<T>(1, &payer, EscrowState::Completed);
+        pass_lapse::<T>();
         let caller: T::AccountId = account("caller", 0, 0);
 
         #[extrinsic_call]
