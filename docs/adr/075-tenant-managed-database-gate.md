@@ -83,13 +83,14 @@ This draft was checked against `docs/adr/058-managed-databases.md` (full read), 
 and #453 (merged). ADR-055 was re-read on `main` (status Accepted, gates G1 to G8). No build or test was run: this
 is a docs-only change.
 
-## Amendment 1: a database ends with its lease (Proposed)
+## Amendment 1: a database ends with its lease
 
-Status: Proposed, 2026-12-22. Written by the database thread for the coordinator's decision under the owner's
-delegation for technical ADR acceptances. Refs #350, #341 (findings DP8 and DP9).
+Status: Accepted 2026-12-22, decided by the coordinator under the owner's delegation for technical ADR
+acceptances (delegation given 2026-12-21). The 7-day retention and the cap of two retained volumes are the
+accepted values. Refs #350, #341 (findings DP8 and DP9).
 
-This amendment ties a managed database to its lease. Until it is accepted, no database may be placed for a
-tenant on any Agent.
+This amendment ties a managed database to its lease. No database may be placed for a tenant on any Agent
+until the code of items 1 to 7 and their tests are on main.
 
 1. **Stop at lease end.** When the lease ends, the database stops at once, and its secrets (the role password
    and the server key) are wiped from the Agent's secret store.
@@ -106,5 +107,4 @@ tenant on any Agent.
 7. **Capacity of the database.** The database's CPU, memory and storage are counted with the workload's own
    within the lease's on-chain commitment, and the database holds its own capacity slot on the Agent.
 
-Consequences: the first code stage for a database ships with items 1 to 7 and their tests. The per-tenant cap
-(item 4) and the 7-day value (item 2) are the owner's to change at acceptance.
+Consequences: the first code stage for a database ships with items 1 to 7 and their tests.
