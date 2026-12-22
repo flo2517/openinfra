@@ -39,35 +39,55 @@ export function connectChain({ chainSpec, onNotification, onError, onLog = () =>
     pending.clear();
   };
 
+  // handle takes one reply or notification from the chain and settles or forwards it.
+  const handle = (raw) => {
+    let message;
+    try {
+      message = JSON.parse(raw);
+    } catch {
+      onError('réponse non JSON du client léger');
+      return;
+    }
+    if (message.id !== undefined && pending.has(message.id)) {
+      const entry = pending.get(message.id);
+      pending.delete(message.id);
+      clearTimeout(entry.timer);
+      if (message.error) entry.reject(new Error('erreur RPC : ' + String(message.error.message || 'inconnue')));
+      else entry.resolve(message.result);
+      return;
+    }
+    if (message.method) onNotification(message);
+  };
+
+  // smoldot 3.x has no response callback: addChain ignores a jsonRpcCallback option,
+  // and replies and notifications are only handed out by nextJsonRpcResponse(). So
+  // this loop pulls them until the chain is removed or the client stops.
+  const pump = async (current) => {
+    for (;;) {
+      let raw;
+      try {
+        raw = await current.nextJsonRpcResponse();
+      } catch (error) {
+        if (!stopped) {
+          onError('client léger arrêté : ' + error.message);
+          failAll('chaîne indisponible');
+        }
+        return;
+      }
+      if (stopped) return;
+      handle(raw);
+    }
+  };
+
   const ready = client
-    .addChain({
-      chainSpec,
-      jsonRpcCallback: (raw) => {
-        if (stopped) return;
-        let message;
-        try {
-          message = JSON.parse(raw);
-        } catch {
-          onError('réponse non JSON du client léger');
-          return;
-        }
-        if (message.id !== undefined && pending.has(message.id)) {
-          const entry = pending.get(message.id);
-          pending.delete(message.id);
-          clearTimeout(entry.timer);
-          if (message.error) entry.reject(new Error('erreur RPC : ' + String(message.error.message || 'inconnue')));
-          else entry.resolve(message.result);
-          return;
-        }
-        if (message.method) onNotification(message);
-      },
-    })
+    .addChain({ chainSpec })
     .then((created) => {
       if (stopped) {
         created.remove();
         throw new Error('arrêté');
       }
       chain = created;
+      pump(created);
       return created;
     });
 
