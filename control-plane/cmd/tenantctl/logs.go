@@ -133,6 +133,9 @@ func runLogs(args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := applyProgress(progressPath(*pinPath), genesis, *leaseID, *streamName, report, os.Stderr); err != nil {
+		return err
+	}
 	if *strict {
 		return report.strictError()
 	}
@@ -143,6 +146,12 @@ func runLogs(args []string) error {
 type logReport struct {
 	// Gaps are the ranges every verified batch declared as not recorded, in order.
 	Gaps []observationbatch.Gap
+	// Spans are the verified batches, with their links, for the progress check.
+	Spans []linkSpan
+	// Started, From and Last are the verified range: the first and last verified sequence.
+	Started bool
+	From    uint64
+	Last    uint64
 	// ClosingRecord is whether the stream says it ended. The batch format has no
 	// closing record yet (ADR-053 Amendment 4), so it is always false.
 	ClosingRecord bool
@@ -196,6 +205,7 @@ func reportVerifiedLogs(out, report io.Writer, key *hybridkem.PrivateKey, genesi
 			break
 		}
 		chain = trial
+		found.Spans = append(found.Spans, linkSpan{First: opened.Header.FirstSequence, Last: opened.Header.LastSequence, Link: observationbatch.Link(sealed)})
 		for _, record := range opened.Records {
 			fmt.Fprintf(out, "%d\t%s\n", record.Sequence, payloadText(record.Payload, raw))
 		}
@@ -207,6 +217,7 @@ func reportVerifiedLogs(out, report io.Writer, key *hybridkem.PrivateKey, genesi
 	}
 	from, fromStart, started := chain.Coverage()
 	last, receivedAtMs, hasRecords := chain.Verified()
+	found.Started, found.From, found.Last = started, from, last
 	switch {
 	case !started:
 		fmt.Fprintln(report, "no batch verified: nothing is known about this stream")
