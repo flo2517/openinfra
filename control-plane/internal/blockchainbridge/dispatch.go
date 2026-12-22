@@ -48,10 +48,7 @@ func (f *dispatchFailure) Error() string {
 		reason = dispatchErrorNames[f.variant]
 	}
 	if f.variant == dispatchErrorModule {
-		reason = fmt.Sprintf("pallet %d error %d", f.pallet, f.code)
-		if f.pallet == governancePalletIndex && int(f.code) < len(governanceErrorNames) {
-			reason = "Governance." + governanceErrorNames[f.code]
-		}
+		reason = moduleErrorName(f.pallet, f.code)
 	}
 	return fmt.Sprintf("included in block %d and failed: %s", f.block, reason)
 }

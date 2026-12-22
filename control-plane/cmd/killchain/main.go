@@ -19,6 +19,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -27,6 +28,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/openinfra/network/internal/agentmanager"
@@ -164,11 +166,27 @@ func run(ctx context.Context, args []string, out *os.File) (int, error) {
 		if err != nil {
 			return 1, err
 		}
+		sinceBlock, err := blockchainbridge.FinalizedNumber(ctx, rpc)
+		if err != nil {
+			return 1, err
+		}
 		hash, err := registrar.SubmitCall(ctx, call)
 		if err != nil {
 			return 1, err
 		}
 		fmt.Fprintf(out, "submitted 0x%x\n", hash)
+		// The node's pool accepts a call that then fails in its block, so the
+		// finalized outcome is read here and a failure is reported with its name.
+		waitCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+		defer cancel()
+		outcome, err := blockchainbridge.ExtrinsicOutcome(waitCtx, rpc, hash, sinceBlock)
+		if err != nil {
+			return 1, err
+		}
+		fmt.Fprintf(out, "%s\n", outcome)
+		if strings.Contains(outcome, "failed") {
+			return 1, errors.New("the settlement call failed: " + outcome)
+		}
 		return 0, nil
 	}
 	return 1, fmt.Errorf("unknown subcommand %q", cmd)
@@ -253,15 +271,22 @@ func fetchUsage(ctx context.Context, out *os.File, endpoint, provider, workload,
 	if endpoint == "" || workload == "" || certFile == "" || keyFile == "" || caFile == "" || outFile == "" {
 		return 1, errors.New("fetch-usage needs -agent, -provider, -workload, -cert, -client-key, -ca and -summary (output)")
 	}
-	if _, err := parseAccount(provider); err != nil {
+	account, err := parseAccount(provider)
+	if err != nil {
 		return 1, err
 	}
 	client, err := agentmanager.NewMTLSClient(certFile, keyFile, caFile)
 	if err != nil {
 		return 1, err
 	}
+	// The chain account is the provider's Ed25519 public key; the provider id
+	// is hex(sha256(public key)), the Agent's own node id (join sets it). The
+	// Agent's identity check compares both with the registration, so both come
+	// from the account here, not from the raw flag.
+	providerID := sha256.Sum256(account[:])
 	response, err := client.FetchUsageSummary(ctx, agentmanager.RegisteredProvider{
-		ProviderID:    provider,
+		ProviderID:    hex.EncodeToString(providerID[:]),
+		PublicKey:     account[:],
 		AgentEndpoint: endpoint,
 	}, workload)
 	if err != nil {

@@ -302,3 +302,14 @@ func decodeHex(value string) ([]byte, error) {
 	}
 	return hex.DecodeString(value[2:])
 }
+
+// PendingExtrinsics returns the encoded extrinsics in the node's transaction
+// pool (author_pendingExtrinsics). A caller compares them with a submitted
+// extrinsic's hash to tell "still pending" from "included, or dropped".
+func (c *RPCClient) PendingExtrinsics(ctx context.Context) ([]string, error) {
+	var pending []string
+	if err := c.call(ctx, "author_pendingExtrinsics", []any{}, &pending); err != nil {
+		return nil, err
+	}
+	return pending, nil
+}
