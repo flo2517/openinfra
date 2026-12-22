@@ -5934,6 +5934,43 @@ mod container_config_tests {
             Some(vec!["NVIDIA_VISIBLE_DEVICES=void".to_string()])
         );
     }
+
+    /// ADR-079: a GPU, an environment or a command adds to the request and
+    /// leaves the network, the disk limits and the read-only files as built.
+    #[test]
+    fn a_gpu_environment_and_command_leave_the_host_restrictions_alone() {
+        let spec = ContainerSpec {
+            gpu_device_ids: vec!["0".to_string()],
+            name: "w".to_string(),
+            image: "image@sha256:0".to_string(),
+            labels: HashMap::new(),
+            memory_bytes: 1,
+            nano_cpus: 1,
+            pids_limit: 1,
+            egress_mbps: 0,
+            volume_mounts: Vec::new(),
+            security_group_rules: None,
+            secrets_dir: None,
+            env: vec!["A=1".to_string()],
+            cmd: vec!["run".to_string()],
+            disk_quota: None,
+        };
+        let built = HostConfig {
+            network_mode: Some(WORKLOAD_NETWORK_NAME.to_string()),
+            storage_opt: Some(HashMap::from([("size".to_string(), "1".to_string())])),
+            mounts: Some(vec![quota_volume("/v", 1)]),
+            readonly_paths: Some(vec!["/etc/hosts".to_string()]),
+            cap_drop: Some(vec!["ALL".to_string()]),
+            security_opt: Some(vec!["no-new-privileges:true".to_string()]),
+            ..Default::default()
+        };
+        let mut sent = container_config(&spec, built.clone())
+            .host_config
+            .expect("host config");
+        assert!(sent.device_requests.is_some());
+        sent.device_requests = None;
+        assert_eq!(sent, built);
+    }
 }
 
 /// ADR-033 §9 / issue #168 point 3: regression tests proving
