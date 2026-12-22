@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from .scale import compact
+from .bounds import checked_uint
 
 RUNTIME_EXTRINSIC_VERSION = 4
 _MORTAL_ERA_PERIOD = 64
@@ -53,8 +54,8 @@ def signing_payload(
     payload = (
         call
         + _mortal_extra(nonce, anchor)
-        + version.spec_version.to_bytes(4, "little")
-        + version.transaction_version.to_bytes(4, "little")
+        + checked_uint("spec_version", version.spec_version, 32).to_bytes(4, "little")
+        + checked_uint("transaction_version", version.transaction_version, 32).to_bytes(4, "little")
         + genesis
         + anchor.hash
     )

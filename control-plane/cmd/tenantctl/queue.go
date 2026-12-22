@@ -146,12 +146,15 @@ func runQueueReceive(args []string, out io.Writer) error {
 	if open && (*consumerPrivate == "" || *producerPub == "") {
 		return errors.New("opening needs both --consumer-private-file and --producer-pub-file")
 	}
+	receives, err := checkedUint("--max-receives", *maxReceives, 1<<32-1)
+	if err != nil {
+		return err
+	}
 	req := &queuev1.ReceiveRequest{
 		QueueId:          queueBytes,
 		VisibilityBlocks: *visibility,
-		MaxReceives:      uint32(*maxReceives),
+		MaxReceives:      uint32(receives),
 	}
-	var err error
 	if req.ProducerKey, err = hexBytes32(f.producerHex, "--producer-hex"); err != nil {
 		return err
 	}

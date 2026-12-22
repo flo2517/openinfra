@@ -345,29 +345,60 @@ func run(args []string) error {
 		return fmt.Errorf("the spec salt must be %d bytes", tenantclient.SaltLen)
 	}
 
+	// Each value is checked against the width the wire carries it in, so an
+	// out-of-range flag is refused here and never truncated into another value.
+	cpu, err := checkedUint("--cpu-millicores", uint64(*cpuMillicores), 1<<32-1)
+	if err != nil {
+		return err
+	}
+	profileV, err := checkedUint("--profile", uint64(*profile), 1<<8-1)
+	if err != nil {
+		return err
+	}
+	reputation, err := checkedUint("--min-reputation-bps", uint64(*minReputation), 1<<16-1)
+	if err != nil {
+		return err
+	}
+	duration, err := checkedUint("--duration-blocks", uint64(*durationBlocks), 1<<32-1)
+	if err != nil {
+		return err
+	}
+	ramV, err := asInt64("--ram-mb", *ramMB)
+	if err != nil {
+		return err
+	}
+	egress, err := checkedInt("--egress-mbps", int64(*egressMbps), 0, 1<<31-1)
+	if err != nil {
+		return err
+	}
+	gpus, err := checkedInt("--gpu-count", int64(*gpuCount), 0, 1<<31-1)
+	if err != nil {
+		return err
+	}
+
 	result, err := tenantclient.Submit(ctx, client, tenantclient.SubmitOptions{
 		Spec: tenantclient.SpecInputs{
 			WorkloadID:   workload,
 			Image:        *image,
 			Function:     function,
 			CPUCores:     float32(*cpuMillicores) / 1000.0,
-			MemoryMB:     int64(*ramMB),
-			EgressMbps:   int32(*egressMbps),
-			GPUCount:     int32(*gpuCount),
+			MemoryMB:     ramV,
+			EgressMbps:   int32(egress),
+			GPUCount:     int32(gpus),
 			Runtime:      agentv1.Runtime_RUNTIME_CONTAINER,
 			Secrets:      secrets,
 			TSIPublicKey: tsiPublicKey,
 		},
 		Salt: salt,
 		Params: tenantclient.ScheduleParams{
-			Profile:          uint8(*profile),
-			CPUMillicores:    uint32(*cpuMillicores),
+			Profile:          uint8(profileV),
+			CPUMillicores:    uint32(cpu),
 			RAMMB:            *ramMB,
 			StorageGB:        *storageGB,
 			Zone:             *zone,
-			MinReputationBps: uint16(*minReputation),
+			MinReputationBps: uint16(reputation),
 			RequiresVM:       *requiresVM,
-			DurationBlocks:   uint32(*durationBlocks),
+			DurationBlocks:   uint32(duration),
 			DeliveryLocators: locators,
 		},
 		WaitTimeout:  time.Duration(*waitSeconds) * time.Second,

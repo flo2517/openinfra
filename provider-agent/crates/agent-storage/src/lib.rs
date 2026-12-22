@@ -14,6 +14,7 @@
 //! The node **promises no retention**. It takes no payment and serves only the
 //! tenant keys its operator lists, and the readers those tenants grant.
 
+pub mod client;
 pub mod grant;
 pub mod lease;
 mod limit;

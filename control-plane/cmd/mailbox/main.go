@@ -62,6 +62,7 @@ func run(args []string) error {
 	chainEndpoint := flags.String("chain", "", "the chain's JSON-RPC endpoint (required): the mailbox validates PutEnvelope against finalized Leases + DeployConfirmations and sweeps deletions through it")
 	listen := flags.String("listen", "127.0.0.1:8081", "the listen address (the safe default is loopback; a public mailbox binds externally at the operator's choice)")
 	maxLeases := flags.Int("max-leases", 1024, "the held-lease bound: Puts beyond it are refused (503), bounding the mailbox's resource use")
+	snapshotOrders := flags.Bool("snapshot-orders", false, "serve the snapshot order route (/snapshot-orders/). Off by default: the route answers 404 and nothing is stored until the snapshot caller exists (ADR-057)")
 	sweepSeconds := flags.Int("sweep-secs", 30, "the deletion sweep's cadence in seconds (0 disables the background sweep; the lazy per-Get deletion still runs)")
 	flags.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: mailbox --chain <json-rpc-endpoint> [--listen addr] [--max-leases n] [--sweep-secs n]")
@@ -84,6 +85,9 @@ func run(args []string) error {
 	}
 	store := mailbox.NewStore(*maxLeases)
 	server := mailbox.NewServer(store, mailbox.NewRPCValidator(rpc), logger)
+	if *snapshotOrders {
+		server.EnableSnapshotOrders(mailbox.DefaultMaxSnapshotLeases)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

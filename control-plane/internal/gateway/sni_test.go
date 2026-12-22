@@ -175,6 +175,8 @@ func TestPlainHostNameRules(t *testing.T) {
 func FuzzReadServerName(f *testing.F) {
 	f.Add(clientHelloFor("app.example.test"))
 	f.Add([]byte{22, 3, 1, 0, 0})
+	f.Add(handBuilt(sniExt(hostNameEntry("a.example.test")), sniExt(hostNameEntry("b.example.test")))) // SN3
+	f.Add(handBuilt(sniExt(hostNameEntry("a.example.test"), hostNameEntry("b.example.test"))))         // SN3
 	f.Fuzz(func(t *testing.T, raw []byte) {
 		client, server := net.Pipe()
 		defer server.Close()
@@ -187,4 +189,66 @@ func FuzzReadServerName(f *testing.F) {
 			t.Fatalf("returned a name that is not plain: %q", name)
 		}
 	})
+}
+
+// handBuilt builds a ClientHello from extension blocks, so a test can give it
+// any extension list (SN3).
+func handBuilt(exts ...[]byte) []byte {
+	var block []byte
+	for _, e := range exts {
+		block = append(block, e...)
+	}
+	body := []byte{3, 3}
+	body = append(body, make([]byte, 32)...) // random
+	body = append(body, 0)                   // no session id
+	body = append(body, 0, 2, 0x13, 0x01)    // one cipher suite
+	body = append(body, 1, 0)                // null compression
+	body = append(body, byte(len(block)>>8), byte(len(block)))
+	body = append(body, block...)
+	hs := []byte{1, byte(len(body) >> 16), byte(len(body) >> 8), byte(len(body))}
+	hs = append(hs, body...)
+	rec := []byte{recordTypeHandshake, 3, 1, byte(len(hs) >> 8), byte(len(hs))}
+	return append(rec, hs...)
+}
+
+// sniExt is one server_name extension holding the given name entries.
+func sniExt(entries ...[]byte) []byte {
+	var list []byte
+	for _, e := range entries {
+		list = append(list, e...)
+	}
+	data := []byte{byte(len(list) >> 8), byte(len(list))}
+	data = append(data, list...)
+	ext := []byte{0, extServerName, byte(len(data) >> 8), byte(len(data))}
+	return append(ext, data...)
+}
+
+// hostNameEntry is one host_name entry of a server_name list.
+func hostNameEntry(name string) []byte {
+	e := []byte{nameTypeHostName, byte(len(name) >> 8), byte(len(name))}
+	return append(e, name...)
+}
+
+func TestAHandBuiltHelloNamesTheHost(t *testing.T) {
+	raw := handBuilt(sniExt(hostNameEntry("a.example.test")))
+	name, _, err := readFrom(t, raw)
+	if err != nil || name != "a.example.test" {
+		t.Fatalf("name = %q, %v; want a.example.test", name, err)
+	}
+}
+
+// SN3: a second server_name extension is refused, whatever it says.
+func TestTwoServerNameExtensionsAreRefused(t *testing.T) {
+	raw := handBuilt(sniExt(hostNameEntry("a.example.test")), sniExt(hostNameEntry("b.example.test")))
+	if _, _, err := readFrom(t, raw); err != ErrHelloMalformed {
+		t.Fatalf("err = %v; want ErrHelloMalformed", err)
+	}
+}
+
+// SN3: a second host name in one list is refused.
+func TestTwoHostNamesAreRefused(t *testing.T) {
+	raw := handBuilt(sniExt(hostNameEntry("a.example.test"), hostNameEntry("b.example.test")))
+	if _, _, err := readFrom(t, raw); err != ErrHelloMalformed {
+		t.Fatalf("err = %v; want ErrHelloMalformed", err)
+	}
 }

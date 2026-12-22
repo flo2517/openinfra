@@ -1,0 +1,67 @@
+name: Runtime reference build
+
+# Builds the runtime wasm the one way its hash can be reproduced
+# (deployments/runtime-reference/Dockerfile) and publishes the hashes a runtime
+# upgrade is checked against.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - blockchain/**
+      - deployments/runtime-reference/**
+      - .github/workflows/runtime-reference.yml
+  pull_request:
+    paths:
+      - deployments/runtime-reference/**
+      - .github/workflows/runtime-reference.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runtime-reference-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Reference runtime wasm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Check that the toolchain image matches the node's
+        run: |
+          set -euo pipefail
+          node="$(grep -m1 '^FROM rust' blockchain/Dockerfile | awk '{print $2}')"
+          reference="$(grep -m1 '^FROM rust' deployments/runtime-reference/Dockerfile | awk '{print $2}')"
+          if [ "$node" != "$reference" ]; then
+            echo "::error::the node image builds with $node, the reference build with $reference"
+            exit 1
+          fi
+
+      - name: Build the reference wasm
+        run: make runtime-reference
+
+      - name: Publish the hashes
+        run: |
+          set -euo pipefail
+          {
+            echo "### Runtime reference hashes, commit ${GITHUB_SHA}"
+            echo '```'
+            cat out/runtime-reference/openinfra_runtime.hashes
+            echo '```'
+            echo "Reproduce with \`make runtime-reference\` on the same commit."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the reference wasm
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: runtime-reference-${{ github.sha }}
+          path: out/runtime-reference/
+          if-no-files-found: error
