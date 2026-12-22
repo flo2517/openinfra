@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/openinfra/network/internal/tenantsecrets"
@@ -184,5 +185,61 @@ func TestEraseDestroysALeftoverTempWrapper(t *testing.T) {
 	}
 	if _, err := v.Load(id); !errors.Is(err, ErrKeyErased) {
 		t.Fatalf("Load after Erase = %v, want ErrKeyErased", err)
+	}
+}
+
+// A secret wrapper (the secrets' label) is not a snapshot wrapper: the vault
+// refuses it even under the right snapshot ID.
+func TestSecretWrapperIsNotAcceptedAsASnapshotKey(t *testing.T) {
+	v, root := newVault(t)
+	id, dek := [32]byte{11}, [32]byte{12}
+	secret, err := root.WrapDEK(id, 0, tenantsecrets.DEK(dek))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(v.path(id), secret, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Load(id); err == nil {
+		t.Fatal("a secret wrapper opened as a snapshot key")
+	}
+}
+
+// Save refuses an ID that already has a wrapper and leaves the first one intact.
+func TestSaveRefusesAnExistingSnapshotID(t *testing.T) {
+	v, _ := newVault(t)
+	id, first, second := [32]byte{13}, [32]byte{1}, [32]byte{2}
+	if err := v.Save(id, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Save(id, second); !errors.Is(err, ErrKeyExists) {
+		t.Fatalf("second Save = %v, want ErrKeyExists", err)
+	}
+	got, err := v.Load(id)
+	if err != nil || got != first {
+		t.Fatalf("after refused Save: Load = %v, %v; want the first DEK", got, err)
+	}
+	if _, err := os.Stat(v.path(id) + ".tmp"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a temp wrapper was left behind (%v)", err)
+	}
+}
+
+// Leftover temp wrappers from an interrupted Save are destroyed when the vault
+// opens, not kept.
+func TestOpenKeyVaultClearsStaleTempWrappers(t *testing.T) {
+	dir := t.TempDir()
+	root, err := tenantsecrets.GenerateRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(dir, "00ff.dek.tmp")
+	if err := os.WriteFile(stale, []byte("wrapper"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenKeyVault(dir, root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stale); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("stale temp wrapper still present (%v)", err)
 	}
 }
