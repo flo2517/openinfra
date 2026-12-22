@@ -1,14 +1,14 @@
 // Package gateway is the first slice of the public ingress gateway (ADR-069,
-// issue #54). It is a loopback-only pass-through TCP proxy: it chooses one
-// routable replica with replicaroute and copies bytes to that replica's
-// endpoint. It never terminates TLS and never reads the stream.
+// issue #54). It is a pass-through TCP proxy: it chooses one routable replica
+// with replicaroute and copies bytes to that replica's endpoint. It never
+// terminates TLS and never reads the stream. Confidentiality past the gateway
+// holds only if the client uses TLS end to end with the tenant's workload.
 //
-// Scope and gates. This slice is off by default (Config.Enabled), listens on
-// loopback only, and takes its replica endpoints and group from the caller. It
-// does not read the chain, does not accept public traffic, and opens no port on
-// a public interface. ADR-069 is Proposed, so the registry shape, the
-// revocation bound, the rate limits and the metadata question are not decided
-// here. Acceptance and the gates in ADR-056 §4 still apply before any use.
+// Scope and gates. The gateway is off by default (Config.Enabled) and refuses a
+// non-loopback listen address, so nothing here opens a public port. Endpoints
+// are literal addresses checked against a target policy (endpoints.go). The
+// gateway still does not read the chain (see replicas.go for the interface),
+// and public listening waits for the rest of ADR-069's gates.
 package gateway
 
 import (
@@ -47,8 +47,14 @@ type Config struct {
 	// Group is the replica group this route serves, as lease ids.
 	Group []uint64
 	// Endpoints maps each lease in Group to the address of its Agent endpoint.
-	// The gateway forwards only to these addresses (ADR-069 §4).
+	// Literal IPs only; see endpoints.go for what is refused.
 	Endpoints map[uint64]string
+	// AllowLoopbackEndpoints is the named development switch that lets an
+	// endpoint be a loopback address. Tests use it; nothing else should.
+	AllowLoopbackEndpoints bool
+	// AllowedObservers names the observers whose health reports are accepted
+	// (GW4). Empty means none: the route stays unroutable until a set is given.
+	AllowedObservers []string
 	// Quorum, Now configure the health table (see replicaroute.Config).
 	Quorum int
 	Now    func() time.Time
@@ -57,25 +63,37 @@ type Config struct {
 	// IdleTimeout closes a proxied connection after this long with no bytes in
 	// either direction. Zero means one minute.
 	IdleTimeout time.Duration
-	// MaxConns bounds open connections in total, MaxConnsPerSource per client
-	// IP. With one route per gateway, the route bound equals MaxConns. Zero
-	// means 256 and 16.
-	MaxConns          int
+	// MaxLifetime closes any proxied connection after this long, whatever its
+	// traffic (GW2). Zero means fifteen minutes.
+	MaxLifetime time.Duration
+	// MaxConns bounds open connections in total. MaxConnsPerRoute bounds them
+	// for this route; with one route per gateway the two are the same. Zero
+	// means 256 for both.
+	MaxConns         int
+	MaxConnsPerRoute int
+	// MaxConnsPerSource bounds open connections per client source. IPv6 sources
+	// are keyed by /64 (GW2). Zero means 16.
 	MaxConnsPerSource int
+	// MaxNewPerSecond bounds new connections accepted per second. Zero means 50.
+	MaxNewPerSecond int
 }
 
 // Gateway serves one route on a loopback listener.
 type Gateway struct {
-	cfg   Config
-	table *replicaroute.Table
+	cfg      Config
+	table    *replicaroute.Table
+	group    map[uint64]bool
+	observer map[string]bool
 
-	mu       sync.Mutex // guards the fields below: Record and Route run from different goroutines
+	mu       sync.Mutex // guards the fields below
 	listener net.Listener
 	refused  uint64 // connections closed because no replica was routable
 	limited  uint64 // connections closed by a connection bound
 	next     uint64 // round-robin cursor over routable replicas
 	open     int
 	perSrc   map[string]int
+	winStart time.Time // start of the current one-second window
+	winCount int
 }
 
 // New validates the configuration. It does not listen.
@@ -91,11 +109,20 @@ func New(cfg Config) (*Gateway, error) {
 	if cfg.IdleTimeout < minIdleTimeout {
 		return nil, fmt.Errorf("idle timeout %v is below the minimum %v", cfg.IdleTimeout, minIdleTimeout)
 	}
+	if cfg.MaxLifetime == 0 {
+		cfg.MaxLifetime = 15 * time.Minute
+	}
 	if cfg.MaxConns == 0 {
 		cfg.MaxConns = 256
 	}
+	if cfg.MaxConnsPerRoute == 0 {
+		cfg.MaxConnsPerRoute = 256
+	}
 	if cfg.MaxConnsPerSource == 0 {
 		cfg.MaxConnsPerSource = 16
+	}
+	if cfg.MaxNewPerSecond == 0 {
+		cfg.MaxNewPerSecond = 50
 	}
 	host, _, err := net.SplitHostPort(cfg.ListenAddr)
 	if err != nil {
@@ -108,23 +135,40 @@ func New(cfg Config) (*Gateway, error) {
 	if len(cfg.Group) == 0 {
 		return nil, errors.New("a route needs at least one replica")
 	}
+	own := ownAddresses()
+	group := make(map[uint64]bool, len(cfg.Group))
 	for _, lease := range cfg.Group {
-		if _, ok := cfg.Endpoints[lease]; !ok {
+		ep, ok := cfg.Endpoints[lease]
+		if !ok {
 			return nil, fmt.Errorf("replica lease %d has no endpoint", lease)
 		}
+		if err := validateEndpoint(ep, cfg.AllowLoopbackEndpoints, own); err != nil {
+			return nil, fmt.Errorf("replica lease %d: %w", lease, err)
+		}
+		group[lease] = true
+	}
+	observers := make(map[string]bool, len(cfg.AllowedObservers))
+	for _, o := range cfg.AllowedObservers {
+		observers[o] = true
 	}
 	table, err := replicaroute.New(replicaroute.Config{Quorum: cfg.Quorum, Now: cfg.Now})
 	if err != nil {
 		return nil, err
 	}
-	return &Gateway{cfg: cfg, table: table, perSrc: make(map[string]int)}, nil
+	return &Gateway{cfg: cfg, table: table, group: group, observer: observers, perSrc: make(map[string]int)}, nil
 }
 
-// Record passes a signed observation to the health table. The caller verifies
-// observer signatures first (see replicaroute).
+// Record passes a signed observation to the health table. It refuses leases
+// outside the group and observers outside the allowed set, and it drops expired
+// entries so the table stays bounded (GW4). The caller verifies observer
+// signatures first (see replicaroute).
 func (g *Gateway) Record(obs replicaroute.Observation) bool {
+	if !g.group[obs.Lease] || !g.observer[obs.Observer] {
+		return false
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.table.Prune()
 	return g.table.Record(obs)
 }
 
@@ -154,7 +198,8 @@ func (g *Gateway) Addr() net.Addr {
 }
 
 // Serve listens and proxies until ctx is cancelled. It returns nil on
-// cancellation.
+// cancellation. Accept errors are retried with a back-off, so a flood that
+// exhausts file descriptors does not take the gateway down (GW3).
 func (g *Gateway) Serve(ctx context.Context) error {
 	if !g.cfg.Enabled {
 		return ErrDisabled
@@ -163,6 +208,12 @@ func (g *Gateway) Serve(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	return g.serveOn(ctx, ln)
+}
+
+// serveOn runs the accept loop on an existing listener. It is split out so the
+// back-off can be tested with a listener that fails on purpose (GW3).
+func (g *Gateway) serveOn(ctx context.Context, ln net.Listener) error {
 	g.mu.Lock()
 	g.listener = ln
 	g.mu.Unlock()
@@ -171,24 +222,56 @@ func (g *Gateway) Serve(ctx context.Context) error {
 		<-ctx.Done()
 		_ = ln.Close()
 	}()
+	backoff := 5 * time.Millisecond
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
-			return err
+			log.Printf("gateway: accept failed, retrying in %v: %v", backoff, err)
+			time.Sleep(backoff)
+			if backoff *= 2; backoff > time.Second {
+				backoff = time.Second
+			}
+			continue
 		}
+		backoff = 5 * time.Millisecond
 		go g.handle(conn)
 	}
 }
 
-// admit reserves a connection slot for a client address. It refuses when the
-// total or the per-source bound is reached.
+// sourceKey keys a client by address; IPv6 by its /64, so one customer cannot
+// take every slot with addresses from one prefix (GW2).
+func sourceKey(addr string) string {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return host
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		return ip4.String()
+	}
+	return ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
+}
+
+// admit reserves a connection slot for a client source. It refuses when a
+// bound is reached: the total, the route, the source, or the new-connection
+// rate.
 func (g *Gateway) admit(src string) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.open >= g.cfg.MaxConns || g.perSrc[src] >= g.cfg.MaxConnsPerSource {
+	now := time.Now()
+	if now.Sub(g.winStart) >= time.Second {
+		g.winStart = now
+		g.winCount = 0
+	}
+	g.winCount++
+	if g.open >= g.cfg.MaxConns || g.open >= g.cfg.MaxConnsPerRoute ||
+		g.perSrc[src] >= g.cfg.MaxConnsPerSource || g.winCount > g.cfg.MaxNewPerSecond {
 		g.limited++
 		return false
 	}
@@ -209,17 +292,14 @@ func (g *Gateway) release(src string) {
 
 // handle proxies one client connection to a routable replica, or closes it.
 // Each direction is copied independently, so a client that half-closes still
-// receives the response. The idle timeout counts activity in either direction.
+// receives the response. The idle timeout counts activity in either direction,
+// and the lifetime bound ends any connection whatever its traffic.
 func (g *Gateway) handle(client net.Conn) {
 	defer client.Close()
 
-	src, _, err := net.SplitHostPort(client.RemoteAddr().String())
-	if err != nil {
-		src = client.RemoteAddr().String()
-	}
+	src := sourceKey(client.RemoteAddr().String())
 	if !g.admit(src) {
-		log.Printf("gateway: connection closed, connection bound reached")
-		return
+		return // counted in limited; no per-connection log, so a flood cannot flood the log
 	}
 	defer g.release(src)
 
@@ -231,7 +311,8 @@ func (g *Gateway) handle(client net.Conn) {
 		log.Printf("gateway: connection closed, no routable replica: %v", err)
 		return
 	}
-	backend, err := net.DialTimeout("tcp", target, g.cfg.DialTimeout)
+	dialer := net.Dialer{Timeout: g.cfg.DialTimeout, Control: dialControl(g.cfg.AllowLoopbackEndpoints)}
+	backend, err := dialer.Dial("tcp", target)
 	if err != nil {
 		log.Printf("gateway: dial replica endpoint failed: %v", err)
 		return
@@ -243,7 +324,7 @@ func (g *Gateway) handle(client net.Conn) {
 	touch := func() { lastActive.Store(time.Now().UnixNano()) }
 
 	stop := make(chan struct{})
-	go g.watchIdle(&lastActive, stop, client, backend)
+	go g.watch(&lastActive, stop, client, backend)
 
 	done := make(chan struct{}, 2)
 	go func() { g.pump(backend, client, touch); closeWrite(backend); done <- struct{}{} }()
@@ -253,12 +334,14 @@ func (g *Gateway) handle(client net.Conn) {
 	close(stop)
 }
 
-// pump copies src to dst until src ends or fails, reporting each transfer.
+// pump copies src to dst until src ends or fails. Writes are bounded by the
+// idle timeout, so a peer that never reads cannot hold the pump forever.
 func (g *Gateway) pump(dst, src net.Conn, touch func()) {
 	buf := make([]byte, 32*1024)
 	for {
 		n, err := src.Read(buf)
 		if n > 0 {
+			_ = dst.SetWriteDeadline(time.Now().Add(g.cfg.IdleTimeout))
 			if _, werr := dst.Write(buf[:n]); werr != nil {
 				return
 			}
@@ -270,9 +353,10 @@ func (g *Gateway) pump(dst, src net.Conn, touch func()) {
 	}
 }
 
-// watchIdle closes both ends when neither direction has moved bytes for the
-// idle timeout. It checks a few times per timeout period.
-func (g *Gateway) watchIdle(lastActive *atomic.Int64, stop <-chan struct{}, client, backend net.Conn) {
+// watch closes both ends when neither direction has moved bytes for the idle
+// timeout, or when the connection outlives MaxLifetime.
+func (g *Gateway) watch(lastActive *atomic.Int64, stop <-chan struct{}, client, backend net.Conn) {
+	started := time.Now()
 	tick := time.NewTicker(g.cfg.IdleTimeout / 4)
 	defer tick.Stop()
 	for {
@@ -280,7 +364,8 @@ func (g *Gateway) watchIdle(lastActive *atomic.Int64, stop <-chan struct{}, clie
 		case <-stop:
 			return
 		case <-tick.C:
-			if time.Since(time.Unix(0, lastActive.Load())) > g.cfg.IdleTimeout {
+			idle := time.Since(time.Unix(0, lastActive.Load())) > g.cfg.IdleTimeout
+			if idle || time.Since(started) > g.cfg.MaxLifetime {
 				_ = client.Close()
 				_ = backend.Close()
 				return
@@ -298,8 +383,7 @@ func closeWrite(c net.Conn) {
 
 // pick returns the endpoint of the next routable replica. New connections are
 // spread round-robin over the routable replicas, in ascending lease order, so
-// the choice is deterministic for the same inputs and call order. A connection
-// stays on the replica it was given until it ends.
+// the choice is deterministic for the same inputs and call order.
 func (g *Gateway) pick() (string, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()

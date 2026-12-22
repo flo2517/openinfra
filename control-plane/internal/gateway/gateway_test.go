@@ -107,7 +107,8 @@ func startGateway(t *testing.T, cfg Config) (*Gateway, context.CancelFunc) {
 func TestDisabledByDefaultRefusesToServe(t *testing.T) {
 	g, err := New(Config{
 		ListenAddr: "127.0.0.1:0", Group: []uint64{1},
-		Endpoints: map[uint64]string{1: "127.0.0.1:1"}, Quorum: 1, Now: time.Now,
+		Endpoints: map[uint64]string{1: "127.0.0.1:1"}, AllowLoopbackEndpoints: true,
+		Quorum: 1, Now: time.Now,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -145,7 +146,7 @@ func TestTrafficMovesWhenReplicaDiesAndStopsAfterHealthDeadline(t *testing.T) {
 	g, _ := startGateway(t, Config{
 		Enabled: true, ListenAddr: "127.0.0.1:0", Group: []uint64{1, 2},
 		Endpoints: map[uint64]string{1: a.ln.Addr().String(), 2: b.ln.Addr().String()},
-		Quorum:    1, Now: clk.Now,
+		Quorum:    1, Now: clk.Now, AllowLoopbackEndpoints: true, AllowedObservers: []string{"obs-1"},
 	})
 	observe(g, 1, true, 1, clk)
 	observe(g, 2, true, 1, clk)
@@ -187,7 +188,7 @@ func TestUnhealthyReplicaIsNeverDialed(t *testing.T) {
 	g, _ := startGateway(t, Config{
 		Enabled: true, ListenAddr: "127.0.0.1:0", Group: []uint64{1, 2},
 		Endpoints: map[uint64]string{1: a.ln.Addr().String(), 2: b.ln.Addr().String()},
-		Quorum:    1, Now: clk.Now,
+		Quorum:    1, Now: clk.Now, AllowLoopbackEndpoints: true, AllowedObservers: []string{"obs-1"},
 	})
 	observe(g, 1, false, 1, clk)
 	observe(g, 2, true, 1, clk)
@@ -211,7 +212,7 @@ func TestNewConnectionsSpreadRoundRobinAcrossRoutableReplicas(t *testing.T) {
 	g, _ := startGateway(t, Config{
 		Enabled: true, ListenAddr: "127.0.0.1:0", Group: []uint64{1, 2, 3},
 		Endpoints: map[uint64]string{1: a.ln.Addr().String(), 2: b.ln.Addr().String(), 3: c.ln.Addr().String()},
-		Quorum:    1, Now: clk.Now,
+		Quorum:    1, Now: clk.Now, AllowLoopbackEndpoints: true, AllowedObservers: []string{"obs-1"},
 	})
 	for _, l := range []uint64{1, 2, 3} {
 		observe(g, l, true, 1, clk)
@@ -236,7 +237,7 @@ func TestConnectionBoundRefusesExtraClients(t *testing.T) {
 	g, _ := startGateway(t, Config{
 		Enabled: true, ListenAddr: "127.0.0.1:0", Group: []uint64{1},
 		Endpoints: map[uint64]string{1: a.ln.Addr().String()},
-		Quorum:    1, Now: clk.Now, MaxConnsPerSource: 2,
+		Quorum:    1, Now: clk.Now, AllowLoopbackEndpoints: true, AllowedObservers: []string{"obs-1"}, MaxConnsPerSource: 2,
 	})
 	observe(g, 1, true, 1, clk)
 	// Two held connections from 127.0.0.1 fill the per-source bound.
@@ -267,7 +268,7 @@ func TestIdleConnectionIsClosed(t *testing.T) {
 	g, _ := startGateway(t, Config{
 		Enabled: true, ListenAddr: "127.0.0.1:0", Group: []uint64{1},
 		Endpoints: map[uint64]string{1: a.ln.Addr().String()},
-		Quorum:    1, Now: clk.Now, IdleTimeout: 150 * time.Millisecond,
+		Quorum:    1, Now: clk.Now, AllowLoopbackEndpoints: true, AllowedObservers: []string{"obs-1"}, IdleTimeout: 150 * time.Millisecond,
 	})
 	observe(g, 1, true, 1, clk)
 	c, err := net.Dial("tcp", g.Addr().String())
@@ -291,7 +292,7 @@ func TestHalfClosingClientStillReceivesTheResponse(t *testing.T) {
 	g, _ := startGateway(t, Config{
 		Enabled: true, ListenAddr: "127.0.0.1:0", Group: []uint64{1},
 		Endpoints: map[uint64]string{1: a.ln.Addr().String()},
-		Quorum:    1, Now: clk.Now,
+		Quorum:    1, Now: clk.Now, AllowLoopbackEndpoints: true, AllowedObservers: []string{"obs-1"},
 	})
 	observe(g, 1, true, 1, clk)
 	c, err := net.Dial("tcp", g.Addr().String())
@@ -337,7 +338,7 @@ func TestOneWayUploadIsNotCutByTheIdleTimeout(t *testing.T) {
 	g, _ := startGateway(t, Config{
 		Enabled: true, ListenAddr: "127.0.0.1:0", Group: []uint64{1},
 		Endpoints: map[uint64]string{1: ln.Addr().String()},
-		Quorum:    1, Now: clk.Now, IdleTimeout: 150 * time.Millisecond,
+		Quorum:    1, Now: clk.Now, AllowLoopbackEndpoints: true, AllowedObservers: []string{"obs-1"}, IdleTimeout: 150 * time.Millisecond,
 	})
 	observe(g, 1, true, 1, clk)
 	c, err := net.Dial("tcp", g.Addr().String())
@@ -358,20 +359,5 @@ func TestOneWayUploadIsNotCutByTheIdleTimeout(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("backend never finished receiving")
-	}
-}
-
-func TestRefusesAnIdleTimeoutThatWouldBreakTheWatcher(t *testing.T) {
-	base := Config{
-		Enabled: true, ListenAddr: "127.0.0.1:0", Group: []uint64{1},
-		Endpoints: map[uint64]string{1: "127.0.0.1:9"},
-		Quorum:    1, Now: time.Now,
-	}
-	for _, d := range []time.Duration{-time.Second, -1, 1, 4, time.Millisecond} {
-		cfg := base
-		cfg.IdleTimeout = d
-		if _, err := New(cfg); err == nil {
-			t.Fatalf("idle timeout %v must be refused", d)
-		}
 	}
 }

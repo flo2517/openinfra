@@ -16,6 +16,11 @@
 #          dialed after the health deadline.
 #   row 5  a connection bound refuses extra clients from one source, and an
 #          idle connection is closed.
+#   row 6  the hardening rules (ADR-069 GW1 to GW4): endpoints are literal and
+#          public, IPv6 sources share a /64 bound, the new-connection and route
+#          bounds hold, the lifetime bound ends a talking connection, only
+#          group leases and allowed observers are recorded, and a half-closed
+#          client still gets its response.
 #
 # Not covered, by design: Docker replicas and real Agents (the E2E stack, run
 # on the owner's machine), the chain reader against a live node, and the
@@ -45,5 +50,6 @@ run_row 2 'TestNewConnectionsSpreadRoundRobinAcrossRoutableReplicas'
 run_row 3 'TestTrafficMovesWhenReplicaDiesAndStopsAfterHealthDeadline'
 run_row 4 'TestUnhealthyReplicaIsNeverDialed'
 run_row 5 'TestConnectionBoundRefusesExtraClients|TestIdleConnectionIsClosed'
+run_row 6 'TestEndpointPolicy|TestRefusesEndpointPolicy|TestNewRefusesAnEndpoint|TestIPv6Sources|TestNewConnectionRate|TestRouteBound|TestLifetimeBound|TestRecordRefuses|TestNoAllowedObservers|TestRefusesAnIdle|TestHalfClosing|TestOneWayUpload'
 
-log "suite 87: all five rows passed"
+log "suite 87: all six rows passed"
