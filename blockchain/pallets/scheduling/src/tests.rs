@@ -10,7 +10,7 @@
 //! own mock-runtime tests use for provider-registry.
 
 use crate::{self as pallet_scheduling, *};
-use frame_support::traits::fungible::{Inspect as _, InspectHold as _};
+use frame_support::traits::fungible::InspectHold as _;
 use frame_support::{assert_noop, assert_ok, derive_impl, traits::ConstU32, BoundedVec};
 use sp_runtime::{BuildStorage, DispatchError};
 
