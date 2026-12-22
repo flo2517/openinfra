@@ -80,6 +80,9 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "secrets" {
 		return runSecrets(args[1:], os.Stdin, os.Stdout, os.Stderr)
 	}
+	if len(args) > 0 && args[0] == "images" {
+		return runImages(args[1:], os.Stdout, os.Stderr)
+	}
 	if len(args) > 0 && args[0] == "object" {
 		return runObject(args[1:], os.Stdout, os.Stderr)
 	}
