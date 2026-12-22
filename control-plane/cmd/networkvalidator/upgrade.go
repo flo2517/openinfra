@@ -7,7 +7,8 @@ package main
 // (internal/blockchainbridge/recovery.go).
 //
 // An approval and an execution take the runtime file the validator built, and
-// are refused unless the proposal authorizes exactly that code.
+// are refused unless the proposal authorizes exactly that code at the block the
+// call is signed from. A second proposal of a code is refused unless --again.
 
 import (
 	"context"
@@ -21,22 +22,27 @@ import (
 	"github.com/openinfra/network/internal/blockchainbridge"
 )
 
-const upgradeUsage = "usage: networkvalidator propose-upgrade <wasm> | approve-upgrade <proposal-id> <wasm> | reject-proposal <proposal-id> | execute-upgrade <proposal-id> <wasm> | apply-upgrade <wasm>, each with an optional --finality-stalled"
+const upgradeUsage = "usage: networkvalidator propose-upgrade <wasm> [--again] | approve-upgrade <proposal-id> <wasm> | reject-proposal <proposal-id> | execute-upgrade <proposal-id> <wasm> | apply-upgrade <wasm>, each with an optional --finality-stalled"
 
 type upgradeCommand struct {
 	name            string
 	proposal        uint32
 	codeFile        string
 	finalityStalled bool
+	again           bool
 }
 
 func parseUpgradeCommand(args []string) (upgradeCommand, error) {
 	command := upgradeCommand{name: args[0]}
 	rest := slices.DeleteFunc(slices.Clone(args[1:]), func(arg string) bool {
-		if arg != "--finality-stalled" {
+		switch {
+		case arg == "--finality-stalled":
+			command.finalityStalled = true
+		case arg == "--again" && command.name == "propose-upgrade":
+			command.again = true
+		default:
 			return false
 		}
-		command.finalityStalled = true
 		return true
 	})
 	takesID := command.name == "approve-upgrade" || command.name == "reject-proposal" || command.name == "execute-upgrade"
@@ -64,7 +70,7 @@ func parseUpgradeCommand(args []string) (upgradeCommand, error) {
 	return command, nil
 }
 
-func runUpgradeCommand(ctx context.Context, chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Registrar, command upgradeCommand) error {
+func runUpgradeCommand(ctx context.Context, registrar *blockchainbridge.Registrar, command upgradeCommand) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	var code []byte
@@ -76,30 +82,18 @@ func runUpgradeCommand(ctx context.Context, chain *blockchainbridge.RPCClient, r
 		fmt.Printf("code hash: 0x%x\n", blockchainbridge.UpgradeCodeHash(code))
 	}
 	stalled := command.finalityStalled
-	if command.name == "approve-upgrade" || command.name == "execute-upgrade" {
-		proposal, found, err := blockchainbridge.ReadProposalNow(ctx, chain, command.proposal, stalled)
-		if err != nil {
-			return explainUpgradeError(command, err)
-		}
-		if !found {
-			return fmt.Errorf("there is no live proposal %d", command.proposal)
-		}
-		if !blockchainbridge.ProposesUpgrade(proposal, code) {
-			return fmt.Errorf("proposal %d does not authorize the code in %s: nothing was signed", command.proposal, command.codeFile)
-		}
-	}
 
 	var included blockchainbridge.Included
 	var err error
 	switch command.name {
 	case "propose-upgrade":
 		var id uint32
-		if id, included, err = registrar.ProposeUpgrade(ctx, blockchainbridge.UpgradeCodeHash(code), stalled); err == nil {
+		if id, included, err = registrar.ProposeUpgrade(ctx, blockchainbridge.UpgradeCodeHash(code), stalled, command.again); err == nil {
 			fmt.Printf("proposal %d opened\n", id)
 		}
 	case "approve-upgrade", "reject-proposal":
 		var proposal blockchainbridge.GovernanceProposal
-		if proposal, included, err = registrar.VoteProposal(ctx, command.proposal, command.name == "approve-upgrade", stalled); err == nil {
+		if proposal, included, err = registrar.VoteProposal(ctx, command.proposal, command.name == "approve-upgrade", code, stalled); err == nil {
 			approve, reject := blockchainbridge.GovernanceVoteCounts(proposal)
 			state := "still voting"
 			if proposal.Approved {
@@ -108,9 +102,8 @@ func runUpgradeCommand(ctx context.Context, chain *blockchainbridge.RPCClient, r
 			fmt.Printf("proposal %d: %d approve, %d reject, %s\n", command.proposal, approve, reject, state)
 		}
 	case "execute-upgrade":
-		var authorized [32]byte
-		if authorized, included, err = registrar.ExecuteUpgradeProposal(ctx, command.proposal, stalled); err == nil {
-			fmt.Printf("the chain now authorizes code 0x%x\n", authorized)
+		if included, err = registrar.ExecuteUpgradeProposal(ctx, command.proposal, code, stalled); err == nil {
+			fmt.Println("the chain now authorizes this code")
 		}
 	case "apply-upgrade":
 		if included, err = registrar.ApplyUpgrade(ctx, code, stalled); err == nil {
@@ -129,6 +122,9 @@ func runUpgradeCommand(ctx context.Context, chain *blockchainbridge.RPCClient, r
 }
 
 func explainUpgradeError(command upgradeCommand, err error) error {
+	if errors.Is(err, blockchainbridge.ErrAlreadyProposed) {
+		return fmt.Errorf("%s: %w -- approve it with approve-upgrade, or add --again if it can no longer pass", command.name, err)
+	}
 	if errors.Is(err, blockchainbridge.ErrFinalityStalled) {
 		return fmt.Errorf("%s: %w -- run again with --finality-stalled", command.name, err)
 	}

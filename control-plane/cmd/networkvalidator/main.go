@@ -136,7 +136,7 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		return runUpgradeCommand(ctx, chain, registrar, command)
+		return runUpgradeCommand(ctx, registrar, command)
 	default:
 		return usageError()
 	}
