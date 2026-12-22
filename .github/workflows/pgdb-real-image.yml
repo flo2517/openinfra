@@ -7,11 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       image:
-        description: "PostgreSQL 18 image by digest: postgres@sha256:<64 hex>; empty resolves postgres:18-trixie and prints it"
+        description: "PostgreSQL 18 image by digest: postgres@sha256:<64 hex>"
         required: false
-  # Temporary: runs on the branch until the workflow is on main; remove before the PR.
-  push:
-    branches: [claude/db-lease-end-executor]
+        default: "postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579"
 
 permissions:
   contents: read
