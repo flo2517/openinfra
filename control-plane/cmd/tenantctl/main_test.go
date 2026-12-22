@@ -191,7 +191,7 @@ func TestRunTSISeedFlagAcceptsA0600CompositeSeed(t *testing.T) {
 // command written and left unreachable is reported here, not in an E2E suite.
 func TestRunReachesEveryDocumentedSubcommand(t *testing.T) {
 	for _, name := range []string{
-		"account", "login-sign", "secrets", "object", "put-envelope", "status",
+		"account", "login-sign", "secrets", "object", "s3", "put-envelope", "status",
 		"stop", "keystore", "queue", "snapshot", "submit",
 	} {
 		err := run([]string{name})

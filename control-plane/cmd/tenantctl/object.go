@@ -11,6 +11,8 @@ package main
 //	tenantctl object rm     --name N
 //	tenantctl object audit  --name N
 //	tenantctl object repair --name N --nodes ...
+//	tenantctl object prune                          ask again for unconfirmed deletions
+//	tenantctl object seal                           authenticate an index written by an earlier version
 //
 // All but `key` take --index; all that reach a node take --key and --chain; put
 // and get take --root (`tenantctl secrets init`).
@@ -42,7 +44,9 @@ const objectUsage = `usage: tenantctl object key    --key <file>
    or: tenantctl object ls     --index <file>
    or: tenantctl object rm     --index <file> --key <file> --chain <json-rpc> --name <name>
    or: tenantctl object audit  --index <file> --key <file> --chain <json-rpc> --name <name>
-   or: tenantctl object repair --index <file> --key <file> --chain <json-rpc> --nodes ... --name <name>`
+   or: tenantctl object repair --index <file> --key <file> --chain <json-rpc> --nodes ... --name <name>
+   or: tenantctl object prune  --index <file> --key <file> --chain <json-rpc>
+   or: tenantctl object seal   --index <file> --root <file>`
 
 type objectFlags struct {
 	index, root, key, chain, nodes, name, file, out string
@@ -56,6 +60,8 @@ var objectRequired = map[string][]string{
 	"get":    {"index", "root", "key", "chain", "name", "out"},
 	"ls":     {"index"},
 	"rm":     {"index", "key", "chain", "name"},
+	"prune":  {"index", "key", "chain"},
+	"seal":   {"index", "root"},
 	"audit":  {"index", "key", "chain", "name"},
 	"repair": {"index", "key", "chain", "nodes", "name"},
 }
@@ -77,7 +83,7 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 	flags.SetOutput(stderr)
 	flags.StringVar(&f.index, "index", "", "the local object index; losing it loses the objects")
 	flags.StringVar(&f.root, "root", "", "the tenant secrets root seed file (`tenantctl secrets init`)")
-	flags.StringVar(&f.key, "key", "", "the storage client key: a keystore or seed file (`tenantctl keystore new`)")
+	flags.StringVar(&f.key, "key", "", "the storage client key: a keystore or seed file of its own, not the wallet (`tenantctl keystore new`)")
 	flags.StringVar(&f.chain, "chain", "", "the chain's JSON-RPC endpoint (loopback, or remote with --trust-rpc)")
 	flags.BoolVar(&f.trustRPC, "trust-rpc", false, "accept a non-loopback --chain endpoint (ADR-062 §4 Stage A; prints a warning on every run)")
 	flags.StringVar(&f.nodes, "nodes", "", "storage nodes, comma-separated <account>@<host>:<port>")
@@ -113,7 +119,7 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 	}
 
 	config := tenantobjects.Config{IndexPath: f.index}
-	if command != "ls" {
+	if command != "ls" && command != "seal" {
 		endpoints, err := tenantclient.ParseEndpoints(f.chain)
 		if err != nil {
 			return fmt.Errorf("--chain: %w", err)
@@ -193,13 +199,26 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 		for _, object := range objects {
 			fmt.Fprintf(stdout, "%d\t%d holders\t%q\n", object.Size, len(object.Holders), object.Name)
 		}
+	case "seal":
+		sealed, err := store.Seal()
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "authenticated %d index entries\n", sealed)
 	case "rm":
 		failed, err := store.Remove(ctx, f.name)
 		if err != nil {
 			return err
 		}
 		warn(failed, "did not confirm the deletion (its ciphertext can no longer be opened)")
-		fmt.Fprintf(stdout, "erased %q\n", f.name)
+		fmt.Fprintf(stdout, "removed %q and its key from this index (an older copy of the index can still open a copy a node keeps)\n", f.name)
+	case "prune":
+		result, err := store.Prune(ctx)
+		if err != nil {
+			return err
+		}
+		warn(result.Failures, "still holds a leftover blob")
+		fmt.Fprintf(stdout, "cleared %d leftover blob(s)\n", result.Cleared)
 	case "audit":
 		results, err := store.Audit(ctx, f.name)
 		if err != nil {

@@ -85,6 +85,27 @@ type Object struct {
 	Name    string
 	Size    uint64
 	Holders []string
+	// BlobID names the ciphertext on the nodes.
+	BlobID []byte
+	// Modified is when the object was put; zero if unknown.
+	Modified time.Time
+}
+
+func describe(name string, e entry) Object {
+	object := Object{Name: name, Size: e.Size, Holders: slices.Clone(e.Holders), BlobID: slices.Clone(e.BlobID)}
+	if e.Modified != 0 {
+		object.Modified = time.Unix(e.Modified, 0).UTC()
+	}
+	return object
+}
+
+// Stat returns one object of the index.
+func (s *Store) Stat(name string) (Object, error) {
+	e, _, err := s.entry(name)
+	if err != nil {
+		return Object{}, err
+	}
+	return describe(name, e), nil
 }
 
 // NodeFailure is what went wrong with one node.
@@ -113,7 +134,10 @@ func (s *Store) List() ([]Object, error) {
 	}
 	objects := make([]Object, 0, len(loaded.Objects))
 	for name, e := range loaded.Objects {
-		objects = append(objects, Object{Name: name, Size: e.Size, Holders: slices.Clone(e.Holders)})
+		if err := checkEntry(s.root, name, e); err != nil {
+			return nil, err
+		}
+		objects = append(objects, describe(name, e))
 	}
 	sort.Slice(objects, func(i, j int) bool { return objects[i].Name < objects[j].Name })
 	return objects, nil
@@ -264,6 +288,17 @@ func (s *Store) Put(ctx context.Context, name string, source io.Reader, nodes []
 	// A random order spreads objects over more than three nodes.
 	order := slices.Clone(nodes)
 	mathrand.Shuffle(len(order), func(i, j int) { order[i], order[j] = order[j], order[i] })
+	// Written down before anything is sent: if this command dies, `prune` can
+	// still name what it left on the nodes.
+	candidates := make([]string, len(order))
+	for i, address := range order {
+		candidates[i] = address.String()
+	}
+	loaded.setLeftover(id[:], candidates)
+	if err := loaded.save(s.indexPath); err != nil {
+		return result, err
+	}
+	var attempted []string
 	held := map[[32]byte]bool{}
 	for _, address := range order {
 		if len(result.Holders) == Replicas {
@@ -272,6 +307,7 @@ func (s *Store) Put(ctx context.Context, name string, source io.Reader, nodes []
 		if held[address.Account] {
 			continue
 		}
+		attempted = append(attempted, address.String())
 		if err := s.upload(ctx, address, blob); err != nil {
 			result.Failures = append(result.Failures, NodeFailure{Node: address.String(), Err: err})
 			continue
@@ -280,24 +316,40 @@ func (s *Store) Put(ctx context.Context, name string, source io.Reader, nodes []
 		result.Holders = append(result.Holders, address.String())
 	}
 	if len(result.Holders) < WriteQuorum {
-		left := s.deleteBlob(ctx, result.Holders, id)
+		// A failed upload may still have landed: ask every node tried.
+		unconfirmed := s.deleteBlob(ctx, attempted, id)
+		loaded.setLeftover(id[:], nodesOf(unconfirmed))
+		saveErr := loaded.save(s.indexPath)
+		left := slices.DeleteFunc(unconfirmed, func(f NodeFailure) bool { return !slices.Contains(result.Holders, f.Node) })
 		err := fmt.Errorf("%w: %d of %d: %w", ErrQuorum, len(result.Holders), Replicas, failures(result.Failures))
 		if len(left) > 0 {
 			err = fmt.Errorf("%w; a copy could not be deleted: %w", err, failures(left))
 		}
 		result.Holders = nil
-		return result, err
+		return result, errors.Join(err, saveErr)
 	}
 
-	loaded.Objects[name] = entry{
+	stored := entry{
 		ObjectID: objectID[:], BlobID: id[:], WrappedKey: wrapped, Size: size, Holders: result.Holders,
+		Modified: time.Now().Unix(),
+	}
+	if err := tagEntry(s.root, name, &stored); err != nil {
+		s.deleteBlob(ctx, result.Holders, id)
+		return PutResult{Failures: result.Failures}, err
+	}
+	loaded.Objects[name] = stored
+	loaded.setLeftover(id[:], nil)
+	replaced := exists && len(previous.BlobID) == len(Hash{})
+	if replaced {
+		loaded.setLeftover(previous.BlobID, previous.Holders)
 	}
 	if err := loaded.save(s.indexPath); err != nil {
 		s.deleteBlob(ctx, result.Holders, id)
 		return PutResult{Failures: result.Failures}, err
 	}
-	if exists && len(previous.BlobID) == len(Hash{}) {
+	if replaced {
 		result.Stale = s.deleteBlob(ctx, previous.Holders, Hash(previous.BlobID))
+		s.settle(&loaded, previous.BlobID, result.Stale)
 	}
 	return result, nil
 }
@@ -313,6 +365,9 @@ func (s *Store) entry(name string) (entry, Hash, error) {
 	}
 	if len(e.BlobID) != len(Hash{}) || len(e.ObjectID) != tenantsecrets.ObjectIDSize || e.Size > MaxObjectSize {
 		return entry{}, Hash{}, fmt.Errorf("tenantobjects: the index entry of %q is damaged", name)
+	}
+	if err := checkEntry(s.root, name, e); err != nil {
+		return entry{}, Hash{}, err
 	}
 	return e, Hash(e.BlobID), nil
 }
@@ -411,13 +466,117 @@ func (s *Store) Remove(ctx context.Context, name string) ([]NodeFailure, error) 
 		return nil, ErrNoSuchObject
 	}
 	delete(loaded.Objects, name)
+	damaged := len(e.BlobID) != len(Hash{})
+	if !damaged {
+		loaded.setLeftover(e.BlobID, e.Holders)
+	}
 	if err := loaded.save(s.indexPath); err != nil {
 		return nil, err
 	}
-	if len(e.BlobID) != len(Hash{}) {
+	if damaged {
 		return nil, fmt.Errorf("tenantobjects: the key of %q is destroyed, but its blob id was damaged", name)
 	}
-	return s.deleteBlob(ctx, e.Holders, Hash(e.BlobID)), nil
+	failed := s.deleteBlob(ctx, e.Holders, Hash(e.BlobID))
+	s.settle(&loaded, e.BlobID, failed)
+	return failed, nil
+}
+
+func nodesOf(failed []NodeFailure) []string {
+	nodes := make([]string, len(failed))
+	for i, failure := range failed {
+		nodes[i] = failure.Node
+	}
+	return nodes
+}
+
+// settle keeps as leftovers of blob only the nodes that did not confirm its
+// deletion. If the index cannot be written, the older, longer list stays, and
+// deleting a blob twice is harmless.
+func (s *Store) settle(loaded *index, blob []byte, failed []NodeFailure) {
+	loaded.setLeftover(blob, nodesOf(failed))
+	_ = loaded.save(s.indexPath)
+}
+
+// Seal authenticates the entries that carry no tag, written before entries had
+// one. It is the tenant saying that the index is as they left it, so it is
+// never done on its own. It returns how many it sealed.
+func (s *Store) Seal() (int, error) {
+	if s.root == nil {
+		return 0, errors.New("tenantobjects: seal needs the secrets root")
+	}
+	unlock, err := lockIndex(s.indexPath)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
+	loaded, err := loadIndex(s.indexPath)
+	if err != nil {
+		return 0, err
+	}
+	sealed := 0
+	for name, e := range loaded.Objects {
+		if len(e.Tag) != 0 {
+			continue
+		}
+		// Only a key that opens under this root is taken as this tenant's.
+		if len(e.ObjectID) != tenantsecrets.ObjectIDSize {
+			return 0, fmt.Errorf("tenantobjects: the index entry of %q is damaged", name)
+		}
+		key, err := s.root.UnwrapObjectKey([tenantsecrets.ObjectIDSize]byte(e.ObjectID), e.WrappedKey)
+		if err != nil {
+			return 0, fmt.Errorf("tenantobjects: the key of %q does not open under this root: %w", name, err)
+		}
+		key.Zero()
+		if err := tagEntry(s.root, name, &e); err != nil {
+			return 0, err
+		}
+		loaded.Objects[name] = e
+		sealed++
+	}
+	return sealed, loaded.save(s.indexPath)
+}
+
+// PruneResult is what a prune left.
+type PruneResult struct {
+	// Cleared counts the leftover blobs no node holds any more.
+	Cleared int
+	// Failures are the nodes that still did not confirm.
+	Failures []NodeFailure
+}
+
+// Prune asks again for every deletion that was not confirmed.
+func (s *Store) Prune(ctx context.Context) (PruneResult, error) {
+	var result PruneResult
+	if s.dialer == nil {
+		return result, errors.New("tenantobjects: prune needs the storage key")
+	}
+	unlock, err := lockIndex(s.indexPath)
+	if err != nil {
+		return result, err
+	}
+	defer unlock()
+	loaded, err := loadIndex(s.indexPath)
+	if err != nil {
+		return result, err
+	}
+	named := map[string]bool{}
+	for _, e := range loaded.Objects {
+		named[string(e.BlobID)] = true
+	}
+	for _, l := range slices.Clone(loaded.Leftovers) {
+		// Never a blob an object still names.
+		if named[string(l.BlobID)] || len(l.BlobID) != len(Hash{}) {
+			loaded.setLeftover(l.BlobID, nil)
+			continue
+		}
+		failed := s.deleteBlob(ctx, l.Nodes, Hash(l.BlobID))
+		loaded.setLeftover(l.BlobID, nodesOf(failed))
+		if len(failed) == 0 {
+			result.Cleared++
+		}
+		result.Failures = append(result.Failures, failed...)
+	}
+	return result, loaded.save(s.indexPath)
 }
 
 // AuditResult is one holder's answer to a challenge. A nil Err means it proved

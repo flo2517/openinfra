@@ -5,7 +5,7 @@
 ## Set up once
 
 ```bash
-tenantctl keystore new --out storage.key   # the storage client key; use one that is not your wallet
+tenantctl keystore new --out storage.key   # the storage client key: never your wallet's keystore
 tenantctl object key --key storage.key     # its public half: ask each node operator to list it
 tenantctl secrets init --root root.seed    # the secrets root, if you have none
 ```
@@ -23,11 +23,17 @@ tenantctl object ls     --index index.json
 tenantctl object audit  $base --name report
 tenantctl object repair $base --nodes $nodes --name report
 tenantctl object rm     $base --name report
+tenantctl object prune  $base
 ```
+
+An S3 client can use the same storage through a gateway on your machine: see [S3 compatibility](../docs/s3-compatibility.md).
 
 - `<account>` is the provider's account. The client reads that account's key from the finalized registry and accepts no other certificate; a suspended or removed provider is refused.
 - `put` writes three copies on three accounts and succeeds with two. Objects are at most 256 MiB. A node gives an upload 15 minutes, so a 256 MiB object needs about 2.4 Mbit/s for each copy. A download that runs past that bound is finished one leaf at a time.
 - **Back up the index.** It holds the only copy of each object's wrapped key: without it the objects are lost, even with the secrets root.
 - Nodes see ciphertext, its padded size, your storage public key and your address.
 - `audit` asks each holder for one random part of the object. It catches a lost copy, but a partly damaged one only by chance. `repair` reads every copy in full, and replaces those that are missing or wrong.
-- `rm` destroys the object's key in the index first, then asks the holders to delete. A holder that is down keeps bytes nobody can read.
+- Each entry of the index is authenticated with a key derived from the secrets root, so an entry that was edited, moved to another name or made without the root is refused by every command that takes `--root`. A removed entry, or an older copy of the whole index, is not detected. An index written before entries were authenticated needs `tenantctl object seal --index index.json --root root.seed` once: run it only on an index you trust.
+- `rm` removes the object's key from the index, then asks the holders to delete. **An older copy of the index, such as your backup, still holds the key**: with it, a copy a node kept can still be read. To be sure nothing can be, make a new backup and destroy the old ones.
+- A holder that did not confirm a deletion, or an upload that was interrupted, is remembered in the index. `prune` asks again, so that the bytes stop counting against your quota.
+- A `get` that is killed outright leaves a partial plaintext file `.download-*` beside `--out`.
