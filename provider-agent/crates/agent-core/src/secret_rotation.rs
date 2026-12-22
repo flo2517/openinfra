@@ -149,17 +149,18 @@ pub fn accept_update(
             .open(&info, &u.envelope)
             .map_err(|_| Refusal::OpenFailed)?,
     );
-    // 5. Persist the version before the mount changes. If the write below fails,
-    // the store is ahead of the mount, so the mount never holds a value older
-    // than the persisted version: a later older update is refused as stale, and
-    // a failed persist leaves the mount untouched. The order can only fail closed.
-    versions
-        .persist(u.lease_id, &u.secret_id, u.version)
-        .map_err(|_| Refusal::PersistFailed)?;
-    // 6. Write the value to the mount. The old file stays until the rename.
+    // 5. Write the value to the mount first (the old file stays until the rename),
+    // then record the version. A failed write leaves the stored version unchanged,
+    // so the same update is applied on the next pass. A crash or a failed persist
+    // after the write leaves the old version stored, and the next pass writes the
+    // same value again: idempotent, so the update is never counted as done while
+    // the mount still holds the old value (SU1b).
     mount
         .write_atomic(u.lease_id, secret_name, &value.0)
         .map_err(|_| Refusal::WriteFailed)?;
+    versions
+        .persist(u.lease_id, &u.secret_id, u.version)
+        .map_err(|_| Refusal::PersistFailed)?;
     Ok(u.version)
 }
 
@@ -594,6 +595,98 @@ mod tests {
         assert_eq!(r, Err(Refusal::OpenFailed));
         assert_eq!(fs::read(root.join("7").join("db-password")).unwrap(), b"a");
         assert_eq!(versions.last_applied(LEASE, &u.secret_id), Ok(1));
+    }
+
+    struct BrokenMount;
+
+    impl SecretMount for BrokenMount {
+        fn write_atomic(&self, _: u64, _: &str, _: &[u8]) -> Result<(), Failed> {
+            Err(Failed)
+        }
+    }
+
+    /// Reads as never applied, and cannot record a version: a persist that fails
+    /// after the mount write (or a crash between the two steps).
+    struct NoPersist;
+
+    impl VersionStore for NoPersist {
+        fn last_applied(&self, _: u64, _: &[u8; 32]) -> Result<u64, Failed> {
+            Ok(0)
+        }
+        fn persist(&self, _: u64, _: &[u8; 32], _: u64) -> Result<(), Failed> {
+            Err(Failed)
+        }
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_version_so_the_update_is_retried() {
+        // SU1b: nothing is recorded when the mount write fails, so the retry applies it.
+        let k = tsi();
+        let pk = k.public_key();
+        let root = tmpdir("write-fail");
+        let v2 = signed(&k, 2, 1000, b"v2");
+        let versions = MemoryVersions::default();
+        assert_eq!(
+            accept_update(
+                &ctx(&pk, 900),
+                &versions,
+                &PassOpener { fail: false },
+                &BrokenMount,
+                "db-password",
+                &v2,
+            ),
+            Err(Refusal::WriteFailed)
+        );
+        assert_eq!(versions.last_applied(LEASE, &v2.secret_id), Ok(0));
+        let mount = FileMount { root: root.clone() };
+        assert_eq!(
+            accept_update(
+                &ctx(&pk, 900),
+                &versions,
+                &PassOpener { fail: false },
+                &mount,
+                "db-password",
+                &v2,
+            ),
+            Ok(2)
+        );
+        assert_eq!(fs::read(root.join("7").join("db-password")).unwrap(), b"v2");
+    }
+
+    #[test]
+    fn a_crash_or_failed_persist_after_the_write_applies_again_on_retry() {
+        // SU1b: the mount holds v2 but no version was recorded; the retry writes v2
+        // again and records it. The mount never reads as the old value afterwards.
+        let k = tsi();
+        let pk = k.public_key();
+        let root = tmpdir("persist-fail");
+        let mount = FileMount { root: root.clone() };
+        let v2 = signed(&k, 2, 1000, b"v2");
+        assert_eq!(
+            accept_update(
+                &ctx(&pk, 900),
+                &NoPersist,
+                &PassOpener { fail: false },
+                &mount,
+                "db-password",
+                &v2,
+            ),
+            Err(Refusal::PersistFailed)
+        );
+        assert_eq!(fs::read(root.join("7").join("db-password")).unwrap(), b"v2");
+        let versions = MemoryVersions::default();
+        assert_eq!(
+            accept_update(
+                &ctx(&pk, 900),
+                &versions,
+                &PassOpener { fail: false },
+                &mount,
+                "db-password",
+                &v2,
+            ),
+            Ok(2)
+        );
+        assert_eq!(versions.last_applied(LEASE, &v2.secret_id), Ok(2));
     }
 
     #[test]

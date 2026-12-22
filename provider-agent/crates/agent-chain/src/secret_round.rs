@@ -346,6 +346,10 @@ fn combine(
 ///
 /// A failing lease never stops the others. The caller decides the backoff from
 /// [`LeaseFailures`].
+/// The most time one lease may take in one pass (SU3b). Each fetch already has its
+/// own deadline; this bounds the sum over a lease's secrets and sources.
+pub const LEASE_PASS_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Leases synced at the same time. One slow mailbox must not hold up the other
 /// leases (SU3): each lease's fetches run on their own OS thread.
 const SYNC_THREADS: usize = 8;
@@ -368,40 +372,38 @@ pub async fn sync_pass<C: ChainFacts + ?Sized>(
             Err(error) => results.push((*lease_id, LeasePass::Skipped(error))),
         }
     }
-    // The fetches block on the mailbox, so they run off the async workers.
+    // The fetches block on the mailbox, so they run off the async workers. A queue
+    // of SYNC_THREADS workers takes the next lease as soon as it is free, so one slow
+    // lease never holds back the others (SU3b).
+    let deadline = std::time::Instant::now() + LEASE_PASS_BUDGET;
     let synced = off_the_async_workers(|| {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let done = std::sync::Mutex::new(Vec::with_capacity(prepared.len()));
         std::thread::scope(|scope| {
-            let mut out = Vec::with_capacity(prepared.len());
-            for chunk in prepared.chunks(SYNC_THREADS) {
-                let handles: Vec<_> = chunk
-                    .iter()
-                    .map(|(lease_id, binding, round, lease_sources)| {
-                        let lease_id = *lease_id;
-                        let handle = scope.spawn(move || {
-                            LeasePass::Synced(sync_lease(
-                                round,
-                                binding,
-                                lease_sources,
-                                versions,
-                                opener,
-                                mount_for,
-                            ))
-                        });
-                        (lease_id, handle)
-                    })
-                    .collect();
-                for (lease_id, handle) in handles {
-                    let pass = handle.join().unwrap_or_else(|_| {
-                        LeasePass::Skipped(RoundError::Chain {
-                            lease: lease_id,
-                            reason: "the sync thread failed".to_string(),
-                        })
-                    });
-                    out.push((lease_id, pass));
-                }
+            let workers = SYNC_THREADS.min(prepared.len()).max(1);
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let Some((lease_id, binding, round, lease_sources)) = prepared.get(index)
+                    else {
+                        break;
+                    };
+                    let pass = LeasePass::Synced(sync_lease(
+                        round,
+                        binding,
+                        lease_sources,
+                        versions,
+                        opener,
+                        mount_for,
+                        deadline,
+                    ));
+                    if let Ok(mut done) = done.lock() {
+                        done.push((*lease_id, pass));
+                    }
+                });
             }
-            out
-        })
+        });
+        done.into_inner().unwrap_or_default()
     });
     results.extend(synced);
     // Binding order, as the caller expects, whichever leases were skipped.
@@ -417,6 +419,7 @@ fn sync_lease(
     versions: &(dyn agent_core::secret_rotation::VersionStore + Sync),
     opener: &(dyn agent_core::secret_rotation::EnvelopeOpener + Sync),
     mount_for: &(dyn Fn(u64) -> Box<dyn agent_core::secret_rotation::SecretMount> + Sync),
+    deadline: std::time::Instant,
 ) -> Vec<PassEntry> {
     let context = round.context();
     let mount = mount_for(round.lease_id);
@@ -424,9 +427,14 @@ fn sync_lease(
         .secret_names
         .iter()
         .map(|name| {
+            // Past the lease's budget for this pass, the secret is not fetched: it is
+            // reported as unavailable, so the lease backs off like any failed pass.
             let outcomes = lease_sources
                 .iter()
                 .map(|source| {
+                    if std::time::Instant::now() >= deadline {
+                        return agent_core::secret_rotation::SyncOutcome::SourceUnavailable;
+                    }
                     agent_core::secret_rotation::sync_secret(
                         &context,
                         source.as_ref(),
@@ -853,6 +861,64 @@ mod tests {
                 other => panic!("lease {lease}: {other:?}"),
             }
         }
+    }
+
+    struct Counting(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl agent_core::secret_rotation::UpdateSource for Counting {
+        fn fetch(
+            &self,
+            _lease_id: u64,
+            _secret_id: &[u8; 32],
+        ) -> Result<Option<agent_core::secret_rotation::Update>, agent_core::secret_rotation::Failed>
+        {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lease_past_its_pass_budget_fetches_nothing() {
+        // SU3b: once the lease's budget for this pass is spent, no secret is fetched;
+        // each one is reported unavailable, so the lease backs off.
+        let round = lease_round(&chain(Some(GENESIS), Ok(5)), GENESIS, 1, &binding(&[1, 2]))
+            .await
+            .unwrap();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sources: Vec<Box<dyn agent_core::secret_rotation::UpdateSource + Send + Sync>> =
+            vec![Box::new(Counting(std::sync::Arc::clone(&calls)))];
+        let entries = sync_lease(
+            &round,
+            &binding(&[1, 2]),
+            &sources,
+            &MemoryVersions::default(),
+            &NoOpener,
+            &|_| Box::new(NullMount) as Box<dyn SecretMount>,
+            std::time::Instant::now(),
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(entries
+            .iter()
+            .all(|entry| entry.outcome == SyncOutcome::SourceUnavailable));
+    }
+
+    #[tokio::test]
+    async fn many_leases_come_back_in_binding_order() {
+        // SU3b: the worker queue takes leases in any order; results keep binding order.
+        let bindings: Vec<(u64, agent_core::local_state::RotationBinding)> =
+            (1..=12).map(|lease| (lease, binding(&[1]))).collect();
+        let results = sync_pass(
+            &chain(Some(GENESIS), Ok(5)),
+            GENESIS,
+            &bindings,
+            LeaseSources::new(),
+            &MemoryVersions::default(),
+            &NoOpener,
+            &|_| Box::new(NullMount) as Box<dyn SecretMount>,
+        )
+        .await;
+        let order: Vec<u64> = results.iter().map(|(lease, _)| *lease).collect();
+        assert_eq!(order, (1..=12).collect::<Vec<u64>>());
     }
 
     #[tokio::test]
