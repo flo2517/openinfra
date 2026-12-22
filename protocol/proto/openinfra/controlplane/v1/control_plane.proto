@@ -63,6 +63,15 @@ service ControlPlaneService {
   // entry itself. A rejected entry is quarantined and returned as
   // FAILED_PRECONDITION, not silently dropped (ADR-039 §6).
   rpc SubmitProviderEvent(SubmitProviderEventRequest) returns (SubmitProviderEventResponse);
+
+  // GetProviderSubjectHead (ADR-039 Amendment 1, issue #339) is read-only. A
+  // provider, authenticated by its own certificate, gets the stored head of
+  // one of its own PROVIDER_ATTESTED subjects: the latest entry the Control
+  // Plane holds, as the full signed envelope. It never returns another
+  // provider's subject, and it never returns anything the Control Plane
+  // signed. The Agent uses it before its first signature after a start, to
+  // see whether its own local head is behind.
+  rpc GetProviderSubjectHead(GetProviderSubjectHeadRequest) returns (GetProviderSubjectHeadResponse);
 }
 
 message SubmitProviderEventRequest {
@@ -76,6 +85,22 @@ message SubmitProviderEventRequest {
 message SubmitProviderEventResponse {
   // Lowercase hex of the stored event_id.
   string event_id = 1;
+}
+
+message GetProviderSubjectHeadRequest {
+  // Must equal the identity on the caller's verified mTLS client certificate.
+  string provider_id = 1;
+  // Must be PROVIDER_ATTESTED.
+  string subject_type = 2;
+  // Must be "<provider_id>:<workload_id>" for the caller.
+  bytes subject_id = 3;
+}
+
+message GetProviderSubjectHeadResponse {
+  // False when the Control Plane holds no entry for the subject yet.
+  bool found = 1;
+  // The stored entry with the highest sequence, as signed by the Agent.
+  openinfra.shared.v1.EventEnvelope envelope = 2;
 }
 
 message SubscribeEventsRequest {

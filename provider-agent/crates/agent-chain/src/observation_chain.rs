@@ -35,7 +35,8 @@ use thiserror::Error;
 
 use crate::hybridkem::PublicKey;
 use crate::observation_seal::{
-    batch_link, seal_batch_linked, BatchHeader, SealError, SealedBatch, NO_PREVIOUS_LINK,
+    batch_link, check_sealed, seal_batch_linked, BatchHeader, SealError, SealedBatch,
+    NO_PREVIOUS_LINK,
 };
 
 const MAGIC: &[u8] = b"OISB";
@@ -408,6 +409,9 @@ impl<S: BatchStore> BatchWriter<S> {
             return Ok(());
         }
         let sealed = decode_sealed(&fs::read(&path)?)?;
+        check_sealed(&self.signer.public_key(), &sealed).map_err(|_| {
+            ChainError::Mismatch("pending batch fails its own signature or digest check")
+        })?;
         let header = sealed.header;
         if header.lease_id != self.state.lease_id || header.stream != self.state.stream {
             return Err(ChainError::Mismatch(
@@ -426,6 +430,8 @@ impl<S: BatchStore> BatchWriter<S> {
             });
         }
         let name = object_name(header.lease_id, header.stream, header.first_sequence);
+        // The store refuses other bytes at a name it already holds (Conflict), so a chain
+        // that diverged from the store is never forked over (OW1b).
         self.store.put(&name, &encode_sealed(&sealed))?;
         let advanced = ChainState {
             started: true,
@@ -450,6 +456,9 @@ impl<S: BatchStore> BatchWriter<S> {
         if !self.enabled {
             return Err(ChainError::Disabled);
         }
+        // A pending batch from an earlier failed put is finished with its own bytes
+        // before anything new is sealed. Sealing over it would seal a range again.
+        self.recover()?;
         if header.lease_id != self.state.lease_id || header.stream != self.state.stream {
             return Err(ChainError::Mismatch(
                 "header is for another lease or stream",
@@ -479,6 +488,16 @@ impl<S: BatchStore> BatchWriter<S> {
             last_sequence: header.last_sequence,
             link: self.state.last_link,
         })
+    }
+
+    /// Finishes the pending batch, if one is on disk, with its own bytes. Returns whether
+    /// there was one. Nothing new is sealed here.
+    pub fn finish_pending(&mut self) -> Result<bool, ChainError> {
+        if !self.pending_path().exists() {
+            return Ok(false);
+        }
+        self.recover()?;
+        Ok(true)
     }
 
     /// The last recorded sequence and link, if any batch has been recorded.
@@ -646,6 +665,60 @@ mod tests {
         .unwrap();
         let recovered = stored(&restarted.store, &object_name(LEASE, Stream::Stdout, 0));
         assert_eq!(opened.previous_digest, batch_link(&recovered));
+    }
+
+    #[test]
+    fn a_new_write_finishes_the_pending_batch_and_never_seals_its_range_again() {
+        let f = fixture();
+        create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
+        let store = MemoryStore::new();
+        store.fail_next_put();
+        let mut writer = open_writer(&f, store, true).unwrap();
+        assert!(writer.write(header(0, 0), &[record(0)], &[]).is_err());
+        let pending_before = fs::read(f.dir.path().join(PENDING_FILE)).unwrap();
+
+        // A different batch for the same range must not replace the pending bytes.
+        let retry = writer.write(header(0, 0), &[record(9)], &[]);
+        assert!(
+            matches!(retry, Err(ChainError::Gap { .. })),
+            "the range was already attempted, so it is not sealed again"
+        );
+        assert!(!f.dir.path().join(PENDING_FILE).exists());
+        assert_eq!(writer.recorded().map(|(seq, _)| seq), Some(0));
+        assert_eq!(
+            writer.store.names(),
+            vec![object_name(LEASE, Stream::Stdout, 0)]
+        );
+        assert_eq!(
+            encode_sealed(&stored(
+                &writer.store,
+                &object_name(LEASE, Stream::Stdout, 0)
+            )),
+            pending_before,
+            "the stored bytes are the pending batch's own bytes"
+        );
+    }
+
+    #[test]
+    fn an_altered_pending_file_is_refused_at_restart_before_anything_is_put() {
+        let f = fixture();
+        create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
+        let store = MemoryStore::new();
+        store.fail_next_put();
+        let mut writer = open_writer(&f, store, true).unwrap();
+        assert!(writer.write(header(0, 0), &[record(0)], &[]).is_err());
+
+        let path = f.dir.path().join(PENDING_FILE);
+        let mut bytes = fs::read(&path).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0x01;
+        fs::write(&path, &bytes).unwrap();
+
+        let store = writer.store;
+        assert!(
+            open_writer(&f, store, true).is_err(),
+            "an altered pending batch is refused at once"
+        );
     }
 
     #[test]

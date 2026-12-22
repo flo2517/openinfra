@@ -278,6 +278,7 @@ impl SpecDeliveryHandler {
 #[async_trait]
 impl VerifiedSpecHandler for SpecDeliveryHandler {
     async fn on_verified_spec(&self, verified: VerifiedSpec) -> Result<(), String> {
+        let tenant = verified.tenant();
         let VerifiedSpec {
             lease_id,
             spec_bytes,
@@ -422,7 +423,7 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         // durable mapping.
         let container_id = self
             .executor
-            .deploy(request.clone())
+            .deploy_for_tenant(request.clone(), tenant)
             .await
             .map_err(|error| format!("executor refused the deploy: {error}"))?;
         info!(
@@ -736,8 +737,8 @@ mod tests {
         (state, dir)
     }
 
-    fn handler(
-        executor: Arc<RecordingExecutor>,
+    fn handler<E: Executor + 'static>(
+        executor: Arc<E>,
         confirmation: u32,
     ) -> (SpecDeliveryHandler, tempfile::TempDir) {
         let (state, dir) = local_state();
@@ -839,6 +840,54 @@ mod tests {
             refused_submitter.pending(),
             0,
             "a refused delivery queues no confirmation"
+        );
+    }
+
+    struct TenantRecorder(std::sync::Mutex<Vec<agent_core::TenantAccount>>);
+
+    #[async_trait]
+    impl Executor for TenantRecorder {
+        async fn deploy(&self, _req: DeployRequest) -> anyhow::Result<String> {
+            anyhow::bail!("a verified spec has a tenant")
+        }
+        async fn deploy_for_tenant(
+            &self,
+            _req: DeployRequest,
+            tenant: agent_core::TenantAccount,
+        ) -> anyhow::Result<String> {
+            self.0.lock().unwrap().push(tenant);
+            Ok("container-pull-1".to_string())
+        }
+        async fn stop(&self, _workload_id: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn get_status(&self, _workload_id: &str) -> anyhow::Result<crate::WorkloadStatus> {
+            anyhow::bail!("not needed by this hook")
+        }
+        async fn usage_summary(
+            &self,
+            _workload_id: &str,
+            _now: u64,
+            _max_period_seconds: u64,
+        ) -> anyhow::Result<crate::UsageSample> {
+            anyhow::bail!("not needed by this hook")
+        }
+    }
+
+    #[tokio::test]
+    async fn the_tenant_is_the_lease_consumer_whatever_the_spec_says() {
+        let executor = Arc::new(TenantRecorder(std::sync::Mutex::new(Vec::new())));
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let handler: &dyn VerifiedSpecHandler = &handler;
+
+        handler
+            .on_verified_spec(verified(spec_bytes("tenant-wl-1", 1.5, 256)))
+            .await
+            .expect("deploy must succeed");
+
+        assert_eq!(
+            *executor.0.lock().unwrap(),
+            vec![agent_core::TenantAccount::from_committed_lease([0x22; 32])]
         );
     }
 

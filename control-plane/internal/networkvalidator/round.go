@@ -64,11 +64,15 @@ type RoundLength uint64
 // RoundLength (e.g. an unset config field) fails safe into the
 // documented default instead of panicking.
 func (length RoundLength) Round(finalizedBlockNumber uint64) uint64 {
-	blocks := uint64(length)
-	if blocks == 0 {
-		blocks = DefaultRoundLengthBlocks
+	return finalizedBlockNumber / length.blocks()
+}
+
+// blocks is the length in blocks, with zero read as the default.
+func (length RoundLength) blocks() uint64 {
+	if length == 0 {
+		return DefaultRoundLengthBlocks
 	}
-	return finalizedBlockNumber / blocks
+	return uint64(length)
 }
 
 // ResolveRoundLength reads the chain's RoundLength runtime constant

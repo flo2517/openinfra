@@ -197,7 +197,7 @@ Checks, in order:
 
 **GR8 (chain).** Before anything is read or recorded, the declaration's genesis hash (field 5) must equal the gateway's own chain genesis. A declaration signed for another chain opens nothing and records nothing.
 
-A failed check opens no route. A newer revision that was recorded (check 6) closes the route it had open, even when a later check refuses the new declaration. A route ends at the declaration's expiry, or when the lease leaves `Active`.
+A failed check opens no route. A newer revision that was recorded (check 6) closes the route it had open, even when a later check refuses the new declaration. A route ends at the declaration's expiry, or when the lease leaves `Active`. After a recorded refusal the old route stays closed: the tenant must sign a new revision to open it again, because the refused revision cannot be replayed to reopen it (GJ6).
 
 **Refresh timing (GR3).** A gateway probes all the leases of a group together, under one budget of 4 s. The route deadline is the ttl of 16 s for a 10 s refresh. The 6 s between them must hold a slow probe, so two slow replicas cannot drop healthy leases. A lease that misses its probe loses its route at its deadline and not earlier.
 

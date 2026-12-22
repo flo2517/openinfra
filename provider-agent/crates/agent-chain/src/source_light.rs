@@ -78,6 +78,9 @@ pub struct LightClientSource {
     /// The Agent's provider-signed submissions through this source (see
     /// [`crate::submit::SubmitLedger`]).
     submit_ledger: crate::submit::SubmitLedger,
+    /// ADR-044 Amendment 5: the eclipse rule's state, set by the source's
+    /// builder. `None` until built with one.
+    eclipse: Option<crate::eclipse::EclipseGuard>,
 }
 
 impl LightClientSource {
@@ -113,6 +116,13 @@ impl LightClientSource {
     /// explicitly (production: [`LightClientSource::gates_from_settings`]
     /// from the configured `ChainSettings` -- PR #273 review R2 removed the
     /// defaults-taking convenience that silently ignored them).
+    /// ADR-044 Amendment 5: attaches the eclipse rule's state built from the
+    /// chain spec and config.
+    pub fn with_eclipse_guard(mut self, guard: crate::eclipse::EclipseGuard) -> Self {
+        self.eclipse = Some(guard);
+        self
+    }
+
     pub async fn connect_with_gates(
         spec: ChainSpecDocument,
         expected: ExpectedRuntimeVersion,
@@ -219,6 +229,7 @@ impl LightClientSource {
             tracker,
             signing_genesis: Mutex::new(None),
             submit_ledger: crate::submit::SubmitLedger::default(),
+            eclipse: None,
         })
     }
 
@@ -315,6 +326,10 @@ impl ChainVerifier for LightClientSource {
 
     fn submit_ledger(&self) -> Option<&crate::submit::SubmitLedger> {
         Some(&self.submit_ledger)
+    }
+
+    fn eclipse_guard(&self) -> Option<crate::eclipse::EclipseGuard> {
+        self.eclipse
     }
 
     async fn finalized_head(&self) -> Result<FinalizedHead, ChainError> {

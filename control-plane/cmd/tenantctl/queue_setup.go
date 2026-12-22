@@ -129,7 +129,11 @@ func runQueueSetup(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	v := uint32(*version)
+	v64, err := checkedUint("--version", *version, 1<<32-1)
+	if err != nil {
+		return err
+	}
+	v := uint32(v64)
 	if raw, err := os.ReadFile(*outPath); err == nil {
 		prev, err := queueregistry.ParseBundle(raw)
 		if err != nil {

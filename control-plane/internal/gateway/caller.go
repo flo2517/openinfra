@@ -132,5 +132,5 @@ func (c *IngressCaller) Decide(ctx context.Context, d IngressDeclaration, head u
 	if err != nil || p < 1 || p > 65535 || uint16(p) != d.Port {
 		return refused("declared port is not the port published for this lease", ErrIngressRefused)
 	}
-	return Decision{Open: true, Endpoint: facts.Published}, nil
+	return Decision{Open: true, Endpoint: facts.Published, Recorded: recorded}, nil
 }

@@ -27,7 +27,7 @@ export function envelopeDigest(genesis: Uint8Array, leaseId: bigint, envelope: U
   if (genesis.length !== 32) {
     throw new RangeError("genesis hash must be 32 bytes");
   }
-  return sha256(new TextEncoder().encode(DOMAIN_PREFIX), genesis, u64le(leaseId), sha256(envelope));
+  return sha256(new TextEncoder().encode(DOMAIN_PREFIX), genesis, u64le("lease id", leaseId), sha256(envelope));
 }
 
 function privateKeyFromSeed(seed: Uint8Array) {

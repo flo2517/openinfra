@@ -76,14 +76,14 @@ function typeName(id) {
 }
 
 // An encoder body turns the TypeScript value `value` into bytes.
-function encoderBody(id, value) {
+function encoderBody(id, value, label) {
   const t = types[id];
   switch (t.kind) {
     case "primitive": {
       if (t.name === "bool") return `Uint8Array.of(${value} ? 1 : 0)`;
       const width = PRIMITIVE_WIDTH[t.name];
       if (!width) throw new Error(`primitive ${t.name} is not supported`);
-      return `leBytes(${value}, ${width})`;
+      return `leBytes(${value}, ${width}, ${JSON.stringify(label)})`;
     }
     case "compact":
       return `compact(BigInt(${value}))`;
@@ -92,17 +92,17 @@ function encoderBody(id, value) {
       return `Uint8Array.of(${value})`;
     case "array":
       if (isU8(t.of)) return `fixedBytes(${value}, ${t.len})`;
-      return `concatAll(${value}.map((item: ${typeName(t.of)}) => ${encoderBody(t.of, "item")}))`;
+      return `concatAll(${value}.map((item: ${typeName(t.of)}) => ${encoderBody(t.of, "item", label + "[]")}))`;
     case "sequence":
       if (isU8(t.of)) return `concatAll([compact(BigInt(${value}.length)), ${value}])`;
-      return `concatAll([compact(BigInt(${value}.length)), concatAll(${value}.map((item: ${typeName(t.of)}) => ${encoderBody(t.of, "item")}))])`;
+      return `concatAll([compact(BigInt(${value}.length)), concatAll(${value}.map((item: ${typeName(t.of)}) => ${encoderBody(t.of, "item", label + "[]")}))])`;
     case "composite":
       if (isUnit(t)) return "new Uint8Array(0)";
       if (isWrapper(t)) {
-        if (t.fields.length === 1) return encoderBody(t.fields[0].type, value);
-        return `concatAll([${t.fields.map((f, i) => encoderBody(f.type, `${value}[${i}]`)).join(", ")}])`;
+        if (t.fields.length === 1) return encoderBody(t.fields[0].type, value, label);
+        return `concatAll([${t.fields.map((f, i) => encoderBody(f.type, `${value}[${i}]`, `${label}.${i}`)).join(", ")}])`;
       }
-      return `concatAll([${t.fields.map((f) => encoderBody(f.type, `${value}.${camel(f.name)}`)).join(", ")}])`;
+      return `concatAll([${t.fields.map((f) => encoderBody(f.type, `${value}.${camel(f.name)}`, `${label}.${camel(f.name)}`)).join(", ")}])`;
     default:
       throw new Error(`type kind ${t.kind} is not supported by the generator`);
   }
@@ -115,9 +115,17 @@ out.push("");
 out.push('import { compact } from "../scale.js";');
 out.push('import { concat } from "../bytes.js";');
 out.push("");
-out.push("function leBytes(value: number | bigint, width: number): Uint8Array {");
+out.push("function leBytes(value: number | bigint, width: number, name: string): Uint8Array {");
+out.push("  // Refused before any byte is written: a fractional, unsafe, negative or oversized value");
+out.push("  // would otherwise wrap into a different argument.");
+out.push("  if (typeof value === \"number\" && !Number.isSafeInteger(value)) {");
+out.push("    throw new RangeError(`${name} must be a safe integer, got ${value}`);");
+out.push("  }");
+out.push("  const max = (1n << BigInt(8 * width)) - 1n;");
+out.push("  const big = BigInt(value);");
+out.push("  if (big < 0n || big > max) throw new RangeError(`${name} must be an integer from 0 to ${max}, got ${big}`);");
 out.push("  const bytes = new Uint8Array(width);");
-out.push("  let rest = BigInt(value);");
+out.push("  let rest = big;");
 out.push("  for (let i = 0; i < width; i++) {");
 out.push("    bytes[i] = Number(rest & 0xffn);");
 out.push("    rest >>= 8n;");
@@ -148,7 +156,7 @@ function emitNested(id) {
     out.push("}");
     out.push("");
     out.push(`export function encodeArgs${id}(value: Args${id}): Uint8Array {`);
-    out.push(`  return ${encoderBody(id, "value")};`);
+    out.push(`  return ${encoderBody(id, "value", "value")};`);
     out.push("}");
     out.push("");
   } else if (t.kind === "composite") {
@@ -172,7 +180,7 @@ for (const { palletName, call } of calls) {
   out.push(`export function ${fnName}(args: { ${params} }): Uint8Array {`);
   out.push("  return concatAll([");
   out.push(`    Uint8Array.of(${call.pallet_index}, ${call.index}),`);
-  for (const arg of call.args) out.push(`    ${encoderBody(arg.type, `args.${camel(arg.name)}`)},`);
+  for (const arg of call.args) out.push(`    ${encoderBody(arg.type, `args.${camel(arg.name)}`, camel(arg.name))},`);
   out.push("  ]);");
   out.push("}");
   out.push("");
