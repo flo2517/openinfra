@@ -99,7 +99,13 @@ ok "server started on the tenant network only"
 CLIENT=(docker run --rm --network "$NET" -v "$WORK/root.pem:/root.pem:ro" -e "PGPASSWORD=$TENANT_PASSWORD" --entrypoint sh "$IMAGE" -c)
 TENANT_URL="postgresql://$ROLE@$NAME:5432/$DB?sslmode=verify-full&sslrootcert=/root.pem&channel_binding=disable"
 
-"${CLIENT[@]}" "psql '$TENANT_URL' -qtAX -c 'select 1'" >/dev/null 2>&1 && ok "tenant connects over TLS with verify-full" || fail "tenant could not connect over TLS"
+if ! OUT="$("${CLIENT[@]}" "psql '$TENANT_URL' -qtAX -c 'select 1'" 2>&1)"; then
+  echo "$OUT" >&2
+  echo "--- server log ---" >&2
+  docker logs "pgdb-server-$$" 2>&1 | tail -40 >&2 || true
+  fail "tenant could not connect over TLS"
+fi
+ok "tenant connects over TLS with verify-full"
 
 "${CLIENT[@]}" "PGPASSWORD=$SUPER_PASSWORD psql 'host=$NAME port=5432 user=$SUPER dbname=postgres sslmode=require' -qtAX -c 'select 1'" >/dev/null 2>&1 \
   && fail "superuser connected over the network" || ok "superuser refused over the network"
