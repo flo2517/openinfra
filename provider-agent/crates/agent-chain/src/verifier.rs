@@ -382,8 +382,10 @@ pub trait ChainVerifier: Send + Sync {
     /// (OptionQuery/ValueQuery absence), never an error.
     async fn read_storage_finalized(&self, key: &[u8]) -> Result<Option<Vec<u8>>, ChainError>;
 
-    /// The active Network Validator set at the verified finalized head
-    /// (`pallet_network_validator::ActiveValidatorSet`). The chain is the only
+    /// The keys of the active Network Validator set at the verified finalized
+    /// head (`pallet_network_validator::ActiveValidatorSet`), each validator's
+    /// present key: the set names identities, and a rotated one signs with
+    /// another key (ADR-049 Amendment 6). The chain is the only
     /// authority for who may challenge an Agent when the source is a chain
     /// client (ADR-013 amendment, validator allowlist). An absent value is an
     /// empty set, never an error.
@@ -391,12 +393,15 @@ pub trait ChainVerifier: Send + Sync {
         let value = self
             .read_storage_finalized(&crate::codec::active_validator_set_storage_key())
             .await?;
-        match value {
-            None => Ok(Vec::new()),
-            Some(bytes) => {
-                crate::codec::decode_active_validator_set(&bytes).map_err(ChainError::Decode)
-            }
+        let Some(bytes) = value else {
+            return Ok(Vec::new());
+        };
+        let mut keys =
+            crate::codec::decode_active_validator_set(&bytes).map_err(ChainError::Decode)?;
+        for key in &mut keys {
+            *key = crate::rotation::present_key(self, key).await?;
         }
+        Ok(keys)
     }
 
     /// Enumerate storage keys under a prefix at the verified finalized head

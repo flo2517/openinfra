@@ -121,8 +121,8 @@ pub async fn rotate_once(
 
 /// The key that acts for `account` at the finalized head: its own until it has
 /// rotated.
-async fn present_key(
-    verifier: &dyn ChainVerifier,
+pub(crate) async fn present_key<V: ChainVerifier + ?Sized>(
+    verifier: &V,
     account: &[u8; 32],
 ) -> Result<[u8; 32], ChainError> {
     match verifier
@@ -242,5 +242,29 @@ mod tests {
             .await
             .expect("finished");
         assert_eq!(chain.submission_count(), 1);
+    }
+
+    /// ADR-049 Amendment 6: the validator allowlist holds present keys.
+    #[tokio::test]
+    async fn a_rotated_validator_is_listed_by_its_present_key() {
+        let chain = TestChain::new();
+        // Two identities, the second rotated: a compact length, then the accounts.
+        let mut set = vec![2 << 2];
+        set.extend_from_slice(&[1; 32]);
+        set.extend_from_slice(&[2; 32]);
+        chain
+            .storage
+            .lock()
+            .unwrap()
+            .insert(crate::codec::active_validator_set_storage_key(), set);
+        chain
+            .storage
+            .lock()
+            .unwrap()
+            .insert(map_storage_key("Keys", "CurrentKey", &[2; 32]), vec![3; 32]);
+        assert_eq!(
+            chain.read_active_validator_set().await.expect("read"),
+            vec![[1; 32], [3; 32]]
+        );
     }
 }
