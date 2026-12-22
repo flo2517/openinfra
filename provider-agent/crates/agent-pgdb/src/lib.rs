@@ -86,6 +86,29 @@ pub fn validate_scram_verifier(verifier: &str) -> Result<(), PgError> {
     Ok(())
 }
 
+/// DP16 revision 3.1: the certificate's public key (SPKI, DER) hashes to `server_key` in the signed
+/// block. The pin is what the tenant's client checks; the Agent refuses to start otherwise. The
+/// private key's match with the certificate is checked separately (not yet: needs a signing crate).
+pub fn check_server_pin(cert_pem: &[u8], server_key: &[u8]) -> Result<(), PgError> {
+    use sha2::{Digest, Sha256};
+    let refused = |why: &str| {
+        PgError::Refused(format!(
+            "the server certificate does not start the database: {why}"
+        ))
+    };
+    let (_, pem) = x509_parser::pem::parse_x509_pem(cert_pem).map_err(|_| refused("not PEM"))?;
+    let (_, cert) =
+        x509_parser::parse_x509_certificate(&pem.contents).map_err(|_| refused("not X.509"))?;
+    let spki = cert.public_key().raw;
+    let digest = Sha256::digest(spki);
+    if server_key.len() != 32 || digest.as_slice() != server_key {
+        return Err(refused(
+            "its public key does not hash to server_key in the signed block",
+        ));
+    }
+    Ok(())
+}
+
 /// Length of the padded base64 text of `bytes` bytes.
 fn base64_len(bytes: usize) -> usize {
     bytes.div_ceil(3) * 4
@@ -112,7 +135,7 @@ pub fn init_sql(database: &str, role: &str, verifier: &str) -> Result<String, Pg
     ))
 }
 
-/// The access file (DP16 revision 3): the superuser is local only; the tenant's role reaches its own
+/// The access file (DP16 revision 3): the Agent's superuser reaches the local socket only, with its password; the tenant's role reaches its own
 /// database over TLS with SCRAM and nothing else; every other connection is rejected.
 pub fn hba_conf(database: &str, role: &str) -> Result<String, PgError> {
     let identifier = |name: &str| {
@@ -128,7 +151,7 @@ pub fn hba_conf(database: &str, role: &str) -> Result<String, PgError> {
     }
     Ok(format!(
         "# Written by the Agent (DP16 revision 3). Applied with -c hba_file=.\n\
-         local all postgres peer\n\
+         local all openinfra_admin scram-sha-256\n\
          hostssl {database} {role} 0.0.0.0/0 scram-sha-256\n\
          hostssl {database} {role} ::/0 scram-sha-256\n\
          host all all all reject\n\
@@ -453,7 +476,9 @@ mod access_tests {
     #[test]
     fn the_access_file_lets_only_the_tenant_role_in_over_tls() {
         let conf = hba_conf("tenantdb", "tenant_app").expect("hba");
-        assert!(conf.contains("local all postgres peer"));
+        // The Agent's superuser on the local socket, with its password (peer would refuse it, DP16 3.2).
+        assert!(conf.contains("local all openinfra_admin scram-sha-256"));
+        assert!(!conf.contains("peer"));
         assert!(conf.contains("hostssl tenantdb tenant_app 0.0.0.0/0 scram-sha-256"));
         assert!(!conf
             .lines()
@@ -566,5 +591,27 @@ mod tenant_material_tests {
         assert!(sql.contains("REVOKE CONNECT ON DATABASE \"tenantdb\" FROM PUBLIC"));
         assert!(init_sql("tenantdb", "postgres", &verifier()).is_err());
         assert!(init_sql("tenantdb\"; DROP", "tenant_app", &verifier()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::*;
+
+    #[test]
+    fn the_pin_must_be_the_sha256_of_the_certificates_public_key() {
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["db.test".to_string()]).expect("cert");
+        let cert_pem = certified.cert.pem();
+        let (_, pem) = x509_parser::pem::parse_x509_pem(cert_pem.as_bytes()).expect("pem");
+        let (_, cert) = x509_parser::parse_x509_certificate(&pem.contents).expect("x509");
+        use sha2::Digest;
+        let pin: [u8; 32] = sha2::Sha256::digest(cert.public_key().raw).into();
+        assert!(check_server_pin(cert_pem.as_bytes(), &pin).is_ok());
+        let mut other = pin;
+        other[0] ^= 1;
+        assert!(check_server_pin(cert_pem.as_bytes(), &other).is_err());
+        assert!(check_server_pin(cert_pem.as_bytes(), &pin[..31]).is_err());
+        assert!(check_server_pin(b"not a certificate", &pin).is_err());
     }
 }
