@@ -1,0 +1,150 @@
+name: E2E suites (manual)
+
+# Runs chosen E2E suites in a row on one dev stack, started by hand from the
+# Actions tab. Not a PR check and not scheduled: a full stack needs a
+# from-source Substrate build (see tests/e2e/README.md for what runs here and
+# what still needs a real machine).
+
+on:
+  workflow_dispatch:
+    inputs:
+      suites:
+        description: >-
+          Suite numbers to run, in order, separated by spaces. Allowed:
+          60 70 75 80 90 95 97. Suite 90 needs no extra setup; 60 and 70 need the
+          on-chain scheduling flag, which this workflow sets for the whole run.
+        required: true
+        default: "60 70"
+        type: string
+
+permissions:
+  contents: read
+
+# One run at a time per branch; a queued run waits rather than sharing the stack.
+concurrency:
+  group: e2e-suites-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  e2e:
+    name: E2E suites on one stack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      # The suite list is checked against an allowlist before it reaches any
+      # shell command: the input is passed through the environment, never
+      # interpolated into the script text.
+      - name: Resolve the requested suites
+        id: plan
+        env:
+          REQUESTED: ${{ inputs.suites }}
+        run: |
+          set -euo pipefail
+          allowed="60 70 75 80 90 95 97"
+          names=()
+          for token in $REQUESTED; do
+            case " $allowed " in
+              *" $token "*) ;;
+              *) echo "e2e-suites: '$token' is not an allowed suite (allowed: $allowed)" >&2; exit 1 ;;
+            esac
+            match=$(ls tests/e2e/suites/ | grep -E "^${token}-.*\.sh$" || true)
+            [[ $(wc -l <<<"$match" | tr -d ' ') -eq 1 && -n "$match" ]] || { echo "e2e-suites: suite $token has no single file in tests/e2e/suites/" >&2; exit 1; }
+            names+=("${match%.sh}")
+          done
+          [[ ${#names[@]} -gt 0 ]] || { echo "e2e-suites: no suites requested" >&2; exit 1; }
+          onchain=false
+          for n in "${names[@]}"; do
+            case "$n" in 60-*|70-*) onchain=true ;; esac
+          done
+          {
+            echo "names=${names[*]}"
+            echo "onchain=$onchain"
+          } >> "$GITHUB_OUTPUT"
+          echo "Running in order: ${names[*]} (on-chain scheduling: $onchain)"
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: control-plane/go.mod
+          cache-dependency-path: |
+            control-plane/go.sum
+            protocol/generated/go/go.sum
+
+      - name: Restore the BuildKit build cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/buildx-cache
+          key: buildx-cache-${{ hashFiles('blockchain/**', 'control-plane/**', 'provider-agent/**', 'protocol/**', 'deployments/**', '**/Cargo.lock', '**/go.sum') }}
+          restore-keys: |
+            buildx-cache-
+
+      - name: Disk before the build
+        run: |
+          df -h / | tail -n 1
+          docker system df || true
+
+      - name: Bring up the dev stack
+        uses: ./.github/actions/dev-stack
+        with:
+          buildx-cache-dir: ${{ runner.temp }}/buildx-cache
+          onchain-scheduling: ${{ steps.plan.outputs.onchain }}
+
+      - name: Check the runtime version served by the node
+        run: |
+          set -euo pipefail
+          source_spec=$(grep -oE '^[[:space:]]*spec_version: [0-9]+' blockchain/runtime/src/lib.rs | grep -oE '[0-9]+$' | head -n 1)
+          served=$(curl --fail --silent --max-time 10 -H 'content-type: application/json' \
+            --data '{"jsonrpc":"2.0","id":1,"method":"state_getRuntimeVersion","params":[]}' \
+            http://127.0.0.1:9944/)
+          served_spec=$(grep -oE '"specVersion": *[0-9]+' <<<"$served" | grep -oE '[0-9]+$' || true)
+          echo "source spec_version=$source_spec, served spec_version=$served_spec"
+          [[ "$served_spec" == "$source_spec" ]] || { echo "e2e-suites: the node serves spec $served_spec, the source declares $source_spec" >&2; exit 1; }
+
+      - name: Run the requested suites in order
+        env:
+          NAMES: ${{ steps.plan.outputs.names }}
+        run: |
+          set -o pipefail
+          # shellcheck disable=SC2086 -- the names were validated above; word splitting is intended
+          E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" tests/e2e/run.sh $NAMES
+
+      - name: Collect the logs and reports (no secrets, no config)
+        if: always()
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/e2e-artifact"
+          mkdir -p "$out"
+          if [[ -d "$RUNNER_TEMP/e2e-reports" ]]; then
+            find "$RUNNER_TEMP/e2e-reports" -maxdepth 1 -type f \( -name '*.md' -o -name '*.log' \) \
+              ! -iname '*key*' ! -iname '*token*' ! -iname '*secret*' ! -iname '*config*' ! -iname '*.env*' ! -iname '*.pem' \
+              -exec cp {} "$out/" \;
+          fi
+          # Refuse to upload anything that looks like a credential.
+          if find "$out" -type f \( -iname '*key*' -o -iname '*.pem' -o -iname '*.env*' -o -iname '*config*' -o -iname '*token*' \) | grep -q .; then
+            echo "e2e-suites: refusing to upload a credential-like file" >&2; exit 1
+          fi
+          docker compose --env-file .env -f deployments/docker-compose.yml logs --no-color --tail=500 > "$out/compose-tail.log" 2>&1 || true
+          ls -la "$out"
+
+      - name: Upload the logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: e2e-suites-${{ github.run_id }}
+          path: ${{ runner.temp }}/e2e-artifact
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Disk after the run
+        if: always()
+        run: |
+          df -h / | tail -n 1
+          docker system df || true
+          docker images --format '{{.Repository}}:{{.Tag}} {{.Size}}' | grep -i openinfra || true
+
+      - name: Tear the stack down
+        if: always()
+        run: docker compose --env-file .env -f deployments/docker-compose.yml down -v || true
