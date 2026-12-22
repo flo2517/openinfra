@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Suite 85: replica routing through the loopback gateway (ADR-056 Phase 2
+# Suite 87: replica routing through the loopback gateway (ADR-056 Phase 2
 # shape, ADR-069 slice 1, issue #348 / #54). Runs with NO Docker, NO Control
 # Plane and NO chain: the replicas are in-process fake echo servers inside the
 # gateway package's Go tests, over real loopback sockets.
@@ -28,14 +28,14 @@ export E2E_REPO_ROOT="$repo_root"
 . "$repo_root/tests/e2e/lib/common.sh"
 
 cd "$repo_root/control-plane"
-log "suite 85: replica routing through the loopback gateway"
+log "suite 87: replica routing through the loopback gateway"
 
 run_row() {
   local row="$1" pattern="$2"
-  if go test -race -count=1 -run "$pattern" ./internal/gateway/ >/tmp/e2e-85-"$row".log 2>&1; then
+  if go test -race -count=1 -run "$pattern" ./internal/gateway/ >/tmp/e2e-87-"$row".log 2>&1; then
     log "row $row: PASS"
   else
-    cat /tmp/e2e-85-"$row".log >&2
+    cat /tmp/e2e-87-"$row".log >&2
     fail "row $row: FAIL (see output above)"
   fi
 }
@@ -46,4 +46,4 @@ run_row 3 'TestTrafficMovesWhenReplicaDiesAndStopsAfterHealthDeadline'
 run_row 4 'TestUnhealthyReplicaIsNeverDialed'
 run_row 5 'TestConnectionBoundRefusesExtraClients|TestIdleConnectionIsClosed'
 
-log "suite 85: all five rows passed"
+log "suite 87: all five rows passed"
