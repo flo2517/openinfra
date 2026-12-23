@@ -12,6 +12,7 @@ import { readLease, remainingBlocks } from './src/lease.js';
 import { visibleText } from './src/visible-text.js';
 import { pinFinalized } from './src/finalized-rpc.js';
 import { checkRuntime } from './src/verified-runtime.js';
+import { readQueue } from './src/queue.js';
 import { createRuntimeGate } from './src/runtime-gate.js';
 
 const statusElement = document.getElementById('status');
@@ -19,7 +20,7 @@ const bodyElement = document.getElementById('catalogue-body');
 const catalogueStatus = document.getElementById('catalogue-status');
 const CATALOGUE_REFRESH_MS = 60_000;
 const RUNTIME_RECHECK_MS = 30_000;
-const ACTION_BUTTONS = () => [document.querySelector('#lease-form button'), document.querySelector('#deploy-form button')];
+const ACTION_BUTTONS = () => [document.querySelector('#lease-form button'), document.querySelector('#deploy-form button'), document.querySelector('#queue-form button')];
 
 function renderStatus(status) {
   statusElement.textContent = status.text;
@@ -142,6 +143,7 @@ async function main() {
     onCleared: () => clearFigures(),
   });
   wireLeaseDetail(connection, () => last, gate);
+  wireQueueView(connection, gate);
   wireDeployPreview(gate);
 
   // CR13: each check gets a number; an answer older than the last one applied is dropped,
@@ -250,6 +252,65 @@ function wireLeaseDetail(connection, lastHead, gate) {
       detail.hidden = true;
     }
   });
+}
+
+// wireQueueView reads one queue record: the commitment an owner published, its
+// version and whether it is retired (ADR-060). Read-only, at the finalized block,
+// gated, textContent only. A record that does not decode is never shown in part.
+function wireQueueView(connection, gate) {
+  const form = document.getElementById('queue-form');
+  const status = document.getElementById('queue-status');
+  const detail = document.getElementById('queue-detail');
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    detail.hidden = true;
+    if (!gate.allowed()) {
+      status.textContent = 'Runtime non vérifié : aucune file lue.';
+      return;
+    }
+    let owner;
+    let queue;
+    try {
+      const data = new FormData(form);
+      owner = hexBytes(data.get('owner'));
+      queue = hexBytes(data.get('queue'));
+    } catch (error) {
+      status.textContent = 'Saisie invalide : ' + visibleText(error.message);
+      return;
+    }
+    status.textContent = 'Lecture en cours…';
+    try {
+      const rpc = await pinFinalized((method, params) => connection.request(method, params));
+      const runtime = await checkRuntime(rpc);
+      if (!runtime.verified || !gate.allowed()) {
+        status.textContent = 'Runtime non vérifié : aucune file lue.';
+        return;
+      }
+      const record = await readQueue(rpc, owner, queue);
+      if (!gate.allowed()) {
+        status.textContent = 'Runtime non vérifié : aucune file lue.';
+        return;
+      }
+      if (!record) {
+        status.textContent = 'Aucune file pour ce propriétaire et cet identifiant.';
+        return;
+      }
+      document.getElementById('queue-commitment').textContent = visibleText(record.commitment);
+      document.getElementById('queue-version').textContent = String(record.version);
+      document.getElementById('queue-retired').textContent = record.retired ? 'oui' : 'non';
+      detail.hidden = false;
+      status.textContent = 'File lue au bloc finalisé.';
+    } catch (error) {
+      status.textContent = 'Forme de donnée inconnue ou lecture impossible : ' + visibleText(error.message);
+    }
+  });
+}
+
+// hexBytes reads a hex string of exactly 32 bytes (0x optional), or throws.
+function hexBytes(value) {
+  const text = String(value ?? '').trim().replace(/^0x/i, '');
+  if (!/^[0-9a-fA-F]{64}$/.test(text)) throw new Error('32 octets en hexadécimal attendus');
+  return Uint8Array.from(text.match(/../g), (pair) => parseInt(pair, 16));
 }
 
 // Deploy preview: validates the form, encodes the call with the SDK's browser encoder,
