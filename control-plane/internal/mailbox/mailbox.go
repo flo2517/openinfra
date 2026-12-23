@@ -433,6 +433,8 @@ type Server struct {
 	orders *SnapshotOrderStore
 	// endpoints is nil unless EnableEndpointRecords was called (ADR-013 §2).
 	endpoints *EndpointRecordStore
+	// storage is nil unless EnableStorageRecords was called (ADR-068 Amendment 3).
+	storage *StorageRecordStore
 	// leaseRecords and leaseMesh are nil unless EnableLeaseEndpointRecords was
 	// called (ADR-069 Amendment 3).
 	leaseRecords *LeaseEndpointStore
@@ -479,6 +481,10 @@ func (s *Server) Handler() http.Handler {
 	}
 	if s.endpoints != nil {
 		mux.HandleFunc(endpointRecordsPathBase, s.endpointRecordsHandler)
+	}
+	if s.storage != nil {
+		mux.HandleFunc(storageRecordsPath, s.storageListHandler)
+		mux.HandleFunc(storageRecordsPathBase, s.storageRecordHandler)
 	}
 	if s.leaseRecords != nil {
 		mux.HandleFunc(leaseEndpointRecordsPathBase, s.leaseEndpointRecordsHandler)

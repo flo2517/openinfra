@@ -481,6 +481,54 @@ async fn handle_activate() -> Result<()> {
 /// form `controlplane-admin fund-account` and the dev funding script take).
 /// Purely local -- the identity key is read, its public half printed; no
 /// chain access, any mode.
+/// ADR-068 Amendment 3: with `storage.advertised_address` set, signs the
+/// address and keeps it in the mailboxes. Nothing is published without it.
+async fn publish_storage_address(
+    config: &AgentConfig,
+    identity_manager: &Ed25519IdentityManager,
+    chain: Option<Arc<dyn agent_chain::ChainVerifier>>,
+    published_mailboxes: Option<&serde_json::Value>,
+) -> anyhow::Result<()> {
+    let Some(advertised) = config.storage.advertised_address.as_deref() else {
+        return Ok(());
+    };
+    let address = agent_core::endpoint_publisher::record_endpoint(advertised)
+        .map_err(|error| anyhow::anyhow!("storage.advertised_address: {error}"))?;
+    let settings = endpoint_publish::Settings::load(published_mailboxes)?;
+    let (Some(settings), Some(verifier)) = (settings, chain) else {
+        tracing::error!(
+            "storage.advertised_address is set, but publishing it needs a chain (chain_mode) and mailboxes: it is NOT published"
+        );
+        return Ok(());
+    };
+    let account = identity_manager.account().await?;
+    info!(
+        %address,
+        "storage node: this address is published; it is public for good"
+    );
+    let state_path = PathBuf::from(format!(
+        "{}-storage-signed-at",
+        config.executor.state_path.display()
+    ));
+    endpoint_publish::spawn_storage(
+        settings,
+        identity_manager.ed25519_seed(),
+        account,
+        address,
+        state_path,
+        move || {
+            let verifier = Arc::clone(&verifier);
+            async move {
+                verifier
+                    .signing_genesis_hash()
+                    .await
+                    .map_err(|error| anyhow::anyhow!("{error}"))
+            }
+        },
+    );
+    Ok(())
+}
+
 async fn handle_account() -> Result<()> {
     let config = load_config()?;
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
@@ -1815,6 +1863,13 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // in dev mode too. A node that cannot start stops the Agent's start.
     if config.storage.enabled {
         storage::start(&config, &identity_manager, chain_verifier.clone()).await?;
+        publish_storage_address(
+            &config,
+            &identity_manager,
+            chain_verifier.clone(),
+            published_mailboxes.as_ref(),
+        )
+        .await?;
     }
 
     let addr: SocketAddr = config.agent.listen_address.parse()?;

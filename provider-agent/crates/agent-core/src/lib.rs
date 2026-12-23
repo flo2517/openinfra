@@ -42,6 +42,7 @@ pub mod queue_entry;
 pub mod secret_pull;
 pub mod secret_rotation;
 pub mod secret_update;
+pub mod storage_record;
 pub mod tenant_metrics;
 pub mod trusted_file;
 
@@ -186,6 +187,10 @@ pub struct StorageSettings {
     /// a tenant with a `grant_key_id` allows may then store on this node. Off
     /// by default, and it needs a `chain_mode` other than `off`.
     pub write_grants: bool,
+    /// `host:port` at which tenants reach this node, to be published so that
+    /// they can find it (ADR-068 Amendment 3). Unset, nothing is published.
+    /// A published address is public for good.
+    pub advertised_address: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -212,6 +217,7 @@ impl Default for StorageSettings {
             max_concurrent_streams: 16,
             tenants: Vec::new(),
             write_grants: false,
+            advertised_address: None,
         }
     }
 }
