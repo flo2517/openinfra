@@ -374,3 +374,89 @@ No pallet storage, no lease hook, no spec bump for the address. Needed from the 
 - A chain view more than 20 blocks behind closes open connections and admits no new one.
 - A changed fingerprint closes the lease's connections and starts a new challenge.
 - An unproven address receives no more challenges than the rate bound allows.
+
+
+## Amendment 3, addendum: the signed read of a lease endpoint record
+
+Status: Accepted, decided by the coordinator under Florian's delegation. This extends "Who may read a record" in Amendment 3 and defines the request only. The write side is "Who may store a record".
+
+
+
+## Who may read
+
+A mailbox serves a lease's record only to a registered gateway, and only through a signed request.
+A gateway counts as registered when its account is in the gateway registry (pallet gateway,
+`Gateways`) at the mailbox's finalized head. The registry has no other status, so "active" means
+present there, and a gateway that deregisters is refused from the next finalized head on.
+
+### The request
+
+    GET /lease-endpoint-records/{lease_id}
+    X-Openinfra-Gateway:  the gateway's account, 64 hex characters (32 bytes)
+    X-Openinfra-Block:    a finalized block number, decimal
+    X-Openinfra-Signature: 128 hex characters, a 64-byte Ed25519 signature
+
+The signed message is the concatenation of:
+
+    domain       "openinfra/lease-endpoint-get/v1\0"   (32 bytes, ASCII then NUL)
+    genesis      32 bytes, the chain's genesis block hash
+    mailbox_len  u16 LE, then mailbox_id: ASCII, the mailbox's own configured identifier
+                 (the public base URL it is served at, exactly as the operator configures it)
+    lease_id     u64 LE
+    gateway      32 bytes, the gateway account named in the header
+    block        u64 LE, the finalized block named in the header
+
+The signing key is the gateway's transport key, `GatewayRecord.transport_key` in the registry
+at the same finalized head (32 bytes, read from the chain, never from the request). The mailbox
+verifies the signature with that key, as Ed25519 (RFC 8032). The registry does not name the scheme;
+this text does, and a transport key is used only as an Ed25519 public key.
+
+GT1. The request must arrive over https. A mailbox never serves a signed read over plain http,
+except loopback in dev, the same rule as the PUT.
+
+GT2. Anyone can become a gateway: registration needs only a bond posted from an account of its
+own. Presence in the registry is therefore not a trust decision. It limits who may read a record
+to accounts that posted the bond, and the bond is what the chain holds against them. The record's
+own signature remains the only proof that an address is the provider's.
+
+### The checks, in order
+
+1. The source is inside its per-source budget (120 requests per minute, counted before any other
+   check, so the budget answers the same to everyone).
+2. The headers parse: the account is 32 bytes, the block is decimal and fits u64.
+3. The block is within 64 blocks of the mailbox's finalized head, both sides (no older replay, no
+   future-dated request).
+4. The account is in `Gateways` at the finalized head, and the signature verifies under its transport
+   key over the message above.
+5. The lease is live: Active and before its end (the same rule as the PUT).
+6. A record is held for the lease and it verifies under the lease provider's present key (a record
+   the mailbox holds is re-verified before it is served, so a key change makes it unservable).
+
+If any check 2 to 6 fails, or no record is held, the mailbox answers 404 with a fixed body. Every
+refusal (gateway unknown, bad signature, stale block, lease unknown or not live, no record) gets the
+same status, headers and body. A chain read that fails answers 503 with a fixed body, whoever asks.
+
+### What the answer reveals
+
+- A gateway that is registered and signs correctly gets the held record bytes (200). The record is
+  the provider's signed link between a lease, a key and an address; a copy that someone already holds
+  stays verifiable while its signature is valid (as Amendment 3 already says).
+- Nobody learns from the answer whether a lease exists, whether a gateway is registered, or which step
+  failed. Response timing differs between steps and is not hidden; the lookup is a map read, so the
+  difference is small, and the budget in check 1 is the bound.
+
+### Replay
+
+The message binds the genesis (no other chain), the mailbox identifier (a request for one mailbox is
+not valid at another), the lease and the gateway, and a finalized block within 64 blocks (a request
+cannot be kept and used later). Within the window a captured request can be replayed to the same
+mailbox for the same lease and gateway; the answer is the same record the gateway was allowed to read,
+so the replay gains nothing.
+
+### Settled items
+
+1. Settled: the transport key is Ed25519 (written into the text above).
+2. Settled: "active" means "present in `Gateways`" (the pallet has no other status, no leaving state).
+3. The mailbox identifier: operators configure it; it must be the same string the gateway uses for that
+   mailbox. The gateway's configured mailbox list must carry it.
+4. The 64-block window and the 120 per minute budget are proposals; set them with the runtime slot time.

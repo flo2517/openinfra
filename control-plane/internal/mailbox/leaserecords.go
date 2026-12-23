@@ -71,6 +71,8 @@ type LeaseEndpointStore struct {
 	perProvider    map[[32]byte]int
 	maxPerProvider int
 	maxRecords     int
+	// reads is the signed read's state (budgets, mailbox identifier, GT1).
+	reads leaseReadState
 }
 
 // NewLeaseEndpointStore returns an empty store for one chain.
@@ -82,6 +84,12 @@ func NewLeaseEndpointStore(genesis [32]byte, maxPerProvider, maxRecords int) *Le
 		perProvider:    map[[32]byte]int{},
 		maxPerProvider: maxPerProvider,
 		maxRecords:     maxRecords,
+		reads: leaseReadState{
+			puts:       newSourceLimiter(maxLeasePutsPerSourcePerMinute),
+			gets:       newSourceLimiter(maxLeaseGetsPerSourcePerMinute),
+			badSigs:    &badSignatures{},
+			requireTLS: true, // GT1: a signed read is https unless the dev switch says otherwise
+		},
 	}
 }
 
@@ -173,16 +181,26 @@ func (s *Server) leaseEndpointRecordsHandler(w http.ResponseWriter, r *http.Requ
 	switch r.Method {
 	case http.MethodPut:
 		s.putLeaseEndpointRecord(w, r, leaseID)
+	case http.MethodGet:
+		s.getLeaseEndpointRecord(w, r, leaseID)
 	default:
-		w.Header().Set("Allow", "PUT")
-		writeError(w, http.StatusMethodNotAllowed, "this route takes PUT only (the signed GET is a later slice)")
+		w.Header().Set("Allow", "GET, PUT")
+		writeError(w, http.StatusMethodNotAllowed, "this route takes GET (signed, registered gateways) and PUT")
 	}
 }
 
 func (s *Server) putLeaseEndpointRecord(w http.ResponseWriter, r *http.Request, leaseID uint64) {
+	if !s.leaseRecords.reads.puts.allow(sourceOf(r), s.leaseRecords.clock()) {
+		writeError(w, http.StatusTooManyRequests, "too many record PUTs from this source")
+		return
+	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxLeaseEndpointRecordBytes))
 	if err != nil {
 		writeError(w, http.StatusRequestEntityTooLarge, "the lease record is larger than the bound")
+		return
+	}
+	if s.leaseRecords.reads.badSigs.over(r) {
+		writeError(w, http.StatusTooManyRequests, "too many refused signatures from this source")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
@@ -219,6 +237,7 @@ func (s *Server) putLeaseEndpointRecord(w http.ResponseWriter, r *http.Request, 
 	}
 	rec, err := gateway.VerifyLeaseRecord(body, s.leaseRecords.genesis, facts.Provider, leaseID, ed25519.PublicKey(presentKey[:]), s.leaseRecords.clock())
 	if err != nil || rec.LeaseID != leaseID {
+		s.leaseRecords.reads.badSigs.add(r)
 		writeError(w, http.StatusForbidden, ErrLeaseRecordNotVerified.Error())
 		return
 	}

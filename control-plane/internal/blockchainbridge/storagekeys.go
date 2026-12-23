@@ -120,3 +120,9 @@ func TimestampNowStorageKey() string {
 	key := append(twox128([]byte("Timestamp")), twox128([]byte("Now"))...)
 	return "0x" + hex.EncodeToString(key)
 }
+
+// GatewayRecordStorageKey is Gateway::Gateways[account] (ADR-069 G1, the gateway
+// registry): the runtime's pallet name, then the Blake2_128Concat account key.
+func GatewayRecordStorageKey(account []byte) string {
+	return MapStorageKey("Gateway", "Gateways", account)
+}
