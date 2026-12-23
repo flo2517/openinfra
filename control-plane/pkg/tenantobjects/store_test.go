@@ -46,6 +46,10 @@ type fakeNode struct {
 	cutAfter int
 	// damage flips a byte of every blob served.
 	damage bool
+	// perWindow bounds the listings a window serves (the node's ten a minute, SG28b); zero: no bound.
+	// inWindow counts the listings of the current window; resetWindow starts a new one.
+	perWindow int
+	inWindow  int
 
 	// names is what a listing of named objects serves; disorder makes it
 	// ignore the cursor.
