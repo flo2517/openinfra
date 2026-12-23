@@ -488,8 +488,14 @@ func run() error {
 		slog.Error("OPENINFRA_TRUSTED_PROXIES is invalid", "error", err)
 		os.Exit(1)
 	}
+	// The public overview has its own budget, sized so that a console that
+	// refreshes every few seconds, and a few such consoles behind one address,
+	// stay within it. Cached pages cost nothing against it.
+	overviewRateLimit := envIntOrDefault("DASHBOARD_OVERVIEW_RATE_LIMIT_PER_MINUTE", 120)
+	overviewLimiter := ratelimit.NewRedisLimiter(redisClient, overviewRateLimit, 60)
 	dashboardServer := dashboard.New(pool, redisClient, chainClient, walletService, userRepository, authLimiter, workloadService).
 		WithUserLimiter(limiter).
+		WithOverviewLimiter(overviewLimiter).
 		WithTrustedProxies(trustedProxies).
 		WithAllowedOrigins(allowedOrigins).
 		WithFrontendReleases(releaseRepository).

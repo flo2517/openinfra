@@ -65,7 +65,9 @@ func (t Trusted) IP(r *http.Request) string {
 	if err != nil || !t.trusts(peerAddr) {
 		return peer
 	}
-	hops := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
+	// Every X-Forwarded-For line counts, in the order the hops were added: a
+	// proxy that appends its own line must not hide the one before it.
+	hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
 	for i := len(hops) - 1; i >= 0; i-- {
 		hop, err := netip.ParseAddr(strings.TrimSpace(hops[i]))
 		if err != nil {
@@ -76,6 +78,18 @@ func (t Trusted) IP(r *http.Request) string {
 		}
 	}
 	return peer
+}
+
+// LimitKey is the address a per-client limit counts. It is IP, except that an
+// IPv6 client is counted by its /64, so one host cannot multiply its limit by
+// changing the low bits of its address. IPv4 clients are counted one by one.
+func (t Trusted) LimitKey(r *http.Request) string {
+	ip := t.IP(r)
+	addr, err := netip.ParseAddr(ip)
+	if err != nil || !addr.Is6() {
+		return ip
+	}
+	return netip.PrefixFrom(addr, 64).Masked().Addr().String() + "/64"
 }
 
 func peerHost(remoteAddr string) string {

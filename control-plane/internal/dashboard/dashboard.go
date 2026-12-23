@@ -50,6 +50,10 @@ type Server struct {
 	wallet    *walletlogin.Service
 	users     userauth.Repository
 	limiter   RateLimiter
+	// overviewLimiter counts the builds of the public overview. It is separate
+	// from limiter (login), so a console that refreshes every few seconds does
+	// not use up the login budget.
+	overviewLimiter RateLimiter
 	// userLimiter is the per-user request budget applied to every
 	// authenticated tenant and operator route (see requireRole). It is keyed
 	// by user ID, so it shares one budget with the gRPC interceptor and the
@@ -265,6 +269,13 @@ func New(pool *pgxpool.Pool, redisClient redis.UniversalClient, chain *blockchai
 // authenticated tenant and operator route. It is a separate method rather
 // than a constructor argument because the auth limiter passed to New is
 // keyed by client IP, a different policy from this one.
+// WithOverviewLimiter sets the limiter for rebuilds of the public overview.
+// Without one the overview is not limited, which is the test default only.
+func (s *Server) WithOverviewLimiter(limiter RateLimiter) *Server {
+	s.overviewLimiter = limiter
+	return s
+}
+
 // WithTrustedProxies sets the proxies whose X-Forwarded-For header the per-client
 // rate limits believe. With none set, the peer address is used.
 func (s *Server) WithTrustedProxies(trusted clientaddr.Trusted) *Server {
@@ -423,24 +434,48 @@ func (c *overviewCache) put(now time.Time, pagination overviewPagination, result
 	c.entries[pagination] = cachedOverview{at: now, result: result}
 }
 
+// overview serves the public page. A cached page costs nothing, so the limit
+// counts only the rebuilds. The rebuild runs on a context that outlives the
+// visitor's request, so a visitor who hangs up cannot leave a half-built page
+// in the cache for everyone else.
 func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
-	if !s.allowRate(r.Context(), w, r, "overview") {
-		return
-	}
 	pagination := parseOverviewPagination(r)
 	if result, ok := s.overviews.get(s.now(), pagination); ok {
 		writeJSON(w, http.StatusOK, result)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	if !s.allowOverviewBuild(w, r) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Second)
 	defer cancel()
 	result, err := s.loadOverview(ctx, pagination)
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "authoritative provider data unavailable"})
 		return
 	}
-	s.overviews.put(s.now(), pagination, result)
+	if ctx.Err() == nil {
+		s.overviews.put(s.now(), pagination, result)
+	}
 	writeJSON(w, http.StatusOK, result)
+}
+
+// allowOverviewBuild limits the rebuilds of the public overview per client.
+// If the limiter itself is unavailable the page is still built: the page is
+// public and read-only, and a limiter outage must not blank it.
+func (s *Server) allowOverviewBuild(w http.ResponseWriter, r *http.Request) bool {
+	if s.overviewLimiter == nil {
+		return true
+	}
+	allowed, err := s.overviewLimiter.Allow(r.Context(), "overview:"+s.trusted.LimitKey(r))
+	if err != nil {
+		return true
+	}
+	if !allowed {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate limit exceeded"})
+		return false
+	}
+	return true
 }
 
 func (s *Server) loadOverview(ctx context.Context, pagination overviewPagination) (Overview, error) {

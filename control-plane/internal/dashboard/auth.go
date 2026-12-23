@@ -230,7 +230,7 @@ func (s *Server) allowRate(ctx context.Context, w http.ResponseWriter, r *http.R
 	if s.limiter == nil {
 		return true
 	}
-	allowed, err := s.limiter.Allow(ctx, action+":"+s.trusted.IP(r))
+	allowed, err := s.limiter.Allow(ctx, action+":"+s.trusted.LimitKey(r))
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "rate limiter unavailable"})
 		return false

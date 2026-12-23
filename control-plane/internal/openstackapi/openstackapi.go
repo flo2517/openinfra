@@ -205,7 +205,7 @@ func rateLimitTokenIssuance(limiter RateLimiter, trusted clientaddr.Trusted, nex
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 		defer cancel()
-		allowed, err := limiter.Allow(ctx, "openstack-token-issue:"+trusted.IP(r))
+		allowed, err := limiter.Allow(ctx, "openstack-token-issue:"+trusted.LimitKey(r))
 		if err != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusServiceUnavailable)
