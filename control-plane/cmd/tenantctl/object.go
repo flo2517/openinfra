@@ -61,12 +61,21 @@ const objectUsage = `usage: tenantctl object key    --key <file>
    or: tenantctl object seal   --index <file> --root <file>
    or: tenantctl object grant-key --key <file>
    or: tenantctl object grant  --index <file> --root <file> --key <file> --chain <json-rpc> --lease <id> --account <hex> --name <name> [--name <name>]... --out <file> [--ttl <duration>] [--reader <agent key>] [--genesis <hex>]
-   or: tenantctl object keygen --root <file> --out <file>`
+   or: tenantctl object keygen --root <file> --out <file>
+   or: tenantctl object publish   --index <file> --root <file> --key <file> --chain <json-rpc> --nodes ... --bucket <name> --wallet <file> [--genesis <hex>]
+   or: tenantctl object pull      --index <file> --root <file> --key <file> --chain <json-rpc> --nodes ... --bucket <name> (--account <hex> | --wallet <file>) [--discard]
+   or: tenantctl object buckets   --root <file> --key <file> --chain <json-rpc> --nodes ... (--account <hex> | --wallet <file>)
+   or: tenantctl object unpublish --index <file> --root <file> --key <file> --chain <json-rpc> --wallet <file> [--genesis <hex>]
+   or: tenantctl object status    --index <file> [--root <file>]
+   or: tenantctl object names   --key <file> --chain <json-rpc> --nodes ... --prefix observation/<lease>/ [--start-after <name>]
+   or: tenantctl object rm-name --key <file> --chain <json-rpc> --nodes ... --name <name> [--name <name>]...`
 
 type objectFlags struct {
 	index, root, key, chain, nodes, name, file, out string
-	replace, trustRPC                               bool
-	reader, lease, genesis, account                 string
+	prefix, startAfter                              string
+	bucket, wallet, account                         string
+	replace, trustRPC, discard                      bool
+	reader, lease                                   string
 	names                                           nameList
 	ttl                                             time.Duration
 	ttlSet                                          bool
@@ -97,8 +106,16 @@ var objectRequired = map[string][]string{
 
 	"grant-key": {"key"},
 	"grant":     {"index", "root", "key", "chain", "lease", "account", "name", "out"},
-	// ADR-074 §6.
-	"keygen": {"root", "out"},
+	// ADR-074.
+	"keygen":    {"root", "out"},
+	"publish":   {"index", "root", "key", "chain", "nodes", "bucket", "wallet"},
+	"pull":      {"index", "root", "key", "chain", "nodes", "bucket"},
+	"buckets":   {"root", "key", "chain", "nodes"},
+	"unpublish": {"index", "root", "key", "chain", "wallet"},
+	"status":    {"index"},
+	// ADR-068 Amendment 2.
+	"names":   {"key", "chain", "nodes", "prefix"},
+	"rm-name": {"key", "chain", "nodes", "name"},
 }
 
 func runObject(args []string, stdout, stderr io.Writer) error {
@@ -127,10 +144,15 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 	flags.StringVar(&f.out, "out", "", "where to write the object, or the grant")
 	flags.StringVar(&f.reader, "reader", "", "`grant`: the key the lease's Agent must have, 64 hex digits; by default the one its provider registered")
 	flags.StringVar(&f.lease, "lease", "", "`grant`: the lease the reader serves")
-	flags.StringVar(&f.genesis, "genesis", "", "`grant`: the genesis hash the chain at --chain must have")
-	flags.StringVar(&f.account, "account", "", "`grant`: the account the lease must belong to, 64 hex digits (`tenantctl account` prints yours)")
+	flags.StringVar(&f.account, "account", "", "an account, 64 hex digits (`tenantctl account` prints yours): for `grant` the one the lease must belong to; for `pull` and `buckets` the publishing one, when the wallet is not at hand")
 	flags.DurationVar(&f.ttl, "ttl", defaultGrantTTL, "`grant`: how long the grant lasts, up to the lease's end; by default the shorter of 24h and what is left of the lease")
 	flags.BoolVar(&f.replace, "replace", false, "replace an object of the same name")
+	flags.StringVar(&f.bucket, "bucket", "", "the published bucket's name; it never goes on chain")
+	flags.StringVar(&f.wallet, "wallet", "", "the wallet that signs the bucket's pointer (and pays for it)")
+	flags.BoolVar(&f.discard, "discard", false, "let `pull` drop changes that were not published")
+	flags.StringVar(&f.prefix, "prefix", "", "`names`: observation/<lease>/, optionally with more of the name")
+	flags.StringVar(&f.startAfter, "start-after", "", "`names`: only names after this one")
+	genesis := genesisFlags(flags)
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -188,10 +210,13 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 		grantKey.Wipe()
 		return nil
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	config := tenantobjects.Config{IndexPath: f.index}
 	var rpc *blockchainbridge.RPCClient
-	if command != "ls" && command != "seal" {
+	var chain tenantobjects.Chain
+	if command != "ls" && command != "seal" && command != "status" {
 		endpoints, err := tenantclient.ParseEndpoints(f.chain)
 		if err != nil {
 			return fmt.Errorf("--chain: %w", err)
@@ -207,6 +232,11 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		config.Key, config.Keys = key, tenantobjects.Registry{RPC: rpc}
+		if command == "publish" || command == "pull" || command == "buckets" || command == "unpublish" {
+			if chain, err = bucketChainFor(ctx, endpoints[0], f, *genesis, stderr); err != nil {
+				return err
+			}
+		}
 	}
 	if f.root != "" {
 		root, err := tenantsecrets.LoadRoot(f.root)
@@ -227,12 +257,9 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	// Only the root can check the index. Without it these two still work, and
-	// say so: the output is whatever the file holds.
-	if config.Root == nil && (command == "ls" || command == "audit") {
+	// Only the root can check the index. Without it these still work, and say
+	// so: the output is whatever the file holds.
+	if config.Root == nil && (command == "ls" || command == "audit" || command == "status") {
 		fmt.Fprintln(stderr, "tenantctl: not verified: without --root, nothing checks that your secrets root wrote this index")
 	}
 
@@ -242,8 +269,66 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 	switch command {
+	case "names":
+		return listNames(ctx, store, nodes, f.prefix, f.startAfter, stdout, stderr)
+	case "rm-name":
+		return removeNames(ctx, store, nodes, f.names, stdout)
 	case "grant":
-		return writeGrant(ctx, store, rpc, key, f, stdout)
+		return writeGrant(ctx, store, rpc, key, f, *genesis, stdout)
+	case "status":
+		status, err := store.Status()
+		if err != nil {
+			return err
+		}
+		switch {
+		case !status.Published:
+			fmt.Fprintln(stdout, "not published")
+		case status.Unpublished:
+			fmt.Fprintf(stdout, "bucket %q, sequence %d, with unpublished changes\n", status.Name, status.Sequence)
+		default:
+			fmt.Fprintf(stdout, "bucket %q, sequence %d, published\n", status.Name, status.Sequence)
+		}
+	case "publish":
+		status, err := store.Status()
+		if err != nil {
+			return err
+		}
+		if !status.Published {
+			fmt.Fprint(stderr, publishNotice)
+		}
+		result, err := store.Publish(ctx, chain, f.bucket, nodes)
+		warn(result.Failures, "node not used")
+		if err != nil {
+			return err
+		}
+		warn(result.Stale, "not deleted yet (`prune` asks again)")
+		fmt.Fprintf(stdout, "published %q: sequence %d, %d objects, manifest on %d/%d nodes\n",
+			f.bucket, result.Sequence, result.Objects, len(result.Holders), tenantobjects.Replicas)
+	case "pull":
+		result, err := store.Pull(ctx, chain, chain.Account(), f.bucket, nodes, f.discard)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "pulled %q: sequence %d, %d objects\n", f.bucket, result.Sequence, result.Objects)
+	case "buckets":
+		buckets, err := store.Buckets(ctx, chain, chain.Account(), nodes)
+		if err != nil {
+			return err
+		}
+		for _, bucket := range buckets {
+			if bucket.Err != nil {
+				fmt.Fprintf(stderr, "tenantctl: warning: bucket %x: %v\n", bucket.ID, bucket.Err)
+				continue
+			}
+			fmt.Fprintf(stdout, "%d\t%d objects\t%q\n", bucket.Sequence, bucket.Objects, bucket.Name)
+		}
+	case "unpublish":
+		failed, err := store.Unpublish(ctx, chain)
+		if err != nil {
+			return err
+		}
+		warn(failed, "not deleted yet (`prune` asks again)")
+		fmt.Fprintln(stdout, "unpublished: the record is gone from the chain and its deposit released")
 	case "put":
 		source, err := os.Open(f.file)
 		if err != nil {
@@ -260,6 +345,7 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 		}
 		warn(result.Failures, "node not used")
 		warn(result.Stale, "the replaced copy was not deleted")
+		remindToPublish(store, stderr)
 		fmt.Fprintf(stdout, "stored %q: %d/%d copies\n", f.name, len(result.Holders), tenantobjects.Replicas)
 		for _, holder := range result.Holders {
 			fmt.Fprintln(stdout, "  "+holder)
@@ -292,6 +378,7 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 		}
 		warn(failed, "did not confirm the deletion (its ciphertext can no longer be opened)")
 		fmt.Fprintf(stdout, "removed %q and its key from this index (an older copy of the index can still open a copy a node keeps)\n", f.name)
+		remindToPublish(store, stderr)
 	case "prune":
 		result, err := store.Prune(ctx)
 		if err != nil {
@@ -368,7 +455,11 @@ const defaultGrantTTL = 24 * time.Hour
 // The lease read from the chain names the reader and bounds the expiry. Only
 // the grant is written: what the reader needs to open the objects belongs in a
 // sealed spec, which this command does not make.
-func writeGrant(ctx context.Context, store *tenantobjects.Store, rpc *blockchainbridge.RPCClient, storage ed25519.PrivateKey, f objectFlags, stdout io.Writer) error {
+func writeGrant(ctx context.Context, store *tenantobjects.Store, rpc *blockchainbridge.RPCClient, storage ed25519.PrivateKey, f objectFlags, pin genesisOptions, stdout io.Writer) error {
+	// `grant` signs with no wallet: there is no pin to move.
+	if pin.Accept {
+		return errors.New("--accept-genesis re-pins a wallet: `object grant` takes none")
+	}
 	terms := tenantobjects.GrantTerms{}
 	var err error
 	if terms.Lease, err = strconv.ParseUint(f.lease, 10, 64); err != nil {
@@ -404,6 +495,10 @@ func writeGrant(ctx context.Context, store *tenantobjects.Store, rpc *blockchain
 	}
 	defer grantKey.Wipe()
 
+	want, err := pin.explicitGenesis()
+	if err != nil {
+		return err
+	}
 	hash, err := rpc.BlockHash(ctx, 0)
 	if err != nil {
 		return fmt.Errorf("read the chain's genesis: %w", err)
@@ -412,14 +507,8 @@ func writeGrant(ctx context.Context, store *tenantobjects.Store, rpc *blockchain
 	if err != nil {
 		return fmt.Errorf("read the chain's genesis: %w", err)
 	}
-	if f.genesis != "" {
-		want, err := parseGenesisHex(f.genesis)
-		if err != nil {
-			return fmt.Errorf("--genesis: %w", err)
-		}
-		if *want != *genesis {
-			return fmt.Errorf("the node reports genesis %x, not the %x of --genesis: no grant made", *genesis, *want)
-		}
+	if want != nil && *want != *genesis {
+		return fmt.Errorf("the node reports genesis %x, not the %x the command names: no grant made", *genesis, *want)
 	}
 	terms.Genesis = *genesis
 
