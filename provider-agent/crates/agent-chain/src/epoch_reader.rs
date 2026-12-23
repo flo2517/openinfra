@@ -56,6 +56,32 @@ pub fn decode_epoch_record(bytes: &[u8]) -> Result<EpochEntry, EpochReadError> {
     Ok(EpochEntry { epoch, writer })
 }
 
+/// Domain of the database resource id (ADR-075 Amendment 2). Shared with the Go side.
+pub const DATABASE_RESOURCE_DOMAIN: &[u8] = b"openinfra/managed-database/resource/v1";
+
+/// The group id of a managed database: 32 bytes the tenant drew at group creation. An empty,
+/// short, long or all-zero id is refused (ADR-075 Amendment 2).
+pub fn check_group_id(group_id: &[u8]) -> Result<[u8; 32], &'static str> {
+    let id: [u8; 32] = group_id
+        .try_into()
+        .map_err(|_| "the group id is not 32 bytes")?;
+    if id == [0u8; 32] {
+        return Err("the group id is all zero");
+    }
+    Ok(id)
+}
+
+/// The on-chain `ResourceId` of a managed database group: blake2b-256 over the domain, the chain's
+/// genesis hash and the group id. It does not depend on the lease or the provider, so the id stays
+/// the same when the database moves to another provider under a new lease.
+pub fn database_resource_id(genesis: &[u8; 32], group_id: &[u8; 32]) -> [u8; 32] {
+    let mut input = Vec::with_capacity(DATABASE_RESOURCE_DOMAIN.len() + 64);
+    input.extend_from_slice(DATABASE_RESOURCE_DOMAIN);
+    input.extend_from_slice(genesis);
+    input.extend_from_slice(group_id);
+    crate::codec::blake2_256(&input)
+}
+
 /// The one finalized read the epoch record needs. Every `ChainVerifier`
 /// provides it, and tests provide a small fake.
 #[async_trait]
@@ -116,6 +142,38 @@ mod tests {
         out.extend_from_slice(&[9u8; 32]);
         out.extend_from_slice(&5u64.to_le_bytes());
         out
+    }
+
+    #[test]
+    fn the_resource_id_matches_the_shared_vectors() {
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../protocol/testdata/managed-database-resource-vectors.json"
+        ))
+        .expect("vectors");
+        for case in doc["cases"].as_array().expect("cases") {
+            let genesis: [u8; 32] = hex::decode(case["genesis"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let group: [u8; 32] = hex::decode(case["group_id"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            assert_eq!(
+                hex::encode(database_resource_id(&genesis, &group)),
+                case["resource_id"].as_str().unwrap(),
+                "case {}",
+                case["name"]
+            );
+        }
+    }
+
+    #[test]
+    fn a_group_id_must_be_32_bytes_and_not_zero() {
+        assert!(check_group_id(&[]).is_err());
+        assert!(check_group_id(&[1u8; 31]).is_err());
+        assert!(check_group_id(&[0u8; 32]).is_err());
+        assert_eq!(check_group_id(&[5u8; 32]).unwrap(), [5u8; 32]);
     }
 
     #[tokio::test]
