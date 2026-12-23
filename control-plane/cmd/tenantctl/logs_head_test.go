@@ -274,7 +274,7 @@ func TestDeleteRefusesAnUnverifiedHeadAndTheNewest(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, own), blob, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "junk.head"), []byte("not a head"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "observation_42_stdout_"+strings.Repeat("1", 32)+"_head-junk.head"), []byte("not a head"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	var out, errs strings.Builder
@@ -282,7 +282,7 @@ func TestDeleteRefusesAnUnverifiedHeadAndTheNewest(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "cannot be read or verified") {
 		t.Fatalf("an unverified head in the folder did not refuse: %v", err)
 	}
-	if err := os.Remove(filepath.Join(dir, "junk.head")); err != nil {
+	if err := os.Remove(filepath.Join(dir, "observation_42_stdout_"+strings.Repeat("1", 32)+"_head-junk.head")); err != nil {
 		t.Fatal(err)
 	}
 	err = deleteListedHeads(dir, 42, observationbatch.StreamStdout, pub, filled(0xaa), []string{own}, "k", "n", "c", false, true, &out, &errs)

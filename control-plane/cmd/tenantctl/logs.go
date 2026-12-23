@@ -177,6 +177,7 @@ func runLogs(args []string) error {
 	}
 	reportHeads(os.Stderr, heads, refusedHeads+offChain, report, finalized)
 	report.HeadHeight = newestHeight(heads)
+	var deleteNames []string
 	if *oldHeads || *deleteOldHeads {
 		file, err := readProgress(progressPath(*pinPath))
 		if err != nil {
@@ -190,9 +191,7 @@ func runLogs(args []string) error {
 		if err != nil {
 			return err
 		}
-		if *deleteOldHeads {
-			return deleteListedHeads(dir, *leaseID, stream, composite, genesis, names, *key, *nodesFlag, *chainRPC, *trustRPC, *yes, os.Stdout, os.Stderr)
-		}
+		deleteNames = names
 		for _, name := range names {
 			fmt.Fprintf(os.Stdout, "old head (not deleted): %s\n", name)
 		}
@@ -200,6 +199,13 @@ func runLogs(args []string) error {
 	}
 	if err := applyProgress(progressPath(*pinPath), genesis, *leaseID, *streamName, report, *acceptLaterStart, os.Stderr); err != nil {
 		return err
+	}
+	// SG25: the deletion runs only after the progress check passed and was saved, so the alert of
+	// a changed stream is printed before the evidence is removed.
+	if *deleteOldHeads {
+		if err := deleteListedHeads(dir, *leaseID, stream, composite, genesis, deleteNames, *key, *nodesFlag, *chainRPC, *trustRPC, *yes, os.Stdout, os.Stderr); err != nil {
+			return err
+		}
 	}
 	if *strict {
 		return report.strictError()
@@ -488,7 +494,7 @@ func oldHeadNames(dir string, leaseID uint64, stream observationbatch.Stream, si
 		head observationbatch.Head
 	}
 	bySegment := map[[16]byte][]candidate{}
-	checkedAt := map[uint64]bool{}
+	hashAt := map[uint64][32]byte{}
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), observationbatch.HeadSuffix) {
 			continue
@@ -503,16 +509,17 @@ func oldHeadNames(dir string, leaseID uint64, stream observationbatch.Stream, si
 		if head.Height > finalized {
 			continue // within the slack: not checkable yet, so never listed
 		}
-		// One chain call per height, not per file (SG24): a month of heads is many files.
-		onChain, seen := checkedAt[head.Height]
+		// One chain call per height, not per file (SG24), and each head is compared with that
+		// height's hash, never with another head's verdict (SG27).
+		want, seen := hashAt[head.Height]
 		if !seen {
-			onChain, err = headOnChain(rpc, head)
+			want, err = chainBlockHash(rpc, head.Height)
 			if err != nil {
 				return nil, err
 			}
-			checkedAt[head.Height] = onChain
+			hashAt[head.Height] = want
 		}
-		if !onChain {
+		if head.BlockHash != want {
 			continue
 		}
 		bySegment[head.Segment] = append(bySegment[head.Segment], candidate{name: entry.Name(), head: head})
@@ -592,18 +599,29 @@ func streamLabel(stream observationbatch.Stream) (string, error) {
 	}
 }
 
-// headOnChain reports whether a head's block hash is the hash of the finalized block at its height.
-func headOnChain(rpc queueregistry.RPC, h observationbatch.Head) (bool, error) {
-	raw, err := rpc.Call("chain_getBlockHash", h.Height)
+// chainBlockHash is the hash of the finalized block at a height.
+func chainBlockHash(rpc queueregistry.RPC, height uint64) ([32]byte, error) {
+	var out [32]byte
+	raw, err := rpc.Call("chain_getBlockHash", height)
 	if err != nil {
-		return false, fmt.Errorf("read the finalized block at height %d: %w", h.Height, err)
+		return out, fmt.Errorf("read the finalized block at height %d: %w", height, err)
 	}
 	var text string
 	if err := json.Unmarshal(raw, &text); err != nil {
-		return false, fmt.Errorf("chain_getBlockHash: %w", err)
+		return out, fmt.Errorf("chain_getBlockHash: %w", err)
 	}
 	want, err := hex.DecodeString(strings.TrimPrefix(text, "0x"))
-	return err == nil && len(want) == 32 && bytes.Equal(want, h.BlockHash[:]), nil
+	if err != nil || len(want) != 32 {
+		return out, fmt.Errorf("chain_getBlockHash at height %d: not a 32-byte hash", height)
+	}
+	copy(out[:], want)
+	return out, nil
+}
+
+// headOnChain reports whether a head's block hash is the hash of the finalized block at its height.
+func headOnChain(rpc queueregistry.RPC, h observationbatch.Head) (bool, error) {
+	want, err := chainBlockHash(rpc, h.Height)
+	return err == nil && want == h.BlockHash, err
 }
 
 // headsOnChain keeps the heads whose block hash is the hash of the finalized block at their height
@@ -917,9 +935,14 @@ func deleteListedHeads(dir string, leaseID uint64, stream observationbatch.Strea
 	if err != nil {
 		return fmt.Errorf("read the batches directory: %w", err)
 	}
+	label, err := streamLabel(stream)
+	if err != nil {
+		return err
+	}
 	newest := map[[16]byte]uint64{}
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), observationbatch.HeadSuffix) {
+		// Heads of the other stream are not this stream's to check (SG28).
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), observationbatch.HeadSuffix) || !strings.Contains(entry.Name(), "_"+label+"_") {
 			continue
 		}
 		head, ok, err := readVerifiedHead(dir, entry.Name(), signer, genesis, leaseID, stream)
@@ -950,8 +973,16 @@ func deleteListedHeads(dir string, leaseID uint64, stream observationbatch.Strea
 		}
 	}
 	objects := make([]string, 0, len(names))
+	bySegment := map[string][]string{}
+	var segments []string
 	for _, name := range names {
-		objects = append(objects, strings.ReplaceAll(name, "_", "/"))
+		object := strings.ReplaceAll(name, "_", "/")
+		objects = append(objects, object)
+		segment := object[:strings.Index(object, "/head-")]
+		if _, seen := bySegment[segment]; !seen {
+			segments = append(segments, segment)
+		}
+		bySegment[segment] = append(bySegment[segment], object)
 	}
 	if !yes {
 		for _, object := range objects {
@@ -993,12 +1024,18 @@ func deleteListedHeads(dir string, leaseID uint64, stream observationbatch.Strea
 		if err != nil {
 			return err
 		}
-		deleted, err := store.DeleteNamed(context.Background(), node, objects)
-		for _, name := range deleted {
-			fmt.Fprintf(stdout, "%s: deleted %q\n", node, name)
-		}
-		if err != nil {
-			failures = append(failures, fmt.Errorf("%s: %w", node, err))
+		// One call per segment (SG26): the node lists the common prefix of a call, so a segment's
+		// own prefix keeps each listing short. A stop names where it was, so a run can resume.
+		for _, segment := range segments {
+			deleted, err := store.DeleteNamed(context.Background(), node, bySegment[segment])
+			for _, name := range deleted {
+				fmt.Fprintf(stdout, "%s: deleted %q\n", node, name)
+			}
+			if err != nil {
+				fmt.Fprintf(stderr, "%s: stopped at segment %s after %d deleted; run again to resume (the deleted names are gone)\n", node, segment, len(deleted))
+				failures = append(failures, fmt.Errorf("%s: %w", node, err))
+				break
+			}
 		}
 	}
 	return errors.Join(failures...)
