@@ -39,6 +39,9 @@
 # "Two providers" are two accounts and two Agents on one Docker engine; the
 # workload bridge between them is checked to carry nothing.
 #
+# The helper is a very privileged container (below), so outside GitHub Actions
+# the suite refuses to start unless E2E_MESH_PRIVILEGED=1 asks for it.
+#
 # Prerequisites (failing by name, never skipped):
 #   - the full stack (make dev-up), with a runtime that has pallet-mesh and
 #     on-chain scheduling enabled; a fresh chain (see suite 70's header);
@@ -53,6 +56,11 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 export E2E_REPO_ROOT="$repo_root"
 # shellcheck source=tests/e2e/lib/common.sh
 . "$repo_root/tests/e2e/lib/common.sh"
+
+# Before anything is built or started: never by surprise on somebody's machine.
+if [[ "${GITHUB_ACTIONS:-}" != "true" && "${E2E_MESH_PRIVILEGED:-}" != "1" ]]; then
+  fail "this suite starts a container with the host's network and PID namespaces, CAP_SYS_ADMIN and the Docker socket; set E2E_MESH_PRIVILEGED=1 to allow it on this machine"
+fi
 
 require_stack_up postgres redis blockchain-node control-plane docker-socket-proxy provider-agent
 ensure_shared_binaries
