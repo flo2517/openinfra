@@ -10762,8 +10762,10 @@ mod image_pinning_tests {
                     .map_or(0, |at| at + 1);
                 let name = &head[start..];
                 let digest = &text[index + "@sha256:".len()..];
+                // A shell variable is not a reference yet: its value is made by the suite.
+                let is_variable = digest.starts_with('$');
                 let digest = digest.get(..64).unwrap_or("");
-                if digest.len() != 64 || name.is_empty() {
+                if is_variable || digest.len() != 64 || name.is_empty() {
                     continue;
                 }
                 assert!(
