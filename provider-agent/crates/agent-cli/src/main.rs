@@ -2484,7 +2484,7 @@ async fn handle_start(dev: bool) -> Result<()> {
 }
 
 async fn handle_join(dev: bool) -> Result<()> {
-    let mut config = load_config()?;
+    let config = load_config()?;
     warn_if_unpaid(config.chain.chain_mode, "join");
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     // The bond step records the marker through one handle when it can get one
@@ -2856,8 +2856,7 @@ async fn handle_join(dev: bool) -> Result<()> {
     if joined.status != sharedv1::NodeStatus::Active as i32 {
         anyhow::bail!("Control Plane returned non-active provider status")
     }
-    config.agent.id = Some(joined.provider_id.clone());
-    persist_config(&config)?;
+    record_provider_id(std::path::Path::new("config.yaml"), &joined.provider_id)?;
 
     // ADR-027 §2/§5: persist the issued leaf identity so heartbeat/start
     // use it instead of any static TLS_CERT_FILE from here on, and so the
@@ -3681,17 +3680,30 @@ fn parse_denied_accounts(raw: &str) -> Option<Vec<String>> {
 }
 
 fn persist_config(config: &AgentConfig) -> Result<()> {
-    let temporary = "config.yaml.tmp";
-    fs::write(temporary, serde_yaml::to_string(config)?)?;
-    drop_shared_write(temporary)?;
-    fs::rename(temporary, "config.yaml")?;
+    persist_config_at(std::path::Path::new("config.yaml"), config)
+}
+
+fn persist_config_at(path: &std::path::Path, config: &AgentConfig) -> Result<()> {
+    let temporary = path.with_extension("yaml.tmp");
+    fs::write(&temporary, serde_yaml::to_string(config)?)?;
+    drop_shared_write(&temporary)?;
+    fs::rename(&temporary, path)?;
     Ok(())
+}
+
+/// Writes the id a join returned. A join retries for minutes, so the file is
+/// read again here: writing back what was read at its start would undo an edit
+/// the operator made meanwhile, such as `chain_mode`.
+fn record_provider_id(path: &std::path::Path, provider_id: &str) -> Result<()> {
+    let mut config = parse_config(&fs::read_to_string(path)?)?;
+    config.agent.id = Some(provider_id.to_string());
+    persist_config_at(path, &config)
 }
 
 /// Whatever the umask, the Agent's own config.yaml must pass
 /// `load_trusted_config`. Other permission bits are left alone.
 #[cfg(unix)]
-fn drop_shared_write(path: &str) -> Result<()> {
+fn drop_shared_write(path: &std::path::Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mode = fs::metadata(path)?.permissions().mode();
     fs::set_permissions(path, fs::Permissions::from_mode(mode & !0o022))?;
@@ -3699,7 +3711,7 @@ fn drop_shared_write(path: &str) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn drop_shared_write(_: &str) -> Result<()> {
+fn drop_shared_write(_: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
@@ -4288,6 +4300,29 @@ mod tests {
         assert!(initial_config(Some(&spec), Some(ChainMode::Off)).is_err());
         assert_eq!(parse_chain_mode("pull"), Ok(ChainMode::Pull));
         assert!(parse_chain_mode("banana").is_err());
+    }
+
+    /// The operator moves `chain_mode` while a join is still retrying: the id goes
+    /// into the file as it is when the join ends, not as it was when it started.
+    #[test]
+    fn a_config_changed_during_the_join_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        persist_config_at(&path, &AgentConfig::default()).unwrap();
+        let at_start = parse_config(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(at_start.chain.chain_mode, agent_core::ChainMode::Off);
+
+        let edited = fs::read_to_string(&path)
+            .unwrap()
+            .replace("chain_mode: off", "chain_mode: pull")
+            .replace("chain_spec_path: ''", "chain_spec_path: /run/spec.json");
+        fs::write(&path, &edited).unwrap();
+        record_provider_id(&path, "ab").unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            edited.replacen("id: null", "id: ab", 1)
+        );
     }
 
     /// A missing or invalid chain spec fails at init, never at first start,

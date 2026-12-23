@@ -27,8 +27,9 @@ on:
         description: >-
           Single mode: suite numbers to run, in order, separated by spaces.
           Allowed: 40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 94 95 96 97 98 99.
-          Suites 60, 70, 86 and 99 need the on-chain scheduling flag, which this
-          workflow sets for the whole run.
+          Suites 60, 70, 86, 90, 91 and 99 need the on-chain scheduling flag, which
+          this workflow sets for the whole run. Suite 90 also puts the Compose
+          Agent in pull mode.
         required: true
         default: "60 70"
         type: string
@@ -153,6 +154,7 @@ jobs:
         id: plan
         env:
           REQUESTED: ${{ inputs.suites }}
+          chain_mode: ${{ inputs.agent_chain_mode }}
         run: |
           set -euo pipefail
           allowed="10 20 40 50 60 70 71 75 76 80 84 85 86 87 88 89 90 91 92 94 95 96 97 98 99"
@@ -169,13 +171,19 @@ jobs:
           [[ ${#names[@]} -gt 0 ]] || { echo "e2e-suites: no suites requested" >&2; exit 1; }
           onchain=false
           for n in "${names[@]}"; do
-            case "$n" in 60-*|70-*|86-*|99-*) onchain=true ;; esac
+            case "$n" in 60-*|70-*|86-*|90-*|91-*|99-*) onchain=true ;; esac
+          done
+          # Suite 90 places its K9 workload on the Compose Agent, and the chain can
+          # only choose an Agent with an offer: pull mode publishes one.
+          for n in "${names[@]}"; do
+            case "$n" in 90-*) chain_mode=pull ;; esac
           done
           {
             echo "names=${names[*]}"
             echo "onchain=$onchain"
+            echo "chain_mode=$chain_mode"
           } >> "$GITHUB_OUTPUT"
-          echo "Running in order: ${names[*]} (on-chain scheduling: $onchain)"
+          echo "Running in order: ${names[*]} (on-chain scheduling: $onchain, Compose Agent: $chain_mode)"
 
       # Suite 99, and suite 90 which runs it for K8, use kernel WireGuard: fail
       # before the build if the runner's kernel lost the module.
@@ -291,7 +299,7 @@ jobs:
           buildx-cache-dir: ${{ runner.temp }}/buildx-cache
           node-cache-dir: ${{ runner.temp }}/buildx-node-cache
           onchain-scheduling: ${{ steps.plan.outputs.onchain }}
-          agent-chain-mode: ${{ inputs.agent_chain_mode }}
+          agent-chain-mode: ${{ steps.plan.outputs.chain_mode }}
 
       - name: Check the runtime version served by the node
         run: |
@@ -315,6 +323,8 @@ jobs:
         env:
           NAMES: ${{ steps.plan.outputs.names }}
           E2E_K9_ATTESTATION: ${{ inputs.k9_attestation && '1' || '' }}
+          # Suite 90 fails if the Compose Agent does not really run in this mode.
+          AGENT_CHAIN_MODE: ${{ steps.plan.outputs.chain_mode }}
           # Suite 84 waits for block 540 (about 27 min of chain time) before its
           # rows, so it needs more than the default 1800 s per suite.
           E2E_SUITE_TIMEOUT_SECONDS: "3600"
@@ -480,6 +490,7 @@ jobs:
         id: plan
         env:
           SUITES: ${{ matrix.suites }}
+          chain_mode: ${{ matrix.mode }}
         run: |
           set -euo pipefail
           allowed="10 20 40 50 60 70 71 75 76 80 84 85 86 87 88 89 90 91 92 94 95 96 97 98 99"
@@ -495,13 +506,19 @@ jobs:
           done
           onchain=false
           for n in "${names[@]}"; do
-            case "$n" in 60-*|70-*|86-*|99-*) onchain=true ;; esac
+            case "$n" in 60-*|70-*|86-*|90-*|91-*|99-*) onchain=true ;; esac
+          done
+          # Suite 90 places its K9 workload on the Compose Agent, and the chain can
+          # only choose an Agent with an offer: pull mode publishes one.
+          for n in "${names[@]}"; do
+            case "$n" in 90-*) chain_mode=pull ;; esac
           done
           {
             echo "names=${names[*]}"
             echo "onchain=$onchain"
+            echo "chain_mode=$chain_mode"
           } >> "$GITHUB_OUTPUT"
-          echo "Group in order: ${names[*]} (on-chain scheduling: $onchain)"
+          echo "Group in order: ${names[*]} (on-chain scheduling: $onchain, Compose Agent: $chain_mode)"
 
       - name: Load WireGuard for suites 90 and 99
         if: contains(steps.plan.outputs.names, '99-') || contains(steps.plan.outputs.names, '90-')
@@ -579,7 +596,7 @@ jobs:
           buildx-cache-dir: ${{ runner.temp }}/buildx-cache
           node-cache-dir: ${{ runner.temp }}/buildx-node-cache
           onchain-scheduling: ${{ steps.plan.outputs.onchain }}
-          agent-chain-mode: ${{ matrix.mode }}
+          agent-chain-mode: ${{ steps.plan.outputs.chain_mode }}
 
       - name: Check the runtime version served by the node
         run: |
@@ -596,6 +613,8 @@ jobs:
         env:
           NAMES: ${{ steps.plan.outputs.names }}
           E2E_K9_ATTESTATION: ${{ inputs.k9_attestation && '1' || '' }}
+          # Suite 90 fails if the Compose Agent does not really run in this mode.
+          AGENT_CHAIN_MODE: ${{ steps.plan.outputs.chain_mode }}
         run: |
           set -uo pipefail
           failed=0
