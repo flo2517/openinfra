@@ -294,7 +294,11 @@ func run() error {
 	service.SetProviderHeadSource(eventLogRepository)
 	// ADR-039 §5: verify each provider-signed entry's chain anchor against the
 	// finalized canonical chain before storing it.
-	eventLogRepository.SetChainAnchorChecker(blockchainbridge.NewChainAnchorVerifier(chainClient))
+	anchorVerifier := blockchainbridge.NewChainAnchorVerifier(chainClient)
+	eventLogRepository.SetChainAnchorChecker(anchorVerifier)
+	// ADR-039 Amendment 4: a workload scheduled on chain by its tenant has no
+	// record here, so the lease itself says which provider holds it.
+	eventLogRepository.SetLeaseProviderReader(anchorVerifier)
 	// ADR-013 §3: push the current active-validator allowlist to Agents on
 	// every heartbeat. chainClient already implements ValidatorSource via
 	// RPCClient.LatestActiveValidatorKeys; a read failure degrades to
