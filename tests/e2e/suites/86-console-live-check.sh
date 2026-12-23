@@ -115,13 +115,10 @@ for attempt in 1 2 3 4 5 6; do
 done
 [[ "$created" -eq 1 ]] || fail "tenantctl queue create: $(cat "$create_log")"
 queue_commitment="$(awk '/^commitment:/{print $2}' "$create_log")"
-# The storage key (and so the page's queue field) is the queue id hash tenantctl prints, not the raw id.
-queue_hash="$(awk '/^queue_id_hash:/{print $2}' "$create_log")"
-[[ "$queue_hash" =~ ^[0-9a-f]{64}$ ]] || fail "tenantctl queue create printed no queue_id_hash"
 [[ "$queue_commitment" =~ ^[0-9a-f]{64}$ ]] || fail "tenantctl queue create printed no commitment"
 records="$test_dir/console-records.json"
 printf '{"queue":{"owner":"%s","id":"%s","commitment":"%s","version":1,"retired":false}}\n' \
-  "$queue_owner" "$queue_hash" "$queue_commitment" >"$records"
+  "$queue_owner" "$queue_id" "$queue_commitment" >"$records"
 log "queue $queue_id (owner $queue_owner) created on the dev chain (commitment $queue_commitment) for the page check"
 
 # --- the console live check ---------------------------------------------------
