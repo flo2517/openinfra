@@ -27,8 +27,9 @@
 //! key overwrites the old one, and per ADR-045 §6 key rotation IS the
 //! erasure mechanism -- after a rotation plus destruction of the old seed,
 //! every envelope sealed to the old key becomes unreadable. This module
-//! publishes the key whose seed the Agent holds; rotating means replacing
-//! the seed file (the operator's act) and restarting.
+//! publishes the key whose seed the Agent holds. [`replace_key_pair`] (run by
+//! `rotate-key`) takes a new one and keeps the replaced seed beside it, so
+//! that running leases can still be opened; delete that file to erase them.
 //!
 //! **Key file.** A 32-byte raw seed at the configured path (default
 //! `encryption.key`, next to `identity.key` in the Agent's working
@@ -37,7 +38,7 @@
 //! accidental truncation must not silently rotate the key and orphan every
 //! envelope sealed to the old one).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tracing::{info, warn};
@@ -99,6 +100,38 @@ pub fn load_or_generate_key_pair(path: &Path) -> Result<(PrivateKey, PublicKey),
          the 32-byte seed never leaves this host"
     );
     Ok((private, public))
+}
+
+/// Where [`replace_key_pair`] keeps the seed it replaced.
+pub fn previous_key_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".previous");
+    PathBuf::from(name)
+}
+
+/// The key replaced by the last [`replace_key_pair`], if any. It only opens
+/// what was sealed to it; it is never published again.
+pub fn load_previous_key(path: &Path) -> Result<Option<PrivateKey>, KeyFileError> {
+    let previous = previous_key_path(path);
+    if !previous.exists() {
+        return Ok(None);
+    }
+    Ok(Some(load_or_generate_key_pair(&previous)?.0))
+}
+
+/// Takes a new key pair, published at the Agent's next start. The replaced
+/// seed moves to [`previous_key_path`]; the one kept before it is dropped.
+pub fn replace_key_pair(path: &Path) -> Result<(), KeyFileError> {
+    if path.exists() {
+        // A file that does not load is reported, not moved over a good one.
+        load_or_generate_key_pair(path)?;
+        std::fs::rename(path, previous_key_path(path)).map_err(|error| KeyFileError::Io {
+            path: path.display().to_string(),
+            error: error.to_string(),
+        })?;
+    }
+    load_or_generate_key_pair(path)?;
+    Ok(())
 }
 
 /// Writes the seed file 0600 (the seed is the whole secret: ADR-045 §6).
@@ -257,6 +290,35 @@ pub enum KeyFileError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replaced_key_still_opens_what_was_sealed_to_it() {
+        use crate::secret_opener::ProviderEnvelopeOpener;
+        use agent_core::secret_rotation::EnvelopeOpener;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("encryption.key");
+        let (_, first) = load_or_generate_key_pair(&path).expect("first");
+        assert!(load_previous_key(&path).expect("none yet").is_none());
+        let sealed = hybridkem::seal(&first, b"info", b"spec").expect("seal");
+
+        replace_key_pair(&path).expect("replace");
+        let (current, second) = load_or_generate_key_pair(&path).expect("second");
+        assert_ne!(first.to_bytes(), second.to_bytes());
+        assert!(hybridkem::open(&current, b"info", &sealed).is_err());
+        let previous = load_previous_key(&path).expect("kept");
+        let opener = ProviderEnvelopeOpener::new(current).with_previous(previous);
+        assert_eq!(opener.open(b"info", &sealed).expect("opens"), b"spec");
+    }
+
+    #[test]
+    fn a_key_file_that_does_not_load_is_left_in_place() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("encryption.key");
+        agent_core::keyfile::write_private_key(&path, b"short").expect("write");
+        assert!(replace_key_pair(&path).is_err());
+        assert!(!previous_key_path(&path).exists());
+    }
 
     #[test]
     fn set_encryption_key_call_is_pallet_10_call_index_6_plus_the_raw_key() {

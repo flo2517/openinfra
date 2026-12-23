@@ -228,6 +228,7 @@ enum Fetched {
 pub struct SpecDelivery {
     verifier: Arc<dyn ChainVerifier>,
     private_key: Arc<PrivateKey>,
+    previous_key: Option<Arc<PrivateKey>>,
     mailboxes: Vec<String>,
     handler: Arc<dyn VerifiedSpecHandler>,
     http: reqwest::Client,
@@ -263,6 +264,26 @@ impl SpecDelivery {
         )
     }
 
+    /// Also opens envelopes sealed to the key replaced by the last rotation.
+    pub fn with_previous_key(mut self, previous: Option<PrivateKey>) -> Self {
+        self.previous_key = previous.map(Arc::new);
+        self
+    }
+
+    /// Opens with the current key, then with the replaced one.
+    fn open_envelope(
+        &self,
+        info: &[u8],
+        envelope: &[u8],
+    ) -> Result<Vec<u8>, hybridkem::HybridKemError> {
+        hybridkem::open(&self.private_key, info, envelope).or_else(|error| {
+            match &self.previous_key {
+                Some(previous) => hybridkem::open(previous, info, envelope).map_err(|_| error),
+                None => Err(error),
+            }
+        })
+    }
+
     /// Builds the component with explicit [`DeliveryOptions`] (agent-cli
     /// passes the config's `allow_non_public_locators_dev` + the resolver
     /// seam; tests mock the resolver).
@@ -285,6 +306,7 @@ impl SpecDelivery {
         Ok(Self {
             verifier,
             private_key: Arc::new(private_key),
+            previous_key: None,
             mailboxes: validated,
             handler,
             http,
@@ -461,7 +483,7 @@ impl SpecDelivery {
                     // a second locator carrying a different envelope is
                     // itself suspicious -- and every candidate is verified
                     // identically, so nothing is trusted by order.
-                    let spec_bytes = match hybridkem::open(&self.private_key, &info, &envelope) {
+                    let spec_bytes = match self.open_envelope(&info, &envelope) {
                         Ok(spec_bytes) => spec_bytes,
                         Err(error) => {
                             warn!(
