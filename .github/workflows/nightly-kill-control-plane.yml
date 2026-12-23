@@ -58,6 +58,9 @@ jobs:
         uses: ./.github/actions/dev-stack
         with:
           buildx-cache-dir: ${{ runner.temp }}/buildx-cache
+          # The chain places the workloads, on Agents that publish their offer.
+          onchain-scheduling: "true"
+          agent-chain-mode: pull
 
       # Only main saves: a branch restores and never adds a copy to the cache pool.
       - name: Save the buildx cache (main only)
@@ -72,6 +75,7 @@ jobs:
       - name: Run suite 90 (K1-K9, row by row)
         env:
           E2E_SUITE_TIMEOUT_SECONDS: "5400"
+          AGENT_CHAIN_MODE: pull
         run: |
           set -o pipefail
           E2E_REPORT_DIR="$RUNNER_TEMP/kill-cp-reports" tests/e2e/run.sh 90-kill-control-plane
