@@ -7789,7 +7789,9 @@ mod tests {
                         .split(|c: char| !c.is_alphanumeric() && c != '_')
                         .filter(|word| *word != "as_root")
                         .any(|word| {
-                            word == "Root" || word.ends_with("_root") || word.contains("EnsureRoot")
+                            word.eq_ignore_ascii_case("root")
+                                || word.ends_with("_root")
+                                || word.contains("EnsureRoot")
                         });
                     assert!(!checks_root, "{}: {line}", path.display());
                 }
@@ -8312,30 +8314,38 @@ mod tests {
         });
     }
 
-    /// The two lists of calls that run as Root, word for word. Changing one
-    /// takes an ADR, and then a change here.
+    /// The two lists of calls that run as Root and the filter that applies the
+    /// first one, each whole body word for word. Changing one takes an ADR, and
+    /// then a change here.
     #[test]
     fn the_calls_that_run_as_root_are_pinned() {
         let source = include_str!("lib.rs");
-        let list = |start: &str| {
-            let (_, rest) = source.split_once(start).expect("the function");
-            let (_, rest) = rest.split_once("call,").expect("its list");
-            let (list, _) = rest.split_once("\n}\n").expect("its end");
-            list.split_whitespace()
-                .collect::<String>()
-                .trim_end_matches([')', '}'])
-                .to_string()
+        let body = |start: &str| {
+            let (_, rest) = source.split_once(start).expect("the item");
+            let (body, _) = rest.split_once("\n}\n").expect("its end");
+            body.split_whitespace().collect::<String>()
         };
         assert_eq!(
-            list("\nfn is_emergency_call("),
-            "RuntimeCall::Escrow(pallet_escrow::Call::set_paused{..",
+            body("\nfn is_emergency_call("),
+            "call:&RuntimeCall)->bool{\
+             matches!(call,RuntimeCall::Escrow(pallet_escrow::Call::set_paused{..}))",
         );
         assert_eq!(
-            list("::Contains<RuntimeCall> for GovernanceRootCalls {"),
-            "RuntimeCall::System(frame_system::Call::authorize_upgrade{..}\
+            body("::UnfilteredDispatchable for SudoCall {"),
+            "typeRuntimeOrigin=RuntimeOrigin;\
+             fndispatch_bypass_filter(self,origin:RuntimeOrigin,)\
+             ->frame_support::dispatch::DispatchResultWithPostInfo{\
+             if!is_emergency_call(&self.0){\
+             returnErr(frame_system::Error::<Runtime>::CallFiltered.into());}\
+             self.0.dispatch_bypass_filter(origin)}",
+        );
+        assert_eq!(
+            body("::Contains<RuntimeCall> for GovernanceRootCalls {"),
+            "fncontains(call:&RuntimeCall)->bool{matches!(call,\
+             RuntimeCall::System(frame_system::Call::authorize_upgrade{..}\
              |frame_system::Call::authorize_upgrade_without_checks{..})\
              |RuntimeCall::Sudo(pallet_sudo::Call::set_key{..})\
-             |RuntimeCall::Escrow(pallet_escrow::Call::set_paused{..",
+             |RuntimeCall::Escrow(pallet_escrow::Call::set_paused{..}))}",
         );
     }
 
