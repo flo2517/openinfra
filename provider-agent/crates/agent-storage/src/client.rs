@@ -248,7 +248,7 @@ fn tls_client(
     Ok(Arc::new(config))
 }
 
-async fn connect(
+pub(crate) async fn connect(
     target: &NodeTarget,
     identity: &ClientIdentity,
     call_timeout: Duration,

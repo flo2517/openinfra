@@ -34,10 +34,15 @@ type badSignatures struct {
 	counts map[string]int
 }
 
+// source is the peer's address, an IPv6 one by its /64: the rest is the
+// client's to change. No proxy may sit in front, or every client is the proxy.
 func source(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
+		return ip.Mask(net.CIDRMask(64, 128)).String()
 	}
 	return host
 }

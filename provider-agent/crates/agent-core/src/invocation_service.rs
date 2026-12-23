@@ -38,6 +38,9 @@ pub struct ReservedFunction {
     lease_end_unix: Option<u64>,
     /// Unix second of the last finalized read that showed the lease live (0 = never).
     live_at: AtomicU64,
+    /// Set once the function is registered for its tenant after its image was fetched and pulled
+    /// (FN18). Only a tied function is kept live by the sweep.
+    tied: std::sync::atomic::AtomicBool,
 }
 
 /// How long a function may run on its last finalized read of its lease before
@@ -67,6 +70,7 @@ impl ReservedFunction {
             max_duration_ms: MAX_DURATION_MS,
             lease_end_unix: None,
             live_at: AtomicU64::new(0),
+            tied: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -206,6 +210,35 @@ impl InvocationService {
             }
             None => false,
         }
+    }
+
+    /// Records that a function is tied: registered for its tenant after its image was fetched and
+    /// pulled. Returns false when no function is registered for the lease.
+    pub fn mark_tied(&self, lease_id: u64) -> bool {
+        match self
+            .functions
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&lease_id)
+        {
+            Some(function) => {
+                function
+                    .tied
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether a function has been tied (FN18). A restored function waiting for its image is
+    /// registered but not tied.
+    pub fn is_tied(&self, lease_id: u64) -> bool {
+        self.functions
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&lease_id)
+            .is_some_and(|f| f.tied.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     /// Removes every function whose lease ended at or before `now_unix`, and

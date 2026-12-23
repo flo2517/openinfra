@@ -337,6 +337,19 @@ func TestASourceOfFalseSignaturesIsTurnedAway(t *testing.T) {
 	}
 }
 
+func TestAnIPv6SourceIsCountedByItsPrefix(t *testing.T) {
+	for address, want := range map[string]string{
+		"[2001:db8:1:2:3:4:5:6]:40000": "2001:db8:1:2::",
+		"[2001:db8:1:2:ffff::1]:9":     "2001:db8:1:2::",
+		"203.0.113.7:40000":            "203.0.113.7",
+		"[::ffff:203.0.113.7]:1":       "::ffff:203.0.113.7",
+	} {
+		if got := source(&http.Request{RemoteAddr: address}); got != want {
+			t.Errorf("%s counts as %s, want %s", address, got, want)
+		}
+	}
+}
+
 // signedBy rewrites the record's signature with another key.
 func (m *mesh) signedBy(record *meshv1.PeerRecord, key ed25519.PrivateKey) *meshv1.PeerRecord {
 	record.Signature = ed25519.Sign(key, peerRecordSignedMessage(m.chain.genesis, record))
