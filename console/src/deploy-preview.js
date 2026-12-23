@@ -53,6 +53,7 @@ export function validateDeployForm(form) {
       cpuMillicores: Number(cpu),
       ramMB,
       storageGB,
+      gpuCount: 0, // the form offers no GPU yet (ADR-054)
       zone,
       minReputationBps,
       requiresVM: Boolean(form.requiresVM),
@@ -73,6 +74,7 @@ export function summarize(params) {
     `CPU : ${params.cpuMillicores} millicores`,
     `RAM : ${params.ramMB} Mo`,
     `Stockage : ${params.storageGB} Go`,
+    `GPU : ${params.gpuCount}`,
     `Zone : ${params.zone || '(toute zone)'}`,
     `Réputation minimale : ${params.minReputationBps} points de base`,
     `Machine virtuelle requise : ${params.requiresVM ? 'oui' : 'non'}`,
@@ -116,6 +118,7 @@ export function decodeScheduleWorkload(bytes) {
   const cpuMillicores = reader.u32();
   const ramMB = reader.u64();
   const storageGB = reader.u64();
+  const gpuCount = reader.u8();
   const zoneBytes = reader.take(reader.compact());
   const minReputationBps = reader.u16();
   const vmByte = reader.u8();
@@ -138,6 +141,7 @@ export function decodeScheduleWorkload(bytes) {
     cpuMillicores,
     ramMB,
     storageGB,
+    gpuCount,
     zone: new TextDecoder('utf-8', { fatal: true }).decode(zoneBytes),
     minReputationBps,
     requiresVM,
@@ -154,6 +158,7 @@ function sameParams(a, b) {
     && a.cpuMillicores === b.cpuMillicores
     && a.ramMB === b.ramMB
     && a.storageGB === b.storageGB
+    && a.gpuCount === b.gpuCount
     && a.zone === b.zone
     && a.minReputationBps === b.minReputationBps
     && a.requiresVM === b.requiresVM
