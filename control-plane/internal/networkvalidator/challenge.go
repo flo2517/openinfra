@@ -178,6 +178,12 @@ func (c *ChallengeClient) endpointFor(ctx context.Context, providerID string, ac
 			if c.config.NoDashboardFallback {
 				return AgentEndpoint{}, fmt.Errorf("provider %s has no signed endpoint record and the dashboard fallback is off; not dialed: %w", providerID, errNoSignedRecord)
 			}
+		case SourceUnanswered:
+			// RR9b: a mailbox did not answer, so the lack of a record is not the
+			// provider's fault. Not dialed and not scored; the caller tries again later.
+			if c.config.NoDashboardFallback {
+				return AgentEndpoint{}, fmt.Errorf("provider %s: no mailbox answered for its record and the dashboard fallback is off; not dialed", providerID)
+			}
 		}
 	}
 	return c.config.Resolver.Resolve(ctx, providerID)
@@ -209,24 +215,18 @@ func (c *ChallengeClient) challenge(ctx context.Context, providerID string, acco
 	if err != nil {
 		return ChallengeResult{}, err
 	}
+	endpoint, err := c.endpointFor(ctx, providerID, account, registered)
+	if err != nil {
+		// errNoSignedRecord is returned as is (wrapped): the caller decides whether
+		// a provider with no record is scored failed (see run.go, RR9b).
+		return ChallengeResult{}, fmt.Errorf("resolve agent endpoint for provider %s: %w", providerID, err)
+	}
+
 	payload := make([]byte, challengePayloadSize)
 	if _, err := rand.Read(payload); err != nil {
 		return ChallengeResult{}, fmt.Errorf("generate challenge payload: %w", err)
 	}
 	payloadHash := sha256.Sum256(payload)
-
-	endpoint, err := c.endpointFor(ctx, providerID, account, registered)
-	if err != nil {
-		// RR9: a live provider that never published a signed record, with the
-		// dashboard fallback off, is a challenge it cannot answer. It is scored as
-		// failed (as an unreachable Agent is), not left as "could not attempt", so
-		// the round is not retried every tick with no backoff.
-		if errors.Is(err, errNoSignedRecord) {
-			return ChallengeResult{ScoreBps: failingScoreBps, SampleCount: 1, PayloadHash: payloadHash, Reason: err.Error()}, nil
-		}
-		return ChallengeResult{}, fmt.Errorf("resolve agent endpoint for provider %s: %w", providerID, err)
-	}
-
 	challengeID := uuid.NewString()
 
 	callCtx, cancel := context.WithTimeout(ctx, c.config.DialTimeout+c.config.ChallengeTimeout)

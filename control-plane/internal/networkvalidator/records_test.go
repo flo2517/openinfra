@@ -95,8 +95,9 @@ func TestARecordSignedByAnotherKeyIsRefused(t *testing.T) {
 	attacker := rrKey(3)
 	var gets atomic.Int32
 	box := fakeMailbox(t, accountOf(victim), rrRecord(attacker, rrGenesis, rrNow-10, "198.51.100.9:7443"), &gets)
-	if _, src := readerAt(t, rrNow, box.URL).Endpoint(context.Background(), accountOf(victim), true); src != SourceNone {
-		t.Fatal("a record signed by another key must not resolve the victim")
+	// A record that does not verify is an answer that is not usable, not "no record" (RR9b).
+	if _, src := readerAt(t, rrNow, box.URL).Endpoint(context.Background(), accountOf(victim), true); src != SourceUnanswered {
+		t.Fatalf("a record signed by another key must not resolve the victim: source=%v", src)
 	}
 }
 
@@ -116,8 +117,10 @@ func TestTheWrongChainIsRefused(t *testing.T) {
 	signer := rrKey(5)
 	var gets atomic.Int32
 	box := fakeMailbox(t, accountOf(signer), rrRecord(signer, [32]byte{0x99}, rrNow-10, "203.0.113.10:7443"), &gets)
-	if _, src := readerAt(t, rrNow, box.URL).Endpoint(context.Background(), accountOf(signer), true); src != SourceNone {
-		t.Fatal("a record from another chain must not resolve")
+	// The mailbox answered, but with a record that does not verify: that is not
+	// "no record" (RR9b), so the source is SourceUnanswered, never SourceNone.
+	if _, src := readerAt(t, rrNow, box.URL).Endpoint(context.Background(), accountOf(signer), true); src != SourceUnanswered {
+		t.Fatalf("a record from another chain must not resolve: source=%v", src)
 	}
 }
 
