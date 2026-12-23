@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/openinfra/network/internal/observationbatch"
 )
@@ -367,7 +368,7 @@ func TestLargeCleanupEmptiesTheFolderAcrossStops(t *testing.T) {
 	folder := &fakeFolder{held: held, page: 2_500}
 	var out, errs strings.Builder
 	for run := 0; run < 10 && len(folder.held) > 0; run++ {
-		if err := deleteSegmentUntilDone(context.Background(), folder.delete, names, 0, "node", &out, &errs); err != nil {
+		if err := deleteSegmentUntilDone(context.Background(), folder.delete, names, noWait, "node", &out, &errs); err != nil {
 			t.Fatalf("run %d: %v", run, err)
 		}
 	}
@@ -385,8 +386,79 @@ func TestNoProgressStopsInsteadOfLooping(t *testing.T) {
 		return nil, &tenantobjects.StoppedError{Err: errors.New("the node is busy")}
 	}
 	var out, errs strings.Builder
-	err := deleteSegmentUntilDone(context.Background(), stuck, []string{"observation/42/stdout/x/head-1.head"}, 0, "node", &out, &errs)
+	err := deleteSegmentUntilDone(context.Background(), stuck, []string{"observation/42/stdout/x/head-1.head"}, noWait, "node", &out, &errs)
 	if err == nil || !strings.Contains(err.Error(), "no progress") {
 		t.Fatalf("a stop with no progress did not end the segment: %v", err)
+	}
+}
+
+// noWait is the pace of a test that does not model time.
+func noWait(time.Duration) error { return nil }
+
+// sharedNode is one node for every segment of a lease: it deletes at most budget names per minute,
+// and a wait of a minute refills it. A run with the budget used up stops before any name, so it
+// deletes nothing: the state that made the cleanup stop at one place on every rerun (SG26b).
+type sharedNode struct {
+	held   map[string]bool
+	budget int
+	full   int
+	minute int
+}
+
+func (n *sharedNode) delete(_ context.Context, names []string) ([]string, error) {
+	var deleted []string
+	var after string
+	for _, name := range names {
+		if !n.held[name] {
+			after = name
+			continue
+		}
+		if n.budget == 0 {
+			return deleted, &tenantobjects.StoppedError{After: after, Err: errors.New("the node serves ten pages a minute")}
+		}
+		n.budget--
+		delete(n.held, name)
+		deleted = append(deleted, name)
+		after = name
+	}
+	return deleted, nil
+}
+
+func (n *sharedNode) wait(time.Duration) error {
+	n.minute++
+	n.budget = n.full
+	return nil
+}
+
+// SG26b: with thirty segments, one cleanup of the node empties every segment, not only the first ones,
+// and a second run finds nothing left.
+func TestCleanupOfThirtySegmentsEmptiesThemAll(t *testing.T) {
+	bySegment := map[string][]string{}
+	var segments []string
+	held := map[string]bool{}
+	for seg := 0; seg < 30; seg++ {
+		segment := fmt.Sprintf("observation/42/stdout/%032x", seg)
+		segments = append(segments, segment)
+		for i := 0; i < 400; i++ {
+			name := fmt.Sprintf("%s/head-%020d-none.head", segment, i)
+			bySegment[segment] = append(bySegment[segment], name)
+			held[name] = true
+		}
+	}
+	node := &sharedNode{held: held, budget: 2_500, full: 2_500}
+	var out, errs strings.Builder
+	for run := 0; run < 2; run++ {
+		if err := deleteAllSegments(context.Background(), node.delete, segments, bySegment, node.wait, "node", &out, &errs); err != nil {
+			t.Fatalf("run %d: %v", run, err)
+		}
+	}
+	if len(node.held) != 0 {
+		t.Fatalf("%d names are still held after two runs", len(node.held))
+	}
+	if got := strings.Count(out.String(), ": deleted "); got != 30*400 {
+		t.Fatalf("%d deletions printed, want %d", got, 30*400)
+	}
+	if node.minute < 4 {
+		t.Fatalf("12,000 names at 2,500 a minute need several paces; the test paced %d times", node.minute)
 	}
 }
