@@ -3,6 +3,7 @@ use agent_core::epoch_fence::Observation;
 use agent_core::{ExecutorSettings, TenantAccount};
 use agent_executor::{ContainerObservation, TenantNetwork, TenantNetworkGrant, WorkloadBandwidth};
 use async_trait::async_trait;
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 const DIGEST: &str =
@@ -1179,6 +1180,7 @@ mod caller_tests {
         }));
         let a = policy_on();
         let state = fresh_state();
+        let mut memory = HashMap::new();
         let p = DatabasePath {
             state,
             ..path(true, &mine, &a)
@@ -1196,7 +1198,7 @@ mod caller_tests {
         )
         .await
         .expect("placed while this Agent is the writer");
-        assert!(recheck_write_gate(&engine, &p, 2)
+        assert!(recheck_write_gate(&engine, &p, 2, &mut memory)
             .await
             .expect("recheck")
             .is_empty());
@@ -1212,16 +1214,68 @@ mod caller_tests {
             state,
             ..path(true, &theirs, &a)
         };
-        let stopped = recheck_write_gate(&engine, &q, 3).await.expect("recheck");
+        let stopped = recheck_write_gate(&engine, &q, 3, &mut memory)
+            .await
+            .expect("recheck");
         assert_eq!(stopped.len(), 1);
         assert!(engine.calls.lock().unwrap().contains(&"stop".to_string()));
+        // DP15: a gate stop is reversible; no retention clock starts before the lease ends.
         let held = state
             .volume_retentions()
             .expect("read")
             .into_iter()
-            .find(|(id, _)| id == &stopped[0])
-            .expect("the volume is still held");
-        assert!(held.1.retained_until.is_some());
+            .find(|(id, _)| id == &stopped[0]);
+        assert!(held.is_none_or(|(_, r)| r.retained_until.is_none()));
+    }
+
+    /// DP15: one failed read does not stop a database whose last finalized observation is still fresh.
+    #[tokio::test]
+    async fn a_failed_read_within_the_staleness_bound_keeps_the_database() {
+        let engine = FakeEngine::default();
+        let st = store("caller-dp15-retry");
+        let mine = Epoch(Ok(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 10,
+        }));
+        let a = policy_on();
+        let state = fresh_state();
+        let p = DatabasePath {
+            state,
+            ..path(true, &mine, &a)
+        };
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed");
+        let mut memory = HashMap::new();
+        let ok = recheck_write_gate(&engine, &p, 2, &mut memory)
+            .await
+            .expect("recheck");
+        assert!(ok.is_empty());
+        let none = Epoch(Err(()));
+        let q = DatabasePath {
+            epochs: &none,
+            state,
+            ..path(true, &none, &a)
+        };
+        let stopped = recheck_write_gate(&engine, &q, 3, &mut memory)
+            .await
+            .expect("recheck after one failed read");
+        assert!(
+            stopped.is_empty(),
+            "one failed read must not stop it: {stopped:?}"
+        );
+        assert!(!engine.calls.lock().unwrap().contains(&"stop".to_string()));
     }
 
     /// DP15: a database whose epoch cannot be read is stopped too; no reader means refused.
@@ -1260,7 +1314,7 @@ mod caller_tests {
             ..path(true, &none, &a)
         };
         assert_eq!(
-            recheck_write_gate(&engine, &q, 2)
+            recheck_write_gate(&engine, &q, 2, &mut HashMap::new())
                 .await
                 .expect("recheck")
                 .len(),
