@@ -109,6 +109,10 @@ func run() error {
 	}
 	chainCtx, chainCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer chainCancel()
+	genesisHash, err := chainClient.GenesisHash(chainCtx)
+	if err != nil {
+		return fmt.Errorf("read the chain's genesis hash: %w", err)
+	}
 	chainHealth, err := chainClient.Health(chainCtx)
 	if err != nil {
 		return fmt.Errorf("connect Substrate: %w", err)
@@ -421,7 +425,9 @@ func run() error {
 				}
 				return agentClient.FetchUsageSummary(ctx, provider, workloadID)
 			}
-			go metering.NewCollector(meteringRepository, fetchUsage, metering.NewService(meteringRepository), collectorInterval).Run(ctx)
+			// An Agent's statement names the chain its lease is on (ADR-029 Amendment 3).
+			meteringService := metering.NewService(meteringRepository).WithGenesis(genesisHash)
+			go metering.NewCollector(meteringRepository, fetchUsage, meteringService, collectorInterval).Run(ctx)
 			slog.Info("metering usage collector enabled (evidence is recorded; the metering epoch decides pricing)", "interval", collectorInterval)
 		}
 	}
