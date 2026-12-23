@@ -96,6 +96,8 @@ pub enum PartError {
     Nodes,
     #[error("the layer part names a storage node twice")]
     DuplicateNode,
+    #[error("the layer part is not signed by the lease's consumer, or its not_after differs")]
+    Signature,
 }
 
 #[derive(Deserialize)]
@@ -206,6 +208,62 @@ pub fn parse(plain: &[u8]) -> Result<LayersPart, PartError> {
     })
 }
 
+/// The domain of the consumer's signature over a layer part (LY1).
+pub const SIGNATURE_DOMAIN: &[u8] = b"openinfra-image-layers-part-sig-v1\0";
+/// The outer frame: the signature (64 bytes), then `not_after` (u64 LE, in clear, so the mailbox
+/// can apply its replacement rule without opening the part), then the sealed part.
+pub const OUTER_HEADER_BYTES: usize = 64 + 8;
+
+/// What the consumer signs: the domain, the genesis, the lease id, `not_after` and the sha256 of
+/// the sealed part. The sealed part is bound by its hash, so the signature covers its bytes.
+pub fn signed_message(
+    genesis_hash: &[u8; 32],
+    lease_id: u64,
+    not_after_unix: u64,
+    sealed: &[u8],
+) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let mut message = SIGNATURE_DOMAIN.to_vec();
+    message.extend_from_slice(genesis_hash);
+    message.extend_from_slice(&lease_id.to_le_bytes());
+    message.extend_from_slice(&not_after_unix.to_le_bytes());
+    message.extend_from_slice(&Sha256::digest(sealed));
+    message
+}
+
+/// Opens an outer frame (LY1): checks the consumer's signature over it, then opens and parses
+/// the sealed part. The part's own `not_after` must equal the frame's, so the mailbox's clear
+/// value is the one the Agent uses. `consumer` is the lease's recorded consumer key.
+pub fn open_signed(
+    private_key: &PrivateKey,
+    genesis_hash: &[u8; 32],
+    lease_id: u64,
+    consumer: &[u8; 32],
+    outer: &[u8],
+) -> Result<LayersPart, PartError> {
+    use ed25519_dalek::{Signature, VerifyingKey};
+    if outer.len() <= OUTER_HEADER_BYTES {
+        return Err(PartError::Signature);
+    }
+    let (signature, rest) = outer.split_at(64);
+    let (not_after_bytes, sealed) = rest.split_at(8);
+    let not_after = u64::from_le_bytes(
+        not_after_bytes
+            .try_into()
+            .map_err(|_| PartError::Signature)?,
+    );
+    let signature = Signature::from_slice(signature).map_err(|_| PartError::Signature)?;
+    let key = VerifyingKey::from_bytes(consumer).map_err(|_| PartError::Signature)?;
+    let message = signed_message(genesis_hash, lease_id, not_after, sealed);
+    key.verify_strict(&message, &signature)
+        .map_err(|_| PartError::Signature)?;
+    let part = open(private_key, genesis_hash, lease_id, sealed)?;
+    if part.not_after_unix != not_after {
+        return Err(PartError::Signature);
+    }
+    Ok(part)
+}
+
 /// Opens the sealed layer part of `lease_id` with the Agent's key, then parses it.
 pub fn open(
     private_key: &PrivateKey,
@@ -282,6 +340,54 @@ mod tests {
         assert_eq!(
             open(&private, &[0xbb; 32], 7, &envelope).err(),
             Some(PartError::Open)
+        );
+    }
+
+    fn signed_outer(
+        signing: &ed25519_dalek::SigningKey,
+        lease_id: u64,
+        not_after: u64,
+        sealed: &[u8],
+    ) -> Vec<u8> {
+        use ed25519_dalek::Signer;
+        let message = signed_message(&GENESIS, lease_id, not_after, sealed);
+        let mut outer = signing.sign(&message).to_bytes().to_vec();
+        outer.extend_from_slice(&not_after.to_le_bytes());
+        outer.extend_from_slice(sealed);
+        outer
+    }
+
+    #[test]
+    fn a_part_opens_only_with_its_consumers_signature_for_its_lease() {
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[5u8; 32]);
+        let consumer = signing.verifying_key().to_bytes();
+        let plain = part_json(&[(&digest('a'), 10)], "01");
+        let (private, sealed) = sealed_for(7, &plain);
+        let outer = signed_outer(&signing, 7, 1_900_000_000, &sealed);
+        let part = open_signed(&private, &GENESIS, 7, &consumer, &outer).unwrap();
+        assert_eq!(part.layers.len(), 1);
+
+        let other = ed25519_dalek::SigningKey::from_bytes(&[6u8; 32])
+            .verifying_key()
+            .to_bytes();
+        assert_eq!(
+            open_signed(&private, &GENESIS, 7, &other, &outer).err(),
+            Some(PartError::Signature)
+        );
+        assert_eq!(
+            open_signed(&private, &GENESIS, 8, &consumer, &outer).err(),
+            Some(PartError::Signature)
+        );
+        let mut tampered = outer.clone();
+        tampered[64] ^= 1;
+        assert_eq!(
+            open_signed(&private, &GENESIS, 7, &consumer, &tampered).err(),
+            Some(PartError::Signature)
+        );
+        let wrong_clear = signed_outer(&signing, 7, 1_800_000_000, &sealed);
+        assert_eq!(
+            open_signed(&private, &GENESIS, 7, &consumer, &wrong_clear).err(),
+            Some(PartError::Signature)
         );
     }
 

@@ -495,6 +495,21 @@ impl SpecDelivery {
         lease_id: u64,
     ) -> Result<Option<crate::image_layers_part::LayersPart>, ChainError> {
         let genesis = self.verifier.signing_genesis_hash().await?;
+        // LY1: the part is signed by the lease's recorded consumer, so that key is read first.
+        // Without a finalized lease there is no key to check against, and no part is used.
+        let consumer =
+            match crate::callerauth_leases::read_finalized_lease(self.verifier.as_ref(), lease_id)
+                .await
+            {
+                Ok(Some(view)) => view.consumer,
+                Ok(None) | Err(_) => {
+                    warn!(
+                        lease_id,
+                        "no finalized lease to check the layer part against"
+                    );
+                    return Ok(None);
+                }
+            };
         let candidates = self.channel.named_for(lease_id).await?;
         let path = format!(
             "/envelopes/{lease_id}/{}",
@@ -518,7 +533,10 @@ impl SpecDelivery {
                     let opened = std::iter::once(&*self.private_key)
                         .chain(self.previous_keys.iter())
                         .find_map(|key| {
-                            crate::image_layers_part::open(key, &genesis, lease_id, &envelope).ok()
+                            crate::image_layers_part::open_signed(
+                                key, &genesis, lease_id, &consumer, &envelope,
+                            )
+                            .ok()
                         });
                     match opened {
                         Some(part) => return Ok(Some(part)),
