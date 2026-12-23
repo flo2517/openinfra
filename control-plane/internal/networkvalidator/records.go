@@ -1,0 +1,346 @@
+package networkvalidator
+
+import (
+	"context"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/openinfra/network/internal/endpointrecord"
+)
+
+// ADR-013 amendment §3: the validator learns a provider's address from its
+// endpoint record, read from configured mailboxes. The record is provider-signed
+// and verified here (wrong key, chain or endpoint are refused). The newest valid
+// record is kept, and after it expires it is still returned, marked expired: a
+// provider that stops publishing keeps its last address, and the dashboard never
+// replaces a record that was once held. The dashboard answers only for a
+// provider that never had a record (SourceNone).
+//
+// The endpoint in a record is host:port (RR1): a DNS name or an IP literal, no
+// scheme, no path. The dial resolves a name once and dials only addresses that
+// pass addressAllowed (RR3).
+
+const (
+	// recordReadTimeout is one deadline for all mailboxes together (RR5).
+	recordReadTimeout = 5 * time.Second
+	// recentRecordWindow: a held record signed this recently is returned without a
+	// new read, so a round does not re-read every mailbox for every provider (RR5).
+	recentRecordWindow = 5 * time.Minute
+	// maxRecordBody bounds one mailbox reply: a record is at most MaxRecordBytes.
+	maxRecordBody = endpointrecord.MaxRecordBytes + 1
+)
+
+// EndpointSource says what an endpoint answer is based on.
+type EndpointSource int
+
+const (
+	// SourceNone: no valid record was ever held for the account. The caller may ask
+	// the dashboard.
+	SourceNone EndpointSource = iota
+	// SourceRecord: a valid, unexpired record.
+	SourceRecord
+	// SourceExpired: the last valid record, past its expiry. It is still the answer
+	// and the dashboard does not replace it.
+	SourceExpired
+	// SourceNotLive: the chain does not list the account as Verified or Active.
+	// There is no endpoint to dial.
+	SourceNotLive
+)
+
+// ValidEndpoint checks an endpoint for the EP4 grammar: host:port, where the host
+// is an IP literal or a DNS name of letter-digit-hyphen labels that is not made
+// only of digits and dots, and the port is 1..65535. A literal in a range that is
+// not public is refused unless allowPrivate is set (the dev option).
+func ValidEndpoint(endpoint string, allowPrivate bool) error {
+	host, port, err := net.SplitHostPort(endpoint)
+	if err != nil {
+		return fmt.Errorf("endpoint %q is not host:port: %w", endpoint, err)
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || n == 0 {
+		return fmt.Errorf("endpoint %q has no valid port", endpoint)
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if addr.String() != host {
+			return fmt.Errorf("endpoint %q is not a canonical address", endpoint)
+		}
+		if !addressAllowed(addr, allowPrivate) {
+			return fmt.Errorf("endpoint %q is not a public address; refused", endpoint)
+		}
+		return nil
+	}
+	if !isDNSName(host) {
+		return fmt.Errorf("endpoint %q has a host that is neither an address nor a DNS name", endpoint)
+	}
+	return nil
+}
+
+// isDNSName: letter-digit-hyphen labels, no leading or trailing hyphen, and not
+// made only of digits and dots (so "127.1" or "2130706433" is not a name).
+func isDNSName(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	allDigitsAndDots := true
+	for i := 0; i < len(host); i++ {
+		if (host[i] < '0' || host[i] > '9') && host[i] != '.' {
+			allDigitsAndDots = false
+			break
+		}
+	}
+	if allDigitsAndDots {
+		return false
+	}
+	start := 0
+	for i := 0; i <= len(host); i++ {
+		if i < len(host) && host[i] != '.' {
+			c := host[i]
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {
+				return false
+			}
+			continue
+		}
+		label := host[start:i]
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		start = i + 1
+	}
+	return true
+}
+
+// addressAllowed is the range rule for every address the validator dials (RR3):
+// only public unicast addresses, with no IPv4-mapped form and no IPv6 form that
+// embeds an IPv4 address. allowPrivate (the dev option) admits any address.
+func addressAllowed(addr netip.Addr, allowPrivate bool) bool {
+	if allowPrivate {
+		return true
+	}
+	if addr.Is4In6() {
+		return false
+	}
+	if addr.Is6() {
+		for _, embeds := range []string{"64:ff9b::/96", "2002::/16", "::/96"} { // NAT64, 6to4, IPv4-compatible
+			if netip.MustParsePrefix(embeds).Contains(addr) {
+				return false
+			}
+		}
+	}
+	if addr.Is4() {
+		for _, deny := range []string{
+			"0.0.0.0/8", "100.64.0.0/10", "240.0.0.0/4", "255.255.255.255/32",
+		} {
+			if netip.MustParsePrefix(deny).Contains(addr) {
+				return false
+			}
+		}
+	}
+	return !(addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() || addr.IsInterfaceLocalMulticast() ||
+		addr.IsMulticast() || addr.IsUnspecified())
+}
+
+// AddressAllowed exposes the range rule to the dial (RR3).
+func AddressAllowed(addr netip.Addr, allowPrivate bool) bool {
+	return addressAllowed(addr, allowPrivate)
+}
+
+// Mailbox is one configured mailbox base URL. Only http:// is accepted (the
+// record is public and signed, and the transport is not part of its security).
+type Mailbox struct {
+	base *url.URL
+}
+
+// ParseMailbox checks a mailbox base URL once, at construction.
+func ParseMailbox(raw string) (Mailbox, error) {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return Mailbox{}, fmt.Errorf("parse mailbox URL: %w", err)
+	}
+	if parsed.Scheme != "http" || parsed.Host == "" {
+		return Mailbox{}, fmt.Errorf("mailbox URL %q must be an absolute http:// URL", raw)
+	}
+	return Mailbox{base: parsed}, nil
+}
+
+// cachedRecord is the newest valid record held for one account.
+type cachedRecord struct {
+	record endpointrecord.Record
+	wire   []byte
+}
+
+// RecordReader resolves an account to its endpoint from the mailboxes.
+type RecordReader struct {
+	mailboxes    []Mailbox
+	genesis      [32]byte
+	allowPrivate bool
+	http         *http.Client
+	now          func() time.Time
+
+	mu    sync.Mutex
+	cache map[[32]byte]cachedRecord
+	// readAt is the time of the last read that returned a valid record for the
+	// account (RR5b). The recent-record shortcut keys on it, not on the record's
+	// signed_at: a record signed hours ago is still a fresh read when it arrived
+	// a moment ago, and a stale one is read again.
+	readAt map[[32]byte]time.Time
+}
+
+// NewRecordReader returns a reader for one chain. With no mailbox it resolves
+// nothing, and the caller falls back to the dashboard only for SourceNone.
+func NewRecordReader(mailboxes []Mailbox, genesis [32]byte, allowPrivate bool) *RecordReader {
+	return &RecordReader{
+		mailboxes:    mailboxes,
+		genesis:      genesis,
+		allowPrivate: allowPrivate,
+		http: &http.Client{
+			Timeout: recordReadTimeout,
+			// RR5: a mailbox cannot send the GET somewhere else. A redirect is
+			// answered as the 3xx it is, which is not a record.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		now:    time.Now,
+		cache:  map[[32]byte]cachedRecord{},
+		readAt: map[[32]byte]time.Time{},
+	}
+}
+
+// Endpoint returns the provider's endpoint. registered reports whether the chain
+// lists account as Verified or Active. A recent held record is returned without a
+// read; otherwise every mailbox is asked in parallel under one deadline, and the
+// newest valid record is kept.
+func (r *RecordReader) Endpoint(ctx context.Context, account [32]byte, registered bool) (AgentEndpoint, EndpointSource) {
+	return r.lookup(ctx, account, registered, false)
+}
+
+// Refresh is Endpoint without the recent-record shortcut: one fresh read, used
+// once after the Agent's key does not match its pin (RR4).
+func (r *RecordReader) Refresh(ctx context.Context, account [32]byte, registered bool) (AgentEndpoint, EndpointSource) {
+	return r.lookup(ctx, account, registered, true)
+}
+
+func (r *RecordReader) lookup(ctx context.Context, account [32]byte, registered bool, force bool) (AgentEndpoint, EndpointSource) {
+	if !registered {
+		return AgentEndpoint{}, SourceNotLive
+	}
+	now := uint64(r.now().Unix())
+	r.mu.Lock()
+	held, have := r.cache[account]
+	lastRead, read := r.readAt[account]
+	r.mu.Unlock()
+	if have && read && !force && r.now().Before(lastRead.Add(recentRecordWindow)) {
+		return r.answer(account, held, now)
+	}
+
+	readCtx, cancel := context.WithTimeout(ctx, recordReadTimeout)
+	defer cancel()
+	var wg sync.WaitGroup
+	for _, mailbox := range r.mailboxes {
+		wg.Add(1)
+		go func(mailbox Mailbox) {
+			defer wg.Done()
+			wire, err := r.fetch(readCtx, mailbox, account)
+			if err != nil {
+				return
+			}
+			rec, err := endpointrecord.Verify(wire, r.genesis, now)
+			if err != nil || rec.ProviderPublicKey != account {
+				return
+			}
+			if ValidEndpoint(rec.Endpoint, r.allowPrivate) != nil {
+				return
+			}
+			r.keep(account, rec, wire)
+		}(mailbox)
+	}
+	wg.Wait()
+
+	r.mu.Lock()
+	held, have = r.cache[account]
+	r.mu.Unlock()
+	if !have {
+		return AgentEndpoint{}, SourceNone
+	}
+	return r.answer(account, held, now)
+}
+
+// answer turns a held record into the endpoint and its source. An expired record
+// is returned with SourceExpired and kept.
+func (r *RecordReader) answer(account [32]byte, held cachedRecord, now uint64) (AgentEndpoint, EndpointSource) {
+	host, port, err := net.SplitHostPort(held.record.Endpoint)
+	if err != nil {
+		return AgentEndpoint{}, SourceNone
+	}
+	source := SourceRecord
+	if now > held.record.SignedAt+endpointrecord.MaxLifetimeSecs {
+		source = SourceExpired
+	}
+	portNumber, _ := strconv.ParseUint(port, 10, 16)
+	return AgentEndpoint{
+		AgentEndpoint:       "https://" + held.record.Endpoint,
+		Host:                host,
+		Port:                uint16(portNumber),
+		PublicKey:           account[:],
+		DeclaredIngressMbps: mbps(held.record.IngressKbps),
+		DeclaredEgressMbps:  mbps(held.record.EgressKbps),
+		KeyPin:              held.record.KeyPin,
+	}, source
+}
+
+// mbps converts a declared kbps figure to whole Mbps, clamped to the int32 the
+// challenge code uses, so a huge signed value cannot wrap to a negative one (RR6).
+func mbps(kbps uint64) int32 {
+	v := kbps / 1000
+	if v > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int32(v)
+}
+
+// keep stores rec if it is newer than the one held for the account, and marks the
+// account's last successful read (RR5b).
+func (r *RecordReader) keep(account [32]byte, rec endpointrecord.Record, wire []byte) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.readAt[account] = r.now()
+	if held, ok := r.cache[account]; ok && rec.SignedAt <= held.record.SignedAt {
+		return
+	}
+	r.cache[account] = cachedRecord{record: rec, wire: append([]byte(nil), wire...)}
+}
+
+// fetch GETs one record. A mailbox that has none, or fails, is an error here.
+func (r *RecordReader) fetch(ctx context.Context, mailbox Mailbox, account [32]byte) ([]byte, error) {
+	target := *mailbox.base
+	target.Path = fmt.Sprintf("%s/endpoint-records/%s", trimSlash(target.Path), hex.EncodeToString(account[:]))
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	response, err := r.http.Do(request)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxRecordBody))
+		return nil, fmt.Errorf("mailbox answered %d", response.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(response.Body, maxRecordBody))
+}
+
+func trimSlash(s string) string {
+	for len(s) > 0 && s[len(s)-1] == '/' {
+		s = s[:len(s)-1]
+	}
+	return s
+}
