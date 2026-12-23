@@ -596,8 +596,8 @@ impl Signer {
         if envelope.subject_type != PROVIDER_ATTESTED || envelope.subject_id != subject {
             return Err(Failure::parked("control plane head names another subject"));
         }
-        let (sequence, event_id) = envelope_position(&envelope).map_err(|e| Failure::Parked(e))?;
-        let signed = signed_from_envelope(&envelope).map_err(|e| Failure::Parked(e))?;
+        let (sequence, event_id) = envelope_position(&envelope).map_err(Failure::Parked)?;
+        let signed = signed_from_envelope(&envelope).map_err(Failure::Parked)?;
         let own_key = decode_own_key(&self.identity)
             .await
             .map_err(Failure::refused_from)?;
@@ -1435,7 +1435,7 @@ mod tests {
         .expect("the parked subject retried in time")
         .expect("the retry is accepted");
         assert_eq!(submitter.sent.lock().unwrap().len(), 1);
-        drop(entry);
+        let _ = entry;
     }
 
     #[tokio::test]
