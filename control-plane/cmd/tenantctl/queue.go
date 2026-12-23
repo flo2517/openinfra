@@ -218,6 +218,22 @@ func recordAndOpen(out io.Writer, recPath string, queueBytes []byte, producer [3
 	return writeOpened(out, resp.Sequence, plaintext)
 }
 
+// checkDeadLetterAckFlags refuses a dead-letter settle with a quorum flag. The
+// quorum path has no dead-letter settle, so it would acknowledge the message
+// instead, and that cannot be undone (QG15, QG18).
+func checkDeadLetterAckFlags(deadLetter bool, bundlePath string, replicas int) error {
+	if !deadLetter {
+		return nil
+	}
+	if bundlePath != "" {
+		return errors.New("--dead-letter cannot be used with --bundle: the quorum ack would acknowledge the message, which cannot be undone; settle a dead letter on one node without --bundle")
+	}
+	if replicas > 0 {
+		return errors.New("--dead-letter cannot be used with --replica: the replica ack would acknowledge the message, which cannot be undone; settle a dead letter on one node without --replica")
+	}
+	return nil
+}
+
 func runQueueAck(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("queue ack", flag.ContinueOnError)
 	var f queueFlags
@@ -248,6 +264,9 @@ func runQueueAck(args []string, out io.Writer) error {
 	}
 	if *sequence == 0 {
 		return errors.New("--sequence is required")
+	}
+	if err := checkDeadLetterAckFlags(*deadLetter, src.bundlePath, len(src.addresses)); err != nil {
+		return err
 	}
 	producer, err := queueHex32("--producer-hex", f.producerHex)
 	if err != nil {
