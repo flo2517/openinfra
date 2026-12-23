@@ -2,6 +2,7 @@ package tenantobjects
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"encoding/binary"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/openinfra/network/internal/tenantsecrets"
 )
@@ -187,6 +189,23 @@ func lockIndex(path string) (unlock func(), err error) {
 	}
 	_ = file.Close()
 	return func() { _ = os.Remove(lock) }, nil
+}
+
+// waitForIndex is lockIndex that waits up to limit while another holds it.
+func waitForIndex(ctx context.Context, path string, limit time.Duration) (unlock func(), err error) {
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	for {
+		unlock, err = lockIndex(path)
+		if !errors.Is(err, ErrLocked) {
+			return unlock, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
 }
 
 // loadIndex reads the index; a missing file is an empty one.
