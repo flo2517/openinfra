@@ -74,7 +74,7 @@ Status: Accepted 2026-12-23, decided by the coordinator under Florian's delegati
 
 A replica's confirmation (ADR-084 rules 6 and 7) is a signature by the replica's own key, so a producer needs to know that key belongs to a provider the chain knows. The provider's identity cannot sign every append, so it signs once, offline, a certificate for the node's key.
 
-**Certificate.** The provider's identity signs, offline (`agent-cli`, the provider key never leaves the Agent), with its present Ed25519 key (`Keys.CurrentKey[account]`, or the account's own key when there is none), a message of the form `openinfra-queue-replica-cert-v1 || genesis (32) || provider account (32) || node key (32) || u8 length || purpose || issued_at (u64 BE) || not_after (u64 BE)`. The purpose is `queue replica`. The validity is at most 30 days from `issued_at`, compared in whole seconds (QG24).
+**Certificate.** The provider's identity signs, offline (`agent-cli`, the provider key never leaves the Agent), with its present Ed25519 key (`Keys.CurrentKey[account]`, or the account's own key when there is none), a message of the form `openinfra-queue-replica-cert-v1 || genesis (32) || provider account (32) || node key (32) || u8 length || purpose || issued_at (u64 BE) || not_after (u64 BE)`. The purpose is `queue replica`. The validity is at most 7 days from `issued_at`, compared in whole seconds (QG24, QG28). A short default limits what a stolen node key can do before the provider rotates.
 
 **Node key.** The queue node holds its own Ed25519 key in a 0600 file it creates itself. Nothing else signs for the node. The file is `replica.ed25519` in the node's directory, holding the 32-byte seed in hex.
 
@@ -86,6 +86,6 @@ A replica's confirmation (ADR-084 rules 6 and 7) is a signature by the replica's
 
 **Shared vector.** `control-plane/internal/queuereplica/testdata/replica-cert-vectors.json` is the same file as `provider-agent/crates/agent-core/testdata/replica-cert-vectors.json`. The Go and Rust tests both check the message bytes and the signatures against it.
 
-**Built here.** The node's key file (`LoadOrCreateNodeKey`, 0600, never overwritten) and its signer, which signs a confirmation only when the entry is durable and the node is caught up.
+**Built here.** The node's key file (`LoadOrCreateNodeKey`, 0600, never overwritten; a link or a file open to others is refused, QG29) and its signer, which signs a confirmation only when the entry is durable and the node is caught up. The store owns the caught-up state: a directory made for a new replica (`NewReplica`) gets a durable `caught-up` marker while it is still empty; any other directory without the marker is not caught up (QG30). `AppendResponse` carries `replica_key`, `status` and `signature` (fields 2 to 4, empty when unsigned), and `ReplicaCertificate` serves the certificate.
 
-**Not yet built.** The `AppendResponse` fields that carry the reply, the node's certificate read, the `agent-cli` command that writes a certificate, and the producer's fan-out.
+**Not yet built.** The `agent-cli` command that writes a certificate, the repair path that writes the caught-up marker for a replica that lost its disk, and the producer's fan-out (one vote per provider, QG26; the certificate checked again at each append, QG27).

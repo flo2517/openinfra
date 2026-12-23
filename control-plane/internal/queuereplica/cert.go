@@ -16,8 +16,9 @@ import (
 // Purpose is the only purpose a replica certificate may carry.
 const Purpose = "queue replica"
 
-// MaxValidity is the longest a certificate may be valid from its issue time.
-const MaxValidity = 30 * 24 * time.Hour
+// MaxValidity is the longest a certificate may be valid from its issue time. A short
+// default limits what a stolen node key can do before the provider rotates (QG28).
+const MaxValidity = 7 * 24 * time.Hour
 
 const certDomain = "openinfra-queue-replica-cert-v1"
 

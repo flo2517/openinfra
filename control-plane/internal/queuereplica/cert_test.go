@@ -74,7 +74,7 @@ func TestCertificateRefusals(t *testing.T) {
 			d.NodeKey[0] ^= 1
 			return Verify(d, genesis, provider, pub, now)
 		},
-		"valid longer than 30 days": func() error {
+		"valid longer than 7 days": func() error {
 			d := base(node)
 			d.NotAfter = d.IssuedAt + uint64((MaxValidity+time.Hour)/time.Second)
 			return Verify(sign(priv, d), genesis, provider, pub, now)

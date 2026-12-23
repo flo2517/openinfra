@@ -15,8 +15,8 @@ use ed25519_dalek::{SigningKey, Verifier, VerifyingKey};
 pub const DOMAIN: &str = "openinfra-queue-replica-cert-v1";
 /// The only purpose a replica certificate may carry.
 pub const PURPOSE: &str = "queue replica";
-/// The longest a certificate may be valid from its issue time, in seconds.
-pub const MAX_VALIDITY_SECS: u64 = 30 * 24 * 60 * 60;
+/// The longest a certificate may be valid from its issue time, in seconds (7 days, QG28).
+pub const MAX_VALIDITY_SECS: u64 = 7 * 24 * 60 * 60;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CertError {
@@ -75,7 +75,7 @@ pub fn issue(
         ));
     }
     if not_after - issued_at > MAX_VALIDITY_SECS {
-        return Err(CertError::Refused("valid for more than 30 days".into()));
+        return Err(CertError::Refused("valid for more than 7 days".into()));
     }
     let msg = message(
         &genesis, &provider, &node_key, PURPOSE, issued_at, not_after,
@@ -114,7 +114,7 @@ pub fn verify(
         return refuse("not_after is not after issued_at");
     }
     if cert.not_after - cert.issued_at > MAX_VALIDITY_SECS {
-        return refuse("valid for more than 30 days");
+        return refuse("valid for more than 7 days");
     }
     if now < cert.issued_at {
         return refuse("not yet issued");

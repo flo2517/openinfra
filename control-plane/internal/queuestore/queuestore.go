@@ -48,7 +48,11 @@ var crcTable = crc32.MakeTable(crc32.Castagnoli)
 
 // Config controls the store. The zero value is disabled.
 type Config struct {
-	Enabled         bool
+	Enabled bool
+	// NewReplica marks a directory created for this replica and never used for
+	// another's entries. Only then does Open mark the replica caught up; a directory
+	// that is missing its state (a lost disk) is not caught up (QG30).
+	NewReplica      bool
 	Dir             string
 	MaxSegmentBytes int64
 	MaxQueueBytes   int64
@@ -162,6 +166,10 @@ func Open(cfg Config) (*Store, error) {
 		return nil, err
 	}
 	if err := s.loadLeases(); err != nil {
+		s.Close()
+		return nil, err
+	}
+	if err := s.initCaughtUp(); err != nil {
 		s.Close()
 		return nil, err
 	}
