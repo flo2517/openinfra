@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"math"
 	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/google/uuid"
@@ -668,6 +669,9 @@ func validateBeginJoin(request *controlplanev1.BeginJoinRequest) error {
 		endpoint, err := url.Parse(request.AgentEndpoint)
 		if err != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" || endpoint.Port() == "" || endpoint.User != nil || endpoint.Path != "" || endpoint.RawQuery != "" || endpoint.Fragment != "" || len(request.AgentEndpoint) > 256 {
 			return errors.New("agent_endpoint must be an HTTPS host and explicit port without credentials or path")
+		}
+		if port, err := strconv.ParseUint(endpoint.Port(), 10, 16); err != nil || port == 0 {
+			return errors.New("agent_endpoint must have a port from 1 to 65535")
 		}
 	}
 	return nil

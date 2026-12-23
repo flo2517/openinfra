@@ -354,10 +354,12 @@ func TestBeginJoinValidatesAgentEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
-	request := &controlplanev1.BeginJoinRequest{RequestId: uuid.NewString(), PublicKey: publicKey, ProtocolVersion: "1", AgentVersion: "0.1.0", AgentEndpoint: "http://provider-agent:50052"}
-	_, err = service.BeginJoin(context.Background(), request)
-	if status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("code = %s, want InvalidArgument", status.Code(err))
+	request := &controlplanev1.BeginJoinRequest{RequestId: uuid.NewString(), PublicKey: publicKey, ProtocolVersion: "1", AgentVersion: "0.1.0"}
+	for _, endpoint := range []string{"http://provider-agent:50052", "https://provider-agent:0", "https://provider-agent:65536"} {
+		request.AgentEndpoint = endpoint
+		if _, err := service.BeginJoin(context.Background(), request); status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("%s: code = %s, want InvalidArgument", endpoint, status.Code(err))
+		}
 	}
 	request.AgentEndpoint = "https://provider-agent:50052"
 	if _, err := service.BeginJoin(context.Background(), request); err != nil {
