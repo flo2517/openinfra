@@ -62,7 +62,7 @@ func (r *memoryRegistrar) EnsureActive(_ context.Context, _ [ed25519.PublicKeySi
 	return nil, nil, 1, r.err
 }
 
-// memoryValidatorSource stubs blockchainbridge's LatestActiveNetworkValidators
+// memoryValidatorSource stubs blockchainbridge's LatestActiveValidatorKeys
 // for the heartbeat-allowlist tests: either returns validators, or fails,
 // never both, matching the real RPCClient's single-read behavior.
 type memoryValidatorSource struct {
@@ -71,7 +71,7 @@ type memoryValidatorSource struct {
 	calls      int
 }
 
-func (s *memoryValidatorSource) LatestActiveNetworkValidators(context.Context) ([][32]byte, error) {
+func (s *memoryValidatorSource) LatestActiveValidatorKeys(context.Context) ([][32]byte, error) {
 	s.calls++
 	if s.err != nil {
 		return nil, s.err

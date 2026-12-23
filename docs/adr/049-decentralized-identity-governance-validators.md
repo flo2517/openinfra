@@ -1290,7 +1290,9 @@ event-log verifier and the Agent's validator allowlist (`ActiveValidatorSet` lis
 Agent reads each one's present key). Validators' probes, the mailbox's endpoint records and the Agent's
 validator allowlist have moved, with the `rotate-key` commands. Storage clients read
 `Provider.public_key` and follow it. What a Control Plane verifies has not: hence `rotate-key` refuses
-to run behind one.
+to run behind one. Snapshot orders are signed by the consumer, so a provider's rotation does not touch
+them. The gateway join and the event-log verifier have no check of the provider's key yet: whatever adds one
+must read the present key, and `KeyHistory` for older entries.
 
 ### Limits that stay
 

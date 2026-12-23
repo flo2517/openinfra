@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -164,12 +165,43 @@ func rotateKey(ctx context.Context, chain *blockchainbridge.RPCClient, registrar
 	if err != nil {
 		return fmt.Errorf("read the new key: %w", err)
 	}
+	// The chain is about to make this file the only way to act for the
+	// account: it has to be on disk first.
+	if err := syncFile(newKeyFile); err != nil {
+		return fmt.Errorf("flush the new key to disk: %w", err)
+	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	if err := registrar.RotateKey(ctx, next); err != nil {
 		return fmt.Errorf("rotate the key: %w", err)
 	}
-	fmt.Printf("rotated: set VALIDATOR_SIGNER_KEY_FILE to %s and restart the daemon\n", newKeyFile)
+	// Agents refresh the validator list every 30 s and score a refused
+	// challenge as zero: a daemon started now would be refused.
+	fmt.Println("rotated; waiting two minutes for the Agents to learn the new key")
+	time.Sleep(agentsLearnKey)
+	fmt.Printf("set VALIDATOR_SIGNER_KEY_FILE to %s and restart the daemon\n", newKeyFile)
+	return nil
+}
+
+// agentsLearnKey is how long rotate-key waits before telling the operator to
+// restart the daemon.
+const agentsLearnKey = 2 * time.Minute
+
+// syncFile flushes a file and its directory entry.
+func syncFile(path string) error {
+	for _, name := range []string{path, filepath.Dir(path)} {
+		file, err := os.Open(name)
+		if err != nil {
+			return err
+		}
+		err = file.Sync()
+		if closeErr := file.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

@@ -95,6 +95,9 @@ networkvalidator execute-upgrade <id> runtime.wasm --finality-stalled   # after 
 networkvalidator apply-upgrade runtime.wasm --finality-stalled
 ```
 
+`apply-upgrade` cannot be sent with a rotated validator key, because `Keys.act_as` carries no Operational call.
+It needs no validator key: run it with any other funded key.
+
 A proposal can be named once 8 blocks follow it. With the release windows the vote takes 3 hours, the timelock
 24 hours, and execution is open for 24 more: plan on at least 27 hours of unfinalized blocks.
 

@@ -208,6 +208,11 @@ func (r *Registrar) ApplyUpgrade(ctx context.Context, code []byte, finalityStall
 	if len(code) == 0 {
 		return Included{}, errors.New("the runtime code is empty")
 	}
+	// act_as carries Normal calls only, and apply_authorized_upgrade is
+	// Operational. Any signer may send it.
+	if r.actsFor != nil {
+		return Included{}, errors.New("a rotated key cannot send apply-upgrade: send it with any other funded key")
+	}
 	at, err := r.rpc.FinalizedHead(ctx)
 	if err != nil {
 		return Included{}, err

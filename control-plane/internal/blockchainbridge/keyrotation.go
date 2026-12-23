@@ -33,21 +33,41 @@ var ErrNotPresentKey = errors.New("the chain's present key for this identity is 
 // act_as, and Account reports that identity. A key that was never rotated in
 // acts for itself.
 func (r *Registrar) ResolveIdentity(ctx context.Context) error {
-	head, err := r.rpc.FinalizedHead(ctx)
-	if err != nil {
-		return err
-	}
-	value, found, err := r.rpc.Storage(ctx, MapStorageKey("Keys", "IdentityOfKey", r.account[:]), head)
+	identity, found, err := r.identityOfKey(ctx, r.account)
 	if err != nil || !found {
 		return err
 	}
-	if len(value) != ed25519.PublicKeySize {
-		return fmt.Errorf("Keys.IdentityOfKey is %d bytes, want %d", len(value), ed25519.PublicKeySize)
-	}
-	var identity [ed25519.PublicKeySize]byte
-	copy(identity[:], value)
 	r.actsFor = &identity
 	return nil
+}
+
+// identityOfKey is the identity that key was rotated in for, at the finalized
+// head.
+func (r *Registrar) identityOfKey(ctx context.Context, key [32]byte) ([32]byte, bool, error) {
+	var identity [32]byte
+	head, err := r.rpc.FinalizedHead(ctx)
+	if err != nil {
+		return identity, false, err
+	}
+	value, found, err := r.rpc.Storage(ctx, MapStorageKey("Keys", "IdentityOfKey", key[:]), head)
+	if err != nil || !found {
+		return identity, false, err
+	}
+	if len(value) != ed25519.PublicKeySize {
+		return identity, false, fmt.Errorf("Keys.IdentityOfKey is %d bytes, want %d", len(value), ed25519.PublicKeySize)
+	}
+	copy(identity[:], value)
+	return identity, true, nil
+}
+
+// retired reports whether key was rotated out.
+func (r *Registrar) retired(ctx context.Context, key [32]byte) (bool, error) {
+	head, err := r.rpc.FinalizedHead(ctx)
+	if err != nil {
+		return false, err
+	}
+	_, found, err := r.rpc.Storage(ctx, MapStorageKey("Keys", "RetiredKeys", key[:]), head)
+	return found, err
 }
 
 // signedCall is what this signer puts in an extrinsic for call. A present key
@@ -89,10 +109,26 @@ func keyRotationMessage(genesis, identity, present, newKey [32]byte, rotations, 
 }
 
 // RotateKey moves this signer's identity to the key of next and returns once
-// the finalized chain shows it. Calling it again after an interrupted run
-// finishes it.
+// the finalized chain shows it. Calling it again after it succeeded, or after
+// an interrupted run, finishes it.
 func (r *Registrar) RotateKey(ctx context.Context, next *Registrar) error {
 	identity := r.Account()
+	// The old key of a rotation that is over no longer leads to the identity:
+	// the new key does.
+	held, found, err := r.identityOfKey(ctx, next.account)
+	if err != nil {
+		return err
+	}
+	if found {
+		retired, err := r.retired(ctx, r.account)
+		if err != nil {
+			return err
+		}
+		if held == identity || retired {
+			return nil
+		}
+		return fmt.Errorf("the new key already signs for another identity, %x", held)
+	}
 	present, err := r.presentKey(ctx, identity)
 	if err != nil {
 		return err
@@ -152,4 +188,39 @@ func (r *Registrar) RotateKey(ctx context.Context, next *Registrar) error {
 		case <-ticker.C:
 		}
 	}
+}
+
+// LatestActiveValidatorKeys is the key each active validator signs with, at the
+// finalized head: its account until it rotates (ADR-049 Amendment 6). Agents
+// admit the holders of these keys.
+func (c *RPCClient) LatestActiveValidatorKeys(ctx context.Context) ([][32]byte, error) {
+	head, err := c.FinalizedHead(ctx)
+	if err != nil {
+		return nil, err
+	}
+	accounts, err := c.ActiveNetworkValidators(ctx, head)
+	if err != nil {
+		return nil, err
+	}
+	for start := 0; start < len(accounts); start += providerListBatch {
+		batch := accounts[start:min(start+providerListBatch, len(accounts))]
+		keys := make([]string, len(batch))
+		for i, account := range batch {
+			keys[i] = currentKeyStorageKey(account)
+		}
+		values, err := c.batchStorage(ctx, keys, head)
+		if err != nil {
+			return nil, err
+		}
+		for i, value := range values {
+			if value == nil {
+				continue
+			}
+			if len(value) != ed25519.PublicKeySize {
+				return nil, fmt.Errorf("Keys.CurrentKey is %d bytes, want %d", len(value), ed25519.PublicKeySize)
+			}
+			copy(batch[i][:], value)
+		}
+	}
+	return accounts, nil
 }

@@ -2,6 +2,13 @@ package blockchainbridge
 
 import (
 	"bytes"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -40,5 +47,99 @@ func TestKeyRotationMessageLayout(t *testing.T) {
 	}
 	if !bytes.Equal(message[25+4*32:], []byte{5, 0, 0, 0, 6, 0, 0, 0}) {
 		t.Fatalf("got %x", message[25+4*32:])
+	}
+}
+
+// storageNode answers the finalized head and storage reads from a map, one call
+// at a time or in a batch.
+func storageNode(t *testing.T, storage map[string][]byte) *RPCClient {
+	t.Helper()
+	type call struct {
+		ID     uint64 `json:"id"`
+		Method string `json:"method"`
+		Params []any  `json:"params"`
+	}
+	answer := func(c call) map[string]any {
+		var result any
+		switch c.Method {
+		case "chain_getFinalizedHead":
+			result = "0xhead"
+		case "state_getStorage":
+			key, _ := c.Params[0].(string)
+			if value, ok := storage[key]; ok {
+				result = "0x" + hex.EncodeToString(value)
+			}
+		default:
+			t.Errorf("unexpected call %s", c.Method)
+		}
+		return map[string]any{"jsonrpc": "2.0", "id": c.ID, "result": result}
+	}
+	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var batch []call
+		if json.Unmarshal(body, &batch) == nil {
+			out := make([]map[string]any, len(batch))
+			for i, c := range batch {
+				out[i] = answer(c)
+			}
+			_ = json.NewEncoder(w).Encode(out)
+			return
+		}
+		var single call
+		if err := json.Unmarshal(body, &single); err != nil {
+			t.Errorf("decode the request: %v", err)
+		}
+		_ = json.NewEncoder(w).Encode(answer(single))
+	}))
+	t.Cleanup(node.Close)
+	client, err := NewRPCClient(node.URL, node.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+// Agents admit the holder of the present key, so that is what is pushed.
+func TestARotatedValidatorIsPushedByItsPresentKey(t *testing.T) {
+	first, second, present := [32]byte{1}, [32]byte{2}, [32]byte{3}
+	set := append([]byte{2 << 2}, first[:]...)
+	set = append(set, second[:]...)
+	client := storageNode(t, map[string][]byte{
+		networkValidatorStorageKey("ActiveValidatorSet"): set,
+		currentKeyStorageKey(second):                     present[:],
+	})
+	keys, err := client.LatestActiveValidatorKeys(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 2 || keys[0] != first || keys[1] != present {
+		t.Fatalf("got %x", keys)
+	}
+}
+
+// A run after the rotation is over says so, whether or not the old key still
+// leads anywhere, and submits nothing (the node refuses any other call).
+func TestRotateKeyRunAgainAfterALaterRotationIsDone(t *testing.T) {
+	identity, old, next, other := [32]byte{1}, [32]byte{2}, [32]byte{3}, [32]byte{4}
+	client := storageNode(t, map[string][]byte{
+		MapStorageKey("Keys", "IdentityOfKey", next[:]): identity[:],
+		MapStorageKey("Keys", "RetiredKeys", old[:]):    {1, 0, 0, 0},
+	})
+	retired := &Registrar{rpc: client, account: old}
+	if err := retired.RotateKey(context.Background(), &Registrar{account: next}); err != nil {
+		t.Fatalf("a finished rotation is not an error: %v", err)
+	}
+	stranger := &Registrar{rpc: client, account: other}
+	if err := stranger.RotateKey(context.Background(), &Registrar{account: next}); err == nil {
+		t.Fatal("a key that signs for another identity must be refused")
+	}
+}
+
+func TestARotatedKeyIsRefusedApplyUpgrade(t *testing.T) {
+	identity := [32]byte{7}
+	registrar := &Registrar{account: [32]byte{9}, actsFor: &identity}
+	_, err := registrar.ApplyUpgrade(context.Background(), []byte{1}, false)
+	if err == nil || !strings.Contains(err.Error(), "any other funded key") {
+		t.Fatalf("got %v", err)
 	}
 }

@@ -228,7 +228,7 @@ enum Fetched {
 pub struct SpecDelivery {
     verifier: Arc<dyn ChainVerifier>,
     private_key: Arc<PrivateKey>,
-    previous_key: Option<Arc<PrivateKey>>,
+    previous_keys: Arc<Vec<PrivateKey>>,
     mailboxes: Vec<String>,
     handler: Arc<dyn VerifiedSpecHandler>,
     http: reqwest::Client,
@@ -264,23 +264,23 @@ impl SpecDelivery {
         )
     }
 
-    /// Also opens envelopes sealed to the key replaced by the last rotation.
-    pub fn with_previous_key(mut self, previous: Option<PrivateKey>) -> Self {
-        self.previous_key = previous.map(Arc::new);
+    /// Also opens envelopes sealed to the keys replaced by rotations.
+    pub fn with_previous_keys(mut self, previous: Vec<PrivateKey>) -> Self {
+        self.previous_keys = Arc::new(previous);
         self
     }
 
-    /// Opens with the current key, then with the replaced one.
+    /// Opens with the current key, then with the replaced ones.
     fn open_envelope(
         &self,
         info: &[u8],
         envelope: &[u8],
     ) -> Result<Vec<u8>, hybridkem::HybridKemError> {
         hybridkem::open(&self.private_key, info, envelope).or_else(|error| {
-            match &self.previous_key {
-                Some(previous) => hybridkem::open(previous, info, envelope).map_err(|_| error),
-                None => Err(error),
-            }
+            self.previous_keys
+                .iter()
+                .find_map(|key| hybridkem::open(key, info, envelope).ok())
+                .ok_or(error)
         })
     }
 
@@ -306,7 +306,7 @@ impl SpecDelivery {
         Ok(Self {
             verifier,
             private_key: Arc::new(private_key),
-            previous_key: None,
+            previous_keys: Arc::default(),
             mailboxes: validated,
             handler,
             http,

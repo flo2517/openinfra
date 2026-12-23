@@ -56,6 +56,9 @@ pub async fn rotate_once(
     timing: &SubmitTiming,
 ) -> Result<(), RotationError> {
     verifier.readiness().await?;
+    // Read before the present key: past a deadline at this head, a rotation
+    // that is not visible below can no longer land.
+    let head = verifier.finalized_head().await?;
     let account = identity.account().await?;
     let mut own = [0; 32];
     hex::decode_to_slice(identity.get_public_key().await?, &mut own)
@@ -77,7 +80,17 @@ pub async fn rotate_once(
         return Err(RotationError::NotRegistered);
     }
 
-    let next = identity.next_key_or_generate()?;
+    // The key of an earlier attempt is used again only while that attempt can
+    // still land. After that it may have been read by whoever the rotation is
+    // meant to shut out, so a new one is made.
+    let (next, deadline) = match (identity.next_key()?, identity.next_key_deadline()?) {
+        (Some(next), Some(deadline)) if head.number < u64::from(deadline) => (next, deadline),
+        _ => {
+            let deadline = u32::try_from(head.number + DEADLINE_BLOCKS)
+                .map_err(|_| ChainError::Source("the block number is not a u32".to_owned()))?;
+            (identity.generate_next_key(deadline)?, deadline)
+        }
+    };
     let new_key = next.public_key();
     let rotations = match verifier
         .read_storage_finalized(&map_storage_key("Keys", "Rotations", &account))
@@ -91,9 +104,6 @@ pub async fn rotate_once(
                 .map_err(|_| ChainError::Source("Keys.Rotations is not a u32".to_owned()))?,
         ),
     };
-    let head = verifier.finalized_head().await?;
-    let deadline = u32::try_from(head.number + DEADLINE_BLOCKS)
-        .map_err(|_| ChainError::Source("the block number is not a u32".to_owned()))?;
     let message = rotation_message(
         &verifier.signing_genesis_hash().await?,
         &account,
@@ -233,6 +243,16 @@ mod tests {
             .verify(&message, &signature)
             .expect("the new key signed the message");
 
+        // Run again while the first one can still land: the same key, and no
+        // later deadline.
+        assert!(matches!(
+            rotate_once(&chain, &identity, &timing()).await,
+            Err(RotationError::NotFinalized)
+        ));
+        let again = chain.submitted_extrinsics().pop().expect("submitted");
+        let again = &again[again.len() - 103..];
+        assert_eq!(&again[2..38], &call[2..38]);
+
         // The chain took it after all: the next run submits nothing more.
         chain.storage.lock().unwrap().insert(
             map_storage_key("Keys", "CurrentKey", &account),
@@ -241,7 +261,37 @@ mod tests {
         rotate_once(&chain, &identity, &timing())
             .await
             .expect("finished");
-        assert_eq!(chain.submission_count(), 1);
+        assert_eq!(chain.submission_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_attempt_that_can_no_longer_land_is_given_a_new_key() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let identity = Ed25519IdentityManager::generate(directory.path().join("identity.key"))
+            .expect("generate");
+        let account = identity.account().await.expect("account");
+        let chain = TestChain::new();
+        chain
+            .storage
+            .lock()
+            .unwrap()
+            .insert(providers_storage_key(&account), vec![0]);
+        // The chain is at block 100: a rotation due by then has expired.
+        let stale = identity.generate_next_key(100).expect("stale").public_key();
+
+        assert!(matches!(
+            rotate_once(&chain, &identity, &timing()).await,
+            Err(RotationError::NotFinalized)
+        ));
+        let fresh = identity
+            .next_key()
+            .expect("next")
+            .expect("kept")
+            .public_key();
+        assert_ne!(fresh, stale);
+        assert_eq!(identity.next_key_deadline().expect("deadline"), Some(300));
+        let extrinsic = chain.submitted_extrinsics().pop().expect("submitted");
+        assert_eq!(&extrinsic[extrinsic.len() - 101..][..32], &fresh);
     }
 
     /// ADR-049 Amendment 6: the validator allowlist holds present keys.

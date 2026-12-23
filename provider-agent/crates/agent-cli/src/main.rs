@@ -420,9 +420,13 @@ async fn handle_rotate_key() -> Result<()> {
         |error| anyhow::anyhow!("the signing key rotated, but not the encryption key: {error}"),
     )?;
     println!(
-        "New encryption key: it is published when the Agent starts. The replaced one stays in {} \
+        "New encryption key: it is published when the Agent starts. The replaced ones stay in {} \
          to open running leases; delete that file once they have ended.",
         agent_chain::encryption::previous_key_path(&config.chain.encryption_key_path).display()
+    );
+    println!(
+        "Not replaced: the ML-DSA seed ({}) and any TLS key file of this host.",
+        identity.mldsa_seed_path().display()
     );
     Ok(())
 }
@@ -1014,7 +1018,7 @@ async fn handle_start(dev: bool) -> Result<()> {
     // chain picks the provider, and a `verify`-mode Agent can be chosen for
     // a v2 workload just like a `pull` one. The PRIVATE half stays here and
     // only feeds the pull path's delivery component below.
-    let mut previous_encryption_key = None;
+    let mut previous_encryption_keys = Vec::new();
     let encryption_keypair: Option<(
         agent_chain::hybridkem::PrivateKey,
         agent_chain::hybridkem::PublicKey,
@@ -1029,9 +1033,9 @@ async fn handle_start(dev: bool) -> Result<()> {
                     config.chain.encryption_key_path.display()
                 )
             })?;
-            previous_encryption_key =
-                agent_chain::encryption::load_previous_key(&config.chain.encryption_key_path)
-                    .map_err(|error| anyhow::anyhow!("previous encryption key file: {error}"))?;
+            previous_encryption_keys =
+                agent_chain::encryption::load_previous_keys(&config.chain.encryption_key_path)
+                    .map_err(|error| anyhow::anyhow!("previous encryption keys file: {error}"))?;
             agent_chain::encryption::spawn_publish_loop(
                 Arc::clone(verifier),
                 identity_manager.clone(),
@@ -1488,7 +1492,7 @@ async fn handle_start(dev: bool) -> Result<()> {
                             },
                         )
                         .map_err(|error| anyhow::anyhow!("operator-configured mailboxes: {error}"))?
-                        .with_previous_key(previous_encryption_key.clone()),
+                        .with_previous_keys(previous_encryption_keys.clone()),
                     ))
                 }
                 None => None,
@@ -1502,7 +1506,7 @@ async fn handle_start(dev: bool) -> Result<()> {
                             Arc::clone(verifier),
                             sync_delivery,
                             agent_chain::secret_opener::ProviderEnvelopeOpener::new(key)
-                                .with_previous(previous_encryption_key.clone()),
+                                .with_previous(previous_encryption_keys.clone()),
                             Arc::clone(&local_state),
                             &config,
                         )?;

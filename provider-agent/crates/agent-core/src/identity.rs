@@ -137,14 +137,37 @@ impl Ed25519IdentityManager {
         Ok(Some(NextKey(read_signing_key(&path)?)))
     }
 
-    /// The key of the rotation in progress, or a new one written to disk, so
-    /// that the chain never takes a key that only lived in memory.
-    pub fn next_key_or_generate(&self) -> Result<NextKey, IdentityError> {
-        if let Some(next) = self.next_key()? {
-            return Ok(next);
+    /// The key file's path plus `.next.deadline`: the last block at which a
+    /// rotation signed with the next key can still land.
+    fn next_deadline_path(&self) -> PathBuf {
+        with_suffix(&self.key_path, ".next.deadline")
+    }
+
+    /// The deadline of the rotation in progress. `None` when none was written:
+    /// nothing was signed with that key.
+    pub fn next_key_deadline(&self) -> Result<Option<u32>, IdentityError> {
+        let path = self.next_deadline_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let data = keyfile::read_private_key(&path).map_err(load_error)?;
+        Ok(data.as_slice().try_into().ok().map(u32::from_le_bytes))
+    }
+
+    /// A new next key for a rotation that is valid until `deadline`, written
+    /// to disk before anything is signed with it. It replaces the key of an
+    /// earlier attempt: call it only once that one can no longer land.
+    pub fn generate_next_key(&self, deadline: u32) -> Result<NextKey, IdentityError> {
+        for path in [self.next_deadline_path(), self.next_key_path()] {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(IdentityError::KeyGenFailure),
+            }
         }
         let key = SigningKey::generate(&mut OsRng);
         write_private_key(&self.next_key_path(), &key.to_bytes())?;
+        write_private_key(&self.next_deadline_path(), &deadline.to_le_bytes())?;
         Ok(NextKey(key))
     }
 
@@ -162,7 +185,10 @@ impl Ed25519IdentityManager {
             write_private_key(&account_path, &identity)?;
         }
         std::fs::rename(self.next_key_path(), &self.key_path)
+            .and_then(|()| keyfile::sync_directory_of(&self.key_path))
             .map_err(|_| IdentityError::KeyGenFailure)?;
+        // Left behind, it would only describe a key that is no longer "next".
+        let _ = std::fs::remove_file(self.next_deadline_path());
         Self::new(self.key_path)
     }
 
@@ -434,16 +460,20 @@ mod tests {
         assert_eq!(identity.acts_for().await.unwrap(), None);
         assert!(identity.next_key().unwrap().is_none());
 
-        let next = identity.next_key_or_generate().unwrap().public_key();
-        // A second call reuses the key on disk rather than making another.
-        assert_eq!(identity.next_key_or_generate().unwrap().public_key(), next);
+        let dropped = identity.generate_next_key(7).unwrap().public_key();
+        // Another attempt replaces the key and its deadline.
+        let next = identity.generate_next_key(9).unwrap().public_key();
+        assert_ne!(next, dropped);
+        assert_eq!(identity.next_key().unwrap().unwrap().public_key(), next);
+        assert_eq!(identity.next_key_deadline().unwrap(), Some(9));
         let rotated = identity.adopt_next_key().unwrap();
         assert_eq!(rotated.get_public_key().await.unwrap(), hex::encode(next));
         assert_eq!(rotated.acts_for().await.unwrap(), Some(first));
         assert!(rotated.next_key().unwrap().is_none());
+        assert!(rotated.next_key_deadline().unwrap().is_none());
 
         // A second rotation keeps the account.
-        rotated.next_key_or_generate().unwrap();
+        rotated.generate_next_key(11).unwrap();
         let again = rotated.adopt_next_key().unwrap();
         assert_eq!(again.account().await.unwrap(), first);
         let reloaded = Ed25519IdentityManager::new(path).unwrap();

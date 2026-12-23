@@ -2111,7 +2111,7 @@ mod tests {
         let key_path = directory.path().join("identity.key");
         let identity = Ed25519IdentityManager::generate(key_path).expect("generate");
         let account = identity.account().await.expect("account");
-        let present = identity.next_key_or_generate().expect("next").public_key();
+        let present = identity.generate_next_key(300).expect("next").public_key();
         let identity = identity.adopt_next_key().expect("adopt");
         let chain = MockChain::new();
 

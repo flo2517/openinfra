@@ -102,36 +102,90 @@ pub fn load_or_generate_key_pair(path: &Path) -> Result<(PrivateKey, PublicKey),
     Ok((private, public))
 }
 
-/// Where [`replace_key_pair`] keeps the seed it replaced.
+/// Where [`replace_key_pair`] keeps the seeds it replaced.
 pub fn previous_key_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".previous");
     PathBuf::from(name)
 }
 
-/// The key replaced by the last [`replace_key_pair`], if any. It only opens
-/// what was sealed to it; it is never published again.
-pub fn load_previous_key(path: &Path) -> Result<Option<PrivateKey>, KeyFileError> {
+/// The keys replaced by [`replace_key_pair`], newest first. They only open
+/// what was sealed to them; they are never published again.
+pub fn load_previous_keys(path: &Path) -> Result<Vec<PrivateKey>, KeyFileError> {
     let previous = previous_key_path(path);
-    if !previous.exists() {
-        return Ok(None);
+    let mut keys = Vec::new();
+    for seed in read_previous_seeds(&previous)?.chunks(SEED_LEN).rev() {
+        keys.push(
+            PrivateKey::from_seed(seed).map_err(|error| KeyFileError::Invalid {
+                path: previous.display().to_string(),
+                detail: error.to_string(),
+            })?,
+        );
     }
-    Ok(Some(load_or_generate_key_pair(&previous)?.0))
+    Ok(keys)
 }
 
 /// Takes a new key pair, published at the Agent's next start. The replaced
-/// seed moves to [`previous_key_path`]; the one kept before it is dropped.
+/// seed joins those kept in [`previous_key_path`]: none is dropped, because
+/// the chain may still list any of them (the new one is published only once the
+/// Agent has started).
 pub fn replace_key_pair(path: &Path) -> Result<(), KeyFileError> {
     if path.exists() {
-        // A file that does not load is reported, not moved over a good one.
-        load_or_generate_key_pair(path)?;
-        std::fs::rename(path, previous_key_path(path)).map_err(|error| KeyFileError::Io {
-            path: path.display().to_string(),
-            error: error.to_string(),
-        })?;
+        // A file that does not load is reported, not filed with the good ones.
+        let (current, _) = load_or_generate_key_pair(path)?;
+        let previous = previous_key_path(path);
+        let mut seeds = read_previous_seeds(&previous)?;
+        let seed = current.to_bytes();
+        // Already there when an earlier run stopped half way.
+        if !seeds.chunks(SEED_LEN).any(|kept| kept == &seed[..]) {
+            seeds.extend_from_slice(&seed);
+            replace_file(&previous, &seeds)?;
+        }
     }
-    load_or_generate_key_pair(path)?;
-    Ok(())
+    let (_, private) = hybridkem::generate_keypair().map_err(|error| KeyFileError::Invalid {
+        path: path.display().to_string(),
+        detail: error.to_string(),
+    })?;
+    replace_file(path, &private.to_bytes())
+}
+
+/// The length of one X-Wing seed.
+const SEED_LEN: usize = 32;
+
+/// The content of the file of replaced seeds: empty when there is none.
+fn read_previous_seeds(path: &Path) -> Result<Vec<u8>, KeyFileError> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let seeds = keyfile::read_private_key(path).map_err(|error| KeyFileError::Io {
+        path: path.display().to_string(),
+        error: error.to_string(),
+    })?;
+    if seeds.len() % SEED_LEN != 0 {
+        return Err(KeyFileError::Invalid {
+            path: path.display().to_string(),
+            detail: "not a list of 32-byte seeds".to_owned(),
+        });
+    }
+    Ok(seeds)
+}
+
+/// Replaces a private file in one step: a power cut leaves the old content or
+/// the new one.
+fn replace_file(path: &Path, bytes: &[u8]) -> Result<(), KeyFileError> {
+    let failed = |error: std::io::Error| KeyFileError::Io {
+        path: path.display().to_string(),
+        error: error.to_string(),
+    };
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".new");
+    let temporary = PathBuf::from(temporary);
+    if temporary.exists() {
+        std::fs::remove_file(&temporary).map_err(failed)?;
+    }
+    keyfile::write_private_key(&temporary, bytes).map_err(failed)?;
+    std::fs::rename(&temporary, path).map_err(failed)?;
+    keyfile::sync_directory_of(path).map_err(failed)
 }
 
 /// Writes the seed file 0600 (the seed is the whole secret: ADR-045 §6).
@@ -299,14 +353,20 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp dir");
         let path = directory.path().join("encryption.key");
         let (_, first) = load_or_generate_key_pair(&path).expect("first");
-        assert!(load_previous_key(&path).expect("none yet").is_none());
+        assert!(load_previous_keys(&path).expect("none yet").is_empty());
         let sealed = hybridkem::seal(&first, b"info", b"spec").expect("seal");
 
         replace_key_pair(&path).expect("replace");
         let (current, second) = load_or_generate_key_pair(&path).expect("second");
         assert_ne!(first.to_bytes(), second.to_bytes());
         assert!(hybridkem::open(&current, b"info", &sealed).is_err());
-        let previous = load_previous_key(&path).expect("kept");
+
+        // A second rotation before the Agent published anything: the key the
+        // chain still lists is kept too.
+        replace_key_pair(&path).expect("replace again");
+        let (current, _) = load_or_generate_key_pair(&path).expect("third");
+        let previous = load_previous_keys(&path).expect("kept");
+        assert_eq!(previous.len(), 2);
         let opener = ProviderEnvelopeOpener::new(current).with_previous(previous);
         assert_eq!(opener.open(b"info", &sealed).expect("opens"), b"spec");
     }

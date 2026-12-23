@@ -13,7 +13,7 @@ use crate::hybridkem::{self, PrivateKey};
 /// Opens SecretUpdate envelopes with the provider's X-Wing private key.
 pub struct ProviderEnvelopeOpener {
     key: PrivateKey,
-    previous: Option<PrivateKey>,
+    previous: Vec<PrivateKey>,
 }
 
 impl ProviderEnvelopeOpener {
@@ -22,13 +22,12 @@ impl ProviderEnvelopeOpener {
     pub fn new(key: PrivateKey) -> Self {
         Self {
             key,
-            previous: None,
+            previous: Vec::new(),
         }
     }
 
-    /// Also try the key replaced by the last rotation, for what was sealed
-    /// before the new one was published.
-    pub fn with_previous(mut self, previous: Option<PrivateKey>) -> Self {
+    /// Also try the keys replaced by rotations, for what was sealed to them.
+    pub fn with_previous(mut self, previous: Vec<PrivateKey>) -> Self {
         self.previous = previous;
         self
     }
@@ -36,12 +35,10 @@ impl ProviderEnvelopeOpener {
 
 impl EnvelopeOpener for ProviderEnvelopeOpener {
     fn open(&self, info: &[u8], envelope: &[u8]) -> Result<Vec<u8>, Failed> {
-        hybridkem::open(&self.key, info, envelope)
-            .or_else(|error| match &self.previous {
-                Some(previous) => hybridkem::open(previous, info, envelope),
-                None => Err(error),
-            })
-            .map_err(|_| Failed)
+        std::iter::once(&self.key)
+            .chain(&self.previous)
+            .find_map(|key| hybridkem::open(key, info, envelope).ok())
+            .ok_or(Failed)
     }
 }
 
