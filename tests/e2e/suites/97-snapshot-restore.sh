@@ -145,6 +145,10 @@ printf 'small\n' >"$work/volume/small.txt"
 head -c 300000 /dev/urandom >"$work/volume/blob.bin"
 : >"$work/volume/empty"
 printf 'nested\n' >"$work/volume/sub/nested.txt"
+# Metadata the restore must reproduce: mode bits, a link inside the volume.
+chmod 640 "$work/volume/small.txt"
+chmod 750 "$work/volume/sub"
+ln -s small.txt "$work/volume/link"
 "$bridge" "$work/volume" "$work/stream.bin" || fail "archive the volume"
 
 common=(--index "$work/snap-index.json" --root "$work/root.seed" --vault "$work/vault"
@@ -163,6 +167,19 @@ mkdir -p "$work/restored"
   --dst "$work/restored" >/dev/null || fail "restore with one node stopped"
 diff -r "$work/volume" "$work/restored" || fail "restored files differ from the source"
 log "restored files equal the source with one node stopped"
+[ "$(stat -c %a "$work/restored/small.txt")" = 640 ] || fail "restored mode of small.txt"
+[ "$(stat -c %a "$work/restored/sub")" = 750 ] || fail "restored mode of sub"
+[ "$(readlink "$work/restored/link")" = small.txt ] || fail "restored symlink"
+log "restored mode bits and symlink equal the source"
+
+# A restore must not write into a directory that already has content.
+mkdir -p "$work/busy" && printf 'x\n' >"$work/busy/existing"
+if "$tenantctl" snapshot restore "${common[@]}" --anchor "$work/anchor.json" \
+  --dst "$work/busy" >/dev/null 2>&1; then
+  fail "restore wrote into a non-empty directory"
+fi
+[ "$(cat "$work/busy/existing")" = x ] || fail "the existing file was touched"
+log "restore refuses a non-empty destination and touches nothing"
 
 # With the wrapper gone the restore must refuse, not fall back to anything.
 rm -f "$work/vault"/*.dek

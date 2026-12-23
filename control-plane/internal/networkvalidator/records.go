@@ -3,6 +3,8 @@ package networkvalidator
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -20,6 +22,7 @@ import (
 
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/endpointrecord"
+	"github.com/openinfra/network/internal/pki"
 )
 
 // ADR-013 amendment §3: the validator learns a provider's address from its
@@ -197,8 +200,9 @@ func AddressAllowed(addr netip.Addr, allowPrivate bool) bool {
 	return addressAllowed(addr, allowPrivate)
 }
 
-// Mailbox is one configured mailbox base URL. Only http:// is accepted (the
-// record is public and signed, and the transport is not part of its security).
+// Mailbox is one configured mailbox base URL: https://, or http:// on a dev run.
+// A record is signed, but a mailbox's "no record" answer is not, and it lowers a
+// provider's score: the transport is what authenticates it (RR9f).
 type Mailbox struct {
 	base *url.URL
 }
@@ -206,18 +210,24 @@ type Mailbox struct {
 // String is the mailbox's base URL, for logs. It never shows userinfo (RR10).
 func (m Mailbox) String() string { return m.base.Redacted() }
 
-// ParseMailbox checks a mailbox base URL once, at construction.
-func ParseMailbox(raw string) (Mailbox, error) {
+// ParseMailbox checks a mailbox base URL once, at construction. http:// is accepted
+// only when allowHTTP is set, a dev setting. No error quotes the URL, since a
+// malformed one can hold a password anywhere (RR9g): the caller names the entry.
+func ParseMailbox(raw string, allowHTTP bool) (Mailbox, error) {
 	parsed, err := url.Parse(raw)
-	if err != nil {
-		return Mailbox{}, fmt.Errorf("parse mailbox URL: %w", err)
-	}
-	if parsed.Scheme != "http" || parsed.Host == "" {
-		return Mailbox{}, fmt.Errorf("mailbox URL %q must be an absolute http:// URL", raw)
-	}
-	if parsed.User != nil {
+	switch {
+	case err != nil:
+		// url.Error quotes the URL.
+		return Mailbox{}, errors.New("the mailbox URL does not parse")
+	case parsed.User != nil:
 		// RR10: credentials in a mailbox URL would reach logs and proxies; refuse them.
-		return Mailbox{}, fmt.Errorf("mailbox URL %q must not contain userinfo", parsed.Redacted())
+		return Mailbox{}, errors.New("the mailbox URL must not contain credentials")
+	case parsed.RawQuery != "" || parsed.Fragment != "":
+		return Mailbox{}, errors.New("the mailbox URL must not contain a query or a fragment")
+	case parsed.Host == "" || (parsed.Scheme != "https" && parsed.Scheme != "http"):
+		return Mailbox{}, errors.New("the mailbox URL must be an absolute https:// URL")
+	case parsed.Scheme == "http" && !allowHTTP:
+		return Mailbox{}, errors.New("the mailbox URL is http://: use https://, or set VALIDATOR_ALLOW_HTTP_MAILBOXES=true for a dev run")
 	}
 	return Mailbox{base: parsed}, nil
 }
@@ -256,7 +266,11 @@ type RecordReader struct {
 	readAt map[[32]byte]time.Time
 }
 
-// NewRecordReader returns a reader for one chain. With no mailbox it resolves
+// TLS reports whether the mailbox is reached over https.
+func (m Mailbox) TLS() bool { return m.base.Scheme == "https" }
+
+// NewRecordReader returns a reader for one chain. An https mailbox is refused at
+// the handshake until TrustMailboxCAs names the authorities to verify it with. With no mailbox it resolves
 // nothing, and the caller falls back to the dashboard only for SourceNone.
 func NewRecordReader(mailboxes []Mailbox, genesis [32]byte, allowPrivate bool) *RecordReader {
 	return &RecordReader{
@@ -264,7 +278,8 @@ func NewRecordReader(mailboxes []Mailbox, genesis [32]byte, allowPrivate bool) *
 		genesis:      genesis,
 		allowPrivate: allowPrivate,
 		http: &http.Client{
-			Timeout: recordReadTimeout,
+			Timeout:   recordReadTimeout,
+			Transport: mailboxTransport(x509.NewCertPool()),
 			// RR5: a mailbox cannot send the GET somewhere else. A redirect is
 			// answered as the 3xx it is, which is not a record.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -275,6 +290,32 @@ func NewRecordReader(mailboxes []Mailbox, genesis [32]byte, allowPrivate bool) *
 		answeredAt:     map[int]time.Time{},
 		excludedLogged: map[int]time.Time{},
 	}
+}
+
+// mailboxTransport verifies an https mailbox against roots alone, with ADR-048's
+// rules: TLS 1.3, X25519 key exchange, Ed25519 certificates. The system roots are
+// not used: they would let any public authority vouch for a mailbox, and the
+// certificates they issue are on the NIST curves ADR-048 prohibits.
+func mailboxTransport(roots *x509.CertPool) *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = &tls.Config{
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: pki.CurvePreferences(),
+		RootCAs:          roots,
+		VerifyConnection: pki.RequireEd25519Leaf,
+	}
+	return transport
+}
+
+// TrustMailboxCAs sets the PEM certificates https mailboxes are verified with.
+// Call it before the first read.
+func (r *RecordReader) TrustMailboxCAs(pemBundle []byte) error {
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(pemBundle) {
+		return errors.New("the mailbox CA bundle holds no PEM certificate")
+	}
+	r.http.Transport = mailboxTransport(roots)
+	return nil
 }
 
 // SetSigningKeys takes the key each live provider signs with, from one

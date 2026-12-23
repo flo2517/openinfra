@@ -351,6 +351,11 @@ jobs:
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent
         run: cargo fmt --all -- --check
+      - name: Check the container entrypoint refuses unsafe values
+        if: steps.guard.outputs.run == 'true'
+        run: |
+          bash -n provider-agent/docker/entrypoint.sh
+          provider-agent/docker/entrypoint-selftest.sh
       - name: Lint
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent
@@ -1026,7 +1031,7 @@ jobs:
           echo "benchmarking blob: $BLOB"
           ./target/release/openinfra-node benchmark pallet \
             --runtime "$BLOB" \
-            --pallet=pallet_scheduling,pallet_openinfra_lease,pallet_governance,pallet_provider_registry,pallet_escrow,pallet_network_validator,pallet_keys,pallet_resource_market,pallet_openinfra_rewards,pallet_availability,pallet_provider_slashing \
+            --pallet=pallet_scheduling,pallet_openinfra_lease,pallet_governance,pallet_provider_registry,pallet_escrow,pallet_network_validator,pallet_keys,pallet_resource_market,pallet_openinfra_rewards,pallet_availability,pallet_provider_slashing,pallet_mesh \
             --extrinsic='*' \
             --steps=10 \
             --repeat=20 \

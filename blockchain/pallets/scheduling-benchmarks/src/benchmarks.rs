@@ -137,6 +137,7 @@ mod scheduling {
         let provider = pallet_scheduling::ScheduledLeases::<T>::get(lease_id)
             .expect("setup recorded")
             .provider;
+        crate::join_full_network::<T>(&caller, lease_id);
         // Past the extrinsic's own window (its saturating check).
         let now = frame_system::Pallet::<T>::block_number();
         frame_system::Pallet::<T>::set_block_number(
@@ -187,6 +188,7 @@ mod scheduling {
         let provider = pallet_scheduling::ScheduledLeases::<T>::get(lease_id)
             .expect("setup recorded")
             .provider;
+        crate::join_full_network::<T>(&caller, lease_id);
         crate::fund_scheduled_escrow::<T>(&caller, lease_id);
 
         #[extrinsic_call]
@@ -452,7 +454,7 @@ mod lease {
         // dispatch's release_scheduling effect releases it.
         T::endow_account(&caller, BENCH_ENDOWMENT);
         assert_ok!(pallet_scheduling::Pallet::<T>::schedule_workload(
-            RawOrigin::Signed(caller).into(),
+            RawOrigin::Signed(caller.clone()).into(),
             hash,
             pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
             requirements(),
@@ -467,6 +469,7 @@ mod lease {
         let provider = pallet_scheduling::ScheduledLeases::<T>::get(lease_id)
             .expect("setup recorded")
             .provider;
+        crate::join_full_network::<T>(&caller, lease_id);
         assert_ok!(pallet_openinfra_lease::Pallet::<T>::activate_lease(
             RawOrigin::Signed(provider.clone()).into(),
             lease_id
@@ -542,6 +545,7 @@ mod lease {
         let provider = pallet_scheduling::ScheduledLeases::<T>::get(lease_id)
             .expect("setup recorded")
             .provider;
+        crate::join_full_network::<T>(&caller, lease_id);
         assert_ok!(pallet_openinfra_lease::Pallet::<T>::activate_lease(
             RawOrigin::Signed(provider.clone()).into(),
             lease_id
@@ -575,6 +579,51 @@ mod lease {
             None,
             "the hook removed the delivery locators (ADR-045 §4)"
         );
+    }
+
+    /// An `Active` scheduled lease that is also a mesh member, so that a
+    /// terminal transition removes the delivery locators, releases the
+    /// capacity and leaves the network. Returns (consumer, lease id).
+    fn active_member<T: Config>() -> (T::AccountId, u64) {
+        let (consumer, provider, lease_id) = crate::scheduled_lease_with_delivery::<T>();
+        crate::join_full_network::<T>(&consumer, lease_id);
+        assert_ok!(pallet_openinfra_lease::Pallet::<T>::activate_lease(
+            RawOrigin::Signed(provider).into(),
+            lease_id
+        ));
+        (consumer, lease_id)
+    }
+
+    #[benchmark]
+    fn dispute_lease() {
+        let (consumer, lease_id) = active_member::<T>();
+
+        #[extrinsic_call]
+        _(RawOrigin::Signed(consumer), lease_id, [1; 32]);
+
+        assert_eq!(
+            pallet_openinfra_lease::Leases::<T>::get(lease_id).map(|l| l.state),
+            Some(LeaseState::Disputed)
+        );
+    }
+
+    #[benchmark]
+    fn resolve_lease_dispute() {
+        let (consumer, lease_id) = active_member::<T>();
+        assert_ok!(pallet_openinfra_lease::Pallet::<T>::dispute_lease(
+            RawOrigin::Signed(consumer).into(),
+            lease_id,
+            [1; 32],
+        ));
+        let origin = <T as Config>::governance_origin();
+
+        #[extrinsic_call]
+        _(
+            origin as <T as frame_system::Config>::RuntimeOrigin,
+            lease_id,
+        );
+
+        assert!(!pallet_mesh::Memberships::<T>::contains_key(lease_id));
     }
 }
 

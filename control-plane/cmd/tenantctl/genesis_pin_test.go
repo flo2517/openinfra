@@ -274,6 +274,7 @@ var nonChainKeyUses = map[string]string{
 	"runS3Serve":              "signs S3 requests with the wallet key, not chain messages",
 	"loadCompositeKey":        "loads the snapshot's own composite key file (--snapshot-key), not the wallet",
 	"fetchObservationObjects": "fetches sealed observation objects from storage; signs nothing, and the reader checks each batch with the pinned provider key",
+	"writeStorageKey":         "derives the storage client key from the secrets root; reads no wallet",
 }
 
 func callName(call *ast.CallExpr) (pkg, name string) {

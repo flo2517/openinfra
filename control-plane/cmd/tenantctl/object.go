@@ -60,7 +60,8 @@ const objectUsage = `usage: tenantctl object key    --key <file>
    or: tenantctl object prune  --index <file> --root <file> --key <file> --chain <json-rpc>
    or: tenantctl object seal   --index <file> --root <file>
    or: tenantctl object grant-key --key <file>
-   or: tenantctl object grant  --index <file> --root <file> --key <file> --chain <json-rpc> --lease <id> --account <hex> --name <name> [--name <name>]... --out <file> [--ttl <duration>] [--reader <agent key>] [--genesis <hex>]`
+   or: tenantctl object grant  --index <file> --root <file> --key <file> --chain <json-rpc> --lease <id> --account <hex> --name <name> [--name <name>]... --out <file> [--ttl <duration>] [--reader <agent key>] [--genesis <hex>]
+   or: tenantctl object keygen --root <file> --out <file>`
 
 type objectFlags struct {
 	index, root, key, chain, nodes, name, file, out string
@@ -96,6 +97,8 @@ var objectRequired = map[string][]string{
 
 	"grant-key": {"key"},
 	"grant":     {"index", "root", "key", "chain", "lease", "account", "name", "out"},
+	// ADR-074 §6.
+	"keygen": {"root", "out"},
 }
 
 func runObject(args []string, stdout, stderr io.Writer) error {
@@ -150,6 +153,10 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 				"deployments/object-storage.md)", command)
 		}
 		return fmt.Errorf("missing required flag: --%s", name)
+	}
+
+	if command == "keygen" {
+		return writeStorageKey(f.root, f.out, stdout)
 	}
 
 	var key ed25519.PrivateKey

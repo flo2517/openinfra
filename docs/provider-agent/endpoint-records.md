@@ -12,8 +12,10 @@ together with `AGENT_TLS_CERT_FILE` (the serving certificate) and an advertised
 endpoint. Optional: `AGENT_ENDPOINT_INGRESS_KBPS` and `AGENT_ENDPOINT_EGRESS_KBPS`
 (declared bandwidth, kilobits per second).
 
-- A mailbox URL is `http://host[:port][/prefix]`. IPv6 literals go in brackets.
-  `https://` is refused: the transport is not part of the record's security.
+- A mailbox URL is `https://host[:port][/prefix]`, for the Agent and for the
+  validator (`VALIDATOR_ENDPOINT_MAILBOXES`). IPv6 literals go in brackets.
+  Credentials in the URL are refused. See "TLS to the mailboxes" for the
+  certificates.
 - Publication needs a chain (`chain_mode` on). Without one the Agent logs an
   error and does not publish.
 - A mailbox whose name does not resolve is retried on each publication tick; it
@@ -29,6 +31,34 @@ endpoint. Optional: `AGENT_ENDPOINT_INGRESS_KBPS` and `AGENT_ENDPOINT_EGRESS_KBP
   remote address the mailbox sees: behind a reverse proxy, every Agent shares the
   proxy's address and so one budget. Expose the mailbox directly, or set the limit
   at the proxy. Reads and idle connections on the mailbox time out (30 s and 60 s).
+
+## TLS to the mailboxes
+
+A record is signed, so nobody on the path can forge one. "No record for this
+provider" is not signed, and it lowers the provider's score. Only the connection
+to the mailbox shows who gave that answer, so both sides use `https://`.
+
+- `AGENT_ENDPOINT_MAILBOX_CA_FILE` (Agent) and `VALIDATOR_ENDPOINT_MAILBOX_CA_FILE`
+  (validator) name a PEM file with the certificates that sign the mailboxes'
+  certificates, one or more per operator. It is required as soon as one mailbox is
+  `https://`; without it the Agent and the validator do not start.
+- The system's public authorities are not used. ADR-048 allows Ed25519 certificates
+  only, which they do not issue. Get each operator's CA certificate from the
+  operator over a channel you trust.
+- Every authority in the file is trusted for every mailbox in the list. List only
+  authorities of mailboxes you use.
+- The connection is TLS 1.3 with X25519MLKEM768 or X25519. The certificate must name
+  the host or the IP address in the URL.
+- `http://` is refused unless `AGENT_ALLOW_HTTP_MAILBOXES=true` (Agent) or
+  `VALIDATOR_ALLOW_HTTP_MAILBOXES=true` (validator). Both are for a dev run on one
+  machine, and both log a warning at start.
+
+A mailbox operator serves TLS with `-tls-listen 0.0.0.0:8443 -tls-cert <pem>
+-tls-key <pem>`, next to the plain address in `-listen`, which can stay on
+loopback. Both serve the same routes. Tenants' deliveries (`/envelopes/`) still use
+the plain address: the Agent's delivery polling takes `http://` only. A renewed
+certificate is read at the next start of the mailbox, which then answers 503 for
+unknown providers during its warm-up.
 
 ## The endpoint form
 
@@ -105,13 +135,13 @@ successfully, and before any successful read it attempts no provider.
 
 The record is public and signed by the provider's identity key. It is a link,
 kept by anyone who reads it, between that key and the address the provider
-serves. A mailbox, or anyone on the path, can read it, delay it or drop it, but
-cannot change it. A mailbox can keep serving an older record that is still valid
+serves. A mailbox can read it, delay it or drop it, but
+cannot change it. With `https://`, nobody on the path can read it or answer in the
+mailbox's place either. A mailbox can keep serving an older record that is still valid
 for up to a day, so a validator should read at least two mailboxes run by
 different parties.
-Because of that, the transport does not need to be secret. A private network or
-a tunnel between sites is still the recommended route, since it limits who can
-see and delay the records.
+A private network or a tunnel between sites still limits who can delay the
+records.
 
 ## The clock
 

@@ -779,3 +779,35 @@ The manifest records the mode used. A CRASH_CONSISTENT snapshot means the one-mo
 
 1. No container that mounts the volume may be started or resumed by the Agent while the read runs. A container paused before the pass counts as stopped: it is not recorded, not paused, and not resumed.
 2. The default ceiling is 60 seconds, visible to the tenant before signing. A volume that needs longer fails with a clear message saying so. No tenant-set limit and no new order field in v1.
+
+# ADR-057 Amendment 4, addition (Accepted 2026-12-22): order transport, tenant binding, one pass per volume
+
+Status: **Accepted 2026-12-22, decided by the coordinator under Florian's delegation**. An addition to Amendment 4 (which stays Accepted). Adds rules the caller needs; it changes no signed bytes.
+
+## (a) Transport
+
+1. The order reaches a pull-mode Agent through the mailbox the Agent already pulls for spec delivery (ADR-045), as its own envelope kind, `snapshot_order_v1`.
+2. An order is never read as a spec, and a spec never as an order. An unknown kind is ignored and logged.
+3. The mailbox's existing size and rate limits apply to orders unchanged.
+4. Push mode refuses orders. An order is accepted only when the finalized chain answers the reads in (b); if the chain does not answer, the order is refused. Such a refusal is temporary: it happens before anything is written to the ledger, so the same signed order can be sent again until it expires. Once a pass has started, the replay rule (check 7) applies.
+
+## (b) Tenant binding
+
+5. When a spec is delivered, the Agent verifies the tenant's composite key (DeployRequest field 20, optional, committed under spec v3) and stores it in the workload record with the consumer account the delivery was checked against. Checks, in order: the spec's hash matches the finalized on-chain commitment; the key is the Ed25519 + ML-DSA-65 composite form; its Ed25519 half equals the finalized lease's consumer account. Any mismatch refuses the spec. A tenant whose account is not an Ed25519 key (sr25519, multisig) cannot use snapshots yet and gets that refusal, also in tenantctl. The key is public; no separate hash is needed for the ML-DSA half, since the committed spec binds it.
+6. An order is accepted only if all of these hold:
+   - the record holds both values. A record delivered before this addition holds neither, so orders for it are refused;
+   - the order's `tenant_public_key` equals the stored key (check 1);
+   - the finalized lease's consumer, read again when the order arrives, equals the stored account;
+   - the finalized lease is live and assigned to this provider at that moment.
+7. `workload_id` and the volume come from the Agent's own record for the lease, never from the order. The order's `lease_id` and `volume_id` must equal the record's (check 2).
+
+## (c) One pass at a time per volume
+
+8. The caller holds a lock per volume for the length of a pass. An order for a volume whose pass is running is refused, not queued. As in rule 4, this refusal is temporary and writes nothing to the ledger, so the tenant may send the same order again until it expires.
+
+## Unchanged
+
+Checks 3 to 7 of Amendment 4, the ledger, the DEK unwrap and the replay rule are unchanged.
+
+**Implementation status (checked against main, 2026-12-23).** Built: (c), the per-volume lock in the caller (`caller.rs`, `VolumeBusy`); the CRASH-only rule (`run.rs` refuses any other mode before the ledger write); the `tenant_public_key` field 20 on `DeployRequest` (`agent.proto`). Not built: (a), the transport: no `snapshot_order_v1` kind exists and no Agent loop is started; the order route on the mailbox (`/snapshot-orders/`) is a separate, switched-off route; (b) step 5, the Agent's storage of the tenant key in the workload record, is not implemented. Until those land, no Agent accepts an order, so rules 4 to 7 hold on paper only.
+

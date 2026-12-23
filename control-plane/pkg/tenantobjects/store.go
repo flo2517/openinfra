@@ -40,7 +40,8 @@ var (
 
 // Config is what the tenant brings.
 type Config struct {
-	// IndexPath is the local index file.
+	// IndexPath is the local index file. It may be empty for Buckets, which
+	// reads none; everything else refuses.
 	IndexPath string
 	// Root wraps the data keys (ADR-051 §2). It is needed by Put and Get.
 	Root *tenantsecrets.Root
@@ -63,9 +64,6 @@ type Store struct {
 
 // Open prepares the operations the given configuration allows.
 func Open(config Config) (*Store, error) {
-	if config.IndexPath == "" {
-		return nil, errors.New("tenantobjects: an index path is required")
-	}
 	store := &Store{indexPath: config.IndexPath, root: config.Root, timeout: config.Timeout}
 	if config.Key != nil {
 		if config.Keys == nil {
@@ -222,6 +220,57 @@ type PutResult struct {
 	Stale []NodeFailure
 }
 
+// replicate uploads blob to Replicas of nodes, on distinct accounts, trying
+// others when one fails. With fewer than WriteQuorum copies it deletes what it
+// wrote and fails. The blob is left among the leftovers of loaded: the caller
+// takes it out once something names it.
+func (s *Store) replicate(ctx context.Context, loaded *index, blob *sealed,
+	nodes []NodeAddress) (holders []string, failed []NodeFailure, err error) {
+	// A random order spreads objects over more than three nodes.
+	order := slices.Clone(nodes)
+	mathrand.Shuffle(len(order), func(i, j int) { order[i], order[j] = order[j], order[i] })
+	// Written down before anything is sent: if this command dies, `prune` can
+	// still name what it left on the nodes.
+	candidates := make([]string, len(order))
+	for i, address := range order {
+		candidates[i] = address.String()
+	}
+	loaded.setLeftover(blob.id[:], candidates)
+	if err := s.save(loaded); err != nil {
+		return nil, nil, err
+	}
+	var attempted []string
+	held := map[[32]byte]bool{}
+	for _, address := range order {
+		if len(holders) == Replicas {
+			break
+		}
+		if held[address.Account] {
+			continue
+		}
+		attempted = append(attempted, address.String())
+		if err := s.upload(ctx, address, blob); err != nil {
+			failed = append(failed, NodeFailure{Node: address.String(), Err: err})
+			continue
+		}
+		held[address.Account] = true
+		holders = append(holders, address.String())
+	}
+	if len(holders) >= WriteQuorum {
+		return holders, failed, nil
+	}
+	// A failed upload may still have landed: ask every node tried.
+	unconfirmed := s.deleteBlob(ctx, attempted, blob.id)
+	loaded.setLeftover(blob.id[:], nodesOf(unconfirmed))
+	saveErr := s.save(loaded)
+	left := slices.DeleteFunc(unconfirmed, func(f NodeFailure) bool { return !slices.Contains(holders, f.Node) })
+	quorum := fmt.Errorf("%w: %d of %d: %w", ErrQuorum, len(holders), Replicas, failures(failed))
+	if len(left) > 0 {
+		quorum = fmt.Errorf("%w; a copy could not be deleted: %w", quorum, failures(left))
+	}
+	return nil, failed, errors.Join(quorum, saveErr)
+}
+
 // Put encrypts source and stores it under name on Replicas of the given nodes,
 // trying others when one fails. It succeeds with WriteQuorum copies; with
 // fewer it deletes what it wrote and fails. An existing name is refused unless
@@ -285,49 +334,12 @@ func (s *Store) Put(ctx context.Context, name string, source io.Reader, nodes []
 	}
 	blob.id, blob.size = id, blobSize(size)
 
-	// A random order spreads objects over more than three nodes.
-	order := slices.Clone(nodes)
-	mathrand.Shuffle(len(order), func(i, j int) { order[i], order[j] = order[j], order[i] })
-	// Written down before anything is sent: if this command dies, `prune` can
-	// still name what it left on the nodes.
-	candidates := make([]string, len(order))
-	for i, address := range order {
-		candidates[i] = address.String()
-	}
-	loaded.setLeftover(id[:], candidates)
-	if err := s.save(&loaded); err != nil {
+	holders, failed, err := s.replicate(ctx, &loaded, blob, nodes)
+	result.Failures = failed
+	if err != nil {
 		return result, err
 	}
-	var attempted []string
-	held := map[[32]byte]bool{}
-	for _, address := range order {
-		if len(result.Holders) == Replicas {
-			break
-		}
-		if held[address.Account] {
-			continue
-		}
-		attempted = append(attempted, address.String())
-		if err := s.upload(ctx, address, blob); err != nil {
-			result.Failures = append(result.Failures, NodeFailure{Node: address.String(), Err: err})
-			continue
-		}
-		held[address.Account] = true
-		result.Holders = append(result.Holders, address.String())
-	}
-	if len(result.Holders) < WriteQuorum {
-		// A failed upload may still have landed: ask every node tried.
-		unconfirmed := s.deleteBlob(ctx, attempted, id)
-		loaded.setLeftover(id[:], nodesOf(unconfirmed))
-		saveErr := s.save(&loaded)
-		left := slices.DeleteFunc(unconfirmed, func(f NodeFailure) bool { return !slices.Contains(result.Holders, f.Node) })
-		err := fmt.Errorf("%w: %d of %d: %w", ErrQuorum, len(result.Holders), Replicas, failures(result.Failures))
-		if len(left) > 0 {
-			err = fmt.Errorf("%w; a copy could not be deleted: %w", err, failures(left))
-		}
-		result.Holders = nil
-		return result, errors.Join(err, saveErr)
-	}
+	result.Holders = holders
 
 	stored := entry{
 		ObjectID: objectID[:], BlobID: id[:], WrappedKey: wrapped, Size: size, Holders: result.Holders,
@@ -340,14 +352,21 @@ func (s *Store) Put(ctx context.Context, name string, source io.Reader, nodes []
 	loaded.Objects[name] = stored
 	loaded.setLeftover(id[:], nil)
 	replaced := exists && len(previous.BlobID) == len(Hash{})
-	if replaced {
+	// A published manifest may name the replaced blob, so it stays until the
+	// next publication.
+	keep := replaced && loaded.Bucket != nil
+	switch {
+	case keep:
+		loaded.Superseded = append(loaded.Superseded,
+			supersededBlob{Name: name, BlobID: previous.BlobID, Nodes: previous.Holders})
+	case replaced:
 		loaded.setLeftover(previous.BlobID, previous.Holders)
 	}
 	if err := s.save(&loaded); err != nil {
 		s.deleteBlob(ctx, result.Holders, id)
 		return PutResult{Failures: result.Failures}, err
 	}
-	if replaced {
+	if replaced && !keep {
 		result.Stale = s.deleteBlob(ctx, previous.Holders, Hash(previous.BlobID))
 		s.settle(&loaded, previous.BlobID, result.Stale)
 	}
@@ -470,6 +489,16 @@ func (s *Store) Remove(ctx context.Context, name string) ([]NodeFailure, error) 
 	if !damaged {
 		loaded.setLeftover(e.BlobID, e.Holders)
 	}
+	// Erasure covers the replaced versions kept for a publication.
+	var older []supersededBlob
+	loaded.Superseded = slices.DeleteFunc(loaded.Superseded, func(old supersededBlob) bool {
+		if old.Name != name {
+			return false
+		}
+		older = append(older, old)
+		loaded.setLeftover(old.BlobID, old.Nodes)
+		return true
+	})
 	if err := s.save(&loaded); err != nil {
 		return nil, err
 	}
@@ -478,6 +507,13 @@ func (s *Store) Remove(ctx context.Context, name string) ([]NodeFailure, error) 
 	}
 	failed := s.deleteBlob(ctx, e.Holders, Hash(e.BlobID))
 	s.settle(&loaded, e.BlobID, failed)
+	for _, old := range older {
+		if len(old.BlobID) == len(Hash{}) {
+			left := s.deleteBlob(ctx, old.Nodes, Hash(old.BlobID))
+			s.settle(&loaded, old.BlobID, left)
+			failed = append(failed, left...)
+		}
+	}
 	return failed, nil
 }
 
@@ -511,6 +547,11 @@ func (s *Store) load() (index, error) {
 // index written without it would be refused by the next read.
 func (s *Store) save(i *index) error {
 	i.Sequence++
+	// Set before the tag, which covers it.
+	i.Version = indexVersion
+	if i.Bucket != nil {
+		i.Version = publishedIndexVersion
+	}
 	message, err := indexMessage(s.indexPath, *i)
 	if err != nil {
 		return err
@@ -557,6 +598,12 @@ func (s *Store) Seal(confirm func(SealReport) bool) (int, error) {
 	}
 	if len(loaded.Tag) != 0 || loaded.namesNothing() {
 		return len(loaded.Objects), checkIndex(s.root, s.indexPath, loaded)
+	}
+	// Publications came after tags: no earlier version wrote such an index
+	// without one, and vouching for it would vouch for what it says was seen.
+	if loaded.Bucket != nil || len(loaded.Superseded) != 0 {
+		return 0, fmt.Errorf("%w: %s records a publication but has no tag; `pull` into a new file instead",
+			ErrIndex, s.indexPath)
 	}
 	var report SealReport
 	for name, e := range loaded.Objects {
@@ -618,24 +665,42 @@ func (s *Store) Prune(ctx context.Context) (PruneResult, error) {
 	if err != nil {
 		return result, err
 	}
+	result.Cleared, result.Failures = s.pruneLocked(ctx, &loaded)
+	return result, s.save(&loaded)
+}
+
+// pruneLocked asks for the deletion of every leftover, under the index lock.
+// The caller saves the index.
+func (s *Store) pruneLocked(ctx context.Context, loaded *index) (cleared int, failed []NodeFailure) {
+	// Never a blob that an object or a publication still names.
 	named := map[string]bool{}
 	for _, e := range loaded.Objects {
 		named[string(e.BlobID)] = true
 	}
+	for _, old := range loaded.Superseded {
+		named[string(old.BlobID)] = true
+	}
+	if b := loaded.Bucket; b != nil {
+		if b.Manifest != nil {
+			named[string(b.Manifest.BlobID)] = true
+		}
+		for _, p := range b.Pending {
+			named[string(p.BlobID)] = true
+		}
+	}
 	for _, l := range slices.Clone(loaded.Leftovers) {
-		// Never a blob an object still names.
 		if named[string(l.BlobID)] || len(l.BlobID) != len(Hash{}) {
 			loaded.setLeftover(l.BlobID, nil)
 			continue
 		}
-		failed := s.deleteBlob(ctx, l.Nodes, Hash(l.BlobID))
-		loaded.setLeftover(l.BlobID, nodesOf(failed))
-		if len(failed) == 0 {
-			result.Cleared++
+		left := s.deleteBlob(ctx, l.Nodes, Hash(l.BlobID))
+		loaded.setLeftover(l.BlobID, nodesOf(left))
+		if len(left) == 0 {
+			cleared++
 		}
-		result.Failures = append(result.Failures, failed...)
+		failed = append(failed, left...)
 	}
-	return result, s.save(&loaded)
+	return cleared, failed
 }
 
 // AuditResult is one holder's answer to a challenge. A nil Err means it proved

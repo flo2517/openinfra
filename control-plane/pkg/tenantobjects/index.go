@@ -15,8 +15,14 @@ import (
 	"github.com/openinfra/network/internal/tenantsecrets"
 )
 
-// The index is the tenant's only record of its objects (ADR-068 §5).
-const indexVersion = 1
+// The index is the tenant's only record of its objects (ADR-068 §5) until the
+// bucket is published (ADR-074). An index that publishes carries the next
+// version, so that a client that does not know of publications refuses it
+// instead of dropping what it does not read.
+const (
+	indexVersion          = 1
+	publishedIndexVersion = 2
+)
 
 type entry struct {
 	ObjectID   []byte `json:"object_id"`
@@ -98,7 +104,9 @@ func indexMessage(path string, i index) ([]byte, error) {
 }
 
 // namesNothing reports an index with nothing to read, ask for or delete.
-func (i index) namesNothing() bool { return len(i.Objects) == 0 && len(i.Leftovers) == 0 }
+func (i index) namesNothing() bool {
+	return len(i.Objects) == 0 && len(i.Leftovers) == 0 && len(i.Superseded) == 0 && i.Bucket == nil
+}
 
 // checkIndex verifies the tag of a whole index when the root is at hand.
 func checkIndex(root *tenantsecrets.Root, path string, i index) error {
@@ -132,6 +140,9 @@ type index struct {
 	// tenant could not name those blobs again, and they would count against its
 	// quota for good.
 	Leftovers []leftover `json:"leftovers,omitempty"`
+	// Bucket is set once the index has been published (ADR-074).
+	Bucket     *publishedBucket `json:"bucket,omitempty"`
+	Superseded []supersededBlob `json:"superseded,omitempty"`
 	// Sequence counts the writes of this index.
 	Sequence uint64 `json:"sequence,omitempty"`
 	// Tag authenticates the whole index; see indexMessage.
@@ -152,12 +163,17 @@ func (i *index) setLeftover(blob []byte, nodes []string) {
 	}
 }
 
+var errNoIndex = errors.New("tenantobjects: an index path is required")
+
 // ErrLocked means another process holds the index, or one died holding it.
 var ErrLocked = errors.New("tenantobjects: the index is in use")
 
 // lockIndex takes the index's lock file. Two writers at once could each drop
 // the other's entry, and a dropped entry is a lost object.
 func lockIndex(path string) (unlock func(), err error) {
+	if path == "" {
+		return nil, errNoIndex
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("tenantobjects: create the index directory: %w", err)
 	}
@@ -176,6 +192,9 @@ func lockIndex(path string) (unlock func(), err error) {
 // loadIndex reads the index; a missing file is an empty one.
 func loadIndex(path string) (index, error) {
 	loaded := index{Version: indexVersion, Objects: map[string]entry{}}
+	if path == "" {
+		return loaded, errNoIndex
+	}
 	blob, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return loaded, nil
@@ -186,7 +205,7 @@ func loadIndex(path string) (index, error) {
 	if err := json.Unmarshal(blob, &loaded); err != nil {
 		return loaded, fmt.Errorf("tenantobjects: the index %s is damaged: %w", path, err)
 	}
-	if loaded.Version != indexVersion {
+	if loaded.Version != indexVersion && loaded.Version != publishedIndexVersion {
 		return loaded, fmt.Errorf("tenantobjects: the index %s has version %d, this client reads %d",
 			path, loaded.Version, indexVersion)
 	}

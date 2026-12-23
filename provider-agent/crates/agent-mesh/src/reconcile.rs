@@ -15,6 +15,8 @@ use crate::secret::Key;
 
 /// A handshake older than this means unreachable (ADR-065 §6).
 pub const UNREACHABLE_AFTER_SECS: u64 = 180;
+/// Below this, a port could be another host's well-known service.
+pub const MIN_PEER_PORT: u16 = 1024;
 
 /// A member of the network, as finalized state has it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,14 +28,31 @@ pub struct Member {
     /// Created or Active.
     pub open: bool,
     pub end_block: u64,
+    /// The key its provider signs with now (`Keys.CurrentKey`, or the
+    /// account).
+    pub signer: [u8; 32],
+}
+
+/// The own end of a pair: what a record must have been built for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recipient {
+    pub consumer: [u8; 32],
+    pub network_tag: [u8; 32],
+    pub public_key: Key,
 }
 
 /// A peer record whose signature and decryption already succeeded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerRecord {
     pub sender_lease_id: u64,
-    /// The account of the provider that signed it.
+    /// The account of the sender lease's provider.
     pub sender_node: [u8; 32],
+    /// The key that signed it.
+    pub signer: [u8; 32],
+    /// The network and the recipient key it was built for.
+    pub consumer: [u8; 32],
+    pub network_tag: [u8; 32],
+    pub recipient_key: Key,
     pub wg_public_key: Key,
     pub endpoint: Option<SocketAddr>,
     pub preshared_key: Key,
@@ -49,15 +68,29 @@ pub enum RecordError {
     Expired,
     #[error("key differs from the one on-chain")]
     KeyMismatch,
+    #[error("built for another network or recipient key")]
+    NotForHere,
+    #[error("sequence above the deadline block")]
+    Sequence,
     #[error("endpoint refused: {0}")]
     Endpoint(&'static str),
+}
+
+impl PeerRecord {
+    fn built_for(&self, own: &Recipient) -> bool {
+        self.consumer == own.consumer
+            && self.network_tag == own.network_tag
+            && self.recipient_key == own.public_key
+    }
 }
 
 /// The records accepted so far, and each sender's highest sequence.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct RecordBook {
     records: BTreeMap<u64, PeerRecord>,
-    sequences: BTreeMap<u64, u64>,
+    /// By sender: the key that signed, and its highest sequence. Another key
+    /// starts again.
+    sequences: BTreeMap<u64, ([u8; 32], u64)>,
 }
 
 impl RecordBook {
@@ -85,24 +118,35 @@ impl RecordBook {
         &mut self,
         record: PeerRecord,
         sender: &Member,
+        own: &Recipient,
         finalized_block: u64,
         refuse_endpoint: impl Fn(IpAddr) -> Option<&'static str>,
     ) -> Result<(), RecordError> {
         if record.deadline_block <= finalized_block {
             return Err(RecordError::Expired);
         }
+        // Checked against this pass's view: the record may have been read
+        // against an older one.
         if sender.lease_id != record.sender_lease_id
             || sender.wg_public_key.as_ref() != Some(&record.wg_public_key)
+            || sender.signer != record.signer
         {
             return Err(RecordError::KeyMismatch);
         }
+        if !record.built_for(own) {
+            return Err(RecordError::NotForHere);
+        }
+        // So that no record leaves a floor the next ones cannot pass.
+        if record.sequence > record.deadline_block {
+            return Err(RecordError::Sequence);
+        }
         let last = self.sequences.get(&record.sender_lease_id);
-        if last.is_some_and(|&last| record.sequence <= last) {
+        if last.is_some_and(|&(signer, last)| signer == record.signer && record.sequence <= last) {
             return Err(RecordError::Replayed);
         }
         if let Some(endpoint) = record.endpoint {
             // What the helper would refuse, and the whole peer set with it.
-            if endpoint.port() == 0 || !usable_address(endpoint.ip()) {
+            if endpoint.port() < MIN_PEER_PORT || !usable_address(endpoint.ip()) {
                 return Err(RecordError::Endpoint("not another host's address"));
             }
             if let Some(reason) = refuse_endpoint(endpoint.ip()) {
@@ -110,7 +154,7 @@ impl RecordBook {
             }
         }
         self.sequences
-            .insert(record.sender_lease_id, record.sequence);
+            .insert(record.sender_lease_id, (record.signer, record.sequence));
         self.records.insert(record.sender_lease_id, record);
         Ok(())
     }
@@ -123,6 +167,10 @@ pub struct View<'a> {
     /// How many blocks old the finalized head is.
     pub finality_lag: u64,
     pub max_finality_lag: u64,
+    pub own: &'a Recipient,
+    /// The current pre-shared key of a peer lease, when this end makes it: it
+    /// replaces the one an accepted record kept.
+    pub preshared: &'a BTreeMap<u64, Key>,
     /// The members of the own lease's network; empty if it is in none.
     pub members: &'a [Member],
 }
@@ -136,7 +184,9 @@ pub enum PeerState {
     /// key, so neither is configured.
     KeyRepeated,
     KeyMismatch,
-    RecordExpired,
+    /// Configured from a record past its deadline: nothing on chain changed,
+    /// so the peer stays, but its address is hardly dialled.
+    OldRecord,
     LeaseEnded,
 }
 
@@ -189,17 +239,26 @@ pub fn desired(view: &View<'_>, book: &RecordBook) -> Desired {
             (None, _) => PeerState::NoKey,
             (Some(key), _) if shown.get(&key.0).is_some_and(|&n| n > 1) => PeerState::KeyRepeated,
             (Some(_), None) => PeerState::NoRecord,
-            (Some(key), Some(record)) if record.wg_public_key != *key => PeerState::KeyMismatch,
-            (Some(_), Some(record)) if record.deadline_block <= now => PeerState::RecordExpired,
+            (Some(key), Some(record))
+                if record.wg_public_key != *key || record.signer != member.signer =>
+            {
+                PeerState::KeyMismatch
+            }
+            (Some(_), Some(record)) if !record.built_for(view.own) => PeerState::NoRecord,
             (Some(key), Some(record)) => {
+                let preshared_key = view.preshared.get(&member.lease_id);
                 peers.push(Peer {
                     public_key: key.clone(),
                     slot: member.slot,
                     endpoint: record.endpoint,
-                    preshared_key: record.preshared_key.clone(),
+                    preshared_key: preshared_key.unwrap_or(&record.preshared_key).clone(),
                     forget_endpoint: false,
                 });
-                PeerState::Configured
+                if record.deadline_block <= now {
+                    PeerState::OldRecord
+                } else {
+                    PeerState::Configured
+                }
             }
         };
         states.push((member.lease_id, state));
@@ -229,12 +288,17 @@ mod tests {
             wg_public_key: Some(Key([lease_id as u8; 32])),
             open: true,
             end_block: 1_000,
+            signer: [9; 32],
         }
     }
 
     fn record(sequence: u64) -> PeerRecord {
         PeerRecord {
             sender_node: [9; 32],
+            signer: [9; 32],
+            consumer: [7; 32],
+            network_tag: [8; 32],
+            recipient_key: Key([OWN as u8; 32]),
             sender_lease_id: OTHER,
             wg_public_key: Key([OTHER as u8; 32]),
             endpoint: Some("203.0.113.9:51820".parse().unwrap()),
@@ -248,19 +312,31 @@ mod tests {
         None
     }
 
+    fn own() -> Recipient {
+        Recipient {
+            consumer: [7; 32],
+            network_tag: [8; 32],
+            public_key: Key([OWN as u8; 32]),
+        }
+    }
+
+    static NONE: BTreeMap<u64, Key> = BTreeMap::new();
+
     fn view(members: &[Member]) -> View<'_> {
         View {
             own_lease_id: OWN,
             finalized_block: 100,
             finality_lag: 2,
             max_finality_lag: 20,
+            own: Box::leak(Box::new(own())),
+            preshared: &NONE,
             members,
         }
     }
 
     fn book() -> RecordBook {
         let mut book = RecordBook::default();
-        book.accept(record(1), &member(OTHER, 1), 100, any_address)
+        book.accept(record(1), &member(OTHER, 1), &own(), 100, any_address)
             .unwrap();
         book
     }
@@ -319,13 +395,23 @@ mod tests {
             (0, vec![(OTHER, PeerState::KeyMismatch)])
         );
 
-        // The record's own deadline.
+        // Past the record's deadline nothing on chain has changed: the peer
+        // stays, marked.
         let members = [member(OWN, 0), member(OTHER, 1)];
         let mut late = view(&members);
         late.finalized_block = 498;
         assert_eq!(
             peer_states(desired(&late, &book())),
-            (0, vec![(OTHER, PeerState::RecordExpired)])
+            (1, vec![(OTHER, PeerState::OldRecord)])
+        );
+
+        // The provider replaced its signing key.
+        let mut rekeyed = member(OTHER, 1);
+        rekeyed.signer = [1; 32];
+        let members = [member(OWN, 0), rekeyed];
+        assert_eq!(
+            peer_states(desired(&view(&members), &book())),
+            (0, vec![(OTHER, PeerState::KeyMismatch)])
         );
     }
 
@@ -360,22 +446,22 @@ mod tests {
         let sender = member(OTHER, 1);
         let mut book = book();
         assert_eq!(
-            book.accept(record(1), &sender, 100, any_address),
+            book.accept(record(1), &sender, &own(), 100, any_address),
             Err(RecordError::Replayed)
         );
         assert_eq!(
-            book.accept(record(2), &sender, 500, any_address),
+            book.accept(record(2), &sender, &own(), 500, any_address),
             Err(RecordError::Expired)
         );
         // A peer advertising a key it does not hold on-chain.
         let mut forged = record(2);
         forged.wg_public_key = Key([8; 32]);
         assert_eq!(
-            book.accept(forged, &sender, 100, any_address),
+            book.accept(forged, &sender, &own(), 100, any_address),
             Err(RecordError::KeyMismatch)
         );
         assert_eq!(
-            book.accept(record(2), &sender, 100, |_| Some("private")),
+            book.accept(record(2), &sender, &own(), 100, |_| Some("private")),
             Err(RecordError::Endpoint("private"))
         );
         // Below what the helper takes, whatever the Agent's rule says.
@@ -384,21 +470,78 @@ mod tests {
             record.endpoint = Some(unusable.parse().unwrap());
             assert!(
                 matches!(
-                    book.accept(record, &sender, 100, any_address),
+                    book.accept(record, &sender, &own(), 100, any_address),
                     Err(RecordError::Endpoint(_))
                 ),
                 "{unusable}"
             );
         }
         // A refused record consumes no sequence number.
-        assert_eq!(book.accept(record(2), &sender, 100, any_address), Ok(()));
+        assert_eq!(
+            book.accept(record(2), &sender, &own(), 100, any_address),
+            Ok(())
+        );
         // Nor does a restart reopen the old ones.
         let saved = serde_json::to_vec(&book).unwrap();
         let mut restarted: RecordBook = serde_json::from_slice(&saved).unwrap();
         assert_eq!(
-            restarted.accept(record(2), &sender, 100, any_address),
+            restarted.accept(record(2), &sender, &own(), 100, any_address),
             Err(RecordError::Replayed)
         );
+    }
+
+    #[test]
+    fn a_new_signing_key_starts_the_sequence_again() {
+        let mut book = book();
+        let mut sender = member(OTHER, 1);
+        let mut high = record(400);
+        assert_eq!(
+            book.accept(high.clone(), &sender, &own(), 100, any_address),
+            Ok(())
+        );
+        // Under a replaced key nothing is taken, and its floor does not bind
+        // the new one.
+        sender.signer = [1; 32];
+        high.sequence = 450;
+        assert_eq!(
+            book.accept(high.clone(), &sender, &own(), 100, any_address),
+            Err(RecordError::KeyMismatch)
+        );
+        high.signer = [1; 32];
+        high.sequence = 101;
+        assert_eq!(
+            book.accept(high.clone(), &sender, &own(), 100, any_address),
+            Ok(())
+        );
+        high.sequence = 501;
+        assert_eq!(
+            book.accept(high.clone(), &sender, &own(), 100, any_address),
+            Err(RecordError::Sequence)
+        );
+        high.sequence = 102;
+        high.recipient_key = Key([3; 32]);
+        assert_eq!(
+            book.accept(high.clone(), &sender, &own(), 100, any_address),
+            Err(RecordError::NotForHere)
+        );
+        high.recipient_key = own().public_key;
+        high.endpoint = Some("203.0.113.9:443".parse().unwrap());
+        assert!(matches!(
+            book.accept(high, &sender, &own(), 100, any_address),
+            Err(RecordError::Endpoint(_))
+        ));
+    }
+
+    #[test]
+    fn the_current_preshared_key_replaces_a_records() {
+        let members = [member(OWN, 0), member(OTHER, 1)];
+        let current = BTreeMap::from([(OTHER, Key([6; 32]))]);
+        let mut with_current = view(&members);
+        with_current.preshared = &current;
+        let Desired::Peers { peers, .. } = desired(&with_current, &book()) else {
+            panic!("expected peers");
+        };
+        assert_eq!(peers[0].preshared_key, Key([6; 32]));
     }
 
     #[test]

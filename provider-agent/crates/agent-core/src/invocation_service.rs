@@ -400,6 +400,10 @@ pub struct FunctionDeclaration {
     pub image_digest: String,
     pub memory_mb: u32,
     pub max_duration_ms: u64,
+    /// The tenant of the finalized lease, for the image-to-tenant tie (ADR-077 I2).
+    /// `None` when the function comes without one (restart, static config): its
+    /// image has no grant to be checked against, so its calls are refused.
+    pub tenant: Option<crate::tenant::TenantAccount>,
 }
 
 /// The builder's name pattern (control-plane tenantclient `digestRef`):
@@ -481,6 +485,7 @@ mod registry_tests {
             image_digest: digest.to_string(),
             memory_mb: memory,
             max_duration_ms: duration,
+            tenant: None,
         }
     }
 
