@@ -544,3 +544,147 @@ func TestIssueTokenMintsATimeBoundedToken(t *testing.T) {
 		t.Fatalf("Authenticate() on an expired bridged token = %v, want ErrInvalidKey", err)
 	}
 }
+
+func tokenScopedAuthBody(existingToken, projectID string) []byte {
+	body := map[string]any{
+		"auth": map[string]any{
+			"identity": map[string]any{
+				"methods": []string{"token"},
+				"token":   map[string]any{"id": existingToken},
+			},
+			"scope": map[string]any{"project": map[string]any{"id": projectID}},
+		},
+	}
+	encoded, _ := json.Marshal(body)
+	return encoded
+}
+
+// scopedTokenFor issues a token scoped to a project the user is a member of,
+// and returns the token and its expiry.
+func scopedTokenFor(t *testing.T, server testServer, ctx context.Context, rawKey, projectID string) (string, time.Time) {
+	t.Helper()
+	request := httptest.NewRequest(http.MethodPost, "/v3/auth/tokens", bytes.NewReader(scopedPasswordAuthBody(rawKey, projectID)))
+	recorder := httptest.NewRecorder()
+	server.handler.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusCreated {
+		t.Fatalf("scoped issue: status = %d, body=%s", recorder.Code, recorder.Body.String())
+	}
+	var body tokenResponseBody
+	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	expires, err := time.Parse(time.RFC3339Nano, body.Token.ExpiresAt)
+	if err != nil {
+		t.Fatalf("expires_at %q: %v", body.Token.ExpiresAt, err)
+	}
+	return recorder.Header().Get("X-Subject-Token"), expires
+}
+
+// A project-scoped token cannot be renewed without its project: that renewal
+// would be an unscoped token, the escalation this test reproduces.
+func TestAScopedTokenCannotBeRenewedUnscoped(t *testing.T) {
+	ctx, server := newTestServer(t)
+	user, err := server.users.CreateUser(ctx, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := server.users.CreateAPIKey(ctx, user.UserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	project, err := server.projects.CreateProject(ctx, "alpha", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.projects.AddMembership(ctx, project.ProjectID, user.UserID, projects.RoleAdmin); err != nil {
+		t.Fatal(err)
+	}
+	scoped, _ := scopedTokenFor(t, server, ctx, key.Raw, project.ProjectID)
+
+	request := httptest.NewRequest(http.MethodPost, "/v3/auth/tokens", bytes.NewReader(tokenAuthBody(scoped)))
+	recorder := httptest.NewRecorder()
+	server.handler.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("unscoped renewal of a scoped token: status = %d, want 403 (body: %s)", recorder.Code, recorder.Body.String())
+	}
+	if recorder.Header().Get("X-Subject-Token") != "" {
+		t.Fatal("a refused renewal must not hand out a token")
+	}
+}
+
+// A project-scoped token cannot be renewed for another project.
+func TestAScopedTokenCannotBeRenewedForAnotherProject(t *testing.T) {
+	ctx, server := newTestServer(t)
+	user, err := server.users.CreateUser(ctx, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := server.users.CreateAPIKey(ctx, user.UserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alpha, err := server.projects.CreateProject(ctx, "alpha", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	beta, err := server.projects.CreateProject(ctx, "beta", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, project := range []projects.Project{alpha, beta} {
+		if err := server.projects.AddMembership(ctx, project.ProjectID, user.UserID, projects.RoleAdmin); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scoped, _ := scopedTokenFor(t, server, ctx, key.Raw, alpha.ProjectID)
+
+	request := httptest.NewRequest(http.MethodPost, "/v3/auth/tokens", bytes.NewReader(tokenScopedAuthBody(scoped, beta.ProjectID)))
+	recorder := httptest.NewRecorder()
+	server.handler.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("renewal for another project: status = %d, want 403 (body: %s)", recorder.Code, recorder.Body.String())
+	}
+}
+
+// A renewal of a scoped token for its own project is allowed, and never
+// outlives the token it came from.
+func TestAScopedTokenRenewalNeverOutlivesTheOriginal(t *testing.T) {
+	ctx, server := newTestServer(t)
+	user, err := server.users.CreateUser(ctx, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := server.users.CreateAPIKey(ctx, user.UserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	project, err := server.projects.CreateProject(ctx, "alpha", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.projects.AddMembership(ctx, project.ProjectID, user.UserID, projects.RoleAdmin); err != nil {
+		t.Fatal(err)
+	}
+	scoped, originalExpiry := scopedTokenFor(t, server, ctx, key.Raw, project.ProjectID)
+
+	request := httptest.NewRequest(http.MethodPost, "/v3/auth/tokens", bytes.NewReader(tokenScopedAuthBody(scoped, project.ProjectID)))
+	recorder := httptest.NewRecorder()
+	server.handler.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusCreated {
+		t.Fatalf("renewal for its own project: status = %d, want 201 (body: %s)", recorder.Code, recorder.Body.String())
+	}
+	var body tokenResponseBody
+	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Token.Project == nil || body.Token.Project.ID != project.ProjectID {
+		t.Fatalf("renewed token project = %+v, want %q", body.Token.Project, project.ProjectID)
+	}
+	renewedExpiry, err := time.Parse(time.RFC3339Nano, body.Token.ExpiresAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if renewedExpiry.After(originalExpiry) {
+		t.Fatalf("renewal expires at %s, after the original at %s", renewedExpiry, originalExpiry)
+	}
+}

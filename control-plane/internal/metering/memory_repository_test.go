@@ -130,7 +130,11 @@ func (r *memoryRepository) AcceptEvidence(_ context.Context, request AcceptReque
 	r.totals[totalsKey] = request.Totals
 	periodEnd := request.PeriodEnd
 	r.lastPeriodEnd[totalsKey] = &periodEnd
+	// MU7b: the earlier of the provider's period end and the receipt time.
 	accepted := request.AcceptedAt
+	if request.PeriodEnd.Before(accepted) {
+		accepted = request.PeriodEnd
+	}
 	r.lastAccepted[totalsKey] = &accepted
 
 	r.cursors[key] = request.Sequence
@@ -165,6 +169,13 @@ func (r *memoryRepository) InvoiceLineExists(_ context.Context, invoiceLineID st
 func (r *memoryRepository) InsertDispute(_ context.Context, dispute Dispute) (Dispute, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// Same rule as the database (migration 000034): one open dispute per line and party.
+	for _, existing := range r.disputes {
+		if existing.InvoiceLineID == dispute.InvoiceLineID && existing.RaisedBy == dispute.RaisedBy && existing.Status == DisputeStatusOpen {
+			existing.Reused = true
+			return existing, nil
+		}
+	}
 	dispute.DisputeID = uuid.NewString()
 	dispute.RaisedAt = time.Now().UTC()
 	r.disputes[dispute.DisputeID] = dispute
@@ -178,6 +189,23 @@ func (r *memoryRepository) GetDispute(_ context.Context, disputeID string) (Disp
 	if !ok {
 		return Dispute{}, fmt.Errorf("dispute %s not found", disputeID)
 	}
+	return dispute, nil
+}
+
+// The memory repository keeps no invoice lines, so the consumer rule is checked
+// by the Postgres repository only.
+func (r *memoryRepository) ResolveDispute(_ context.Context, disputeID string, outcome DisputeStatus, _ string) (Dispute, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	dispute, ok := r.disputes[disputeID]
+	if !ok {
+		return Dispute{}, ErrDisputeNotFound
+	}
+	if dispute.Status != DisputeStatusOpen {
+		return Dispute{}, ErrDisputeNotOpen
+	}
+	dispute.Status = outcome
+	r.disputes[disputeID] = dispute
 	return dispute, nil
 }
 

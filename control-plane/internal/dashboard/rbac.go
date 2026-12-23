@@ -35,13 +35,20 @@ import (
 func (s *Server) requireRole(minRole string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
-		user, ok := s.authenticatedUser(ctx, r)
+		user, projectID, ok := s.authenticatedScopedUser(ctx, r)
 		if !ok {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
 			return
 		}
 		if !userauth.RoleSatisfies(user.Role, minRole) {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "insufficient role"})
+			return
+		}
+		// A project-scoped credential (the short token from the OpenStack bridge)
+		// is limited to that project. Operator routes are not project-scoped, so
+		// such a credential never opens one, whatever the user's role.
+		if projectID != nil && isOperatorRole(minRole) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "a project-scoped credential cannot open operator routes"})
 			return
 		}
 		// The per-user budget is checked after authentication and role, so
@@ -84,4 +91,9 @@ type userContextKey struct{}
 func userFromContext(ctx context.Context) (userauth.User, bool) {
 	user, ok := ctx.Value(userContextKey{}).(userauth.User)
 	return user, ok
+}
+
+// isOperatorRole reports whether a route's minimum role is an operator tier.
+func isOperatorRole(role string) bool {
+	return role == userauth.RoleOperatorReadOnly || role == userauth.RoleOperatorAdmin
 }

@@ -14,7 +14,7 @@ import { join, extname, normalize } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { chromium } from 'playwright-core';
 
-const [workDir, servePortArg, wsPortArg, identity] = process.argv.slice(2);
+const [workDir, servePortArg, wsPortArg, identity, recordsPath] = process.argv.slice(2);
 if (!workDir || !servePortArg || !wsPortArg || !identity) {
   console.error('usage: node run.mjs <work-dir> <serve-port> <ws-port> <node-identity>');
   process.exit(2);
@@ -126,6 +126,65 @@ try {
     const leaseDetailShown = (await page.getAttribute('#lease-detail', 'hidden')) === null;
     const leaseOk = leaseDetailShown || leaseStatus.length > 0 && !/Lecture en cours/.test(leaseStatus);
     checks.push(['lease detail', leaseOk, leaseDetailShown ? 'detail shown' : 'status: ' + leaseStatus]);
+    // Pages that read a chain record, checked against the values the caller read from the
+    // chain (records file: queue, bucket and network, each optional). Only the newest read is
+    // shown by the page, so each check waits for its own status line.
+    const records = recordsPath ? JSON.parse(readFileSync(recordsPath, 'utf8')) : {};
+    const settle = (id) => page.waitForFunction((sel) => {
+      const el = document.getElementById(sel);
+      return el && el.textContent.trim() !== 'Lecture en cours…';
+    }, id, { timeout: 60_000 }).catch(() => {});
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    if (records.queue) {
+      // The record was submitted just before this check; it reads at the finalized head, so
+      // the page is asked again (up to about 3 min) until it shows the record or time runs out (up to about 3 min: a record is read at the finalized head, which lags the best head).
+      const q = records.queue;
+      const expected = { commitment: q.commitment, version: String(q.version), retired: q.retired ? 'oui' : 'non' };
+      let shown = {};
+      let ok = false;
+      for (let attempt = 0; attempt < 60 && !ok; attempt++) {
+        await page.fill('#queue-form [name=owner]', q.owner);
+        await page.fill('#queue-form [name=queue]', q.id);
+        await page.click('#queue-form button[type=submit]');
+        await settle('queue-status');
+        shown = {
+          commitment: (await page.textContent('#queue-commitment')).trim(),
+          version: (await page.textContent('#queue-version')).trim(),
+          retired: (await page.textContent('#queue-retired')).trim(),
+        };
+        ok = same(shown, expected);
+        if (!ok) await page.waitForTimeout(3000);
+      }
+      const queueStatus = (await page.textContent('#queue-status')).trim();
+      checks.push(['queue record', ok, ok ? `commitment ${shown.commitment.slice(0, 16)}…, version ${shown.version}` : `page ${JSON.stringify(shown)} (status "${queueStatus}") vs chain ${JSON.stringify(expected)}`]);
+    }
+    if (records.bucket) {
+      const b = records.bucket;
+      await page.fill('#bucket-form [name=owner]', b.owner);
+      await page.fill('#bucket-form [name=bucket]', b.bucket);
+      await page.click('#bucket-form button[type=submit]');
+      await settle('bucket-status');
+      const shown = {
+        sequence: (await page.textContent('#bucket-sequence')).trim(),
+        holders: (await page.textContent('#bucket-holders')).split(', ').length,
+        updated: (await page.textContent('#bucket-updated')).trim(),
+        deposit: (await page.textContent('#bucket-deposit')).trim(),
+      };
+      const expected = { sequence: String(b.sequence), holders: b.holders, updated: String(b.updatedAt), deposit: String(b.deposit) };
+      const ok = same(shown, expected);
+      checks.push(['bucket pointer', ok, ok ? `sequence ${shown.sequence}, ${shown.holders} détenteur(s)` : `page ${JSON.stringify(shown)} vs chain ${JSON.stringify(expected)}`]);
+    }
+    if (records.network) {
+      const n = records.network;
+      await page.fill('#mesh-form [name=tenant]', n.owner);
+      await page.fill('#mesh-form [name=tag]', n.tag);
+      await page.click('#mesh-form button[type=submit]');
+      await settle('mesh-status');
+      const statusText = (await page.textContent('#mesh-status')).trim();
+      const rows = await page.locator('#mesh-body tr').count();
+      const ok = statusText.startsWith(`${n.slots} créneau(x), ${n.members} bail(s)`) && rows === n.members;
+      checks.push(['private network', ok, ok ? `${n.slots} créneau(x), ${rows} ligne(s)` : `page "${statusText}", ${rows} ligne(s) vs chain ${n.slots} créneau(x), ${n.members} bail(s)`]);
+    }
     for (const [name, ok, detail] of checks) console.log(`${ok ? 'PASS' : 'FAIL'}: ${name}: ${detail}`);
     if (checks.some(([, ok]) => !ok)) exitCode = 1;
   }

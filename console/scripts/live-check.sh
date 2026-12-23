@@ -19,7 +19,7 @@
 # It must match the playwright-core version in scripts/live-check/package.json (1.63.0).
 # To pin another tag: docker buildx imagetools inspect mcr.microsoft.com/playwright:<tag>
 #
-# Usage: console/scripts/live-check.sh [--node-bin PATH | --node-image IMAGE]
+# Usage: console/scripts/live-check.sh [--records FILE]   (FILE: the JSON that run.mjs describes)
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -41,6 +41,17 @@ identity="$(docker compose -f "$compose_file" logs blockchain-node 2>&1 \
   | grep -o 'Local node identity is: [1-9A-HJ-NP-Za-km-z]*' | tail -1 | awk '{print $NF}')"
 [[ -n "$identity" ]] || fail "no 'Local node identity' line in the blockchain-node log (is the stack up?)"
 
+# Optional records file (JSON, see run.mjs): the page checks compare the queue, bucket and
+# private network pages with records the caller read from the chain.
+records_file=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --records) [[ $# -ge 2 ]] || fail "--records needs a file"; records_file="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[[ -z "$records_file" || -f "$records_file" ]] || fail "records file not found: $records_file"
+
 work="$(mktemp -d)"
 cleanup() { rm -rf "$work" 2>/dev/null || true; }
 trap cleanup EXIT
@@ -49,6 +60,11 @@ trap cleanup EXIT
 # come from the dev stack's own binary, through docker only. Everything else runs in
 # the container.
 mkdir -p "$work/console"
+records_arg=""
+if [[ -n "$records_file" ]]; then
+  cp "$records_file" "$work/records.json"
+  records_arg="/work/records.json"
+fi
 tar -C "$console_dir" --exclude=node_modules -cf - . | tar -C "$work/console" -xf -
 docker compose -f "$compose_file" exec -T blockchain-node \
   openinfra-node export-chain-spec --chain openinfra-dev --raw > "$work/chain-spec-raw.json" \
@@ -66,8 +82,8 @@ docker run --rm --network host --ipc=host \
   -v "$work:/work" \
   -v "$here/live-check:/pkg:ro" \
   "$image" \
-  sh -c 'cp -r /pkg /tmp/check && cd /tmp/check && npm ci --ignore-scripts --no-audit --no-fund >/tmp/npm.log 2>&1 || { cat /tmp/npm.log; exit 3; }; exec node run.mjs /work "$1" "$2" "$3"' _ \
-  "$serve_port" "$ws_port" "$identity"
+  sh -c 'cp -r /pkg /tmp/check && cd /tmp/check && npm ci --ignore-scripts --no-audit --no-fund >/tmp/npm.log 2>&1 || { cat /tmp/npm.log; exit 3; }; exec node run.mjs /work "$1" "$2" "$3" "$4"' _ \
+  "$serve_port" "$ws_port" "$identity" "$records_arg"
 check_status=$?
 set -e
 
