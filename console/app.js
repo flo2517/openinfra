@@ -12,6 +12,7 @@ import { readLease, remainingBlocks } from './src/lease.js';
 import { visibleText } from './src/visible-text.js';
 import { pinFinalized } from './src/finalized-rpc.js';
 import { readNetwork } from './src/mesh.js';
+import { readBucket } from './src/bucket.js';
 import { gpuLabel } from './src/gpu-label.js';
 import { checkRuntime } from './src/verified-runtime.js';
 import { createRuntimeGate } from './src/runtime-gate.js';
@@ -21,7 +22,7 @@ const bodyElement = document.getElementById('catalogue-body');
 const catalogueStatus = document.getElementById('catalogue-status');
 const CATALOGUE_REFRESH_MS = 60_000;
 const RUNTIME_RECHECK_MS = 30_000;
-const ACTION_BUTTONS = () => [document.querySelector('#lease-form button'), document.querySelector('#deploy-form button'), document.querySelector('#mesh-form button')];
+const ACTION_BUTTONS = () => [document.querySelector('#lease-form button'), document.querySelector('#deploy-form button'), document.querySelector('#mesh-form button'), document.querySelector('#bucket-form button')];
 
 function renderStatus(status) {
   statusElement.textContent = status.text;
@@ -69,6 +70,11 @@ function clearFigures() {
   // CR16: the private network view is a chain figure too; it is cleared with the rest.
   document.getElementById('mesh-body').replaceChildren();
   document.getElementById('mesh-status').textContent = '';
+  // CR16: the bucket pointer view, the same rule.
+  const bucketDetail = document.getElementById('bucket-detail');
+  bucketDetail.hidden = true;
+  for (const dd of bucketDetail.querySelectorAll('dd')) dd.textContent = '';
+  document.getElementById('bucket-status').textContent = '';
 }
 
 async function main() {
@@ -149,6 +155,7 @@ async function main() {
   });
   wireLeaseDetail(connection, () => last, gate);
   wireMeshView(connection, gate);
+  wireBucketView(connection, gate);
   wireDeployPreview(gate);
 
   // CR13: each check gets a number; an answer older than the last one applied is dropped,
@@ -332,6 +339,61 @@ function hexBytes(value) {
   const text = String(value ?? '').trim().replace(/^0x/i, '');
   if (!/^[0-9a-fA-F]{64}$/.test(text)) throw new Error('32 octets en hexadécimal attendus');
   return Uint8Array.from(text.match(/../g), (pair) => parseInt(pair, 16));
+}
+
+// wireBucketView reads one bucket pointer: where a manifest is held and by whom
+// (ADR-066). Read-only, at the finalized block, gated, textContent only. A record
+// that does not decode is reported as an unknown shape, never shown in part.
+function wireBucketView(connection, gate) {
+  const form = document.getElementById('bucket-form');
+  const status = document.getElementById('bucket-status');
+  const detail = document.getElementById('bucket-detail');
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    detail.hidden = true;
+    if (!gate.allowed()) {
+      status.textContent = 'Runtime non vérifié : aucun pointeur lu.';
+      return;
+    }
+    let owner;
+    let bucket;
+    try {
+      const data = new FormData(form);
+      owner = hexBytes(data.get('owner'));
+      bucket = hexBytes(data.get('bucket'));
+    } catch (error) {
+      status.textContent = 'Saisie invalide : ' + visibleText(error.message);
+      return;
+    }
+    status.textContent = 'Lecture en cours…';
+    try {
+      const rpc = await pinFinalized((method, params) => connection.request(method, params));
+      const runtime = await checkRuntime(rpc);
+      if (!runtime.verified || !gate.allowed()) {
+        status.textContent = 'Runtime non vérifié : aucun pointeur lu.';
+        return;
+      }
+      const pointer = await readBucket(rpc, owner, bucket);
+      if (!gate.allowed()) {
+        status.textContent = 'Runtime non vérifié : aucun pointeur lu.';
+        return;
+      }
+      if (!pointer) {
+        status.textContent = 'Aucun pointeur pour ce bucket.';
+        return;
+      }
+      document.getElementById('bucket-sequence').textContent = pointer.sequence.toString();
+      document.getElementById('bucket-manifest').textContent = visibleText(pointer.manifestId);
+      document.getElementById('bucket-blob').textContent = visibleText(pointer.blobId);
+      document.getElementById('bucket-holders').textContent = pointer.holders.map(visibleText).join(', ') || '(aucun)';
+      document.getElementById('bucket-updated').textContent = String(pointer.updatedAt);
+      document.getElementById('bucket-deposit').textContent = pointer.deposit.toString();
+      detail.hidden = false;
+      status.textContent = 'Pointeur lu au bloc finalisé.';
+    } catch (error) {
+      status.textContent = 'Forme de donnée inconnue ou lecture impossible : ' + visibleText(error.message);
+    }
+  });
 }
 
 // Deploy preview: validates the form, encodes the call with the SDK's browser encoder,
