@@ -119,16 +119,18 @@ func (in *Intake) Serve(ctx context.Context, ln net.Listener) error {
 }
 
 func (in *Intake) serve(w http.ResponseWriter, r *http.Request) {
+	// GI5: the body is read before a place is taken, so a slow client holds no place
+	// while it sends. The read is bounded by the server's read timeout.
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxIntakeBody))
+	if err != nil {
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		return
+	}
 	select {
 	case in.slots <- struct{}{}:
 		defer func() { <-in.slots }()
 	default:
 		w.WriteHeader(http.StatusServiceUnavailable)
-		return
-	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxIntakeBody))
-	if err != nil {
-		w.WriteHeader(http.StatusRequestEntityTooLarge)
 		return
 	}
 	d, err := decodeDeclaration(body)
@@ -149,6 +151,9 @@ func (in *Intake) serve(w http.ResponseWriter, r *http.Request) {
 	ctx = WithFinalizedHead(ctx, hash)
 	dec, err := in.declared.Decide(ctx, in.caller, d, number)
 	switch {
+	case errors.Is(err, ErrIngressDecision):
+		// GI4: a chain read that failed is not a refusal of the declaration.
+		w.WriteHeader(http.StatusServiceUnavailable)
 	case err != nil:
 		w.WriteHeader(http.StatusConflict)
 	case dec.Open:
