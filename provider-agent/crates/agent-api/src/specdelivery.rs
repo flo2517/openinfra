@@ -76,12 +76,13 @@ pub struct VerifiedDatabaseLease {
 
 #[async_trait]
 pub trait DatabaseAdmission: Send + Sync {
-    /// Admits (or refuses) the block for the verified lease.
+    /// Admits (or refuses) the block for the verified lease. `Ok(true)` means this call created the
+    /// database; `Ok(false)` means it was already there from an earlier delivery of the spec (DP19).
     async fn admit(
         &self,
         block: &DatabaseBlock,
         lease: &VerifiedDatabaseLease,
-    ) -> Result<(), String>;
+    ) -> Result<bool, String>;
 
     /// Undoes an admission whose workload deploy failed (DP14): the database placed for this lease
     /// is stopped and its volume is removed, or it is refused if it cannot be undone.
@@ -95,9 +96,9 @@ pub async fn decide_database_block(
     admission: Option<&dyn DatabaseAdmission>,
     block: Option<&DatabaseBlock>,
     lease: &VerifiedDatabaseLease,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     match (admission, block) {
-        (_, None) => Ok(()),
+        (_, None) => Ok(false),
         // ADR-075 Amendment 1: reuse of a retained volume is refused until its path is accepted.
         (_, Some(block)) if !block.reuse_lease_id.is_empty() => Err(
             "this spec asks to reuse a retained database volume (ADR-075 Amendment 1); reuse is \
@@ -736,7 +737,9 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         if let Some(block) = request.database.as_ref() {
             check_database_within_commitment(block, request.limits.as_ref(), &scheduled, lease_id)?;
         }
-        decide_database_block(
+        // DP19: only a database this call created is withdrawn when the deploy fails; one placed by an
+        // earlier delivery of the same spec is left alone.
+        let database_created_here = decide_database_block(
             self.database.as_deref(),
             request.database.as_ref(),
             &database_lease,
@@ -751,9 +754,7 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             Ok(container_id) => container_id,
             Err(error) => {
                 // DP14: a database placed for this spec is undone when the workload's deploy fails.
-                if let (Some(admission), Some(_)) =
-                    (self.database.as_deref(), request.database.as_ref())
-                {
+                if let (Some(admission), true) = (self.database.as_deref(), database_created_here) {
                     if let Err(undo) = admission.withdraw(&database_lease).await {
                         return Err(format!(
                             "executor refused the deploy: {error}; the database could not be withdrawn: {undo}"
