@@ -1,49 +1,122 @@
 package queuestore
 
 import (
+	"crypto/ed25519"
 	"errors"
 	"testing"
 )
 
-func durable(name string) ReplicaReply {
-	return ReplicaReply{Replica: name, Durable: true, Caught: true}
+var (
+	testHash  = [32]byte{0xaa, 0x01}
+	otherHash = [32]byte{0xbb, 0x02}
+)
+
+// A replica key from a seed, and its signed, durable, caught-up reply.
+type replica struct {
+	priv ed25519.PrivateKey
+	pub  [32]byte
 }
 
-// S6: three durable replies confirm W=3; an in-memory reply does not count.
-func TestConfirmNeedsWDurableReplies(t *testing.T) {
-	if err := ConfirmAppend(3, []ReplicaReply{durable("a"), durable("b"), durable("c")}); err != nil {
+func newReplica(seed byte) replica {
+	var s [32]byte
+	s[0] = seed
+	priv := ed25519.NewKeyFromSeed(s[:])
+	var pub [32]byte
+	copy(pub[:], priv.Public().(ed25519.PublicKey))
+	return replica{priv: priv, pub: pub}
+}
+
+func (r replica) reply(hash [32]byte, seq uint64) ReplicaReply {
+	return ReplicaReply{Key: r.pub, EntryHash: hash, Sequence: seq,
+		Signature: ed25519.Sign(r.priv, ConfirmMessage(hash, seq)), Durable: true, Caught: true}
+}
+
+func keysOf(rs ...replica) [][32]byte {
+	out := make([][32]byte, 0, len(rs))
+	for _, r := range rs {
+		out = append(out, r.pub)
+	}
+	return out
+}
+
+// S6: W=3 distinct durable signed replies confirm; an in-memory reply does not count.
+func TestConfirmNeedsWDistinctDurableReplies(t *testing.T) {
+	a, b, c := newReplica(1), newReplica(2), newReplica(3)
+	set := keysOf(a, b, c)
+	ok := []ReplicaReply{a.reply(testHash, 7), b.reply(testHash, 7), c.reply(testHash, 7)}
+	if err := ConfirmAppend(3, set, testHash, 7, ok); err != nil {
 		t.Fatalf("three durable replies must confirm W=3: %v", err)
 	}
-	memory := ReplicaReply{Replica: "c", Durable: false, Caught: true}
-	if err := ConfirmAppend(3, []ReplicaReply{durable("a"), durable("b"), memory}); !errors.Is(err, ErrNoQuorum) {
+	mem := c.reply(testHash, 7)
+	mem.Durable = false
+	if err := ConfirmAppend(3, set, testHash, 7, []ReplicaReply{a.reply(testHash, 7), b.reply(testHash, 7), mem}); !errors.Is(err, ErrNoQuorum) {
 		t.Fatalf("an in-memory reply must not confirm: %v", err)
 	}
 }
 
-// S7: a replica that lost its disk and is not yet caught up does not vote, even
-// when its reply is durable.
+// S7: a replica that lost its disk and is not caught up does not vote.
 func TestRecoveringReplicaDoesNotVote(t *testing.T) {
-	recovering := ReplicaReply{Replica: "c", Durable: true, Caught: false}
-	if err := ConfirmAppend(3, []ReplicaReply{durable("a"), durable("b"), recovering}); !errors.Is(err, ErrNoQuorum) {
+	a, b, c := newReplica(1), newReplica(2), newReplica(3)
+	rec := c.reply(testHash, 7)
+	rec.Caught = false
+	if err := ConfirmAppend(3, keysOf(a, b, c), testHash, 7, []ReplicaReply{a.reply(testHash, 7), b.reply(testHash, 7), rec}); !errors.Is(err, ErrNoQuorum) {
 		t.Fatalf("a recovering replica must not count toward W: %v", err)
 	}
 }
 
-// A replica error does not count; W failures are reported as ErrNoQuorum.
-func TestReplicaErrorDoesNotCount(t *testing.T) {
-	failed := ReplicaReply{Replica: "c", Durable: true, Caught: true, Err: errors.New("disk full")}
-	if err := ConfirmAppend(3, []ReplicaReply{durable("a"), durable("b"), failed}); !errors.Is(err, ErrNoQuorum) {
-		t.Fatalf("an erroring replica must not count: %v", err)
+// One replica answering three times is one vote, so it cannot reach W=3 alone.
+func TestOneReplicaRepeatedIsOneVote(t *testing.T) {
+	a, b, c := newReplica(1), newReplica(2), newReplica(3)
+	set := keysOf(a, b, c)
+	replies := []ReplicaReply{a.reply(testHash, 7), a.reply(testHash, 7), a.reply(testHash, 7)}
+	if err := ConfirmAppend(3, set, testHash, 7, replies); !errors.Is(err, ErrNoQuorum) {
+		t.Fatalf("one replica three times must not reach W=3: %v", err)
 	}
 }
 
-// The count is over distinct replies: more than W durable replies still confirm.
-func TestExtraReplicasConfirmWithoutLoweringW(t *testing.T) {
-	replies := []ReplicaReply{durable("a"), durable("b"), durable("c"), durable("d"), durable("e")}
-	if err := ConfirmAppend(3, replies); err != nil {
-		t.Fatalf("five durable replies must confirm W=3: %v", err)
+// Replies for other entries do not count: a signature over another hash or sequence
+// is not a vote for this one, even from a replica in the set.
+func TestRepliesForOtherEntriesDoNotCount(t *testing.T) {
+	a, b, c := newReplica(1), newReplica(2), newReplica(3)
+	set := keysOf(a, b, c)
+	replies := []ReplicaReply{a.reply(testHash, 7), b.reply(otherHash, 7), c.reply(testHash, 8)}
+	if err := ConfirmAppend(3, set, testHash, 7, replies); !errors.Is(err, ErrNoQuorum) {
+		t.Fatalf("replies for other entries must not count: %v", err)
 	}
-	if err := ConfirmAppend(0, replies); err == nil {
+}
+
+// A key outside the queue's replica set, a bad signature, and an error do not vote.
+func TestOutsiderBadSignatureAndErrorDoNotVote(t *testing.T) {
+	a, b, c, outsider := newReplica(1), newReplica(2), newReplica(3), newReplica(9)
+	set := keysOf(a, b, c)
+	bad := c.reply(testHash, 7)
+	bad.Signature[0] ^= 1
+	failed := c.reply(testHash, 7)
+	failed.Err = errors.New("disk full")
+	for name, r := range map[string]ReplicaReply{
+		"outsider": outsider.reply(testHash, 7),
+		"bad sig":  bad,
+		"error":    failed,
+	} {
+		if err := ConfirmAppend(3, set, testHash, 7, []ReplicaReply{a.reply(testHash, 7), b.reply(testHash, 7), r}); !errors.Is(err, ErrNoQuorum) {
+			t.Fatalf("%s must not vote: %v", name, err)
+		}
+	}
+}
+
+// W=0 is refused, and more than W distinct votes still confirm.
+func TestExtraVotesAndW(t *testing.T) {
+	rs := []replica{newReplica(1), newReplica(2), newReplica(3), newReplica(4), newReplica(5)}
+	var set [][32]byte
+	var replies []ReplicaReply
+	for _, r := range rs {
+		set = append(set, r.pub)
+		replies = append(replies, r.reply(testHash, 7))
+	}
+	if err := ConfirmAppend(3, set, testHash, 7, replies); err != nil {
+		t.Fatalf("five distinct votes must confirm W=3: %v", err)
+	}
+	if err := ConfirmAppend(0, set, testHash, 7, replies); err == nil {
 		t.Fatal("W=0 must be refused")
 	}
 }
