@@ -129,6 +129,12 @@ test('a call whose bytes differ from the form is refused, not shown', () => {
   assert.equal(result.summary, undefined);
 });
 
+test('a call that asks for a GPU the form did not ask for is refused', () => {
+  const wrong = (params) => encodeScheduleWorkload({ ...params, gpuCount: 1 });
+  assert.equal(preview(GOOD, wrong).ok, false);
+  assert.ok(preview(GOOD, encodeScheduleWorkload).summary.includes('GPU : 0'));
+});
+
 test('a truncated or padded call does not decode', () => {
   const bytes = encodeScheduleWorkload(validateDeployForm(GOOD).params);
   assert.throws(() => decodeScheduleWorkload(bytes.subarray(0, bytes.length - 1)));
@@ -144,10 +150,10 @@ test('a profile above one byte is refused', () => {
 // CR12: the decoder refuses a spec version other than 2 and a boolean other than 0 or 1.
 test('the decoder refuses a wrong spec version and a non-boolean VM byte', () => {
   const bytes = encodeScheduleWorkload(validateDeployForm(GOOD).params);
-  // pallet(1) call(1) hash(32) profile(1) cpu(4) ram(8) storage(8), then the zone:
+  // pallet(1) call(1) hash(32) profile(1) cpu(4) ram(8) storage(8) gpu(1), then the zone:
   // compact length (1 byte for a short zone) and its bytes, then minRep(2), VM(1), duration(4), spec(1).
   const zoneLen = new TextEncoder().encode(GOOD.zone).length;
-  const vmIndex = 1 + 1 + 32 + 1 + 4 + 8 + 8 + 1 + zoneLen + 2;
+  const vmIndex = 1 + 1 + 32 + 1 + 4 + 8 + 8 + 1 + 1 + zoneLen + 2;
   const specIndex = vmIndex + 1 + 4;
   const badVm = new Uint8Array(bytes); badVm[vmIndex] = 2;
   assert.throws(() => decodeScheduleWorkload(badVm), /booléen/);

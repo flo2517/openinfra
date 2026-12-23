@@ -1,6 +1,6 @@
 ddbb2b8bca6674c13a8df18696c1d5eb79ebfe59cd3da43e7455c86ecd9a55f8  ./browser.js
 2fcf3fd29686771966a8e722a0a4dea6789ac5ace7576a381c8c4c967ba89851  ./bytes.js
 8a9ffd65318e873612f39602da282d0f14fa9073a8c62cac6b3f4821cf8f0de5  ./scale.js
-b9fdd891316ef9a04db0d472995bc613e5dfec8b6761d9e6375e676b918f421d  ./calls.js
-7c03ca04a50dc5b69ec6ac3720c729f50ef3555c42be05a6e3c81a5cac7656c5  ./generated/calls.generated.js
+8824518b42f13e9b39ce4797377b77cbd83f8cd9dc32ef82e293e24d9b041d9d  ./calls.js
+d361d7cb39f51c4ab24d340a53b2c25bdbfb94399f1188035c2257da3725fcef  ./generated/calls.generated.js
 db8ebde1cef1056ab679b5a7f14d9d1f23add0ae777dbb94d9f5aed7c0655194  ./package.json

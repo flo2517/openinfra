@@ -211,8 +211,12 @@ impl FinalityTracker {
 /// 35/22 -> 36/23: schedule_replica_group (ADR-038 Amendments 1 and 2). This
 /// Agent does not sign it.
 /// 36/23 -> 37/24: pallet-mesh (ADR-065). No call this Agent signs changes.
-pub const EXPECTED_SPEC_VERSION: u32 = 37;
-pub const EXPECTED_TRANSACTION_VERSION: u32 = 24;
+/// 37/24 -> 38/25: the Agent signs declare_offer_gpu and reads the GPUs reserved
+/// for a lease (ADR-054). It signs none of the calls of pallet-storage (ADR-074),
+/// pallet-queue-registry (ADR-073), pallet-epoch (ADR-076) or pallet-gateway
+/// (ADR-069).
+pub const EXPECTED_SPEC_VERSION: u32 = 38;
+pub const EXPECTED_TRANSACTION_VERSION: u32 = 25;
 
 /// The runtime version pair an Agent build was compiled for (see
 /// [`EXPECTED_SPEC_VERSION`]/[`EXPECTED_TRANSACTION_VERSION`]): what a source
@@ -446,6 +450,21 @@ pub trait ChainVerifier: Send + Sync {
             .map(|bytes| SchedulingRecord::decode(&bytes))
             .transpose()
             .map_err(ChainError::Decode)
+    }
+
+    /// `pallet_scheduling::ScheduledGpus[lease_id]` at the finalized head:
+    /// the whole GPUs the chain reserved. An absent key is 0.
+    async fn read_scheduled_gpus(&self, lease_id: u64) -> Result<u8, ChainError> {
+        let value = self
+            .read_storage_finalized(&crate::codec::scheduled_gpus_storage_key(lease_id))
+            .await?;
+        match value.as_deref() {
+            None => Ok(0),
+            Some([count]) => Ok(*count),
+            Some(bytes) => Err(ChainError::Decode(crate::codec::CodecError::InvalidFormat(
+                format!("ScheduledGpus value is {} bytes, expected 1", bytes.len()),
+            ))),
+        }
     }
 
     /// `pallet_scheduling::DeployConfirmations[lease_id]` at the finalized

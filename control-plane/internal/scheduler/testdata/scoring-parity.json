@@ -1076,6 +1076,144 @@
           2
         ]
       }
+    },
+    {
+      "name": "gpu-request-excludes-providers-without-enough-gpus",
+      "profile": 1,
+      "requirements": {
+        "cpu_millicores": 1000,
+        "ram_mb": 100,
+        "storage_gb": 10,
+        "gpu_count": 2
+      },
+      "constraints": {
+        "required_zone": "",
+        "min_reputation_bps": 0,
+        "requires_vm": false
+      },
+      "candidates": [
+        {
+          "id": 1,
+          "zone": "",
+          "virtualization_capable": false,
+          "avail_cpu_millicores": 8000,
+          "avail_ram_mb": 16384,
+          "avail_storage_gb": 500,
+          "reputation": [
+            900,
+            900,
+            900,
+            900,
+            900
+          ]
+        },
+        {
+          "id": 2,
+          "zone": "",
+          "virtualization_capable": false,
+          "avail_cpu_millicores": 8000,
+          "avail_ram_mb": 16384,
+          "avail_storage_gb": 500,
+          "avail_gpus": 1,
+          "reputation": [
+            800,
+            800,
+            800,
+            800,
+            800
+          ]
+        },
+        {
+          "id": 3,
+          "zone": "",
+          "virtualization_capable": false,
+          "avail_cpu_millicores": 8000,
+          "avail_ram_mb": 16384,
+          "avail_storage_gb": 500,
+          "avail_gpus": 2,
+          "reputation": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ]
+        },
+        {
+          "id": 4,
+          "zone": "",
+          "virtualization_capable": false,
+          "avail_cpu_millicores": 8000,
+          "avail_ram_mb": 16384,
+          "avail_storage_gb": 500,
+          "avail_gpus": 4,
+          "reputation": [
+            500,
+            500,
+            500,
+            500,
+            500
+          ]
+        }
+      ],
+      "expected": {
+        "ranked": [
+          {
+            "id": 4,
+            "total_bps": 8000
+          },
+          {
+            "id": 3,
+            "total_bps": 6400
+          }
+        ],
+        "excluded": [
+          1,
+          2
+        ]
+      }
+    },
+    {
+      "name": "gpu-request-with-no-gpu-provider-yields-an-empty-ranking",
+      "profile": 1,
+      "requirements": {
+        "cpu_millicores": 1000,
+        "ram_mb": 100,
+        "storage_gb": 10,
+        "gpu_count": 1
+      },
+      "constraints": {
+        "required_zone": "",
+        "min_reputation_bps": 0,
+        "requires_vm": false
+      },
+      "candidates": [
+        {
+          "id": 1,
+          "zone": "",
+          "virtualization_capable": false,
+          "avail_cpu_millicores": 8000,
+          "avail_ram_mb": 16384,
+          "avail_storage_gb": 500,
+          "reputation": null
+        },
+        {
+          "id": 2,
+          "zone": "",
+          "virtualization_capable": false,
+          "avail_cpu_millicores": 8000,
+          "avail_ram_mb": 16384,
+          "avail_storage_gb": 500,
+          "reputation": null
+        }
+      ],
+      "expected": {
+        "ranked": [],
+        "excluded": [
+          1,
+          2
+        ]
+      }
     }
   ]
 }

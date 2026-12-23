@@ -37,6 +37,7 @@ func TestEncodeScheduleReplicaGroupCallGoldenVector(t *testing.T) {
 	want = append(want, 0xe8, 0x03, 0, 0)         // cpu 1000 u32 LE
 	want = append(want, 100, 0, 0, 0, 0, 0, 0, 0) // ram 100 u64 LE
 	want = append(want, 10, 0, 0, 0, 0, 0, 0, 0)  // storage 10 u64 LE
+	want = append(want, 0)                        // gpu 0 (ADR-054)
 	want = append(want, 0)                        // zone: compact(0)
 	want = append(want, 0, 0)                     // min reputation 0 u16 LE
 	want = append(want, 0)                        // requires_vm
@@ -64,6 +65,7 @@ func TestEncodeScheduleReplicaGroupCallTenantV2Deliveries(t *testing.T) {
 			CPUMillicores:  1000,
 			RAMMB:          100,
 			StorageGB:      10,
+			GPUCount:       2,
 			DurationBlocks: 100,
 		},
 	}
@@ -86,6 +88,7 @@ func TestEncodeScheduleReplicaGroupCallTenantV2Deliveries(t *testing.T) {
 	want = append(want, 0xe8, 0x03, 0, 0)
 	want = append(want, 100, 0, 0, 0, 0, 0, 0, 0)
 	want = append(want, 10, 0, 0, 0, 0, 0, 0, 0)
+	want = append(want, 2) // gpu
 	want = append(want, 0)
 	want = append(want, 0, 0)
 	want = append(want, 0)
