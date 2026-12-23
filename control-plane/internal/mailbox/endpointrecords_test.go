@@ -416,3 +416,52 @@ func TestAnUnknownProviderIs404OnlyAfterAWholeWindowOfAcceptingRecords(t *testin
 	}
 	want("six minutes after the outage", http.StatusNotFound)
 }
+
+// RR15: the window is per key. On a store that has run for long, a provider that has
+// just joined, or a key just rotated to, was refused until this list, so its missing
+// record is no verdict yet. RR16: neither is one that a full store has no room for.
+func TestAMissingRecordCountsOnlyForAKeyTheStoreCouldTakeForTheWholeWindow(t *testing.T) {
+	_, old := epRecord(t, 7, epNow-5, "203.0.113.10:7443")
+	_, fresh := epRecord(t, 8, epNow-5, "203.0.113.11:7443")
+	store := NewEndpointRecordStore(epGenesis)
+	clock := time.Unix(int64(epNow), 0)
+	store.clock = func() time.Time { return clock }
+	store.SetWarmup(6 * time.Minute)
+	pass := func(minutes int, keys ...[32]byte) {
+		t.Helper()
+		for range minutes {
+			clock = clock.Add(time.Minute)
+			if err := store.RefreshProviders(listOf(keys...)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	want := func(when string, key [32]byte, counts bool) {
+		t.Helper()
+		if got := store.AbsenceCounts(key); got != counts {
+			t.Fatalf("%s: AbsenceCounts = %v, want %v", when, got, counts)
+		}
+	}
+
+	pass(60, old)
+	want("a provider listed for an hour", old, true)
+	want("a key the list does not have", fresh, false)
+	pass(1, old, fresh)
+	want("a provider that has just joined", fresh, false)
+	want("another provider's window is not restarted", old, true)
+	pass(5, fresh)
+	want("five minutes after it joined", fresh, false)
+	want("the key a provider rotated away from", old, false)
+	pass(1, fresh)
+	want("six minutes after it joined", fresh, true)
+	pass(1, old, fresh)
+	want("a key that left the list and came back", old, false)
+
+	for i := range MaxEndpointRecords {
+		key := [32]byte{0xee, byte(i), byte(i >> 8)}
+		store.records[key], store.signedAt[key] = []byte{1}, epNow
+	}
+	want("a full store", fresh, false)
+	store.now = func() uint64 { return epNow + 3*86400 }
+	want("a full store of expired records", fresh, true)
+}

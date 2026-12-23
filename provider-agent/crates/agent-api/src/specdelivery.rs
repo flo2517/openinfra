@@ -98,6 +98,9 @@ pub struct SpecDeliveryHandler {
     verifier: Arc<dyn ChainVerifier>,
     local_state: Arc<LocalState>,
     functions: Option<Arc<dyn agent_core::invocation_service::FunctionRegistry>>,
+    /// When set, a delivered function waits here for its image (FN7): it is not registered,
+    /// made live, or confirmed at delivery. The pass does that once the image is fetched and pulled.
+    pending_ties: Option<Arc<crate::functionsweep::PendingTies>>,
     /// Caps on delivered functions, when set (required when there is no static lease).
     delivered_caps: Option<DeliveredCaps>,
     /// Serializes the admission of function deliveries, so two deliveries cannot both
@@ -153,6 +156,12 @@ impl SpecDeliveryHandler {
         self
     }
 
+    /// Delivered functions wait in `ties` for their image instead of being registered here (FN7).
+    pub fn with_pending_ties(mut self, ties: Arc<crate::functionsweep::PendingTies>) -> Self {
+        self.pending_ties = Some(ties);
+        self
+    }
+
     pub fn new(
         executor: Arc<dyn Executor>,
         confirmations: Option<Arc<ConfirmationSubmitter>>,
@@ -165,6 +174,7 @@ impl SpecDeliveryHandler {
             verifier,
             local_state,
             functions: None,
+            pending_ties: None,
             delivered_caps: None,
             function_gate: tokio::sync::Mutex::new(()),
             payment: None,
@@ -378,6 +388,15 @@ impl SpecDeliveryHandler {
         let end_unix = u64::try_from(end.seconds).unwrap_or(0);
         // Durable before registered: a restart re-registers from the store, because
         // the pull watcher does not re-deliver a confirmed lease with no workload record.
+        if let Some(reason) = self
+            .local_state
+            .function_refusal(lease_id)
+            .map_err(|error| format!("function refusal read failed: {error}"))?
+        {
+            return Err(format!(
+                "lease {lease_id}: the function was refused for good and stays refused: {reason}"
+            ));
+        }
         self.local_state
             .store_function(&agent_core::local_state::StoredFunction {
                 lease_id,
@@ -387,6 +406,21 @@ impl SpecDeliveryHandler {
                 lease_end_unix: end_unix,
             })
             .map_err(|error| format!("function store write failed: {error}"))?;
+        if let Some(ties) = self.pending_ties.as_ref() {
+            // FN7: nothing is fetched or pulled here. The pass prepares the image, then registers
+            // the function, makes it live and confirms it, so a function is never live before its
+            // image is in place. The pass is woken at once.
+            ties.enqueue(
+                lease_id,
+                crate::functionsweep::PendingTie::new(declaration, end_unix),
+            );
+            info!(
+                lease_id,
+                memory_mb = block.memory_mb,
+                "function delivered: waiting for its image before it is registered (ADR-077)"
+            );
+            return Ok(());
+        }
         registry.register(lease_id, &declaration, end_unix)?;
         // The chain read above showed the lease live, so calls may run now.
         registry.mark_live(lease_id, now_unix());

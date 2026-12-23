@@ -370,6 +370,10 @@ services:
     environment:
       DOCKER_HOST: tcp://docker-socket-proxy:2375
       OPENINFRA_AGENT_ADVERTISED_ENDPOINT: https://provider-agent:50052
+      # ADR-044 Amendment 2: the image default is pull and needs a chain spec; the dev stack
+      # has no chain spec at its first start, so it asks for the explicit rollback and
+      # make dev-up moves the config to AGENT_CHAIN_MODE (default pull) after activation.
+      OPENINFRA_AGENT_CHAIN_MODE: "off"
       OPENINFRA_CONTROL_PLANE_ENDPOINT: https://control-plane:50051
       OPENINFRA_AGENT_MAX_WORKLOADS: ${PROVIDER_AGENT_MAX_WORKLOADS:-8}
       OPENINFRA_AGENT_MAX_CPU_CORES: ${PROVIDER_AGENT_MAX_CPU_CORES:-8.0}
@@ -478,6 +482,10 @@ services:
     environment:
       DOCKER_HOST: tcp://docker-socket-proxy:2375
       OPENINFRA_AGENT_ADVERTISED_ENDPOINT: https://provider-agent-2:50052
+      # ADR-044 Amendment 2: the image default is pull and needs a chain spec; the dev stack
+      # has no chain spec at its first start, so it asks for the explicit rollback and
+      # make dev-up moves the config to AGENT_CHAIN_MODE (default pull) after activation.
+      OPENINFRA_AGENT_CHAIN_MODE: "off"
       OPENINFRA_CONTROL_PLANE_ENDPOINT: https://control-plane:50051
       OPENINFRA_AGENT_MAX_WORKLOADS: ${PROVIDER_AGENT_MAX_WORKLOADS:-8}
       OPENINFRA_AGENT_MAX_CPU_CORES: ${PROVIDER_AGENT_MAX_CPU_CORES:-8.0}
@@ -543,6 +551,10 @@ services:
     environment:
       DOCKER_HOST: tcp://docker-socket-proxy:2375
       OPENINFRA_AGENT_ADVERTISED_ENDPOINT: https://provider-agent-3:50052
+      # ADR-044 Amendment 2: the image default is pull and needs a chain spec; the dev stack
+      # has no chain spec at its first start, so it asks for the explicit rollback and
+      # make dev-up moves the config to AGENT_CHAIN_MODE (default pull) after activation.
+      OPENINFRA_AGENT_CHAIN_MODE: "off"
       OPENINFRA_CONTROL_PLANE_ENDPOINT: https://control-plane:50051
       OPENINFRA_AGENT_MAX_WORKLOADS: ${PROVIDER_AGENT_MAX_WORKLOADS:-8}
       OPENINFRA_AGENT_MAX_CPU_CORES: ${PROVIDER_AGENT_MAX_CPU_CORES:-8.0}
@@ -640,6 +652,8 @@ services:
     entrypoint: ["/usr/local/bin/networkvalidator"]
     command: ["run"]
     environment:
+      # The spec file with the network's published mailbox list (ADR-013 Amendment 2).
+      VALIDATOR_CHAIN_SPEC_FILE: ${VALIDATOR_CHAIN_SPEC_FILE:-}
       VALIDATOR_ENDPOINT_MAILBOXES: ${VALIDATOR_ENDPOINT_MAILBOXES:-}
       VALIDATOR_ENDPOINT_MAILBOX_CA_FILE: /run/openinfra-tls/ca.crt
       VALIDATOR_DASHBOARD_FALLBACK: ${VALIDATOR_DASHBOARD_FALLBACK:-on}
@@ -695,6 +709,8 @@ services:
     entrypoint: ["/usr/local/bin/networkvalidator"]
     command: ["run"]
     environment:
+      # The spec file with the network's published mailbox list (ADR-013 Amendment 2).
+      VALIDATOR_CHAIN_SPEC_FILE: ${VALIDATOR_CHAIN_SPEC_FILE:-}
       VALIDATOR_ENDPOINT_MAILBOXES: ${VALIDATOR_ENDPOINT_MAILBOXES:-}
       VALIDATOR_ENDPOINT_MAILBOX_CA_FILE: /run/openinfra-tls/ca.crt
       VALIDATOR_DASHBOARD_FALLBACK: ${VALIDATOR_DASHBOARD_FALLBACK:-on}
@@ -740,6 +756,8 @@ services:
     entrypoint: ["/usr/local/bin/networkvalidator"]
     command: ["run"]
     environment:
+      # The spec file with the network's published mailbox list (ADR-013 Amendment 2).
+      VALIDATOR_CHAIN_SPEC_FILE: ${VALIDATOR_CHAIN_SPEC_FILE:-}
       VALIDATOR_ENDPOINT_MAILBOXES: ${VALIDATOR_ENDPOINT_MAILBOXES:-}
       VALIDATOR_ENDPOINT_MAILBOX_CA_FILE: /run/openinfra-tls/ca.crt
       VALIDATOR_DASHBOARD_FALLBACK: ${VALIDATOR_DASHBOARD_FALLBACK:-on}

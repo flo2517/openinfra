@@ -9290,8 +9290,6 @@ mod tests {
         }
     }
 
-    /// ADR-074: the call encodings a client builds, and the holder rule read
-    /// from the real provider registry.
     /// The record a tenant's tools read back. The same bytes are decoded by
     /// control-plane/pkg/tenantclient (`TestBucketRecordDecoding`).
     #[test]
@@ -9318,6 +9316,8 @@ mod tests {
         assert_eq!(record.encode(), expected);
     }
 
+    /// ADR-074: the call encodings a client builds, and the holder rule read
+    /// from the real provider registry.
     #[test]
     fn bucket_storage_call_encodings_and_holder_rule() {
         use pallet_provider_registry::pallet::{Provider, ProviderStatus};
