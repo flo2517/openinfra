@@ -460,6 +460,72 @@ mod tests {
         assert!(verify_frame(&genesis, lease_id, &consumer, &other_lease).is_err());
     }
 
+    /// The Sr25519 example of the shared frame (LY5), written by the Agent's test: the same
+    /// signed message, the scheme byte 1, and an Sr25519 signature by a fixed key.
+    const SHARED_FRAME_SR25519: &str = include_str!("../testdata/image-layers-frame-sr25519.json");
+
+    /// Writes the Sr25519 example when OPENINFRA_REGENERATE_IMAGE_LAYERS_FRAME=1 is set.
+    #[test]
+    fn write_the_shared_sr25519_frame_vector() {
+        if std::env::var("OPENINFRA_REGENERATE_IMAGE_LAYERS_FRAME").as_deref() != Ok("1") {
+            return;
+        }
+        let genesis = [0xaa; 32];
+        let keypair = schnorrkel::MiniSecretKey::from_bytes(&[7u8; 32])
+            .unwrap()
+            .expand_to_keypair(schnorrkel::ExpansionMode::Ed25519);
+        let consumer = keypair.public.to_bytes();
+        let sealed = vec![0x42u8; 80];
+        let not_after = 1_900_000_000u64;
+        let message = signed_message(&genesis, 9, not_after, &sealed);
+        let signature = keypair.sign_simple(SR25519_CONTEXT, &message).to_bytes();
+        let mut frame = vec![SCHEME_SR25519];
+        frame.extend_from_slice(&signature);
+        frame.extend_from_slice(&not_after.to_le_bytes());
+        frame.extend_from_slice(&sealed);
+        let json = serde_json::json!({
+            "genesis": hex::encode(genesis),
+            "lease_id": 9,
+            "consumer": hex::encode(consumer),
+            "not_after": not_after,
+            "scheme": 1,
+            "sealed": hex::encode(&sealed),
+            "message": hex::encode(&message),
+            "signature": hex::encode(signature),
+            "frame": hex::encode(&frame),
+        });
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/image-layers-frame-sr25519.json"
+        );
+        std::fs::write(
+            path,
+            format!("{}\n", serde_json::to_string_pretty(&json).unwrap()),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn the_shared_sr25519_frame_vector_verifies() {
+        let value: serde_json::Value = serde_json::from_str(SHARED_FRAME_SR25519).unwrap();
+        let field = |name: &str| hex::decode(value[name].as_str().unwrap()).unwrap();
+        let genesis: [u8; 32] = field("genesis").try_into().unwrap();
+        let consumer: [u8; 32] = field("consumer").try_into().unwrap();
+        let lease_id = value["lease_id"].as_u64().unwrap();
+        let not_after = value["not_after"].as_u64().unwrap();
+        assert_eq!(value["scheme"].as_u64(), Some(1));
+        let frame = field("frame");
+        let sealed = field("sealed");
+        assert_eq!(
+            signed_message(&genesis, lease_id, not_after, &sealed),
+            field("message")
+        );
+        let (checked, checked_sealed) =
+            verify_frame(&genesis, lease_id, &consumer, &frame).unwrap();
+        assert_eq!(checked, not_after);
+        assert_eq!(checked_sealed, sealed);
+    }
+
     #[test]
     fn an_sr25519_consumer_delivers_a_part_and_an_unknown_scheme_does_not() {
         let genesis = [0xaa; 32];
