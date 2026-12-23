@@ -11,6 +11,7 @@ import { preview } from './src/deploy-preview.js';
 import { readLease, remainingBlocks } from './src/lease.js';
 import { visibleText } from './src/visible-text.js';
 import { pinFinalized } from './src/finalized-rpc.js';
+import { readNetwork } from './src/mesh.js';
 import { checkRuntime } from './src/verified-runtime.js';
 import { createRuntimeGate } from './src/runtime-gate.js';
 
@@ -19,7 +20,7 @@ const bodyElement = document.getElementById('catalogue-body');
 const catalogueStatus = document.getElementById('catalogue-status');
 const CATALOGUE_REFRESH_MS = 60_000;
 const RUNTIME_RECHECK_MS = 30_000;
-const ACTION_BUTTONS = () => [document.querySelector('#lease-form button'), document.querySelector('#deploy-form button')];
+const ACTION_BUTTONS = () => [document.querySelector('#lease-form button'), document.querySelector('#deploy-form button'), document.querySelector('#mesh-form button')];
 
 function renderStatus(status) {
   statusElement.textContent = status.text;
@@ -142,6 +143,7 @@ async function main() {
     onCleared: () => clearFigures(),
   });
   wireLeaseDetail(connection, () => last, gate);
+  wireMeshView(connection, gate);
   wireDeployPreview(gate);
 
   // CR13: each check gets a number; an answer older than the last one applied is dropped,
@@ -250,6 +252,81 @@ function wireLeaseDetail(connection, lastHead, gate) {
       detail.hidden = true;
     }
   });
+}
+
+// wireMeshView reads one tenant's private network: its slots and each lease's
+// membership (ADR-065). Read-only: nothing is signed. Figures come from the block the
+// page pins, and nothing is shown after the gate closes. Everything is textContent.
+function wireMeshView(connection, gate) {
+  const form = document.getElementById('mesh-form');
+  const status = document.getElementById('mesh-status');
+  const body = document.getElementById('mesh-body');
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    body.replaceChildren();
+    if (!gate.allowed()) {
+      status.textContent = 'Runtime non vérifié : aucun réseau lu.';
+      return;
+    }
+    let tenant;
+    let tag;
+    try {
+      const data = new FormData(form);
+      tenant = hexBytes(data.get('tenant'));
+      tag = hexBytes(data.get('tag'));
+    } catch (error) {
+      status.textContent = 'Saisie invalide : ' + visibleText(error.message);
+      return;
+    }
+    status.textContent = 'Lecture en cours…';
+    try {
+      const rpc = await pinFinalized((method, params) => connection.request(method, params));
+      const runtime = await checkRuntime(rpc);
+      if (!runtime.verified || !gate.allowed()) {
+        status.textContent = 'Runtime non vérifié : aucun réseau lu.';
+        return;
+      }
+      const network = await readNetwork(rpc, tenant, tag);
+      if (!gate.allowed()) {
+        status.textContent = 'Runtime non vérifié : aucun réseau lu.';
+        return;
+      }
+      if (network.empty) {
+        status.textContent = 'Aucun réseau pour ce compte et cette étiquette.';
+        return;
+      }
+      status.textContent = `${network.slots.length} créneau(x), ${network.members.length} bail(s) occupant un créneau. Lu au bloc finalisé.`;
+      for (const member of network.members) appendMeshRow(body, member);
+    } catch (error) {
+      status.textContent = 'Lecture du réseau impossible : ' + visibleText(error.message);
+    }
+  });
+}
+
+function appendMeshRow(body, member) {
+  const row = document.createElement('tr');
+  const m = member.membership;
+  const cells = [
+    String(member.slot),
+    String(member.leaseId),
+    member.status === 'ok' ? 'occupé' : member.status === 'absent' ? 'absent de la chaîne' : 'incohérent (non affiché)',
+    m ? visibleText(m.consumer) : '',
+    m ? (m.wgPublicKey ? visibleText(m.wgPublicKey) : 'pas encore publiée') : '',
+    m ? m.deposit.toString() : '',
+  ];
+  for (const value of cells) {
+    const cell = document.createElement('td');
+    cell.textContent = value;
+    row.append(cell);
+  }
+  body.append(row);
+}
+
+// hexBytes reads a hex string of exactly 32 bytes (0x optional), or throws.
+function hexBytes(value) {
+  const text = String(value ?? '').trim().replace(/^0x/i, '');
+  if (!/^[0-9a-fA-F]{64}$/.test(text)) throw new Error('32 octets en hexadécimal attendus');
+  return Uint8Array.from(text.match(/../g), (pair) => parseInt(pair, 16));
 }
 
 // Deploy preview: validates the form, encodes the call with the SDK's browser encoder,
