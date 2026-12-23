@@ -2,8 +2,11 @@ package tenantclient
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"net/http"
 	"testing"
+	"time"
 )
 
 func repeated(b byte, n int) []byte { return bytes.Repeat([]byte{b}, n) }
@@ -58,5 +61,28 @@ func TestBucketRecordDecoding(t *testing.T) {
 		if _, err := decodeBucketPointer(bad); err == nil {
 			t.Fatalf("a record of %d bytes decoded", len(bad))
 		}
+	}
+}
+
+// A wallet pinned to one chain signs no publication or removal for a node that
+// answers another one.
+func TestBucketCallsRefuseANodeThatDiffersFromThePin(t *testing.T) {
+	node := &fakeSubmitNode{genesis: [32]byte{0x22}}
+	srv := node.serve(t)
+	defer srv.Close()
+	client, err := NewClient(srv.URL, make([]byte, 32), http.DefaultClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.PinGenesis([32]byte{0x11})
+	ctx := context.Background()
+	if err := client.SetManifest(ctx, [32]byte{1}, BucketPointer{Sequence: 1}, time.Second); err == nil {
+		t.Fatal("set_manifest: a node with another genesis must be refused before signing")
+	}
+	if err := client.RemoveBucket(ctx, [32]byte{1}, time.Second); err == nil {
+		t.Fatal("remove_bucket: a node with another genesis must be refused before signing")
+	}
+	if node.submitted != 0 {
+		t.Fatalf("nothing may be submitted, got %d submissions", node.submitted)
 	}
 }

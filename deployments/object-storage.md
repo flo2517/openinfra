@@ -12,6 +12,8 @@ tenantctl object key --key storage.key                   # its public half: ask 
 
 `keygen` derives the storage client key from the secrets root, so the root recovers it. A key made with `tenantctl keystore new` works too, but it must then be backed up beside the root. Never use your wallet's keystore.
 
+The derived key is always the same for one root. If it leaks, `keygen` only gives the leaked key back: make a new one with `tenantctl keystore new` and give operators its public half.
+
 ## Use
 
 ```bash
@@ -91,5 +93,6 @@ tenantctl object unpublish $base --root root.seed --wallet wallet.key
 - **The wallet** signs each publication and pays its fee and the bucket's deposit, which `unpublish` gives back. As with every signing command, the first use pins it to the chain's genesis (`<wallet>.genesis`); `--genesis` names it, `--accept-genesis` re-pins. The S3 gateway never holds it: what S3 clients write stays on your machine until you publish.
 - **To recover** you need the secrets root, the storage client key, your account, a chain node and the addresses of the storage nodes. Nodes serve a blob only to the key that wrote it. `tenantctl object keygen --root root.seed --out storage.key` derives that key from the root, so that the root's recovery phrase recovers it too; a key created with `keystore new` must be backed up beside the root.
 - `publish` is refused when the bucket was published from elsewhere since: `pull` first. `pull` refuses to drop unpublished changes unless you give `--discard`. Nothing is merged.
+- `unpublish` forgets the sequence: a bucket published again starts at 1, and an index that had read a later sequence refuses it until it is made new.
 - If `publish` ends without seeing its change on chain, run it again.
 - In a published bucket, a replaced object stays on the nodes until the next publication, so that the published list stays readable. `rm` deletes at once.
