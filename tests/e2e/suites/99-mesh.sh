@@ -5,8 +5,10 @@
 # membership by the tenant's own transactions (tenantctl mesh), and the real
 # openinfra-mesh-helper with kernel WireGuard.
 #
-# DRAFT: needs ADR-065 slices 1 to 3 on main, and tenantctl mesh. Never run.
+# Never run yet with kernel WireGuard.
 # Acceptance criteria: notes/k8-acceptance-2026-12-23.md (C1 to C13).
+#
+# E2E_MESH_ROWS=k8 stops after row 3: the kill test's K8 row in suite 90.
 #
 # Bounds, written before any run:
 #   REVOKE_BOUND   = 25 s from a finalized leave to the peer being gone
@@ -78,6 +80,14 @@ log "building the mailbox and tenantctl"
 test_dir="$(mktemp -d)"
 register_cleanup "rm -rf \"$test_dir\""
 
+# A restart needs the port again: wait for the process, not only signal it.
+stop_agent() { # agent index
+  local pid
+  pid="$(cat "${agent_dirs[$1]}/agent.pid")"
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+}
+
 # --- the mesh helper ----------------------------------------------------------
 helper_image="openinfra-e2e-mesh-helper"
 helper="openinfra-e2e-mesh-helper"
@@ -85,13 +95,15 @@ log "building the mesh helper image"
 DOCKER_BUILDKIT=1 docker build -q -f "$repo_root/tests/e2e/fixtures/mesh-helper.Dockerfile" \
   -t "$helper_image" "$repo_root" >/dev/null || fail "the mesh helper image did not build"
 
-# The helper wants a socket directory that only root writes to: it creates one
-# below a directory of ours, and a container removes it again.
+# The helper wants a socket directory that only root writes to, below another
+# one: it has no capability to write past file permissions, so a container makes
+# that parent as root, and one removes what is in it again.
 mesh_host_dir="$test_dir/mesh-host"
-mkdir -p "$mesh_host_dir"
+docker run --rm --network none -v "$test_dir:/d" --entrypoint mkdir "$helper_image" -m 0755 /d/mesh-host \
+  || fail "cannot make the helper's directory"
 mesh_socket="$mesh_host_dir/sock/mesh.sock"
 docker rm -f "$helper" >/dev/null 2>&1 || true
-register_cleanup "docker run --rm --network none -v \"$mesh_host_dir:/d\" --entrypoint rm $helper_image -rf /d/sock >/dev/null 2>&1 || true"
+register_cleanup "docker run --rm --network none -v \"$test_dir:/d\" --entrypoint rm $helper_image -rf /d/mesh-host >/dev/null 2>&1 || true"
 register_cleanup "docker rm -f $helper >/dev/null 2>&1 || true"
 docker run -d --name "$helper" --network host --pid host --cap-drop ALL \
   --cap-add NET_ADMIN --cap-add SYS_ADMIN --cap-add SYS_PTRACE --cap-add CHOWN \
@@ -257,7 +269,7 @@ log "row 1  no network, no mesh interface: PASS"
 capture_start() {
   docker rm -f openinfra-e2e-capture >/dev/null 2>&1 || true
   docker run -d --name openinfra-e2e-capture --network host --cap-add NET_ADMIN --cap-add NET_RAW \
-    -v "$test_dir:/cap" --entrypoint tcpdump "$helper_image" -i any -U -s 0 -w "/cap/$1.pcap" >/dev/null \
+    -v "$test_dir:/cap" --entrypoint tcpdump "$helper_image" -Z root -i any -U -s 0 -w "/cap/$1.pcap" >/dev/null \
     || fail "the capture did not start"
   sleep 3
 }
@@ -283,7 +295,7 @@ for w in a b; do
   ! grep -aqF "$(nonce_of "$w")" "$test_dir/overlay.pcap" || fail "row 2: $w's nonce crossed the host in clear"
 done
 docker run --rm --network none -v "$test_dir:/cap" --entrypoint tcpdump "$helper_image" \
-  -r /cap/overlay.pcap -n 'udp portrange 51900-51939' 2>/dev/null | grep -q . \
+  -Z root -r /cap/overlay.pcap -n 'udp portrange 51900-51939' 2>/dev/null | grep -q . \
   || fail "row 2: no WireGuard datagram in the capture"
 ! "${compose[@]}" ps --status running --services | grep -qx control-plane \
   || fail "row 2: the control plane is running"
@@ -299,10 +311,14 @@ is interfaces n 0 || fail "row 3: a workload in no network has an interface"
 is peers o 0 || fail "row 3: the other tenant's network has a peer"
 is peers a 1 || fail "row 3: A has a peer besides B"
 log "row 3  no network and another tenant get nothing: PASS"
+if [[ "${E2E_MESH_ROWS:-}" == "k8" ]]; then
+  log "E2E_MESH_ROWS=k8: rows 4 to 9 not run"
+  exit 0
+fi
 
 # --- row 4 (C11) --------------------------------------------------------------------
 keys_before="$(wg_in b wg show all peers)"
-kill "$(cat "${agent_dirs[1]}/agent.pid")"
+stop_agent 1
 agent_env 1
 launch_agent "${agent_dirs[1]}" "${agent_dirs[1]}/agent.pid" || fail "row 4: B's Agent did not restart"
 wait_until 90 3 "A to fetch B's nonce again" fetches a b || dump_and_fail "row 4: no traffic after the restart"
@@ -322,7 +338,7 @@ wait_until 180 5 "A to report B connected again" shows 0 b connected || dump_and
 log "row 5  a cut path is reported unreachable, never connected: PASS"
 
 # --- row 6 (C3, C5: the removed machine) ------------------------------------------------
-kill "$(cat "${agent_dirs[1]}/agent.pid")"
+stop_agent 1
 stopped_at=$SECONDS
 is peers b 1 || fail "row 6: B lost its peer before it left"
 leave b
@@ -356,7 +372,7 @@ log "row 8  a lease that ends while connected is cut off: PASS"
 # --- row 9 (C13) -------------------------------------------------------------------------------
 join b tenant
 wait_until 180 3 "A to fetch B's nonce" fetches a b || dump_and_fail "row 9: B did not rejoin"
-kill "$(cat "${agent_dirs[0]}/agent.pid")"
+stop_agent 0
 agent_env 0
 export OPENINFRA_MESH_ENABLED=false
 launch_agent "${agent_dirs[0]}" "${agent_dirs[0]}/agent.pid" || fail "row 9: A's Agent did not restart"

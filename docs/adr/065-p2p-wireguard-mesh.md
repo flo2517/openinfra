@@ -129,6 +129,8 @@ The mesh is off by default on both sides: no lease is meshed unless the tenant c
 | Portal or Control Plane | nothing for tenant-signed leases | add, remove or redirect a peer |
 | Anyone reading the chain | see which leases share a network, and WireGuard public keys | learn provider addresses from chain state |
 
+The mesh helper protects the host and containers that are not the Agent's; it does not protect a tenant's mesh from a compromised Provider Agent, which holds the keys of the leases it runs and chooses their peers.
+
 Accepted residuals: the network graph is public; tenants' providers learn each other's addresses; the pre-shared key rests on the providers' long-lived X-Wing keys, so it gives post-quantum secrecy but no post-quantum forward secrecy.
 
 ## Tests required
