@@ -39,6 +39,8 @@ const EVENT_OUTBOX_TREE: &str = "event_outbox";
 const EVENT_REFUSED_TREE: &str = "event_refused";
 const METERING_TREE: &str = "metering-cursors-v1";
 const FUNCTION_TREE: &str = "functions-v1";
+/// Final refusals of delivered functions, by lease. Kept until the lease ends (FN12).
+const REFUSED_FUNCTION_TREE: &str = "refused-functions-v1";
 /// ADR-051 §4: per-lease rotation binding (TSI public key and secret names),
 /// written at deploy so a restarted Agent can still verify SecretUpdates.
 const ROTATION_TREE: &str = "secret-rotation-bindings-v1";
@@ -549,6 +551,7 @@ pub struct LocalState {
     workloads: sled::Tree,
     metering: sled::Tree,
     functions: sled::Tree,
+    refused_functions: sled::Tree,
     rotations: sled::Tree,
     event_heads: sled::Tree,
     event_outbox: sled::Tree,
@@ -567,6 +570,7 @@ impl LocalState {
         let workloads = database.open_tree(WORKLOAD_TREE)?;
         let metering = database.open_tree(METERING_TREE)?;
         let functions = database.open_tree(FUNCTION_TREE)?;
+        let refused_functions = database.open_tree(REFUSED_FUNCTION_TREE)?;
         let rotations = database.open_tree(ROTATION_TREE)?;
         let event_heads = database.open_tree(EVENT_HEAD_TREE)?;
         let event_outbox = database.open_tree(EVENT_OUTBOX_TREE)?;
@@ -581,6 +585,7 @@ impl LocalState {
             workloads,
             metering,
             functions,
+            refused_functions,
             rotations,
             event_heads,
             event_outbox,
@@ -1499,6 +1504,29 @@ impl LocalState {
         self.functions
             .insert(record.lease_id.to_be_bytes(), serde_json::to_vec(record)?)?;
         self.functions.flush()?;
+        Ok(())
+    }
+
+    /// Makes a function's refusal final on disk (FN12): a delivery of the same lease is refused
+    /// again, and a restart does not retry it, until the lease ends.
+    pub fn refuse_function(&self, lease_id: u64, reason: &str) -> Result<(), LocalStateError> {
+        self.refused_functions
+            .insert(lease_id.to_be_bytes(), reason.as_bytes())?;
+        self.refused_functions.flush()?;
+        Ok(())
+    }
+
+    pub fn function_refusal(&self, lease_id: u64) -> Result<Option<String>, LocalStateError> {
+        Ok(self
+            .refused_functions
+            .get(lease_id.to_be_bytes())?
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
+    /// Forgets a function refusal once its lease has ended.
+    pub fn clear_function_refusal(&self, lease_id: u64) -> Result<(), LocalStateError> {
+        self.refused_functions.remove(lease_id.to_be_bytes())?;
+        self.refused_functions.flush()?;
         Ok(())
     }
 
