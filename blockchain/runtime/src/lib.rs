@@ -4422,6 +4422,104 @@ mod tests {
         });
     }
 
+    /// A provider withdraws its offer while a lease runs, then announces
+    /// again: the new offer keeps the lease's CPU, RAM, storage and GPUs
+    /// reserved, and the end of the lease gives them back.
+    #[test]
+    fn a_new_offer_still_counts_the_leases_of_the_old_one() {
+        use frame_support::{assert_noop, assert_ok, BoundedVec};
+        use pallet_openinfra_lease::LeaseState;
+        use pallet_resource_market::{Committed, CommittedGpus, Pallet as Market};
+        use pallet_scheduling::Pallet as Scheduling;
+        use polkadot_sdk::sp_runtime::BuildStorage;
+        let mut storage = frame_system::GenesisConfig::<Runtime>::default()
+            .build_storage()
+            .unwrap();
+        let tenant = interface::AccountId::from([1_u8; 32]);
+        pallet_balances::GenesisConfig::<Runtime> {
+            balances: vec![
+                (interface::AccountId::from([3_u8; 32]), 1_000_000),
+                (tenant.clone(), 1_000_000),
+            ],
+            ..Default::default()
+        }
+        .assimilate_storage(&mut storage)
+        .unwrap();
+        let mut ext: sp_io::TestExternalities = storage.into();
+        ext.execute_with(|| {
+            System::set_block_number(1);
+            let provider = setup_provider(false);
+            assert_ok!(Scheduling::<Runtime>::set_on_chain_scheduling(
+                governance_origin(),
+                true
+            ));
+            let declare_gpus = || {
+                Market::<Runtime>::declare_offer_gpu(
+                    RuntimeOrigin::signed(provider.clone()),
+                    2,
+                    BoundedVec::try_from(b"nvidia-t4".to_vec()).unwrap(),
+                )
+            };
+            let schedule = |seed: u8, cpu_millicores, ram_mb, storage_gb, gpu_count| {
+                Scheduling::<Runtime>::schedule_workload(
+                    RuntimeOrigin::signed(tenant.clone()),
+                    [seed; 32],
+                    pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+                    pallet_scheduling::BoundedRequirements {
+                        cpu_millicores,
+                        ram_mb,
+                        storage_gb,
+                        gpu_count,
+                    },
+                    pallet_scheduling::BoundedConstraints {
+                        required_zone: BoundedVec::default(),
+                        min_reputation_bps: 0,
+                        requires_vm: false,
+                    },
+                    100,
+                    pallet_scheduling::SPEC_VERSION_V1,
+                    pallet_scheduling::BoundedDelivery::default(),
+                )
+            };
+            assert_ok!(declare_gpus());
+            // Of 4 000 millicores, 4 096 MB, 512 GB and 2 GPUs.
+            assert_ok!(schedule(0x70, 3_000, 3_000, 400, 2));
+            let lease = pallet_scheduling::ScheduledWorkloads::<Runtime>::get([0x70; 32])
+                .unwrap()
+                .lease_id;
+            assert_ok!(drive_lease(lease, LeaseState::Active));
+
+            assert_ok!(Market::<Runtime>::remove_offer(RuntimeOrigin::signed(
+                provider.clone()
+            )));
+            assert_ok!(Market::<Runtime>::announce_offer(
+                RuntimeOrigin::signed(provider.clone()),
+                4_000,
+                4_096,
+                512,
+                BoundedVec::default()
+            ));
+            assert_ok!(declare_gpus());
+
+            for (seed, cpu, ram, storage, gpus) in [
+                (0x71, 1_001, 1, 1, 0),
+                (0x72, 1, 1_097, 1, 0),
+                (0x73, 1, 1, 113, 0),
+                (0x74, 1, 1, 1, 1),
+            ] {
+                assert_noop!(
+                    schedule(seed, cpu, ram, storage, gpus),
+                    pallet_scheduling::Error::<Runtime>::NoEligibleProvider
+                );
+            }
+
+            assert_ok!(drive_lease(lease, LeaseState::Completed));
+            assert!(!Committed::<Runtime>::contains_key(&provider));
+            assert!(!CommittedGpus::<Runtime>::contains_key(&provider));
+            assert_ok!(schedule(0x75, 4_000, 4_096, 512, 2));
+        });
+    }
+
     /// ADR-073 Amendment 2: the storage key and value the Go reader decodes
     /// (`internal/queueregistry`, `TestReaderMatchesTheRuntime`).
     #[test]
