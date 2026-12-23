@@ -9,7 +9,7 @@
 //! purpose || issued_at (u64 BE) || not_after (u64 BE).
 
 use crate::identity::Ed25519IdentityManager;
-use ed25519_dalek::{SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Verifier, VerifyingKey};
 
 /// The domain tag the certificate message starts with.
 pub const DOMAIN: &str = "openinfra-queue-replica-cert-v1";
@@ -141,6 +141,7 @@ pub fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::SigningKey;
 
     const FIXTURE: &str = include_str!("../testdata/replica-cert-vectors.json");
 
