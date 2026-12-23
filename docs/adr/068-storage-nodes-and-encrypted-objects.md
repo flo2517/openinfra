@@ -355,3 +355,5 @@ A name outside the lease, the streams or the grammar, another writer's key, an u
 a grant that does not name the node, a day or total limit, an expiry, a lease past its margin and a chain
 that cannot be read are refused; the same bytes succeed once and other bytes conflict; the names and
 counts survive a restart; a listing pages, is rate limited and keeps the entry of a deleted blob.
+The bytes of a grant, its verdicts and the name forms are fixed in `sdk/vectors/storage-write-grant.json`,
+which the node and the writer are both held to.
