@@ -66,10 +66,13 @@ const objectUsage = `usage: tenantctl object key    --key <file>
    or: tenantctl object pull      --index <file> --root <file> --key <file> --chain <json-rpc> --nodes ... --bucket <name> (--account <hex> | --wallet <file>) [--discard]
    or: tenantctl object buckets   --root <file> --key <file> --chain <json-rpc> --nodes ... (--account <hex> | --wallet <file>)
    or: tenantctl object unpublish --index <file> --root <file> --key <file> --chain <json-rpc> --wallet <file> [--genesis <hex>]
-   or: tenantctl object status    --index <file> [--root <file>]`
+   or: tenantctl object status    --index <file> [--root <file>]
+   or: tenantctl object names   --key <file> --chain <json-rpc> --nodes ... --prefix observation/<lease>/ [--start-after <name>]
+   or: tenantctl object rm-name --key <file> --chain <json-rpc> --nodes ... --name <name> [--name <name>]...`
 
 type objectFlags struct {
 	index, root, key, chain, nodes, name, file, out string
+	prefix, startAfter                              string
 	bucket, wallet, account                         string
 	replace, trustRPC, discard                      bool
 	reader, lease                                   string
@@ -110,6 +113,9 @@ var objectRequired = map[string][]string{
 	"buckets":   {"root", "key", "chain", "nodes"},
 	"unpublish": {"index", "root", "key", "chain", "wallet"},
 	"status":    {"index"},
+	// ADR-068 Amendment 2.
+	"names":   {"key", "chain", "nodes", "prefix"},
+	"rm-name": {"key", "chain", "nodes", "name"},
 }
 
 func runObject(args []string, stdout, stderr io.Writer) error {
@@ -144,6 +150,8 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 	flags.StringVar(&f.bucket, "bucket", "", "the published bucket's name; it never goes on chain")
 	flags.StringVar(&f.wallet, "wallet", "", "the wallet that signs the bucket's pointer (and pays for it)")
 	flags.BoolVar(&f.discard, "discard", false, "let `pull` drop changes that were not published")
+	flags.StringVar(&f.prefix, "prefix", "", "`names`: observation/<lease>/, optionally with more of the name")
+	flags.StringVar(&f.startAfter, "start-after", "", "`names`: only names after this one")
 	genesis := genesisFlags(flags)
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
@@ -261,6 +269,10 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 	switch command {
+	case "names":
+		return listNames(ctx, store, nodes, f.prefix, f.startAfter, stdout, stderr)
+	case "rm-name":
+		return removeNames(ctx, store, nodes, f.names, stdout)
 	case "grant":
 		return writeGrant(ctx, store, rpc, key, f, *genesis, stdout)
 	case "status":
