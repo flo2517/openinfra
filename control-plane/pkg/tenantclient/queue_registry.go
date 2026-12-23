@@ -60,6 +60,7 @@ func (c *Client) RegisterQueue(ctx context.Context, queueIDHash, commitment [32]
 // its length as a u32 little-endian; the fixed 32-byte fields are not.
 const (
 	QueueIDDomain         = "openinfra/queue-id/v1"
+	QueueRawIDDomain      = "openinfra/queue-raw-id/v1"
 	QueueCommitmentDomain = "openinfra/queue-commitment/v1"
 )
 
@@ -67,6 +68,17 @@ const (
 func appendLenPrefixed(out, b []byte) []byte {
 	out = binary.LittleEndian.AppendUint32(out, uint32(len(b)))
 	return append(out, b...)
+}
+
+// QueueIDFromNonce is the queue id: blake2b-256("openinfra/queue-raw-id/v1" ||
+// owner_account || nonce), 32 bytes. The owner is in the preimage, so two owners
+// cannot make the same id, and a node that checks the id against the bundle's
+// owner and nonce cannot be handed an id that another owner's bundle claims.
+func QueueIDFromNonce(owner [32]byte, nonce [32]byte) [32]byte {
+	buf := []byte(QueueRawIDDomain)
+	buf = append(buf, owner[:]...)
+	buf = append(buf, nonce[:]...)
+	return blake2b.Sum256(buf)
 }
 
 // QueueIDHash is queue_id_hash = blake2b-256("openinfra/queue-id/v1" ||
