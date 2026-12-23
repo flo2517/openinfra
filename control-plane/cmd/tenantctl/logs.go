@@ -972,18 +972,7 @@ func deleteListedHeads(dir string, leaseID uint64, stream observationbatch.Strea
 			return fmt.Errorf("%s is the newest verified head of its segment: nothing is deleted", entry.Name())
 		}
 	}
-	objects := make([]string, 0, len(names))
-	bySegment := map[string][]string{}
-	var segments []string
-	for _, name := range names {
-		object := strings.ReplaceAll(name, "_", "/")
-		objects = append(objects, object)
-		segment := object[:strings.Index(object, "/head-")]
-		if _, seen := bySegment[segment]; !seen {
-			segments = append(segments, segment)
-		}
-		bySegment[segment] = append(bySegment[segment], object)
-	}
+	objects, segments, bySegment := groupBySegment(names)
 	if !yes {
 		for _, object := range objects {
 			fmt.Fprintf(stdout, "would delete: %s\n", object)
@@ -1039,4 +1028,24 @@ func deleteListedHeads(dir string, leaseID uint64, stream observationbatch.Strea
 		}
 	}
 	return errors.Join(failures...)
+}
+
+// groupBySegment turns the local names into object names and groups them by segment (SG26): one
+// DeleteNamed call per segment, in the order the names were listed. The segment of an object is
+// its name up to "/head-".
+func groupBySegment(names []string) (objects, segments []string, bySegment map[string][]string) {
+	bySegment = map[string][]string{}
+	for _, name := range names {
+		object := strings.ReplaceAll(name, "_", "/")
+		objects = append(objects, object)
+		segment := object
+		if i := strings.Index(object, "/head-"); i >= 0 {
+			segment = object[:i]
+		}
+		if _, seen := bySegment[segment]; !seen {
+			segments = append(segments, segment)
+		}
+		bySegment[segment] = append(bySegment[segment], object)
+	}
+	return objects, segments, bySegment
 }

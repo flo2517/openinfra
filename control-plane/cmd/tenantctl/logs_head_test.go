@@ -290,3 +290,35 @@ func TestDeleteRefusesAnUnverifiedHeadAndTheNewest(t *testing.T) {
 		t.Fatalf("the newest verified head was not refused: %v", err)
 	}
 }
+
+// SG26: a large folder becomes one call per segment, each with only that segment's names, and
+// nothing is dropped or repeated.
+func TestGroupBySegmentOnALargeFolder(t *testing.T) {
+	var local []string
+	for seg := 0; seg < 2; seg++ {
+		segHex := strings.Repeat(string(rune('a'+seg)), 32)
+		for i := 0; i < 6_000; i++ {
+			local = append(local, fmt.Sprintf("observation_42_stdout_%s_head-%020d-none.head", segHex, i))
+		}
+	}
+	objects, segments, bySegment := groupBySegment(local)
+	if len(objects) != 12_000 || len(segments) != 2 {
+		t.Fatalf("%d objects in %d segments", len(objects), len(segments))
+	}
+	total := 0
+	for _, segment := range segments {
+		group := bySegment[segment]
+		total += len(group)
+		for _, object := range group {
+			if !strings.HasPrefix(object, segment+"/head-") {
+				t.Fatalf("a name in another segment's call: %s", object)
+			}
+		}
+	}
+	if total != 12_000 {
+		t.Fatalf("the calls carry %d names, want 12000", total)
+	}
+	if !strings.HasPrefix(objects[0], "observation/42/stdout/") {
+		t.Fatalf("the object name is not the writer's: %s", objects[0])
+	}
+}
