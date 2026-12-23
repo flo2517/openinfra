@@ -3215,6 +3215,7 @@ async fn workload_bandwidth_usage(
     agent_executor::collect_workload_bandwidth(state, &engine)
         .await
         .into_iter()
+        .filter(|(workload_id, _)| !agent_core::local_state::is_database_record_id(workload_id))
         .filter_map(|(workload_id, reading)| {
             let window_started_at = match reading
                 .window_started_at
@@ -3264,6 +3265,9 @@ fn workload_status_summary(state: &LocalState) -> Vec<controlplanev1::WorkloadSt
     };
     workloads
         .into_iter()
+        // DP13/DP10: a managed database's record is not a tenant workload; the Control Plane has no
+        // workload of that id, so it is left out of the heartbeat instead of confusing its view.
+        .filter(|record| !agent_core::local_state::is_database_record_id(&record.workload_id))
         .map(|record| controlplanev1::WorkloadStatusSummary {
             workload_id: record.workload_id,
             phase: map_workload_phase(record.phase) as i32,
@@ -3289,6 +3293,8 @@ fn map_workload_phase(
         WorkloadPhase::Stopped => Wire::Stopped,
         WorkloadPhase::Failed => Wire::Failed,
         WorkloadPhase::Lost => Wire::Lost,
+        // A retained database volume is an ended database: the Control Plane sees it as stopped.
+        WorkloadPhase::Retained => Wire::Stopped,
     }
 }
 
