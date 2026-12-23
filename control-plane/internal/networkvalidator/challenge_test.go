@@ -44,6 +44,8 @@ type fakeAgentServer struct {
 	// good one.
 	tamperSignature bool
 	tamperResult    bool
+	// onSolveChallenge, if set, runs as each SolveChallenge arrives.
+	onSolveChallenge func()
 	// tamperBandwidthSignature/tamperBandwidthUploadHash do the same for
 	// MeasureBandwidth responses (ADR-015).
 	tamperBandwidthSignature  bool
@@ -102,6 +104,9 @@ func (s *fakeAgentServer) SolveChallenge(_ context.Context, req *agentv1.SolveCh
 	s.mu.Lock()
 	s.solveChallengeTypes = append(s.solveChallengeTypes, req.Type)
 	s.mu.Unlock()
+	if s.onSolveChallenge != nil {
+		s.onSolveChallenge()
+	}
 
 	sum := sha256.Sum256(req.Payload)
 	result := sum[:]

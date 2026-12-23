@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -754,5 +755,75 @@ func TestChallengeAndSubmitBacksOffRetryingAnUnscoredNetworkDimension(t *testing
 	if afterWindow <= withinWindow {
 		t.Errorf("measureBandwidthCalls = %d after the backoff window elapsed, want more than %d: a retry should have happened",
 			afterWindow, withinWindow)
+	}
+}
+
+// leaveActiveSet takes this validator out of the active set, keeping it among
+// the candidates of the round in flight: the state after request_exit.
+func (f *fakeChain) leaveActiveSet() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.roundSetSCALE == nil {
+		f.roundSetSCALE = f.activeSetSCALE
+	}
+	f.activeSetSCALE = scaleEncodeAccountIdVec(nil)
+}
+
+func TestRunChallengesNobodyOnceTheValidatorHasLeftTheActiveSet(t *testing.T) {
+	_, agentPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate agent key: %v", err)
+	}
+	fake := &fakeAgentServer{privateKey: agentPriv, declaredIngressMbps: 1, declaredEgressMbps: 1}
+	chain, cancel, done := startValidatorLoop(t, fake, func(cfg *LoopConfig) {
+		cfg.PollInterval = 200 * time.Millisecond
+	})
+	defer cancel()
+	// Before the first tick.
+	chain.leaveActiveSet()
+
+	time.Sleep(700 * time.Millisecond)
+	cancel()
+	<-done
+
+	fake.mu.Lock()
+	challenges := len(fake.solveChallengeTypes) + fake.measureBandwidthCalls
+	fake.mu.Unlock()
+	if challenges != 0 || countEvidenceCalls(chain) != 0 {
+		t.Errorf("%d challenges and %d submissions from a validator that has left", challenges, countEvidenceCalls(chain))
+	}
+}
+
+// The exit can take effect while a challenge runs, and the Agent refuses it:
+// that failure must not reach the chain as the provider's score.
+func TestRunSubmitsNothingWhenTheValidatorLeavesDuringAChallenge(t *testing.T) {
+	_, agentPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate agent key: %v", err)
+	}
+	var chain atomic.Pointer[fakeChain]
+	fake := &fakeAgentServer{privateKey: agentPriv, tamperSignature: true}
+	fake.onSolveChallenge = func() {
+		for chain.Load() == nil {
+			time.Sleep(time.Millisecond)
+		}
+		chain.Load().leaveActiveSet()
+	}
+	started, cancel, done := startValidatorLoop(t, fake)
+	defer cancel()
+	chain.Store(started)
+
+	time.Sleep(500 * time.Millisecond)
+	cancel()
+	<-done
+
+	fake.mu.Lock()
+	challenges := len(fake.solveChallengeTypes)
+	fake.mu.Unlock()
+	if challenges == 0 {
+		t.Fatal("no challenge ran")
+	}
+	if got := countEvidenceCalls(started); got != 0 {
+		t.Errorf("%d submissions after leaving the active set, want 0", got)
 	}
 }
