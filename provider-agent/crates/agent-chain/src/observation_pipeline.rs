@@ -613,10 +613,22 @@ mod tests {
 
     /// Every sequence from 0 to `upto` is either a record or inside a declared gap,
     /// exactly once, and each batch links to the one before it.
+    /// The names in sequence order. A name carries a random segment (SG9), so names do not
+    /// sort in log order: order by the first sequence each batch decodes to.
+    fn in_sequence_order(f: &Fixture, store: &impl BatchStore, names: &[String]) -> Vec<String> {
+        let mut keyed: Vec<(u64, String)> = names
+            .iter()
+            .map(|name| (opened(f, store, name).header.first_sequence, name.clone()))
+            .collect();
+        keyed.sort();
+        keyed.into_iter().map(|(_, name)| name).collect()
+    }
+
     fn assert_no_silent_gap(f: &Fixture, store: &impl BatchStore, names: &[String], upto: u64) {
+        let names = in_sequence_order(f, store, names);
         let mut seen = vec![0u32; (upto + 1) as usize];
         let mut previous: Option<[u8; 32]> = None;
-        for name in names {
+        for name in &names {
             let sealed = decode_sealed(&store.get(name).unwrap().unwrap()).unwrap();
             let batch = open_batch(&f.secret, &GENESIS, &f.signer.public_key(), &sealed).unwrap();
             if let Some(link) = previous {
@@ -674,7 +686,7 @@ mod tests {
         let writer = running.finish();
         assert_eq!(writer.recorded().map(|(last, _)| last), Some(5));
 
-        let names = store.names();
+        let names = in_sequence_order(&f, &store, &store.names());
         assert_eq!(names.len(), 2);
         let second = opened(&f, &store, &names[1]);
         assert_eq!(second.header.first_sequence, 2);
@@ -919,10 +931,11 @@ mod tests {
     #[test]
     fn a_store_holding_other_bytes_at_the_next_name_stops_the_stream_as_diverged() {
         let f = fixture();
+        let segment = [0x77; 16];
         let inner = MemoryStore::new();
         inner
             .put(
-                &crate::observation_chain::object_name(LEASE, Stream::Stdout, 0),
+                &crate::observation_chain::object_name(LEASE, Stream::Stdout, &segment, 0),
                 b"other chain",
             )
             .unwrap();
@@ -930,15 +943,9 @@ mod tests {
             inner,
             failures: AtomicU32::new(0),
         });
-        let running = spawn(
-            writer(&f, Arc::clone(&store)),
-            marker(&f),
-            LEASE,
-            Stream::Stdout,
-            config(2),
-            &slots(),
-        )
-        .unwrap();
+        let mut w = writer(&f, Arc::clone(&store));
+        w.fix_segment_for_test(segment);
+        let running = spawn(w, marker(&f), LEASE, Stream::Stdout, config(2), &slots()).unwrap();
         running.sender.offer(record(0));
         running.sender.offer(record(1));
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -954,6 +961,7 @@ mod tests {
                 .get(&crate::observation_chain::object_name(
                     LEASE,
                     Stream::Stdout,
+                    &[0x77; 16],
                     0
                 ))
                 .unwrap()
@@ -1164,7 +1172,7 @@ mod tests {
         }
         running.finish();
 
-        let names = store.names();
+        let names = in_sequence_order(&f, &store, &store.names());
         assert_eq!(names.len(), 2);
         let second = opened(&f, &store, &names[1]);
         assert_eq!(second.header.first_sequence, 2);

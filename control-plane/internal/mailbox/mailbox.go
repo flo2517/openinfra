@@ -136,6 +136,9 @@ const LeaseEncodedLen = 105
 const (
 	leaseConsumerStart = 32
 	leaseConsumerEnd   = 64
+	// leaseEndStart..leaseEndEnd is the end block (u32 LE), after start.
+	leaseEndStart = 100
+	leaseEndEnd   = 104
 )
 
 // SignatureHeader is the PUT header carrying the consumer's signature
@@ -273,6 +276,9 @@ type LeaseFacts struct {
 	Consumer [32]byte
 	// Provider is bytes 0..32: its present key signs the lease's peer records.
 	Provider [32]byte
+	// End is the lease's end block (bytes 100..104, u32 LE). ADR-069
+	// Amendment 3 accepts a lease record only while the lease is before it.
+	End uint32
 }
 
 // ChainValidator is the finalized-chain fact surface the mailbox validates
@@ -338,6 +344,7 @@ func leaseAt(ctx context.Context, rpc *blockchainbridge.RPCClient, head string, 
 	var facts LeaseFacts
 	copy(facts.Provider[:], value[:leaseConsumerStart])
 	copy(facts.Consumer[:], value[leaseConsumerStart:leaseConsumerEnd])
+	facts.End = binary.LittleEndian.Uint32(value[leaseEndStart:leaseEndEnd])
 	facts.State = value[LeaseEncodedLen-1]
 	return facts, true, nil
 }
@@ -422,6 +429,10 @@ type Server struct {
 	orders *SnapshotOrderStore
 	// endpoints is nil unless EnableEndpointRecords was called (ADR-013 §2).
 	endpoints *EndpointRecordStore
+	// leaseRecords and leaseMesh are nil unless EnableLeaseEndpointRecords was
+	// called (ADR-069 Amendment 3).
+	leaseRecords *LeaseEndpointStore
+	leaseMesh    MeshValidator
 	// peers and mesh are nil unless EnablePeerRecords was called (ADR-065 §3).
 	peers *PeerRecordStore
 	// refused bounds the false signatures a source can make the node read for.
@@ -462,6 +473,9 @@ func (s *Server) Handler() http.Handler {
 	}
 	if s.endpoints != nil {
 		mux.HandleFunc(endpointRecordsPathBase, s.endpointRecordsHandler)
+	}
+	if s.leaseRecords != nil {
+		mux.HandleFunc(leaseEndpointRecordsPathBase, s.leaseEndpointRecordsHandler)
 	}
 	if s.peers != nil {
 		mux.HandleFunc(peerRecordsPathBase, s.peerRecords)
