@@ -126,6 +126,29 @@ enum Commands {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// ADR-084 amendment 1: writes the replica certificate for this queue node's
+    /// key, signed offline by the provider's identity. The provider key never leaves
+    /// the Agent; the node loads the file. Refuses to overwrite an existing file.
+    ReplicaCertificate {
+        /// The chain's genesis block hash: 32 bytes, hex, with or without 0x.
+        #[arg(long)]
+        genesis_hex: String,
+        /// The provider account the certificate names: 32 bytes, hex.
+        #[arg(long)]
+        account_hex: String,
+        /// The queue node's Ed25519 public key: 32 bytes, hex (its replica_key).
+        #[arg(long)]
+        node_key_hex: String,
+        /// Unix seconds the certificate starts at.
+        #[arg(long)]
+        issued_at: u64,
+        /// Unix seconds it ends at: at most 7 days after issued_at.
+        #[arg(long)]
+        not_after: u64,
+        /// Where to write the certificate file (mode 0600, never overwritten).
+        #[arg(long)]
+        out: PathBuf,
+    },
     Doctor,
     Status,
     /// ADR-044 Amendment 1 rule 3: place this provider's on-chain bond
@@ -2934,6 +2957,49 @@ async fn ensure_join_verifier(
 
 /// ADR-053 Amendment 4: signs the provider's key statement with the local
 /// composite identity, bound to the given genesis.
+fn parse_hex32(flag: &str, value: &str) -> Result<[u8; 32]> {
+    let bytes = hex::decode(value.trim_start_matches("0x"))
+        .map_err(|error| anyhow::anyhow!("{flag} is not hex: {error}"))?;
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("{flag} must be 32 bytes"))
+}
+
+/// ADR-084 amendment 1: the replica certificate, written offline. The identity signs
+/// it with its present key; the account is the one the certificate names.
+fn handle_replica_certificate(
+    genesis_hex: &str,
+    account_hex: &str,
+    node_key_hex: &str,
+    issued_at: u64,
+    not_after: u64,
+    out: &std::path::Path,
+) -> Result<()> {
+    let config = load_config()?;
+    let genesis = parse_hex32("--genesis-hex", genesis_hex)?;
+    let account = parse_hex32("--account-hex", account_hex)?;
+    let node_key = parse_hex32("--node-key-hex", node_key_hex)?;
+    let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
+    let cert = agent_core::queue_replica_cert::issue(
+        &identity, account, genesis, node_key, issued_at, not_after,
+    )?;
+    let file = agent_core::queue_replica_cert::CertificateFile::from(&cert);
+    let mut body = serde_json::to_vec_pretty(&file)?;
+    body.push(b'\n');
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut handle = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(out)
+        .map_err(|error| anyhow::anyhow!("write {}: {error}", out.display()))?;
+    handle.write_all(&body)?;
+    handle.sync_all()?;
+    println!("wrote the replica certificate to {}", out.display());
+    Ok(())
+}
+
 fn handle_provider_key_statement(genesis_hex: &str, out: Option<&std::path::Path>) -> Result<()> {
     let config = load_config()?;
     let genesis_bytes = hex::decode(genesis_hex.trim_start_matches("0x"))
@@ -4023,6 +4089,21 @@ async fn main() -> Result<()> {
         Commands::ProviderKeyStatement { genesis_hex, out } => {
             handle_provider_key_statement(&genesis_hex, out.as_deref())?
         }
+        Commands::ReplicaCertificate {
+            genesis_hex,
+            account_hex,
+            node_key_hex,
+            issued_at,
+            not_after,
+            out,
+        } => handle_replica_certificate(
+            &genesis_hex,
+            &account_hex,
+            &node_key_hex,
+            issued_at,
+            not_after,
+            &out,
+        )?,
         Commands::Start => handle_start(cli.dev).await?,
         Commands::Join => handle_join(cli.dev).await?,
         Commands::Heartbeat => handle_heartbeat(cli.dev).await?,
