@@ -1143,8 +1143,8 @@ parameter_types! {
     /// PerConsumer starts at 16"). A lease leaves the bound at
     /// confirmation, abandonment, or terminalization.
     pub const MaxPendingPerConsumer: u32 = 16;
-    /// ADR-038 Amendment 1 placeholder: replicas per group. The owner's
-    /// value (ADR-056 open question 5) is pending; 8 is proposed.
+    /// Replicas per group (ADR-038 Amendment 1). Raising it takes a runtime
+    /// upgrade with `schedule_replica_group` measured again.
     pub const MaxReplicasPerGroup: u32 = 8;
     /// ADR-046 §2: the heartbeat refund window -- at most one refunded
     /// `submit_heartbeat` per 5 blocks. The ADR names the duty and leaves

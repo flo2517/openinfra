@@ -816,7 +816,7 @@ pub fn schedule_replica_group(
 - **All or nothing:** if fewer than N distinct eligible providers exist, the dispatch fails with `Error::InsufficientDistinctProviders` and writes nothing. No smaller group is ever created silently (ADR-056 Decisions Q2).
 - **Atomicity:** the N `create_lease` calls and the `ScheduledWorkloads` entries commit in one dispatch (§2 atomicity rule).
 - **Idempotency:** `group_commitment` keys a `ScheduledGroups: StorageMap<[u8; 32], BoundedVec<LeaseId, MaxReplicasPerGroup>>`. A repeated call with the same commitment returns the existing leases (`Ok`), as §2 does for one workload. A repeated call with a different replica set for the same commitment is refused.
-- **Bounds:** `MaxReplicasPerGroup` is a runtime constant. Its value is ADR-056 open question 5 (product choice). Until it is decided, this amendment proposes **8** as a placeholder, to be confirmed by the owner. The scan is bounded by the existing bounded-selection rule (§3) times N.
+- **Bounds:** `MaxReplicasPerGroup` is a runtime constant. Its value is **8** (ADR-056 open question 5; see the open questions below). The scan is bounded by the existing bounded-selection rule (§3) times N.
 - **Weights:** measured benchmark required (`scheduling-benchmarks`), not derived.
 - **Zones:** not in this amendment. ADR-056 open question 2 (distinct zones as well as providers) stays open.
 
@@ -838,7 +838,8 @@ pub fn schedule_replica_group(
 
 ### Open questions for the accepting reviewer
 
-1. Confirm `MaxReplicasPerGroup` (placeholder 8).
+1. ~~Confirm `MaxReplicasPerGroup` (placeholder 8).~~ Kept at 8, decided by the coordinator on 2026-12-23.
+   A later runtime step can raise it, with its weight measured again.
 2. Confirm the group entry point is a new extrinsic, not a loop of `schedule_workload` calls by the tenant (the recommendation here).
 
 ## Amendment 2 (Accepted 2026-12-21, option A): tenant-signed (v2) replica groups with per-replica delivery
