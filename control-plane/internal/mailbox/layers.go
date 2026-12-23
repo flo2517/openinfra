@@ -27,12 +27,14 @@ import (
 //   - One part per lease; at most maxLeases leases, as for the spec store.
 
 // The layers store has its own bounds (LY6): it does not share the spec store's, whose
-// entries leave at confirmation, while a part lasts for the whole lease.
+// entries leave at confirmation, while a part lasts for the whole lease. Both are options
+// of the mailbox (LY6b): these are the defaults.
 const (
-	// maxLayersLeases bounds the leases that hold a part (about 32 MiB at the PUT bound).
-	maxLayersLeases = 256
-	// maxLayersPerConsumer bounds the parts one consumer account holds at once.
-	maxLayersPerConsumer = 16
+	// defaultLayersLeases bounds the leases that hold a part. It matches the spec store's
+	// default (--max-leases), since a part lasts for the whole lease.
+	defaultLayersLeases = 1024
+	// defaultLayersPerConsumer bounds the parts one consumer account holds at once.
+	defaultLayersPerConsumer = 16
 	// maxLayersLifetime is the longest a part may run from now (LY8). It matches the read
 	// grant's own maximum, tenantobjects.MaxGrantLifetime (30 days): a part names the grant.
 	maxLayersLifetime = 30 * 24 * 3600
@@ -71,18 +73,28 @@ type heldLayers struct {
 // LayersStore holds at most one layer part per lease, bounded by maxLeases leases and by
 // maxLayersPerConsumer per consumer account.
 type LayersStore struct {
-	mu        sync.Mutex
-	parts     map[uint64]heldLayers
-	perOwner  map[[32]byte]int
-	maxLeases int
+	mu          sync.Mutex
+	parts       map[uint64]heldLayers
+	perOwner    map[[32]byte]int
+	maxLeases   int
+	maxPerOwner int
 }
 
-// NewLayersStore builds a layers store bounded to maxLeases held leases.
-func NewLayersStore(maxLeases int) *LayersStore {
+// NewLayersStore builds a layers store bounded to maxLeases held leases and maxPerOwner
+// parts per consumer account.
+func NewLayersStore(maxLeases, maxPerOwner int) *LayersStore {
 	if maxLeases < 1 {
 		maxLeases = 1
 	}
-	return &LayersStore{parts: map[uint64]heldLayers{}, perOwner: map[[32]byte]int{}, maxLeases: maxLeases}
+	if maxPerOwner < 1 {
+		maxPerOwner = 1
+	}
+	return &LayersStore{
+		parts:       map[uint64]heldLayers{},
+		perOwner:    map[[32]byte]int{},
+		maxLeases:   maxLeases,
+		maxPerOwner: maxPerOwner,
+	}
 }
 
 // Put stores frame for leaseID. A held part is replaced only by a strictly later
@@ -99,7 +111,7 @@ func (s *LayersStore) Put(leaseID uint64, frame []byte, notAfter uint64, consume
 		if len(s.parts) >= s.maxLeases {
 			return ErrStoreFull
 		}
-		if s.perOwner[consumer] >= maxLayersPerConsumer {
+		if s.perOwner[consumer] >= s.maxPerOwner {
 			return ErrLayersConsumerLimit
 		}
 		s.perOwner[consumer]++
@@ -166,6 +178,9 @@ func (s *LayersStore) LeaseIDs() []uint64 {
 	}
 	return ids
 }
+
+// Bound returns the held-lease bound of the store.
+func (s *LayersStore) Bound() int { return s.maxLeases }
 
 // Len returns how many leases hold a part.
 func (s *LayersStore) Len() int {
@@ -259,8 +274,8 @@ func (s *Server) putLayers(w http.ResponseWriter, r *http.Request, leaseID uint6
 		writeError(w, status, err.Error())
 		return
 	}
-	if held := s.layers.Len(); held >= maxLayersLeases*3/4 {
-		s.log.Warn("layer parts near their store bound", "held", held, "bound", maxLayersLeases)
+	if held, bound := s.layers.Len(), s.layers.Bound(); held >= bound*3/4 {
+		s.log.Warn("layer parts near their store bound", "held", held, "bound", bound)
 	}
 	s.log.Info("PutLayers accepted", "lease_id", leaseID, "bytes", len(body), "not_after", notAfter, "held", s.layers.Len())
 	w.WriteHeader(http.StatusOK)
@@ -325,4 +340,14 @@ func (s *Server) sweepLayers(ctx context.Context) int {
 		}
 	}
 	return deleted
+}
+
+// ConfigureLayers sets the layers store's bounds (LY6b): the held-lease bound and the
+// parts per consumer. It replaces the store, so it is called before the server serves.
+func (s *Server) ConfigureLayers(maxLeases, maxPerOwner int) error {
+	if maxLeases < 1 || maxPerOwner < 1 {
+		return errors.New("mailbox: the layer part bounds must be at least 1")
+	}
+	s.layers = NewLayersStore(maxLeases, maxPerOwner)
+	return nil
 }
