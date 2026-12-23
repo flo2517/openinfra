@@ -43,6 +43,18 @@ An S3 client can use the same storage through a gateway on your machine: see [S3
 - A `get` that is killed outright leaves a partial plaintext file `.download-*` beside `--out`.
 - The S3 gateway writes what it is about to send to a private temporary directory beside the bucket indexes and deletes it after the answer. Deleted is not overwritten: the plaintext may stay on the disk until the space is reused, so keep that disk encrypted.
 
+## Named objects
+
+An Agent that stores a lease's logs under a write grant ([ADR-068 Amendment 2](../docs/adr/068-storage-nodes-and-encrypted-objects.md), proposed) names them `observation/<lease>/...`. They are not in your index; ask the nodes, with your storage key alone:
+
+```bash
+tenantctl object names   --key storage.key --chain $chain --nodes $nodes --prefix observation/42/
+tenantctl object rm-name --key storage.key --chain $chain --nodes $nodes --name <name> [--name <name>]...
+```
+
+- A node serves ten pages of 1,000 names a minute. A listing cannot prove that nothing was left out.
+- `rm-name` deletes the bytes on each node given. The node keeps the name, marked `deleted`, so that "written then removed" does not look like "never written".
+
 ## Let one reader read some objects (read grant)
 
 Another key can read named objects, read only, until a date ([ADR-068 Amendment 1](../docs/adr/068-storage-nodes-and-encrypted-objects.md)): for example the Agent that runs one of your private images. Once per storage key:
