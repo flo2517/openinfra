@@ -514,6 +514,7 @@ async fn handle_rotate_key() -> Result<()> {
         hex::encode(identity.account().await?),
         identity.get_public_key().await?
     );
+    println!("Start the Agent again: it signs and publishes its records under this key from its next start.");
     // Whoever had the old key may have had this one too.
     agent_chain::encryption::replace_key_pair(&config.chain.encryption_key_path).map_err(
         |error| anyhow::anyhow!("the signing key rotated, but not the encryption key: {error}"),
