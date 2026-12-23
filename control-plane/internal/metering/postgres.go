@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -50,15 +51,16 @@ func (r *PostgresRepository) Workload(ctx context.Context, workloadID string) (W
 	var providerID *string
 	var leaseID *int64
 	var consumerID *string
-	err := r.pool.QueryRow(ctx, `SELECT provider_id, lease_id, owner_id::text FROM workloads WHERE workload_id = $1`, workloadID).
-		Scan(&providerID, &leaseID, &consumerID)
+	var createdAt time.Time
+	err := r.pool.QueryRow(ctx, `SELECT provider_id, lease_id, owner_id::text, created_at FROM workloads WHERE workload_id = $1`, workloadID).
+		Scan(&providerID, &leaseID, &consumerID, &createdAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return WorkloadRef{}, ErrWorkloadNotFound
 	}
 	if err != nil {
 		return WorkloadRef{}, err
 	}
-	ref := WorkloadRef{ConsumerID: consumerID}
+	ref := WorkloadRef{ConsumerID: consumerID, CreatedAt: createdAt}
 	if providerID != nil {
 		ref.ProviderID = *providerID
 	}
@@ -144,7 +146,25 @@ func (r *PostgresRepository) AcceptEvidence(ctx context.Context, request AcceptR
 	if !ok {
 		return Result{Outcome: OutcomeTotalsDecreased}, nil
 	}
-	charge, err := request.Price(added)
+	// The baseline the counters being charged start from: the time the Control
+	// Plane received the previous accepted statement of this lease and workload,
+	// read under the same cursor lock. MU7: the provider's signed period end never
+	// sets it, since a date signed in advance would move the baseline.
+	var previousAcceptedAt *time.Time
+	if err := tx.QueryRow(ctx, `
+		SELECT MAX(received_at) FROM metering_evidence
+		WHERE provider_id = $1 AND lease_id = $2 AND workload_id = $3`,
+		request.ProviderID, request.LeaseID, request.WorkloadID,
+	).Scan(&previousAcceptedAt); err != nil {
+		return Result{}, err
+	}
+	// MU4: a statement that moved no total is not stored, unless it is the
+	// first one or a final one. Returning early rolls back, so the sequence
+	// cursor does not move and the statement is not a rejection.
+	if previousAcceptedAt != nil && added.IsZero() && !request.FinalStatement {
+		return Result{Outcome: OutcomeUnchanged}, nil
+	}
+	charge, err := request.Price(added, Baseline{PreviousAcceptedAt: previousAcceptedAt, WorkloadCreatedAt: request.WorkloadCreatedAt})
 	if err != nil || !chargeFitsBigint(charge) {
 		return Result{Outcome: OutcomeChargeOverflow}, nil
 	}
@@ -180,22 +200,26 @@ func (r *PostgresRepository) AcceptEvidence(ctx context.Context, request AcceptR
 		return Result{}, err
 	}
 
-	var consumerID any
-	if request.ConsumerID != nil {
-		consumerID = *request.ConsumerID
-	}
-	invoiceLineID := uuid.NewString()
-	_, err = tx.Exec(ctx, `
-		INSERT INTO invoice_lines (
-			invoice_line_id, evidence_id, provider_id, consumer_id, workload_id, lease_id, price_version,
-			cpu_amount, ram_amount, storage_amount, network_amount, total_amount, evidence_hash
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
-		invoiceLineID, evidenceID, request.ProviderID, consumerID, request.WorkloadID, request.LeaseID, int32(request.PriceVersion),
-		int64(charge.CPUAmount), int64(charge.RAMAmount), int64(charge.StorageAmount),
-		int64(charge.NetworkAmount), int64(charge.TotalAmount), request.EvidenceHash[:],
-	)
-	if err != nil {
-		return Result{}, err
+	// MU4: a zero charge writes no invoice line. The evidence row is kept.
+	var invoiceLineID string
+	if charge.TotalAmount > 0 {
+		var consumerID any
+		if request.ConsumerID != nil {
+			consumerID = *request.ConsumerID
+		}
+		invoiceLineID = uuid.NewString()
+		_, err = tx.Exec(ctx, `
+			INSERT INTO invoice_lines (
+				invoice_line_id, evidence_id, provider_id, consumer_id, workload_id, lease_id, price_version,
+				cpu_amount, ram_amount, storage_amount, network_amount, total_amount, evidence_hash
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+			invoiceLineID, evidenceID, request.ProviderID, consumerID, request.WorkloadID, request.LeaseID, int32(request.PriceVersion),
+			int64(charge.CPUAmount), int64(charge.RAMAmount), int64(charge.StorageAmount),
+			int64(charge.NetworkAmount), int64(charge.TotalAmount), request.EvidenceHash[:],
+		)
+		if err != nil {
+			return Result{}, err
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -237,6 +261,10 @@ func (r *PostgresRepository) classifyStaleSequence(ctx context.Context, tx pgx.T
 		WHERE evidence_id = $1 AND supersedes_invoice_line_id IS NULL`,
 		existingID,
 	).Scan(&invoiceLineID, &totalAmount)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// MU4: a zero-charge statement has evidence but no invoice line.
+		return Result{Outcome: OutcomeDuplicate, EvidenceID: existingID}, nil
+	}
 	if err != nil {
 		return Result{}, err
 	}
@@ -365,4 +393,63 @@ func nilIfEmpty(b []byte) []byte {
 		return nil
 	}
 	return b
+}
+
+// ListRunningWorkloads returns up to limit RUNNING workloads that hold a
+// provider and whose workload_id sorts after afterWorkloadID. The text form of
+// the id keeps the collector's cursor in step with this order.
+func (r *PostgresRepository) ListRunningWorkloads(ctx context.Context, afterWorkloadID string, limit int) ([]RunningWorkload, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT workload_id::text, provider_id
+		FROM workloads
+		WHERE state = 'RUNNING' AND provider_id IS NOT NULL AND workload_id::text > $1
+		ORDER BY workload_id::text
+		LIMIT $2`, afterWorkloadID, limit)
+	if err != nil {
+		return nil, err
+	}
+	return scanRunningWorkloads(rows)
+}
+
+// ListFinalStatementWorkloads returns up to limit workloads that left RUNNING
+// within graceSeconds and have no accepted final statement yet, whose
+// workload_id sorts after afterWorkloadID. It pages by a cursor like
+// ListRunningWorkloads (MU8): a provider that never answers cannot keep the
+// same first rows in every sweep and starve the rest of the window.
+func (r *PostgresRepository) ListFinalStatementWorkloads(ctx context.Context, afterWorkloadID string, limit int) ([]RunningWorkload, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT w.workload_id::text, w.provider_id
+		FROM workloads w
+		WHERE w.provider_id IS NOT NULL
+		  AND w.state IN ('STOPPED', 'FAILED')
+		  AND w.updated_at > now() - make_interval(secs => $3)
+		  AND w.workload_id::text > $1
+		  AND NOT EXISTS (
+		        SELECT 1 FROM metering_evidence e
+		        WHERE e.workload_id = w.workload_id AND e.final_statement)
+		ORDER BY w.workload_id::text
+		LIMIT $2`, afterWorkloadID, limit, FinalStatementGraceSeconds)
+	if err != nil {
+		return nil, err
+	}
+	return scanRunningWorkloads(rows)
+}
+
+func scanRunningWorkloads(rows pgx.Rows) ([]RunningWorkload, error) {
+	defer rows.Close()
+	var workloads []RunningWorkload
+	for rows.Next() {
+		var workload RunningWorkload
+		if err := rows.Scan(&workload.WorkloadID, &workload.ProviderID); err != nil {
+			return nil, err
+		}
+		workloads = append(workloads, workload)
+	}
+	return workloads, rows.Err()
 }

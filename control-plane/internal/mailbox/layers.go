@@ -27,12 +27,14 @@ import (
 //   - One part per lease; at most maxLeases leases, as for the spec store.
 
 // The layers store has its own bounds (LY6): it does not share the spec store's, whose
-// entries leave at confirmation, while a part lasts for the whole lease.
+// entries leave at confirmation, while a part lasts for the whole lease. Both are options
+// of the mailbox (LY6b): these are the defaults.
 const (
-	// maxLayersLeases bounds the leases that hold a part (about 32 MiB at the PUT bound).
-	maxLayersLeases = 256
-	// maxLayersPerConsumer bounds the parts one consumer account holds at once.
-	maxLayersPerConsumer = 16
+	// defaultLayersLeases bounds the leases that hold a part. It matches the spec store's
+	// default (--max-leases), since a part lasts for the whole lease.
+	defaultLayersLeases = 1024
+	// defaultLayersPerConsumer bounds the parts one consumer account holds at once.
+	defaultLayersPerConsumer = 16
 	// maxLayersLifetime is the longest a part may run from now (LY8). It matches the read
 	// grant's own maximum, tenantobjects.MaxGrantLifetime (30 days): a part names the grant.
 	maxLayersLifetime = 30 * 24 * 3600
@@ -45,6 +47,10 @@ const MaxLayersPartBytes = 128 << 10
 
 // LayersPathSuffix is the path suffix that names the layers route under /envelopes/{id}.
 const LayersPathSuffix = "/image-layers"
+
+// LogGrantPathSuffix is the path suffix of the log-grant route under /envelopes/{id}: the
+// tenant's write grant for the lease's logs (ADR-068 Amendment 2).
+const LogGrantPathSuffix = "/log-grant"
 
 // Layers errors, each a named refusal.
 var (
@@ -71,18 +77,37 @@ type heldLayers struct {
 // LayersStore holds at most one layer part per lease, bounded by maxLeases leases and by
 // maxLayersPerConsumer per consumer account.
 type LayersStore struct {
-	mu        sync.Mutex
-	parts     map[uint64]heldLayers
-	perOwner  map[[32]byte]int
-	maxLeases int
+	// kind names the content the store holds; its signatures are checked with its domains.
+	kind        envelopesig.Kind
+	mu          sync.Mutex
+	parts       map[uint64]heldLayers
+	perOwner    map[[32]byte]int
+	maxLeases   int
+	maxPerOwner int
 }
 
-// NewLayersStore builds a layers store bounded to maxLeases held leases.
-func NewLayersStore(maxLeases int) *LayersStore {
+// NewLayersStore builds a layers store bounded to maxLeases held leases and maxPerOwner
+// parts per consumer account.
+func NewLayersStore(maxLeases, maxPerOwner int) *LayersStore {
+	return NewLayersStoreFor(envelopesig.ImageLayers, maxLeases, maxPerOwner)
+}
+
+// NewLayersStoreFor builds a store for one kind of part. Each kind has its own store and
+// bounds, so one kind's parts never count against another's.
+func NewLayersStoreFor(kind envelopesig.Kind, maxLeases, maxPerOwner int) *LayersStore {
 	if maxLeases < 1 {
 		maxLeases = 1
 	}
-	return &LayersStore{parts: map[uint64]heldLayers{}, perOwner: map[[32]byte]int{}, maxLeases: maxLeases}
+	if maxPerOwner < 1 {
+		maxPerOwner = 1
+	}
+	return &LayersStore{
+		kind:        kind,
+		parts:       map[uint64]heldLayers{},
+		perOwner:    map[[32]byte]int{},
+		maxLeases:   maxLeases,
+		maxPerOwner: maxPerOwner,
+	}
 }
 
 // Put stores frame for leaseID. A held part is replaced only by a strictly later
@@ -99,7 +124,7 @@ func (s *LayersStore) Put(leaseID uint64, frame []byte, notAfter uint64, consume
 		if len(s.parts) >= s.maxLeases {
 			return ErrStoreFull
 		}
-		if s.perOwner[consumer] >= maxLayersPerConsumer {
+		if s.perOwner[consumer] >= s.maxPerOwner {
 			return ErrLayersConsumerLimit
 		}
 		s.perOwner[consumer]++
@@ -167,6 +192,9 @@ func (s *LayersStore) LeaseIDs() []uint64 {
 	return ids
 }
 
+// Bound returns the held-lease bound of the store.
+func (s *LayersStore) Bound() int { return s.maxLeases }
+
 // Len returns how many leases hold a part.
 func (s *LayersStore) Len() int {
 	s.mu.Lock()
@@ -176,7 +204,18 @@ func (s *LayersStore) Len() int {
 
 // layersRoute serves /envelopes/{lease_id}/image-layers.
 func (s *Server) layersRoute(w http.ResponseWriter, r *http.Request) {
-	trimmed := strings.TrimSuffix(r.URL.Path, LayersPathSuffix)
+	s.partRoute(w, r, LayersPathSuffix, s.layers)
+}
+
+// logGrantRoute serves the log-grant part of a lease: the same GET and PUT as image layers,
+// on its own store and with its own signature domains.
+func (s *Server) logGrantRoute(w http.ResponseWriter, r *http.Request) {
+	s.partRoute(w, r, LogGrantPathSuffix, s.logGrants)
+}
+
+// partRoute is the GET and PUT of one kind of sealed part under /envelopes/{id}{suffix}.
+func (s *Server) partRoute(w http.ResponseWriter, r *http.Request, suffix string, store *LayersStore) {
+	trimmed := strings.TrimSuffix(r.URL.Path, suffix)
 	leaseID, err := leaseIDFromPath(trimmed)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -184,17 +223,17 @@ func (s *Server) layersRoute(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodPut:
-		s.putLayers(w, r, leaseID)
+		s.putLayers(w, r, store, leaseID)
 	case http.MethodGet:
-		s.getLayers(w, r, leaseID)
+		s.getLayers(w, r, store, leaseID)
 	default:
 		w.Header().Set("Allow", "GET, PUT")
-		writeError(w, http.StatusMethodNotAllowed, "mailbox supports GET and PUT on image layers only")
+		writeError(w, http.StatusMethodNotAllowed, "mailbox supports GET and PUT on this part only")
 	}
 }
 
 // putLayers implements the layers PUT's acceptance rules (see the file's doc).
-func (s *Server) putLayers(w http.ResponseWriter, r *http.Request, leaseID uint64) {
+func (s *Server) putLayers(w http.ResponseWriter, r *http.Request, store *LayersStore, leaseID uint64) {
 	signature, err := parseSignatureHeader(r.Header.Get(SignatureHeader))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -229,12 +268,12 @@ func (s *Server) putLayers(w http.ResponseWriter, r *http.Request, leaseID uint6
 		writeError(w, http.StatusServiceUnavailable, ErrChainUnavailable.Error())
 		return
 	}
-	if !envelopesig.VerifyLayersPut(genesis, leaseID, body, facts.Consumer, signature) {
+	if !store.kind.VerifyPut(genesis, leaseID, body, facts.Consumer, signature) {
 		s.log.Warn("PutLayers refused: the PUT signature does not verify against the lease's consumer", "lease_id", leaseID)
 		writeError(w, http.StatusForbidden, ErrSignatureInvalid.Error())
 		return
 	}
-	notAfter, _, ok := envelopesig.VerifyLayersFrame(genesis, leaseID, body, facts.Consumer)
+	notAfter, _, ok := store.kind.VerifyFrame(genesis, leaseID, body, facts.Consumer)
 	if !ok {
 		writeError(w, http.StatusForbidden, ErrLayersSignature.Error())
 		return
@@ -248,7 +287,7 @@ func (s *Server) putLayers(w http.ResponseWriter, r *http.Request, leaseID uint6
 		writeError(w, http.StatusBadRequest, ErrLayersLifetime.Error())
 		return
 	}
-	if err := s.layers.Put(leaseID, body, notAfter, facts.Consumer); err != nil {
+	if err := store.Put(leaseID, body, notAfter, facts.Consumer); err != nil {
 		status := http.StatusConflict
 		switch {
 		case errors.Is(err, ErrStoreFull):
@@ -259,26 +298,26 @@ func (s *Server) putLayers(w http.ResponseWriter, r *http.Request, leaseID uint6
 		writeError(w, status, err.Error())
 		return
 	}
-	if held := s.layers.Len(); held >= maxLayersLeases*3/4 {
-		s.log.Warn("layer parts near their store bound", "held", held, "bound", maxLayersLeases)
+	if held, bound := store.Len(), store.Bound(); held >= bound*3/4 {
+		s.log.Warn("layer parts near their store bound", "held", held, "bound", bound)
 	}
-	s.log.Info("PutLayers accepted", "lease_id", leaseID, "bytes", len(body), "not_after", notAfter, "held", s.layers.Len())
+	s.log.Info("PutLayers accepted", "lease_id", leaseID, "bytes", len(body), "not_after", notAfter, "held", store.Len())
 	w.WriteHeader(http.StatusOK)
 }
 
 // getLayers serves the held part, or refuses it when it has expired or the lease has ended.
-func (s *Server) getLayers(w http.ResponseWriter, r *http.Request, leaseID uint64) {
-	frame, notAfter, held := s.layers.Get(leaseID)
+func (s *Server) getLayers(w http.ResponseWriter, r *http.Request, store *LayersStore, leaseID uint64) {
+	frame, notAfter, held := store.Get(leaseID)
 	if !held {
 		writeError(w, http.StatusNotFound, "mailbox holds no layer part for this lease")
 		return
 	}
 	if notAfter <= uint64(time.Now().Unix()) {
-		s.layers.DeleteIfUnchanged(leaseID, notAfter)
+		store.DeleteIfUnchanged(leaseID, notAfter)
 		writeError(w, http.StatusNotFound, "the layer part has expired")
 		return
 	}
-	deleted, err := s.deleteLayersIfDone(r.Context(), leaseID)
+	deleted, err := s.deleteLayersIfDone(r.Context(), store, leaseID)
 	if err != nil {
 		s.log.Warn("GetLayers deletion check failed (chain unavailable); serving the part anyway", "lease_id", leaseID, "err", err)
 	} else if deleted {
@@ -293,20 +332,20 @@ func (s *Server) getLayers(w http.ResponseWriter, r *http.Request, leaseID uint6
 
 // deleteLayersIfDone deletes the held part when the lease has ended (Completed, Expired, or gone)
 // or its not_after has passed. Confirmation does not end it: the part lives until the lease ends.
-func (s *Server) deleteLayersIfDone(ctx context.Context, leaseID uint64) (bool, error) {
-	_, notAfter, held := s.layers.Get(leaseID)
+func (s *Server) deleteLayersIfDone(ctx context.Context, store *LayersStore, leaseID uint64) (bool, error) {
+	_, notAfter, held := store.Get(leaseID)
 	if !held {
 		return false, nil
 	}
 	if notAfter <= uint64(time.Now().Unix()) {
-		return s.layers.DeleteIfUnchanged(leaseID, notAfter), nil
+		return store.DeleteIfUnchanged(leaseID, notAfter), nil
 	}
 	facts, exists, err := s.validator.Lease(ctx, leaseID)
 	if err != nil {
 		return false, err
 	}
 	if !exists || facts.State == LeaseStateCompleted || facts.State == LeaseStateExpired {
-		return s.layers.DeleteIfUnchanged(leaseID, notAfter), nil
+		return store.DeleteIfUnchanged(leaseID, notAfter), nil
 	}
 	return false, nil
 }
@@ -314,15 +353,37 @@ func (s *Server) deleteLayersIfDone(ctx context.Context, leaseID uint64) (bool, 
 // sweepLayers is the layers half of SweepOnce: it drops expired parts and parts of ended leases.
 func (s *Server) sweepLayers(ctx context.Context) int {
 	deleted := 0
-	for _, leaseID := range s.layers.LeaseIDs() {
-		didDelete, err := s.deleteLayersIfDone(ctx, leaseID)
-		if err != nil {
-			s.log.Warn("sweep: layer part check failed; retrying on the next sweep", "lease_id", leaseID, "err", err)
-			continue
-		}
-		if didDelete {
-			deleted++
+	for _, store := range []*LayersStore{s.layers, s.logGrants} {
+		for _, leaseID := range store.LeaseIDs() {
+			didDelete, err := s.deleteLayersIfDone(ctx, store, leaseID)
+			if err != nil {
+				s.log.Warn("sweep: layer part check failed; retrying on the next sweep", "lease_id", leaseID, "err", err)
+				continue
+			}
+			if didDelete {
+				deleted++
+			}
 		}
 	}
 	return deleted
+}
+
+// ConfigureLayers sets the layers store's bounds (LY6b): the held-lease bound and the
+// parts per consumer. It replaces the store, so it is called before the server serves.
+func (s *Server) ConfigureLayers(maxLeases, maxPerOwner int) error {
+	if maxLeases < 1 || maxPerOwner < 1 {
+		return errors.New("mailbox: the layer part bounds must be at least 1")
+	}
+	s.layers = NewLayersStore(maxLeases, maxPerOwner)
+	return nil
+}
+
+// ConfigureLogGrants sets the log-grant store's bounds. Its own store, so a log grant never
+// counts against the image layers' bounds, and the reverse.
+func (s *Server) ConfigureLogGrants(maxLeases, maxPerOwner int) error {
+	if maxLeases < 1 || maxPerOwner < 1 {
+		return errors.New("mailbox: the log grant part bounds must be at least 1")
+	}
+	s.logGrants = NewLayersStoreFor(envelopesig.LogGrant, maxLeases, maxPerOwner)
+	return nil
 }

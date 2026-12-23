@@ -486,6 +486,58 @@ impl SpecDelivery {
         }
     }
 
+    /// The image-layers part of `lease_id` (ADR-077 Amendment 1), from the first candidate mailbox
+    /// whose part opens with this Agent's key or a previous one. A candidate that answers nothing,
+    /// a part that does not open, or a part that does not parse is skipped, as the spec's loop
+    /// skips it. `None` means no candidate holds a part that opens yet.
+    pub async fn fetch_layers_part(
+        &self,
+        lease_id: u64,
+    ) -> Result<Option<crate::image_layers_part::LayersPart>, ChainError> {
+        let genesis = self.verifier.signing_genesis_hash().await?;
+        let candidates = self.channel.named_for(lease_id).await?;
+        let path = format!(
+            "/envelopes/{lease_id}/{}",
+            crate::image_layers_part::LAYERS_PATH_SUFFIX
+        );
+        for candidate in &candidates {
+            let base = &candidate.base;
+            let request = match self
+                .channel
+                .request(candidate, reqwest::Method::GET, &path)
+                .await
+            {
+                Ok(request) => request,
+                Err(reason) => {
+                    warn!(lease_id, locator = %base, %reason, "layer part locator refused; skipped");
+                    continue;
+                }
+            };
+            match self.fetch_envelope(base, &path, request).await? {
+                Fetch::Envelope(envelope) => {
+                    let opened = std::iter::once(&*self.private_key)
+                        .chain(self.previous_keys.iter())
+                        .find_map(|key| {
+                            crate::image_layers_part::open(key, &genesis, lease_id, &envelope).ok()
+                        });
+                    match opened {
+                        Some(part) => return Ok(Some(part)),
+                        None => warn!(
+                            lease_id,
+                            locator = %base,
+                            "layer part does not open for this lease; trying the next candidate"
+                        ),
+                    }
+                }
+                Fetch::None | Fetch::Gone => {}
+                Fetch::Unusable(reason) => {
+                    warn!(lease_id, locator = %base, %reason, "layer part unusable; skipped")
+                }
+            }
+        }
+        Ok(None)
+    }
+
     async fn fetch_verified_spec(&self, lease_id: u64) -> Result<Fetched, ChainError> {
         // -- 1. The finalized lease: exists, live, term not run. (The
         // provider check ran in the watcher's discovery; re-reading the
