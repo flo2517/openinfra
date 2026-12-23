@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -82,6 +84,11 @@ func TestGovernanceProposalsWithoutChainIsUnavailable(t *testing.T) {
 	server.governanceProposals(recorder, request)
 	if recorder.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503 (body: %s)", recorder.Code, recorder.Body.String())
+	}
+	recorder = httptest.NewRecorder()
+	server.governance(recorder, httptest.NewRequest(http.MethodGet, "/api/v1/governance", nil))
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("history: status = %d, want 503 (body: %s)", recorder.Code, recorder.Body.String())
 	}
 }
 
@@ -191,6 +198,11 @@ func TestTheGovernanceRouteIsPublicAndCached(t *testing.T) {
 		t.Fatalf("chain down: %d %s", code, body)
 	}
 	down = false
+	// The failure answers for a moment, so the node is not asked again at once.
+	if code, _ := get(); code != http.StatusServiceUnavailable || heads != 0 {
+		t.Fatalf("right after a failure: %d, %d reads", code, heads)
+	}
+	now = now.Add(governanceFailureTime)
 	for range 3 {
 		if code, body := get(); code != http.StatusOK || !strings.Contains(body, `"finalized_block":16`) {
 			t.Fatalf("status %d, body %s", code, body)
@@ -202,6 +214,54 @@ func TestTheGovernanceRouteIsPublicAndCached(t *testing.T) {
 	now = now.Add(governanceCacheTime)
 	if _, _ = get(); heads != 2 {
 		t.Fatalf("an expired answer was served again (%d reads)", heads)
+	}
+}
+
+// Clients that arrive during a read share it, and one of them leaving does not
+// cancel it for the others.
+func TestAClientThatLeavesDoesNotStopTheGovernanceRead(t *testing.T) {
+	var reads atomic.Int32
+	asked, answer := make(chan struct{}), make(chan struct{})
+	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if reads.Add(1) == 1 {
+			close(asked)
+		}
+		select {
+		case <-answer:
+		case <-r.Context().Done():
+			t.Error("the read was cancelled")
+		}
+		http.Error(w, "down", http.StatusBadGateway)
+	}))
+	defer node.Close()
+	chain, err := blockchainbridge.NewRPCClient(node.URL, node.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := New(nil, nil, chain, nil, nil, nil, nil)
+
+	first, leave := context.WithCancel(t.Context())
+	left := make(chan error)
+	go func() {
+		_, err := server.governanceView(first)
+		left <- err
+	}()
+	<-asked
+	leave()
+	if err := <-left; !errors.Is(err, context.Canceled) {
+		t.Fatalf("the client that left got %v", err)
+	}
+	stayed := make(chan error)
+	go func() {
+		_, err := server.governanceView(t.Context())
+		stayed <- err
+	}()
+	close(answer)
+	if err := <-stayed; err == nil || errors.Is(err, context.Canceled) {
+		t.Fatalf("the client that stayed got %v, want the node's refusal", err)
+	}
+	if n := reads.Load(); n != 1 {
+		t.Fatalf("the node was asked %d times, want 1", n)
 	}
 }
 

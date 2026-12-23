@@ -131,12 +131,22 @@ func governanceProposalView(entry blockchainbridge.GovernanceProposalEntry) Gove
 // several hundred storage lookups.
 const governanceCacheTime = 10 * time.Second
 
-// governanceCache holds the last history read from the chain. The lock is held
-// during a read, so clients that arrive meanwhile share it.
+// governanceFailureTime is how long a failed read answers every client, so a
+// node in trouble is not asked again by each of them.
+const governanceFailureTime = 2 * time.Second
+
+// governanceReadTime bounds one read, and how long a client waits for it.
+const governanceReadTime = 8 * time.Second
+
+// governanceCache holds the last read of the history, failed or not. At most
+// one read runs at a time and every client that arrives meanwhile waits for it.
 type governanceCache struct {
-	mu     sync.Mutex
-	at     time.Time
-	result *GovernanceView
+	mu    sync.Mutex
+	until time.Time
+	view  *GovernanceView
+	err   error
+	// reading is closed when the running read ends, and nil when none runs.
+	reading chan struct{}
 }
 
 // GovernanceVote is one validator's vote on a live proposal.
@@ -193,7 +203,7 @@ type GovernanceView struct {
 // (ADR-049 Amendment 7). Public and rate-limited like providerOnChain: it is
 // finalized chain state anyone can read.
 func (s *Server) governance(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), governanceReadTime)
 	defer cancel()
 	if !s.allowRate(ctx, w, r, "governance") {
 		return
@@ -207,19 +217,53 @@ func (s *Server) governance(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, view)
 }
 
+// governanceView answers from the last read while it is recent, and otherwise
+// waits for the running read or starts one.
 func (s *Server) governanceView(ctx context.Context) (*GovernanceView, error) {
-	s.governed.mu.Lock()
-	defer s.governed.mu.Unlock()
-	if s.governed.result != nil && s.now().Sub(s.governed.at) < governanceCacheTime {
-		return s.governed.result, nil
+	if s.chain == nil {
+		return nil, errors.New("dashboard: no chain is configured")
 	}
+	c := &s.governed
+	c.mu.Lock()
+	if c.reading == nil {
+		if s.now().Before(c.until) {
+			defer c.mu.Unlock()
+			return c.view, c.err
+		}
+		c.reading = make(chan struct{})
+		go s.readGovernance(context.WithoutCancel(ctx))
+	}
+	reading := c.reading
+	c.mu.Unlock()
+
+	select {
+	case <-reading:
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.view, c.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// readGovernance reads the history once for every waiting client. Its caller
+// passes a context that no client's departure cancels.
+func (s *Server) readGovernance(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, governanceReadTime)
+	defer cancel()
 	history, err := s.chain.FinalizedGovernanceHistory(ctx)
+
+	c := &s.governed
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := s.now()
 	if err != nil {
-		return nil, err
+		c.view, c.err, c.until = nil, err, now.Add(governanceFailureTime)
+	} else {
+		c.view, c.err, c.until = newGovernanceView(history, now), nil, now.Add(governanceCacheTime)
 	}
-	s.governed.at = s.now()
-	s.governed.result = newGovernanceView(history, s.governed.at)
-	return s.governed.result, nil
+	close(c.reading)
+	c.reading = nil
 }
 
 func newGovernanceView(history blockchainbridge.GovernanceHistory, now time.Time) *GovernanceView {
