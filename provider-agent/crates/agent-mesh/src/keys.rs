@@ -13,6 +13,8 @@ use zeroize::Zeroizing;
 use crate::secret::Key;
 
 const SUFFIX: &str = ".wgkey";
+/// The key that will replace the current one once the chain shows it.
+const NEXT_SUFFIX: &str = ".next";
 const STAGING_SUFFIX: &str = ".tmp";
 
 /// Neither the group nor anyone else may have access to key material.
@@ -50,14 +52,41 @@ impl KeyStore {
     /// The lease's private key, created on first use. A damaged file is an
     /// error, never silently replaced: the public half may be on-chain.
     pub fn private_key(&self, lease_id: u64) -> io::Result<Key> {
-        match self.read(lease_id) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => self.create(lease_id),
+        self.read_or_create(&self.path(lease_id), lease_id)
+    }
+
+    /// The key that will take over from the current one, created on first use.
+    pub fn stage(&self, lease_id: u64) -> io::Result<Key> {
+        self.read_or_create(&self.next_path(lease_id), lease_id)
+    }
+
+    pub fn staged(&self, lease_id: u64) -> io::Result<Option<Key>> {
+        match self.read(&self.next_path(lease_id)) {
+            Ok(key) => Ok(Some(key)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Makes the staged key the current one.
+    pub fn promote(&self, lease_id: u64) -> io::Result<()> {
+        fs::rename(self.next_path(lease_id), self.path(lease_id))?;
+        self.sync_dir()
+    }
+
+    fn next_path(&self, lease_id: u64) -> PathBuf {
+        self.dir.join(format!("{lease_id}{NEXT_SUFFIX}"))
+    }
+
+    fn read_or_create(&self, path: &Path, lease_id: u64) -> io::Result<Key> {
+        match self.read(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => self.create(path, lease_id),
             other => other,
         }
     }
 
-    fn read(&self, lease_id: u64) -> io::Result<Key> {
-        let mut file = File::open(self.path(lease_id))?;
+    fn read(&self, path: &Path) -> io::Result<Key> {
+        let mut file = File::open(path)?;
         require_private(&file.metadata()?, "mesh key file")?;
         // One byte more than a key, so that a longer file shows as damaged.
         let mut bytes = Zeroizing::new([0u8; 33]);
@@ -80,7 +109,7 @@ impl KeyStore {
 
     /// Writes a new key without ever replacing one: of two first uses of a
     /// lease, both get the key that was stored.
-    fn create(&self, lease_id: u64) -> io::Result<Key> {
+    fn create(&self, path: &Path, lease_id: u64) -> io::Result<Key> {
         let mut key = Key([0; 32]);
         OsRng.fill_bytes(&mut key.0);
         // Written aside then linked, so a crash leaves no half key.
@@ -96,7 +125,7 @@ impl KeyStore {
                 .open(&staging)?;
             file.write_all(&key.0)?;
             file.sync_all()?;
-            fs::hard_link(&staging, self.path(lease_id))
+            fs::hard_link(&staging, path)
         })();
         let _ = fs::remove_file(&staging);
         match linked {
@@ -106,7 +135,7 @@ impl KeyStore {
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 self.sync_dir()?;
-                self.read(lease_id)
+                self.read(path)
             }
             Err(error) => Err(error),
         }
@@ -128,6 +157,7 @@ impl KeyStore {
             _ => Ok(()),
         };
         gone(self.path(lease_id))?;
+        gone(self.next_path(lease_id))?;
         let prefix = format!("{lease_id}.");
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
