@@ -13,7 +13,7 @@ import { visibleText } from './src/visible-text.js';
 import { pinFinalized } from './src/finalized-rpc.js';
 import { readNetwork } from './src/mesh.js';
 import { readBucket } from './src/bucket.js';
-import { readQueue } from './src/queue.js';
+import { readQueue, queueIdHashOf } from './src/queue.js';
 import { gpuLabel } from './src/gpu-label.js';
 import { createReadGuard } from './src/read-guard.js';
 import { meshRowCells } from './src/mesh-row.js';
@@ -447,7 +447,8 @@ function wireQueueView(connection, gate) {
         status.textContent = 'Runtime non vérifié : aucune file lue.';
         return;
       }
-      const record = await readQueue(rpc, owner, queue);
+      // The field is the raw queue id given to tenantctl; the page derives the hash the chain keys on.
+      const record = await readQueue(rpc, owner, queueIdHashOf(owner, queue));
       if (!guard.isLatest(mine)) return;
       if (!gate.allowed()) {
         status.textContent = 'Runtime non vérifié : aucune file lue.';

@@ -2,7 +2,7 @@
 // (polkadot.js registry from sdk/metadata/runtime-metadata.hex).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { decodeQueueRecord, queueKey, readQueue } from '../src/queue.js';
+import { decodeQueueRecord, queueIdHashOf, queueKey, readQueue } from '../src/queue.js';
 import { hexToBytes } from '../src/scale.js';
 import { toHex } from '../src/storage-keys.js';
 
@@ -40,4 +40,20 @@ test('real chain record: a queue record decodes as the chain shows it', () => {
   assert.equal(q.commitment, '5e4eb516fc749c283bc771d8ec320c53e6c5e27441921ca6b6ca48dbfeb14292');
   assert.equal(q.version, 1);
   assert.equal(q.retired, false);
+});
+
+// The hash the page derives from a raw queue id is the one tenantctl queue create prints
+// (queue_id_hash), for a queue created on the dev chain.
+test('a raw queue id gives the queue_id_hash tenantctl prints', () => {
+  const owner = hexToBytes('0x531e90f34b7a4f938ad7287aa0d5de4126a62459683a4621fae99587c5f4caff');
+  const rawId = hexToBytes('0x65c9b4cfd23f48af65d415e667a1dc85b199624dbaed11cc623da2b63fab5312');
+  const hash = Buffer.from(queueIdHashOf(owner, rawId)).toString('hex');
+  assert.equal(hash, '665750fbfe666947d2d23bacb41bf47cbd6160afff67859c1dcf18f2f23cddbd');
+});
+
+test('a raw queue id of the wrong size is refused before any read', () => {
+  const owner = new Uint8Array(32);
+  assert.throws(() => queueIdHashOf(owner, new Uint8Array(0)));
+  assert.throws(() => queueIdHashOf(owner, new Uint8Array(65)));
+  assert.throws(() => queueIdHashOf(new Uint8Array(31), new Uint8Array(32)));
 });
