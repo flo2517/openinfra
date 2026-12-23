@@ -17,57 +17,6 @@ type GovernanceVoteView struct {
 	Approve bool   `json:"approve"`
 }
 
-// GovernanceProposalView is one live proposal from pallet-governance. Status is
-// "voting" while votes are collected and "approved" once two thirds have
-// approved and the call waits for its timelock or its execution window.
-type GovernanceProposalView struct {
-	ID                uint32               `json:"id"`
-	Proposer          string               `json:"proposer"`
-	CreatedAtBlock    uint32               `json:"created_at_block"`
-	Status            string               `json:"status"`
-	ExecutableAtBlock uint32               `json:"executable_at_block,omitempty"`
-	ExpiresAtBlock    uint32               `json:"expires_at_block,omitempty"`
-	CallPalletIndex   uint8                `json:"call_pallet_index"`
-	CallIndex         uint8                `json:"call_index"`
-	CallHash          string               `json:"call_hash"`
-	Approvals         int                  `json:"approvals"`
-	Votes             []GovernanceVoteView `json:"votes"`
-}
-
-// governanceProposalView converts one chain record for the JSON response. The
-// call's first two bytes are the RuntimeCall's pallet and call index.
-func governanceProposalView(entry blockchainbridge.GovernanceProposalEntry) GovernanceProposalView {
-	p := entry.Proposal
-	view := GovernanceProposalView{
-		ID:             entry.ID,
-		Proposer:       "0x" + hex.EncodeToString(p.Proposer[:]),
-		CreatedAtBlock: p.CreatedAt,
-		Status:         "voting",
-		CallHash:       "0x" + hex.EncodeToString(p.CallHash[:]),
-		Approvals:      0,
-		Votes:          make([]GovernanceVoteView, 0, len(p.Votes)),
-	}
-	if p.Approved {
-		view.Status = "approved"
-		view.ExecutableAtBlock = p.ExecutableAt
-		view.ExpiresAtBlock = p.ExpiresAt
-	}
-	if len(p.Call) >= 2 {
-		view.CallPalletIndex = p.Call[0]
-		view.CallIndex = p.Call[1]
-	}
-	for _, vote := range p.Votes {
-		view.Votes = append(view.Votes, GovernanceVoteView{
-			Voter:   "0x" + hex.EncodeToString(vote.Voter[:]),
-			Approve: vote.Approve,
-		})
-		if vote.Approve {
-			view.Approvals++
-		}
-	}
-	return view
-}
-
 // governanceCacheTime is how long one read of the governance history answers
 // every client: the route is public, and one read costs the node up to
 // several hundred storage lookups.
