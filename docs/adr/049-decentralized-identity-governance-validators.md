@@ -1189,3 +1189,114 @@ block is not a member after it is reinstated, and has to be admitted.
 
 `controlplane-admin` decides that a chain is a development chain from the name the node reports, which
 a node can choose. It is a development tool: never give it the keys of real validators.
+
+## Amendment 6: the identity stays, the signing key rotates (Accepted, 2026-12-22)
+
+Status: **accepted by the coordinator under Florian's delegation** (technical). It replaces the sentence
+of Decision §4 by which a validator's record, stake and set entry move to the new account. The text
+was read for security before the code was written.
+
+### The rule
+
+An identity is the account that first held the role. Every record stays keyed by it, for providers,
+validators and tenants alike, so a rotation migrates nothing: bond, stake, unbonding position, place in
+`ActiveValidatorSet`, reputation, leases, escrow, disputes and governance membership are where they
+were. There is no multi-map move that can be left incomplete.
+
+### Shape
+
+- A new `pallet-keys`, at reserved pallet index 27, holds the present key of each identity that has
+  rotated, the reverse map, the retired keys, a rotation counter and the key history.
+- `act_as(identity, call)`, signed by the present key, dispatches `call` as the identity, with an
+  ordinary signed origin that carries the base call filter, in the Normal class. It refuses `act_as`
+  and `sudo` inside it. It fails when the inner call fails, returning that call's error, and emits
+  `ActedAs { identity, key }` when it succeeds.
+- `rotate` and `rotate_by_signature` (submitted by anyone, carrying a signature) move an identity to a
+  new key. Both need the new key's own signature over the genesis hash, the identity, the present key,
+  the new key, the counter and a bounded deadline, under a domain tag of its own. Signatures are
+  sr25519 or Ed25519.
+- There is no delay and no cancel. With one key, a cancel would be a veto for whoever holds a stolen one.
+
+### Which key authorizes a rotation
+
+The acting key, and no other: the identity's own key until its first rotation, its present key after.
+The key that signs statements (`Provider.public_key`) is never enough by itself.
+
+- `register_provider` refuses a `public_key` that is not the key the signer acts with: its own account
+  until its first rotation, its present key after. This is part of the same step, before rotation
+  relies on it. A registered key that is the own account of an identity that has rotated pays no
+  escrow statement, like a retired key.
+- A provider registered earlier with two different keys rotates only its acting key. Its statement
+  key stays as it is: no call changes `Provider.public_key`, so a stolen statement key has no remedy
+  there but leaving and registering again.
+- When the two are the same, the rotation replaces `Provider.public_key` and the `ProviderByKey` entry.
+
+### What a new key must be
+
+It signs the rotation itself, is not the zero account (which is no identity either), has account nonce
+0, is not retired, is no identity's present key, is not an identity that has rotated, is no registered
+`Provider.public_key`, is not the sudo key account, and holds no provider, validator or governance
+record (a reaped account has nonce 0 again). For a provider identity it is Ed25519, the only kind
+statements are verified with. The list of records only keeps a new key from orphaning its own roles, so
+a pallet added later extends it.
+
+Identities, present keys and retired keys are three disjoint sets, checked on both paths: neither
+path accepts as identity an account that is somebody's present key or a retired key. The sudo key
+account cannot be an identity: `act_as` refuses `sudo`, so a rotated sudo account could not pause.
+It is changed with `Sudo::set_key`, through governance, and never to a present or a retired key.
+
+### A retired key
+
+A transaction extension that adds no bytes has three rules: a retired key signs nothing, an identity
+that has rotated signs nothing with its own account, and a present key signs only `act_as` and balance
+transfers. After the first rotation the identity's own account is therefore refused, and a second
+rotation still works. The extension runs before the nonce and fee checks and
+passes non-signed origins through. It is the only place that refuses retired keys, which holds while
+three facts do, each held by a test that fails when it stops being true: no unsigned or authorized
+call exists, no other call dispatches a call for its signer than `act_as` and `sudo`, and the only
+signature checked inside a call reads the present key. A rotation followed by an extrinsic of the old
+key in the same block is refused. The transaction version moves with this step.
+
+The rotation returns the outgoing key's balance to the identity (not at the first rotation, where the
+identity's own account is that key), then moves a bounded amount to the new key for fees. That amount
+and the burn come from the identity's free balance. The rotation never fails for the fee amount, which
+shrinks to what is there. An identity whose balance is all held needs funds sent to it first.
+
+### History and price
+
+`RetiredKeys` and `KeyHistory` are never pruned: pruning a retired key would make it usable again.
+There is no minimum interval, which would block a second urgent rotation. Each rotation burns a fixed
+amount, a runtime constant of 10 units, provisional until the owner confirms it.
+
+`KeyHistory` validates an old signature only for data the chain had itself recorded before that key's
+last block (an event-log anchor, an accepted statement). A date written by the signer proves nothing.
+
+### A tenant's call in a block
+
+A verifier that looks for a call of an identity in a block also looks inside `act_as`. It counts that
+call only if the extrinsic succeeded: the chain already refused any signer but the present key.
+
+### Scope
+
+Runtime, Agent and network-validator daemon together are what v3.0 needs. The Control Plane, `tenantctl`
+and the SDKs follow in pull requests of their own. Until the Control Plane follows, `agent-cli
+rotate-key` refuses to run when a Control Plane is configured.
+
+Off chain, the old key keeps working wherever a verifier has not moved. Each of these reads
+`Provider.public_key` from finalized state and refuses a retired key before rotation counts as
+protection there (for a provider with two keys a rotation changes nothing off chain): the
+Control Plane, storage nodes (write and read grants), gateways (join), snapshot orders, validators'
+probes, the event-log verifier and the Agent's validator allowlist (`ActiveValidatorSet` lists
+identities, so the Agent reads each one's present key).
+
+### Limits that stay
+
+- A stolen key can rotate first and lock its owner out (ADR-012 §4 allows no recovery path; governance
+  can still suspend). A key lost without a prior rotation is unrecoverable.
+- A tenant's rotation changes who signs chain calls only. Keys derived from the old seed (the
+  secret-update key in a delivered spec, delivery salts) stay valid for existing leases, so after a
+  theft the tenant also ends and schedules them again.
+- A rotation leaves the provider's published encryption key as it was. After a theft of the server's
+  secrets, the provider also publishes a new one, or deliveries made to the old one stay readable.
+- Consensus keys (Aura, GRANDPA) are not rotated here. With no session pallet, only a runtime upgrade
+  changes them.
