@@ -2560,10 +2560,9 @@ pub mod pallet {
         /// [`Error::MeteringPeriodOverlap`]'s doc comment), ending with
         /// [`Self::compute_charge`]. Returns the *period's own* charge,
         /// bounded by the escrow's usage limits (and the billing record to
-        /// store if the caller accepts it) but not by `max_charge` --
-        /// callers apply their own
-        /// cap semantics (`complete_and_payout` errors on over-cap,
-        /// `stream_settle` caps-and-degrades; see the module doc comment).
+        /// store if the caller accepts it) but not by `max_charge`: each
+        /// caller caps it at what remains (`complete_and_payout` and
+        /// `stream_settle` alike; see the module doc comment).
         /// One source of truth for every check both extrinsics must apply
         /// identically, so they cannot silently drift apart.
         fn verify_and_charge(
