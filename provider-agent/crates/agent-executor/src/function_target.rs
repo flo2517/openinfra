@@ -263,6 +263,130 @@ fn rand_suffix() -> [u8; 8] {
     hasher.finish().to_be_bytes()
 }
 
+/// One pull attempt for a function image is bounded like a workload's (ADR-052 Stage 0).
+pub const FUNCTION_PULL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Pulls a fetched function's serving reference into the Docker daemon and checks it (FN7).
+/// A pull that fails or times out is `Failed`, and the pass retries it. A daemon image that is
+/// not the declared digest is `Mismatch`, which is final.
+pub struct DockerFunctionPull {
+    docker: Docker,
+    layers: Arc<RwLock<LeaseLayers>>,
+    mirror: String,
+    /// The reference pulled for each lease, so it can be removed once the lease is gone (FN11b).
+    pulled: std::sync::Mutex<std::collections::BTreeMap<u64, String>>,
+}
+
+impl DockerFunctionPull {
+    pub fn new(docker: Docker, layers: Arc<RwLock<LeaseLayers>>, mirror: String) -> Self {
+        Self {
+            docker,
+            layers,
+            mirror,
+            pulled: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        }
+    }
+
+    /// Pulls and checks the lease's serving reference, and returns it. Its errors are not yet
+    /// classified: `pull` does that.
+    async fn pull_reference(
+        &self,
+        tenant: agent_core::TenantAccount,
+        lease_id: u64,
+        digest: &str,
+    ) -> Result<String, agent_api::functionsweep::PullError> {
+        use agent_api::functionsweep::PullError;
+        let parsed = Digest::parse(digest).map_err(|error| {
+            PullError::Mismatch(format!("the declared digest is not valid: {error:?}"))
+        })?;
+        let key = LeaseKey {
+            tenant,
+            lease: lease_id,
+        };
+        let reference = self
+            .layers
+            .read()
+            .ok()
+            .and_then(|layers| layers.serving_reference(key, &parsed, &self.mirror))
+            .ok_or_else(|| {
+                PullError::Failed("this lease's copy does not serve the digest".to_string())
+            })?;
+        let options = bollard::image::CreateImageOptions {
+            from_image: reference.clone(),
+            ..Default::default()
+        };
+        let mut stream = self.docker.create_image(Some(options), None, None);
+        let pulled = tokio::time::timeout(FUNCTION_PULL_TIMEOUT, async {
+            while let Some(event) = stream.next().await {
+                event.map_err(|error| format!("pulling {reference}: {error}"))?;
+            }
+            Ok::<(), String>(())
+        })
+        .await;
+        match pulled {
+            Err(_) => {
+                return Err(PullError::Failed(format!(
+                    "timed out after {FUNCTION_PULL_TIMEOUT:?} pulling the function image"
+                )))
+            }
+            Ok(Err(reason)) => return Err(PullError::Failed(reason)),
+            Ok(Ok(())) => {}
+        }
+        let inspected = self
+            .docker
+            .inspect_image(&reference)
+            .await
+            .map_err(|error| PullError::Failed(format!("inspecting the pulled image: {error}")))?;
+        let digests = inspected.repo_digests.unwrap_or_default();
+        let wanted = format!("@{digest}");
+        if digests.iter().any(|entry| entry.ends_with(&wanted)) {
+            Ok(reference)
+        } else {
+            Err(PullError::Mismatch(format!(
+                "the daemon holds {digests:?}, not {digest}"
+            )))
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl agent_api::functionsweep::FunctionImagePull for DockerFunctionPull {
+    async fn pull(
+        &self,
+        tenant: agent_core::TenantAccount,
+        lease_id: u64,
+        digest: &str,
+    ) -> Result<(), agent_api::functionsweep::PullError> {
+        use agent_api::functionsweep::PullError;
+        match self.pull_reference(tenant, lease_id, digest).await {
+            Ok(reference) => {
+                if let Ok(mut pulled) = self.pulled.lock() {
+                    pulled.insert(lease_id, reference);
+                }
+                Ok(())
+            }
+            // FN16: a daemon that cannot be reached is an outage, not an answer about the image.
+            Err(PullError::Failed(reason)) if self.docker.ping().await.is_err() => {
+                Err(PullError::Unavailable(reason))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// FN11b: removes the reference this lease pulled. Docker refuses while a container still uses it,
+    /// and that error is left alone: the image goes once nothing uses it.
+    async fn forget(&self, lease_id: u64) {
+        let reference = self
+            .pulled
+            .lock()
+            .ok()
+            .and_then(|mut pulled| pulled.remove(&lease_id));
+        if let Some(reference) = reference {
+            let _ = self.docker.remove_image(&reference, None, None).await;
+        }
+    }
+}
+
 /// Live checks against a Docker daemon. They need the local test image
 /// `openinfra-function-test:local` (a static binary that echoes, or sleeps
 /// when its input starts with "sleep"). Run with `cargo test -- --ignored`.
@@ -453,6 +577,56 @@ mod live_tests {
             .await
             .unwrap()
             .len()
+    }
+
+    /// FN7 piece 2 on the real daemon: the lease's copy, fetched through the real path, is served
+    /// over loopback by the mirror (FolderBlobStore), and DockerFunctionPull pulls the serving
+    /// reference into the daemon and checks the digest. Needs a Docker daemon and OI_FN_FIXTURE,
+    /// the serverless fixture folder (blobs/ named by bare digest).
+    #[tokio::test]
+    #[ignore = "needs a Docker daemon and OI_FN_FIXTURE (the serverless fixture folder)"]
+    async fn the_serving_reference_pulls_and_its_digest_is_checked() {
+        use agent_api::functionsweep::{FunctionImagePull, PullError};
+        use agent_core::layer_blob_store::FolderBlobStore;
+        use agent_core::lease_mirror::BlobStore;
+        const FIXTURE_DIGEST: &str =
+            "sha256:76a72d5cd34dd8bf25fee8099ab48c1cff83d0fc47dd32515265b3e5ceb2c2d1";
+        let layers = Arc::new(RwLock::new(LeaseLayers::new()));
+        let work = tempfile::tempdir().expect("work folder");
+        fetch_lease_image(
+            lease_key(70),
+            FIXTURE_DIGEST,
+            &[Arc::new(Fixture(fixture_dir())) as agent_core::layer_fetch::SourceRef],
+            work.path(),
+            ImageLimits::default(),
+            &layers,
+            true,
+        )
+        .expect("the fixture image fetches and is accepted for this lease");
+        let blobs: Arc<dyn BlobStore> =
+            Arc::new(FolderBlobStore::new(work.path()).expect("the blob folder"));
+        let listener = agent_core::lease_mirror::listener_config(true, "127.0.0.1:0")
+            .expect("a loopback listener");
+        let (address, _serving) = agent_core::lease_mirror::serve(
+            layers.clone(),
+            blobs,
+            listener,
+            Some(Arc::new(|_, _| agent_core::layer_fetch::LiveRead::Live)),
+        )
+        .await
+        .expect("the mirror serves");
+        let docker = Docker::connect_with_local_defaults().expect("a Docker client");
+        let pull = DockerFunctionPull::new(docker, layers.clone(), address.to_string());
+        let tenant = lease_key(70).tenant;
+        pull.pull(tenant, 70, FIXTURE_DIGEST)
+            .await
+            .expect("the pulled image checks out against its digest");
+        // A digest this lease's copy does not serve is never pulled: the pass retries, it does not pull.
+        let unserved = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+        assert!(matches!(
+            pull.pull(tenant, 70, unserved).await,
+            Err(PullError::Failed(_))
+        ));
     }
 
     #[tokio::test]

@@ -43,7 +43,7 @@ import (
 // empty store can accept an old, still valid record from anyone.
 //
 // Refusals: 400 malformed path or key mismatch, 403 the record does not verify
-// or its key is not a Verified or Active provider, 404 no record (503 while Warming), 409 stale,
+// or its key is not a Verified or Active provider, 404 no record (503 while AbsenceCounts is false), 409 stale,
 // 413 over the size bound, 422 refused by the format rules, 429 too many PUTs
 // from one source, 503 the provider list cannot be trusted, 507 the store is full.
 
@@ -94,13 +94,14 @@ type EndpointRecordStore struct {
 	providers    map[[32]byte]uint8
 	providersAt  time.Time
 	puts         map[string][]time.Time
-	// acceptingSince and warmup (RR10a, RR10c): a GET for an account the store does
-	// not hold answers 404 only once the store could accept that account's PUT for
-	// the whole warmup, and 503 before that. acceptingSince is the first good
-	// provider-list read after a start or after the list went stale: with no usable
-	// list every PUT is refused, so a missing record says nothing about the provider.
-	acceptingSince time.Time
-	warmup         time.Duration
+	// liveSince and warmup (RR10a, RR10c, RR15): a GET for a key the store does not
+	// hold answers 404 only once the store could accept that key's PUT for the whole
+	// warmup, and 503 before that. liveSince is, per key, since when a usable list
+	// has it Verified or Active. A key that is not live, a new provider, a key just
+	// rotated to, and every key after a start or an outage have no 404 yet: their
+	// PUTs were refused, so a missing record says nothing about the provider.
+	liveSince map[[32]byte]time.Time
+	warmup    time.Duration
 }
 
 // NewEndpointRecordStore returns an empty store for one chain. It refuses
@@ -114,24 +115,36 @@ func NewEndpointRecordStore(chainGenesis [32]byte) *EndpointRecordStore {
 		signedAt:     map[[32]byte]uint64{},
 		providers:    map[[32]byte]uint8{},
 		puts:         map[string][]time.Time{},
+		liveSince:    map[[32]byte]time.Time{},
 	}
 }
 
-// SetWarmup sets how long the store must have been able to accept records before a
-// missing one answers 404 rather than 503 (RR10a, RR10c). Zero disables it, for a
-// dev run that must not wait.
+// SetWarmup sets how long the store must have been able to accept a key's record
+// before a missing one answers 404 rather than 503 (RR10a, RR10c, RR15). Zero
+// disables it, for a dev run that must not wait.
 func (s *EndpointRecordStore) SetWarmup(d time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.warmup = d
 }
 
-// Warming reports whether a missing record is still no verdict: the provider list
-// is unread or stale, or it became usable less than the warm-up ago.
-func (s *EndpointRecordStore) Warming() bool {
+// AbsenceCounts reports whether a missing record for key means that its provider
+// published none here: the store could have taken it for the whole warm-up, and has
+// room for it now (RR16).
+func (s *EndpointRecordStore) AbsenceCounts(key [32]byte) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.warmup > 0 && (!s.listUsableLocked() || s.clock().Sub(s.acceptingSince) < s.warmup)
+	if s.warmup <= 0 {
+		return true
+	}
+	since, live := s.liveSince[key]
+	if !live || !s.listUsableLocked() || s.clock().Sub(since) < s.warmup {
+		return false
+	}
+	if len(s.records) >= MaxEndpointRecords {
+		s.evictExpiredLocked(s.now())
+	}
+	return len(s.records) < MaxEndpointRecords
 }
 
 // listUsableLocked reports whether the held provider list still admits records.
@@ -153,11 +166,20 @@ func (s *EndpointRecordStore) RefreshProviders(src ProviderSource) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.listUsableLocked() {
-		s.acceptingSince = s.clock()
+	now, usable := s.clock(), s.listUsableLocked()
+	liveSince := make(map[[32]byte]time.Time, len(providers))
+	for key, status := range providers {
+		if !statusLive(status) {
+			continue
+		}
+		liveSince[key] = now
+		if since, ok := s.liveSince[key]; ok && usable {
+			liveSince[key] = since
+		}
 	}
+	s.liveSince = liveSince
 	s.providers = providers
-	s.providersAt = s.clock()
+	s.providersAt = now
 	return nil
 }
 
@@ -195,6 +217,10 @@ func (s *EndpointRecordStore) RunProviderRefresh(stop <-chan struct{}, src Provi
 	}
 }
 
+func statusLive(status uint8) bool {
+	return status == ProviderStatusVerified || status == ProviderStatusActive
+}
+
 // providerLive checks key against the held list. It reads no chain.
 func (s *EndpointRecordStore) providerLive(key [32]byte) error {
 	s.mu.Lock()
@@ -206,7 +232,7 @@ func (s *EndpointRecordStore) providerLive(key [32]byte) error {
 	if !found {
 		return ErrProviderUnknown
 	}
-	if status != ProviderStatusVerified && status != ProviderStatusActive {
+	if !statusLive(status) {
 		return ErrProviderNotLive
 	}
 	return nil
@@ -334,11 +360,10 @@ func (s *Server) endpointRecordsHandler(w http.ResponseWriter, r *http.Request) 
 	case http.MethodGet:
 		wire, ok := s.endpoints.Get(key)
 		if !ok {
-			if s.endpoints.Warming() {
-				// RR10a: unknown during warm-up is not a verdict. The validator reads 503
-				// as a failure and waits.
+			if !s.endpoints.AbsenceCounts(key) {
+				// RR10a, RR15: not a verdict. The validator reads 503 as a failure and waits.
 				w.Header().Set("Retry-After", "60")
-				writeError(w, http.StatusServiceUnavailable, "the endpoint-record store has not accepted records for long enough; no verdict yet")
+				writeError(w, http.StatusServiceUnavailable, "the endpoint-record store has not been able to accept this provider's record for long enough; no verdict yet")
 				return
 			}
 			writeError(w, http.StatusNotFound, "no endpoint record for this provider")

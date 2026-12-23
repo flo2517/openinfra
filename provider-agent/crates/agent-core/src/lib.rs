@@ -1,12 +1,14 @@
 pub mod function_tie;
 pub mod function_wiring;
 pub mod image_layers_switch;
+pub mod layer_blob_store;
 pub mod layer_dir_source;
 pub mod layer_fetch;
 pub mod layer_liveness;
 pub mod lease_endpoint_record;
 pub mod lease_layers;
 pub mod lease_mirror;
+pub mod lease_record_publisher;
 pub mod oci_mirror;
 pub mod tenant;
 pub use tenant::TenantAccount;

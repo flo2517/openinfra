@@ -98,6 +98,15 @@ func MeshMembershipStorageKey(leaseID uint64) string {
 	return MapStorageKey("Mesh", "Memberships", u64KeyBytes(leaseID))
 }
 
+// MeshNetworkStorageKey is `pallet_mesh::Networks[consumer][network_tag]`:
+// both keys are Blake2_128Concat.
+func MeshNetworkStorageKey(consumer, networkTag [32]byte) string {
+	second, _ := blake2b.New(16, nil)
+	_, _ = second.Write(networkTag[:])
+	return MapStorageKey("Mesh", "Networks", consumer[:]) +
+		hex.EncodeToString(append(second.Sum(nil), networkTag[:]...))
+}
+
 // DeliveryLocatorsStorageKey is `pallet_scheduling::DeliveryLocators[lease_id]`
 // -- ADR-045 §4's bounded `delivery` argument's storage (issue #229 slice
 // 2's on-chain half): the value is the SCALE encoding of
@@ -119,4 +128,10 @@ func EncryptionKeysStorageKey(account [32]byte) string {
 func TimestampNowStorageKey() string {
 	key := append(twox128([]byte("Timestamp")), twox128([]byte("Now"))...)
 	return "0x" + hex.EncodeToString(key)
+}
+
+// GatewayRecordStorageKey is Gateway::Gateways[account] (ADR-069 G1, the gateway
+// registry): the runtime's pallet name, then the Blake2_128Concat account key.
+func GatewayRecordStorageKey(account []byte) string {
+	return MapStorageKey("Gateway", "Gateways", account)
 }

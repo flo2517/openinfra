@@ -23,6 +23,7 @@ pub mod grant;
 pub mod lease;
 mod limit;
 pub mod merkle;
+pub mod reader;
 mod readers;
 pub mod server;
 pub mod service;
