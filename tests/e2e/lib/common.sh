@@ -468,6 +468,8 @@ functions:
   reserved: []
   max_delivered: 4
   max_delivered_memory_mb: 512
+tenant_callers:
+  enabled: true
 tenant_listener:
   enabled: true
   address: 127.0.0.1:${port}

@@ -70,6 +70,8 @@ done
 export OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR=true
 export OPENINFRA_AGENT_IMAGE_LAYERS_SOURCE_DIR="$source_dir"
 export OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES=1073741824
+# The directory source is a dev switch (ADR-077): both it and the storage source refuse to start together.
+export OPENINFRA_AGENT_IMAGE_LAYERS_DEV_DIR_SOURCE=true
 export E2E_FUNCTION_IMAGE="e2e-function@sha256:$fixture_manifest"
 log "98-serverless-functions: function image $E2E_FUNCTION_IMAGE from the fixture, served by the image-layers mirror"
 ensure_shared_binaries
