@@ -26,7 +26,7 @@ on:
       suites:
         description: >-
           Single mode: suite numbers to run, in order, separated by spaces.
-          Allowed: 40 60 70 75 76 80 84 85 86 88 89 90 91 92 94 95 97 98.
+          Allowed: 40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 94 95 97 98.
           Suites 60, 70 and 86 need the on-chain scheduling flag, which this workflow
           sets for the whole run.
         required: true
@@ -38,7 +38,7 @@ on:
           spaces, run in that order on the group's stack. Same allowlist as single mode.
           A suite that is missing from tests/e2e/suites makes the run red.
         required: false
-        default: "90,84,94,60,70,40 75,88,89"
+        default: "90,84,94,60,70,71,40 75,88,89"
         type: string
       k9_attestation:
         description: >-
@@ -78,7 +78,7 @@ jobs:
           GROUPS: ${{ inputs.groups }}
         run: |
           set -euo pipefail
-          allowed="40 60 70 75 76 80 84 85 86 88 89 90 91 92 94 95 97 98"
+          allowed="40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 94 95 97 98"
           lines=()
           IFS=',' read -r -a groups <<< "$GROUPS"
           [[ ${#groups[@]} -gt 0 ]] || { echo "e2e-suites: no groups given" >&2; exit 1; }
@@ -138,7 +138,7 @@ jobs:
           REQUESTED: ${{ inputs.suites }}
         run: |
           set -euo pipefail
-          allowed="40 60 70 75 76 80 84 85 86 88 89 90 91 92 94 95 97 98"
+          allowed="40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 94 95 97 98"
           names=()
           for token in $REQUESTED; do
             case " $allowed " in
@@ -308,9 +308,9 @@ jobs:
             rc=0
             # Per-suite limit: suite 90 waits out the real escrow dispute window (600
             # blocks, about 30 minutes) before its reward row; suite 84 waits for block 540;
-            # suite 89 (K6) waits for validator rounds to close.
+            # suites 88 and 89 (K6) wait for validator rounds to close.
             suite_limit=1800
-            case " $name " in *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 91-"*) suite_limit=3600 ;; *" 84-"*) suite_limit=3600 ;; esac
+            case " $name " in *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 91-"*) suite_limit=3600 ;; *" 84-"*|*" 88-"*) suite_limit=3600 ;; esac
             out="$RUNNER_TEMP/suite-output-$name.txt"
             E2E_FUNCTIONS="$fn" E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" \
               E2E_SUITE_TIMEOUT_SECONDS="$suite_limit" tests/e2e/run.sh "$name" 2>&1 | tee "$out" || rc=$?
@@ -455,7 +455,7 @@ jobs:
           SUITES: ${{ matrix.suites }}
         run: |
           set -euo pipefail
-          allowed="40 60 70 75 76 80 84 85 86 88 89 90 91 92 94 95 97 98"
+          allowed="40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 94 95 97 98"
           names=()
           for token in $SUITES; do
             case " $allowed " in
@@ -572,7 +572,7 @@ jobs:
             case " $name " in *" 98-"*) fn=1 ;; esac
             rc=0
             suite_limit=1800
-            case " $name " in *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 91-"*) suite_limit=3600 ;; *" 84-"*) suite_limit=3600 ;; esac
+            case " $name " in *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 91-"*) suite_limit=3600 ;; *" 84-"*|*" 88-"*) suite_limit=3600 ;; esac
             out="$RUNNER_TEMP/suite-output-$name.txt"
             E2E_FUNCTIONS="$fn" E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" \
               E2E_SUITE_TIMEOUT_SECONDS="$suite_limit" tests/e2e/run.sh "$name" 2>&1 | tee "$out" || rc=$?
