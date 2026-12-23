@@ -4916,6 +4916,8 @@ mod tests {
             // ADR-077 I2: the finalized lease's consumer, for a function's tenant.
             ("agent-api/src/specdelivery.rs", 1),
             ("agent-chain/src/delivery.rs", 1),
+            // FN14: a restored function's tenant, read from the finalized lease.
+            ("agent-cli/src/main.rs", 1),
             // The definition.
             ("agent-core/src/tenant.rs", 1),
             ("agent-executor/src/lib.rs", 4),

@@ -140,6 +140,15 @@ func Open(recipient *hybridkem.PrivateKey, genesis [32]byte, signerPublicKey []b
 	return opened, nil
 }
 
+// VerifySignature checks one sealed batch's signature with the provider's key, before anything
+// else is read from it (SG14): an unsigned or forged file is refused, not taken as a fork.
+func VerifySignature(signerPublicKey []byte, sealed Sealed) error {
+	if err := compositesig.Verify(signerPublicKey, SignatureContext, signedMessage(sealed.Header, sealed.Digest), sealed.Signature); err != nil {
+		return fmt.Errorf("%w: %v", ErrSignature, err)
+	}
+	return nil
+}
+
 // sameHeader compares two headers field by field: a predecessor is compared by value, not by
 // pointer.
 func sameHeader(a, b Header) bool {
