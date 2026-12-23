@@ -139,3 +139,27 @@ func ScheduledResourceHash(call []byte) (hash [32]byte, ok bool, err error) {
 	copy(hash[:], call[2:34])
 	return hash, true, nil
 }
+
+// WrapperUndecodable marks an extrinsic the reader could not decode. It is
+// handled as an unknown wrapper (ADR-039 Amendment 3, D6): it never passes a
+// lease, and it never fails one.
+const WrapperUndecodable = "undecodable"
+
+// ReadBlock turns a block's raw extrinsics into the reader's input. A signed
+// extrinsic that is a request_completion becomes a direct call; any other
+// decodable extrinsic is not a completion and is left out; an extrinsic that
+// does not decode becomes an unknown wrapper.
+func ReadBlock(raw [][]byte) []Extrinsic {
+	var out []Extrinsic
+	for _, ext := range raw {
+		d, err := DecodeSignedExtrinsic(ext)
+		if err != nil {
+			out = append(out, Extrinsic{Wrapper: WrapperUndecodable})
+			continue
+		}
+		if lease, ok, err := LeaseCompletion(d.Call); err == nil && ok {
+			out = append(out, Extrinsic{Signer: d.Signer, Wrapper: WrapperNone, Outer: &Call{Name: CompletionCall, Lease: lease}})
+		}
+	}
+	return out
+}

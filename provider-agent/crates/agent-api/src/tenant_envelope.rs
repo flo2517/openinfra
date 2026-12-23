@@ -255,6 +255,43 @@ pub fn schedule_scope(
     }
 }
 
+/// The wrapper of an extrinsic that does not decode (ADR-039 Amendment 3, D6).
+pub const WRAPPER_UNDECODABLE: &str = "undecodable";
+
+/// Turns a block's raw extrinsics into the reader's input, as the Go side's
+/// `ReadBlock` does: a signed request_completion is a direct call; any other
+/// decodable extrinsic is not a completion; an extrinsic that does not decode
+/// becomes an unknown wrapper, which never passes a lease and never fails one.
+pub fn read_block(raw: &[Vec<u8>]) -> Vec<crate::tenant_call::Extrinsic> {
+    let mut out = Vec::new();
+    for ext in raw {
+        match decode_signed_extrinsic(ext) {
+            Err(_) => out.push(crate::tenant_call::Extrinsic {
+                signer: Account([0u8; 32]),
+                wrapper: WRAPPER_UNDECODABLE.into(),
+                identity: Account([0u8; 32]),
+                inner: None,
+                outer: None,
+            }),
+            Ok(d) => {
+                if let Ok(Some(lease)) = lease_completion(&d.call) {
+                    out.push(crate::tenant_call::Extrinsic {
+                        signer: d.signer,
+                        wrapper: String::new(),
+                        identity: Account([0u8; 32]),
+                        inner: None,
+                        outer: Some(crate::tenant_call::Call {
+                            name: crate::tenant_call::COMPLETION_CALL.into(),
+                            lease,
+                        }),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -475,5 +512,138 @@ mod tests {
             },
         ];
         assert_eq!(schedule_scope(&two, &h, &c, None), Scope::NotVerified);
+    }
+}
+
+#[cfg(test)]
+mod shared_cases {
+    use super::*;
+    use crate::tenant_call::{find_completion, Result as TcResult};
+
+    const CASES: &str = include_str!("../../../../docs/adr/vectors/k9-reader-cases.txt");
+
+    fn account(token: &str) -> Account {
+        let b = match token {
+            "C" => 0xC0,
+            "B" => 0xB0,
+            _ => 0x01,
+        };
+        Account([b; 32])
+    }
+
+    fn hash(token: &str) -> [u8; 32] {
+        [if token == "H2" { 0x99 } else { 0x33 }; 32]
+    }
+
+    fn result(token: &str) -> TcResult {
+        match token {
+            "found" => TcResult::Found,
+            "not_verified" => TcResult::NotVerified,
+            _ => TcResult::NotFound,
+        }
+    }
+
+    fn run(kind: &str, input: &str) -> String {
+        let f: Vec<&str> = input.split_whitespace().collect();
+        match kind {
+            "envelope" => match decode_signed_extrinsic(&hex::decode(input).unwrap_or_default()) {
+                Err(_) => "refused".into(),
+                Ok(d) => format!(
+                    "ok {} {} {} {}",
+                    hex::encode(d.signer.0),
+                    d.nonce,
+                    d.tip,
+                    hex::encode(&d.call)
+                ),
+            },
+            "runtime" => {
+                let spec: u32 = f[0].parse().unwrap();
+                let tx: u32 = f[1].parse().unwrap();
+                if check_runtime(spec, tx).is_ok() {
+                    "ok".into()
+                } else {
+                    "refused".into()
+                }
+            }
+            "lease" => match decode_lease(&hex::decode(input).unwrap_or_default()) {
+                Err(_) => "refused".into(),
+                Ok(l) => format!("ok {} {} {}", l.state, l.start, l.end),
+            },
+            "scope" => {
+                let calls: Vec<ScheduleCall> = if f[0] == "-" {
+                    Vec::new()
+                } else {
+                    f[0].split(';')
+                        .map(|c| {
+                            let p: Vec<&str> = c.split(':').collect();
+                            ScheduleCall {
+                                signer: account(p[0]),
+                                hash: hash(p[1]),
+                                version: p[2].parse().unwrap(),
+                            }
+                        })
+                        .collect()
+                };
+                let bridge = if f[1] == "-" {
+                    None
+                } else {
+                    Some(account(f[1]))
+                };
+                match schedule_scope(&calls, &hash("H1"), &account("C"), bridge.as_ref()) {
+                    Scope::TenantSigned => "tenant".into(),
+                    Scope::Custodial => "custodial".into(),
+                    Scope::NotVerified => "not_verified".into(),
+                }
+            }
+            "terminal" => {
+                let state: u8 = f[0].parse().unwrap();
+                let lease = Lease {
+                    provider: account("O"),
+                    consumer: account("C"),
+                    resource_hash: hash("H1"),
+                    start: 0,
+                    end: 0,
+                    state,
+                };
+                let term: u32 = f[1].parse().unwrap();
+                let anchor: u32 = f[2].parse().unwrap();
+                if tenant_requested_holds(&lease, term, anchor, result(f[3])) {
+                    "holds".into()
+                } else {
+                    "not".into()
+                }
+            }
+            "block" => {
+                let lease: u64 = f[0].parse().unwrap();
+                let raw: Vec<Vec<u8>> = if f.len() > 1 && f[1] != "-" {
+                    f[1].split(';').map(|i| hex::decode(i).unwrap()).collect()
+                } else {
+                    Vec::new()
+                };
+                match find_completion(&read_block(&raw), &account("C"), lease) {
+                    TcResult::Found => "found".into(),
+                    TcResult::NotVerified => "not_verified".into(),
+                    TcResult::NotFound => "not_found".into(),
+                }
+            }
+            other => panic!("unknown kind {other}"),
+        }
+    }
+
+    /// Reads the same file as the Go side; the answers must match row for row.
+    #[test]
+    fn the_shared_k9_cases_give_the_same_answers_as_the_go_reader() {
+        let mut n = 0;
+        for line in CASES.lines() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let f: Vec<&str> = line.split('|').map(str::trim).collect();
+            assert_eq!(f.len(), 4, "bad row: {line}");
+            let got = run(f[0], f[2]);
+            assert_eq!(got, f[3], "{} {}", f[0], f[1]);
+            n += 1;
+        }
+        assert_eq!(n, 36);
     }
 }
