@@ -224,8 +224,11 @@ wait_until 120 3 "the host secret file to hold v2 (the sync pass applies it)" \
   || {
     # Which side stopped: the Agent's whole start.log, then the version the mailbox holds
     # for secret "db" (its X-OpenInfra-Secret-Version header; the id is sha256 of the name).
-    echo "row 2 diagnostics: start.log, unfiltered (last 400 lines)" >&2
-    tail -n 400 "$agent_dir/start.log" 2>/dev/null >&2 || true
+    echo "row 2 diagnostics: agent dir $agent_dir; start.log: $(wc -l <"$agent_dir/start.log" 2>/dev/null || echo missing) lines" >&2
+    echo "row 2 diagnostics: Agent process $(cat "$agent_dir/agent.pid" 2>/dev/null || echo none), alive: $(kill -0 "$(cat "$agent_dir/agent.pid" 2>/dev/null)" 2>/dev/null && echo yes || echo no)" >&2
+    echo "----- start.log, unfiltered (last 400 lines) -----" >&2
+    tail -n 400 "$agent_dir/start.log" >&2 2>/dev/null || echo "(start.log could not be read)" >&2
+    echo "----- end of start.log -----" >&2
     mb_sid="$(printf 'db' | sha256sum | cut -d' ' -f1)"
     mb_head="$(curl -s -o /dev/null -D - "http://127.0.0.1:${mailbox_port}/secret-updates/${row1_lease}/${mb_sid}" 2>/dev/null | tr -d '\r' | grep -i '^x-openinfra-secret-version' || true)"
     echo "row 2 diagnostics: mailbox for lease ${row1_lease}, secret db: ${mb_head:-no pending update (404 or unreachable)}" >&2
