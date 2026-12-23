@@ -1,0 +1,28 @@
+{
+  "entries": [
+    {
+      "key": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+      "object_id": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+      "index": 0,
+      "count": 2,
+      "plaintext": "746865206669727374206368756e6b206f662061206c61796572",
+      "sealed": "f27653a28238d53da13d773d8031914a85213086354ed69f136a0f5a11d01fbb945a5241d24bf49d6460"
+    },
+    {
+      "key": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+      "object_id": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+      "index": 1,
+      "count": 2,
+      "plaintext": "746865206c617374206368756e6b",
+      "sealed": "13490ab54a03bd92eeac2c2521e84eabcc2f46084651a85cf15ab9f1c92f"
+    },
+    {
+      "key": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+      "object_id": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+      "index": 0,
+      "count": 1,
+      "plaintext": "612073696e676c65206368756e6b",
+      "sealed": "519159d96a88f7f972d339dc47b2a7f89ead19dff7db20ae0ebf0385f6d7"
+    }
+  ]
+}
