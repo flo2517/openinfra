@@ -583,3 +583,64 @@ Status: **Proposed**. Built on `claude/queue-create` after the text is in, in it
 **Acks without a read.** An ack or a dead-letter with the right entry hash needs no message lease. It only marks the consumer's own share of that entry as done. A segment is freed only once every consumer on the policy's list has acked or dead-lettered every entry in it (see "Space" above), so one consumer's early ack cannot free an entry for the others.
 
 **Limits, stated.** An ack or a dead-letter needs no lease, only the entry hash. The hash is the only proof that the caller means this entry, so an ack from a consumer that never read the entry is accepted if it has the hash; it frees only that consumer's own space, and it harms no other consumer. The dead-letter ack has no separate signature: it is authenticated like every ack, by the consumer's caller credentials at the Agent route. The node cannot count deliveries, so a consumer that dead-letters before `max_receives` is not detected; only its own record enforces the limit, and it harms only itself, since its own messages are skipped while every other consumer still receives them. **Not built yet.** Owner access to dead letters: `DeadLetterRead` serves the consumer only, and the owner has no read path to another consumer's dead letters; owner read is a follow-up that needs its own design for how the owner authenticates to the node. The lease check in the handler for `DeadLetterRead` (and for `DeadLetters` and `Ack`) repeats the gate's check, so it is defence in depth: a test cannot reach it through the wire. There is no queue status command. The sweep runs on a timer in the node (`--sweep-every`, one minute by default) and frees nothing without a consumer list; a running node is not yet tested on a real chain.
+
+## Amendment 6: a separate dead-letter queue through the registry (Proposed, 2026-12-23)
+
+Proposed after the queue registry landed on `main` (ADR-073, runtime 38, owner-keyed records per its Amendment 2). Amendment 1
+deferred a separate dead-letter queue to this gate. It is the next stage named by Amendment 1 (option 1, "revisit a separate
+dead-letter queue with the queue registry gate"). Refs #351.
+
+### What it changes
+
+Amendment 1's option 2 becomes the plan: a message that reaches `max_receives` moves to a **dead-letter queue owned by the
+consumer**, a normal registered queue with its own id and retention. The move keeps the original signed entry as opaque bytes,
+so the original producer's signature is not re-made. The dead-letter marker of Amendment 1 stays in the store until the
+dead-letter queue has the entry, so no message can be moved twice or lost in between.
+
+### Id and owner
+
+- The dead-letter queue's owner is the consumer's account. Its id is `queue_id = source_queue_id || "/dead"` (the source id
+  and the suffix, length-prefixed as §2 requires), so the id names its source and is unique per (consumer, source).
+- The owner is the signer of `register` (ADR-073 Amendment 2), so no other account can take the id.
+- Its record is one entry in the registry, with the same commitment rules as any queue (ADR-073 Amendment 1). No new on-chain fact.
+
+### How an entry gets in (the decision that needs review)
+
+A normal append needs the entry's producer to sign it, and the dead-letter queue's producers would be the source queue's producers.
+Two options, recommended first:
+
+1. **Forwarding append, verified against the source.** The consumer sends the original entry bytes to the dead-letter queue's node.
+   The node accepts it only if the entry verifies under the source queue's policy (producer pinned by the source's commitment, the
+   composite signature, the ciphertext hash, §2). The forwarded entry keeps its original sequence number and `entry_hash`, and the
+   dead-letter queue records the source queue id and sequence in its own entry header. No re-signing, so a consumer cannot forge an
+   entry that the producer did not sign.
+2. **Re-sign by the consumer.** The consumer wraps the entry in a new entry it signs. Simpler to verify, but the producer's signature
+   is lost and the dead-letter queue has to trust the consumer about what the original said. Rejected unless option 1 cannot be built.
+
+### Rules
+
+- The dead-letter queue is read by its owner only, in the same paged form as `DeadLetterRead` (Amendment 5): the owner reads and
+  acks its own dead letters. Nothing in the dead-letter queue can be redelivered to another consumer.
+- A forwarded entry that fails verification is refused and stays marked in the source store; the consumer sees the refusal, so a
+  dead letter is never silently dropped.
+- Retention of the dead-letter queue is its own policy (default 30 days, Open question 3). Erasure follows §10: the entry's ciphertext
+  is deleted when the dead-letter queue's retention ends.
+- Replays: a forwarded entry is identified by (source queue id, producer, sequence, entry_hash). A second forward of the same tuple is
+  idempotent and returns the first result.
+
+### Open for review (not decided here)
+
+- **The deposit.** `register` is free on the testnet (ADR-073). Whether a registration needs a deposit is a question for Florian
+  and stays open; this amendment does not build it, and it is not to be opened to a real network until it is decided.
+- **Who may forward.** Option 1 lets any holder of a consumer lease on the source forward its dead letters. Whether the owner of the
+  source queue must co-sign is open.
+- **Which node holds the dead-letter queue.** It needs the same placement as the source queue (Amendment 2), with no Control Plane
+  authority.
+
+### Tests required before code
+
+- A forwarded entry with a wrong producer signature, a wrong `entry_hash`, or a source sequence that is not dead-lettered is refused.
+- A forward that is retried after a timeout is idempotent.
+- A dead letter is never in both the source's dead-letter marker and the dead-letter queue without the marker removed in order.
+- The dead-letter queue refuses a read by anyone but its owner.
+- Break each check on purpose and see the test fail (the same rule as QA3b).
