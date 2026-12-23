@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Suite 93: ADR-060 queues on a live chain with runtime 38 (queue registry ADR-073).
+# Suite 83: ADR-060 queues on a live chain with runtime 38 (queue registry ADR-073).
 #
 # Covers the queue stages that exist on main, against a real node:
 #   Q0/Q1  the signed entry path: a registered queue, send, receive, ack
@@ -15,7 +15,7 @@
 # Skips cleanly (exit 0, a SKIPPED line) when the chain has no QueueRegistry
 # pallet. Leases: on the full stack they come from `tenantctl submit` with a
 # pull Agent (suite 70's path, needs Docker and the Control Plane). A native
-# replay on a dev chain sets QUEUE93_LEASE_ID and QUEUE93_PROVIDER_HEX to a
+# replay on a dev chain sets QUEUE83_LEASE_ID and QUEUE83_PROVIDER_HEX to a
 # lease that the chain's genesis already holds (Active, this tenant as consumer);
 # the suite then skips the submit path. Nothing else changes.
 #
@@ -67,7 +67,7 @@ tenant_account="$("$tenantctl" account --wallet "$tenant_seed" 2>/dev/null)" \
 [[ "$tenant_account" =~ ^[0-9a-f]{64}$ ]] || fail "tenantctl account printed '$tenant_account'"
 
 fund_output="$(SUBSTRATE_RPC_URL="$chain" \
-  "$repo_root/deployments/scripts/fund-dev-providers.sh" "$tenant_account:suite93-tenant" 2>&1)" \
+  "$repo_root/deployments/scripts/fund-dev-providers.sh" "$tenant_account:suite83-tenant" 2>&1)" \
   || fail "fund-dev-providers.sh failed for the tenant: $fund_output"
 
 pk_out="$("$tenantctl" account public-key --wallet "$tenant_seed" 2>/dev/null)" \
@@ -87,12 +87,12 @@ genesis="$("$tenantctl" queue genesis --chain "$chain" 2>/dev/null)" \
 [[ "$genesis" =~ ^[0-9a-f]{64}$ ]] || fail "queue genesis printed '$genesis'"
 
 # --- the lease and its provider ------------------------------------------
-if [[ -n "${QUEUE93_LEASE_ID:-}" ]]; then
-  [[ -n "${QUEUE93_PROVIDER_HEX:-}" ]] || fail "QUEUE93_LEASE_ID needs QUEUE93_PROVIDER_HEX"
-  [[ "$QUEUE93_LEASE_ID" =~ ^[0-9]+$ ]] || fail "QUEUE93_LEASE_ID must be a number"
-  [[ "$QUEUE93_PROVIDER_HEX" =~ ^[0-9a-f]{64}$ ]] || fail "QUEUE93_PROVIDER_HEX must be 64 hex characters"
-  lease="$QUEUE93_LEASE_ID"
-  provider_id="$QUEUE93_PROVIDER_HEX"
+if [[ -n "${QUEUE83_LEASE_ID:-}" ]]; then
+  [[ -n "${QUEUE83_PROVIDER_HEX:-}" ]] || fail "QUEUE83_LEASE_ID needs QUEUE83_PROVIDER_HEX"
+  [[ "$QUEUE83_LEASE_ID" =~ ^[0-9]+$ ]] || fail "QUEUE83_LEASE_ID must be a number"
+  [[ "$QUEUE83_PROVIDER_HEX" =~ ^[0-9a-f]{64}$ ]] || fail "QUEUE83_PROVIDER_HEX must be 64 hex characters"
+  lease="$QUEUE83_LEASE_ID"
+  provider_id="$QUEUE83_PROVIDER_HEX"
   log "lease $lease from the chain's genesis (native replay; provider $provider_id)"
 else
   # --- the pull Agent: its provider is the lease's provider (suite 70's path) -
@@ -162,7 +162,7 @@ for i in 1 2 3; do
 done
 log "the queue is registered and admitted by all three nodes"
 
-if [[ -z "${QUEUE93_LEASE_ID:-}" ]]; then
+if [[ -z "${QUEUE83_LEASE_ID:-}" ]]; then
   # --- the lease: suite 70's path (tenantctl submit, the pull Agent deploys) ----
   workload_id="$(uuidgen)"
   "$tenantctl" submit --wallet "$tenant_seed" --chain "$chain" \
