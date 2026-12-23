@@ -18,6 +18,7 @@ import (
 // proof is checked against (GP4: the key comes from chain state, not the Agent).
 type Target struct {
 	Endpoint string
+	Port     uint16 // the port of the signed record (the join compares it with the declared port)
 	Account  [32]byte
 	Genesis  [32]byte
 	Key      []byte

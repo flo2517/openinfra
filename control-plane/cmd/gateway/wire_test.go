@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,16 +13,18 @@ import (
 	"time"
 
 	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/gateway"
 )
 
 // fakeChain is the finalized chain the command reads: one group with lease 7, Active,
-// provided by an account whose present key is pub.
+// provided by an account whose present key is pub, and consumed by the tenant consumer.
 type fakeChain struct {
 	head     string
 	number   uint64
 	provider [32]byte
 	pub      ed25519.PublicKey
+	consumer [32]byte
 }
 
 func (f *fakeChain) ReadHead(context.Context) (string, error) { return f.head, nil }
@@ -30,7 +35,7 @@ func (f *fakeChain) ReplicaLeasesAt(context.Context, string, [32]byte, [32]byte)
 	return []uint64{7}, true, nil
 }
 func (f *fakeChain) FinalizedLeaseFactsAt(context.Context, string, uint64) (blockchainbridge.LeaseFacts, bool, error) {
-	return blockchainbridge.LeaseFacts{Provider: f.provider, Active: true, End: 2000}, true, nil
+	return blockchainbridge.LeaseFacts{Provider: f.provider, Consumer: f.consumer, Active: true, End: 2000}, true, nil
 }
 func (f *fakeChain) PresentKeyAt(context.Context, string, [32]byte) ([32]byte, error) {
 	var k [32]byte
@@ -43,29 +48,44 @@ type acceptAll struct{}
 
 func (acceptAll) Probe(context.Context, string, []byte, gateway.Challenge) error { return nil }
 
-// TestWithEverySettingNothingRoutesWithoutADeclaration starts wire() with the settings the
-// command takes, against a fake chain and a fake mailbox, and runs one refresh. The lease's
-// signed record is read and verified, but a route opens only on a tenant's declaration
-// (Joined), and no declaration is posted here, so the route must stay closed. The positive
-// path (a declaration opens the route) is NOT covered: the intake refuses every declaration
-// because LeaseFacts.Published is never set (see the PR's notes).
-func TestWithEverySettingNothingRoutesWithoutADeclaration(t *testing.T) {
+// fixture is one command wired with every setting, against a fake chain and a fake mailbox
+// that serves lease 7's signed record on port 443.
+type fixture struct {
+	app      *app
+	chain    *fakeChain
+	tenant   *compositesig.PrivateKey
+	genesis  [32]byte
+	gwAcct   [32]byte
+	recorded []byte
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
 	pub, priv, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var provider, genesis, gwAccount [32]byte
 	provider[0], genesis[0], gwAccount[0] = 0x40, 0x6e, 0x0a
-	const port = 9000
 	now := time.Now()
 	signed, err := gateway.SignLeaseRecord(priv, gateway.LeaseRecord{
-		Genesis: genesis, LeaseID: 7, Provider: provider, Port: port,
+		Genesis: genesis, LeaseID: 7, Provider: provider, Port: 443,
 		KeyFingerprint: [32]byte{0x0f}, SignedAt: uint64(now.Unix()) - 10, Lifetime: 3600,
-		HostPort: "127.0.0.1:9000",
+		HostPort: "127.0.0.1:443",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	seed := make([]byte, 64)
+	for i := range seed {
+		seed[i] = byte(0x21 + i)
+	}
+	tenant, err := compositesig.NewPrivateKey(compositesig.Composite65, seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var consumer [32]byte
+	copy(consumer[:], tenant.PublicKey()[:32])
 	mailbox := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/lease-endpoint-records/7") {
 			http.NotFound(w, r)
@@ -73,9 +93,9 @@ func TestWithEverySettingNothingRoutesWithoutADeclaration(t *testing.T) {
 		}
 		_, _ = w.Write(signed)
 	}))
-	defer mailbox.Close()
+	t.Cleanup(mailbox.Close)
 
-	chain := &fakeChain{head: "0x" + strings.Repeat("01", 32), number: 1000, provider: provider, pub: pub}
+	chain := &fakeChain{head: "0x" + strings.Repeat("01", 32), number: 1000, provider: provider, pub: pub, consumer: consumer}
 	a, err := wire(settings{
 		account:       gwAccount,
 		consumer:      [32]byte{0x06},
@@ -91,13 +111,57 @@ func TestWithEverySettingNothingRoutesWithoutADeclaration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer a.revisions.Close()
-	defer a.intakeLn.Close()
+	t.Cleanup(func() { a.revisions.Close(); a.intakeLn.Close() })
+	return &fixture{app: a, chain: chain, tenant: tenant, genesis: genesis, gwAcct: gwAccount, recorded: signed}
+}
 
-	if err := a.builder.Refresh(context.Background()); err != nil {
+// post sends one declaration to the intake, the way a tenant does.
+func (f *fixture) post(t *testing.T, d gateway.IngressDeclaration) int {
+	t.Helper()
+	signed, err := gateway.Sign(f.tenant, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(map[string]any{
+		"label": signed.Label, "suffix": hex.EncodeToString(signed.Suffix[:]), "lease": signed.Lease,
+		"port": signed.Port, "genesis": hex.EncodeToString(signed.Genesis[:]),
+		"account": hex.EncodeToString(signed.Account[:]), "gateway": hex.EncodeToString(signed.Gateway[:]),
+		"revision": signed.Revision, "expiry": signed.Expiry,
+		"composite_key": hex.EncodeToString(signed.CompositeKey), "signature": hex.EncodeToString(signed.Signature),
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/ingress", bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+	f.app.intake.Handler().ServeHTTP(rec, req)
+	return rec.Code
+}
+
+// TestWithEverySettingNothingRoutesWithoutADeclaration: the lease's signed record is read
+// and verified, but a route opens only on a tenant's declaration, so none is routed here.
+func TestWithEverySettingNothingRoutesWithoutADeclaration(t *testing.T) {
+	f := newFixture(t)
+	if err := f.app.builder.Refresh(context.Background()); err != nil {
 		t.Fatalf("refresh: %v", err)
 	}
-	if routed := a.builder.Routed(); len(routed) != 0 {
+	if routed := f.app.builder.Routed(); len(routed) != 0 {
 		t.Fatalf("routed %v with no declaration, want none", routed)
+	}
+}
+
+// TestWithEverySettingADeclarationOpensTheRoute: the positive path. A declaration for lease
+// 7 on the record's port is accepted (204) at the intake, and the next refresh routes lease 7.
+func TestWithEverySettingADeclarationOpensTheRoute(t *testing.T) {
+	f := newFixture(t)
+	code := f.post(t, gateway.IngressDeclaration{
+		Label: "shop", Lease: 7, Port: 443, Genesis: f.genesis, Account: [32]byte{0x06},
+		Gateway: f.gwAcct, Revision: 1, Expiry: 1500,
+	})
+	if code != http.StatusNoContent {
+		t.Fatalf("declaration answered %d, want 204", code)
+	}
+	if err := f.app.builder.Refresh(context.Background()); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if routed := f.app.builder.Routed(); len(routed) != 1 || routed[0] != 7 {
+		t.Fatalf("routed %v, want [7]", routed)
 	}
 }

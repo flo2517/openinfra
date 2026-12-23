@@ -228,8 +228,8 @@ func TestAnExpiredOpeningIsDroppedButItsFloorKeepsGJ1(t *testing.T) {
 	r := joined.routes[7]
 	joined.record(d, open) // a replay of the same revision
 	joined.mu.Unlock()
-	if r.open || r.endpoint != "" || r.expiry != 0 || r.revision != d.Revision {
-		t.Fatalf("expired entry = %+v; want closed, no endpoint, floor kept", r)
+	if r.open || r.port != 0 || r.expiry != 0 || r.revision != d.Revision {
+		t.Fatalf("expired entry = %+v; want closed, no port, floor kept", r)
 	}
 	if got := joined.routes[7]; got.open {
 		t.Fatal("a replay of the floor revision reopened the expired route")
@@ -241,8 +241,7 @@ func TestAnExpiredOpeningIsDroppedButItsFloorKeepsGJ1(t *testing.T) {
 // further away than one day. The tenant must sign a new revision to reopen.
 func TestARecordedRefusalClosesTheOldRoute(t *testing.T) {
 	refusals := map[string]func(d IngressDeclaration) IngressDeclaration{
-		"a port that is not the published one": func(d IngressDeclaration) IngressDeclaration { d.Port = 8443; return d },
-		"an expiry further than one day":       func(d IngressDeclaration) IngressDeclaration { d.Expiry = 100 + MaxIngressExpiryBlocks + 1; return d },
+		"an expiry further than one day": func(d IngressDeclaration) IngressDeclaration { d.Expiry = 100 + MaxIngressExpiryBlocks + 1; return d },
 	}
 	for name, change := range refusals {
 		t.Run(name, func(t *testing.T) {
@@ -325,5 +324,81 @@ func TestRestartWithTheRealCallerAndStore(t *testing.T) {
 	}
 	if v := joinedView(t, joined, 100); len(v.Targets) != 1 {
 		t.Fatal("the newest declaration presented again did not route")
+	}
+}
+
+// openDeclared is an accepted declaration on port 443 for lease 7, applied to joined.
+func openDeclared(t *testing.T, joined *Declared) {
+	t.Helper()
+	c, _, d, _, _ := callerFixture(t, activeFacts())
+	if dec, err := joined.Decide(context.Background(), c, d, 100); err != nil || !dec.Open {
+		t.Fatalf("setup: decision = %+v, %v; want open", dec, err)
+	}
+}
+
+// refreshedRoutes runs one refresh over a chain view with the given targets.
+func refreshedRoutes(t *testing.T, joined *Declared, targets map[uint64]Target) []uint64 {
+	t.Helper()
+	_, b := joinedBuilder(t, viewWith(100, targets), joined)
+	if err := b.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return b.Routed()
+}
+
+// (1) No verified record for the lease at this head: nothing routes.
+func TestWithoutARecordTheDeclarationOpensNothing(t *testing.T) {
+	joined := NewDeclared()
+	openDeclared(t, joined)
+	if got := refreshedRoutes(t, joined, map[uint64]Target{}); len(got) != 0 {
+		t.Fatalf("routed %v with no record for lease 7", got)
+	}
+}
+
+// (2) The record's port differs from the declared one: nothing routes.
+func TestARecordOnAnotherPortOpensNothing(t *testing.T) {
+	joined := NewDeclared()
+	openDeclared(t, joined)
+	if got := refreshedRoutes(t, joined, map[uint64]Target{7: target("127.0.0.1:444", 1)}); len(got) != 0 {
+		t.Fatalf("routed %v on port 444 against the declared 443", got)
+	}
+}
+
+// (3) A record that changes its port closes the route until a matching declaration exists.
+func TestAChangedRecordPortClosesTheRoute(t *testing.T) {
+	joined := NewDeclared()
+	openDeclared(t, joined)
+	if got := refreshedRoutes(t, joined, map[uint64]Target{7: target("127.0.0.1:443", 1)}); len(got) != 1 {
+		t.Fatalf("setup: routed %v, want [7]", got)
+	}
+	if got := refreshedRoutes(t, joined, map[uint64]Target{7: target("127.0.0.1:9001", 1)}); len(got) != 0 {
+		t.Fatalf("a record moved to port 9001 still routed: %v", got)
+	}
+}
+
+// (4) A record that expires (no verified, live record in the view) closes the route.
+func TestAnExpiredRecordClosesTheRoute(t *testing.T) {
+	joined := NewDeclared()
+	openDeclared(t, joined)
+	if got := refreshedRoutes(t, joined, map[uint64]Target{7: target("127.0.0.1:443", 1)}); len(got) != 1 {
+		t.Fatalf("setup: routed %v, want [7]", got)
+	}
+	if got := refreshedRoutes(t, joined, map[uint64]Target{}); len(got) != 0 {
+		t.Fatalf("an expired record still routed: %v", got)
+	}
+}
+
+// Memory: a declaration for a new lease past the bound opens nothing and is not stored.
+func TestTheJoinsMemoryIsBounded(t *testing.T) {
+	d := NewDeclared()
+	for lease := uint64(1); lease <= maxDeclaredLeases; lease++ {
+		d.record(IngressDeclaration{Lease: lease, Revision: 1, Expiry: 1000}, Decision{Open: true, Port: 443, Recorded: true})
+	}
+	d.record(IngressDeclaration{Lease: maxDeclaredLeases + 1, Revision: 1, Expiry: 1000}, Decision{Open: true, Port: 443, Recorded: true})
+	if len(d.routes) != maxDeclaredLeases {
+		t.Fatalf("the join stored %d leases, want the bound %d", len(d.routes), maxDeclaredLeases)
+	}
+	if got := refreshedRoutes(t, d, map[uint64]Target{maxDeclaredLeases + 1: target("127.0.0.1:443", 1)}); len(got) != 0 {
+		t.Fatalf("a lease past the bound routed: %v", got)
 	}
 }

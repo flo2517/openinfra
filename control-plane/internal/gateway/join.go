@@ -24,9 +24,14 @@ type Declared struct {
 type declaredRoute struct {
 	revision uint64
 	open     bool
-	endpoint string
+	port     uint16
 	expiry   uint64
 }
+
+// maxDeclaredLeases bounds the join's memory: one entry per lease that was ever
+// declared. A declaration for a new lease past the bound opens nothing (and is not
+// stored), so the memory stays bounded however many declarations arrive.
+const maxDeclaredLeases = 4096
 
 // NewDeclared returns an empty join: no lease routes until a declaration opens it.
 func NewDeclared() *Declared {
@@ -65,9 +70,12 @@ func (d *Declared) record(decl IngressDeclaration, dec Decision) {
 	if seen && decl.Revision <= cur.revision {
 		return // GJ1: not above the highest revision applied for this lease
 	}
+	if !seen && len(d.routes) >= maxDeclaredLeases {
+		return // bounded memory: a new lease past the bound is not stored, so it opens nothing
+	}
 	switch {
 	case dec.Open:
-		d.routes[decl.Lease] = declaredRoute{revision: decl.Revision, open: true, endpoint: dec.Endpoint, expiry: decl.Expiry}
+		d.routes[decl.Lease] = declaredRoute{revision: decl.Revision, open: true, port: dec.Port, expiry: decl.Expiry}
 	case dec.Recorded:
 		d.routes[decl.Lease] = declaredRoute{revision: decl.Revision}
 	}
@@ -105,7 +113,9 @@ func (j *Joined) FinalizedView(ctx context.Context, consumer, commitment [32]byt
 	kept := make(map[uint64]Target, len(view.Targets))
 	for lease, t := range view.Targets {
 		r, ok := j.declared.routes[lease]
-		if !ok || !r.open || r.expiry <= view.Number || r.endpoint != t.Endpoint {
+		// No record in the view (no verified, live record at this head) opens nothing; a
+		// record on another port than the declared one opens nothing (ADR-069 Amendment 3).
+		if !ok || !r.open || r.expiry <= view.Number || r.port != t.Port {
 			continue
 		}
 		kept[lease] = t

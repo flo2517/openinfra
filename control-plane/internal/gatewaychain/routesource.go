@@ -146,7 +146,7 @@ func (s *RouteSource) resolve(ctx context.Context, lease, number uint64, provide
 	if err == nil {
 		rec, err := gateway.VerifyLeaseRecord(wire, s.Genesis, provider, lease, ed25519.PublicKey(present[:]), now)
 		if err == nil {
-			t := gateway.Target{Endpoint: rec.HostPort, Account: provider, Genesis: s.Genesis, Key: append([]byte(nil), present[:]...)}
+			t := gateway.Target{Endpoint: rec.HostPort, Port: rec.Port, Account: provider, Genesis: s.Genesis, Key: append([]byte(nil), present[:]...)}
 			s.remember(lease, kept{target: t, signedAt: rec.SignedAt, lifetime: rec.Lifetime, key: present, lease: lease})
 			return t, true
 		}

@@ -6,15 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net"
-	"strconv"
 )
 
 // LeaseFacts is what the chain says about one lease at a finalized block.
 type LeaseFacts struct {
-	Active    bool
-	Consumer  [32]byte // the lease's tenant account (Ed25519 half of its key)
-	Published string   // host:port the Agent published for this lease (GR1)
+	Active   bool
+	Consumer [32]byte // the lease's tenant account (Ed25519 half of its key)
 }
 
 // LeaseReader reads a lease at the finalized head. The pallet-backed reader is
@@ -25,9 +22,9 @@ type LeaseReader interface {
 
 // Decision is what the caller does with a route after one declaration.
 type Decision struct {
-	Open     bool   // true: route to Endpoint
-	Endpoint string // host:port, set only when Open
-	Reason   string // why the route is closed or refused, for the log
+	Open   bool   // true: the route is open on Port, if the lease's signed record agrees
+	Port   uint16 // the declared port, set only when Open
+	Reason string // why the route is closed or refused, for the log
 	// Recorded is true when a newer revision for (lease, gateway) was stored by
 	// this call. The old route closes even when the new declaration is then
 	// refused, so a withdrawal cannot be stopped by a refusal (GR6).
@@ -122,15 +119,8 @@ func (c *IngressCaller) Decide(ctx context.Context, d IngressDeclaration, head u
 	if d.Expiry-head > MaxIngressExpiryBlocks {
 		return refused("expiry is further ahead than one day", ErrIngressRefused)
 	}
-	// GR1: the workload port is the one the Agent published for this lease.
-	_, port, err := net.SplitHostPort(facts.Published)
-	if err != nil {
-		return refused("published endpoint does not parse", ErrIngressRefused)
-	}
-	// Range-checked before the conversion: 65537 must not become port 1 (review).
-	p, err := strconv.Atoi(port)
-	if err != nil || p < 1 || p > 65535 || uint16(p) != d.Port {
-		return refused("declared port is not the port published for this lease", ErrIngressRefused)
-	}
-	return Decision{Open: true, Endpoint: facts.Published, Recorded: recorded}, nil
+	// The port is not compared here: the endpoint is in the lease's signed record, which
+	// only the join sees, at the same finalized head (ADR-069 Amendment 3). The join
+	// opens the route only when the record's port is this one.
+	return Decision{Open: true, Port: d.Port, Recorded: recorded}, nil
 }
