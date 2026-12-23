@@ -3641,6 +3641,20 @@ mod tests {
         assert!(unpaid_notice(agent_core::ChainMode::Pull).is_none());
     }
 
+    /// An existing `config.yaml` with no `chain` section is still read as `off`
+    /// (an upgrade never moves an install), so `start` and `join` still tell it
+    /// that it will not be paid.
+    #[test]
+    fn a_config_without_a_chain_section_is_still_told_it_will_not_be_paid() {
+        let mut value = serde_yaml::to_value(AgentConfig::default()).unwrap();
+        let removed = value.as_mapping_mut().unwrap().remove("chain");
+        assert!(removed.is_some(), "the default config has a chain section");
+        let config: AgentConfig = serde_yaml::from_value(value).unwrap();
+        assert_eq!(config.chain.chain_mode, agent_core::ChainMode::Off);
+        assert!(unpaid_notice(config.chain.chain_mode).is_some());
+        assert!(payment_status(Some(&config)).starts_with("NOT PAID"));
+    }
+
     /// `doctor` states it, from the config; an unreadable config is UNKNOWN.
     #[test]
     fn doctor_payment_line_follows_the_chain_mode() {

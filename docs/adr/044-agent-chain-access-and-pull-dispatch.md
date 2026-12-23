@@ -380,8 +380,9 @@ end of Stage 1.
 
 ### Rollout record (2026-12-23)
 
-The default moved on 2026-12-23, before the exit criteria were all proven in one run: Florian decided
-to merge the v4.0 work as a whole and test it in one big run, correcting afterwards. Suites 60, 70
+The default moved on 2026-12-23, before the exit criteria were all proven in one run. Decided by the
+coordinator under Florian's delegation; Florian asked to merge v4.0 first and test it as a whole
+afterwards, correcting what the run shows. Suites 60, 70
 and 80 had passed in `pull` (run 51130793802); suite 90 in `pull` was still running (run
 51397609657). What changed: the Makefile's `AGENT_CHAIN_MODE` defaults to `pull`; `agent-cli init`
 writes `pull` and, because `pull` cannot start without a chain spec, refuses to run without
