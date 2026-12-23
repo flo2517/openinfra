@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -1015,13 +1016,11 @@ func deleteListedHeads(dir string, leaseID uint64, stream observationbatch.Strea
 		}
 		// One call per segment (SG26): the node lists the common prefix of a call, so a segment's
 		// own prefix keeps each listing short. A stop names where it was, so a run can resume.
+		del := func(ctx context.Context, names []string) ([]string, error) {
+			return store.DeleteNamed(ctx, node, names)
+		}
 		for _, segment := range segments {
-			deleted, err := store.DeleteNamed(context.Background(), node, bySegment[segment])
-			for _, name := range deleted {
-				fmt.Fprintf(stdout, "%s: deleted %q\n", node, name)
-			}
-			if err != nil {
-				fmt.Fprintf(stderr, "%s: stopped at segment %s after %d deleted; run again to resume (the deleted names are gone)\n", node, segment, len(deleted))
+			if err := deleteSegmentUntilDone(context.Background(), del, bySegment[segment], deletePace, node.String(), stdout, stderr); err != nil {
 				failures = append(failures, fmt.Errorf("%s: %w", node, err))
 				break
 			}
@@ -1048,4 +1047,61 @@ func groupBySegment(names []string) (objects, segments []string, bySegment map[s
 		bySegment[segment] = append(bySegment[segment], object)
 	}
 	return objects, segments, bySegment
+}
+
+// deletePace is the wait between two runs of one segment's deletion when the node stops it (the
+// node serves ten pages a minute).
+const deletePace = time.Minute
+
+// maxDeleteRuns bounds the runs of one segment, so a node that never progresses ends the command.
+const maxDeleteRuns = 100_000
+
+// namedDelete is DeleteNamed on one node.
+type namedDelete func(ctx context.Context, names []string) ([]string, error)
+
+// deleteSegmentUntilDone deletes the names of one segment, and keeps going after the node stops it.
+// A stop says every name up to After is handled (storage's StoppedError), so the next run starts
+// with the names after it, in the same command, after the pace. A stop with no progress, or
+// anything but a stop, ends it. A name the node does not list is reported and finishes the segment.
+func deleteSegmentUntilDone(ctx context.Context, del namedDelete, names []string, pause time.Duration, node string, stdout, stderr io.Writer) error {
+	remaining := slices.Clone(names)
+	sort.Strings(remaining)
+	for runs := 1; len(remaining) > 0; runs++ {
+		if runs > maxDeleteRuns {
+			return fmt.Errorf("%d name(s) still listed after %d runs: stopping", len(remaining), runs)
+		}
+		deleted, err := del(ctx, remaining)
+		for _, name := range deleted {
+			fmt.Fprintf(stdout, "%s: deleted %q\n", node, name)
+		}
+		if errors.Is(err, tenantobjects.ErrNotNamed) {
+			fmt.Fprintf(stderr, "%s: %v\n", node, err)
+		}
+		var stopped *tenantobjects.StoppedError
+		if !errors.As(err, &stopped) {
+			if err != nil && !errors.Is(err, tenantobjects.ErrNotNamed) {
+				return err
+			}
+			return nil
+		}
+		if stopped.After == "" && len(deleted) == 0 {
+			return fmt.Errorf("no progress before the stop: %w", stopped)
+		}
+		var next []string
+		for _, name := range remaining {
+			if name > stopped.After {
+				next = append(next, name)
+			}
+		}
+		fmt.Fprintf(stderr, "%s: paused after %q with %d name(s) left; continuing\n", node, stopped.After, len(next))
+		remaining = next
+		if len(remaining) > 0 && pause > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(pause):
+			}
+		}
+	}
+	return nil
 }

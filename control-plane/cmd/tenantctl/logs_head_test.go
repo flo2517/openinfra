@@ -2,9 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"github.com/openinfra/network/pkg/tenantobjects"
 	"os"
 	"path/filepath"
 	"strings"
@@ -320,5 +323,70 @@ func TestGroupBySegmentOnALargeFolder(t *testing.T) {
 	}
 	if !strings.HasPrefix(objects[0], "observation/42/stdout/") {
 		t.Fatalf("the object name is not the writer's: %s", objects[0])
+	}
+}
+
+// fakeFolder is a node's names for one segment: it deletes at most page names per run, and then
+// stops with a StoppedError after the last name it handled, as storage's DeleteNamed does.
+type fakeFolder struct {
+	held map[string]bool
+	page int
+	runs int
+}
+
+func (f *fakeFolder) delete(_ context.Context, names []string) ([]string, error) {
+	f.runs++
+	var deleted []string
+	var after string
+	for _, name := range names {
+		if !f.held[name] {
+			after = name
+			continue
+		}
+		if len(deleted) == f.page {
+			// Stopped with this name still to do: every name before it is handled.
+			return deleted, &tenantobjects.StoppedError{After: after, Err: errors.New("the node serves ten pages a minute")}
+		}
+		delete(f.held, name)
+		deleted = append(deleted, name)
+		after = name
+	}
+	return deleted, nil
+}
+
+// SG26: a large folder is emptied in one run of the command, and running it again only finds what is
+// left. The test runs the whole command several times with the same list until the folder is empty.
+func TestLargeCleanupEmptiesTheFolderAcrossStops(t *testing.T) {
+	var names []string
+	held := map[string]bool{}
+	for i := 0; i < 12_000; i++ {
+		name := fmt.Sprintf("observation/42/stdout/%s/head-%020d-none.head", strings.Repeat("a", 32), i)
+		names = append(names, name)
+		held[name] = true
+	}
+	folder := &fakeFolder{held: held, page: 2_500}
+	var out, errs strings.Builder
+	for run := 0; run < 10 && len(folder.held) > 0; run++ {
+		if err := deleteSegmentUntilDone(context.Background(), folder.delete, names, 0, "node", &out, &errs); err != nil {
+			t.Fatalf("run %d: %v", run, err)
+		}
+	}
+	if len(folder.held) != 0 {
+		t.Fatalf("%d names are still held after the command ran", len(folder.held))
+	}
+	if got := strings.Count(out.String(), ": deleted "); got != 12_000 {
+		t.Fatalf("%d deletions printed, want 12000", got)
+	}
+}
+
+// A stop that makes no progress ends the segment instead of looping.
+func TestNoProgressStopsInsteadOfLooping(t *testing.T) {
+	stuck := func(context.Context, []string) ([]string, error) {
+		return nil, &tenantobjects.StoppedError{Err: errors.New("the node is busy")}
+	}
+	var out, errs strings.Builder
+	err := deleteSegmentUntilDone(context.Background(), stuck, []string{"observation/42/stdout/x/head-1.head"}, 0, "node", &out, &errs)
+	if err == nil || !strings.Contains(err.Error(), "no progress") {
+		t.Fatalf("a stop with no progress did not end the segment: %v", err)
 	}
 }
