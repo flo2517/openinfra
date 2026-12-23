@@ -2541,7 +2541,7 @@ impl pallet_network_validator::WeightInfo for NetworkValidatorWeightInfo {
     }
 
     fn close_round() -> Weight {
-        measured(545_500_000, 13_978, 73, 68)
+        measured(565_000_000, 14_978, 75, 70)
     }
 
     fn dispute_round() -> Weight {

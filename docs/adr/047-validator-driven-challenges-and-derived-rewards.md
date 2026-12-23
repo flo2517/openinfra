@@ -464,10 +464,20 @@ migration runs once.
 it is past its closing window. Anyone may call it and pays its normal fee. It never touches a
 round that can still close. It has no effect on scores, points or stakes.
 
+### 3. A round that can no longer be disputed is cleared too
+
+The committee and the counted submitters of a closed round serve disputes only. They are removed
+once the dispute window is over and no dispute on the round is open, by `clear_round` or by the
+closing of a later round of the same provider and dimension: each closing clears the one round that
+has just left both windows. The round's result stays, because penalties and rewards read it. This
+ends the "each closed round keeps its committee" of Amendment 3 §1.
+
 ### Tests required
 
 An unregistered account cannot be scored; submissions are kept until the last block of the closing
-window and removable from the next one; a second clearing is refused.
+window and removable from the next one; a second clearing is refused; a committee is kept during the
+dispute window and while a dispute is open; closing rounds one after the other keeps the number of
+stored committees constant.
 
 ## Verification
 

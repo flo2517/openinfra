@@ -544,9 +544,8 @@ pub mod pallet {
     /// existing fixed-width SCALE layout (already decoded byte-for-byte by
     /// `control-plane/internal/blockchainbridge/roundresult.go`) stays
     /// unchanged; only `resolve_dispute` ever reads this map. Written
-    /// alongside `Rounds` at `close_round` time; kept for the same
-    /// lifetime `Rounds` itself already is (this pallet does not prune
-    /// closed rounds today, ADR-018 does not change that).
+    /// alongside `Rounds` at `close_round` time; removed once the round
+    /// can no longer be disputed ([`Pallet::clear_round`]).
     #[pallet::storage]
     pub type RoundSubmitters<T: Config> = StorageNMap<
         _,
@@ -603,8 +602,9 @@ pub mod pallet {
         StorageMap<_, Twox64Concat, u64, BoundedVec<T::AccountId, T::MaxValidators>, OptionQuery>;
 
     /// The committee of each closed round, kept so that who may dispute it
-    /// does not change once the round's seed and set have been pruned. Same
-    /// lifetime as [`Rounds`].
+    /// does not change once the round's seed and set have been pruned.
+    /// Removed once the round can no longer be disputed
+    /// ([`Pallet::clear_round`]).
     #[pallet::storage]
     pub type RoundCommittee<T: Config> = StorageNMap<
         _,
@@ -1291,6 +1291,12 @@ pub mod pallet {
             // each submission's payload_hash in the emitted events.
             Evidence::<T>::remove((&provider, round, dimension));
 
+            // One old round is cleared for each round closed, so what is
+            // stored per provider and dimension stays bounded.
+            if let Some(old) = round.checked_sub(Self::clearing_lag()) {
+                Self::do_clear_round(&provider, old, dimension)?;
+            }
+
             // An older round closed after a newer one is recorded and
             // rewarded, but does not overwrite the newer score.
             let newest = LatestClosedRound::<T>::get(&provider, dimension)
@@ -1464,8 +1470,10 @@ pub mod pallet {
             Self::settle_dispute(provider, round, dimension, Ruling::Unruled)
         }
 
-        /// Remove the submissions of a round that can no longer close.
-        /// Permissionless; the caller pays the fee.
+        /// Remove what a round no longer needs: its submissions once it can
+        /// no longer close, its committee and submitters once it can no
+        /// longer be disputed and no dispute on it is open. The result in
+        /// [`Rounds`] stays. Permissionless; the caller pays the fee.
         #[pallet::call_index(10)]
         #[pallet::weight(T::WeightInfo::clear_round())]
         pub fn clear_round(
@@ -1522,6 +1530,19 @@ pub mod pallet {
             dimension: ScoreDimension,
         ) -> Result<bool, DispatchError> {
             let key = (provider, round, dimension);
+            if let Some(result) = Rounds::<T>::get(key) {
+                let deadline = result.closed_at.saturating_add(T::DisputeWindow::get());
+                let disputable = frame_system::Pallet::<T>::block_number() <= deadline;
+                if disputable
+                    || result.status == RoundStatus::Disputed
+                    || !RoundSubmitters::<T>::contains_key(key)
+                {
+                    return Ok(false);
+                }
+                RoundCommittee::<T>::remove(key);
+                RoundSubmitters::<T>::remove(key);
+                return Ok(true);
+            }
             let closable =
                 Self::current_round()?.saturating_sub(round) <= ROUND_CLOSE_WINDOW_ROUNDS;
             if closable || !Evidence::<T>::contains_key(key) {
@@ -1529,6 +1550,15 @@ pub mod pallet {
             }
             Evidence::<T>::remove(key);
             Ok(true)
+        }
+
+        /// How many rounds before the one being closed a round is certain to
+        /// be past its closing and dispute windows.
+        pub fn clearing_lag() -> u64 {
+            let window: u64 = T::DisputeWindow::get().unique_saturated_into();
+            window
+                .div_ceil(T::RoundLength::get().max(1))
+                .saturating_add(ROUND_CLOSE_WINDOW_ROUNDS)
         }
 
         fn join_active_set(who: &T::AccountId) -> DispatchResult {

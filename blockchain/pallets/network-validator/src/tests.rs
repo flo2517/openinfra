@@ -2815,3 +2815,73 @@ fn submissions_of_a_round_that_never_closed_are_removable_once_it_cannot_close()
         assert_noop!(clear(ROUND + 50), crate::Error::<Test>::NothingToClear);
     });
 }
+
+fn stored(round: u64) -> (bool, bool) {
+    let key = (PROVIDER, round, DIMENSION);
+    (
+        crate::RoundCommittee::<Test>::contains_key(key),
+        crate::RoundSubmitters::<Test>::contains_key(key),
+    )
+}
+
+#[test]
+fn a_committee_is_removable_once_its_round_cannot_be_disputed() {
+    new_test_ext().execute_with(|| {
+        clear_recorded();
+        register_validators(6);
+        close(ROUND, 9_000);
+        let last = System::block_number() + DisputeWindow::get();
+        System::set_block_number(last);
+        assert_noop!(clear(ROUND), crate::Error::<Test>::NothingToClear);
+
+        System::set_block_number(last + 1);
+        assert_ok!(clear(ROUND));
+        assert_eq!(stored(ROUND), (false, false));
+        assert!(crate::Rounds::<Test>::contains_key((
+            PROVIDER, ROUND, DIMENSION
+        )));
+        assert_noop!(clear(ROUND), crate::Error::<Test>::NothingToClear);
+        assert_noop!(
+            dispute(PROVIDER, ROUND),
+            crate::Error::<Test>::DisputeWindowClosed
+        );
+    });
+}
+
+#[test]
+fn an_open_dispute_keeps_what_its_ruling_needs() {
+    new_test_ext().execute_with(|| {
+        clear_recorded();
+        register_validators(6);
+        close(ROUND, 9_000);
+        let judged = counted(ROUND);
+        assert_ok!(dispute(PROVIDER, ROUND));
+        System::set_block_number(System::block_number() + DisputeWindow::get() + 1);
+        assert_noop!(clear(ROUND), crate::Error::<Test>::NothingToClear);
+
+        assert_ok!(resolve(ROUND, true));
+        assert_eq!(
+            crate::Validators::<Test>::get(judged).unwrap().stake,
+            100 - SlashAmount::get()
+        );
+        assert_ok!(clear(ROUND));
+        assert_eq!(stored(ROUND), (false, false));
+    });
+}
+
+#[test]
+fn closing_rounds_keeps_the_stored_committees_bounded() {
+    new_test_ext().execute_with(|| {
+        clear_recorded();
+        register_validators(6);
+        let lag = crate::ROUND_CLOSE_WINDOW_ROUNDS + 1;
+        for round in ROUND..ROUND + 12 {
+            close(round, 9_000);
+        }
+        for round in ROUND..ROUND + 12 {
+            let kept = round + lag > ROUND + 11;
+            assert_eq!(stored(round), (kept, kept), "round {round}");
+        }
+        assert_eq!(crate::Rounds::<Test>::iter().count(), 12);
+    });
+}
