@@ -401,6 +401,8 @@ pub struct ImageLimits {
     pub disk_bytes: u64,
     /// The most bytes the image's layers may unpack to, summed (FN13).
     pub unpacked_bytes: u64,
+    /// The most tar entries the image's layers may hold, summed over all of them.
+    pub max_entries: u64,
     /// Time allowed for the whole fetch of one image.
     pub deadline: Duration,
     /// How long one read may make no progress before it is abandoned (RD3c).
@@ -416,6 +418,7 @@ impl Default for ImageLimits {
             image_bytes: DEFAULT_LAYER_CAP_BYTES,
             disk_bytes: u64::MAX,
             unpacked_bytes: DEFAULT_UNPACKED_CAP_BYTES,
+            max_entries: MAX_TAR_ENTRIES,
             deadline: Duration::from_secs(30 * 60),
             read_stall: READ_STALL_LIMIT,
         }
@@ -655,12 +658,17 @@ pub fn fetch_image_blobs_owned(
     // FN13: the layers' unpacked size is bounded, not only their stored size. The config is the
     // first blob and is not a layer. A refusal drops the reservation, so the blobs go with it.
     let mut unpacked: u64 = 0;
+    let mut entries_used: u64 = 0;
     let deadline = Some(Instant::now() + limits.deadline);
     for blob in manifest.blobs.iter().skip(1) {
         let path = dest_dir.join(blob.as_str().trim_start_matches("sha256:"));
         let budget = limits.unpacked_bytes.saturating_sub(unpacked);
-        match unpacked_bytes_of(&path, budget, cancel, deadline, MAX_TAR_ENTRIES) {
-            Ok(size) => unpacked = unpacked.saturating_add(size),
+        let entries_left = limits.max_entries.saturating_sub(entries_used);
+        match unpacked_layer_of(&path, budget, cancel, deadline, entries_left) {
+            Ok((size, entries)) => {
+                unpacked = unpacked.saturating_add(size);
+                entries_used = entries_used.saturating_add(entries);
+            }
             Err(CountError::Refused(reason)) => return Err(LeaseImageError::Limit(reason)),
             Err(CountError::Read(error)) => return Err(LeaseImageError::Read(error)),
             Err(CountError::Cancelled) => return Err(LeaseImageError::LeaseEnded),
@@ -682,7 +690,11 @@ pub fn fetch_image_blobs_owned(
 
 /// Tar entries one layer may hold. A header is 512 bytes, so 200,000 of them are about 100 MiB of
 /// bare headers: a bound against inode exhaustion, far above any real layer.
-const MAX_TAR_ENTRIES: u64 = 200_000;
+///
+/// This is the default for a whole image: the entries of all its layers are counted together, and
+/// `ImageLimits::max_entries` sets the limit. A disk can run out of inodes well before it runs out of
+/// bytes, so the count is bounded on its own.
+const MAX_TAR_ENTRIES: u64 = 100_000;
 
 /// PAX extended headers are read whole, so they are bounded.
 const MAX_PAX_BYTES: u64 = 1024 * 1024;
@@ -739,13 +751,14 @@ enum CountError {
 /// with its two zero blocks, and only zero bytes may follow them.
 ///
 /// Reading checks the cancel flag and the deadline on every chunk.
-fn unpacked_bytes_of(
+/// The bytes one layer writes and the entries it holds. `max_entries` is what the image has left.
+fn unpacked_layer_of(
     path: &Path,
     budget: u64,
     cancel: &AtomicBool,
     deadline: Option<Instant>,
     max_entries: u64,
-) -> Result<u64, CountError> {
+) -> Result<(u64, u64), CountError> {
     let read_error = |error: std::io::Error| CountError::Read(error.to_string());
     let mut file = fs::File::open(path).map_err(read_error)?;
     let mut head = [0u8; 512];
@@ -759,7 +772,7 @@ fn unpacked_bytes_of(
         }
     }
     if got == 0 {
-        return Ok(0);
+        return Ok((0, 0));
     }
     file.seek(SeekFrom::Start(0)).map_err(read_error)?;
     let mut reader = BufReader::new(file);
@@ -790,6 +803,18 @@ fn unpacked_bytes_of(
         };
         walk_tar(&mut stream, budget, max_entries)
     }
+}
+
+/// The bytes one layer writes, for the tests.
+#[cfg(test)]
+fn unpacked_bytes_of(
+    path: &Path,
+    budget: u64,
+    cancel: &AtomicBool,
+    deadline: Option<Instant>,
+    max_entries: u64,
+) -> Result<u64, CountError> {
+    unpacked_layer_of(path, budget, cancel, deadline, max_entries).map(|(bytes, _)| bytes)
 }
 
 /// Reads from the decompressed stream, checking the cancel flag and the deadline before each read.
@@ -978,7 +1003,7 @@ fn walk_tar(
     stream: &mut CountedStream<'_>,
     budget: u64,
     max_entries: u64,
-) -> Result<u64, CountError> {
+) -> Result<(u64, u64), CountError> {
     let mut block = [0u8; 512];
     let mut entries: u64 = 0;
     let mut written: u64 = 0;
@@ -1009,7 +1034,7 @@ fn walk_tar(
             zero_blocks += 1;
             if zero_blocks == 2 {
                 finish_archive(stream)?;
-                return Ok(written);
+                return Ok((written, entries));
             }
             continue;
         }
@@ -1021,7 +1046,7 @@ fn walk_tar(
         }
         entries += 1;
         if entries > max_entries {
-            return Err(CountError::Refused("a layer has too many tar entries"));
+            return Err(CountError::Refused("the image has too many tar entries"));
         }
         // The size comes from this header only. A PAX size record is refused below.
         let size = tar_entry_size(&block)?;
@@ -1647,6 +1672,44 @@ mod lease_image_tests {
         }
         store.insert(manifest_digest.clone(), manifest);
         (manifest_digest, store)
+    }
+
+    /// The entry limit is for the whole image too: two layers that each hold two entries are refused
+    /// together under a limit of three, and accepted under four.
+    #[test]
+    fn the_entry_limit_is_counted_over_the_whole_image() {
+        use super::layer_deploy_tests::{archive, gzip, tar_header_named};
+        let dirs = |names: &[&[u8]]| {
+            gzip(&archive(
+                &names
+                    .iter()
+                    .map(|name| tar_header_named(name, 0, b'5').to_vec())
+                    .collect::<Vec<_>>(),
+            ))
+        };
+        let first = dirs(&[b"a/", b"b/"]);
+        let second = dirs(&[b"c/", b"d/"]);
+        let limits = |max_entries: u64| ImageLimits {
+            max_entries,
+            ..limits()
+        };
+        let (digest, store) = image_with_layers(std::slice::from_ref(&first));
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        assert!(
+            fetch_image_blobs(&digest, &[src(store)], dir.path(), limits(3), &registry).is_ok()
+        );
+        let (digest, store) = image_with_layers(&[first, second]);
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let refused = fetch_image_blobs(&digest, &[src(store)], dir.path(), limits(3), &registry);
+        assert!(matches!(refused, Err(LeaseImageError::Limit(_))));
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let (digest, store) = image_with_layers(&[dirs(&[b"a/", b"b/"]), dirs(&[b"c/", b"d/"])]);
+        assert!(
+            fetch_image_blobs(&digest, &[src(store)], dir.path(), limits(4), &registry).is_ok()
+        );
     }
 
     /// FN13j: the unpacked limit is for the whole image. Two layers that each pass alone are refused
@@ -2987,7 +3050,7 @@ mod layer_deploy_tests {
     }
 
     /// A 512-byte tar header with a valid checksum, for the counting tests.
-    fn tar_header_named(name: &[u8], size: u64, kind: u8) -> [u8; 512] {
+    pub(super) fn tar_header_named(name: &[u8], size: u64, kind: u8) -> [u8; 512] {
         let mut block = [0u8; 512];
         block[..name.len()].copy_from_slice(name);
         block[100..108].copy_from_slice(b"0000644\0");
