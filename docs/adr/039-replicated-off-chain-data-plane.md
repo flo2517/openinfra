@@ -915,3 +915,26 @@ Tests required (in the code PR).
 - An entry signed by a key that is not the lease's provider fails.
 - Each reader rule in point 6 is tested, in Rust and in Go, on the same vector file.
 - Lease records and `TerminalLeaseBlocks` are never removed; a lease that never started has no end block.
+
+## Amendment 4 — ingest for a lease its tenant scheduled directly (Accepted 2026-12-23, decided by the coordinator under Florian's delegation)
+
+Status: Accepted, decided by the coordinator under Florian's delegation. This changes point 2 of Amendment 1, for `PROVIDER_ATTESTED` only. Nothing else changes.
+
+Context. Amendment 1 lets a provider write its chain for a workload only when `workloads.provider_id` names that provider. That table is filled only by a submission through this Control Plane. A tenant that signs `schedule_workload` itself (ADR-045) leaves no row there. So the Control Plane refused every entry the Agent signed for such a lease, and the Agent retried for ever. These are the leases K9 is about.
+
+Decision.
+
+1. **The Control Plane's own record decides when there is one.** A recorded workload is accepted only from the provider the record names, as before. The chain is not read to decide who holds it; the anchor check still reads it.
+2. **With no record, the lease on chain decides.** The entry is accepted when all of these hold:
+   - its class is `PROVIDER_ATTESTED`, and its `subject_id` prefix is the submitting provider's id;
+   - it carries an anchor, and the anchor's block is finalized and canonical;
+   - the lease at that block names a provider account whose SHA-256 is the submitting provider's id;
+   - the workload id is a UUID in its canonical form.
+3. **A chain that cannot answer is an outage, not a refusal.** Nothing is stored, no rejection is recorded, and the Agent keeps the same entry and sends it again.
+4. `WORKLOAD_LIFECYCLE` still needs the record. Signature, signer, hash-chain and anchor checks are unchanged.
+
+Limit. The chain holds no workload id. This rule proves that the provider holds the lease, not that the lease is for the workload the subject names. A provider can therefore open a chain of its own under a workload id nobody recorded here. It can never write another provider's chain, nor one for a workload recorded under another provider. The RUNNING entry's `spec_commitment`, which must equal the lease's `resource_hash` (Amendment 3, point 2), ties the entry to the lease. It does not tie the workload id to the lease: that hash is public, so a provider could copy it into a chain under another workload id. **A reader therefore starts from the lease number the tenant noted when it scheduled**, reads that lease on chain, and accepts only entries anchored to it. It never starts from a workload id found in a log. Suite 70 does this: the lease number comes from the tenant's own submission.
+
+Before a real network: one workload per lease at ingest, and a maximum size per entry. Neither exists yet.
+
+Tests required. RUNNING then STOPPED stored for an unrecorded workload; a lease held by another provider, an absent lease, no anchor, a workload id that is not a canonical UUID, and `WORKLOAD_LIFECYCLE` are each refused; a recorded workload never reads the chain; an unreachable chain records no rejection; a fork block, a block above the finalized head and a record of the wrong length give no provider.
