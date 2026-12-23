@@ -11,7 +11,7 @@ use crate::lease_layers::{
 };
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -365,6 +365,11 @@ pub enum LeaseImageError {
 /// The manifest's own fetch cap. Manifests are small; a larger body is refused.
 pub const MANIFEST_CAP_BYTES: u64 = 4 * 1024 * 1024;
 
+/// FN13: the most bytes one image may unpack to, summed over its layers (the config is not a layer).
+/// A small compressed layer can unpack to fill the disk when it is pulled, so the unpacked size is
+/// bounded as well as the stored one.
+pub const DEFAULT_UNPACKED_CAP_BYTES: u64 = 1024 * 1024 * 1024;
+
 /// Bounds for one lease's image (ADR-077). Every value is checked before the blobs are
 /// fetched (counts and declared sizes), and the time limit applies while streaming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -378,6 +383,8 @@ pub struct ImageLimits {
     /// The disk limit for stored layers (ID2): the layer folder plus the downloads in progress
     /// may not pass it. Set from the switch's disk limit.
     pub disk_bytes: u64,
+    /// The most bytes the image's layers may unpack to, summed (FN13).
+    pub unpacked_bytes: u64,
     /// Time allowed for the whole fetch of one image.
     pub deadline: Duration,
     /// How long one read may make no progress before it is abandoned (RD3c).
@@ -392,6 +399,7 @@ impl Default for ImageLimits {
             blob_bytes: 256 * 1024 * 1024,
             image_bytes: DEFAULT_LAYER_CAP_BYTES,
             disk_bytes: u64::MAX,
+            unpacked_bytes: DEFAULT_UNPACKED_CAP_BYTES,
             deadline: Duration::from_secs(30 * 60),
             read_stall: READ_STALL_LIMIT,
         }
@@ -628,12 +636,55 @@ pub fn fetch_image_blobs_owned(
             error,
         })?;
     }
+    // FN13: the layers' unpacked size is bounded, not only their stored size. The config is the
+    // first blob and is not a layer. A refusal drops the reservation, so the blobs go with it.
+    let mut unpacked: u64 = 0;
+    for blob in manifest.blobs.iter().skip(1) {
+        let path = dest_dir.join(blob.as_str().trim_start_matches("sha256:"));
+        let budget = limits.unpacked_bytes.saturating_sub(unpacked);
+        match unpacked_bytes_of(&path, budget) {
+            Ok(size) => unpacked = unpacked.saturating_add(size),
+            Err(_) => {
+                return Err(LeaseImageError::Limit(
+                    "the layers unpack to more than the unpacked limit",
+                ))
+            }
+        }
+    }
     Ok(FetchedImage {
         manifest: digest,
         manifest_bytes: bytes,
         blobs: manifest.blobs,
         reservation,
     })
+}
+
+/// FN13: the bytes one stored layer unpacks to. A gzip layer is decompressed and a plain tar layer is
+/// counted as it is. Reading stops once `budget` is passed, so no more than `budget` plus one chunk
+/// is ever produced, whatever the layer holds.
+fn unpacked_bytes_of(path: &Path, budget: u64) -> Result<u64, String> {
+    let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut magic = [0u8; 2];
+    let gzip = file.read_exact(&mut magic).is_ok() && magic == [0x1f, 0x8b];
+    file.seek(SeekFrom::Start(0))
+        .map_err(|error| error.to_string())?;
+    let mut reader: Box<dyn Read> = if gzip {
+        Box::new(flate2::read::GzDecoder::new(file))
+    } else {
+        Box::new(file)
+    };
+    let mut total: u64 = 0;
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let read = reader.read(&mut chunk).map_err(|error| error.to_string())?;
+        if read == 0 {
+            return Ok(total);
+        }
+        total = total.saturating_add(read as u64);
+        if total > budget {
+            return Err(format!("it unpacks to more than {budget} bytes"));
+        }
+    }
 }
 
 /// ADR-077 layers fetch, step 2 (the only step that takes the records). Opens the lease's
@@ -2238,5 +2289,34 @@ mod layer_deploy_tests {
             deploy.prepare(tenant, 3, &digest),
             Err(FunctionFetchError::NotYet(_))
         ));
+    }
+
+    /// FN13: a gzip layer is counted by what it unpacks to, and a small one that unpacks large is
+    /// refused at its budget without being read to the end.
+    #[test]
+    fn a_layer_is_counted_by_its_unpacked_size_and_refused_past_the_budget() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        let dir = tempfile::tempdir().unwrap();
+        let bomb = dir.path().join("bomb");
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&vec![0u8; 64 * 1024 * 1024]).unwrap();
+        std::fs::write(&bomb, encoder.finish().unwrap()).unwrap();
+        // 64 MiB unpacks from a layer of a few kilobytes: refused against a 1 MiB budget.
+        assert!(std::fs::metadata(&bomb).unwrap().len() < 1024 * 1024);
+        assert!(unpacked_bytes_of(&bomb, 1024 * 1024).is_err());
+        assert_eq!(
+            unpacked_bytes_of(&bomb, 128 * 1024 * 1024).unwrap(),
+            64 * 1024 * 1024
+        );
+        // A plain tar layer is counted as it is.
+        let plain = dir.path().join("plain");
+        std::fs::write(&plain, vec![7u8; 3 * 1024]).unwrap();
+        assert!(unpacked_bytes_of(&plain, 1024).is_err());
+        assert_eq!(unpacked_bytes_of(&plain, 4 * 1024).unwrap(), 3 * 1024);
+        // An empty layer unpacks to nothing and is never refused for its size.
+        let empty = dir.path().join("empty");
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(unpacked_bytes_of(&empty, 0).unwrap(), 0);
     }
 }
