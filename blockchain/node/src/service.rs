@@ -19,7 +19,19 @@ pub(crate) type FullClient =
 type FullBackend = sc_service::TFullBackend<Block>;
 type FullSelectChain = sc_consensus::LongestChain<FullBackend, Block>;
 
-const GRANDPA_JUSTIFICATION_PERIOD: u32 = 512;
+// GRANDPA justification period. `u32::MAX` means no periodic justifications are
+// generated, so the chain stores none after genesis.
+//
+// Why: a light client that syncs from genesis can receive the justification for a
+// periodic block (512, 1024, ...) before that block's ancestors are verified. It then
+// loses its only source. Justifications at validator-set changes are still generated.
+//
+// Limits: the chain has no validator-set changes today (the runtime has no session
+// pallet and no authority change). If the authority set ever changes, that change's
+// justification can reach a syncing client the same way, so re-check before it ships.
+// A chain that already stored periodic justifications keeps serving them, so this
+// helps a new chain only (the next testnet starts from a new genesis).
+const GRANDPA_JUSTIFICATION_PERIOD: u32 = u32::MAX;
 
 pub type Service = sc_service::PartialComponents<
     FullClient,
