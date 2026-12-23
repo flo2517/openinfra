@@ -18,6 +18,12 @@ use std::path::PathBuf;
 
 use ed25519_dalek::{Signer, SigningKey};
 
+use std::time::Duration;
+
+use crate::endpoint_publisher::{
+    parse_mailbox_url, put_to_mailbox_at, MailboxUrl, PublishError as MailboxPublishError,
+    TlsConnect,
+};
 use crate::lease_endpoint_record::LeaseRecord;
 
 /// A saved signed_at more than this many seconds ahead of the clock blocks signing.
@@ -278,5 +284,117 @@ mod tests {
             Some(Due::LifetimeThird)
         );
         assert_eq!(due(Some(&p), k1, "203.0.113.7:8443", 1299), None);
+    }
+}
+
+/// The largest wire record a mailbox takes for a lease (the Amendment's bound).
+pub const MAX_LEASE_RECORD_BYTES: usize = 512;
+
+/// Parses the configured mailbox URLs. An https URL is the rule. A plain http URL is
+/// refused unless `dev` is set and its host is loopback. Empty input means no publish.
+pub fn parse_mailboxes(urls: &[String], dev: bool) -> Result<Vec<MailboxUrl>, String> {
+    urls.iter()
+        .map(|raw| {
+            let m = parse_mailbox_url(raw, dev).map_err(|e| format!("mailbox {raw:?}: {e:?}"))?;
+            let loopback = matches!(m.host.as_str(), "127.0.0.1" | "::1" | "localhost");
+            if !m.tls && !loopback {
+                return Err(format!("mailbox {raw:?}: plain http is for loopback only"));
+            }
+            Ok(m)
+        })
+        .collect()
+}
+
+/// PUTs the lease's wire record to each mailbox at /lease-endpoint-records/{lease_id}.
+/// One result per mailbox; a failed mailbox does not stop the others. Off with no mailboxes.
+pub fn publish_lease_record(
+    mailboxes: &[MailboxUrl],
+    lease_id: u64,
+    wire: &[u8],
+    timeout: Duration,
+    tls: Option<&TlsConnect>,
+) -> Vec<Result<(), MailboxPublishError>> {
+    if wire.len() > MAX_LEASE_RECORD_BYTES {
+        return mailboxes
+            .iter()
+            .map(|_| Err(MailboxPublishError::TooLarge(wire.len())))
+            .collect();
+    }
+    let path = format!("/lease-endpoint-records/{lease_id}");
+    mailboxes
+        .iter()
+        .map(|m| put_to_mailbox_at(m, &path, wire, timeout, tls))
+        .collect()
+}
+
+#[cfg(test)]
+mod publish_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    /// A loopback mailbox that records the request line and body, then answers 204.
+    fn mailbox() -> (String, std::thread::JoinHandle<(String, Vec<u8>)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                seen.extend_from_slice(&buf[..n]);
+                if let Some(at) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&seen[..at]).to_string();
+                    let length: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Content-Length: "))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    if seen.len() >= at + 4 + length {
+                        let line = head.lines().next().unwrap_or("").to_string();
+                        stream
+                            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                            .unwrap();
+                        return (line, seen[at + 4..at + 4 + length].to_vec());
+                    }
+                }
+            }
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn plain_http_is_refused_except_loopback_in_dev() {
+        assert!(parse_mailboxes(&["https://mail.example".into()], false).is_ok());
+        assert!(parse_mailboxes(&["http://mail.example".into()], true).is_err());
+        assert!(parse_mailboxes(&["http://127.0.0.1:7000".into()], false).is_err());
+        assert!(parse_mailboxes(&["http://127.0.0.1:7000".into()], true).is_ok());
+        assert!(parse_mailboxes(&[], false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_record_is_put_to_the_lease_path_and_acknowledged() {
+        let (url, handle) = mailbox();
+        let mailboxes = parse_mailboxes(&[url], true).unwrap();
+        let wire = vec![7u8; 40];
+        let results = publish_lease_record(&mailboxes, 7, &wire, Duration::from_secs(5), None);
+        assert_eq!(results, vec![Ok(())]);
+        let (line, body) = handle.join().unwrap();
+        assert_eq!(line, "PUT /lease-endpoint-records/7 HTTP/1.1");
+        assert_eq!(body, wire);
+    }
+
+    #[test]
+    fn an_oversized_record_is_not_sent() {
+        let mailboxes = parse_mailboxes(&["http://127.0.0.1:9".into()], true).unwrap();
+        let results = publish_lease_record(
+            &mailboxes,
+            7,
+            &vec![0u8; MAX_LEASE_RECORD_BYTES + 1],
+            Duration::from_secs(1),
+            None,
+        );
+        assert!(matches!(results[0], Err(MailboxPublishError::TooLarge(_))));
     }
 }
