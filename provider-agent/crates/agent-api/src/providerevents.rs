@@ -425,6 +425,47 @@ struct SnapshotState {
     queued: bool,
 }
 
+/// ADR-039 Amendment 2: after an accepted entry, queues the subject's next
+/// snapshot when one is due. Called on the normal and on the parked path, so a
+/// snapshot that waited is accounted for like any other (SN11).
+fn queue_next_snapshot(
+    worker: &Signer,
+    job: &Job,
+    subject: &[u8],
+    jobs: &mpsc::WeakUnboundedSender<Job>,
+    queued: &AtomicUsize,
+) {
+    match worker.snapshot_after(job, subject) {
+        Ok(true) => match encode_job(&job.workload_id, job.lease_id, SNAPSHOT_JOB, b"") {
+            Ok(encoded) => match worker.heads.push_pending(&encoded) {
+                Ok(id) => {
+                    // SN3: queued is set only once the job is stored.
+                    queued.fetch_add(1, Ordering::SeqCst);
+                    worker.set_snapshot_queued(subject, true);
+                    if let Some(queue_tx) = jobs.upgrade() {
+                        let _ = queue_tx.send(Job {
+                            id,
+                            workload_id: job.workload_id.clone(),
+                            lease_id: job.lease_id,
+                            event_type: SNAPSHOT_JOB.to_string(),
+                            payload: Vec::new(),
+                            reply: None,
+                        });
+                    }
+                }
+                Err(e) => {
+                    warn!(workload_id = %job.workload_id, error = %e, "snapshot could not be queued; the next entry tries again")
+                }
+            },
+            Err(e) => {
+                warn!(workload_id = %job.workload_id, error = %e, "snapshot could not be encoded")
+            }
+        },
+        Ok(false) => {}
+        Err(e) => warn!(workload_id = %job.workload_id, error = %e, "snapshot state unreadable"),
+    }
+}
+
 /// SN4: the Control Plane's rules for a snapshot, run here before the entry is
 /// written to the outbox, so an entry the Control Plane would refuse is never
 /// signed and stored.
@@ -1143,33 +1184,7 @@ impl ProviderEventEmitter {
                         match outcome {
                             Step::Done(Ok(signed)) => {
                                 worker_queued.fetch_sub(1, Ordering::SeqCst);
-                                // ADR-039 Amendment 2: when this entry makes a snapshot
-                                // due, queue one for the subject, after it.
-                                match worker.snapshot_after(&job, &subject) {
-                                    Ok(true) => match encode_job(&job.workload_id, job.lease_id, SNAPSHOT_JOB, b"") {
-                                        Ok(encoded) => match worker.heads.push_pending(&encoded) {
-                                            Ok(id) => {
-                                                // SN3: queued is set only once the job is stored.
-                                                worker_queued.fetch_add(1, Ordering::SeqCst);
-                                                worker.set_snapshot_queued(&subject, true);
-                                                if let Some(queue_tx) = snapshot_jobs.upgrade() {
-                                                    let _ = queue_tx.send(Job {
-                                                        id,
-                                                        workload_id: job.workload_id.clone(),
-                                                        lease_id: job.lease_id,
-                                                        event_type: SNAPSHOT_JOB.to_string(),
-                                                        payload: Vec::new(),
-                                                        reply: None,
-                                                    });
-                                                }
-                                            }
-                                            Err(e) => warn!(workload_id = %job.workload_id, error = %e, "snapshot could not be queued; the next entry tries again"),
-                                        },
-                                        Err(e) => warn!(workload_id = %job.workload_id, error = %e, "snapshot could not be encoded"),
-                                    },
-                                    Ok(false) => {}
-                                    Err(e) => warn!(workload_id = %job.workload_id, error = %e, "snapshot state unreadable"),
-                                }
+                                queue_next_snapshot(&worker, &job, &subject, &snapshot_jobs, &worker_queued);
                                 if let Some(reply) = job.reply {
                                     let _ = reply.send(Ok(signed));
                                 }
@@ -1252,6 +1267,8 @@ impl ProviderEventEmitter {
                                     Ok(signed) => {
                                         let job = entry.jobs.pop_front().expect("front exists");
                                         worker_queued.fetch_sub(1, Ordering::SeqCst);
+                                        // SN11: a snapshot that waited is finished here too.
+                                        queue_next_snapshot(&worker, &job, &subject, &snapshot_jobs, &worker_queued);
                                         if let Some(reply) = job.reply {
                                             let _ = reply.send(Ok(signed));
                                         }
@@ -1930,6 +1947,93 @@ mod tests {
         assert!(sent.iter().all(|e| e.event_type != "SNAPSHOT"));
         let last = sent.last().expect("the next entry was sent");
         assert_eq!((last.event_type.as_str(), last.sequence), ("STOPPED", 2));
+    }
+
+    /// Writes the Agent's own signed chain, a RUNNING, a STOPPED and the snapshot
+    /// after them, to the file named by OPENINFRA_WRITE_SNAPSHOT_FIXTURE. The
+    /// Control Plane's test reads that file and checks these exact bytes, so a
+    /// Go/Rust disagreement on the snapshot fails there. Not run by default:
+    /// regenerate with
+    /// `OPENINFRA_WRITE_SNAPSHOT_FIXTURE=<control-plane>/internal/eventlog/testdata/agent_snapshot_chain.json cargo test -p agent-api write_snapshot_fixture`.
+    #[tokio::test]
+    async fn write_snapshot_fixture() {
+        let Some(path) = std::env::var_os("OPENINFRA_WRITE_SNAPSHOT_FIXTURE") else {
+            return;
+        };
+        let submitter = Arc::new(RecordingSubmitter::default());
+        let policy = agent_core::provider_snapshot::SnapshotPolicy::new(2).unwrap();
+        let emitter = Arc::new(emitter_with_snapshots_on(
+            submitter.clone(),
+            Arc::new(MemoryHeads::default()),
+            Arc::new(MovingAnchors::default()),
+            Some(policy),
+        ));
+        spawn_attest(&emitter, "RUNNING").await.unwrap().unwrap();
+        spawn_attest(&emitter, "STOPPED").await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while submitter.sent.lock().unwrap().len() < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the snapshot was sent");
+        let entries: Vec<serde_json::Value> = submitter
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                serde_json::json!({
+                    "event_id": e.event_id,
+                    "subject_type": e.subject_type,
+                    "subject_id": hex::encode(&e.subject_id),
+                    "sequence": e.sequence,
+                    "event_type": e.event_type,
+                    "prev_event_hash": hex::encode(&e.prev_event_hash),
+                    "payload": hex::encode(&e.payload),
+                    "payload_hash": hex::encode(&e.payload_hash),
+                    "chain_anchor": e.chain_anchor.as_ref().map(|a| serde_json::json!({
+                        "lease_id": a.lease_id,
+                        "block_hash": hex::encode(&a.block_hash),
+                    })),
+                    "signer_public_key": hex::encode(&e.signer_public_key),
+                    "signature": hex::encode(&e.signature_bytes),
+                })
+            })
+            .collect();
+        std::fs::write(path, serde_json::to_string_pretty(&entries).unwrap() + "\n").unwrap();
+    }
+
+    /// SN11: a snapshot that was parked and then accepted finishes like any
+    /// other entry, so the next snapshot is queued when its interval is due.
+    #[tokio::test]
+    async fn a_parked_snapshot_that_lands_lets_the_next_one_be_queued() {
+        let submitter = Arc::new(RecordingSubmitter::default());
+        let policy = agent_core::provider_snapshot::SnapshotPolicy::new(2).unwrap();
+        let emitter = Arc::new(emitter_with_snapshots(submitter.clone(), Some(policy)));
+        spawn_attest(&emitter, "RUNNING").await.unwrap().unwrap();
+        spawn_attest(&emitter, "STOPPED").await.unwrap().unwrap();
+        // The first snapshot is refused once (healable), so it waits, then lands.
+        *submitter.park_next.lock().unwrap() = 1;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while submitter.sent.lock().unwrap().len() < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the parked snapshot landed");
+        spawn_attest(&emitter, "RUNNING").await.unwrap().unwrap();
+        spawn_attest(&emitter, "STOPPED").await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while submitter.sent.lock().unwrap().len() < 6 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the next snapshot was queued after the parked one landed");
+        let sent = submitter.sent.lock().unwrap().clone();
+        assert_eq!(sent[5].event_type, "SNAPSHOT");
+        assert_eq!(sent[5].sequence, 6);
     }
 
     /// ADR-039 Amendment 2: with snapshots on, one is queued once the interval
