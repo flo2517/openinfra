@@ -214,6 +214,67 @@ func TestK6Assert(t *testing.T) {
 	}
 }
 
+// TestK6NoRecord (suite 89 step 5): a live provider that published no signed record is
+// marked down. With the dashboard fallback off it is never dialed, so a round closed at
+// 0 for it can only be the "no record" verdict. It passes when one such provider has,
+// in every dimension, a round closed at 0 with a quorum, and a reputation of 0.
+func TestK6NoRecord(t *testing.T) {
+	client, k6Provider, ctx := k6Setup(t)
+	mailbox := os.Getenv("E2E_K6_MAILBOX")
+	if mailbox == "" {
+		t.Skip("E2E_K6_MAILBOX is not set")
+	}
+	from, errFrom := strconv.ParseUint(os.Getenv("E2E_K6_ROUND_FROM"), 10, 64)
+	to, errTo := strconv.ParseUint(os.Getenv("E2E_K6_ROUND_TO"), 10, 64)
+	if err := errors.Join(errFrom, errTo); err != nil {
+		t.Fatal(err)
+	}
+	live, _, err := client.FinalizedLiveProviders(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proven := 0
+	for account, provider := range live {
+		if account == k6Provider {
+			continue
+		}
+		response, err := http.Get(mailbox + "/endpoint-records/" + hex.EncodeToString(provider.Key[:]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Body.Close()
+		if response.StatusCode != http.StatusNotFound {
+			t.Logf("provider %x: the mailbox answers %d, not counted", account[:4], response.StatusCode)
+			continue
+		}
+		vector, found, err := client.LatestReputationVector(ctx, account)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held := []uint32{vector.Compute, vector.Storage, vector.Network, vector.Availability, vector.Reliability}
+		markedDown := 0
+		for index, dimension := range k6Dimensions {
+			for round := from; round <= to; round++ {
+				result, closed, err := client.FinalizedRoundResult(ctx, account, round, dimension)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if closed && result.ScoreBps == failingScoreBps && result.Submissions >= blockchainbridge.NetworkValidatorMinQuorum && found && held[index] == 0 {
+					t.Logf("provider %x: %s closed round %d at 0 with %d submissions", account[:4], dimension, round, result.Submissions)
+					markedDown++
+					break
+				}
+			}
+		}
+		if markedDown == len(k6Dimensions) {
+			proven++
+		}
+	}
+	if proven == 0 {
+		t.Fatalf("no live provider without a record is marked down in every dimension (%d live providers)", len(live))
+	}
+}
+
 // TestK6CheckRefusesWhatDoesNotProveTheRow runs in CI: the check itself must not pass
 // on an Agent that failed its challenges, a thin round, or a reputation that did not move.
 func TestK6CheckRefusesWhatDoesNotProveTheRow(t *testing.T) {

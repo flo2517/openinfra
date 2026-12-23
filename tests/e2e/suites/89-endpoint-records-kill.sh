@@ -26,9 +26,14 @@
 #      ProcessedLeases, a K2 to K5 workload), so this suite REPORTS the reward points
 #      and does not assert them: the row is not complete until a lease is settled.
 #
+#   7. A live provider that publishes no record (the stack's own Agent) is scored
+#      failed: a round closes at 0 with three submissions in every dimension, and its
+#      reputation is 0 (step 5). This leaves that provider at 0 on the chain, so run
+#      this suite last on a stack.
+#
 # Layout note: the mailbox and the Agent listen on 0.0.0.0 so the validator containers
 # reach them through host.docker.internal (the mailbox's PUT route is then open on the
-# host network: a dev run only). Steps 2 and 3 wait at most 20 and 40 minutes, so set
+# host network: a dev run only). Steps 2, 3 and 5 wait at most 20, 30 and 25 minutes, so set
 # E2E_SUITE_TIMEOUT_SECONDS=5400: a wait that runs out must reach its own failure
 # message and logs, not the runner's timeout.
 set -euo pipefail
@@ -44,7 +49,7 @@ export E2E_REPO_ROOT="$repo_root"
 # helper fails here in seconds, not after a 40-minute run.
 preflight() {
   local missing=0 t svc
-  for t in TestK6Assert TestK6RecordReaderAgainstALiveMailbox TestK6Snapshot; do
+  for t in TestK6Assert TestK6NoRecord TestK6RecordReaderAgainstALiveMailbox TestK6Snapshot; do
     listed="$(cd "$repo_root/control-plane" && go test -list "^${t}\$" ./internal/networkvalidator/ 2>&1)" || true
     if ! grep -qx "$t" <<<"$listed"; then
       echo "preflight: test $t is not listed in control-plane/internal/networkvalidator. go test said:" >&2
@@ -66,13 +71,14 @@ preflight
 
 suite_name="89-endpoint-records-kill"
 mailbox_port=28090
+mailbox2_port=28092 # a "no record" verdict needs two mailboxes that answer (RR9d)
 agent_port=28091
 chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
 
 # On a failed step, print the logs a reviewer needs: the mailbox, the Agent and
 # the validator's Go check.
 dump_logs() {
-  log "--- mailbox.log (tail) ---"; tail -n 40 "${mailbox_log:-/dev/null}" >&2 || true
+  log "--- mailbox.log (tail) ---"; tail -n 40 "${mailbox_log:-/dev/null}" "${mailbox2_log:-/dev/null}" >&2 || true
   log "--- agent start.log (tail) ---"; tail -n 60 "${agent_log:-/dev/null}" >&2 || true
   # The tail above is all heartbeat errors once the Control Plane is down: the publisher's
   # lines (what was signed, PUT and its answer) are older, so pick them out too.
@@ -85,7 +91,7 @@ dump_logs() {
   for svc in networkvalidator networkvalidator-2 networkvalidator-3; do
     log "--- $svc (tail) ---"; "${compose[@]}" logs --no-color --tail 60 "$svc" >&2 2>/dev/null || true
   done
-  for f in k6-before.log k6-before.json k6-after.log k6-after.json; do
+  for f in k6-before.log k6-before.json k6-after.log k6-after.json k6-no-record.log; do
     [[ -s "${work_dir:-}/$f" ]] && { log "--- $f (tail) ---"; tail -n 120 "$work_dir/$f" >&2; }
   done
   return 0
@@ -114,6 +120,7 @@ log "control-plane STOPPED for the K6 body"
 work_dir="$(mktemp -d)"
 register_cleanup "rm -rf \"$work_dir\""
 mailbox_log="$work_dir/mailbox.log"
+mailbox2_log="$work_dir/mailbox2.log"
 agent_log="$work_dir/agent.log"
 check_log="$work_dir/check.log"
 
@@ -172,26 +179,32 @@ export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/30333/p2p/$peer_id"
 if [[ ! -x "$E2E_BIN_DIR/mailbox" ]]; then
   ( cd "$repo_root/control-plane" && go build -o "$E2E_BIN_DIR/mailbox" ./cmd/mailbox ) || fail "building the mailbox failed"
 fi
-( "$E2E_BIN_DIR/mailbox" --chain "$chain_rpc" --listen "0.0.0.0:${mailbox_port}" \
-    --endpoint-records --sweep-secs 0 ) >"$mailbox_log" 2>&1 &
-mailbox_pid=$!
-register_cleanup "kill $mailbox_pid >/dev/null 2>&1 || true; wait $mailbox_pid 2>/dev/null || true"
-mailbox_ready=0
-# An unknown provider answers 503 for six minutes after a start (RR10a), then 404:
-# both mean the record route is up.
-for _ in $(seq 1 60); do
-  code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${mailbox_port}/endpoint-records/0000000000000000000000000000000000000000000000000000000000000000" || true)"
-  if [[ "$code" == "404" || "$code" == "503" ]]; then mailbox_ready=1; break; fi
-  sleep 1
-done
-(( mailbox_ready == 1 )) || fail_with_logs "the mailbox did not answer on :${mailbox_port}"
-log "mailbox up on :${mailbox_port} with the endpoint-record route"
+start_mailbox() {
+  local port="$1" log_file="$2" pid code
+  ( exec "$E2E_BIN_DIR/mailbox" --chain "$chain_rpc" --listen "0.0.0.0:${port}" \
+      --endpoint-records --sweep-secs 0 ) >"$log_file" 2>&1 &
+  pid=$!
+  register_cleanup "kill $pid >/dev/null 2>&1 || true; wait $pid 2>/dev/null || true"
+  # An unknown provider answers 503 for six minutes after a start (RR10a), then 404:
+  # both mean the record route is up.
+  for _ in $(seq 1 60); do
+    code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port}/endpoint-records/0000000000000000000000000000000000000000000000000000000000000000" || true)"
+    if [[ "$code" == "404" || "$code" == "503" ]]; then
+      log "mailbox up on :${port} with the endpoint-record route"
+      return 0
+    fi
+    sleep 1
+  done
+  fail_with_logs "the mailbox did not answer on :${port}"
+}
+start_mailbox "$mailbox_port" "$mailbox_log"
+start_mailbox "$mailbox2_port" "$mailbox2_log"
 
 # --- the Agent daemon: publishes its record without a Control Plane -----------
 eval "$(agent_server_tls_env)"
 (
   cd "$agent_dir"
-  exec env AGENT_ENDPOINT_MAILBOXES="http://127.0.0.1:${mailbox_port}" \
+  exec env AGENT_ENDPOINT_MAILBOXES="http://127.0.0.1:${mailbox_port},http://127.0.0.1:${mailbox2_port}" \
     AGENT_ENDPOINT_INGRESS_KBPS=2000 AGENT_ENDPOINT_EGRESS_KBPS=1000 \
     "$E2E_BIN_DIR/agent-cli" start
 ) >"$agent_log" 2>&1 &
@@ -290,7 +303,7 @@ if (( ${#validators_before[@]} > 0 )); then
   register_cleanup "env -u VALIDATOR_ENDPOINT_MAILBOXES -u VALIDATOR_DASHBOARD_FALLBACK ${compose[*]} up -d --no-deps ${validators_before[*]} >/dev/null 2>&1 || true"
 fi
 export COMPOSE_PROFILES=multi-node
-export VALIDATOR_ENDPOINT_MAILBOXES="http://host.docker.internal:${mailbox_port}"
+export VALIDATOR_ENDPOINT_MAILBOXES="http://host.docker.internal:${mailbox_port},http://host.docker.internal:${mailbox2_port}"
 export VALIDATOR_DASHBOARD_FALLBACK=off
 "${compose[@]}" up -d --no-deps networkvalidator networkvalidator-2 networkvalidator-3 >/dev/null \
   || fail_with_logs "could not start the three validators"
@@ -346,7 +359,7 @@ log "step 2 pass: all three validators challenged the Agent at the record's addr
 
 # Steps 3 and 4, read from finalized state: every dimension has a round closed with
 # three submissions and a full-pass score, and the reputation vector carries it.
-close_wait=2400 # a round closes within three rounds of its end, about 15 min
+close_wait=1800 # a round closes within three rounds of its end, about 15 min
 step_start=$SECONDS
 round_closed=0
 after_snap="$work_dir/k6-after.json"
@@ -363,4 +376,24 @@ cat "$work_dir/k6-assert.log" >&2 2>/dev/null || true
 (( round_closed == 1 )) || fail_with_logs "steps 3 and 4 FAIL: see the assertion above and the last snapshot below"
 grep -q -- "--- PASS: TestK6Assert" "$work_dir/k6-assert.log" || fail_with_logs "steps 3 and 4 FAIL: the assertion was skipped"
 log "steps 3 and 4 pass: every dimension closed with 3 submissions and a full pass, and the reputation carries it ($((SECONDS - step_start)) s)"
+# Step 5: a live provider with no record is marked down. The validators wait ten
+# minutes before a provider they only just saw is scored for it (RR9b), then a round
+# has to end and close.
+no_record_wait=1500
+step_start=$SECONDS
+marked_down=0
+while (( SECONDS - step_start < no_record_wait )); do
+  if end_round="$(current_round)" \
+     && ( cd "$repo_root/control-plane" && E2E_CHAIN_RPC="$chain_rpc" E2E_K6_PROVIDER="$agent_account" \
+          E2E_K6_MAILBOX="http://127.0.0.1:${mailbox_port}" \
+          E2E_K6_ROUND_FROM="$start_round" E2E_K6_ROUND_TO="$end_round" \
+          go test ./internal/networkvalidator/ -run TestK6NoRecord -count=1 -v ) >"$work_dir/k6-no-record.log" 2>&1 \
+     && grep -q -- "--- PASS: TestK6NoRecord" "$work_dir/k6-no-record.log"; then
+    marked_down=1; break
+  fi
+  sleep 30
+done
+(( marked_down == 1 )) || fail_with_logs "step 5 FAIL: no live provider without a record had a round closed at 0 in every dimension"
+cat "$work_dir/k6-no-record.log" >&2
+log "step 5 pass: a live provider that publishes no record is scored 0 by three validators ($((SECONDS - step_start)) s)"
 log "K6 row: reward points are reported above; rewards need a settled lease, which suite 90's K6 row covers"
