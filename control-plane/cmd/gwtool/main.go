@@ -2,7 +2,7 @@
 // control-plane/ because it imports internal packages.
 //
 //	gwtool register <rpc> <gateway-key.pem> <transport-public.bin> <endpoint>
-//	gwtool read <rpc> <mailbox-url> <ca.crt> <transport-key.pem> <gateway-account-hex> <provider-account-hex> <lease>
+//	gwtool read <rpc> <mailbox-url> <ca.crt> <transport-key.pem> <gateway-account-hex> <provider-account-hex> <lease> [block-offset]
 //
 // read is a registered gateway's signed GET through the real client. It verifies the record
 // with gateway.VerifyLeaseRecord (provider signature, lease, genesis, shape, time), then checks
@@ -116,7 +116,7 @@ func hex32(s string) ([32]byte, error) {
 }
 
 func read(a []string) error {
-	if len(a) != 7 {
+	if len(a) != 7 && len(a) != 8 {
 		usage()
 	}
 	lease, err := strconv.ParseUint(a[6], 10, 64)
@@ -155,6 +155,10 @@ func read(a []string) error {
 	if err != nil {
 		return err
 	}
+	chain, err := blockchainbridge.NewRPCClient(a[0], &http.Client{Timeout: 10 * time.Second})
+	if err != nil {
+		return err
+	}
 	gh, err := rpc(a[0], "chain_getBlockHash", 0)
 	if err != nil {
 		return err
@@ -181,8 +185,31 @@ func read(a []string) error {
 	if err != nil {
 		return err
 	}
-	// The provider's present key is its account key (the Agent signs with its identity key).
-	present := ed25519.PublicKey(provider[:])
+	if len(a) == 8 {
+		// An optional block offset from the finalized head, e.g. -100 (a request outside the window).
+		delta, err := strconv.ParseInt(a[7], 10, 64)
+		if err != nil {
+			return err
+		}
+		block = uint64(int64(block) + delta)
+	}
+	// The present key is Keys::CurrentKey at the finalized head, or the account when no key
+	// was ever rotated (ADR-049 Amendment 6). A value of the wrong length is an error.
+	finalized := strings.Trim(string(fh), "\"")
+	current, found, err := chain.Storage(context.Background(),
+		blockchainbridge.MapStorageKey("Keys", "CurrentKey", provider[:]), finalized)
+	if err != nil {
+		return fmt.Errorf("read Keys.CurrentKey: %w", err)
+	}
+	presentKey := provider
+	if found {
+		if len(current) != ed25519.PublicKeySize {
+			return fmt.Errorf("Keys.CurrentKey is %d bytes", len(current))
+		}
+		copy(presentKey[:], current)
+	}
+	present := ed25519.PublicKey(presentKey[:])
+	fmt.Printf("present key: %x (rotated: %v)\n", presentKey, found)
 	now := time.Now()
 	verify := func(wire []byte) (uint64, bool) {
 		r, err := gateway.VerifyLeaseRecord(wire, genesis, provider, lease, present, now)

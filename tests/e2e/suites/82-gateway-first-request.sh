@@ -141,4 +141,51 @@ wait_until 120 3 "the registered gateway reads and verifies lease $lease_id thro
   || { tail -n 20 "$stack_dir/gwread.log" >&2; fail "check 3: the registered gateway's signed read of lease $lease_id did not verify"; }
 log "check 3 (signed read): $(grep 'record verified' "$stack_dir/gwread.log") and $(grep 'changed copy refused' "$stack_dir/gwread.log")"
 
-log "suite 82: checks 4 to 9 are not written yet"
+# Checks 4 to 6 and 8: the signed read is refused exactly when the rules say, and a stopped
+# workload's record stops being served. None of these needs the last hop.
+account_of() { openssl pkey -in "$1" -pubout -outform DER | tail -c 32 | od -An -tx1 -v | tr -d ' \n'; }
+gw_read() {
+  local transport="$1" account="$2" offset="${3:-}"
+  local extra=()
+  [[ -n "$offset" ]] && extra=("$offset")
+  "$stack_dir/gwtool" read "$chain_rpc" "https://127.0.0.1:${mailbox_tls_port}" "$stack_dir/mb/ca.crt" \
+    "$transport" "$account" "$provider_account" "$lease_id" "${extra[@]}" 2>&1
+}
+expect_refused() {
+  local out rc
+  out="$(gw_read "$@")"; rc=$?
+  (( rc != 0 )) && ! grep -q "record verified" <<<"$out" && grep -q "signed read refused" <<<"$out"
+}
+
+openssl genpkey -algorithm ed25519 -out "$gw_dir/unregistered.pem" 2>/dev/null \
+  && openssl genpkey -algorithm ed25519 -out "$gw_dir/wrong-transport.pem" 2>/dev/null \
+  || fail "check 4: could not make the test keys"
+unregistered_account="$(account_of "$gw_dir/unregistered.pem")"
+
+# Check 4: a gateway that is not registered gets no record, even with a valid signature of its own.
+expect_refused "$gw_dir/unregistered.pem" "$unregistered_account" \
+  || fail "check 4: the mailbox served lease $lease_id to a gateway that is not registered"
+log "check 4 (unregistered gateway): refused"
+
+# Check 5: a registered account signing with another key than its registered transport key is refused.
+expect_refused "$gw_dir/wrong-transport.pem" "$gw_account" \
+  || fail "check 5: the mailbox served lease $lease_id for a registered account signed with the wrong key"
+log "check 5 (wrong transport key): refused"
+
+# Check 6: a request whose block is outside the window (100 blocks behind the finalized head) is refused.
+expect_refused "$gw_dir/transport.pem" "$gw_account" "-100" \
+  || fail "check 6: the mailbox served lease $lease_id for a block 100 behind the finalized head"
+log "check 6 (block outside the window): refused"
+
+# Check 8: a stopped workload's lease is no longer Active, and its record stops being served.
+OPENINFRA_API_KEY="$api_key" "$E2E_BIN_DIR/workloadctl" stop "$workload_id" >/dev/null 2>&1 \
+  || fail "check 8: workloadctl stop did not accept workload $workload_id"
+stopped=""
+for _ in $(seq 48); do
+  if expect_refused "$gw_dir/transport.pem" "$gw_account"; then stopped=yes; break; fi
+  sleep 5
+done
+[[ "$stopped" == yes ]] || fail "check 8: lease $lease_id is still served after its workload was stopped"
+log "check 8 (stopped workload): the record of lease $lease_id is no longer served"
+
+log "suite 82: checks 7 and 9 are not written yet (7 needs the ingress declaration tool, 9 needs a no-leak comparison of refusals)"
