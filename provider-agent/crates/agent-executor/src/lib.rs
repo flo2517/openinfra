@@ -43,6 +43,8 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tenant_network::name_of as tenant_network_name;
+#[cfg(any(test, feature = "test-support"))]
+pub use tenant_network::policy_for_tests;
 pub use tenant_network::{TenantNetwork, TenantNetworkGrant, TenantNetworkPolicy};
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -2164,7 +2166,7 @@ impl DockerExecutor {
             ))
             .into());
         }
-        if record.phase == WorkloadPhase::Stopped {
+        if record.phase == WorkloadPhase::Stopped || record.phase == WorkloadPhase::Retained {
             return Ok(());
         }
         // A stop is final: the Agent never starts this workload again on its
@@ -2201,8 +2203,29 @@ impl DockerExecutor {
         // them is gone (idempotent: a workload without secrets has no
         // directory).
         self.erase_secrets(workload_id);
-        self.drop_workload_volumes(workload_id).await;
-        record.phase = WorkloadPhase::Stopped;
+        // ADR-075 Amendment 1: a database keeps its volume for the retention period. The deadline is
+        // recorded first, so a crash after this point still leaves the record to be finished on the
+        // next pass; only then is the volume left alone.
+        let retained = agent_core::local_state::is_database_record_id(workload_id)
+            && self
+                .state
+                .retain_volume_until(
+                    workload_id,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|duration| duration.as_secs() as i64)
+                        .unwrap_or(0)
+                        .saturating_add(agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS),
+                )?
+                .is_some();
+        if !retained {
+            self.drop_workload_volumes(workload_id).await;
+        }
+        record.phase = if retained {
+            WorkloadPhase::Retained
+        } else {
+            WorkloadPhase::Stopped
+        };
         self.state.store_workload(&record)?;
         info!(%workload_id, %container_id, "Docker confirmed workload stopped");
         Ok(())
@@ -8955,6 +8978,59 @@ mod tests {
         println!("measured: {third:?}");
         assert!(third.cpu_core_seconds > 0, "no CPU time measured");
         assert!(third.ram_mb_seconds > 0, "no memory measured");
+    }
+
+    /// DP9: a record's secrets are wiped when its lease ends, not only on an explicit stop. The
+    /// lease-end sweep reaches a database's record the same way as a workload's, so this covers
+    /// the database's wipe too.
+    #[tokio::test]
+    async fn lease_end_stops_the_container_and_wipes_its_secrets() {
+        let directory = tempfile::tempdir().expect("directory");
+        let secrets_root = tempfile::tempdir().expect("secrets root");
+        std::fs::set_permissions(
+            secrets_root.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .expect("owner-only secrets root");
+        let engine = Arc::new(FakeEngine::default());
+        let mut executor = executor(engine.clone(), directory.path(), 2);
+        executor.secret_store = SecretStore::allowing_disk(secrets_root.path());
+        let workload_id = Uuid::new_v4();
+        let mut request = request(workload_id, Uuid::new_v4());
+        request.secrets = vec![secret("db-password", "CANARY-LEASE-END")];
+        executor.deploy(request).await.expect("deploy with secrets");
+        let secrets_dir = {
+            let created = engine.created.lock().expect("created lock");
+            created[0]
+                .secrets_dir
+                .clone()
+                .expect("the secret directory is mounted")
+        };
+        assert!(secrets_dir.exists());
+        let lease_end = executor
+            .state
+            .workload(&workload_id.to_string())
+            .expect("record")
+            .lease_end
+            .expect("lease_end persisted");
+
+        let after = std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs((lease_end + 3_600).max(0) as u64);
+        let stopped = executor
+            .enforce_lease_expiry(after)
+            .await
+            .expect("enforce_lease_expiry");
+
+        assert_eq!(stopped, vec![workload_id.to_string()]);
+        assert!(
+            !secrets_dir.exists(),
+            "the secret directory must be wiped at lease end"
+        );
+        let record = executor
+            .state
+            .workload(&workload_id.to_string())
+            .expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Stopped);
     }
 
     #[tokio::test]
