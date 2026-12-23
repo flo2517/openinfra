@@ -7,8 +7,8 @@
 #      register, bond, governance verification, activate);
 #   2. the standalone mailbox runs with --endpoint-records (its own process, no
 #      Control Plane, no database, no secret);
-#   3. the Agent daemon runs in verify mode with AGENT_ENDPOINT_MAILBOXES pointing
-#      at that mailbox and advertised_endpoint https://host.docker.internal:<port>; it signs
+#   3. the Agent daemon runs in verify mode with a chain spec that publishes the
+#      mailbox list (ADR-013 Amendment 2) and advertised_endpoint https://host.docker.internal:<port>; it signs
 #      and publishes its record (PB1: no Control Plane needed);
 #   4. the mailbox holds the record (GET 200);
 #   5. the Go check reads it with the dashboard fallback off, the batched
@@ -34,12 +34,14 @@
 # The stack's own Agent publishes no record either, so this suite leaves it at 0 on
 # the chain: run it last on a stack.
 #
-# The Agents and the validators reach the mailboxes over https, verified with the dev
-# CA (RR9f); the dev switches for http are not set. The suite's own probes use each
+# The Agents and the validators read the same published list from their chain spec
+# file, with no mailbox setting of their own (RR11). It names two mailboxes on two
+# addresses of this host, each with its own CA (HT2), reached over https (RR9f); the
+# dev switches for http are not set. The suite's own probes use each
 # mailbox's plain port, on loopback.
 #
 # Layout note: the mailbox's TLS port and the Agent listen on 0.0.0.0 so the validator
-# containers reach them through host.docker.internal (the mailbox's PUT route is then
+# containers reach them through the host's addresses (the mailbox's PUT route is then
 # open on the host network: a dev run only). The steps end at most 70 minutes after the validators start, so set
 # E2E_SUITE_TIMEOUT_SECONDS=5400: a wait that runs out must reach its own failure
 # message and logs, not the runner's timeout.
@@ -83,7 +85,6 @@ agent_port=28091
 late_port=28093
 mailbox_tls_port=28094
 mailbox2_tls_port=28095
-mailbox_ca="$repo_root/deployments/local/certs/ca.crt"
 chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
 
 # On a failed step, print the logs a reviewer needs: the mailbox, the Agent and
@@ -198,6 +199,43 @@ configure_agent() {
     grep -q "^  advertised_endpoint: https://host.docker.internal:${port}$" config.yaml || { echo "advertised_endpoint was not set" >&2; exit 1; }
   ) || fail "could not configure the Agent in $dir"
 }
+
+# --- the published mailbox list: two addresses of this host that containers reach
+# too, and one CA per mailbox ----------------------------------------------------
+gateway_of() { docker network inspect "$1" --format '{{(index .IPAM.Config 0).Gateway}}' 2>/dev/null; }
+stack_network="$(docker inspect --format '{{range $name, $_ := .NetworkSettings.Networks}}{{println $name}}{{end}}' \
+  "$("${compose[@]}" ps -q blockchain-node)" | head -n 1)"
+mailbox_host="$(gateway_of bridge)"
+mailbox2_host="$(gateway_of "$stack_network")"
+[[ -n "$mailbox_host" && -n "$mailbox2_host" && "$mailbox_host" != "$mailbox2_host" ]] \
+  || fail "need two host addresses for two mailboxes, got '$mailbox_host' and '$mailbox2_host'"
+make_mailbox_certs() {
+  local name="$1" address="$2" dir="$work_dir/$1"
+  mkdir -p "$dir"
+  openssl req -x509 -newkey ed25519 -nodes -keyout "$dir/ca.key" -out "$dir/ca.crt" -days 2 \
+    -subj "/CN=$name CA" -addext "basicConstraints=critical,CA:TRUE" 2>/dev/null \
+    && openssl req -newkey ed25519 -nodes -keyout "$dir/tls.key" -out "$dir/tls.csr" -subj "/CN=$name" 2>/dev/null \
+    && openssl x509 -req -in "$dir/tls.csr" -CA "$dir/ca.crt" -CAkey "$dir/ca.key" -CAcreateserial -days 2 \
+      -extfile <(printf 'subjectAltName=IP:%s\nextendedKeyUsage=serverAuth\n' "$address") -out "$dir/tls.crt" 2>/dev/null \
+    || fail "could not make the certificates of $name"
+}
+make_mailbox_certs mailbox-1 "$mailbox_host"
+make_mailbox_certs mailbox-2 "$mailbox2_host"
+mailbox_ca="$work_dir/mailbox-1/ca.crt"
+jq --arg url1 "https://${mailbox_host}:${mailbox_tls_port}" --rawfile ca1 "$work_dir/mailbox-1/ca.crt" \
+   --arg url2 "https://${mailbox2_host}:${mailbox2_tls_port}" --rawfile ca2 "$work_dir/mailbox-2/ca.crt" \
+   '.properties.endpointMailboxes = [
+      {url: $url1, ca: $ca1, operator: "E2E operator 1"},
+      {url: $url2, ca: $ca2, operator: "E2E operator 2"}]' "$chain_spec_path" >"$chain_spec_path.new" \
+  && mv "$chain_spec_path.new" "$chain_spec_path" || fail "could not publish the mailbox list in the chain spec"
+# The validators read the same file, through the directory compose already mounts.
+validator_spec="$validator_dir/e2e-89-chain-spec.json"
+install -m 0644 "$chain_spec_path" "$validator_spec" || fail "could not give the chain spec to the validators"
+register_cleanup "rm -f \"$validator_spec\""
+list_hash="$(cd "$repo_root/control-plane" && go run ./cmd/networkvalidator mailboxes "$chain_spec_path" | tee /dev/stderr \
+  | sed -n 's/^2 mailboxes, counting as 2; list hash \([0-9a-f]\{64\}\)$/\1/p')" || true
+[[ -n "$list_hash" ]] || fail "the published list is not two mailboxes that count as two"
+
 configure_agent "$agent_dir" "$agent_port"
 configure_agent "$late_dir" "$late_port"
 
@@ -206,12 +244,11 @@ if [[ ! -x "$E2E_BIN_DIR/mailbox" ]]; then
   ( cd "$repo_root/control-plane" && go build -o "$E2E_BIN_DIR/mailbox" ./cmd/mailbox ) || fail "building the mailbox failed"
 fi
 start_mailbox() {
-  local port="$1" tls_port="$2" log_file="$3" pid code
-  # The dev Agent certificate names host.docker.internal and 127.0.0.1.
+  local port="$1" tls_port="$2" log_file="$3" certs="$4" pid code
   ( exec "$E2E_BIN_DIR/mailbox" --chain "$chain_rpc" --listen "127.0.0.1:${port}" \
       --tls-listen "0.0.0.0:${tls_port}" \
-      --tls-cert "$repo_root/deployments/local/certs/agent-server.crt" \
-      --tls-key "$repo_root/deployments/local/certs/agent-server.key" \
+      --tls-cert "$certs/tls.crt" \
+      --tls-key "$certs/tls.key" \
       --endpoint-records --sweep-secs 0 ) >"$log_file" 2>&1 &
   pid=$!
   register_cleanup "kill $pid >/dev/null 2>&1 || true; wait $pid 2>/dev/null || true"
@@ -227,8 +264,8 @@ start_mailbox() {
   done
   fail_with_logs "the mailbox did not answer on :${port}"
 }
-start_mailbox "$mailbox_port" "$mailbox_tls_port" "$mailbox_log"
-start_mailbox "$mailbox2_port" "$mailbox2_tls_port" "$mailbox2_log"
+start_mailbox "$mailbox_port" "$mailbox_tls_port" "$mailbox_log" "$work_dir/mailbox-1"
+start_mailbox "$mailbox2_port" "$mailbox2_tls_port" "$mailbox2_log" "$work_dir/mailbox-2"
 
 # --- the Agent daemon: publishes its record without a Control Plane -----------
 eval "$(agent_server_tls_env)"
@@ -236,8 +273,7 @@ start_agent() {
   local dir="$1" log_file="$2" pid
   (
     cd "$dir"
-    exec env AGENT_ENDPOINT_MAILBOXES="https://127.0.0.1:${mailbox_tls_port},https://127.0.0.1:${mailbox2_tls_port}" \
-      AGENT_ENDPOINT_MAILBOX_CA_FILE="$mailbox_ca" \
+    exec env -u AGENT_ENDPOINT_MAILBOXES -u AGENT_ENDPOINT_MAILBOX_CA_FILE \
       AGENT_ENDPOINT_INGRESS_KBPS=2000 AGENT_ENDPOINT_EGRESS_KBPS=1000 \
       "$E2E_BIN_DIR/agent-cli" start
   ) >"$log_file" 2>&1 &
@@ -259,12 +295,13 @@ wait_for_record() {
 record_url="http://127.0.0.1:${mailbox_port}/endpoint-records/${agent_account}"
 start_agent "$agent_dir" "$agent_log"
 wait_for_record "$agent_account" || fail_with_logs "the mailbox never held a record for $agent_account with the Control Plane stopped"
-log "the mailbox holds the Agent's record with the Control Plane stopped"
+grep -q "$list_hash" "$agent_log" || fail_with_logs "the Agent did not log the published list's hash $list_hash"
+log "the mailbox holds the Agent's record with the Control Plane stopped; the Agent took the mailbox from the published list"
 
 # --- the Go check: fallback off, batched read, address from the record ---------
 expect="host.docker.internal:${agent_port}"
 if ! ( cd "$repo_root/control-plane" && \
-    E2E_K6_MAILBOX="https://127.0.0.1:${mailbox_tls_port}" E2E_K6_MAILBOX_CA="$mailbox_ca" \
+    E2E_K6_MAILBOX="https://${mailbox_host}:${mailbox_tls_port}" E2E_K6_MAILBOX_CA="$mailbox_ca" \
     E2E_K6_ACCOUNT="$agent_account" E2E_K6_EXPECT_ENDPOINT="$expect" E2E_CHAIN_RPC="$chain_rpc" \
     go test ./internal/networkvalidator/ -run TestK6RecordReaderAgainstALiveMailbox -count=1 -v ) >"$check_log" 2>&1; then
   fail_with_logs "the validator's check failed: see the log above"
@@ -323,7 +360,7 @@ probe() {
   docker run --rm --add-host=host.docker.internal:host-gateway curlimages/curl:8.11.1 \
     -sk -o /dev/null -w '%{http_code}' --max-time 10 "$1" 2>/dev/null
 }
-mailbox_probe="$(probe "https://host.docker.internal:${mailbox_tls_port}/endpoint-records/${agent_account}")" || true
+mailbox_probe="$(probe "https://${mailbox_host}:${mailbox_tls_port}/endpoint-records/${agent_account}")" || true
 agent_rc=0; probe "https://host.docker.internal:${agent_port}/" >/dev/null || agent_rc=$?
 case "$agent_rc" in
   6|7|28) agent_probe="NOT reached (curl exit $agent_rc)" ;;
@@ -341,10 +378,11 @@ for svc in networkvalidator networkvalidator-2 networkvalidator-3; do
   if svc_running "$svc"; then validators_before+=("$svc"); fi
 done
 if (( ${#validators_before[@]} > 0 )); then
-  register_cleanup "env -u VALIDATOR_ENDPOINT_MAILBOXES -u VALIDATOR_DASHBOARD_FALLBACK ${compose[*]} up -d --no-deps ${validators_before[*]} >/dev/null 2>&1 || true"
+  register_cleanup "env -u VALIDATOR_CHAIN_SPEC_FILE -u VALIDATOR_DASHBOARD_FALLBACK ${compose[*]} up -d --no-deps ${validators_before[*]} >/dev/null 2>&1 || true"
 fi
 export COMPOSE_PROFILES=multi-node
-export VALIDATOR_ENDPOINT_MAILBOXES="https://host.docker.internal:${mailbox_tls_port},https://host.docker.internal:${mailbox2_tls_port}"
+unset VALIDATOR_ENDPOINT_MAILBOXES
+export VALIDATOR_CHAIN_SPEC_FILE="/run/openinfra-validator/$(basename "$validator_spec")"
 export VALIDATOR_DASHBOARD_FALLBACK=off
 "${compose[@]}" up -d --no-deps networkvalidator networkvalidator-2 networkvalidator-3 >/dev/null \
   || fail_with_logs "could not start the three validators"
@@ -375,7 +413,11 @@ for svc in networkvalidator networkvalidator-2 networkvalidator-3; do
     || fail_with_logs "step 1 FAIL: $svc did not start with the fallback off"
   wait_for_log "$svc" "endpoints from signed records" \
     || fail_with_logs "step 1 FAIL: $svc did not start the signed-record reader"
-  log "step 1 pass: $svc is running with the fallback off and the signed-record reader"
+  wait_for_log "$svc" "list hash $list_hash" \
+    || fail_with_logs "step 1 FAIL: $svc did not read the published mailbox list $list_hash"
+  wait_for_log "$svc" "2 mailboxes, counting as 2" \
+    || fail_with_logs "step 1 FAIL: $svc does not count the two mailboxes as two"
+  log "step 1 pass: $svc is running with the fallback off and the signed-record reader, on the published mailbox list"
 done
 
 # Step 2: each validator challenges the Agent at the record's address, and the Agent
