@@ -193,6 +193,47 @@ pub fn parse(plain: &[u8]) -> Result<LogGrantPart, LogGrantPartError> {
     })
 }
 
+/// Why a log-grant part is not for this lease, this Agent and this tenant (SG37).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum LogGrantCheckError {
+    #[error("the grant does not verify under its own tenant key")]
+    Grant,
+    #[error("the grant's tenant is not the lease's consumer")]
+    Tenant,
+    #[error("the grant names another genesis")]
+    Genesis,
+    #[error("the grant names another lease")]
+    Lease,
+    #[error("the grant names another Agent")]
+    Agent,
+}
+
+/// Checks a parsed part against the lease it was fetched for, before any writer starts (SG37): the
+/// grant verifies under its tenant key, that tenant is the lease's consumer, and the grant names
+/// this genesis, this lease and this Agent. The part is returned only when all of it holds.
+pub fn check_for(
+    part: &LogGrantPart,
+    genesis: [u8; 32],
+    lease: u64,
+    consumer: [u8; 32],
+    agent: [u8; 32],
+) -> Result<write::Verified, LogGrantCheckError> {
+    let verified = write::verify_grant(&part.grant).map_err(|_| LogGrantCheckError::Grant)?;
+    if verified.tenant != consumer {
+        return Err(LogGrantCheckError::Tenant);
+    }
+    if verified.body.genesis != genesis {
+        return Err(LogGrantCheckError::Genesis);
+    }
+    if verified.body.lease != lease {
+        return Err(LogGrantCheckError::Lease);
+    }
+    if verified.body.agent != agent {
+        return Err(LogGrantCheckError::Agent);
+    }
+    Ok(verified)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,6 +370,33 @@ mod tests {
     fn the_grant_signature_still_verifies_after_the_part_is_opened() {
         let parsed = must(parse(&encode(&part())));
         assert!(write::verify_grant(&parsed.grant).is_ok());
+    }
+
+    #[test]
+    fn a_part_is_checked_against_its_lease_its_tenant_and_its_agent() {
+        let part = part();
+        let body = write::verify_grant(&part.grant).unwrap().body;
+        let tenant = write::verify_grant(&part.grant).unwrap().tenant;
+        let ok = check_for(&part, body.genesis, body.lease, tenant, body.agent);
+        assert!(ok.is_ok());
+        let mut other_tenant = tenant;
+        other_tenant[0] ^= 1;
+        assert_eq!(
+            check_for(&part, body.genesis, body.lease, other_tenant, body.agent).unwrap_err(),
+            LogGrantCheckError::Tenant
+        );
+        assert_eq!(
+            check_for(&part, [8; 32], body.lease, tenant, body.agent).unwrap_err(),
+            LogGrantCheckError::Genesis
+        );
+        assert_eq!(
+            check_for(&part, body.genesis, body.lease + 1, tenant, body.agent).unwrap_err(),
+            LogGrantCheckError::Lease
+        );
+        assert_eq!(
+            check_for(&part, body.genesis, body.lease, tenant, [9; 32]).unwrap_err(),
+            LogGrantCheckError::Agent
+        );
     }
 
     /// The shared plaintext vector: the accepted part and its refusals, as the Go writer must produce

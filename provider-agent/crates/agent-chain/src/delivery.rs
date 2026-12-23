@@ -528,6 +528,10 @@ impl SpecDelivery {
                     verify_frame_for(LOG_GRANT, genesis, lease, consumer, envelope).ok()?;
                 let plain = open_plain(LOG_GRANT, key, genesis, lease, &sealed).ok()?;
                 let part = crate::log_grant_part::parse(&plain).ok()?;
+                // SG37: a part is returned only when its grant is this lease's, this genesis and
+                // this Agent's; a part that fails the check is skipped like a forged one.
+                crate::log_grant_part::check_for(&part, *genesis, lease, *consumer, this_provider)
+                    .ok()?;
                 (part.not_after_unix == frame_not_after).then_some((frame_not_after, part))
             },
         )

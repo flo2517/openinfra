@@ -14,7 +14,7 @@
 //! present and there are at least a write quorum of nodes.
 
 use std::collections::VecDeque;
-use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -57,6 +57,10 @@ pub const DEFAULT_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 /// retried, but never for ever: one stream whose grant is missing must not block the others (SG32).
 pub const MAX_ATTEMPTS: u32 = 8;
 
+/// The longest a `put` waits for its object's answer. Only a second net: a drain that answers
+/// settles every object well before this (SG36).
+pub const PUT_WAIT: Duration = Duration::from_secs(600);
+
 /// Retry pace for refusals that may pass later: doubles from `min` up to `max`.
 #[derive(Debug, Clone, Copy)]
 pub struct Backoff {
@@ -74,12 +78,14 @@ impl Default for Backoff {
 }
 
 /// Whether a refusal from one node can never pass for that node. `ALREADY_EXISTS` means the name
-/// holds other bytes, and `INVALID_ARGUMENT` means the request is malformed; neither changes.
-/// Everything else (busy or unreachable nodes, timeouts, a missing or over-quota grant) may pass.
+/// holds other bytes, `INVALID_ARGUMENT` means the request is malformed, and `PERMISSION_DENIED`
+/// means the grant does not cover the stream. Only `PERMISSION_DENIED` at a quorum is final in
+/// `decide` (SG32): one stream missing from the grant must not hold the other streams in the queue.
+/// Everything else (busy or unreachable nodes, timeouts) may pass.
 pub fn is_final(refusal: &GrantedRefusal) -> bool {
     matches!(
         refusal.code,
-        tonic::Code::AlreadyExists | tonic::Code::InvalidArgument
+        tonic::Code::AlreadyExists | tonic::Code::InvalidArgument | tonic::Code::PermissionDenied
     )
 }
 
@@ -94,8 +100,13 @@ pub fn decide(answers: &[Result<(), GrantedRefusal>], quorum: usize) -> Result<(
     let final_refusals: Vec<&GrantedRefusal> =
         refusals.iter().copied().filter(|r| is_final(r)).collect();
     if answers.len() - final_refusals.len() < quorum {
-        // A quorum can no longer be reached: the object is final, with the first final reason.
-        return Err(final_refusals[0].clone());
+        // A quorum can no longer be reached: the object is final. The reason is the first final
+        // refusal when there is one; fewer answers than a quorum with none is retryable (no panic).
+        let reason = final_refusals.first().map(|r| (*r).clone());
+        return Err(reason.unwrap_or(GrantedRefusal {
+            code: tonic::Code::Unavailable,
+            message: "too few storage nodes answered for a write quorum".to_string(),
+        }));
     }
     // The quorum is still possible: the object is retried, with a retryable reason.
     let retryable = refusals.iter().rev().find(|r| !is_final(r));
@@ -129,6 +140,8 @@ pub struct Buffer {
     max_bytes: usize,
     dropped: u64,
     last_dropped: Option<String>,
+    /// Set once the stream has stopped or its grant expired: every later push fails at once (SG36).
+    closed: Option<String>,
 }
 
 impl Buffer {
@@ -139,7 +152,13 @@ impl Buffer {
         }
     }
 
+    /// Queues one object, or settles it as failed when the buffer is closed. Both happen under the
+    /// same lock as `close`, so a push can never land after the drain has dropped the queue (SG36).
     fn push(&mut self, name: &str, bytes: Vec<u8>, done: SyncSender<Settled>) {
+        if let Some(reason) = &self.closed {
+            let _ = done.send(Settled::Failed(reason.clone()));
+            return;
+        }
         self.bytes += bytes.len();
         self.items.push_back(Queued {
             name: name.to_string(),
@@ -191,8 +210,10 @@ impl Buffer {
         }
     }
 
-    /// Drops every queued object as a gap (the grant expired, or the lease ended).
+    /// Closes the buffer and drops every queued object as a gap (the grant expired, or the lease
+    /// ended). Later pushes fail at once, under the same lock (SG36).
     fn drop_all(&mut self, reason: &str) {
+        self.closed = Some(reason.to_string());
         while let Some(q) = self.items.pop_front() {
             self.bytes -= q.bytes.len();
             let _ = q.done.send(Settled::Failed(reason.to_string()));
@@ -269,7 +290,6 @@ impl Putter for QuorumPutter {
 pub struct GrantedStore {
     buffer: Mutex<Buffer>,
     wake: Notify,
-    stopped: Mutex<bool>,
     expiry_height: u64,
     finalized: FinalizedHeight,
 }
@@ -295,7 +315,6 @@ impl GrantedStore {
         let store = Arc::new(Self {
             buffer: Mutex::new(Buffer::new(max_bytes)),
             wake: Notify::new(),
-            stopped: Mutex::new(false),
             expiry_height: expiry.height,
             finalized: expiry.finalized,
         });
@@ -307,7 +326,6 @@ impl GrantedStore {
     /// Ends the drain: queued objects are dropped as gaps, and every later `put` fails. Called when
     /// the lease ends, so the drain does not outlive its lease (SG34).
     pub fn stop(&self) {
-        *self.stopped.lock().unwrap() = true;
         self.buffer
             .lock()
             .unwrap()
@@ -316,7 +334,7 @@ impl GrantedStore {
     }
 
     fn is_stopped(&self) -> bool {
-        *self.stopped.lock().unwrap()
+        self.buffer.lock().unwrap().closed.is_some()
     }
 
     /// The grant's standing now, from the finalized height.
@@ -349,7 +367,6 @@ impl GrantedStore {
                 Standing::Expired => {
                     // An expired grant can never pass: nothing more is sent (SG32). The mailbox's
                     // not_after does not decide this; the grant's height does.
-                    *self.stopped.lock().unwrap() = true;
                     self.buffer
                         .lock()
                         .unwrap()
@@ -408,20 +425,27 @@ impl BatchStore for GrantedStore {
     /// the writer keeps the batch and tries again. `get` answers nothing: the only fork check is the
     /// nodes' `ALREADY_EXISTS`, which `put` reports as `Conflict` (SG33).
     fn put(&self, name: &str, bytes: &[u8]) -> Result<(), ChainError> {
-        if self.is_stopped() || self.standing() != Standing::Live {
+        if self.standing() != Standing::Live {
             return Err(ChainError::Store(
                 "the granted writer is stopped, its grant has expired, or the finalized height is unknown"
                     .into(),
             ));
         }
         let (done, settled) = sync_channel(1);
+        // The closed check and the push share one lock, so a put cannot wait on a queue that the
+        // drain has already dropped (SG36). The timeout is a second net for a drain that never answers.
         self.buffer.lock().unwrap().push(name, bytes.to_vec(), done);
         self.wake.notify_one();
-        match settled.recv() {
+        match settled.recv_timeout(PUT_WAIT) {
             Ok(Settled::Stored) => Ok(()),
             Ok(Settled::Conflict) => Err(ChainError::Conflict(name.to_string())),
             Ok(Settled::Failed(reason)) => Err(ChainError::Store(reason)),
-            Err(_) => Err(ChainError::Store("the granted writer went away".into())),
+            Err(RecvTimeoutError::Timeout) => Err(ChainError::Store(
+                "the granted writer gave no answer in time".into(),
+            )),
+            Err(RecvTimeoutError::Disconnected) => {
+                Err(ChainError::Store("the granted writer went away".into()))
+            }
         }
     }
 
@@ -503,10 +527,10 @@ mod tests {
     }
 
     #[test]
-    fn only_already_exists_and_invalid_argument_are_final() {
+    fn only_already_exists_invalid_argument_and_permission_denied_are_final() {
         assert!(is_final(&refusal(tonic::Code::AlreadyExists)));
         assert!(is_final(&refusal(tonic::Code::InvalidArgument)));
-        assert!(!is_final(&refusal(tonic::Code::PermissionDenied)));
+        assert!(is_final(&refusal(tonic::Code::PermissionDenied)));
         assert!(!is_final(&refusal(tonic::Code::ResourceExhausted)));
         assert!(!is_final(&refusal(tonic::Code::Unavailable)));
     }
@@ -678,7 +702,7 @@ mod tests {
         let putter = Arc::new(Scripted {
             calls: AtomicUsize::new(0),
             refuse_first: MAX_ATTEMPTS as usize,
-            code: tonic::Code::PermissionDenied,
+            code: tonic::Code::Unavailable,
             sent: Mutex::new(Vec::new()),
         });
         let store = GrantedStore::start(
@@ -768,12 +792,57 @@ mod tests {
         );
     }
 
+    /// SG36: a push after the drain has closed the buffer settles at once, under the same lock.
+    #[test]
+    fn a_closed_buffer_settles_a_push_at_once() {
+        let mut buffer = Buffer::new(16);
+        buffer.drop_all("stopped: the lease ended");
+        let (done, settled) = sync_channel(1);
+        buffer.push("o/1", vec![1, 2, 3], done);
+        assert_eq!(
+            settled.try_recv().unwrap(),
+            Settled::Failed("stopped: the lease ended".into())
+        );
+        assert!(buffer.is_empty());
+    }
+
+    /// SG32: PERMISSION_DENIED is final only at a quorum; one node missing the stream is not.
+    #[test]
+    fn a_permission_denied_from_a_quorum_is_final_and_from_one_node_is_not() {
+        let denied = || GrantedRefusal {
+            code: tonic::Code::PermissionDenied,
+            message: "not in the grant".into(),
+        };
+        let ok = Ok(());
+        assert!(decide(&[Err(denied()), Err(denied()), ok.clone()], 2).is_err());
+        assert!(decide(&[Err(denied()), ok.clone(), ok.clone()], 2).is_ok());
+        let unavailable = Err(GrantedRefusal {
+            code: tonic::Code::Unavailable,
+            message: "busy".into(),
+        });
+        let reason = decide(&[unavailable.clone(), unavailable], 2).unwrap_err();
+        assert_eq!(reason.code, tonic::Code::Unavailable);
+    }
+
+    /// Fewer answers than a quorum, with none final, is a retryable refusal and never a panic.
+    #[test]
+    fn too_few_answers_is_retryable_without_a_panic() {
+        let err = decide(
+            &[Err(GrantedRefusal {
+                code: tonic::Code::Unavailable,
+                message: "busy".into(),
+            })],
+            2,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, tonic::Code::Unavailable);
+    }
+
     #[test]
     fn get_answers_nothing_here() {
         let store = GrantedStore {
             buffer: Mutex::new(Buffer::new(16)),
             wake: Notify::new(),
-            stopped: Mutex::new(false),
             expiry_height: u64::MAX,
             finalized: finalized_at(1),
         };
