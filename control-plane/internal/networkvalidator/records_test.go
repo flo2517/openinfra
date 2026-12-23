@@ -71,6 +71,7 @@ func readerAt(t *testing.T, now uint64, boxes ...string) *RecordReader {
 		parsed = append(parsed, m)
 	}
 	r := NewRecordReader(parsed, rrGenesis, false)
+	r.singleMailboxVerdicts = true // tests that use one mailbox set the RR10b switch
 	r.now = func() time.Time { return time.Unix(int64(now), 0) }
 	return r
 }

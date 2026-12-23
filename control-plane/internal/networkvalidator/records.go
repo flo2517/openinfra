@@ -72,6 +72,11 @@ const (
 // blocks the verdict for that read.
 const MailboxSilentAfter = 10 * time.Minute
 
+// AllowSingleMailboxVerdicts lets one configured mailbox give "none" and refused
+// verdicts (RR10b). Off by default: a restarted single mailbox would otherwise score
+// every live provider failing.
+func (r *RecordReader) AllowSingleMailboxVerdicts() { r.singleMailboxVerdicts = true }
+
 // minRecordMailboxes (RR9d, RR9e): a "no record" or refused verdict needs at least
 // min(this, configured) counted mailboxes, every counted one answering 404 for "no
 // record", and no counted mailbox failing in the same read. With one mailbox
@@ -237,6 +242,9 @@ type RecordReader struct {
 	answeredAt map[int]time.Time
 	// excludedLogged is when each mailbox was last logged as left out (RR9d).
 	excludedLogged map[int]time.Time
+	// singleMailboxVerdicts (RR10b): with exactly one configured mailbox, a "none" or
+	// refused verdict needs this explicit switch.
+	singleMailboxVerdicts bool
 	// readAt is the time of the last read that returned a valid record for the
 	// account (RR5b). The recent-record shortcut keys on it, not on the record's
 	// signed_at: a record signed hours ago is still a fresh read when it arrived
@@ -396,6 +404,11 @@ func (r *RecordReader) verdict(outcomes []mailboxOutcome, now time.Time) (AgentE
 	// RR9d: need = min(2, configured). Leaving a silent mailbox out may shrink the
 	// count, never below need. One configured mailbox decides alone (a test setting).
 	need := min(minRecordMailboxes, len(r.mailboxes))
+	if need < minRecordMailboxes && !r.singleMailboxVerdicts {
+		// RR10b: one configured mailbox gives no "none" or refused verdict unless the
+		// operator set VALIDATOR_SINGLE_MAILBOX_VERDICTS=true.
+		need = minRecordMailboxes
+	}
 	switch {
 	case counted == 0 || failed || counted < need:
 		return AgentEndpoint{}, SourceUnanswered
