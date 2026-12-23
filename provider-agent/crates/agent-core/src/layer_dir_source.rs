@@ -65,11 +65,50 @@ impl LayerSource for DirLayerSource {
         }
         let file = File::open(&path)?;
         // Check again on the open file, so a swap between the look and the open is caught.
-        if !file.metadata()?.file_type().is_file() {
+        let opened = file.metadata()?;
+        if !opened.file_type().is_file() {
             return Ok(None);
         }
+        // LS2: the blob must be owned by the Agent's user or root, and neither its group nor
+        // others may write it, the same rule as the trusted files that name Portals.
+        require_trusted_blob(&path, &opened)?;
         Ok(Some(Box::new(file)))
     }
+}
+
+/// Refuses a blob that someone other than the Agent's user or root could have written.
+#[cfg(unix)]
+fn require_trusted_blob(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mode = metadata.mode() & 0o7777;
+    if mode & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "layer blob {} has mode {mode:04o}, so its group or others can write it",
+                path.display()
+            ),
+        ));
+    }
+    // SAFETY: geteuid takes no argument, touches no memory and cannot fail.
+    let own = unsafe { libc::geteuid() };
+    if metadata.uid() != own && metadata.uid() != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "layer blob {} belongs to uid {}, not to the Agent's user or root",
+                path.display(),
+                metadata.uid()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn require_trusted_blob(_: &Path, _: &fs::Metadata) -> io::Result<()> {
+    Ok(())
 }
 
 #[cfg(test)]
@@ -131,6 +170,22 @@ mod tests {
         fs::create_dir(dir.path().join("d".repeat(64))).expect("mkdir");
         let source = DirLayerSource::new(dir.path()).expect("source");
         assert!(source.open(&digest('d')).expect("open").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_blob_that_others_can_write_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("e".repeat(64));
+        fs::write(&path, b"layer bytes").expect("write");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).expect("chmod");
+        let source = DirLayerSource::new(dir.path()).expect("source");
+        let error = source.open(&digest('e')).err().expect("refused");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
+        assert!(source.open(&digest('e')).expect("open").is_some());
     }
 
     #[test]
