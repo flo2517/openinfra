@@ -107,16 +107,26 @@ func (r LeaseRecord) checkShape() error {
 	if port != strconv.Itoa(int(r.Port)) || r.Port == 0 {
 		return ErrLeaseRecord
 	}
+	// LR2: one spelling. No zone, no IPv4-mapped IPv6, and the text must be the one the
+	// parsed address prints (lower case, canonical zeros, brackets for IPv6).
+	addr, _ := netip.ParseAddr(host)
+	if addr.Zone() != "" || addr.Is4In6() {
+		return ErrLeaseRecord
+	}
+	if netip.AddrPortFrom(addr, r.Port).String() != r.HostPort {
+		return ErrLeaseRecord
+	}
 	if r.Lifetime == 0 || r.Lifetime > MaxLeaseRecordLifetime {
 		return ErrLeaseRecord
 	}
 	return nil
 }
 
-// VerifyLeaseRecord checks wire against the expected genesis and provider, and the
-// provider's present signing key, at reader time now. It returns the record only
-// when every check passes. The gateway dials r.HostPort only after the challenge.
-func VerifyLeaseRecord(wire []byte, genesis, provider [32]byte, presentKey ed25519.PublicKey, now time.Time) (LeaseRecord, error) {
+// VerifyLeaseRecord checks wire against the lease asked for (LR1), the expected genesis
+// and provider, and the provider's present signing key, at reader time now. It returns
+// the record only when every check passes. Where the address may be dialled is decided
+// separately, by CheckLeaseAddress (LR3).
+func VerifyLeaseRecord(wire []byte, genesis, provider [32]byte, lease uint64, presentKey ed25519.PublicKey, now time.Time) (LeaseRecord, error) {
 	if len(wire) < ed25519.SignatureSize || len(wire) > leaseRecordWireMaxSize {
 		return LeaseRecord{}, ErrLeaseRecord
 	}
@@ -128,7 +138,7 @@ func VerifyLeaseRecord(wire []byte, genesis, provider [32]byte, presentKey ed255
 	if err != nil || len(rest) != 0 {
 		return LeaseRecord{}, ErrLeaseRecord
 	}
-	if r.Genesis != genesis || r.Provider != provider {
+	if r.Genesis != genesis || r.Provider != provider || r.LeaseID != lease {
 		return LeaseRecord{}, ErrLeaseRecord
 	}
 	if err := r.checkShape(); err != nil {
@@ -212,4 +222,24 @@ func parseSigned(b []byte) (LeaseRecord, []byte, error) {
 	}
 	r.HostPort = string(hp)
 	return r, b, nil
+}
+
+// CheckLeaseAddress applies the address rule of ADR-013 Amendment 1 to a verified
+// record: loopback, unspecified, multicast, link-local, private, shared (CGNAT) and
+// the other refused ranges are refused unless allowLoopback is set for development.
+// It is applied when the record is taken and again at dial (the dial check is in
+// dialControl). The record's byte layout does not depend on it.
+func CheckLeaseAddress(r LeaseRecord, allowLoopback bool) error {
+	host, _, err := net.SplitHostPort(r.HostPort)
+	if err != nil {
+		return ErrLeaseRecord
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return ErrLeaseRecord
+	}
+	if err := checkTarget(net.IP(addr.AsSlice()), allowLoopback); err != nil {
+		return ErrLeaseRecord
+	}
+	return nil
 }
