@@ -18,7 +18,7 @@ type fakeLister struct {
 	afters    []string
 }
 
-func (f *fakeLister) ListRunningWorkloads(_ context.Context, after string, limit int) ([]RunningWorkload, error) {
+func (f *fakeLister) ListCollectableWorkloads(_ context.Context, after string, limit int) ([]RunningWorkload, error) {
 	f.afters = append(f.afters, after)
 	if f.err != nil {
 		return nil, f.err

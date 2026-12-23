@@ -21,6 +21,12 @@ const (
 	collectorConcurrency = 8
 	// collectorFetchTimeout bounds one Agent round trip for one workload.
 	collectorFetchTimeout = 15 * time.Second
+	// FinalStatementGraceSeconds is how long after a workload leaves RUNNING the
+	// collector keeps asking its Agent for a final statement. The Agent signs
+	// the final statement when the workload is stopped (ADR-029 Amendment 1), so
+	// the read only has to succeed once. A workload stays in the set until an
+	// accepted final statement is stored, or until this grace window passes.
+	FinalStatementGraceSeconds = 3600
 	// DefaultCollectorInterval is the sweep cadence. Counters are cumulative,
 	// so a longer interval only delays evidence; it never loses usage.
 	DefaultCollectorInterval = 5 * time.Minute
@@ -32,10 +38,12 @@ type RunningWorkload struct {
 	ProviderID string
 }
 
-// RunningWorkloadLister lists RUNNING workloads that hold a provider, in
-// workload_id order, starting after afterWorkloadID ("" means the first page).
-type RunningWorkloadLister interface {
-	ListRunningWorkloads(ctx context.Context, afterWorkloadID string, limit int) ([]RunningWorkload, error)
+// CollectableWorkloadLister lists the workloads the collector should read, in
+// workload_id order, starting after afterWorkloadID ("" means the first page):
+// every RUNNING workload that holds a provider, plus each workload that left
+// RUNNING within the grace window and has no accepted final statement yet.
+type CollectableWorkloadLister interface {
+	ListCollectableWorkloads(ctx context.Context, afterWorkloadID string, limit int) ([]RunningWorkload, error)
 }
 
 // UsageFetcher pulls one signed MeteringSummary from the provider's Agent.
@@ -50,7 +58,7 @@ type UsageFetcher func(ctx context.Context, providerID, workloadID string) (*age
 // Service's epoch, which is unset (charges nothing) unless the owner sets it.
 // It is started only when the Control Plane is explicitly configured to.
 type Collector struct {
-	lister   RunningWorkloadLister
+	lister   CollectableWorkloadLister
 	fetch    UsageFetcher
 	service  *Service
 	interval time.Duration
@@ -64,7 +72,7 @@ type Collector struct {
 
 // NewCollector builds a collector; a non-positive interval uses
 // DefaultCollectorInterval.
-func NewCollector(lister RunningWorkloadLister, fetch UsageFetcher, service *Service, interval time.Duration) *Collector {
+func NewCollector(lister CollectableWorkloadLister, fetch UsageFetcher, service *Service, interval time.Duration) *Collector {
 	if interval <= 0 {
 		interval = DefaultCollectorInterval
 	}
@@ -87,7 +95,7 @@ func (c *Collector) Run(ctx context.Context) {
 	}
 }
 
-// Sweep collects one summary per RUNNING workload in the next batch. Batches
+// Sweep collects one summary per workload in the next batch. Batches
 // advance by cursor, so with more workloads than one batch every workload is
 // reached over successive sweeps. Providers are read concurrently, each
 // provider's workloads in turn. A provider whose read times out is skipped for
@@ -95,7 +103,7 @@ func (c *Collector) Run(ctx context.Context) {
 // sweep, and the per-workload sequence cursor makes a repeated summary
 // idempotent.
 func (c *Collector) Sweep(ctx context.Context) error {
-	workloads, err := c.lister.ListRunningWorkloads(ctx, c.cursor, collectorBatch)
+	workloads, err := c.lister.ListCollectableWorkloads(ctx, c.cursor, collectorBatch)
 	if err != nil {
 		return err
 	}

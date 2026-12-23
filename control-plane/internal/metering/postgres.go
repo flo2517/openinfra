@@ -367,19 +367,29 @@ func nilIfEmpty(b []byte) []byte {
 	return b
 }
 
-// ListRunningWorkloads returns up to limit RUNNING workloads that hold a
-// provider and whose workload_id sorts after afterWorkloadID, for the usage
-// collector. Order is by workload_id so the collector's cursor is stable.
-func (r *PostgresRepository) ListRunningWorkloads(ctx context.Context, afterWorkloadID string, limit int) ([]RunningWorkload, error) {
+// ListCollectableWorkloads returns up to limit workloads, after
+// afterWorkloadID in workload_id order, that the collector should read: RUNNING
+// workloads that hold a provider, and workloads that left RUNNING within
+// graceSeconds and have no accepted final statement yet. The cursor compares
+// the text form so it matches the Go side.
+func (r *PostgresRepository) ListCollectableWorkloads(ctx context.Context, afterWorkloadID string, limit int) ([]RunningWorkload, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
 	rows, err := r.pool.Query(ctx, `
-		SELECT workload_id, provider_id
-		FROM workloads
-		WHERE state = 'RUNNING' AND provider_id IS NOT NULL AND workload_id > $1
-		ORDER BY workload_id
-		LIMIT $2`, afterWorkloadID, limit)
+		SELECT w.workload_id::text, w.provider_id
+		FROM workloads w
+		WHERE w.provider_id IS NOT NULL
+		  AND w.workload_id::text > $1
+		  AND (
+		        w.state = 'RUNNING'
+		     OR (w.state IN ('STOPPED', 'FAILED')
+		         AND w.updated_at > now() - make_interval(secs => $3)
+		         AND NOT EXISTS (
+		               SELECT 1 FROM metering_evidence e
+		               WHERE e.workload_id = w.workload_id AND e.final_statement)))
+		ORDER BY w.workload_id::text
+		LIMIT $2`, afterWorkloadID, limit, FinalStatementGraceSeconds)
 	if err != nil {
 		return nil, err
 	}
