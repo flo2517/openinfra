@@ -1,0 +1,53 @@
+// ADR-065 §3 and §4: what one meshed lease's provider sends another's so that
+// their WireGuard interfaces can find and authenticate each other. It travels
+// through the untrusted mailboxes named for the recipient lease.
+syntax = "proto3";
+
+package openinfra.mesh.v1;
+
+option go_package = "github.com/openinfra/network/protocol/generated/go/mesh/v1;meshv1";
+
+// Everything here is visible to a mailbox. The provider's address is not: it
+// is in `sealed`.
+//
+// `signature` is Ed25519 by the present key of the sender lease's provider
+// (`Keys.CurrentKey`, ADR-049 Amendment 6; without one, the account) over, in
+// this order
+// (integers little-endian, fixed width):
+//   "openinfra-peer-record-sig-v1\0" || genesis_hash || consumer || network_tag
+//   || sender_lease_id || recipient_lease_id || wg_public_key
+//   || recipient_wg_public_key || sequence || deadline_block || sha256(sealed)
+// It does not depend on how protobuf encodes the message.
+message PeerRecord {
+  bytes consumer = 1;                 // 32 bytes, with network_tag: the network
+  bytes network_tag = 2;              // 32 bytes
+  uint64 sender_lease_id = 3;
+  uint64 recipient_lease_id = 4;
+  bytes wg_public_key = 5;            // the sender's, 32 bytes, as on-chain
+  bytes recipient_wg_public_key = 6;  // the key this record was built for
+  uint64 sequence = 7;                // grows per sender, recipient and signing key; <= deadline_block
+  uint64 deadline_block = 8;          // not accepted from this finalized block on
+  bytes sealed = 9;                   // PeerRecordSecret, HPKE to the recipient's X-Wing key
+  bytes signature = 10;               // 64 bytes
+}
+
+// The plaintext of `PeerRecord.sealed`.
+message PeerRecordSecret {
+  bytes ip = 1;                 // 4 or 16 bytes; empty if the sender advertises none
+  uint32 port = 2;              // UDP, 1024 or above; 0 with an empty ip
+  bytes psk_encapsulation = 3;  // set by the member with the lower slot only
+  bytes padding = 4;            // zeros, so that every record has one size
+}
+
+// A mailbox's HTTP surface for these records:
+//   PUT /peer-records/{recipient_lease_id}/{sender_lease_id}  body: PeerRecord
+//   GET /peer-records/{recipient_lease_id}                    answer: PeerRecordList
+// The record's own signature authorizes the PUT. A GET carries
+// `X-OpenInfra-Block`, a recent finalized block number, and
+// `X-OpenInfra-Provider-Signature`, hex Ed25519 by the present key of the
+// recipient lease's provider over:
+//   "openinfra-peer-record-get-v1\0" || genesis_hash || recipient_lease_id
+//   || block
+message PeerRecordList {
+  repeated bytes records = 1;  // each one an encoded PeerRecord, as it was put
+}

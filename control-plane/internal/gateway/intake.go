@@ -1,10 +1,13 @@
 package gateway
 
 // The declaration intake (ADR-069 §2, G1). A tenant posts its signed declaration to
-// the gateway; the intake decodes it, runs the caller and the join, and answers with
-// a status code only. It never echoes the declaration or the caller's reasons, and it
-// logs nothing from the request. The listener is loopback only: a non-loopback
-// address is refused in code, until Florian decides otherwise.
+// the gateway; the intake decodes it, reads one finalized head, runs the caller and
+// the join at that head, and answers with a status code only. It never echoes the
+// declaration or the caller's reasons, and it logs nothing from the request.
+//
+// The intake owns its listener: Listen binds loopback only, and Serve checks the
+// address the listener actually has (not the text it was given). Nothing starts it
+// yet; the gateway is off by default.
 
 import (
 	"bytes"
@@ -15,14 +18,23 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 )
 
-// maxIntakeBody bounds a declaration: the fields are small and the composite
-// signature is the largest part.
-const maxIntakeBody = 16 << 10
+const (
+	// maxIntakeBody bounds a declaration: the fields are small and the composite
+	// signature is the largest part.
+	maxIntakeBody = 16 << 10
+	// maxIntakeInFlight bounds the requests that read the chain at once. A full
+	// intake answers 503 at once instead of queueing more chain reads.
+	maxIntakeInFlight = 8
+	intakeReadTimeout = 5 * time.Second
+	intakeReqTimeout  = 10 * time.Second
+	intakeIdleTimeout = 30 * time.Second
+)
 
-// ErrIntakeNotLoopback is returned for an intake address that is not loopback.
+// ErrIntakeNotLoopback is returned for an intake address or listener that is not loopback.
 var ErrIntakeNotLoopback = errors.New("the declaration intake listens on loopback only")
 
 // declarationJSON is the wire form. Byte fields are hex.
@@ -40,37 +52,86 @@ type declarationJSON struct {
 	Signature    string `json:"signature"`
 }
 
+// HeadReader returns the finalized head as the hash the RPC layer names, and its
+// number. The intake reads it once per request.
+type HeadReader func(context.Context) (hash string, number uint64, err error)
+
 // Intake serves POST /v1/ingress for one gateway.
 type Intake struct {
 	caller   *IngressCaller
 	declared *Declared
-	head     func(context.Context) (uint64, error)
+	head     HeadReader
+	slots    chan struct{}
 	handler  http.Handler
+
+	// highest is the highest finalized block number the intake has decided at. A head
+	// below it is refused, so the intake never goes back (GC3c).
+	headMu  sync.Mutex
+	highest uint64
 }
 
-// NewIntake returns an intake for one caller. head reads the finalized head number.
-func NewIntake(addr string, caller *IngressCaller, declared *Declared, head func(context.Context) (uint64, error)) (*Intake, error) {
+// NewIntake returns an intake for one caller.
+func NewIntake(caller *IngressCaller, declared *Declared, head HeadReader) (*Intake, error) {
 	if caller == nil || declared == nil || head == nil {
 		return nil, errors.New("intake needs a caller, a join and a head reader")
 	}
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return nil, err
-	}
-	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
-		return nil, ErrIntakeNotLoopback
-	}
-	in := &Intake{caller: caller, declared: declared, head: head}
+	in := &Intake{caller: caller, declared: declared, head: head, slots: make(chan struct{}, maxIntakeInFlight)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/ingress", in.serve)
 	in.handler = mux
 	return in, nil
 }
 
-// Handler returns the HTTP handler. The caller serves it on a loopback listener.
+// Handler returns the HTTP handler, for tests. Serve is the entry point.
 func (in *Intake) Handler() http.Handler { return in.handler }
 
+// Listen binds an address the intake accepts: loopback only, by IP literal.
+func (in *Intake) Listen(addr string) (net.Listener, error) {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return nil, ErrIntakeNotLoopback
+	}
+	return net.Listen("tcp", addr)
+}
+
+// Serve serves the intake on ln until ctx ends. It refuses a listener whose own
+// address is not loopback, and sets the server's timeouts.
+func (in *Intake) Serve(ctx context.Context, ln net.Listener) error {
+	tcp, ok := ln.Addr().(*net.TCPAddr)
+	if !ok || !tcp.IP.IsLoopback() {
+		_ = ln.Close()
+		return ErrIntakeNotLoopback
+	}
+	srv := &http.Server{
+		Handler:           in.handler,
+		ReadHeaderTimeout: intakeReadTimeout,
+		ReadTimeout:       intakeReadTimeout,
+		WriteTimeout:      intakeReqTimeout,
+		IdleTimeout:       intakeIdleTimeout,
+	}
+	go func() {
+		<-ctx.Done()
+		_ = srv.Close()
+	}()
+	err := srv.Serve(ln)
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
 func (in *Intake) serve(w http.ResponseWriter, r *http.Request) {
+	select {
+	case in.slots <- struct{}{}:
+		defer func() { <-in.slots }()
+	default:
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxIntakeBody))
 	if err != nil {
 		w.WriteHeader(http.StatusRequestEntityTooLarge)
@@ -81,15 +142,18 @@ func (in *Intake) serve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), intakeReqTimeout)
 	defer cancel()
-	head, err := in.head(ctx)
-	if err != nil {
-		// A head that cannot be read decides nothing: fail closed, and say so.
+	// One finalized head for the whole decision: the lease read and the join
+	// both see this block (GI3).
+	hash, number, err := in.head(ctx)
+	if err != nil || !in.advance(number) {
+		// A head that cannot be read, or one below a head already used, decides nothing.
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	dec, err := in.declared.Decide(ctx, in.caller, d, head)
+	ctx = WithFinalizedHead(ctx, hash)
+	dec, err := in.declared.Decide(ctx, in.caller, d, number)
 	switch {
 	case err != nil:
 		w.WriteHeader(http.StatusConflict)
@@ -101,6 +165,17 @@ func (in *Intake) serve(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// advance records number as the head in use if it is not below the highest one seen.
+func (in *Intake) advance(number uint64) bool {
+	in.headMu.Lock()
+	defer in.headMu.Unlock()
+	if number < in.highest {
+		return false
+	}
+	in.highest = number
+	return true
+}
+
 // decodeDeclaration reads the wire form and checks the byte lengths of the fixed
 // fields before the caller sees them. The signature check is the caller's.
 func decodeDeclaration(body []byte) (IngressDeclaration, error) {
@@ -109,6 +184,9 @@ func decodeDeclaration(body []byte) (IngressDeclaration, error) {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&j); err != nil {
 		return IngressDeclaration{}, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return IngressDeclaration{}, errors.New("data after the declaration")
 	}
 	var d IngressDeclaration
 	suffix, err := hex.DecodeString(j.Suffix)

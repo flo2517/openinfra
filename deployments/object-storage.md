@@ -5,10 +5,12 @@
 ## Set up once
 
 ```bash
-tenantctl keystore new --out storage.key   # the storage client key: never your wallet's keystore
-tenantctl object key --key storage.key     # its public half: ask each node operator to list it
-tenantctl secrets init --root root.seed    # the secrets root, if you have none
+tenantctl secrets init --root root.seed                  # the secrets root, if you have none
+tenantctl object keygen --root root.seed --out storage.key   # the storage client key, recovered with the root
+tenantctl object key --key storage.key                   # its public half: ask each node operator to list it
 ```
+
+`keygen` derives the storage client key from the secrets root, so the root recovers it. A key made with `tenantctl keystore new` works too, but it must then be backed up beside the root. Never use your wallet's keystore.
 
 ## Use
 

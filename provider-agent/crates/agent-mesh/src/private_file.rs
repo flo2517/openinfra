@@ -3,8 +3,20 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+
+/// Neither the group nor anyone else may have access to secrets.
+pub fn require_private(metadata: &fs::Metadata, what: &str) -> io::Result<()> {
+    if metadata.permissions().mode() & 0o077 == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{what} is accessible to other users"),
+        ))
+    }
+}
 
 /// Writes `bytes` to `path`, mode 0600, through a file renamed into place.
 pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {

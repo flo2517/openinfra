@@ -3,31 +3,20 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use rand::{rngs::OsRng, RngCore};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
+use crate::private_file::require_private;
 use crate::secret::Key;
 
 const SUFFIX: &str = ".wgkey";
 /// The key that will replace the current one once the chain shows it.
 const NEXT_SUFFIX: &str = ".next";
 const STAGING_SUFFIX: &str = ".tmp";
-
-/// Neither the group nor anyone else may have access to key material.
-fn require_private(metadata: &fs::Metadata, what: &str) -> io::Result<()> {
-    if metadata.permissions().mode() & 0o077 == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("{what} is accessible to other users"),
-        ))
-    }
-}
 
 pub struct KeyStore {
     dir: PathBuf,
@@ -65,6 +54,14 @@ impl KeyStore {
             Ok(key) => Ok(Some(key)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
+        }
+    }
+
+    /// Drops the staged key: another is made at the next `stage`.
+    pub fn unstage(&self, lease_id: u64) -> io::Result<()> {
+        match fs::remove_file(self.next_path(lease_id)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => self.sync_dir(),
         }
     }
 

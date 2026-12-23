@@ -95,6 +95,7 @@ The Agent recomputes the wanted peer set from **finalized** state on every new f
 - **Dispute**: a Disputed lease counts as ended. Its Agent removes the interface and key, and its peers drop it. A dispute never leads back to an active lease.
 - **Stale chain view**: if finality is older than ADR-044's `MaxFinalityLag` (20 blocks), the Agent removes all mesh peers and reports `mesh: stale`. Workloads keep running. This bounds how long a revoked peer can stay connected through a cut-off Agent.
 - **Unreachable peer**: no handshake within 3 minutes is reported per peer in the Agent's status and logs as unreachable. It is never reported as connected.
+- **Stopped Agent**: the helper removes an interface whose peers nobody has set for 2 minutes, so a revocation does not wait for an Agent that is gone.
 - **Restart**: interfaces are reconciled from chain state; an interface with no matching live membership is deleted.
 
 ### 7. Reachability limit in the first release
@@ -171,7 +172,7 @@ Each was accepted with the recommended answer.
 - An Agent dials at most 4 different addresses announced by one provider within an hour, whatever leases that provider holds.
 - Two live members that show the same WireGuard key are both left unconfigured, since WireGuard knows a peer by its key. The others are not affected.
 - A handshake that comes back from an address clears its count. A connected peer is left to WireGuard's own endpoint tracking.
-- A peer record is valid for about one hour (1,200 blocks of 3 seconds) and sent again at half that time, so a wrong or old address does not outlive it by much.
+- A peer record is valid for about one hour (1,200 blocks of 3 seconds) and sent again at half that time. Past its deadline, its address is dialled once per start of the Agent, and not at all 24 hours after the deadline (Amendment 2).
 
 **What remains (accepted in the first release).** A member can still aim the Agents it shares a network with at a third party. Per Agent and target this is about 30 packets (under 6 KB) over 13 minutes, then about 10 packets every 30 minutes for as long as the member keeps sending records. It adds up over Agents: up to 15 in one network, more if the member holds leases in many tenants' networks. These bounds are about addresses announced in records. WireGuard also sends to the source address of a connected peer's last authenticated packet, which the peer chooses: a member able to forge source addresses can have the replies to it, workload traffic included, sent elsewhere.
 
@@ -180,3 +181,25 @@ The bounds are held by the running Agent. They are kept in memory, so a restart 
 **Cost to honest peers.** After an outage longer than 13 minutes, two peers may take about 30 more minutes to reconnect. It is sooner if one of the two Agents restarted, since it starts its counts again and dials.
 
 Since the count belongs to the address, a member can also delay another member's first connection by up to about 30 minutes, by naming that member's real address in its own record before that member joins or returns. It cannot be kept out longer: each burst dials every record that names the address, and its answer clears the count. This is an accepted limit.
+
+## Amendment 2: peer records
+
+**Status: Accepted 2026-12-23, decided by the coordinator under Florian's delegation** (technical ADRs; money, security posture, the owner's machine and the project's goal stay the owner's). The mailbox routes come first; the Agent's side follows.
+
+**The record.** For each other member of its network, the provider of a meshed lease sends one record, `openinfra.mesh.v1.PeerRecord`. A mailbox can read the network, both lease ids, both WireGuard keys, a sequence and a deadline block. The IP address and UDP port, and from the lower slot the encapsulation of the pre-shared key, are sealed to the recipient provider's on-chain X-Wing key and padded to one size. The signature covers the genesis hash, every outer field and the hash of the sealed part.
+
+**Which key signs.** The provider's present key, `Keys.CurrentKey[account]` (ADR-049 Amendment 6), or the account without one. The Agent and the mailbox use it for records and for reads. An accepted record keeps its signer and is dropped when the present key changes. A rotation is among the changes that make the sender send again at once.
+
+**Mailboxes.** `PUT /peer-records/{recipient}/{sender}` and `GET /peer-records/{recipient}`, off unless the mailbox's operator turns them on. They are the ones the recipient lease names on chain (`DeliveryLocators`) and the operator's own, which the Agent reaches as spec delivery does, over http, which is enough for tests. Verified https for the operator's mailboxes is required before a real network. A mailbox takes a record only if both leases are members of that network under those keys, its deadline is ahead of the finalized head by at most 1,220 blocks, and its sequence is not above its deadline. It serves a recipient's records to that lease's provider only, over a recent block number. It keeps the latest per sender and recipient, 32 senders per recipient, 8 KiB each and 64 MiB in all, turns away for a minute a source whose signatures it keeps refusing, and drops a record when it expires, when its sender's key changes or when the recipient's lease ends. A mailbox can withhold or delay. It cannot read an address, forge a record or add a peer. It does see the address each Agent connects from.
+
+**Order.** A sender's sequence is the greater of its last one plus one and the finalized block. A recipient takes only a greater one, never one above the deadline, and starts again when the sender's present key changes.
+
+**Trust and timing.** Membership, keys, providers and locators are read from finalized state. Nothing pushed by a Control Plane or Portal is used, and the mesh needs `chain.chain_mode: pull`. The exchange runs beside the reconciliation passes: a pass takes what has arrived and never waits on a mailbox. A record taken from an exchange is checked again against the pass's own view (network, both WireGuard keys, the sender's present key), and an exchange still running when a lease leaves writes nothing back for it.
+
+**Expiry.** The deadline governs whether a record is **accepted**; an expired record never is. A record already accepted keeps its peer, its pre-shared key and the endpoint WireGuard holds, until a newer record or until something on chain or in the signer changes: membership, lease end, mesh key, provider key, network. So a mailbox that withholds cannot break a working pair, and revocation never depended on expiry (§6). The recorded address is different: past the deadline it gets one burst of handshakes per start of the Agent, and none from 24 hours (28,800 blocks) after it. A peer connected on such a record is shown as connected on an old record.
+
+**Kept state.** Accepted records, sequence floors and pre-shared keys stay on disk, readable by the Agent's user only, tagged with the genesis and discarded on another chain. A stale finalized view still drops every peer (§6). The pre-shared key used with a peer is the pair's current one, not the one stored with the record.
+
+**Addresses.** An IP literal and a port, no DNS name. The sender advertises and the recipient accepts only a port of 1024 or above and an address that is public by the rule of mailbox locators (Amendment 1), to which 6to4, Teredo and `3fff::/20` are added. An endpoint WireGuard learns from an authenticated handshake is not filtered by these rules (Amendment 1).
+
+**Accepted limits.** No ML-DSA signature, since the chain holds no ML-DSA key for a provider. A read's signature can be replayed against another mailbox for about 100 blocks, which yields sealed bytes and timing only. A member that never publishes is shown as unreachable and is not penalised.
