@@ -88,12 +88,11 @@ const (
 	// pallet-aura's SlotDuration to pallet_aura::MinimumPeriodTimesTwo over
 	// pallet_timestamp's MinimumPeriod = ConstU64<1_500> milliseconds
 	// (blockchain/runtime/src/lib.rs), i.e. 3000 ms, and the running dev
-	// chain produces four blocks per twelve seconds. The design document's
-	// §3.3 guessed 6 s from the runtime's "~1 day at 6s blocks" sizing
-	// comments -- those comments size window constants conservatively; they
-	// do not describe the actual block time. TestAuraSlotDurationMatchesRuntime
-	// fails if the runtime's MinimumPeriod or SlotDuration wiring changes,
-	// so this constant can never drift silently.
+	// chain produces four blocks per twelve seconds. The runtime names it
+	// BLOCK_TIME_MS and derives its window constants from it. (The design
+	// document's §3.3 guessed 6 s.) TestAuraSlotDurationMatchesRuntime
+	// fails if BLOCK_TIME_MS or the SlotDuration wiring changes, so this
+	// constant can never drift silently.
 	//
 	// Per design J2 the exact value is not price-critical: the on-chain
 	// charge comes from the signed usage counters, never from the converted
@@ -112,7 +111,8 @@ const (
 	// 86_400 SECONDS (Get<u64>, blockchain/runtime/src/lib.rs) compared
 	// against the evidence's raw Unix-second period span, while this
 	// bound stays in the block domain and is deliberately stricter
-	// (14_400 blocks at the 3 s slot ~ 12 h, vs the runtime's ~1 day).
+	// (14_400 blocks at the 3 s slot ~ 12 h, vs the runtime's ~1 day of
+	// seconds).
 	// The Agent caps its own summaries at 3600 s, so neither bound is
 	// reachable by a well-formed submission; a wrong value here can
 	// only reject an over-long period early, never change what the
@@ -476,6 +476,53 @@ func escrowStorageKey(leaseID uint64) string {
 	return "0x" + hex.EncodeToString(key)
 }
 
+// escrowTermsStorageKey is pallet-escrow's EscrowTerms[lease_id] key, built
+// like escrowStorageKey.
+func escrowTermsStorageKey(leaseID uint64) string {
+	encoded := make([]byte, 8)
+	binary.LittleEndian.PutUint64(encoded, leaseID)
+	key := append(twox128([]byte("Escrow")), twox128([]byte("EscrowTerms"))...)
+	digest, _ := blake2b.New(16, nil)
+	_, _ = digest.Write(encoded)
+	key = append(key, digest.Sum(nil)...)
+	key = append(key, encoded...)
+	return "0x" + hex.EncodeToString(key)
+}
+
+// FinalizedEscrowLimits reads the usage limits of a lease's escrow at the
+// finalized head. found=false means there is none: no escrow, or one funded
+// before ADR-029 Amendment 1.
+func FinalizedEscrowLimits(ctx context.Context, rpc *RPCClient, leaseID uint64) (OnchainUsageLimits, bool, error) {
+	head, err := rpc.FinalizedHead(ctx)
+	if err != nil {
+		return OnchainUsageLimits{}, false, err
+	}
+	value, found, err := rpc.Storage(ctx, escrowTermsStorageKey(leaseID), head)
+	if err != nil || !found {
+		return OnchainUsageLimits{}, found, err
+	}
+	limits, err := decodeEscrowLimits(value)
+	if err != nil {
+		return OnchainUsageLimits{}, false, fmt.Errorf("decode escrow terms for lease %d: %w", leaseID, err)
+	}
+	return limits, true, nil
+}
+
+// decodeEscrowLimits reads BillingTerms: UsageLimits (u32, u64, u64, u64)
+// then funded_at_secs (u64).
+func decodeEscrowLimits(value []byte) (OnchainUsageLimits, error) {
+	const encodedLength = 4 + 4*8
+	if len(value) != encodedLength {
+		return OnchainUsageLimits{}, fmt.Errorf("billing terms are %d bytes, want %d", len(value), encodedLength)
+	}
+	return OnchainUsageLimits{
+		CPUMillicores:      binary.LittleEndian.Uint32(value[0:4]),
+		RAMMB:              binary.LittleEndian.Uint64(value[4:12]),
+		StorageGB:          binary.LittleEndian.Uint64(value[12:20]),
+		NetworkMBPerSecond: binary.LittleEndian.Uint64(value[20:28]),
+	}, nil
+}
+
 // finalizedEscrow point-reads one lease's escrow record at the current
 // finalized head. found=false means no escrow exists for the lease (it
 // was never funded, or never existed) -- a state the relay must handle,
@@ -543,6 +590,7 @@ type settlementEvidence struct {
 	NetworkIngressMB      int64
 	GPUSeconds            int64
 	MeteringSchemaVersion int32
+	FinalStatement        bool
 }
 
 // claimedSettlement is a claimed outbox row joined with its evidence.
@@ -566,14 +614,22 @@ const settlementColumns = `settlement_id, lease_id, sequence, evidence_id, kind,
 // claimQueued atomically claims up to limit queued rows
 // (FOR UPDATE SKIP LOCKED -- two Control Plane instances can never claim
 // the same row), marking them submitting and bumping attempts. Rows
-// claimed at least once respect a backoff floor on updated_at (attempts=0
-// rows are always immediately claimable).
+// claimed at least once respect a backoff floor on updated_at, plus up to
+// half the backoff of random jitter so retries from several rows do not all
+// come due in the same poll (attempts=0 rows are always immediately claimable).
 func (s *settlementStore) claimQueued(ctx context.Context, limit int, backoff time.Duration) ([]claimedSettlement, error) {
 	rows, err := s.pool.Query(ctx, `
 		WITH candidate AS (
 			SELECT settlement_id FROM escrow_settlements
 			WHERE status = $1
-			  AND (attempts = 0 OR updated_at <= now() - $2::interval)
+			  AND (attempts = 0 OR updated_at <= now() - $2::bigint * interval '1 microsecond' - random() * $5::bigint * interval '1 microsecond')
+			  -- The closing settlement ends the escrow, so it waits for the
+			  -- lease's earlier periods to leave the queue.
+			  AND (kind <> $6 OR NOT EXISTS (
+				SELECT 1 FROM escrow_settlements AS earlier
+				WHERE earlier.lease_id = escrow_settlements.lease_id
+				  AND earlier.sequence < escrow_settlements.sequence
+				  AND earlier.status IN ($1, $4)))
 			ORDER BY created_at
 			FOR UPDATE SKIP LOCKED
 			LIMIT $3
@@ -585,7 +641,7 @@ func (s *settlementStore) claimQueued(ctx context.Context, limit int, backoff ti
 		RETURNING es.settlement_id, es.lease_id, es.sequence, es.evidence_id, es.kind, es.period_start,
 		          es.period_end, es.charge_total, es.onchain_start, es.onchain_end, es.status, es.tx_hash,
 		          es.block_number, es.block_hash, es.attempts, es.last_error, es.created_at, es.updated_at`,
-		settlementStatusQueued, backoff.String(), limit, settlementStatusSubmitting)
+		settlementStatusQueued, backoff.Microseconds(), limit, settlementStatusSubmitting, (backoff / 2).Microseconds(), settlementKindTerminal)
 	if err != nil {
 		return nil, err
 	}
@@ -625,13 +681,14 @@ func (s *settlementStore) claimQueued(ctx context.Context, limit int, backoff ti
 func (s *settlementStore) evidenceFor(ctx context.Context, evidenceID string) (settlementEvidence, error) {
 	var evidence settlementEvidence
 	err := s.pool.QueryRow(ctx, `
-		SELECT workload_id, lease_id, sequence, signature, cpu_core_seconds, ram_mb_seconds, storage_gb_seconds,
-		       network_egress_mb, network_ingress_mb, gpu_seconds, metering_schema_version
+		SELECT workload_id, lease_id, sequence, signature, total_cpu_core_seconds, total_ram_mb_seconds,
+		       total_storage_gb_seconds, total_network_egress_mb, total_network_ingress_mb, total_gpu_seconds,
+		       metering_schema_version, final_statement
 		FROM metering_evidence
 		WHERE evidence_id = $1`, evidenceID).
 		Scan(&evidence.WorkloadID, &evidence.LeaseID, &evidence.Sequence, &evidence.Signature, &evidence.CPUCoreSeconds,
 			&evidence.RAMMBSeconds, &evidence.StorageGBSeconds, &evidence.NetworkEgressMB,
-			&evidence.NetworkIngressMB, &evidence.GPUSeconds, &evidence.MeteringSchemaVersion)
+			&evidence.NetworkIngressMB, &evidence.GPUSeconds, &evidence.MeteringSchemaVersion, &evidence.FinalStatement)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return settlementEvidence{}, fmt.Errorf("settlement references missing evidence %s", evidenceID)
 	}
@@ -714,6 +771,17 @@ func (s *settlementStore) recordConversion(ctx context.Context, id string, start
 		SET onchain_start = $2, onchain_end = $3, updated_at = now()
 		WHERE settlement_id = $1 AND status = $4`,
 		id, int64(start), int64(end), settlementStatusSubmitting)
+}
+
+// recordSubmission persists the hash of the extrinsic as soon as the pool
+// accepts it, before any wait. A crash or a timed-out wait then leaves the
+// hash on the row, so the next attempt can find the earlier extrinsic.
+func (s *settlementStore) recordSubmission(ctx context.Context, id string, txHash []byte) error {
+	return s.execGuarded(ctx, `
+		UPDATE escrow_settlements
+		SET tx_hash = $2, updated_at = now()
+		WHERE settlement_id = $1 AND status = $3`,
+		id, txHash, settlementStatusSubmitting)
 }
 
 // recordInclusion persists the block that included our extrinsic once
@@ -1073,12 +1141,25 @@ func (r *SettlementRelay) processSettlementRow(ctx context.Context, claimed clai
 	if err != nil {
 		return r.requeueRow(ctx, settlement, "head read before submission failed: "+err.Error())
 	}
+	// The nonce is read from finalized state, which stays stale until this
+	// submission is finalized. Holding the Registrar's nonce mutex from the
+	// read through finality keeps any other submission (another relay batch
+	// or a Registrar call) from reusing the nonce. Released when this row ends.
+	if err := r.registrar.lock(ctx); err != nil {
+		return r.requeueRow(ctx, settlement, "nonce mutex not acquired: "+err.Error())
+	}
+	defer r.registrar.mu.Unlock()
+
 	txHash, err := r.submitSettlementCall(ctx, call)
 	if err != nil {
 		// Pool/RPC rejections are transient-or-bounded: back to queued
 		// with the attempt already spent; the bounded-attempt rule
 		// terminates anything hopeless.
 		return r.requeueRow(ctx, settlement, "submission failed: "+err.Error())
+	}
+
+	if err := r.store.recordSubmission(ctx, settlement.SettlementID, txHash[:]); err != nil {
+		return r.requeueRow(ctx, settlement, "submission hash not recorded: "+err.Error())
 	}
 
 	inclusionNumber, inclusionHash, err := r.waitForInclusion(ctx, settlement, txHash, scanFloor)
@@ -1160,6 +1241,13 @@ func buildOnchainSummary(settlement EscrowSettlement, evidence settlementEvidenc
 			"evidence row (lease %d, sequence %d) does not match the settlement row (lease %d, sequence %d)",
 			evidence.LeaseID, evidence.Sequence, settlement.LeaseID, settlement.Sequence)
 	}
+	// The chain accepts a final statement only on complete_and_payout and a
+	// periodic one only on stream_settle (ADR-029 Amendment 1). The flag is
+	// signed, so a mismatch cannot be fixed here.
+	if evidence.FinalStatement != (settlement.Kind == settlementKindTerminal) {
+		return OnchainMeteringSummary{}, fmt.Errorf(
+			"settlement kind %q does not match evidence final_statement=%t", settlement.Kind, evidence.FinalStatement)
+	}
 	if len(evidence.Signature) != ed25519.SignatureSize {
 		return OnchainMeteringSummary{}, fmt.Errorf("evidence signature is %d bytes, want %d", len(evidence.Signature), ed25519.SignatureSize)
 	}
@@ -1204,6 +1292,7 @@ func buildOnchainSummary(settlement EscrowSettlement, evidence settlementEvidenc
 		NetworkEgressMB:       encoded[3],
 		NetworkIngressMB:      encoded[4],
 		GPUSeconds:            encoded[5],
+		FinalStatement:        evidence.FinalStatement,
 		MeteringSchemaVersion: uint16(evidence.MeteringSchemaVersion),
 		Signature:             signature,
 	}, nil
@@ -1220,15 +1309,12 @@ func encodeSettlementCall(kind string, leaseID uint64, summary OnchainMeteringSu
 	}
 }
 
-// submitSettlementCall performs the version guard, genesis read, nonce
-// read, and signed submission as one serialized unit (submitMu): the
-// nonce must be read immediately before signing or two concurrent
-// submissions collide. The version guard is the registrar's established
-// fail-closed discipline (issue #123's failure mode).
+// submitSettlementCall performs the version guard, genesis read, nonce read,
+// and signed submission. The caller must hold the Registrar's nonce mutex (see
+// processSettlementRow), so no other submission can read the same nonce. The
+// version guard is the registrar's established fail-closed discipline (issue
+// #123's failure mode).
 func (r *SettlementRelay) submitSettlementCall(ctx context.Context, call []byte) ([32]byte, error) {
-	r.submitMu.Lock()
-	defer r.submitMu.Unlock()
-
 	version, err := r.registrar.rpc.RuntimeVersion(ctx)
 	if err != nil {
 		return [32]byte{}, err
@@ -1492,6 +1578,8 @@ type EscrowView struct {
 	Price     OnchainPriceSchedule
 	Schema    uint16
 	State     string
+	// Charged is what the accepted statements have charged so far.
+	Charged uint64
 }
 
 // FinalizedEscrowView reads Escrows[lease_id] at the finalized head as an
@@ -1508,5 +1596,6 @@ func FinalizedEscrowView(ctx context.Context, rpc *RPCClient, leaseID uint64) (E
 		Price:     escrow.Price,
 		Schema:    escrow.MeteringSchemaVersion,
 		State:     escrow.stateName(),
+		Charged:   escrow.CumulativeCharged,
 	}, true, nil
 }

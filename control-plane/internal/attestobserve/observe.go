@@ -1,0 +1,382 @@
+package attestobserve
+
+import (
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/internal/eventlog"
+)
+
+// Format names observe's output.
+const Format = "openinfra-observe-attested/3"
+
+// TenantCallsSource is printed with every tenant-call result: nothing signs the
+// export, so the observer reads it from a node it trusts and it is not checked here.
+const TenantCallsSource = "read by the exporter, not checked here"
+
+// Verdicts. A result is verified only when every check passes; any other
+// result lists its reasons.
+const (
+	VerdictVerified    = "verified"
+	VerdictNotVerified = "not verified"
+)
+
+// Limits is what the result cannot establish, printed with every result.
+var Limits = []string{
+	"later entries may be missing from this file: it shows the log as it was when it was taken",
+	"RUNNING anchors are not checked against the chain",
+	"the time of the stop is not proved: only that the lease was completed at the anchor",
+	"the tenant calls are read by the exporter, not checked here",
+	"the detailed log cannot be read elsewhere while the Control Plane that holds it is down",
+}
+
+// Options are the observer's own inputs. Nothing here comes from the file.
+type Options struct {
+	// Provider is the lease's provider account (the chain account, from the
+	// ProviderRegistry), given by the operator.
+	Provider [32]byte
+	// Genesis is the expected genesis hash (0x hex).
+	Genesis string
+	// Subject is the full PROVIDER_ATTESTED subject id, "<provider id>:<workload id>".
+	Subject string
+}
+
+// Signer says who signed one entry.
+type Signer struct {
+	Sequence  uint64 `json:"sequence"`
+	EventType string `json:"event_type"`
+	Signer    string `json:"signer"`
+	Check     string `json:"check"`
+}
+
+// TenantCalls is the export's reading of the tenant's call, as printed.
+type TenantCalls struct {
+	Source            string `json:"source"`
+	Host              string `json:"host"`
+	Genesis           string `json:"genesis"`
+	Anchor            string `json:"anchor"`
+	AnchorNumber      string `json:"anchor_number"`
+	State             string `json:"state"`
+	TerminalBlock     string `json:"terminal_block"`
+	Consumer          string `json:"consumer"`
+	Scope             string `json:"scope"`
+	Answer            string `json:"answer"`
+	FinalizedHead     string `json:"finalized_head"`
+	FinalizedHeadHash string `json:"finalized_head_hash"`
+	HeadState         string `json:"head_state"`
+	HeadTerminalBlock string `json:"head_terminal_block"`
+}
+
+// Result is what observe prints for one lease's attested log.
+type Result struct {
+	Format           string      `json:"format"`
+	Statement        string      `json:"statement"`
+	Verdict          string      `json:"verdict"`
+	Reasons          []string    `json:"reasons"`
+	AsOf             string      `json:"as_of"`
+	Subject          string      `json:"subject"`
+	Lease            string      `json:"lease"`
+	Provider         string      `json:"provider"`
+	Entries          int         `json:"entries"`
+	LastSequence     uint64      `json:"last_sequence"`
+	LastEventID      string      `json:"last_event_id"`
+	State            string      `json:"state"`
+	ContainerID      string      `json:"container_id,omitempty"`
+	CommitmentStatus string      `json:"commitment_status,omitempty"`
+	SpecCommitment   string      `json:"spec_commitment,omitempty"`
+	StopReason       string      `json:"stop_reason,omitempty"`
+	StopAnchor       string      `json:"stop_anchor,omitempty"`
+	StopReasonCheck  string      `json:"stop_reason_check,omitempty"`
+	WhoScheduled     string      `json:"who_scheduled"`
+	WhoAsked         string      `json:"who_asked"`
+	Signers          []Signer    `json:"signers"`
+	TenantCalls      TenantCalls `json:"tenant_calls"`
+	Limits           []string    `json:"limits"`
+}
+
+const statement = "The provider signed the entries; nothing signs the tenant-call export. " +
+	"Its reading is a node's word, read by the exporter and not checked here."
+
+// Observe checks the attested log against the export and the operator's
+// inputs, then reports its state and one verdict. It refuses (an error) what it
+// cannot read: a broken chain or signature, a foreign subject, lease or
+// payload, an export for another anchor, a log cut before a completed lease
+// ended. It reports (a not-verified verdict with reasons) what it can read but
+// cannot pass.
+func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt Options) (Result, error) {
+	if len(entries) == 0 {
+		return Result{}, errors.New("attestobserve: empty log")
+	}
+	if opt.Provider == ([32]byte{}) {
+		return Result{}, errors.New("attestobserve: an all-zero provider key is not a provider")
+	}
+	if opt.Subject == "" {
+		return Result{}, errors.New("attestobserve: the subject is required")
+	}
+	if export.Genesis != strings.ToLower(opt.Genesis) {
+		return Result{}, errors.New("attestobserve: the export's genesis is not the expected one")
+	}
+	providerHex := "0x" + hex.EncodeToString(opt.Provider[:])
+	if export.Provider != providerHex {
+		return Result{}, errors.New("attestobserve: the export names another provider")
+	}
+	for _, entry := range entries {
+		if entry.SubjectType != eventlog.SubjectProviderAttested {
+			return Result{}, errors.New("attestobserve: entry is not a PROVIDER_ATTESTED event")
+		}
+		if string(entry.SubjectID) != opt.Subject {
+			return Result{}, fmt.Errorf("attestobserve: entry %d belongs to subject %q, not %q", entry.Sequence, entry.SubjectID, opt.Subject)
+		}
+		if entry.ChainAnchor == nil {
+			return Result{}, fmt.Errorf("attestobserve: entry %d names no lease anchor", entry.Sequence)
+		}
+	}
+	if err := eventlog.VerifyChain(entries); err != nil {
+		return Result{}, fmt.Errorf("attestobserve: %w", err)
+	}
+	leaseID := entries[0].ChainAnchor.LeaseID
+	for _, entry := range entries {
+		if entry.ChainAnchor.LeaseID != leaseID {
+			return Result{}, errors.New("attestobserve: entries name more than one lease")
+		}
+	}
+	if export.Lease != strconv.FormatUint(leaseID, 10) {
+		return Result{}, errors.New("attestobserve: the export is for another lease")
+	}
+	if err := checkHead(export); err != nil {
+		return Result{}, err
+	}
+	last := entries[len(entries)-1]
+
+	result := Result{
+		Format:    Format,
+		Statement: statement,
+		AsOf:      fmt.Sprintf("as of block %s", export.HeadNumber),
+		Subject:   opt.Subject,
+		Lease:     export.Lease,
+		Provider:  providerHex,
+		Entries:   len(entries),
+		Limits:    Limits,
+		TenantCalls: TenantCalls{
+			Source: TenantCallsSource, Host: export.Host, Genesis: export.Genesis,
+			Anchor: export.Anchor, AnchorNumber: export.AnchorNumber, State: export.State,
+			TerminalBlock: export.TerminalBlock, Consumer: export.Consumer,
+			Scope: export.Scope, Answer: export.Answer,
+			FinalizedHead: export.HeadNumber, FinalizedHeadHash: export.HeadHash,
+			HeadState: export.HeadState, HeadTerminalBlock: export.HeadTerminalBlock,
+		},
+	}
+	result.LastSequence = last.Sequence
+	result.LastEventID = "0x" + hex.EncodeToString(last.EventID[:])
+
+	payloads := make([]Payload, len(entries))
+	var reasons []string
+	historyReason := false
+	for i, entry := range entries {
+		p, err := DecodePayload(entry.Payload)
+		if err != nil {
+			return Result{}, fmt.Errorf("attestobserve: entry %d: %w", entry.Sequence, err)
+		}
+		if p.State != entry.EventType {
+			return Result{}, fmt.Errorf("attestobserve: entry %d: its state is %s but its event is %s", entry.Sequence, p.State, entry.EventType)
+		}
+		payloads[i] = p
+		check := "provider"
+		if export.ProviderKeyHistory {
+			// The provider has rotated its key, so no single key can be checked:
+			// every entry is unverified, whatever key signed it. The old key is
+			// retired and may be the one a thief holds.
+			check = "not verified: the provider has key history"
+			if !historyReason {
+				reasons = append(reasons, "the provider has key history: its entries cannot be checked against one key")
+				historyReason = true
+			}
+		} else if entry.SignerPublicKey != opt.Provider {
+			return Result{}, fmt.Errorf("attestobserve: entry %d is signed by a key that is not the lease's provider", entry.Sequence)
+		}
+		result.Signers = append(result.Signers, Signer{
+			Sequence: entry.Sequence, EventType: entry.EventType,
+			Signer: "0x" + hex.EncodeToString(entry.SignerPublicKey[:]), Check: check,
+		})
+	}
+
+	// The state is the last entry's. The stop shown is the first STOPPED after
+	// the last RUNNING: a late Stop RPC writes a second STOPPED.
+	result.State = payloads[len(payloads)-1].State
+	lastRunning := -1
+	for i, p := range payloads {
+		if p.State != "RUNNING" {
+			continue
+		}
+		lastRunning = i
+		// The commitment, when verified, is the lease's own resource hash.
+		if p.CommitmentStatus == "verified" && p.SpecCommitment != strings.TrimPrefix(strings.ToLower(export.ResourceHash), "0x") {
+			return Result{}, fmt.Errorf("attestobserve: entry %d: its spec commitment is not the lease's resource hash", entries[i].Sequence)
+		}
+	}
+	if lastRunning < 0 {
+		reasons = append(reasons, "the log has no RUNNING entry: the deploy is not attested")
+	} else if payloads[lastRunning].CommitmentStatus != "verified" {
+		reasons = append(reasons, "the RUNNING entry's commitment is not verified")
+	}
+	stop := -1
+	for i := lastRunning + 1; i < len(payloads); i++ {
+		if payloads[i].State == "STOPPED" {
+			stop = i
+			break
+		}
+	}
+	if lastRunning >= 0 {
+		running := payloads[lastRunning]
+		result.ContainerID = running.ContainerID
+		result.CommitmentStatus = running.CommitmentStatus
+		result.SpecCommitment = running.SpecCommitment
+	}
+
+	// The lease's state at the finalized head decides whether the log is cut.
+	switch export.HeadState {
+	case "completed":
+		if stop < 0 {
+			return Result{}, fmt.Errorf("attestobserve: the lease completed by block %s but the log has no STOPPED entry: the file is cut or incomplete", export.HeadNumber)
+		}
+	case "expired", "disputed":
+		// The Agent writes no stop for these ends, so the log cannot show one.
+		if stop < 0 {
+			reasons = append(reasons, fmt.Sprintf("the lease is %s at block %s and the Agent writes no stop entry for that end", export.HeadState, export.HeadNumber))
+		}
+	}
+	// A disputed lease can still end, so it is never final: not verified.
+	if export.State == "disputed" || export.HeadState == "disputed" {
+		reasons = append(reasons, fmt.Sprintf("the lease is disputed at block %s and can still end: the reading is not final", export.HeadNumber))
+	}
+
+	// ADR-039 Amendment 3, point 1: the lease's own scheduling call. It is its
+	// own check, so a lease the tenant did not schedule never passes, whatever
+	// the log says about its end.
+	result.WhoScheduled = whoScheduled(export)
+	if result.WhoScheduled != "consumer-signed" {
+		reasons = append(reasons, "who scheduled: "+result.WhoScheduled+", not the tenant's own signed call")
+	}
+	result.WhoAsked = whoAsked(export)
+	if stop < 0 {
+		// Without a stop, the export is for the log's last entry.
+		lastAnchor := "0x" + hex.EncodeToString(last.ChainAnchor.BlockHash[:])
+		if lastAnchor != export.Anchor {
+			return Result{}, errors.New("attestobserve: the export is for another anchor than the log's last entry")
+		}
+	}
+	if stop >= 0 {
+		// A late Stop RPC can add a second STOPPED with another anchor. The
+		// export is for the STOPPED entry shown, which is the first after the
+		// last RUNNING.
+		stopEntry := entries[stop]
+		anchor := "0x" + hex.EncodeToString(stopEntry.ChainAnchor.BlockHash[:])
+		if anchor != export.Anchor {
+			return Result{}, errors.New("attestobserve: the export is for another anchor than the STOPPED entry's")
+		}
+		result.StopReason = payloads[stop].StopReason
+		result.StopAnchor = anchor
+		switch result.StopReason {
+		case "LEASE_COMPLETED":
+			passes, err := completedAtAnchor(export)
+			if err != nil {
+				return Result{}, err
+			}
+			if passes {
+				result.StopReasonCheck = "passes: completed at the anchor, terminal block at or before it"
+			} else {
+				result.StopReasonCheck = "not verified: the lease is not completed at the anchor"
+				reasons = append(reasons, result.StopReasonCheck)
+			}
+		default:
+			result.StopReasonCheck = "not verified: no check for this reason in v3.0"
+			reasons = append(reasons, result.StopReasonCheck)
+		}
+		if result.WhoAsked != "consumer-signed" {
+			reasons = append(reasons, "who asked: "+result.WhoAsked+", not the tenant's own signed request")
+		}
+	} else {
+		reasons = append(reasons, "the log has no STOPPED entry, so no stop reason is shown")
+	}
+
+	result.Reasons = reasons
+	result.Verdict = VerdictVerified
+	if len(reasons) > 0 {
+		result.Verdict = VerdictNotVerified
+	}
+	return result, nil
+}
+
+// completedAtAnchor: K9 passes LEASE_COMPLETED when the lease is Completed at
+// the anchor and its terminal block is at or before the anchor's number.
+func completedAtAnchor(export blockchainbridge.TenantExport) (bool, error) {
+	if export.State != "completed" || export.TerminalBlock == "none" {
+		return false, nil
+	}
+	terminal, err := strconv.ParseUint(export.TerminalBlock, 10, 64)
+	if err != nil {
+		return false, errors.New("attestobserve: the export's terminal block is not a number")
+	}
+	anchorNumber, err := strconv.ParseUint(export.AnchorNumber, 10, 64)
+	if err != nil {
+		return false, errors.New("attestobserve: the export's anchor number is not a number")
+	}
+	return terminal <= anchorNumber, nil
+}
+
+// whoScheduled names who signed the lease's scheduling call, as the export read
+// it in the scheduling block: "consumer-signed" is exactly one version 2 call
+// signed by the lease's consumer, "custodial" is a version 1 call or the
+// configured bridge account, and anything else is "not verified".
+func whoScheduled(export blockchainbridge.TenantExport) string {
+	switch export.Scope {
+	case "consumer-signed", "custodial":
+		return export.Scope
+	default:
+		return "not verified"
+	}
+}
+
+// whoAsked says who asked for the stop, as the export reads the tenant's call.
+// It is a separate result from the stop reason. Only a consumer-signed request
+// on a lease completed at the anchor reads as consumer-signed.
+func whoAsked(export blockchainbridge.TenantExport) string {
+	switch {
+	case export.Answer == "completed-by-other":
+		return "completed-by-other"
+	case export.Answer == "holds" && export.State == "completed" && export.Scope == "consumer-signed":
+		return "consumer-signed"
+	case export.Answer == "holds" && export.State == "completed" && export.Scope == "custodial":
+		return "custodial"
+	default:
+		return "not verified"
+	}
+}
+
+// checkHead refuses an export whose head is below its anchor, or whose lease
+// is terminal at the anchor but reads another state or terminal block at the
+// head: the reading is then from another chain or a stale node.
+func checkHead(export blockchainbridge.TenantExport) error {
+	head, err := strconv.ParseUint(export.HeadNumber, 10, 64)
+	if err != nil {
+		return errors.New("attestobserve: the export's finalized head is not a number")
+	}
+	anchorNumber, err := strconv.ParseUint(export.AnchorNumber, 10, 64)
+	if err != nil {
+		return errors.New("attestobserve: the export's anchor number is not a number")
+	}
+	if head < anchorNumber {
+		return fmt.Errorf("attestobserve: the finalized head %d is below the anchor %d", head, anchorNumber)
+	}
+	switch export.State {
+	case "completed", "expired":
+		if export.HeadState != export.State || export.HeadTerminalBlock != export.TerminalBlock {
+			return fmt.Errorf("attestobserve: the lease is %s at the anchor but reads %s with terminal block %s at the head", export.State, export.HeadState, export.HeadTerminalBlock)
+		}
+	}
+	return nil
+}

@@ -4,6 +4,7 @@
 
 export { compact } from "./scale.js";
 export { toHex, fromHex } from "./bytes.js";
+export { meteringSignedBytes, type MeteringStatement } from "./metering.js";
 export {
   encodeRequestCompletion,
   encodeScheduleWorkload,

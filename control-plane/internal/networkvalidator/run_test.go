@@ -1,6 +1,7 @@
 package networkvalidator
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -15,7 +16,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -51,8 +54,17 @@ type fakeChain struct {
 	// PR #308): empty = an unseeded round -- the chain's own pre-§2
 	// fallback state (round 0; the round in progress at the mechanism's
 	// upgrade), which the daemon mirrors by passing Committee a nil seed.
-	roundSeedHex   string
+	roundSeedHex string
+	// roundSetSCALE answers the RoundValidators key; nil = no stored set,
+	// so the daemon falls back to activeSetSCALE.
+	roundSetSCALE  []byte
 	submittedCalls [][]byte // decoded call bytes (pallet_index, call_index, ...) per accepted extrinsic
+	// What the Rounds and Evidence maps answer, for every key: whether the
+	// round is closed, and who has a submission on chain.
+	roundClosed bool
+	evidenceBy  [][32]byte
+	// closeLands marks the round closed as soon as a close_round arrives.
+	closeLands bool
 }
 
 func (f *fakeChain) handler(w http.ResponseWriter, r *http.Request) {
@@ -84,7 +96,16 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 	defer f.mu.Unlock()
 	switch method {
 	case "state_getRuntimeVersion":
-		// specVersion 27, transactionVersion 16, not 26/16: issue #337 (ADR-049
+		// specVersion 35, transactionVersion 22: measured call weights.
+		// specVersion 34, transactionVersion 22: ADR-049 Amendment 6 (keys).
+		// specVersion 33, transactionVersion 21: finality-recovery build feature.
+		// specVersion 32, transactionVersion 21: ADR-045 Amendment 7 (cancel).
+		// specVersion 31, transactionVersion 20: ADR-049 Amendment 4.
+		// specVersion 30, transactionVersion 19: ADR-047 Amendment 3.
+		// specVersion 29, transactionVersion 18: ADR-029 Amendment 1 (escrow).
+		// Before that, specVersion 28, transactionVersion 17, not 27/16: audit #341
+		// (pallet-reputation's three extrinsics removed).
+		// Before that, specVersion 27, transactionVersion 16, not 26/16: issue #337 (ADR-049
 		// Amendment 3: provider verification by governance, StatusOrigin
 		// deleted -- a runtime/storage-semantics change, no call encoding change).
 		// Before that, specVersion 26, transactionVersion 16, not 25/15: issue #337 (ADR-045
@@ -178,7 +199,7 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 		// #231 slice 2 (ADR-047 §3), and the 18/10 sync for #231 slice 3
 		// (ADR-047 §4 -- settle_provider_reward), and the 20/12 sync for #333
 		// (ADR-049 stage A -- the inert pallet-governance).
-		return map[string]any{"specVersion": 27, "transactionVersion": 16}, nil
+		return map[string]any{"specVersion": 36, "transactionVersion": 23}, nil
 	case "chain_getBlockHash":
 		return fixedHashHex, nil
 	case "chain_getFinalizedHead":
@@ -196,6 +217,13 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 		if err != nil {
 			return nil, err
 		}
+		roundSetPrefix := hex.EncodeToString(append(blockchainbridge.Twox128([]byte("NetworkValidator")), blockchainbridge.Twox128([]byte("RoundValidators"))...))
+		if strings.HasPrefix(key[2:], roundSetPrefix) {
+			if f.roundSetSCALE == nil {
+				return nil, nil
+			}
+			return "0x" + hex.EncodeToString(f.roundSetSCALE), nil
+		}
 		switch len(decoded) {
 		case 32: // ActiveValidatorSet: twox128(pallet)+twox128(item), no map key
 			return "0x" + hex.EncodeToString(f.activeSetSCALE), nil
@@ -204,6 +232,14 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 				return nil, nil
 			}
 			return f.roundSeedHex, nil
+		case 105: // Rounds or Evidence: prefix(32)+hash(16)+account(32)+hash(8)+round(8)+hash(8)+dimension(1)
+			if bytes.HasPrefix(decoded, storagePrefix("NetworkValidator", "Rounds")) {
+				if !f.roundClosed {
+					return nil, nil
+				}
+				return "0x" + hex.EncodeToString(make([]byte, 17)), nil // a RoundResult, status Final
+			}
+			return "0x" + hex.EncodeToString(scaleEncodeSubmissions(f.evidenceBy)), nil
 		case 80: // System::Account map entry: prefix(32)+hash(16)+account(32)
 			return "0x00000000", nil // 4-byte nonce = 0
 		default:
@@ -238,6 +274,9 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 		}
 		call := append([]byte{}, extrinsic[2+fixedHeaderLen:]...)
 		f.submittedCalls = append(f.submittedCalls, call)
+		if f.closeLands && len(call) >= 2 && call[0] == 16 && call[1] == 6 {
+			f.roundClosed = true
+		}
 		digest := blake2b.Sum256(extrinsic)
 		return "0x" + hex.EncodeToString(digest[:]), nil
 	default:
@@ -251,8 +290,8 @@ func (f *fakeChain) calls() [][]byte {
 	return append([][]byte{}, f.submittedCalls...)
 }
 
-// advancePastRoundEnd moves the fake chain's finalized head to the first
-// block of the next round (the loop's RoundLength is 100 throughout these
+// advancePastRoundEnd moves the fake chain's finalized head far enough into
+// the next round for every one of three close turns to have come (the loop's RoundLength is 100 throughout these
 // tests) AND clears the provider list, in one locked step: no poll tick
 // can then observe the intermediate state and start work for the new
 // round, which would add evidence submissions the test's exact-count
@@ -262,7 +301,7 @@ func (f *fakeChain) calls() [][]byte {
 func (f *fakeChain) advancePastRoundEnd() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.blockNumber = (f.blockNumber/100 + 1) * 100
+	f.blockNumber = (f.blockNumber/100+1)*100 + 2*DefaultCloseTurnBlocks
 	// Empty, NOT nil: a nil slice marshals to JSON null, which
 	// RPCClient.call (the non-nullable variant stateGetKeysPaged uses)
 	// rejects as "returned no result" -- every tick would then error out
@@ -329,6 +368,8 @@ func startValidatorLoop(t *testing.T, fake *fakeAgentServer, configure ...func(*
 		blockNumber:    4200, // round 42 at the test's RoundLength of 100
 		activeSetSCALE: scaleEncodeAccountIdVec([][32]byte{self}),
 		providerKeys:   []string{buildProviderStorageKeyHex(provider)},
+		// Two other validators' submissions make a quorum with our own.
+		evidenceBy: [][32]byte{self, fill32(0x01), fill32(0x02)},
 	}
 	chainServer := httptest.NewServer(http.HandlerFunc(chain.handler))
 	t.Cleanup(chainServer.Close)
@@ -351,10 +392,11 @@ func startValidatorLoop(t *testing.T, fake *fakeAgentServer, configure ...func(*
 		t.Fatalf("client identity: %v", err)
 	}
 	challenger := NewChallengeClient(ChallengeClientConfig{
-		Resolver:          resolver,
-		ClientCertificate: clientCert,
-		DialTimeout:       2 * time.Second,
-		ChallengeTimeout:  2 * time.Second,
+		AllowPrivateEndpoints: true, // the test agent listens on loopback
+		Resolver:              resolver,
+		ClientCertificate:     clientCert,
+		DialTimeout:           2 * time.Second,
+		ChallengeTimeout:      2 * time.Second,
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -363,11 +405,10 @@ func startValidatorLoop(t *testing.T, fake *fakeAgentServer, configure ...func(*
 		Registrar:  registrar,
 		Challenger: challenger,
 
-		RoundLength:               RoundLength(100),
-		PollInterval:              30 * time.Millisecond,
-		CloseAttemptDelay:         60 * time.Millisecond,
-		CloseAttemptRetryInterval: 30 * time.Millisecond,
-		MaxCloseAttempts:          2,
+		RoundLength:       RoundLength(100),
+		PollInterval:      30 * time.Millisecond,
+		CloseAttemptDelay: 60 * time.Millisecond,
+		MaxCloseAttempts:  2,
 		// Fast enough that it never blocks TestRunSubmitsNothingForAn-
 		// UnscorableNetworkDimension's default assertion (several rounds
 		// of probes inside a ~3s budget at a 30ms poll interval); a test
@@ -621,7 +662,19 @@ func TestRunSubmitsNothingForAnUnscorableNetworkDimension(t *testing.T) {
 	for time.Now().Before(deadline) && countEvidenceCalls(chain) < len(Dimensions)-1 {
 		time.Sleep(10 * time.Millisecond)
 	}
-	time.Sleep(200 * time.Millisecond)
+	// The Network probe is retried on a later tick (UnscoredRetryInterval is 10 ms
+	// here). Wait for that retry itself, with a deadline, rather than for a fixed
+	// window: a loaded runner can close a fixed window before the next tick runs.
+	retryDeadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(retryDeadline) {
+		fake.mu.Lock()
+		probes := fake.measureBandwidthCalls
+		fake.mu.Unlock()
+		if probes > DefaultBandwidthProbesPerRound {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	cancel()
 	<-done
 
@@ -705,5 +758,149 @@ func TestChallengeAndSubmitBacksOffRetryingAnUnscoredNetworkDimension(t *testing
 	if afterWindow <= withinWindow {
 		t.Errorf("measureBandwidthCalls = %d after the backoff window elapsed, want more than %d: a retry should have happened",
 			afterWindow, withinWindow)
+	}
+}
+
+// leaveActiveSet takes this validator out of the active set, keeping it among
+// the candidates of the round in flight: the state after request_exit.
+func (f *fakeChain) leaveActiveSet() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.roundSetSCALE == nil {
+		f.roundSetSCALE = f.activeSetSCALE
+	}
+	f.activeSetSCALE = scaleEncodeAccountIdVec(nil)
+}
+
+func TestRunChallengesNobodyOnceTheValidatorHasLeftTheActiveSet(t *testing.T) {
+	_, agentPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate agent key: %v", err)
+	}
+	fake := &fakeAgentServer{privateKey: agentPriv, declaredIngressMbps: 1, declaredEgressMbps: 1}
+	chain, cancel, done := startValidatorLoop(t, fake, func(cfg *LoopConfig) {
+		cfg.PollInterval = 200 * time.Millisecond
+	})
+	defer cancel()
+	// Before the first tick.
+	chain.leaveActiveSet()
+
+	time.Sleep(700 * time.Millisecond)
+	cancel()
+	<-done
+
+	fake.mu.Lock()
+	challenges := len(fake.solveChallengeTypes) + fake.measureBandwidthCalls
+	fake.mu.Unlock()
+	if challenges != 0 || countEvidenceCalls(chain) != 0 {
+		t.Errorf("%d challenges and %d submissions from a validator that has left", challenges, countEvidenceCalls(chain))
+	}
+}
+
+// The exit can take effect while a challenge runs, and the Agent refuses it:
+// that failure must not reach the chain as the provider's score.
+func TestRunSubmitsNothingWhenTheValidatorLeavesDuringAChallenge(t *testing.T) {
+	_, agentPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate agent key: %v", err)
+	}
+	var chain atomic.Pointer[fakeChain]
+	fake := &fakeAgentServer{privateKey: agentPriv, tamperSignature: true}
+	fake.onSolveChallenge = func() {
+		for chain.Load() == nil {
+			time.Sleep(time.Millisecond)
+		}
+		chain.Load().leaveActiveSet()
+	}
+	started, cancel, done := startValidatorLoop(t, fake)
+	defer cancel()
+	chain.Store(started)
+
+	time.Sleep(500 * time.Millisecond)
+	cancel()
+	<-done
+
+	fake.mu.Lock()
+	challenges := len(fake.solveChallengeTypes)
+	fake.mu.Unlock()
+	if challenges == 0 {
+		t.Fatal("no challenge ran")
+	}
+	if got := countEvidenceCalls(started); got != 0 {
+		t.Errorf("%d submissions after leaving the active set, want 0", got)
+	}
+}
+
+// Every validator scores a live provider with no signed record as failed, and the
+// pallet refuses a second submission with a payload_hash it already holds for the
+// round (CopiedEvidence). With one hash for all of them only one landed, the round
+// never reached its quorum, and the provider was never marked down (suite 96, run
+// 51289372116: "round ended without quorum" with submissions=1, every round).
+func TestValidatorsScoringAProviderWithNoRecordSendDistinctEvidence(t *testing.T) {
+	seen := map[[32]byte]bool{}
+	for range 3 {
+		_, agentPriv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chain := &fakeChain{blockNumber: 4200}
+		chainServer := httptest.NewServer(http.HandlerFunc(chain.handler))
+		defer chainServer.Close()
+		rpc, err := blockchainbridge.NewRPCClient(chainServer.URL, &http.Client{Timeout: 5 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		registrar := loadRegistrarFromPrivateKey(t, rpc, agentPriv)
+		self := registrar.Account()
+		chain.activeSetSCALE = scaleEncodeAccountIdVec([][32]byte{self})
+
+		provider := accountOf(rrKey(31))
+		var gets, dashboardHits atomic.Int32
+		box := fakeMailbox(t, accountOf(rrKey(32)), nil, &gets) // answers 404 for provider
+		dash := dashboardFor(t, provider, "198.51.100.9:7443", &dashboardHits)
+		client := clientFor(t, dash.URL, readerAt(t, rrNow, box.URL))
+		client.config.NoDashboardFallback = true
+
+		var logs bytes.Buffer
+		cfg := LoopConfig{Chain: rpc, Registrar: registrar, Challenger: client, Logger: slog.New(slog.NewJSONHandler(&logs, nil))}
+		cfg.applyDefaults()
+		ls := newLiveState()
+		ls.update(map[[32]byte]uint8{provider: 2}, nil, time.Now().Add(-2*RecentLiveWindow))
+		key := roundKey{provider: provider, round: 42, dimension: blockchainbridge.DimensionCompute}
+		challengeAndSubmit(context.Background(), cfg, self, key, ls, map[roundKey]bool{}, map[roundKey]*pendingClose{}, map[roundKey]time.Time{})
+
+		if got := countEvidenceCalls(chain); got != 1 {
+			t.Fatalf("submit_evidence calls = %d, want 1", got)
+		}
+		call := chain.calls()[0]
+		hash := [32]byte(call[len(call)-32:]) // payload_hash is the last argument
+		if hash == [32]byte{} {
+			t.Error("the evidence carries an empty payload_hash")
+		}
+		if seen[hash] {
+			t.Error("two validators sent the same payload_hash: the chain keeps only the first")
+		}
+		seen[hash] = true
+
+		// RR12: the log alone gives back the hash on chain, and says what the mailbox answered.
+		var line struct{ Reason, Nonce, PayloadHash string }
+		for _, raw := range bytes.Split(logs.Bytes(), []byte("\n")) {
+			var fields map[string]any
+			if json.Unmarshal(raw, &fields) == nil && fields["nonce"] != nil {
+				line.Reason, _ = fields["reason"].(string)
+				line.Nonce, _ = fields["nonce"].(string)
+				line.PayloadHash, _ = fields["payload_hash"].(string)
+			}
+		}
+		if want := box.URL + ": 404"; !strings.Contains(line.Reason, want) {
+			t.Errorf("the logged reason %q does not say %q", line.Reason, want)
+		}
+		nonce, err := hex.DecodeString(line.Nonce)
+		if err != nil || len(nonce) != 32 {
+			t.Fatalf("logged nonce %q", line.Nonce)
+		}
+		if got := unattemptedEvidenceHashWith([32]byte(nonce), self, key, line.Reason); got != hash || line.PayloadHash != hex.EncodeToString(hash[:]) {
+			t.Errorf("the log does not reproduce the submitted hash %x", hash)
+		}
 	}
 }

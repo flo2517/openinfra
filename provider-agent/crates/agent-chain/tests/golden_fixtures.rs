@@ -24,7 +24,10 @@ use agent_chain::codec::{
     self, decode_deploy_confirmation, Lease, LeaseState, SchedulingRecord, LEASE_ENCODED_LEN,
     SCHEDULING_RECORD_ENCODED_LEN,
 };
+use agent_chain::metering::Statement;
+use agent_chain::payout::{self, PayoutHold, Tranche};
 use agent_chain::submit::{activate_lease_call, confirm_deployed_call};
+use agent_core::local_state::UsageTotals;
 
 /// The fixture lease id both call fixtures encode (runtime side:
 /// `fixture_values::FIXTURE_LEASE_ID`).
@@ -243,5 +246,100 @@ fn map_prefix_fixtures_match_the_agents_key_derivations() {
         &codec::deploy_confirmations_storage_key(FIXTURE_LEASE_ID)[..32],
         confirmations_prefix.as_slice(),
         "the DeployConfirmations point-read key's head must equal the fixture prefix"
+    );
+}
+
+/// ADR-029 Amendment 1: the record and hold the Agent reads before it collects
+/// a payout, with every optional field set and the escrow `Disputed`.
+#[test]
+fn escrow_fixtures_decode_with_the_agents_decoders() {
+    let facts = payout::decode_escrow_facts(&fixture("escrow_record.bin"))
+        .expect("the runtime's EscrowRecord must decode with the Agent's layout");
+    assert_eq!(facts.provider, [0x11; 32]);
+    assert!(facts.disputed, "the fixture's state is Disputed");
+    assert_eq!(facts.last_evidence_sequence, 5);
+    assert_eq!(facts.last_period_end, 1_700_000_000);
+
+    let settled = payout::decode_settled_usage(&fixture("settled_usage.bin"))
+        .expect("the runtime's UsageTotals must decode with the Agent's layout");
+    assert_eq!(
+        (
+            settled.cpu_core_seconds,
+            settled.ram_mb_seconds,
+            settled.storage_gb_seconds,
+            settled.network_mb,
+            settled.gpu_seconds
+        ),
+        (11, 22, 33, 44, 55)
+    );
+
+    assert_eq!(
+        payout::decode_payout_hold(&fixture("payout_hold.bin"))
+            .expect("the runtime's PayoutHold must decode with the Agent's layout"),
+        PayoutHold {
+            older: Tranche {
+                amount: 200,
+                release_at: 700,
+            },
+            newer: Some(Tranche {
+                amount: 100,
+                release_at: 710,
+            }),
+        }
+    );
+}
+
+/// The closing call the Agent encodes itself.
+#[test]
+fn closing_call_fixture_matches_the_agent() {
+    let statement = Statement {
+        workload_id: "workload-7",
+        lease_id: "",
+        sequence: 5,
+        period_start: 1_700_000_000,
+        period_end: 1_700_003_600,
+        schema_version: 1,
+        totals: UsageTotals {
+            cpu_core_seconds: 11,
+            ram_mb_seconds: 22,
+            storage_gb_seconds: 33,
+            network_egress_mb: 44,
+            network_ingress_mb: 55,
+            gpu_seconds: 66,
+        },
+        final_statement: true,
+    };
+    assert_eq!(
+        fixture("call_complete_and_payout.bin"),
+        statement.complete_and_payout_call(FIXTURE_LEASE_ID, &[0x77; 64])
+    );
+}
+
+/// The `release_payout` call bytes and the three storage keys it depends on.
+#[test]
+fn payout_call_and_key_fixtures_match_the_agent() {
+    assert_eq!(
+        fixture("call_release_payout.bin"),
+        payout::release_payout_call(FIXTURE_LEASE_ID)
+    );
+    assert_eq!(
+        fixture("storage_key_escrow.bin"),
+        payout::escrow_storage_key(FIXTURE_LEASE_ID)
+    );
+    assert_eq!(
+        fixture("storage_key_payout_hold.bin"),
+        payout::payout_hold_storage_key(FIXTURE_LEASE_ID)
+    );
+    assert!(
+        fixture("storage_key_payout_hold.bin").starts_with(&payout::payout_holds_map_prefix()),
+        "the walk's prefix must be the head of the point-read key"
+    );
+    assert_eq!(
+        fixture("storage_key_settled_usage.bin"),
+        payout::settled_usage_storage_key(FIXTURE_LEASE_ID)
+    );
+    assert_eq!(
+        fixture("storage_key_escrow_paused.bin"),
+        payout::escrow_paused_storage_key()
     );
 }

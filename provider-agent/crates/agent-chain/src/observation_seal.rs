@@ -171,6 +171,23 @@ pub fn seal_batch_linked(
 /// Order: signature (over the header and digest), then the digest over the
 /// received envelope, then the HPKE open (which binds the header through `info`).
 /// Any failure returns an error and no record.
+/// The checks a writer can make without the recipient's key: the signature over the header
+/// and digest, then the digest over the received envelope (OW8). Run on a pending file before
+/// its bytes are put, so an altered file is refused at once.
+pub fn check_sealed(signer_public_key: &[u8], sealed: &SealedBatch) -> Result<(), SealError> {
+    composite::verify(
+        signer_public_key,
+        SIGNATURE_CONTEXT,
+        &signed_message(&sealed.header, &sealed.digest),
+        &sealed.signature,
+    )
+    .map_err(|_| SealError::Signature)?;
+    if digest_of(&sealed.envelope, &sealed.header) != sealed.digest {
+        return Err(SealError::DigestMismatch);
+    }
+    Ok(())
+}
+
 pub fn open_batch(
     recipient: &PrivateKey,
     genesis_hash: &[u8; GENESIS_HASH_LEN],
@@ -984,5 +1001,70 @@ mod tests {
             let got: Vec<Vec<u8>> = opened.records.iter().map(|r| r.payload.clone()).collect();
             assert_eq!(got, expected);
         }
+    }
+}
+
+/// The committed Go vector is also read here: the Rust reader must open the same bytes
+/// the Go reader opens, and see the same declared gap (ADR-053 Amendment 4).
+#[cfg(test)]
+mod committed_vector_tests {
+    use super::*;
+    use serde_json::Value;
+
+    const VECTOR: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../control-plane/internal/observationbatch/testdata/observation_batch_proto_v1.json"
+    );
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn the_committed_vector_opens_in_rust_with_the_same_declared_gap() {
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(VECTOR).unwrap()).unwrap();
+        let seed: [u8; 32] = unhex(v["recipient_seed_hex"].as_str().unwrap())
+            .try_into()
+            .unwrap();
+        let recipient = crate::hybridkem::PrivateKey::from_seed(&seed).unwrap();
+        let signer = unhex(v["signer_public_key_hex"].as_str().unwrap());
+        let genesis: [u8; 32] = unhex(v["genesis_hex"].as_str().unwrap())
+            .try_into()
+            .unwrap();
+
+        let first = &v["batches"][0];
+        let stream = match first["stream"].as_str().unwrap() {
+            "metrics" => Stream::Metrics,
+            _ => Stream::Stdout,
+        };
+        let sealed = SealedBatch {
+            header: BatchHeader {
+                lease_id: first["lease_id"].as_u64().unwrap(),
+                stream,
+                first_sequence: first["first_sequence"].as_u64().unwrap(),
+                last_sequence: first["last_sequence"].as_u64().unwrap(),
+            },
+            envelope: unhex(first["envelope_hex"].as_str().unwrap()),
+            digest: unhex(first["digest_hex"].as_str().unwrap())
+                .try_into()
+                .unwrap(),
+            signature: unhex(first["signature_hex"].as_str().unwrap()),
+        };
+        let opened = open_batch(&recipient, &genesis, &signer, &sealed).unwrap();
+        assert_eq!(opened.gaps.len(), 1);
+        let gap = &opened.gaps[0];
+        assert_eq!(
+            (
+                gap.first_sequence,
+                gap.last_sequence,
+                gap.dropped_records,
+                gap.dropped_bytes
+            ),
+            (1, 1, 1, 4),
+            "the Rust reader sees the gap the Go reader prints"
+        );
     }
 }

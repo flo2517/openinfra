@@ -4,7 +4,7 @@
 // default is omitted, a message is always present, and the lengths are varints.
 // Checked byte for byte against the Go encoder in sdk/vectors (spec_payload).
 
-import { concat } from "./bytes.js";
+import { checkedBigInt, checkedInteger, concat } from "./bytes.js";
 
 /** agent.proto's Runtime enum. */
 export const RUNTIME_UNSPECIFIED = 0;
@@ -34,6 +34,7 @@ const utf8 = new TextEncoder();
 
 function varint(value: bigint): Uint8Array {
   const out: number[] = [];
+  // Negative proto int values sign-extend to 64 bits; callers pass checked values.
   let rest = BigInt.asUintN(64, value);
   do {
     let byte = Number(rest & 0x7fn);
@@ -73,11 +74,19 @@ function floatField(field: number, value: number): Uint8Array {
   return concat(tag(field, WIRE_FIXED32), out);
 }
 
+const INT32_MIN = -2147483648;
+const INT32_MAX = 2147483647;
+const INT64_MIN = -(1n << 63n);
+const INT64_MAX = (1n << 63n) - 1n;
+
+// The limits are refused when they fall outside the width the proto field
+// carries, before any byte is written: a wrapped value would be a different
+// limit from the one the tenant asked for.
 function resourceLimits(p: SpecPayloadInputs): Uint8Array {
   return concat(
     floatField(1, p.cpuCores),
-    varintField(2, BigInt.asIntN(64, p.memoryMb)),
-    varintField(3, BigInt(p.egressMbps)),
+    varintField(2, checkedBigInt("memory_mb", p.memoryMb, INT64_MIN, INT64_MAX)),
+    varintField(3, BigInt(checkedInteger("egress_mbps", p.egressMbps, INT32_MIN, INT32_MAX))),
   );
 }
 
@@ -85,14 +94,18 @@ function secretFile(s: SpecSecret): Uint8Array {
   return concat(stringField(1, s.name), bytesField(2, s.value));
 }
 
-/** The DeployRequest payload for BuildSpecBytes (the bytes after the salt). */
+/**
+ * The DeployRequest payload for BuildSpecBytes (the bytes after the salt).
+ * This encoder does not call checkSpecLimits: it gives the exact bytes, and the
+ * acceptance of the limits is checked separately (specLimits.ts).
+ */
 export function encodeSpecPayload(p: SpecPayloadInputs): Uint8Array {
   const parts: Uint8Array[] = [
     stringField(1, p.workloadId),
     stringField(3, p.image),
     // limits is a message field: present even when every value is a default.
     lengthDelimited(4, resourceLimits(p)),
-    varintField(6, BigInt(p.runtime)),
+    varintField(6, BigInt(checkedInteger("runtime", p.runtime, INT32_MIN, INT32_MAX))),
   ];
   for (const secret of p.secrets) {
     parts.push(lengthDelimited(12, secretFile(secret)));

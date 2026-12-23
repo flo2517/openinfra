@@ -47,3 +47,7 @@ deployments/testnet/material/
 
 # Cargo keeps a crate's own binaries in src/bin/: source, not build output.
 !**/src/bin/
+/out/
+
+# Local go build output of the admin command (never commit)
+/control-plane/controlplane-admin

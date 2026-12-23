@@ -656,3 +656,27 @@ func TestDualWriteReconcileOfAPreLeaseWorkloadAnchorsNothing(t *testing.T) {
 		t.Fatalf("VerifyChain over a pre-lease reconcile: %v", err)
 	}
 }
+
+// #224: the RUNNING event's payload is the container id the row holds after
+// the reconcile, not the id the caller passed. An empty received id keeps the
+// stored one (COALESCE), so the payload must name that stored id.
+func TestDualWriteRunningPayloadIsTheStoredContainerID(t *testing.T) {
+	ctx, pool := newCapacityTestPool(t)
+	signer := newEventlogFakeSigner(t)
+	eventLogRepository := eventlog.NewPostgresRepository(pool)
+	repository := workloadapi.NewPostgresRepository(pool)
+	repository.SetEventLog(eventLogRepository, signer)
+
+	// insertReconcilableWorkload stores container_id 'container-original'.
+	workloadID := insertReconcilableWorkload(t, ctx, pool, "provider-a", "DEPLOYING")
+	applied, err := repository.ReconcileFromAgent(ctx, workloadID, "provider-a", []string{"DEPLOYING"}, "RUNNING", "", "")
+	if err != nil || !applied {
+		t.Fatalf("reconcile DEPLOYING->RUNNING with no container id = (%v, %v), want (true, nil)", applied, err)
+	}
+
+	entries := readEntries(t, ctx, eventLogRepository, workloadID)
+	requireEventTypes(t, eventTypesOf(entries), "RUNNING")
+	if got := string(entries[0].Payload); got != "container-original" {
+		t.Fatalf("RUNNING payload = %q, want the stored container id %q", got, "container-original")
+	}
+}

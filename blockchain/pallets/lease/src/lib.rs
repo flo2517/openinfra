@@ -2,6 +2,10 @@
 
 pub use pallet::*;
 
+/// First lease id reserved for on-chain scheduling's allocator;
+/// `create_lease` accepts only ids below it.
+pub const RESERVED_ID_BASE: u64 = 1u64 << 32;
+
 use frame_support::{dispatch::DispatchResult, weights::Weight};
 
 pub trait ProviderLookup<AccountId> {
@@ -121,7 +125,7 @@ impl WeightInfo for () {
 
 #[frame_support::pallet]
 pub mod pallet {
-    use super::{OnLeaseTerminal, ProviderLookup, WeightInfo};
+    use super::{OnLeaseTerminal, ProviderLookup, WeightInfo, RESERVED_ID_BASE};
     use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
     use frame_support::{
         ensure,
@@ -239,6 +243,8 @@ pub mod pallet {
         /// ADR-045 Amendment 2: `activate_lease` at or after the lease's
         /// `end` -- a lease whose term is over can no longer start.
         LeaseEnded,
+        /// Ids from `RESERVED_ID_BASE` upward belong to on-chain scheduling.
+        LeaseIdReserved,
     }
 
     impl<T: Config> Pallet<T> {
@@ -406,6 +412,22 @@ pub mod pallet {
             T::OnLeaseTerminal::release_scheduling(lease_id);
         }
 
+        /// The provider's closing statement was accepted by the escrow
+        /// (ADR-029 Amendment 2): an `Active` lease moves to `Completed`
+        /// through the same transition and terminal effects as every other.
+        /// Does nothing for a lease in any other state, and never fails, so it
+        /// cannot block the closing. Not a call: only the escrow reaches it.
+        pub fn complete_on_closing(lease_id: LeaseId) {
+            // The one refusal of the check is "not Active": nothing to do then.
+            let _ = Self::transition(lease_id, |lease| {
+                ensure!(
+                    lease.state == LeaseState::Active,
+                    Error::<T>::InvalidStateTransition
+                );
+                Ok(LeaseState::Completed)
+            });
+        }
+
         /// Ends the term of a lease that never started, so that
         /// `activate_lease` refuses it (`LeaseEnded`). Called when its
         /// scheduling record is abandoned (ADR-045 Amendment 2: after that
@@ -433,6 +455,7 @@ pub mod pallet {
             duration: BlockNumberFor<T>,
         ) -> DispatchResult {
             let consumer = ensure_signed(origin)?;
+            ensure!(lease_id < RESERVED_ID_BASE, Error::<T>::LeaseIdReserved);
             Self::create_lease_internal(consumer, lease_id, provider, resource_hash, duration)
         }
 
@@ -466,8 +489,11 @@ pub mod pallet {
         }
 
         /// ADR-045 Amendment 2: anyone records that an `Active` lease's term
-        /// is over (`Active -> Expired`). Permissionless because it decides
-        /// nothing: the deadline is fixed at creation and the pallet refuses
+        /// is over (`Active -> Expired`), and since ADR-029 Amendment 2 §5 a
+        /// `Disputed` one too (`Disputed -> Expired`), so a hold flag that
+        /// nobody adjudicates does not keep the provider's capacity for ever.
+        /// After its end a lease dispute has no effect: the lease expires like
+        /// any other. Permissionless because it decides nothing: the deadline is fixed at creation and the pallet refuses
         /// the move before `end`. It stays a signed call, so the caller pays
         /// the fee and there is no unsigned surface.
         #[pallet::call_index(4)]
@@ -476,7 +502,7 @@ pub mod pallet {
             let _ = ensure_signed(origin)?;
             Self::transition(lease_id, |lease| {
                 ensure!(
-                    lease.state == LeaseState::Active,
+                    matches!(lease.state, LeaseState::Active | LeaseState::Disputed),
                     Error::<T>::InvalidStateTransition
                 );
                 ensure!(
@@ -515,9 +541,10 @@ pub mod pallet {
             Ok(())
         }
 
-        /// ADR-045 Amendment 2: the only exit from `Disputed`
-        /// (`Disputed -> Completed`) is an adjudication, so it goes to
-        /// governance (ADR-049 §2), never to a party that is in the dispute.
+        /// ADR-045 Amendment 2: an adjudication (`Disputed -> Completed`) goes
+        /// to governance (ADR-049 §2), never to a party that is in the dispute.
+        /// Before the lease's end, the only other exit is the consumer giving
+        /// up its dispute (`request_completion`).
         #[pallet::call_index(6)]
         #[pallet::weight(T::WeightInfo::resolve_lease_dispute())]
         pub fn resolve_lease_dispute(origin: OriginFor<T>, lease_id: LeaseId) -> DispatchResult {
@@ -540,7 +567,12 @@ pub mod pallet {
         /// A custodial lease's consumer is the bridge account, which signs
         /// the same call (ADR-045 Amendment 2: no root path remains).
         ///
-        /// Effects: an `Active` lease moves to `Completed` through the
+        /// A `Disputed` lease can be completed too (ADR-029 Amendment 2 §5):
+        /// the tenant gives up its dispute. The flag decides no money, and
+        /// without this a tenant that disputed a dead provider could not stop
+        /// paying before the lease's end.
+        ///
+        /// Effects: an `Active` or `Disputed` lease moves to `Completed` through the
         /// SAME terminal arm as every other transition into `Completed` (ADR-045 §5: "it
         /// moves an `Active` lease to `Completed`"), firing issue #252's
         /// `apply_terminal_effects` -- the lease's committed capacity is
@@ -552,13 +584,10 @@ pub mod pallet {
         /// Control Plane involved.
         ///
         /// Judgment calls, named in the PR:
-        /// - `Active` ONLY. A `Created` lease has not started; its
+        /// - `Active` or `Disputed`. A `Created` lease has not started; its
         ///   un-started path is ADR-038's permissionless
         ///   `abandon_unstarted_lease` after DeploymentTimeout (ADR-045
-        ///   §3's fail-closed delivery story), and a `Disputed` lease's
-        ///   only exit is root-gated (ADR-047). Extending this call to
-        ///   either state would widen ADR-045 §5's prescription without
-        ///   an ADR asking for it.
+        ///   §3's fail-closed delivery story).
         /// - Strict transition, NO replay-Ok: a second call on an
         ///   already-`Completed` lease is `InvalidStateTransition`, not
         ///   an idempotent no-op. The deploy-confirmation marker's
@@ -575,7 +604,7 @@ pub mod pallet {
             Self::transition(lease_id, |lease| {
                 ensure!(lease.consumer == caller, Error::<T>::NotTheConsumer);
                 ensure!(
-                    lease.state == LeaseState::Active,
+                    matches!(lease.state, LeaseState::Active | LeaseState::Disputed),
                     Error::<T>::InvalidStateTransition
                 );
                 Ok(LeaseState::Completed)

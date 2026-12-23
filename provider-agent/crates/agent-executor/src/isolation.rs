@@ -13,6 +13,19 @@ use std::str::FromStr;
 /// The workload bridge's host interface name (at most 15 bytes).
 pub const BRIDGE_NAME: &str = "oinfra0";
 
+/// Every workload bridge's name starts with this, and the policy applies to
+/// all of them.
+pub const BRIDGE_PREFIX: &str = "oinfra";
+
+/// How many tenants one host can give a network of their own. It keeps the
+/// Agent well under the ~31 networks Docker's default address pools hold.
+pub const TENANT_BRIDGES: usize = 16;
+
+/// The bridge of tenant network `slot` (below [`TENANT_BRIDGES`]).
+pub fn tenant_bridge(slot: usize) -> String {
+    format!("{BRIDGE_PREFIX}{}", slot + 1)
+}
+
 /// The nftables table the policy lives in.
 pub const TABLE_NAME: &str = "openinfra_isolation";
 
@@ -130,6 +143,14 @@ pub fn ruleset(allow: &[Cidr], dns: &[IpAddr]) -> String {
     let reject = "reject with icmpx admin-prohibited";
 
     let mut forward = vec![format!("ip daddr {FORWARD_CANARY} {reject}")];
+    // Workloads of one tenant share a bridge and reach each other on it.
+    // Anything else from a workload bridge to a workload bridge is refused,
+    // before the operator's ranges can open it.
+    forward.extend((0..TENANT_BRIDGES).map(|slot| {
+        let bridge = tenant_bridge(slot);
+        format!("iifname \"{bridge}\" oifname \"{bridge}\" accept")
+    }));
+    forward.push(format!("oifname \"{BRIDGE_PREFIX}*\" {reject}"));
     forward.extend(shared.clone());
     forward.push(format!("ip daddr {{ {} }} {reject}", BLOCKED_V4.join(", ")));
     forward.push(format!(
@@ -148,7 +169,7 @@ pub fn ruleset(allow: &[Cidr], dns: &[IpAddr]) -> String {
     let chain = |name: &str, rules: &[String]| {
         format!(
             "  chain {name} {{\n    type filter hook {name} priority filter - 10; policy accept;\n    \
-             iifname != \"{BRIDGE_NAME}\" return\n    {}\n  }}\n",
+             iifname != \"{BRIDGE_PREFIX}*\" return\n    {}\n  }}\n",
             rules.join("\n    ")
         )
     };
@@ -214,6 +235,17 @@ mod tests {
         assert!(script.contains("type filter hook input"));
         assert!(script.contains("type filter hook forward"));
         assert!(script.contains("icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept"));
+    }
+
+    #[test]
+    fn a_workload_bridge_reaches_only_itself() {
+        let script = ruleset(&[cidr("172.16.0.0/12")], &[]);
+        let at = |needle: &str| script.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        assert!(script.contains("iifname != \"oinfra*\" return"));
+        assert!(at("iifname \"oinfra1\" oifname \"oinfra1\" accept") < at("oifname \"oinfra*\""));
+        assert!(script.contains("iifname \"oinfra16\" oifname \"oinfra16\" accept"));
+        assert!(!script.contains("iifname \"oinfra0\" oifname \"oinfra0\" accept"));
+        assert!(at("oifname \"oinfra*\" reject") < at("ip daddr 172.16.0.0/12 accept"));
     }
 
     #[test]

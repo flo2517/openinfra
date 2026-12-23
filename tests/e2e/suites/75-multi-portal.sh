@@ -233,6 +233,27 @@ docker pull -q "$deploy_image" >/dev/null
 deploy_image_ref="$(docker inspect --format='{{index .RepoDigests 0}}' "$deploy_image")"
 
 cd "$repo_root"
+# Wait for the verify Agent's on-chain offer before submitting. The Agent logs
+# "the finalized offer matches this Agent's inventory" once the finalized
+# offer is in sync. Until then the chain has no candidate in this zone, and a
+# submit sits in SCHEDULING with no provider (run 51022853166: 180 s, no
+# provider). Waiting here turns that race into a named, bounded wait.
+offer_wait_s=300
+chain_offer_dump() {
+  echo "offer: verify-mode Agent lines about the offer and provider state (last 20):" >&2
+  grep -iE "offer|not Active|Active on chain|bond|announce|provider" "$agent_dir/start.log" 2>/dev/null | tail -20 >&2 || true
+  echo "offer: providers row for $provider_id (status is the on-chain provider state as the Control Plane read it):" >&2
+  psql_exec "SELECT provider_id, status, agent_endpoint FROM providers WHERE provider_id='$provider_id';" >&2 || true
+  echo "offer: zone $zone_75 is set on this Agent's config (expect a non-empty zone line):" >&2
+  grep -E "^  zone:" "$agent_dir/config.yaml" >&2 || true
+}
+if ! wait_until "$offer_wait_s" 3 "the verify agent's on-chain offer is finalized in sync" \
+  grep -q "the finalized offer matches this Agent's inventory" "$agent_dir/start.log"; then
+  chain_offer_dump
+  fail "the verify agent's offer did not reach finalized state within ${offer_wait_s}s (dump above)"
+fi
+log "verify agent's on-chain offer is in sync; submitting"
+
 submit_output="$(OPENINFRA_API_KEY="$api_key" "$E2E_BIN_DIR/workloadctl" submit "$deploy_image_ref" 0.1 64 0 3600 --zone "$zone_75")"
 workload_id="$(sed -n 's/^workload_id: //p' <<<"$submit_output")"
 [[ "$workload_id" =~ ^[0-9a-f-]{36}$ ]] || fail "submit did not return a workload_id"
@@ -243,7 +264,7 @@ register_cleanup "psql_exec \"DELETE FROM workloads WHERE workload_id='$workload
 # tell a placement miss (lease on another provider) from an Agent refusal.
 placement_dump() {
   echo "placement: workloads row for $workload_id:" >&2
-  psql_exec "SELECT state, COALESCE(provider_id,'-'), COALESCE(lease_id::text,'-') FROM workloads WHERE workload_id='$workload_id';" >&2 || true
+  psql_exec "SELECT state, COALESCE(provider_id,'-'), COALESCE(lease_id::text,'-'), COALESCE(error_code,'-') FROM workloads WHERE workload_id='$workload_id';" >&2 || true
   echo "placement: providers known to the Control Plane (endpoint, most recent first):" >&2
   psql_exec "SELECT agent_endpoint, provider_id FROM providers ORDER BY registered_at DESC LIMIT 8;" >&2 || true
   echo "verify-mode Agent (last 15 lines of $agent_dir/start.log):" >&2

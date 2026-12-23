@@ -169,13 +169,11 @@ func TestAppendProviderSignedIdempotentReplay(t *testing.T) {
 	if err := appendOnce(); err != nil {
 		t.Fatalf("expected the first append to succeed, got %v", err)
 	}
-	err := appendOnce()
-	if err == nil {
-		t.Fatal("expected replaying the identical event to be rejected, not silently re-accepted")
-	}
-	var rejected *eventlog.ErrRejected
-	if !errors.As(err, &rejected) {
-		t.Fatalf("expected *eventlog.ErrRejected, got %T: %v", err, err)
+	// A byte-identical resend answers success and stores nothing new (the
+	// Agent's answer may have been lost; see ErrSequenceTaken). The row count
+	// below still proves nothing was stored twice.
+	if err := appendOnce(); err != nil {
+		t.Fatalf("expected the identical resend to succeed, got %v", err)
 	}
 
 	entries, err := repository.ExportSubject(ctx, eventlog.SubjectWorkloadLifecycle, subjectID, 0, 0)
@@ -400,5 +398,32 @@ func mustAppendProviderSigned(t *testing.T, ctx context.Context, pool *pgxpool.P
 	}
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// An identical refusal sent again is recorded once; a different reason, or a
+// different entry, is a row of its own.
+func TestAnIdenticalRejectionIsRecordedOnce(t *testing.T) {
+	ctx, pool := newEventLogTestPool(t)
+	repo := eventlog.NewPostgresRepository(pool)
+	seq := uint64(3)
+	id := [32]byte{7}
+	base := eventlog.Rejection{SubjectType: eventlog.SubjectProviderAttested, SubjectID: []byte("provider-a:w1"), Sequence: &seq, EventID: &id, Reason: "lease not finalized yet"}
+	for i := 0; i < 3; i++ {
+		if err := repo.RecordRejection(ctx, base); err != nil {
+			t.Fatalf("record %d: %v", i, err)
+		}
+	}
+	other := base
+	other.Reason = "sequence taken by another entry"
+	if err := repo.RecordRejection(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM event_log_rejections`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Fatalf("rows = %d, want 2 (one per distinct refusal)", n)
 	}
 }

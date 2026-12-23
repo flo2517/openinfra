@@ -279,6 +279,22 @@ func TestBuildOnchainSummary(t *testing.T) {
 		t.Fatal("summary signature wrong")
 	}
 
+	// ADR-029 Amendment 1: the signed final flag travels with the closing
+	// call, and only with it.
+	closing := settlement
+	closing.Kind = settlementKindTerminal
+	finalEvidence := evidence
+	finalEvidence.FinalStatement = true
+	if closed, err := buildOnchainSummary(closing, finalEvidence); err != nil || !closed.FinalStatement {
+		t.Fatalf("final statement for a terminal settlement: summary=%+v err=%v", closed, err)
+	}
+	if _, err := buildOnchainSummary(closing, evidence); err == nil {
+		t.Fatal("periodic statement accepted for a terminal settlement")
+	}
+	if _, err := buildOnchainSummary(settlement, finalEvidence); err == nil {
+		t.Fatal("final statement accepted for a stream settlement")
+	}
+
 	// Every rejection path fails closed.
 	reject := func(name string, settlement EscrowSettlement, evidence settlementEvidence) {
 		t.Run(name, func(t *testing.T) {

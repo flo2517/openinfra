@@ -125,6 +125,34 @@ func (r *PostgresRepository) AcceptEvidence(ctx context.Context, request AcceptR
 		return result, nil
 	}
 
+	// The highest totals accepted for this lease and workload, which the cursor
+	// lock above covers. The workload is part of the key so that a lease number
+	// that starts again on a new chain does not inherit old totals. Returning
+	// early rolls back.
+	var cpu, ram, storage, network, egress, gpu int64
+	if err := tx.QueryRow(ctx, `
+		SELECT COALESCE(MAX(total_cpu_core_seconds), 0), COALESCE(MAX(total_ram_mb_seconds), 0),
+		       COALESCE(MAX(total_storage_gb_seconds), 0),
+		       COALESCE(MAX(total_network_egress_mb + total_network_ingress_mb), 0),
+		       COALESCE(MAX(total_network_egress_mb), 0), COALESCE(MAX(total_gpu_seconds), 0)
+		FROM metering_evidence
+		WHERE provider_id = $1 AND lease_id = $2 AND workload_id = $3`,
+		request.ProviderID, request.LeaseID, request.WorkloadID,
+	).Scan(&cpu, &ram, &storage, &network, &egress, &gpu); err != nil {
+		return Result{}, err
+	}
+	added, ok := request.Totals.Since(Usage{
+		CPUCoreSeconds: uint64(cpu), RAMMBSeconds: uint64(ram), StorageGBSeconds: uint64(storage),
+		NetworkEgressMB: uint64(egress), NetworkIngressMB: uint64(network - egress), GPUSeconds: uint64(gpu),
+	})
+	if !ok {
+		return Result{Outcome: OutcomeTotalsDecreased}, nil
+	}
+	charge, err := request.Price(added)
+	if err != nil || !chargeFitsBigint(charge) {
+		return Result{Outcome: OutcomeChargeOverflow}, nil
+	}
+
 	if _, err := tx.Exec(ctx, `
 		UPDATE metering_cursors SET last_sequence = $3, updated_at = now()
 		WHERE provider_id = $1 AND workload_id = $2`,
@@ -139,13 +167,18 @@ func (r *PostgresRepository) AcceptEvidence(ctx context.Context, request AcceptR
 			evidence_id, provider_id, workload_id, lease_id, sequence, period_start, period_end,
 			metering_schema_version, cpu_core_seconds, ram_mb_seconds, storage_gb_seconds,
 			network_egress_mb, network_ingress_mb, gpu_seconds, signature, evidence_hash,
-			composite_signature
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+			composite_signature, final_statement,
+			total_cpu_core_seconds, total_ram_mb_seconds, total_storage_gb_seconds,
+			total_network_egress_mb, total_network_ingress_mb, total_gpu_seconds
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)`,
 		evidenceID, request.ProviderID, request.WorkloadID, request.LeaseID, int64(request.Sequence),
 		request.PeriodStart, request.PeriodEnd, int32(request.SchemaVersion),
-		int64(request.CPUCoreSeconds), int64(request.RAMMBSeconds), int64(request.StorageGBSeconds),
-		int64(request.NetworkEgressMB), int64(request.NetworkIngressMB), int64(request.GPUSeconds),
+		int64(added.CPUCoreSeconds), int64(added.RAMMBSeconds), int64(added.StorageGBSeconds),
+		int64(added.NetworkEgressMB), int64(added.NetworkIngressMB), int64(added.GPUSeconds),
 		request.Signature, request.EvidenceHash[:], nilIfEmpty(request.CompositeSignature),
+		request.FinalStatement,
+		int64(request.Totals.CPUCoreSeconds), int64(request.Totals.RAMMBSeconds), int64(request.Totals.StorageGBSeconds),
+		int64(request.Totals.NetworkEgressMB), int64(request.Totals.NetworkIngressMB), int64(request.Totals.GPUSeconds),
 	)
 	if err != nil {
 		return Result{}, err
@@ -162,8 +195,8 @@ func (r *PostgresRepository) AcceptEvidence(ctx context.Context, request AcceptR
 			cpu_amount, ram_amount, storage_amount, network_amount, total_amount, evidence_hash
 		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
 		invoiceLineID, evidenceID, request.ProviderID, consumerID, request.WorkloadID, request.LeaseID, int32(request.PriceVersion),
-		int64(request.Charge.CPUAmount), int64(request.Charge.RAMAmount), int64(request.Charge.StorageAmount),
-		int64(request.Charge.NetworkAmount), int64(request.Charge.TotalAmount), request.EvidenceHash[:],
+		int64(charge.CPUAmount), int64(charge.RAMAmount), int64(charge.StorageAmount),
+		int64(charge.NetworkAmount), int64(charge.TotalAmount), request.EvidenceHash[:],
 	)
 	if err != nil {
 		return Result{}, err
@@ -177,10 +210,8 @@ func (r *PostgresRepository) AcceptEvidence(ctx context.Context, request AcceptR
 	// acceptance. UNIQUE (lease_id, sequence) + ON CONFLICT DO NOTHING
 	// makes a retried/duplicated acceptance a structural no-op for the
 	// outbox (the chain's own sequence dedupe is the second, independent
-	// layer). kind is 'stream' for every slice-1 enqueue: deciding which
-	// evidence is a lease's LAST period (kind='terminal') needs the
-	// workload lifecycle state, which is the STOPPING flow's job (slice
-	// 2), not this acceptance path's.
+	// layer). The signed final_statement flag decides the kind: the chain
+	// accepts a final statement only through complete_and_payout.
 	//
 	// The lease_id > 0 guard exists because metering_evidence admits
 	// lease_id >= 0 (a workload not yet leased can in principle carry
@@ -192,14 +223,18 @@ func (r *PostgresRepository) AcceptEvidence(ctx context.Context, request AcceptR
 	// dropped from billing; they simply never enter the chain-relay
 	// queue, because the chain has nothing to settle them against.
 	if request.LeaseID > 0 {
+		kind := "stream"
+		if request.FinalStatement {
+			kind = "terminal"
+		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO escrow_settlements (
 				settlement_id, lease_id, sequence, evidence_id, kind,
 				period_start, period_end, charge_total
-			) VALUES ($1,$2,$3,$4,'stream',$5,$6,$7)
+			) VALUES ($1,$2,$3,$4,$8,$5,$6,$7)
 			ON CONFLICT (lease_id, sequence) DO NOTHING`,
 			uuid.NewString(), request.LeaseID, int64(request.Sequence), evidenceID,
-			request.PeriodStart, request.PeriodEnd, int64(request.Charge.TotalAmount),
+			request.PeriodStart, request.PeriodEnd, int64(charge.TotalAmount), kind,
 		); err != nil {
 			return Result{}, err
 		}
@@ -211,7 +246,7 @@ func (r *PostgresRepository) AcceptEvidence(ctx context.Context, request AcceptR
 	committed = true
 	return Result{
 		Outcome: OutcomeAccepted, EvidenceID: evidenceID, InvoiceLineID: invoiceLineID,
-		TotalAmount: request.Charge.TotalAmount,
+		TotalAmount: charge.TotalAmount,
 	}, nil
 }
 
@@ -340,11 +375,14 @@ func (r *PostgresRepository) ListDisputesForInvoiceLine(ctx context.Context, inv
 // its own uint64-on-the-wire/bigint-in-Postgres boundary, applied here
 // before AcceptEvidence opens a transaction at all.
 func checkBigintRange(request AcceptRequest) error {
+	totals := request.Totals
+	// The two network figures are added up, in Go and in SQL.
+	if totals.NetworkEgressMB > math.MaxInt64 || totals.NetworkIngressMB > math.MaxInt64-totals.NetworkEgressMB {
+		return fmt.Errorf("metering: network total exceeds bigint range")
+	}
 	values := []uint64{
-		request.Sequence, request.CPUCoreSeconds, request.RAMMBSeconds, request.StorageGBSeconds,
-		request.NetworkEgressMB, request.NetworkIngressMB, request.GPUSeconds,
-		request.Charge.CPUAmount, request.Charge.RAMAmount, request.Charge.StorageAmount,
-		request.Charge.NetworkAmount, request.Charge.TotalAmount,
+		request.Sequence, totals.CPUCoreSeconds, totals.RAMMBSeconds, totals.StorageGBSeconds,
+		totals.NetworkEgressMB, totals.NetworkIngressMB, totals.GPUSeconds,
 	}
 	for _, value := range values {
 		if value > math.MaxInt64 {
@@ -352,6 +390,15 @@ func checkBigintRange(request AcceptRequest) error {
 		}
 	}
 	return nil
+}
+
+func chargeFitsBigint(charge Charge) bool {
+	for _, value := range []uint64{charge.CPUAmount, charge.RAMAmount, charge.StorageAmount, charge.NetworkAmount, charge.TotalAmount} {
+		if value > math.MaxInt64 {
+			return false
+		}
+	}
+	return true
 }
 
 // nilIfEmpty stores an absent composite signature as SQL NULL.

@@ -1,0 +1,5 @@
+{
+  "name": "e2e-csp-check",
+  "private": true,
+  "type": "module"
+}

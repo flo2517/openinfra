@@ -63,6 +63,16 @@ func readSeedFile(path string, size int) ([]byte, error) {
 	return seed, nil
 }
 
+// CreateCompositeSeedFile durably creates path with a full 64-byte composite
+// seed, mode 0600, failing without touching an existing file (see
+// CreateSeedFile).
+func CreateCompositeSeedFile(path string, seed []byte) error {
+	if len(seed) != SeedSize {
+		return fmt.Errorf("compositesig: composite seed must be %d bytes, got %d", SeedSize, len(seed))
+	}
+	return CreateSeedFile(path, seed)
+}
+
 // LoadOrCreateSeedFile returns the ML-DSA seed stored at path, creating it with
 // fresh randomness (mode 0600) when it does not exist. An existing file is
 // never overwritten, and is read back through ReadSeedFile's checks either way,

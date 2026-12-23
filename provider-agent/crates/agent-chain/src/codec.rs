@@ -605,6 +605,104 @@ pub fn decode_timestamp_now(bytes: &[u8]) -> Result<u64, CodecError> {
     ))
 }
 
+/// Pallet name of `pallet_network_validator`, as the runtime names it.
+pub const NETWORK_VALIDATOR_PALLET_NAME: &str = "NetworkValidator";
+
+/// The runtime's `MaxNetworkValidators` bound on the active set.
+pub const MAX_ACTIVE_VALIDATORS: u64 = 256;
+
+/// `pallet_network_validator::ActiveValidatorSet`: a StorageValue, so the key
+/// has no map tail. It is the enumerable set of Active validators, kept in
+/// step with `Validators` on every status transition.
+pub fn active_validator_set_storage_key() -> Vec<u8> {
+    let mut key = Vec::with_capacity(32);
+    key.extend_from_slice(&twox128(NETWORK_VALIDATOR_PALLET_NAME.as_bytes()));
+    key.extend_from_slice(&twox128(b"ActiveValidatorSet"));
+    key
+}
+
+/// Decodes a finalized `ActiveValidatorSet`: a compact count, then that many
+/// account keys (the validators' Ed25519 public keys). The value must have
+/// exactly this shape; anything else is an error, never a partial set.
+pub fn decode_active_validator_set(bytes: &[u8]) -> Result<Vec<[u8; ACCOUNT_ID_LEN]>, CodecError> {
+    let (count, consumed) = compact_decode(bytes)?;
+    if count > MAX_ACTIVE_VALIDATORS {
+        return Err(CodecError::InvalidFormat(format!(
+            "ActiveValidatorSet carries {count} validators, above the bound of {MAX_ACTIVE_VALIDATORS}"
+        )));
+    }
+    let count = count as usize;
+    let expected = consumed + count * ACCOUNT_ID_LEN;
+    if bytes.len() != expected {
+        return Err(CodecError::InvalidFormat(format!(
+            "ActiveValidatorSet value is {} bytes, expected exactly {expected} \
+             (compact count {count} + {count} x {ACCOUNT_ID_LEN}-byte accounts)",
+            bytes.len()
+        )));
+    }
+    let mut set = Vec::with_capacity(count);
+    for index in 0..count {
+        let start = consumed + index * ACCOUNT_ID_LEN;
+        let mut key = [0u8; ACCOUNT_ID_LEN];
+        key.copy_from_slice(&bytes[start..start + ACCOUNT_ID_LEN]);
+        set.push(key);
+    }
+    Ok(set)
+}
+
+#[cfg(test)]
+mod active_validator_set_tests {
+    use super::*;
+
+    #[test]
+    fn key_is_the_pallet_and_item_prefixes_with_no_map_tail() {
+        let key = active_validator_set_storage_key();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&twox128(b"NetworkValidator"));
+        expected.extend_from_slice(&twox128(b"ActiveValidatorSet"));
+        assert_eq!(key, expected);
+        assert_eq!(key.len(), 32);
+    }
+
+    #[test]
+    fn empty_set_decodes_to_no_validators() {
+        assert_eq!(
+            decode_active_validator_set(&compact_encode(0)).unwrap(),
+            Vec::<[u8; ACCOUNT_ID_LEN]>::new()
+        );
+    }
+
+    #[test]
+    fn two_accounts_decode_in_order() {
+        let (a, b) = ([0x11u8; ACCOUNT_ID_LEN], [0x22u8; ACCOUNT_ID_LEN]);
+        let mut value = compact_encode(2);
+        value.extend_from_slice(&a);
+        value.extend_from_slice(&b);
+        assert_eq!(decode_active_validator_set(&value).unwrap(), vec![a, b]);
+    }
+
+    #[test]
+    fn trailing_bytes_are_refused() {
+        let mut value = compact_encode(1);
+        value.extend_from_slice(&[0x33u8; ACCOUNT_ID_LEN]);
+        value.push(0);
+        assert!(decode_active_validator_set(&value).is_err());
+    }
+
+    #[test]
+    fn a_truncated_account_is_refused() {
+        let mut value = compact_encode(1);
+        value.extend_from_slice(&[0x33u8; ACCOUNT_ID_LEN - 1]);
+        assert!(decode_active_validator_set(&value).is_err());
+    }
+
+    #[test]
+    fn a_count_above_the_runtime_bound_is_refused() {
+        let value = compact_encode(MAX_ACTIVE_VALIDATORS + 1);
+        assert!(decode_active_validator_set(&value).is_err());
+    }
+}
+
 /// ADR-045 §2's spec commitment, the Agent's verification side:
 /// `sha256("openinfra-spec-v2\0" || spec_bytes)` over the EXACT encoded
 /// WorkloadSpec bytes the tenant produced (the formula #291 merged as
@@ -861,6 +959,24 @@ mod spec_commitment_tests {
             Ok(()),
             "this build supports field 20"
         );
+    }
+
+    /// IS1: field 13 (image signatures) is in the accepted list, so a signed spec that also
+    /// carries field 18 or 20 is admitted. Without 13 in the list it was refused as unknown.
+    #[test]
+    fn a_signed_spec_carrying_field_18_or_20_is_admitted() {
+        let mut spec = vec![0xa5u8; SPEC_SALT_BYTES];
+        spec.extend_from_slice(&[0x6a, 0x03, 0x0a, 0x01, b'x']); // field 13
+        spec.extend_from_slice(&[0x92, 0x01, 0x01, b'y']); // field 18
+        spec.extend_from_slice(&[0xa2, 0x01, 0x01, b'z']); // field 20
+        assert_eq!(
+            admit_spec_fields(&spec, crate::delivery::SUPPORTED_DEPLOY_FIELDS),
+            Ok(()),
+            "this build supports field 13 alongside 18 and 20"
+        );
+        let without_13 = [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16, 18, 20];
+        let refused = admit_spec_fields(&spec, &without_13).expect_err("13 unsupported");
+        assert!(refused.contains("13"), "{refused}");
     }
 
     /// A salt whose first bytes read as a length-delimited field covering the rest of the

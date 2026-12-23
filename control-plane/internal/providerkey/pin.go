@@ -9,43 +9,117 @@ import (
 	"path/filepath"
 )
 
-// ErrPinChanged is returned when a provider's composite key differs from the key
-// pinned on first use. Accepting a change is an explicit choice by the tenant.
-var ErrPinChanged = errors.New("providerkey: the provider's key differs from the pinned key; pass the accept-changed-key flag only if the provider rotated it")
+// pinVersion is the pin file's format. Each pin is keyed by genesis and provider account.
+// Version 2 renamed the provider field to provider_account_hex, so a version 1 file is
+// refused with the version message rather than read with a missing field.
+const pinVersion = 2
 
-type pinFile struct {
+// ErrPinChanged is returned when this provider's key on this chain differs from the key
+// pinned on first use. Accepting a change is an explicit choice by the tenant.
+var ErrPinChanged = errors.New("providerkey: this provider's key on this chain differs from the pinned key; pass the accept-changed-key flag only if the provider rotated it")
+
+// ErrOldPinFormat is returned for a pin file in the old single-key format. That format
+// does not say which chain or provider its key is for, so it is not guessed at.
+var ErrOldPinFormat = errors.New("providerkey: the pin file is in the old single-key format, which does not say which chain or provider it is for; move it aside and read again to pin per chain and provider")
+
+type pinEntry struct {
+	GenesisHex            string `json:"genesis_hex"`
+	ProviderAccountHex    string `json:"provider_account_hex"`
 	CompositePublicKeyHex string `json:"composite_public_key_hex"`
 }
 
-// CheckPin pins the composite key at path on first use. A later, different key is
-// refused with ErrPinChanged, unless acceptChange is set, in which case the new key
-// replaces the pin. The pin protects what follows first contact: trust in the
-// ML-DSA half on first contact rests on the Ed25519 half alone (ADR-053 Amendment 4).
-func CheckPin(path string, pub []byte, acceptChange bool) error {
-	current := hex.EncodeToString(pub)
-	blob, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return writePin(path, current)
-	}
-	if err != nil {
-		return fmt.Errorf("read the key pin: %w", err)
-	}
-	var pinned pinFile
-	if err := json.Unmarshal(blob, &pinned); err != nil {
-		return fmt.Errorf("key pin %s is not valid: %w", path, err)
-	}
-	if pinned.CompositePublicKeyHex == current {
-		return nil
-	}
-	if !acceptChange {
-		return ErrPinChanged
-	}
-	return writePin(path, current)
+type pinFile struct {
+	Version int        `json:"version"`
+	Pins    []pinEntry `json:"pins"`
 }
 
+// CheckPin pins the composite key of one provider account on one chain at path, on first use.
+// The account is the chain's provider id, so the pin follows the provider's record and not
+// its signing key.
+// Each (genesis, provider) has its own pin, so a file can hold several providers and a
+// read of another provider's lease is never mistaken for a key change. A different key
+// for the same (genesis, provider) is ErrPinChanged, unless acceptChange is set, in which
+// case the new key replaces that pin. The pin protects what follows first contact: trust
+// in the ML-DSA half on first contact rests on the Ed25519 half alone (ADR-053 Amendment 4).
+func CheckPin(path string, genesis [32]byte, provider []byte, pub []byte, acceptChange bool) error {
+	current := hex.EncodeToString(pub)
+	genesisHex := hex.EncodeToString(genesis[:])
+	providerHex := hex.EncodeToString(provider)
+	file, found, err := readPin(path)
+	var old *oldPinError
+	if errors.As(err, &old) {
+		if old.key != current {
+			return fmt.Errorf("%w (%s)", ErrOldPinFormat, path)
+		}
+		// The old key is this provider's verified key: it is safe to pin it in the new format.
+		file, found, err = pinFile{Version: pinVersion}, false, nil
+	}
+	if err != nil {
+		return err
+	}
+	if !found {
+		file = pinFile{Version: pinVersion}
+	}
+	for i, entry := range file.Pins {
+		if entry.GenesisHex != genesisHex || entry.ProviderAccountHex != providerHex {
+			continue
+		}
+		if entry.CompositePublicKeyHex == current {
+			return nil
+		}
+		if !acceptChange {
+			return ErrPinChanged
+		}
+		file.Pins[i].CompositePublicKeyHex = current
+		return writePin(path, file)
+	}
+	file.Pins = append(file.Pins, pinEntry{GenesisHex: genesisHex, ProviderAccountHex: providerHex, CompositePublicKeyHex: current})
+	return writePin(path, file)
+}
+
+// readPin returns the pin file, or found false when there is none yet. A file in the old
+// single-key format is migrated only when its key is the one just verified: then it is
+// this provider's key on this chain. Any other old file is refused.
+func readPin(path string) (pinFile, bool, error) {
+	blob, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return pinFile{}, false, nil
+	}
+	if err != nil {
+		return pinFile{}, false, fmt.Errorf("read the key pin: %w", err)
+	}
+	var file pinFile
+	if err := json.Unmarshal(blob, &file); err != nil {
+		return pinFile{}, false, fmt.Errorf("key pin %s is not valid: %w", path, err)
+	}
+	if file.Version == 0 && file.Pins == nil {
+		var old struct {
+			CompositePublicKeyHex string `json:"composite_public_key_hex"`
+		}
+		if err := json.Unmarshal(blob, &old); err == nil && old.CompositePublicKeyHex != "" {
+			return pinFile{}, false, &oldPinError{path: path, key: old.CompositePublicKeyHex}
+		}
+		return pinFile{}, false, fmt.Errorf("key pin %s has no version", path)
+	}
+	if file.Version != pinVersion {
+		return pinFile{}, false, fmt.Errorf("key pin %s is version %d, this reader reads version %d", path, file.Version, pinVersion)
+	}
+	return file, true, nil
+}
+
+// oldPinError carries the key of an old single-key pin, so CheckPin can migrate it when
+// it is the verified key.
+type oldPinError struct {
+	path string
+	key  string
+}
+
+func (e *oldPinError) Error() string { return ErrOldPinFormat.Error() }
+func (e *oldPinError) Unwrap() error { return ErrOldPinFormat }
+
 // writePin writes the pin atomically with mode 0600.
-func writePin(path, compositeHex string) error {
-	blob, err := json.Marshal(pinFile{CompositePublicKeyHex: compositeHex})
+func writePin(path string, file pinFile) error {
+	blob, err := json.Marshal(file)
 	if err != nil {
 		return err
 	}

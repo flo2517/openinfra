@@ -91,6 +91,7 @@
 //!   succeed). Such a lease stays unconfirmed; that is the dev stack's
 //!   default until `OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED=true`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -104,6 +105,7 @@ use crate::codec::{
     build_signed_extrinsic, extrinsic_extra, extrinsic_signing_payload, RuntimeVersionPair,
     RUNTIME_EXTRINSIC_VERSION,
 };
+use crate::rotation::act_as_call;
 use crate::verifier::{ChainError, ChainVerifier};
 
 /// `pallet-scheduling`'s index in the runtime's `construct_runtime!`
@@ -415,6 +417,10 @@ pub enum RescanError {
 /// ([`crate::abandon`]) -- both are provider-signed writes to
 /// pallet-scheduling and both must ride the same sequential-nonce,
 /// single-flight discipline (one extrinsic in flight per account at a time).
+///
+/// `account` is the provider's. After a key rotation (ADR-049 Amendment 6) it
+/// is not the key's own: the call is then wrapped in `Keys::act_as`, and the
+/// present key signs, pays the fee and gives the nonce.
 pub(crate) async fn sign_and_submit(
     verifier: &dyn ChainVerifier,
     identity: &dyn IdentityManager,
@@ -426,6 +432,8 @@ pub(crate) async fn sign_and_submit(
     // submission, so two loops of this Agent (publication, bond, activation,
     // offer, the confirmation worker) never sign the same nonce. Released
     // before any caller waits for finality -- the wait is each caller's own.
+    let (signer, call) = signer_and_call(identity, account, call).await?;
+    let (account, call) = (&signer, call.as_ref());
     let mut ledger = match verifier.submit_ledger() {
         Some(ledger) => Some(ledger.0.lock().await),
         None => None,
@@ -491,6 +499,28 @@ pub(crate) async fn sign_and_submit(
         map.insert(*account, (nonce, Instant::now()));
     }
     Ok(())
+}
+
+/// Who signs `call` for `account`, and what it signs.
+async fn signer_and_call<'a>(
+    identity: &dyn IdentityManager,
+    account: &[u8; 32],
+    call: &'a [u8],
+) -> Result<([u8; 32], Cow<'a, [u8]>), ChainError> {
+    let failed = |error| ChainError::Source(format!("identity key unreadable: {error}"));
+    let Some(acts_for) = identity.acts_for().await.map_err(failed)? else {
+        return Ok((*account, Cow::Borrowed(call)));
+    };
+    if acts_for != *account {
+        return Err(ChainError::Source(
+            "the identity key was rotated in for another account than the one named".to_owned(),
+        ));
+    }
+    let mut present = [0u8; 32];
+    let public_key = identity.get_public_key().await.map_err(failed)?;
+    hex::decode_to_slice(&public_key, &mut present)
+        .map_err(|error| ChainError::Source(format!("identity public key: {error}")))?;
+    Ok((present, Cow::Owned(act_as_call(account, call))))
 }
 
 /// How long a submitted nonce shadows the chain's view of the account's
@@ -1014,10 +1044,6 @@ mod tests {
             Ok(keys)
         }
 
-        fn genesis_hash(&self) -> Option<[u8; 32]> {
-            Some([0xaa; 32])
-        }
-
         async fn signing_genesis_hash(&self) -> Result<[u8; 32], ChainError> {
             Ok([0xaa; 32])
         }
@@ -1109,6 +1135,8 @@ mod tests {
     ) -> agent_core::local_state::WorkloadRecord {
         agent_core::local_state::WorkloadRecord {
             tenant: None,
+            tenant_network: false,
+            volume_uuid: None,
             tenant_key: None,
             gpu_devices: Vec::new(),
             workload_id: workload_id.to_string(),
@@ -1127,6 +1155,7 @@ mod tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
+            verified_deploy: None,
         }
     }
 
@@ -2074,6 +2103,35 @@ mod tests {
             .expect("account")
             .verify(&payload, &Signature::from_bytes(&signature))
             .expect("signature verifies against the Agent's key");
+    }
+
+    #[tokio::test]
+    async fn a_rotated_key_acts_for_the_provider_through_act_as() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let key_path = directory.path().join("identity.key");
+        let identity = Ed25519IdentityManager::generate(key_path).expect("generate");
+        let account = identity.account().await.expect("account");
+        let present = identity.generate_next_key(300).expect("next").public_key();
+        let identity = identity.adopt_next_key().expect("adopt");
+        let chain = MockChain::new();
+
+        sign_and_submit(&chain, &identity, &account, &[19, 1, 7])
+            .await
+            .expect("submitted");
+        let extrinsic = chain.submissions.lock().unwrap()[0].clone();
+        // The present key signs (after the compact length, version and
+        // MultiAddress tag), and the call is act_as(account, call).
+        assert_eq!(&extrinsic[4..36], &present);
+        let mut call = vec![27, 0];
+        call.extend_from_slice(&account);
+        call.extend_from_slice(&[19, 1, 7]);
+        assert_eq!(&extrinsic[extrinsic.len() - call.len()..], &call);
+
+        // It never acts for another account than the one it was rotated for.
+        assert!(sign_and_submit(&chain, &identity, &present, &[19, 1, 7])
+            .await
+            .is_err());
+        assert_eq!(chain.submissions.lock().unwrap().len(), 1);
     }
 }
 

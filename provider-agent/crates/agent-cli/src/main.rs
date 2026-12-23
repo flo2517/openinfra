@@ -1,6 +1,10 @@
 mod authz;
+mod chain_allowlist;
 mod channel_binding;
 mod disk_waiver;
+mod endpoint_publish;
+#[allow(dead_code)] // wired by the deploy/stop emission change, see event_emit.rs
+mod event_emit;
 mod float;
 mod mtls;
 mod network_policy;
@@ -22,7 +26,7 @@ use agent_core::{
 };
 use agent_executor::DockerExecutor;
 use agent_inventory::InventoryManager;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use mtls::ValidatorAllowlist;
 use prost::Message;
@@ -134,16 +138,39 @@ enum Commands {
     /// `Verified` (by a governance proposal, ADR-049 Amendment 3) and bonded;
     /// idempotent: an already-Active provider submits nothing.
     Activate,
-    /// Print this Agent's chain account (the hex of its identity key's
-    /// public half -- the account the Control Plane registers and the
+    /// Print this Agent's chain account (the hex of the public half of its
+    /// first identity key -- the account the Control Plane registers and the
     /// provider bonds from). Purely local: no chain access, any mode. Used
     /// to answer "which account do I fund?" for the dev funding script
     /// (deployments/scripts/fund-dev-providers.sh).
     Account,
+    /// ADR-049 Amendment 6: move this provider to a new identity key. Stop the
+    /// Agent first. The account, stake, records and history stay; the old key
+    /// signs nothing any more. Needs a chain source, and an Agent that has not
+    /// joined a Control Plane.
+    RotateKey,
     /// ADR-079: the network policy that keeps workloads away from the host,
     /// its local network and cloud metadata.
     #[command(subcommand)]
     NetworkPolicy(network_policy::NetworkPolicyCommand),
+    /// Provider-signed attestations: list the workloads stopped by the
+    /// Control Plane, and clear a stop (ADR-039 Amendment 1, EA7).
+    #[command(subcommand)]
+    Attestation(AttestationCommand),
+}
+
+#[derive(Subcommand)]
+enum AttestationCommand {
+    /// List the workloads whose attestations were refused for good, and why.
+    /// Nothing is signed for them until one is cleared.
+    Stops,
+    /// Clears the stop of one workload, so its attestations are sent again.
+    /// The stored, unaccepted entry is sent first; nothing is signed at a
+    /// sequence that is already used.
+    ClearStop {
+        /// The workload id (the part after the provider id in the subject).
+        workload_id: String,
+    },
 }
 
 /// The config `init` writes (ADR-044 Amendment 2). `pull` is the default
@@ -232,19 +259,18 @@ async fn isolation_status() -> String {
     }
 }
 
-/// Derives the Agent's 32-byte chain account from its identity key: the
-/// chain account IS the identity key's public half (ADR-044 §1.2 -- the
-/// bridge registers the provider under it), the same derivation
-/// `handle_start` runs whenever a chain verifier exists.
+async fn own_public_key(identity: &dyn IdentityManager) -> Result<[u8; 32]> {
+    let mut key = [0; 32];
+    hex::decode_to_slice(identity.get_public_key().await?, &mut key)
+        .context("the identity public key")?;
+    Ok(key)
+}
+
+/// The Agent's 32-byte chain account: the public half of the key it was first
+/// registered under (ADR-044 §1.2). After a key rotation the identity key is
+/// another one and acts for this account (ADR-049 Amendment 6).
 async fn chain_account_from_identity(identity: &Ed25519IdentityManager) -> Result<[u8; 32]> {
-    let public_key_hex = identity.get_public_key().await?;
-    let public_key_bytes = hex::decode(&public_key_hex)?;
-    public_key_bytes.as_slice().try_into().map_err(|_| {
-        anyhow::anyhow!(
-            "identity public key is {} bytes, expected 32",
-            public_key_bytes.len()
-        )
-    })
+    Ok(identity.account().await?)
 }
 
 /// ADR-044 Amendment 1 rule 3's one-shot bond (`agent-cli bond`): works in
@@ -259,11 +285,23 @@ async fn handle_bond(amount: Option<u64>) -> Result<()> {
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     let account = chain_account_from_identity(&identity).await?;
     let bond_amount = bond_amount_for(&config, amount)?;
+    // The state is opened to record the bond-satisfied marker, never to decide
+    // whether the bond is placed: a running Agent holds the directory's lock for
+    // its whole life, and a local-file problem must not refuse a chain action.
+    let access = open_bond_state_access(&config.executor.state_path);
     // Any mode, `off` included (rule 3 / required test 5): the configured
     // source is built directly. An unconfigured or remote source is a loud
     // config error here exactly as on the mode-gated path.
     let verifier = agent_chain::build_verifier_any_mode(&config.chain).await?;
-    run_bond_once(&config, &identity, &account, bond_amount, verifier.as_ref()).await
+    run_bond_once(
+        &config,
+        &identity,
+        &account,
+        bond_amount,
+        verifier.as_ref(),
+        &access,
+    )
+    .await
 }
 
 /// ADR-049 stage D's one-shot registration (`agent-cli register`): works in ANY
@@ -346,6 +384,54 @@ async fn handle_account() -> Result<()> {
     Ok(())
 }
 
+/// `agent-cli rotate-key` (ADR-049 Amendment 6). The new key is written to disk
+/// before anything is signed, and becomes the identity key once the finalized
+/// chain shows it.
+async fn handle_rotate_key() -> Result<()> {
+    let config = load_config()?;
+    // Held for the whole rotation: a running Agent has this lock, and would go
+    // on signing with the key the chain is about to refuse.
+    let state = LocalState::open(&config.executor.state_path)
+        .context("open the Agent's state: stop the Agent before rotating its key")?;
+    anyhow::ensure!(
+        config.agent.id.is_none()
+            && config.control_plane.portal_keys.is_empty()
+            && config.control_plane.portal_keys_file.is_none()
+            && state.leaf_certificate()?.is_none(),
+        "this Agent is set up with a Control Plane, which would not know the new key yet: \
+         rotation is not supported there (ADR-049 Amendment 6)"
+    );
+    let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
+    let verifier = agent_chain::build_verifier_any_mode(&config.chain).await?;
+    agent_chain::rotation::rotate_once(
+        verifier.as_ref(),
+        &identity,
+        &agent_chain::submit::SubmitTiming::default(),
+    )
+    .await?;
+    let identity = identity.adopt_next_key()?;
+    println!(
+        "Rotated: the provider account {} is now signed for by the key {}",
+        hex::encode(identity.account().await?),
+        identity.get_public_key().await?
+    );
+    // Whoever had the old key may have had this one too.
+    agent_chain::encryption::replace_key_pair(&config.chain.encryption_key_path).map_err(
+        |error| anyhow::anyhow!("the signing key rotated, but not the encryption key: {error}"),
+    )?;
+    println!(
+        "New encryption key: it is published when the Agent starts. The replaced ones stay in {} \
+         to open running leases; delete that file once they have ended, and not before the \
+         Agent has started and published the new key.",
+        agent_chain::encryption::previous_key_path(&config.chain.encryption_key_path).display()
+    );
+    println!(
+        "Not replaced: the ML-DSA seed ({}) and any TLS key file of this host.",
+        identity.mldsa_seed_path().display()
+    );
+    Ok(())
+}
+
 /// Resolves the bond amount for a one-shot: an explicit `--amount` must be
 /// at least MinProviderStake (the same floor `chain.bond_amount` must clear
 /// -- Amendment 1 rule 2, required test 4), and is never silently clamped;
@@ -380,6 +466,7 @@ async fn run_bond_once(
     account: &[u8; 32],
     bond_amount: u64,
     verifier: &dyn agent_chain::ChainVerifier,
+    access: &BondStateAccess,
 ) -> Result<()> {
     use agent_chain::bond::{BondError, BondOutcome, ReleasePolicy};
     match agent_chain::bond::bond_once(
@@ -394,7 +481,7 @@ async fn run_bond_once(
     .await
     {
         Ok(BondOutcome::Bonded { requested, stake }) => {
-            record_bond_marker_best_effort(config, verifier, stake).await;
+            record_bond_marker_or_say(access, config.chain.chain_mode, verifier, stake).await;
             println!(
                 "Bonded {requested}: the finalized chain now carries this provider's bond \
                  (stake {stake} >= MinProviderStake {}); the Control Plane activates once it \
@@ -404,7 +491,7 @@ async fn run_bond_once(
             Ok(())
         }
         Ok(BondOutcome::AlreadyBonded { stake }) => {
-            record_bond_marker_best_effort(config, verifier, stake).await;
+            record_bond_marker_or_say(access, config.chain.chain_mode, verifier, stake).await;
             println!(
                 "Already bonded: the finalized chain carries stake {stake} >= MinProviderStake \
                  {}; nothing submitted (ADR-044 Amendment 1 rule 2: never a top-up beyond the \
@@ -444,6 +531,84 @@ async fn run_bond_once(
     }
 }
 
+/// How this process reaches the Agent's local state for a bond step.
+enum BondStateAccess {
+    /// This process holds the state and writes the marker itself.
+    Writer(LocalState),
+    /// A running Agent holds the state directory for its whole life. It records
+    /// the marker itself on its next auto-bond tick, once it sees the bond.
+    HeldByAgent,
+    /// The state could not be opened for another reason. The message carries it.
+    Unavailable(String),
+}
+
+/// Opens the state for a bond step without refusing the bond. A lock held by a
+/// running Agent is the normal case in the stack, so it is named, not an error.
+fn open_bond_state_access(path: &std::path::Path) -> BondStateAccess {
+    match LocalState::open_bounded(path) {
+        Ok(state) => BondStateAccess::Writer(state),
+        Err(error) if agent_core::local_state::is_lock_held_elsewhere(&error) => {
+            BondStateAccess::HeldByAgent
+        }
+        Err(error) => BondStateAccess::Unavailable(error.to_string()),
+    }
+}
+
+/// What `bond` (and the join's bond step) tells the operator when this process
+/// cannot write the marker. The bond itself is already placed; the notice says
+/// who records the marker and what a release would do.
+fn bond_marker_notice(mode: agent_core::ChainMode, access: &BondStateAccess) -> Option<String> {
+    let watching = matches!(
+        mode,
+        agent_core::ChainMode::Verify | agent_core::ChainMode::Pull
+    );
+    match access {
+        BondStateAccess::Writer(_) => None,
+        BondStateAccess::HeldByAgent if watching => Some(
+            "the bond is placed. A running Agent holds this state directory and records the \
+             bond-satisfied marker on its next auto-bond tick (about 30 seconds). Do not \
+             release the bond before then."
+                .to_string(),
+        ),
+        BondStateAccess::HeldByAgent => Some(
+            "the bond is placed. A running Agent holds this state directory, but in off mode \
+             nothing records the bond-satisfied marker. If the bond is released and the Agent \
+             is later switched to verify, that switch places the bond again."
+                .to_string(),
+        ),
+        BondStateAccess::Unavailable(error) if watching => Some(format!(
+            "the bond is placed, but this process could not record the bond-satisfied marker: \
+             {error}. Nothing records it until the state directory is fixed and the Agent runs \
+             in verify or pull mode; a release before then would be placed again."
+        )),
+        BondStateAccess::Unavailable(error) => Some(format!(
+            "the bond is placed, but this process could not record the bond-satisfied marker: \
+             {error}. In off mode nothing records it; switching to verify after a release would \
+             place the bond again."
+        )),
+    }
+}
+
+/// Records the marker when this process holds the state, and says so when it
+/// does not. Never refuses or fails the bond.
+async fn record_bond_marker_or_say(
+    access: &BondStateAccess,
+    mode: agent_core::ChainMode,
+    verifier: &dyn agent_chain::ChainVerifier,
+    stake: u64,
+) {
+    match access {
+        BondStateAccess::Writer(state) => {
+            record_bond_marker_best_effort(state, verifier, stake).await;
+        }
+        other => {
+            if let Some(notice) = bond_marker_notice(mode, other) {
+                println!("{notice}");
+            }
+        }
+    }
+}
+
 /// Records the durable bond-satisfied marker (owner directive 2026-12-09,
 /// ADR-044 Amendment 1) after an EXPLICIT bond action placed or observed a
 /// bond satisfying MinProviderStake -- so a LATER daemon start never
@@ -460,7 +625,7 @@ async fn run_bond_once(
 /// Issue #331: the marker is keyed by the chain's genesis hash, so it is
 /// read from the verifier (the chain the bond landed on).
 async fn record_bond_marker_best_effort(
-    config: &AgentConfig,
+    state: &LocalState,
     verifier: &dyn agent_chain::ChainVerifier,
     stake: u64,
 ) {
@@ -478,23 +643,138 @@ async fn record_bond_marker_best_effort(
             return;
         }
     };
-    match LocalState::open(&config.executor.state_path) {
-        Ok(state) => {
-            if let Err(error) = state.record_bond_satisfied_observed(&genesis) {
-                warn!(
-                    %error,
-                    "the bond is on chain, but the durable bond-satisfied marker could not \
-                     be recorded: a future automatic tick after an operator release might \
-                     re-bond -- fix the Agent's local state (owner directive 2026-12-09)"
-                );
-            }
-        }
-        Err(error) => warn!(
+    if let Err(error) = state.record_bond_satisfied_observed(&genesis) {
+        warn!(
             %error,
-            "could not open the Agent's local state to record the durable bond-satisfied \
-             marker: a future automatic tick after an operator release might re-bond (owner \
-             directive 2026-12-09)"
-        ),
+            "the bond is on chain, but the durable bond-satisfied marker could not \
+             be recorded: a future automatic tick after an operator release might \
+             re-bond -- fix the Agent's local state (owner directive 2026-12-09)"
+        );
+    }
+}
+/// ADR-077 start-up switch. LS1: a source directory does not make start-up believe a layer
+/// source is wired. With the switch on, the directory is checked so a bad path is named, and the
+/// switch is told no source is configured, so the start is refused. The download that uses the
+/// directory is a later change.
+fn image_layers_switch_for_start(
+    enabled: bool,
+    pull_mode: bool,
+    bind: &str,
+    source_dir: Option<&str>,
+    disk_limit_bytes: Option<u64>,
+) -> Result<Option<agent_core::image_layers_switch::ImageLayersSettings>, String> {
+    if enabled {
+        if let Some(dir) = source_dir {
+            agent_core::layer_dir_source::DirLayerSource::new(PathBuf::from(dir))
+                .map_err(|error| format!("image layers source: {error}"))?;
+        }
+    }
+    agent_core::image_layers_switch::check_switch(agent_core::image_layers_switch::SwitchInputs {
+        enabled,
+        pull_mode,
+        bind,
+        source_configured: false,
+        disk_limit_bytes,
+    })
+}
+
+#[cfg(test)]
+mod image_layers_start_tests {
+    use super::*;
+
+    #[test]
+    fn a_source_directory_with_the_switch_on_still_refuses_to_start() {
+        let dir = tempfile::tempdir().expect("dir");
+        let source = dir.path().to_str().expect("utf8");
+        let refused = image_layers_switch_for_start(
+            true,
+            true,
+            "127.0.0.1:5055",
+            Some(source),
+            Some(1 << 30),
+        )
+        .expect_err("LS1: no source is wired, so the start is refused");
+        assert!(refused.contains("source"), "{refused}");
+    }
+
+    #[test]
+    fn a_missing_source_directory_is_named_when_the_switch_is_on() {
+        let refused = image_layers_switch_for_start(
+            true,
+            true,
+            "127.0.0.1:5055",
+            Some("/nonexistent/openinfra-layers"),
+            Some(1 << 30),
+        )
+        .expect_err("refused");
+        assert!(refused.contains("image layers source"), "{refused}");
+    }
+
+    #[test]
+    fn with_the_switch_off_nothing_is_read_or_refused() {
+        let ok = image_layers_switch_for_start(
+            false,
+            true,
+            "127.0.0.1:5055",
+            Some("/nonexistent"),
+            None,
+        );
+        assert!(matches!(ok, Ok(None)));
+    }
+}
+
+/// The closing loop's way to remove a failed or lost workload for good.
+struct RetireWithExecutor(Arc<dyn Executor>);
+
+#[async_trait::async_trait]
+impl agent_chain::closing::Retire for RetireWithExecutor {
+    async fn retire(&self, workload_id: &str) -> std::result::Result<bool, String> {
+        self.0
+            .retire(workload_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn remove_retired(&self, workload_id: &str) -> std::result::Result<(), String> {
+        self.0
+            .remove_retired(workload_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// The partial statements' way to measure a running workload.
+struct SampleWithExecutor(Arc<dyn Executor>);
+
+#[async_trait::async_trait]
+impl agent_chain::partial::Sampler for SampleWithExecutor {
+    async fn sample(
+        &self,
+        workload_id: &str,
+        now_unix: u64,
+    ) -> std::result::Result<agent_chain::partial::Sample, String> {
+        let sample = self
+            .0
+            .usage_summary(
+                workload_id,
+                now_unix,
+                agent_chain::metering::MAX_METERING_PERIOD_SECONDS,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(agent_chain::partial::Sample {
+            sequence: sample.sequence,
+            period_start: sample.period_start,
+            period_end: sample.period_end,
+            totals: agent_core::local_state::UsageTotals {
+                cpu_core_seconds: sample.cpu_core_seconds,
+                ram_mb_seconds: sample.ram_mb_seconds,
+                storage_gb_seconds: sample.storage_gb_seconds,
+                network_egress_mb: sample.network_egress_mb,
+                network_ingress_mb: sample.network_ingress_mb,
+                gpu_seconds: sample.gpu_seconds,
+            },
+        })
     }
 }
 
@@ -516,14 +796,14 @@ async fn start_image_layers_mirror(
     let disk_limit_bytes = parse_env::<u64>("OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES")?;
     // ADR-077 switch: every requirement is checked before anything starts. No layer source
     // exists yet, so an on switch refuses to start here.
-    let settings = agent_core::image_layers_switch::check_switch(
-        agent_core::image_layers_switch::SwitchInputs {
-            enabled,
-            pull_mode,
-            bind: &bind,
-            source_configured: false,
-            disk_limit_bytes,
-        },
+    let settings = image_layers_switch_for_start(
+        enabled,
+        pull_mode,
+        &bind,
+        env::var(agent_core::layer_dir_source::SOURCE_DIR_ENV)
+            .ok()
+            .as_deref(),
+        disk_limit_bytes,
     )
     .map_err(|reason| anyhow::anyhow!("image layers: {reason}"))?;
     let Some(settings) = settings else {
@@ -605,6 +885,11 @@ async fn handle_start(dev: bool) -> Result<()> {
     // disconnect gate is dropped in `pull` mode inside agent-api (ADR-044
     // §5 amending ADR-028 §2: the chain is the anchor for new work).
     let chain_verifier = agent_chain::build_verifier(&config.chain).await?;
+    // Minimum terms are read from the chain: without one, every deploy would
+    // be refused, so say so at start instead.
+    if config.chain.payment.is_some() && chain_verifier.is_none() {
+        anyhow::bail!("chain.payment needs a chain source: set chain_mode to verify or pull");
+    }
     // ADR-077: the loopback OCI mirror starts only when the owner turns it on.
     let image_layers_dir = config
         .executor
@@ -619,20 +904,18 @@ async fn handle_start(dev: bool) -> Result<()> {
     )?);
     let inventory_manager = Arc::new(InventoryManager::new());
     let local_state = Arc::new(LocalState::open(&config.executor.state_path)?);
-    // The Agent's chain account IS its identity key (ADR-044 §1.2): every
-    // provider-signed write (confirmations, and Phase B's abandonments) is
-    // signed by the same Ed25519 key the bridge registered the provider
-    // under. Derived once, whenever a verifier exists.
+    // Every provider-signed write is for this account, the one the provider
+    // was registered under; the identity key signs for it (ADR-044 §1.2,
+    // and through `act_as` once rotated). Derived once, whenever a verifier
+    // exists.
+    if identity_manager.next_key_path().exists() {
+        warn!(
+            "a key rotation is unfinished: stop the Agent and run `openinfra-agent rotate-key`. \
+             If the chain has already taken the new key, nothing this Agent signs is accepted"
+        );
+    }
     let chain_account: Option<[u8; 32]> = if chain_verifier.is_some() {
-        let public_key_hex = identity_manager.get_public_key().await?;
-        let public_key_bytes = hex::decode(&public_key_hex)?;
-        let account: [u8; 32] = public_key_bytes.as_slice().try_into().map_err(|_| {
-            anyhow::anyhow!(
-                "identity public key is {} bytes, expected 32",
-                public_key_bytes.len()
-            )
-        })?;
-        Some(account)
+        Some(identity_manager.account().await?)
     } else {
         None
     };
@@ -673,7 +956,13 @@ async fn handle_start(dev: bool) -> Result<()> {
     // ADR-044 Amendment 1 has the Agent place its OWN bond -- #306, merged,
     // implements it; this monitor watches the float, never the bond).
     if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
-        float::spawn_monitor(Arc::clone(verifier), account, config.chain.float_threshold);
+        // Fees are paid by the key that signs: the present key's account
+        // once rotated.
+        let payer = match identity_manager.acts_for().await? {
+            Some(_) => own_public_key(identity_manager.as_ref()).await?,
+            None => account,
+        };
+        float::spawn_monitor(Arc::clone(verifier), payer, config.chain.float_threshold);
     }
     // design §4.1/§4.4: the confirmation queue (single-flight per lease,
     // sequential nonces, bounded finality wait, restart rescan). Submissions
@@ -730,6 +1019,7 @@ async fn handle_start(dev: bool) -> Result<()> {
     // chain picks the provider, and a `verify`-mode Agent can be chosen for
     // a v2 workload just like a `pull` one. The PRIVATE half stays here and
     // only feeds the pull path's delivery component below.
+    let mut previous_encryption_keys = Vec::new();
     let encryption_keypair: Option<(
         agent_chain::hybridkem::PrivateKey,
         agent_chain::hybridkem::PublicKey,
@@ -744,6 +1034,9 @@ async fn handle_start(dev: bool) -> Result<()> {
                     config.chain.encryption_key_path.display()
                 )
             })?;
+            previous_encryption_keys =
+                agent_chain::encryption::load_previous_keys(&config.chain.encryption_key_path)
+                    .map_err(|error| anyhow::anyhow!("previous encryption keys file: {error}"))?;
             agent_chain::encryption::spawn_publish_loop(
                 Arc::clone(verifier),
                 identity_manager.clone(),
@@ -833,6 +1126,21 @@ async fn handle_start(dev: bool) -> Result<()> {
     // (even in --dev, where it's never read) so report_heartbeat_with_state
     // has one signature regardless of mode.
     let validator_allowlist = ValidatorAllowlist::new();
+    // ADR-013 amendment §1: with a chain client the finalized validator set is
+    // the only authority; the Control Plane's push is ignored from here on.
+    if let Some(verifier) = chain_verifier.clone() {
+        validator_allowlist.enable_chain_authority();
+        let list_path = config.security.key_path.with_file_name("validator-set.txt");
+        let spec_file_sha256 = std::fs::read(&config.chain.chain_spec_path)
+            .ok()
+            .map(|bytes| <[u8; 32]>::from(<sha2::Sha256 as sha2::Digest>::digest(&bytes)));
+        chain_allowlist::spawn(
+            verifier,
+            validator_allowlist.clone(),
+            list_path,
+            spec_file_sha256,
+        );
+    }
     // ADR-028 §1/§2: one DisconnectState per process, shared between the
     // heartbeat loop below (the only writer: record_success/
     // record_failure) and AgentGrpcServer's deploy() handler (the reader
@@ -1027,6 +1335,70 @@ async fn handle_start(dev: bool) -> Result<()> {
         vm_executor.map(|vm| vm as Arc<dyn Executor>),
         Arc::clone(&local_state),
     ));
+    // ADR-029 Amendment 1: the Agent collects its own held escrow charges once
+    // their hold ends (release_payout), within the configured daily fee budget,
+    // and closes the escrow of a finished workload that nobody else closed.
+    if matches!(
+        config.chain.chain_mode,
+        agent_core::ChainMode::Verify | agent_core::ChainMode::Pull
+    ) {
+        if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
+            agent_chain::payout::spawn_payout_loop(
+                Arc::clone(verifier),
+                identity_manager.clone(),
+                account,
+                Arc::clone(&local_state),
+                config.chain.payout_release_daily_limit,
+                config.chain.close_escrow_wait_secs,
+                Arc::new(RetireWithExecutor(Arc::clone(&executor))),
+            );
+        }
+    }
+    // ADR-029 Amendment 2: a partial statement of each running lease on a
+    // period, so that usage already measured is paid even if this machine dies.
+    if matches!(
+        config.chain.chain_mode,
+        agent_core::ChainMode::Verify | agent_core::ChainMode::Pull
+    ) {
+        if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
+            tokio::spawn(
+                agent_chain::partial::PartialSettler::new(
+                    Arc::clone(verifier),
+                    identity_manager.clone(),
+                    Arc::clone(&local_state),
+                    Arc::new(SampleWithExecutor(Arc::clone(&executor))),
+                    account,
+                    agent_chain::partial::PartialPolicy {
+                        period_secs: config.chain.partial_statement_secs,
+                        min_charge: config.chain.partial_statement_min_charge,
+                    },
+                )
+                .run(),
+            );
+        }
+        if config.chain.payment.is_none() {
+            warn!(
+                "chain.payment is not set: leases are started without checking that they \
+                 are paid for"
+            );
+        }
+    }
+    // ADR-029 Amendment 2 §3: warn, then stop, a workload whose escrow can pay
+    // nothing more.
+    if config.chain.exhausted_stop_secs > 0 {
+        if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
+            tokio::spawn(
+                agent_api::escrowwatch::EscrowWatch::new(
+                    Arc::clone(verifier),
+                    Arc::clone(&local_state),
+                    Arc::clone(&executor),
+                    account,
+                    Duration::from_secs(config.chain.exhausted_stop_secs),
+                )
+                .run(),
+            );
+        }
+    }
     // Issue #228 Phase B + ADR-045 §4 (issue #229 slice 2): the pull mode's
     // autonomous machinery, wired now that the executor exists -- the
     // fail-closed abandon submitter, the spec-delivery component (mailbox
@@ -1036,6 +1408,37 @@ async fn handle_start(dev: bool) -> Result<()> {
     // keeps the push path as the only deploy trigger; the encryption-key
     // publication above still runs in verify mode -- eligibility is the
     // chain's decision, not the mode's).
+    // ADR-039 Amendment 1 (issue #339): attest deploy and stop outcomes on this
+    // Agent's own chain, once it has joined. Before join there is no provider id
+    // to sign for. Each attestation names a lease that is on chain, so without a
+    // chain verifier there is nothing to anchor to and nothing is attested.
+    // Off by default: the Agent sends nothing new until the flag is set.
+    let provider_events = match (
+        provider_events_enabled(),
+        config.agent.id.clone(),
+        chain_verifier.clone(),
+    ) {
+        (true, Some(provider_id), Some(verifier)) => Some(Arc::new(
+            agent_api::providerevents::ProviderEventEmitter::new(
+                identity_manager.clone(),
+                provider_id,
+                Arc::new(event_emit::ControlPlaneSubmitter {
+                    config: config.clone(),
+                    dev,
+                    state: Arc::clone(&local_state),
+                }),
+                local_state.clone(),
+                Arc::new(agent_api::providerevents::ChainLeaseAnchors::new(verifier)),
+                Arc::new(event_emit::ControlPlaneHeadSource {
+                    config: config.clone(),
+                    dev,
+                    state: Arc::clone(&local_state),
+                }),
+            ),
+        )),
+        _ => None,
+    };
+
     if config.chain.chain_mode == agent_core::ChainMode::Pull {
         if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
             let abandon_submitter = Arc::new(agent_chain::abandon::AbandonSubmitter::new(
@@ -1063,6 +1466,9 @@ async fn handle_start(dev: bool) -> Result<()> {
             let sync_key = encryption_keypair
                 .as_ref()
                 .map(|(private, _)| private.clone());
+            // The handler also restarts kept containers, behind the same
+            // payment check as a first start.
+            let mut restarts = None;
             let delivery = match encryption_keypair {
                 Some((private, _public)) => {
                     // ADR-061 Stage 1 / ADR-045 Amendment 5: one invocation service for the whole
@@ -1073,6 +1479,11 @@ async fn handle_start(dev: bool) -> Result<()> {
                         Arc::clone(verifier),
                         Arc::clone(&local_state),
                     );
+                    // ADR-039 Amendment 1: RUNNING for each pull deploy, when the
+                    // attestation switch is on (no emitter, no record).
+                    if let Some(emitter) = provider_events.clone() {
+                        handler = handler.with_attestor(emitter);
+                    }
                     if config.functions.enabled {
                         let docker = agent_executor::function_target::connect().map_err(|e| {
                             anyhow::anyhow!("connect to Docker for the functions: {e}")
@@ -1096,7 +1507,14 @@ async fn handle_start(dev: bool) -> Result<()> {
                             );
                         }
                     }
+                    if config.chain.exhausted_stop_secs > 0 {
+                        handler = handler.with_exhaustion_check(account);
+                    }
+                    if let Some(settings) = config.chain.payment.clone() {
+                        handler = handler.with_payment_terms(settings, account);
+                    }
                     let handler = Arc::new(handler);
+                    restarts = Some(Arc::clone(&handler));
                     Some(Arc::new(
                         agent_chain::delivery::SpecDelivery::with_options(
                             Arc::clone(verifier),
@@ -1110,9 +1528,8 @@ async fn handle_start(dev: bool) -> Result<()> {
                                 resolver: None,
                             },
                         )
-                        .map_err(|error| {
-                            anyhow::anyhow!("operator-configured mailboxes: {error}")
-                        })?,
+                        .map_err(|error| anyhow::anyhow!("operator-configured mailboxes: {error}"))?
+                        .with_previous_keys(previous_encryption_keys.clone()),
                     ))
                 }
                 None => None,
@@ -1125,7 +1542,8 @@ async fn handle_start(dev: bool) -> Result<()> {
                         spawn_secret_sync(
                             Arc::clone(verifier),
                             sync_delivery,
-                            key,
+                            agent_chain::secret_opener::ProviderEnvelopeOpener::new(key)
+                                .with_previous(previous_encryption_keys.clone()),
                             Arc::clone(&local_state),
                             &config,
                         )?;
@@ -1135,6 +1553,8 @@ async fn handle_start(dev: bool) -> Result<()> {
                          delivery component: the secret-sync pass is not running"
                     ),
                 }
+            } else {
+                info!("secret-sync: off (secret_sync.enabled is not set): no pass runs");
             }
             // ADR-043 K5: the terminal-lease sweep stops containers through the
             // same executor the gRPC Stop uses.
@@ -1144,7 +1564,11 @@ async fn handle_start(dev: bool) -> Result<()> {
                 Arc::clone(&local_state),
                 abandon_submitter,
                 delivery,
-                Some(Arc::new(ExecutorTerminalStop(Arc::clone(&executor)))),
+                Some(Arc::new(ExecutorLeaseActions {
+                    executor: Arc::clone(&executor),
+                    restarts,
+                    attestor: provider_events.clone(),
+                })),
             );
             info!(
                 mailboxes = config.chain.mailboxes.len(),
@@ -1195,6 +1619,11 @@ async fn handle_start(dev: bool) -> Result<()> {
     let tenant_seed = identity_manager.ed25519_seed();
     // The function sweep reads finalized lease state through the same verifier.
     let function_sweep_chain = chain_verifier.clone();
+    // The endpoint-record publisher's inputs, taken before the server state moves them.
+    let publisher_chain = chain_verifier.clone();
+    let publisher_endpoint = config.agent.advertised_endpoint.clone();
+    let publisher_key_path = config.security.key_path.clone();
+    let publisher_state_path = config.executor.state_path.clone();
     let server = AgentGrpcServer {
         config,
         event_bus,
@@ -1209,6 +1638,7 @@ async fn handle_start(dev: bool) -> Result<()> {
         chain: chain_verifier,
         confirmations: confirmation_submitter,
         local_state: Arc::clone(&local_state),
+        provider_events,
     };
 
     // tonic's default per-message limit (4 MiB, both directions) predates
@@ -1224,6 +1654,15 @@ async fn handle_start(dev: bool) -> Result<()> {
             anyhow::bail!("plaintext development Agent requires a loopback listen address")
         }
         info!(%addr, "gRPC server listening in loopback plaintext development mode");
+        // PB9: the endpoint publisher runs only with TLS, so a configured mailbox is
+        // not used in dev mode. Say so, rather than ignoring it silently.
+        match endpoint_publish::Settings::from_env() {
+            Ok(Some(_)) => warn!(
+                "AGENT_ENDPOINT_MAILBOXES is set, but this is the --dev plaintext listener: the endpoint publisher is off"
+            ),
+            Ok(None) => {}
+            Err(error) => warn!(%error, "AGENT_ENDPOINT_MAILBOXES is malformed; the endpoint publisher is off in dev mode"),
+        }
         tonic::transport::Server::builder()
             .add_service(service)
             .serve(addr)
@@ -1248,6 +1687,48 @@ async fn handle_start(dev: bool) -> Result<()> {
             validator_allowlist.clone(),
         )
         .await?;
+        // ADR-013 amendment §2: the endpoint-record publisher. It pins the
+        // certificate this listener was started with (PB2) and runs with or without
+        // a Control Plane (PB1); its genesis comes from the chain, retried until it
+        // answers. Off unless mailboxes are configured.
+        if let Some(settings) = endpoint_publish::Settings::from_env()? {
+            let pin = endpoint_publish::tls_key_pin(
+                std::str::from_utf8(&certificate)
+                    .map_err(|_| anyhow::anyhow!("the serving certificate is not PEM"))?,
+            )?;
+            match (publisher_chain, publisher_endpoint.is_empty()) {
+                (Some(verifier), false) => {
+                    // RR1: the record carries host:port. A configured https://host:port is
+                    // converted; anything else is refused here, at start, not signed.
+                    let record_endpoint = agent_core::endpoint_publisher::record_endpoint(&publisher_endpoint)
+                        .map_err(|error| anyhow::anyhow!("endpoint publisher: {error}; the Agent does not start"))?;
+                    let seed = Ed25519IdentityManager::new(publisher_key_path)?.ed25519_seed();
+                    let state_path = PathBuf::from(format!(
+                        "{}-endpoint-signed-at",
+                        publisher_state_path.display()
+                    ));
+                    endpoint_publish::spawn(
+                        settings,
+                        seed,
+                        pin,
+                        record_endpoint,
+                        state_path,
+                        move || {
+                            let verifier = Arc::clone(&verifier);
+                            async move {
+                                verifier
+                                    .signing_genesis_hash()
+                                    .await
+                                    .map_err(|error| anyhow::anyhow!("{error}"))
+                            }
+                        },
+                    );
+                }
+                _ => tracing::error!(
+                    "AGENT_ENDPOINT_MAILBOXES is set, but the endpoint publisher needs a chain (chain_mode) and an advertised_endpoint: it is NOT publishing"
+                ),
+            }
+        }
         // A removed or added key applies without a restart.
         authz::spawn_reload(portals.clone(), || {
             Ok(load_trusted_config()?.control_plane.load_portal_keys()?)
@@ -1402,6 +1883,15 @@ async fn handle_start(dev: bool) -> Result<()> {
 async fn handle_join(dev: bool) -> Result<()> {
     let mut config = load_config()?;
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
+    // The bond step records the marker through one handle when it can get one
+    // (issue #283 class: never two handles in one process). A running Agent
+    // holding the directory does not stop the join from placing the bond.
+    let bond_access = open_bond_state_access(&config.executor.state_path);
+    anyhow::ensure!(
+        identity.acts_for().await?.is_none(),
+        "this Agent's key was rotated: joining a Control Plane with a rotated key is not supported \
+         yet (ADR-049 Amendment 6)"
+    );
     let public_key = hex::decode(identity.get_public_key().await?)?;
     // ADR-050 stage 1: the composite Ed25519 + ML-DSA-65 identity built on
     // the same Ed25519 key (provider id unchanged). A Control Plane that
@@ -1657,7 +2147,13 @@ async fn handle_join(dev: bool) -> Result<()> {
                                         *stake
                                     }
                                 };
-                                record_bond_marker_best_effort(&config, &**verifier, stake).await;
+                                record_bond_marker_or_say(
+                                    &bond_access,
+                                    config.chain.chain_mode,
+                                    &**verifier,
+                                    stake,
+                                )
+                                .await;
                                 info!(
                                     ?outcome,
                                     "join bond step: the Agent placed its own bond (ADR-044 \
@@ -1774,7 +2270,12 @@ async fn handle_join(dev: bool) -> Result<()> {
             .map(|timestamp| timestamp.seconds)
             .ok_or_else(|| anyhow::anyhow!("Control Plane issued a certificate with no expiry"))?;
         let serial = pki::leaf_certificate_serial(&joined.certificate_pem)?;
-        let state = LocalState::open(&config.executor.state_path)?;
+        // The leaf certificate is the join's own write: it reuses the bond step's
+        // handle when there is one, and otherwise opens the state as before.
+        let state = match bond_access {
+            BondStateAccess::Writer(state) => state,
+            _ => LocalState::open_bounded(&config.executor.state_path)?,
+        };
         state.store_leaf_certificate(&LeafCertificate {
             private_key_pem: keypair.private_key_pem.clone(),
             certificate_pem: joined.certificate_pem.clone(),
@@ -2377,6 +2878,33 @@ fn load_config() -> Result<AgentConfig> {
 }
 
 /// `load_config`, refusing a file that another account can write.
+/// `attestation stops` and `attestation clear-stop`. Both read the local state
+/// only; clearing never signs anything.
+fn handle_attestation(command: AttestationCommand) -> Result<()> {
+    let config = load_trusted_config()?;
+    let state = LocalState::open(&config.executor.state_path)?;
+    match command {
+        AttestationCommand::Stops => {
+            let stops = state.list_event_refused()?;
+            if stops.is_empty() {
+                println!("No attestation stops.");
+            }
+            for (subject, reason) in stops {
+                println!("{subject}: {reason}");
+            }
+        }
+        AttestationCommand::ClearStop { workload_id } => {
+            let provider_id = config.agent.id.clone().ok_or_else(|| {
+                anyhow::anyhow!("provider is not joined; no provider id to clear a stop for")
+            })?;
+            let subject = format!("{provider_id}:{workload_id}");
+            state.clear_event_refused("PROVIDER_ATTESTED", subject.as_bytes())?;
+            println!("Cleared the stop of {workload_id}. Its stored entry is sent again first.");
+        }
+    }
+    Ok(())
+}
+
 fn load_trusted_config() -> Result<AgentConfig> {
     parse_config(&agent_core::trusted_file::read_trusted(
         std::path::Path::new("config.yaml"),
@@ -2427,6 +2955,14 @@ fn apply_executor_env_overrides(config: &mut AgentConfig) -> Result<()> {
     if let Some(value) = parse_env("OPENINFRA_AGENT_ALLOW_UNENFORCED_DISK_QUOTA_DEV")? {
         config.executor.allow_unenforced_disk_quota_dev = value;
     }
+    if let Some(value) = parse_env("OPENINFRA_AGENT_TENANT_NETWORKS")? {
+        config.executor.tenant_networks = value;
+    }
+    if let Some(list) = parse_env::<String>("OPENINFRA_AGENT_TENANT_NETWORK_DENIED_ACCOUNTS")?
+        .and_then(|raw| parse_denied_accounts(&raw))
+    {
+        config.executor.tenant_network_denied_accounts = Some(list);
+    }
     // ADR-051 §3/§5: where workload secrets are materialized (must be tmpfs).
     if let Some(value) = parse_env::<std::path::PathBuf>("OPENINFRA_AGENT_SECRETS_DIR")? {
         config.executor.secrets_dir = value;
@@ -2464,6 +3000,21 @@ where
         Err(env::VarError::NotPresent) => Ok(None),
         Err(error) => Err(anyhow::anyhow!("{name} is set but unreadable: {error}")),
     }
+}
+
+/// Comma-separated accounts, or `none` for an explicitly empty list. A blank
+/// value counts as not set, because Compose passes one for an unset variable.
+fn parse_denied_accounts(raw: &str) -> Option<Vec<String>> {
+    if raw.trim() == "none" {
+        return Some(Vec::new());
+    }
+    let accounts: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|account| !account.is_empty())
+        .map(String::from)
+        .collect();
+    (!accounts.is_empty()).then_some(accounts)
 }
 
 fn persist_config(config: &AgentConfig) -> Result<()> {
@@ -2658,34 +3209,80 @@ fn control_plane_client_identity(state: &LocalState) -> Result<Option<(String, S
         .map(|leaf| (leaf.certificate_pem, leaf.private_key_pem)))
 }
 
-/// ADR-043 K5: the pull watcher's terminal-lease sweep stops a container
-/// through the executor (the same stop the gRPC Stop path runs).
-struct ExecutorTerminalStop(Arc<dyn agent_api::Executor>);
+/// The pull watcher's actions on a deployed workload go through the executor:
+/// the stop the gRPC Stop path runs (ADR-043 K5). A kept container is
+/// restarted through the delivery handler (ADR-079 §4).
+struct ExecutorLeaseActions {
+    executor: Arc<dyn agent_api::Executor>,
+    /// `None` without a delivery component: nothing is restarted.
+    restarts: Option<Arc<agent_api::specdelivery::SpecDeliveryHandler>>,
+    /// `None` unless provider-signed attestation is on: nothing is recorded.
+    attestor: Option<Arc<agent_api::providerevents::ProviderEventEmitter>>,
+}
 
 #[async_trait::async_trait]
-impl agent_chain::pull::TerminalStop for ExecutorTerminalStop {
+impl agent_chain::pull::LeaseActions for ExecutorLeaseActions {
     async fn stop_workload(&self, workload_id: &str) -> Result<(), String> {
-        self.0
+        self.executor
             .stop(workload_id)
             .await
             .map_err(|error| error.to_string())
+    }
+
+    /// Layout 2, LEASE_COMPLETED: the lease is Completed at the finalized head
+    /// and its terminal block is at or before it. Who asked is read from the
+    /// tenant's call, not claimed here.
+    fn record_lease_completed(&self, workload_id: &str, lease_id: u64) {
+        if let Some(emitter) = self.attestor.as_ref() {
+            let payload = agent_api::attestation_payload::stopped(
+                agent_api::attestation_payload::StopReason::LeaseCompleted,
+            );
+            emitter.record(workload_id, lease_id, "STOPPED", payload);
+        }
+    }
+
+    async fn restart_kept(&self, workload_id: &str, consumer: [u8; 32]) -> Result<bool, String> {
+        match self.restarts.as_ref() {
+            Some(handler) => handler.restart_kept(workload_id, consumer).await,
+            None => Ok(false),
+        }
     }
 }
 
 /// ADR-051 §4: start the secret-sync pass. Runs one lease at a time on the
 /// configured interval, with per-lease backoff after a failure. The task ends
 /// with the Agent process, like the other pull-mode loops.
+/// Set once the sync pass has started in this process.
+static SECRET_SYNC_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// True for the first caller in this process only.
+fn claim_secret_sync_start() -> bool {
+    SECRET_SYNC_STARTED
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_ok()
+}
+
 fn spawn_secret_sync(
     verifier: Arc<dyn agent_chain::verifier::ChainVerifier>,
     delivery: Arc<agent_chain::delivery::SpecDelivery>,
-    key: agent_chain::hybridkem::PrivateKey,
+    opener: agent_chain::secret_opener::ProviderEnvelopeOpener,
     local_state: Arc<agent_core::local_state::LocalState>,
     config: &agent_core::AgentConfig,
 ) -> Result<()> {
+    // The version store is opened once per process: a second start would open the
+    // same sled database again, which fails and stops the Agent at startup.
+    if !claim_secret_sync_start() {
+        anyhow::bail!("secret-sync: the pass was already started in this process");
+    }
     use agent_chain::secret_round::{
-        backoff_ms, mailbox_sources, sync_pass, LeaseFailures, LeasePass, LeaseSources, SyncPolicy,
+        backoff_ms, mailbox_sources, sync_pass, LeaseFailures, SyncPolicy,
     };
-    use agent_core::secret_rotation::SyncOutcome;
     use std::collections::HashMap;
 
     let versions_path = PathBuf::from(format!(
@@ -2694,12 +3291,17 @@ fn spawn_secret_sync(
     ));
     let versions = agent_core::secret_rotation::SledVersions::open(&versions_path)
         .map_err(|_| anyhow::anyhow!("secret-sync: the version store could not be opened"))?;
-    let opener = agent_chain::secret_opener::ProviderEnvelopeOpener::new(key);
     let secrets_dir = config.executor.secrets_dir.clone();
     let mailboxes = config.chain.mailboxes.clone();
     let allow_dev = config.chain.allow_non_public_locators_dev;
     let interval = std::time::Duration::from_secs(config.secret_sync.effective_interval_secs());
     let policy = SyncPolicy::default();
+    info!(
+        interval_secs = interval.as_secs(),
+        operator_mailboxes = mailboxes.len(),
+        dev_locator_opt_in = allow_dev,
+        "secret-sync: pass started"
+    );
 
     tokio::spawn(async move {
         let mut failures = LeaseFailures::default();
@@ -2707,13 +3309,16 @@ fn spawn_secret_sync(
         let mut ticker = tokio::time::interval(interval);
         loop {
             ticker.tick().await;
-            let configured_genesis = match verifier.genesis_hash() {
-                Some(genesis) => genesis,
-                None => {
-                    warn!("secret-sync: the chain reports no genesis: pass skipped");
-                    continue;
-                }
-            };
+            // The pass waits until the chain has bound its genesis (the light source binds
+            // it after its sync). The update's signature covers the genesis, so no value
+            // is compared here.
+            if agent_chain::verifier::bound_genesis_for_sync(&*verifier)
+                .await
+                .is_none()
+            {
+                warn!("secret-sync: the chain reports no genesis: pass skipped");
+                continue;
+            }
             let bindings = match local_state.rotation_bindings() {
                 Ok(bindings) => bindings,
                 Err(_) => {
@@ -2721,31 +3326,59 @@ fn spawn_secret_sync(
                     continue;
                 }
             };
+            if bindings.is_empty() {
+                info!("secret-sync: pass: no lease on this Agent has a rotation binding");
+            }
             let now = std::time::Instant::now();
             // A lease still in backoff is left out of this pass.
             let due: Vec<_> = bindings
                 .into_iter()
                 .filter(|(lease, _)| !next_attempt.get(lease).is_some_and(|at| *at > now))
                 .collect();
-            let mut sources: LeaseSources = HashMap::new();
-            for (lease, _) in &due {
-                let onchain = delivery.onchain_locators(*lease).await.unwrap_or_default();
-                let list = mailbox_sources(
-                    &agent_chain::delivery::SystemHostResolver,
-                    allow_dev,
-                    &onchain,
-                    &mailboxes,
-                    std::time::Duration::from_secs(10),
-                    256 * 1024,
-                )
-                .await;
-                sources.insert(*lease, list);
-            }
+            // Each lease's locators are resolved on their own task, at most SYNC_THREADS at
+            // once and each under a deadline, so one slow lookup does not hold up the others.
+            let gather_delivery = Arc::clone(&delivery);
+            let gather_mailboxes = mailboxes.clone();
+            let sources = agent_chain::secret_round::gather_sources(
+                due.iter().map(|(lease, _)| *lease).collect(),
+                move |lease| {
+                    let delivery = Arc::clone(&gather_delivery);
+                    let mailboxes = gather_mailboxes.clone();
+                    async move {
+                        let onchain = match delivery.onchain_locators(lease).await {
+                            Ok(onchain) => onchain,
+                            Err(_) => {
+                                warn!(
+                                    lease_id = lease,
+                                    "secret-sync: the on-chain locators could not be read; the operator mailboxes are asked"
+                                );
+                                Vec::new()
+                            }
+                        };
+                        let list = mailbox_sources(
+                            &agent_chain::delivery::SystemHostResolver,
+                            allow_dev,
+                            &onchain,
+                            &mailboxes,
+                            std::time::Duration::from_secs(10),
+                            256 * 1024,
+                        )
+                        .await;
+                        if list.is_empty() {
+                            warn!(
+                                lease_id = lease,
+                                "secret-sync: no mailbox to ask for this lease (no usable on-chain locator, no operator mailbox)"
+                            );
+                        }
+                        list
+                    }
+                },
+            )
+            .await;
             let mount_base = secrets_dir.clone();
             let state_for_mount = Arc::clone(&local_state);
             let results = sync_pass(
                 verifier.as_ref(),
-                configured_genesis,
                 &due,
                 sources,
                 &versions,
@@ -2768,16 +3401,43 @@ fn spawn_secret_sync(
                 },
             )
             .await;
+            for (lease, pass) in &results {
+                match pass {
+                    agent_chain::secret_round::LeasePass::Skipped(error) => {
+                        warn!(lease_id = *lease, "secret-sync: lease skipped: {error}");
+                    }
+                    agent_chain::secret_round::LeasePass::Synced(entries) => {
+                        for entry in entries {
+                            info!(
+                                lease_id = *lease,
+                                secret = entry.secret_name.as_str(),
+                                outcome = ?entry.outcome,
+                                "secret-sync: secret checked"
+                            );
+                        }
+                    }
+                }
+            }
             for (lease, pass) in results {
-                let failed = match pass {
-                    LeasePass::Skipped(_) => true,
-                    LeasePass::Synced(entries) => entries.iter().any(|entry| {
-                        matches!(
-                            entry.outcome,
-                            SyncOutcome::SourceUnavailable | SyncOutcome::Refused(_)
-                        )
-                    }),
-                };
+                if let agent_chain::secret_round::LeasePass::Skipped(
+                    agent_chain::secret_round::RoundError::LeaseEnded { .. },
+                ) = &pass
+                {
+                    // SU6: an ended lease keeps no binding or version entries. A failed
+                    // removal is retried on the next pass, which finds the lease ended again.
+                    let removed = local_state
+                        .remove_rotation_binding(&lease.to_string())
+                        .is_ok()
+                        && versions.remove_lease(lease).is_ok();
+                    if !removed {
+                        warn!(
+                            "secret-sync: an ended lease's entries could not be removed; retrying"
+                        );
+                    }
+                    next_attempt.remove(&lease);
+                    continue;
+                }
+                let failed = agent_chain::secret_round::pass_failed(&pass);
                 if failed {
                     let count = failures.record_failure(lease);
                     let delay = backoff_ms(&policy, count, u64::from(count).wrapping_mul(7919));
@@ -2816,14 +3476,60 @@ async fn main() -> Result<()> {
         Commands::Register => handle_register().await?,
         Commands::Activate => handle_activate().await?,
         Commands::Account => handle_account().await?,
+        Commands::RotateKey => handle_rotate_key().await?,
         Commands::NetworkPolicy(command) => network_policy::run(command).await?,
+        Commands::Attestation(command) => handle_attestation(command)?,
         Commands::Status => error!("status is not implemented"),
     }
     Ok(())
 }
 
+/// OPENINFRA_AGENT_ATTESTATION_ENABLED=true turns on the provider-signed
+/// deploy and stop entries (ADR-039 Amendment 1, ADR-076). Anything else
+/// leaves them off. This stays off until the Control Plane serves
+/// GetProviderSubjectHead (PR #677): the Agent reads that head at start and
+/// before its first signature for a workload, so it must be in place first.
+fn provider_events_enabled() -> bool {
+    provider_events_flag(
+        std::env::var("OPENINFRA_AGENT_ATTESTATION_ENABLED")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// Only the exact value "true" turns the flag on.
+fn provider_events_flag(value: Option<&str>) -> bool {
+    value == Some("true")
+}
+
+#[cfg(test)]
+mod provider_events_flag_tests {
+    use super::provider_events_flag;
+
+    #[test]
+    fn attestation_is_off_unless_the_flag_is_exactly_true() {
+        assert!(!provider_events_flag(None));
+        assert!(!provider_events_flag(Some("")));
+        assert!(!provider_events_flag(Some("1")));
+        assert!(!provider_events_flag(Some("TRUE")));
+        assert!(provider_events_flag(Some("true")));
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_blank_denied_list_is_not_set_and_none_is_empty() {
+        for blank in ["", "  ", ","] {
+            assert_eq!(super::parse_denied_accounts(blank), None, "{blank:?}");
+        }
+        assert_eq!(super::parse_denied_accounts("none"), Some(Vec::new()));
+        assert_eq!(
+            super::parse_denied_accounts(" aa, bb ,"),
+            Some(vec!["aa".to_string(), "bb".to_string()])
+        );
+    }
+
     use super::*;
     use std::sync::Mutex;
 
@@ -3484,15 +4190,25 @@ mod tests {
         let verifier = agent_chain::build_verifier_any_mode(&config.chain)
             .await
             .expect("the one-shot builds the configured source in off mode");
+        // One handle for the one-shot, as in production: the marker is read
+        // back through the same handle, never through a reopened directory.
+        let access = BondStateAccess::Writer(
+            LocalState::open_bounded(&config.executor.state_path)
+                .expect("open the one-shot's local state"),
+        );
         run_bond_once(
             &config,
             &identity,
             &account,
             agent_chain::bond::MIN_PROVIDER_STAKE,
             &*verifier,
+            &access,
         )
         .await
         .expect("the off-mode one-shot bonds");
+        let BondStateAccess::Writer(state) = &access else {
+            panic!("the one-shot holds its own state in this test");
+        };
 
         let submissions = node.submissions.lock().unwrap().clone();
         assert_eq!(submissions.len(), 1, "exactly one extrinsic submitted");
@@ -3520,22 +4236,7 @@ mod tests {
         assert!(node.bond.lock().unwrap().is_some());
         // Owner directive 2026-12-09: the one-shot recorded the durable
         // bond-satisfied marker (a later daemon start never auto-re-bonds a
-        // bond this one-shot placed). Reopen bounded on sled's async lock
-        // release (the #283 flake class -- agent-core's test twin).
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let state = loop {
-            match LocalState::open(&config.executor.state_path) {
-                Ok(state) => break state,
-                Err(error) if error.to_string().contains("could not acquire lock") => {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "sled db lock still held after 10s: {error}"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                Err(error) => panic!("open local state: {error}"),
-            }
-        };
+        // bond this one-shot placed).
         assert!(
             state
                 .bond_satisfied_observed(&[0xbbu8; 32])
@@ -3592,5 +4293,68 @@ mod tests {
             !is_activation_bond_precondition(&internal),
             "code must match too"
         );
+    }
+}
+
+#[cfg(test)]
+mod secret_sync_start_tests {
+    use super::claim_secret_sync_start;
+
+    #[test]
+    fn the_sync_pass_starts_at_most_once_per_process() {
+        // Only this test claims the start, so the first claim succeeds and the second is refused.
+        assert!(claim_secret_sync_start());
+        assert!(!claim_secret_sync_start());
+    }
+}
+
+#[cfg(test)]
+mod bond_state_access_tests {
+    use super::*;
+
+    #[test]
+    fn a_state_held_by_a_running_agent_is_named_and_does_not_refuse_the_bond() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state");
+        // The running Agent keeps its handle for its whole life.
+        let _agent = LocalState::open_bounded(&path).expect("the running Agent's handle");
+        let access = open_bond_state_access(&path);
+        assert!(
+            matches!(access, BondStateAccess::HeldByAgent),
+            "a lock held by the Agent must not be an error"
+        );
+        let verify = bond_marker_notice(agent_core::ChainMode::Verify, &access)
+            .expect("a notice when the marker is not written here");
+        assert!(verify.contains("the bond is placed"), "{verify}");
+        assert!(verify.contains("next auto-bond tick"), "{verify}");
+        assert!(verify.contains("Do not release"), "{verify}");
+        let pull = bond_marker_notice(agent_core::ChainMode::Pull, &access).expect("a notice");
+        assert!(pull.contains("next auto-bond tick"), "{pull}");
+        let off = bond_marker_notice(agent_core::ChainMode::Off, &access).expect("a notice");
+        assert!(off.contains("off mode"), "{off}");
+        assert!(off.contains("places the bond again"), "{off}");
+    }
+
+    #[test]
+    fn a_state_that_cannot_be_opened_is_named_and_does_not_refuse_the_bond() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("not-a-directory");
+        std::fs::write(&path, b"x").expect("write");
+        let access = open_bond_state_access(&path);
+        assert!(
+            matches!(access, BondStateAccess::Unavailable(_)),
+            "an unopenable state is named, not a refusal"
+        );
+        let notice = bond_marker_notice(agent_core::ChainMode::Pull, &access).expect("a notice");
+        assert!(notice.contains("could not record"), "{notice}");
+    }
+
+    #[test]
+    fn an_open_state_writes_the_marker_here_and_has_no_notice() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state");
+        let access = open_bond_state_access(&path);
+        assert!(matches!(access, BondStateAccess::Writer(_)));
+        assert!(bond_marker_notice(agent_core::ChainMode::Off, &access).is_none());
     }
 }

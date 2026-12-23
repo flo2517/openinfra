@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/openinfra/network/internal/eventlog"
 	"github.com/openinfra/network/internal/pki"
@@ -24,6 +25,54 @@ type ProviderEventSink interface {
 
 // SetProviderEventSink enables SubmitProviderEvent. See ProviderEventSink.
 func (s *Service) SetProviderEventSink(sink ProviderEventSink) { s.providerEvents = sink }
+
+// ProviderHeadSource is GetProviderSubjectHead's read dependency.
+// eventlog.PostgresRepository.LatestEntry implements it. Optional, like the
+// sink: when unset the RPC fails with Unavailable.
+type ProviderHeadSource interface {
+	LatestEntry(ctx context.Context, subjectType eventlog.SubjectType, subjectID []byte) (eventlog.Entry, bool, error)
+}
+
+// SetProviderHeadSource enables GetProviderSubjectHead. See ProviderHeadSource.
+func (s *Service) SetProviderHeadSource(source ProviderHeadSource) { s.providerHeads = source }
+
+// GetProviderSubjectHead returns the stored head of one of the caller's own
+// PROVIDER_ATTESTED subjects. The caller is the identity on its verified mTLS
+// certificate, and the request must name that same provider. The subject must
+// be "<caller>:<workload>", so no other provider's chain is ever read. The
+// call is read-only: it stores nothing and signs nothing.
+func (s *Service) GetProviderSubjectHead(ctx context.Context, request *controlplanev1.GetProviderSubjectHeadRequest) (*controlplanev1.GetProviderSubjectHeadResponse, error) {
+	if s.providerHeads == nil {
+		return nil, status.Error(codes.Unavailable, "provider head lookup is unavailable")
+	}
+	if s.ca == nil {
+		return nil, status.Error(codes.Unavailable, "certificate identity is unavailable")
+	}
+	peerProviderID, _, chainVerified, ok := pki.PeerIdentity(ctx, s.ca)
+	if !ok {
+		return nil, status.Error(codes.Unauthenticated, "no client certificate identity on this connection")
+	}
+	if !chainVerified {
+		return nil, status.Error(codes.Unauthenticated, "head lookup requires a connection authenticated with a previously issued leaf certificate")
+	}
+	if request.GetProviderId() != peerProviderID {
+		return nil, status.Error(codes.Unauthenticated, "provider_id does not match this connection's certificate identity")
+	}
+	if request.GetSubjectType() != string(eventlog.SubjectProviderAttested) {
+		return nil, status.Error(codes.InvalidArgument, "only PROVIDER_ATTESTED subjects have a head for an Agent to read")
+	}
+	if !strings.HasPrefix(string(request.GetSubjectId()), peerProviderID+":") {
+		return nil, status.Error(codes.PermissionDenied, "the subject is not one of this provider's attestation chains")
+	}
+	entry, found, err := s.providerHeads.LatestEntry(ctx, eventlog.SubjectProviderAttested, request.GetSubjectId())
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "read the subject head: %v", err)
+	}
+	if !found {
+		return &controlplanev1.GetProviderSubjectHeadResponse{Found: false}, nil
+	}
+	return &controlplanev1.GetProviderSubjectHeadResponse{Found: true, Envelope: entryToEnvelope(entry)}, nil
+}
 
 // SubmitProviderEvent accepts one event log entry that a Provider Agent
 // signed with its own identity key. The calling provider is the identity on
@@ -67,6 +116,11 @@ func (s *Service) SubmitProviderEvent(ctx context.Context, request *controlplane
 	var expectedSigner [32]byte
 	copy(expectedSigner[:], identity.PublicKey)
 	if err := s.providerEvents.SubmitProviderSigned(ctx, peerProviderID, entry, expectedSigner); err != nil {
+		// ER2: a sequence already held by a different entry has its own code,
+		// so an Agent can tell it apart from an ordinary refusal.
+		if errors.Is(err, eventlog.ErrSequenceTaken) {
+			return nil, status.Error(codes.AlreadyExists, err.Error())
+		}
 		var rejected *eventlog.ErrRejected
 		if errors.As(err, &rejected) {
 			return nil, status.Error(codes.FailedPrecondition, rejected.Error())

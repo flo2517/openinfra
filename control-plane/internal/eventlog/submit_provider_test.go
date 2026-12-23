@@ -3,6 +3,8 @@ package eventlog_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"testing"
 
@@ -196,5 +198,243 @@ func TestSubmitProviderSignedRefusesAnotherProvidersAttestationChain(t *testing.
 	}
 	if n := countRows(t, ctx, pool, `SELECT count(*) FROM event_log`); n != 0 {
 		t.Fatalf("event_log rows = %d after a refused attestation, want 0", n)
+	}
+}
+
+// A byte-identical resubmission at a taken sequence answers success, so an
+// Agent whose answer was lost can send the same entry again and be done.
+func TestSubmitProviderSignedAcceptsTheSameEntryAgain(t *testing.T) {
+	ctx, pool := newEventLogTestPool(t)
+	signer := newTestSigner(t)
+	workloadID := seedProviderWorkload(t, ctx, pool, "provider-a", signer)
+	repository := eventlog.NewPostgresRepository(pool)
+	repository.SetChainAnchorChecker(anchorStub{anchored: true})
+
+	entry := providerEntry(t, signer, workloadID, &eventlog.ChainAnchor{LeaseID: 7})
+	for attempt := 1; attempt <= 2; attempt++ {
+		if err := repository.SubmitProviderSigned(ctx, "provider-a", entry, signer.PublicKey()); err != nil {
+			t.Fatalf("attempt %d: SubmitProviderSigned() = %v, want nil", attempt, err)
+		}
+	}
+	if n := countRows(t, ctx, pool, `SELECT count(*) FROM event_log`); n != 1 {
+		t.Fatalf("event_log rows = %d, want 1", n)
+	}
+}
+
+// A different entry at a taken sequence is refused and recorded, and the stored
+// entry is unchanged. This is the equivocation case (EA1, EA2).
+func TestSubmitProviderSignedRefusesADifferentEntryAtATakenSequence(t *testing.T) {
+	ctx, pool := newEventLogTestPool(t)
+	signer := newTestSigner(t)
+	workloadID := seedProviderWorkload(t, ctx, pool, "provider-a", signer)
+	repository := eventlog.NewPostgresRepository(pool)
+	repository.SetChainAnchorChecker(anchorStub{anchored: true})
+
+	running := providerEntry(t, signer, workloadID, &eventlog.ChainAnchor{LeaseID: 7})
+	if err := repository.SubmitProviderSigned(ctx, "provider-a", running, signer.PublicKey()); err != nil {
+		t.Fatalf("first entry: %v", err)
+	}
+	stopped := eventlog.Sign(signer, eventlog.SubjectWorkloadLifecycle, []byte(workloadID), 1, eventlog.ZeroHash, "STOPPED", []byte(`{"state":"STOPPED"}`), &eventlog.ChainAnchor{LeaseID: 7})
+	err := repository.SubmitProviderSigned(ctx, "provider-a", stopped, signer.PublicKey())
+	var rejected *eventlog.ErrRejected
+	if !errors.As(err, &rejected) || !errors.Is(rejected.Reason, eventlog.ErrSequenceTaken) {
+		t.Fatalf("SubmitProviderSigned() = %v, want a rejection for a taken sequence", err)
+	}
+	if n := countRows(t, ctx, pool, `SELECT count(*) FROM event_log`); n != 1 {
+		t.Fatalf("event_log rows = %d, want the one stored entry", n)
+	}
+	if n := countRows(t, ctx, pool, `SELECT count(*) FROM event_log_rejections`); n < 1 {
+		t.Fatalf("event_log_rejections = %d, want the refusal recorded", n)
+	}
+}
+
+// ER1: an identical resend is answered as a success before the anchor is read.
+// The anchor's block may be pruned by then, so the check must not depend on it.
+func TestSubmitProviderSignedAnswersAnIdenticalResendWithoutReadingTheAnchor(t *testing.T) {
+	ctx, pool := newEventLogTestPool(t)
+	signer := newTestSigner(t)
+	workloadID := seedProviderWorkload(t, ctx, pool, "provider-a", signer)
+	repository := eventlog.NewPostgresRepository(pool)
+	repository.SetChainAnchorChecker(anchorStub{anchored: true})
+
+	entry := providerEntry(t, signer, workloadID, &eventlog.ChainAnchor{LeaseID: 7})
+	if err := repository.SubmitProviderSigned(ctx, "provider-a", entry, signer.PublicKey()); err != nil {
+		t.Fatalf("first submit: %v", err)
+	}
+	// The anchor can no longer be read (its block is pruned).
+	repository.SetChainAnchorChecker(anchorStub{err: errors.New("block pruned")})
+	if err := repository.SubmitProviderSigned(ctx, "provider-a", entry, signer.PublicKey()); err != nil {
+		t.Fatalf("identical resend with an unreadable anchor = %v, want nil", err)
+	}
+}
+
+// ER2: a sequence held by a different entry has its own code, so an Agent can
+// tell it apart from an ordinary refusal.
+func TestSubmitProviderEventTakenSequenceHasItsOwnCode(t *testing.T) {
+	if !errors.Is(&eventlog.ErrRejected{Reason: eventlog.ErrSequenceTaken}, eventlog.ErrSequenceTaken) {
+		t.Fatal("a taken-sequence rejection must unwrap to ErrSequenceTaken")
+	}
+}
+
+// HR1: the subject prefix is compared as the whole provider id. An id with a
+// colon in it cannot be read as another provider's prefix.
+func TestSubmitProviderSignedComparesTheWholeProviderID(t *testing.T) {
+	ctx, pool := newEventLogTestPool(t)
+	signer := newTestSigner(t)
+	workloadID := seedProviderWorkload(t, ctx, pool, "provider:a", signer)
+	repository := eventlog.NewPostgresRepository(pool)
+	repository.SetChainAnchorChecker(anchorStub{anchored: true})
+
+	entry := providerEntry(t, signer, workloadID, &eventlog.ChainAnchor{LeaseID: 7})
+	if err := repository.SubmitProviderSigned(ctx, "provider", entry, signer.PublicKey()); err == nil {
+		t.Fatal("provider \"provider\" wrote a chain named for \"provider:a\"; want refusal")
+	}
+	if err := repository.SubmitProviderSigned(ctx, "provider:a", entry, signer.PublicKey()); err != nil {
+		t.Fatalf("the owner with a colon in its id = %v, want nil", err)
+	}
+}
+
+type unreachableAnchors struct{}
+
+func (unreachableAnchors) LeaseExistsAtBlock(uint64, [32]byte) (bool, error) {
+	return false, errors.New("node unreachable")
+}
+
+// An anchor that cannot be read fails closed, after the sequence lookup.
+func TestSubmitProviderSignedFailsClosedWhenAnchorCheckErrors(t *testing.T) {
+	ctx, pool := newEventLogTestPool(t)
+	repository := eventlog.NewPostgresRepository(pool)
+	repository.SetChainAnchorChecker(unreachableAnchors{})
+	entry := eventlog.Entry{
+		SubjectType: eventlog.SubjectWorkloadLifecycle,
+		SubjectID:   []byte("11111111-1111-1111-1111-111111111111"),
+		Sequence:    2,
+		ChainAnchor: &eventlog.ChainAnchor{LeaseID: 7},
+	}
+	err := repository.SubmitProviderSigned(ctx, "provider-a", entry, [32]byte{})
+	if !errors.Is(err, eventlog.ErrAnchorCheckUnavailable) {
+		t.Fatalf("SubmitProviderSigned() = %v, want ErrAnchorCheckUnavailable", err)
+	}
+}
+
+// leaseProviderStub answers who holds a lease on chain with a fixed result.
+type leaseProviderStub struct {
+	account [32]byte
+	found   bool
+	err     error
+	calls   *int
+}
+
+func (l leaseProviderStub) LeaseProviderAtBlock(uint64, [32]byte) ([32]byte, bool, error) {
+	if l.calls != nil {
+		*l.calls++
+	}
+	return l.account, l.found, l.err
+}
+
+func accountID(key [32]byte) string {
+	digest := sha256.Sum256(key[:])
+	return hex.EncodeToString(digest[:])
+}
+
+// A tenant that schedules on chain directly leaves no workloads row here, so
+// the lease the entry anchors to decides which provider holds it (ADR-039
+// Amendment 4). RUNNING and STOPPED are both stored, in order.
+func TestSubmitProviderSignedAcceptsATenantScheduledLease(t *testing.T) {
+	ctx, pool := newEventLogTestPool(t)
+	signer := newTestSigner(t)
+	providerID := accountID(signer.PublicKey())
+	subject := providerID + ":" + uuid.NewString()
+	repository := eventlog.NewPostgresRepository(pool)
+	repository.SetChainAnchorChecker(anchorStub{anchored: true})
+	repository.SetLeaseProviderReader(leaseProviderStub{account: signer.PublicKey(), found: true})
+
+	running := attestedEntry(t, signer, subject, &eventlog.ChainAnchor{LeaseID: 7})
+	stopped := eventlog.Sign(signer, eventlog.SubjectProviderAttested, []byte(subject), 2, running.EventID, "STOPPED", []byte(`{"state":"STOPPED"}`), &eventlog.ChainAnchor{LeaseID: 7})
+	for _, entry := range []eventlog.Entry{running, stopped} {
+		if err := repository.SubmitProviderSigned(ctx, providerID, entry, signer.PublicKey()); err != nil {
+			t.Fatalf("SubmitProviderSigned(%s) = %v, want nil", entry.EventType, err)
+		}
+	}
+	entries, err := repository.ExportSubject(ctx, eventlog.SubjectProviderAttested, []byte(subject), 0, 0)
+	if err != nil || len(entries) != 2 || entries[0].EventType != "RUNNING" || entries[1].EventType != "STOPPED" {
+		t.Fatalf("ExportSubject() = %d entries, %v; want RUNNING then STOPPED", len(entries), err)
+	}
+}
+
+func TestSubmitProviderSignedRefusesAnUnrecordedWorkloadWithoutTheLease(t *testing.T) {
+	ctx, pool := newEventLogTestPool(t)
+	signer := newTestSigner(t)
+	other := newTestSigner(t)
+	providerID := accountID(signer.PublicKey())
+	holds := leaseProviderStub{account: signer.PublicKey(), found: true}
+	anchor := &eventlog.ChainAnchor{LeaseID: 7}
+	attested := func(workload string, anchor *eventlog.ChainAnchor) eventlog.Entry {
+		return attestedEntry(t, signer, providerID+":"+workload, anchor)
+	}
+	id := uuid.NewString()
+	for name, test := range map[string]struct {
+		reader eventlog.LeaseProviderReader
+		entry  eventlog.Entry
+	}{
+		"no reader configured":         {nil, attested(id, anchor)},
+		"lease held by another":        {leaseProviderStub{account: other.PublicKey(), found: true}, attested(id, anchor)},
+		"lease absent at the anchor":   {leaseProviderStub{account: signer.PublicKey()}, attested(id, anchor)},
+		"no anchor":                    {holds, attested(id, nil)},
+		"workload id is not a UUID":    {holds, attested("not-a-uuid", anchor)},
+		"workload id is not canonical": {holds, attested("{"+id+"}", anchor)},
+		"the workload lifecycle class": {holds, providerEntry(t, signer, id, anchor)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			repository := eventlog.NewPostgresRepository(pool)
+			repository.SetChainAnchorChecker(anchorStub{anchored: true})
+			if test.reader != nil {
+				repository.SetLeaseProviderReader(test.reader)
+			}
+			err := repository.SubmitProviderSigned(ctx, providerID, test.entry, signer.PublicKey())
+			if !errors.Is(err, eventlog.ErrNotSubjectOwner) {
+				t.Fatalf("SubmitProviderSigned() = %v, want ErrNotSubjectOwner", err)
+			}
+		})
+	}
+	if n := countRows(t, ctx, pool, `SELECT count(*) FROM event_log`); n != 0 {
+		t.Fatalf("event_log rows = %d, want 0", n)
+	}
+}
+
+// The chain never overrides this Control Plane's own record of the workload.
+func TestSubmitProviderSignedKeepsTheRecordedHolder(t *testing.T) {
+	ctx, pool := newEventLogTestPool(t)
+	owner := newTestSigner(t)
+	workloadID := seedProviderWorkload(t, ctx, pool, "provider-a", owner)
+	signer := newTestSigner(t)
+	providerID := accountID(signer.PublicKey())
+	calls := 0
+	repository := eventlog.NewPostgresRepository(pool)
+	repository.SetChainAnchorChecker(anchorStub{anchored: true})
+	repository.SetLeaseProviderReader(leaseProviderStub{account: signer.PublicKey(), found: true, calls: &calls})
+	entry := attestedEntry(t, signer, providerID+":"+workloadID, &eventlog.ChainAnchor{LeaseID: 7})
+	if err := repository.SubmitProviderSigned(ctx, providerID, entry, signer.PublicKey()); !errors.Is(err, eventlog.ErrNotSubjectOwner) {
+		t.Fatalf("SubmitProviderSigned() = %v, want ErrNotSubjectOwner", err)
+	}
+	if calls != 0 {
+		t.Fatalf("the chain was read %d times for a recorded workload, want 0", calls)
+	}
+}
+
+// A chain that cannot answer is an outage, not a refusal: nothing is recorded.
+func TestSubmitProviderSignedLeaseHolderUnreadableIsNotARefusal(t *testing.T) {
+	ctx, pool := newEventLogTestPool(t)
+	signer := newTestSigner(t)
+	providerID := accountID(signer.PublicKey())
+	repository := eventlog.NewPostgresRepository(pool)
+	repository.SetChainAnchorChecker(anchorStub{anchored: true})
+	repository.SetLeaseProviderReader(leaseProviderStub{err: errors.New("node unreachable")})
+	entry := attestedEntry(t, signer, providerID+":"+uuid.NewString(), &eventlog.ChainAnchor{LeaseID: 7})
+	if err := repository.SubmitProviderSigned(ctx, providerID, entry, signer.PublicKey()); !errors.Is(err, eventlog.ErrAnchorCheckUnavailable) {
+		t.Fatalf("SubmitProviderSigned() = %v, want ErrAnchorCheckUnavailable", err)
+	}
+	if n := countRows(t, ctx, pool, `SELECT count(*) FROM event_log_rejections`); n != 0 {
+		t.Fatalf("event_log_rejections = %d, want 0", n)
 	}
 }

@@ -36,6 +36,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -43,6 +44,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -62,6 +64,9 @@ func run(args []string) error {
 	chainEndpoint := flags.String("chain", "", "the chain's JSON-RPC endpoint (required): the mailbox validates PutEnvelope against finalized Leases + DeployConfirmations and sweeps deletions through it")
 	listen := flags.String("listen", "127.0.0.1:8081", "the listen address (the safe default is loopback; a public mailbox binds externally at the operator's choice)")
 	maxLeases := flags.Int("max-leases", 1024, "the held-lease bound: Puts beyond it are refused (503), bounding the mailbox's resource use")
+	snapshotOrders := flags.Bool("snapshot-orders", false, "serve the snapshot order route (/snapshot-orders/). Off by default: the route answers 404 and nothing is stored until the snapshot caller exists (ADR-057)")
+	endpointWarmup := flags.Duration("endpoint-warmup", 6*time.Minute, "with --endpoint-records: for this long after a start, a GET for an unknown provider answers 503, not 404, since Agents resend every 300 s (RR10a). 0 disables it, for dev only")
+	endpointRecords := flags.Bool("endpoint-records", false, "serve the endpoint-record route (/endpoint-records/, ADR-013 amendment §2): providers PUT their signed endpoint records and validators GET them. Off by default: the route answers 404 and nothing is stored")
 	sweepSeconds := flags.Int("sweep-secs", 30, "the deletion sweep's cadence in seconds (0 disables the background sweep; the lazy per-Get deletion still runs)")
 	flags.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: mailbox --chain <json-rpc-endpoint> [--listen addr] [--max-leases n] [--sweep-secs n]")
@@ -84,6 +89,46 @@ func run(args []string) error {
 	}
 	store := mailbox.NewStore(*maxLeases)
 	server := mailbox.NewServer(store, mailbox.NewRPCValidator(rpc), logger)
+	if *snapshotOrders {
+		server.EnableSnapshotOrders(mailbox.DefaultMaxSnapshotLeases)
+	}
+	var recordsStop chan struct{}
+	if *endpointRecords {
+		genesisCtx, genesisCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		genesisHex, err := rpc.BlockHash(genesisCtx, 0)
+		genesisCancel()
+		if err != nil {
+			return fmt.Errorf("read the chain genesis for the endpoint records: %w", err)
+		}
+		genesisBytes, err := hex.DecodeString(strings.TrimPrefix(genesisHex, "0x"))
+		if err != nil || len(genesisBytes) != 32 {
+			return fmt.Errorf("the chain genesis %q is not a 32-byte hash", genesisHex)
+		}
+		var genesis [32]byte
+		copy(genesis[:], genesisBytes)
+		records := server.EnableEndpointRecords(genesis)
+		records.SetWarmup(*endpointWarmup)
+		// The live provider list (Verified or Active) is read at a fixed interval;
+		// a read that fails keeps the last list (see RefreshProviders).
+		source := func() (map[[32]byte]uint8, error) {
+			readCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			live, skipped, err := rpc.FinalizedLiveProviders(readCtx)
+			if skipped > 0 {
+				logger.Warn("mailbox: skipped provider keys that do not decode in the live list", "skipped", skipped)
+			}
+			// A record is signed with, and filed under, the key the provider
+			// signs with now (ADR-049 Amendment 6).
+			keys := make(map[[32]byte]uint8, len(live))
+			for _, provider := range live {
+				keys[provider.Key] = provider.Status
+			}
+			return keys, err
+		}
+		recordsStop = make(chan struct{})
+		go records.RunProviderRefresh(recordsStop, source)
+		logger.Info("mailbox: endpoint-record route on", "max_records", mailbox.MaxEndpointRecords)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -92,9 +137,14 @@ func run(args []string) error {
 		Addr:              *listen,
 		Handler:           server.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
-		// No write/read idle timeout games: the bodies are bounded (256
-		// KiB) and the connections are short-lived by design (the Agent
-		// polls; the tenant Puts once per lease).
+		// MR1: a slow client cannot hold a connection open for ever. The bodies
+		// are bounded (256 KiB) and the connections are short-lived by design
+		// (the Agent polls; the tenant Puts once per lease), so these bounds are
+		// generous for honest use.
+		ReadTimeout:    30 * time.Second,
+		WriteTimeout:   30 * time.Second,
+		IdleTimeout:    60 * time.Second,
+		MaxHeaderBytes: 16 << 10,
 	}
 	errCh := make(chan error, 1)
 	go func() {
@@ -108,6 +158,9 @@ func run(args []string) error {
 		go server.RunSweeper(ctx, time.Duration(*sweepSeconds)*time.Second)
 	}
 
+	if recordsStop != nil {
+		defer close(recordsStop)
+	}
 	select {
 	case err := <-errCh:
 		if err != nil {

@@ -26,7 +26,9 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -83,6 +85,10 @@ func run(args []string) error {
 		return fmt.Errorf("configure validator signer: %w", err)
 	}
 	ctx := context.Background()
+	// After a rotation the key file holds another key than the identity's own.
+	if err := registrar.ResolveIdentity(ctx); err != nil {
+		return fmt.Errorf("resolve the validator identity: %w", err)
+	}
 
 	switch args[0] {
 	case "register":
@@ -105,7 +111,7 @@ func run(args []string) error {
 		if err := registrar.RequestExit(ctx); err != nil {
 			return fmt.Errorf("request_exit: %w", err)
 		}
-		fmt.Println("request_exit submitted; stake unlocks after the unbonding period")
+		fmt.Println("request_exit submitted; run `status` to confirm it (governance keeps three admitted validators). The stake unlocks after the unbonding period")
 		return nil
 	case "withdraw":
 		if len(args) != 1 {
@@ -126,14 +132,77 @@ func run(args []string) error {
 			return errors.New("usage: networkvalidator run")
 		}
 		return runLoop(chain, registrar)
+	case "rotate-key":
+		if len(args) != 2 {
+			return errors.New("usage: networkvalidator rotate-key <new-key.pem>")
+		}
+		return rotateKey(ctx, chain, registrar, args[1])
 	case "dispute":
 		if len(args) != 4 {
 			return errors.New("usage: networkvalidator dispute <provider-hex> <round> <dimension>")
 		}
 		return dispute(ctx, registrar, args[1], args[2], args[3])
+	case "propose-upgrade", "approve-upgrade", "reject-proposal", "execute-upgrade", "apply-upgrade":
+		command, err := parseUpgradeCommand(args)
+		if err != nil {
+			return err
+		}
+		return runUpgradeCommand(ctx, registrar, command)
+	case "expire-dispute":
+		if len(args) != 4 {
+			return errors.New("usage: networkvalidator expire-dispute <provider-hex> <round> <dimension>")
+		}
+		return expireDispute(ctx, registrar, args[1], args[2], args[3])
 	default:
 		return usageError()
 	}
+}
+
+// rotateKey moves the validator to the key in newKeyFile (ADR-049 Amendment 6).
+// The account, stake and record stay; the old key signs nothing any more.
+func rotateKey(ctx context.Context, chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Registrar, newKeyFile string) error {
+	next, err := blockchainbridge.NewRegistrarFromPKCS8File(chain, newKeyFile)
+	if err != nil {
+		return fmt.Errorf("read the new key: %w", err)
+	}
+	// The chain is about to make this file the only way to act for the
+	// account: it has to be on disk first.
+	if err := syncFile(newKeyFile); err != nil {
+		return fmt.Errorf("flush the new key to disk: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	if err := registrar.RotateKey(ctx, next); err != nil {
+		return fmt.Errorf("rotate the key: %w", err)
+	}
+	// Agents refresh the validator list every 30 s and score a refused
+	// challenge as zero: a daemon started now would be refused.
+	fmt.Println("rotated; waiting two minutes for the Agents to learn the new key")
+	time.Sleep(agentsLearnKey)
+	fmt.Printf("set VALIDATOR_SIGNER_KEY_FILE to %s and restart the daemon\n", newKeyFile)
+	return nil
+}
+
+// agentsLearnKey is how long rotate-key waits before telling the operator to
+// restart the daemon.
+const agentsLearnKey = 2 * time.Minute
+
+// syncFile flushes a file and its directory entry.
+func syncFile(path string) error {
+	for _, name := range []string{path, filepath.Dir(path)} {
+		file, err := os.Open(name)
+		if err != nil {
+			return err
+		}
+		err = file.Sync()
+		if closeErr := file.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // dispute is ADR-013 slice 5's manual, explicit CLI action (deliberately
@@ -142,23 +211,42 @@ func run(args []string) error {
 // dispute_round's authorization is reachable from this binary: a
 // provider has no independent chain-signing path in this MVP.
 func dispute(ctx context.Context, registrar *blockchainbridge.Registrar, providerHex, roundArg, dimensionArg string) error {
-	provider, err := parseAccountHex(providerHex)
-	if err != nil {
-		return fmt.Errorf("parse provider: %w", err)
-	}
-	round, err := strconv.ParseUint(roundArg, 10, 64)
-	if err != nil {
-		return fmt.Errorf("parse round: %w", err)
-	}
-	dimension, err := blockchainbridge.ParseScoreDimension(dimensionArg)
+	provider, round, dimension, err := parseRoundArgs(providerHex, roundArg, dimensionArg)
 	if err != nil {
 		return err
 	}
 	if err := registrar.DisputeRound(ctx, provider, round, dimension); err != nil {
 		return fmt.Errorf("dispute_round: %w", err)
 	}
-	fmt.Printf("dispute_round submitted for provider=%s round=%d dimension=%s; the score rolled back to its pre-round value pending resolve_dispute\n", providerHex, round, dimension)
+	fmt.Printf("dispute_round submitted for provider=%s round=%d dimension=%s; it reserves a dispute bond, burned if governance rejects the dispute and returned otherwise\n", providerHex, round, dimension)
 	return nil
+}
+
+// expireDispute rejects a dispute governance has not ruled on in time, so
+// the validators counted in the round are no longer held by it.
+func expireDispute(ctx context.Context, registrar *blockchainbridge.Registrar, providerHex, roundArg, dimensionArg string) error {
+	provider, round, dimension, err := parseRoundArgs(providerHex, roundArg, dimensionArg)
+	if err != nil {
+		return err
+	}
+	if err := registrar.ExpireDispute(ctx, provider, round, dimension); err != nil {
+		return fmt.Errorf("expire_dispute: %w", err)
+	}
+	fmt.Printf("expire_dispute submitted for provider=%s round=%d dimension=%s\n", providerHex, round, dimension)
+	return nil
+}
+
+func parseRoundArgs(providerHex, roundArg, dimensionArg string) (provider [32]byte, round uint64, dimension blockchainbridge.ScoreDimension, err error) {
+	provider, err = parseAccountHex(providerHex)
+	if err != nil {
+		return provider, 0, 0, fmt.Errorf("parse provider: %w", err)
+	}
+	round, err = strconv.ParseUint(roundArg, 10, 64)
+	if err != nil {
+		return provider, 0, 0, fmt.Errorf("parse round: %w", err)
+	}
+	dimension, err = blockchainbridge.ParseScoreDimension(dimensionArg)
+	return provider, round, dimension, err
 }
 
 func parseAccountHex(value string) ([32]byte, error) {
@@ -191,6 +279,15 @@ func printStatus(ctx context.Context, chain *blockchainbridge.RPCClient, registr
 		fmt.Printf("withdrawable_at: block %d\n", record.AvailableAt)
 	}
 	if record.Status == blockchainbridge.ValidatorActive {
+		first, admitted, err := chain.FinalizedGovernanceMembership(ctx, account)
+		if err != nil {
+			return fmt.Errorf("read governance membership: %w", err)
+		}
+		if admitted {
+			fmt.Printf("governance: admitted, votes on proposals from %d\n", first)
+		} else {
+			fmt.Println("governance: not admitted (the sitting validators admit a new one)")
+		}
 		fmt.Println("note: run `networkvalidator run` to start challenging assigned providers and submitting evidence")
 	}
 	return nil
@@ -259,6 +356,13 @@ func runLoop(chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Regi
 		fmt.Fprintf(os.Stderr, "networkvalidator: WARNING -- could not read RoundLength from runtime metadata (%v); falling back to %d blocks (the runtime constant's value). On a chain predating ADR-047 §1 this is expected; on an upgraded chain, check node RPC access.\n", roundLengthErr, networkvalidator.DefaultRoundLengthBlocks)
 	}
 
+	// The quorum decides whether a close is worth calling, so it is read from
+	// the chain too.
+	minQuorum, minQuorumErr := networkvalidator.ResolveMinQuorum(context.Background(), chain)
+	if minQuorumErr != nil {
+		fmt.Fprintf(os.Stderr, "networkvalidator: WARNING -- could not read MinQuorum from runtime metadata (%v); falling back to %d\n", minQuorumErr, minQuorum)
+	}
+
 	pollInterval := networkvalidator.DefaultPollInterval
 	if raw := os.Getenv("POLL_INTERVAL_SECONDS"); raw != "" {
 		parsed, err := strconv.ParseUint(raw, 10, 32)
@@ -268,10 +372,73 @@ func runLoop(chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Regi
 		pollInterval = time.Duration(parsed) * time.Second
 	}
 
+	// RR3: an endpoint in a private or other non-public range is refused unless
+	// this dev option is set. Local compose stacks set it, since their Agents sit on
+	// the Docker network's private addresses. Never set it in production.
+	allowPrivateEndpoints := os.Getenv("VALIDATOR_ALLOW_PRIVATE_ENDPOINTS") == "true"
+	if allowPrivateEndpoints {
+		fmt.Println("networkvalidator: VALIDATOR_ALLOW_PRIVATE_ENDPOINTS=true: private and other non-public agent addresses are dialed (dev only)")
+	}
+	// ADR-013 amendment §3: with VALIDATOR_ENDPOINT_MAILBOXES set (a comma-separated
+	// list of http:// mailbox URLs), each Agent's endpoint comes from its signed
+	// record, keyed on its account. The dashboard stays the fallback for a provider
+	// that never had a record. Unset, the validator behaves as before.
+	var records *networkvalidator.RecordReader
+	if raw := os.Getenv("VALIDATOR_ENDPOINT_MAILBOXES"); raw != "" {
+		var mailboxes []networkvalidator.Mailbox
+		for _, item := range strings.Split(raw, ",") {
+			mailbox, err := networkvalidator.ParseMailbox(strings.TrimSpace(item))
+			if err != nil {
+				return fmt.Errorf("VALIDATOR_ENDPOINT_MAILBOXES: %w", err)
+			}
+			mailboxes = append(mailboxes, mailbox)
+		}
+		genesisCtx, genesisCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		genesisHex, err := chain.BlockHash(genesisCtx, 0)
+		genesisCancel()
+		if err != nil {
+			return fmt.Errorf("read the chain genesis for the endpoint records: %w", err)
+		}
+		genesisBytes, err := hex.DecodeString(strings.TrimPrefix(genesisHex, "0x"))
+		if err != nil || len(genesisBytes) != 32 {
+			return fmt.Errorf("the chain genesis %q is not a 32-byte hash", genesisHex)
+		}
+		var genesis [32]byte
+		copy(genesis[:], genesisBytes)
+		records = networkvalidator.NewRecordReader(mailboxes, genesis, allowPrivateEndpoints)
+		// RR10b: one mailbox alone gives no verdict unless the switch is set.
+		if os.Getenv("VALIDATOR_SINGLE_MAILBOX_VERDICTS") == "true" {
+			records.AllowSingleMailboxVerdicts()
+			fmt.Println("networkvalidator: VALIDATOR_SINGLE_MAILBOX_VERDICTS=true: one mailbox can give a \"no record\" or refused verdict (test setting)")
+		} else if len(mailboxes) == 1 {
+			fmt.Println("networkvalidator: WARNING one mailbox configured: no \"no record\" or refused verdict is given. Set VALIDATOR_SINGLE_MAILBOX_VERDICTS=true for a test setting, or configure two mailboxes")
+		}
+		fmt.Printf("networkvalidator: endpoints from signed records (%d mailboxes); the dashboard only for providers with no record\n", len(mailboxes))
+	}
+
+	// VALIDATOR_DASHBOARD_FALLBACK=off: a provider with no signed record ever held is
+	// not dialed. The dashboard address is not pinned to a signed key and does not
+	// count for K6. Off needs the mailboxes; on (the default) is the earlier behaviour.
+	noDashboardFallback := false
+	switch os.Getenv("VALIDATOR_DASHBOARD_FALLBACK") {
+	case "", "on":
+	case "off":
+		if records == nil {
+			return errors.New("VALIDATOR_DASHBOARD_FALLBACK=off needs VALIDATOR_ENDPOINT_MAILBOXES: with no records, no provider could be dialed")
+		}
+		noDashboardFallback = true
+		fmt.Println("networkvalidator: VALIDATOR_DASHBOARD_FALLBACK=off: only signed records are dialed")
+	default:
+		return errors.New("VALIDATOR_DASHBOARD_FALLBACK must be on or off")
+	}
+
 	challenger := networkvalidator.NewChallengeClient(networkvalidator.ChallengeClientConfig{
-		Resolver:          resolver,
-		ClientCertificate: clientCert,
-		AgentServerCAPool: agentCAPool,
+		NoDashboardFallback:   noDashboardFallback,
+		Resolver:              resolver,
+		ClientCertificate:     clientCert,
+		AgentServerCAPool:     agentCAPool,
+		AllowPrivateEndpoints: allowPrivateEndpoints,
+		Records:               records,
 	})
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -289,6 +456,7 @@ func runLoop(chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Regi
 		Registrar:    registrar,
 		Challenger:   challenger,
 		RoundLength:  roundLength,
+		MinQuorum:    minQuorum,
 		PollInterval: pollInterval,
 	})
 	if errors.Is(err, context.Canceled) {
@@ -299,5 +467,5 @@ func runLoop(chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Regi
 }
 
 func usageError() error {
-	return errors.New("usage: networkvalidator <register <stake> | status | request-exit | withdraw | run | dispute <provider-hex> <round> <dimension>>")
+	return errors.New("usage: networkvalidator <register <stake> | status | request-exit | withdraw | run | dispute <provider-hex> <round> <dimension> | expire-dispute <provider-hex> <round> <dimension> | rotate-key <new-key.pem> | propose-upgrade | approve-upgrade | reject-proposal | execute-upgrade | apply-upgrade>")
 }

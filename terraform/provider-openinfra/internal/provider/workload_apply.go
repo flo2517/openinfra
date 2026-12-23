@@ -114,22 +114,44 @@ func (r *WorkloadResource) Create(ctx context.Context, req resource.CreateReques
 		resp.Diagnostics.AddError("openinfra_workload salt", "the spec salt must be 32 bytes")
 		return
 	}
+	// Each attribute is checked against the width its wire field carries before
+	// anything is signed, so an out-of-range value is refused rather than wrapped.
+	cpuMillicores, err := boundedAttr("cpu_millicores", m.CPUMillicores.ValueInt64(), 1<<32-1)
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload cpu_millicores", err.Error())
+		return
+	}
+	ramMB, err := boundedAttr("ram_mb", m.RAMMB.ValueInt64(), 1<<63-1)
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload ram_mb", err.Error())
+		return
+	}
+	storageGB, err := boundedAttr("storage_gb", m.StorageGB.ValueInt64(), 1<<63-1)
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload storage_gb", err.Error())
+		return
+	}
+	durationBlocks, err := boundedAttr("duration_blocks", m.DurationBlocks.ValueInt64(), 1<<32-1)
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload duration_blocks", err.Error())
+		return
+	}
 	result, err := tenantclient.Submit(ctx, client, tenantclient.SubmitOptions{
 		Spec: tenantclient.SpecInputs{
 			WorkloadID: workloadID,
 			Image:      m.Image.ValueString(),
-			CPUCores:   float32(m.CPUMillicores.ValueInt64()) / 1000.0,
-			MemoryMB:   m.RAMMB.ValueInt64(),
+			CPUCores:   float32(cpuMillicores) / 1000.0,
+			MemoryMB:   ramMB,
 			Runtime:    agentv1.Runtime_RUNTIME_CONTAINER,
 		},
 		Salt: salt,
 		Params: tenantclient.ScheduleParams{
 			Profile:          defaultProfile,
-			CPUMillicores:    uint32(m.CPUMillicores.ValueInt64()),
-			RAMMB:            uint64(m.RAMMB.ValueInt64()),
-			StorageGB:        uint64(m.StorageGB.ValueInt64()),
+			CPUMillicores:    uint32(cpuMillicores),
+			RAMMB:            uint64(ramMB),
+			StorageGB:        uint64(storageGB),
 			Zone:             m.Zone.ValueString(),
-			DurationBlocks:   uint32(m.DurationBlocks.ValueInt64()),
+			DurationBlocks:   uint32(durationBlocks),
 			DeliveryLocators: mailboxes,
 		},
 		WaitTimeout:  submitWait,
@@ -187,8 +209,18 @@ func (r *WorkloadResource) Read(ctx context.Context, req resource.ReadRequest, r
 		return
 	}
 	// A lease that is gone or has ended (drift) is removed from state, so the
-	// next plan creates a new workload. Created and Active keep the resource.
+	// next plan creates a new workload. Created and Active keep the resource,
+	// unless the lease was cancelled or abandoned before it started.
 	if !found || leaseEnded(lease.State) {
+		resp.State.RemoveResource(ctx)
+		return
+	}
+	cancelled, err := client.CancelledUnstarted(ctx, uint64(m.LeaseID.ValueInt64()))
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload read", err.Error())
+		return
+	}
+	if cancelled {
 		resp.State.RemoveResource(ctx)
 	}
 }
@@ -267,8 +299,24 @@ func (r *WorkloadResource) Delete(ctx context.Context, req resource.DeleteReques
 		resp.Diagnostics.AddWarning("openinfra_workload stop", "the lease has already ended on chain; nothing to stop")
 		return
 	}
-	if err := client.RequestCompletion(ctx, uint64(m.LeaseID.ValueInt64()), submitWait); err != nil {
+	cancelledCtx, cancelCancelled := context.WithTimeout(ctx, chainTimeout)
+	cancelled, err := client.CancelledUnstarted(cancelledCtx, uint64(m.LeaseID.ValueInt64()))
+	cancelCancelled()
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload read", err.Error())
+		return
+	}
+	if cancelled {
+		resp.Diagnostics.AddWarning("openinfra_workload stop", "the lease was cancelled before it started; nothing to stop")
+		return
+	}
+	outcome, err := client.Stop(ctx, uint64(m.LeaseID.ValueInt64()), submitWait)
+	if err != nil {
 		resp.Diagnostics.AddError("openinfra_workload stop", err.Error())
+		return
+	}
+	if outcome == tenantclient.StopCancelled {
+		resp.Diagnostics.AddWarning("openinfra_workload stop", "the lease had not started and was cancelled; within the cancel window the base scheduling deposit is burned")
 	}
 }
 

@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+ed25519-dalek = { version = "2.1" }
+sha2 = "0.10"
 agent-core = { path = "../agent-core" }
 agent-api = { path = "../agent-api" }
 agent-chain = { path = "../agent-chain" }
@@ -81,7 +83,6 @@ num-bigint = "0.4"
 async-trait = "0.1"
 
 [dev-dependencies]
-ed25519-dalek = { version = "2.1" }
 # Test-only: a fixed-seed identity key file for the ADR-025 §2
 # cross-language heartbeat wire-bytes fixture.
 tempfile = "3"

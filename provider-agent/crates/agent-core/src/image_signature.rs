@@ -190,3 +190,44 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod cross_language_tests {
+    use super::*;
+
+    // Produced by the Go tenant signer (control-plane tenantclient
+    // SignImageDigest) from a fixed seed of 0x07 bytes over
+    // `sha256:1111...1111`. The Rust verifier must accept it: this is the
+    // check that the two sides build the same payload and context.
+    const VECTOR: &str = include_str!("../testdata/image-signature-go-vector.txt");
+    const DIGEST: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+
+    fn field(name: &str) -> Vec<u8> {
+        let line = VECTOR
+            .lines()
+            .find_map(|line| line.strip_prefix(name).map(str::trim))
+            .expect("vector field present");
+        hex::decode(line).expect("vector field is hex")
+    }
+
+    #[test]
+    fn rust_verifier_accepts_a_go_produced_signature() {
+        let public_key = field("VEC_PK ");
+        let signature = field("VEC_SIG ");
+        assert_eq!(
+            verify_image_signature(&public_key, DIGEST, &signature),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn rust_verifier_refuses_the_go_signature_over_another_digest() {
+        let public_key = field("VEC_PK ");
+        let signature = field("VEC_SIG ");
+        let other = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+        assert_eq!(
+            verify_image_signature(&public_key, other, &signature),
+            Err(ImageSignatureError::InvalidSignature)
+        );
+    }
+}

@@ -5,6 +5,11 @@ name: Node image cache (main)
 # Branches only restore this cache, so a branch whose blockchain/ matches main
 # reuses the node build, and the repository keeps one copy of it, not one per
 # branch (the cache limit is 10 GB).
+#
+# Every 30 minutes it also runs on a schedule. A restore counts as a use, so
+# the entry stays recent and LRU eviction (the 10 GB limit) is less likely to
+# remove it. If the entry for main is missing, the run rebuilds and saves it.
+# Each scheduled run prints the repository's caches (key, size, last use).
 
 on:
   push:
@@ -13,9 +18,13 @@ on:
       - blockchain/**
       - .github/workflows/node-image-cache.yml
   workflow_dispatch:
+  schedule:
+    - cron: '*/30 * * * *'
 
 permissions:
   contents: read
+  # actions: write lets the last step delete node entries that no build uses any more.
+  actions: write
 
 concurrency:
   group: node-image-cache
@@ -26,13 +35,25 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
-      # Same build argument as e2e-suites.yml: empty on main.
-      NODE_FEATURES: ""
+      # Same build argument as deployments/docker-compose.yml's blockchain-node
+      # (fast-governance) and e2e-suites.yml. The cache must be built with the
+      # same arguments the stack builds with, or its layers never match.
+      NODE_FEATURES: "fast-governance"
     steps:
       - name: Check out the repository
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Check the node build argument against docker-compose.yml
+        run: |
+          set -euo pipefail
+          compose_value="$(grep -E '^[[:space:]]+NODE_FEATURES:' deployments/docker-compose.yml | head -1 | sed -E 's/.*NODE_FEATURES:[[:space:]]*//; s/[[:space:]]+$//')"
+          if [[ "$compose_value" != "$NODE_FEATURES" ]]; then
+            echo "NODE_FEATURES is '$NODE_FEATURES' in this workflow but '$compose_value' in deployments/docker-compose.yml" >&2
+            exit 1
+          fi
+          echo "node build argument matches docker-compose.yml: '$NODE_FEATURES'"
 
       - name: Compute the node cache key
         id: key
@@ -40,12 +61,37 @@ jobs:
           NODE_KEY: buildx-node-v1-${{ hashFiles('blockchain/**') }}-${{ env.NODE_FEATURES }}
         run: echo "node=$NODE_KEY" >> "$GITHUB_OUTPUT"
 
+      - name: List the repository's caches (scheduled runs)
+        if: github.event_name != 'push'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NODE_KEY: ${{ steps.key.outputs.node }}
+        run: |
+          set -uo pipefail
+          gh cache list --limit 100 --json key,sizeInBytes,lastAccessedAt \
+            --jq '.[] | "\(.sizeInBytes) \(.lastAccessedAt) \(.key)"' \
+            | sort -rn | head -50
+          echo "node entry for this blockchain/ tree: $NODE_KEY"
+          gh cache list --limit 100 --key "$NODE_KEY" --json key,sizeInBytes,lastAccessedAt || true
+          total=$(gh cache list --limit 100 --json sizeInBytes --jq '[.[].sizeInBytes] | add // 0' || echo 0)
+          echo "repository cache total (first 100 entries): $total bytes"
+
       - name: Look for the cache already saved for this blockchain/
         id: restore
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
+          # The same path as the save step below. actions/cache keys the entry
+          # by its path list too, so a different path here made every lookup
+          # "not found", even with the prefix present (#755 introduced the
+          # mismatch; before it the path was buildx-node-cache). The export goes
+          # to its own directory, and it replaces this one only after the build.
           path: ${{ runner.temp }}/buildx-node-cache
           key: ${{ steps.key.outputs.node }}
+          # Newest entry when blockchain/ changed: its dependency layer is
+          # reused (see the dependency stage in blockchain/Dockerfile).
+          restore-keys: |
+            buildx-node-v1-
 
       - name: Set up a BuildKit builder with a local cache exporter
         if: steps.restore.outputs.cache-matched-key != steps.key.outputs.node
@@ -60,12 +106,24 @@ jobs:
           set -euo pipefail
           # Same context and Dockerfile as deployments/docker-compose.yml's
           # blockchain-node service, so the layers match what dev-up imports.
-          mkdir -p "$RUNNER_TEMP/buildx-node-cache/blockchain-node"
+          mkdir -p "$RUNNER_TEMP/buildx-node-export/blockchain-node"
+          seed="$RUNNER_TEMP/buildx-node-cache/blockchain-node"
+          # A missing seed is not an error: BuildKit then starts from scratch.
           docker buildx build \
             --file blockchain/Dockerfile \
-            --cache-to "type=local,dest=$RUNNER_TEMP/buildx-node-cache/blockchain-node,mode=max" \
+            --cache-from "type=local,src=$seed" \
+            --cache-to "type=local,dest=$RUNNER_TEMP/buildx-node-export/blockchain-node,mode=max" \
             ${NODE_FEATURES:+--build-arg NODE_FEATURES="$NODE_FEATURES"} \
             blockchain
+
+      # mode=max exports every layer the build used, including those imported
+      # from the seed, so the export alone replaces the restored directory.
+      - name: Put the new export in place of the seed
+        if: steps.restore.outputs.cache-matched-key != steps.key.outputs.node
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/buildx-node-cache"
+          mv "$RUNNER_TEMP/buildx-node-export" "$RUNNER_TEMP/buildx-node-cache"
 
       - name: Save the node image cache
         if: steps.restore.outputs.cache-matched-key != steps.key.outputs.node
@@ -73,3 +131,27 @@ jobs:
         with:
           path: ${{ runner.temp }}/buildx-node-cache
           key: ${{ steps.key.outputs.node }}
+
+      # Each main blockchain/ change saves a new entry of about 2.5 GB, and the
+      # repository's cache limit is 10 GB, so older node entries are pruned here.
+      # Only the entry just saved is kept: a branch restores the newest entry.
+      # Skipped while any E2E run is queued or running, since such a run may
+      # still need an older entry.
+      - name: Remove the older node cache entries (main only)
+        if: github.ref == 'refs/heads/main' && steps.restore.outputs.cache-matched-key != steps.key.outputs.node
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NODE_KEY: ${{ steps.key.outputs.node }}
+        run: |
+          set -uo pipefail
+          busy=$(gh run list --repo "$REPO" --workflow e2e-suites.yml --limit 50 --json status --jq '[.[] | select(.status != "completed")] | length' 2>/dev/null || echo 1)
+          if [[ "$busy" != "0" ]]; then
+            echo "Keeping the older node entries: $busy E2E run(s) not completed."
+            exit 0
+          fi
+          gh cache list --repo "$REPO" --key buildx-node-v1- --limit 100 --json id,key \
+            | jq -r --arg k "$NODE_KEY" '.[] | select(.key != $k) | .id' \
+            | while read -r id; do
+                gh cache delete "$id" --repo "$REPO" && echo "deleted node cache entry $id" || echo "could not delete $id"
+              done
