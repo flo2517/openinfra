@@ -78,8 +78,9 @@ const (
 	ProviderStatusActive   uint8 = 2
 )
 
-// ProviderSource reads every registered provider and its finalized status,
-// keyed by account. It is called from RunProviderRefresh, never per request.
+// ProviderSource reads every registered provider's finalized status, keyed by
+// the key the provider signs with (its account until it rotates). It is called
+// from RunProviderRefresh, never per request.
 type ProviderSource func() (map[[32]byte]uint8, error)
 
 // EndpointRecordStore keeps the newest verified record per provider key.

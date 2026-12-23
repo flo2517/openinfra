@@ -212,7 +212,17 @@ func tick(ctx context.Context, cfg LoopConfig, self [32]byte, done map[roundKey]
 	if err != nil {
 		cfg.Logger.Warn("networkvalidator: could not read live providers; keeping the last good set", "error", err, "live_providers", len(ls.set))
 	}
-	ls.update(liveRead, err, time.Now())
+	statuses := make(map[[32]byte]uint8, len(liveRead))
+	for account, provider := range liveRead {
+		statuses[account] = provider.Status
+	}
+	ls.update(statuses, err, time.Now())
+	if err == nil {
+		ls.noteKeys(liveRead, time.Now())
+	}
+	if err == nil && cfg.Challenger != nil && cfg.Challenger.config.Records != nil {
+		cfg.Challenger.config.Records.SetSigningKeys(liveRead)
+	}
 
 	// A validator that asked to leave, or was removed, is still a candidate of
 	// the rounds in flight. Agents admit the active set only and refuse it, and
@@ -262,10 +272,30 @@ const RecentLiveWindow = 10 * time.Minute
 type liveState struct {
 	set   map[[32]byte]uint8
 	since map[[32]byte]time.Time
+	keys  map[[32]byte][32]byte
+	// restarted is when a key change last restarted a provider's window.
+	restarted map[[32]byte]time.Time
 }
 
+// keyRestartInterval bounds how often a key change restarts the window: the
+// chain sets no minimum time between two rotations.
+const keyRestartInterval = time.Hour
+
 func newLiveState() *liveState {
-	return &liveState{set: map[[32]byte]uint8{}, since: map[[32]byte]time.Time{}}
+	return &liveState{set: map[[32]byte]uint8{}, since: map[[32]byte]time.Time{}, keys: map[[32]byte][32]byte{}, restarted: map[[32]byte]time.Time{}}
+}
+
+// noteKeys restarts the window of a provider whose signing key changed: the
+// record under its new key may not have reached a mailbox yet (ADR-049
+// Amendment 6). Once an hour at most.
+func (ls *liveState) noteKeys(live map[[32]byte]blockchainbridge.LiveProvider, now time.Time) {
+	for account, provider := range live {
+		if held, ok := ls.keys[account]; ok && held != provider.Key && now.Sub(ls.restarted[account]) >= keyRestartInterval {
+			ls.since[account] = now
+			ls.restarted[account] = now
+		}
+		ls.keys[account] = provider.Key
+	}
 }
 
 // update applies one read. A good read replaces the set and stamps the providers

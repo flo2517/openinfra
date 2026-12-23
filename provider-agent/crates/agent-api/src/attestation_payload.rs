@@ -18,8 +18,13 @@ pub enum StopReason {
     TenantRequested,
     /// The Control Plane asked for the stop. Not checkable on chain.
     ControlPlaneRequested,
-    /// The lease is terminal on chain.
+    /// The lease's record `end` is at or before the anchor (ADR-039 Amendment
+    /// 3, point 3). Not written by the Agent's watcher.
     LeaseEnded,
+    /// The lease is Completed at the finalized head and its terminal block is
+    /// at or before it. The Agent does not say who asked; a reader joins it
+    /// with the tenant's finalized call (ADR-039 Amendment 3, point 3).
+    LeaseCompleted,
     Governance,
     ProviderStatement,
     ProviderFault,
@@ -32,6 +37,7 @@ impl StopReason {
             StopReason::TenantRequested => "TENANT_REQUESTED",
             StopReason::ControlPlaneRequested => "CONTROL_PLANE_REQUESTED",
             StopReason::LeaseEnded => "LEASE_ENDED",
+            StopReason::LeaseCompleted => "LEASE_COMPLETED",
             StopReason::Governance => "GOVERNANCE",
             StopReason::ProviderStatement => "PROVIDER_STATEMENT",
             StopReason::ProviderFault => "PROVIDER_FAULT",
@@ -138,6 +144,7 @@ mod tests {
         let names: std::collections::BTreeSet<_> = [
             StopReason::TenantRequested,
             StopReason::ControlPlaneRequested,
+            StopReason::LeaseCompleted,
             StopReason::LeaseEnded,
             StopReason::Governance,
             StopReason::ProviderStatement,
@@ -147,7 +154,7 @@ mod tests {
         .iter()
         .map(|r| r.as_str())
         .collect();
-        assert_eq!(names.len(), 7);
+        assert_eq!(names.len(), 8);
     }
 
     #[test]
@@ -172,6 +179,7 @@ mod vector_tests {
             String::from_utf8(running("c1", Commitment::Verified([0xab; 32])).unwrap()).unwrap(),
             String::from_utf8(running("c1", Commitment::NotVerified).unwrap()).unwrap(),
             String::from_utf8(stopped(StopReason::ControlPlaneRequested)).unwrap(),
+            String::from_utf8(stopped(StopReason::LeaseCompleted)).unwrap(),
         ];
         assert_eq!(want, got.iter().map(|s| s.as_str()).collect::<Vec<_>>());
     }
