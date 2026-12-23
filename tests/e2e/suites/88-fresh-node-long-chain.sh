@@ -84,14 +84,33 @@ node_image="$(docker inspect --format '{{.Image}}' "$node_container")"
 node_net="$(docker inspect --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' "$node_container" | awk '{print $1}')"
 [[ -n "$node_net" ]] || fail "row 2: cannot determine the compose network of blockchain-node"
 
-fresh_name="e2e-99-fresh-$RANDOM$RANDOM"
+fresh_name="e2e-88-fresh-$RANDOM$RANDOM"
 register_cleanup "docker rm -f $fresh_name >/dev/null 2>&1 || true"
 register_cleanup "docker logs --tail 300 $fresh_name >&2 2>&1 || true"
-# The node image's entrypoint is the authority script (it needs a seed), so the
+# The genesis of openinfra-dev is built from three dev key files (sudo, funder,
+# governance members), and the node refuses to start without them (its chain
+# spec reads them from OPENINFRA_DEV_*_FILE). The full node must build the same
+# genesis as the authority, so it gets the same files, mounted and named the
+# way export-agent-chain-spec.sh mounts them. Run 51285943474 showed the node
+# exiting at start with "OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE is required".
+chain_key_dir="$repo_root/deployments/local/chain"
+sudo_key_file="${OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE:-$chain_key_dir/bridge-public.hex}"
+funder_key_file="${OPENINFRA_DEV_FUNDER_PUBLIC_KEY_FILE:-$chain_key_dir/funder-public.hex}"
+members_file="${OPENINFRA_DEV_GOVERNANCE_MEMBERS_FILE:-$chain_key_dir/governance-members.hex}"
+for key_file in "$sudo_key_file" "$funder_key_file" "$members_file"; do
+  [[ -f "$key_file" ]] || fail "row 2: genesis key file not found: $key_file (the authority's genesis needs it)"
+done
+# The image's entrypoint is the authority script (it needs a seed), so the
 # full node runs the binary directly. The node key is generated once, because a
 # persistent base path does not create it on its own in this build. The image
 # runs as a non-root user, so the base path is under /tmp (/data is not writable).
 docker run -d --name "$fresh_name" --network "$node_net" -p 127.0.0.1::9944 \
+  -e OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE=/run/sudo-key.hex \
+  -e OPENINFRA_DEV_FUNDER_PUBLIC_KEY_FILE=/run/funder-key.hex \
+  -e OPENINFRA_DEV_GOVERNANCE_MEMBERS_FILE=/run/governance-members.hex \
+  -v "$sudo_key_file:/run/sudo-key.hex:ro" \
+  -v "$funder_key_file:/run/funder-key.hex:ro" \
+  -v "$members_file:/run/governance-members.hex:ro" \
   -e BOOT="/dns4/blockchain-node/tcp/30333/p2p/$peer_id" \
   --entrypoint /bin/sh "$node_image" -c '
     set -e
@@ -102,8 +121,13 @@ docker run -d --name "$fresh_name" --network "$node_net" -p 127.0.0.1::9944 \
       --bootnodes="$BOOT" --port=30333 --rpc-external --rpc-port=9944 \
       --rpc-methods=safe --rpc-cors=all
   ' >/dev/null
-fresh_port="$(docker port "$fresh_name" 9944/tcp | sed -n 's/.*:\([0-9]*\)$/\1/p' | head -n 1)"
-[[ -n "$fresh_port" ]] || fail "row 2: the full node's RPC port is not published"
+fresh_state="$(docker inspect --format 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}' "$fresh_name" 2>/dev/null || true)"
+fresh_port="$(docker port "$fresh_name" 9944/tcp 2>/dev/null | sed -n 's/.*:\([0-9]*\)$/\1/p' | head -n 1 || true)"
+if [[ -z "$fresh_port" ]]; then
+  log "row 2: the full node's container is not running and has no published RPC port: $fresh_state"
+  docker logs --tail 300 "$fresh_name" 2>&1 | sed 's/^/row 2 full node: /' >&2 || true
+  fail "row 2: the full node exited before serving RPC (its log is above)"
+fi
 fresh_rpc="http://127.0.0.1:$fresh_port"
 log "row 2: full node $fresh_name started on network $node_net, boot /dns4/blockchain-node/tcp/30333/p2p/$peer_id"
 
@@ -127,8 +151,8 @@ export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/30333/p2p/$peer_id"
 
 agent_dir="$(mktemp -d)"
 agent_port=50141
-zone_99="e2e-99-$(date +%s)-$RANDOM"
-provider_id="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_ZONE="$zone_99" start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull")" \
+zone_88="e2e-88-$(date +%s)-$RANDOM"
+provider_id="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_ZONE="$zone_88" start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull")" \
   || fail "row 3: the light client (pull Agent) did not join the chain past block $target (see its start.log in the job log)"
 log "row 3: the light client joined as $provider_id (registration needs its sync past block $target)"
 
