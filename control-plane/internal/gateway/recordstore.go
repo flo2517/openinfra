@@ -108,6 +108,10 @@ func (s *RecordStore) Accept(lease, signedAt uint64, key []byte, keyBlock uint64
 			return ErrStaleRecord // a key read at an older or equal block cannot reset the value
 		}
 	}
+	if had && cur.KeyHex == next.KeyHex && next.KeyBlock < cur.KeyBlock {
+		// RS5: the same key never gives back the block it was read at.
+		next.KeyBlock = cur.KeyBlock
+	}
 	s.kept[lease] = next
 	if err := s.persist(); err != nil {
 		if had {
