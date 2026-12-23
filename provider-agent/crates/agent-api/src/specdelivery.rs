@@ -135,9 +135,17 @@ pub trait ImageLayersPrepare: Send + Sync {
         lease_id: u64,
         manifest_digest: &str,
     ) -> Result<String, String>;
-    /// A prepared lease's deploy ended: `deployed` keeps its layers, otherwise they are given back
-    /// (IL7).
-    async fn release(&self, lease_id: u64, deployed: bool);
+    /// The deploy of a prepared lease was refused. `Some` is a refusal for good: the layers are
+    /// given back. `None` is a try later: the prepared layers are kept, so the next try does not
+    /// download again (IL11).
+    async fn deploy_refused(
+        &self,
+        tenant: agent_core::TenantAccount,
+        lease_id: u64,
+        final_reason: Option<String>,
+    );
+    /// The lease is abandoned or ended with nothing deployed: its layers are given back (IL7, IL7b).
+    async fn abandoned(&self, lease_id: u64);
 }
 
 /// Records a workload's RUNNING state (ADR-039 Amendment 1). The attestation
@@ -664,6 +672,13 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         // -- ADR-077 (IL6, IL7): the layers are fetched only now, after every check above, and
         // aside: a fetch that is not finished is a try later, so the pull watcher is not held. The
         // prepared reference is what the deploy runs.
+        // IL11: the executor's own request checks run before any layer is fetched for the request.
+        if request.image_layers.is_some() {
+            self.executor
+                .check_deploy(&request)
+                .await
+                .map_err(|error| format!("executor refused the deploy: {error}"))?;
+        }
         let prepared = match request.image_layers.as_ref() {
             Some(block) => {
                 let prepare = self
@@ -688,9 +703,14 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             .executor
             .deploy_for_tenant(request.clone(), tenant)
             .await;
-        // IL7: a prepared lease whose deploy did not happen gives its layers back at once.
-        if let Some(prepare) = prepared.as_ref() {
-            prepare.release(lease_id, deployed.is_ok()).await;
+        // IL11: a refused deploy keeps the prepared layers for the next try, unless the request
+        // itself is refused for good, in which case they are given back.
+        if let (Some(prepare), Err(error)) = (prepared.as_ref(), deployed.as_ref()) {
+            let final_reason = self
+                .executor
+                .refused_for_good(error)
+                .then(|| format!("executor refused the deploy: {error}"));
+            prepare.deploy_refused(tenant, lease_id, final_reason).await;
         }
         let container_id =
             deployed.map_err(|error| format!("executor refused the deploy: {error}"))?;
@@ -766,7 +786,7 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             .map(|records| !records.is_empty())
             .unwrap_or(true);
         if !held {
-            prepare.release(lease_id, false).await;
+            prepare.abandoned(lease_id).await;
         }
     }
 }
@@ -899,6 +919,35 @@ mod tests {
         async fn deploy(&self, req: DeployRequest) -> anyhow::Result<String> {
             self.deploys.lock().unwrap().push(req);
             Ok("container-pull-1".to_string())
+        }
+        async fn stop(&self, _workload_id: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn get_status(&self, _workload_id: &str) -> anyhow::Result<crate::WorkloadStatus> {
+            anyhow::bail!("not needed by this hook")
+        }
+        async fn usage_summary(
+            &self,
+            _workload_id: &str,
+            _now: u64,
+            _max_period_seconds: u64,
+        ) -> anyhow::Result<crate::UsageSample> {
+            anyhow::bail!("not needed by this hook")
+        }
+    }
+
+    /// Refuses every deploy; `for_good` says whether the refusal is the request's own.
+    struct FailingExecutor {
+        for_good: bool,
+    }
+
+    #[async_trait]
+    impl Executor for FailingExecutor {
+        async fn deploy(&self, _req: DeployRequest) -> anyhow::Result<String> {
+            anyhow::bail!("no capacity for this workload")
+        }
+        fn refused_for_good(&self, _error: &anyhow::Error) -> bool {
+            self.for_good
         }
         async fn stop(&self, _workload_id: &str) -> anyhow::Result<()> {
             Ok(())
@@ -1928,6 +1977,7 @@ mod tests {
         answer: Result<String, String>,
         asked: std::sync::Mutex<Vec<String>>,
         released: std::sync::Mutex<Vec<(u64, bool)>>,
+        abandoned: std::sync::Mutex<Vec<u64>>,
     }
 
     #[async_trait]
@@ -1942,8 +1992,20 @@ mod tests {
             self.answer.clone()
         }
 
-        async fn release(&self, lease_id: u64, deployed: bool) {
-            self.released.lock().unwrap().push((lease_id, deployed));
+        async fn deploy_refused(
+            &self,
+            _tenant: agent_core::TenantAccount,
+            lease_id: u64,
+            final_reason: Option<String>,
+        ) {
+            self.released
+                .lock()
+                .unwrap()
+                .push((lease_id, final_reason.is_some()));
+        }
+
+        async fn abandoned(&self, lease_id: u64) {
+            self.abandoned.lock().unwrap().push(lease_id);
         }
     }
 
@@ -1974,6 +2036,7 @@ mod tests {
             answer: Ok(mirror.clone()),
             asked: std::sync::Mutex::new(Vec::new()),
             released: std::sync::Mutex::new(Vec::new()),
+            abandoned: std::sync::Mutex::new(Vec::new()),
         });
         let handler = handler.with_image_layers(prepare.clone());
         let handler: &dyn VerifiedSpecHandler = &handler;
@@ -1983,9 +2046,9 @@ mod tests {
             .expect("the layers are there");
         assert_eq!(*prepare.asked.lock().unwrap(), vec![digest.clone()]);
         // IL7: a deployed lease keeps its layers; the hook only forgets its prepared state.
-        assert_eq!(
-            *prepare.released.lock().unwrap(),
-            vec![(lease_id_of_layers(), true)]
+        assert!(
+            prepare.released.lock().unwrap().is_empty(),
+            "a deployed lease gives nothing back"
         );
         let deploys = executor.deploys.lock().unwrap();
         assert_eq!(deploys.len(), 1);
@@ -2023,6 +2086,7 @@ mod tests {
             answer: Ok("127.0.0.1:5055/app@x".to_string()),
             asked: std::sync::Mutex::new(Vec::new()),
             released: std::sync::Mutex::new(Vec::new()),
+            abandoned: std::sync::Mutex::new(Vec::new()),
         });
         let handler = handler.with_image_layers(prepare.clone());
         let handler: &dyn VerifiedSpecHandler = &handler;
@@ -2049,6 +2113,7 @@ mod tests {
             answer: Err("the image layers are not here yet, tried again".to_string()),
             asked: std::sync::Mutex::new(Vec::new()),
             released: std::sync::Mutex::new(Vec::new()),
+            abandoned: std::sync::Mutex::new(Vec::new()),
         });
         let handler = handler.with_image_layers(prepare);
         let handler: &dyn VerifiedSpecHandler = &handler;
@@ -2063,9 +2128,34 @@ mod tests {
         assert!(executor.deploys.lock().unwrap().is_empty());
     }
 
-    /// The lease `verified` builds (see `verified_on`'s default).
-    fn lease_id_of_layers() -> u64 {
-        4294967303
+    /// IL11: a deploy refused before any record leaves the prepared layers for the next try; a
+    /// refusal of the request itself is final and gives them back.
+    #[tokio::test]
+    async fn il11_a_refused_deploy_keeps_the_layers_unless_the_request_is_refused_for_good() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        for (for_good, expected) in [(false, false), (true, true)] {
+            let executor = Arc::new(FailingExecutor { for_good });
+            let (handler, _dir) = handler(executor, 0);
+            let prepare = Arc::new(PrepareDouble {
+                answer: Ok("127.0.0.1:5055/app@x".to_string()),
+                asked: std::sync::Mutex::new(Vec::new()),
+                released: std::sync::Mutex::new(Vec::new()),
+                abandoned: std::sync::Mutex::new(Vec::new()),
+            });
+            let handler = handler.with_image_layers(prepare.clone());
+            let handler: &dyn VerifiedSpecHandler = &handler;
+            let refused = handler
+                .on_verified_spec(verified(layers_spec(
+                    &format!("registry.example/app@{digest}"),
+                    &digest,
+                )))
+                .await;
+            assert!(refused.is_err());
+            assert_eq!(
+                *prepare.released.lock().unwrap(),
+                vec![(4294967303, expected)]
+            );
+        }
     }
 
     #[tokio::test]
@@ -2078,10 +2168,11 @@ mod tests {
             answer: Ok("127.0.0.1:5055/app@x".to_string()),
             asked: std::sync::Mutex::new(Vec::new()),
             released: std::sync::Mutex::new(Vec::new()),
+            abandoned: std::sync::Mutex::new(Vec::new()),
         });
         let handler = handler.with_image_layers(prepare.clone());
         handler.on_abandoned(77).await;
-        assert_eq!(*prepare.released.lock().unwrap(), vec![(77, false)]);
+        assert_eq!(*prepare.abandoned.lock().unwrap(), vec![77]);
         // Without the layers source there is nothing to give back.
         let (plain, _dir2) = self::handler(Arc::clone(&executor), 0);
         plain.on_abandoned(77).await;
@@ -2098,6 +2189,7 @@ mod tests {
             answer: Ok("127.0.0.1:5055/app@x".to_string()),
             asked: std::sync::Mutex::new(Vec::new()),
             released: std::sync::Mutex::new(Vec::new()),
+            abandoned: std::sync::Mutex::new(Vec::new()),
         });
         let handler = handler.with_image_layers(prepare.clone());
         let handler: &dyn VerifiedSpecHandler = &handler;

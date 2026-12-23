@@ -442,6 +442,15 @@ impl FetchSlots {
         }
     }
 
+    /// IL11/IL12: a refusal for good decided outside a fetch (a deploy the Agent refused for
+    /// good). The lease keeps no ready answer and starts nothing more.
+    pub fn refuse(&mut self, key: LeaseKey, reason: String) {
+        self.ready.remove(&key);
+        self.not_before.remove(&key);
+        self.line.retain(|(queued, _)| *queued != key);
+        self.refused.insert(key, reason);
+    }
+
     /// A lease ended: its running fetch is cancelled (the flag is set, so the download stops
     /// before its next blob), and it leaves the line and forgets its answers. The slot is not
     /// freed here: it is freed when the fetch reports its end (RD3), so the bytes and the slot

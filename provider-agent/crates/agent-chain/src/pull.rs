@@ -708,6 +708,9 @@ impl PullWatcher {
         };
         if !matches!(lease_state, LeaseState::Created | LeaseState::Active) {
             if self.mark_once(&WatcherSetsRef::NonAbandonable, lease_id) {
+                // IL7b: a lease that ended any other way than the Agent's own abandonment gives
+                // back what the delivery kept aside for it (the handler checks for a record).
+                self.release_kept_layers(lease_id);
                 info!(
                     lease_id,
                     state = ?lease_state,
@@ -958,6 +961,13 @@ impl PullWatcher {
                  Control Plane's own ledger owns that side (ADR-044 §4's off-chain clause)"
             );
             outcome.newly_awaiting_spec += 1;
+        }
+    }
+
+    /// IL7/IL7b: a lease that will not be deployed gives back what the delivery kept for it.
+    fn release_kept_layers(&self, lease_id: u64) {
+        if let Some(delivery) = self.delivery.clone() {
+            tokio::spawn(async move { delivery.abandoned(lease_id).await });
         }
     }
 

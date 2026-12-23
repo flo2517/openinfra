@@ -481,14 +481,6 @@ fn removal_window(pending: &[String], cursor: usize) -> Vec<String> {
         .collect()
 }
 
-/// The cursor for the next pass: each pass moves on by one window.
-fn next_removal_cursor() -> usize {
-    REMOVAL_CURSOR.fetch_add(
-        MAX_IMAGE_REMOVALS_PER_PASS,
-        std::sync::atomic::Ordering::Relaxed,
-    )
-}
-
 #[cfg(test)]
 mod il1_window_tests {
     use super::*;
@@ -2577,7 +2569,12 @@ impl DockerExecutor {
             Err(_) => return 0,
         };
         let mut confirmed = 0;
-        for reference in removal_window(&pending, next_removal_cursor()) {
+        // IL1b: the cursor moves by the removals this pass actually tried, so the pass after a
+        // timeout starts after the reference that timed out.
+        let start = REMOVAL_CURSOR.load(std::sync::atomic::Ordering::Relaxed);
+        let mut tried = 0;
+        for reference in removal_window(&pending, start) {
+            tried += 1;
             match bounded_removal(self.engine.as_ref(), &reference).await {
                 Removal::Done => {
                     if let Ok(mut guard) = layers.records.write() {
@@ -2594,6 +2591,7 @@ impl DockerExecutor {
                 }
             }
         }
+        REMOVAL_CURSOR.fetch_add(tried, std::sync::atomic::Ordering::Relaxed);
         confirmed
     }
 
@@ -4099,6 +4097,17 @@ impl DockerExecutor {
 
 #[async_trait]
 impl Executor for DockerExecutor {
+    async fn check_deploy(&self, req: &DeployRequest) -> anyhow::Result<()> {
+        self.deployment(req).map(|_| ()).map_err(Into::into)
+    }
+
+    fn refused_for_good(&self, error: &anyhow::Error) -> bool {
+        matches!(
+            error.downcast_ref::<ExecutorError>(),
+            Some(ExecutorError::InvalidRequest(_))
+        )
+    }
+
     async fn deploy(&self, request: DeployRequest) -> Result<String> {
         self.deploy_and_tidy(request, None).await
     }
@@ -4456,6 +4465,17 @@ impl RoutingExecutor {
 
 #[async_trait]
 impl Executor for RoutingExecutor {
+    async fn check_deploy(&self, req: &DeployRequest) -> anyhow::Result<()> {
+        match agent_api::proto::Runtime::try_from(req.runtime) {
+            Ok(agent_api::proto::Runtime::Vm) => Ok(()),
+            _ => self.docker.check_deploy(req).await,
+        }
+    }
+
+    fn refused_for_good(&self, error: &anyhow::Error) -> bool {
+        self.docker.refused_for_good(error)
+    }
+
     async fn deploy(&self, req: DeployRequest) -> Result<String> {
         // RUNTIME_UNSPECIFIED (proto3 default -- every DeployRequest built
         // before this field existed) and an unrecognized future enum
