@@ -236,3 +236,21 @@ func TestAPinMismatchIsRetriedOnceWithAFreshRecord(t *testing.T) {
 		t.Fatal("a mismatched pin with no fresh record must not connect")
 	}
 }
+
+// With the dashboard fallback off, a provider that never had a signed record is
+// not dialed through the dashboard (the K6 setting).
+func TestTheDashboardFallbackCanBeTurnedOff(t *testing.T) {
+	signer := rrKey(9)
+	account := accountOf(signer)
+	var mailboxGets, dashboardHits atomic.Int32
+	box := fakeMailbox(t, accountOf(rrKey(10)), rrRecord(rrKey(10), rrGenesis, rrNow-10, "203.0.113.30:7443"), &mailboxGets)
+	dash := dashboardFor(t, account, "198.51.100.2:7443", &dashboardHits)
+	client := clientFor(t, dash.URL, readerAt(t, rrNow, box.URL))
+	client.config.NoDashboardFallback = true
+	if _, err := client.endpointFor(context.Background(), providerIDHex(account), &account, true); err == nil {
+		t.Fatal("with the fallback off, a provider with no record must not be resolved")
+	}
+	if dashboardHits.Load() != 0 {
+		t.Fatalf("the dashboard must not be asked with the fallback off, asked %d times", dashboardHits.Load())
+	}
+}

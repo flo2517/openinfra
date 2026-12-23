@@ -32,6 +32,16 @@ The validator dials only public addresses. A name is resolved once and every
 address it resolves to must be public; the dev option
 `VALIDATOR_ALLOW_PRIVATE_ENDPOINTS` exists for local stacks only.
 
+## The dashboard fallback (validators)
+
+Today the validator takes a provider's address from the Control Plane dashboard
+(`GET /api/v1/agent-endpoint/{provider_id}`). That is the fallback, and it is used
+only for a provider whose signed record the validator has never held. Its
+connection is not pinned to a signed key, and it does not count for K6.
+`VALIDATOR_DASHBOARD_FALLBACK=off` turns it off: a provider with no signed record
+is then not dialed. Off needs `VALIDATOR_ENDPOINT_MAILBOXES`, and the K6 suite
+runs with it off.
+
 ## What the record guarantees
 
 The record is public and signed by the provider's identity key. It is a link,

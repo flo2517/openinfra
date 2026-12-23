@@ -109,6 +109,10 @@ type ChallengeClientConfig struct {
 	// AllowPrivateEndpoints is the dev option: an endpoint in a private or other
 	// non-public range is dialed. Off in production (RR3).
 	AllowPrivateEndpoints bool
+	// NoDashboardFallback turns the dashboard fallback off: a provider with no
+	// signed record ever held is not dialed (a challenge that cannot be attempted).
+	// The K6 suite sets it, so a run cannot pass through the dashboard.
+	NoDashboardFallback bool
 	// ClientCertificate is presented as this validator's mTLS client
 	// identity -- see blockchainbridge.Registrar.ClientIdentity.
 	ClientCertificate tls.Certificate
@@ -166,6 +170,10 @@ func (c *ChallengeClient) endpointFor(ctx context.Context, providerID string, ac
 			return endpoint, nil
 		case SourceNotLive:
 			return AgentEndpoint{}, fmt.Errorf("provider %s is not Verified or Active on the chain; not dialed", providerID)
+		case SourceNone:
+			if c.config.NoDashboardFallback {
+				return AgentEndpoint{}, fmt.Errorf("provider %s has no signed endpoint record and the dashboard fallback is off; not dialed", providerID)
+			}
 		}
 	}
 	return c.config.Resolver.Resolve(ctx, providerID)

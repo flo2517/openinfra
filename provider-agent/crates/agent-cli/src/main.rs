@@ -148,6 +148,24 @@ enum Commands {
     /// its local network and cloud metadata.
     #[command(subcommand)]
     NetworkPolicy(network_policy::NetworkPolicyCommand),
+    /// Provider-signed attestations: list the workloads stopped by the
+    /// Control Plane, and clear a stop (ADR-039 Amendment 1, EA7).
+    #[command(subcommand)]
+    Attestation(AttestationCommand),
+}
+
+#[derive(Subcommand)]
+enum AttestationCommand {
+    /// List the workloads whose attestations were refused for good, and why.
+    /// Nothing is signed for them until one is cleared.
+    Stops,
+    /// Clears the stop of one workload, so its attestations are sent again.
+    /// The stored, unaccepted entry is sent first; nothing is signed at a
+    /// sequence that is already used.
+    ClearStop {
+        /// The workload id (the part after the provider id in the subject).
+        workload_id: String,
+    },
 }
 
 /// The config `init` writes (ADR-044 Amendment 2). `pull` is the default
@@ -2777,6 +2795,33 @@ fn load_config() -> Result<AgentConfig> {
 }
 
 /// `load_config`, refusing a file that another account can write.
+/// `attestation stops` and `attestation clear-stop`. Both read the local state
+/// only; clearing never signs anything.
+fn handle_attestation(command: AttestationCommand) -> Result<()> {
+    let config = load_trusted_config()?;
+    let state = LocalState::open(&config.executor.state_path)?;
+    match command {
+        AttestationCommand::Stops => {
+            let stops = state.list_event_refused()?;
+            if stops.is_empty() {
+                println!("No attestation stops.");
+            }
+            for (subject, reason) in stops {
+                println!("{subject}: {reason}");
+            }
+        }
+        AttestationCommand::ClearStop { workload_id } => {
+            let provider_id = config.agent.id.clone().ok_or_else(|| {
+                anyhow::anyhow!("provider is not joined; no provider id to clear a stop for")
+            })?;
+            let subject = format!("{provider_id}:{workload_id}");
+            state.clear_event_refused("PROVIDER_ATTESTED", subject.as_bytes())?;
+            println!("Cleared the stop of {workload_id}. Its stored entry is sent again first.");
+        }
+    }
+    Ok(())
+}
+
 fn load_trusted_config() -> Result<AgentConfig> {
     parse_config(&agent_core::trusted_file::read_trusted(
         std::path::Path::new("config.yaml"),
@@ -3252,6 +3297,7 @@ async fn main() -> Result<()> {
         Commands::Activate => handle_activate().await?,
         Commands::Account => handle_account().await?,
         Commands::NetworkPolicy(command) => network_policy::run(command).await?,
+        Commands::Attestation(command) => handle_attestation(command)?,
         Commands::Status => error!("status is not implemented"),
     }
     Ok(())

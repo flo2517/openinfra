@@ -319,7 +319,24 @@ func runLoop(chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Regi
 		fmt.Printf("networkvalidator: endpoints from signed records (%d mailboxes); the dashboard only for providers with no record\n", len(mailboxes))
 	}
 
+	// VALIDATOR_DASHBOARD_FALLBACK=off: a provider with no signed record ever held is
+	// not dialed. The dashboard address is not pinned to a signed key and does not
+	// count for K6. Off needs the mailboxes; on (the default) is the earlier behaviour.
+	noDashboardFallback := false
+	switch os.Getenv("VALIDATOR_DASHBOARD_FALLBACK") {
+	case "", "on":
+	case "off":
+		if records == nil {
+			return errors.New("VALIDATOR_DASHBOARD_FALLBACK=off needs VALIDATOR_ENDPOINT_MAILBOXES: with no records, no provider could be dialed")
+		}
+		noDashboardFallback = true
+		fmt.Println("networkvalidator: VALIDATOR_DASHBOARD_FALLBACK=off: only signed records are dialed")
+	default:
+		return errors.New("VALIDATOR_DASHBOARD_FALLBACK must be on or off")
+	}
+
 	challenger := networkvalidator.NewChallengeClient(networkvalidator.ChallengeClientConfig{
+		NoDashboardFallback:   noDashboardFallback,
 		Resolver:              resolver,
 		ClientCertificate:     clientCert,
 		AgentServerCAPool:     agentCAPool,
