@@ -23,10 +23,12 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	StorageNodeService_PutBlob_FullMethodName       = "/openinfra.storage.v1.StorageNodeService/PutBlob"
-	StorageNodeService_GetBlob_FullMethodName       = "/openinfra.storage.v1.StorageNodeService/GetBlob"
-	StorageNodeService_ChallengeBlob_FullMethodName = "/openinfra.storage.v1.StorageNodeService/ChallengeBlob"
-	StorageNodeService_DeleteBlob_FullMethodName    = "/openinfra.storage.v1.StorageNodeService/DeleteBlob"
+	StorageNodeService_PutBlob_FullMethodName        = "/openinfra.storage.v1.StorageNodeService/PutBlob"
+	StorageNodeService_GetBlob_FullMethodName        = "/openinfra.storage.v1.StorageNodeService/GetBlob"
+	StorageNodeService_ChallengeBlob_FullMethodName  = "/openinfra.storage.v1.StorageNodeService/ChallengeBlob"
+	StorageNodeService_DeleteBlob_FullMethodName     = "/openinfra.storage.v1.StorageNodeService/DeleteBlob"
+	StorageNodeService_PutGrantedBlob_FullMethodName = "/openinfra.storage.v1.StorageNodeService/PutGrantedBlob"
+	StorageNodeService_ListNamedBlobs_FullMethodName = "/openinfra.storage.v1.StorageNodeService/ListNamedBlobs"
 )
 
 // StorageNodeServiceClient is the client API for StorageNodeService service.
@@ -52,6 +54,13 @@ type StorageNodeServiceClient interface {
 	ChallengeBlob(ctx context.Context, in *ChallengeBlobRequest, opts ...grpc.CallOption) (*ChallengeBlobResponse, error)
 	// Deletes the caller's blob. Deleting a blob that is not held succeeds.
 	DeleteBlob(ctx context.Context, in *DeleteBlobRequest, opts ...grpc.CallOption) (*DeleteBlobResponse, error)
+	// ADR-068 Amendment 2: stores a blob under a name, in the namespace of the
+	// tenant that signed the grant. The caller is the Agent the grant names, not
+	// the tenant. The first message is the header, the others are data.
+	PutGrantedBlob(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[PutGrantedBlobRequest, PutGrantedBlobResponse], error)
+	// Lists the caller's named blobs under a prefix, in byte order of the names.
+	// It returns no contents, and cannot prove that nothing was left out.
+	ListNamedBlobs(ctx context.Context, in *ListNamedBlobsRequest, opts ...grpc.CallOption) (*ListNamedBlobsResponse, error)
 }
 
 type storageNodeServiceClient struct {
@@ -114,6 +123,29 @@ func (c *storageNodeServiceClient) DeleteBlob(ctx context.Context, in *DeleteBlo
 	return out, nil
 }
 
+func (c *storageNodeServiceClient) PutGrantedBlob(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[PutGrantedBlobRequest, PutGrantedBlobResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &StorageNodeService_ServiceDesc.Streams[2], StorageNodeService_PutGrantedBlob_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[PutGrantedBlobRequest, PutGrantedBlobResponse]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type StorageNodeService_PutGrantedBlobClient = grpc.ClientStreamingClient[PutGrantedBlobRequest, PutGrantedBlobResponse]
+
+func (c *storageNodeServiceClient) ListNamedBlobs(ctx context.Context, in *ListNamedBlobsRequest, opts ...grpc.CallOption) (*ListNamedBlobsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListNamedBlobsResponse)
+	err := c.cc.Invoke(ctx, StorageNodeService_ListNamedBlobs_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // StorageNodeServiceServer is the server API for StorageNodeService service.
 // All implementations must embed UnimplementedStorageNodeServiceServer
 // for forward compatibility.
@@ -137,6 +169,13 @@ type StorageNodeServiceServer interface {
 	ChallengeBlob(context.Context, *ChallengeBlobRequest) (*ChallengeBlobResponse, error)
 	// Deletes the caller's blob. Deleting a blob that is not held succeeds.
 	DeleteBlob(context.Context, *DeleteBlobRequest) (*DeleteBlobResponse, error)
+	// ADR-068 Amendment 2: stores a blob under a name, in the namespace of the
+	// tenant that signed the grant. The caller is the Agent the grant names, not
+	// the tenant. The first message is the header, the others are data.
+	PutGrantedBlob(grpc.ClientStreamingServer[PutGrantedBlobRequest, PutGrantedBlobResponse]) error
+	// Lists the caller's named blobs under a prefix, in byte order of the names.
+	// It returns no contents, and cannot prove that nothing was left out.
+	ListNamedBlobs(context.Context, *ListNamedBlobsRequest) (*ListNamedBlobsResponse, error)
 	mustEmbedUnimplementedStorageNodeServiceServer()
 }
 
@@ -158,6 +197,12 @@ func (UnimplementedStorageNodeServiceServer) ChallengeBlob(context.Context, *Cha
 }
 func (UnimplementedStorageNodeServiceServer) DeleteBlob(context.Context, *DeleteBlobRequest) (*DeleteBlobResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method DeleteBlob not implemented")
+}
+func (UnimplementedStorageNodeServiceServer) PutGrantedBlob(grpc.ClientStreamingServer[PutGrantedBlobRequest, PutGrantedBlobResponse]) error {
+	return status.Error(codes.Unimplemented, "method PutGrantedBlob not implemented")
+}
+func (UnimplementedStorageNodeServiceServer) ListNamedBlobs(context.Context, *ListNamedBlobsRequest) (*ListNamedBlobsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListNamedBlobs not implemented")
 }
 func (UnimplementedStorageNodeServiceServer) mustEmbedUnimplementedStorageNodeServiceServer() {}
 func (UnimplementedStorageNodeServiceServer) testEmbeddedByValue()                            {}
@@ -234,6 +279,31 @@ func _StorageNodeService_DeleteBlob_Handler(srv interface{}, ctx context.Context
 	return interceptor(ctx, in, info, handler)
 }
 
+func _StorageNodeService_PutGrantedBlob_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(StorageNodeServiceServer).PutGrantedBlob(&grpc.GenericServerStream[PutGrantedBlobRequest, PutGrantedBlobResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type StorageNodeService_PutGrantedBlobServer = grpc.ClientStreamingServer[PutGrantedBlobRequest, PutGrantedBlobResponse]
+
+func _StorageNodeService_ListNamedBlobs_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListNamedBlobsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(StorageNodeServiceServer).ListNamedBlobs(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: StorageNodeService_ListNamedBlobs_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(StorageNodeServiceServer).ListNamedBlobs(ctx, req.(*ListNamedBlobsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // StorageNodeService_ServiceDesc is the grpc.ServiceDesc for StorageNodeService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -249,6 +319,10 @@ var StorageNodeService_ServiceDesc = grpc.ServiceDesc{
 			MethodName: "DeleteBlob",
 			Handler:    _StorageNodeService_DeleteBlob_Handler,
 		},
+		{
+			MethodName: "ListNamedBlobs",
+			Handler:    _StorageNodeService_ListNamedBlobs_Handler,
+		},
 	},
 	Streams: []grpc.StreamDesc{
 		{
@@ -260,6 +334,11 @@ var StorageNodeService_ServiceDesc = grpc.ServiceDesc{
 			StreamName:    "GetBlob",
 			Handler:       _StorageNodeService_GetBlob_Handler,
 			ServerStreams: true,
+		},
+		{
+			StreamName:    "PutGrantedBlob",
+			Handler:       _StorageNodeService_PutGrantedBlob_Handler,
+			ClientStreams: true,
 		},
 	},
 	Metadata: "openinfra/storage/v1/storage.proto",
