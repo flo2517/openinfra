@@ -632,12 +632,16 @@ services:
   # one crash-looping on a bad key file -- `make dev-up` would report
   # success either way.
   networkvalidator:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     build:
       context: ..
       dockerfile: control-plane/Dockerfile
     entrypoint: ["/usr/local/bin/networkvalidator"]
     command: ["run"]
     environment:
+      VALIDATOR_ENDPOINT_MAILBOXES: ${VALIDATOR_ENDPOINT_MAILBOXES:-}
+      VALIDATOR_DASHBOARD_FALLBACK: ${VALIDATOR_DASHBOARD_FALLBACK:-on}
       SUBSTRATE_RPC_URL: http://blockchain-node:9944
       VALIDATOR_SIGNER_KEY_FILE: /run/openinfra-validator/validator-key.pem
       DASHBOARD_BASE_URL: http://control-plane:8080
@@ -681,6 +685,8 @@ services:
   # generates all three keys unconditionally, so they exist whether or
   # not this profile is enabled).
   networkvalidator-2:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     profiles: ["multi-node"]
     build:
       context: ..
@@ -688,6 +694,8 @@ services:
     entrypoint: ["/usr/local/bin/networkvalidator"]
     command: ["run"]
     environment:
+      VALIDATOR_ENDPOINT_MAILBOXES: ${VALIDATOR_ENDPOINT_MAILBOXES:-}
+      VALIDATOR_DASHBOARD_FALLBACK: ${VALIDATOR_DASHBOARD_FALLBACK:-on}
       SUBSTRATE_RPC_URL: http://blockchain-node:9944
       VALIDATOR_SIGNER_KEY_FILE: /run/openinfra-validator/validator-2-key.pem
       DASHBOARD_BASE_URL: http://control-plane:8080
@@ -721,6 +729,8 @@ services:
       - no-new-privileges:true
 
   networkvalidator-3:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     profiles: ["multi-node"]
     build:
       context: ..
@@ -728,6 +738,8 @@ services:
     entrypoint: ["/usr/local/bin/networkvalidator"]
     command: ["run"]
     environment:
+      VALIDATOR_ENDPOINT_MAILBOXES: ${VALIDATOR_ENDPOINT_MAILBOXES:-}
+      VALIDATOR_DASHBOARD_FALLBACK: ${VALIDATOR_DASHBOARD_FALLBACK:-on}
       SUBSTRATE_RPC_URL: http://blockchain-node:9944
       VALIDATOR_SIGNER_KEY_FILE: /run/openinfra-validator/validator-3-key.pem
       DASHBOARD_BASE_URL: http://control-plane:8080
