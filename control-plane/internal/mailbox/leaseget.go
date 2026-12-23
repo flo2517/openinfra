@@ -8,8 +8,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
+	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -37,7 +40,7 @@ import (
 const (
 	// leaseGetBlockWindow is how far the request's block may differ from the mailbox's
 	// finalized head, either way.
-	leaseGetBlockWindow = 64
+	leaseGetBlockWindow = 16
 	// LM1: per-source budgets, counted before any chain read.
 	maxLeasePutsPerSourcePerMinute = 30
 	maxLeaseGetsPerSourcePerMinute = 120
@@ -77,8 +80,9 @@ func (l *sourceLimiter) allow(src string, now time.Time) bool {
 		l.stamps[src] = recent
 		return false
 	}
+	// GT4: when the table is full, a new source is refused, never forgetting the others.
 	if _, ok := l.stamps[src]; !ok && len(l.stamps) >= maxLeaseSourcesTracked {
-		l.stamps = map[string][]time.Time{}
+		return false
 	}
 	l.stamps[src] = append(recent, now)
 	return true
@@ -90,16 +94,25 @@ type leaseReadState struct {
 	requireTLS bool
 	puts       *sourceLimiter
 	gets       *sourceLimiter
+	accounts   *sourceLimiter // GT2b: per gateway account, counted after the signature
 	badSigs    *badSignatures
 }
 
-// SetLeaseMailboxID sets the identifier this mailbox signs into a read (the public
-// base URL the operator configures, exactly as the gateway uses it). Empty refuses reads.
-func (s *LeaseEndpointStore) SetLeaseMailboxID(id string, requireTLS bool) {
+// SetLeaseMailboxID sets the identifier this mailbox signs into a read: the public
+// base URL the operator configures. The form is normal (no final slash, lower-case
+// scheme and host), and at most 65,535 bytes, the u16 length of the message. Empty
+// refuses reads. requireTLS false (dev only) still refuses a plain-http request that
+// does not name a loopback host.
+func (s *LeaseEndpointStore) SetLeaseMailboxID(id string, requireTLS bool) error {
+	id = strings.TrimSuffix(strings.ToLower(id), "/")
+	if len(id) > math.MaxUint16 {
+		return errors.New("mailbox: the mailbox identifier is longer than 65,535 bytes")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reads.mailboxID = id
 	s.reads.requireTLS = requireTLS
+	return nil
 }
 
 // decodeGatewayTransportKey reads Gateway::Gateways' value: the endpoint (a SCALE
@@ -165,7 +178,10 @@ func parseGetHeaders(r *http.Request) (account [32]byte, block uint64, sig []byt
 	return account, block, sig, true
 }
 
-func leaseNotFound(w http.ResponseWriter) {
+// refuseRead answers the one 404 for every refusal and logs why (GT3). The answer
+// itself is never logged.
+func (s *Server) refuseRead(w http.ResponseWriter, lease uint64, reason string) {
+	s.log.Info("signed lease read refused", "lease_id", lease, "reason", reason)
 	writeError(w, http.StatusNotFound, leaseNotFoundBody)
 }
 
@@ -177,12 +193,12 @@ func (s *Server) getLeaseEndpointRecord(w http.ResponseWriter, r *http.Request, 
 		writeError(w, http.StatusTooManyRequests, "too many reads from this source")
 		return
 	}
-	if st.reads.requireTLS && r.TLS == nil {
+	if r.TLS == nil && !(!st.reads.requireTLS && loopbackHost(r.Host)) {
 		writeError(w, http.StatusForbidden, "https is required for a signed read")
 		return
 	}
 	if st.reads.mailboxID == "" {
-		leaseNotFound(w)
+		s.refuseRead(w, leaseID, "no mailbox identifier is set")
 		return
 	}
 	if st.reads.badSigs.over(r) {
@@ -191,7 +207,7 @@ func (s *Server) getLeaseEndpointRecord(w http.ResponseWriter, r *http.Request, 
 	}
 	account, block, sig, ok := parseGetHeaders(r)
 	if !ok {
-		leaseNotFound(w)
+		s.refuseRead(w, leaseID, "the headers are malformed")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
@@ -203,7 +219,7 @@ func (s *Server) getLeaseEndpointRecord(w http.ResponseWriter, r *http.Request, 
 	}
 	finalized := head.FinalizedBlock()
 	if block > finalized+leaseGetBlockWindow || finalized > block+leaseGetBlockWindow {
-		leaseNotFound(w)
+		s.refuseRead(w, leaseID, "the block is outside the window")
 		return
 	}
 	gh, ok := head.(GatewayHead)
@@ -219,7 +235,11 @@ func (s *Server) getLeaseEndpointRecord(w http.ResponseWriter, r *http.Request, 
 	msg := gateway.LeaseGetMessage(st.genesis, st.reads.mailboxID, leaseID, account, block)
 	if !registered || !ed25519.Verify(transport[:], msg, sig) {
 		st.reads.badSigs.add(r)
-		leaseNotFound(w)
+		s.refuseRead(w, leaseID, "the gateway is unregistered or the signature is bad")
+		return
+	}
+	if !st.reads.accounts.allow(hex.EncodeToString(account[:]), now) {
+		writeError(w, http.StatusTooManyRequests, "too many reads for this gateway")
 		return
 	}
 	facts, exists, err := head.Lease(ctx, leaseID)
@@ -228,12 +248,12 @@ func (s *Server) getLeaseEndpointRecord(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	if !exists || facts.State != LeaseStateActive || finalized >= uint64(facts.End) {
-		leaseNotFound(w)
+		s.refuseRead(w, leaseID, "the lease is unknown or not live")
 		return
 	}
 	wire, held := st.get(leaseID)
 	if !held {
-		leaseNotFound(w)
+		s.refuseRead(w, leaseID, "no record is held")
 		return
 	}
 	presentKey, err := head.PresentKey(ctx, facts.Provider)
@@ -242,10 +262,23 @@ func (s *Server) getLeaseEndpointRecord(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	if _, err := gateway.VerifyLeaseRecord(wire, st.genesis, facts.Provider, leaseID, ed25519.PublicKey(presentKey[:]), now); err != nil {
-		leaseNotFound(w)
+		s.refuseRead(w, leaseID, "the record does not verify under the present key")
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(bytes.Clone(wire))
+}
+
+// loopbackHost reports whether a Host header names the loopback interface (dev only).
+func loopbackHost(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }

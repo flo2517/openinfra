@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/openinfra/network/internal/gateway"
 )
@@ -62,7 +63,9 @@ const testMailbox = "https://mailbox.test"
 func readyRig(t *testing.T) (*leaseRecordRig, gatewayCaller) {
 	t.Helper()
 	rig := newLeaseRecordRig(t, 8, 8)
-	rig.store.SetLeaseMailboxID(testMailbox, true)
+	if err := rig.store.SetLeaseMailboxID(testMailbox, true); err != nil {
+		t.Fatal(err)
+	}
 	g := newGatewayCaller(t, rig)
 	if rr := rig.put(t, "/lease-endpoint-records/7", rig.wire(t, 7, now(), rig.signer)); rr.Code != http.StatusNoContent {
 		t.Fatalf("seed PUT %d", rr.Code)
@@ -195,5 +198,67 @@ func TestRepeatedBadSignaturesCloseTheSource(t *testing.T) {
 	}
 	if rr := serve(rig, g.request(rig, 7, rig.head.finalized, testMailbox, true)); rr.Code != http.StatusTooManyRequests {
 		t.Fatalf("after %d refused signatures: status %d, want 429", maxBadSignaturesPerMinute, rr.Code)
+	}
+}
+
+// GT2b: one gateway account behind many sources is still budgeted.
+func TestOneGatewayAccountIsBudgetedAcrossSources(t *testing.T) {
+	rig, g := readyRig(t)
+	for i := 0; i < maxLeaseGetsPerSourcePerMinute; i++ {
+		req := g.request(rig, 7, rig.head.finalized, testMailbox, true)
+		req.RemoteAddr = "[2001:db8:" + strconv.Itoa(i) + "::1]:1000"
+		serve(rig, req)
+	}
+	req := g.request(rig, 7, rig.head.finalized, testMailbox, true)
+	req.RemoteAddr = "[2001:db9::1]:1000"
+	if rr := serve(rig, req); rr.Code != http.StatusTooManyRequests {
+		t.Fatalf("status %d, want 429 for the account over its budget", rr.Code)
+	}
+}
+
+// GT1b: plain http is served only in dev, and only to a loopback host.
+func TestPlainHTTPIsServedOnlyToLoopbackInDev(t *testing.T) {
+	rig, g := readyRig(t)
+	rig.store.SetLeaseMailboxID(testMailbox, false)
+	req := g.request(rig, 7, rig.head.finalized, testMailbox, false)
+	if rr := serve(rig, req); rr.Code != http.StatusForbidden {
+		t.Fatalf("plain http to a public name: status %d, want 403", rr.Code)
+	}
+	req = g.request(rig, 7, rig.head.finalized, testMailbox, false)
+	req.Host = "127.0.0.1:8080"
+	if rr := serve(rig, req); rr.Code != http.StatusOK {
+		t.Fatalf("plain http to loopback in dev: status %d, want 200", rr.Code)
+	}
+}
+
+// GT3: the identifier is normalised and bounded at set-up.
+func TestTheMailboxIdentifierIsNormalisedAndBounded(t *testing.T) {
+	rig := newLeaseRecordRig(t, 8, 8)
+	if err := rig.store.SetLeaseMailboxID("HTTPS://Mailbox.Test/", true); err != nil {
+		t.Fatal(err)
+	}
+	if rig.store.reads.mailboxID != "https://mailbox.test" {
+		t.Fatalf("identifier %q", rig.store.reads.mailboxID)
+	}
+	if err := rig.store.SetLeaseMailboxID(strings.Repeat("a", 70000), true); err == nil {
+		t.Fatal("an identifier over 65,535 bytes was accepted")
+	}
+}
+
+// GT4: a full table refuses a new source and keeps the others' counts.
+func TestAFullLimiterRefusesNewSourcesAndKeepsTheOthers(t *testing.T) {
+	l := newSourceLimiter(1)
+	now := time.Now()
+	if !l.allow("a", now) {
+		t.Fatal("the first request is refused")
+	}
+	for i := 0; i < maxLeaseSourcesTracked; i++ {
+		l.stamps[strconv.Itoa(i)] = []time.Time{now}
+	}
+	if l.allow("new", now) {
+		t.Fatal("a new source is admitted into a full table")
+	}
+	if l.allow("a", now) {
+		t.Fatal("source a's count was forgotten")
 	}
 }

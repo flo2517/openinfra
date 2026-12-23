@@ -87,6 +87,7 @@ func NewLeaseEndpointStore(genesis [32]byte, maxPerProvider, maxRecords int) *Le
 		reads: leaseReadState{
 			puts:       newSourceLimiter(maxLeasePutsPerSourcePerMinute),
 			gets:       newSourceLimiter(maxLeaseGetsPerSourcePerMinute),
+			accounts:   newSourceLimiter(maxLeaseGetsPerSourcePerMinute),
 			badSigs:    &badSignatures{},
 			requireTLS: true, // GT1: a signed read is https unless the dev switch says otherwise
 		},

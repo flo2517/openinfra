@@ -411,20 +411,24 @@ at the same finalized head (32 bytes, read from the chain, never from the reques
 verifies the signature with that key, as Ed25519 (RFC 8032). The registry does not name the scheme;
 this text does, and a transport key is used only as an Ed25519 public key.
 
-GT1. The request must arrive over https. A mailbox never serves a signed read over plain http,
-except loopback in dev, the same rule as the PUT.
+GT1. The request must arrive over https with a verified certificate. This is what protects the read:
+whoever captures a request would otherwise receive the provider's address. A mailbox serves plain http
+only in dev, and only to a request whose Host names the loopback interface.
 
 GT2. Anyone can become a gateway: registration needs only a bond posted from an account of its
 own. Presence in the registry is therefore not a trust decision. It limits who may read a record
-to accounts that posted the bond, and the bond is what the chain holds against them. The record's
-own signature remains the only proof that an address is the provider's.
+to accounts that posted the bond. Nothing holds the bond against them: deregistration returns the whole
+bond in the same call, and nothing slashes it. So anyone can read every record for the price of a
+short lock-up. The record's own signature remains the only proof that an address is the provider's.
+A gateway account is budgeted as well (GT2b): 120 reads a minute per account, counted after the
+signature, so one account behind many sources is still bounded.
 
 ### The checks, in order
 
 1. The source is inside its per-source budget (120 requests per minute, counted before any other
    check, so the budget answers the same to everyone).
 2. The headers parse: the account is 32 bytes, the block is decimal and fits u64.
-3. The block is within 64 blocks of the mailbox's finalized head, both sides (no older replay, no
+3. The block is within 16 blocks of the mailbox's finalized head, both sides (no older replay, no
    future-dated request).
 4. The account is in `Gateways` at the finalized head, and the signature verifies under its transport
    key over the message above.
@@ -442,16 +446,19 @@ same status, headers and body. A chain read that fails answers 503 with a fixed 
   the provider's signed link between a lease, a key and an address; a copy that someone already holds
   stays verifiable while its signature is valid (as Amendment 3 already says).
 - Nobody learns from the answer whether a lease exists, whether a gateway is registered, or which step
-  failed. Response timing differs between steps and is not hidden; the lookup is a map read, so the
-  difference is small, and the budget in check 1 is the bound.
+  failed. Response timing differs between steps and is not hidden. The gateway lookup and the lease
+  lookup are chain reads (three in all, with the present key), so the difference is larger than a map
+  read, and the budget in checks 1 and the per-account budget are the bound. Each refusal is logged with
+  its reason on the mailbox, never the answer itself (GT3).
 
 ### Replay
 
 The message binds the genesis (no other chain), the mailbox identifier (a request for one mailbox is
-not valid at another), the lease and the gateway, and a finalized block within 64 blocks (a request
-cannot be kept and used later). Within the window a captured request can be replayed to the same
-mailbox for the same lease and gateway; the answer is the same record the gateway was allowed to read,
-so the replay gains nothing.
+not valid at another), the lease and the gateway, and a finalized block within 16 blocks (a request
+cannot be kept for long). The signature does not stop a replay: whoever captures a request within the
+window receives the record the gateway was allowed to read, and with it the provider's address, for
+the window. That is why GT1 requires https. Keeping the window short limits the exposure; a new
+signature costs the gateway nothing.
 
 ### Settled items
 
