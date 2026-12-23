@@ -253,6 +253,12 @@ pub trait LeaseActions: Send + Sync {
     async fn restart_kept(&self, _workload_id: &str, _consumer: [u8; 32]) -> Result<bool, String> {
         Ok(false)
     }
+
+    /// Records the Agent's own attestation that a Completed lease's container
+    /// was stopped (layout 2, LEASE_ENDED: the lease is terminal on chain).
+    /// The Agent does not say who asked; a reader joins that with the
+    /// tenant's finalized call. Default: nothing recorded.
+    fn record_lease_ended(&self, _workload_id: &str, _lease_id: u64) {}
 }
 
 /// The pull watcher (ADR-044 §4). Constructed by agent-cli in
@@ -381,6 +387,9 @@ impl PullWatcher {
                         .store_workload(&stopped_record)
                         .map_err(|error| error.to_string())?;
                     stopped += 1;
+                    if lease.state == LeaseState::Completed {
+                        stop.record_lease_ended(&record.workload_id, lease_id);
+                    }
                     info!(
                         lease_id,
                         workload_id = %record.workload_id,
@@ -1361,6 +1370,7 @@ mod tests {
     struct RecordingStop {
         stopped: Mutex<Vec<String>>,
         restarted: Mutex<Vec<(String, [u8; 32])>>,
+        ended: Mutex<Vec<(String, u64)>>,
     }
 
     #[async_trait]
@@ -1368,6 +1378,13 @@ mod tests {
         async fn stop_workload(&self, workload_id: &str) -> Result<(), String> {
             self.stopped.lock().unwrap().push(workload_id.to_string());
             Ok(())
+        }
+
+        fn record_lease_ended(&self, workload_id: &str, lease_id: u64) {
+            self.ended
+                .lock()
+                .unwrap()
+                .push((workload_id.to_string(), lease_id));
         }
 
         async fn restart_kept(
@@ -1549,9 +1566,19 @@ mod tests {
             let first = watcher.stop_finished_leases().await.expect("sweep");
             let second = watcher.stop_finished_leases().await.expect("sweep again");
             let stopped = stop.stopped.lock().unwrap().clone();
+            let ended = stop.ended.lock().unwrap().clone();
             if expect_stop {
                 assert_eq!(first, 1, "{state:?} lease: one container stopped");
                 assert_eq!(stopped, vec![workload_id.clone()]);
+                let want_ended = if state == LeaseState::Completed {
+                    vec![(workload_id.clone(), lease_id)]
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(
+                    ended, want_ended,
+                    "{state:?} lease: LEASE_ENDED recorded only for Completed, once"
+                );
                 assert_eq!(
                     fx.local_state.workload(&workload_id).expect("record").phase,
                     WorkloadPhase::Stopped
@@ -1560,6 +1587,7 @@ mod tests {
             } else {
                 assert_eq!(first, 0, "{state:?} lease keeps its container");
                 assert!(stopped.is_empty());
+                assert!(ended.is_empty());
             }
         }
     }
