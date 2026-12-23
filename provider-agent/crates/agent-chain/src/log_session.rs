@@ -3,7 +3,8 @@
 //! blocks, and `stop` closes the store first, so a waiting put settles at once, then joins the
 //! workers on a thread of its own. A lease whose session cannot start has no logs; its deploy goes on.
 
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use agent_core::observation::{Record, Stream};
@@ -143,6 +144,89 @@ impl LeaseLogSession {
     }
 }
 
+/// One workload's slot: its session is starting, or running.
+enum Slot<T> {
+    Starting,
+    Running(T),
+}
+
+/// The running sessions, keyed by workload, in memory. A stop ends a workload's session by its
+/// workload id, so it holds even when the lease record cannot be read. A stop that arrives while
+/// the session is still starting is remembered, and the session is stopped as soon as it attaches.
+pub struct SessionRegistry<T> {
+    inner: Mutex<RegistryState<T>>,
+}
+
+struct RegistryState<T> {
+    slots: HashMap<String, Slot<T>>,
+    ended_while_starting: HashSet<String>,
+}
+
+impl<T> Default for SessionRegistry<T> {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(RegistryState {
+                slots: HashMap::new(),
+                ended_while_starting: HashSet::new(),
+            }),
+        }
+    }
+}
+
+impl<T> SessionRegistry<T> {
+    /// Claims a workload's slot before its session starts. `false` when it already has one.
+    pub fn begin(&self, workload: &str) -> bool {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.slots.contains_key(workload) {
+            return false;
+        }
+        state.ended_while_starting.remove(workload);
+        state.slots.insert(workload.to_string(), Slot::Starting);
+        true
+    }
+
+    /// Attaches a started session. Returns it back when the workload ended meanwhile (or never
+    /// began), so the caller stops it at once.
+    pub fn attach(&self, workload: &str, session: T) -> Option<T> {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.ended_while_starting.remove(workload) {
+            return Some(session);
+        }
+        match state.slots.get(workload) {
+            Some(Slot::Starting) => {
+                state
+                    .slots
+                    .insert(workload.to_string(), Slot::Running(session));
+                None
+            }
+            _ => Some(session),
+        }
+    }
+
+    /// Ends a workload. Returns its running session for the caller to stop. A session still
+    /// starting is marked, and stopped when it attaches.
+    pub fn end(&self, workload: &str) -> Option<T> {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match state.slots.remove(workload) {
+            Some(Slot::Running(session)) => Some(session),
+            Some(Slot::Starting) => {
+                state.ended_while_starting.insert(workload.to_string());
+                None
+            }
+            None => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,6 +292,38 @@ mod tests {
             received_at_ms: 1_000 + sequence,
             payload: format!("line {sequence}").into_bytes(),
         }
+    }
+
+    #[test]
+    fn a_workload_has_one_slot_and_a_stop_returns_its_running_session() {
+        let registry: SessionRegistry<u32> = SessionRegistry::default();
+        assert!(registry.begin("w1"));
+        assert!(!registry.begin("w1"), "one slot per workload");
+        assert_eq!(registry.attach("w1", 7), None);
+        assert_eq!(registry.end("w1"), Some(7));
+        assert_eq!(registry.end("w1"), None, "a second stop has nothing to end");
+    }
+
+    #[test]
+    fn a_stop_during_the_start_stops_the_session_when_it_attaches() {
+        let registry: SessionRegistry<u32> = SessionRegistry::default();
+        assert!(registry.begin("w1"));
+        assert_eq!(registry.end("w1"), None);
+        assert_eq!(
+            registry.attach("w1", 9),
+            Some(9),
+            "the session that starts after the stop is handed back to be stopped"
+        );
+        assert!(
+            registry.begin("w1"),
+            "a later deploy of the same workload may begin again"
+        );
+    }
+
+    #[test]
+    fn an_attach_for_a_workload_that_never_began_is_handed_back() {
+        let registry: SessionRegistry<u32> = SessionRegistry::default();
+        assert_eq!(registry.attach("w9", 3), Some(3));
     }
 
     #[test]

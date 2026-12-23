@@ -250,10 +250,11 @@ pub trait Executor: Send + Sync {
 /// task of its own, so a deploy or a stop never waits on the logs, and a failure there is never a
 /// deploy or stop error.
 pub trait LogSessionHook: Send + Sync {
-    /// The container for a lease is running; its logs may start.
-    fn lease_started(&self, lease_id: u64, container_id: &str);
-    /// The lease was stopped on this Agent; its logs end.
-    fn lease_stopped(&self, lease_id: u64);
+    /// The container for a workload's lease is running; its logs may start.
+    fn lease_started(&self, workload_id: &str, lease_id: u64, container_id: &str);
+    /// The workload was stopped on this Agent; its logs end. Keyed by the workload, so it holds
+    /// even when the lease record cannot be read.
+    fn lease_stopped(&self, workload_id: &str);
 }
 
 pub struct AgentGrpcServer {
@@ -819,7 +820,7 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                 if let (Some(hook), Ok(lease_id)) =
                     (self.log_sessions.as_ref(), req.lease_id.parse::<u64>())
                 {
-                    hook.lease_started(lease_id, &container_id);
+                    hook.lease_started(&req.workload_id, lease_id, &container_id);
                 }
                 // design §4.1 (ADR-044 §3/§6): enqueue the provider-signed
                 // confirmation ASYNCHRONOUSLY -- the gRPC response goes back
@@ -1198,8 +1199,8 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                     );
                     emitter.record(&attested_workload_id, lease_id, "STOPPED", payload);
                 }
-                if let (Some(hook), Some(lease_id)) = (self.log_sessions.as_ref(), attested_lease) {
-                    hook.lease_stopped(lease_id);
+                if let Some(hook) = self.log_sessions.as_ref() {
+                    hook.lease_stopped(&attested_workload_id);
                 }
                 Ok(Response::new(StopResponse {
                     success: true,
@@ -2177,14 +2178,14 @@ mod tests {
     struct RecordingLogs(std::sync::Mutex<Vec<String>>);
 
     impl LogSessionHook for RecordingLogs {
-        fn lease_started(&self, lease_id: u64, container_id: &str) {
+        fn lease_started(&self, workload_id: &str, lease_id: u64, container_id: &str) {
             self.0
                 .lock()
                 .unwrap()
-                .push(format!("start {lease_id} {container_id}"));
+                .push(format!("start {workload_id} {lease_id} {container_id}"));
         }
-        fn lease_stopped(&self, lease_id: u64) {
-            self.0.lock().unwrap().push(format!("stop {lease_id}"));
+        fn lease_stopped(&self, workload_id: &str) {
+            self.0.lock().unwrap().push(format!("stop {workload_id}"));
         }
     }
 
@@ -2217,7 +2218,7 @@ mod tests {
         assert!(response.success);
         assert_eq!(
             logs.0.lock().unwrap().as_slice(),
-            ["start 9 container-1".to_string()]
+            ["start workload-9 9 container-1".to_string()]
         );
     }
 
@@ -2248,7 +2249,40 @@ mod tests {
         .expect("stop")
         .into_inner();
         assert!(response.success);
-        assert_eq!(logs.0.lock().unwrap().as_slice(), ["stop 9".to_string()]);
+        assert_eq!(logs.0.lock().unwrap().as_slice(), ["stop w1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_stop_ends_the_log_session_even_when_the_lease_record_cannot_be_read() {
+        let events = Arc::new(RecordingEvents::default());
+        let (event_bus, mut receiver) = mpsc::channel(4);
+        let (mut server, _dir) =
+            attesting_server(Arc::new(NoopExecutor), event_bus, events.clone());
+        let logs = Arc::new(RecordingLogs::default());
+        server.log_sessions = Some(logs.clone());
+        server
+            .local_state
+            .reserve_workload(
+                &workload_record("w1", "not-a-lease", WorkloadPhase::Running),
+                8,
+            )
+            .expect("reserve workload");
+        tokio::spawn(async move {
+            if let Some(AgentEvent::CmdStop { responder, .. }) = receiver.recv().await {
+                let _ = responder.send(Ok(()));
+            }
+        });
+        let response = provider_agent_service_server::ProviderAgentService::stop(
+            &server,
+            Request::new(StopRequest {
+                workload_id: "w1".to_string(),
+            }),
+        )
+        .await
+        .expect("stop")
+        .into_inner();
+        assert!(response.success);
+        assert_eq!(logs.0.lock().unwrap().as_slice(), ["stop w1".to_string()]);
     }
 
     #[tokio::test]
