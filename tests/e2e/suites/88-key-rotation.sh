@@ -114,49 +114,53 @@ register_cleanup "docker rm -f $daemon_name >/dev/null 2>&1 || true"
   networkvalidator run >/dev/null \
   || fail "could not start a daemon with the rotated validator's key"
 
-# An open round in which this validator's evidence, with a score above zero, is
-# on chain. An Agent that refused its challenge would be scored zero.
-scored_round() {
-  curl -fsS "$dashboard_url/api/v1/validator/rounds/$provider_id" 2>/dev/null | python3 -c '
+# A close deletes a round's evidence, so the rounds in which this validator's is
+# seen, with a score above zero, are kept in a file until one of them reads as
+# closed. (An Agent that refused its challenge would be scored zero.) Any of
+# them will do: one seen just before its end may lack the other validators'.
+seen_file="$work_dir/scored-rounds"
+: >"$seen_file"
+note_scores() {
+  curl -fsS --max-time 10 "$dashboard_url/api/v1/validator/rounds/$provider_id" 2>/dev/null | python3 -c '
 import json, sys
-for dim in json.load(sys.stdin).get("dimensions", []):
-    for r in dim.get("rounds", []):
-        for s in r.get("submissions", []):
-            if s["validator"].lower().replace("0x", "") == sys.argv[1] and s["score_bps"] > 0:
-                print(r["round"], dim["dimension"], s["score_bps"]); sys.exit(0)
-sys.exit(1)
-' "$validator_account"
+seen = set(open(sys.argv[2]).read().splitlines())
+with open(sys.argv[2], "a") as out:
+    for dim in json.load(sys.stdin).get("dimensions") or []:
+        for r in dim.get("rounds") or []:
+            for s in r.get("submissions") or []:
+                line = "%d %s" % (r["round"], dim["dimension"])
+                if s["validator"].lower().replace("0x", "") == sys.argv[1] and s["score_bps"] > 0 and line not in seen:
+                    print("%s: scored %d bps" % (line, s["score_bps"]))
+                    out.write(line + "\n")
+' "$validator_account" "$seen_file"
 }
-log "waiting for the rotated validator's score (a round is about 5 minutes)"
-scored=""
-deadline=$((SECONDS + 900))
-while ((SECONDS < deadline)); do
-  scored="$(scored_round)" && break
-  sleep 3
-done
-[[ -n "$scored" ]] || {
-  docker logs --tail 40 "$daemon_name" >&2 || true
-  fail "no evidence with a score above zero from the rotated validator within 900 seconds"
-}
-read -r round dimension score <<<"$scored"
-log "the rotated validator scored provider $provider_id: round $round, $dimension, $score bps"
-
-# A close deletes the submissions, so the round's result is read after it.
-round_final() {
-  curl -fsS "$dashboard_url/api/v1/validator-scores/$provider_id" 2>/dev/null | python3 -c '
+closed_with_score() {
+  curl -fsS --max-time 10 "$dashboard_url/api/v1/validator-scores/$provider_id" 2>/dev/null | python3 -c '
 import json, sys
-for dim in json.load(sys.stdin).get("dimensions", []):
-    if dim["dimension"] != sys.argv[2]:
-        continue
-    for r in dim.get("rounds", []):
-        if r["round"] == int(sys.argv[1]) and r["status"] == "final" and r["submissions"] >= 3:
+seen = set(open(sys.argv[1]).read().splitlines())
+for dim in json.load(sys.stdin).get("dimensions") or []:
+    for r in dim.get("rounds") or []:
+        line = "%d %s" % (r["round"], dim["dimension"])
+        if line in seen and r["status"] == "final" and r["submissions"] >= 3:
+            print("round %s, final with %d submissions, score %d bps" % (line, r["submissions"], r["score_bps"]))
             sys.exit(0)
 sys.exit(1)
-' "$round" "$dimension"
+' "$seen_file"
 }
-wait_until 900 10 "round $round ($dimension) to close as final" round_final \
-  || fail "round $round ($dimension), with the rotated validator's evidence, did not close as final"
-log "validator score pass: round $round ($dimension) closed final with the rotated validator's evidence"
+log "waiting for a closed round that counts the rotated validator (a round is about 5 minutes)"
+closed=""
+deadline=$((SECONDS + 1500))
+while ((SECONDS < deadline)); do
+  noted="$(note_scores)" || true
+  [[ -z "$noted" ]] || log "rotated validator, $noted"
+  closed="$(closed_with_score)" && break
+  sleep 5
+done
+[[ -n "$closed" ]] || {
+  docker logs --tail 60 "$daemon_name" >&2 || true
+  fail "no round closed as final with the rotated validator's score within 1500 seconds (its scores seen: $(tr '\n' ';' <"$seen_file"))"
+}
+log "validator score pass: $closed, the rotated validator's included"
 docker rm -f "$daemon_name" >/dev/null 2>&1 || true
 
 validator_step "$new_key_file" request-exit

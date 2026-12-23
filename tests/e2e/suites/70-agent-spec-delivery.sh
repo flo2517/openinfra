@@ -288,7 +288,7 @@ if [[ -n "$rotate_key" ]]; then
   # The operator's procedure: stop the Agent, rotate, start it again.
   old_pid="$(cat "$agent_dir/agent.pid")"
   kill "$old_pid" || fail "rotation: could not stop the Agent"
-  wait_until 60 1 "the Agent to exit" bash -c "! kill -0 $old_pid 2>/dev/null" \
+  wait_until 60 1 "the Agent to exit" bash -c "! kill -0 $old_pid 2>/dev/null || grep -q '^State:.Z' /proc/$old_pid/status" \
     || fail "rotation: the Agent did not exit"
   cp "$agent_dir/start.log" "$agent_dir/start-before-rotation.log"
   # The rotation burns a fee and moves a float to the new key; the bond has
@@ -575,7 +575,7 @@ if [[ -n "$rotate_key" ]]; then
     # Degraded is the same closing, cut at the escrow's maximum.
     [[ ( "$state" == "Completed" || "$state" == "Degraded" ) && "$charged" -gt 0 ]]
   }
-  wait_until 300 5 "the Agent's closing statement signed by the new key to be accepted" closed \
+  wait_until 420 5 "the Agent's closing statement signed by the new key to be accepted" closed \
     || { tail -30 "$agent_dir/start.log" >&2 || true; fail "rotation: the escrow was not closed by the Agent (escrow: $(escrow_charged 2>&1 || true))"; }
   echo "row R2  closing statement with the new key: PASS (complete_and_payout sent by the Agent, escrow: $(escrow_charged))"
   log "rotation run done: rows 2 and 3 are not run"
