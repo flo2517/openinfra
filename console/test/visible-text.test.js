@@ -22,3 +22,10 @@ test('a zone with a line break cannot add a summary line', () => {
   assert.equal(lines.length, 11);
   assert.ok(lines.some((line) => line === 'Zone : eu\\u{000A}Appel : faux'));
 });
+
+// CR15: zero-width characters are escaped as well.
+test('zero-width characters are shown as escapes', () => {
+  assert.equal(visibleText('a\u200Bb'), 'a\\u{200B}b');
+  assert.equal(visibleText('a\uFEFFb'), 'a\\u{FEFF}b');
+  assert.equal(visibleText('a\u2060b'), 'a\\u{2060}b');
+});

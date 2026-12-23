@@ -43,3 +43,11 @@ test('reads are pinned to the finalized block and re-checked after each await', 
   assert.match(app, /const lease = await readLease\(rpc, leaseId\);\n\s+\/\/ CR10[\s\S]*?if \(!gate\.allowed\(\)\)/);
   assert.match(app, /tick\(\);\n\s+checkGate\(\);/);
 });
+
+// CR13 and CR14: each runtime check is numbered and an older answer is dropped; the
+// catalogue reads the version at the same pinned block before it lists providers.
+test('runtime answers are numbered and the version is read at the figures\' block', () => {
+  assert.match(app, /const seq = \+\+checkSeq;/);
+  assert.match(app, /if \(seq < appliedSeq\) return;/);
+  assert.match(app, /const runtime = await checkRuntime\(rpc\);\n\s+if \(!runtime\.verified \|\| !gate\.allowed\(\)\) return;/);
+});

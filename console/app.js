@@ -80,7 +80,7 @@ async function main() {
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     chainSpec = await response.text();
   } catch (error) {
-    renderStatus({ state: 'error', text: 'Spécification de chaîne introuvable (' + error.message + '). La console ne peut pas lire le réseau.' });
+    renderStatus({ state: 'error', text: 'Spécification de chaîne introuvable (' + visibleText(error.message) + '). La console ne peut pas lire le réseau.' });
     return;
   }
 
@@ -117,13 +117,16 @@ async function main() {
     if (!gate.allowed()) return;
     try {
       const rpc = await pinFinalized((method, params) => connection.request(method, params));
+      // CR14: the version is read at the same pinned block as the figures.
+      const runtime = await checkRuntime(rpc);
+      if (!runtime.verified || !gate.allowed()) return;
       const result = await listProviders(rpc, RESOURCE_MARKET_BOUNDS);
       // CR10: the gate may have closed while the reads were in flight.
       if (!gate.allowed()) return;
       renderCatalogue(result);
     } catch (error) {
-      note('catalogue: ' + error.message);
-      catalogueStatus.textContent = 'Lecture du catalogue impossible : ' + error.message;
+      note('catalogue: ' + visibleText(error.message));
+      catalogueStatus.textContent = 'Lecture du catalogue impossible : ' + visibleText(error.message);
     }
   };
 
@@ -140,9 +143,16 @@ async function main() {
   wireLeaseDetail(connection, () => last, gate);
   wireDeployPreview(gate);
 
+  // CR13: each check gets a number; an answer older than the last one applied is dropped,
+  // so a slow "verified" for an old head cannot reopen the gate after "not verified".
+  let checkSeq = 0;
+  let appliedSeq = 0;
   const checkGate = async () => {
+    const seq = ++checkSeq;
     try {
       const runtime = await checkRuntime(await pinFinalized(gateRpc));
+      if (seq < appliedSeq) return;
+      appliedSeq = seq;
       gate.update(runtime);
       if (!runtime.verified) {
         catalogueStatus.textContent = `Runtime non vérifié (spec_version ${runtime.specVersion}) : aucun chiffre affiché.`;
@@ -151,8 +161,10 @@ async function main() {
         refreshCatalogue();
       }
     } catch (error) {
+      if (seq < appliedSeq) return;
+      appliedSeq = seq;
       gate.update(null);
-      catalogueStatus.textContent = 'Version du runtime inconnue : ' + error.message;
+      catalogueStatus.textContent = 'Version du runtime inconnue : ' + visibleText(error.message);
     }
   };
   checkGate().then(() => {
@@ -163,7 +175,7 @@ async function main() {
   connection
     .request('chain_subscribeFinalizedHeads', [])
     .then(() => undefined)
-    .catch((error) => renderStatus({ state: 'error', text: 'Abonnement aux têtes refusé : ' + error.message }));
+    .catch((error) => renderStatus({ state: 'error', text: 'Abonnement aux têtes refusé : ' + visibleText(error.message) }));
 
   refreshTimer = setInterval(() => {
     if (gate.allowed()) refreshCatalogue();
@@ -226,7 +238,7 @@ function wireLeaseDetail(connection, lastHead, gate) {
       detail.hidden = false;
       status.textContent = 'Bail lu depuis le client léger.';
     } catch (error) {
-      status.textContent = 'Lecture du bail impossible : ' + error.message;
+      status.textContent = 'Lecture du bail impossible : ' + visibleText(error.message);
       detail.hidden = true;
     }
   });
