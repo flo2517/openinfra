@@ -509,13 +509,18 @@ impl Signer {
         envelope: &sharedv1::EventEnvelope,
     ) -> std::result::Result<SignedEntry, Failure> {
         if let Err(e) = self.submitter.submit(envelope.clone()).await {
-            return Err(if e.downcast_ref::<PermanentRefusal>().is_some() {
-                Failure::Refused(e)
-            } else if e.downcast_ref::<HealableRefusal>().is_some() {
-                Failure::Parked(e)
-            } else {
-                Failure::Transient(e)
-            });
+            // EA14: one reply does not stop a subject for good. A rejected
+            // submit parks it; a durable stop needs the head read to show a
+            // different entry at this sequence (checked when it is retried).
+            return Err(
+                if e.downcast_ref::<PermanentRefusal>().is_some()
+                    || e.downcast_ref::<HealableRefusal>().is_some()
+                {
+                    Failure::Parked(e)
+                } else {
+                    Failure::Transient(e)
+                },
+            );
         }
         let (sequence, event_id) = envelope_position(envelope).map_err(Failure::refused_from)?;
         match self
@@ -573,7 +578,10 @@ impl Signer {
         let stored = match self.checker.stored_head(subject).await {
             Ok(stored) => stored,
             // EA10: a refused head read parks this subject only.
-            Err(e) if e.downcast_ref::<HealableRefusal>().is_some() => {
+            Err(e)
+                if e.downcast_ref::<HealableRefusal>().is_some()
+                    || e.downcast_ref::<PermanentRefusal>().is_some() =>
+            {
                 return Err(Failure::Parked(e));
             }
             Err(e) => {
@@ -598,9 +606,10 @@ impl Signer {
         }
         let (sequence, event_id) = envelope_position(&envelope).map_err(Failure::Parked)?;
         let signed = signed_from_envelope(&envelope).map_err(Failure::Parked)?;
+        // EA13: a failure to read this Agent's own key is local, so it retries.
         let own_key = decode_own_key(&self.identity)
             .await
-            .map_err(Failure::refused_from)?;
+            .map_err(Failure::transient)?;
         if signed.signer_public_key != own_key {
             return Err(Failure::parked(
                 "control plane head is not signed by this Agent",
@@ -820,6 +829,11 @@ impl ProviderEventEmitter {
                             // EA9: a per-subject cap keeps one subject from
                             // filling the shared queue.
                             if entry.jobs.len() >= PER_SUBJECT_CAP {
+                                error!(
+                                    workload_id = %job.workload_id,
+                                    cap = PER_SUBJECT_CAP,
+                                    "attestation dropped: this workload already has the maximum number of waiting requests"
+                                );
                                 worker_queued.fetch_sub(1, Ordering::SeqCst);
                                 if let Some(reply) = job.reply {
                                     let _ = reply.send(Err("this workload has too many attestations waiting".into()));
@@ -1438,6 +1452,62 @@ mod tests {
         let _ = entry;
     }
 
+    /// EA9b: past the per-subject cap a request is refused at once, and the
+    /// others of that subject keep their place. 70 requests for a parked
+    /// subject: 64 wait, 6 are refused.
+    #[tokio::test]
+    async fn a_parked_subject_refuses_requests_past_its_cap() {
+        let submitter = Arc::new(RecordingSubmitter::default());
+        *submitter.park_subject.lock().unwrap() = Some(b"provider-a:w1".to_vec());
+        let emitter = Arc::new(emitter(submitter.clone()));
+        let handles: Vec<_> = (0..70)
+            .map(|_| {
+                let emitter = Arc::clone(&emitter);
+                tokio::spawn(async move { emitter.attest("w1", 9, "RUNNING", b"{}").await })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let refused = handles.iter().filter(|h| h.is_finished()).count();
+        assert_eq!(
+            refused,
+            70 - PER_SUBJECT_CAP,
+            "requests past the cap are refused at once"
+        );
+        for h in handles.iter().filter(|h| h.is_finished()) {
+            assert!(h.is_finished());
+        }
+        for h in handles {
+            h.abort();
+        }
+    }
+
+    /// EA14: one rejected submit parks the subject. It is not a durable stop.
+    #[tokio::test]
+    async fn one_rejected_submit_parks_the_subject_and_does_not_stop_it() {
+        let submitter = Arc::new(RecordingSubmitter::default());
+        *submitter.refuse_subject.lock().unwrap() = Some(b"provider-a:w1".to_vec());
+        let heads = Arc::new(MemoryHeads::default());
+        let emitter = Arc::new(emitter_with(
+            submitter.clone(),
+            heads.clone(),
+            Arc::new(FixedAnchors { refuse: false }),
+        ));
+        let job = spawn_attest(&emitter, "RUNNING");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !job.is_finished(),
+            "the subject waits; it is not answered as stopped"
+        );
+        assert!(
+            heads
+                .refused(PROVIDER_ATTESTED, b"provider-a:w1")
+                .unwrap()
+                .is_none(),
+            "no durable stop from one submit answer"
+        );
+        job.abort();
+    }
+
     #[tokio::test]
     async fn attestation_is_signed_over_its_own_subject_and_chains() {
         let submitter = Arc::new(RecordingSubmitter::default());
@@ -1788,54 +1858,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_permanent_refusal_stops_its_subject_and_not_the_others() {
+    async fn a_rejected_submit_parks_its_subject_and_not_the_others() {
         let submitter = Arc::new(RecordingSubmitter::default());
         *submitter.refuse_subject.lock().unwrap() = Some(b"provider-a:w1".to_vec());
         let heads = Arc::new(MemoryHeads::default());
-        let emitter = emitter_with(
+        let emitter = Arc::new(emitter_with(
             submitter.clone(),
             heads.clone(),
             Arc::new(FixedAnchors { refuse: false }),
+        ));
+        // EA14: one rejected answer parks w1. It is not answered as a stop.
+        let parked = spawn_attest(&emitter, "RUNNING");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !parked.is_finished(),
+            "w1 waits; one answer does not stop it"
         );
-        assert!(emitter.attest("w1", 9, "RUNNING", b"{}").await.is_err());
-        // The refused entry is not retried on the clock: one attempt only.
-        assert_eq!(*submitter.attempts.lock().unwrap(), 1);
+        assert!(heads
+            .refused(PROVIDER_ATTESTED, b"provider-a:w1")
+            .unwrap()
+            .is_none());
         // Another workload of the same Agent is not held back.
         emitter.attest("w2", 9, "RUNNING", b"{}").await.unwrap();
         assert_eq!(
             submitter.sent.lock().unwrap().last().unwrap().subject_id,
             b"provider-a:w2".to_vec()
         );
+        parked.abort();
     }
 
+    /// EA14: a rejected submit survives a restart as a parked, retried entry,
+    /// not as a stop. Once the Control Plane accepts, the next request lands.
     #[tokio::test]
-    async fn a_stop_survives_a_restart_and_signs_nothing_more_for_its_subject() {
+    async fn a_rejected_submit_survives_a_restart_and_is_retried() {
         let submitter = Arc::new(RecordingSubmitter::default());
         *submitter.refuse_subject.lock().unwrap() = Some(b"provider-a:w1".to_vec());
         let heads = Arc::new(MemoryHeads::default());
-        let first = emitter_with(
+        let first = Arc::new(emitter_with(
             submitter.clone(),
             heads.clone(),
             Arc::new(FixedAnchors { refuse: false }),
-        );
-        assert!(first.attest("w1", 9, "RUNNING", b"{}").await.is_err());
+        ));
+        let job = spawn_attest(&first, "RUNNING");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        job.abort();
         drop(first);
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        let attempts_before = *submitter.attempts.lock().unwrap();
         *submitter.refuse_subject.lock().unwrap() = None;
         let restarted = emitter_with(
             submitter.clone(),
             heads.clone(),
             Arc::new(FixedAnchors { refuse: false }),
         );
-        assert!(restarted.attest("w1", 9, "STOPPED", b"{}").await.is_err());
-        assert_eq!(
-            *submitter.attempts.lock().unwrap(),
-            attempts_before,
-            "nothing sent for the stopped subject"
-        );
-        assert!(submitter.sent.lock().unwrap().is_empty());
+        restarted
+            .attest("w1", 9, "STOPPED", b"{}")
+            .await
+            .expect("the Control Plane accepts after the restart: the subject is not stopped");
     }
 
     #[tokio::test]
@@ -2089,9 +2168,6 @@ mod tests {
                 return Err(agent_chain::ChainError::ChainSpec("rpc unreachable".into()));
             }
             Ok(self.lease.clone())
-        }
-        fn genesis_hash(&self) -> Option<[u8; 32]> {
-            None
         }
         async fn signing_genesis_hash(
             &self,

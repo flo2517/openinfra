@@ -80,9 +80,9 @@ func TestAValidRecordGivesTheEndpointAndItsDeclaredBandwidth(t *testing.T) {
 	account := accountOf(signer)
 	var gets atomic.Int32
 	box := fakeMailbox(t, account, rrRecord(signer, rrGenesis, rrNow-10, "203.0.113.7:7443"), &gets)
-	ep, ok := readerAt(t, rrNow, box.URL).Endpoint(context.Background(), account, true)
-	if !ok || ep.AgentEndpoint != "203.0.113.7:7443" {
-		t.Fatalf("want the record's endpoint, got %+v ok=%v", ep, ok)
+	ep, src := readerAt(t, rrNow, box.URL).Endpoint(context.Background(), account, true)
+	if src != SourceRecord || ep.AgentEndpoint != "https://203.0.113.7:7443" || ep.Host != "203.0.113.7" || ep.Port != 7443 {
+		t.Fatalf("want the record's endpoint, got %+v src=%v", ep, src)
 	}
 	if ep.DeclaredIngressMbps != 2 || ep.DeclaredEgressMbps != 1 {
 		t.Fatalf("declared bandwidth must be Mbps from the kbps fields, got %d/%d", ep.DeclaredIngressMbps, ep.DeclaredEgressMbps)
@@ -95,7 +95,7 @@ func TestARecordSignedByAnotherKeyIsRefused(t *testing.T) {
 	attacker := rrKey(3)
 	var gets atomic.Int32
 	box := fakeMailbox(t, accountOf(victim), rrRecord(attacker, rrGenesis, rrNow-10, "198.51.100.9:7443"), &gets)
-	if _, ok := readerAt(t, rrNow, box.URL).Endpoint(context.Background(), accountOf(victim), true); ok {
+	if _, src := readerAt(t, rrNow, box.URL).Endpoint(context.Background(), accountOf(victim), true); src != SourceNone {
 		t.Fatal("a record signed by another key must not resolve the victim")
 	}
 }
@@ -104,7 +104,7 @@ func TestAProviderTheChainDoesNotListIsNotLookedUp(t *testing.T) {
 	signer := rrKey(4)
 	var gets atomic.Int32
 	box := fakeMailbox(t, accountOf(signer), rrRecord(signer, rrGenesis, rrNow-10, "203.0.113.8:7443"), &gets)
-	if _, ok := readerAt(t, rrNow, box.URL).Endpoint(context.Background(), accountOf(signer), false); ok {
+	if _, src := readerAt(t, rrNow, box.URL).Endpoint(context.Background(), accountOf(signer), false); src != SourceNotLive {
 		t.Fatal("an unregistered provider must not resolve")
 	}
 	if gets.Load() != 0 {
@@ -116,7 +116,7 @@ func TestTheWrongChainIsRefused(t *testing.T) {
 	signer := rrKey(5)
 	var gets atomic.Int32
 	box := fakeMailbox(t, accountOf(signer), rrRecord(signer, [32]byte{0x99}, rrNow-10, "203.0.113.10:7443"), &gets)
-	if _, ok := readerAt(t, rrNow, box.URL).Endpoint(context.Background(), accountOf(signer), true); ok {
+	if _, src := readerAt(t, rrNow, box.URL).Endpoint(context.Background(), accountOf(signer), true); src != SourceNone {
 		t.Fatal("a record from another chain must not resolve")
 	}
 }
@@ -127,8 +127,8 @@ func TestTheNewestRecordAcrossMailboxesWins(t *testing.T) {
 	var gets1, gets2 atomic.Int32
 	old := fakeMailbox(t, account, rrRecord(signer, rrGenesis, rrNow-100, "203.0.113.11:7443"), &gets1)
 	newer := fakeMailbox(t, account, rrRecord(signer, rrGenesis, rrNow-5, "203.0.113.12:7443"), &gets2)
-	ep, ok := readerAt(t, rrNow, old.URL, newer.URL).Endpoint(context.Background(), account, true)
-	if !ok || ep.AgentEndpoint != "203.0.113.12:7443" {
+	ep, src := readerAt(t, rrNow, old.URL, newer.URL).Endpoint(context.Background(), account, true)
+	if src != SourceRecord || ep.Host != "203.0.113.12" {
 		t.Fatalf("the newer signed_at must win, got %+v", ep)
 	}
 }
@@ -140,16 +140,22 @@ func TestTheLastValidRecordIsKeptThroughAnOutageAndExpires(t *testing.T) {
 	var gets atomic.Int32
 	box := fakeMailbox(t, account, rrRecord(signer, rrGenesis, rrNow-10, "203.0.113.13:7443"), &gets)
 	reader := readerAt(t, rrNow, box.URL)
-	if _, ok := reader.Endpoint(context.Background(), account, true); !ok {
+	if _, src := reader.Endpoint(context.Background(), account, true); src != SourceRecord {
 		t.Fatal("the first read must find the record")
 	}
 	box.Close()
-	if ep, ok := reader.Endpoint(context.Background(), account, true); !ok || ep.AgentEndpoint != "203.0.113.13:7443" {
-		t.Fatalf("the held record must survive an outage, got ok=%v", ok)
+	// A forced read during the outage fails, and the held record is still the answer.
+	if ep, src := reader.Refresh(context.Background(), account, true); src != SourceRecord || ep.Host != "203.0.113.13" {
+		t.Fatalf("the held record must survive an outage, got src=%v", src)
 	}
+	// RR2: past its expiry the record is still returned, marked expired, and kept.
 	reader.now = func() time.Time { return time.Unix(int64(rrNow-10+endpointrecord.MaxLifetimeSecs+1), 0) }
-	if _, ok := reader.Endpoint(context.Background(), account, true); ok {
-		t.Fatal("an expired record must not resolve; the caller falls back to the dashboard")
+	ep, src := reader.Refresh(context.Background(), account, true)
+	if src != SourceExpired || ep.Host != "203.0.113.13" {
+		t.Fatalf("an expired record must still answer, marked expired; got src=%v ep=%+v", src, ep)
+	}
+	if _, held := reader.cache[account]; !held {
+		t.Fatal("an expired record must be kept, not deleted")
 	}
 }
 
