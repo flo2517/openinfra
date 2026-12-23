@@ -4529,6 +4529,25 @@ mod tests {
         assert_eq!(stops(), ["workload-7"]);
     }
 
+    /// One subscriber for the whole test process, installed on first use. A per-thread subscriber
+    /// (set_default) is not reliable here: under parallel load the warning line was missed in about half
+    /// of the runs, because tracing cached the callsite before this thread's subscriber existed.
+    fn process_log() -> LogCapture {
+        static LOGS: std::sync::OnceLock<LogCapture> = std::sync::OnceLock::new();
+        LOGS.get_or_init(|| {
+            let logs = LogCapture::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .with_thread_names(true)
+                .with_max_level(tracing::Level::INFO)
+                .finish();
+            let _ = tracing::subscriber::set_global_default(subscriber);
+            logs
+        })
+        .clone()
+    }
+
     /// Collects what the tracing subscriber writes, so a test can read the
     /// warning an operator reads in the Agent's log.
     #[derive(Clone, Default)]
@@ -4576,15 +4595,8 @@ mod tests {
     /// later and not before, and the warning is not repeated while it waits.
     #[tokio::test]
     async fn an_exhausted_escrow_is_warned_once_then_stopped_one_wait_later() {
-        let logs = LogCapture::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(logs.clone())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::INFO)
-            .finish();
-        // A current-thread runtime runs every poll below on this thread, so
-        // this subscriber sees all of them.
-        let _guard = tracing::subscriber::set_default(subscriber);
+        const THIS_TEST: &str = "an_exhausted_escrow_is_warned_once_then_stopped_one_wait_later";
+        let logs = process_log();
         let notices = Arc::new(NoticeRecorder::default());
 
         let provider = [0x11; 32];
@@ -4615,10 +4627,15 @@ mod tests {
                 escrow_of_lease_7(provider, state),
             );
         };
-        // The warning is counted through the signed notice, which the watch writes at the same first
-        // sight as the log line. The log subscriber is per thread, and under parallel load the line
-        // can be missed (tracing caches the callsite as uninteresting); the notice cannot be missed.
-        let warnings = || notices.0.lock().unwrap().len();
+        // The log is process-wide, and a sibling test warns on the same line: count this test's lines only.
+        let mine = || {
+            logs.text()
+                .lines()
+                .filter(|line| line.contains(THIS_TEST))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let warnings = || mine().matches("cannot pay for more").count();
         let stops = || executor.stops.lock().unwrap().clone();
 
         // Funded: no warning and no stop.
@@ -4630,6 +4647,7 @@ mod tests {
         set(4);
         watch.poll(start + 2 * hour).await;
         assert_eq!(warnings(), 1);
+        assert!(mine().contains("stops_in_secs=3600"), "log: {}", mine());
         assert!(stops().is_empty());
 
         // Still waiting: no second warning, no stop yet.
@@ -4641,6 +4659,7 @@ mod tests {
         watch.poll(start + 3 * hour).await;
         assert_eq!(stops(), ["workload-7"]);
         assert_eq!(warnings(), 1);
+        assert_eq!(mine().matches("its escrow can pay nothing more").count(), 1);
 
         // The same warning, signed: one NOTICE for the lease and workload,
         // with the cause and a planned stop one wait after it was written.
