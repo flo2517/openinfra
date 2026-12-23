@@ -134,6 +134,11 @@ pub trait FunctionImagePull: Send + Sync {
     /// Removes the reference this pass pulled for a lease, once the lease is gone or refused (FN11b).
     /// A pull that never happened has nothing to remove.
     async fn forget(&self, _lease_id: u64) {}
+
+    /// The leases whose pulled reference is still held, so the task can forget those no longer needed.
+    fn held(&self) -> Vec<u64> {
+        Vec::new()
+    }
 }
 
 /// The pull used while no image layers mirror is configured: every pull fails. The fetch is
@@ -205,6 +210,37 @@ pub struct TieReport {
     pub refused: Vec<(u64, String)>,
     /// Already tied from an earlier pass (a repeated delivery): nothing is fetched or registered again.
     pub already_tied: Vec<u64>,
+}
+
+/// FN21: the next `take` leases of `all`, starting at `offset` and wrapping round, with the offset
+/// for the next round. A list longer than `take` is walked round, so no lease is always skipped.
+pub fn rotate_window(all: &[u64], offset: usize, take: usize) -> (Vec<u64>, usize) {
+    if all.is_empty() || take == 0 {
+        return (Vec::new(), 0);
+    }
+    let start = offset % all.len();
+    let window: Vec<u64> = all
+        .iter()
+        .cycle()
+        .skip(start)
+        .take(take.min(all.len()))
+        .copied()
+        .collect();
+    (window, (start + take) % all.len())
+}
+
+/// FN22: a preparation that ends puts its entry back in the waiting map before it leaves the
+/// preparing map, so a delivery landing between the two cannot reset its count.
+pub fn finish_preparation(
+    waiting: &mut BTreeMap<u64, PendingTie>,
+    preparing: &mut BTreeMap<u64, FunctionDeclaration>,
+    lease: u64,
+    kept: Option<PendingTie>,
+) {
+    if let Some(entry) = kept {
+        waiting.entry(lease).or_insert(entry);
+    }
+    preparing.remove(&lease);
 }
 
 /// FN9b: merges the deliveries taken from the inbox into the waiting entries. A delivery of the
@@ -1383,5 +1419,35 @@ mod recovery_tests {
         assert!(pending.is_empty());
         assert!(fetch.asked.lock().unwrap().is_empty());
         assert!(registry.registered.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_rotating_window_reaches_every_refused_lease() {
+        let all: Vec<u64> = (1..=20).collect();
+        let mut offset = 0;
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..4 {
+            let (window, next) = rotate_window(&all, offset, 16);
+            assert!(window.len() <= 16);
+            seen.extend(window);
+            offset = next;
+        }
+        assert_eq!(seen.len(), 20, "every lease is reached within a few rounds");
+        assert_eq!(rotate_window(&[], 3, 16), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn a_finished_preparation_is_back_in_waiting_before_it_leaves_preparing() {
+        let entry = waiting_entry(5, Some(2), 40);
+        let mut waiting = BTreeMap::new();
+        let mut preparing = BTreeMap::from([(5, entry.declaration.clone())]);
+        finish_preparation(&mut waiting, &mut preparing, 5, Some(entry.clone()));
+        assert_eq!(waiting[&5], entry);
+        assert!(preparing.is_empty());
+        // A tied function leaves nothing behind.
+        let mut waiting = BTreeMap::new();
+        let mut preparing = BTreeMap::from([(6, entry.declaration.clone())]);
+        finish_preparation(&mut waiting, &mut preparing, 6, None);
+        assert!(waiting.is_empty() && preparing.is_empty());
     }
 }

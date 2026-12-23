@@ -95,8 +95,8 @@ func NewJoined(inner RouteSource, declared *Declared) (*Joined, error) {
 // FinalizedView implements RouteSource. A read error or an unknown group is
 // returned as the inner source returned it, so the route builder's fail-closed
 // rules still apply.
-func (j *Joined) FinalizedView(ctx context.Context, commitment [32]byte) (FinalizedView, bool, error) {
-	view, found, err := j.inner.FinalizedView(ctx, commitment)
+func (j *Joined) FinalizedView(ctx context.Context, consumer, commitment [32]byte) (FinalizedView, bool, error) {
+	view, found, err := j.inner.FinalizedView(ctx, consumer, commitment)
 	if err != nil || !found {
 		return view, found, err
 	}

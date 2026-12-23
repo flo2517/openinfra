@@ -77,3 +77,23 @@ test('readNetwork: a record that agrees is ok; one that disagrees is refused, no
   const bad = await readNetwork(fakeChain({ slots: SLOTS_HEX, membership: MEMBERSHIP_HEX }), TENANT, TAG);
   assert.equal(bad.members[0].status, 'incohérent');
 });
+
+// Real chain records (dev chain, runtime 38), read at finalized block 877 of the suite 99 replay:
+// the Networks entry for tenant 0xa16e…/tag 71f0…, and the Membership of lease 4294967298.
+test('real chain records: the network value and the membership value decode as the chain shows them', () => {
+  const tag = '71f0f411310e0f7f8929d98facb38ba5979a63663c1a5841793e6114f8a5f4b0';
+  const tenant = '3bac6a45a80fbfc18b0517c2dfd49a2d75146c10cc0b830e59a868890c93cbf4';
+  const slots = decodeSlots(hexToBytes('0x08010200000001000000010300000001000000'));
+  assert.deepEqual(slots, [4294967298n, 4294967299n]);
+  const m = decodeMembership(hexToBytes('0x3bac6a45a80fbfc18b0517c2dfd49a2d75146c10cc0b830e59a868890c93cbf471f0f411310e0f7f8929d98facb38ba5979a63663c1a5841793e6114f8a5f4b00001730766eec4ed09e5451b15c311e180c35a759cdb9141a3132c97d21326ba085c0a00000000000000'));
+  assert.equal(m.consumer, tenant);
+  assert.equal(m.networkTag, tag);
+  assert.equal(m.slot, 0);
+  assert.equal(m.wgPublicKey, '730766eec4ed09e5451b15c311e180c35a759cdb9141a3132c97d21326ba085c');
+  assert.equal(m.deposit, 10n);
+  const hex = (b) => Buffer.from(b).toString('hex');
+  assert.equal(hex(networksKey(hexToBytes('0x' + tenant), hexToBytes('0x' + tag))),
+    'a16e0a1f66c55f8fe22f81e05ba3bbeb720645a519371eb29e7e2d4480ebb9efb63d6216bd2fe066f664a58ad40543493bac6a45a80fbfc18b0517c2dfd49a2d75146c10cc0b830e59a868890c93cbf4589e6c269c7f7754e353b2052ef4660071f0f411310e0f7f8929d98facb38ba5979a63663c1a5841793e6114f8a5f4b0');
+  assert.equal(hex(membershipKey(4294967298n)),
+    'a16e0a1f66c55f8fe22f81e05ba3bbeb9242e332229399c7e119cbdb29105af04cae835a62d441da9ba9f3043e07366e0200000001000000');
+});

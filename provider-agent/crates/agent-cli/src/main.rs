@@ -2052,6 +2052,8 @@ async fn handle_start(dev: bool) -> Result<()> {
                     > = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
                     // FN20: the chain is read for housekeeping at most once per 15 s, bounded.
                     let mut last_housekeeping: u64 = 0;
+                    // FN21: where the next refused-lease window starts, so every refusal is reached.
+                    let mut refused_offset: usize = 0;
                     loop {
                         let incoming = tie_queue.take();
                         let preparing_now = preparing.lock().map(|p| p.clone()).unwrap_or_default();
@@ -2113,12 +2115,11 @@ async fn handle_start(dev: bool) -> Result<()> {
                         // FN15: a refusal is kept until its lease ends; then it is cleared and the
                         // layers released (a refused function must not hold the disk).
                         let refused_leases = if housekeeping {
-                            tie_state
-                                .refused_function_leases()
-                                .unwrap_or_default()
-                                .into_iter()
-                                .take(16)
-                                .collect::<Vec<u64>>()
+                            let all = tie_state.refused_function_leases().unwrap_or_default();
+                            let (window, next) =
+                                agent_api::functionsweep::rotate_window(&all, refused_offset, 16);
+                            refused_offset = next;
+                            window
                         } else {
                             Vec::new()
                         };
@@ -2135,6 +2136,22 @@ async fn handle_start(dev: bool) -> Result<()> {
                             if ended {
                                 let _ = tie_state.clear_function_refusal(lease);
                                 tie_release.release_lease_layers(lease).await;
+                            }
+                        }
+                        // FN11b: a reference held for a lease that is neither registered, nor being prepared,
+                        // nor waiting is no longer needed (its function ended normally).
+                        if housekeeping {
+                            for lease in tie_pull.held() {
+                                let waiting_now = waiting
+                                    .lock()
+                                    .map(|queued| queued.contains_key(&lease))
+                                    .unwrap_or(true);
+                                if !tie_service.contains(lease)
+                                    && !preparing_now.contains_key(&lease)
+                                    && !waiting_now
+                                {
+                                    tie_pull.forget(lease).await;
+                                }
                             }
                         }
                         loop {
@@ -2214,16 +2231,20 @@ async fn handle_start(dev: bool) -> Result<()> {
                                 if let (Some(t), Ok(mut in_flight)) = (tenant, task_busy.lock()) {
                                     in_flight.remove(&t);
                                 }
-                                if let Ok(mut in_progress) = task_preparing.lock() {
-                                    in_progress.remove(&lease);
-                                }
                                 match outcome {
-                                    Ok((one, report)) => {
-                                        if let Ok(mut queued) = task_waiting.lock() {
-                                            for (kept_lease, kept) in one {
-                                                // A newer delivery for the lease is kept over this copy.
-                                                queued.entry(kept_lease).or_insert(kept);
-                                            }
+                                    Ok((mut one, report)) => {
+                                        // FN22: the entry goes back to waiting before it leaves preparing,
+                                        // so a delivery landing between the two cannot reset its count.
+                                        let kept = one.remove(&lease);
+                                        if let (Ok(mut queued), Ok(mut in_progress)) =
+                                            (task_waiting.lock(), task_preparing.lock())
+                                        {
+                                            agent_api::functionsweep::finish_preparation(
+                                                &mut queued,
+                                                &mut in_progress,
+                                                lease,
+                                                kept,
+                                            );
                                         }
                                         if !report.tied.is_empty()
                                             || !report.refused.is_empty()
@@ -2241,6 +2262,10 @@ async fn handle_start(dev: bool) -> Result<()> {
                                         }
                                     }
                                     Err(error) => {
+                                        // FN22: a failed preparation leaves the preparing map too.
+                                        if let Ok(mut in_progress) = task_preparing.lock() {
+                                            in_progress.remove(&lease);
+                                        }
                                         error!(%error, lease, "preparing a function failed; it stays refused");
                                     }
                                 }
@@ -2344,7 +2369,7 @@ async fn handle_start(dev: bool) -> Result<()> {
 }
 
 async fn handle_join(dev: bool) -> Result<()> {
-    let mut config = load_config()?;
+    let config = load_config()?;
     warn_if_unpaid(config.chain.chain_mode, "join");
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     // The bond step records the marker through one handle when it can get one
@@ -2716,8 +2741,7 @@ async fn handle_join(dev: bool) -> Result<()> {
     if joined.status != sharedv1::NodeStatus::Active as i32 {
         anyhow::bail!("Control Plane returned non-active provider status")
     }
-    config.agent.id = Some(joined.provider_id.clone());
-    persist_config(&config)?;
+    record_provider_id(std::path::Path::new("config.yaml"), &joined.provider_id)?;
 
     // ADR-027 §2/§5: persist the issued leaf identity so heartbeat/start
     // use it instead of any static TLS_CERT_FILE from here on, and so the
@@ -3541,17 +3565,30 @@ fn parse_denied_accounts(raw: &str) -> Option<Vec<String>> {
 }
 
 fn persist_config(config: &AgentConfig) -> Result<()> {
-    let temporary = "config.yaml.tmp";
-    fs::write(temporary, serde_yaml::to_string(config)?)?;
-    drop_shared_write(temporary)?;
-    fs::rename(temporary, "config.yaml")?;
+    persist_config_at(std::path::Path::new("config.yaml"), config)
+}
+
+fn persist_config_at(path: &std::path::Path, config: &AgentConfig) -> Result<()> {
+    let temporary = path.with_extension("yaml.tmp");
+    fs::write(&temporary, serde_yaml::to_string(config)?)?;
+    drop_shared_write(&temporary)?;
+    fs::rename(&temporary, path)?;
     Ok(())
+}
+
+/// Writes the id a join returned. A join retries for minutes, so the file is
+/// read again here: writing back what was read at its start would undo an edit
+/// the operator made meanwhile, such as `chain_mode`.
+fn record_provider_id(path: &std::path::Path, provider_id: &str) -> Result<()> {
+    let mut config = parse_config(&fs::read_to_string(path)?)?;
+    config.agent.id = Some(provider_id.to_string());
+    persist_config_at(path, &config)
 }
 
 /// Whatever the umask, the Agent's own config.yaml must pass
 /// `load_trusted_config`. Other permission bits are left alone.
 #[cfg(unix)]
-fn drop_shared_write(path: &str) -> Result<()> {
+fn drop_shared_write(path: &std::path::Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mode = fs::metadata(path)?.permissions().mode();
     fs::set_permissions(path, fs::Permissions::from_mode(mode & !0o022))?;
@@ -3559,7 +3596,7 @@ fn drop_shared_write(path: &str) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn drop_shared_write(_: &str) -> Result<()> {
+fn drop_shared_write(_: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
@@ -4148,6 +4185,29 @@ mod tests {
         assert!(initial_config(Some(&spec), Some(ChainMode::Off)).is_err());
         assert_eq!(parse_chain_mode("pull"), Ok(ChainMode::Pull));
         assert!(parse_chain_mode("banana").is_err());
+    }
+
+    /// The operator moves `chain_mode` while a join is still retrying: the id goes
+    /// into the file as it is when the join ends, not as it was when it started.
+    #[test]
+    fn a_config_changed_during_the_join_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        persist_config_at(&path, &AgentConfig::default()).unwrap();
+        let at_start = parse_config(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(at_start.chain.chain_mode, agent_core::ChainMode::Off);
+
+        let edited = fs::read_to_string(&path)
+            .unwrap()
+            .replace("chain_mode: off", "chain_mode: pull")
+            .replace("chain_spec_path: ''", "chain_spec_path: /run/spec.json");
+        fs::write(&path, &edited).unwrap();
+        record_provider_id(&path, "ab").unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            edited.replacen("id: null", "id: ab", 1)
+        );
     }
 
     /// A missing or invalid chain spec fails at init, never at first start,
