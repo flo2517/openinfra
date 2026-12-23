@@ -41,6 +41,7 @@ import (
 	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/specdomain"
 	"regexp"
+	"strings"
 
 	"github.com/google/uuid"
 	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
@@ -65,6 +66,10 @@ type SpecInputs struct {
 	WorkloadID string
 	// Image is the OCI reference (container runtime) -- required.
 	Image string
+	// ImageLayersDigest, when set, makes this an ordinary container whose image comes from the
+	// lease's image layers (ADR-077, DeployRequest field 17): the manifest digest, which Image
+	// must be pinned to. The Agent fetches the layers and runs the mirror reference they make.
+	ImageLayersDigest string
 	// CPUCores / MemoryMB / EgressMbps are the limits the Agent will enforce
 	// (the on-chain requirements bound them -- check 3; the types mirror
 	// agent.proto's ResourceLimits: float / int64 / int32).
@@ -121,6 +126,8 @@ const (
 
 // ErrInvalidFunction is returned for a function block the Agent would refuse.
 var ErrInvalidFunction = errors.New("tenantclient: invalid function block")
+
+var bareDigest = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
 var digestRef = regexp.MustCompile(`^[a-z0-9]+([._/:-][a-z0-9]+)*@sha256:[0-9a-f]{64}$`)
 
@@ -187,6 +194,17 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 	} else if inputs.Image == "" {
 		return nil, fmt.Errorf("tenantclient: the spec needs an image")
 	}
+	if inputs.ImageLayersDigest != "" {
+		if inputs.Function != nil {
+			return nil, fmt.Errorf("tenantclient: a function spec takes no image layers")
+		}
+		if !bareDigest.MatchString(inputs.ImageLayersDigest) {
+			return nil, fmt.Errorf("tenantclient: the image layers digest must be sha256:<64 lowercase hex>")
+		}
+		if !strings.HasSuffix(inputs.Image, "@"+inputs.ImageLayersDigest) {
+			return nil, fmt.Errorf("tenantclient: the image must be pinned to the image layers digest %s", inputs.ImageLayersDigest)
+		}
+	}
 	if inputs.GPUCount < 0 || inputs.GPUCount > MaxGPUsPerWorkload {
 		return nil, fmt.Errorf("tenantclient: the GPU count must be between 0 and %d, got %d", MaxGPUsPerWorkload, inputs.GPUCount)
 	}
@@ -213,6 +231,9 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 		// lease_id / lease_end / scheduling_block_hash: deliberately empty
 		// -- the Agent overwrites them from the finalized chain (the module
 		// doc's chain-fills-the-lease-sourced-fields rule).
+	}
+	if inputs.ImageLayersDigest != "" {
+		request.ImageLayers = &agentv1.ImageLayers{ManifestDigest: inputs.ImageLayersDigest}
 	}
 	if inputs.Function != nil {
 		request.Function = &agentv1.FunctionSpec{

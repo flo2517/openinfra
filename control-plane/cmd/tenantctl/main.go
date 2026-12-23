@@ -164,6 +164,7 @@ func run(args []string) error {
 	chainRPC := flags.String("chain", "", "the chain's JSON-RPC endpoint; a comma-separated list is tried in order with bounded failover (ADR-064 §4)")
 	mailboxesRaw := flags.String("mailboxes", "", "comma-separated mailbox locators (at most two, ADR-045 §4): the delivery argument AND the PUT targets")
 	image := flags.String("image", "", "the workload image, pinned as name@sha256:<digest> (a tag is refused)")
+	imageLayers := flags.String("image-layers", "", "ordinary container from the lease's image layers (ADR-077): the layers' manifest digest sha256:<hex>; --image must be pinned to it")
 	workloadID := flags.String("workload-id", "", "the workload id (a UUID -- the contract internal/workloadapi enforces and the Agent's deploy gate checks; default: a random uuid)")
 	cpuMillicores := flags.Uint("cpu-millicores", 0, "the declared CPU requirement in millicores (bounds the Agent's enforcement -- check 3)")
 	ramMB := flags.Uint64("ram-mb", 0, "the declared RAM requirement in MB")
@@ -402,17 +403,18 @@ func run(args []string) error {
 
 	result, err := tenantclient.Submit(ctx, client, tenantclient.SubmitOptions{
 		Spec: tenantclient.SpecInputs{
-			WorkloadID:      workload,
-			Image:           *image,
-			Function:        function,
-			CPUCores:        float32(*cpuMillicores) / 1000.0,
-			MemoryMB:        ramV,
-			EgressMbps:      int32(egress),
-			GPUCount:        int32(gpus),
-			Runtime:         agentv1.Runtime_RUNTIME_CONTAINER,
-			Secrets:         secrets,
-			TSIPublicKey:    tsiPublicKey,
-			ImageSignatures: imageSignatures,
+			WorkloadID:        workload,
+			Image:             *image,
+			ImageLayersDigest: *imageLayers,
+			Function:          function,
+			CPUCores:          float32(*cpuMillicores) / 1000.0,
+			MemoryMB:          ramV,
+			EgressMbps:        int32(egress),
+			GPUCount:          int32(gpus),
+			Runtime:           agentv1.Runtime_RUNTIME_CONTAINER,
+			Secrets:           secrets,
+			TSIPublicKey:      tsiPublicKey,
+			ImageSignatures:   imageSignatures,
 		},
 		Salt: salt,
 		Params: tenantclient.ScheduleParams{
