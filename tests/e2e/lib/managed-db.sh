@@ -3,17 +3,8 @@
 #
 # Requires: a root shell (or sudo), Docker, and the Agent built as agent-cli.
 
-# Mounts an XFS image with project quotas and makes it Docker's data root, so
-# `--storage-opt size=` is enforced (ADR-079 section 4). Destructive to that
-# Docker daemon's data: run it only on a dedicated runner.
-mdb_xfs_docker_root() {
-  local img="$1" mnt="$2"
-  truncate -s 12G "$img"
-  mkfs.xfs -q "$img"
-  mkdir -p "$mnt"
-  mount -o loop,pquota "$img" "$mnt"
-  mkdir -p "$mnt/docker"
-}
+# The XFS quota disk is a separate Docker daemon, started by tests/e2e/lib/quota-docker.sh. The runner's
+# own Docker is never reconfigured here.
 
 # Refuses unless the pinned image is a digest reference (ADR-058 section 1).
 mdb_require_digest() {
