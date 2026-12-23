@@ -8,12 +8,10 @@ import (
 	"golang.org/x/crypto/blake2b"
 )
 
-// pallet-queue-registry (ADR-073): the runtime index is fixed at 24 for the
-// coming runtime PR (coordinator, 2026-12-21). The call indexes are the
-// #[pallet::call_index] values in blockchain/pallets/queue-registry/src/lib.rs.
-// These encoders are hand-written: tenant-codegen reads the runtime metadata,
-// and the pallet is not in the runtime yet, so it cannot emit them. Add
-// "QueueRegistry" to its PALLETS list when the pallet is wired in.
+// pallet-queue-registry (ADR-073), in the runtime from spec 38 at index 24. The
+// call indexes are the #[pallet::call_index] values in
+// blockchain/pallets/queue-registry/src/lib.rs. These encoders are hand-written:
+// tenant-codegen does not cover this pallet yet.
 const (
 	QueueRegistryPalletIndex       = 24
 	QueueRegisterCallIndex         = 0
@@ -34,7 +32,6 @@ func EncodeQueueRegisterCall(queueIDHash, commitment [32]byte) []byte {
 // RegisterQueue signs and submits register(queueIDHash, commitment) as the
 // tenant's account and returns the extrinsic hash. It does not wait for
 // finality: the caller checks the Queues entry on the finalized head.
-// The runtime refuses it until the pallet is wired in.
 func (c *Client) RegisterQueue(ctx context.Context, queueIDHash, commitment [32]byte) (string, error) {
 	if err := c.EnsureVersion(ctx); err != nil {
 		return "", err
