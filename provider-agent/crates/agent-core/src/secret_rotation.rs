@@ -411,11 +411,33 @@ pub fn sync_secret(
     let secret_id = secret_update::secret_id(secret_name);
     let update = match source.fetch(lease_id, &secret_id) {
         Ok(Some(update)) => update,
-        Ok(None) => return SyncOutcome::NothingPending,
-        Err(_) => return SyncOutcome::SourceUnavailable,
+        Ok(None) => {
+            // Nothing pending: say which version this Agent last applied, so a
+            // stalled rotation shows which side has the newer one.
+            let applied = versions.last_applied(lease_id, &secret_id).ok();
+            tracing::info!(lease_id, secret = secret_name, applied = ?applied,
+                "secret sync: the mailbox holds no pending update");
+            return SyncOutcome::NothingPending;
+        }
+        Err(_) => {
+            tracing::warn!(lease_id, secret = secret_name,
+                "secret sync: the mailbox could not be read (refused, unreachable or a malformed reply)");
+            return SyncOutcome::SourceUnavailable;
+        }
     };
+    tracing::info!(
+        lease_id,
+        secret = secret_name,
+        mailbox_version = update.version,
+        "secret sync: the mailbox holds a pending update"
+    );
     // The mailbox's copy must name the secret and lease this Agent asked for.
     if update.lease_id != lease_id || update.secret_id != secret_id {
+        tracing::warn!(
+            lease_id,
+            secret = secret_name,
+            "secret sync: refused, the mailbox's copy names another lease or secret"
+        );
         return SyncOutcome::Refused(Refusal::BadSignature);
     }
     match accept_update(ctx, versions, opener, mount, secret_name, &update) {

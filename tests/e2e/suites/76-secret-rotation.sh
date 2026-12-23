@@ -221,7 +221,16 @@ restart_agent
   || fail "row 2: tenantctl secret-update (version 2) failed"
 wait_until 120 3 "the host secret file to hold v2 (the sync pass applies it)" \
   bash -c "[[ \"\$(cat '$host_file')\" == value-two ]]" \
-  || { grep -iE 'secret|sync|rotation|update' "$agent_dir/start.log" 2>/dev/null | tail -n 60 >&2 || true; fail "row 2: the Agent did not apply version 2 within 120 s (see $agent_dir/start.log)"; }
+  || {
+    # Which side stopped: the Agent's whole start.log, then the version the mailbox holds
+    # for secret "db" (its X-OpenInfra-Secret-Version header; the id is sha256 of the name).
+    echo "row 2 diagnostics: start.log, unfiltered (last 400 lines)" >&2
+    tail -n 400 "$agent_dir/start.log" 2>/dev/null >&2 || true
+    mb_sid="$(printf 'db' | sha256sum | cut -d' ' -f1)"
+    mb_head="$(curl -s -o /dev/null -D - "http://127.0.0.1:${mailbox_port}/secret-updates/${row1_lease}/${mb_sid}" 2>/dev/null | tr -d '\r' | grep -i '^x-openinfra-secret-version' || true)"
+    echo "row 2 diagnostics: mailbox for lease ${row1_lease}, secret db: ${mb_head:-no pending update (404 or unreachable)}" >&2
+    fail "row 2: the Agent did not apply version 2 within 120 s (see $agent_dir/start.log)"
+  }
 [[ "$(container_db "$row1_workload")" == "value-two" ]] || fail "row 2: the container does not see v2"
 on_requests="$(grep -c "/secret-updates/" "$count_file" || true)"
 [[ "$on_requests" -gt 0 ]] || fail "row 2: the counting forwarder saw no requests with the setting on (the counter is not a valid control)"

@@ -132,7 +132,13 @@ impl UpdateSource for HttpUpdateSource {
         match code {
             "404" => return Ok(None),
             "200" => {}
-            _ => return Err(Failed),
+            other => {
+                tracing::warn!(
+                    status = other,
+                    "secret sync: the mailbox answered with a status other than 200 or 404"
+                );
+                return Err(Failed);
+            }
         }
 
         let mut version = None;

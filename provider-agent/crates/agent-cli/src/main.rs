@@ -1428,6 +1428,8 @@ async fn handle_start(dev: bool) -> Result<()> {
                          delivery component: the secret-sync pass is not running"
                     ),
                 }
+            } else {
+                info!("secret-sync: off (secret_sync.enabled is not set): no pass runs");
             }
             // ADR-043 K5: the terminal-lease sweep stops containers through the
             // same executor the gRPC Stop uses.
@@ -3125,6 +3127,12 @@ fn spawn_secret_sync(
     let allow_dev = config.chain.allow_non_public_locators_dev;
     let interval = std::time::Duration::from_secs(config.secret_sync.effective_interval_secs());
     let policy = SyncPolicy::default();
+    info!(
+        interval_secs = interval.as_secs(),
+        operator_mailboxes = mailboxes.len(),
+        dev_locator_opt_in = allow_dev,
+        "secret-sync: pass started"
+    );
 
     tokio::spawn(async move {
         let mut failures = LeaseFailures::default();
@@ -3149,6 +3157,9 @@ fn spawn_secret_sync(
                     continue;
                 }
             };
+            if bindings.is_empty() {
+                info!("secret-sync: pass: no lease on this Agent has a rotation binding");
+            }
             let now = std::time::Instant::now();
             // A lease still in backoff is left out of this pass.
             let due: Vec<_> = bindings
@@ -3157,7 +3168,16 @@ fn spawn_secret_sync(
                 .collect();
             let mut sources: LeaseSources = HashMap::new();
             for (lease, _) in &due {
-                let onchain = delivery.onchain_locators(*lease).await.unwrap_or_default();
+                let onchain = match delivery.onchain_locators(*lease).await {
+                    Ok(onchain) => onchain,
+                    Err(_) => {
+                        warn!(
+                            lease_id = *lease,
+                            "secret-sync: the on-chain locators could not be read; the operator mailboxes are asked"
+                        );
+                        Vec::new()
+                    }
+                };
                 let list = mailbox_sources(
                     &agent_chain::delivery::SystemHostResolver,
                     allow_dev,
@@ -3167,6 +3187,12 @@ fn spawn_secret_sync(
                     256 * 1024,
                 )
                 .await;
+                if list.is_empty() {
+                    warn!(
+                        lease_id = *lease,
+                        "secret-sync: no mailbox to ask for this lease (no usable on-chain locator, no operator mailbox)"
+                    );
+                }
                 sources.insert(*lease, list);
             }
             let mount_base = secrets_dir.clone();
@@ -3196,6 +3222,23 @@ fn spawn_secret_sync(
                 },
             )
             .await;
+            for (lease, pass) in &results {
+                match pass {
+                    agent_chain::secret_round::LeasePass::Skipped(error) => {
+                        warn!(lease_id = *lease, "secret-sync: lease skipped: {error}");
+                    }
+                    agent_chain::secret_round::LeasePass::Synced(entries) => {
+                        for entry in entries {
+                            info!(
+                                lease_id = *lease,
+                                secret = entry.secret_name.as_str(),
+                                outcome = ?entry.outcome,
+                                "secret-sync: secret checked"
+                            );
+                        }
+                    }
+                }
+            }
             for (lease, pass) in results {
                 if let agent_chain::secret_round::LeasePass::Skipped(
                     agent_chain::secret_round::RoundError::LeaseEnded { .. },
