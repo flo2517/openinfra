@@ -726,6 +726,17 @@ jobs:
             echo "pull_request: skipping openinfra-runtime's WASM blob (built on push to main)."
           fi
           cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The emergency runtime of a finality recovery is compiled by no other
+      # step: its code needs the feature and its keys at build time. The values
+      # are placeholders (//Alice's Ed25519 key).
+      - name: Lint the finality recovery build
+        if: steps.guard.outputs.run == 'true'
+        working-directory: blockchain
+        env:
+          OPENINFRA_RECOVERY_GRANDPA_KEYS: 88dc3417d5058ec4b4503e0c12ea1a0a89be200fe98922423d4334014fa6b0ee
+          OPENINFRA_RECOVERY_FINALIZED: "1"
+          SKIP_OPENINFRA_RUNTIME_WASM_BUILD: "1"
+        run: cargo clippy -p openinfra-runtime --all-targets --locked --features finality-recovery -- -D warnings
       - name: Test pallets and runtime
         if: steps.guard.outputs.run == 'true'
         working-directory: blockchain
