@@ -79,6 +79,9 @@ rotate_provider
 
 agent_step account
 [[ "$(tail -n 1 <<<"$last_out")" == "$account" ]] || fail "the account changed with the key"
+# The commands still read the account's records, not the new key's.
+agent_step bond
+grep -q 'Already bonded' <<<"$last_out" || fail "bond did not find the account's bond after the rotations: $last_out"
 log "provider pass: account $account kept, signed for by $new_key after two rotations"
 
 # -- validator ---------------------------------------------------------------
