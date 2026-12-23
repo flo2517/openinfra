@@ -512,14 +512,20 @@ func (s *Store) loadSegment(c *chain, path string, last bool) (*segment, error) 
 	var off int64
 	for off < int64(len(data)) {
 		rec, n, err := parseFrame(data[off:])
+		chainErr := false
 		if err == nil {
-			err = s.verifyNext(c, rec)
+			// A frame that parses but breaks the chain (a file before it is missing,
+			// or it was written over) is damage, not a torn write (QG43): it is never
+			// cut, even when it ends exactly at EOF.
+			if err = s.verifyNext(c, rec); err != nil {
+				chainErr = true
+			}
 		}
 		if err != nil {
 			// A torn write leaves a prefix: the frame is either short, or it is
 			// the last bytes of the newest segment. Anything else is damage, and
 			// records after it must not be silently dropped.
-			if last && isTornTail(data[off:]) {
+			if last && !chainErr && isTornTail(data[off:]) {
 				if terr := f.Truncate(off); terr != nil {
 					_ = f.Close()
 					return nil, terr
