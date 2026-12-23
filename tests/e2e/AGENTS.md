@@ -38,7 +38,9 @@ dependency is unavailable the suite fails loudly (`require_stack_up` in
     them as separate `bash` processes in sequence, not in parallel);
   - is bounded by `run.sh`'s per-suite `timeout` wrapper (default 1800s,
     override with `E2E_SUITE_TIMEOUT_SECONDS`) on top of its own internal
-    polling timeouts.
+    polling timeouts. A suite still alive 5 minutes after the limit is killed.
+    `99-mesh.sh` also gives each of its steps a limit, and on any exit copies
+    what the Agents, the machines and the mailbox logged into `E2E_LOG_DIR`.
 - `run.sh` -- the dispatcher. `make e2e` calls this with no arguments (every
   suite, in order, stopping at the first failure). Run a subset for local
   iteration: `tests/e2e/run.sh 00-happy-path` or
