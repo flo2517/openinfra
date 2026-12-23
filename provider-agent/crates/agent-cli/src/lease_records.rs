@@ -16,7 +16,9 @@ use agent_chain::callerauth_leases::read_finalized_lease;
 use agent_chain::verifier::ChainVerifier;
 use agent_core::callerauth::{LeaseView, LeaseViewState};
 use agent_core::endpoint_publisher::{MailboxUrl, TlsConnect};
-use agent_core::lease_record_publisher::{LeaseRecordPublisher, LeaseSpec, Sent, SignedAtStore};
+use agent_core::lease_record_publisher::{
+    LeaseRecordPublisher, LeaseSpec, Sent, SignedAtStore, MAX_LEASE_RECORD_BYTES,
+};
 use agent_core::local_state::LocalState;
 use anyhow::{Context, Result};
 use ed25519_dalek::SigningKey;
@@ -118,19 +120,22 @@ pub fn spawn(
     settings: Settings,
     inputs: Inputs,
     chain: Arc<dyn ChainVerifier>,
-    local: Arc<LocalState>,
+    lease_ids: LeaseIds,
 ) -> Result<()> {
     let port = port_of(&inputs.host_port)?;
-    tokio::spawn(run(settings, inputs, port, chain, local));
+    tokio::spawn(run(settings, inputs, port, chain, lease_ids));
     Ok(())
 }
+
+/// The lease ids this Agent serves: a function, so the loop does not need the state file.
+pub type LeaseIds = Box<dyn Fn() -> Result<Vec<u64>> + Send>;
 
 async fn run(
     settings: Settings,
     inputs: Inputs,
     port: u16,
     chain: Arc<dyn ChainVerifier>,
-    local: Arc<LocalState>,
+    lease_ids: LeaseIds,
 ) {
     let provider = SigningKey::from_bytes(&inputs.seed)
         .verifying_key()
@@ -145,7 +150,7 @@ async fn run(
     loop {
         ticker.tick().await;
         let now = unix_now();
-        let ids = match local_lease_ids(&local) {
+        let ids = match lease_ids() {
             Ok(ids) => ids,
             Err(error) => {
                 warn!(%error, "lease record publisher: the local leases could not be read");
@@ -214,7 +219,7 @@ async fn run(
 
 /// The lease ids of the workloads this Agent holds. A lease with no workload here is not
 /// published for.
-fn local_lease_ids(local: &LocalState) -> Result<Vec<u64>> {
+pub fn local_lease_ids(local: &LocalState) -> Result<Vec<u64>> {
     let mut ids = BTreeSet::new();
     for record in local.workloads()? {
         match record.lease_id.parse::<u64>() {
@@ -286,5 +291,165 @@ mod tests {
     #[test]
     fn no_published_list_means_the_loop_is_off() {
         assert!(Settings::load(None).unwrap().is_none());
+    }
+
+    use agent_chain::codec::LEASE_ENCODED_LEN;
+    use agent_chain::verifier::{
+        ExpectedRuntimeVersion, FinalizedHead, LagStatus, RuntimeVersionInfo,
+    };
+    use agent_chain::ChainError;
+    use agent_core::endpoint_publisher::{parse_mailbox_url, Connection, DeadlineStream};
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A chain that answers one finalized lease, Active and owned by `provider`.
+    struct FakeChain {
+        lease: Vec<u8>,
+    }
+
+    #[async_trait::async_trait]
+    impl ChainVerifier for FakeChain {
+        fn source_name(&self) -> &'static str {
+            "fake-lease-records"
+        }
+        async fn finalized_head(&self) -> Result<FinalizedHead, ChainError> {
+            unimplemented!("the lease publisher reads storage only")
+        }
+        async fn runtime_version(&self) -> Result<RuntimeVersionInfo, ChainError> {
+            unimplemented!("the lease publisher reads storage only")
+        }
+        async fn lag_status(&self) -> Result<LagStatus, ChainError> {
+            unimplemented!("the lease publisher reads storage only")
+        }
+        async fn read_storage_finalized(&self, _key: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
+            Ok(Some(self.lease.clone()))
+        }
+        async fn read_storage_keys_paged(
+            &self,
+            _prefix: &[u8],
+            _count: u32,
+            _start_key: Option<&[u8]>,
+        ) -> Result<Vec<Vec<u8>>, ChainError> {
+            unimplemented!("the lease publisher reads storage only")
+        }
+        async fn signing_genesis_hash(&self) -> Result<[u8; 32], ChainError> {
+            Ok([5u8; 32])
+        }
+        async fn account_nonce(&self, _account: &[u8; 32]) -> Result<u64, ChainError> {
+            unimplemented!("the lease publisher never writes")
+        }
+        async fn submit_extrinsic(&self, _extrinsic: &[u8]) -> Result<(), ChainError> {
+            unimplemented!("the lease publisher never writes")
+        }
+        fn expected_runtime_version(&self) -> ExpectedRuntimeVersion {
+            unimplemented!("the lease publisher reads storage only")
+        }
+        fn max_finality_lag(&self) -> u64 {
+            0
+        }
+        fn max_finality_stale(&self) -> Duration {
+            Duration::from_secs(0)
+        }
+    }
+
+    /// The encoded Lease value: provider, consumer, resource hash, start, end, state.
+    fn lease_value(provider: [u8; 32], state: u8) -> Vec<u8> {
+        let mut v = Vec::with_capacity(LEASE_ENCODED_LEN);
+        v.extend_from_slice(&provider);
+        v.extend_from_slice(&[9u8; 32]);
+        v.extend_from_slice(&[0u8; 32]);
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v.extend_from_slice(&1_000_000u32.to_le_bytes());
+        v.push(state);
+        v
+    }
+
+    /// Reads one HTTP request (headers and Content-Length body) and answers 204.
+    async fn one_put(listener: tokio::net::TcpListener) -> (String, Vec<u8>) {
+        let (mut sock, _) = listener.accept().await.expect("accept");
+        let mut buf = Vec::new();
+        loop {
+            let mut chunk = [0u8; 1024];
+            let n = sock.read(&mut chunk).await.expect("read");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= end + 4 + len {
+                    let body = buf[end + 4..end + 4 + len].to_vec();
+                    sock.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                        .await
+                        .expect("answer");
+                    return (head.lines().next().unwrap_or("").to_string(), body);
+                }
+            }
+        }
+    }
+
+    /// The loop, started with a fake chain and a loopback mailbox, publishes a record that
+    /// verifies with the Agent's key, for the lease the chain says is its own and Active.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_loop_publishes_a_verifying_record_for_an_active_lease() {
+        let seed = [3u8; 32];
+        let provider = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let mailbox =
+            parse_mailbox_url(&format!("http://127.0.0.1:{port}"), true).expect("mailbox");
+        let tls: Arc<TlsConnect> = Arc::new(
+            |_stream: DeadlineStream, _name: &str| -> std::io::Result<Box<dyn Connection>> {
+                Err(std::io::Error::other("no TLS in this test"))
+            },
+        );
+        let settings = Settings {
+            mailboxes: vec![mailbox],
+            tls,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "lease-records-test-{}-{}",
+            std::process::id(),
+            unix_now()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let inputs = Inputs {
+            seed,
+            key_fingerprint: [4u8; 32],
+            host_port: "203.0.113.5:8443".to_string(),
+            store_path: dir.join("lease-signed-at"),
+        };
+        let chain: Arc<dyn ChainVerifier> = Arc::new(FakeChain {
+            lease: lease_value(provider, 1),
+        });
+        spawn(settings, inputs, chain, Box::new(|| Ok(vec![7u64]))).expect("spawn");
+
+        let (request, body) = tokio::time::timeout(Duration::from_secs(20), one_put(listener))
+            .await
+            .expect("a record is published within the first tick");
+        assert!(request.starts_with("PUT "), "not a PUT: {request}");
+        assert!(
+            request.contains("/lease-endpoint-records/7"),
+            "wrong lease in {request}"
+        );
+        assert!(
+            body.len() > 64 && body.len() <= MAX_LEASE_RECORD_BYTES,
+            "record size {}",
+            body.len()
+        );
+        // The wire form is the signed bytes then the 64-byte signature, by the Agent's key.
+        let (signed, signature) = body.split_at(body.len() - 64);
+        let verifying = VerifyingKey::from_bytes(&provider).expect("key");
+        verifying
+            .verify(signed, &Signature::from_slice(signature).expect("sig"))
+            .expect("the published record verifies with the Agent's key");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

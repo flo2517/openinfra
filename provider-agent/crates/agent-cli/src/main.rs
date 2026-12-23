@@ -1962,7 +1962,13 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                                 host_port,
                                 store_path,
                             };
-                            lease_records::spawn(settings, inputs, chain, Arc::clone(&local_state))?;
+                            let local = Arc::clone(&local_state);
+                            lease_records::spawn(
+                                settings,
+                                inputs,
+                                chain,
+                                Box::new(move || lease_records::local_lease_ids(&local)),
+                            )?;
                         }
                     }
                 }
