@@ -400,6 +400,10 @@ PY
   before_container || fail "rotation: no running container for lease $before_lease"
   echo "row E1  spec sealed to the replaced encryption key: PASS (lease $before_lease, opened after the rotation, container running)"
 
+  # Row E3 uses the alpine image too, so its digest is taken before the row.
+  docker pull -q docker.io/library/alpine:3.20 >/dev/null
+  alpine_ref="$(docker inspect --format='{{index .RepoDigests 0}}' docker.io/library/alpine:3.20)"
+
   # Row E3 (ADR-045 test 9, erasure): once the replaced seed is erased, a spec
   # sealed to it is refused, and a spec sealed to the new key still opens. The
   # steps are the operator's procedure: stop the Agent, erase the previous-keys
@@ -533,8 +537,6 @@ row1_workload="$(uuidgen)"
 # passed by the digest Docker resolved for them, not by tag.
 docker pull -q docker.io/library/busybox:1.36 >/dev/null
 busybox_ref="$(docker inspect --format='{{index .RepoDigests 0}}' docker.io/library/busybox:1.36)"
-docker pull -q docker.io/library/alpine:3.20 >/dev/null
-alpine_ref="$(docker inspect --format='{{index .RepoDigests 0}}' docker.io/library/alpine:3.20)"
 
 # On a row 1 deploy failure, keep what decides it: the container's inspect
 # state (status, exit code, error, OOM flag), its last log lines, and the
