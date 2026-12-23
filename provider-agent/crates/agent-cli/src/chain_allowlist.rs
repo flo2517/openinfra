@@ -109,25 +109,31 @@ pub fn spawn(
 ) {
     let state = Arc::new(Mutex::new(ReadState::default()));
     tokio::spawn(async move {
-        // The binding is read once the chain answers: a light source binds its genesis
-        // only after its sync, so reading it at spawn time would skip the on-disk copy.
-        match binding_for(verifier.as_ref(), spec_file_sha256).await {
-            None => info!(
-                "validator allowlist: the chain's genesis is not known and no chain spec file binds it; \
-                 the on-disk copy is neither loaded nor saved"
-            ),
-            Some(binding) => match load_persisted(&path, binding) {
-                Ok(Some(keys)) => {
-                    info!(count = keys.len(), "validator allowlist: loaded the last finalized list from disk");
-                    allowlist.set_from_chain(keys);
-                }
-                Ok(None) => {}
-                Err(err) => warn!(error = %err, "validator allowlist: the on-disk copy is unusable; starting empty, refilled from the chain"),
-            },
-        }
+        // The on-disk copy is loaded once, on the first tick at which the chain has bound
+        // its genesis (a light source binds it only after its sync). Until then each tick
+        // logs that it is waiting, so the Agent's log shows the wait. Nothing blocks the start.
+        let mut loaded = false;
         let mut ticker = tokio::time::interval(CHAIN_ALLOWLIST_INTERVAL);
         loop {
             ticker.tick().await;
+            if !loaded {
+                match binding_for(verifier.as_ref(), spec_file_sha256).await {
+                    Some(binding) => {
+                        loaded = true;
+                        match load_persisted(&path, binding) {
+                            Ok(Some(keys)) => {
+                                info!(count = keys.len(), "validator allowlist: loaded the last finalized list from disk");
+                                allowlist.set_from_chain(keys);
+                            }
+                            Ok(None) => {}
+                            Err(err) => warn!(error = %err, "validator allowlist: the on-disk copy is unusable; starting empty, refilled from the chain"),
+                        }
+                    }
+                    None => info!(
+                        "validator allowlist: waiting for the chain's genesis before loading the on-disk copy; the list is refilled from the chain meanwhile"
+                    ),
+                }
+            }
             let head = match verifier.finalized_head().await {
                 Ok(head) => head,
                 Err(err) => {
