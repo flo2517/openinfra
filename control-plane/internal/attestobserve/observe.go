@@ -416,3 +416,14 @@ func checkHead(export blockchainbridge.TenantExport) error {
 	}
 	return nil
 }
+
+// AbandonedSubject is the subject an abandoned lease's entries are filed under
+// (ADR-039 Amendment 6): the provider's subject prefix, then the tenant spec's
+// commitment as 0x and lowercase hex. The Agent writes that commitment, read
+// from the scheduling record, because an abandoned lease's spec never arrived.
+// The caller passes the spec the tenant signed, and the entries of this subject
+// are the ones to give to Observe.
+func AbandonedSubject(providerID string, specBytes []byte) string {
+	hash := blockchainbridge.CanonicalSpecHashV2(specBytes)
+	return providerID + ":0x" + hex.EncodeToString(hash[:])
+}

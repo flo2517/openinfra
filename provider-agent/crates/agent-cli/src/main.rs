@@ -1638,11 +1638,19 @@ async fn handle_start(dev: bool) -> Result<()> {
 
     if config.chain.chain_mode == agent_core::ChainMode::Pull {
         if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
-            let abandon_submitter = Arc::new(agent_chain::abandon::AbandonSubmitter::new(
-                Arc::clone(verifier),
-                identity_manager.clone(),
-                account,
-            ));
+            // ADR-039 Amendment 6: an abandonment is written to the signed log
+            // when attestation is on.
+            let abandon_submitter = Arc::new(
+                agent_chain::abandon::AbandonSubmitter::with_timing_and_sink(
+                    Arc::clone(verifier),
+                    identity_manager.clone(),
+                    account,
+                    agent_chain::submit::SubmitTiming::default(),
+                    provider_events.as_ref().map(|emitter| {
+                        Arc::clone(emitter) as Arc<dyn agent_chain::abandon::AbandonedSink>
+                    }),
+                ),
+            );
             // The delivery component: the Agent's X-Wing seed opens the
             // envelopes; the operator-configured mailboxes (config) are
             // polled IN ADDITION to each lease's on-chain delivery locators
