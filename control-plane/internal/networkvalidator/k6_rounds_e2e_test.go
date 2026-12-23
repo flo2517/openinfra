@@ -103,12 +103,19 @@ func TestK6Snapshot(t *testing.T) {
 			if err != nil {
 				t.Fatalf("evidence round %d dimension %d: %v", round, index, err)
 			}
-			_, closed, err := client.FinalizedRoundResult(ctx, provider, round, dimension)
+			result, closed, err := client.FinalizedRoundResult(ctx, provider, round, dimension)
 			if err != nil {
 				t.Fatalf("round result round %d dimension %d: %v", round, index, err)
 			}
-			if len(submissions) > 0 || closed {
-				snap.Rounds = append(snap.Rounds, k6Round{Round: round, Dimension: index, Submissions: len(submissions), Closed: closed})
+			// The pallet removes a round's raw submissions when it closes (its own
+			// Evidence entry is gone then), so a closed round's count is the one the
+			// round result keeps: the submissions that were counted at the close.
+			count := len(submissions)
+			if closed {
+				count = int(result.Submissions)
+			}
+			if count > 0 || closed {
+				snap.Rounds = append(snap.Rounds, k6Round{Round: round, Dimension: index, Submissions: count, Closed: closed})
 			}
 		}
 	}
