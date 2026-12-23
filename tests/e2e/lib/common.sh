@@ -907,6 +907,13 @@ start_chain_mode_agent() {
 
   local join_output provider_id
   eval "$(agent_client_tls_env)"
+  if [[ -n "${E2E_AGENT_ENROLL:-}" ]]; then
+    # ADR-027: with no static client certificate the join enrolls the Agent, as
+    # on a real provider and in the Compose stack, and the Control Plane issues it
+    # a certificate in its own name. The calls the Control Plane binds to the
+    # certificate (the attestation entries) are refused under the shared dev one.
+    unset TLS_CERT_FILE TLS_KEY_FILE
+  fi
   if ! join_output="$(agent_join_with_retry "$work_dir")"; then
     log "${mode} agent join in $work_dir did not succeed after 5 attempts"
     return 1
@@ -914,6 +921,10 @@ start_chain_mode_agent() {
   provider_id="$(sed -n 's/^Provider ACTIVE: //p' <<<"$join_output")"
   if [[ ! "$provider_id" =~ ^[0-9a-f]{64}$ ]]; then
     log "${mode} agent in $work_dir did not report a valid provider_id"
+    return 1
+  fi
+  if [[ -n "${E2E_AGENT_ENROLL:-}" ]] && ! grep -q "certificate issued and persisted" <<<"$join_output"; then
+    log "the ${mode} agent joined without a certificate of its own (E2E_AGENT_ENROLL is set): $join_output"
     return 1
   fi
   register_cleanup "redis_exec DEL \"openinfra:heartbeat:$provider_id\" >/dev/null 2>&1 || true"

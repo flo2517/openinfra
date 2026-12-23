@@ -237,6 +237,9 @@ zone_70="e2e-70-$(date +%s)-$RANDOM"
 # only; the default stays off everywhere else.
 if [[ "${E2E_K9_ATTESTATION:-}" == "1" ]]; then
   export OPENINFRA_AGENT_ATTESTATION_ENABLED=true
+  # Its entries are accepted only over a connection in its own name, so it must
+  # enroll at join, as a real provider does.
+  export E2E_AGENT_ENROLL=1
   log "K9 attestation: the pull Agent runs with OPENINFRA_AGENT_ATTESTATION_ENABLED=true (this test stack only)"
 fi
 provider_id="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_ZONE="$zone_70" start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "http://127.0.0.1:${mailbox_port}")" \
