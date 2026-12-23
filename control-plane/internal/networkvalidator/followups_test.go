@@ -2,6 +2,7 @@ package networkvalidator
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -154,8 +155,58 @@ func TestADeadMailboxIsLeftOutAfterTenMinutes(t *testing.T) {
 		t.Fatalf("with the dead mailbox counted, nothing settles: source=%v, want SourceUnanswered", src)
 	}
 	clock = clock.Add(MailboxSilentAfter + time.Minute)
+	// RR9d/RR9e: leaving the dead mailbox out leaves one counted of two configured,
+	// which is below the two needed, so there is still no verdict.
+	if _, src := reader.Endpoint(context.Background(), account, true); src != SourceUnanswered {
+		t.Fatalf("after ten minutes one counted of two configured is below two: source=%v, want SourceUnanswered", src)
+	}
+}
+
+// RR9d: with one mailbox configured, its 404 decides alone (a test setting).
+func TestOneConfiguredMailboxDecidesAlone(t *testing.T) {
+	signer := rrKey(31)
+	account := accountOf(signer)
+	var gets atomic.Int32
+	only := fakeMailbox(t, accountOf(rrKey(32)), nil, &gets)
+	reader := readerAt(t, rrNow, only.URL)
 	if _, src := reader.Endpoint(context.Background(), account, true); src != SourceNone {
-		t.Fatalf("after ten minutes the dead mailbox is left out and the live 404 is the verdict: source=%v, want SourceNone", src)
+		t.Fatalf("the one configured mailbox answered 404: source=%v, want SourceNone", src)
+	}
+}
+
+// RR9e: a mailbox that only ever served records is not silent when a later read has
+// one failure. Mailbox B serves P1's record at t0 and t0+9 min, fails P2 at t0+11 min,
+// A answers 404: B's failure must block the verdict (SourceUnanswered), not be left out.
+func TestAMailboxThatOnlyServedRecordsIsNotLeftOutAtItsFirstFailure(t *testing.T) {
+	p1 := rrKey(33)
+	p2 := rrKey(34)
+	acc1 := accountOf(p1)
+	acc2 := accountOf(p2)
+	wire := rrRecord(p1, rrGenesis, rrNow-10, "198.51.100.7:7443")
+	b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/endpoint-records/"+hex.EncodeToString(acc1[:]) {
+			_, _ = w.Write(wire)
+			return
+		}
+		http.Error(w, "down", http.StatusInternalServerError)
+	}))
+	t.Cleanup(b.Close)
+	var aGets atomic.Int32
+	a := fakeMailbox(t, accountOf(rrKey(35)), nil, &aGets)
+	reader := readerAt(t, rrNow, a.URL, b.URL)
+	clock := time.Unix(int64(rrNow), 0)
+	reader.now = func() time.Time { return clock }
+
+	if _, src := reader.Endpoint(context.Background(), acc1, true); src != SourceRecord {
+		t.Fatalf("P1 at t0: source=%v, want SourceRecord", src)
+	}
+	clock = clock.Add(9 * time.Minute)
+	if _, src := reader.Endpoint(context.Background(), acc1, true); src != SourceRecord {
+		t.Fatalf("P1 at t0+9: source=%v, want SourceRecord", src)
+	}
+	clock = clock.Add(2 * time.Minute)
+	if _, src := reader.Endpoint(context.Background(), acc2, true); src != SourceUnanswered {
+		t.Fatalf("P2 at t0+11 with B failing: source=%v, want SourceUnanswered (B is not silent)", src)
 	}
 }
 

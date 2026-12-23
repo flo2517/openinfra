@@ -66,20 +66,28 @@ the provider is retried after a backoff. A mailbox that is unreachable must neve
 turn an honest provider into a failed one. Off needs
 `VALIDATOR_ENDPOINT_MAILBOXES`, and the K6 suite runs with it off.
 
-Two rules settle a read with no record held (RR9c, RR9d):
+Two rules settle a read with no record held (RR9c, RR9d, RR9e):
 
 - A record the provider itself signed that verifies but fails the endpoint rule
   (for example a private address) is the provider's answer. It is scored failed at
   once, with no grace period. It is not dialed, and the dashboard is not asked.
-- A "no record" verdict counts against the provider only when every counted
-  mailbox answered 404 in that read, and at least two of them did (or every counted
-  one, when only one is counted). No counted mailbox may fail in the same read.
+- A "no record" verdict, or a refused verdict, needs at least two counted
+  mailboxes (one, when only one is configured). Every counted mailbox must answer
+  404 for "no record", and no counted mailbox may fail in the same read. Fewer
+  than two counted mailboxes give no verdict: nothing is scored.
 - A mailbox that has given no usable answer for ten minutes is left out of the
-  count, with an error log in the validator. Before that, its silence blocks the
-  verdict, so the validator waits up to ten minutes per mailbox outage before it
-  excludes that mailbox. The other mailboxes then decide alone.
-- Run at least two mailboxes, of different operators. With one mailbox, a 404 is
-  the whole verdict, and it can be a mailbox that restarted and lost its records.
+  count, with an error log that names its address. Its silence blocks the verdict
+  until then, so the validator waits up to ten minutes per mailbox outage. Leaving
+  it out may shrink the count, but never below two.
+- Every read records every mailbox's outcome, including reads that end with a
+  held record, so a mailbox that serves records is not treated as silent.
+
+A real network needs at least two mailboxes, and three of different operators
+are better: with two, one long outage stops "no record" verdicts until it ends
+(providers without a record go unscored by this validator meanwhile; providers
+with a held record are dialed as before). With three, one outage neither blocks
+nor decides. One configured mailbox is a test setting: its 404 decides alone, and
+a mailbox that restarted and lost its records can answer 404 for everyone.
 
 A provider the chain does not list as Verified or Active is not attempted at all.
 If the validator cannot read the live list, it keeps the last list it read
