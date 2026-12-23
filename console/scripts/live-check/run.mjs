@@ -89,6 +89,7 @@ try {
     window.__ocSlowSeen = false;
     window.__ocLie = false;
     window.__ocLog = [];
+    window.__ocHeldReturned = false;
     window.__ocRequest = async (method, params, connection) => {
       const t0 = Date.now();
       const entry = method + ' ' + (window.__ocLie ? '(lie)' : '');
@@ -104,6 +105,7 @@ try {
           const answer = await connection.request(method, params);
           await new Promise((resolve) => setTimeout(resolve, 15_000));
           window.__ocLog.push('held storage read returned after ' + (Date.now() - t0) + ' ms');
+          window.__ocHeldReturned = true;
           return answer;
         }
         if (window.__ocLie && method === 'state_getRuntimeVersion') {
@@ -243,6 +245,9 @@ try {
       await page.waitForFunction(() => window.__ocSlowSeen, null, { timeout: 60_000 }).catch(() => {});
       console.log('mid-read: slow read seen: ' + (await page.evaluate(() => window.__ocSlowSeen)));
       // The held read returns after 15 s; the page then writes its status. Wait for that write.
+      // Judge only after the held read has been released (it is returned 15 s after its answer).
+      await page.waitForFunction(() => window.__ocHeldReturned === true, null, { timeout: 90_000 }).catch(() => {});
+      console.log('mid-read: held read released to the page: ' + (await page.evaluate(() => window.__ocHeldReturned === true)));
       await page.waitForFunction(() => document.getElementById('queue-status').textContent.trim() !== '', null, { timeout: 60_000 }).catch(() => {});
       await page.waitForTimeout(3_000);
       console.log('mid-read: status after the held read returned: "' + (await page.textContent('#queue-status')).trim() + '"');
@@ -252,6 +257,20 @@ try {
       const midCommitment = (await page.textContent('#queue-commitment')).trim();
       const midOk = midDetailHidden && midCommitment === '' && /Runtime non vérifié/.test(midStatus);
       checks.push(['runtime stops mid-read', midOk, midOk ? 'the record was not shown: ' + midStatus : `detail hidden ${midDetailHidden}, commitment "${midCommitment}", status "${midStatus}"`]);
+      // Afterwards the runtime is verified again: a new read must work although the held one may
+      // still be pending. The record is asked for again, up to about 2 minutes, for the gate to reopen.
+      await page.evaluate(() => { window.__ocLie = false; });
+      let again = '';
+      for (let attempt = 0; attempt < 40 && !again.includes(q.commitment.slice(0, 16)); attempt++) {
+        await page.fill('#queue-form [name=owner]', q.owner);
+        await page.fill('#queue-form [name=queue]', q.id);
+        await page.click('#queue-form button[type=submit]');
+        await settle('queue-status');
+        again = (await page.textContent('#queue-commitment')).trim();
+        if (!again.includes(q.commitment.slice(0, 16))) await page.waitForTimeout(3000);
+      }
+      const afterOk = again === q.commitment;
+      checks.push(['read after the runtime is verified again', afterOk, afterOk ? 'record shown again' : `commitment "${again}", status "${(await page.textContent('#queue-status')).trim()}"`]);
     }
     for (const [name, ok, detail] of checks) console.log(`${ok ? 'PASS' : 'FAIL'}: ${name}: ${detail}`);
     if (checks.some(([, ok]) => !ok)) exitCode = 1;
