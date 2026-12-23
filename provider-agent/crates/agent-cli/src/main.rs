@@ -471,10 +471,20 @@ async fn handle_activate() -> Result<()> {
     }
 }
 
-/// `agent-cli account`: prints the chain account (bare 64-char hex, the
-/// form `controlplane-admin fund-account` and the dev funding script take).
-/// Purely local -- the identity key is read, its public half printed; no
-/// chain access, any mode.
+/// The `host:port` the storage record carries. An address that no tenant would
+/// dial is refused: published, it would serve nobody and show the inside of the
+/// operator's network for good.
+fn storage_address(advertised: &str, allow_private: bool) -> anyhow::Result<String> {
+    let address = agent_core::endpoint_publisher::record_endpoint(advertised)
+        .map_err(|error| anyhow::anyhow!("storage.advertised_address: {error}"))?;
+    anyhow::ensure!(
+        allow_private || agent_core::lease_endpoint_record::is_public(&address),
+        "storage.advertised_address: {address} is not a public address, so no tenant would use it; \
+         set storage.allow_private_address only on a test network"
+    );
+    Ok(address)
+}
+
 /// ADR-068 Amendment 3: with `storage.advertised_address` set, signs the
 /// address and keeps it in the mailboxes. Nothing is published without it.
 async fn publish_storage_address(
@@ -486,8 +496,7 @@ async fn publish_storage_address(
     let Some(advertised) = config.storage.advertised_address.as_deref() else {
         return Ok(());
     };
-    let address = agent_core::endpoint_publisher::record_endpoint(advertised)
-        .map_err(|error| anyhow::anyhow!("storage.advertised_address: {error}"))?;
+    let address = storage_address(advertised, config.storage.allow_private_address)?;
     let settings = endpoint_publish::Settings::load(published_mailboxes)?;
     let (Some(settings), Some(verifier)) = (settings, chain) else {
         tracing::error!(
@@ -523,6 +532,10 @@ async fn publish_storage_address(
     Ok(())
 }
 
+/// `agent-cli account`: prints the chain account (bare 64-char hex, the
+/// form `controlplane-admin fund-account` and the dev funding script take).
+/// Purely local -- the identity key is read, its public half printed; no
+/// chain access, any mode.
 async fn handle_account() -> Result<()> {
     let config = load_config()?;
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
@@ -1850,7 +1863,14 @@ async fn handle_start(dev: bool) -> Result<()> {
 
     // ADR-068: the storage node, on its own port with its own TLS policy,
     // in dev mode too. A node that cannot start stops the Agent's start.
+    if !config.storage.enabled && config.storage.advertised_address.is_some() {
+        warn!("storage.advertised_address is set but storage.enabled is not: nothing is published");
+    }
     if config.storage.enabled {
+        // Checked before the node serves: a published address is for good.
+        if let Some(advertised) = config.storage.advertised_address.as_deref() {
+            storage_address(advertised, config.storage.allow_private_address)?;
+        }
         storage::start(&config, &identity_manager, chain_verifier.clone()).await?;
         publish_storage_address(
             &config,
@@ -4143,6 +4163,23 @@ mod provider_events_flag_tests {
         assert!(!provider_events_flag(Some("1")));
         assert!(!provider_events_flag(Some("TRUE")));
         assert!(provider_events_flag(Some("true")));
+    }
+}
+
+#[cfg(test)]
+mod storage_address_tests {
+    use super::storage_address;
+
+    #[test]
+    fn a_private_storage_address_is_published_only_on_a_test_network() {
+        assert_eq!(
+            storage_address("https://Node.Example.org:50060/", false).unwrap(),
+            "node.example.org:50060"
+        );
+        for private in ["127.0.0.1:50060", "192.168.1.10:50060", "localhost:50060"] {
+            assert!(storage_address(private, false).is_err(), "{private}");
+            assert_eq!(storage_address(private, true).unwrap(), private);
+        }
     }
 }
 
