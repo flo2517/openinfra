@@ -311,9 +311,17 @@ jobs:
             # suite 89 (K6) waits for validator rounds to close.
             suite_limit=1800
             case " $name " in *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 91-"*) suite_limit=3600 ;; *" 84-"*) suite_limit=3600 ;; esac
+            out="$RUNNER_TEMP/suite-output-$name.txt"
             E2E_FUNCTIONS="$fn" E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" \
-              E2E_SUITE_TIMEOUT_SECONDS="$suite_limit" tests/e2e/run.sh "$name" || rc=$?
+              E2E_SUITE_TIMEOUT_SECONDS="$suite_limit" tests/e2e/run.sh "$name" 2>&1 | tee "$out" || rc=$?
             echo "::endgroup::"
+            # With k9_attestation on, suite 70 run on its own must print its
+            # attested row as PASS. SKIPPED does not count: suite 70 skips the row
+            # when a hook (suite 90's or 91's) runs it inside.
+            if [[ "${E2E_K9_ATTESTATION:-}" == "1" && "$name" == 70-* ]] && ! grep -qE '^row 1 K9 attested .*: PASS' "$out"; then
+              echo "::error::suite $name: the attested K9 row is not PASS (SKIPPED is not a pass)"
+              rc=1
+            fi
             if [[ $rc -eq 0 ]]; then
               summary+="$name: PASS"$'\n'
             else
@@ -565,9 +573,17 @@ jobs:
             rc=0
             suite_limit=1800
             case " $name " in *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 91-"*) suite_limit=3600 ;; *" 84-"*) suite_limit=3600 ;; esac
+            out="$RUNNER_TEMP/suite-output-$name.txt"
             E2E_FUNCTIONS="$fn" E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" \
-              E2E_SUITE_TIMEOUT_SECONDS="$suite_limit" tests/e2e/run.sh "$name" || rc=$?
+              E2E_SUITE_TIMEOUT_SECONDS="$suite_limit" tests/e2e/run.sh "$name" 2>&1 | tee "$out" || rc=$?
             echo "::endgroup::"
+            # With k9_attestation on, suite 70 run on its own must print its
+            # attested row as PASS. SKIPPED does not count: suite 70 skips the row
+            # when a hook (suite 90's or 91's) runs it inside.
+            if [[ "${E2E_K9_ATTESTATION:-}" == "1" && "$name" == 70-* ]] && ! grep -qE '^row 1 K9 attested .*: PASS' "$out"; then
+              echo "::error::suite $name: the attested K9 row is not PASS (SKIPPED is not a pass)"
+              rc=1
+            fi
             if [[ $rc -eq 0 ]]; then
               summary+="$name: PASS"$'\n'
             else
