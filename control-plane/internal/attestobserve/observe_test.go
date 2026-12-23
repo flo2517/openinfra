@@ -434,3 +434,18 @@ func TestATerminalLeaseWhoseHeadDiffersIsRefused(t *testing.T) {
 		t.Fatal("a terminal lease whose terminal block differs at the head must be refused")
 	}
 }
+
+func TestADisputedLeaseIsNotFinal(t *testing.T) {
+	p := newSigner(t)
+	entries := chainOf(p, testLease, anchorHash, [2]string{"RUNNING", verifiedRunningJSON}, [2]string{"STOPPED", stoppedJSON})
+	export := goodExport(p.PublicKey())
+	export.State, export.HeadState = "disputed", "disputed"
+	export.TerminalBlock, export.HeadTerminalBlock = "none", "none"
+	got, err := Observe(entries, export, opts(p.PublicKey()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Verdict != VerdictNotVerified || !strings.Contains(strings.Join(got.Reasons, ";"), "disputed") {
+		t.Fatalf("a disputed lease is not final: %+v", got)
+	}
+}

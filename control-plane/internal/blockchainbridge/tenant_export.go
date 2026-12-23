@@ -127,6 +127,12 @@ func (c *RPCClient) ExportTenantRequested(ctx context.Context, leaseID uint64, a
 	if err != nil {
 		return TenantExport{}, err
 	}
+	// A key change after the anchor counts too: the key history is read at the
+	// finalized head as well, so a rotation in between is never missed.
+	headRotations, err := c.rotationsAt(ctx, reading.Lease.Provider, head)
+	if err != nil {
+		return TenantExport{}, err
+	}
 	bridgeText := "none"
 	if !bridgeNone {
 		bridgeText = "0x" + hex.EncodeToString(bridge[:])
@@ -144,7 +150,7 @@ func (c *RPCClient) ExportTenantRequested(ctx context.Context, leaseID uint64, a
 		AnchorNumber:       strconv.FormatUint(anchorNumber, 10),
 		Lease:              strconv.FormatUint(leaseID, 10),
 		Provider:           "0x" + hex.EncodeToString(reading.Lease.Provider[:]),
-		ProviderKeyHistory: rotations > 0,
+		ProviderKeyHistory: rotations > 0 || headRotations > 0,
 		Consumer:           "0x" + hex.EncodeToString(reading.Lease.Consumer[:]),
 		Bridge:             bridgeText,
 		ResourceHash:       "0x" + hex.EncodeToString(reading.Lease.ResourceHash[:]),

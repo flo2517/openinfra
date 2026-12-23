@@ -248,6 +248,10 @@ func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt
 			reasons = append(reasons, fmt.Sprintf("the lease is %s at block %s and the Agent writes no stop entry for that end", export.HeadState, export.HeadNumber))
 		}
 	}
+	// A disputed lease can still end, so it is never final: not verified.
+	if export.State == "disputed" || export.HeadState == "disputed" {
+		reasons = append(reasons, fmt.Sprintf("the lease is disputed at block %s and can still end: the reading is not final", export.HeadNumber))
+	}
 
 	result.WhoAsked = whoAsked(export)
 	if stop < 0 {
@@ -348,7 +352,7 @@ func checkHead(export blockchainbridge.TenantExport) error {
 		return fmt.Errorf("attestobserve: the finalized head %d is below the anchor %d", head, anchorNumber)
 	}
 	switch export.State {
-	case "completed", "expired", "disputed":
+	case "completed", "expired":
 		if export.HeadState != export.State || export.HeadTerminalBlock != export.TerminalBlock {
 			return fmt.Errorf("attestobserve: the lease is %s at the anchor but reads %s with terminal block %s at the head", export.State, export.HeadState, export.HeadTerminalBlock)
 		}
