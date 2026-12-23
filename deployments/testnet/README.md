@@ -43,7 +43,13 @@ Nothing in this directory carries secrets. Keys and the raw chain spec go under
      cargo run -p openinfra-node -- export-chain-spec --chain public-testnet --raw \
      > ../deployments/testnet/material/chain-spec.json
    ```
-   Publish the spec's hash so operators can check it before they join.
+   Add the network's mailbox list to the spec, at least two mailboxes of different
+   operators, as described in "The published mailbox list" of
+   `docs/provider-agent/endpoint-records.md`. Without it, each operator has to
+   configure the mailboxes, and a provider that picks others than the validators
+   is scored zero.
+   Publish the spec's hash and the list's hash so operators can check them before
+   they join.
 3. Create the boot node key and each authority's node key and keystore under
    `material/`. The keystore needs the authority's aura and grandpa keys, inserted
    with `openinfra-node key insert` (`--key-type aura` and `--key-type gran`).

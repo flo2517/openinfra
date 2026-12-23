@@ -652,6 +652,8 @@ services:
     entrypoint: ["/usr/local/bin/networkvalidator"]
     command: ["run"]
     environment:
+      # The spec file with the network's published mailbox list (ADR-013 Amendment 2).
+      VALIDATOR_CHAIN_SPEC_FILE: ${VALIDATOR_CHAIN_SPEC_FILE:-}
       VALIDATOR_ENDPOINT_MAILBOXES: ${VALIDATOR_ENDPOINT_MAILBOXES:-}
       VALIDATOR_ENDPOINT_MAILBOX_CA_FILE: /run/openinfra-tls/ca.crt
       VALIDATOR_DASHBOARD_FALLBACK: ${VALIDATOR_DASHBOARD_FALLBACK:-on}
@@ -707,6 +709,8 @@ services:
     entrypoint: ["/usr/local/bin/networkvalidator"]
     command: ["run"]
     environment:
+      # The spec file with the network's published mailbox list (ADR-013 Amendment 2).
+      VALIDATOR_CHAIN_SPEC_FILE: ${VALIDATOR_CHAIN_SPEC_FILE:-}
       VALIDATOR_ENDPOINT_MAILBOXES: ${VALIDATOR_ENDPOINT_MAILBOXES:-}
       VALIDATOR_ENDPOINT_MAILBOX_CA_FILE: /run/openinfra-tls/ca.crt
       VALIDATOR_DASHBOARD_FALLBACK: ${VALIDATOR_DASHBOARD_FALLBACK:-on}
@@ -752,6 +756,8 @@ services:
     entrypoint: ["/usr/local/bin/networkvalidator"]
     command: ["run"]
     environment:
+      # The spec file with the network's published mailbox list (ADR-013 Amendment 2).
+      VALIDATOR_CHAIN_SPEC_FILE: ${VALIDATOR_CHAIN_SPEC_FILE:-}
       VALIDATOR_ENDPOINT_MAILBOXES: ${VALIDATOR_ENDPOINT_MAILBOXES:-}
       VALIDATOR_ENDPOINT_MAILBOX_CA_FILE: /run/openinfra-tls/ca.crt
       VALIDATOR_DASHBOARD_FALLBACK: ${VALIDATOR_DASHBOARD_FALLBACK:-on}
