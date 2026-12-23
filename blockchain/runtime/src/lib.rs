@@ -433,7 +433,10 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // supply changes and sudo_as. The block-counted windows are derived from
     // BLOCK_TIME_MS and doubled, so they last the approved durations.
     // Abandoning a lease that already ended no longer releases capacity.
-    spec_version: 28,
+    // ADR-029 Amendment 1: bumped 28 -> 29, transaction_version 17 -> 18.
+    // fund_escrow takes usage limits, MeteringSummary gains final_statement
+    // and release_payout is added.
+    spec_version: 29,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -595,7 +598,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // vocabulary the bridge does not speak. No EXISTING call is
     // re-encoded. The agent-chain build constants are synced to 20/12 in
     // this same PR.
-    transaction_version: 17,
+    transaction_version: 18,
     system_version: 1,
 };
 
@@ -885,6 +888,10 @@ parameter_types! {
     // ADR-029 §4.4/§7: mirrors ValidatorDisputeWindow -- ~30 minutes to
     // contest a settled escrow.
     pub const EscrowDisputeWindow: u32 = 30 * MINUTES;
+    // ADR-029 Amendment 2: the time governance has to rule on a dispute, and
+    // the deposit of whoever opens one.
+    pub const EscrowDisputeLapse: u32 = 7 * DAYS;
+    pub const EscrowDisputeDeposit: u64 = 10;
     // ADR-029 §1/§6: safety cap on a single evidence record's claimed
     // period_end - period_start, mirroring MaxProofAge's shape. Not the
     // expected reporting cadence (that is #20's own, much shorter,
@@ -1846,45 +1853,13 @@ impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
     }
 }
 
-/// `pallet-lease`'s WeightInfo -- issue #253 item 2 (PR #272 review O-2):
-/// the (since removed, ADR-045 Amendment 2) `update_lease_state` carried the MEASURED terminal-path weight -- the
-/// Active -> Completed transition with a real scheduling record behind it,
-/// fired through the runtime's REAL `OnLeaseTerminal` bridge (the suite
-/// dispatches at T = Runtime, so no mock stands in for the hook): CI run
-/// 48224883320, median of samples (no components) -- ref_time 35_087_000
-/// ps, reads 8, writes 5, proof_size 618. One weight covers every
-/// transition of the extrinsic (FRAME charges one weight per call): the
-/// terminal arm is the heaviest (the hook fires), so the lighter arms
-/// (Created -> Active, Active -> Disputed) carry an upper bound -- the
-/// conservative direction. `create_lease` keeps its pre-existing `()` zero
-/// stub: ADR-038 §3 already names the sibling pallets' stubbed weights as
-/// a known pre-existing gap out of scope here, and #253's boundary for
-/// pallet-lease is `update_lease_state`'s weight only.
-///
-/// Issue #229 slice 2 (ADR-045 §4) raises the wired terminal-path write
-/// term 5 -> 6 (DERIVED -- the hook's new DeliveryLocators-removal
-/// effect, an unconditional kill: +1 write, +0 reads) for both
-/// `update_lease_state` and `request_completion`; the ref_time/proof
-/// constants stay the run's fit until the suite's next measurement (the
-/// lease benchmark now seeds a max-shape delivery) -- named in the PR.
-///
-/// Issue #230 (ADR-046 §3/§4) raises the wired terminal-path terms
-/// again -- reads 8 -> 17, writes 6 -> 12 (DERIVED) -- for the hook's
-/// FOURTH effect: `release_scheduling` (pallet-scheduling's deposit
-/// release + pending-slot removal). Worst case (a scheduled lease with
-/// its deposit held, counted from the implementation): the ScheduledLeases
-/// read + the ScheduledWorkloads consumer lookup (2R); the
-/// SchedulingDeposits read (1R); pallet-balances' MutateHold::release
-/// path -- can_deposit's Account read, decrease_balance_on_hold's Holds
-/// read + set_balance_on_hold's Account R+W + Holds R+W,
-/// increase_balance's Account R+W (5R + 3W); the Released event (~1W);
-/// the SchedulingDeposits removal (1W); the PendingLeases mutate_exists
-/// (1R + 1W). A record-less lease (the custodial path) pays only the
-/// ScheduledLeases read and returns -- the declared weight stays the
-/// upper bound, the repo's convention. RE-FIT from the first Benchmarks
-/// CI run including this change (named in the PR; the lease benchmark
-/// seeds a scheduled record with the flag on, so the measured terminal
-/// path carries the fourth effect).
+/// `pallet-lease`'s WeightInfo. `activate_lease`, `expire_lease` and
+/// `request_completion` are measured by the lease benchmark suite through the
+/// real `OnLeaseTerminal` bridge (steps 10, repeat 20), with a scheduled
+/// record behind the lease: the worst case. `dispute_lease` is derived, and
+/// `resolve_lease_dispute` runs the same terminal arm as
+/// `request_completion`. `create_lease` keeps its pre-existing zero stub
+/// (ADR-038 §3).
 pub struct LeaseWeightInfo;
 
 impl pallet_openinfra_lease::WeightInfo for LeaseWeightInfo {
@@ -1895,22 +1870,11 @@ impl pallet_openinfra_lease::WeightInfo for LeaseWeightInfo {
     }
 
     fn activate_lease() -> Weight {
-        // DERIVED (ADR-045 Amendment 2, issue #337): one Leases read and
-        // write plus the LeaseStateChanged event; no hook fires on
-        // Created -> Active. The terminal-path ref_time/proof anchor is
-        // an upper bound for it. Re-fit from the lease benchmark suite's
-        // first measurement (named in the PR).
-        let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(35_087_000, 618)
-            .saturating_add(db.reads(1))
-            .saturating_add(db.writes(2))
+        measured(18_519_000, 3_689, 5, 3)
     }
 
     fn expire_lease() -> Weight {
-        // DERIVED: the same terminal arm as request_completion below
-        // (Active -> Expired runs the identical OnLeaseTerminal hook), so
-        // it carries the same terminal-path figures.
-        Self::request_completion()
+        measured(135_015_000, 4_485, 12, 9)
     }
 
     fn dispute_lease() -> Weight {
@@ -1930,31 +1894,9 @@ impl pallet_openinfra_lease::WeightInfo for LeaseWeightInfo {
     }
 
     fn request_completion() -> Weight {
-        // DERIVED (pre-#253 interim pattern, #250's shape), issue #229
-        // slice 1: ADR-045 §5's consumer-signed stop runs the SAME
-        // terminal arm as update_lease_state's Active -> Completed
-        // transition -- the identical #252 hook (scheduled_reservation
-        // read, Committed read+write, TerminalLeaseBlocks read+write,
-        // the DeliveryLocators removal, and since #230 the
-        // release_scheduling effect) plus the lease record's own
-        // read+write -- so the measured sibling's terminal-path figures
-        // (CI run 48224883320: ref_time 35_087_000 ps, reads 8, writes
-        // 5, proof_size 618) are the honest anchor until the suite's own
-        // measurement lands. Issue #229 slice 2 (ADR-045 §4) raised the
-        // anchor's write term 5 -> 6 for the hook's third effect; issue
-        // #230 (ADR-046 §3/§4) raises it again (reads 8 -> 17, writes
-        // 6 -> 12) for the hook's fourth effect -- matching
-        // update_lease_state's derived terms above (see the struct
-        // doc's derivation). The pallet-scheduling-benchmarks lease
-        // suite measures it directly (the Benchmarks CI job runs
-        // pallet_openinfra_lease with --extrinsic='*'); replace these
-        // with that run's numbers when it lands (named in the PR). The
-        // consumer check adds no storage read (the consumer rides in
-        // the same Leases record).
-        let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(35_087_000, 618)
-            .saturating_add(db.reads(17))
-            .saturating_add(db.writes(12))
+        // Measured with the terminal hook. A Disputed lease takes the same
+        // arm.
+        measured(114_798_000, 4_485, 12, 9)
     }
 }
 
@@ -2467,12 +2409,47 @@ impl pallet_escrow::ProviderKeyLookup<interface::AccountId> for ProviderKeyLooku
     }
 }
 
-/// Narrow, read-only sanity check that a lease id exists -- deliberately
-/// not a check against `pallet-lease`'s `consumer` field (ADR-029 §3).
-pub struct LeaseExistsBridge;
-impl pallet_escrow::LeaseExists for LeaseExistsBridge {
-    fn exists(lease_id: pallet_escrow::LeaseId) -> bool {
-        pallet_openinfra_lease::Leases::<Runtime>::contains_key(lease_id)
+/// View of a lease for escrow (ADR-029 Amendments 1 and 2): its parties and
+/// term from `pallet-lease`, the reserved resources from `pallet-scheduling`
+/// when the lease was placed on-chain, and the block it became terminal.
+pub struct EscrowLeaseInspectorBridge;
+impl pallet_escrow::LeaseInspector<interface::AccountId> for EscrowLeaseInspectorBridge {
+    fn lease(
+        lease_id: pallet_escrow::LeaseId,
+    ) -> Option<pallet_escrow::LeaseView<interface::AccountId>> {
+        let lease = pallet_openinfra_lease::Leases::<Runtime>::get(lease_id)?;
+        let resources =
+            pallet_scheduling::ScheduledLeases::<Runtime>::get(lease_id).map(|record| {
+                pallet_escrow::LeaseResources {
+                    cpu_millicores: record.cpu,
+                    ram_mb: record.ram,
+                    storage_gb: record.storage,
+                }
+            });
+        use pallet_openinfra_lease::pallet::LeaseState;
+        let now = frame_system::Pallet::<Runtime>::block_number();
+        let over_since = match lease.state {
+            // A lease made terminal before the chain recorded that block
+            // counts as over since it began.
+            LeaseState::Completed | LeaseState::Expired => Some(
+                pallet_scheduling::TerminalLeaseBlocks::<Runtime>::get(lease_id)
+                    .map_or(lease.start, |block| block.min(lease.end)),
+            ),
+            LeaseState::Created | LeaseState::Active | LeaseState::Disputed => {
+                (now >= lease.end).then_some(lease.end)
+            }
+        };
+        Some(pallet_escrow::LeaseView {
+            provider: lease.provider,
+            consumer: lease.consumer,
+            resources,
+            started: lease.state != LeaseState::Created,
+            over_since: over_since.map(u64::from),
+        })
+    }
+
+    fn complete_on_closing(lease_id: pallet_escrow::LeaseId) {
+        pallet_openinfra_lease::Pallet::<Runtime>::complete_on_closing(lease_id)
     }
 }
 
@@ -2517,12 +2494,70 @@ impl pallet_escrow::ValidatorRegistrationInspector<interface::AccountId>
     }
 }
 
+/// One benchmark result: execution time and proof size as measured, reads and
+/// writes priced at the runtime's database weight.
+fn measured(ref_time: u64, proof_size: u64, reads: u64, writes: u64) -> Weight {
+    let db = <Runtime as frame_system::Config>::DbWeight::get();
+    Weight::from_parts(ref_time, proof_size).saturating_add(db.reads_writes(reads, writes))
+}
+
+/// Measured (`EscrowBench`): both payout tranches due, a protocol fee, and
+/// statements signed over the longest workload id.
+pub struct EscrowWeightInfo;
+impl pallet_escrow::WeightInfo for EscrowWeightInfo {
+    fn fund_escrow() -> Weight {
+        measured(92_531_000, 4_274, 13, 6)
+    }
+
+    fn stream_settle() -> Weight {
+        measured(279_273_000, 10_342, 22, 11)
+    }
+
+    fn complete_and_payout() -> Weight {
+        measured(420_961_000, 13_263, 29, 19)
+    }
+
+    fn refund_escrow() -> Weight {
+        measured(154_090_000, 4_670, 16, 8)
+    }
+
+    fn dispute_escrow() -> Weight {
+        measured(239_519_000, 9_424, 17, 11)
+    }
+
+    fn resolve_dispute() -> Weight {
+        measured(173_797_000, 9_424, 17, 11)
+    }
+
+    fn release_payout() -> Weight {
+        measured(192_332_000, 9_358, 17, 11)
+    }
+
+    fn release_quarantined_escrow() -> Weight {
+        measured(58_159_000, 4_354, 8, 5)
+    }
+
+    fn set_paused() -> Weight {
+        measured(21_047_000, 3_555, 5, 4)
+    }
+
+    fn set_fee_basis_points() -> Weight {
+        measured(14_013_000, 3_533, 5, 3)
+    }
+
+    fn set_treasury_account() -> Weight {
+        measured(16_782_000, 3_551, 5, 3)
+    }
+}
+
 impl pallet_escrow::Config for Runtime {
     // Sec2: reuses pallet_balances, the same ReservableCurrency already
     // backing Network Validator stake -- no new asset pallet.
     type Currency = Balances;
     type ProviderKeyLookup = ProviderKeyLookupBridge;
-    type LeaseExists = LeaseExistsBridge;
+    type LeaseInspector = EscrowLeaseInspectorBridge;
+    // The chain clock bounds how much usage a statement can charge.
+    type UnixTime = Timestamp;
     type ReputationPenalty = EscrowReputationPenaltyBridge;
     // Reserve-contamination fix: fund_escrow must not accept a payer who
     // is currently a registered Network Validator.
@@ -2550,7 +2585,12 @@ impl pallet_escrow::Config for Runtime {
     type MinEscrowAmount = MinEscrowAmount;
     type ReliabilityPenaltyBps = EscrowReliabilityPenaltyBps;
     type MaxFeeBasisPoints = EscrowMaxFeeBasisPoints;
-    type WeightInfo = ();
+    type BlockTimeMillis = frame::traits::ConstU64<BLOCK_TIME_MS>;
+    type DisputeLapse = EscrowDisputeLapse;
+    type DisputeDeposit = EscrowDisputeDeposit;
+    type DepositHolds = Balances;
+    type RuntimeHoldReason = RuntimeHoldReason;
+    type WeightInfo = EscrowWeightInfo;
 }
 
 /// Bridges `pallet-network-validator`'s closed rounds into
@@ -2731,6 +2771,7 @@ mod benches {
         [pallet_provider_registry, ProviderRegistryBench::<Runtime>]
         // ADR-049 stage A (issue #333): pallet-governance's four extrinsics.
         [pallet_governance, GovernanceBench::<Runtime>]
+        [pallet_escrow, EscrowBench::<Runtime>]
     );
 }
 
@@ -2822,6 +2863,7 @@ impl_runtime_apis! {
         ) {
             use frame_benchmarking::BenchmarkList;
             use pallet_scheduling_benchmarks::{
+                escrow::EscrowBench,
                 GovernanceBench, LeaseBench, ProviderRegistryBench, SchedulingBench,
             };
 
@@ -2840,6 +2882,7 @@ impl_runtime_apis! {
         ) -> Result<Vec<frame_benchmarking::BenchmarkBatch>, alloc::string::String> {
             use frame_benchmarking::BenchmarkBatch;
             use pallet_scheduling_benchmarks::{
+                escrow::EscrowBench,
                 GovernanceBench, LeaseBench, ProviderRegistryBench, SchedulingBench,
             };
             use sp_storage::TrackedStorageKey;
@@ -2871,6 +2914,14 @@ pub mod genesis_config_presets {
             },
             sudo: SudoConfig {
                 key: Some(sp_keyring::Sr25519Keyring::Alice.to_account_id())
+            },
+            // Without a treasury that exists no escrow can be settled
+            // (ADR-030).
+            balances: pallet_balances::GenesisConfig {
+                balances: vec![(sp_keyring::Sr25519Keyring::Alice.to_account_id(), 1_000_000)]
+            },
+            escrow: pallet_escrow::GenesisConfig {
+                treasury_account: Some(sp_keyring::Sr25519Keyring::Alice.to_account_id())
             },
         })
     }
@@ -2905,6 +2956,36 @@ mod tests {
     use super::*;
     use codec::Encode;
     use polkadot_sdk::sp_runtime::traits::TxBaseImplication;
+
+    /// A chain with a fee and no treasury account that exists can settle no
+    /// escrow (ADR-030): no named preset may start that way.
+    #[test]
+    fn every_genesis_preset_starts_with_a_treasury_that_exists() {
+        use polkadot_sdk::sp_runtime::BuildStorage;
+        for name in genesis_config_presets::preset_names() {
+            let patch: serde_json::Value = serde_json::from_slice(
+                &genesis_config_presets::get_preset(&name).expect("the preset exists"),
+            )
+            .expect("the preset is JSON");
+            // As a chain spec does: the patch over the default configuration.
+            let mut full = serde_json::to_value(RuntimeGenesisConfig::default())
+                .expect("the default configuration serializes");
+            for (pallet, fields) in patch.as_object().expect("the preset is an object") {
+                for (field, value) in fields.as_object().expect("a pallet's fields") {
+                    full[pallet][field] = value.clone();
+                }
+            }
+            let config: RuntimeGenesisConfig =
+                serde_json::from_value(full).expect("the preset is a genesis config");
+            let mut ext: sp_io::TestExternalities =
+                config.build_storage().expect("the preset builds").into();
+            ext.execute_with(|| {
+                let treasury =
+                    pallet_escrow::TreasuryAccount::<Runtime>::get().expect("a treasury is set");
+                assert!(System::account_exists(&treasury));
+            });
+        }
+    }
 
     /// ADR-049 Amendment 3's pin: the DEFAULT build carries ADR-049 §1's
     /// governance periods (about 3 hours of voting, about 1 day of timelock).
@@ -3653,9 +3734,9 @@ mod tests {
     /// `schedule_workload` -> Created -> Active -> the provider's own
     /// `confirm_deployed_by_provider` (ADR-044 §2/§3) -> the tenant funds
     /// the escrow (ADR-029/045) -> `complete_and_payout` at block 10 with
-    /// provider-signed evidence (charge 20 at the 2/cpu rate) -> the
-    /// tenant's own `request_completion` at block 20 (ADR-045 §5, firing
-    /// #252's hook: the terminal block is recorded). Returns the ext and
+    /// provider-signed evidence (charge 20 at the 2/cpu rate), a closing that
+    /// completes the lease (ADR-029 Amendment 2, firing #252's hook: the
+    /// terminal block is recorded). Returns the ext and
     /// the fixture; the caller advances the block past the dispute window
     /// (settled at 10 + `EscrowDisputeWindow`) and settles.
     fn settle_eligible_lease() -> (sp_io::TestExternalities, SettleFixture) {
@@ -3761,7 +3842,9 @@ mod tests {
                     lease_id
                 )
             );
-            // The tenant funds the escrow for the lease's provider.
+            // The tenant funds the escrow for the lease's provider. The chain
+            // clock (milliseconds) bounds what a statement may charge.
+            pallet_timestamp::Now::<Runtime>::put(1_700_000_000_000);
             assert_ok!(pallet_escrow::Pallet::<Runtime>::fund_escrow(
                 RuntimeOrigin::signed(tenant.clone()),
                 lease_id,
@@ -3774,10 +3857,18 @@ mod tests {
                     network_mb: 5,
                 },
                 1,
+                // The reserved resources of the scheduled lease above.
+                pallet_escrow::UsageLimits {
+                    cpu_millicores: 1_000,
+                    ram_mb: 100,
+                    storage_gb: 10,
+                    network_mb_per_second: 0,
+                },
             ));
             // Block 10: the (only) period settles through
             // complete_and_payout -- 10 cpu core-seconds at 2 = 20.
             System::set_block_number(10);
+            pallet_timestamp::Now::<Runtime>::put(1_700_000_010_000);
             let mut evidence = pallet_escrow::MeteringSummary {
                 workload_id: BoundedVec::try_from(b"settle-fixture".to_vec()).unwrap(),
                 lease_id,
@@ -3791,6 +3882,7 @@ mod tests {
                 network_egress_mb: 0,
                 network_ingress_mb: 0,
                 gpu_seconds: 0,
+                final_statement: true,
                 signature: [0u8; 64],
             };
             let payload = pallet_escrow::Pallet::<Runtime>::metering_signing_payload(&evidence);
@@ -3800,16 +3892,18 @@ mod tests {
                 lease_id,
                 evidence
             ));
-            // Block 20: the tenant stops its OWN workload (ADR-045 §5) --
-            // the terminal arm records the terminal block (#252's hook,
+            // The accepted closing completed the lease (ADR-029 Amendment 2),
+            // and the terminal arm recorded the terminal block (#252's hook,
             // §4's duration end point).
-            System::set_block_number(20);
-            assert_ok!(
-                pallet_openinfra_lease::Pallet::<Runtime>::request_completion(
-                    RuntimeOrigin::signed(tenant.clone()),
-                    lease_id
-                )
+            assert_eq!(
+                pallet_openinfra_lease::Leases::<Runtime>::get(lease_id).map(|lease| lease.state),
+                Some(pallet_openinfra_lease::LeaseState::Completed)
             );
+            assert_eq!(
+                pallet_scheduling::TerminalLeaseBlocks::<Runtime>::get(lease_id),
+                Some(10)
+            );
+            System::set_block_number(20);
             SettleFixture {
                 lease_id,
                 provider,
@@ -3830,11 +3924,11 @@ mod tests {
     /// `complete_and_payout`.
     ///
     /// The expected points, from the fixture's inputs: resource units
-    /// 1_000 + 100 + 10 = 1_110; duration = terminal (20) - confirmed
-    /// (1) = 19 (one-shot: no clip); reputation = no stored score -> 0
+    /// 1_000 + 100 + 10 = 1_110; duration = terminal (10, the closing) - confirmed
+    /// (1) = 9 (one-shot: no clip); reputation = no stored score -> 0
     /// (the neutral 1.0x); availability = the default vector's 500 ->
-    /// 5_000 bps -> 50 percent. 1_110 * 19 * 1_000 * 50 / 100_000 =
-    /// 10_545.
+    /// 5_000 bps -> 50 percent. 1_110 * 9 * 1_000 * 50 / 100_000 =
+    /// 4_995.
     #[test]
     fn settle_provider_reward_settles_a_real_lease_for_the_provider_not_the_caller() {
         use frame_support::{assert_noop, assert_ok};
@@ -3857,7 +3951,7 @@ mod tests {
             );
             assert_eq!(
                 pallet_openinfra_rewards::RewardBalances::<Runtime>::get(&fixture.provider),
-                10_545
+                4_995
             );
             assert_eq!(
                 pallet_openinfra_rewards::RewardBalances::<Runtime>::get(&fixture.third_party),
@@ -3866,7 +3960,7 @@ mod tests {
             );
             assert_eq!(
                 pallet_openinfra_rewards::ProcessedLeases::<Runtime>::get(fixture.lease_id),
-                Some(10_545)
+                Some(4_995)
             );
             let found = System::events().into_iter().any(|record| {
                 matches!(
@@ -3874,7 +3968,7 @@ mod tests {
                     RuntimeEvent::Rewards(pallet_openinfra_rewards::Event::RewardSettled {
                         lease_id,
                         provider,
-                        points: 10_545,
+                        points: 4_995,
                     }) if lease_id == fixture.lease_id && provider == fixture.provider
                 )
             });
@@ -3913,7 +4007,7 @@ mod tests {
     ///    after the hook at each block.
     /// 2. Rewards settle with no operator. Past the dispute window, a
     ///    third party with no role in the lease calls
-    ///    `settle_provider_reward`. The points (10_545, the same
+    ///    `settle_provider_reward`. The points (4_995, the same
     ///    arithmetic as the sibling test) go to the provider, and the
     ///    second call is refused.
     ///
@@ -3974,7 +4068,7 @@ mod tests {
             );
             assert_eq!(
                 pallet_openinfra_rewards::RewardBalances::<Runtime>::get(&fixture.provider),
-                10_545
+                4_995
             );
             assert_noop!(
                 pallet_openinfra_rewards::Pallet::<Runtime>::settle_provider_reward(
@@ -4138,6 +4232,156 @@ mod tests {
                 submit(&committee[0], round, 5_000, 0x06),
                 pallet_network_validator::Error::<Runtime>::RoundAlreadyClosed
             );
+        });
+    }
+
+    /// Every call measured here has to fit in one extrinsic
+    /// with its arguments at their bounds: its declared weight plus the
+    /// signed extensions'. A call that does not is refused before it runs.
+    #[test]
+    fn every_measured_call_fits_in_a_block() {
+        use polkadot_sdk::frame_support::dispatch::{DispatchClass, GetDispatchInfo};
+        use polkadot_sdk::frame_system::limits::BlockWeights;
+        use polkadot_sdk::sp_runtime::{generic::Era, traits::TransactionExtension};
+
+        let limits: BlockWeights = <Runtime as frame_system::Config>::BlockWeights::get();
+        let max = limits
+            .get(DispatchClass::Normal)
+            .max_extrinsic
+            .expect("normal extrinsics are bounded");
+        let extensions: TxExtension = (
+            frame_system::AuthorizeCall::new(),
+            frame_system::CheckNonZeroSender::new(),
+            frame_system::CheckSpecVersion::new(),
+            frame_system::CheckTxVersion::new(),
+            frame_system::CheckGenesis::new(),
+            CheckMortalEra(Era::mortal(64, 0), core::marker::PhantomData),
+            frame_system::CheckNonce::from(0),
+            frame_system::CheckWeight::new(),
+            frame_system::WeightReclaim::new(),
+            pallet_transaction_payment::ChargeTransactionPayment::from(0),
+        );
+        let weight = |call: &RuntimeCall| {
+            call.get_dispatch_info()
+                .call_weight
+                .saturating_add(extensions.weight(call))
+        };
+
+        let who = interface::AccountId::from([1u8; 32]);
+        let hash = [1u8; 32];
+
+        let price = pallet_escrow::PriceSchedule {
+            cpu_core_second: 1,
+            ram_mb_second: 1,
+            storage_gb_second: 1,
+            network_mb: 1,
+        };
+        let statement = |final_statement| pallet_escrow::MeteringSummary {
+            workload_id: vec![b'w'; 64].try_into().expect("at the bound"),
+            lease_id: 1,
+            sequence: 1,
+            period_start: 0,
+            period_end: u64::MAX,
+            metering_schema_version: 1,
+            cpu_core_seconds: u64::MAX,
+            ram_mb_seconds: u64::MAX,
+            storage_gb_seconds: u64::MAX,
+            network_egress_mb: u64::MAX,
+            network_ingress_mb: u64::MAX,
+            gpu_seconds: u64::MAX,
+            final_statement,
+            signature: [0; 64],
+        };
+
+        let calls: Vec<RuntimeCall> = vec![
+            pallet_escrow::Call::release_payout { lease_id: 1 }.into(),
+            pallet_escrow::Call::fund_escrow {
+                lease_id: 1,
+                provider: who.clone(),
+                max_charge: u64::MAX,
+                price,
+                metering_schema_version: 1,
+                limits: pallet_escrow::UsageLimits {
+                    cpu_millicores: u32::MAX,
+                    ram_mb: u64::MAX,
+                    storage_gb: u64::MAX,
+                    network_mb_per_second: u64::MAX,
+                },
+            }
+            .into(),
+            pallet_escrow::Call::stream_settle {
+                lease_id: 1,
+                evidence: statement(false),
+            }
+            .into(),
+            pallet_escrow::Call::complete_and_payout {
+                lease_id: 1,
+                evidence: statement(true),
+            }
+            .into(),
+            pallet_escrow::Call::refund_escrow { lease_id: 1 }.into(),
+            pallet_escrow::Call::dispute_escrow {
+                lease_id: 1,
+                reason_hash: hash,
+            }
+            .into(),
+            pallet_escrow::Call::release_quarantined_escrow { lease_id: 1 }.into(),
+            pallet_escrow::Call::set_paused { paused: true }.into(),
+        ];
+        for call in &calls {
+            assert!(weight(call).all_lte(max), "{call:?}: {:?}", weight(call));
+        }
+
+        // Calls governance runs carry its own weight on top.
+        let rulings: [RuntimeCall; 3] = [
+            pallet_escrow::Call::resolve_dispute {
+                lease_id: 1,
+                outcome: pallet_escrow::DisputeOutcome::PayProvider(u64::MAX),
+            }
+            .into(),
+            pallet_escrow::Call::set_fee_basis_points { new_bps: 500 }.into(),
+            pallet_escrow::Call::set_treasury_account {
+                new_account: who.clone(),
+            }
+            .into(),
+        ];
+        for ruling in rulings {
+            let execute: RuntimeCall = pallet_governance::Call::execute {
+                proposal_id: 0,
+                call_weight_bound: ruling.get_dispatch_info().call_weight,
+            }
+            .into();
+            assert!(
+                weight(&execute).all_lte(max),
+                "{ruling:?}: {:?}",
+                weight(&execute)
+            );
+        }
+    }
+
+    /// The Provider Agent mirrors these two windows
+    /// (`agent-chain/src/payout.rs`) and pins the same file.
+    #[test]
+    fn escrow_windows_are_those_the_agent_mirrors() {
+        let vector: serde_json::Value =
+            serde_json::from_str(include_str!("../../../sdk/vectors/escrow-windows.json")).unwrap();
+        assert_eq!(vector["dispute_window_blocks"], EscrowDisputeWindow::get());
+        assert_eq!(vector["dispute_lapse_blocks"], EscrowDisputeLapse::get());
+    }
+
+    /// ADR-029 Amendment 1: the Provider Agent does not send `release_payout`
+    /// for less than 8 units, on the premise that the call costs no more.
+    #[test]
+    fn release_payout_fee_stays_within_the_agents_minimum_amount() {
+        use frame_support::dispatch::GetDispatchInfo;
+
+        sp_io::TestExternalities::default().execute_with(|| {
+            let call = RuntimeCall::Escrow(pallet_escrow::Call::release_payout { lease_id: 1 });
+            let info = call.get_dispatch_info();
+            // Longer than the signed extrinsic, so the bound is conservative.
+            let len = 200;
+            let fee = pallet_transaction_payment::Pallet::<Runtime>::compute_fee(len, &info, 0);
+            assert!(fee <= 8, "release_payout costs {fee}");
         });
     }
 
@@ -5606,6 +5850,16 @@ mod tests {
         }
     }
 
+    /// Usage limits for the guard tests below; they never settle usage.
+    fn guard_limits() -> pallet_escrow::UsageLimits {
+        pallet_escrow::UsageLimits {
+            cpu_millicores: 1_000,
+            ram_mb: 1_000,
+            storage_gb: 100,
+            network_mb_per_second: 100,
+        }
+    }
+
     /// End-to-end reproduction of the reserve-balance contamination
     /// finding's exact attack shape, exercised against the real runtime
     /// wiring (not a pallet-level mock): register an account as a Network
@@ -5641,7 +5895,7 @@ mod tests {
         ext.execute_with(|| {
             System::set_block_number(1);
 
-            // Satisfy fund_escrow's LeaseExists sanity check directly --
+            // Satisfy fund_escrow's lease checks directly --
             // this test is about the validator/payer guard, not lease
             // creation's own provider-eligibility flow.
             let lease_id: pallet_escrow::LeaseId = 1;
@@ -5677,6 +5931,7 @@ mod tests {
                     MinEscrowAmount::get() + 100,
                     price,
                     1,
+                    guard_limits(),
                 ),
                 pallet_escrow::Error::<Runtime>::PayerIsRegisteredValidator
             );
@@ -5704,6 +5959,7 @@ mod tests {
                 MinEscrowAmount::get() + 100,
                 price,
                 1,
+                guard_limits(),
             ));
             assert_noop!(
                 NetworkValidator::register_validator(
@@ -5795,6 +6051,7 @@ mod tests {
                     MinEscrowAmount::get() + 100,
                     price,
                     1,
+                    guard_limits(),
                 ),
                 pallet_escrow::Error::<Runtime>::PayerIsBondedProvider
             );
@@ -5847,6 +6104,7 @@ mod tests {
                 MinEscrowAmount::get() + 100,
                 price,
                 1,
+                guard_limits(),
             ));
             assert_noop!(
                 ProviderRegistry::bond_stake(

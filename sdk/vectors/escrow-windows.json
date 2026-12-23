@@ -1,0 +1,5 @@
+{
+  "note": "pallet-escrow windows in blocks, as the runtime sets them and the Provider Agent mirrors them",
+  "dispute_window_blocks": 600,
+  "dispute_lapse_blocks": 201600
+}

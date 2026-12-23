@@ -51,6 +51,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
+use frame_support::traits::Get;
 
 /// The candidate-count ceiling the suite measures up to. Must equal the
 /// runtime's `MaxSchedulableProviders` (see the crate docs' coupling note).
@@ -61,12 +62,14 @@ pub const MAX_CANDIDATES: u32 = 1024;
 /// `endow_account`); at `T = Runtime` the extrinsics dispatch through the
 /// real pallets with the real runtime wiring.
 pub trait Config:
-    pallet_governance::Config
+    pallet_escrow::Config
+    + pallet_governance::Config
     + pallet_openinfra_lease::Config
     + pallet_provider_registry::Config
     + pallet_reputation::Config
     + pallet_resource_market::Config
     + pallet_scheduling::Config
+    + pallet_timestamp::Config
 {
     /// ADR-046 §3 (issue #230): endows `who` with `amount` of the
     /// runtime's balance. The deposit holds are Exact -- a benchmark
@@ -151,6 +154,32 @@ pub fn delivery() -> pallet_scheduling::BoundedDelivery {
 /// the benchmarks whose measured dispatch does not touch delivery.
 pub fn no_delivery() -> pallet_scheduling::BoundedDelivery {
     pallet_scheduling::BoundedDelivery::default()
+}
+
+/// A real scheduled lease, still `Created`, with the max-shape delivery.
+/// Returns (consumer, provider, lease id).
+pub fn scheduled_lease_with_delivery<T: Config>() -> (T::AccountId, T::AccountId, u64) {
+    setup_candidates::<T>(1);
+    let consumer: T::AccountId = frame_benchmarking::account("tenant", 0, 0);
+    T::endow_account(&consumer, BENCH_ENDOWMENT);
+    let hash = workload_id_hash(9);
+    frame_support::assert_ok!(pallet_scheduling::Pallet::<T>::schedule_workload(
+        frame_system::RawOrigin::Signed(consumer.clone()).into(),
+        hash,
+        pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+        requirements(),
+        constraints::<T>(),
+        T::MaxDuration::get(),
+        pallet_scheduling::SPEC_VERSION_V1,
+        delivery(),
+    ));
+    let lease_id = pallet_scheduling::ScheduledWorkloads::<T>::get(hash)
+        .expect("setup scheduled")
+        .lease_id;
+    let provider = pallet_scheduling::ScheduledLeases::<T>::get(lease_id)
+        .expect("setup recorded")
+        .provider;
+    (consumer, provider, lease_id)
 }
 
 /// Seeds `provider` with all candidate facts (registry status, offer,
@@ -258,3 +287,4 @@ pub fn setup_candidates<T: Config>(n: u32) {
 }
 
 pub mod benchmarks;
+pub mod escrow;

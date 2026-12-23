@@ -262,6 +262,21 @@ func TestEnsureLeaseCompletedSignsRequestCompletionAsTheConsumer(t *testing.T) {
 	}
 }
 
+func TestEnsureLeaseCompletedEndsADisputedLease(t *testing.T) {
+	provider, hash := providerAccount(0x11), [32]byte{4}
+	const leaseID = 32
+	chain := &fakeScheduleChain{storage: map[string][]byte{}}
+	registrar := newLeaseTestRegistrar(t, chain)
+	chain.put(leaseStorageKey(leaseID), leaseStorageRecord(provider, registrar.account, hash, leaseStateDisputed))
+	chain.onSubmit = func(*fakeScheduleChain) { setLeaseState(chain, leaseID, leaseStateCompleted) }
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	lease, err := registrar.EnsureLeaseCompleted(ctx, leaseID)
+	if err != nil || lease.State != leaseStateCompleted || len(chain.submitted) != 1 {
+		t.Fatalf("%+v, %v, submitted %d", lease, err, len(chain.submitted))
+	}
+}
+
 func TestEnsureLeaseCompletedRefusesALeaseTheBridgeDoesNotOwn(t *testing.T) {
 	chain := &fakeScheduleChain{storage: map[string][]byte{}}
 	registrar := newLeaseTestRegistrar(t, chain)

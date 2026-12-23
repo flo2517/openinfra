@@ -652,6 +652,54 @@ mod image_layers_start_tests {
     }
 }
 
+/// The closing loop's way to remove a failed or lost workload for good.
+struct RetireWithExecutor(Arc<dyn Executor>);
+
+#[async_trait::async_trait]
+impl agent_chain::closing::Retire for RetireWithExecutor {
+    async fn retire(&self, workload_id: &str) -> std::result::Result<bool, String> {
+        self.0
+            .retire(workload_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// The partial statements' way to measure a running workload.
+struct SampleWithExecutor(Arc<dyn Executor>);
+
+#[async_trait::async_trait]
+impl agent_chain::partial::Sampler for SampleWithExecutor {
+    async fn sample(
+        &self,
+        workload_id: &str,
+        now_unix: u64,
+    ) -> std::result::Result<agent_chain::partial::Sample, String> {
+        let sample = self
+            .0
+            .usage_summary(
+                workload_id,
+                now_unix,
+                agent_chain::metering::MAX_METERING_PERIOD_SECONDS,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(agent_chain::partial::Sample {
+            sequence: sample.sequence,
+            period_start: sample.period_start,
+            period_end: sample.period_end,
+            totals: agent_core::local_state::UsageTotals {
+                cpu_core_seconds: sample.cpu_core_seconds,
+                ram_mb_seconds: sample.ram_mb_seconds,
+                storage_gb_seconds: sample.storage_gb_seconds,
+                network_egress_mb: sample.network_egress_mb,
+                network_ingress_mb: sample.network_ingress_mb,
+                gpu_seconds: sample.gpu_seconds,
+            },
+        })
+    }
+}
+
 /// ADR-077: starts the loopback OCI mirror when `OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR`
 /// is true. The bind must be loopback (default 127.0.0.1:5055). Until the layer fetch
 /// fills a store (piece 4), the mirror serves no blobs.
@@ -759,6 +807,11 @@ async fn handle_start(dev: bool) -> Result<()> {
     // disconnect gate is dropped in `pull` mode inside agent-api (ADR-044
     // §5 amending ADR-028 §2: the chain is the anchor for new work).
     let chain_verifier = agent_chain::build_verifier(&config.chain).await?;
+    // Minimum terms are read from the chain: without one, every deploy would
+    // be refused, so say so at start instead.
+    if config.chain.payment.is_some() && chain_verifier.is_none() {
+        anyhow::bail!("chain.payment needs a chain source: set chain_mode to verify or pull");
+    }
     // ADR-077: the loopback OCI mirror starts only when the owner turns it on.
     let image_layers_dir = config
         .executor
@@ -1196,6 +1249,70 @@ async fn handle_start(dev: bool) -> Result<()> {
         vm_executor.map(|vm| vm as Arc<dyn Executor>),
         Arc::clone(&local_state),
     ));
+    // ADR-029 Amendment 1: the Agent collects its own held escrow charges once
+    // their hold ends (release_payout), within the configured daily fee budget,
+    // and closes the escrow of a finished workload that nobody else closed.
+    if matches!(
+        config.chain.chain_mode,
+        agent_core::ChainMode::Verify | agent_core::ChainMode::Pull
+    ) {
+        if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
+            agent_chain::payout::spawn_payout_loop(
+                Arc::clone(verifier),
+                identity_manager.clone(),
+                account,
+                Arc::clone(&local_state),
+                config.chain.payout_release_daily_limit,
+                config.chain.close_escrow_wait_secs,
+                Arc::new(RetireWithExecutor(Arc::clone(&executor))),
+            );
+        }
+    }
+    // ADR-029 Amendment 2: a partial statement of each running lease on a
+    // period, so that usage already measured is paid even if this machine dies.
+    if matches!(
+        config.chain.chain_mode,
+        agent_core::ChainMode::Verify | agent_core::ChainMode::Pull
+    ) {
+        if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
+            tokio::spawn(
+                agent_chain::partial::PartialSettler::new(
+                    Arc::clone(verifier),
+                    identity_manager.clone(),
+                    Arc::clone(&local_state),
+                    Arc::new(SampleWithExecutor(Arc::clone(&executor))),
+                    account,
+                    agent_chain::partial::PartialPolicy {
+                        period_secs: config.chain.partial_statement_secs,
+                        min_charge: config.chain.partial_statement_min_charge,
+                    },
+                )
+                .run(),
+            );
+        }
+        if config.chain.payment.is_none() {
+            warn!(
+                "chain.payment is not set: leases are started without checking that they \
+                 are paid for"
+            );
+        }
+    }
+    // ADR-029 Amendment 2 §3: warn, then stop, a workload whose escrow can pay
+    // nothing more.
+    if config.chain.exhausted_stop_secs > 0 {
+        if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
+            tokio::spawn(
+                agent_api::escrowwatch::EscrowWatch::new(
+                    Arc::clone(verifier),
+                    Arc::clone(&local_state),
+                    Arc::clone(&executor),
+                    account,
+                    Duration::from_secs(config.chain.exhausted_stop_secs),
+                )
+                .run(),
+            );
+        }
+    }
     // Issue #228 Phase B + ADR-045 §4 (issue #229 slice 2): the pull mode's
     // autonomous machinery, wired now that the executor exists -- the
     // fail-closed abandon submitter, the spec-delivery component (mailbox
@@ -1264,6 +1381,12 @@ async fn handle_start(dev: bool) -> Result<()> {
                                 },
                             );
                         }
+                    }
+                    if config.chain.exhausted_stop_secs > 0 {
+                        handler = handler.with_exhaustion_check(account);
+                    }
+                    if let Some(settings) = config.chain.payment.clone() {
+                        handler = handler.with_payment_terms(settings, account);
                     }
                     let handler = Arc::new(handler);
                     Some(Arc::new(

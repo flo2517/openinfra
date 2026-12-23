@@ -198,8 +198,10 @@ impl FinalityTracker {
 /// pallet-provider-registry loses `StatusOrigin`; provider verification is a
 /// governance act and `set_status(Verified -> Active)` is refused for every
 /// origin. No call is re-encoded.
-pub const EXPECTED_SPEC_VERSION: u32 = 28;
-pub const EXPECTED_TRANSACTION_VERSION: u32 = 17;
+/// ADR-029 Amendment 1: 28/17 -> 29/18 -- pallet-escrow's calls change shape.
+/// This Agent signs none of them; its pins move with the runtime.
+pub const EXPECTED_SPEC_VERSION: u32 = 29;
+pub const EXPECTED_TRANSACTION_VERSION: u32 = 18;
 
 /// The runtime version pair an Agent build was compiled for (see
 /// [`EXPECTED_SPEC_VERSION`]/[`EXPECTED_TRANSACTION_VERSION`]): what a source
