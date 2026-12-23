@@ -22,6 +22,7 @@ pub const SUPPORTED_RUNTIMES: &[(u32, u32)] = &[
     (35, 22),
     (36, 23),
     (37, 24),
+    (38, 25),
 ];
 
 pub const LEASE_RECORD_LEN: usize = 32 + 32 + 32 + 4 + 4 + 1;
@@ -157,13 +158,14 @@ pub fn scheduled_resource_hash(call: &[u8]) -> Result<Option<[u8; 32]>, Envelope
 }
 
 /// spec_version of a `schedule_workload` call. The walk follows the argument
-/// order: hash, profile u8, requirements (u32, u64, u64), constraints (compact
-/// length + zone bytes, u16, bool), duration u32, then spec_version u8.
-pub fn schedule_version(call: &[u8]) -> Result<u8, EnvelopeError> {
+/// order: hash, profile u8, requirements (u32, u64, u64, and from spec 38 a
+/// u8 GPU count), constraints (compact length + zone bytes, u16, bool),
+/// duration u32, then spec_version u8.
+pub fn schedule_version(spec: u32, call: &[u8]) -> Result<u8, EnvelopeError> {
     if call.len() < 2 || call[0] != PALLET_SCHEDULING || call[1] != CALL_SCHEDULE_WORKLOAD {
         return Err(EnvelopeError::Unknown("not a schedule_workload call"));
     }
-    let mut p = 2 + 32 + 1 + (4 + 8 + 8);
+    let mut p = 2 + 32 + 1 + (4 + 8 + 8) + usize::from(spec >= 38);
     if call.len() < p {
         return Err(EnvelopeError::Unknown("truncated at requirements"));
     }
@@ -304,10 +306,13 @@ pub const NEVER_CARRIES_CALL_32_21: &[u8] =
     &[0, 1, 3, 4, 5, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
 
 /// True when no call of `pallet` can contain another call: the spec 32 list,
-/// plus the mesh (22), which joins at spec 37 with three calls that take plain
-/// values. Mirrors the Go function.
+/// plus the pallets added since whose calls take plain values, each from the
+/// spec it joins at: the mesh (22), bucket storage (23), the queue registry
+/// (24), the write epoch (25) and the gateways (26). Mirrors the Go function.
 fn never_carries_call(spec: u32, pallet: u8) -> bool {
-    NEVER_CARRIES_CALL_32_21.contains(&pallet) || (pallet == 22 && spec >= 37)
+    NEVER_CARRIES_CALL_32_21.contains(&pallet)
+        || (pallet == 22 && spec >= 37)
+        || ((23..=26).contains(&pallet) && spec >= 38)
 }
 
 /// True for a bare (unsigned) extrinsic: the length prefix matches the body and
@@ -341,7 +346,8 @@ pub fn read_block_for(
     if !((tx == 21 && (spec == 32 || spec == 33))
         || (tx == 22 && (spec == 34 || spec == 35))
         || (tx == 23 && spec == 36)
-        || (tx == 24 && spec == 37))
+        || (tx == 24 && spec == 37)
+        || (tx == 25 && spec == 38))
     {
         return Err(EnvelopeError::Unknown("no block reader for this row"));
     }
@@ -418,7 +424,7 @@ pub fn read_schedules(
         let Ok(Some(hash)) = scheduled_resource_hash(&d.call) else {
             continue;
         };
-        let version = schedule_version(&d.call).unwrap_or(0);
+        let version = schedule_version(spec, &d.call).unwrap_or(0);
         out.push(ScheduleCall {
             signer: d.signer,
             hash,
@@ -499,7 +505,8 @@ mod tests {
         assert!(check_runtime(35, 22).is_ok());
         assert!(check_runtime(36, 23).is_ok());
         assert!(check_runtime(37, 24).is_ok());
-        assert!(check_runtime(38, 24).is_err());
+        assert!(check_runtime(38, 25).is_ok());
+        assert!(check_runtime(39, 25).is_err());
     }
 
     #[test]
@@ -601,7 +608,11 @@ mod tests {
             "/../agent-chain/testdata/runtime-fixtures/call_schedule_workload.bin"
         ))
         .unwrap();
-        assert_eq!(schedule_version(&b).unwrap(), 2);
+        assert_eq!(schedule_version(38, &b).unwrap(), 2);
+        // The same bytes without the GPU count are the layout before spec 38.
+        let mut before = b.clone();
+        before.remove(2 + 32 + 1 + 20);
+        assert_eq!(schedule_version(37, &before).unwrap(), 2);
     }
 
     #[test]
@@ -661,7 +672,18 @@ mod shared_cases {
         }
     }
 
+    /// Takes an optional leading "@spec/tx" off a case's input.
+    fn runtime_of(input: &str, default: (u32, u32)) -> ((u32, u32), &str) {
+        let Some((head, rest)) = input.strip_prefix('@').and_then(|i| i.split_once(' ')) else {
+            return (default, input);
+        };
+        let (spec, tx) = head.split_once('/').unwrap();
+        ((spec.parse().unwrap(), tx.parse().unwrap()), rest)
+    }
+
     fn run(kind: &str, input: &str) -> String {
+        let ((spec, tx), input) =
+            runtime_of(input, if kind == "block" { (32, 21) } else { (36, 23) });
         let f: Vec<&str> = input.split_whitespace().collect();
         match kind {
             "envelope" => match decode_signed_extrinsic(&hex::decode(input).unwrap_or_default()) {
@@ -717,7 +739,7 @@ mod shared_cases {
             }
             "schedules" => {
                 let raw: Vec<Vec<u8>> = input.split(';').map(|i| hex::decode(i).unwrap()).collect();
-                let calls = read_schedules(36, 23, &raw).unwrap();
+                let calls = read_schedules(spec, tx, &raw).unwrap();
                 scope_name(schedule_scope(&calls, &hash("H1"), &account("C"), None))
             }
             "terminal" => {
@@ -745,7 +767,7 @@ mod shared_cases {
                 } else {
                     Vec::new()
                 };
-                let exts = read_block_for(32, 21, &account("C"), lease, &raw).unwrap();
+                let exts = read_block_for(spec, tx, &account("C"), lease, &raw).unwrap();
                 match find_completion(&exts, &account("C"), lease) {
                     TcResult::Found => "found".into(),
                     TcResult::NotVerified => "not_verified".into(),
@@ -788,6 +810,6 @@ mod shared_cases {
             assert_eq!(got, f[3], "{} {}", f[0], f[1]);
             n += 1;
         }
-        assert_eq!(n, 66);
+        assert_eq!(n, 75);
     }
 }

@@ -2,6 +2,8 @@
 members = [
     "node",
     "pallets/availability",
+    "pallets/gateway",
+    "pallets/epoch",
     "pallets/escrow",
     "pallets/governance",
     "pallets/keys",
@@ -14,7 +16,9 @@ members = [
     "pallets/resource-market",
     "pallets/rewards",
     "pallets/scheduling",
+    "pallets/queue-registry",
     "pallets/scheduling-benchmarks",
+    "pallets/storage",
     "runtime",
     "tools/tenant-codegen",
 ]

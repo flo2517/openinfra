@@ -40,6 +40,8 @@ pub const RESOURCE_MARKET_PALLET_NAME: &str = "ResourceMarket";
 pub const ANNOUNCE_OFFER_CALL_INDEX: u8 = 0;
 /// `declare_offer_attributes`' `call_index`.
 pub const DECLARE_OFFER_ATTRIBUTES_CALL_INDEX: u8 = 4;
+/// `declare_offer_gpu`'s `call_index` (ADR-054 §3.4).
+pub const DECLARE_OFFER_GPU_CALL_INDEX: u8 = 6;
 /// Bound on the declared zone name: the runtime's `MaxZoneLen`.
 pub const MAX_ZONE_LEN: usize = 64;
 
@@ -53,9 +55,21 @@ pub struct DesiredOffer {
     pub storage_gb: u64,
     pub zone: String,
     pub virtualization_capable: bool,
+    /// ADR-054 §3.4: GPUs to declare; 0 with an empty class means none.
+    pub gpu_count: u8,
+    pub gpu_class: String,
 }
 
 impl DesiredOffer {
+    /// Declares GPU capacity (`agent_inventory::offered_gpus`); without this
+    /// the offer declares none.
+    pub fn with_gpus(mut self, gpus: Option<(u8, &str)>) -> Self {
+        let (count, class) = gpus.unwrap_or((0, ""));
+        self.gpu_count = count;
+        self.gpu_class = class.to_string();
+        self
+    }
+
     /// From the inventory's float core count and signed totals, clamping like
     /// the Control Plane did (a negative total is zero, an overflow saturates).
     pub fn from_inventory(
@@ -72,6 +86,8 @@ impl DesiredOffer {
             storage_gb: storage_gb.max(0) as u64,
             zone: zone.to_string(),
             virtualization_capable,
+            gpu_count: 0,
+            gpu_class: String::new(),
         }
     }
 }
@@ -118,10 +134,13 @@ pub struct FinalizedOffer {
     pub storage_gb: u64,
     pub zone: Vec<u8>,
     pub virtualization_capable: bool,
+    pub gpu_count: u8,
+    pub gpu_class: Vec<u8>,
 }
 
 /// Decodes `ResourceOffer { cpu u32, ram u64, storage u64, capabilities
-/// BoundedVec<u8>, zone BoundedVec<u8>, virtualization_capable bool }`.
+/// BoundedVec<u8>, zone BoundedVec<u8>, virtualization_capable bool,
+/// gpu_count u8, gpu_class BoundedVec<u8> }`.
 /// Fail-closed: truncation, trailing bytes or a non-0/1 bool are errors.
 pub fn decode_offer(bytes: &[u8]) -> Result<FinalizedOffer, CodecError> {
     const FIXED: usize = 4 + 8 + 8;
@@ -147,19 +166,34 @@ pub fn decode_offer(bytes: &[u8]) -> Result<FinalizedOffer, CodecError> {
     };
     let _capabilities = take_blob("capabilities")?;
     let zone = take_blob("zone")?;
-    match &bytes[offset..] {
-        [flag @ (0 | 1)] => Ok(FinalizedOffer {
-            cpu_millicores: cpu,
-            ram_mb: ram,
-            storage_gb: storage,
-            zone,
-            virtualization_capable: *flag == 1,
-        }),
-        rest => Err(CodecError::InvalidFormat(format!(
-            "Offers value must end with exactly one bool byte (0 or 1), found {} byte(s): {rest:?}",
-            rest.len()
-        ))),
+    let (flag, gpu_count, class_start) = match &bytes[offset..] {
+        [flag @ (0 | 1), gpu_count, ..] => (*flag, *gpu_count, offset + 2),
+        rest => {
+            return Err(CodecError::InvalidFormat(format!(
+                "Offers value must continue with a bool byte (0 or 1) and gpu_count, found {} byte(s): {rest:?}",
+                rest.len()
+            )))
+        }
+    };
+    let (class_len, used) = codec::compact_decode(&bytes[class_start..])?;
+    let end = (class_start + used)
+        .checked_add(class_len as usize)
+        .ok_or_else(|| CodecError::Truncated("Offers gpu_class runs past the value".into()))?;
+    if end != bytes.len() {
+        return Err(CodecError::InvalidFormat(format!(
+            "Offers gpu_class must end the value: expected {end} bytes, found {}",
+            bytes.len()
+        )));
     }
+    Ok(FinalizedOffer {
+        cpu_millicores: cpu,
+        ram_mb: ram,
+        storage_gb: storage,
+        zone,
+        virtualization_capable: flag == 1,
+        gpu_count,
+        gpu_class: bytes[class_start + used..end].to_vec(),
+    })
 }
 
 /// What [`decide_offer`] concluded.
@@ -172,6 +206,8 @@ pub enum OfferPlan {
     Announce,
     /// Submit `declare_offer_attributes`: zone or VM capability differ.
     DeclareAttributes,
+    /// Submit `declare_offer_gpu`: the declared GPUs differ.
+    DeclareGpu,
     /// The finalized offer already matches.
     InSync,
 }
@@ -199,7 +235,22 @@ pub fn decide_offer(
     {
         return OfferPlan::DeclareAttributes;
     }
+    if current.gpu_count != desired.gpu_count || current.gpu_class != desired.gpu_class.as_bytes() {
+        return OfferPlan::DeclareGpu;
+    }
     OfferPlan::InSync
+}
+
+/// `declare_offer_gpu(gpu_count, gpu_class)`.
+pub fn declare_offer_gpu_call(offer: &DesiredOffer) -> Vec<u8> {
+    let mut call = vec![
+        RESOURCE_MARKET_PALLET_INDEX,
+        DECLARE_OFFER_GPU_CALL_INDEX,
+        offer.gpu_count,
+    ];
+    call.extend_from_slice(&codec::compact_encode(offer.gpu_class.len() as u64));
+    call.extend_from_slice(offer.gpu_class.as_bytes());
+    call
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -270,6 +321,7 @@ pub async fn offer_once(
             announce_offer_call(desired)
         }
         OfferPlan::DeclareAttributes => declare_offer_attributes_call(desired)?,
+        OfferPlan::DeclareGpu => declare_offer_gpu_call(desired),
     };
     sign_and_submit(verifier, identity, account, &call).await?;
     info!(
@@ -362,7 +414,22 @@ mod tests {
             storage_gb: 100,
             zone: "eu".to_string(),
             virtualization_capable: true,
+            gpu_count: 0,
+            gpu_class: String::new(),
         }
+    }
+
+    #[test]
+    fn a_gpu_difference_declares_the_gpus_with_the_expected_bytes() {
+        let offer = desired().with_gpus(Some((2, "nvidia-t4")));
+        let current = decode_offer(&offer_bytes(&desired(), "eu", true)).unwrap();
+        assert_eq!(
+            decide_offer(Some(ProviderStatus::Active), Some(&current), &offer),
+            OfferPlan::DeclareGpu
+        );
+        let mut expected = vec![0x0b, 0x06, 0x02, 0x24];
+        expected.extend_from_slice(b"nvidia-t4");
+        assert_eq!(declare_offer_gpu_call(&offer), expected);
     }
 
     fn offer_bytes(offer: &DesiredOffer, zone: &str, vm: bool) -> Vec<u8> {
@@ -374,6 +441,8 @@ mod tests {
         value.extend_from_slice(&codec::compact_encode(zone.len() as u64));
         value.extend_from_slice(zone.as_bytes());
         value.push(u8::from(vm));
+        value.push(0); // gpu_count
+        value.extend_from_slice(&codec::compact_encode(0)); // gpu_class
         value
     }
 
@@ -452,7 +521,8 @@ mod tests {
         assert_eq!(decoded.zone, b"eu");
         assert!(decoded.virtualization_capable);
         let mut bad_bool = offer_bytes(&offer, "eu", true);
-        *bad_bool.last_mut().unwrap() = 2;
+        let bool_at = bad_bool.len() - 3; // bool, gpu_count, empty gpu_class
+        bad_bool[bool_at] = 2;
         assert!(decode_offer(&bad_bool).is_err());
         let mut trailing = offer_bytes(&offer, "eu", true);
         trailing.push(0);
@@ -473,6 +543,8 @@ mod tests {
     fn decide_offer_takes_one_step_at_a_time() {
         let want = desired();
         let fin = |cpu: u32, zone: &str, vm: bool| FinalizedOffer {
+            gpu_count: 0,
+            gpu_class: Vec::new(),
             cpu_millicores: cpu,
             ram_mb: want.ram_mb,
             storage_gb: want.storage_gb,

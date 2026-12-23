@@ -25,7 +25,7 @@ import (
 // heightHead is a finalized head whose height the test moves.
 type heightHead struct{ h *uint64 }
 
-func (c heightHead) Queue([32]byte) (queueregistry.Record, error) {
+func (c heightHead) Queue(_, _ [32]byte) (queueregistry.Record, error) {
 	return queueregistry.Record{}, errors.New("not used by the replica tests")
 }
 

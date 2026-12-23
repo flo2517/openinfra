@@ -43,6 +43,7 @@ type scheduleVector struct {
 	CPUMillicores    uint32   `json:"cpu_millicores"`
 	RAMMB            uint64   `json:"ram_mb"`
 	StorageGB        uint64   `json:"storage_gb"`
+	GPUCount         uint8    `json:"gpu_count,omitempty"`
 	Zone             string   `json:"zone"`
 	MinReputationBps uint16   `json:"min_reputation_bps"`
 	RequiresVM       bool     `json:"requires_vm"`
@@ -162,7 +163,7 @@ func buildSDKVectors(t *testing.T) sdkVectors {
 	schedules := []scheduleVector{
 		{
 			Name: "single-locator", SpecHash: hex.EncodeToString(specHash[:]), Profile: 1,
-			CPUMillicores: 1500, RAMMB: 2048, StorageGB: 10, Zone: "eu-west-1",
+			CPUMillicores: 1500, RAMMB: 2048, StorageGB: 10, GPUCount: 2, Zone: "eu-west-1",
 			MinReputationBps: 5000, RequiresVM: false, DurationBlocks: 1000,
 			Locators: []string{"http://127.0.0.1:8081"},
 		},
@@ -180,7 +181,7 @@ func buildSDKVectors(t *testing.T) sdkVectors {
 		copy(hash[:], raw)
 		call, err := EncodeScheduleWorkloadCall(ScheduleParams{
 			SpecHash: hash, Profile: s.Profile, CPUMillicores: s.CPUMillicores, RAMMB: s.RAMMB,
-			StorageGB: s.StorageGB, Zone: s.Zone, MinReputationBps: s.MinReputationBps,
+			StorageGB: s.StorageGB, GPUCount: s.GPUCount, Zone: s.Zone, MinReputationBps: s.MinReputationBps,
 			RequiresVM: s.RequiresVM, DurationBlocks: s.DurationBlocks, DeliveryLocators: s.Locators,
 		})
 		if err != nil {
@@ -348,7 +349,7 @@ func mustScheduleCall(t *testing.T, s scheduleVector) []byte {
 	copy(hash[:], raw)
 	call, err := EncodeScheduleWorkloadCall(ScheduleParams{
 		SpecHash: hash, Profile: s.Profile, CPUMillicores: s.CPUMillicores, RAMMB: s.RAMMB,
-		StorageGB: s.StorageGB, Zone: s.Zone, MinReputationBps: s.MinReputationBps,
+		StorageGB: s.StorageGB, GPUCount: s.GPUCount, Zone: s.Zone, MinReputationBps: s.MinReputationBps,
 		RequiresVM: s.RequiresVM, DurationBlocks: s.DurationBlocks, DeliveryLocators: s.Locators,
 	})
 	if err != nil {

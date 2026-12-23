@@ -34,7 +34,7 @@ func chainQueueRecord(chainURL string, trust bool, owner [32]byte, queueID []byt
 	if err != nil {
 		return queueregistry.Record{}, err
 	}
-	rec, err := reader.Queue(tenantclient.QueueIDHash(owner, queueID))
+	rec, err := reader.Queue(owner, tenantclient.QueueIDHash(owner, queueID))
 	if err != nil {
 		return queueregistry.Record{}, fmt.Errorf("read the queue on chain: %w", err)
 	}

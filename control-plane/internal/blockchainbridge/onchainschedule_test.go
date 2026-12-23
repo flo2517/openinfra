@@ -55,6 +55,7 @@ func TestEncodeScheduleWorkloadCallGoldenBytes(t *testing.T) {
 	want = append(want, 0xDC, 0x05, 0x00, 0x00)       // cpu 1500 u32 LE
 	want = append(want, 0x00, 0x01, 0, 0, 0, 0, 0, 0) // ram 256 u64 LE
 	want = append(want, 0x04, 0, 0, 0, 0, 0, 0, 0)    // storage 4 u64 LE
+	want = append(want, 0)                            // gpu_count
 	want = append(want, 0x08, 'e', 'u')               // compact(2) "eu"
 	want = append(want, 0xBA, 0x13)                   // min_reputation_bps 5050 u16 LE
 	want = append(want, 1)                            // requires_vm

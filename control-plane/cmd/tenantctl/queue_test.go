@@ -175,7 +175,7 @@ func (a testAdmissions) Admitted(id []byte) (*queueregistry.Admitted, bool) {
 // testHead is a finalized head at a fixed height; the registry is not read here.
 type testHead struct{ height uint64 }
 
-func (h testHead) Queue([32]byte) (queueregistry.Record, error) {
+func (h testHead) Queue(_, _ [32]byte) (queueregistry.Record, error) {
 	return queueregistry.Record{}, errors.New("not used by the node tests")
 }
 

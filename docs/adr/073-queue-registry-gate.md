@@ -104,3 +104,16 @@ The client reads the replica set from a file (one hex provider id per line) and 
 Implementation state: `internal/queueregistry` (Admit, Current with renewal and the lapse rules, AllowsProducer, AllowsConsumer, with fake-chain tests for each rule) and the node gate on Append, Receive, Ack and dead-letter reads are on `claude/queue-create`. The owner-setup command, `tenantctl queue setup`, signs a setup bundle (queue, version, policy, replica set) with the owner's key. The bundle is refused unless the wallet is the policy's owner. `queueregistry.Store.Install` verifies it, admits it against the chain, and refuses a version that is not the chain's, an older one than is installed, and a different policy under a version already installed. Installing the same policy again changes nothing. Node start-up does not load bundles yet: the chain reader is not wired in.
 
 Vectors shared by Go and Rust: `control-plane/pkg/tenantclient/testdata/queue-registry-vectors.json`. The Go test `TestQueueHashVectors` and the Rust test `shared_vectors_match_go` (pallet branch) both check them. The values were also computed with an independent Python implementation, and the two agree.
+
+## Amendment 2: records are keyed by owner (2026-12-23)
+
+Status: technical correction from the security review, made before any network runs the pallet.
+
+The Decision keys a record by `queue_id_hash` alone. The hash commits to the owner (Amendment 1), but the pallet cannot check that, so another account could register the same hash first and block the owner's queue id for good.
+
+1. **Key.** `Queues: double map (owner, queue_id_hash) -> { commitment: [u8; 32], version: u32, retired: bool }`, both keys `Blake2_128Concat`. The owner is the signer, and it is no longer repeated in the value.
+2. **Calls.** The three calls keep their encoding. `update_commitment` and `retire` act on the signer's own record, so another account gets `NotFound`, and `NotOwner` is removed.
+3. **Events.** `CommitmentUpdated` and `Retired` also name the owner, because a hash alone no longer names one record.
+4. **Readers.** A reader names the owner of the queue it reads. The node takes it from the policy it checks.
+
+The hashes and vectors of Amendment 1 do not change.

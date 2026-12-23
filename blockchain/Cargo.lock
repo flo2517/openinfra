@@ -8638,7 +8638,9 @@ dependencies = [
  "frame-system",
  "log",
  "pallet-availability",
+ "pallet-epoch",
  "pallet-escrow",
+ "pallet-gateway",
  "pallet-governance",
  "pallet-keys",
  "pallet-mesh",
@@ -8647,10 +8649,12 @@ dependencies = [
  "pallet-openinfra-rewards",
  "pallet-provider-registry",
  "pallet-provider-slashing",
+ "pallet-queue-registry",
  "pallet-reputation",
  "pallet-resource-market",
  "pallet-scheduling",
  "pallet-scheduling-benchmarks",
+ "pallet-storage",
  "pallet-transaction-payment",
  "parity-scale-codec",
  "polkadot-sdk",
@@ -9630,6 +9634,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "pallet-epoch"
+version = "0.1.0"
+dependencies = [
+ "frame-support",
+ "frame-system",
+ "pallet-balances",
+ "parity-scale-codec",
+ "scale-info",
+ "sp-core",
+ "sp-io",
+ "sp-runtime",
+]
+
+[[package]]
 name = "pallet-escrow"
 version = "0.1.0"
 dependencies = [
@@ -9661,6 +9679,20 @@ dependencies = [
  "sp-io",
  "sp-runtime",
  "sp-staking",
+]
+
+[[package]]
+name = "pallet-gateway"
+version = "0.1.0"
+dependencies = [
+ "frame-support",
+ "frame-system",
+ "pallet-balances",
+ "parity-scale-codec",
+ "scale-info",
+ "sp-core",
+ "sp-io",
+ "sp-runtime",
 ]
 
 [[package]]
@@ -10341,6 +10373,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "pallet-queue-registry"
+version = "0.1.0"
+dependencies = [
+ "frame-support",
+ "frame-system",
+ "parity-scale-codec",
+ "scale-info",
+ "sp-core",
+ "sp-io",
+ "sp-runtime",
+]
+
+[[package]]
 name = "pallet-ranked-collective"
 version = "49.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10634,7 +10679,9 @@ dependencies = [
  "frame-support",
  "frame-system",
  "pallet-availability",
+ "pallet-epoch",
  "pallet-escrow",
+ "pallet-gateway",
  "pallet-governance",
  "pallet-keys",
  "pallet-mesh",
@@ -10643,9 +10690,11 @@ dependencies = [
  "pallet-openinfra-rewards",
  "pallet-provider-registry",
  "pallet-provider-slashing",
+ "pallet-queue-registry",
  "pallet-reputation",
  "pallet-resource-market",
  "pallet-scheduling",
+ "pallet-storage",
  "pallet-timestamp",
  "sp-core",
  "sp-io",
@@ -10893,6 +10942,19 @@ dependencies = [
  "sp-io",
  "sp-runtime",
  "sp-statement-store",
+]
+
+[[package]]
+name = "pallet-storage"
+version = "0.1.0"
+dependencies = [
+ "frame-support",
+ "frame-system",
+ "pallet-balances",
+ "parity-scale-codec",
+ "scale-info",
+ "sp-io",
+ "sp-runtime",
 ]
 
 [[package]]

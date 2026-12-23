@@ -82,6 +82,10 @@ func buildScheduleRequest(definition *sharedv1.WorkloadDefinition, hash [32]byte
 	if duration == 0 {
 		return req, "the workload duration rounds to zero blocks", false
 	}
+	gpus := requirements.GetGpuCount()
+	if gpus < 0 || gpus > workloadapi.MaxGPUsPerWorkload {
+		return req, "the GPU count is outside the on-chain range", false
+	}
 	profile := int32(definition.Profile)
 	if profile < 0 || profile > 255 {
 		return req, "the workload profile is outside the on-chain u8 range", false
@@ -92,6 +96,7 @@ func buildScheduleRequest(definition *sharedv1.WorkloadDefinition, hash [32]byte
 		CPUMillicores:    uint32(millicores),
 		RAMMB:            uint64(requirements.RamMb),
 		StorageGB:        uint64(requirements.StorageGb),
+		GPUCount:         uint8(gpus),
 		RequiredZone:     constraints.GetRequiredZone(),
 		MinReputationBps: minBps,
 		RequiresVM:       constraints.GetRequiresVm(),
@@ -160,6 +165,9 @@ func (w *Worker) scheduleOnChain(ctx context.Context, item workloadapi.Workload,
 	case errors.Is(err, blockchainbridge.ErrScheduleNotFinalized):
 		// Most often: no eligible provider (the on-chain NO_CAPACITY). The
 		// cause is not observable from storage; the retry policy bounds it.
+		if request.GPUCount > 0 {
+			return true, w.retry(ctx, item, "NO_GPU_CAPACITY", fmt.Errorf("no provider offers %d free GPU(s) with the other requirements: %w", request.GPUCount, err))
+		}
 		return true, w.retry(ctx, item, "NO_CAPACITY", err)
 	case err != nil:
 		return true, w.retry(ctx, item, "ONCHAIN_SCHEDULE_FAILED", err)
