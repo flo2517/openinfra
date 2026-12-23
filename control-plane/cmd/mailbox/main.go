@@ -74,6 +74,8 @@ func run(args []string) error {
 	maxLeases := flags.Int("max-leases", 1024, "the held-lease bound: Puts beyond it are refused (503), bounding the mailbox's resource use")
 	layersLeases := flags.Int("layers-max-leases", 1024, "the image-layers store's held-lease bound (ADR-077 LY6b): a part lasts for the whole lease, so this defaults to the spec store's bound. Puts beyond it are refused (503)")
 	layersPerConsumer := flags.Int("layers-per-consumer", 16, "the image-layers parts one consumer account may hold at once (ADR-077 LY6b): a consumer past it is refused (429)")
+	secretsLeases := flags.Int("secrets-max-leases", mailbox.DefaultMaxSecretLeases, "the secret update store's held-lease bound (ADR-051 §4). Puts beyond it are refused (503)")
+	secretsBytes := flags.Int("secrets-max-bytes", mailbox.DefaultMaxSecretBytes, "the secret update store's bound on the bytes held for all leases. Puts beyond it are refused (503)")
 	snapshotOrders := flags.Bool("snapshot-orders", false, "serve the snapshot order route (/snapshot-orders/). Off by default: the route answers 404 and nothing is stored until the snapshot caller exists (ADR-057)")
 	peerRecords := flags.Bool("peer-records", false, "serve the mesh peer record route (/peer-records/, ADR-065 §3): meshed providers PUT records sealed to each other and GET their own. Refused signatures are limited by source address, so no proxy may sit in front. Off by default: the route answers 404 and nothing is stored")
 	endpointWarmup := flags.Duration("endpoint-warmup", 6*time.Minute, "with --endpoint-records: a GET for an unknown provider answers 404 only once the mailbox could accept that provider's record for this long, and 503 before: the time counts from the first provider list read that has it, after a start, an outage, a join or a key rotation, since Agents resend every 300 s (RR10a, RR10c, RR15). 0 disables it, for dev only")
@@ -115,6 +117,9 @@ func run(args []string) error {
 	store := mailbox.NewStore(*maxLeases)
 	server := mailbox.NewServer(store, mailbox.NewRPCValidator(rpc), logger)
 	if err := server.ConfigureLayers(*layersLeases, *layersPerConsumer); err != nil {
+		return err
+	}
+	if err := server.ConfigureSecretUpdates(*secretsLeases, *secretsBytes); err != nil {
 		return err
 	}
 	if *snapshotOrders {

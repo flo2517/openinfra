@@ -583,6 +583,16 @@ func TestPostgresCollectableWorkloadsFollowTheFinalStatement(t *testing.T) {
 		t.Fatalf("a workload with an accepted final statement must stop being collected")
 	}
 
+	// MU10: a lookup by id returns only the workloads still eligible: this one has
+	// its final statement, so it is not looked up again.
+	found, err := repository.LookupWorkloads(ctx, []string{f.workloadID})
+	if err != nil {
+		t.Fatalf("LookupWorkloads: %v", err)
+	}
+	if len(found) != 0 {
+		t.Fatalf("a workload with its final statement must not be looked up, got %v", found)
+	}
+
 	// A second workload stopped two hours ago, with no final statement, is
 	// outside the grace window and must not be read.
 	oldWorkloadID := uuid.NewString()
