@@ -410,7 +410,9 @@ cannot forge or change a record. It can withhold one or serve an older valid one
 
 It publishes only when `storage.enabled` is set **and** `storage.advertised_address` is. The default
 publishes nothing. **A published address is public for good**: anyone can read it and keep it, and
-expiry does not take it back. The operator's documentation says so where the setting is described.
+expiry does not take it back. The operator's documentation says so where the setting is described. The
+Agent does not start with an address to publish that no tenant would dial (private, loopback,
+link-local), unless `storage.allow_private_address`, for a test network, is set.
 
 ### The tenant
 
@@ -419,7 +421,9 @@ expiry does not take it back. The operator's documentation says so where the set
   followed elsewhere), and probes a bounded number of nodes at a time with a short timeout, using the
   tenant's storage key. It prints those that accept the tenant.
 - A provider can sign a third party's address. A run therefore contacts each `ip:port` **once**, however
-  many accounts name it, and at most 256 addresses in all. It says when it stops at that limit.
+  many accounts name it, and at most 256 addresses in all. It says when it stops at that limit. An
+  address looked up for a moved holder that does not answer is not tried again for a day, which is as
+  long as a record lasts.
 - When mailboxes disagree, do not answer or say their list is incomplete, the command says so. It never
   shows a short list as a whole one.
 - A holder that does not answer at its indexed address is looked up by account. The index takes the new
