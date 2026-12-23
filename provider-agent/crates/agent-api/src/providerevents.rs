@@ -2090,9 +2090,6 @@ mod tests {
             }
             Ok(self.lease.clone())
         }
-        fn genesis_hash(&self) -> Option<[u8; 32]> {
-            None
-        }
         async fn signing_genesis_hash(
             &self,
         ) -> std::result::Result<[u8; 32], agent_chain::ChainError> {

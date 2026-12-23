@@ -437,15 +437,6 @@ pub trait ChainVerifier: Send + Sync {
         }
     }
 
-    /// The genesis hash this source's chain is bound to (ADR-044 §7's
-    /// domain-binding value for extrinsic signatures; slice 2 uses it).
-    /// `None` = not bound yet / not available from the source's inputs (a
-    /// raw chain-spec export carries no precomputed hash; the light-client
-    /// source binds it post-sync in slice 2 via `chain_getBlockHash(0)`, the
-    /// operator-node source binds it at construction and always answers
-    /// `Some`).
-    fn genesis_hash(&self) -> Option<[u8; 32]>;
-
     /// The genesis BLOCK hash extrinsic signatures are bound to (ADR-044
     /// §7's domain-binding value, design §4.2). The async companion of
     /// [`ChainVerifier::genesis_hash`]: the operator-node source answers its

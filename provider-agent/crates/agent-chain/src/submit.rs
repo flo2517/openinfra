@@ -1014,10 +1014,6 @@ mod tests {
             Ok(keys)
         }
 
-        fn genesis_hash(&self) -> Option<[u8; 32]> {
-            Some([0xaa; 32])
-        }
-
         async fn signing_genesis_hash(&self) -> Result<[u8; 32], ChainError> {
             Ok([0xaa; 32])
         }
