@@ -1968,6 +1968,34 @@ mod tests {
         assert_eq!((last.event_type.as_str(), last.sequence), ("STOPPED", 2));
     }
 
+    /// SN13: the snapshot payloads the Control Plane's fixture holds decode and
+    /// encode back to the same bytes. The fixture is the Agent's own output, so a
+    /// change of encoding here fails this test, not only a Go test on a stale file.
+    #[test]
+    fn the_control_plane_fixture_payloads_round_trip_through_the_agent_encoding() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../control-plane/internal/eventlog/testdata/agent_snapshot_chain.json"
+        );
+        let raw = std::fs::read_to_string(path).expect("the Control Plane fixture is present");
+        let entries: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+        let mut snapshots = 0;
+        for entry in &entries {
+            if entry["event_type"] != "SNAPSHOT" {
+                continue;
+            }
+            snapshots += 1;
+            let payload = hex::decode(entry["payload"].as_str().unwrap()).unwrap();
+            let decoded = agent_core::provider_snapshot::decode_payload(&payload).unwrap();
+            let encoded = agent_core::provider_snapshot::encode_payload(&decoded).unwrap();
+            assert_eq!(
+                encoded, payload,
+                "the payload must re-encode to the same bytes"
+            );
+        }
+        assert!(snapshots >= 1, "the fixture holds a snapshot");
+    }
+
     /// Writes the Agent's own signed chain, a RUNNING, a STOPPED and the snapshot
     /// after them, to the file named by OPENINFRA_WRITE_SNAPSHOT_FIXTURE. The
     /// Control Plane's test reads that file and checks these exact bytes, so a
@@ -2028,12 +2056,23 @@ mod tests {
     #[tokio::test]
     async fn a_parked_snapshot_that_lands_lets_the_next_one_be_queued() {
         let submitter = Arc::new(RecordingSubmitter::default());
+        // The Control Plane refuses snapshots, so the first one parks. It is set
+        // before any entry, so the snapshot is refused on its first attempt, not
+        // after it has already landed (SN12).
+        *submitter.refuse_event_type.lock().unwrap() = Some("SNAPSHOT".to_string());
         let policy = agent_core::provider_snapshot::SnapshotPolicy::new(2).unwrap();
         let emitter = Arc::new(emitter_with_snapshots(submitter.clone(), Some(policy)));
         spawn_attest(&emitter, "RUNNING").await.unwrap().unwrap();
         spawn_attest(&emitter, "STOPPED").await.unwrap().unwrap();
-        // The first snapshot is refused once (healable), so it waits, then lands.
-        *submitter.park_next.lock().unwrap() = 1;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while *submitter.attempts.lock().unwrap() < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the snapshot was attempted and parked");
+        // The Control Plane accepts snapshots now: the parked one lands.
+        *submitter.refuse_event_type.lock().unwrap() = None;
         tokio::time::timeout(Duration::from_secs(5), async {
             while submitter.sent.lock().unwrap().len() < 3 {
                 tokio::time::sleep(Duration::from_millis(5)).await;

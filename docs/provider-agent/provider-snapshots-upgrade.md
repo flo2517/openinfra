@@ -13,9 +13,11 @@ order.
 2. Upgrade the Agents second, then switch `provider_snapshot_emission` on, one
    provider at a time.
 
-An Agent that emits snapshots to a Control Plane older than step 1 has them
-refused. Each refused snapshot is an entry the Agent keeps and resends (it does
-not drop a signed one), so an older Control Plane must not be sent snapshots.
+A Control Plane older than #648 stores provider snapshots without checking
+them, so it must not receive them. A Control Plane that is current checks each
+snapshot, and refuses one that does not match the entries it names. A refused
+signed snapshot is an entry like any other: the Agent keeps it and resends it
+unchanged, so it never reuses its sequence.
 
 ## Rollback
 
