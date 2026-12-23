@@ -21,8 +21,9 @@ use uuid::Uuid;
 pub const PASSWORD_FILE_ENV: &str = "POSTGRES_PASSWORD_FILE";
 /// The secret name the password is stored under in the secret store.
 pub const PASSWORD_SECRET_NAME: &str = "postgres_password";
-/// Where PostgreSQL keeps its data inside the container.
-pub const DATA_DIR: &str = "/var/lib/postgresql/data";
+/// The volume's mount point: the whole PostgreSQL 18 tree, so the data is on the quota'd, retained volume (DR6).
+pub const DATA_DIR: &str = "/var/lib/postgresql";
+pub const PGDATA: &str = "/var/lib/postgresql/18/docker";
 
 #[derive(Debug, Error)]
 pub enum PgError {
@@ -132,6 +133,7 @@ pub fn container_spec(spec: &PgSpec, secrets_dir: std::path::PathBuf) -> Contain
             format!("{PASSWORD_FILE_ENV}={SECRETS_MOUNT_PATH}/{PASSWORD_SECRET_NAME}"),
             format!("POSTGRES_USER={}", spec.username),
             format!("POSTGRES_DB={}", spec.database),
+            format!("PGDATA={PGDATA}"),
         ],
         cmd: Vec::new(),
         disk_quota: Some(spec.disk_limits),
