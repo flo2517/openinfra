@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Suite 96: ADR-043 §2 K6, first piece -- the endpoint-record route, end to end,
+# Suite 89: ADR-043 §2 K6, first piece -- the endpoint-record route, end to end,
 # with the Control Plane STOPPED. DRAFT: written in a sandbox without Docker. Its
 # first live run (the E2E job) is the evidence; when a step fails, the mailbox,
 # Agent and validator logs are printed.
@@ -63,7 +63,7 @@ preflight() {
 }
 preflight
 
-suite_name="96-endpoint-records-kill"
+suite_name="89-endpoint-records-kill"
 mailbox_port=28090
 agent_port=28091
 chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
@@ -75,10 +75,6 @@ dump_logs() {
   log "--- agent start.log (tail) ---"; tail -n 60 "${agent_log:-/dev/null}" >&2 || true
   # The tail above is all heartbeat errors once the Control Plane is down: the publisher's
   # lines (what was signed, PUT and its answer) are older, so pick them out too.
-  log "--- mailbox requests by method, path and status (all of the run) ---"
-  grep ' request ' "${mailbox_log:-/dev/null}" 2>/dev/null \
-    | sed -E 's/time=[^ ]+ //; s/level=[A-Z]+ //; s/msg=request //; s/from=[^ ]+//; s/endpoint-records\/[0-9a-f]{64}/endpoint-records\/<key>/' \
-    | sort | uniq -c >&2 || true
   log "--- agent endpoint and publish lines (last 60) ---"
   grep -iE 'endpoint|publish|signed|mailbox' "${agent_log:-/dev/null}" 2>/dev/null | tail -n 60 >&2 || true
   if [[ -n "${record_url:-}" ]]; then
@@ -162,7 +158,7 @@ export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/30333/p2p/$peer_id"
 if [[ ! -x "$E2E_BIN_DIR/mailbox" ]]; then
   ( cd "$repo_root/control-plane" && go build -o "$E2E_BIN_DIR/mailbox" ./cmd/mailbox ) || fail "building the mailbox failed"
 fi
-( MAILBOX_REQUEST_LOG=1 "$E2E_BIN_DIR/mailbox" --chain "$chain_rpc" --listen "0.0.0.0:${mailbox_port}" \
+( "$E2E_BIN_DIR/mailbox" --chain "$chain_rpc" --listen "0.0.0.0:${mailbox_port}" \
     --endpoint-records --sweep-secs 0 ) >"$mailbox_log" 2>&1 &
 mailbox_pid=$!
 register_cleanup "kill $mailbox_pid >/dev/null 2>&1 || true; wait $mailbox_pid 2>/dev/null || true"

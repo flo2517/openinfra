@@ -14,7 +14,7 @@ import (
 	"github.com/openinfra/network/internal/blockchainbridge"
 )
 
-// K6 part 2 (suite 96): the on-chain half of the K6 row. TestK6Snapshot writes the
+// K6 part 2 (suite 89): the on-chain half of the K6 row. TestK6Snapshot writes the
 // provider's reputation vector, reward points and each round's submissions and
 // result (finalized state) to E2E_K6_OUT; TestK6Assert compares a "before" and an
 // "after" snapshot. Both are skipped unless the suite sets E2E_CHAIN_RPC and

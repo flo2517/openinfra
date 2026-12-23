@@ -64,6 +64,7 @@ pub const MAX_CANDIDATES: u32 = 1024;
 pub trait Config:
     pallet_escrow::Config
     + pallet_governance::Config
+    + pallet_keys::Config
     + pallet_network_validator::Config
     + pallet_openinfra_lease::Config
     + pallet_provider_registry::Config
@@ -96,6 +97,9 @@ pub trait Config:
     /// that needs frame-support's `runtime-benchmarks`, which this crate does
     /// not enable.
     fn governance_origin() -> <Self as frame_system::Config>::RuntimeOrigin;
+
+    /// The smallest call `act_as` can dispatch, as the runtime's call type.
+    fn keys_remark() -> <Self as pallet_keys::Config>::RuntimeCall;
 }
 
 /// ADR-046 §3 (issue #230): the benchmark endowment -- far above the
@@ -318,4 +322,5 @@ pub fn setup_candidates<T: Config>(n: u32) {
 
 pub mod benchmarks;
 pub mod escrow;
+pub mod keys;
 pub mod ratings;

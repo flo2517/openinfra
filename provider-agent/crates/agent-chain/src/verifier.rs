@@ -204,8 +204,11 @@ impl FinalityTracker {
 /// (new calls Governance::admit_validator and remove_member).
 /// ADR-045 Amendment 7: 31/20 -> 32/21 -- the tenant cancels an unstarted
 /// lease (new call). This Agent does not sign it.
-pub const EXPECTED_SPEC_VERSION: u32 = 32;
-pub const EXPECTED_TRANSACTION_VERSION: u32 = 21;
+/// 32/21 -> 33/21: the runtime gains the `finality-recovery` build feature.
+/// ADR-049 Amendment 6: 33/21 -> 34/22 -- pallet-keys. The Agent's calls are
+/// not re-encoded.
+pub const EXPECTED_SPEC_VERSION: u32 = 34;
+pub const EXPECTED_TRANSACTION_VERSION: u32 = 22;
 
 /// The runtime version pair an Agent build was compiled for (see
 /// [`EXPECTED_SPEC_VERSION`]/[`EXPECTED_TRANSACTION_VERSION`]): what a source

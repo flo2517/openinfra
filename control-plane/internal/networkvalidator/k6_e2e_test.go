@@ -13,7 +13,7 @@ import (
 	"github.com/openinfra/network/internal/blockchainbridge"
 )
 
-// K6 E2E check (suite 96): the validator, with the dashboard fallback off, reads
+// K6 E2E check (suite 89): the validator, with the dashboard fallback off, reads
 // a real Agent's signed record from a live mailbox (the Control Plane stopped) and
 // resolves the account to the address the Agent advertised, in host:port form.
 // Runs only when E2E_K6_MAILBOX, E2E_K6_ACCOUNT, E2E_K6_EXPECT_ENDPOINT and

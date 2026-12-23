@@ -60,7 +60,7 @@ jobs:
           REQUESTED: ${{ inputs.suites }}
         run: |
           set -euo pipefail
-          allowed="40 60 70 75 76 80 86 90 92 94 95 96 97 98"
+          allowed="40 60 70 75 76 80 86 89 90 92 94 95 97 98"
           names=()
           for token in $REQUESTED; do
             case " $allowed " in
@@ -198,13 +198,13 @@ jobs:
             # E2E_FUNCTIONS is read by suite 98 only (its gate), as on main: set only when that suite runs.
             fn=0
             case " $name " in *" 98-"*) fn=1 ;; esac
-            # Suite 96 (K6) waits for two validator rounds: its own limit, 3000 s; the others keep the default.
-            suite_timeout=""
-            case " $name " in *" 96-"*) suite_timeout=5400 ;; esac
             rc=0
-            E2E_SUITE_TIMEOUT_SECONDS="${suite_timeout:-${E2E_SUITE_TIMEOUT_SECONDS:-}}" \
+            # Per-suite limit: suite 90 waits out the real escrow dispute window (600
+            # blocks, about 30 minutes) before its reward row; suite 89 (K6) needs a closed round.
+            suite_limit=1800
+            case " $name " in *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; esac
             E2E_FUNCTIONS="$fn" E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" \
-              tests/e2e/run.sh "$name" || rc=$?
+              E2E_SUITE_TIMEOUT_SECONDS="$suite_limit" tests/e2e/run.sh "$name" || rc=$?
             echo "::endgroup::"
             if [[ $rc -eq 0 ]]; then
               summary+="$name: PASS"$'\n'

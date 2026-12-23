@@ -82,6 +82,14 @@ Two rules settle a read with no record held (RR9c, RR9d, RR9e):
 - Every read records every mailbox's outcome, including reads that end with a
   held record, so a mailbox that serves records is not treated as silent.
 
+- A mailbox that restarted holds no records until the Agents' next PUTs (every
+  300 s). For six minutes after its start (`-endpoint-warmup`, default 6m), a GET
+  for an unknown provider answers 503, not 404, so a validator waits instead of
+  scoring a provider as having no record. `-endpoint-warmup 0` is a dev setting.
+- One configured mailbox gives no "no record" or refused verdict unless the
+  validator sets `VALIDATOR_SINGLE_MAILBOX_VERDICTS=true`, a test setting. The
+  validator warns at start when it is not set.
+
 A real network needs at least two mailboxes, and three of different operators
 are better: with two, one long outage stops "no record" verdicts until it ends
 (providers without a record go unscored by this validator meanwhile; providers
