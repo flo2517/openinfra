@@ -86,7 +86,17 @@ type bandwidthProbeOutcome struct {
 // the whole round: a minimum is meaningless over a set that includes a
 // probe with no valid measurement at all.
 func (c *ChallengeClient) MeasureBandwidth(ctx context.Context, providerID string) (ChallengeResult, error) {
-	endpoint, err := c.config.Resolver.Resolve(ctx, providerID)
+	return c.measureBandwidth(ctx, providerID, nil, false)
+}
+
+// MeasureBandwidthAccount is MeasureBandwidth keyed on the provider's chain
+// account; see ChallengeAccount for registered.
+func (c *ChallengeClient) MeasureBandwidthAccount(ctx context.Context, account [32]byte, registered bool) (ChallengeResult, error) {
+	return c.measureBandwidth(ctx, providerIDHex(account), &account, registered)
+}
+
+func (c *ChallengeClient) measureBandwidth(ctx context.Context, providerID string, account *[32]byte, registered bool) (ChallengeResult, error) {
+	endpoint, err := c.endpointFor(ctx, providerID, account, registered)
 	if err != nil {
 		return ChallengeResult{}, fmt.Errorf("resolve agent endpoint for provider %s: %w", providerID, err)
 	}

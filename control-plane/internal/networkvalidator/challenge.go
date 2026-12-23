@@ -96,6 +96,10 @@ const (
 // ChallengeClientConfig configures dialing an Agent's mTLS gRPC server.
 type ChallengeClientConfig struct {
 	Resolver *EndpointResolver
+	// Records, if non-nil, is asked first for the provider's endpoint from its
+	// signed endpoint record (ADR-013 amendment §2), keyed on the account. The
+	// dashboard Resolver is used only when Records knows no valid record.
+	Records *RecordReader
 	// ClientCertificate is presented as this validator's mTLS client
 	// identity -- see blockchainbridge.Registrar.ClientIdentity.
 	ClientCertificate tls.Certificate
@@ -136,6 +140,17 @@ func NewChallengeClient(config ChallengeClientConfig) *ChallengeClient {
 	return &ChallengeClient{config: config}
 }
 
+// endpointFor returns the Agent endpoint for a provider: the signed record when
+// the reader holds a valid one for the account, otherwise the dashboard lookup.
+func (c *ChallengeClient) endpointFor(ctx context.Context, providerID string, account *[32]byte, registered bool) (AgentEndpoint, error) {
+	if account != nil && c.config.Records != nil {
+		if endpoint, ok := c.config.Records.Endpoint(ctx, *account, registered); ok {
+			return endpoint, nil
+		}
+	}
+	return c.config.Resolver.Resolve(ctx, providerID)
+}
+
 // Challenge resolves providerID's Agent endpoint, dials it over mTLS,
 // sends a fresh randomized challenge for dimension, and verifies the
 // response. It never returns a non-nil error for a challenge that simply
@@ -147,11 +162,22 @@ func NewChallengeClient(config ChallengeClientConfig) *ChallengeClient {
 // attempted at all (e.g. discovery failed, dimension is invalid) --
 // distinct from "attempted and failed."
 func (c *ChallengeClient) Challenge(ctx context.Context, providerID string, dimension blockchainbridge.ScoreDimension) (ChallengeResult, error) {
+	return c.challenge(ctx, providerID, nil, false, dimension)
+}
+
+// ChallengeAccount is Challenge keyed on the provider's chain account: the
+// endpoint comes from its signed record when one is held. registered reports
+// whether the chain lists the account as Verified or Active.
+func (c *ChallengeClient) ChallengeAccount(ctx context.Context, account [32]byte, registered bool, dimension blockchainbridge.ScoreDimension) (ChallengeResult, error) {
+	return c.challenge(ctx, providerIDHex(account), &account, registered, dimension)
+}
+
+func (c *ChallengeClient) challenge(ctx context.Context, providerID string, account *[32]byte, registered bool, dimension blockchainbridge.ScoreDimension) (ChallengeResult, error) {
 	challengeType, err := challengeTypeForDimension(dimension)
 	if err != nil {
 		return ChallengeResult{}, err
 	}
-	endpoint, err := c.config.Resolver.Resolve(ctx, providerID)
+	endpoint, err := c.endpointFor(ctx, providerID, account, registered)
 	if err != nil {
 		return ChallengeResult{}, fmt.Errorf("resolve agent endpoint for provider %s: %w", providerID, err)
 	}

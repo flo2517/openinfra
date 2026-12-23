@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -115,20 +116,28 @@ func (r *RecordReader) Endpoint(ctx context.Context, account [32]byte, registere
 		return AgentEndpoint{}, false
 	}
 	now := uint64(r.now().Unix())
+	// Mailboxes are asked in parallel: one slow mailbox must not use up the
+	// challenge's time budget, one after another, before a healthy one answers.
+	var wg sync.WaitGroup
 	for _, mailbox := range r.mailboxes {
-		wire, err := r.fetch(ctx, mailbox, account)
-		if err != nil {
-			continue
-		}
-		rec, err := endpointrecord.Verify(wire, r.genesis, now)
-		if err != nil || rec.ProviderPublicKey != account {
-			continue
-		}
-		if ValidEndpoint(rec.Endpoint, r.allowPrivate) != nil {
-			continue
-		}
-		r.keep(account, rec, wire)
+		wg.Add(1)
+		go func(mailbox Mailbox) {
+			defer wg.Done()
+			wire, err := r.fetch(ctx, mailbox, account)
+			if err != nil {
+				return
+			}
+			rec, err := endpointrecord.Verify(wire, r.genesis, now)
+			if err != nil || rec.ProviderPublicKey != account {
+				return
+			}
+			if ValidEndpoint(rec.Endpoint, r.allowPrivate) != nil {
+				return
+			}
+			r.keep(account, rec, wire)
+		}(mailbox)
 	}
+	wg.Wait()
 	r.mu.Lock()
 	held, ok := r.cache[account]
 	r.mu.Unlock()
@@ -144,9 +153,19 @@ func (r *RecordReader) Endpoint(ctx context.Context, account [32]byte, registere
 	return AgentEndpoint{
 		AgentEndpoint:       held.record.Endpoint,
 		PublicKey:           account[:],
-		DeclaredIngressMbps: int32(held.record.IngressKbps / 1000),
-		DeclaredEgressMbps:  int32(held.record.EgressKbps / 1000),
+		DeclaredIngressMbps: mbps(held.record.IngressKbps),
+		DeclaredEgressMbps:  mbps(held.record.EgressKbps),
 	}, true
+}
+
+// mbps converts a declared kbps figure to whole Mbps, clamped to the int32 the
+// challenge code uses, so a huge signed value cannot wrap to a negative one.
+func mbps(kbps uint64) int32 {
+	v := kbps / 1000
+	if v > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int32(v)
 }
 
 // keep stores rec if it is newer than the one held for the account.
