@@ -82,3 +82,14 @@ func TestExportRefusesAnAllZeroBridge(t *testing.T) {
 		t.Fatalf("an all-zero bridge must be refused, got %v", err)
 	}
 }
+
+// A lease with no readable record at the anchor is refused, not exported as
+// empty values.
+func TestExportRefusesALeaseWithNoRecord(t *testing.T) {
+	fk, anchor, _ := capturedFake(t, 301)
+	delete(fk.storage, leaseStorageKey(4294967296))
+	_, err := fakeClient(t, fk).ExportTenantRequested(context.Background(), 4294967296, anchor, fakeBridge, true)
+	if err == nil {
+		t.Fatal("a lease with no record must be refused, not exported")
+	}
+}

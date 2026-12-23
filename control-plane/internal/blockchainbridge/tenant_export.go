@@ -89,6 +89,11 @@ func (c *RPCClient) ExportTenantRequested(ctx context.Context, leaseID uint64, a
 	if err != nil {
 		return TenantExport{}, fmt.Errorf("read lease %d at anchor %s: %w", leaseID, anchor, err)
 	}
+	// An empty record (no lease there, or a runtime the reader does not know)
+	// would export empty values that look complete; refuse it.
+	if reading.Lease.Provider == (tenantcall.Account{}) || reading.Lease.ResourceHash == [32]byte{} {
+		return TenantExport{}, fmt.Errorf("lease %d has no readable record at anchor %s (no lease there, or a runtime the reader does not know)", leaseID, anchor)
+	}
 	genesis, err := c.BlockHash(ctx, 0)
 	if err != nil {
 		return TenantExport{}, err
