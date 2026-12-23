@@ -1,4 +1,6 @@
 #![cfg_attr(not(feature = "std"), no_std)]
+// The runtime macro expands once per pallet and passes the default limit of 128.
+#![recursion_limit = "256"]
 
 #[cfg(feature = "std")]
 include!(concat!(env!("OUT_DIR"), "/wasm_binary.rs"));
@@ -467,7 +469,9 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 36 -> 37, transaction_version 23 -> 24: pallet-mesh at index 22 (ADR-065),
     // three new calls. A lease leaves its network when it ends, is cancelled
     // or is abandoned. No storage migration.
-    spec_version: 37,
+    // ADR-069: 37 -> 38, transaction_version 24 -> 25. pallet-gateway at
+    // index 26, three new calls. InitBondAmount writes the starting bond.
+    spec_version: 38,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -631,7 +635,8 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // this same PR.
     // 22 -> 23: schedule_replica_group joins the call space.
     // 23 -> 24: pallet-mesh's three calls (index 22).
-    transaction_version: 24,
+    // 24 -> 25: pallet-gateway's three calls (index 26).
+    transaction_version: 25,
     system_version: 1,
 };
 
@@ -969,6 +974,9 @@ mod runtime {
     #[runtime::pallet_index(22)]
     pub type Mesh = pallet_mesh::Pallet<Runtime>;
 
+    // ADR-069: the registry of bonded gateways. It knows no lease and no route.
+    #[runtime::pallet_index(26)]
+    pub type Gateway = pallet_gateway::Pallet<Runtime>;
     #[runtime::pallet_index(27)]
     pub type Keys = pallet_keys::Pallet<Runtime>;
 }
@@ -1151,6 +1159,11 @@ parameter_types! {
     /// (issue #230's survey: "overwritten on rotation, never removed"),
     /// so it persists with the state until one does.
     pub const EncryptionKeyDeposit: u64 = 10;
+    /// ADR-069: the starting gateway bond, decided by the owner on 2026-12-22.
+    /// Governance can change it.
+    pub const GatewayDefaultBond: u64 = 100;
+    /// Endpoint bound in bytes (a `host:port` fits well inside this).
+    pub const MaxGatewayEndpointLen: u32 = 128;
     /// ADR-046 §4: the per-account bound on unconfirmed scheduled
     /// leases -- the ADR's proposed 16, accepted verbatim ("MaxPending-
     /// PerConsumer starts at 16"). A lease leaves the bound at
@@ -1223,6 +1236,8 @@ impl frame_system::Config for Runtime {
         migrations::MigrateEscrowPeriodBlock,
         migrations::MigrateValidatorRoundSets,
         migrations::MigrateGovernanceMembers,
+        // ADR-069: the starting gateway bond, if none is stored yet.
+        pallet_gateway::migrations::InitBondAmount<Runtime>,
         // Replaces the voters in the emergency runtime only (recovery.rs).
         RecoveryStep,
     );
@@ -2338,6 +2353,31 @@ impl pallet_availability::WeightInfo for AvailabilityWeightInfo {
     }
 }
 
+/// Measured (`GatewayBench`): an endpoint of the longest allowed length.
+pub struct GatewayWeightInfo;
+impl pallet_gateway::WeightInfo for GatewayWeightInfo {
+    fn register() -> Weight {
+        measured(55_213_000, 173, 7, 4)
+    }
+
+    fn deregister() -> Weight {
+        measured(77_666_000, 497, 6, 4)
+    }
+
+    fn set_bond_amount() -> Weight {
+        measured(11_183_000, 25, 4, 3)
+    }
+}
+
+impl pallet_gateway::Config for Runtime {
+    type Currency = Balances;
+    type RuntimeHoldReason = RuntimeHoldReason;
+    type UpdateOrigin = pallet_governance::EnsureGovernance;
+    type DefaultBond = GatewayDefaultBond;
+    type MaxEndpointLen = MaxGatewayEndpointLen;
+    type WeightInfo = GatewayWeightInfo;
+}
+
 impl pallet_availability::Config for Runtime {
     // ADR-047 §3 (issue #231 slice 2/6): ChallengeOrigin is GONE with
     // issue_challenge -- root no longer issues on-chain challenges;
@@ -3106,6 +3146,7 @@ mod benches {
         [pallet_provider_slashing, SlashingBench::<Runtime>]
         [pallet_network_validator, RatingsBench::<Runtime>]
         [pallet_mesh, MeshBench::<Runtime>]
+        [pallet_gateway, GatewayBench::<Runtime>]
     );
 }
 
@@ -3201,6 +3242,7 @@ impl_runtime_apis! {
                 escrow::EscrowBench,
                 keys::KeysBench,
                 mesh::MeshBench,
+                gateway::GatewayBench,
                 market::MarketBench,
                 ratings::RatingsBench,
                 rewards::RewardsBench,
@@ -3227,6 +3269,7 @@ impl_runtime_apis! {
                 escrow::EscrowBench,
                 keys::KeysBench,
                 mesh::MeshBench,
+                gateway::GatewayBench,
                 market::MarketBench,
                 ratings::RatingsBench,
                 rewards::RewardsBench,
@@ -4956,6 +4999,15 @@ mod tests {
             }
             .into(),
             pallet_mesh::Call::leave_network { lease_id: 1 }.into(),
+            pallet_gateway::Call::register {
+                endpoint: vec![b'g'; MaxGatewayEndpointLen::get() as usize]
+                    .try_into()
+                    .expect("at the bound"),
+                transport_key: hash,
+            }
+            .into(),
+            pallet_gateway::Call::deregister {}.into(),
+            pallet_gateway::Call::set_bond_amount { amount: u64::MAX }.into(),
             pallet_escrow::Call::release_payout { lease_id: 1 }.into(),
             pallet_escrow::Call::fund_escrow {
                 lease_id: 1,
@@ -7982,6 +8034,7 @@ mod tests {
                 pallet_escrow::DisputeOrigin => GOVERNANCE,
                 pallet_escrow::FeeGovernanceOrigin => GOVERNANCE,
                 pallet_provider_slashing::SlashAppealOrigin => GOVERNANCE,
+                pallet_gateway::UpdateOrigin => GOVERNANCE,
                 pallet_escrow::PauseOrigin => EMERGENCY,
                 // An active validator's own signature.
                 pallet_availability::ProofOrigin => NONE_OF_THEM,
@@ -8894,6 +8947,7 @@ mod tests {
                 "TransactionPayment",
                 "Governance",
                 "Mesh",
+                "Gateway",
                 "Keys",
             ]
         );
@@ -8910,6 +8964,7 @@ mod tests {
             ("keys", include_str!("../../pallets/keys/src/lib.rs")),
             ("lease", include_str!("../../pallets/lease/src/lib.rs")),
             ("mesh", include_str!("../../pallets/mesh/src/lib.rs")),
+            ("gateway", include_str!("../../pallets/gateway/src/lib.rs")),
             (
                 "network-validator",
                 include_str!("../../pallets/network-validator/src/lib.rs"),

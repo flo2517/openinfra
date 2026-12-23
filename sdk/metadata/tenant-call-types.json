@@ -1,8 +1,8 @@
 {
   "metadata_version": 14,
   "calls": [
-    {"pallet": "Scheduling", "pallet_index": 19, "name": "schedule_workload", "index": 0, "args": [{"name": "workload_id_hash", "type": 1}, {"name": "profile", "type": 2}, {"name": "requirements", "type": 138}, {"name": "constraints", "type": 139}, {"name": "duration", "type": 4}, {"name": "spec_version", "type": 2}, {"name": "delivery", "type": 65}]},
-    {"pallet": "Scheduling", "pallet_index": 19, "name": "schedule_replica_group", "index": 5, "args": [{"name": "group_commitment", "type": 1}, {"name": "workload_id_hashes", "type": 140}, {"name": "deliveries", "type": 142}, {"name": "profile", "type": 2}, {"name": "requirements", "type": 138}, {"name": "constraints", "type": 139}, {"name": "duration", "type": 4}, {"name": "spec_version", "type": 2}]},
+    {"pallet": "Scheduling", "pallet_index": 19, "name": "schedule_workload", "index": 0, "args": [{"name": "workload_id_hash", "type": 1}, {"name": "profile", "type": 2}, {"name": "requirements", "type": 140}, {"name": "constraints", "type": 141}, {"name": "duration", "type": 4}, {"name": "spec_version", "type": 2}, {"name": "delivery", "type": 66}]},
+    {"pallet": "Scheduling", "pallet_index": 19, "name": "schedule_replica_group", "index": 5, "args": [{"name": "group_commitment", "type": 1}, {"name": "workload_id_hashes", "type": 142}, {"name": "deliveries", "type": 144}, {"name": "profile", "type": 2}, {"name": "requirements", "type": 140}, {"name": "constraints", "type": 141}, {"name": "duration", "type": 4}, {"name": "spec_version", "type": 2}]},
     {"pallet": "Scheduling", "pallet_index": 19, "name": "abandon_unstarted_lease", "index": 1, "args": [{"name": "lease_id", "type": 6}]},
     {"pallet": "Scheduling", "pallet_index": 19, "name": "cancel_unstarted_lease", "index": 6, "args": [{"name": "lease_id", "type": 6}]},
     {"pallet": "Scheduling", "pallet_index": 19, "name": "confirm_deployed", "index": 2, "args": [{"name": "lease_id", "type": 6}]},
@@ -23,16 +23,16 @@
     "6": {"kind": "primitive", "name": "u64"},
     "9": {"kind": "primitive", "name": "bool"},
     "14": {"kind": "sequence", "of": 2},
-    "57": {"kind": "primitive", "name": "u16"},
-    "65": {"kind": "composite", "path": "bounded_collections::bounded_vec::BoundedVec", "fields": [{"name": "", "type": 67}]},
-    "66": {"kind": "array", "len": 128, "of": 2},
-    "67": {"kind": "sequence", "of": 66},
-    "126": {"kind": "composite", "path": "bounded_collections::bounded_vec::BoundedVec", "fields": [{"name": "", "type": 14}]},
-    "138": {"kind": "composite", "path": "pallet_scheduling::pallet::BoundedRequirements", "fields": [{"name": "cpu_millicores", "type": 4}, {"name": "ram_mb", "type": 6}, {"name": "storage_gb", "type": 6}]},
-    "139": {"kind": "composite", "path": "pallet_scheduling::pallet::BoundedConstraints", "fields": [{"name": "required_zone", "type": 126}, {"name": "min_reputation_bps", "type": 57}, {"name": "requires_vm", "type": 9}]},
-    "140": {"kind": "composite", "path": "bounded_collections::bounded_vec::BoundedVec", "fields": [{"name": "", "type": 141}]},
-    "141": {"kind": "sequence", "of": 1},
+    "58": {"kind": "primitive", "name": "u16"},
+    "66": {"kind": "composite", "path": "bounded_collections::bounded_vec::BoundedVec", "fields": [{"name": "", "type": 68}]},
+    "67": {"kind": "array", "len": 128, "of": 2},
+    "68": {"kind": "sequence", "of": 67},
+    "128": {"kind": "composite", "path": "bounded_collections::bounded_vec::BoundedVec", "fields": [{"name": "", "type": 14}]},
+    "140": {"kind": "composite", "path": "pallet_scheduling::pallet::BoundedRequirements", "fields": [{"name": "cpu_millicores", "type": 4}, {"name": "ram_mb", "type": 6}, {"name": "storage_gb", "type": 6}]},
+    "141": {"kind": "composite", "path": "pallet_scheduling::pallet::BoundedConstraints", "fields": [{"name": "required_zone", "type": 128}, {"name": "min_reputation_bps", "type": 58}, {"name": "requires_vm", "type": 9}]},
     "142": {"kind": "composite", "path": "bounded_collections::bounded_vec::BoundedVec", "fields": [{"name": "", "type": 143}]},
-    "143": {"kind": "sequence", "of": 65}
+    "143": {"kind": "sequence", "of": 1},
+    "144": {"kind": "composite", "path": "bounded_collections::bounded_vec::BoundedVec", "fields": [{"name": "", "type": 145}]},
+    "145": {"kind": "sequence", "of": 66}
   }
 }

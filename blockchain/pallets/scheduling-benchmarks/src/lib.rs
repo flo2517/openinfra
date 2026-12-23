@@ -81,6 +81,7 @@ pub trait Config:
     + pallet_resource_market::Config
     + pallet_scheduling::Config
     + pallet_timestamp::Config
+    + pallet_gateway::Config
 {
     /// ADR-046 §3 (issue #230): endows `who` with `amount` of the
     /// runtime's balance. The deposit holds are Exact -- a benchmark
@@ -389,6 +390,7 @@ pub fn fill_mirror<T: Config>(member: Option<&T::AccountId>) {
 pub mod availability;
 pub mod benchmarks;
 pub mod escrow;
+pub mod gateway;
 pub mod keys;
 pub mod market;
 pub mod mesh;

@@ -8639,6 +8639,7 @@ dependencies = [
  "log",
  "pallet-availability",
  "pallet-escrow",
+ "pallet-gateway",
  "pallet-governance",
  "pallet-keys",
  "pallet-mesh",
@@ -9664,6 +9665,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "pallet-gateway"
+version = "0.1.0"
+dependencies = [
+ "frame-support",
+ "frame-system",
+ "pallet-balances",
+ "parity-scale-codec",
+ "scale-info",
+ "sp-core",
+ "sp-io",
+ "sp-runtime",
+]
+
+[[package]]
 name = "pallet-glutton"
 version = "35.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10635,6 +10650,7 @@ dependencies = [
  "frame-system",
  "pallet-availability",
  "pallet-escrow",
+ "pallet-gateway",
  "pallet-governance",
  "pallet-keys",
  "pallet-mesh",

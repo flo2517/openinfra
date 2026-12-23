@@ -22,6 +22,7 @@ pub const SUPPORTED_RUNTIMES: &[(u32, u32)] = &[
     (35, 22),
     (36, 23),
     (37, 24),
+    (38, 25),
 ];
 
 pub const LEASE_RECORD_LEN: usize = 32 + 32 + 32 + 4 + 4 + 1;
@@ -304,10 +305,12 @@ pub const NEVER_CARRIES_CALL_32_21: &[u8] =
     &[0, 1, 3, 4, 5, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
 
 /// True when no call of `pallet` can contain another call: the spec 32 list,
-/// plus the mesh (22), which joins at spec 37 with three calls that take plain
-/// values. Mirrors the Go function.
+/// plus the pallets added since whose calls take plain values, each from the
+/// spec it joins at: the mesh (22) and the gateways (26). Mirrors the Go function.
 fn never_carries_call(spec: u32, pallet: u8) -> bool {
-    NEVER_CARRIES_CALL_32_21.contains(&pallet) || (pallet == 22 && spec >= 37)
+    NEVER_CARRIES_CALL_32_21.contains(&pallet)
+        || (pallet == 22 && spec >= 37)
+        || (pallet == 26 && spec >= 38)
 }
 
 /// True for a bare (unsigned) extrinsic: the length prefix matches the body and
@@ -341,7 +344,8 @@ pub fn read_block_for(
     if !((tx == 21 && (spec == 32 || spec == 33))
         || (tx == 22 && (spec == 34 || spec == 35))
         || (tx == 23 && spec == 36)
-        || (tx == 24 && spec == 37))
+        || (tx == 24 && spec == 37)
+        || (tx == 25 && spec == 38))
     {
         return Err(EnvelopeError::Unknown("no block reader for this row"));
     }
@@ -499,7 +503,8 @@ mod tests {
         assert!(check_runtime(35, 22).is_ok());
         assert!(check_runtime(36, 23).is_ok());
         assert!(check_runtime(37, 24).is_ok());
-        assert!(check_runtime(38, 24).is_err());
+        assert!(check_runtime(38, 25).is_ok());
+        assert!(check_runtime(39, 25).is_err());
     }
 
     #[test]
@@ -788,6 +793,6 @@ mod shared_cases {
             assert_eq!(got, f[3], "{} {}", f[0], f[1]);
             n += 1;
         }
-        assert_eq!(n, 66);
+        assert_eq!(n, 67);
     }
 }
