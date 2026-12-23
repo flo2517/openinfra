@@ -152,27 +152,38 @@ const (
 )
 
 // neverCarriesCall32_21 lists the pallet indexes of the spec 32 / tx 21 row
-// that have no dispatchable call a signer can send: Timestamp (1, inherent
-// only), Aura (4) and TransactionPayment (20). Every other pallet is checked,
-// so a signed call from it is an unknown wrapper. Only this row has a list;
-// other rows are refused by the block reader.
-var neverCarriesCall32_21 = map[uint8]bool{1: true, 4: true, 20: true}
+// whose calls never contain another call (security review, R2b). Only Sudo (2)
+// and Governance (21) take a call, so they are not listed. Only this row has a
+// list; other rows are refused by the block reader.
+var neverCarriesCall32_21 = map[uint8]bool{0: true, 1: true, 3: true, 4: true, 5: true}
 
-// isBare reports whether a raw extrinsic is unsigned (version byte without the
-// signed bit, such as the timestamp inherent 0x05). It has no signer.
+func init() {
+	for i := uint8(10); i <= 20; i++ {
+		neverCarriesCall32_21[i] = true
+	}
+}
+
+// isBare reports whether a raw extrinsic is a bare (unsigned) one: the length
+// prefix matches the body and the version byte is exactly 0x04 or 0x05. Any
+// other entry is not bare, and is then read as signed or undecodable.
 func isBare(raw []byte) bool {
-	_, used, err := readCompact(raw)
-	if err != nil || used >= len(raw) {
+	length, used, err := readCompact(raw)
+	if err != nil || uint64(len(raw)-used) != length || len(raw) == used {
 		return false
 	}
-	return raw[used]&0x80 == 0
+	v := raw[used]
+	return v == 0x04 || v == 0x05
 }
 
 // ReadBlockFor turns a block's raw extrinsics into the reader's input for one
-// lease and one consumer, on the spec 32 / tx 21 row. Bare (unsigned) extrinsics
-// are skipped. A signed extrinsic is either the direct completion of this lease
-// by the consumer, or an unknown wrapper if it is from a pallet that carries
-// calls; signed calls from pallets that never carry one are skipped.
+// lease and one consumer, on the spec 32 / tx 21 row (security review, R2b):
+//  1. request_completion: parsed, the consumer and this lease = direct; parsed
+//     but another lease or signer = left out; not parsed = unknown wrapper.
+//  2. any other call from a listed pallet = left out.
+//  3. everything else = unknown wrapper.
+//
+// Bare extrinsics (see isBare) are skipped; any other undecodable entry is an
+// unknown wrapper.
 func ReadBlockFor(spec, tx uint32, consumer Account, lease uint64, raw [][]byte) ([]Extrinsic, error) {
 	if err := CheckRuntime(spec, tx); err != nil {
 		return nil, err
@@ -190,11 +201,17 @@ func ReadBlockFor(spec, tx uint32, consumer Account, lease uint64, raw [][]byte)
 			out = append(out, Extrinsic{Wrapper: WrapperUndecodable})
 			continue
 		}
-		if neverCarriesCall32_21[d.Call[0]] {
+		if d.Call[0] == PalletLease && d.Call[1] == CallRequestCompletion {
+			completed, ok, err := LeaseCompletion(d.Call)
+			switch {
+			case err != nil || !ok:
+				out = append(out, Extrinsic{Signer: d.Signer, Wrapper: WrapperUnknownCall})
+			case completed == lease && d.Signer == consumer:
+				out = append(out, Extrinsic{Signer: d.Signer, Wrapper: WrapperNone, Outer: &Call{Name: CompletionCall, Lease: lease}})
+			}
 			continue
 		}
-		if completed, ok, err := LeaseCompletion(d.Call); err == nil && ok && completed == lease && d.Signer == consumer {
-			out = append(out, Extrinsic{Signer: d.Signer, Wrapper: WrapperNone, Outer: &Call{Name: CompletionCall, Lease: lease}})
+		if neverCarriesCall32_21[d.Call[0]] {
 			continue
 		}
 		out = append(out, Extrinsic{Signer: d.Signer, Wrapper: WrapperUnknownCall})
@@ -205,7 +222,10 @@ func ReadBlockFor(spec, tx uint32, consumer Account, lease uint64, raw [][]byte)
 // ReadSchedules returns the signed schedule_workload calls in a block's raw
 // extrinsics. A call whose version cannot be read is still returned, with
 // Version 0, so it counts as a match and the scope is not verified (never skipped).
-func ReadSchedules(raw [][]byte) []ScheduleCall {
+func ReadSchedules(spec, tx uint32, raw [][]byte) ([]ScheduleCall, error) {
+	if err := CheckRuntime(spec, tx); err != nil {
+		return nil, err
+	}
 	var out []ScheduleCall
 	for _, ext := range raw {
 		if isBare(ext) {
@@ -225,5 +245,5 @@ func ReadSchedules(raw [][]byte) []ScheduleCall {
 		}
 		out = append(out, ScheduleCall{Signer: d.Signer, Hash: hash, Version: version})
 	}
-	return out
+	return out, nil
 }

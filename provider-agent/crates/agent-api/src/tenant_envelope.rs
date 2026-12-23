@@ -261,23 +261,32 @@ pub fn schedule_scope(
 pub const WRAPPER_UNDECODABLE: &str = "undecodable";
 pub const WRAPPER_UNKNOWN_CALL: &str = "unknown-call";
 
-/// Pallet indexes of the spec 32 / tx 21 row that have no dispatchable call a
-/// signer can send: Timestamp (1, inherent only), Aura (4) and TransactionPayment
-/// (20). Other pallets are checked. Mirrors the Go list.
-pub const NEVER_CARRIES_CALL_32_21: &[u8] = &[1, 4, 20];
+/// Pallet indexes of the spec 32 / tx 21 row whose calls never contain another
+/// call (security review, R2b). Sudo (2) and Governance (21) take a call, so
+/// they are not listed. Mirrors the Go list.
+pub const NEVER_CARRIES_CALL_32_21: &[u8] =
+    &[0, 1, 3, 4, 5, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
 
-/// True for a raw extrinsic without a signer (version byte without the signed bit).
+/// True for a bare (unsigned) extrinsic: the length prefix matches the body and
+/// the version byte is exactly 0x04 or 0x05. Any other entry is not bare.
 pub fn is_bare(raw: &[u8]) -> bool {
     match read_compact(raw) {
-        Ok((_, used)) if used < raw.len() => raw[used] & 0x80 == 0,
+        Ok((length, used)) if used < raw.len() => {
+            (raw.len() - used) as u64 == length && matches!(raw[used], 0x04 | 0x05)
+        }
         _ => false,
     }
 }
 
 /// Turns a block's raw extrinsics into the reader's input for one lease and one
-/// consumer, on the spec 32 / tx 21 row (the Go `ReadBlockFor`). Bare extrinsics
-/// are skipped. A signed extrinsic is the direct completion of this lease by the
-/// consumer, or an unknown wrapper when its pallet carries calls.
+/// consumer, on the spec 32 / tx 21 row (the Go `ReadBlockFor`, security review R2b).
+/// Rules, in order:
+/// - request_completion: parsed, the consumer and this lease = direct; parsed
+///   but another lease or signer = left out; not parsed = unknown wrapper.
+/// - any other call from a listed pallet = left out.
+/// - everything else = unknown wrapper.
+///
+/// Bare extrinsics are skipped; any other undecodable entry is an unknown wrapper.
 pub fn read_block_for(
     spec: u32,
     tx: u32,
@@ -289,47 +298,55 @@ pub fn read_block_for(
     if (spec, tx) != (32, 21) {
         return Err(EnvelopeError::Unknown("no block reader for this row"));
     }
+    let zero = Account([0u8; 32]);
+    let unknown = |signer: Account| crate::tenant_call::Extrinsic {
+        signer,
+        wrapper: WRAPPER_UNKNOWN_CALL.into(),
+        identity: zero.clone(),
+        inner: None,
+        outer: None,
+    };
     let mut out = Vec::new();
     for ext in raw {
         if is_bare(ext) {
             continue;
         }
-        let zero = Account([0u8; 32]);
-        match decode_signed_extrinsic(ext) {
-            Err(_) => out.push(crate::tenant_call::Extrinsic {
-                signer: zero.clone(),
-                wrapper: WRAPPER_UNDECODABLE.into(),
-                identity: zero,
-                inner: None,
-                outer: None,
-            }),
-            Ok(d) => {
-                if NEVER_CARRIES_CALL_32_21.contains(&d.call[0]) {
-                    continue;
-                }
-                match lease_completion(&d.call) {
-                    Ok(Some(l)) if l == lease && &d.signer == consumer => {
-                        out.push(crate::tenant_call::Extrinsic {
-                            signer: d.signer,
-                            wrapper: String::new(),
-                            identity: zero,
-                            inner: None,
-                            outer: Some(crate::tenant_call::Call {
-                                name: crate::tenant_call::COMPLETION_CALL.into(),
-                                lease: l,
-                            }),
-                        })
-                    }
-                    _ => out.push(crate::tenant_call::Extrinsic {
-                        signer: d.signer,
-                        wrapper: WRAPPER_UNKNOWN_CALL.into(),
-                        identity: zero,
-                        inner: None,
-                        outer: None,
-                    }),
-                }
+        let d = match decode_signed_extrinsic(ext) {
+            Ok(d) => d,
+            Err(_) => {
+                out.push(crate::tenant_call::Extrinsic {
+                    signer: zero.clone(),
+                    wrapper: WRAPPER_UNDECODABLE.into(),
+                    identity: zero.clone(),
+                    inner: None,
+                    outer: None,
+                });
+                continue;
             }
+        };
+        if d.call[0] == PALLET_LEASE && d.call[1] == CALL_REQUEST_COMPLETION {
+            match lease_completion(&d.call) {
+                Ok(Some(l)) if l == lease && &d.signer == consumer => {
+                    out.push(crate::tenant_call::Extrinsic {
+                        signer: d.signer,
+                        wrapper: String::new(),
+                        identity: zero.clone(),
+                        inner: None,
+                        outer: Some(crate::tenant_call::Call {
+                            name: crate::tenant_call::COMPLETION_CALL.into(),
+                            lease: l,
+                        }),
+                    });
+                }
+                Ok(Some(_)) => {}
+                _ => out.push(unknown(d.signer)),
+            }
+            continue;
         }
+        if NEVER_CARRIES_CALL_32_21.contains(&d.call[0]) {
+            continue;
+        }
+        out.push(unknown(d.signer));
     }
     Ok(out)
 }
@@ -337,7 +354,12 @@ pub fn read_block_for(
 /// The signed schedule_workload calls in a block's raw extrinsics. A call whose
 /// version cannot be read is still returned, with version 0, so it counts as a
 /// match and the scope is not verified (never skipped).
-pub fn read_schedules(raw: &[Vec<u8>]) -> Vec<ScheduleCall> {
+pub fn read_schedules(
+    spec: u32,
+    tx: u32,
+    raw: &[Vec<u8>],
+) -> Result<Vec<ScheduleCall>, EnvelopeError> {
+    check_runtime(spec, tx)?;
     let mut out = Vec::new();
     for ext in raw {
         if is_bare(ext) {
@@ -356,7 +378,7 @@ pub fn read_schedules(raw: &[Vec<u8>]) -> Vec<ScheduleCall> {
             version,
         });
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -513,7 +535,7 @@ mod tests {
     fn the_captured_schedule_block_gives_tenant_signed_scope() {
         let v: serde_json::Value = serde_json::from_str(LEASES_VALUE).unwrap();
         let lease = decode_lease(&unhex(v["value"].as_str().unwrap())).unwrap();
-        let calls = read_schedules(&block_extrinsics(SCHEDULE_BLOCK));
+        let calls = read_schedules(32, 21, &block_extrinsics(SCHEDULE_BLOCK)).unwrap();
         assert_eq!(
             schedule_scope(&calls, &lease.resource_hash, &lease.consumer, None),
             Scope::TenantSigned
@@ -682,6 +704,6 @@ mod shared_cases {
             assert_eq!(got, f[3], "{} {}", f[0], f[1]);
             n += 1;
         }
-        assert_eq!(n, 45);
+        assert_eq!(n, 52);
     }
 }
