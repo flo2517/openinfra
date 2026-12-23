@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -86,5 +87,26 @@ func TestObjectLsSaysWhenTheIndexIsNotVerified(t *testing.T) {
 	}
 	if warnings.Len() != 0 {
 		t.Fatalf("with --root: stderr %q", warnings.String())
+	}
+}
+
+func TestRepairTakesOneObjectOrAll(t *testing.T) {
+	base := []string{"repair", "--index", "i", "--root", "r", "--key", "k", "--chain", "c", "--nodes", "n"}
+	for _, extra := range [][]string{
+		{},
+		{"--all", "--name", "a"},
+		{"--name", "a", "--every", "1h"},
+		{"--name", "a", "--bucket", "b"},
+		{"--all", "--every", "1s"},
+		{"--all", "--grace", "1h"},
+		{"--all", "--every", "1h", "--grace", "-1h"},
+		{"--all", "--bucket", "b"},
+		{"--all", "--wallet", "w"},
+	} {
+		err := runObject(append(append([]string{}, base...), extra...), io.Discard, io.Discard)
+		// None of them gets as far as reading the files, which do not exist.
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%q: %v", extra, err)
+		}
 	}
 }

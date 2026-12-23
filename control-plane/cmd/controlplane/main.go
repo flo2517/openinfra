@@ -484,6 +484,7 @@ func run() error {
 	}
 	dashboardServer := dashboard.New(pool, redisClient, chainClient, walletService, userRepository, authLimiter, workloadService).
 		WithUserLimiter(limiter).
+		WithMetering(metering.NewPostgresRepository(pool)).
 		WithAllowedOrigins(allowedOrigins).
 		WithFrontendReleases(releaseRepository).
 		WithFrontendReleaseTrustKey(frontendReleaseTrustedKey).
