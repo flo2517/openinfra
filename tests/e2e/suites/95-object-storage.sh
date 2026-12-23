@@ -16,7 +16,9 @@
 # key the operators did not list is refused; a key that is not listed reads an
 # object under the tenant's read grant (ADR-068 Amendment 1), and is refused
 # with an expired grant, with another key's, for an object outside it and once
-# the lease has ended; `rm` leaves no blob on any node.
+# the lease has ended; that Agent stores an object on the three nodes under a
+# write grant (ADR-068 Amendment 2), is refused outside the grant, and the
+# tenant lists it and removes it by name; `rm` leaves no blob on any node.
 #
 # Needs the Compose stack (`make dev-up`). Not in CI, like the other suites
 # that need it.
@@ -57,16 +59,15 @@ for i in 1 2 3; do
 storage:
   enabled: true
   listen_address: 127.0.0.1:$((50180 + i))
+  write_grants: true
   quota_bytes: 1000000000
   tenants:
     - public_key: "$tenant_key"
       quota_bytes: 500000000
       grant_key_id: "$grant_key_id"
 YAML
-  # Node 2 serves the read grant: it must read the chain.
-  chain_mode=""
-  if ((i == 2)); then chain_mode=verify; fi
-  provider_id="$(E2E_AGENT_CHAIN_MODE="$chain_mode" start_provider_agent "$work/node-$i" "$((50183 + i))" "$work/storage-$i.yaml")" \
+  # A node checks a grant's lease on the chain: it must read it.
+  provider_id="$(E2E_AGENT_CHAIN_MODE=verify start_provider_agent "$work/node-$i" "$((50183 + i))" "$work/storage-$i.yaml")" \
     || fail "storage node $i did not join: $provider_id"
   account="$(cd "$work/node-$i" && "$E2E_BIN_DIR/agent-cli" account)"
   [[ "$account" =~ ^[0-9a-f]{64}$ ]] || fail "no account for node $i"
@@ -128,8 +129,8 @@ log "a lost copy and a damaged one were detected and restored"
 
 # A read grant: the reader is no tenant of the nodes. It is node 3's Agent, on
 # whose identity key a lease of one hour is made.
-e2e_reader() {
-  # e2e_reader <test> <what it is for> -- with its E2E_* variables already set.
+e2e_client() {
+  # e2e_client <test> <what it is for> -- with its E2E_* variables already set.
   E2E_CHAIN="$chain" go test -C "$repo_root/control-plane" -tags e2e -count=1 -run "^$1\$" \
     ./pkg/tenantobjects/ >"$work/grant.log" 2>&1 || fail "$2: $(cat "$work/grant.log")"
 }
@@ -137,7 +138,7 @@ e2e_reader() {
 # ids above it, which belong to on-chain scheduling.
 lease=$((4000000000 + RANDOM))
 E2E_BRIDGE_KEY="$repo_root/deployments/local/certs/bridge-key.pem" E2E_PROVIDER="${accounts[2]}" \
-  E2E_LEASE="$lease" E2E_CONSUMER_OUT="$work/consumer" e2e_reader TestE2ECreateLease "no lease for node 3"
+  E2E_LEASE="$lease" E2E_CONSUMER_OUT="$work/consumer" e2e_client TestE2ECreateLease "no lease for node 3"
 consumer="$(cat "$work/consumer")"
 (umask 077 && cp "$work/node-3/identity.key" "$work/reader.key")
 
@@ -149,7 +150,7 @@ grant() {
 read_under() {
   # read_under <reader> <grant> <grant naming the blob> <ok|refused>
   E2E_NODE="${nodes[1]}" E2E_READER_KEY="$work/$1.key" E2E_GRANT="$work/$2" E2E_BLOB_OF="$work/$3" \
-    E2E_EXPECT="$4" e2e_reader TestE2EGrantedRead "$1 reading with $2 a blob of $3, expected $4"
+    E2E_EXPECT="$4" e2e_client TestE2EGrantedRead "$1 reading with $2 a blob of $3, expected $4"
 }
 wait_until 60 2 "the lease to be finalized" grant big.grant big 10m || fail "grant big"
 grant small.grant small 10m || fail "grant small"
@@ -162,6 +163,34 @@ read_under reader short.grant big.grant refused
 read_under stranger big.grant big.grant refused
 read_under reader big.grant small.grant refused
 log "a granted read works; an expired grant, another key and another object are refused"
+
+# A write grant (ADR-068 Amendment 2): the same Agent stores an object on the
+# three nodes. No command of the tenant signs such a grant yet, so the test does.
+sleep 5 # a node gives one source four new places for non-tenants in 4 seconds
+segment="$(head -c 16 /dev/urandom | od -An -v -tx1 | tr -d ' \n')"
+written="observation/$lease/stdout/$segment/00000000000000000001.sealed"
+head -c 4096 /dev/urandom >"$work/written"
+E2E_NODES="$node_list" E2E_STORAGE_KEY="$work/storage.key" E2E_GRANT_SEED="$work/storage.key.mldsa" \
+  E2E_WRITER_KEY="$work/reader.key" E2E_STRANGER_KEY="$work/stranger.key" E2E_LEASE="$lease" \
+  E2E_NAME="$written" E2E_FILE="$work/written" E2E_BLOB_OUT="$work/written.id" \
+  e2e_client TestE2EGrantedWrite "a granted write"
+blob="$(cat "$work/written.id")"
+copies() {
+  find "$work/node-1" "$work/node-2" "$work/node-3" -path '*/blobs/*' -type f -name "$blob" | wc -l
+}
+[[ "$(copies)" == 3 ]] || fail "the written object is not on the three nodes"
+# named <names|rm-name> [flags...] -- what was written under the grant, asked of
+# each node with the storage key alone.
+named() {
+  "$tenantctl" object "$1" --key "$work/storage.key" --chain "$chain" --nodes "$node_list" "${@:2}"
+}
+output="$(named names --prefix "observation/$lease/")" || fail "names"
+[[ "$(grep -c $'\theld\t"'"$written"'"$' <<<"$output")" == 3 ]] || fail "names: $output"
+named rm-name --name "$written" || fail "rm-name"
+[[ "$(copies)" == 0 ]] || fail "rm-name left the object on a node"
+output="$(named names --prefix "observation/$lease/")" || fail "names after rm-name"
+[[ "$(grep -c $'\tdeleted\t"'"$written"'"$' <<<"$output")" == 3 ]] || fail "names after rm-name: $output"
+log "a granted write is on three nodes, refused outside its grant, and removed by name"
 
 # The lease ends before its term: the node refuses the grant it served.
 E2E_CHAIN="$chain" E2E_BRIDGE_KEY="$repo_root/deployments/local/certs/bridge-key.pem" \
