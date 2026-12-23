@@ -18,6 +18,7 @@ SUPER=openinfra_admin
 NAME="pgdb-$$.pgdb.openinfra.internal"
 cleanup() {
   docker rm -f "pgdb-server-$$" >/dev/null 2>&1 || true
+  docker volume rm -f "pgdb-data-$$" >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
@@ -79,18 +80,25 @@ SQL
 chmod 0444 initdb/10-tenant.sql
 
 # 5. Start the server the way the Agent does: no published port, the tenant network only, server arguments as section 5.
-docker run -d --name "pgdb-server-$$" --network "$NET" --network-alias "$NAME" \
-  --restart no \
-  -e POSTGRES_USER="$SUPER" -e POSTGRES_DB=postgres -e POSTGRES_PASSWORD_FILE=/run/pgdb/postgres_password \
-  -v "$WORK/postgres_password:/run/pgdb/postgres_password:ro" \
-  -v "$WORK/pg_hba.conf:/run/pgdb/pg_hba.conf:ro" \
-  -v "$WORK/server.crt:/run/pgdb/server.crt:ro" \
-  -v "$WORK/server.key:/run/pgdb/server.key:ro" \
-  -v "$WORK/initdb:/docker-entrypoint-initdb.d:ro" \
-  "$IMAGE" postgres \
-    -c hba_file=/run/pgdb/pg_hba.conf -c ssl=on \
-    -c ssl_cert_file=/run/pgdb/server.crt -c ssl_key_file=/run/pgdb/server.key \
-    -c ssl_groups=X25519 -c ssl_min_protocol_version=TLSv1.3 -c log_min_error_statement=panic >/dev/null
+# DR6: the data lives on the database's own volume at /var/lib/postgresql, with PGDATA set explicitly.
+docker volume create "pgdb-data-$$" >/dev/null
+start_server() {
+  docker run -d --name "pgdb-server-$$" --network "$NET" --network-alias "$NAME" \
+    --restart no \
+    -e POSTGRES_USER="$SUPER" -e POSTGRES_DB=postgres -e POSTGRES_PASSWORD_FILE=/run/pgdb/postgres_password \
+    -e PGDATA=/var/lib/postgresql/18/docker \
+    -v "pgdb-data-$$:/var/lib/postgresql" \
+    -v "$WORK/postgres_password:/run/pgdb/postgres_password:ro" \
+    -v "$WORK/pg_hba.conf:/run/pgdb/pg_hba.conf:ro" \
+    -v "$WORK/server.crt:/run/pgdb/server.crt:ro" \
+    -v "$WORK/server.key:/run/pgdb/server.key:ro" \
+    "$@" \
+    "$IMAGE" postgres \
+      -c hba_file=/run/pgdb/pg_hba.conf -c ssl=on \
+      -c ssl_cert_file=/run/pgdb/server.crt -c ssl_key_file=/run/pgdb/server.key \
+      -c ssl_groups=X25519 -c ssl_min_protocol_version=TLSv1.3 -c log_min_error_statement=panic >/dev/null
+}
+start_server -v "$WORK/initdb:/docker-entrypoint-initdb.d:ro"
 
 for _ in $(seq 1 120); do
   docker exec "pgdb-server-$$" psql -qtAX -h 127.0.0.1 -U "$SUPER" -d postgres -c 'select 1' >/dev/null 2>&1 && break
@@ -98,6 +106,21 @@ for _ in $(seq 1 120); do
 done
 sleep 3
 ok "server started on the tenant network only"
+
+# DR6: a row written by the tenant, then the container is removed and created again on the same volume. The
+# restart path does not run init and must find the same data.
+"${CLIENT[@]}" "psql '$TENANT_URL' -qtAX -c 'create table persist_check(x int); insert into persist_check values (42)'" >/dev/null 2>&1 \
+  || fail "the tenant could not write its test row"
+docker rm -f "pgdb-server-$$" >/dev/null
+start_server
+for _ in $(seq 1 120); do
+  docker exec "pgdb-server-$$" psql -qtAX -h 127.0.0.1 -U "$SUPER" -d postgres -c 'select 1' >/dev/null 2>&1 && break
+  sleep 1
+done
+sleep 3
+GOT="$("${CLIENT[@]}" "psql '$TENANT_URL' -qtAX -c 'select x from persist_check'" 2>/dev/null || true)"
+[ "$GOT" = "42" ] || fail "the data did not survive a recreate of the container (got: '$GOT')"
+ok "the data survives a recreate of the container on the same volume"
 
 # 6. Clients on the same network, with the tenant's root certificate for verify-full.
 CLIENT=(docker run --rm --network "$NET" -v "$WORK/root.pem:/root.pem:ro" -e "PGPASSWORD=$TENANT_PASSWORD" --entrypoint sh "$IMAGE" -c)

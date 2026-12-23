@@ -86,6 +86,24 @@ pub fn validate_scram_verifier(verifier: &str) -> Result<(), PgError> {
 /// DP16 revision 3.1: the certificate's public key (SPKI, DER) hashes to `server_key` in the signed
 /// block. The pin is what the tenant's client checks; the Agent refuses to start otherwise. The
 /// private key's match with the certificate is checked separately (not yet: needs a signing crate).
+/// DR5: the text is one PEM block and nothing else: whitespace may surround it, but any other text, before or
+/// after the block, is refused.
+fn is_only_one_pem_block(text: &str) -> bool {
+    let t = text.trim();
+    if !t.starts_with("-----BEGIN ") {
+        return false;
+    }
+    let Some(end_at) = t.find("-----END ") else {
+        return false;
+    };
+    let after_marker = &t[end_at + "-----END ".len()..];
+    let Some(close) = after_marker.find("-----") else {
+        return false;
+    };
+    let block_end = end_at + "-----END ".len() + close + "-----".len();
+    t[block_end..].trim().is_empty()
+}
+
 /// DR5: the server's certificate, key and signed pin are checked together, as one decision. The pin must
 /// hash the certificate's public key, and the key must be the certificate's own (DP16 sections 2 and 5).
 pub fn check_server_identity(
@@ -130,9 +148,10 @@ pub fn check_server_key_pair(cert_pem: &[u8], key_pem: &[u8]) -> Result<(), PgEr
     for pem in [cert_pem, key_pem] {
         let text = std::str::from_utf8(pem)
             .map_err(|_| PgError::Refused("a server secret is not PEM text".into()))?;
-        if text.matches("-----BEGIN ").count() != 1 {
+        if text.matches("-----BEGIN ").count() != 1 || !is_only_one_pem_block(text) {
             return Err(PgError::Refused(
-                "each server secret must hold exactly one PEM block".into(),
+                "each server secret must hold exactly one PEM block and nothing else (DL10, DR5)"
+                    .into(),
             ));
         }
     }
@@ -786,5 +805,27 @@ mod restart_tests {
     fn an_interrupted_start_is_wiped_only_if_the_tenant_never_had_the_port() {
         assert_eq!(interrupted_action(false), InterruptedAction::WipeAndRestart);
         assert_eq!(interrupted_action(true), InterruptedAction::KeepAndRefuse);
+    }
+}
+
+#[cfg(test)]
+mod pem_text_tests {
+    use super::*;
+
+    const BLOCK: &str = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n";
+
+    #[test]
+    fn one_pem_block_with_surrounding_whitespace_is_accepted() {
+        assert!(is_only_one_pem_block(BLOCK));
+        assert!(is_only_one_pem_block(&format!("\n{BLOCK}\n\n")));
+    }
+
+    #[test]
+    fn trailing_or_leading_text_after_the_block_is_refused() {
+        assert!(!is_only_one_pem_block(&format!("{BLOCK}trailing")));
+        assert!(!is_only_one_pem_block(&format!("junk\n{BLOCK}")));
+        assert!(!is_only_one_pem_block(&format!(
+            "{BLOCK}-----BEGIN PRIVATE KEY-----"
+        )));
     }
 }
