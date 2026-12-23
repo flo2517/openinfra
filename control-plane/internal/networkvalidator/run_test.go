@@ -644,7 +644,19 @@ func TestRunSubmitsNothingForAnUnscorableNetworkDimension(t *testing.T) {
 	for time.Now().Before(deadline) && countEvidenceCalls(chain) < len(Dimensions)-1 {
 		time.Sleep(10 * time.Millisecond)
 	}
-	time.Sleep(200 * time.Millisecond)
+	// The Network probe is retried on a later tick (UnscoredRetryInterval is 10 ms
+	// here). Wait for that retry itself, with a deadline, rather than for a fixed
+	// window: a loaded runner can close a fixed window before the next tick runs.
+	retryDeadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(retryDeadline) {
+		fake.mu.Lock()
+		probes := fake.measureBandwidthCalls
+		fake.mu.Unlock()
+		if probes > DefaultBandwidthProbesPerRound {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	cancel()
 	<-done
 
