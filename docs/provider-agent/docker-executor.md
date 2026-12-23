@@ -27,6 +27,23 @@ Sled stores a versioned workload record containing the request fingerprint, phas
 
 At startup, the Agent inspects every persisted container. Running containers return to `Running`; unavailable containers become `Lost`; incomplete records without a container become `Failed`. A retry can resume a known created container without creating a duplicate. Label-based orphan adoption after a crash between Docker creation and persistence is not implemented yet.
 
+### When the chain starts over
+
+Lease numbers start again on a new chain, for example when a testnet is reset. Each record names the
+genesis hash of its chain, and a lease only sees records of its own chain. When the Agent starts on
+another chain it logs `this Agent's state holds records from another chain`, stops any container or VM
+still running for them, and deletes no record.
+
+Records written by an older Agent name no chain. The Agent compares each with the finalized lease of the
+same number: it takes the record over when the lease carries the same commitment, and sets it aside when
+the provider, tenant or commitment differs, or when no such lease exists and the workload is over. A
+record that nothing decides keeps its lease number, its container keeps running until the lease's end,
+and the log names it with `nothing on this one proves which it is from`. Functions stored by an older
+Agent cannot be compared and are set aside.
+
+No lease is handled before the chain has given its genesis. With `chain_mode: off` there is no chain to
+compare with and nothing changes.
+
 ## Supported Docker Engine versions
 
 The Agent is tested with Docker Engine 27, 28 and 29. It logs the version it finds at start, and

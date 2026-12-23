@@ -2295,6 +2295,10 @@ impl DockerExecutor {
                 return;
             }
         };
+        // The lease of that number here is somebody else's.
+        if self.state.is_from_another_chain(&record) {
+            return;
+        }
         let Ok(lease) = record.lease_id.parse::<u64>() else {
             return;
         };
@@ -2950,6 +2954,7 @@ impl DockerExecutor {
                 security_group_rules: security_group_rules.clone(),
                 security_groups_applied: false,
                 verified_deploy: None,
+                chain: None,
                 gpu_devices: Vec::new(),
             },
             ContainerSpec {
@@ -3151,20 +3156,31 @@ impl DockerExecutor {
             {
                 continue;
             }
-            let Some(lease_end) = record.lease_end else {
-                continue;
-            };
-            if now_unix < lease_end.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) {
+            let foreign = self.state.is_from_another_chain(&record);
+            // Nobody pays for a lease of another chain: its end is not waited for.
+            let lease_end = record.lease_end.unwrap_or(0);
+            if !foreign
+                && (record.lease_end.is_none()
+                    || now_unix < lease_end.saturating_add(CLOCK_SKEW_TOLERANCE_SECS))
+            {
                 continue;
             }
             match Executor::stop(self, &record.workload_id).await {
                 Ok(()) => {
-                    info!(
-                        workload_id = %record.workload_id,
-                        lease_end,
-                        now_unix,
-                        "lease expired while disconnected or connected; stopped the workload locally"
-                    );
+                    if foreign {
+                        warn!(
+                            workload_id = %record.workload_id,
+                            lease_id = %record.lease_id,
+                            "stopped a workload whose lease is on another chain"
+                        );
+                    } else {
+                        info!(
+                            workload_id = %record.workload_id,
+                            lease_end,
+                            now_unix,
+                            "lease expired while disconnected or connected; stopped the workload locally"
+                        );
+                    }
                     stopped.push(record.workload_id.clone());
                 }
                 Err(error) => {
@@ -7223,6 +7239,7 @@ mod tests {
             security_group_rules: None,
             security_groups_applied: false,
             verified_deploy: None,
+            chain: None,
         };
         // reserve_workload (not store_workload -- that requires an
         // existing row) is deploy()'s own first step: reserve the
@@ -8591,6 +8608,64 @@ mod tests {
             1,
             "the container must actually have been stopped"
         );
+    }
+
+    /// A new chain gives the same lease number to somebody else: the old
+    /// container is stopped long before its lease's end, its record is kept,
+    /// and the new lease deploys.
+    #[tokio::test]
+    async fn a_workload_of_another_chain_is_stopped_and_its_lease_number_is_free() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let lease = Uuid::new_v4();
+        let old = request(Uuid::new_v4(), lease);
+        {
+            let executor = executor(engine.clone(), directory.path(), 1);
+            executor.state.bind_chain([0xaa; 32]).expect("bind");
+            executor.deploy(old.clone()).await.expect("deploy");
+            assert!(executor
+                .enforce_lease_expiry(std::time::UNIX_EPOCH)
+                .await
+                .expect("pass")
+                .is_empty());
+        }
+        let executor = executor(engine.clone(), directory.path(), 1);
+        executor.state.expect_chain();
+        assert!(
+            executor
+                .enforce_lease_expiry(std::time::UNIX_EPOCH)
+                .await
+                .expect("pass")
+                .is_empty(),
+            "nothing is stopped while the chain is not known"
+        );
+        executor.state.bind_chain([0xbb; 32]).expect("bind");
+        let stopped = executor
+            .enforce_lease_expiry(std::time::UNIX_EPOCH)
+            .await
+            .expect("pass");
+        assert_eq!(stopped, vec![old.workload_id.clone()]);
+        assert_eq!(engine.stopped.lock().expect("stopped lock").len(), 1);
+        assert_eq!(
+            executor
+                .state
+                .workload(&old.workload_id)
+                .expect("the record is kept")
+                .phase,
+            WorkloadPhase::Stopped
+        );
+
+        let new = request(Uuid::new_v4(), lease);
+        executor
+            .deploy(new.clone())
+            .await
+            .expect("the same lease number on the new chain");
+        let bound = executor
+            .state
+            .workloads_for_lease(&new.lease_id)
+            .expect("scan");
+        assert_eq!(bound.len(), 1);
+        assert_eq!(bound[0].workload_id, new.workload_id);
     }
 
     #[tokio::test]
@@ -10468,6 +10543,7 @@ mod routing_tests {
             security_group_rules: None,
             security_groups_applied: false,
             verified_deploy: None,
+            chain: None,
         }
     }
 

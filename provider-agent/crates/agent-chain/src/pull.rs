@@ -364,7 +364,7 @@ impl PullWatcher {
         };
         let records = self
             .local_state
-            .workloads()
+            .chain_workloads()
             .map_err(|error| error.to_string())?;
         let mut stopped = 0;
         for record in records {
@@ -1188,6 +1188,7 @@ mod tests {
                     security_group_rules: None,
                     security_groups_applied: false,
                     verified_deploy: None,
+                    chain: None,
                 },
                 8,
             )
@@ -1562,6 +1563,7 @@ mod tests {
                         security_group_rules: None,
                         security_groups_applied: false,
                         verified_deploy: None,
+                        chain: None,
                         gpu_devices: Vec::new(),
                     },
                     8,
@@ -1648,6 +1650,7 @@ mod tests {
                         security_group_rules: None,
                         security_groups_applied: false,
                         verified_deploy: None,
+                        chain: None,
                         gpu_devices: Vec::new(),
                     },
                     8,

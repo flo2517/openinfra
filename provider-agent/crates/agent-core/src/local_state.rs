@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use thiserror::Error;
 
 const HEARTBEAT_SEQUENCE_KEY: &[u8] = b"heartbeat_sequence";
@@ -56,6 +56,9 @@ const RETIRED_TREE: &str = "retired-workloads-v1";
 // sent, so a restart neither re-sends one that may still land nor resets the
 // fee budget. Keys are scoped to the chain's genesis.
 const PAYOUT_TREE: &str = "payout-release-v1";
+/// Leases whose records from before the genesis was recorded were proven to
+/// belong to a chain. Keys are the chain's genesis, then the lease id.
+const ADOPTED_TREE: &str = "adopted-leases-v1";
 
 #[derive(Debug, Error)]
 pub enum LocalStateError {
@@ -91,6 +94,10 @@ pub enum LocalStateError {
     WorkloadCapacity(usize),
     #[error("workload state lock is poisoned")]
     LockPoisoned,
+    #[error("the chain is not known yet: a lease number means nothing without it")]
+    ChainUnknown,
+    #[error("the Agent's records are already bound to another chain")]
+    ChainChanged,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -310,6 +317,42 @@ pub struct WorkloadRecord {
     /// stop clears it.
     #[serde(default)]
     pub verified_deploy: Option<VerifiedDeploy>,
+    /// The chain `lease_id` counts on. `None` for a record written before this
+    /// field, or by an Agent with no chain: it counts as this chain's until
+    /// the finalized lease of that number says otherwise.
+    #[serde(default)]
+    pub chain: Option<RecordChain>,
+}
+
+/// Lease numbers start again on every new chain, so a record names its chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecordChain {
+    /// The chain's genesis hash.
+    Genesis([u8; 32]),
+    /// Not the chain the Agent was on when it checked; which one is not known.
+    Other,
+}
+
+/// The chain the lease numbers of this process are read on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChainScope {
+    /// `chain_mode = off`: no chain to tell records apart by.
+    Off,
+    /// A chain is configured and its genesis is not known yet.
+    Awaiting,
+    Bound([u8; 32]),
+}
+
+/// What [`LocalState::bind_chain`] found that this chain cannot vouch for.
+/// Nothing of it is deleted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ForeignRecords {
+    /// Workloads of another chain, by (workload id, lease id).
+    pub workloads: Vec<(String, String)>,
+    /// Workloads whose record names no chain, by (workload id, lease id).
+    pub unproven_workloads: Vec<(String, String)>,
+    /// Functions, function refusals and rotation bindings set aside.
+    pub other_entries: usize,
 }
 
 /// What a restart of a kept container is checked against: the lease's spec
@@ -561,6 +604,8 @@ pub struct LocalState {
     closing: sled::Tree,
     retired: sled::Tree,
     payouts: sled::Tree,
+    adopted: sled::Tree,
+    chain: RwLock<ChainScope>,
     workload_lock: Mutex<()>,
 }
 
@@ -580,6 +625,7 @@ impl LocalState {
         let closing = database.open_tree(CLOSING_TREE)?;
         let retired = database.open_tree(RETIRED_TREE)?;
         let payouts = database.open_tree(PAYOUT_TREE)?;
+        let adopted = database.open_tree(ADOPTED_TREE)?;
         Ok(Self {
             database,
             workloads,
@@ -595,8 +641,159 @@ impl LocalState {
             closing,
             retired,
             payouts,
+            adopted,
+            chain: RwLock::new(ChainScope::Off),
             workload_lock: Mutex::new(()),
         })
+    }
+
+    /// Tells the store that a chain is configured. Until [`Self::bind_chain`],
+    /// every read by lease number is refused: the records may be another chain's.
+    pub fn expect_chain(&self) {
+        let mut scope = self.chain.write().unwrap_or_else(|e| e.into_inner());
+        if *scope == ChainScope::Off {
+            *scope = ChainScope::Awaiting;
+        }
+    }
+
+    fn scope(&self) -> ChainScope {
+        *self.chain.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether a configured chain is still not known.
+    pub fn awaits_chain(&self) -> bool {
+        self.scope() == ChainScope::Awaiting
+    }
+
+    /// Binds this process to the chain with this genesis, and reports the
+    /// records that are not provably its own. A process serves one chain.
+    pub fn bind_chain(&self, genesis: [u8; 32]) -> Result<ForeignRecords, LocalStateError> {
+        {
+            let mut scope = self.chain.write().unwrap_or_else(|e| e.into_inner());
+            match *scope {
+                ChainScope::Bound(bound) if bound != genesis => {
+                    return Err(LocalStateError::ChainChanged)
+                }
+                _ => *scope = ChainScope::Bound(genesis),
+            }
+        }
+        let mut found = ForeignRecords::default();
+        for record in self.workloads()? {
+            let entry = (record.workload_id.clone(), record.lease_id.clone());
+            if self.is_from_another_chain(&record) {
+                found.workloads.push(entry);
+            } else if record.chain.is_none() {
+                found.unproven_workloads.push(entry);
+            }
+        }
+        for tree in [&self.functions, &self.refused_functions, &self.rotations] {
+            for key in tree.iter().keys() {
+                let key = key?;
+                // The old copy of an adopted entry is not another chain's.
+                let adopted = self.adopted.contains_key([&genesis[..], &key].concat())?;
+                if !key.starts_with(&genesis) && !adopted {
+                    found.other_entries += 1;
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Whether the record's lease is another chain's than the one this process
+    /// serves: nobody pays for it here.
+    pub fn is_from_another_chain(&self, record: &WorkloadRecord) -> bool {
+        match (self.scope(), record.chain) {
+            (ChainScope::Bound(genesis), Some(RecordChain::Genesis(own))) => own != genesis,
+            (ChainScope::Bound(_), Some(RecordChain::Other)) => true,
+            _ => false,
+        }
+    }
+
+    /// The workloads whose lease number may be read on this chain. A record
+    /// that names no chain is among them, as it always was.
+    pub fn chain_workloads(&self) -> Result<Vec<WorkloadRecord>, LocalStateError> {
+        if self.awaits_chain() {
+            return Err(LocalStateError::ChainUnknown);
+        }
+        let mut records = self.workloads()?;
+        records.retain(|record| !self.is_from_another_chain(record));
+        Ok(records)
+    }
+
+    /// Names the chain of a record that has none. `Genesis` takes the rotation
+    /// binding of its lease along, since that was written by the same deploy.
+    pub fn settle_workload_chain(
+        &self,
+        workload_id: &str,
+        chain: RecordChain,
+    ) -> Result<(), LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let mut record = self.workload(workload_id)?;
+        if record.chain.is_some() {
+            return Ok(());
+        }
+        record.chain = Some(chain);
+        if let RecordChain::Genesis(genesis) = chain {
+            let old = record.lease_id.as_bytes();
+            let new = [genesis.as_slice(), old].concat();
+            if let Some(binding) = self.rotations.get(old)? {
+                if !self.rotations.contains_key(&new)? {
+                    self.rotations.insert(new.as_slice(), binding)?;
+                }
+            }
+            self.adopted.insert(new, &[])?;
+        }
+        // Last: until it is written the whole step is done again.
+        self.workloads
+            .insert(workload_id.as_bytes(), serde_json::to_vec(&record)?)?;
+        self.database.flush()?;
+        Ok(())
+    }
+
+    /// Whether this lease's older records were proven to be this chain's.
+    pub fn lease_was_adopted(&self, lease_id: u64) -> Result<bool, LocalStateError> {
+        let key = self.lease_key(lease_id.to_string().as_bytes())?;
+        Ok(self.adopted.contains_key(key)?)
+    }
+
+    /// The key of a record kept by lease number, on the chain this process serves.
+    fn lease_key(&self, lease: &[u8]) -> Result<Vec<u8>, LocalStateError> {
+        match self.scope() {
+            ChainScope::Off => Ok(lease.to_vec()),
+            ChainScope::Awaiting => Err(LocalStateError::ChainUnknown),
+            ChainScope::Bound(genesis) => Ok([genesis.as_slice(), lease].concat()),
+        }
+    }
+
+    /// This chain's entries of a tree keyed by [`Self::lease_key`], under their
+    /// lease part. The part is at most 20 bytes, so a key with a genesis is
+    /// never mistaken for one without.
+    fn lease_entries(
+        &self,
+        tree: &sled::Tree,
+    ) -> Result<Vec<(Vec<u8>, sled::IVec)>, LocalStateError> {
+        let prefix = self.lease_key(&[])?;
+        let mut entries = Vec::new();
+        for entry in tree.scan_prefix(&prefix) {
+            let (key, value) = entry?;
+            if prefix.is_empty() && key.len() > 32 {
+                continue;
+            }
+            entries.push((key[prefix.len()..].to_vec(), value));
+        }
+        Ok(entries)
+    }
+
+    /// The record as it is stored: with the chain of this process when it has none.
+    fn on_this_chain(&self, candidate: &WorkloadRecord) -> WorkloadRecord {
+        let mut record = candidate.clone();
+        if let (None, ChainScope::Bound(genesis)) = (record.chain, self.scope()) {
+            record.chain = Some(RecordChain::Genesis(genesis));
+        }
+        record
     }
 
     /// ADR-039 Amendment 1 (issue #339): the head of this Agent's own event
@@ -1225,7 +1422,7 @@ impl LocalState {
                 if existing.container_id.is_none() && existing.vm_handle.is_none() {
                     self.workloads.insert(
                         candidate.workload_id.as_bytes(),
-                        serde_json::to_vec(candidate)?,
+                        serde_json::to_vec(&self.on_this_chain(candidate))?,
                     )?;
                     self.workloads.flush()?;
                 }
@@ -1235,7 +1432,7 @@ impl LocalState {
         self.check_capacity(candidate.runtime, max_active)?;
         self.workloads.insert(
             candidate.workload_id.as_bytes(),
-            serde_json::to_vec(candidate)?,
+            serde_json::to_vec(&self.on_this_chain(candidate))?,
         )?;
         self.workloads.flush()?;
         Ok(Reservation::New)
@@ -1276,7 +1473,8 @@ impl LocalState {
             .lock()
             .map_err(|_| LocalStateError::LockPoisoned)?;
         let encoded = serde_json::to_vec(binding)?;
-        if let Some(existing) = self.rotations.get(lease_id.as_bytes())? {
+        let key = self.lease_key(lease_id.as_bytes())?;
+        if let Some(existing) = self.rotations.get(&key)? {
             if existing.as_ref() == encoded.as_slice() {
                 return Ok(());
             }
@@ -1284,7 +1482,7 @@ impl LocalState {
                 lease_id.to_string(),
             ));
         }
-        self.rotations.insert(lease_id.as_bytes(), encoded)?;
+        self.rotations.insert(key, encoded)?;
         self.rotations.flush()?;
         Ok(())
     }
@@ -1293,8 +1491,7 @@ impl LocalState {
     /// lease id is an error: the tree is written only by `store_rotation_binding`.
     pub fn rotation_bindings(&self) -> Result<Vec<(u64, RotationBinding)>, LocalStateError> {
         let mut bindings = Vec::new();
-        for entry in self.rotations.iter() {
-            let (key, value) = entry?;
+        for (key, value) in self.lease_entries(&self.rotations)? {
             let lease_id = std::str::from_utf8(&key)
                 .ok()
                 .and_then(|text| text.parse::<u64>().ok())
@@ -1307,7 +1504,8 @@ impl LocalState {
     /// Drop a lease's rotation binding once the lease has ended (SU6). Removing
     /// an absent binding is a no-op.
     pub fn remove_rotation_binding(&self, lease_id: &str) -> Result<(), LocalStateError> {
-        self.rotations.remove(lease_id.as_bytes())?;
+        self.rotations
+            .remove(self.lease_key(lease_id.as_bytes())?)?;
         Ok(())
     }
 
@@ -1317,7 +1515,7 @@ impl LocalState {
         &self,
         lease_id: &str,
     ) -> Result<Option<RotationBinding>, LocalStateError> {
-        match self.rotations.get(lease_id.as_bytes())? {
+        match self.rotations.get(self.lease_key(lease_id.as_bytes())?)? {
             Some(encoded) => Ok(Some(serde_json::from_slice(&encoded)?)),
             None => Ok(None),
         }
@@ -1336,13 +1534,16 @@ impl LocalState {
             .workload_lock
             .lock()
             .map_err(|_| LocalStateError::LockPoisoned)?;
-        if !self.workloads.contains_key(record.workload_id.as_bytes())? {
+        let Some(stored) = self.workloads.get(record.workload_id.as_bytes())? else {
             return Err(LocalStateError::WorkloadNotFound(
                 record.workload_id.clone(),
             ));
-        }
+        };
+        // The caller's copy may be older than the moment the chain was named.
+        let mut record = record.clone();
+        record.chain = serde_json::from_slice::<WorkloadRecord>(&stored)?.chain;
         self.workloads
-            .insert(record.workload_id.as_bytes(), serde_json::to_vec(record)?)?;
+            .insert(record.workload_id.as_bytes(), serde_json::to_vec(&record)?)?;
         self.workloads.flush()?;
         Ok(())
     }
@@ -1397,7 +1598,7 @@ impl LocalState {
         lease_id: &str,
     ) -> Result<Vec<WorkloadRecord>, LocalStateError> {
         Ok(self
-            .workloads()?
+            .chain_workloads()?
             .into_iter()
             .filter(|record| record.lease_id == lease_id)
             .collect())
@@ -1501,8 +1702,10 @@ pub struct StoredFunction {
 
 impl LocalState {
     pub fn store_function(&self, record: &StoredFunction) -> Result<(), LocalStateError> {
-        self.functions
-            .insert(record.lease_id.to_be_bytes(), serde_json::to_vec(record)?)?;
+        self.functions.insert(
+            self.lease_key(&record.lease_id.to_be_bytes())?,
+            serde_json::to_vec(record)?,
+        )?;
         self.functions.flush()?;
         Ok(())
     }
@@ -1511,7 +1714,7 @@ impl LocalState {
     /// again, and a restart does not retry it, until the lease ends.
     pub fn refuse_function(&self, lease_id: u64, reason: &str) -> Result<(), LocalStateError> {
         self.refused_functions
-            .insert(lease_id.to_be_bytes(), reason.as_bytes())?;
+            .insert(self.lease_key(&lease_id.to_be_bytes())?, reason.as_bytes())?;
         self.refused_functions.flush()?;
         Ok(())
     }
@@ -1519,16 +1722,15 @@ impl LocalState {
     pub fn function_refusal(&self, lease_id: u64) -> Result<Option<String>, LocalStateError> {
         Ok(self
             .refused_functions
-            .get(lease_id.to_be_bytes())?
+            .get(self.lease_key(&lease_id.to_be_bytes())?)?
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
     }
 
     /// The leases whose function refusal is kept on disk (FN15 walks them).
     pub fn refused_function_leases(&self) -> Result<Vec<u64>, LocalStateError> {
         let mut out = Vec::new();
-        for item in self.refused_functions.iter() {
-            let (key, _) = item?;
-            if let Ok(bytes) = <[u8; 8]>::try_from(key.as_ref()) {
+        for (key, _) in self.lease_entries(&self.refused_functions)? {
+            if let Ok(bytes) = <[u8; 8]>::try_from(key.as_slice()) {
                 out.push(u64::from_be_bytes(bytes));
             }
         }
@@ -1537,21 +1739,22 @@ impl LocalState {
 
     /// Forgets a function refusal once its lease has ended.
     pub fn clear_function_refusal(&self, lease_id: u64) -> Result<(), LocalStateError> {
-        self.refused_functions.remove(lease_id.to_be_bytes())?;
+        self.refused_functions
+            .remove(self.lease_key(&lease_id.to_be_bytes())?)?;
         self.refused_functions.flush()?;
         Ok(())
     }
 
     pub fn remove_function(&self, lease_id: u64) -> Result<(), LocalStateError> {
-        self.functions.remove(lease_id.to_be_bytes())?;
+        self.functions
+            .remove(self.lease_key(&lease_id.to_be_bytes())?)?;
         self.functions.flush()?;
         Ok(())
     }
 
     pub fn functions(&self) -> Result<Vec<StoredFunction>, LocalStateError> {
         let mut out = Vec::new();
-        for entry in self.functions.iter() {
-            let (_, value) = entry?;
+        for (_, value) in self.lease_entries(&self.functions)? {
             out.push(serde_json::from_slice(&value)?);
         }
         Ok(out)
@@ -1883,6 +2086,7 @@ mod tests {
             security_group_rules: None,
             security_groups_applied: false,
             verified_deploy: None,
+            chain: None,
         };
         {
             let state = LocalState::open(directory.path()).expect("open state");
@@ -1933,6 +2137,7 @@ mod tests {
             security_group_rules: None,
             security_groups_applied: false,
             verified_deploy: None,
+            chain: None,
         };
         state
             .reserve_workload(&record("w1", "42"), 8)
@@ -1981,6 +2186,7 @@ mod tests {
             security_group_rules: None,
             security_groups_applied: false,
             verified_deploy: None,
+            chain: None,
         };
         let first = record("w1", WorkloadPhase::Provisioning);
         state.reserve_workload(&first, 1).expect("reserve");
@@ -2042,6 +2248,7 @@ mod tests {
             security_group_rules: None,
             security_groups_applied: false,
             verified_deploy: None,
+            chain: None,
         };
         let vm_record = |id: &str| WorkloadRecord {
             tenant: None,
@@ -2064,6 +2271,7 @@ mod tests {
             security_group_rules: None,
             security_groups_applied: false,
             verified_deploy: None,
+            chain: None,
         };
 
         // A container workload at max_active=1 fills the Container
@@ -2448,6 +2656,183 @@ mod event_head_tests {
             state.event_head("PROVIDER_ATTESTED", b"p:w1").unwrap(),
             Some((1, [1u8; 32])),
             "clearing a stop never moves or rewinds the head"
+        );
+    }
+
+    const OLD_CHAIN: [u8; 32] = [0xaa; 32];
+    const NEW_CHAIN: [u8; 32] = [0xbb; 32];
+
+    fn leased(workload_id: &str, lease_id: &str) -> WorkloadRecord {
+        WorkloadRecord {
+            tenant: None,
+            tenant_network: false,
+            volume_uuid: None,
+            tenant_key: None,
+            gpu_devices: Vec::new(),
+            workload_id: workload_id.to_string(),
+            lease_id: lease_id.to_string(),
+            image: "example@sha256:digest".to_string(),
+            spec_hash: [7; 32],
+            container_id: Some(format!("container-{workload_id}")),
+            vm_handle: None,
+            runtime: WorkloadRuntime::Container,
+            phase: WorkloadPhase::Running,
+            egress_mbps: 0,
+            rate_limited: false,
+            lease_end: Some(1_700_000_000),
+            volume_mounts: Vec::new(),
+            security_group_rules: None,
+            security_groups_applied: false,
+            verified_deploy: None,
+            chain: None,
+        }
+    }
+
+    fn function(lease_id: u64) -> StoredFunction {
+        StoredFunction {
+            lease_id,
+            image_digest: "sha256:digest".to_string(),
+            memory_mb: 64,
+            max_duration_ms: 1000,
+            lease_end_unix: 1_700_000_000,
+        }
+    }
+
+    fn binding(key: u8) -> RotationBinding {
+        RotationBinding {
+            tsi_public_key: vec![key; 32],
+            secret_names: vec!["db-password".to_string()],
+        }
+    }
+
+    #[test]
+    fn a_new_chain_reuses_the_lease_numbers_of_the_old_one() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        {
+            let state = LocalState::open(directory.path()).expect("open state");
+            state.bind_chain(OLD_CHAIN).expect("bind");
+            state
+                .reserve_workload(&leased("old", "42"), 8)
+                .expect("reserve");
+            state.store_function(&function(42)).expect("function");
+            state.refuse_function(43, "too large").expect("refusal");
+            state
+                .store_rotation_binding("42", &binding(1))
+                .expect("binding");
+        }
+        let state = LocalState::open_bounded(directory.path()).expect("reopen state");
+        let found = state.bind_chain(NEW_CHAIN).expect("bind");
+        assert_eq!(found.workloads, vec![("old".to_string(), "42".to_string())]);
+        assert!(found.unproven_workloads.is_empty());
+        assert_eq!(found.other_entries, 3);
+
+        // Lease 42 of the new chain is free, in every record.
+        assert!(state.workloads_for_lease("42").expect("scan").is_empty());
+        assert!(state.functions().expect("functions").is_empty());
+        assert_eq!(state.function_refusal(43).expect("refusal"), None);
+        assert!(state.refused_function_leases().expect("leases").is_empty());
+        assert_eq!(state.rotation_binding("42").expect("binding"), None);
+        state
+            .reserve_workload(&leased("new", "42"), 8)
+            .expect("reserve");
+        state
+            .store_rotation_binding("42", &binding(2))
+            .expect("another tenant's binding");
+        state.remove_function(42).expect("nothing to remove");
+
+        // Nothing was deleted, and the old workload is still listed to be stopped.
+        let old = state.workload("old").expect("kept");
+        assert!(state.is_from_another_chain(&old));
+        assert_eq!(state.workloads().expect("all").len(), 2);
+        drop(state);
+        let state = LocalState::open_bounded(directory.path()).expect("reopen state");
+        state.bind_chain(OLD_CHAIN).expect("bind");
+        assert_eq!(state.functions().expect("functions"), vec![function(42)]);
+        assert_eq!(
+            state.rotation_binding("42").expect("binding"),
+            Some(binding(1))
+        );
+        let visible = state.workloads_for_lease("42").expect("scan");
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].workload_id, "old");
+    }
+
+    #[test]
+    fn lease_numbers_are_not_read_before_the_chain_is_known() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let state = LocalState::open(directory.path()).expect("open state");
+        state
+            .reserve_workload(&leased("w1", "42"), 8)
+            .expect("reserve");
+        state.expect_chain();
+        assert!(matches!(
+            state.workloads_for_lease("42"),
+            Err(LocalStateError::ChainUnknown)
+        ));
+        assert!(matches!(
+            state.functions(),
+            Err(LocalStateError::ChainUnknown)
+        ));
+        assert!(matches!(
+            state.rotation_bindings(),
+            Err(LocalStateError::ChainUnknown)
+        ));
+        state.bind_chain(OLD_CHAIN).expect("bind");
+        state.expect_chain();
+        assert_eq!(state.workloads_for_lease("42").expect("scan").len(), 1);
+        assert!(matches!(
+            state.bind_chain(NEW_CHAIN),
+            Err(LocalStateError::ChainChanged)
+        ));
+    }
+
+    #[test]
+    fn an_adopted_record_brings_its_rotation_binding_and_nothing_else() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        {
+            // Written before records named their chain.
+            let state = LocalState::open(directory.path()).expect("open state");
+            for (workload, lease) in [("w1", "42"), ("w2", "43")] {
+                let mut json =
+                    serde_json::to_value(leased(workload, lease)).expect("encode record");
+                json.as_object_mut().expect("object").remove("chain");
+                state
+                    .workloads
+                    .insert(workload, serde_json::to_vec(&json).expect("json"))
+                    .expect("insert");
+                state
+                    .store_rotation_binding(lease, &binding(1))
+                    .expect("binding");
+            }
+        }
+        let state = LocalState::open_bounded(directory.path()).expect("reopen state");
+        state.expect_chain();
+        state
+            .settle_workload_chain("w1", RecordChain::Genesis(OLD_CHAIN))
+            .expect("settle");
+        let found = state.bind_chain(OLD_CHAIN).expect("bind");
+        assert_eq!(
+            found.unproven_workloads,
+            vec![("w2".to_string(), "43".to_string())]
+        );
+        assert_eq!(found.other_entries, 1, "only the binding of lease 43");
+        assert!(state.lease_was_adopted(42).expect("adopted"));
+        assert!(!state.lease_was_adopted(43).expect("adopted"));
+        assert_eq!(
+            state.rotation_bindings().expect("bindings"),
+            vec![(42, binding(1))]
+        );
+        // The unproven record still holds its lease number.
+        assert_eq!(state.workloads_for_lease("43").expect("scan").len(), 1);
+
+        // A chain once named stays, also when a caller writes an older copy back.
+        state
+            .settle_workload_chain("w1", RecordChain::Other)
+            .expect("ignored");
+        state.store_workload(&leased("w1", "42")).expect("store");
+        assert_eq!(
+            state.workload("w1").expect("record").chain,
+            Some(RecordChain::Genesis(OLD_CHAIN))
         );
     }
 }

@@ -118,7 +118,7 @@ impl EscrowWatch {
 
     /// One look at every running workload.
     pub async fn poll(&mut self, now: Instant) {
-        let records = match self.local_state.workloads() {
+        let records = match self.local_state.chain_workloads() {
             Ok(records) => records,
             Err(error) => {
                 warn!(%error, "escrow watch: local state read failed");

@@ -257,7 +257,7 @@ impl Mesh {
                 ticks.tick().await;
                 // An unreadable state is not an empty one: that would take
                 // every lease out of the mesh.
-                let leases = match local_state.workloads() {
+                let leases = match local_state.chain_workloads() {
                     Ok(records) => local_leases(records),
                     Err(error) => {
                         warn!(%error, "mesh: cannot read the local state; pass skipped");

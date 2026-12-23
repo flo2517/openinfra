@@ -1037,6 +1037,9 @@ async fn handle_start(dev: bool) -> Result<()> {
     )?);
     let inventory_manager = Arc::new(InventoryManager::new());
     let local_state = Arc::new(LocalState::open(&config.executor.state_path)?);
+    if chain_verifier.is_some() {
+        local_state.expect_chain();
+    }
     // Every provider-signed write is for this account, the one the provider
     // was registered under; the identity key signs for it (ADR-044 §1.2,
     // and through `act_as` once rotated). Derived once, whenever a verifier
@@ -1052,6 +1055,10 @@ async fn handle_start(dev: bool) -> Result<()> {
     } else {
         None
     };
+    if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
+        agent_chain::chain_records::start(Arc::clone(verifier), account, Arc::clone(&local_state))
+            .await;
+    }
     // ADR-077 LS3/LS8: the liveness answer is read from the finalized chain, for this provider.
     let image_layers_liveness = match (chain_verifier.clone(), chain_account) {
         (Some(chain), Some(provider)) => Some(agent_core::layer_liveness::liveness_closure(
@@ -1991,26 +1998,44 @@ async fn handle_start(dev: bool) -> Result<()> {
                     Arc::clone(&function_service),
                     tie_layers.clone(),
                 );
-                for stored in local_state.functions()? {
-                    // No tenant after a restart: the grant lives in memory only (ADR-077), so
-                    // these functions are refused until the tenant's image is fetched again.
-                    let declaration = agent_core::invocation_service::FunctionDeclaration {
-                        image_digest: stored.image_digest.clone(),
-                        memory_mb: stored.memory_mb,
-                        max_duration_ms: stored.max_duration_ms,
-                        tenant: None,
+                let stored_functions = Arc::clone(&local_state);
+                let restored_ties = Arc::clone(&pending_ties);
+                tokio::spawn(async move {
+                    // Which leases are this chain's is known once the chain is.
+                    while stored_functions.awaits_chain() {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    let functions = match stored_functions.functions() {
+                        Ok(functions) => functions,
+                        Err(error) => {
+                            error!(%error, "the stored functions could not be read: none is restored");
+                            return;
+                        }
                     };
-                    registry
-                        .register(stored.lease_id, &declaration, stored.lease_end_unix)
-                        .map_err(anyhow::Error::msg)?;
-                    pending_ties.enqueue(
-                        stored.lease_id,
-                        agent_api::functionsweep::PendingTie::new(
-                            declaration,
-                            stored.lease_end_unix,
-                        ),
-                    );
-                }
+                    for stored in functions {
+                        // No tenant after a restart: the grant lives in memory only (ADR-077), so
+                        // these functions are refused until the tenant's image is fetched again.
+                        let declaration = agent_core::invocation_service::FunctionDeclaration {
+                            image_digest: stored.image_digest.clone(),
+                            memory_mb: stored.memory_mb,
+                            max_duration_ms: stored.max_duration_ms,
+                            tenant: None,
+                        };
+                        if let Err(reason) =
+                            registry.register(stored.lease_id, &declaration, stored.lease_end_unix)
+                        {
+                            error!(lease_id = stored.lease_id, %reason, "a stored function could not be restored");
+                            continue;
+                        }
+                        restored_ties.enqueue(
+                            stored.lease_id,
+                            agent_api::functionsweep::PendingTie::new(
+                                declaration,
+                                stored.lease_end_unix,
+                            ),
+                        );
+                    }
+                });
             }
             let expiry = Arc::clone(&function_service);
             let expiry_state = Arc::clone(&local_state);
@@ -3863,7 +3888,7 @@ fn spawn_secret_sync(
         "{}-secret-versions",
         config.executor.state_path.display()
     ));
-    let versions = agent_core::secret_rotation::SledVersions::open(&versions_path)
+    let mut versions = agent_core::secret_rotation::SledVersions::open(&versions_path)
         .map_err(|_| anyhow::anyhow!("secret-sync: the version store could not be opened"))?;
     let secrets_dir = config.executor.secrets_dir.clone();
     let mailboxes = config.chain.mailboxes.clone();
@@ -3886,13 +3911,12 @@ fn spawn_secret_sync(
             // The pass waits until the chain has bound its genesis (the light source binds
             // it after its sync). The update's signature covers the genesis, so no value
             // is compared here.
-            if agent_chain::verifier::bound_genesis_for_sync(&*verifier)
-                .await
-                .is_none()
-            {
+            let Some(genesis) = agent_chain::verifier::bound_genesis_for_sync(&*verifier).await
+            else {
                 warn!("secret-sync: the chain reports no genesis: pass skipped");
                 continue;
-            }
+            };
+            versions = versions.on_chain(genesis);
             let bindings = match local_state.rotation_bindings() {
                 Ok(bindings) => bindings,
                 Err(_) => {
@@ -3908,6 +3932,19 @@ fn spawn_secret_sync(
             let due: Vec<_> = bindings
                 .into_iter()
                 .filter(|(lease, _)| !next_attempt.get(lease).is_some_and(|at| *at > now))
+                // The versions of an adopted lease come along first: without them an
+                // older secret would be taken again.
+                .filter(|(lease, _)| match local_state.lease_was_adopted(*lease) {
+                    Ok(false) => true,
+                    Ok(true) if versions.adopt_lease(*lease).is_ok() => true,
+                    _ => {
+                        warn!(
+                            lease_id = *lease,
+                            "secret-sync: the lease's versions could not be read: skipped"
+                        );
+                        false
+                    }
+                })
                 .collect();
             // Each lease's locators are resolved on their own task, at most SYNC_THREADS at
             // once and each under a deadline, so one slow lookup does not hold up the others.

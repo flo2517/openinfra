@@ -275,6 +275,7 @@ impl VmExecutor {
             security_group_rules: None,
             security_groups_applied: false,
             verified_deploy: None,
+            chain: None,
         })
     }
 
@@ -614,20 +615,31 @@ impl VmExecutor {
             if matches!(record.phase, WorkloadPhase::Stopped | WorkloadPhase::Failed) {
                 continue;
             }
-            let Some(lease_end) = record.lease_end else {
-                continue;
-            };
-            if now_unix < lease_end.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) {
+            let foreign = self.state.is_from_another_chain(&record);
+            // Nobody pays for a lease of another chain: its end is not waited for.
+            let lease_end = record.lease_end.unwrap_or(0);
+            if !foreign
+                && (record.lease_end.is_none()
+                    || now_unix < lease_end.saturating_add(CLOCK_SKEW_TOLERANCE_SECS))
+            {
                 continue;
             }
             match self.stop(&record.workload_id).await {
                 Ok(()) => {
-                    info!(
-                        workload_id = %record.workload_id,
-                        lease_end,
-                        now_unix,
-                        "VM lease expired while disconnected or connected; stopped locally"
-                    );
+                    if foreign {
+                        warn!(
+                            workload_id = %record.workload_id,
+                            lease_id = %record.lease_id,
+                            "stopped a workload whose lease is on another chain"
+                        );
+                    } else {
+                        info!(
+                            workload_id = %record.workload_id,
+                            lease_end,
+                            now_unix,
+                            "VM lease expired while disconnected or connected; stopped locally"
+                        );
+                    }
                     stopped.push(record.workload_id.clone());
                 }
                 Err(error) => {
@@ -1266,6 +1278,33 @@ mod tests {
             .enforce_lease_expiry(UNIX_EPOCH + std::time::Duration::from_secs(1_700_001_000))
             .await
             .expect("enforce lease expiry");
+
+        assert_eq!(stopped, vec![request.workload_id.clone()]);
+        assert_eq!(engine.stopped.lock().expect("stopped lock").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_vm_of_another_chain_is_stopped_before_its_lease_end() {
+        let directory = tempfile::tempdir().expect("dir");
+        let cache = directory.path().join("cache");
+        let (bytes, digest) = image_fixture();
+        let engine = Arc::new(FakeVmEngine::default());
+        let vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
+        let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        vm_executor.deploy(request.clone()).await.expect("deploy");
+        vm_executor
+            .state
+            .settle_workload_chain(
+                &request.workload_id,
+                agent_core::local_state::RecordChain::Other,
+            )
+            .expect("settle");
+        vm_executor.state.bind_chain([0xbb; 32]).expect("bind");
+
+        let stopped = vm_executor
+            .enforce_lease_expiry(UNIX_EPOCH)
+            .await
+            .expect("pass");
 
         assert_eq!(stopped, vec![request.workload_id.clone()]);
         assert_eq!(engine.stopped.lock().expect("stopped lock").len(), 1);

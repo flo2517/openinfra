@@ -306,7 +306,7 @@ pub async fn sweep(
     given_up: &mut BTreeSet<u64>,
 ) -> Result<(), ReleaseError> {
     closer.verifier.readiness().await?;
-    let records = closer.local_state.workloads()?;
+    let records = closer.local_state.chain_workloads()?;
     // Only a lease whose workloads are all stopped for good can be set aside:
     // a failed one may run again and stop later.
     let unfinished: BTreeSet<&str> = records
@@ -412,6 +412,7 @@ mod tests {
                     security_group_rules: None,
                     security_groups_applied: false,
                     verified_deploy: None,
+                    chain: None,
                     tenant: None,
                     tenant_network: false,
                     tenant_key: None,
