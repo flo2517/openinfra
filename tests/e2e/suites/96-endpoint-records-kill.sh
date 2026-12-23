@@ -246,6 +246,8 @@ log "reachability from a container: mailbox GET code=${mailbox_probe} (200 expec
 [[ "$mailbox_probe" == "200" ]] || log "reachability: the mailbox is not reachable at host.docker.internal from a container"
 
 # Steps 1 and 2: three validators with the fallback off and the mailbox set.
+# networkvalidator-3 is in the multi-node compose profile: enable it, or the third validator never starts.
+export COMPOSE_PROFILES=multi-node
 export VALIDATOR_ENDPOINT_MAILBOXES="http://host.docker.internal:${mailbox_port}"
 export VALIDATOR_DASHBOARD_FALLBACK=off
 "${compose[@]}" up -d --no-deps networkvalidator networkvalidator-2 networkvalidator-3 >/dev/null \
