@@ -133,13 +133,21 @@ pub fn publish(
         target.host,
         wire.len()
     );
-    let mut stream =
-        TcpStream::connect_timeout(&target.addr, timeout).map_err(|_| PublishError::Unreachable)?;
-    stream
-        .set_read_timeout(Some(timeout))
+    // One deadline for the whole exchange (PB4): connect, send and the reply
+    // share `timeout`, so a mailbox that drips its reply cannot hold the others.
+    let deadline = std::time::Instant::now() + timeout;
+    let remaining = || -> Result<Duration, PublishError> {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            Err(PublishError::Unreachable)
+        } else {
+            Ok(left)
+        }
+    };
+    let mut stream = TcpStream::connect_timeout(&target.addr, remaining()?)
         .map_err(|_| PublishError::Unreachable)?;
     stream
-        .set_write_timeout(Some(timeout))
+        .set_write_timeout(Some(remaining()?))
         .map_err(|_| PublishError::Unreachable)?;
     stream
         .write_all(head.as_bytes())
@@ -147,11 +155,20 @@ pub fn publish(
     stream
         .write_all(wire)
         .map_err(|_| PublishError::Unreachable)?;
+    // Read until the status line is complete or the reply is too large: the
+    // code needs only the status line, and a mailbox may keep the connection open.
     let mut reply = Vec::new();
-    stream
-        .take(16 * 1024)
-        .read_to_end(&mut reply)
-        .map_err(|_| PublishError::Unreachable)?;
+    let mut chunk = [0u8; 1024];
+    while !reply.contains(&b'\n') && reply.len() < 16 * 1024 {
+        stream
+            .set_read_timeout(Some(remaining()?))
+            .map_err(|_| PublishError::Unreachable)?;
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => reply.extend_from_slice(&chunk[..n]),
+            Err(_) => return Err(PublishError::Unreachable),
+        }
+    }
     let status_line = reply
         .split(|b| *b == b'\n')
         .next()
@@ -331,12 +348,23 @@ pub enum TargetError {
     Unresolved,
 }
 
-/// Parses an `http://host[:port][/prefix]` mailbox URL and resolves its host
-/// once (ADR-013 amendment §5: the address is checked and then dialed, never
-/// resolved again per PUT). `https://` is refused here as it is for the secret
-/// pull: the envelope does not ride the transport.
-pub fn parse_target(url: &str) -> Result<PublishTarget, TargetError> {
-    use std::net::ToSocketAddrs;
+/// A configured mailbox as written. Its host and port are checked here; its name
+/// is not resolved until it is used (PB3), so a name that no longer resolves
+/// cannot stop the Agent from starting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailboxUrl {
+    pub host: String,
+    pub port: u16,
+    /// The `Host` header as configured: `host` or `host:port`, IPv6 in brackets.
+    pub host_header: String,
+    /// The path prefix, without a trailing slash.
+    pub path_prefix: String,
+}
+
+/// Checks an `http://host[:port][/prefix]` mailbox URL (ADR-013 amendment §5).
+/// `https://` is refused, as it is for the secret pull: the envelope does not
+/// ride the transport. IPv6 literals are written in brackets.
+pub fn parse_mailbox_url(url: &str) -> Result<MailboxUrl, TargetError> {
     let rest = url.strip_prefix("http://").ok_or(TargetError::NotHttp)?;
     let (authority, path_prefix) = match rest.find('/') {
         Some(i) => (&rest[..i], rest[i..].trim_end_matches('/').to_string()),
@@ -345,22 +373,49 @@ pub fn parse_target(url: &str) -> Result<PublishTarget, TargetError> {
     if authority.is_empty() {
         return Err(TargetError::NoHost);
     }
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) => (host, port.parse::<u16>().map_err(|_| TargetError::BadPort)?),
-        None => (authority, 80),
+    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+        let end = inner.find(']').ok_or(TargetError::NoHost)?;
+        let port = match &inner[end + 1..] {
+            "" => 80,
+            tail => tail
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .ok_or(TargetError::BadPort)?,
+        };
+        (inner[..end].to_string(), port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => (
+                host.to_string(),
+                port.parse::<u16>().map_err(|_| TargetError::BadPort)?,
+            ),
+            None => (authority.to_string(), 80),
+        }
     };
     if host.is_empty() {
         return Err(TargetError::NoHost);
     }
-    let addr = (host, port)
+    Ok(MailboxUrl {
+        host,
+        port,
+        host_header: authority.to_string(),
+        path_prefix,
+    })
+}
+
+/// Resolves a mailbox at the moment it is used. A name that does not resolve is
+/// `Unresolved`, and the caller tries again on the next tick (PB3).
+pub fn resolve(mailbox: &MailboxUrl) -> Result<PublishTarget, TargetError> {
+    use std::net::ToSocketAddrs;
+    let addr = (mailbox.host.as_str(), mailbox.port)
         .to_socket_addrs()
         .map_err(|_| TargetError::Unresolved)?
         .next()
         .ok_or(TargetError::Unresolved)?;
     Ok(PublishTarget {
         addr,
-        host: authority.to_string(),
-        path_prefix,
+        host: mailbox.host_header.clone(),
+        path_prefix: mailbox.path_prefix.clone(),
     })
 }
 
@@ -370,34 +425,54 @@ mod target_tests {
 
     #[test]
     fn an_http_url_with_a_port_and_prefix_parses() {
-        let target = parse_target("http://127.0.0.1:7000/mail/").unwrap();
-        assert_eq!(target.addr.port(), 7000);
-        assert_eq!(target.host, "127.0.0.1:7000");
-        assert_eq!(target.path_prefix, "/mail");
+        let m = parse_mailbox_url("http://mail.example:7000/mail/").unwrap();
+        assert_eq!((m.host.as_str(), m.port), ("mail.example", 7000));
+        assert_eq!(m.host_header, "mail.example:7000");
+        assert_eq!(m.path_prefix, "/mail");
     }
 
     #[test]
     fn a_url_without_a_port_uses_port_80() {
-        let target = parse_target("http://127.0.0.1").unwrap();
-        assert_eq!(target.addr.port(), 80);
-        assert_eq!(target.path_prefix, "");
+        let m = parse_mailbox_url("http://mail.example").unwrap();
+        assert_eq!(m.port, 80);
+        assert_eq!(m.path_prefix, "");
     }
 
     #[test]
-    fn https_is_refused() {
+    fn an_ipv6_literal_parses_with_its_brackets_in_the_host_header() {
+        let m = parse_mailbox_url("http://[::1]:7000/x").unwrap();
+        assert_eq!((m.host.as_str(), m.port), ("::1", 7000));
+        assert_eq!(m.host_header, "[::1]:7000");
+        assert_eq!(parse_mailbox_url("http://[::1]").unwrap().port, 80);
+    }
+
+    #[test]
+    fn https_and_a_missing_host_or_a_bad_port_are_refused() {
         assert_eq!(
-            parse_target("https://127.0.0.1:7000"),
+            parse_mailbox_url("https://mail.example"),
             Err(TargetError::NotHttp)
         );
+        assert_eq!(parse_mailbox_url("http://"), Err(TargetError::NoHost));
+        assert_eq!(parse_mailbox_url("http://:7000"), Err(TargetError::NoHost));
+        assert_eq!(
+            parse_mailbox_url("http://mail.example:port"),
+            Err(TargetError::BadPort)
+        );
+        assert_eq!(
+            parse_mailbox_url("http://[::1]x"),
+            Err(TargetError::BadPort)
+        );
     }
 
     #[test]
-    fn a_missing_host_or_a_bad_port_is_refused() {
-        assert_eq!(parse_target("http://"), Err(TargetError::NoHost));
-        assert_eq!(parse_target("http://:7000"), Err(TargetError::NoHost));
-        assert_eq!(
-            parse_target("http://127.0.0.1:port"),
-            Err(TargetError::BadPort)
-        );
+    fn an_unresolvable_name_parses_and_fails_only_at_resolution() {
+        let m = parse_mailbox_url("http://mailbox.invalid:7000").expect("the URL is well formed");
+        assert_eq!(resolve(&m), Err(TargetError::Unresolved));
+    }
+
+    #[test]
+    fn a_literal_address_resolves_without_a_lookup() {
+        let target = resolve(&parse_mailbox_url("http://127.0.0.1:7000").unwrap()).unwrap();
+        assert_eq!(target.addr.port(), 7000);
     }
 }
