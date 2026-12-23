@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Suite 99: a fresh full node and a light client join a chain that is already
+# Suite 88: a fresh full node and a light client join a chain that is already
 # well past block 512, the case that #736 (node: no periodic GRANDPA
 # justifications) changes. v3.0 test: the chain must be built by this build.
 #
@@ -89,15 +89,16 @@ register_cleanup "docker rm -f $fresh_name >/dev/null 2>&1 || true"
 register_cleanup "docker logs --tail 300 $fresh_name >&2 2>&1 || true"
 # The node image's entrypoint is the authority script (it needs a seed), so the
 # full node runs the binary directly. The node key is generated once, because a
-# persistent base path does not create it on its own in this build.
+# persistent base path does not create it on its own in this build. The image
+# runs as a non-root user, so the base path is under /tmp (/data is not writable).
 docker run -d --name "$fresh_name" --network "$node_net" -p 127.0.0.1::9944 \
   -e BOOT="/dns4/blockchain-node/tcp/30333/p2p/$peer_id" \
   --entrypoint /bin/sh "$node_image" -c '
     set -e
-    f=/data/chains/openinfra-dev/network/secret_ed25519
+    f=/tmp/openinfra-node/chains/openinfra-dev/network/secret_ed25519
     mkdir -p "$(dirname "$f")"
     [ -f "$f" ] || openinfra-node key generate-node-key --file "$f"
-    exec openinfra-node --chain=openinfra-dev --base-path=/data \
+    exec openinfra-node --chain=openinfra-dev --base-path=/tmp/openinfra-node \
       --bootnodes="$BOOT" --port=30333 --rpc-external --rpc-port=9944 \
       --rpc-methods=safe --rpc-cors=all
   ' >/dev/null
