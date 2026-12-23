@@ -135,10 +135,15 @@ func runImages(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	if configLayer != nil {
-		if err := writeCanonicalManifest(manifestPath, manifest, configLayer.Digest); err != nil {
+		digest, err := writeCanonicalManifest(manifestPath, manifest, configLayer.Digest)
+		if err != nil {
 			return err
 		}
 		manifest.Layers = manifest.Layers[1:]
+		// PL1: the digest of the exact bytes written, which is the digest the Agent checks.
+		if _, err := fmt.Fprintf(stdout, "canonical manifest %s digest %s\n", manifestPath, digest); err != nil {
+			return err
+		}
 	}
 	encoded, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
@@ -208,9 +213,11 @@ func fileSHA256(path string) (string, error) {
 }
 
 // writeCanonicalManifest writes the canonical manifest for the pushed config
-// and layers. Layers keep their order. An image copied from elsewhere gets a new
-// digest here, because the Agent accepts only this byte form (ADR-077 K1).
-func writeCanonicalManifest(path string, pushed imagelayers.Manifest, configDigest string) error {
+// and layers, and returns the digest of the exact bytes written. Layers keep
+// their order. An image copied from elsewhere gets a new digest here, because the
+// Agent accepts only this byte form (ADR-077 K1). The bytes end without a newline
+// (PL1): the Agent's canonical form has none, so any other byte form is refused.
+func writeCanonicalManifest(path string, pushed imagelayers.Manifest, configDigest string) (string, error) {
 	var configSize int64
 	for _, entry := range pushed.Layers {
 		if entry.Digest == configDigest {
@@ -224,7 +231,11 @@ func writeCanonicalManifest(path string, pushed imagelayers.Manifest, configDige
 	}
 	bytes, err := imagelayers.CanonicalManifest("application/vnd.docker.distribution.manifest.v2+json", config, layers)
 	if err != nil {
-		return err
+		return "", err
 	}
-	return os.WriteFile(path, append(bytes, '\n'), 0o600)
+	sum := sha256.Sum256(bytes)
+	if err := os.WriteFile(path, bytes, 0o600); err != nil {
+		return "", err
+	}
+	return "sha256:" + hex.EncodeToString(sum[:]), nil
 }

@@ -96,15 +96,21 @@ output="$("$tenantctl" images push-layers --layers "$layers" --config "$config" 
 [[ -s "$manifest" ]] || fail "no canonical manifest written"
 log "push-layers stored the layers and wrote the canonical manifest"
 
-# The manifest is in the one canonical form the Agent accepts (ADR-077 K1).
+# The manifest is in the one canonical form the Agent accepts (ADR-077 K1). The bytes are
+# checked exactly, with no trailing newline (PL1), and the digest push-layers prints must be
+# the digest of those exact bytes, because that is the digest the Agent checks.
 python3 -I - "$manifest" <<'PY' || fail "the manifest is not in canonical form"
 import json, sys
-raw = open(sys.argv[1], "rb").read().rstrip(b"\n")
+raw = open(sys.argv[1], "rb").read()
+assert not raw.endswith(b"\n"), "a trailing newline"
 m = json.loads(raw)
 assert json.dumps(m, separators=(",", ":")).encode() == raw, "not canonical"
 assert list(m.keys()) == ["schemaVersion", "mediaType", "config", "layers"], "field order"
 PY
-log "the manifest is in canonical form"
+printed="$(printf '%s\n' "$output" | sed -n 's/^canonical manifest .* digest \(sha256:[0-9a-f]\{64\}\)$/\1/p')"
+actual="sha256:$(sha256sum "$manifest" | cut -d' ' -f1)"
+[[ -n "$printed" && "$printed" == "$actual" ]] || fail "push-layers printed digest $printed, the manifest's digest is $actual"
+log "the manifest is in canonical form, and its printed digest matches the bytes"
 
 # Read every layer back with one holder's Agent stopped.
 kill "$(cat "$work/node-1/agent.pid")"
