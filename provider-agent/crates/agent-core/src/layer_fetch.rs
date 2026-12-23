@@ -1949,7 +1949,7 @@ mod lease_image_tests {
         let (manifest_digest, store, _) = image();
         let registry = Arc::new(RwLock::new(LeaseLayers::new()));
         let adapter_for = |disk_bytes: u64| LayerFunctionFetch {
-            sources: vec![src(store.clone())],
+            sources: fixed_sources(vec![src(store.clone())]),
             dest_dir: dir.path().to_path_buf(),
             limits: ImageLimits {
                 disk_bytes,
@@ -2411,7 +2411,7 @@ mod lease_image_tests {
         let (manifest_digest, store, _) = image();
         let registry = Arc::new(RwLock::new(LeaseLayers::new()));
         let adapter = LayerFunctionFetch {
-            sources: vec![src(store)],
+            sources: fixed_sources(vec![src(store)]),
             dest_dir: dir.path().to_path_buf(),
             limits: limits(),
             registry: registry.clone(),
@@ -2438,7 +2438,7 @@ mod lease_image_tests {
         let (manifest_digest, store, _) = image();
         let deploy = LayerDeploy {
             fetch: LayerFunctionFetch {
-                sources: vec![src(store)],
+                sources: fixed_sources(vec![src(store)]),
                 dest_dir: dir.path().to_path_buf(),
                 limits: limits(),
                 registry: Arc::new(RwLock::new(LeaseLayers::new())),
@@ -2460,7 +2460,7 @@ mod lease_image_tests {
         let registry = Arc::new(RwLock::new(LeaseLayers::new()));
         let deploy = LayerDeploy {
             fetch: LayerFunctionFetch {
-                sources: vec![src(store)],
+                sources: fixed_sources(vec![src(store)]),
                 dest_dir: dir.path().to_path_buf(),
                 limits: limits(),
                 registry: registry.clone(),
@@ -2559,11 +2559,43 @@ mod lease_image_tests {
 /// (ADR-077). `live` answers the finalized lease state for a tenant and lease number, and is
 /// asked again at the accept, so nothing is cached.
 pub struct LayerFunctionFetch {
-    pub sources: Vec<SourceRef>,
+    /// Where the layers of one deployment come from. The factory runs once per fetch (per
+    /// deployment), and the sources it returns are dropped when that fetch ends, so one lease's
+    /// grant never serves another (ADR-077 I2, wiring).
+    pub sources: Arc<dyn LayerSourceFactory>,
     pub dest_dir: std::path::PathBuf,
     pub limits: ImageLimits,
     pub registry: Arc<RwLock<LeaseLayers>>,
     pub live: Arc<dyn Fn(crate::TenantAccount, u64) -> LiveRead + Send + Sync>,
+}
+
+/// The sources of one deployment, built for its lease and tenant.
+pub trait LayerSourceFactory: Send + Sync {
+    /// The sources for this lease, or the reason none can be built. A reason is a refusal of the
+    /// deployment: it is never replaced by another source.
+    fn sources_for(
+        &self,
+        tenant: crate::TenantAccount,
+        lease: u64,
+    ) -> Result<Vec<SourceRef>, String>;
+}
+
+/// A fixed list of sources, the same for every deployment (the dev folder source).
+pub struct FixedSources(pub Vec<SourceRef>);
+
+impl LayerSourceFactory for FixedSources {
+    fn sources_for(
+        &self,
+        _tenant: crate::TenantAccount,
+        _lease: u64,
+    ) -> Result<Vec<SourceRef>, String> {
+        Ok(self.0.clone())
+    }
+}
+
+/// A factory over a fixed list of sources, as the dev folder source uses it.
+pub fn fixed_sources(sources: Vec<SourceRef>) -> Arc<dyn LayerSourceFactory> {
+    Arc::new(FixedSources(sources))
 }
 
 impl LayerFunctionFetch {
@@ -2580,7 +2612,12 @@ impl LayerFunctionFetch {
         // digest part only, so a restored function is fetched, not refused as unpinned.
         let manifest_digest = manifest_digest_of(manifest_digest);
         let key = LeaseKey { tenant, lease };
-        let sources: Vec<SourceRef> = self.sources.iter().map(Arc::clone).collect();
+        // The deployment's own sources, built now and dropped when this fetch ends. A refusal
+        // names its reason; nothing falls back to another source.
+        let sources = self
+            .sources
+            .sources_for(tenant, lease)
+            .map_err(E::Refused)?;
         let live = || (self.live)(tenant, lease);
         fetch_for_function_cancellable(
             key,
@@ -2626,11 +2663,50 @@ mod function_adapter_tests {
     use super::*;
     use crate::function_tie::{FunctionFetchError, FunctionImageFetch};
 
+    /// A factory that refuses, and counts how often it is asked.
+    struct RefusingFactory(std::sync::atomic::AtomicUsize);
+
+    impl LayerSourceFactory for RefusingFactory {
+        fn sources_for(
+            &self,
+            _tenant: crate::TenantAccount,
+            _lease: u64,
+        ) -> Result<Vec<SourceRef>, String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("no layer part for this lease yet".to_string())
+        }
+    }
+
+    #[test]
+    fn a_deployment_whose_part_is_missing_is_refused_with_its_own_reason_and_nothing_else_is_used()
+    {
+        // The factory runs once per fetch and its refusal is the deployment's answer: the adapter
+        // reports it as a refusal with that reason, and no other source is tried.
+        let dir = tempfile::tempdir().unwrap();
+        let factory = Arc::new(RefusingFactory(std::sync::atomic::AtomicUsize::new(0)));
+        let adapter = LayerFunctionFetch {
+            sources: factory.clone(),
+            dest_dir: dir.path().to_path_buf(),
+            limits: ImageLimits::default(),
+            registry: Arc::new(RwLock::new(LeaseLayers::new())),
+            live: Arc::new(|_, _| LiveRead::Live),
+        };
+        let tenant = crate::TenantAccount::from_committed_lease([7u8; 32]);
+        let digest = format!("sha256:{}", "c".repeat(64));
+        match adapter.fetch_for_function(tenant, 3, &digest) {
+            Err(FunctionFetchError::Refused(reason)) => {
+                assert!(reason.contains("no layer part"), "{reason}")
+            }
+            other => panic!("expected a refusal with its reason, got {other:?}"),
+        }
+        assert_eq!(factory.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn with_no_source_the_adapter_says_not_yet_and_never_ends_the_function() {
         let dir = tempfile::tempdir().unwrap();
         let adapter = LayerFunctionFetch {
-            sources: Vec::new(),
+            sources: fixed_sources(Vec::new()),
             dest_dir: dir.path().to_path_buf(),
             limits: ImageLimits::default(),
             registry: Arc::new(RwLock::new(LeaseLayers::new())),
@@ -2730,7 +2806,7 @@ mod layer_deploy_tests {
         let dir = tempfile::tempdir().unwrap();
         let deploy = LayerDeploy {
             fetch: LayerFunctionFetch {
-                sources: Vec::new(),
+                sources: fixed_sources(Vec::new()),
                 dest_dir: dir.path().to_path_buf(),
                 limits: ImageLimits::default(),
                 registry: Arc::new(RwLock::new(LeaseLayers::new())),

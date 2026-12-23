@@ -18,7 +18,7 @@ pub fn function_fetch(
     live: LeaseLiveness,
 ) -> LayerFunctionFetch {
     LayerFunctionFetch {
-        sources,
+        sources: crate::layer_fetch::fixed_sources(sources),
         dest_dir,
         limits,
         registry,
