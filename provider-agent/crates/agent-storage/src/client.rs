@@ -25,7 +25,10 @@ use tonic::transport::{Channel, Endpoint, Uri};
 
 use crate::merkle::{self, Hash, LEAF_BYTES};
 use crate::storagev1::storage_node_service_client::StorageNodeServiceClient;
-use crate::storagev1::{put_blob_request, PutBlobHeader, PutBlobRequest};
+use crate::storagev1::{
+    put_blob_request, put_granted_blob_request, PutBlobHeader, PutBlobRequest,
+    PutGrantedBlobHeader, PutGrantedBlobRequest, WriteGrant,
+};
 
 /// The longest a single call to a node may take, from connect to answer (OW3). A call
 /// that runs past it is refused, and the caller retries with the same bytes.
@@ -141,6 +144,97 @@ async fn put_one(
         .map_err(|_| "the node did not answer in time".to_string())?
         .map(|_| ())
         .map_err(|status| status.message().to_string())
+}
+
+/// The messages of one granted put (ADR-068 Amendment 2): a header with the grant, the name, the
+/// blob id and the size, then the bytes in LEAF_BYTES chunks. The blob id is the tree hash of the
+/// chunks, as for a put. An empty blob is refused before anything is sent.
+pub fn granted_messages(
+    grant: &WriteGrant,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(Vec<PutGrantedBlobRequest>, Hash), ClientError> {
+    if bytes.is_empty() {
+        return Err(ClientError::Empty);
+    }
+    let leaves: Vec<Hash> = bytes.chunks(LEAF_BYTES).map(merkle::leaf_hash).collect();
+    let blob_id = merkle::root(&leaves).ok_or(ClientError::Empty)?;
+    let mut messages = vec![PutGrantedBlobRequest {
+        part: Some(put_granted_blob_request::Part::Header(
+            PutGrantedBlobHeader {
+                grant: Some(grant.clone()),
+                name: name.to_string(),
+                blob_id: blob_id.to_vec(),
+                size_bytes: bytes.len() as u64,
+            },
+        )),
+    }];
+    messages.extend(bytes.chunks(LEAF_BYTES).map(|leaf| PutGrantedBlobRequest {
+        part: Some(put_granted_blob_request::Part::Data(leaf.to_vec())),
+    }));
+    Ok((messages, blob_id))
+}
+
+/// One granted put to one node. Returns the finalized height the node accepted the name at. A
+/// refusal is its message; the caller decides what a refusal means (retry, hold, or stop).
+pub async fn put_granted_one(
+    target: &NodeTarget,
+    identity: &ClientIdentity,
+    grant: &WriteGrant,
+    name: &str,
+    bytes: &[u8],
+    call_timeout: Duration,
+) -> Result<u64, String> {
+    let (messages, _) = granted_messages(grant, name, bytes).map_err(|e| e.to_string())?;
+    let mut client = connect(target, identity, call_timeout)
+        .await
+        .map_err(|e| e.to_string())?;
+    let answer = tokio::time::timeout(
+        call_timeout,
+        client.put_granted_blob(tokio_stream::iter(messages)),
+    )
+    .await
+    .map_err(|_| "the node did not answer in time".to_string())?
+    .map_err(|status| status.message().to_string())?;
+    Ok(answer.into_inner().accepted_height)
+}
+
+#[cfg(test)]
+mod granted_tests {
+    use super::*;
+
+    fn grant() -> WriteGrant {
+        WriteGrant {
+            body: b"body".to_vec(),
+            public_key: b"key".to_vec(),
+            signature: b"sig".to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_granted_put_is_a_header_then_the_bytes_under_the_blob_id() {
+        let bytes = vec![7u8; LEAF_BYTES + 5];
+        let (messages, id) =
+            granted_messages(&grant(), "observation/42/stdout/x/y.sealed", &bytes).unwrap();
+        assert_eq!(messages.len(), 3, "a header and two chunks");
+        let Some(put_granted_blob_request::Part::Header(header)) = &messages[0].part else {
+            panic!("the first message is the header");
+        };
+        assert_eq!(header.name, "observation/42/stdout/x/y.sealed");
+        assert_eq!(header.size_bytes, bytes.len() as u64);
+        assert_eq!(header.blob_id, id.to_vec());
+        assert_eq!(header.grant.as_ref().unwrap().body, b"body".to_vec());
+        let leaves: Vec<Hash> = bytes.chunks(LEAF_BYTES).map(merkle::leaf_hash).collect();
+        assert_eq!(Some(id), merkle::root(&leaves));
+    }
+
+    #[test]
+    fn an_empty_granted_put_is_refused_before_anything_is_sent() {
+        assert!(matches!(
+            granted_messages(&grant(), "observation/42/stdout/x/y.sealed", &[]),
+            Err(ClientError::Empty)
+        ));
+    }
 }
 
 /// Accepts the node's certificate only over the pinned key.
