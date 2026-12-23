@@ -1055,8 +1055,8 @@ parameter_types! {
     pub const MinValidatorStake: u64 = 1_000;
     pub const ValidatorUnbondingPeriod: u32 = DAYS; // ~1 day
     pub const MaxValidatorSubmissionsPerRound: u32 = 32;
-    // Three independent submissions is the smallest committee where the
-    // trimmed mean can discard an outlier at both ends (ADR-011 §5).
+    // Three submissions is the smallest number whose median no single one
+    // decides (ADR-011 Amendment 2).
     pub const ValidatorMinQuorum: u32 = 3;
     pub const ValidatorTargetCommitteeSize: u32 = 5;
     pub const MaxNetworkValidators: u32 = 256;
@@ -5018,7 +5018,7 @@ mod tests {
     ///    is admitted only from assigned members, once per validator.
     ///    `close_round` is refused
     ///    before quorum and for an open or out-of-window round, then
-    ///    commits the trimmed mean (7_000) to reputation, and accrues
+    ///    commits the median (7_000) to reputation, and accrues
     ///    points only to the three submissions that survived trimming.
     ///    The round cannot be closed twice or re-submitted.
     #[test]
@@ -5185,8 +5185,8 @@ mod tests {
             assert_ok!(submit(&committee[4], round, 9_000, 0x05));
 
             // Any active validator may close, including one off the
-            // committee. Scores 5_000..9_000 trim to 6_000..8_000: mean
-            // 7_000. Only the three survivors earn points.
+            // committee. The median of 5_000..9_000 is 7_000. Trimming leaves
+            // 6_000..8_000, and only those three earn points.
             assert_ok!(NetworkValidator::close_round(
                 RuntimeOrigin::signed(outsider.clone()),
                 provider.clone(),

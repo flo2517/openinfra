@@ -122,7 +122,7 @@ the runtime.
 
 | Threat | Mitigation |
 |---|---|
-| Collusion / weight-copying | Aggregation requires a quorum of independent validator submissions per round (§5); a single validator (or a colluding minority under the quorum threshold) cannot move a provider's score. |
+| Collusion / weight-copying | A round's score is the median of its submissions, and a round waits for its whole committee while it accepts evidence (Amendment 2): with five submissions, two cannot take the score outside the range of the other three. |
 | Sybil | Bonded minimum stake per validator identity; no free registration. |
 | Self-validation | Validator cannot be assigned to, and its extrinsic is rejected for, a provider `AccountId` it also controls. Operator-level (off-chain) collusion is **not** solved by this ADR — flagged as an accepted MVP gap, to be closed by future reputation-weighted stake slashing. |
 | Bribery / false reporting | Submissions are attributable (signed, non-repudiable) and retained by `payload_hash`; a provable false report is groundwork for slashing (§5), which this ADR scopes but does not fully specify economically. |
@@ -131,13 +131,12 @@ the runtime.
 
 ### 5. Multi-validator aggregation, confidence, disputes, incentives
 
-- **Aggregation**: when a round's deadline passes (or quorum is reached,
-  whichever first), `pallet-network-validator` closes the round and computes
-  a **trimmed mean** (drop the highest and lowest submission before
-  averaging, integer division, `saturating_*` throughout — no floats,
-  matching `AGENTS.md`) over the committee's `score_bps` for each dimension.
-  This is a small, bounded, deterministic computation over at most
-  `T::CommitteeSize` values, safe to run in the runtime.
+- **Aggregation**: `pallet-network-validator` closes an ended round and
+  computes the **median** of the committee's `score_bps` for each dimension
+  (integer arithmetic, `saturating_*` throughout — no floats, matching
+  `AGENTS.md`). This is a small, bounded, deterministic computation over at
+  most `T::CommitteeSize` values, safe to run in the runtime. Amendment 2
+  states when a round may close.
 - **Writing the result**: aggregation calls into `pallet-reputation` through
   a new cross-pallet trait (`ReputationUpdater`, same shape as
   `ProviderInspector`) rather than validators calling
@@ -198,3 +197,16 @@ Agents, the `dispute_round` resolution path, and slashing economics.
 `payload_hash` addresses a validator's off-chain evidence. It carries no weight
 in the aggregate, and `submit_evidence` does not require it to be unique within
 a round. A round takes one submission per assigned validator.
+
+## Amendment 2: the score is the median (Proposed, 2026-12-23)
+
+- **Score.** A round's score is the median of its submissions; with an even
+  number of them, the mean of the two middle ones, rounded down.
+- **When a round closes.** A round accepts evidence during itself and during
+  the next round. Until that ends it closes only once every seat of its
+  committee has submitted. From the second round after it, `MinQuorum`
+  submissions are enough.
+- **What holds.** With five submissions, the score lies within the range of any
+  three of them; with three or four, within the range of all but any one.
+- **Who counts.** Unchanged: rewards, the stake hold and ADR-018 §2 follow the
+  submissions left after dropping one lowest and one highest.

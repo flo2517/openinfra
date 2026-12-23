@@ -106,6 +106,8 @@ func (cfg *LoopConfig) applyDefaults() {
 // evidenced and may still have to close.
 type pendingClose struct {
 	evidencedAt time.Time
+	// committee is the round's seats for this provider.
+	committee [][32]byte
 	// nextBlock is the finalized block before which there is nothing to
 	// do: this validator's next turn to call close_round.
 	nextBlock uint64
@@ -239,6 +241,9 @@ func tick(ctx context.Context, cfg LoopConfig, self [32]byte, done map[roundKey]
 	}
 	for _, key := range assignments {
 		challengeAndSubmit(ctx, cfg, self, key, ls, done, pending, lastUnscored)
+		if state := pending[key]; state != nil && state.committee == nil {
+			state.committee = blockchainbridge.Committee(key.provider, key.round, candidates, cfg.TargetCommitteeSize, roundSeed)
+		}
 	}
 
 	attemptPendingCloses(ctx, cfg, self, pending, blockNumber)
@@ -498,6 +503,12 @@ func attemptPendingCloses(ctx context.Context, cfg LoopConfig, self [32]byte, pe
 			continue
 		}
 
+		// While the round still accepts evidence, the chain closes it only
+		// with every seat's submission (ADR-011 Amendment 2).
+		if currentRound-key.round <= 1 && !allSubmitted(state.committee, submissions) {
+			continue
+		}
+
 		step := closeStepBlocks(cfg.RoundLength, cfg.TargetCommitteeSize)
 		roundEnd := (key.round + 1) * cfg.RoundLength.blocks()
 		if slot := roundEnd + closeTurn(key, self, submissions)*step; blockNumber < slot {
@@ -519,6 +530,17 @@ func attemptPendingCloses(ctx context.Context, cfg LoopConfig, self [32]byte, pe
 			delete(pending, key)
 		}
 	}
+}
+
+// allSubmitted reports whether every seat of committee has a submission. An
+// unknown committee has not.
+func allSubmitted(committee [][32]byte, submissions []blockchainbridge.Submission) bool {
+	for _, member := range committee {
+		if !slices.ContainsFunc(submissions, func(s blockchainbridge.Submission) bool { return s.Validator == member }) {
+			return false
+		}
+	}
+	return len(committee) > 0
 }
 
 // closeTurn is this validator's place among the submitters of one round,

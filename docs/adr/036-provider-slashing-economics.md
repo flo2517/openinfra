@@ -311,9 +311,9 @@ only writer of `ProviderBonds` regardless of which pallet triggers a change).
 Two distinct failure modes issue #52 names, answered separately because they need different
 answers:
 
-- **A colluding validator committee (or minority) manufacturing a breach.** A single colluding
-  validator (1 of a 5-target committee) cannot move the trimmed mean at all — it is the exact
-  value the trim discards. A colluding minority under `MinQuorum` cannot even close the round.
+- **A colluding validator committee (or minority) manufacturing a breach.** With five submissions, one or
+  two colluding validators cannot take the median outside the range of the others (ADR-011
+  Amendment 2). A colluding minority under `MinQuorum` cannot even close the round.
   A colluding minority *above* `MinQuorum` but below `SlashConfidenceThreshold` (e.g. exactly 3 of
   5) can close a low-scoring round, but that round fails condition 4 in §2 outright — it is
   confidence-gated out of breach eligibility regardless of its score. Only a colluding **majority**

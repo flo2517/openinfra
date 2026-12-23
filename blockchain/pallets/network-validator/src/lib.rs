@@ -11,9 +11,9 @@
 //!    and `pallet-reputation` to gate their submission origins).
 //! 2. **Scoring**: a deterministic committee is assigned per
 //!    (provider, round); its members submit per-dimension integer
-//!    evidence; once a quorum is reached the round closes with a
-//!    trimmed-mean aggregate pushed into `pallet-reputation` through
-//!    [`ReputationUpdater`], and submitters that survived trimming accrue
+//!    evidence; an ended round closes with the median of its submissions
+//!    (ADR-011 Amendment 2), pushed into `pallet-reputation` through
+//!    [`ReputationUpdater`], and submitters that survive trimming accrue
 //!    Reward Points through [`ValidatorRewards`]. Closed rounds can be
 //!    contested within a bounded window, which rolls the dimension back
 //!    pending governance resolution. An upheld dispute (ADR-018) also
@@ -936,6 +936,9 @@ pub mod pallet {
         ProviderNotRegistered,
         /// The round holds nothing that can be removed now.
         NothingToClear,
+        /// The round still accepts evidence and not every seat of its
+        /// committee has submitted.
+        RoundAwaitingSubmissions,
     }
 
     #[pallet::call]
@@ -1183,9 +1186,10 @@ pub mod pallet {
             Ok(pays_fee.into())
         }
 
-        /// Close a round once `MinQuorum` independent submissions exist,
-        /// aggregate them with a trimmed mean, and push the result into
-        /// reputation. Callable by any active validator: closing is a
+        /// Close an ended round with at least `MinQuorum` submissions, take
+        /// their median and push it into reputation. In the round right after
+        /// it, every seat of its committee must have submitted (ADR-011
+        /// Amendment 2). Callable by any active validator: closing is a
         /// deterministic function of already-committed state, so it needs
         /// no privileged origin -- only a bounded, quorum-gated trigger.
         /// ADR-047 §1 (issue #240) bounds which rounds may be closed:
@@ -1220,7 +1224,19 @@ pub mod pallet {
             let count = submissions.len() as u32;
             ensure!(count >= T::MinQuorum::get(), Error::<T>::QuorumNotReached);
 
-            let (accepted, score_bps) = Self::trimmed(&submissions);
+            // While the round still accepts evidence, it closes only with
+            // every seat's submission.
+            let committee = Self::committee(&provider, round);
+            ensure!(
+                current.saturating_sub(round) > 1
+                    || committee
+                        .iter()
+                        .all(|member| submissions.iter().any(|entry| entry.validator == *member)),
+                Error::<T>::RoundAwaitingSubmissions
+            );
+
+            let score_bps = Self::median(&submissions);
+            let accepted = Self::trimmed(&submissions);
             let committee_target = T::TargetCommitteeSize::get();
             let closed_at = frame_system::Pallet::<T>::block_number();
             // Captured before applying, so an upheld dispute restores the
@@ -1242,7 +1258,7 @@ pub mod pallet {
             // the closing window is what they are pruned against.
             RoundCommittee::<T>::insert(
                 (&provider, round, dimension),
-                BoundedVec::truncate_from(Self::committee(&provider, round)),
+                BoundedVec::truncate_from(committee),
             );
             // The stake of whoever is counted stays held while the round
             // can be disputed.
@@ -1631,40 +1647,45 @@ pub mod pallet {
                 .any(|member| member == validator)
         }
 
-        /// Integer trimmed mean: with three or more submissions, drop one
-        /// lowest and one highest value before averaging, so a single
-        /// outlier (a colluding or malfunctioning validator) cannot move
-        /// the result. Deterministic and float-free, over a set bounded by
-        /// `MaxSubmissionsPerRound`.
-        /// Returns the surviving submissions (sorted) alongside their mean,
-        /// so callers can both commit the aggregate and reward exactly the
-        /// validators whose observation counted.
+        /// A round's score (ADR-011 Amendment 2): the median submission; with
+        /// an even number, the mean of the two middle ones, rounded down.
+        fn median(submissions: &[Submission<T::AccountId>]) -> u16 {
+            let mut scores: alloc::vec::Vec<u16> =
+                submissions.iter().map(|entry| entry.score_bps).collect();
+            if scores.is_empty() {
+                return 0;
+            }
+            scores.sort_unstable();
+            let middle = scores.len() / 2;
+            let upper = u32::from(scores[middle]);
+            let lower = if scores.len().is_multiple_of(2) {
+                u32::from(scores[middle.saturating_sub(1)])
+            } else {
+                upper
+            };
+            (lower.saturating_add(upper) / 2).min(10_000) as u16
+        }
+
+        /// The submissions that are rewarded and answer for the round: with
+        /// three or more, all but one lowest and one highest.
         ///
         /// Sorting is by `(score_bps, validator)` rather than score alone:
         /// with tied scores that makes the choice of which entry gets
         /// trimmed total-ordered and therefore identical on every node.
         fn trimmed(
             submissions: &[Submission<T::AccountId>],
-        ) -> (alloc::vec::Vec<Submission<T::AccountId>>, u16) {
-            if submissions.is_empty() {
-                return (alloc::vec::Vec::new(), 0);
-            }
+        ) -> alloc::vec::Vec<Submission<T::AccountId>> {
             let mut sorted = submissions.to_vec();
             sorted.sort_by(|left, right| {
                 left.score_bps
                     .cmp(&right.score_bps)
                     .then_with(|| left.validator.cmp(&right.validator))
             });
-            let considered: alloc::vec::Vec<Submission<T::AccountId>> = if sorted.len() >= 3 {
+            if sorted.len() >= 3 {
                 sorted[1..sorted.len() - 1].to_vec()
             } else {
                 sorted
-            };
-            let total: u32 = considered.iter().fold(0u32, |acc, entry| {
-                acc.saturating_add(u32::from(entry.score_bps))
-            });
-            let mean = (total / considered.len() as u32).min(10_000) as u16;
-            (considered, mean)
+            }
         }
 
         /// Who pays for a validator duty that succeeded (ADR-046 §2):

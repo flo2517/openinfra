@@ -358,7 +358,8 @@ mod suite {
     fn close_round() {
         let set = seed_set::<T>();
         let provider = provider::<T>();
-        set_round::<T>(ROUND + 1);
+        // Two rounds on, a round closes without its whole committee.
+        set_round::<T>(ROUND + 2);
         evidence::<T>(&provider, &set);
         for validator in submitters::<T>(&set) {
             pallet_network_validator::ValidatorHolds::<T>::insert(
