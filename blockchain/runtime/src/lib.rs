@@ -7671,7 +7671,9 @@ mod tests {
     /// origin and refuses Root (what the sudo key dispatches with) and a plain
     /// signed account. `PauseOrigin` is the reverse and the one exception: the
     /// bounded emergency set that ADR-049 §8 leaves to Root. An origin wired in
-    /// this runtime and missing here fails the test.
+    /// this runtime and missing here fails the test. Not seen here: a gate whose
+    /// name does not end in `Origin`, one that a `derive_impl` default sets for
+    /// an SDK pallet, or one wired in another file.
     #[test]
     fn every_wired_origin_refuses_root_except_the_emergency_pause() {
         use alloc::collections::BTreeSet;
@@ -7760,6 +7762,10 @@ mod tests {
         let mut read = 0;
         for pallet in std::fs::read_dir(pallets).expect("the pallets") {
             let sources = pallet.expect("a pallet").path().join("src");
+            // Its suites dispatch as Root on purpose.
+            if sources.ends_with("scheduling-benchmarks/src") {
+                continue;
+            }
             for file in std::fs::read_dir(sources).expect("its sources") {
                 let path = file.expect("a source file").path();
                 // Mocks and benchmarks wire Root on purpose.
@@ -7771,15 +7777,21 @@ mod tests {
                 }
                 let source = std::fs::read_to_string(&path).expect("read");
                 read += 1;
-                for line in source.lines().map(str::trim_start) {
-                    assert!(
-                        line.starts_with("//")
-                            || !["ensure_root", "EnsureRoot"]
-                                .iter()
-                                .any(|check| line.contains(check)),
-                        "{}: {line}",
-                        path.display()
-                    );
+                for line in source.lines().map(str::trim) {
+                    // A passed proposal runs the listed calls as Root.
+                    let allowed = path.ends_with("governance/src/lib.rs")
+                        && line
+                            == "call.dispatch_bypass_filter(frame_system::RawOrigin::Root.into())";
+                    if line.starts_with("//") || allowed {
+                        continue;
+                    }
+                    let checks_root = line
+                        .split(|c: char| !c.is_alphanumeric() && c != '_')
+                        .filter(|word| *word != "as_root")
+                        .any(|word| {
+                            word == "Root" || word.ends_with("_root") || word.contains("EnsureRoot")
+                        });
+                    assert!(!checks_root, "{}: {line}", path.display());
                 }
             }
         }
@@ -8090,6 +8102,17 @@ mod tests {
                 }),
                 // ... and the ordinary root calls, wrapped once or twice.
                 RuntimeCall::System(frame_system::Call::remark { remark: vec![] }),
+                RuntimeCall::System(frame_system::Call::set_heap_pages { pages: 1 }),
+                RuntimeCall::Grandpa(pallet_grandpa::Call::note_stalled {
+                    delay: 1,
+                    best_finalized_block_number: 1,
+                }),
+                RuntimeCall::Sudo(pallet_sudo::Call::sudo_unchecked_weight {
+                    call: alloc::boxed::Box::new(SudoCall(RuntimeCall::System(
+                        frame_system::Call::remark { remark: vec![] },
+                    ))),
+                    weight: Weight::zero(),
+                }),
                 RuntimeCall::ProviderRegistry(pallet_provider_registry::Call::set_status {
                     provider: provider.clone(),
                     status: pallet_provider_registry::ProviderStatus::Verified,
@@ -8287,6 +8310,33 @@ mod tests {
                 code,
             ));
         });
+    }
+
+    /// The two lists of calls that run as Root, word for word. Changing one
+    /// takes an ADR, and then a change here.
+    #[test]
+    fn the_calls_that_run_as_root_are_pinned() {
+        let source = include_str!("lib.rs");
+        let list = |start: &str| {
+            let (_, rest) = source.split_once(start).expect("the function");
+            let (_, rest) = rest.split_once("call,").expect("its list");
+            let (list, _) = rest.split_once("\n}\n").expect("its end");
+            list.split_whitespace()
+                .collect::<String>()
+                .trim_end_matches([')', '}'])
+                .to_string()
+        };
+        assert_eq!(
+            list("\nfn is_emergency_call("),
+            "RuntimeCall::Escrow(pallet_escrow::Call::set_paused{..",
+        );
+        assert_eq!(
+            list("::Contains<RuntimeCall> for GovernanceRootCalls {"),
+            "RuntimeCall::System(frame_system::Call::authorize_upgrade{..}\
+             |frame_system::Call::authorize_upgrade_without_checks{..})\
+             |RuntimeCall::Sudo(pallet_sudo::Call::set_key{..})\
+             |RuntimeCall::Escrow(pallet_escrow::Call::set_paused{..",
+        );
     }
 
     // --- ADR-049 Amendment 6: key rotation --------------------------------

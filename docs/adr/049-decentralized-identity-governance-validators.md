@@ -1303,6 +1303,7 @@ must read the present key, and `KeyHistory` for older entries.
   theft the tenant also ends and schedules them again.
 - The rotation call leaves the provider's published encryption key as it was. `agent-cli rotate-key`
   replaces that key too, and the Agent publishes the new one at its next start. Until then, new
-  deliveries are still sealed to the old one.
+  deliveries are still sealed to the old one. What was already delivered to the old key stays readable
+  to whoever stole it, so after a theft the tenants also change the secrets in those deliveries.
 - Consensus keys (Aura, GRANDPA) are not rotated here. With no session pallet, only a runtime upgrade
   changes them.

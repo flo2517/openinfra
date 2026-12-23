@@ -123,7 +123,7 @@
 # follow-up; until it lands, a teardown step here would be a withdrawal that
 # silently cannot run -- this documented requirement is the honest fix.
 #
-# KEY ROTATION RUN (E2E_SUITE70_ROTATE_KEY=1, run by suite 88): the Agent
+# KEY ROTATION RUN (E2E_SUITE70_ROTATE_KEY=1, run by suite 71): the Agent
 # never joins the Control Plane, changes its signing key with `agent-cli
 # rotate-key` before the tenant submits, and the run ends after row 1 with two
 # payment rows: a partial statement and the closing statement, both signed by
@@ -632,8 +632,9 @@ if [[ -n "$rotate_key" ]]; then
   closed() {
     local state charged
     read -r state charged < <(escrow_charged 2>/dev/null) || return 1
-    # Degraded is the same closing, cut at the escrow's maximum.
-    [[ ( "$state" == "Completed" || "$state" == "Degraded" ) && "$charged" -gt 0 ]]
+    # Below the escrow's maximum: a partial statement that reaches it ends the
+    # escrow too, and would prove no closing statement.
+    [[ "$state" == "Completed" && "$charged" -gt 0 && "$charged" -lt "$max_charge" ]]
   }
   wait_until 420 5 "the Agent's closing statement signed by the new key to be accepted" closed \
     || { tail -30 "$agent_dir/start.log" >&2 || true; fail "rotation: the escrow was not closed by the Agent (escrow: $(escrow_charged 2>&1 || true))"; }
