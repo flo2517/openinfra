@@ -126,6 +126,7 @@ func (f *postgresFixture) signedResponse(sequence, periodEnd uint64) *agentv1.Ge
 
 func TestPostgresRecordUsageAcceptsAndPersistsAnInvoiceLine(t *testing.T) {
 	ctx, f := newPostgresFixture(t)
+	f.service.WithEpoch(Epoch{Set: true, Start: f.now.Add(-time.Hour)})
 	response := f.signedResponse(1, uint64(f.now.Unix()))
 
 	result, err := f.service.RecordUsage(ctx, f.providerID, response)
@@ -165,6 +166,7 @@ func TestPostgresRecordUsageAcceptsAndPersistsAnInvoiceLine(t *testing.T) {
 // second metering_evidence or invoice_lines row.
 func TestPostgresRecordUsageDuplicateDoesNotInsertASecondRow(t *testing.T) {
 	ctx, f := newPostgresFixture(t)
+	f.service.WithEpoch(Epoch{Set: true, Start: f.now.Add(-time.Hour)})
 	response := f.signedResponse(1, uint64(f.now.Unix()))
 
 	first, err := f.service.RecordUsage(ctx, f.providerID, response)
@@ -270,6 +272,7 @@ func TestPostgresConcurrentSubmissionsForTheSameWorkloadDoNotDoubleAccept(t *tes
 
 func TestPostgresDisputeLifecycleIsInspectable(t *testing.T) {
 	ctx, f := newPostgresFixture(t)
+	f.service.WithEpoch(Epoch{Set: true, Start: f.now.Add(-time.Hour)})
 	response := f.signedResponse(1, uint64(f.now.Unix()))
 	accepted, err := f.service.RecordUsage(ctx, f.providerID, response)
 	if err != nil || accepted.Outcome != OutcomeAccepted {
@@ -385,7 +388,10 @@ func TestPostgresStoresTheVerifiedCompositeSignature(t *testing.T) {
 	}
 
 	// A legacy submission for the same provider stores NULL.
-	legacy, err := f.service.RecordUsage(ctx, f.providerID, f.signedResponse(2, uint64(f.now.Unix())))
+	legacyResponse := f.signedResponse(2, uint64(f.now.Unix()))
+	legacyResponse.Summary.CpuCoreSeconds += 1
+	legacyResponse.Signature = ed25519.Sign(f.privateKey, signedBytes(legacyResponse.Summary))
+	legacy, err := f.service.RecordUsage(ctx, f.providerID, legacyResponse)
 	if err != nil || legacy.Outcome != OutcomeAccepted {
 		t.Fatalf("legacy RecordUsage = %+v, %v", legacy, err)
 	}
@@ -433,8 +439,8 @@ func TestPostgresBillsWhatTotalsAdd(t *testing.T) {
 	}
 	// The refused sequence was not consumed, and unchanged totals cost nothing.
 	same := submit(8, 7_000)
-	if same.Outcome != OutcomeAccepted || same.TotalAmount != 0 {
-		t.Fatalf("same totals: outcome=%s amount=%d", same.Outcome, same.TotalAmount)
+	if same.Outcome != OutcomeUnchanged || same.TotalAmount != 0 {
+		t.Fatalf("same totals: outcome=%s amount=%d, want unchanged and nothing billed", same.Outcome, same.TotalAmount)
 	}
 
 	var added, signed int64
@@ -528,17 +534,21 @@ func TestPostgresTotalsOfAnotherWorkloadUnderTheSameLeaseDoNotCount(t *testing.T
 // The collector reads a RUNNING workload, then a workload that stopped within
 // the grace window, and stops reading it once an accepted final statement is
 // stored. A workload that stopped long ago is not read at all.
-func TestPostgresListCollectableWorkloadsFollowsTheFinalStatement(t *testing.T) {
+func TestPostgresCollectableWorkloadsFollowTheFinalStatement(t *testing.T) {
 	ctx, f := newPostgresFixture(t)
 	repository := NewPostgresRepository(f.pool)
 	list := func() []string {
 		t.Helper()
-		workloads, err := repository.ListCollectableWorkloads(ctx, "", 100)
+		running, err := repository.ListRunningWorkloads(ctx, "", 100)
 		if err != nil {
-			t.Fatalf("ListCollectableWorkloads: %v", err)
+			t.Fatalf("ListRunningWorkloads: %v", err)
+		}
+		stopped, err := repository.ListFinalStatementWorkloads(ctx, "", 100)
+		if err != nil {
+			t.Fatalf("ListFinalStatementWorkloads: %v", err)
 		}
 		var ids []string
-		for _, w := range workloads {
+		for _, w := range append(running, stopped...) {
 			ids = append(ids, w.WorkloadID)
 		}
 		return ids
@@ -617,5 +627,58 @@ func TestPostgresDoesNotBillPreEpochCountersOfAnOlderWorkload(t *testing.T) {
 	}
 	if next.TotalAmount != 100 {
 		t.Fatalf("second statement billed %d, want 100", next.TotalAmount)
+	}
+}
+
+// MU4 on Postgres: a repeat with equal totals is "unchanged" and writes no
+// evidence row, the cursor does not move, and a later statement that moves a
+// total is accepted. With no epoch set, a stored statement writes no invoice
+// line, and an exact retry of a stored zero-charge statement still answers
+// duplicate.
+func TestPostgresUnchangedStatementsAreNotStored(t *testing.T) {
+	ctx, f := newPostgresFixture(t)
+	count := func(table string) int {
+		t.Helper()
+		var n int
+		if err := f.pool.QueryRow(ctx, "SELECT count(*) FROM "+table+" WHERE workload_id = $1", f.workloadID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	firstResponse := f.signedResponse(1, uint64(f.now.Unix()))
+	first, err := f.service.RecordUsage(ctx, f.providerID, firstResponse)
+	if err != nil || first.Outcome != OutcomeAccepted {
+		t.Fatalf("first: outcome=%v err=%v", first.Outcome, err)
+	}
+	if first.InvoiceLineID != "" || count("invoice_lines") != 0 {
+		t.Fatalf("a zero charge (no epoch) must write no invoice line")
+	}
+
+	repeat := f.signedResponse(2, uint64(f.now.Unix())+60)
+	got, err := f.service.RecordUsage(ctx, f.providerID, repeat)
+	if err != nil || got.Outcome != OutcomeUnchanged {
+		t.Fatalf("repeat: outcome=%v err=%v, want unchanged", got.Outcome, err)
+	}
+	if count("metering_evidence") != 1 {
+		t.Fatalf("an unchanged statement must not add an evidence row")
+	}
+	if count("metering_evidence_rejections") != 0 {
+		t.Fatalf("an unchanged statement must not be a rejection")
+	}
+
+	moved := f.signedResponse(2, uint64(f.now.Unix())+120)
+	moved.Summary.CpuCoreSeconds += 7
+	moved.Signature = ed25519.Sign(f.privateKey, signedBytes(moved.Summary))
+	next, err := f.service.RecordUsage(ctx, f.providerID, moved)
+	if err != nil || next.Outcome != OutcomeAccepted {
+		t.Fatalf("a moved total after an unchanged statement: outcome=%v err=%v", next.Outcome, err)
+	}
+
+	// An exact retry of the stored first statement answers duplicate, even
+	// though it has no invoice line.
+	retry, err := f.service.RecordUsage(ctx, f.providerID, firstResponse)
+	if err != nil || retry.Outcome != OutcomeDuplicate || retry.EvidenceID == "" {
+		t.Fatalf("exact retry of a zero-charge statement: outcome=%v err=%v, want duplicate", retry.Outcome, err)
 	}
 }
