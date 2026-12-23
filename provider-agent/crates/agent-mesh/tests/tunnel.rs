@@ -122,6 +122,15 @@ impl Workload {
             .success()
     }
 
+    fn output(&self, argv: &[&str]) -> String {
+        let output = Command::new("nsenter")
+            .arg(format!("--net=/proc/{}/ns/net", self.pid))
+            .args(argv)
+            .output()
+            .expect("nsenter");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
     fn reaches(&self, address: &str) -> bool {
         self.succeeds(&["ping", "-c", "2", "-i", "0.3", "-W", "2", address])
     }
@@ -190,6 +199,7 @@ fn peer(public_key: Key, slot: u8, port: u16) -> Peer {
         slot,
         endpoint: Some(format!("{ENDPOINT}:{port}").parse().unwrap()),
         preshared_key: Key([42; 32]),
+        forget_endpoint: false,
     }
 }
 
@@ -258,6 +268,23 @@ async fn two_namespaces_reach_each_other_until_the_peer_is_removed() {
     assert_eq!(handshakes.len(), 1);
     assert_eq!(handshakes[0].public_key, public_b);
     assert!(handshakes[0].at.is_some());
+
+    // An address that never answered is taken off; one that did is left.
+    let silent = keys.public_key(9_000_009).unwrap();
+    let mut forget = vec![peer(public_b.clone(), 1, 51902), peer(silent, 2, 51909)];
+    client
+        .call(&set_peers(LEASE_A, &a, forget.clone()))
+        .await
+        .unwrap();
+    for peer in &mut forget {
+        peer.endpoint = None;
+        peer.forget_endpoint = true;
+    }
+    client.call(&set_peers(LEASE_A, &a, forget)).await.unwrap();
+    let endpoints = a.output(&["wg", "show", &interface_name(LEASE_A), "endpoints"]);
+    assert!(endpoints.contains("51902"), "{endpoints}");
+    assert!(!endpoints.contains("51909"), "{endpoints}");
+    assert!(a.reaches("10.254.0.2"), "A lost B");
 
     // Revocation: A drops the peer, and traffic stops both ways.
     client

@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted.
+Accepted. Amendment 1 (end of this file, 2026-12-23) moves the Agent's address to a record the
+provider signs, kept off chain, and the validator allowlist to finalized chain state.
 
 **Implementation status (post-acceptance):** all five slices from §3 are
 now implemented. Slice 5 (round closing/disputes) split across two
@@ -171,3 +172,204 @@ the Agent).
   do any scoring. This is an honest, visible gap, not a silent one: the
   daemon's `status` command should say so explicitly rather than imply
   readiness.
+
+## Amendment 1: signed endpoint record and the validator set read from the chain (Accepted 2026-12-23, decided by the coordinator under Florian's delegation for technical ADRs)
+
+The decision: a provider's address stays **off chain**. The provider signs it, mailboxes serve it, and
+the chain only says which key may sign. This replaces §3 step 2 (address from the dashboard) as the main
+source and §3 step 3 (allowlist pushed by the Control Plane) whenever the Agent has a chain client.
+
+This text was written after the code (main at `aaa08283`) and describes what the code does. Code
+comments cite it as "ADR-013 amendment §1" to "§6"; the section numbers below match them. Where the code
+does not do what the design or another text says, §9 lists it. The operator's page is
+`docs/provider-agent/endpoint-records.md`.
+
+### Why
+
+A validator round must reach a provider with the Control Plane stopped (ADR-043 §2, K6). Before this
+amendment it could not: the address came from the Control Plane's dashboard, and the Agent's list of
+validators came from the Control Plane's heartbeat and expired after 600 s. The address does not go on
+chain either: an on-chain address is public for ever, and many providers run from home (ADR-065).
+
+### §1. Validator set from the chain
+
+- With a chain client (`chain_mode` verify or pull) the finalized `ActiveValidatorSet` is the only list
+  of validators the Agent admits. The heartbeat's list is ignored. Without a chain client the heartbeat's
+  list is used, with its 600 s expiry, as before.
+- The set names identities. The Agent admits each one's present key (ADR-049 Amendment 6), not the
+  account it registered under.
+- It is read every 30 s and replaces the previous list as a whole. It does not expire. A failed read, a
+  read at an older head, or an empty read after a non-empty one keeps the last list and is logged.
+- The last list is saved on disk (mode 0600), bound to the chain's genesis, or to the hash of the chain
+  spec file while the genesis is not known. A missing, corrupt or foreign copy is logged and not used.
+
+### §2. The record
+
+All integers are big-endian. The Ed25519 signature covers the domain followed by the body.
+
+| Part | Encoding | Rule |
+|---|---|---|
+| domain (signed, not sent) | `openinfra-endpoint-record-v1\0` | fixed |
+| format_version | u32 | 1, any other is refused |
+| chain_genesis | 32 bytes | must be this chain's genesis |
+| provider_public_key | 32 bytes | the key that signs the record |
+| signed_at | u64, unix seconds | at most 60 s ahead of the reader's clock |
+| endpoint | u32 length, then bytes | 1 to 256 bytes of printable ASCII (`0x21` to `0x7e`), `host:port`, see §5 |
+| ingress_kbps, egress_kbps | u64 each | the provider's own declared bandwidth |
+| key_pin | 32 bytes | SHA-256 of the SubjectPublicKeyInfo of the Agent's TLS certificate |
+| signature | 64 bytes | Ed25519 |
+
+The whole record is at most 1024 bytes. Trailing bytes are refused. Both implementations check in the
+same order (size, layout, version, chain, endpoint characters, signature, time) and are held together by
+one committed vector: `agent-core/src/endpoint_record.rs` and `internal/endpointrecord`.
+
+**Order.** Records of one key are ordered by `signed_at` alone. There is no counter: one record with the
+highest counter value would have blocked every later one.
+
+**Lifetime.** A record is valid for 86,400 s after `signed_at`. The lifetime is a constant of the format,
+not a field, so a provider cannot choose a longer one.
+
+**The key inside the record proves nothing by itself.** `Verify` checks the signature against the key
+the record carries. The caller must compare that key with the provider's present key in finalized chain
+state, and must check that the provider is Verified or Active.
+
+**The mailbox's store.** Off unless `cmd/mailbox` runs with `--endpoint-records`. The routes are
+`PUT` and `GET /endpoint-records/{provider_public_key_hex}`.
+
+- One record per provider key, in memory only, 4096 at most. A full store first drops expired records.
+- A PUT is kept only if the record verifies, its key is the one in the path, and that key is the present
+  key of a Verified or Active provider. The provider list is read from finalized state every 60 s, never
+  per request. It is still used for 5 minutes when reads fail; after that every PUT gets 503.
+- A PUT whose `signed_at` is not newer than the held one gets 409. The same bytes again get 204, so an
+  Agent can refill a mailbox that restarted.
+- A GET returns the held record until it expires, then 404. For six minutes after a start
+  (`--endpoint-warmup`) a missing record gives 503 instead of 404.
+- 30 PUTs per minute per source address (per /64 for IPv6).
+- The store does not check the `host:port` form or the address range. Every reader applies §5 itself.
+
+### §3. What the validator does with it
+
+With `VALIDATOR_ENDPOINT_MAILBOXES` set, every mailbox is asked in parallel under one deadline of 5 s, and
+the validator verifies each answer itself. It keeps the newest valid record per provider account and uses
+it for 5 minutes before it reads again.
+
+| Situation | What the validator does |
+|---|---|
+| A valid record is held | dials it |
+| The held record has expired and no newer one is found | still dials it: a provider that stops publishing is challenged at its last known address, and no answer there scores zero |
+| No record is held, and every counted mailbox answered 404 | asks the dashboard; with `VALIDATOR_DASHBOARD_FALLBACK=off`, scores zero without dialing |
+| The provider's own signed record fails §5, and none is held | scores zero, no dial, dashboard not asked |
+| No record is held, and a counted mailbox failed or answered anything else | with the fallback off: no score, tried again later. With it on: the dashboard is asked |
+| The provider is not Verified or Active on chain | no dial, no score |
+
+- "No record" and "refused" need at least two counted mailboxes and no failure among them in that read. A
+  mailbox that gave no usable answer for 10 minutes is left out of the count, which never goes below two.
+  With one mailbox configured there is no such verdict, unless the test switch
+  `VALIDATOR_SINGLE_MAILBOX_VERDICTS=true` is set.
+- A missing record is not scored in the first 10 minutes after the provider became live for this
+  validator, or after its key changed (at most once an hour for key changes).
+- The fallback is on by default. An address from the dashboard is not signed by the provider and not
+  pinned, and it does not count for K6.
+- Declared bandwidth is rounded down to whole Mbps. If either direction is then 0, the Network dimension
+  is not scored. The declaration is the provider's own, and it is not compared with its market offer.
+
+### §4. The Control Plane's part
+
+None for a provider that publishes and an Agent with a chain client. The heartbeat's validator list and
+the dashboard's `agent-endpoint` route stay for deployments without them.
+
+### §5. Address rules
+
+- `host:port`, no scheme, no path. The port is 1 to 65535. The host is an IP literal in canonical text, or
+  a DNS name of letter-digit-hyphen labels that is not made only of digits and dots (`127.1` and
+  `2130706433` are refused).
+- Only public unicast addresses. Refused: private, loopback, link-local, multicast, unspecified, `0.0.0.0/8`,
+  `100.64.0.0/10`, `240.0.0.0/4`, unique-local IPv6, IPv4-mapped IPv6, NAT64 `64:ff9b::/96`, 6to4
+  `2002::/16` and `::/96`. `VALIDATOR_ALLOW_PRIVATE_ENDPOINTS=true` lifts this for local stacks only.
+- A name is resolved once per dial. If any address it gives is refused, the endpoint is refused. The
+  connection goes to the first checked address, not to a second lookup.
+- The Agent converts its configured `https://host:port` to this form at start and does not start if it
+  cannot, when mailboxes are configured. It checks the form, not the range: an Agent with a private address
+  starts, publishes it, and is refused by validators.
+
+**§5b. Publisher rules (the Agent).** Off unless `AGENT_ENDPOINT_MAILBOXES` is set.
+
+- It signs with its identity key, which is the provider's present key on chain.
+- `signed_at` strictly increases, across restarts and clock changes. The last value is saved before a
+  record is sent (`<state_path>-endpoint-signed-at`). If the saved value is more than 60 s ahead of the
+  clock, nothing new is signed until the clock catches up.
+- It signs at start and again when a third of the lifetime remains. In between it sends the same bytes to
+  each mailbox every 300 s, or after 30, 60, 120, 240 and then 300 s when a mailbox refuses or is down.
+- The address, the bandwidth, the TLS certificate and the identity key are read once, at start. A change
+  of any of them takes effect at the next restart, which signs a new record.
+
+### §6. The TLS key pin
+
+- The pin is on the public key, so a renewed certificate for the same key keeps matching.
+- The validator compares the pin with the key the Agent presents. On a mismatch it reads the record once
+  more and dials once more if the pin changed; then the challenge fails.
+- An all-zero pin means "not pinned": it is logged and the dial goes on.
+- When the operator gives a CA file for Agents, the certificate must also verify against it. Without one,
+  only the pin is checked, and the certificate's issuer and dates are not.
+- The pin is not what makes a challenge honest: the answer is signed, and it is checked with the
+  provider's key from the chain.
+
+### §7. Key rotation (ADR-049 Amendment 6)
+
+- The provider's account never changes; its signing key does. The mailbox stores and serves by **key**; the
+  validator holds records by **account** and looks up the present key in finalized state.
+- `rotate-key` needs the Agent stopped. The restarted Agent signs a record with the new key, and
+  publishes it once the mailbox has read the new key from the chain (60 s at most between two reads).
+- As soon as the validator reads the new key it drops the record held under the old one and asks for the
+  new key's record. The 10-minute window of §3 starts again.
+- The mailbox refuses new records under the old key at its next list read. It does not delete the one it
+  holds, which stays readable until it expires. A reader that asks by the present key never sees it.
+
+### §8. What it protects, and privacy
+
+- A mailbox, or anyone between it and the reader, cannot forge or change a record. They can withhold one,
+  delay it, or serve an older one that is still valid. This is why a reader uses at least two mailboxes of
+  different operators, and why it keeps the highest `signed_at` it has seen.
+- **Privacy.** The record is public: anyone who knows a provider's key can GET it. It is a signed link
+  between a key and an address, and **anyone who reads it can keep it for ever**. Expiry stops readers from
+  acting on it; it does not erase it or make the signature less verifiable. Someone who polls the mailboxes
+  can build a provider's address history. Off chain means that the network does not itself keep that
+  history for everyone. It does not make the address secret. A provider that must hide a home address needs
+  an address that is not its home's.
+
+### §9. Where code and text differ
+
+Found while writing this amendment, at `aaa08283`. None is corrected here.
+
+1. **The held record does not survive a validator restart.** The reviewed design kept the last valid
+   record on disk. The code keeps it in memory. After a restart, a provider whose record has expired is
+   "no record", not "expired": it is scored zero without a dial, or, with the fallback on, reached through
+   the dashboard. The rule "the dashboard never replaces a record once held" therefore holds only within one
+   run of the process.
+2. **No re-signing at the moment the TLS key changes.** The design asks for it and `next_action` has the
+   input for it, but the Agent always passes "unchanged", because the served certificate is fixed until a
+   restart. The module comment "republished on any change of its endpoint or bandwidth" is true only
+   through a restart.
+3. **One configured mailbox.** Comments in `records.go` and one line of the operator's page say that a
+   single mailbox decides alone. It does not, unless the test switch is set.
+4. **"Refused" does not cover a held record.** If the provider publishes a newer record that fails §5, the
+   validator keeps using the older one it holds.
+5. **Wrong-key error.** The Rust side reports a key that is not a curve point as `BadKey`, the Go side as
+   `ErrBadSignature`. Both refuse the record, and the mailbox answers 403.
+6. **Encoding note.** The Rust comment says the endpoint is UTF-8. Both sides accept printable ASCII only.
+7. **Transport.** Mailbox URLs are `http://` only on both sides, and `https://` is refused. Requiring
+   `https://` is a separate change, needed before a network of several operators.
+
+### Reuse by other readers
+
+Another component that needs a provider's address (a gateway, for example) uses the same record under the
+same rules: the key from finalized state, §5 before any dial, and the newest `signed_at`. Continuing to
+dial an **expired** record is a rule for scoring, not for traffic: a component that carries a tenant's
+traffic treats an expired record as missing. A different statement, such as the address of one lease,
+needs its own domain string and its own ADR.
+
+### Alternatives considered
+
+- **The address on chain:** needs no mailbox, and publishes home addresses for ever.
+- **A counter for the order:** a single record at the maximum value blocks the key for good.
+- **Pinning the certificate:** each renewal would fail challenges until the record is sent again.
