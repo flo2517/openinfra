@@ -432,6 +432,7 @@ impl Signer {
             .map_err(Failure::transient)?
         {
             let (outbox_job, envelope) = decode_outbox(&record).map_err(Failure::refused_from)?;
+            self.fork_check(&subject, &envelope).await?;
             let signed = self.send_outbox(&subject, &envelope).await?;
             if outbox_job == job.id {
                 self.finish(job, &subject)?;
@@ -553,6 +554,85 @@ impl Signer {
             .clear_outbox(PROVIDER_ATTESTED, subject)
             .map_err(Failure::transient)?;
         Ok(())
+    }
+
+    /// EA14b: before a stored entry is resent, the Control Plane's head is
+    /// read. A different entry at the stored entry's sequence, signed by this
+    /// Agent and verifying, is a fork: the subject stops for good. Anything
+    /// else the head shows lets the resend go on; a refused resend parks.
+    async fn fork_check(
+        &self,
+        subject: &[u8],
+        ours: &sharedv1::EventEnvelope,
+    ) -> std::result::Result<(), Failure> {
+        let stored = match self.checker.stored_head(subject).await {
+            Ok(stored) => stored,
+            Err(e)
+                if e.downcast_ref::<HealableRefusal>().is_some()
+                    || e.downcast_ref::<PermanentRefusal>().is_some() =>
+            {
+                return Err(Failure::Parked(e));
+            }
+            Err(e) => {
+                return Err(Failure::Transient(e.context(
+                    "control plane head not answered; the stored entry waits",
+                )));
+            }
+        };
+        let Some(theirs) = stored else {
+            return Ok(());
+        };
+        if theirs.subject_type != PROVIDER_ATTESTED || theirs.subject_id != subject {
+            return Err(Failure::parked("control plane head names another subject"));
+        }
+        let (sequence, event_id) = envelope_position(ours).map_err(Failure::refused_from)?;
+        let (their_sequence, their_id) = envelope_position(&theirs).map_err(Failure::Parked)?;
+        if their_sequence != sequence || their_id == event_id {
+            return Ok(());
+        }
+        let signed = signed_from_envelope(&theirs).map_err(Failure::Parked)?;
+        let own_key = decode_own_key(&self.identity)
+            .await
+            .map_err(Failure::transient)?;
+        if signed.signer_public_key != own_key {
+            return Err(Failure::parked(
+                "control plane holds another entry at this sequence, not signed by this Agent",
+            ));
+        }
+        let prev_event_hash: [u8; 32] =
+            theirs.prev_event_hash.as_slice().try_into().map_err(|_| {
+                Failure::parked("control plane head prev_event_hash is not 32 bytes")
+            })?;
+        let chain_anchor =
+            match &theirs.chain_anchor {
+                Some(anchor) => Some(ChainAnchor {
+                    lease_id: anchor.lease_id,
+                    block_hash: anchor.block_hash.as_slice().try_into().map_err(|_| {
+                        Failure::parked("control plane head anchor is not 32 bytes")
+                    })?,
+                }),
+                None => None,
+            };
+        let fields = EntryFields {
+            subject_type: PROVIDER_ATTESTED,
+            subject_id: subject,
+            sequence: their_sequence,
+            prev_event_hash,
+            event_type: &theirs.event_type,
+            payload: &theirs.payload,
+            chain_anchor,
+        };
+        let verified = verify_entry(&*self.identity, &fields, &signed)
+            .await
+            .map_err(Failure::transient)?;
+        if !verified {
+            return Err(Failure::parked(
+                "control plane head signature does not verify",
+            ));
+        }
+        Err(Failure::refused(
+            "control plane holds a different entry at the stored sequence",
+        ))
     }
 
     fn is_checked(&self, subject: &[u8]) -> bool {
@@ -1915,6 +1995,59 @@ mod tests {
             .attest("w1", 9, "STOPPED", b"{}")
             .await
             .expect("the Control Plane accepts after the restart: the subject is not stopped");
+    }
+
+    /// EA14b: a stored entry whose send was lost meets, on the resend, a
+    /// different entry this Agent signed at the same sequence. The resend
+    /// must not go out; the subject stops for good.
+    #[tokio::test]
+    async fn a_resend_that_meets_a_fork_stops_the_subject() {
+        let subject = b"provider-a:w1".to_vec();
+        let heads = Arc::new(MemoryHeads::default());
+        let lost = Arc::new(RecordingSubmitter::default());
+        *lost.fail.lock().unwrap() = true;
+        let first = Arc::new(emitter_with(
+            lost.clone(),
+            heads.clone(),
+            Arc::new(FixedAnchors { refuse: false }),
+        ));
+        let job = spawn_attest(&first, "RUNNING");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        job.abort();
+        drop(first);
+
+        let cp = Arc::new(RecordingSubmitter::default());
+        let other = emitter_with(
+            cp.clone(),
+            Arc::new(MemoryHeads::default()),
+            Arc::new(FixedAnchors { refuse: false }),
+        );
+        other.attest("w1", 9, "STOPPED", b"{}").await.unwrap();
+
+        let restarted = emitter_with(
+            cp.clone(),
+            heads.clone(),
+            Arc::new(FixedAnchors { refuse: false }),
+        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            restarted.attest("w1", 9, "RUNNING", b"{}"),
+        )
+        .await
+        .expect("the resend meets the fork in time");
+        assert!(result.is_err(), "a fork at the stored sequence must refuse");
+        assert!(
+            heads
+                .refused(PROVIDER_ATTESTED, &subject)
+                .unwrap()
+                .is_some(),
+            "the fork stops the subject for good"
+        );
+        let sent = cp.sent.lock().unwrap();
+        assert!(
+            sent.iter().all(|e| e.event_type != "RUNNING"),
+            "the stored resend must not reach the Control Plane"
+        );
     }
 
     #[tokio::test]
