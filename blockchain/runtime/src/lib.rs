@@ -486,7 +486,9 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // while it takes evidence (ADR-011 Amendments 1 and 2);
     // the gateway's update call is added (ADR-069 Amendment 4). No storage
     // migration: governance's RuntimeSince is written by its upgrade hook.
-    spec_version: 39,
+    // 39 -> 40: a metering statement names its chain (ADR-029 Amendment 3). No
+    // call, storage or transaction version changes, and no migration.
+    spec_version: 40,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -2958,12 +2960,12 @@ impl pallet_escrow::WeightInfo for EscrowWeightInfo {
     }
 
     fn stream_settle() -> Weight {
-        measured(325_700_000, 10_454, 25, 11)
+        measured(325_700_000, 10_508, 25, 11)
     }
 
     fn complete_and_payout() -> Weight {
         // Also completes the lease, which leaves a full mesh network.
-        measured(605_293_000, 14_311, 36, 23)
+        measured(605_293_000, 14_365, 36, 23)
     }
 
     fn refund_escrow() -> Weight {
