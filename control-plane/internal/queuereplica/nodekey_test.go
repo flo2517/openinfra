@@ -1,0 +1,69 @@
+package queuereplica
+
+import (
+	"errors"
+	"os"
+	"runtime"
+	"testing"
+
+	"github.com/openinfra/network/internal/queuestore"
+)
+
+// The node creates its own key file, mode 0600, and reloads the same key.
+func TestNodeKeyCreatedOnceAndReloaded(t *testing.T) {
+	path := NodeKeyPath(t.TempDir())
+	a, err := LoadOrCreateNodeKey(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		info, _ := os.Stat(path)
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("the node key must be mode 0600, got %v", info.Mode().Perm())
+		}
+	}
+	b, err := LoadOrCreateNodeKey(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.PublicKey() != b.PublicKey() {
+		t.Fatal("a restart must reload the same node key")
+	}
+}
+
+// A file that is not a 32-byte seed is refused, never overwritten.
+func TestNodeKeyRefusesAShortFile(t *testing.T) {
+	path := NodeKeyPath(t.TempDir())
+	if err := os.WriteFile(path, []byte("abcd\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadOrCreateNodeKey(path); err == nil {
+		t.Fatal("a short key file must be refused")
+	}
+	if raw, _ := os.ReadFile(path); string(raw) != "abcd\n" {
+		t.Fatal("the existing file must not be overwritten")
+	}
+}
+
+// A durable, caught-up confirmation verifies under the node key; any other state
+// is refused, so an unsigned reply never votes.
+func TestSignConfirmationOnlyWhenDurableAndCaught(t *testing.T) {
+	s, err := LoadOrCreateNodeKey(NodeKeyPath(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	genesis, hash := [32]byte{0x67, 0x01}, [32]byte{0xaa}
+	status, sig, err := s.SignConfirmation(genesis, hash, 7, true, true)
+	if err != nil || status != queuestore.StatusConfirmed {
+		t.Fatalf("a durable, caught-up entry must be signed: %v", err)
+	}
+	pub := s.PublicKey()
+	if err := queuestore.ConfirmAppend(1, genesis, [][32]byte{pub}, hash, 7, []queuestore.ReplicaReply{{Key: pub, EntryHash: hash, Sequence: 7, Status: status, Signature: sig}}); err != nil {
+		t.Fatalf("the signed confirmation must count: %v", err)
+	}
+	for name, c := range map[string][2]bool{"in memory": {false, true}, "recovering": {true, false}} {
+		if _, _, err := s.SignConfirmation(genesis, hash, 7, c[0], c[1]); !errors.Is(err, ErrNotConfirmable) {
+			t.Fatalf("%s must not be signed: %v", name, err)
+		}
+	}
+}

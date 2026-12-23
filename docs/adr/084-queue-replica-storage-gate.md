@@ -76,7 +76,9 @@ A replica's confirmation (ADR-084 rules 6 and 7) is a signature by the replica's
 
 **Certificate.** The provider's Ed25519 identity signs, offline (`agent-cli`, the provider key never leaves the Agent), a message of the form `openinfra-queue-replica-cert-v1 || genesis (32) || provider account (32) || node key (32) || u8 length || purpose || issued_at (u64 BE) || not_after (u64 BE)`. The purpose is `queue replica`. The validity is at most 30 days from `issued_at`.
 
-**Node key.** The queue node holds its own Ed25519 key in a 0600 file it creates itself. Nothing else signs for the node.
+**Node key.** The queue node holds its own Ed25519 key in a 0600 file it creates itself. Nothing else signs for the node. The file is `replica.ed25519` in the node's directory, holding the 32-byte seed in hex.
+
+**Rotated identity.** When the provider's identity rotates, the certificate must be issued again with the new key before that provider's replies count. A certificate signed by the old key is refused once the registry shows the new key, so a rotation never leaves an old vote standing.
 
 **Confirmation.** A replica answers an append with its signed status, `replica_key` (the node key), `status` and a signature over `openinfra-queue-confirm-v1 || genesis || entry hash || sequence (u64 BE) || status (u8)`. Status `0x03` (durable and caught up) is the only one that votes. A reply that is unsigned, unsigned for this chain, or for another status does not vote.
 
@@ -84,4 +86,6 @@ A replica's confirmation (ADR-084 rules 6 and 7) is a signature by the replica's
 
 **Shared vector.** `control-plane/internal/queuereplica/testdata/replica-cert-vectors.json` is the same file as `provider-agent/crates/agent-core/testdata/replica-cert-vectors.json`. The Go and Rust tests both check the message bytes and the signatures against it.
 
-**Not yet built.** The node's key file and its signing, and the producer's fan-out. The fan-out is the next step after the certificate is cleared by security.
+**Built here.** The node's key file (`LoadOrCreateNodeKey`, 0600, never overwritten) and its signer, which signs a confirmation only when the entry is durable and the node is caught up.
+
+**Not yet built.** The `AppendResponse` fields that carry the reply, the node's certificate read, the `agent-cli` command that writes a certificate, and the producer's fan-out.
