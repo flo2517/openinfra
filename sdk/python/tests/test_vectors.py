@@ -55,6 +55,7 @@ def test_schedule_workload_matches_go(case):
         cpu_millicores=case["cpu_millicores"],
         ram_mb=case["ram_mb"],
         storage_gb=case["storage_gb"],
+        gpu_count=case.get("gpu_count", 0),
         zone=case["zone"],
         min_reputation_bps=case["min_reputation_bps"],
         requires_vm=case["requires_vm"],

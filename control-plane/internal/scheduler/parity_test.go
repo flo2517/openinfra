@@ -69,6 +69,7 @@ type parityRequirements struct {
 	CPUMillicores uint32 `json:"cpu_millicores"`
 	RAMMB         uint64 `json:"ram_mb"`
 	StorageGB     uint64 `json:"storage_gb"`
+	GPUCount      uint32 `json:"gpu_count,omitempty"`
 }
 
 type parityConstraints struct {
@@ -90,6 +91,7 @@ type parityCandidate struct {
 	AvailCPUMillicores uint32 `json:"avail_cpu_millicores"`
 	AvailRAMMB         uint64 `json:"avail_ram_mb"`
 	AvailStorageGB     uint64 `json:"avail_storage_gb"`
+	AvailGPUs          uint32 `json:"avail_gpus,omitempty"`
 	// Reputation is [compute, storage, network, availability, reliability];
 	// nil = no on-chain record (the DEFAULT-vector convention both sides
 	// implement).
@@ -130,6 +132,11 @@ func rep(c, s, n, a, r uint32) *[5]uint32 { return &[5]uint32{c, s, n, a, r} }
 // fits is a candidate with ample capacity for every case's requirements.
 func fits(id uint8, reputation *[5]uint32) parityCandidate {
 	return parityCandidate{ID: id, AvailCPUMillicores: 8000, AvailRAMMB: 16384, AvailStorageGB: 500, Reputation: reputation}
+}
+
+func withGPUs(candidate parityCandidate, free uint32) parityCandidate {
+	candidate.AvailGPUs = free
+	return candidate
 }
 
 // parityCases is the authored INPUT table (outputs are filled in by
@@ -249,6 +256,17 @@ func parityCases() []parityCase {
 		{Name: "no-eligible-candidate-yields-an-empty-ranking", Profile: 1,
 			Requirements: parityRequirements{CPUMillicores: 64000, RAMMB: 1 << 20, StorageGB: 1 << 20}, Constraints: none,
 			Candidates: []parityCandidate{fits(1, rep(900, 900, 900, 900, 900)), fits(2, nil)}},
+		{Name: "gpu-request-excludes-providers-without-enough-gpus", Profile: 1,
+			Requirements: parityRequirements{CPUMillicores: 1000, RAMMB: 100, StorageGB: 10, GPUCount: 2}, Constraints: none,
+			Candidates: []parityCandidate{
+				fits(1, rep(900, 900, 900, 900, 900)),
+				withGPUs(fits(2, rep(800, 800, 800, 800, 800)), 1),
+				withGPUs(fits(3, rep(100, 100, 100, 100, 100)), 2),
+				withGPUs(fits(4, rep(500, 500, 500, 500, 500)), 4),
+			}},
+		{Name: "gpu-request-with-no-gpu-provider-yields-an-empty-ranking", Profile: 1,
+			Requirements: parityRequirements{CPUMillicores: 1000, RAMMB: 100, StorageGB: 10, GPUCount: 1}, Constraints: none,
+			Candidates: []parityCandidate{fits(1, nil), fits(2, nil)}},
 	}
 	return cases
 }
@@ -276,6 +294,7 @@ func goParityDecision(t *testing.T, c parityCase) parityExpected {
 			CPUAvailableCores:     float32(p.AvailCPUMillicores) / 1000,
 			RAMAvailableMB:        int64(p.AvailRAMMB),
 			StorageAvailableGB:    int64(p.AvailStorageGB),
+			FreeGPUs:              p.AvailGPUs,
 			Zone:                  p.Zone,
 			VirtualizationCapable: p.VirtualizationCap,
 		}
@@ -295,6 +314,7 @@ func goParityDecision(t *testing.T, c parityCase) parityExpected {
 		Cpu:       float32(c.Requirements.CPUMillicores) / 1000,
 		RamMb:     int64(c.Requirements.RAMMB),
 		StorageGb: int64(c.Requirements.StorageGB),
+		GpuCount:  int32(c.Requirements.GPUCount),
 	}
 	constraints := &sharedv1.WorkloadConstraints{
 		RequiredZone:  c.Constraints.RequiredZone,

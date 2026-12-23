@@ -109,6 +109,9 @@ struct FakeState {
     lease_states: std::collections::HashMap<u64, pallet_openinfra_lease::LeaseState>,
     closed_leases: Vec<u64>,
     cancelled_leases: Vec<u64>,
+    /// ADR-054: offered GPUs and the reserved ones.
+    gpus: std::collections::HashMap<u64, u8>,
+    committed_gpus: std::collections::HashMap<u64, u8>,
 }
 
 thread_local! {
@@ -160,10 +163,36 @@ impl CandidateSource<u64> for FakeCandidate {
             ))
         })
     }
+    fn available_gpus(provider: &u64) -> u8 {
+        STATE.with(|s| {
+            let st = s.borrow();
+            let offered = st.gpus.get(provider).copied().unwrap_or(0);
+            offered.saturating_sub(st.committed_gpus.get(provider).copied().unwrap_or(0))
+        })
+    }
 }
 
 pub struct FakeLedger;
 impl CapacityLedger<u64> for FakeLedger {
+    fn reserve_gpus(provider: &u64, count: u8) -> DispatchResult {
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            let offered = st.gpus.get(provider).copied().unwrap_or(0);
+            let entry = st.committed_gpus.entry(*provider).or_insert(0);
+            *entry = entry
+                .checked_add(count)
+                .filter(|total| *total <= offered)
+                .ok_or(DispatchError::Other("gpu capacity exceeded"))?;
+            Ok(())
+        })
+    }
+    fn release_gpus(provider: &u64, count: u8) {
+        STATE.with(|s| {
+            if let Some(entry) = s.borrow_mut().committed_gpus.get_mut(provider) {
+                *entry = entry.saturating_sub(count);
+            }
+        });
+    }
     fn reserve(provider: &u64, cpu: u32, ram: u64, storage: u64) -> DispatchResult {
         STATE.with(|s| {
             let mut st = s.borrow_mut();
@@ -285,6 +314,7 @@ fn req(cpu: u32, ram: u64, storage: u64) -> BoundedRequirements {
         cpu_millicores: cpu,
         ram_mb: ram,
         storage_gb: storage,
+        gpu_count: 0,
     }
 }
 
@@ -2650,11 +2680,12 @@ fn scoring_parity_cross_language_vectors() {
         let name = case["name"].as_str().expect("case name");
         let profile = case["profile"].as_u64().expect("profile") as u8;
         let r = &case["requirements"];
-        let requirements = req(
+        let mut requirements = req(
             r["cpu_millicores"].as_u64().expect("cpu_millicores") as u32,
             r["ram_mb"].as_u64().expect("ram_mb"),
             r["storage_gb"].as_u64().expect("storage_gb"),
         );
+        requirements.gpu_count = r["gpu_count"].as_u64().unwrap_or(0) as u8;
         let c = &case["constraints"];
         let constraints = BoundedConstraints::<Test> {
             required_zone: zone(
@@ -2707,6 +2738,8 @@ fn scoring_parity_cross_language_vectors() {
                     p["virtualization_capable"].as_bool().expect("vm"),
                     reputation,
                 );
+                let gpus = p["avail_gpus"].as_u64().unwrap_or(0) as u8;
+                STATE.with(|s| s.borrow_mut().gpus.insert(id, gpus));
                 ids.push(id);
             }
 
@@ -3810,5 +3843,117 @@ fn one_replica_of_a_group_can_be_cancelled_alone_and_a_replay_does_not_replace_i
         assert_ok!(schedule_group(42, commitment, &hashes, SPEC_VERSION_V1));
         assert_eq!(NextLeaseId::<Test>::get(), next, "nothing is placed again");
         assert_eq!(committed(provider), (0, 0, 0));
+    });
+}
+
+/// ADR-054: a GPU request only lands on a provider with enough free GPUs,
+/// the reservation shrinks what is free, and abandonment gives it back.
+#[test]
+fn gpu_requests_are_placed_reserved_and_released() {
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        let capacity = (8_000, 16_000, 100);
+        seed_provider(1, capacity, capacity, b"", false, None);
+        seed_provider(2, capacity, capacity, b"", false, None);
+        STATE.with(|s| s.borrow_mut().gpus.insert(2, 1));
+        let mut request = req(1_000, 1_024, 10);
+        request.gpu_count = 1;
+        let schedule = |hash: u8, request: BoundedRequirements| {
+            Scheduling::schedule_workload(
+                RuntimeOrigin::signed(42),
+                [hash; 32],
+                1,
+                request,
+                BoundedConstraints::<Test> {
+                    required_zone: zone(b""),
+                    min_reputation_bps: 0,
+                    requires_vm: false,
+                },
+                100,
+                SPEC_VERSION_V1,
+                BoundedDelivery::default(),
+            )
+        };
+
+        let mut too_many = request;
+        too_many.gpu_count = 2;
+        assert_eq!(
+            schedule(1, too_many),
+            Err(pallet_scheduling::Error::<Test>::NoEligibleProvider.into())
+        );
+
+        assert_ok!(schedule(2, request));
+        let (lease_id, winner, _) = last_scheduled(&[2u8; 32]);
+        assert_eq!(winner, 2);
+        assert_eq!(pallet_scheduling::ScheduledGpus::<Test>::get(lease_id), 1);
+        assert_eq!(
+            schedule(3, request),
+            Err(pallet_scheduling::Error::<Test>::NoEligibleProvider.into())
+        );
+
+        System::set_block_number(1_000_000);
+        assert_ok!(Scheduling::abandon_unstarted_lease(
+            RuntimeOrigin::signed(42),
+            lease_id
+        ));
+        assert_eq!(pallet_scheduling::ScheduledGpus::<Test>::get(lease_id), 0);
+        assert_ok!(schedule(4, request));
+    });
+}
+
+/// ADR-038 Amendment 1 with ADR-054: every replica of a GPU group reserves a
+/// GPU on its own provider, and a group that needs more GPU providers than
+/// exist is refused whole.
+#[test]
+fn a_gpu_replica_group_reserves_one_gpu_on_each_provider() {
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        seed_three_providers();
+        STATE.with(|s| {
+            let gpus = &mut s.borrow_mut().gpus;
+            gpus.insert(1, 1);
+            gpus.insert(2, 1);
+        });
+        let mut request = req(1000, 100, 10);
+        request.gpu_count = 1;
+        let schedule = |commitment: u8, hashes: &[[u8; 32]]| {
+            Scheduling::schedule_replica_group(
+                RuntimeOrigin::signed(42),
+                [commitment; 32],
+                group_hashes(hashes),
+                GroupDeliveries::default(),
+                PROFILE_COMPUTE_INTENSIVE,
+                request,
+                no_constraints(),
+                100,
+                SPEC_VERSION_V1,
+            )
+        };
+
+        assert_noop!(
+            schedule(0xD1, &[[11u8; 32], [12u8; 32], [13u8; 32]]),
+            pallet_scheduling::Error::<Test>::InsufficientDistinctProviders
+        );
+
+        assert_ok!(schedule(0xD2, &[[14u8; 32], [15u8; 32]]));
+        let mut providers = std::collections::BTreeSet::new();
+        for hash in [[14u8; 32], [15u8; 32]] {
+            let (lease_id, provider, _) = last_scheduled(&hash);
+            assert_eq!(pallet_scheduling::ScheduledGpus::<Test>::get(lease_id), 1);
+            providers.insert(provider);
+        }
+        assert_eq!(providers, [1u64, 2].into_iter().collect());
+
+        let (lease_id, _, _) = last_scheduled(&[14u8; 32]);
+        System::set_block_number(1_000_000);
+        assert_ok!(Scheduling::abandon_unstarted_lease(
+            RuntimeOrigin::signed(42),
+            lease_id
+        ));
+        assert_eq!(pallet_scheduling::ScheduledGpus::<Test>::get(lease_id), 0);
     });
 }

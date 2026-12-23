@@ -59,37 +59,51 @@ func TestTwox128MatchesSubstrate(t *testing.T) {
 }
 
 func TestStorageKeyLayout(t *testing.T) {
-	var h [32]byte
-	h[0] = 9
-	k := StorageKey("QueueRegistry", h)
-	if len(k) != 16+16+16+32 {
+	owner, h := [32]byte{5}, [32]byte{9}
+	k := StorageKey("QueueRegistry", owner, h)
+	if len(k) != 16+16+2*(16+32) {
 		t.Fatalf("key length %d", len(k))
 	}
 	if !bytes.Equal(k[:16], twox128([]byte("QueueRegistry"))) || !bytes.Equal(k[16:32], twox128([]byte("Queues"))) {
 		t.Fatal("key prefix must be the pallet and item hashes")
 	}
-	if !bytes.Equal(k[48:], h[:]) {
-		t.Fatal("the key must end with the queue id hash itself (Blake2_128Concat)")
+	if !bytes.Equal(k[48:80], owner[:]) || !bytes.Equal(k[96:], h[:]) {
+		t.Fatal("the key must hold the owner, then the queue id hash (Blake2_128Concat)")
 	}
 }
 
-func encodeRecord(owner, commitment [32]byte, version uint32, retired byte) []byte {
-	out := append(append([]byte(nil), owner[:]...), commitment[:]...)
-	out = binary.LittleEndian.AppendUint32(out, version)
+// The key and value the runtime itself writes, checked on its side by the
+// runtime test queue_registry_storage_layout.
+func TestReaderMatchesTheRuntime(t *testing.T) {
+	key := StorageKey(DefaultPallet, [32]byte(bytes.Repeat([]byte{5}, 32)), [32]byte(bytes.Repeat([]byte{9}, 32)))
+	if got := hex.EncodeToString(key); got != "670cb6c350ddd61762549522235660d5b5cd230cad01da4acb0378dad6ed82e97761d915d8128235013205e44e6f9d400505050505050505050505050505050505050505050505050505050505050505c31a7a4064b2bdc1adbe1a0157befeb00909090909090909090909090909090909090909090909090909090909090909" {
+		t.Fatalf("storage key = %s", got)
+	}
+	raw, err := hex.DecodeString("02020202020202020202020202020202020202020202020202020202020202020300000001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := DecodeRecord(raw)
+	if err != nil || !r.Found || r.Commitment != [32]byte(bytes.Repeat([]byte{2}, 32)) || r.Version != 3 || !r.Retired {
+		t.Fatalf("record = %+v %v", r, err)
+	}
+}
+
+func encodeRecord(commitment [32]byte, version uint32, retired byte) []byte {
+	out := binary.LittleEndian.AppendUint32(append([]byte(nil), commitment[:]...), version)
 	return append(out, retired)
 }
 
 func TestDecodeRecordAndItsRefusals(t *testing.T) {
-	var owner, commit [32]byte
-	owner[0], commit[0] = 1, 2
-	r, err := DecodeRecord(encodeRecord(owner, commit, 3, 1))
-	if err != nil || !r.Found || r.Owner != owner || r.Commitment != commit || r.Version != 3 || !r.Retired {
+	commit := [32]byte{2}
+	r, err := DecodeRecord(encodeRecord(commit, 3, 1))
+	if err != nil || !r.Found || r.Commitment != commit || r.Version != 3 || !r.Retired {
 		t.Fatalf("decode = %+v %v", r, err)
 	}
-	if _, err := DecodeRecord(encodeRecord(owner, commit, 3, 2)); err == nil {
+	if _, err := DecodeRecord(encodeRecord(commit, 3, 2)); err == nil {
 		t.Fatal("a retired flag other than 0 or 1 must be refused")
 	}
-	if _, err := DecodeRecord(encodeRecord(owner, commit, 3, 0)[:60]); err == nil {
+	if _, err := DecodeRecord(encodeRecord(commit, 3, 0)[:36]); err == nil {
 		t.Fatal("a short record must be refused")
 	}
 }
@@ -112,9 +126,9 @@ func TestReaderFeedsAdmission(t *testing.T) {
 	}
 	commit := tenantclient.QueueCommitment(queueID, owner, replicas, ph)
 	idHash := tenantclient.QueueIDHash(owner, queueID)
-	key := "0x" + hex.EncodeToString(StorageKey(DefaultPallet, idHash))
+	key := "0x" + hex.EncodeToString(StorageKey(DefaultPallet, owner, idHash))
 	rpc := &fakeRPC{height: "0x64", storage: map[string]string{
-		key: "0x" + hex.EncodeToString(encodeRecord(owner, commit, 1, 0)),
+		key: "0x" + hex.EncodeToString(encodeRecord(commit, 1, 0)),
 	}}
 	a, err := Admit(NewChainReader(rpc, ""), queueID, policy, replicas)
 	if err != nil {
@@ -152,7 +166,7 @@ func contains(xs []string, want string) bool {
 // A missing queue is Found false, not an error.
 func TestMissingQueueIsNotFound(t *testing.T) {
 	chain := NewChainReader(&fakeRPC{height: "0x64", storage: map[string]string{}}, "")
-	rec, err := chain.Queue([32]byte{1})
+	rec, err := chain.Queue([32]byte{5}, [32]byte{1})
 	if err != nil || rec.Found {
 		t.Fatalf("missing queue: %+v %v", rec, err)
 	}
@@ -164,7 +178,7 @@ func TestUnreadableNodeRefuses(t *testing.T) {
 	if _, err := chain.FinalizedHeight(); err == nil {
 		t.Fatal("height from an unreadable node must be an error")
 	}
-	if _, err := chain.Queue([32]byte{1}); err == nil {
+	if _, err := chain.Queue([32]byte{5}, [32]byte{1}); err == nil {
 		t.Fatal("a queue read from an unreadable node must be an error")
 	}
 }

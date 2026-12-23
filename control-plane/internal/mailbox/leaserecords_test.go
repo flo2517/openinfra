@@ -23,6 +23,15 @@ type fakeLeaseHead struct {
 	exists    bool
 	present   [32]byte
 	err       error
+	gateways  map[[32]byte][32]byte
+}
+
+func (h *fakeLeaseHead) GatewayTransportKey(_ context.Context, account [32]byte) ([32]byte, bool, error) {
+	if h.err != nil {
+		return [32]byte{}, false, h.err
+	}
+	key, ok := h.gateways[account]
+	return key, ok, nil
 }
 
 func (h *fakeLeaseHead) FinalizedBlock() uint64 { return h.finalized }
@@ -70,6 +79,7 @@ func newLeaseRecordRig(t *testing.T, maxPerProvider, maxRecords int) *leaseRecor
 		facts:     LeaseFacts{State: LeaseStateActive, Provider: rig.account, End: 200},
 		exists:    true,
 		present:   rig.present,
+		gateways:  map[[32]byte][32]byte{},
 	}
 	rig.server = NewServer(NewStore(8), nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	rig.store = rig.server.EnableLeaseEndpointRecords(&fakeLeaseMesh{head: rig.head}, rig.genesis, maxPerProvider, maxRecords)
@@ -245,8 +255,8 @@ func TestTheRouteIsOffByDefaultAndTakesPutOnly(t *testing.T) {
 	get := httptest.NewRequest(http.MethodGet, "/lease-endpoint-records/7", nil)
 	grr := httptest.NewRecorder()
 	rig.server.Handler().ServeHTTP(grr, get)
-	if grr.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("GET status %d, want 405 (the signed GET is a later slice)", grr.Code)
+	if grr.Code != http.StatusForbidden {
+		t.Fatalf("plain-http GET: status %d, want 403 (GT1: https is required for a signed read)", grr.Code)
 	}
 }
 

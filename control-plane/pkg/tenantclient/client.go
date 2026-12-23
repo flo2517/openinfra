@@ -273,6 +273,8 @@ type ScheduleParams struct {
 	CPUMillicores uint32
 	RAMMB         uint64
 	StorageGB     uint64
+	// GPUCount is ADR-054's whole-GPU request (0 = none).
+	GPUCount uint8
 	// Zone constrains the candidate set ("" = no zone constraint).
 	Zone string
 	// MinReputationBps is the reputation floor (0 = none, 10_000 max).
@@ -313,6 +315,7 @@ func EncodeScheduleWorkloadCall(p ScheduleParams) ([]byte, error) {
 	call = binary.LittleEndian.AppendUint32(call, p.CPUMillicores)
 	call = binary.LittleEndian.AppendUint64(call, p.RAMMB)
 	call = binary.LittleEndian.AppendUint64(call, p.StorageGB)
+	call = append(call, p.GPUCount)
 	// BoundedConstraints: required_zone BoundedVec<u8> (compact length +
 	// bytes), min_reputation_bps u16, requires_vm bool.
 	call = append(call, blockchainbridge.CompactUint(uint64(len(p.Zone)))...)

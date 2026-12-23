@@ -5,9 +5,10 @@ import assert from 'node:assert/strict';
 import { hexToBytes } from '../src/scale.js';
 import { decodeResourceOffer, decodeCapacityCommitment, availableCapacity } from '../src/resource-market.js';
 
-const BOUNDS = { maxCapabilitiesLen: 16, maxZoneLen: 8 };
-// cpu=4, ram=16, storage=500, capabilities=[1,2], zone="eu1", virtualization_capable=true
-const OFFER_HEX = '040000001000000000000000f4010000000000000801020c65753101';
+const BOUNDS = { maxCapabilitiesLen: 16, maxZoneLen: 8, maxGpuClassLen: 8 };
+// cpu=4, ram=16, storage=500, capabilities=[1,2], zone="eu1", virtualization_capable=true,
+// gpu_count=2, gpu_class="a100"
+const OFFER_HEX = '040000001000000000000000f4010000000000000801020c65753101021061313030';
 // cpu=1, ram=4, storage=100
 const COMMIT_HEX = '0100000004000000000000006400000000000000';
 
@@ -19,6 +20,8 @@ test('decodes a golden ResourceOffer', () => {
   assert.deepEqual([...offer.capabilities], [1, 2]);
   assert.equal(new TextDecoder().decode(offer.zone), 'eu1');
   assert.equal(offer.virtualizationCapable, true);
+  assert.equal(offer.gpuCount, 2);
+  assert.equal(new TextDecoder().decode(offer.gpuClass), 'a100');
 });
 
 test('decodes a golden CapacityCommitment and the available capacity', () => {
@@ -32,16 +35,21 @@ test('refuses a truncated offer instead of returning a partial value', () => {
   assert.throws(() => decodeResourceOffer(hexToBytes(OFFER_HEX.slice(0, -4)), BOUNDS), /truncated/);
 });
 
+test('refuses an offer in the layout before spec 38, which has no GPU fields', () => {
+  const before = OFFER_HEX.slice(0, -'021061313030'.length);
+  assert.throws(() => decodeResourceOffer(hexToBytes(before), BOUNDS), /truncated/);
+});
+
 test('refuses trailing bytes', () => {
   assert.throws(() => decodeCapacityCommitment(hexToBytes(COMMIT_HEX + '00')), /trailing/);
 });
 
 test('refuses a vector longer than the pallet bound', () => {
-  assert.throws(() => decodeResourceOffer(hexToBytes(OFFER_HEX), { maxCapabilitiesLen: 1, maxZoneLen: 8 }), /exceeds bound/);
+  assert.throws(() => decodeResourceOffer(hexToBytes(OFFER_HEX), { ...BOUNDS, maxCapabilitiesLen: 1 }), /exceeds bound/);
 });
 
 test('refuses a bool byte other than 0 or 1', () => {
-  const bad = OFFER_HEX.slice(0, -2) + '02';
+  const bad = OFFER_HEX.replace('6575310102', '6575310202');
   assert.throws(() => decodeResourceOffer(hexToBytes(bad), BOUNDS), /bool/);
 });
 

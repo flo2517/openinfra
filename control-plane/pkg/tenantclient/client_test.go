@@ -156,6 +156,7 @@ func TestEncodeScheduleWorkloadCallGoldenBytes(t *testing.T) {
 		"dc050000",                      // cpu 1500 LE u32
 		"0002000000000000",              // ram 512 LE u64
 		"0a00000000000000",              // storage 10 LE u64
+		"00",                            // gpu_count
 		"086575",                        // compact(2) ++ "eu"
 		"8813",                          // min_reputation 5000 LE u16
 		"00",                            // requires_vm false

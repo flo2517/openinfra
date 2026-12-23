@@ -323,6 +323,11 @@ func (w *Worker) processOne(ctx context.Context) error {
 		if handled, err := w.scheduleOnChain(ctx, item, definition); handled {
 			return err
 		}
+		// ADR-054 §2: only the chain places GPU workloads. Never fall back to
+		// the off-chain ranker, which would not reserve the GPU.
+		if definition.GetRequirements().GetGpuCount() > 0 {
+			return w.retry(ctx, item, "GPU_SCHEDULING_UNAVAILABLE", errors.New("GPU workloads are placed by on-chain scheduling only, which is off or cannot express this request"))
+		}
 		providers, err := w.directory.ListSchedulableProviders(ctx)
 		if err != nil {
 			return w.retry(ctx, item, "DIRECTORY_UNAVAILABLE", err)
@@ -417,7 +422,7 @@ func (w *Worker) processOne(ctx context.Context) error {
 		// Agent re-derives the hash from this field and refuses the push as
 		// workload_definition_missing when it is empty, so it must travel with
 		// every push, not only for Agents that skip verification.
-		request := &agentv1.DeployRequest{WorkloadId: item.WorkloadID, LeaseId: item.LeaseID, Image: item.Image, WorkloadDefinition: item.Definition, Limits: &agentv1.ResourceLimits{CpuCores: definition.Requirements.Cpu, MemoryMb: definition.Requirements.RamMb, EgressMbps: workloadEgressMbps(definition)}, LeaseEnd: timestamppb.New(definitionExpiry)}
+		request := &agentv1.DeployRequest{WorkloadId: item.WorkloadID, LeaseId: item.LeaseID, Image: item.Image, WorkloadDefinition: item.Definition, Limits: &agentv1.ResourceLimits{CpuCores: definition.Requirements.Cpu, MemoryMb: definition.Requirements.RamMb, EgressMbps: workloadEgressMbps(definition), GpuCount: definition.Requirements.GpuCount}, LeaseEnd: timestamppb.New(definitionExpiry)}
 		// ADR-033 §9 / issues #166/#168: a VM-flavored workload carries its
 		// qcow2 reference via a sibling VmSpec message, not `Image` (which
 		// the Agent's Docker path would otherwise misinterpret as an OCI

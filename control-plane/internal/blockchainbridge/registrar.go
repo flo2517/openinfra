@@ -511,8 +511,11 @@ const (
 	// spec_version 34 -> 35, transaction_version stays 22: measured call weights.
 	// spec_version 35 -> 36, transaction_version 22 -> 23: schedule_replica_group (ADR-038 Amendments 1 and 2).
 	// spec_version 36 -> 37, transaction_version 23 -> 24: pallet-mesh (ADR-065); the bridge signs none of its calls.
-	supportedSpecVersion        = 37
-	supportedTransactionVersion = 24
+	// spec_version 37 -> 38, transaction_version 24 -> 25: offers declare GPUs and both schedule
+	// calls carry gpu_count (ADR-054); pallet-storage (ADR-074), pallet-queue-registry (ADR-073),
+	// pallet-epoch (ADR-076) and pallet-gateway (ADR-069), of which the bridge signs no call.
+	supportedSpecVersion        = 38
+	supportedTransactionVersion = 25
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0

@@ -1,7 +1,8 @@
 //! The Agent's endpoint-record publisher (ADR-013 amendment §2, §5b, §6): on a
 //! timer it signs this Agent's record and PUTs it to each configured mailbox.
 //!
-//! Off unless `AGENT_ENDPOINT_MAILBOXES` names at least one mailbox.
+//! The mailboxes are the network's published list, from the chain spec, or
+//! `AGENT_ENDPOINT_MAILBOXES` in its place. With neither, publication is off.
 //! It runs whenever the chain is reachable, with or without a Control Plane (PB1).
 //! The record pins the SHA-256 of the SubjectPublicKeyInfo of the certificate
 //! the gRPC server was started with (PB2, EP7), so it is the key the server
@@ -16,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::network_mailboxes;
 use agent_core::endpoint_publisher::{
     self as publisher, Connection, DeadlineStream, MailboxUrl, PublishAction, TlsConnect,
 };
@@ -28,67 +30,139 @@ use tracing::{error, info, warn};
 pub const TICK_SECS: u64 = 30;
 /// Bound on one PUT exchange, connect to reply (PB4).
 const PUT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often an Agent that publishes off the network's list says so (RR11).
+const OFF_THE_LIST_INTERVAL: Duration = Duration::from_secs(3600);
 /// How long to wait before asking the chain for its genesis again.
 const GENESIS_RETRY: Duration = Duration::from_secs(30);
 /// A record's signed_at may be this far ahead of the clock (the validator's rule).
 const MAX_FUTURE_SKEW_SECS: u64 = 60;
 
-/// What the operator configured, read from the environment.
-pub struct Settings {
-    pub targets: Vec<MailboxUrl>,
-    /// Set when a mailbox is `https://` (RR9f).
+/// One mailbox and how to reach it: an `https://` mailbox is verified with its own
+/// authorities only (HT2).
+pub struct Target {
+    pub url: MailboxUrl,
     pub tls: Option<Arc<TlsConnect>>,
+}
+
+/// Where and what to publish.
+pub struct Settings {
+    pub targets: Vec<Target>,
+    /// The operator's own list has no mailbox of the network's published list, so
+    /// validators find no record of this Agent (RR11).
+    pub off_the_published_list: bool,
     pub ingress_kbps: u64,
     pub egress_kbps: u64,
 }
 
 impl Settings {
-    /// `Ok(None)` when no mailbox is configured: publication stays off. A
-    /// malformed entry is refused at start; a name that does not resolve is not
-    /// (PB3, resolved on each attempt).
-    pub fn from_env() -> Result<Option<Self>> {
+    /// The mailboxes are those of the network's published list, unless
+    /// `AGENT_ENDPOINT_MAILBOXES` replaces it (ADR-013 Amendment 2). `Ok(None)` when
+    /// there is neither: publication stays off. A malformed entry is refused at
+    /// start; a name that does not resolve is not (PB3, resolved on each attempt).
+    pub fn load(published: Option<&serde_json::Value>) -> Result<Option<Self>> {
         let raw = std::env::var("AGENT_ENDPOINT_MAILBOXES").unwrap_or_default();
-        let urls: Vec<&str> = raw
-            .split(',')
-            .map(str::trim)
-            .filter(|url| !url.is_empty())
-            .collect();
-        if urls.is_empty() {
-            return Ok(None);
-        }
+        let ca_files = std::env::var("AGENT_ENDPOINT_MAILBOX_CA_FILE").unwrap_or_default();
         let allow_http = std::env::var("AGENT_ALLOW_HTTP_MAILBOXES").is_ok_and(|on| on == "true");
-        if allow_http {
-            warn!(
-                "AGENT_ALLOW_HTTP_MAILBOXES=true: mailboxes may be plain http, for a dev run only"
-            );
-        }
-        // The entry is named by its place: the text could hold a password (RR9g).
-        let targets = urls
-            .iter()
-            .enumerate()
-            .map(|(index, url)| {
-                publisher::parse_mailbox_url(url, allow_http).map_err(|error| {
-                    anyhow!("AGENT_ENDPOINT_MAILBOXES entry {}: {error}", index + 1)
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let tls = if targets.iter().any(|target| target.tls) {
-            let path = std::env::var("AGENT_ENDPOINT_MAILBOX_CA_FILE").context(
-                "AGENT_ENDPOINT_MAILBOX_CA_FILE is required with https:// mailboxes: the PEM certificates that sign theirs",
-            )?;
-            let bundle = fs::read(&path)
-                .with_context(|| format!("read AGENT_ENDPOINT_MAILBOX_CA_FILE {path}"))?;
-            Some(tls_connector(&bundle).context("AGENT_ENDPOINT_MAILBOX_CA_FILE")?)
-        } else {
-            None
+        let Some((targets, off_the_published_list)) =
+            choose_targets(&raw, &ca_files, allow_http, published)?
+        else {
+            return Ok(None);
         };
         Ok(Some(Self {
             targets,
-            tls,
+            off_the_published_list,
             ingress_kbps: parse_kbps("AGENT_ENDPOINT_INGRESS_KBPS")?,
             egress_kbps: parse_kbps("AGENT_ENDPOINT_EGRESS_KBPS")?,
         }))
     }
+}
+
+/// The mailboxes to publish to, and whether an own list misses the published one.
+fn choose_targets(
+    own: &str,
+    ca_files: &str,
+    allow_http: bool,
+    published: Option<&serde_json::Value>,
+) -> Result<Option<(Vec<Target>, bool)>> {
+    let published = published
+        .map(network_mailboxes::parse)
+        .transpose()
+        .context("the chain spec")?;
+    if let Some(list) = &published {
+        info!(
+            mailboxes = list.entries.len(),
+            hash = %list.hash,
+            "the chain spec publishes a mailbox list"
+        );
+    }
+    if own.trim().is_empty() {
+        return published
+            .map(|list| {
+                let targets = list
+                    .entries
+                    .into_iter()
+                    .map(|entry| {
+                        Ok(Target {
+                            tls: Some(tls_connector(entry.ca_pem.as_bytes())?),
+                            url: entry.url,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok((targets, false))
+            })
+            .transpose();
+    }
+    let targets = own_targets(own, ca_files, allow_http)?;
+    let off_the_list = published.is_some_and(|list| {
+        warn!("AGENT_ENDPOINT_MAILBOXES replaces the network's published mailbox list");
+        !list.entries.iter().any(|entry| {
+            targets.iter().any(|target| {
+                network_mailboxes::identity(&target.url) == network_mailboxes::identity(&entry.url)
+            })
+        })
+    });
+    Ok(Some((targets, off_the_list)))
+}
+
+/// An operator's own list: comma-separated URLs, and the CA file of each in the same
+/// order. One CA file serves them all.
+fn own_targets(urls: &str, ca_files: &str, allow_http: bool) -> Result<Vec<Target>> {
+    if allow_http {
+        warn!("AGENT_ALLOW_HTTP_MAILBOXES=true: mailboxes may be plain http, for a dev run only");
+    }
+    let split = |list: &str| -> Vec<String> {
+        list.split(',')
+            .map(|item| item.trim().to_string())
+            .filter(|item| !item.is_empty())
+            .collect()
+    };
+    let (urls, files) = (split(urls), split(ca_files));
+    anyhow::ensure!(
+        files.len() <= 1 || files.len() == urls.len(),
+        "AGENT_ENDPOINT_MAILBOX_CA_FILE names {} files for {} mailboxes: give one per mailbox, in the same order",
+        files.len(),
+        urls.len()
+    );
+    urls.iter()
+        .enumerate()
+        .map(|(index, url)| {
+            // The entry is named by its place: the text could hold a password (RR9g).
+            let url = publisher::parse_mailbox_url(url, allow_http).map_err(|error| {
+                anyhow!("AGENT_ENDPOINT_MAILBOXES entry {}: {error}", index + 1)
+            })?;
+            let tls = if url.tls {
+                let path = files.get(index).or(files.first()).context(
+                    "AGENT_ENDPOINT_MAILBOX_CA_FILE is required with https:// mailboxes: the PEM certificate that signs each one's",
+                )?;
+                let bundle = fs::read(path)
+                    .with_context(|| format!("read AGENT_ENDPOINT_MAILBOX_CA_FILE {path}"))?;
+                Some(tls_connector(&bundle).context("AGENT_ENDPOINT_MAILBOX_CA_FILE")?)
+            } else {
+                None
+            };
+            Ok(Target { url, tls })
+        })
+        .collect()
 }
 
 /// The TLS side of an `https://` mailbox: the certificates in `ca_bundle` are the
@@ -252,6 +326,15 @@ pub fn spawn<G, Fut>(
     G: Fn() -> Fut + Send + 'static,
     Fut: Future<Output = Result<[u8; 32]>> + Send,
 {
+    if settings.off_the_published_list {
+        tokio::spawn(async {
+            let mut ticker = tokio::time::interval(OFF_THE_LIST_INTERVAL);
+            loop {
+                ticker.tick().await;
+                error!("endpoint publisher: none of AGENT_ENDPOINT_MAILBOXES is on the network's published list: validators that follow the list find no record of this Agent and score it failed. Add a mailbox of the list, or unset AGENT_ENDPOINT_MAILBOXES");
+            }
+        });
+    }
     tokio::spawn(async move {
         let chain_genesis = await_genesis(genesis, GENESIS_RETRY).await;
         let key = SigningKey::from_bytes(&identity_seed);
@@ -327,15 +410,15 @@ pub fn spawn<G, Fut>(
             // addresses are tried, and the whole attempt is bounded by PUT_TIMEOUT.
             // A mailbox is due when its own last PUT is a resend interval old.
             let mut puts = Vec::new();
-            for (index, mailbox) in settings.targets.iter().enumerate() {
+            for (index, target) in settings.targets.iter().enumerate() {
                 if now < record.mailboxes[index].next_try {
                     continue;
                 }
-                let mailbox: MailboxUrl = mailbox.clone();
+                let mailbox = target.url.clone();
                 let provider = record.provider;
                 let wire = record.wire.clone();
                 let host = mailbox.host_header.clone();
-                let tls = settings.tls.clone();
+                let tls = target.tls.clone();
                 puts.push((
                     index,
                     host,
@@ -435,10 +518,8 @@ mod tests {
         let state_dir = tempfile::tempdir().unwrap();
         let state_path = state_dir.path().join("endpoint-signed-at");
         let settings = Settings {
-            targets: vec![
-                publisher::parse_mailbox_url(&format!("http://127.0.0.1:{port}"), true).unwrap(),
-            ],
-            tls: None,
+            targets: own_targets(&format!("http://127.0.0.1:{port}"), "", true).unwrap(),
+            off_the_published_list: false,
             ingress_kbps: 1000,
             egress_kbps: 500,
         };
@@ -570,6 +651,66 @@ mod tests {
                 "the record must not be sent"
             );
         }
+    }
+
+    /// RR11, HT2: the published list is used by default, each entry with its own
+    /// authority; an own list replaces it, and one that misses it is reported.
+    #[test]
+    fn the_published_list_is_used_unless_the_operator_replaces_it() {
+        let (a, b) = (mailbox_authority(), mailbox_authority());
+        let (port_a, server_a) = tls_mailbox(&a, "127.0.0.1");
+        // The second mailbox shows a certificate signed by the first one's authority.
+        let (port_b, server_b) = tls_mailbox(&a, "127.0.0.1");
+        let published = serde_json::json!([
+            {"url": format!("https://127.0.0.1:{port_a}"), "ca": a.0.pem().replace("\r\n", "\n"), "operator": "A"},
+            {"url": format!("https://127.0.0.1:{port_b}"), "ca": b.0.pem().replace("\r\n", "\n"), "operator": "B"},
+        ]);
+        let choose = |own: &str, list| choose_targets(own, "", true, list);
+
+        let (targets, off) = choose("", Some(&published)).unwrap().unwrap();
+        assert!(!off && targets.len() == 2);
+        let put = |target: &Target| {
+            publisher::publish_to_mailbox(
+                &target.url,
+                &[1; 32],
+                b"the record",
+                Duration::from_secs(5),
+                target.tls.as_deref(),
+            )
+        };
+        assert_eq!(put(&targets[0]), Ok(()));
+        assert!(server_a.join().unwrap().is_ok());
+        assert!(matches!(
+            put(&targets[1]),
+            Err(publisher::PublishError::Tls(_))
+        ));
+        assert!(server_b.join().unwrap().is_err());
+
+        let shared = format!("http://other.example,http://127.0.0.1:{port_a}");
+        let (targets, off) = choose(&shared, Some(&published)).unwrap().unwrap();
+        assert!(!off && targets.len() == 2);
+        assert!(
+            choose("http://other.example", Some(&published))
+                .unwrap()
+                .unwrap()
+                .1
+        );
+        assert!(!choose("http://other.example", None).unwrap().unwrap().1);
+        assert!(choose("", None).unwrap().is_none());
+        assert!(choose("", Some(&serde_json::json!([]))).is_err());
+    }
+
+    #[test]
+    fn an_own_list_takes_one_ca_file_per_mailbox_or_one_for_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ca.pem");
+        fs::write(&file, mailbox_authority().0.pem()).unwrap();
+        let file = file.display();
+        let urls = "https://a.example,https://b.example";
+        assert!(own_targets(urls, &format!("{file}"), false).is_ok());
+        assert!(own_targets(urls, &format!("{file},{file}"), false).is_ok());
+        assert!(own_targets(urls, &format!("{file},{file},{file}"), false).is_err());
+        assert!(own_targets(urls, "", false).is_err());
     }
 
     #[test]
