@@ -452,6 +452,23 @@ required; the two limits on open disputes; no ruling after the period, and expir
 under newer and older rounds; withdrawal refused while held and accepted afterwards; the
 migration runs once.
 
+## Amendment 4: what a round leaves in storage (Proposed, 2026-12-23)
+
+### 1. Only registered providers are scored
+
+`submit_evidence` refuses an account that is not a registered provider (`ProviderNotRegistered`).
+
+### 2. A round that never closed can be cleared
+
+`clear_round(provider, round, dimension)` (`call_index` 10) removes the submissions of a round once
+it is past its closing window. Anyone may call it and pays its normal fee. It never touches a
+round that can still close. It has no effect on scores, points or stakes.
+
+### Tests required
+
+An unregistered account cannot be scored; submissions are kept until the last block of the closing
+window and removable from the next one; a second clearing is refused.
+
 ## Verification
 
 Checked against source: `blockchain/pallets/network-validator/src/lib.rs:485-500,549-800,988-1010`;

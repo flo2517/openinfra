@@ -2139,6 +2139,13 @@ impl pallet_availability::ProviderInspector<interface::AccountId> for Registered
         pallet_provider_registry::Providers::<Runtime>::contains_key(provider)
     }
 }
+impl pallet_network_validator::ProviderInspector<interface::AccountId>
+    for RegisteredProviderInspector
+{
+    fn is_registered(provider: &interface::AccountId) -> bool {
+        pallet_provider_registry::Providers::<Runtime>::contains_key(provider)
+    }
+}
 impl pallet_reputation::ProviderInspector<interface::AccountId> for RegisteredProviderInspector {
     fn is_registered(provider: &interface::AccountId) -> bool {
         pallet_provider_registry::Providers::<Runtime>::contains_key(provider)
@@ -2530,7 +2537,7 @@ impl pallet_network_validator::WeightInfo for NetworkValidatorWeightInfo {
     }
 
     fn submit_evidence() -> Weight {
-        measured(93_560_000, 11_758, 10, 3)
+        measured(97_000_000, 11_758, 11, 3)
     }
 
     fn close_round() -> Weight {
@@ -2547,6 +2554,10 @@ impl pallet_network_validator::WeightInfo for NetworkValidatorWeightInfo {
 
     fn expire_dispute() -> Weight {
         measured(331_200_000, 9_819, 44, 39)
+    }
+
+    fn clear_round() -> Weight {
+        measured(80_000_000, 9_819, 6, 4)
     }
 }
 
@@ -2568,6 +2579,7 @@ impl pallet_network_validator::Config for Runtime {
     // ProviderRegistry implements ProviderBondInspector directly, so no
     // separate bridge type is needed here.
     type ProviderBondInspector = ProviderRegistry;
+    type ProviderInspector = RegisteredProviderInspector;
     type MinStake = MinValidatorStake;
     type UnbondingPeriod = ValidatorUnbondingPeriod;
     type MaxSubmissionsPerRound = MaxValidatorSubmissionsPerRound;
@@ -5456,6 +5468,12 @@ mod tests {
             }
             .into(),
             pallet_network_validator::Call::expire_dispute {
+                provider: who.clone(),
+                round: 1,
+                dimension,
+            }
+            .into(),
+            pallet_network_validator::Call::clear_round {
                 provider: who.clone(),
                 round: 1,
                 dimension,

@@ -451,4 +451,25 @@ mod suite {
             (ROUND, DIMENSION)
         ));
     }
+
+    #[benchmark]
+    fn clear_round() {
+        let set = seed_set::<T>();
+        let provider = provider::<T>();
+        evidence::<T>(&provider, &set);
+        set_round::<T>(ROUND + pallet_network_validator::ROUND_CLOSE_WINDOW_ROUNDS + 1);
+        let caller: T::AccountId = account("caller", 0, 0);
+
+        #[extrinsic_call]
+        _(
+            RawOrigin::Signed(caller),
+            provider.clone(),
+            ROUND,
+            DIMENSION,
+        );
+
+        assert!(!pallet_network_validator::Evidence::<T>::contains_key((
+            &provider, ROUND, DIMENSION
+        )));
+    }
 }

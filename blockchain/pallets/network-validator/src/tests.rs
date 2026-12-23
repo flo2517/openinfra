@@ -156,6 +156,16 @@ impl pallet_provider_registry::ProviderBondInspector<u64> for TestProviderBondIn
     }
 }
 
+/// Every account is a registered provider except [`UNREGISTERED`].
+const UNREGISTERED: u64 = 4_242;
+
+pub struct TestProviderInspector;
+impl crate::ProviderInspector<u64> for TestProviderInspector {
+    fn is_registered(provider: &u64) -> bool {
+        *provider != UNREGISTERED
+    }
+}
+
 fn set_has_open_bond(account: u64, has_open_bond: bool) {
     BONDED_PROVIDERS.with(|set| {
         if has_open_bond {
@@ -209,6 +219,7 @@ impl crate::Config for Test {
     type ValidatorRewards = RecordingRewards;
     type EscrowInspector = TestEscrowInspector;
     type ProviderBondInspector = TestProviderBondInspector;
+    type ProviderInspector = TestProviderInspector;
     type MinStake = MinStake;
     type UnbondingPeriod = UnbondingPeriod;
     type MaxSubmissionsPerRound = MaxSubmissionsPerRound;
@@ -2705,6 +2716,7 @@ mod zero_round_length {
         type ValidatorRewards = super::RecordingRewards;
         type EscrowInspector = super::TestEscrowInspector;
         type ProviderBondInspector = super::TestProviderBondInspector;
+        type ProviderInspector = super::TestProviderInspector;
         type MinStake = MinStake;
         type UnbondingPeriod = UnbondingPeriod;
         type MaxSubmissionsPerRound = super::MaxSubmissionsPerRound;
@@ -2753,4 +2765,53 @@ mod zero_round_length {
             }
         });
     }
+}
+
+// ---------------------------------------------------------------------
+// What a round leaves in storage (ADR-047 Amendment 4).
+// ---------------------------------------------------------------------
+
+fn clear(round: u64) -> sp_runtime::DispatchResult {
+    NetworkValidator::clear_round(RuntimeOrigin::signed(77), PROVIDER, round, DIMENSION)
+}
+
+#[test]
+fn only_a_registered_provider_is_scored() {
+    new_test_ext().execute_with(|| {
+        enter_scoring_round();
+        register_validators(6);
+        let member = NetworkValidator::committee(&UNREGISTERED, ROUND)[0];
+        assert_noop!(
+            NetworkValidator::submit_evidence(
+                RuntimeOrigin::signed(member),
+                UNREGISTERED,
+                ROUND,
+                DIMENSION,
+                5_000,
+                10,
+                payload_hash_for(member),
+            ),
+            crate::Error::<Test>::ProviderNotRegistered
+        );
+    });
+}
+
+#[test]
+fn submissions_of_a_round_that_never_closed_are_removable_once_it_cannot_close() {
+    new_test_ext().execute_with(|| {
+        enter_scoring_round();
+        register_validators(6);
+        assert_ok!(submit(committee()[0], DIMENSION, 5_000));
+        let last_closable = ROUND + crate::ROUND_CLOSE_WINDOW_ROUNDS;
+        System::set_block_number((last_closable + 1) * RoundLength::get() - 1);
+        assert_noop!(clear(ROUND), crate::Error::<Test>::NothingToClear);
+
+        System::set_block_number((last_closable + 1) * RoundLength::get());
+        assert_ok!(clear(ROUND));
+        assert!(!crate::Evidence::<Test>::contains_key((
+            PROVIDER, ROUND, DIMENSION
+        )));
+        assert_noop!(clear(ROUND), crate::Error::<Test>::NothingToClear);
+        assert_noop!(clear(ROUND + 50), crate::Error::<Test>::NothingToClear);
+    });
 }

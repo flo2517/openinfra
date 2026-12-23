@@ -254,6 +254,7 @@ pub trait WeightInfo {
     fn dispute_round() -> Weight;
     fn resolve_dispute() -> Weight;
     fn expire_dispute() -> Weight;
+    fn clear_round() -> Weight;
 }
 
 impl WeightInfo for () {
@@ -287,6 +288,15 @@ impl WeightInfo for () {
     fn expire_dispute() -> Weight {
         Weight::from_parts(10_000, 0)
     }
+    fn clear_round() -> Weight {
+        Weight::from_parts(10_000, 0)
+    }
+}
+
+/// Whether an account is a registered provider, the only kind of account a
+/// validator may score.
+pub trait ProviderInspector<AccountId> {
+    fn is_registered(provider: &AccountId) -> bool;
 }
 
 #[frame_support::pallet]
@@ -322,6 +332,7 @@ pub mod pallet {
         /// wires this directly to
         /// `pallet-provider-registry::Pallet::has_open_bond`.
         type ProviderBondInspector: pallet_provider_registry::ProviderBondInspector<Self::AccountId>;
+        type ProviderInspector: ProviderInspector<Self::AccountId>;
         #[pallet::constant]
         type MinStake: Get<BalanceOf<Self>>;
         #[pallet::constant]
@@ -813,6 +824,12 @@ pub mod pallet {
             round: u64,
             dimension: ScoreDimension,
         },
+        /// What a round no longer needed was removed from storage.
+        RoundCleared {
+            provider: T::AccountId,
+            round: u64,
+            dimension: ScoreDimension,
+        },
     }
 
     #[pallet::error]
@@ -923,6 +940,10 @@ pub mod pallet {
         /// The validator cannot leave: too few would remain for what
         /// depends on the set (governance, ADR-049 Amendment 4).
         ValidatorRequired,
+        /// The scored account is not a registered provider.
+        ProviderNotRegistered,
+        /// The round holds nothing that can be removed now.
+        NothingToClear,
     }
 
     #[pallet::call]
@@ -1110,6 +1131,10 @@ pub mod pallet {
             // already excludes the provider, but this keeps the guarantee
             // explicit rather than emergent).
             ensure!(validator != provider, Error::<T>::SelfScoringForbidden);
+            ensure!(
+                T::ProviderInspector::is_registered(&provider),
+                Error::<T>::ProviderNotRegistered
+            );
             // ADR-047 §1 (issue #240): the round must be the one the chain
             // is in, or the one immediately before it -- one round of
             // grace for evidence gathered at a boundary. Checked before
@@ -1438,6 +1463,29 @@ pub mod pallet {
             });
             Self::settle_dispute(provider, round, dimension, Ruling::Unruled)
         }
+
+        /// Remove the submissions of a round that can no longer close.
+        /// Permissionless; the caller pays the fee.
+        #[pallet::call_index(10)]
+        #[pallet::weight(T::WeightInfo::clear_round())]
+        pub fn clear_round(
+            origin: OriginFor<T>,
+            provider: T::AccountId,
+            round: u64,
+            dimension: ScoreDimension,
+        ) -> DispatchResult {
+            let _ = ensure_signed(origin)?;
+            ensure!(
+                Self::do_clear_round(&provider, round, dimension)?,
+                Error::<T>::NothingToClear
+            );
+            Self::deposit_event(Event::RoundCleared {
+                provider,
+                round,
+                dimension,
+            });
+            Ok(())
+        }
     }
 
     impl<T: Config> Pallet<T> {
@@ -1465,6 +1513,22 @@ pub mod pallet {
             let block_number: u64 =
                 frame_system::Pallet::<T>::block_number().unique_saturated_into();
             Ok(block_number / round_length)
+        }
+
+        /// Whether anything was removed.
+        fn do_clear_round(
+            provider: &T::AccountId,
+            round: u64,
+            dimension: ScoreDimension,
+        ) -> Result<bool, DispatchError> {
+            let key = (provider, round, dimension);
+            let closable =
+                Self::current_round()?.saturating_sub(round) <= ROUND_CLOSE_WINDOW_ROUNDS;
+            if closable || !Evidence::<T>::contains_key(key) {
+                return Ok(false);
+            }
+            Evidence::<T>::remove(key);
+            Ok(true)
         }
 
         fn join_active_set(who: &T::AccountId) -> DispatchResult {
