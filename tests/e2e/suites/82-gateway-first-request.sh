@@ -41,6 +41,7 @@ mailbox_tls_port=28181
 agent_port=28182
 chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
 (cd "$repo_root/control-plane" && go build -o "$stack_dir/mailbox" ./cmd/mailbox) || fail "the mailbox does not build"
+(cd "$repo_root/control-plane" && go build -o "$stack_dir/gwtool" ./cmd/gwtool) || fail "the gateway test tool does not build"
 
 # The mailbox's certificate: a loopback CA, and a server certificate with the address as SAN.
 mkdir -p "$stack_dir/mb"
@@ -116,16 +117,28 @@ wait_until 120 3 "the mailbox stores the record of lease $lease_id" \
   || { tail -n 40 "$mailbox_log" >&2; fail "check 2: the mailbox did not store the record of lease $lease_id"; }
 log "check 2 (publish): the Agent signed the record of lease $lease_id for its present key, and the mailbox stored it"
 
-# Check 3: a registered gateway reads the record through the mailbox with a signed GET.
-# The gateway key and account come from the environment (they are not in the repo); the
-# reader is a small client built from control-plane/cmd/gwread.
-gw_key="${GW_TRANSPORT_KEY:?check 3 needs GW_TRANSPORT_KEY, a PKCS8 ed25519 key registered as a gateway transport key}"
-gw_account="${GW_ACCOUNT:?check 3 needs GW_ACCOUNT, the registered gateway account (64 hex)}"
-gw_read="${GW_READ_BIN:?check 3 needs GW_READ_BIN, the built gwread client}"
-wait_until 120 3 "the registered gateway reads lease $lease_id through the mailbox" \
-  bash -c '"$0" "$1" "$2" "$3" "$4" "$5" "$6" >/dev/null 2>&1' \
-  "$gw_read" "$chain_rpc" "https://127.0.0.1:${mailbox_tls_port}" "$stack_dir/mb/ca.crt" "$gw_key" "$gw_account" "$lease_id" \
-  || fail "check 3: the registered gateway's signed read of lease $lease_id was refused"
-log "check 3 (signed read): the registered gateway read the record of lease $lease_id through the mailbox"
+# Check 3: a registered gateway reads the record through the mailbox with a signed GET, and
+# the record verifies with the gateway's own code (gwtool, built from control-plane/cmd/gwtool).
+# The gateway key and its transport key are made for this run only, never stored in the repo.
+gw_dir="$stack_dir/gw"
+mkdir -p "$gw_dir"
+openssl genpkey -algorithm ed25519 -out "$gw_dir/gw-key.pem" 2>/dev/null \
+  && openssl genpkey -algorithm ed25519 -out "$gw_dir/transport.pem" 2>/dev/null \
+  && openssl pkey -in "$gw_dir/transport.pem" -pubout -outform DER | tail -c 32 > "$gw_dir/transport-public.bin" \
+  || fail "check 3: could not make the gateway keys"
+gw_account="$(openssl pkey -in "$gw_dir/gw-key.pem" -pubout -outform DER | tail -c 32 | od -An -tx1 -v | tr -d ' \n')"
+[[ "$gw_account" =~ ^[0-9a-f]{64}$ ]] || fail "check 3: the gateway account did not come out as 64 hex"
+SUBSTRATE_RPC_URL="$chain_rpc" "$repo_root/deployments/scripts/fund-dev-providers.sh" "$gw_account:gateway" >/dev/null 2>&1 \
+  || fail "check 3: could not fund the gateway account (the script verifies the landing itself)"
+"$stack_dir/gwtool" register "$chain_rpc" "$gw_dir/gw-key.pem" "$gw_dir/transport-public.bin" "127.0.0.1:8443" \
+  || fail "check 3: the gateway did not register on the chain"
+provider_account="$(cd "$agent_dir" && "$E2E_BIN_DIR/agent-cli" account)"
+[[ "$provider_account" =~ ^[0-9a-f]{64}$ ]] || fail "check 3: agent-cli account did not print 64 hex"
+wait_until 120 3 "the registered gateway reads and verifies lease $lease_id through the mailbox" \
+  bash -c '"$0" read "$1" "$2" "$3" "$4" "$5" "$6" "$7" > "$8" 2>&1' \
+  "$stack_dir/gwtool" "$chain_rpc" "https://127.0.0.1:${mailbox_tls_port}" "$stack_dir/mb/ca.crt" \
+  "$gw_dir/transport.pem" "$gw_account" "$provider_account" "$lease_id" "$stack_dir/gwread.log" \
+  || { tail -n 20 "$stack_dir/gwread.log" >&2; fail "check 3: the registered gateway's signed read of lease $lease_id did not verify"; }
+log "check 3 (signed read): $(grep 'record verified' "$stack_dir/gwread.log") and $(grep 'changed copy refused' "$stack_dir/gwread.log")"
 
 log "suite 82: checks 4 to 9 are not written yet"

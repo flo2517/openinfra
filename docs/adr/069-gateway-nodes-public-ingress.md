@@ -484,9 +484,9 @@ exhausts its own gateway's join; other tenants are not affected.
 This is accepted as a limit. Freeing an entry needs the caller to refuse ended leases before
 storage, which changes GR6's order (a withdrawal is recorded first) and is a separate decision.
 
-## Amendment 4 (Proposed): the last hop, from the gateway to the tenant's container
+## Amendment 5 (Proposed): the last hop, from the gateway to the tenant's container
 
-Status: Proposed, 2026-12-23. Not accepted. No code may follow until a second security read clears it and the
+Status: Proposed, 2026-12-23. Not accepted. Numbered 5 because Amendment 4 is taken by #895. No code may follow until a second security read clears it and the
 coordinator accepts it. It changes §2 (transport), GR1 and reader rule 5 (ports) and the record format, and it adds
 a relay process. Opening any port on a real host is a separate decision for Florian and is not made here.
 
@@ -525,26 +525,28 @@ P carries two message kinds, told apart by the first byte. Each has its own doma
 ever forwarded to the container.
 
 - `0x01`: the endpoint proof of Amendment 1, unchanged, now answered on P (LH5).
-- `0x02`: the gateway's opening. Layout, all integers little-endian:
+- `0x02`: the gateway's opening, 73 bytes, all integers little-endian. The proxy then sends a 32-byte nonce, and the
+  gateway answers with its 64-byte signature. Three steps on one connection:
 
-  | field | bytes | content |
-  |---|---|---|
-  | kind | 1 | `0x02` |
-  | lease | 8 | u64 lease id |
-  | gateway account | 32 | Ed25519 public key of the gateway's account |
-  | declaration digest | 32 | SHA-256 of the declaration bytes the gateway holds |
-  | signature | 64 | Ed25519 by the gateway's transport key, over the message in step 3 |
+  | step | sender | bytes | content |
+  |---|---|---|---|
+  | opening | gateway | 1 | `0x02` |
+  | opening | gateway | 8 | lease, u64 |
+  | opening | gateway | 32 | gateway account, Ed25519 public key |
+  | opening | gateway | 32 | declaration digest, SHA-256 of the declaration bytes the gateway holds |
+  | nonce | proxy | 32 | fresh random bytes |
+  | signature | gateway | 64 | Ed25519 by the gateway's transport key over the message below |
 
   The message the gateway signs is the concatenation, with no separators:
 
   | field | bytes |
   |---|---|
-  | domain | `openinfra/ingress-preamble/v1` followed by one zero byte (31 bytes) |
+  | domain | `openinfra/ingress-preamble/v1` followed by one zero byte (30 bytes) |
   | genesis hash | 32 |
   | gateway account | 32 |
   | provider account | 32 |
   | lease | 8 (u64 LE) |
-  | host_port | 2 (u16 LE length) then ASCII bytes, at most 64 |
+  | host_port (the address the gateway dialled, which is P) | 2 (u16 LE length) then ASCII bytes, at most 64 |
   | container port C | 2 (u16 LE) |
   | declaration digest | 32 |
   | nonce | 32 |
@@ -615,6 +617,16 @@ workloads must not reach the relay or the host through it. Before any real host,
 
 The relay runs only when the Agent is started with the relay flag and a lease declares ingress. No port is opened by default.
 
+### Declared port and cost (LH12)
+
+- The declared container port C is in the tenant's ingress declaration (Amendment 2, §2). The signed spec revision has no such
+  field, and this amendment does not add one.
+- The workload sees the proxy's address, not the visitor's. Nothing is added to the stream: after the opening and the
+  nonce and signature, the bytes pass unchanged in both directions.
+- Who pays for public traffic is a money question for Florian. Anyone who can reach P can make the tenant's traffic
+  counters rise, within the limits of §7. This amendment defines no charge. Until Florian decides, the metering epoch
+  stays empty (ADR-078), so nothing is billed.
+
 ### Tests to name before code
 
 A replayed opening; an opening for another lease, port, provider or chain; a registered gateway the tenant did not name; a
@@ -624,4 +636,6 @@ opening (forwarded once, none lost); no connection to the container before the c
 
 ### Test vectors
 
-Not yet produced. The Go and Rust vectors for the layout above are written with the code, after the second read.
+File: `docs/adr/069-amendment-5-vectors.json`. Produced by a script that builds the bytes from the layout above
+and signs them with OpenSSL, independently of the Go and Rust code. Inputs are test keys only. Go and Rust must
+reproduce every vector byte for byte before any code merges.
