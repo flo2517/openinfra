@@ -371,6 +371,50 @@ mod tests {
         assert_eq!(opener.open(b"info", &sealed).expect("opens"), b"spec");
     }
 
+    /// ADR-045 §6 and test 9: a rotation erases what was sealed to the old key
+    /// once the old seed is gone. A new spec sealed to the new key opens, and an
+    /// old envelope opens only while the previous-keys file holds its seed.
+    #[test]
+    fn deleting_the_previous_keys_erases_what_was_sealed_to_them() {
+        use crate::secret_opener::ProviderEnvelopeOpener;
+        use agent_core::secret_rotation::EnvelopeOpener;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("encryption.key");
+        let (_, first) = load_or_generate_key_pair(&path).expect("first");
+        let old_envelope = hybridkem::seal(&first, b"info", b"old spec").expect("seal old");
+
+        replace_key_pair(&path).expect("replace");
+        let (current, second) = load_or_generate_key_pair(&path).expect("second");
+        let new_envelope = hybridkem::seal(&second, b"info", b"new spec").expect("seal new");
+
+        // The new spec opens with the current key alone.
+        let alone = ProviderEnvelopeOpener::new(current.clone());
+        assert_eq!(
+            alone.open(b"info", &new_envelope).expect("opens"),
+            b"new spec"
+        );
+
+        // The old spec opens while the replaced seed is kept.
+        let kept = ProviderEnvelopeOpener::new(current.clone())
+            .with_previous(load_previous_keys(&path).expect("kept"));
+        assert_eq!(
+            kept.open(b"info", &old_envelope).expect("opens"),
+            b"old spec"
+        );
+
+        // Deleting the previous-keys file is the erasure step: the old envelope
+        // then opens with nothing, and the current key does not open it either.
+        std::fs::remove_file(previous_key_path(&path)).expect("delete previous keys");
+        assert!(load_previous_keys(&path).expect("none left").is_empty());
+        let erased = ProviderEnvelopeOpener::new(current);
+        assert!(erased.open(b"info", &old_envelope).is_err());
+        assert_eq!(
+            erased.open(b"info", &new_envelope).expect("opens"),
+            b"new spec"
+        );
+    }
+
     #[test]
     fn a_key_file_that_does_not_load_is_left_in_place() {
         let directory = tempfile::tempdir().expect("temp dir");
