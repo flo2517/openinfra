@@ -31,6 +31,8 @@ pub const MAX_LAYERS_PART_BYTES: usize = 64 * 1024;
 pub const MAX_LAYERS: usize = 512;
 /// The largest encoded read grant the part may carry.
 pub const MAX_GRANT_BYTES: usize = 16 * 1024;
+/// The most storage nodes one part may name.
+pub const MAX_NODES: usize = 32;
 /// The largest plaintext of one object (ADR-068: 256 MiB).
 pub const MAX_OBJECT_SIZE: u64 = 256 << 20;
 
@@ -53,10 +55,21 @@ pub struct LayerEntry {
     pub size: u64,
 }
 
-/// The opened part: the grant (encoded, as the storage node reads it), when it ends, and the layers.
+/// A storage node that holds the image's blobs: the account it is registered under, and where
+/// to dial it. The node's key is not in the part: it comes from the finalized provider registry
+/// (see `storage_node_key`), so the tenant's part cannot pick a key.
+#[derive(Clone)]
+pub struct NodeEntry {
+    pub account: [u8; 32],
+    pub address: String,
+}
+
+/// The opened part: the grant (encoded, as the storage node reads it), when it ends, the nodes
+/// that hold the blobs, and the layers.
 pub struct LayersPart {
     pub grant: Vec<u8>,
     pub not_after_unix: u64,
+    pub nodes: Vec<NodeEntry>,
     pub layers: Vec<LayerEntry>,
 }
 
@@ -77,13 +90,24 @@ pub enum PartError {
     Field,
     #[error("the layer part's grant is too large")]
     Grant,
+    #[error("the layer part names no storage node, or more than {MAX_NODES}")]
+    Nodes,
+    #[error("the layer part names a storage node twice")]
+    DuplicateNode,
 }
 
 #[derive(Deserialize)]
 struct Wire {
     grant: String,
     not_after_unix: u64,
+    nodes: Vec<WireNode>,
     layers: Vec<WireLayer>,
+}
+
+#[derive(Deserialize)]
+struct WireNode {
+    account: String,
+    address: String,
 }
 
 #[derive(Deserialize)]
@@ -123,6 +147,27 @@ pub fn parse(plain: &[u8]) -> Result<LayersPart, PartError> {
     if grant.is_empty() || grant.len() > MAX_GRANT_BYTES {
         return Err(PartError::Grant);
     }
+    if wire.nodes.is_empty() || wire.nodes.len() > MAX_NODES {
+        return Err(PartError::Nodes);
+    }
+    let mut accounts = HashSet::new();
+    let mut nodes = Vec::with_capacity(wire.nodes.len());
+    for node in wire.nodes {
+        let account: [u8; 32] = fixed(&node.account)?;
+        if !accounts.insert(account) {
+            return Err(PartError::DuplicateNode);
+        }
+        if node.address.is_empty()
+            || node.address.len() > 128
+            || node.address.contains(char::is_whitespace)
+        {
+            return Err(PartError::Field);
+        }
+        nodes.push(NodeEntry {
+            account,
+            address: node.address,
+        });
+    }
     let mut seen = HashSet::new();
     let mut layers = Vec::with_capacity(wire.layers.len());
     for layer in wire.layers {
@@ -146,6 +191,7 @@ pub fn parse(plain: &[u8]) -> Result<LayersPart, PartError> {
     Ok(LayersPart {
         grant,
         not_after_unix: wire.not_after_unix,
+        nodes,
         layers,
     })
 }
@@ -184,6 +230,7 @@ mod tests {
         serde_json::to_vec(&serde_json::json!({
             "grant": grant_hex,
             "not_after_unix": 1_900_000_000u64,
+            "nodes": [{"account": "44".repeat(32), "address": "203.0.113.7:7000"}],
             "layers": layers,
         }))
         .unwrap()
@@ -209,6 +256,8 @@ mod tests {
         assert_eq!(part.not_after_unix, 1_900_000_000);
         assert_eq!(part.layers.len(), 2);
         assert_eq!(part.layers[1].size, 20);
+        assert_eq!(part.nodes.len(), 1);
+        assert_eq!(part.nodes[0].address, "203.0.113.7:7000");
     }
 
     #[test]
@@ -242,6 +291,29 @@ mod tests {
             Some(PartError::Field)
         );
         assert_eq!(parse(&part_json(&[], "")).err(), Some(PartError::Grant));
+        let no_nodes = serde_json::json!({
+            "grant": "01",
+            "not_after_unix": 1u64,
+            "nodes": [],
+            "layers": [],
+        });
+        assert_eq!(
+            parse(&serde_json::to_vec(&no_nodes).unwrap()).err(),
+            Some(PartError::Nodes)
+        );
+        let twice = serde_json::json!({
+            "grant": "01",
+            "not_after_unix": 1u64,
+            "nodes": [
+                {"account": "44".repeat(32), "address": "203.0.113.7:7000"},
+                {"account": "44".repeat(32), "address": "203.0.113.8:7000"}
+            ],
+            "layers": [],
+        });
+        assert_eq!(
+            parse(&serde_json::to_vec(&twice).unwrap()).err(),
+            Some(PartError::DuplicateNode)
+        );
         assert_eq!(parse(b"not json").err(), Some(PartError::Shape));
     }
 
