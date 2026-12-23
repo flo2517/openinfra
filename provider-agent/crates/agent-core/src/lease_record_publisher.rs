@@ -134,6 +134,12 @@ impl SignedAtStore {
         self.save_unlocked(lease, value)
     }
 
+    /// Every lease with a saved value, as the file holds it (LP10: a restart walks the file).
+    pub fn leases(&self) -> Result<Vec<u64>, PublishError> {
+        let _g = self.guard();
+        Ok(self.read_all()?.keys().copied().collect())
+    }
+
     /// Drops the value of a lease that has ended.
     pub fn forget(&self, lease: u64) -> Result<(), PublishError> {
         let _g = self.guard();
@@ -211,7 +217,17 @@ pub struct Published {
     pub lifetime: u32,
     pub key: [u8; 32],
     pub host_port: String,
-    pub sent_at: u64,
+    pub port: u16,
+    pub key_fingerprint: [u8; 32],
+    /// The earliest time the next send is due. A delivered record is sent again after
+    /// RESEND_SECS; a refused one waits `retry_wait(failures)` (LP9).
+    pub next_try: u64,
+    pub failures: u32,
+}
+
+/// The wait after `failures` refused sends in a row: 5 s, doubling, capped at RESEND_SECS.
+pub fn retry_wait(failures: u32) -> u64 {
+    (5u64 << failures.min(10)).min(RESEND_SECS)
 }
 
 /// Why a publish is due now.
@@ -220,27 +236,32 @@ pub enum Due {
     Start,
     KeyChanged,
     AddressChanged,
+    /// The port or the key fingerprint changed (LP8): the gateways must get the new value now.
+    RecordChanged,
     LifetimeThird,
     Resend,
 }
 
 /// Decides whether a publish is due. `current` is None before the first publish.
 /// The order of the checks is the order of urgency; a key change wins over an address change.
-pub fn due(current: Option<&Published>, key: [u8; 32], host_port: &str, now: u64) -> Option<Due> {
+pub fn due(current: Option<&Published>, key: [u8; 32], spec: &LeaseSpec, now: u64) -> Option<Due> {
     let Some(p) = current else {
         return Some(Due::Start);
     };
     if p.key != key {
         return Some(Due::KeyChanged);
     }
-    if p.host_port != host_port {
+    if p.host_port != spec.host_port {
         return Some(Due::AddressChanged);
+    }
+    if p.port != spec.port || p.key_fingerprint != spec.key_fingerprint {
+        return Some(Due::RecordChanged);
     }
     let end = p.signed_at + u64::from(p.lifetime);
     if now + u64::from(p.lifetime) / 3 >= end {
         return Some(Due::LifetimeThird);
     }
-    if now >= p.sent_at + RESEND_SECS {
+    if now >= p.next_try {
         return Some(Due::Resend);
     }
     None
@@ -347,7 +368,22 @@ mod tests {
             lifetime: 3600,
             key,
             host_port: host_port.to_string(),
-            sent_at,
+            port: 8443,
+            key_fingerprint: [0x0f; 32],
+            next_try: sent_at + RESEND_SECS,
+            failures: 0,
+        }
+    }
+
+    fn lease_at(host_port: &str) -> LeaseSpec {
+        LeaseSpec {
+            lease_id: 1,
+            provider: [0x40; 32],
+            genesis: [0x6e; 32],
+            port: 8443,
+            key_fingerprint: [0x0f; 32],
+            lifetime: 3600,
+            host_port: host_port.to_string(),
         }
     }
 
@@ -388,27 +424,49 @@ mod tests {
     fn the_publish_triggers_follow_the_amendment() {
         let k1 = [1u8; 32];
         let k2 = [2u8; 32];
-        let p = held(k1, "203.0.113.7:8443", 1000, 1000);
-        assert_eq!(due(None, k1, "203.0.113.7:8443", 1000), Some(Due::Start));
-        assert_eq!(due(Some(&p), k1, "203.0.113.7:8443", 1100), None);
+        let a = "203.0.113.7:8443";
+        let p = held(k1, a, 1000, 1000);
+        assert_eq!(due(None, k1, &lease_at(a), 1000), Some(Due::Start));
+        assert_eq!(due(Some(&p), k1, &lease_at(a), 1100), None);
         assert_eq!(
-            due(Some(&p), k1, "203.0.113.7:8443", 1000 + 300),
+            due(Some(&p), k1, &lease_at(a), 1000 + 300),
             Some(Due::Resend)
         );
         assert_eq!(
-            due(Some(&p), k1, "198.51.100.9:8443", 1100),
+            due(Some(&p), k1, &lease_at("198.51.100.9:8443"), 1100),
             Some(Due::AddressChanged)
         );
         assert_eq!(
-            due(Some(&p), k2, "198.51.100.9:8443", 1100),
+            due(Some(&p), k2, &lease_at("198.51.100.9:8443"), 1100),
             Some(Due::KeyChanged)
         );
         // less than a third of the lifetime (1200 s) left: 1000 + 3600 - 1200 = 3400
         assert_eq!(
-            due(Some(&p), k1, "203.0.113.7:8443", 3400),
+            due(Some(&p), k1, &lease_at(a), 3400),
             Some(Due::LifetimeThird)
         );
-        assert_eq!(due(Some(&p), k1, "203.0.113.7:8443", 1299), None);
+        assert_eq!(due(Some(&p), k1, &lease_at(a), 1299), None);
+    }
+
+    #[test]
+    fn a_changed_port_or_fingerprint_is_published_at_once() {
+        let k = [1u8; 32];
+        let a = "203.0.113.7:8443";
+        let p = held(k, a, 1000, 1000);
+        let mut port = lease_at(a);
+        port.port = 9443;
+        assert_eq!(due(Some(&p), k, &port, 1100), Some(Due::RecordChanged));
+        let mut fp = lease_at(a);
+        fp.key_fingerprint = [0x10; 32];
+        assert_eq!(due(Some(&p), k, &fp, 1100), Some(Due::RecordChanged));
+    }
+
+    #[test]
+    fn a_refused_record_waits_a_growing_time() {
+        assert_eq!(retry_wait(0), 5);
+        assert_eq!(retry_wait(1), 10);
+        assert_eq!(retry_wait(3), 40);
+        assert_eq!(retry_wait(20), RESEND_SECS);
     }
 }
 
@@ -582,6 +640,12 @@ pub enum Sent {
     Resent,
 }
 
+/// One send in a pass: the bytes to PUT and the entry to hold afterwards.
+struct Job {
+    lease: u64,
+    published: Published,
+}
+
 /// The Agent's publish loop state: the held record per lease, and the saved signed_at.
 /// `step` is one pass; the caller runs it on a timer.
 pub struct LeaseRecordPublisher {
@@ -601,53 +665,65 @@ impl LeaseRecordPublisher {
         self.held.get(&lease)
     }
 
-    /// One pass. With no mailboxes configured nothing is signed or sent (off). A lease
-    /// absent from `leases` has ended: its record and its saved signed_at are dropped.
-    /// A new record is signed only through `prepare_record`, which saves before signing.
-    /// When no mailbox accepts it, the record is held with sent_at 0, so the next pass
-    /// sends the same bytes again.
+    /// One pass. Off with no mailboxes, and a no-op when `leases` is None (the caller's
+    /// read of the finalized list failed): nothing is signed, sent or forgotten then.
+    /// `Some(list)` is the complete list of live leases at a finalized head. A lease
+    /// absent from it has ended: its record and its saved signed_at are dropped, including
+    /// values left in the file by an earlier run (LP10).
+    ///
+    /// Each lease gets its own result (LP7): a lease that fails to sign or to forget does
+    /// not stop the others. A new record is signed only through `prepare_record`, which
+    /// saves before signing. The PUTs of one pass run in parallel, each bounded by
+    /// `timeout`, so a pass takes about one timeout, not one per lease and mailbox (LP4).
+    /// A record no mailbox accepts is sent again after a growing wait (LP9); the bytes stay
+    /// the same.
     pub fn step(
         &mut self,
         now: u64,
         seed: &[u8; 32],
-        leases: &[LeaseSpec],
+        leases: Option<&[LeaseSpec]>,
         mailboxes: &[MailboxUrl],
         timeout: Duration,
         tls: Option<&TlsConnect>,
-    ) -> Result<Vec<(u64, Sent)>, PublishError> {
+    ) -> Vec<(u64, Result<Sent, PublishError>)> {
+        let Some(leases) = leases else {
+            return Vec::new();
+        };
         if mailboxes.is_empty() {
-            return Ok(Vec::new());
+            return Vec::new();
         }
         let key = SigningKey::from_bytes(seed).verifying_key().to_bytes();
+        let mut out: Vec<(u64, Result<Sent, PublishError>)> = Vec::new();
+
         let live: Vec<u64> = leases.iter().map(|l| l.lease_id).collect();
-        let ended: Vec<u64> = self
-            .held
-            .keys()
-            .copied()
-            .filter(|l| !live.contains(l))
-            .collect();
-        for lease in ended {
-            self.held.remove(&lease);
-            self.store.forget(lease)?;
+        let mut known: Vec<u64> = self.held.keys().copied().collect();
+        match self.store.leases() {
+            Ok(saved) => known.extend(saved),
+            Err(e) => out.push((0, Err(e))),
         }
-        let mut out = Vec::new();
+        known.sort_unstable();
+        known.dedup();
+        for lease in known.into_iter().filter(|l| !live.contains(l)) {
+            self.held.remove(&lease);
+            if let Err(e) = self.store.forget(lease) {
+                out.push((lease, Err(e)));
+            }
+        }
+
+        // Decide and sign in order; the sends run afterwards, in parallel.
+        let mut jobs: Vec<Job> = Vec::new();
         for spec in leases {
-            let reason = due(self.held.get(&spec.lease_id), key, &spec.host_port, now);
-            let Some(reason) = reason else { continue };
+            let current = self.held.get(&spec.lease_id);
+            let Some(reason) = due(current, key, spec, now) else {
+                continue;
+            };
             if reason == Due::Resend {
-                let current = self
-                    .held
-                    .get(&spec.lease_id)
-                    .expect("a resend has a held record")
-                    .clone();
-                let results =
-                    publish_lease_record(mailboxes, spec.lease_id, &current.wire, timeout, tls);
-                if results.iter().any(Result::is_ok) {
-                    if let Some(p) = self.held.get_mut(&spec.lease_id) {
-                        p.sent_at = now;
-                    }
-                }
-                out.push((spec.lease_id, Sent::Resent));
+                let Some(p) = current.cloned() else { continue };
+                out.push((spec.lease_id, Ok(Sent::Resent)));
+                jobs.push(Job {
+                    lease: spec.lease_id,
+                    published: p,
+                });
                 continue;
             }
             let record = LeaseRecord {
@@ -660,24 +736,65 @@ impl LeaseRecordPublisher {
                 lifetime: spec.lifetime,
                 host_port: spec.host_port.clone(),
             };
-            let wire = prepare_record(&self.store, record, seed, now)?;
-            let signed_at = self.store.load(spec.lease_id)?;
-            let results = publish_lease_record(mailboxes, spec.lease_id, &wire, timeout, tls);
-            let delivered = results.iter().any(Result::is_ok);
-            self.held.insert(
-                spec.lease_id,
-                Published {
-                    wire,
-                    signed_at,
-                    lifetime: spec.lifetime,
-                    key,
-                    host_port: spec.host_port.clone(),
-                    sent_at: if delivered { now } else { 0 },
-                },
-            );
-            out.push((spec.lease_id, Sent::Signed(reason)));
+            let signed = prepare_record(&self.store, record, seed, now)
+                .and_then(|wire| Ok((wire, self.store.load(spec.lease_id)?)));
+            match signed {
+                Ok((wire, signed_at)) => {
+                    out.push((spec.lease_id, Ok(Sent::Signed(reason))));
+                    jobs.push(Job {
+                        lease: spec.lease_id,
+                        published: Published {
+                            wire,
+                            signed_at,
+                            lifetime: spec.lifetime,
+                            key,
+                            host_port: spec.host_port.clone(),
+                            port: spec.port,
+                            key_fingerprint: spec.key_fingerprint,
+                            next_try: now,
+                            failures: 0,
+                        },
+                    });
+                }
+                Err(e) => out.push((spec.lease_id, Err(e))),
+            }
         }
-        Ok(out)
+
+        let outcomes: Vec<bool> = std::thread::scope(|scope| {
+            let handles: Vec<_> = jobs
+                .iter()
+                .map(|job| {
+                    scope.spawn(move || {
+                        publish_lease_record(
+                            mailboxes,
+                            job.lease,
+                            &job.published.wire,
+                            timeout,
+                            tls,
+                        )
+                        .iter()
+                        .any(Result::is_ok)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or(false))
+                .collect()
+        });
+
+        for (job, delivered) in jobs.into_iter().zip(outcomes) {
+            let mut p = job.published;
+            if delivered {
+                p.next_try = now + RESEND_SECS;
+                p.failures = 0;
+            } else {
+                p.failures = p.failures.saturating_add(1);
+                p.next_try = now + retry_wait(p.failures);
+            }
+            self.held.insert(job.lease, p);
+        }
+        out
     }
 }
 
@@ -740,21 +857,52 @@ mod loop_tests {
         SignedAtStore::new(dir.join("signed_at"))
     }
 
+    /// The results as plain (lease, action) pairs; a lease error fails the test.
+    fn ok(v: Vec<(u64, Result<Sent, PublishError>)>) -> Vec<(u64, Sent)> {
+        v.into_iter()
+            .map(|(l, r)| (l, r.expect("no lease error")))
+            .collect()
+    }
+
+    /// A mailbox URL that refuses at once (nothing listens on port 1).
+    fn dead_mailbox() -> Vec<MailboxUrl> {
+        vec![parse_mailbox_url("http://127.0.0.1:1", true).unwrap()]
+    }
+
     #[test]
     fn with_no_mailboxes_nothing_is_signed() {
         let mut p = LeaseRecordPublisher::new(store("off"));
-        let out = p
-            .step(
-                1000,
-                &[1; 32],
-                &[spec(7)],
-                &[],
-                Duration::from_secs(1),
-                None,
-            )
-            .unwrap();
+        let out = p.step(
+            1000,
+            &[1; 32],
+            Some(&[spec(7)]),
+            &[],
+            Duration::from_secs(1),
+            None,
+        );
         assert!(out.is_empty());
         assert!(p.held(7).is_none());
+    }
+
+    #[test]
+    fn an_unreadable_list_changes_nothing() {
+        let saved = store("unread");
+        saved.save(9, 500).unwrap();
+        let mut p = LeaseRecordPublisher::new(saved.clone());
+        let out = p.step(
+            1000,
+            &[1; 32],
+            None,
+            &dead_mailbox(),
+            Duration::from_secs(1),
+            None,
+        );
+        assert!(out.is_empty());
+        assert_eq!(
+            saved.load(9),
+            Ok(500),
+            "a failed read must not erase a lease"
+        );
     }
 
     #[test]
@@ -764,38 +912,32 @@ mod loop_tests {
         let mut p = LeaseRecordPublisher::new(store("resend"));
         let seed = [1u8; 32];
         let now = 1_798_000_000;
-        let first = p
-            .step(
-                now,
-                &seed,
-                &[spec(7)],
-                &mailboxes,
-                Duration::from_secs(5),
-                None,
-            )
-            .unwrap();
+        let first = ok(p.step(
+            now,
+            &seed,
+            Some(&[spec(7)]),
+            &mailboxes,
+            Duration::from_secs(5),
+            None,
+        ));
         assert_eq!(first, vec![(7, Sent::Signed(Due::Start))]);
-        assert!(p
-            .step(
-                now + 10,
-                &seed,
-                &[spec(7)],
-                &mailboxes,
-                Duration::from_secs(5),
-                None
-            )
-            .unwrap()
-            .is_empty());
-        let again = p
-            .step(
-                now + RESEND_SECS,
-                &seed,
-                &[spec(7)],
-                &mailboxes,
-                Duration::from_secs(5),
-                None,
-            )
-            .unwrap();
+        assert!(ok(p.step(
+            now + 10,
+            &seed,
+            Some(&[spec(7)]),
+            &mailboxes,
+            Duration::from_secs(5),
+            None
+        ))
+        .is_empty());
+        let again = ok(p.step(
+            now + RESEND_SECS,
+            &seed,
+            Some(&[spec(7)]),
+            &mailboxes,
+            Duration::from_secs(5),
+            None,
+        ));
         assert_eq!(again, vec![(7, Sent::Resent)]);
         let bodies = server.join().unwrap();
         assert_eq!(bodies.len(), 2);
@@ -806,32 +948,120 @@ mod loop_tests {
     }
 
     #[test]
+    fn one_failing_lease_does_not_stop_the_others() {
+        let (url, server) = mailbox(1);
+        let mailboxes = vec![parse_mailbox_url(&url, true).unwrap()];
+        let saved = store("isolate");
+        // Lease 6 has a saved value far ahead of the clock: its signing is refused.
+        saved.save(6, 1_798_001_000).unwrap();
+        let mut p = LeaseRecordPublisher::new(saved);
+        let out = p.step(
+            1_798_000_000,
+            &[1; 32],
+            Some(&[spec(6), spec(7)]),
+            &mailboxes,
+            Duration::from_secs(5),
+            None,
+        );
+        assert!(
+            out[0].0 == 6 && out[0].1.is_err(),
+            "lease 6 reports its own error"
+        );
+        assert_eq!(
+            out[1],
+            (7, Ok(Sent::Signed(Due::Start))),
+            "lease 7 is still published"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_refused_record_is_retried_after_a_growing_wait() {
+        let mailboxes = dead_mailbox();
+        let mut p = LeaseRecordPublisher::new(store("backoff"));
+        let seed = [1u8; 32];
+        let now = 1_798_000_000;
+        assert_eq!(
+            ok(p.step(
+                now,
+                &seed,
+                Some(&[spec(7)]),
+                &mailboxes,
+                Duration::from_secs(1),
+                None
+            )),
+            vec![(7, Sent::Signed(Due::Start))]
+        );
+        assert_eq!(p.held(7).unwrap().failures, 1);
+        // Within the wait: no PUT, so the mailbox's rate budget is not spent.
+        assert!(ok(p.step(
+            now + 1,
+            &seed,
+            Some(&[spec(7)]),
+            &mailboxes,
+            Duration::from_secs(1),
+            None
+        ))
+        .is_empty());
+        assert_eq!(
+            ok(p.step(
+                now + 10,
+                &seed,
+                Some(&[spec(7)]),
+                &mailboxes,
+                Duration::from_secs(1),
+                None
+            )),
+            vec![(7, Sent::Resent)]
+        );
+        assert_eq!(p.held(7).unwrap().failures, 2);
+    }
+
+    #[test]
     fn a_lease_that_ends_is_forgotten_with_its_saved_signed_at() {
         let (url, server) = mailbox(1);
         let mailboxes = vec![parse_mailbox_url(&url, true).unwrap()];
         let saved = store("ended");
         let mut p = LeaseRecordPublisher::new(saved.clone());
-        p.step(
+        ok(p.step(
             1000,
             &[1; 32],
-            &[spec(7)],
+            Some(&[spec(7)]),
             &mailboxes,
             Duration::from_secs(5),
             None,
-        )
-        .unwrap();
+        ));
         assert!(saved.load(7).unwrap() > 0);
-        p.step(
+        ok(p.step(
             1010,
             &[1; 32],
-            &[],
+            Some(&[]),
             &mailboxes,
             Duration::from_secs(5),
             None,
-        )
-        .unwrap();
+        ));
         assert!(p.held(7).is_none());
         assert_eq!(saved.load(7), Ok(0));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn a_lease_ended_during_a_restart_is_forgotten_too() {
+        let saved = store("walk");
+        saved.save(9, 500).unwrap();
+        let mut p = LeaseRecordPublisher::new(saved.clone());
+        ok(p.step(
+            1000,
+            &[1; 32],
+            Some(&[]),
+            &dead_mailbox(),
+            Duration::from_secs(1),
+            None,
+        ));
+        assert_eq!(
+            saved.load(9),
+            Ok(0),
+            "a value this run never held is erased too"
+        );
     }
 }
