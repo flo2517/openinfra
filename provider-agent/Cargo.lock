@@ -46,6 +46,7 @@ dependencies = [
  "tonic",
  "tonic-build",
  "tracing",
+ "tracing-subscriber",
  "x509-parser",
 ]
 

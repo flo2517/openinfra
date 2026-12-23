@@ -4529,6 +4529,122 @@ mod tests {
         assert_eq!(stops(), ["workload-7"]);
     }
 
+    /// Collects what the tracing subscriber writes, so a test can read the
+    /// warning an operator reads in the Agent's log.
+    #[derive(Clone, Default)]
+    struct LogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl LogCapture {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).expect("utf-8 log")
+        }
+    }
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+        type Writer = LogCapture;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// ADR-029 Amendment 2 §3 as an operator sees it: an exhausted escrow is
+    /// warned about once in the Agent's log, the workload is stopped one wait
+    /// later and not before, and the warning is not repeated while it waits.
+    #[tokio::test]
+    async fn an_exhausted_escrow_is_warned_once_then_stopped_one_wait_later() {
+        let logs = LogCapture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        // A current-thread runtime runs every poll below on this thread, so
+        // this subscriber sees all of them.
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let provider = [0x11; 32];
+        let chain = Arc::new(MockChain::new());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_state =
+            Arc::new(LocalState::open(dir.path().join("state.json")).expect("local state"));
+        local_state
+            .reserve_workload(
+                &workload_record("workload-7", "7", WorkloadPhase::Running),
+                4,
+            )
+            .expect("reserve");
+        let executor = Arc::new(StopRecorder::default());
+        let hour = Duration::from_secs(3_600);
+        let mut watch = escrowwatch::EscrowWatch::new(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            local_state,
+            Arc::clone(&executor) as Arc<dyn Executor>,
+            provider,
+            hour,
+        );
+        let start = std::time::Instant::now();
+        let set = |state: u8| {
+            chain.storage.lock().unwrap().insert(
+                agent_chain::payout::escrow_storage_key(7),
+                escrow_of_lease_7(provider, state),
+            );
+        };
+        let warnings = || logs.text().matches("cannot pay for more").count();
+        let stops = || executor.stops.lock().unwrap().clone();
+
+        // Funded: no warning and no stop.
+        set(0);
+        watch.poll(start).await;
+        assert_eq!(warnings(), 0);
+
+        // Degraded: one warning, with the wait it promises.
+        set(4);
+        watch.poll(start + 2 * hour).await;
+        assert_eq!(warnings(), 1);
+        assert!(
+            logs.text().contains("stops_in_secs=3600"),
+            "log: {}",
+            logs.text()
+        );
+        assert!(stops().is_empty());
+
+        // Still waiting: no second warning, no stop yet.
+        watch.poll(start + 3 * hour - Duration::from_secs(60)).await;
+        assert_eq!(warnings(), 1);
+        assert!(stops().is_empty());
+
+        // The wait is over: stopped, and the log says why.
+        watch.poll(start + 3 * hour).await;
+        assert_eq!(stops(), ["workload-7"]);
+        assert_eq!(warnings(), 1);
+        assert_eq!(
+            logs.text()
+                .matches("its escrow can pay nothing more")
+                .count(),
+            1
+        );
+    }
+
+    /// The wait an operator gets when nothing is configured is one hour, as
+    /// ADR-029 Amendment 2 §3 says.
+    #[test]
+    fn the_default_exhausted_stop_wait_is_one_hour() {
+        assert_eq!(
+            agent_core::ChainSettings::default().exhausted_stop_secs,
+            3_600
+        );
+    }
+
     /// Without any minimum terms, a lease whose money already ran out is not
     /// started again.
     #[tokio::test]
