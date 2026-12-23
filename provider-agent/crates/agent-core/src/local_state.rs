@@ -1299,6 +1299,13 @@ impl LocalState {
         Ok(bindings)
     }
 
+    /// Drop a lease's rotation binding once the lease has ended (SU6). Removing
+    /// an absent binding is a no-op.
+    pub fn remove_rotation_binding(&self, lease_id: &str) -> Result<(), LocalStateError> {
+        self.rotations.remove(lease_id.as_bytes())?;
+        Ok(())
+    }
+
     /// The lease's rotation binding, or `None` for a lease deployed without
     /// one (such a lease cannot rotate).
     pub fn rotation_binding(
@@ -2213,6 +2220,24 @@ mod tests {
 #[cfg(test)]
 mod rotation_binding_tests {
     use super::*;
+
+    #[test]
+    fn an_ended_lease_binding_is_removed_and_survives_no_restart() {
+        // SU6: once the lease has ended its binding is dropped, and a second removal is a no-op.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state");
+        {
+            let state = LocalState::open(&path).expect("open");
+            state
+                .store_rotation_binding("lease-9", &binding(3))
+                .unwrap();
+            state.remove_rotation_binding("lease-9").unwrap();
+            state.remove_rotation_binding("lease-9").unwrap();
+            assert_eq!(state.rotation_binding("lease-9").unwrap(), None);
+        }
+        let reopened = LocalState::open(&path).expect("reopen");
+        assert_eq!(reopened.rotation_binding("lease-9").unwrap(), None);
+    }
 
     fn binding(key: u8) -> RotationBinding {
         RotationBinding {

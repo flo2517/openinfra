@@ -9,6 +9,11 @@ renumbering to `049`, the §2 origin map updated against ADR-043/047, the propos
 added, the ADR-048 key-algorithm line added to §4, and the branch rebased on `main`. Merged as
 Accepted via PR #219.
 
+**Amendment 4 (Accepted, 2026-12-21).** The owner chose that a validator votes only after the sitting
+validators have admitted it, on proposals created from then on. See Amendment 4 below. On 2026-12-22
+the owner accepted its rule for suspended members, and the answer to lost keys: six members with
+backed-up keys now, offline recovery keys before real money (Amendment 5, design still proposed).
+
 The owner settled every open question in the same comment, recorded verbatim:
 
 | Open question | Owner decision (2026-12-08) |
@@ -1022,3 +1027,165 @@ and the runtime produces one every 3 s. The owner chose to keep 3 s slots and do
 (~1 day). The runtime derives them, and the other day and 30-minute windows (bond unbonding, slash
 appeal, escrow refund and dispute, validator dispute), from `BLOCK_TIME_MS`; a runtime test checks
 the durations. Block counts quoted elsewhere in earlier ADRs are the former 6 s figures.
+
+## Amendment 4: governance admits its validators (Accepted, 2026-12-21)
+
+The owner chose this rule on 2026-12-21. It refines §1 and §5: the governance body is still drawn
+from the bonded validator set, but bonding alone no longer gives a vote.
+
+### 1. Admission
+
+- A validator takes part in governance once it is **admitted**. `Governance::Members` holds, per
+  account, the first proposal id it may vote on. An admission counts only while the account is an
+  active validator.
+- `admit_validator(validator)` (`call_index` 4) admits an active validator. Its origin is the
+  governance origin alone, so it runs as an executed proposal of the sitting validators. Neither
+  `Root` nor a signed account can call it.
+- A new member votes only on proposals created after its admission.
+- Asking to exit (`request_exit`) ends the admission. A suspension does not.
+- `remove_member(validator)` (`call_index` 5), also governance only, ends the admission of a member
+  that is not active. It is refused while that member still counts in the electorate (§2).
+- At most `MaxVotes` members are held.
+
+### 2. The electorate of a proposal
+
+A proposal's voters are the active validators admitted before it was created. Its electorate is
+those voters and, **while they are fewer than `MinActiveValidators` (3), the suspended validators
+admitted before it as well**. A suspended validator has no vote and cannot propose, and the votes it
+cast on open proposals stop counting.
+
+The two-thirds threshold and the floor of 3 apply to the electorate, at each vote and again at
+`execute`. When the voters are fewer than two thirds of the electorate, governance is **halted**
+(`Halted`): nothing can be proposed, voted or executed. So while fewer than 3 can vote, a suspension
+never lowers the number of approvals needed.
+
+With three members and one suspended, the other two agreeing still pass proposals, including
+admitting a replacement; once three are active the suspended one no longer counts and can be
+removed. Proposals made before the replacement was admitted then fall below the floor and have to be
+made again. With two of three suspended, governance halts.
+
+The owner accepted this rule on 2026-12-22. It changes how §1's floor counts: two active validators
+and one suspended one are enough, where §1 required three active. The known limit: with two of three
+suspended, everything governance does stops.
+
+Elsewhere in this ADR, "two thirds of `ActiveValidatorSet`" now reads as two thirds of the
+proposal's electorate. Committee work (challenges, evidence, rounds) is unchanged and needs no
+admission.
+
+### 3. Bootstrap and existing chains
+
+- **Genesis** names the first members (`governance.members`). The public testnet chain spec takes
+  them from `OPENINFRA_PUBLIC_TESTNET_GOVERNANCE_MEMBERS_FILE` and refuses fewer than three.
+- **The dev and E2E stacks** get the list from `generate-dev-certs.sh`, which writes the three dev
+  validator accounts to the file the node reads (`OPENINFRA_DEV_GOVERNANCE_MEMBERS_FILE`). The
+  three still register as validators through the bootstrap script. A stack created before this
+  change needs `make dev-clean`.
+- **A running chain** admits, at the upgrade, the validators that are active then.
+
+### 4. Leaving and suspension
+
+- `request_exit` is refused (`ValidatorRequired`) when it would leave fewer than
+  `MinActiveValidators` admitted, active validators, or when the caller is a suspended member that
+  still counts. A validator that is not admitted leaves freely.
+- `suspend` and slashing are never refused for governance's sake: a validator that must be stopped
+  is stopped. A suspended validator can submit no evidence, close and dispute no round, and neither
+  propose nor vote.
+- Lost keys and operators who stop voting are not suspensions. If more than a third of the
+  electorate cannot vote, governance cannot recover by itself (Amendment 5).
+
+### Consequences
+
+- The sitting members decide who joins them. On a chain without a sudo key, a halted governance
+  cannot reinstate anyone. The operating rule (owner, 2026-12-22) is at least six members, each
+  with a backed-up copy of its key. Genesis and the chain specification still enforce three.
+- With exactly three active admitted validators, none of them can exit before a fourth is admitted.
+- A suspension is itself a proposal, so stopping a validator takes the vote and the timelock.
+- Admission does not change who may hold one of the `MaxValidators` seats.
+
+## Amendment 5: offline recovery keys (principle accepted, design proposed)
+
+The owner accepted the principle on 2026-12-22: before the chain carries real value, a set of offline
+recovery keys can admit new members, and do nothing else, after a public delay of 7 days. The design
+below is **proposed**. Nothing is implemented.
+
+### Problem
+
+Amendment 4 leaves one dead end. When more than a third of the electorate cannot vote, no proposal
+can pass, so no proposal can admit a replacement, and without a sudo key there is no other way in.
+
+### Proposed design
+
+- **Keys.** Genesis names the recovery public keys and a threshold, proposed as 3 of 5. They are held
+  offline, by different people, and are not validator keys. They hold no funds and pass no other
+  origin check. A running chain receives them through a governance upgrade, so it needs a working
+  governance at that moment.
+- **Request.** `propose_recovery(validators, signatures)` can be submitted by any account, which pays
+  the fee. It needs at least the threshold of distinct recovery signatures over a domain tag, the
+  genesis hash, a recovery nonce and the sorted list of validators, so a request is signed offline and
+  cannot be replayed on this chain or another.
+- **Delay.** One request can be pending. It is announced in an event and waits `7 * DAYS`.
+- **Effect.** After the delay, anyone may call `execute_recovery()` within an execution window. It
+  admits the listed accounts that are then active validators, exactly as `admit_validator` does, up
+  to `MaxVotes`. It can do nothing else: no removal, no suspension, no change of thresholds, no other
+  call.
+
+Recovered members vote only on proposals created afterwards. If `L` of `N` admitted members cannot
+vote, the request must list at least `3L - N` new ones (three for two lost out of three, three for
+three lost out of six). Governance can then suspend and remove the members who are gone.
+
+A replacement registers and bonds like any validator, which needs no governance vote. It does need a
+free seat among the `MaxValidators`.
+
+### Still to decide
+
+The accepted principle does not cover these. Each has a recommendation.
+
+1. **Cancelling a pending request.** Recommended: an ordinary proposal can cancel it. A governance
+   that still works can then refuse a request it did not ask for, for instance after recovery keys
+   are stolen. A halted governance cannot vote, so it cannot block the case recovery exists for.
+   Without this, whoever holds the threshold of recovery keys can add members after 7 days.
+2. **Replacing the recovery keys.** Recommended: an ordinary proposal can replace the whole set.
+3. **The threshold.** Recommended: 3 of 5, which tolerates two lost recovery keys.
+
+### Condition
+
+This must be implemented and rehearsed on a test network before the chain carries real value. It is
+not needed for a test network, which can be restarted from genesis.
+
+## Implementation note: the sudo key is held to the emergency set (§7)
+
+`pallet-sudo` now dispatches only the calls of the bounded emergency set, today
+`Escrow::set_paused`. Amendment 2 item 1 refused a named list and let every other call through; this is
+an allow-list, so a call added to any pallet is refused until it is classified as an emergency action
+here. `Sudo::remove_key` stays a direct call. `Grandpa::note_stalled` is not in the set.
+
+## Implementation note: the Root arm is removed (§8)
+
+The eight migrated gates (`VerificationOrigin`, `AdjudicationOrigin`, `SchedulingModeOrigin`,
+`DisputeResolutionOrigin`, `SuspensionOrigin`, `DisputeOrigin`, `FeeGovernanceOrigin`,
+`SlashAppealOrigin`) accept the governance origin alone. A lost quorum is no longer repaired by the
+sudo key: Amendments 4 and 5 are the answer to it. `PauseOrigin` stays Root.
+
+## Implementation note: a stopped finality is not repaired by `Root`
+
+`Grandpa::note_stalled` only records a request that `pallet-session` acts on at its next session. This
+runtime has no session pallet, so the call changes nothing and belongs on neither list. Block
+production does not slow down when finality stops, so governance keeps working on unfinalized blocks:
+bring the missing authorities back, or, if they are gone, have governance authorise a runtime upgrade
+whose migration forces a new authority set (`Grandpa::schedule_change` with a forced change). Tools
+that wait for finalized state cannot drive that proposal; it has to be submitted and followed on the
+best chain. No such migration is written or tested.
+
+## Implementation note: the pause is also a governance act
+
+A chain with no sudo key (the public testnet spec) would otherwise have no way to pause. Governance
+runs `Escrow::set_paused` as `Root`, for the pause and for the lift, with the usual vote and timelock:
+slow, but possible, and it can lift a pause left by a lost key. Lifting a pause restarts every escrow
+deadline, so whoever holds the sudo key can keep payments, refunds and disputes waiting by toggling it,
+until governance replaces the key. Guard that key accordingly.
+
+The members admitted by the upgrade are the validators active at that block. One suspended at that
+block is not a member after it is reinstated, and has to be admitted.
+
+`controlplane-admin` decides that a chain is a development chain from the name the node reports, which
+a node can choose. It is a development tool: never give it the keys of real validators.

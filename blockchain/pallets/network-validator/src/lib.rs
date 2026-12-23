@@ -47,6 +47,26 @@
 //! a VRF (BABE) or a validator commit-reveal scheme -- named follow-up
 //! work (ADR-047 §2), not this mechanism.
 //!
+//! **A round's committee is fixed at its first block.** The `on_initialize`
+//! hook stores the active set ([`RoundValidators`]) next to the seed, and
+//! [`Pallet::committee`] draws from that stored set. A validator that
+//! registers, exits or is suspended during a round changes nothing about
+//! that round's seats; it counts from the next round on.
+//!
+//! **Disputes carry a bond** (ADR-047 Amendment 3). Opening one reserves
+//! [`Config::DisputeBond`] from the disputer; it is burned only if governance
+//! rules against the dispute, and returned otherwise. Once governance has not
+//! ruled within [`Config::DisputeResolutionPeriod`] it can no longer do so,
+//! and [`Pallet::expire_dispute`] rejects the dispute and returns the bond. An
+//! account may have one dispute open per (provider, dimension) and at most
+//! [`Config::MaxOpenDisputesPerAccount`] in all. While a validator's accepted submission can still
+//! be disputed, or is under dispute, its stake cannot be withdrawn
+//! ([`ValidatorHolds`]).
+//!
+//! **Reputation follows the highest-numbered closed round** of a (provider,
+//! dimension), tracked in [`LatestClosedRound`]: closing or settling an
+//! older round never overwrites a newer round's score.
+//!
 //! **Reserve-balance contamination guard.** [`Pallet::register_validator`]
 //! refuses to bond stake for an account that currently has funds locked in
 //! an open `pallet-escrow` escrow as `payer` ([`EscrowPayerInspector`]),
@@ -57,6 +77,13 @@
 //! only to the account, not to this pallet's own `stake` bookkeeping -- see
 //! `pallet-escrow`'s module doc comment for the full mechanism this guards
 //! against.
+//!
+//! Separating the roles is not complete: a provider that disputes holds its
+//! dispute bond next to its provider bond, and the guard above is checked at
+//! registration only. What protects each amount is that every operation on the
+//! reserve is capped to its own recorded figure: a slash, a burn, a return and
+//! a withdrawal take at most the recorded stake or bond, and escrow moves only
+//! its own amounts.
 
 extern crate alloc;
 
@@ -64,7 +91,7 @@ use frame_support::{
     dispatch::Pays,
     pallet_prelude::*,
     sp_runtime::traits::{Saturating, UniqueSaturatedInto, Zero},
-    traits::{Currency, EnsureOrigin, Get, Hooks, ReservableCurrency},
+    traits::{Currency, EnsureOrigin, Get, Hooks, ReservableCurrency, StorageVersion},
     weights::Weight,
     Hashable,
 };
@@ -157,6 +184,31 @@ impl<AccountId> ValidatorRewards<AccountId> for () {
     }
 }
 
+/// What depends on a validator staying: asked before one exits of its own
+/// accord, and told when it begins to exit so that anything granted to it as
+/// a sitting validator ends there. Suspension never asks.
+pub trait ValidatorDeparture<AccountId> {
+    /// False if the chain cannot spare `validator`.
+    fn may_leave(validator: &AccountId) -> bool;
+
+    fn on_exit(validator: &AccountId);
+
+    /// The cost of the two calls above.
+    fn weight() -> Weight;
+}
+
+impl<AccountId> ValidatorDeparture<AccountId> for () {
+    fn may_leave(_: &AccountId) -> bool {
+        true
+    }
+
+    fn on_exit(_: &AccountId) {}
+
+    fn weight() -> Weight {
+        Weight::zero()
+    }
+}
+
 /// Narrow interface for pallets that only need to know whether an account is
 /// currently an active, bonded Network Validator (e.g. an origin check on
 /// availability/reputation submission calls).
@@ -201,6 +253,7 @@ pub trait WeightInfo {
     fn close_round() -> Weight;
     fn dispute_round() -> Weight;
     fn resolve_dispute() -> Weight;
+    fn expire_dispute() -> Weight;
 }
 
 impl WeightInfo for () {
@@ -231,6 +284,9 @@ impl WeightInfo for () {
     fn resolve_dispute() -> Weight {
         Weight::from_parts(10_000, 0)
     }
+    fn expire_dispute() -> Weight {
+        Weight::from_parts(10_000, 0)
+    }
 }
 
 #[frame_support::pallet]
@@ -254,6 +310,9 @@ pub mod pallet {
         /// Credits Reward Points to non-outlier submitters; the runtime
         /// wires this to `pallet-rewards`.
         type ValidatorRewards: ValidatorRewards<Self::AccountId>;
+        /// The runtime wires this to `pallet-governance`, which ends the
+        /// exiting validator's admission.
+        type Departure: ValidatorDeparture<Self::AccountId>;
         /// Backs [`Pallet::register_validator`]'s reserve-contamination
         /// guard; the runtime wires this to
         /// `pallet-escrow::PayerOpenEscrowCount`.
@@ -313,13 +372,39 @@ pub mod pallet {
         /// slash more than that regardless of this value.
         #[pallet::constant]
         type SlashAmount: Get<BalanceOf<Self>>;
+        /// Reserved from whoever opens a dispute: burned if governance rules
+        /// against it, returned if it is upheld or expires.
+        #[pallet::constant]
+        type DisputeBond: Get<BalanceOf<Self>>;
+        /// Blocks governance has to rule on a dispute. After that it cannot,
+        /// and anyone may call [`Pallet::expire_dispute`]. Must be
+        /// longer than a proposal's voting period plus its timelock.
+        #[pallet::constant]
+        type DisputeResolutionPeriod: Get<BlockNumberFor<Self>>;
+        /// How many disputes one account may have open at once.
+        #[pallet::constant]
+        type MaxOpenDisputesPerAccount: Get<u32>;
         type WeightInfo: WeightInfo;
     }
 
     pub type BalanceOf<T> =
         <<T as Config>::Currency as Currency<<T as frame_system::Config>::AccountId>>::Balance;
 
+    /// How a dispute ends.
+    #[derive(Clone, Copy)]
+    enum Ruling {
+        Upheld,
+        Rejected,
+        /// Governance did not rule in time.
+        Unruled,
+    }
+
+    /// 1: [`RoundValidators`] added, seeded for the rounds in flight by
+    /// the runtime's migration.
+    pub const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
+
     #[pallet::pallet]
+    #[pallet::storage_version(STORAGE_VERSION)]
     pub struct Pallet<T>(_);
 
     #[derive(
@@ -497,6 +582,108 @@ pub mod pallet {
     pub type RoundSeed<T: Config> =
         StorageMap<_, Twox64Concat, u64, <T as frame_system::Config>::Hash, OptionQuery>;
 
+    /// The active set as it stood at each round's first block: the list
+    /// [`Pallet::committee`] draws from. Written and pruned together with
+    /// [`RoundSeed`], so it holds at most `ROUND_CLOSE_WINDOW_ROUNDS + 1`
+    /// entries, each bounded by `MaxValidators`. A round with no entry
+    /// (round 0, whose first block is genesis) draws from the live set.
+    #[pallet::storage]
+    pub type RoundValidators<T: Config> =
+        StorageMap<_, Twox64Concat, u64, BoundedVec<T::AccountId, T::MaxValidators>, OptionQuery>;
+
+    /// The committee of each closed round, kept so that who may dispute it
+    /// does not change once the round's seed and set have been pruned. Same
+    /// lifetime as [`Rounds`].
+    #[pallet::storage]
+    pub type RoundCommittee<T: Config> = StorageNMap<
+        _,
+        (
+            NMapKey<Blake2_128Concat, T::AccountId>,
+            NMapKey<Twox64Concat, u64>,
+            NMapKey<Twox64Concat, ScoreDimension>,
+        ),
+        BoundedVec<T::AccountId, T::MaxSubmissionsPerRound>,
+        OptionQuery,
+    >;
+
+    /// The highest round number closed for a (provider, dimension). Only
+    /// that round may write the dimension, when it closes or when a dispute
+    /// against it opens or settles.
+    #[pallet::storage]
+    pub type LatestClosedRound<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        T::AccountId,
+        Twox64Concat,
+        ScoreDimension,
+        u64,
+        OptionQuery,
+    >;
+
+    /// The dispute currently open against a (provider, dimension).
+    #[derive(
+        Clone, Encode, Decode, DecodeWithMemTracking, Eq, MaxEncodedLen, PartialEq, Debug, TypeInfo,
+    )]
+    pub struct OpenDispute<AccountId, Balance, BlockNumber> {
+        pub disputer: AccountId,
+        pub bond: Balance,
+        /// First block at which `expire_dispute` is admitted.
+        pub expires_at: BlockNumber,
+    }
+
+    /// The open dispute on a round, keyed by provider then (round, dimension).
+    #[pallet::storage]
+    pub type OpenDisputes<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        T::AccountId,
+        Twox64Concat,
+        (u64, ScoreDimension),
+        OpenDispute<T::AccountId, BalanceOf<T>, BlockNumberFor<T>>,
+        OptionQuery,
+    >;
+
+    /// The (provider, dimension) pairs each account has a dispute open on: one
+    /// per pair and at most [`Config::MaxOpenDisputesPerAccount`].
+    #[pallet::storage]
+    pub type DisputesOf<T: Config> = StorageMap<
+        _,
+        Blake2_128Concat,
+        T::AccountId,
+        BoundedVec<(T::AccountId, ScoreDimension), T::MaxOpenDisputesPerAccount>,
+        ValueQuery,
+    >;
+
+    /// What currently keeps a validator's stake from being withdrawn.
+    #[derive(
+        Clone,
+        Encode,
+        Decode,
+        DecodeWithMemTracking,
+        Default,
+        Eq,
+        MaxEncodedLen,
+        PartialEq,
+        Debug,
+        TypeInfo,
+    )]
+    pub struct ValidatorHold<BlockNumber> {
+        /// Disputes open against rounds this validator was counted in.
+        pub open_disputes: u32,
+        /// Last block of the latest dispute window among the rounds this
+        /// validator was counted in.
+        pub disputable_until: BlockNumber,
+    }
+
+    #[pallet::storage]
+    pub type ValidatorHolds<T: Config> = StorageMap<
+        _,
+        Blake2_128Concat,
+        T::AccountId,
+        ValidatorHold<BlockNumberFor<T>>,
+        OptionQuery,
+    >;
+
     /// ADR-047 §2 (issue #231): the per-round seed writer.
     ///
     /// At the first block of each round (`block_number % RoundLength ==
@@ -528,6 +715,9 @@ pub mod pallet {
             }
             let round = block / round_length;
             RoundSeed::<T>::insert(round, frame_system::Pallet::<T>::parent_hash());
+            // Taken before any extrinsic of this block runs: the round's
+            // candidates are fixed from here on.
+            RoundValidators::<T>::insert(round, ActiveValidatorSet::<T>::get());
             // Prune the seed whose closing window has passed: round
             // `round` is starting, so round `round - (k + 1)` can no
             // longer be closed (close_round admits at most k =
@@ -537,18 +727,15 @@ pub mod pallet {
             // the one insert above, keeping the map bounded.
             if let Some(expired) = round.checked_sub(ROUND_CLOSE_WINDOW_ROUNDS + 1) {
                 RoundSeed::<T>::remove(expired);
+                RoundValidators::<T>::remove(expired);
             }
             // Weight (owner review, 2026-12-10): the boundary work is
-            // charged, not free -- `reads_writes(1, 2)` covers exactly
-            // what this path touches: ONE read (frame_system's
-            // ParentHash, which the executive recorded before this hook
-            // runs) and TWO writes (the RoundSeed insert, plus the prune
-            // removal -- a removal is charged as a write even when the
-            // key is already absent, as it is for rounds 0..=k). The
-            // non-boundary and misconfigured paths above do no storage
-            // work at all and stay at Weight::zero(), like the SDK's own
-            // light periodic hooks (pallet-authorship's on_initialize).
-            T::DbWeight::get().reads_writes(1, 2)
+            // charged, not free. TWO reads (ParentHash and the active set)
+            // and FOUR writes (the two inserts and the two prune removals
+            // -- a removal is charged as a write even when the key is
+            // already absent). The non-boundary and misconfigured paths
+            // above do no storage work at all and stay at Weight::zero().
+            T::DbWeight::get().reads_writes(2, 4)
         }
     }
 
@@ -595,8 +782,10 @@ pub mod pallet {
             round: u64,
             dimension: ScoreDimension,
             disputed_by: T::AccountId,
-            /// The value reputation was rolled back to.
-            restored_score_bps: u16,
+            /// The dimension's value once the dispute is open: the value
+            /// before the round if it was rolled back, unchanged if a
+            /// newer round has closed since.
+            effective_score_bps: u16,
         },
         DisputeResolved {
             provider: T::AccountId,
@@ -617,6 +806,12 @@ pub mod pallet {
             dimension: ScoreDimension,
             amount: BalanceOf<T>,
             force_suspended: bool,
+        },
+        /// Governance did not rule in time: the dispute was rejected.
+        DisputeExpired {
+            provider: T::AccountId,
+            round: u64,
+            dimension: ScoreDimension,
         },
     }
 
@@ -712,6 +907,22 @@ pub mod pallet {
         /// a bonded provider and a Network Validator would otherwise share
         /// one untagged reserved balance.
         CallerIsBondedProvider,
+        /// The caller already has a dispute open on this (provider,
+        /// dimension).
+        DisputeAlreadyOpen,
+        /// The caller has [`Config::MaxOpenDisputesPerAccount`] disputes open.
+        TooManyOpenDisputes,
+        /// The resolution period is over: the dispute can only expire.
+        DisputeDeadlinePassed,
+        /// The dispute's resolution period has not elapsed.
+        DisputeNotExpired,
+        /// A round this validator was counted in is under dispute.
+        StakeHeldByDispute,
+        /// A round this validator was counted in can still be disputed.
+        StakeHeldByDisputeWindow,
+        /// The validator cannot leave: too few would remain for what
+        /// depends on the set (governance, ADR-049 Amendment 4).
+        ValidatorRequired,
     }
 
     #[pallet::call]
@@ -768,9 +979,10 @@ pub mod pallet {
         /// callers checking `is_active`, which is false while `Exiting`)
         /// until `UnbondingPeriod` has elapsed.
         #[pallet::call_index(1)]
-        #[pallet::weight(T::WeightInfo::request_exit())]
+        #[pallet::weight(T::WeightInfo::request_exit().saturating_add(T::Departure::weight()))]
         pub fn request_exit(origin: OriginFor<T>) -> DispatchResult {
             let who = ensure_signed(origin)?;
+            ensure!(T::Departure::may_leave(&who), Error::<T>::ValidatorRequired);
             let available_at = Validators::<T>::try_mutate(
                 &who,
                 |maybe_record| -> Result<BlockNumberFor<T>, DispatchError> {
@@ -789,6 +1001,7 @@ pub mod pallet {
             )?;
             // An exiting validator takes no new committee assignments.
             Self::leave_active_set(&who);
+            T::Departure::on_exit(&who);
             Self::deposit_event(Event::ValidatorExitRequested {
                 validator: who,
                 available_at,
@@ -810,8 +1023,16 @@ pub mod pallet {
                 }
                 _ => return Err(Error::<T>::NotExiting.into()),
             }
+            if let Some(hold) = ValidatorHolds::<T>::get(&who) {
+                ensure!(hold.open_disputes == 0, Error::<T>::StakeHeldByDispute);
+                ensure!(
+                    frame_system::Pallet::<T>::block_number() > hold.disputable_until,
+                    Error::<T>::StakeHeldByDisputeWindow
+                );
+            }
             T::Currency::unreserve(&who, record.stake);
             Validators::<T>::remove(&who);
+            ValidatorHolds::<T>::remove(&who);
             // Defensive: request_exit already removed it, but keep the two
             // stores consistent even if that ever changes.
             Self::leave_active_set(&who);
@@ -1011,6 +1232,21 @@ pub mod pallet {
                     status: RoundStatus::Final,
                 },
             );
+            // Fixed here because both the seed and the set are still stored:
+            // the closing window is what they are pruned against.
+            RoundCommittee::<T>::insert(
+                (&provider, round, dimension),
+                BoundedVec::truncate_from(Self::committee(&provider, round)),
+            );
+            // The stake of whoever is counted stays held while the round
+            // can be disputed.
+            let disputable_until = closed_at.saturating_add(T::DisputeWindow::get());
+            for entry in &accepted {
+                ValidatorHolds::<T>::mutate(&entry.validator, |hold| {
+                    let hold = hold.get_or_insert_with(Default::default);
+                    hold.disputable_until = hold.disputable_until.max(disputable_until);
+                });
+            }
             // ADR-018: record who is responsible for this aggregate,
             // should governance later uphold a dispute against it.
             // Bounded by construction (accepted.len() <= submissions.len()
@@ -1030,7 +1266,14 @@ pub mod pallet {
             // each submission's payload_hash in the emitted events.
             Evidence::<T>::remove((&provider, round, dimension));
 
-            T::ReputationUpdater::record_dimension_score(&provider, dimension, score_bps)?;
+            // An older round closed after a newer one is recorded and
+            // rewarded, but does not overwrite the newer score.
+            let newest = LatestClosedRound::<T>::get(&provider, dimension)
+                .is_none_or(|latest| round > latest);
+            if newest {
+                LatestClosedRound::<T>::insert(&provider, dimension, round);
+                T::ReputationUpdater::record_dimension_score(&provider, dimension, score_bps)?;
+            }
 
             // Reward only the submissions that survived trimming: an
             // outlier -- whether colluding or merely malfunctioning --
@@ -1055,10 +1298,11 @@ pub mod pallet {
 
         /// Contest a closed round within `DisputeWindow` blocks. Callable
         /// by the scored provider or by any validator that sat on the
-        /// round's committee. The dimension is immediately rolled back to
-        /// the value it held before the round applied -- a contested score
-        /// must not keep influencing scheduling while it is unresolved --
-        /// pending `resolve_dispute`.
+        /// round's committee, against a [`Config::DisputeBond`]. If the
+        /// round is the latest closed one for its dimension, the dimension
+        /// is rolled back to the value it held before the round applied --
+        /// a contested score must not keep influencing scheduling while it
+        /// is unresolved -- pending `resolve_dispute`.
         #[pallet::call_index(7)]
         #[pallet::weight(T::WeightInfo::dispute_round())]
         pub fn dispute_round(
@@ -1077,36 +1321,74 @@ pub mod pallet {
             let now = frame_system::Pallet::<T>::block_number();
             let deadline = result.closed_at.saturating_add(T::DisputeWindow::get());
             ensure!(now <= deadline, Error::<T>::DisputeWindowClosed);
+            // Rounds closed before committees were stored are recomputed. A
+            // suspended validator is stopped: its old seat gives it nothing.
+            let suspended = Validators::<T>::get(&who)
+                .is_some_and(|record| matches!(record.status, ValidatorStatus::Suspended));
+            ensure!(!suspended, Error::<T>::NotEntitledToDispute);
+            let entitled = who == provider
+                || match RoundCommittee::<T>::get((&provider, round, dimension)) {
+                    Some(committee) => committee.contains(&who),
+                    None => Self::is_assigned(&provider, round, &who),
+                };
+            ensure!(entitled, Error::<T>::NotEntitledToDispute);
+            let mut open = DisputesOf::<T>::get(&who);
             ensure!(
-                who == provider || Self::is_assigned(&provider, round, &who),
-                Error::<T>::NotEntitledToDispute
+                !open
+                    .iter()
+                    .any(|(other, on)| *other == provider && *on == dimension),
+                Error::<T>::DisputeAlreadyOpen
             );
+            open.try_push((provider.clone(), dimension))
+                .map_err(|_| Error::<T>::TooManyOpenDisputes)?;
 
-            T::ReputationUpdater::record_dimension_score(
+            let bond = T::DisputeBond::get();
+            T::Currency::reserve(&who, bond).map_err(|_| Error::<T>::InsufficientFreeBalance)?;
+            DisputesOf::<T>::insert(&who, open);
+            OpenDisputes::<T>::insert(
                 &provider,
-                dimension,
-                result.previous_score_bps,
-            )?;
-            let restored_score_bps = result.previous_score_bps;
+                (round, dimension),
+                OpenDispute {
+                    disputer: who.clone(),
+                    bond,
+                    expires_at: now.saturating_add(T::DisputeResolutionPeriod::get()),
+                },
+            );
+            for validator in RoundSubmitters::<T>::get((&provider, round, dimension)).iter() {
+                ValidatorHolds::<T>::mutate(validator, |hold| {
+                    let hold = hold.get_or_insert_with(Default::default);
+                    hold.open_disputes = hold.open_disputes.saturating_add(1);
+                });
+            }
+
+            if LatestClosedRound::<T>::get(&provider, dimension) == Some(round) {
+                T::ReputationUpdater::record_dimension_score(
+                    &provider,
+                    dimension,
+                    result.previous_score_bps,
+                )?;
+            }
             result.status = RoundStatus::Disputed;
             Rounds::<T>::insert((&provider, round, dimension), result);
 
+            let effective_score_bps = T::ReputationUpdater::dimension_score(&provider, dimension);
             Self::deposit_event(Event::RoundDisputed {
                 provider,
                 round,
                 dimension,
                 disputed_by: who,
-                restored_score_bps,
+                effective_score_bps,
             });
             Ok(())
         }
 
         /// Settle a dispute. `SuspensionOrigin`-gated: full on-chain
-        /// adjudication is deferred (ADR-011 §5), so for the MVP a
-        /// governance origin decides. Upholding keeps the rollback and
+        /// adjudication is deferred (ADR-011 §5), so a governance origin
+        /// decides. Upholding keeps the rollback, returns the bond and
         /// slashes (ADR-018) every validator whose submission survived
-        /// trimming into the round's wrong aggregate; rejecting re-applies
-        /// the round's aggregate and slashes no one.
+        /// trimming into the round's wrong aggregate; rejecting burns the
+        /// bond, re-applies the aggregate if no newer round has closed, and
+        /// slashes no one. Refused once the resolution period is over.
         #[pallet::call_index(8)]
         #[pallet::weight(T::WeightInfo::resolve_dispute())]
         pub fn resolve_dispute(
@@ -1117,37 +1399,44 @@ pub mod pallet {
             uphold: bool,
         ) -> DispatchResult {
             T::SuspensionOrigin::ensure_origin(origin)?;
-            let mut result =
-                Rounds::<T>::get((&provider, round, dimension)).ok_or(Error::<T>::RoundNotFound)?;
-            ensure!(
-                matches!(result.status, RoundStatus::Disputed),
-                Error::<T>::NotDisputed
-            );
-
-            let effective_score_bps = if uphold {
-                result.status = RoundStatus::DisputeUpheld;
-                // Already rolled back by dispute_round; nothing to re-apply.
-                Self::slash_round_submitters(&provider, round, dimension);
-                result.previous_score_bps
+            if let Some(dispute) = OpenDisputes::<T>::get(&provider, (round, dimension)) {
+                ensure!(
+                    frame_system::Pallet::<T>::block_number() < dispute.expires_at,
+                    Error::<T>::DisputeDeadlinePassed
+                );
+            }
+            let ruling = if uphold {
+                Ruling::Upheld
             } else {
-                result.status = RoundStatus::DisputeRejected;
-                T::ReputationUpdater::record_dimension_score(
-                    &provider,
-                    dimension,
-                    result.score_bps,
-                )?;
-                result.score_bps
+                Ruling::Rejected
             };
-            Rounds::<T>::insert((&provider, round, dimension), result);
+            Self::settle_dispute(provider, round, dimension, ruling)
+        }
 
-            Self::deposit_event(Event::DisputeResolved {
-                provider,
+        /// Reject a dispute that governance has not ruled on within
+        /// [`Config::DisputeResolutionPeriod`] and return its bond.
+        /// Permissionless.
+        #[pallet::call_index(9)]
+        #[pallet::weight(T::WeightInfo::expire_dispute())]
+        pub fn expire_dispute(
+            origin: OriginFor<T>,
+            provider: T::AccountId,
+            round: u64,
+            dimension: ScoreDimension,
+        ) -> DispatchResult {
+            let _ = ensure_signed(origin)?;
+            let dispute = OpenDisputes::<T>::get(&provider, (round, dimension))
+                .ok_or(Error::<T>::NotDisputed)?;
+            ensure!(
+                frame_system::Pallet::<T>::block_number() >= dispute.expires_at,
+                Error::<T>::DisputeNotExpired
+            );
+            Self::deposit_event(Event::DisputeExpired {
+                provider: provider.clone(),
                 round,
                 dimension,
-                upheld: uphold,
-                effective_score_bps,
             });
-            Ok(())
+            Self::settle_dispute(provider, round, dimension, Ruling::Unruled)
         }
     }
 
@@ -1200,14 +1489,17 @@ pub mod pallet {
         }
 
         /// The committee expected to score `provider` in `round`:
-        /// `TargetCommitteeSize` distinct active validators, drawn
-        /// deterministically from [`ActiveValidatorSet`] and never
-        /// including the provider itself.
+        /// `TargetCommitteeSize` distinct validators, drawn
+        /// deterministically from [`RoundValidators`] (the active set at
+        /// the round's first block, or the live set for a round without
+        /// one) and never including the provider itself. A seat whose
+        /// holder has since stopped being active stays theirs and empty:
+        /// `submit_evidence` still requires an active validator.
         ///
         /// Selection is `blake2_256((provider, round, nth,
         /// RoundSeed[round]))` reduced modulo the remaining candidates,
         /// drawing without replacement. It is a pure function of
-        /// committed state (the active set and the round's seed), so
+        /// committed state (the round's set and seed), so
         /// every node derives the same committee without extra
         /// coordination.
         ///
@@ -1232,7 +1524,8 @@ pub mod pallet {
         /// 2's "committees change only for rounds that start after the
         /// upgrade".
         pub fn committee(provider: &T::AccountId, round: u64) -> alloc::vec::Vec<T::AccountId> {
-            let mut candidates: alloc::vec::Vec<T::AccountId> = ActiveValidatorSet::<T>::get()
+            let mut candidates: alloc::vec::Vec<T::AccountId> = RoundValidators::<T>::get(round)
+                .unwrap_or_else(ActiveValidatorSet::<T>::get)
                 .into_iter()
                 .filter(|candidate| candidate != provider)
                 .collect();
@@ -1323,6 +1616,80 @@ pub mod pallet {
                     ..
                 })
             )
+        }
+
+        /// The common end of `resolve_dispute` and `expire_dispute`. A
+        /// round disputed before disputes carried a bond has no
+        /// [`OpenDisputes`] entry: it settles with no bond and no hold.
+        fn settle_dispute(
+            provider: T::AccountId,
+            round: u64,
+            dimension: ScoreDimension,
+            ruling: Ruling,
+        ) -> DispatchResult {
+            let uphold = matches!(ruling, Ruling::Upheld);
+            let mut result =
+                Rounds::<T>::get((&provider, round, dimension)).ok_or(Error::<T>::RoundNotFound)?;
+            ensure!(
+                matches!(result.status, RoundStatus::Disputed),
+                Error::<T>::NotDisputed
+            );
+            let dispute = OpenDisputes::<T>::get(&provider, (round, dimension));
+            let latest = LatestClosedRound::<T>::get(&provider, dimension);
+
+            if uphold {
+                result.status = RoundStatus::DisputeUpheld;
+                // Already rolled back by dispute_round; nothing to re-apply.
+                Self::slash_round_submitters(&provider, round, dimension);
+            } else {
+                result.status = RoundStatus::DisputeRejected;
+                // Without an open-dispute entry, no recorded latest round
+                // means nothing has closed since the upgrade.
+                let newest = latest == Some(round) || (dispute.is_none() && latest.is_none());
+                if newest {
+                    T::ReputationUpdater::record_dimension_score(
+                        &provider,
+                        dimension,
+                        result.score_bps,
+                    )?;
+                }
+            }
+
+            if let Some(dispute) = dispute {
+                if matches!(ruling, Ruling::Rejected) {
+                    let (burned, _) = T::Currency::slash_reserved(&dispute.disputer, dispute.bond);
+                    drop(burned);
+                } else {
+                    T::Currency::unreserve(&dispute.disputer, dispute.bond);
+                }
+                DisputesOf::<T>::mutate_exists(&dispute.disputer, |open| {
+                    if let Some(entries) = open {
+                        entries.retain(|(other, on)| *other != provider || *on != dimension);
+                        if entries.is_empty() {
+                            *open = None;
+                        }
+                    }
+                });
+                for validator in RoundSubmitters::<T>::get((&provider, round, dimension)).iter() {
+                    ValidatorHolds::<T>::mutate(validator, |hold| {
+                        if let Some(hold) = hold {
+                            hold.open_disputes = hold.open_disputes.saturating_sub(1);
+                        }
+                    });
+                }
+                OpenDisputes::<T>::remove(&provider, (round, dimension));
+            }
+            Rounds::<T>::insert((&provider, round, dimension), result);
+
+            let effective_score_bps = T::ReputationUpdater::dimension_score(&provider, dimension);
+            Self::deposit_event(Event::DisputeResolved {
+                provider,
+                round,
+                dimension,
+                upheld: uphold,
+                effective_score_bps,
+            });
+            Ok(())
         }
 
         /// ADR-018: slash every validator recorded in

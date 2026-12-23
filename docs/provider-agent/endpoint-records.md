@@ -18,12 +18,13 @@ endpoint. Optional: `AGENT_ENDPOINT_INGRESS_KBPS` and `AGENT_ENDPOINT_EGRESS_KBP
   error and does not publish.
 - A mailbox whose name does not resolve is retried on each publication tick; it
   does not stop the Agent from starting.
-- Each mailbox has its own schedule: the record is PUT to a mailbox at most once
-  per five minutes, counted from the last attempt, whether the mailbox accepted it
-  or not. One mailbox that is down does not hold back the others. The name is
-  resolved inside the attempt, every address it resolves to is tried in turn, and
-  an attempt that runs past 10 seconds is given up and retried at the next
-  interval.
+- Each mailbox has its own schedule. After an accepted PUT (204) the next is due
+  in five minutes. After a refused or failed one it is retried after 30 s, then
+  60 s, 120 s and 240 s, and five minutes at most, so a first PUT that a mailbox
+  refuses while it reads its provider list lands within a minute or so. One
+  mailbox that is down does not hold back the others. The name is resolved inside
+  the attempt, every address it resolves to is tried in turn, and an attempt that
+  runs past 10 seconds is given up and retried after its backoff.
 - A mailbox limits PUTs to 30 per minute per source address. The source is the
   remote address the mailbox sees: behind a reverse proxy, every Agent shares the
   proxy's address and so one budget. Expose the mailbox directly, or set the limit
@@ -56,10 +57,37 @@ Today the validator takes a provider's address from the Control Plane dashboard
 (`GET /api/v1/agent-endpoint/{provider_id}`). That is the fallback, and it is used
 only for a provider whose signed record the validator has never held. Its
 connection is not pinned to a signed key, and it does not count for K6.
-`VALIDATOR_DASHBOARD_FALLBACK=off` turns it off: a provider with no signed record
-is then not dialed, and it is scored as a failed challenge (it has no address that
-could answer), not left to be retried every tick. Off needs
+`VALIDATOR_DASHBOARD_FALLBACK=off` turns it off. A provider with no signed record
+is then not dialed. It is scored failed only when the counted mailboxes answered 404 for it (see
+below), and it has been in the live set for more than ten minutes.
+In every other case (a mailbox down, timing out, failing, or serving a record that
+does not verify; a provider that only just became live) nothing is submitted and
+the provider is retried after a backoff. A mailbox that is unreachable must never
+turn an honest provider into a failed one. Off needs
 `VALIDATOR_ENDPOINT_MAILBOXES`, and the K6 suite runs with it off.
+
+Two rules settle a read with no record held (RR9c, RR9d, RR9e):
+
+- A record the provider itself signed that verifies but fails the endpoint rule
+  (for example a private address) is the provider's answer. It is scored failed at
+  once, with no grace period. It is not dialed, and the dashboard is not asked.
+- A "no record" verdict, or a refused verdict, needs at least two counted
+  mailboxes (one, when only one is configured). Every counted mailbox must answer
+  404 for "no record", and no counted mailbox may fail in the same read. Fewer
+  than two counted mailboxes give no verdict: nothing is scored.
+- A mailbox that has given no usable answer for ten minutes is left out of the
+  count, with an error log that names its address. Its silence blocks the verdict
+  until then, so the validator waits up to ten minutes per mailbox outage. Leaving
+  it out may shrink the count, but never below two.
+- Every read records every mailbox's outcome, including reads that end with a
+  held record, so a mailbox that serves records is not treated as silent.
+
+A real network needs at least two mailboxes, and three of different operators
+are better: with two, one long outage stops "no record" verdicts until it ends
+(providers without a record go unscored by this validator meanwhile; providers
+with a held record are dialed as before). With three, one outage neither blocks
+nor decides. One configured mailbox is a test setting: its 404 decides alone, and
+a mailbox that restarted and lost its records can answer 404 for everyone.
 
 A provider the chain does not list as Verified or Active is not attempted at all.
 If the validator cannot read the live list, it keeps the last list it read

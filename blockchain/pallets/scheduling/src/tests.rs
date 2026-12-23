@@ -51,6 +51,7 @@ impl pallet_scheduling::Config for Test {
     type MaxSchedulableProviders = ConstU32<4>;
     type MaxZoneLen = ConstU32<64>;
     type DeploymentTimeout = frame_support::traits::ConstU64<10>;
+    type CancelFeeWindow = frame_support::traits::ConstU64<5>;
     // ADR-046 §3/§4 (issue #230): the deposit's currency + holds and the
     // per-consumer pending bound. The mock's deposit parameters mirror
     // the runtime's wiring (10 fixed + 1 per 100 bytes, ceiling) so the
@@ -105,6 +106,7 @@ struct FakeState {
     /// gate.
     lease_states: std::collections::HashMap<u64, pallet_openinfra_lease::LeaseState>,
     closed_leases: Vec<u64>,
+    cancelled_leases: Vec<u64>,
 }
 
 thread_local! {
@@ -250,6 +252,9 @@ impl LeaseCreator<u64, u64> for FakeLease {
     }
     fn close_unstarted_lease(lease_id: u64) {
         STATE.with(|s| s.borrow_mut().closed_leases.push(lease_id));
+    }
+    fn lease_cancelled(lease_id: u64) {
+        STATE.with(|s| s.borrow_mut().cancelled_leases.push(lease_id));
     }
 }
 
@@ -3191,5 +3196,131 @@ fn a_tenant_still_schedules_while_many_funded_accounts_fill_their_own_bounds() {
             BoundedDelivery::default(),
         ));
         assert_eq!(last_scheduled(&[0x77; 32]).1, 1);
+    });
+}
+
+/// Schedules one lease for account 42 at block 5 with `delivery`.
+fn schedule_at_block_5(hash: [u8; 32], delivery: BoundedDelivery) -> u64 {
+    System::set_block_number(1);
+    enable_scheduling();
+    seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+    System::set_block_number(5);
+    assert_ok!(Scheduling::schedule_workload(
+        RuntimeOrigin::signed(42),
+        hash,
+        PROFILE_COMPUTE_INTENSIVE,
+        req(1000, 100, 10),
+        no_constraints(),
+        100,
+        SPEC_VERSION_V1,
+        delivery,
+    ));
+    Scheduling::scheduled_workload(hash).unwrap().lease_id
+}
+
+/// ADR-045 Amendment 7. `CancelFeeWindow` is 5 here: scheduled at block 5,
+/// blocks 5..10 are early and block 10 is the first that costs nothing.
+#[test]
+fn cancel_burns_the_base_deposit_only_inside_the_window() {
+    for (at, burned) in [(5, 10), (9, 10), (10, 0), (40, 0)] {
+        reset_fakes();
+        new_test_ext().execute_with(|| {
+            let lease_id = schedule_at_block_5([81u8; 32], BoundedDelivery::default());
+            let issuance = Balances::total_issuance();
+            assert_eq!(Balances::free_balance(42), 999_990, "the deposit is held");
+
+            System::set_block_number(at);
+            assert_ok!(Scheduling::cancel_unstarted_lease(
+                RuntimeOrigin::signed(42),
+                lease_id
+            ));
+
+            assert_eq!(Balances::free_balance(42), 1_000_000 - burned, "at {at}");
+            assert_eq!(Balances::total_issuance(), issuance - burned, "at {at}");
+            assert_eq!(Balances::reserved_balance(42), 0, "at {at}");
+            assert!(pallet_scheduling::SchedulingDeposits::<Test>::get(lease_id).is_none());
+            assert_eq!(committed(1), (0, 0, 0), "the reservation is released");
+            assert!(Scheduling::scheduled_lease(lease_id).is_none());
+            assert!(pallet_scheduling::PendingLeases::<Test>::get(42).is_empty());
+            assert_eq!(
+                STATE.with(|s| s.borrow().closed_leases.clone()),
+                vec![lease_id]
+            );
+            assert_eq!(
+                STATE.with(|s| s.borrow().cancelled_leases.clone()),
+                vec![lease_id]
+            );
+            System::assert_last_event(
+                pallet_scheduling::Event::LeaseCancelled {
+                    lease_id,
+                    consumer: 42,
+                    provider: 1,
+                    deposit_burned: burned,
+                }
+                .into(),
+            );
+            assert_noop!(
+                Scheduling::cancel_unstarted_lease(RuntimeOrigin::signed(42), lease_id),
+                pallet_scheduling::Error::<Test>::UnknownLease
+            );
+        });
+    }
+}
+
+#[test]
+fn an_early_cancel_returns_the_per_byte_part_of_the_deposit() {
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        let delivery = BoundedDelivery::try_from(vec![[7u8; 128].to_vec().try_into().unwrap()])
+            .expect("one locator");
+        let lease_id = schedule_at_block_5([82u8; 32], delivery);
+        let held = pallet_scheduling::SchedulingDeposits::<Test>::get(lease_id).unwrap();
+        assert!(held > 10, "the locators add to the base deposit: {held}");
+
+        assert_ok!(Scheduling::cancel_unstarted_lease(
+            RuntimeOrigin::signed(42),
+            lease_id
+        ));
+
+        assert_eq!(Balances::free_balance(42), 1_000_000 - 10);
+        assert_eq!(Balances::reserved_balance(42), 0);
+        assert!(pallet_scheduling::DeliveryLocators::<Test>::get(lease_id).is_none());
+    });
+}
+
+#[test]
+fn only_the_consumer_cancels_and_only_an_unstarted_lease() {
+    use pallet_openinfra_lease::LeaseState;
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        let lease_id = schedule_at_block_5([83u8; 32], BoundedDelivery::default());
+        for other in [1, 7] {
+            assert_noop!(
+                Scheduling::cancel_unstarted_lease(RuntimeOrigin::signed(other), lease_id),
+                pallet_scheduling::Error::<Test>::NotTheLeaseConsumer
+            );
+        }
+        assert_noop!(
+            Scheduling::cancel_unstarted_lease(RuntimeOrigin::signed(42), lease_id + 1),
+            pallet_scheduling::Error::<Test>::UnknownLease
+        );
+        for state in [
+            LeaseState::Active,
+            LeaseState::Completed,
+            LeaseState::Expired,
+            LeaseState::Disputed,
+        ] {
+            set_lease_state(lease_id, state);
+            assert_noop!(
+                Scheduling::cancel_unstarted_lease(RuntimeOrigin::signed(42), lease_id),
+                pallet_scheduling::Error::<Test>::LeaseNotCancellable
+            );
+        }
+        set_lease_state(lease_id, LeaseState::Created);
+        pallet_scheduling::DeployConfirmations::<Test>::insert(lease_id, 6);
+        assert_noop!(
+            Scheduling::cancel_unstarted_lease(RuntimeOrigin::signed(42), lease_id),
+            pallet_scheduling::Error::<Test>::AlreadyDeployConfirmed
+        );
     });
 }

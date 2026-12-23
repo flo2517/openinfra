@@ -3,6 +3,7 @@
   "calls": [
     {"pallet": "Scheduling", "pallet_index": 19, "name": "schedule_workload", "index": 0, "args": [{"name": "workload_id_hash", "type": 1}, {"name": "profile", "type": 2}, {"name": "requirements", "type": 134}, {"name": "constraints", "type": 135}, {"name": "duration", "type": 4}, {"name": "spec_version", "type": 2}, {"name": "delivery", "type": 64}]},
     {"pallet": "Scheduling", "pallet_index": 19, "name": "abandon_unstarted_lease", "index": 1, "args": [{"name": "lease_id", "type": 6}]},
+    {"pallet": "Scheduling", "pallet_index": 19, "name": "cancel_unstarted_lease", "index": 6, "args": [{"name": "lease_id", "type": 6}]},
     {"pallet": "Scheduling", "pallet_index": 19, "name": "confirm_deployed", "index": 2, "args": [{"name": "lease_id", "type": 6}]},
     {"pallet": "Scheduling", "pallet_index": 19, "name": "set_on_chain_scheduling", "index": 3, "args": [{"name": "enabled", "type": 9}]},
     {"pallet": "Scheduling", "pallet_index": 19, "name": "confirm_deployed_by_provider", "index": 4, "args": [{"name": "lease_id", "type": 6}]},
