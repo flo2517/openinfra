@@ -45,8 +45,8 @@ type fakeRecords struct {
 	wire map[uint64][]byte
 }
 
-func (f fakeRecords) Fetch(_ context.Context, lease, _ uint64) ([]byte, error) {
-	if w, ok := f.wire[lease]; ok {
+func (f fakeRecords) Fetch(_ context.Context, lease, _ uint64, accept func([]byte) bool) ([]byte, error) {
+	if w, ok := f.wire[lease]; ok && (accept == nil || accept(w)) {
 		return w, nil
 	}
 	return nil, errors.New("no record")
@@ -171,5 +171,48 @@ func TestWithoutAPinnedHeadTheSourceRefuses(t *testing.T) {
 	src := RouteSource{Chain: &fakeRouteChain{found: true}, Records: fakeRecords{}, Genesis: [32]byte{1}}
 	if _, _, err := src.FinalizedView(context.Background(), [32]byte{6}, [32]byte{5}); !errors.Is(err, ErrNoPinnedHead) {
 		t.Fatalf("err %v, want ErrNoPinnedHead", err)
+	}
+}
+
+// seqRecords serves its wires in order, one per read.
+type seqRecords struct{ wires [][]byte }
+
+func (s *seqRecords) Fetch(_ context.Context, _, _ uint64, accept func([]byte) bool) ([]byte, error) {
+	w := s.wires[0]
+	if len(s.wires) > 1 {
+		s.wires = s.wires[1:]
+	}
+	if accept != nil && !accept(w) {
+		return nil, errors.New("refused")
+	}
+	return w, nil
+}
+
+// GC17: an older record under the same key, served after a newer one, does not replace it.
+func TestAnOlderRecordDoesNotReplaceANewerKeptOne(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	genesis := [32]byte{0x6e}
+	provider := [32]byte{0x40}
+	var present [32]byte
+	copy(present[:], pub)
+	now := time.Unix(1_798_000_100, 0)
+	chain := &fakeRouteChain{
+		number: 1000, found: true, leases: []uint64{7},
+		facts:   map[uint64]blockchainbridge.LeaseFacts{7: {Provider: provider, Active: true, End: 2000}},
+		present: map[[32]byte][32]byte{provider: present},
+	}
+	newer := signedRecord(t, priv, genesis, provider, 7, "8.8.8.8:8443", 1_798_000_090)
+	older := signedRecord(t, priv, genesis, provider, 7, "8.8.4.4:8443", 1_798_000_050)
+	recs := &seqRecords{wires: [][]byte{newer, older}}
+	src := &RouteSource{Chain: chain, Records: recs, Genesis: genesis, Now: func() time.Time { return now }}
+	if _, _, err := src.FinalizedView(pinnedHead(), [32]byte{6}, [32]byte{5}); err != nil {
+		t.Fatal(err)
+	}
+	view, _, err := src.FinalizedView(pinnedHead(), [32]byte{6}, [32]byte{5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := view.Targets[7].Endpoint; got != "8.8.8.8:8443" {
+		t.Fatalf("served %q after an older record arrived; want the newer 8.8.8.8:8443", got)
 	}
 }
