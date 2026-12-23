@@ -23,8 +23,9 @@ use crate::verifier::ChainVerifier;
 pub trait ChainFacts: Send + Sync {
     /// The finalized head's block number.
     async fn finalized_head_number(&self) -> Result<u64, String>;
-    /// The genesis hash the chain is bound to, when the source knows it.
-    fn genesis(&self) -> Option<[u8; 32]>;
+    /// The genesis hash the chain is bound to, when the source knows it. Async: the
+    /// light source binds it only after its sync, so the synchronous view is None there.
+    async fn genesis(&self) -> Option<[u8; 32]>;
     /// The lease's on-chain `end` block and state: `Ok(None)` when no such lease
     /// is recorded, `Err` when the read itself fails.
     async fn lease_facts(&self, lease_id: u64) -> Result<Option<(u64, LeaseState)>, String>;
@@ -38,8 +39,8 @@ impl<T: ChainVerifier + ?Sized> ChainFacts for T {
             .map_err(|error| error.to_string())
     }
 
-    fn genesis(&self) -> Option<[u8; 32]> {
-        ChainVerifier::genesis_hash(self)
+    async fn genesis(&self) -> Option<[u8; 32]> {
+        ChainVerifier::signing_genesis_hash(self).await.ok()
     }
 
     async fn lease_facts(&self, lease_id: u64) -> Result<Option<(u64, LeaseState)>, String> {
@@ -105,6 +106,7 @@ pub async fn lease_round<C: ChainFacts + ?Sized>(
     }
     let genesis = chain
         .genesis()
+        .await
         .ok_or(RoundError::GenesisUnknown(lease_id))?;
     if genesis != configured_genesis {
         return Err(RoundError::GenesisMismatch(lease_id));
@@ -500,7 +502,7 @@ mod tests {
         async fn finalized_head_number(&self) -> Result<u64, String> {
             self.head.clone()
         }
-        fn genesis(&self) -> Option<[u8; 32]> {
+        async fn genesis(&self) -> Option<[u8; 32]> {
             self.genesis
         }
         async fn lease_facts(&self, _lease_id: u64) -> Result<Option<(u64, LeaseState)>, String> {
