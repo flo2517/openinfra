@@ -143,3 +143,13 @@ The epoch record of ADR-076 is keyed by `(tenant account, resource_id)`. This am
 
 ADR-076 does not define how a resource id is made, so this amendment contradicts nothing there.
 The protocol field and the timer that reads the record are not in this amendment; they follow in code.
+
+### Amendment 2, note: the same provider still keeps the old volume
+
+When a database's lease ends, its volume is kept for the retention period (Amendment 1), and its group id
+stays claimed on that provider. Until that volume is removed, a new lease on the same provider for the same
+(tenant, group id) is refused: the Agent does not reattach a retained volume (the reuse path is not accepted,
+ADR-075 Amendment 1). The wipe that removes a retained volume when its deadline passes is not written yet
+(DP22), so today the claim is held until the wipe exists. When the wipe is written, it must release the
+claim in the same step that removes the volume. Until then, a tenant that wants a new database on the same
+provider takes a new group id, and the refusal says why.
