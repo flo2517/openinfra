@@ -183,6 +183,10 @@ pub struct StorageSettings {
     pub max_concurrent_streams: usize,
     /// The only tenants served.
     pub tenants: Vec<StorageTenant>,
+    /// `host:port` at which tenants reach this node, to be published so that
+    /// they can find it (ADR-068 Amendment 3). Unset, nothing is published.
+    /// A published address is public for good.
+    pub advertised_address: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -208,6 +212,7 @@ impl Default for StorageSettings {
             quota_bytes: 0,
             max_concurrent_streams: 16,
             tenants: Vec::new(),
+            advertised_address: None,
         }
     }
 }

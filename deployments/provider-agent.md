@@ -207,6 +207,7 @@ storage:
       quota_bytes: 10000000000
       # grant_key_id: "<64 hex digits>"   # lets this tenant grant reads to other keys
   # path: /var/lib/openinfra-storage   # default: <executor.state_path>-storage
+  # advertised_address: storage.example.org:50060   # publishes it, for good; see below
 ```
 
 - Both sides authenticate with TLS 1.3 (X25519MLKEM768 or X25519, Ed25519 only). The node's certificate is over the Agent's identity key, so a client can compare it with the provider's `public_key` in the finalized registry. No certificate authority or Control Plane is involved.
@@ -217,6 +218,17 @@ storage:
 - **Read grants** ([ADR-068 Amendment 1](../docs/adr/068-storage-nodes-and-encrypted-objects.md)): with `grant_key_id` (what `tenantctl object grant-key` prints), a tenant can let another key read named blobs until a date. Grants also need `chain_mode: verify` or `pull` (see above): the node reads the grant's lease on the chain at each call, serves only its provider's key while the lease runs, and reuses an answer for 6 seconds (a failed read for 1). With `chain_mode: off` it serves no grant and says so at start. When one tenant has the id and the node reads the chain, any Ed25519 key gets through the TLS handshake, and is served only with a grant that verifies. Such readers have their own bounds: 16 connections, 2 per key, 4 per source (an IPv4 address or an IPv6 /64), 8 per IPv6 /48, 2 calls at once per key, half of the node's streams in total. A connection has 5 seconds to show a valid grant; when a bound is reached, a new one replaces the oldest that has shown none. In 4 seconds a source gets at most 4 new places and a /48 at most 8, so agents that share one of these share that rate. A forged grant (malformed, another reader's, unlisted key, bad signature) ends its connection, and one whose grants get nothing more is closed after 16 minutes. Their reads are not counted against the tenant's connections or streams. A grant is served up to four times the bytes it names. Without any `grant_key_id` the node accepts the listed tenant keys only, as before. Removing the id and restarting ends every grant of that tenant.
 - Blobs are files under `<path>/blobs/<tenant key>/<blob id>`. Removing a tenant from the list stops serving their blobs but does not delete them: delete the tenant's directory to reclaim the space.
 - To turn it off, set `enabled: false` and restart.
+
+### Being found (ADR-068 Amendment 3)
+
+By default a tenant must be told your node's address. With `storage.advertised_address` (`host:port`), the Agent signs that address with its identity key and sends it to the network's mailboxes (those of the [endpoint records](../docs/provider-agent/endpoint-records.md), or `AGENT_ENDPOINT_MAILBOXES`), so that tenants can find the node.
+
+**What you publish is public for good.** Anyone who knows your provider account can read the address, and can keep it for ever: turning the setting off stops new records, and the last one expires after a day, but nobody who read it forgets it. Do not set it to a home address you do not want tied to your account. It is separate from `agent.advertised_endpoint`: setting one does not set the other.
+
+- It needs `chain_mode: verify` or `pull` and mailboxes; without them the Agent logs an error and publishes nothing.
+- Tenants' tools refuse private and local addresses, so publish one they can reach from outside.
+- Being found does not admit anyone: the node still serves only the tenants of its list.
+- A new address, or a rotated key, takes effect at the next restart. A mailbox takes the record once it has read your key from the chain.
 
 ## Secrets directory (ADR-051 §5)
 
