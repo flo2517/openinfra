@@ -7,6 +7,7 @@ package blockchainbridge
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -91,4 +92,13 @@ func (r *Registrar) HeaderNumberAt(ctx context.Context, head string) (uint64, er
 		return 0, fmt.Errorf("header number %q: %w", header.Number, err)
 	}
 	return n, nil
+}
+
+// NewReadOnlyRegistrar returns a registrar for finalized reads only. It holds no key, so
+// it cannot sign: the gateway and the route source use it to read the chain.
+func NewReadOnlyRegistrar(rpc *RPCClient) (*Registrar, error) {
+	if rpc == nil {
+		return nil, errors.New("Substrate RPC client is required")
+	}
+	return &Registrar{rpc: rpc}, nil
 }
