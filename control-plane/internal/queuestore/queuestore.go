@@ -108,6 +108,9 @@ type chain struct {
 	locs        []loc
 	segs        []*segment
 	bytes       int64
+	// nextFile is the number of the next segment file. It only grows: retention
+	// removes the oldest files, so len(segs) is not a name nobody is using (QG41).
+	nextFile uint64
 }
 
 // Store is a single-node queue store.
@@ -395,7 +398,11 @@ func (s *Store) activeSegment(c *chain, qh string, producer [32]byte, n int64) (
 	if err := mkdirDurable(dir); err != nil {
 		return nil, err
 	}
-	path := filepath.Join(dir, fmt.Sprintf("%08d.log", len(c.segs)+1))
+	if c.nextFile == 0 {
+		c.nextFile = 1
+	}
+	path := filepath.Join(dir, fmt.Sprintf("%08d.log", c.nextFile))
+	c.nextFile++
 	f, err := fsys.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return nil, err
@@ -483,6 +490,10 @@ func (s *Store) loadChain(qh, ph string) error {
 		}
 		c.segs = append(c.segs, seg)
 		s.queues[qh] += seg.size
+		var n uint64
+		if _, err := fmt.Sscanf(name, "%08d.log", &n); err == nil && n >= c.nextFile {
+			c.nextFile = n + 1
+		}
 	}
 	if len(c.segs) == 0 {
 		delete(s.chains, key)
@@ -507,14 +518,20 @@ func (s *Store) loadSegment(c *chain, path string, last bool) (*segment, error) 
 	var off int64
 	for off < int64(len(data)) {
 		rec, n, err := parseFrame(data[off:])
+		chainErr := false
 		if err == nil {
-			err = s.verifyNext(c, rec)
+			// A frame that parses but breaks the chain (a file before it is missing,
+			// or it was written over) is damage, not a torn write (QG43): it is never
+			// cut, even when it ends exactly at EOF.
+			if err = s.verifyNext(c, rec); err != nil {
+				chainErr = true
+			}
 		}
 		if err != nil {
 			// A torn write leaves a prefix: the frame is either short, or it is
 			// the last bytes of the newest segment. Anything else is damage, and
 			// records after it must not be silently dropped.
-			if last && isTornTail(data[off:]) {
+			if last && !chainErr && isTornTail(data[off:]) {
 				if terr := f.Truncate(off); terr != nil {
 					_ = f.Close()
 					return nil, terr
