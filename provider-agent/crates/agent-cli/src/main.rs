@@ -8,6 +8,7 @@ mod event_emit;
 mod float;
 mod mesh;
 mod mtls;
+mod network_mailboxes;
 mod network_policy;
 mod pki;
 mod storage;
@@ -1263,17 +1264,27 @@ async fn handle_start(dev: bool) -> Result<()> {
     let validator_allowlist = ValidatorAllowlist::new();
     // ADR-013 amendment §1: with a chain client the finalized validator set is
     // the only authority; the Control Plane's push is ignored from here on.
+    let mut published_mailboxes = None;
     if let Some(verifier) = chain_verifier.clone() {
+        let chain_spec = agent_chain::configured_chain_spec(&config.chain).unwrap_or_else(|error| {
+            tracing::error!(%error, "the chain spec file could not be read; the network's published mailbox list is NOT used");
+            None
+        });
+        published_mailboxes = chain_spec
+            .as_ref()
+            .and_then(|spec| spec.endpoint_mailboxes().cloned());
         validator_allowlist.enable_chain_authority();
         let list_path = config.security.key_path.with_file_name("validator-set.txt");
-        let spec_file_sha256 = std::fs::read(&config.chain.chain_spec_path)
-            .ok()
-            .map(|bytes| <[u8; 32]>::from(<sha2::Sha256 as sha2::Digest>::digest(&bytes)));
+        // The light client's chain is the one its spec file describes. An operator node
+        // knows its genesis from the start, and its spec file, if any, is not checked.
+        let spec_genesis = chain_spec
+            .filter(|_| config.chain.source == agent_core::ChainSource::LightClient)
+            .map(|spec| spec.genesis_sha256());
         chain_allowlist::spawn(
             verifier,
             validator_allowlist.clone(),
             list_path,
-            spec_file_sha256,
+            spec_genesis,
         );
     }
     // ADR-028 §1/§2: one DisconnectState per process, shared between the
@@ -1797,12 +1808,12 @@ async fn handle_start(dev: bool) -> Result<()> {
         info!(%addr, "gRPC server listening in loopback plaintext development mode");
         // PB9: the endpoint publisher runs only with TLS, so a configured mailbox is
         // not used in dev mode. Say so, rather than ignoring it silently.
-        match endpoint_publish::Settings::from_env() {
+        match endpoint_publish::Settings::load(published_mailboxes.as_ref()) {
             Ok(Some(_)) => warn!(
-                "AGENT_ENDPOINT_MAILBOXES is set, but this is the --dev plaintext listener: the endpoint publisher is off"
+                "endpoint mailboxes are configured, but this is the --dev plaintext listener: the endpoint publisher is off"
             ),
             Ok(None) => {}
-            Err(error) => warn!(%error, "AGENT_ENDPOINT_MAILBOXES is malformed; the endpoint publisher is off in dev mode"),
+            Err(error) => warn!(error = %format!("{error:#}"), "the endpoint mailboxes are malformed; the endpoint publisher is off in dev mode"),
         }
         tonic::transport::Server::builder()
             .add_service(service)
@@ -1832,7 +1843,7 @@ async fn handle_start(dev: bool) -> Result<()> {
         // certificate this listener was started with (PB2) and runs with or without
         // a Control Plane (PB1); its genesis comes from the chain, retried until it
         // answers. Off unless mailboxes are configured.
-        if let Some(settings) = endpoint_publish::Settings::from_env()? {
+        if let Some(settings) = endpoint_publish::Settings::load(published_mailboxes.as_ref())? {
             let pin = endpoint_publish::tls_key_pin(
                 std::str::from_utf8(&certificate)
                     .map_err(|_| anyhow::anyhow!("the serving certificate is not PEM"))?,
@@ -1866,7 +1877,7 @@ async fn handle_start(dev: bool) -> Result<()> {
                     );
                 }
                 _ => tracing::error!(
-                    "AGENT_ENDPOINT_MAILBOXES is set, but the endpoint publisher needs a chain (chain_mode) and an advertised_endpoint: it is NOT publishing"
+                    "endpoint mailboxes are configured, but the endpoint publisher needs a chain (chain_mode) and an advertised_endpoint: it is NOT publishing"
                 ),
             }
         }
