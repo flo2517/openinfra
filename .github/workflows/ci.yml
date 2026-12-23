@@ -359,6 +359,18 @@ jobs:
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent
         run: cargo test --workspace --locked
+      - name: Measure a running container with the runner's Docker
+        if: steps.guard.outputs.run == 'true'
+        working-directory: provider-agent
+        # What a provider is paid for is read from Docker, whose answers differ
+        # between versions: the unit tests alone never see a real one.
+        run: |
+          set -euo pipefail
+          docker version --format 'Docker Engine {{.Server.Version}}'
+          docker pull -q alpine:3.20
+          OPENINFRA_TEST_DOCKER_IMAGE=alpine:3.20 cargo test --locked -p agent-executor --lib \
+            docker_integration_measures_a_running_workload -- --nocapture | tee measured.log
+          grep -q '^measured: ' measured.log
       - name: Test the mesh tunnel on kernel WireGuard (ADR-065)
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent
