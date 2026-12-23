@@ -918,9 +918,10 @@ async fn start_image_layers_mirror(
         agent_core::layer_blob_store::FolderBlobStore::new(blob_dir.clone())
             .map_err(|error| anyhow::anyhow!("image layers folder: {error}"))?,
     );
-    let (address, task) = agent_core::lease_mirror::serve(leases.clone(), blobs, listener, liveness.clone())
-        .await
-        .map_err(|error| anyhow::anyhow!("image layers mirror: {error:?}"))?;
+    let (address, task) =
+        agent_core::lease_mirror::serve(leases.clone(), blobs, listener, liveness.clone())
+            .await
+            .map_err(|error| anyhow::anyhow!("image layers mirror: {error:?}"))?;
     info!("image layers mirror listening on {address} (loopback only)");
     let records = agent_executor::ImageLayerRecords {
         records: leases,
@@ -1036,19 +1037,6 @@ async fn handle_start(dev: bool) -> Result<()> {
     let tie_layers = image_layers
         .as_ref()
         .map(|(_, records)| (records.records.clone(), records.mirror.clone()));
-
-    // ADR-065: the mesh between a tenant's leases, off unless the operator
-    // enables it. Off, it takes down what an earlier run left.
-    match mesh::configured(
-        &config,
-        chain_verifier.as_ref(),
-        identity_manager.clone(),
-        chain_account,
-        Arc::clone(&local_state),
-    )? {
-        Some(mesh) => mesh.spawn()?,
-        None => mesh::take_down(&config),
-    }
 
     // ADR-067: tenant-signed RPCs are off unless the operator enables them.
     // Enabling them needs the chain source the lease reads come from.
@@ -1177,6 +1165,23 @@ async fn handle_start(dev: bool) -> Result<()> {
         }
         _ => None,
     };
+
+    // ADR-065: the mesh between a tenant's leases, off unless the operator
+    // enables it. Off, it takes down what an earlier run left.
+    match mesh::configured(
+        &config,
+        chain_verifier.as_ref(),
+        identity_manager.clone(),
+        chain_account,
+        Arc::clone(&local_state),
+        encryption_keypair
+            .as_ref()
+            .map(|(private, _)| private.clone()),
+    )? {
+        Some(mesh) => mesh.spawn()?,
+        None => mesh::take_down(&config),
+    }
+
     // ADR-044 Amendment 1 rules 2-3: the AUTO-BOND loop -- in `verify` and
     // `pull` modes the Agent places its own bond (pallet-provider-registry's
     // `bond_stake`, signed with its own key) through the same agent-chain
@@ -3321,6 +3326,9 @@ fn apply_executor_env_overrides(config: &mut AgentConfig) -> Result<()> {
     }
     if let Some(value) = parse_env("OPENINFRA_MESH_PORTS")? {
         config.mesh.ports = value;
+    }
+    if let Some(value) = parse_env("OPENINFRA_MESH_ENDPOINT")? {
+        config.mesh.endpoint = Some(value);
     }
     if let Some(value) = parse_env("OPENINFRA_MESH_ALLOW_NON_PUBLIC_DEV")? {
         config.mesh.allow_non_public_dev = value;

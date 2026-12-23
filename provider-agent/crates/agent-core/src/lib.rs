@@ -5,6 +5,7 @@ pub mod layer_blob_store;
 pub mod layer_dir_source;
 pub mod layer_fetch;
 pub mod layer_liveness;
+pub mod lease_endpoint_record;
 pub mod lease_layers;
 pub mod lease_mirror;
 pub mod oci_mirror;
@@ -103,6 +104,9 @@ pub struct MeshSettings {
     pub directory: PathBuf,
     /// The UDP ports the operator opened, `FIRST-LAST`.
     pub ports: String,
+    /// The public address peers are told to reach this host at. Unset: none
+    /// is advertised, and this Agent only dials.
+    pub endpoint: Option<std::net::IpAddr>,
     /// A declared development network: private addresses are accepted. Never
     /// in production.
     pub allow_non_public_dev: bool,
@@ -115,6 +119,7 @@ impl Default for MeshSettings {
             helper_socket: PathBuf::from("/run/openinfra/mesh.sock"),
             directory: PathBuf::new(),
             ports: "51820-51999".to_string(),
+            endpoint: None,
             allow_non_public_dev: false,
         }
     }

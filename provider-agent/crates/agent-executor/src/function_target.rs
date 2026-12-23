@@ -567,9 +567,14 @@ mod live_tests {
             Arc::new(FolderBlobStore::new(work.path()).expect("the blob folder"));
         let listener = agent_core::lease_mirror::listener_config(true, "127.0.0.1:0")
             .expect("a loopback listener");
-        let (address, _serving) = agent_core::lease_mirror::serve(layers.clone(), blobs, listener, Some(Arc::new(|_, _| agent_core::layer_fetch::LiveRead::Live)))
-            .await
-            .expect("the mirror serves");
+        let (address, _serving) = agent_core::lease_mirror::serve(
+            layers.clone(),
+            blobs,
+            listener,
+            Some(Arc::new(|_, _| agent_core::layer_fetch::LiveRead::Live)),
+        )
+        .await
+        .expect("the mirror serves");
         let docker = Docker::connect_with_local_defaults().expect("a Docker client");
         let pull = DockerFunctionPull::new(docker, layers.clone(), address.to_string());
         let tenant = lease_key(70).tenant;
@@ -584,6 +589,7 @@ mod live_tests {
         ));
     }
 
+    #[tokio::test]
     #[ignore = "needs a Docker daemon, the loopback registry and OI_FN_FIXTURE"]
     async fn a_tied_function_runs_in_the_sandbox_and_its_container_is_removed() {
         let (layers, _work) = fetched_layers(60);

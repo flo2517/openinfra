@@ -6,7 +6,8 @@ edition = "2021"
 [dependencies]
 prost = "0.13"
 agent-core = { path = "../agent-core" }
-# ADR-065: the chain adapter of the mesh controller.
+# ADR-065: the chain adapter of the mesh controller, and the peer record it
+# consumes.
 agent-mesh = { path = "../agent-mesh" }
 anyhow = "1.0"
 thiserror = "1.0"
@@ -32,6 +33,7 @@ blake2-rfc = "0.2"
 # Ed25519 identity key (ADR-044 §1.2/§7), signed with the same library
 # agent-core's identity manager uses.
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+rand = "0.8"
 
 # ADR-045 §3 / ADR-050 §2 stage 0 (issue #229 slice 2): the hybrid HPKE
 # spec envelope (hybridkem.rs). ADR-050 §2 requires the implementing PR to

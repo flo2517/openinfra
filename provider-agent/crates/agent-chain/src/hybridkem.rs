@@ -52,8 +52,9 @@
 //! mirrored byte-for-byte by the Go tenant client.
 
 use hpke::{
-    aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::XWing, single_shot_open, single_shot_seal,
-    Deserializable, Kem as KemTrait, OpModeR, OpModeS, Serializable,
+    aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::XWing, setup_receiver, setup_sender,
+    single_shot_open, single_shot_seal, Deserializable, Kem as KemTrait, OpModeR, OpModeS,
+    Serializable,
 };
 
 /// The suite's KEM key types, named once (the `XWing` KEM's associated
@@ -244,6 +245,46 @@ impl PrivateKey {
 pub fn generate_keypair() -> Result<(PublicKey, PrivateKey), HybridKemError> {
     let (sk, pk) = <XWing as KemTrait>::gen_keypair();
     Ok((PublicKey(pk), PrivateKey(sk)))
+}
+
+/// A 32-byte secret for the holder of `public_key`, by RFC 9180 secret export
+/// under `info` and `context`, with the encapsulation that gives it to them.
+pub fn export_to(
+    public_key: &PublicKey,
+    info: &[u8],
+    context: &[u8],
+) -> Result<(Vec<u8>, [u8; 32]), HybridKemError> {
+    let (enc, sender) =
+        setup_sender::<ChaCha20Poly1305, HkdfSha256, XWing>(&OpModeS::Base, &public_key.0, info)
+            .map_err(|error| HybridKemError::Seal(error.to_string()))?;
+    let mut secret = [0u8; 32];
+    sender
+        .export(context, &mut secret)
+        .map_err(|error| HybridKemError::Seal(error.to_string()))?;
+    Ok((enc.to_bytes().as_slice().to_vec(), secret))
+}
+
+/// The recipient's side of [`export_to`].
+pub fn export_from(
+    private_key: &PrivateKey,
+    info: &[u8],
+    context: &[u8],
+    encapsulation: &[u8],
+) -> Result<[u8; 32], HybridKemError> {
+    let enc = <HpkeEncappedKey as Deserializable>::from_bytes(encapsulation)
+        .map_err(|error| HybridKemError::Open(format!("malformed encapsulation: {error}")))?;
+    let receiver = setup_receiver::<ChaCha20Poly1305, HkdfSha256, XWing>(
+        &OpModeR::Base,
+        &private_key.0,
+        &enc,
+        info,
+    )
+    .map_err(|error| HybridKemError::Open(error.to_string()))?;
+    let mut secret = [0u8; 32];
+    receiver
+        .export(context, &mut secret)
+        .map_err(|error| HybridKemError::Open(error.to_string()))?;
+    Ok(secret)
 }
 
 /// Composes ADR-045 §3's envelope `info`:

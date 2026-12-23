@@ -210,8 +210,9 @@ impl FinalityTracker {
 /// 34/22 -> 35/22: measured call weights.
 /// 35/22 -> 36/23: schedule_replica_group (ADR-038 Amendments 1 and 2). This
 /// Agent does not sign it.
-pub const EXPECTED_SPEC_VERSION: u32 = 36;
-pub const EXPECTED_TRANSACTION_VERSION: u32 = 23;
+/// 36/23 -> 37/24: pallet-mesh (ADR-065). No call this Agent signs changes.
+pub const EXPECTED_SPEC_VERSION: u32 = 37;
+pub const EXPECTED_TRANSACTION_VERSION: u32 = 24;
 
 /// The runtime version pair an Agent build was compiled for (see
 /// [`EXPECTED_SPEC_VERSION`]/[`EXPECTED_TRANSACTION_VERSION`]): what a source
