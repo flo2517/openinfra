@@ -466,6 +466,11 @@ pub struct AgentSettings {
     /// checked against the Control Plane. Must be at least 1.
     #[serde(default = "default_provider_snapshot_interval")]
     pub provider_snapshot_interval: u64,
+    /// Whether the Agent emits provider-attested SNAPSHOT entries at that
+    /// interval. Off by default: an emitted snapshot is a new entry the Control
+    /// Plane checks, so it is switched on deliberately.
+    #[serde(default)]
+    pub provider_snapshot_emission: bool,
 }
 
 fn default_provider_snapshot_interval() -> u64 {
@@ -1165,6 +1170,7 @@ impl Default for AgentConfig {
                 bandwidth_egress_mbps: 0,
                 zone: String::new(),
                 provider_snapshot_interval: default_provider_snapshot_interval(),
+                provider_snapshot_emission: false,
             },
             security: SecuritySettings {
                 key_path: PathBuf::from("identity.key"),

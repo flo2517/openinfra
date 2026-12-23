@@ -1579,6 +1579,9 @@ async fn handle_start(dev: bool) -> Result<()> {
     // keeps the push path as the only deploy trigger; the encryption-key
     // publication above still runs in verify mode -- eligibility is the
     // chain's decision, not the mode's).
+    // ADR-039 Amendment 2 (issue #213): the snapshot cadence, read before the
+    // emitter exists so a bad interval stops the start rather than the emitter.
+    let emitter_settings = snapshot_emission_settings(&config)?;
     // ADR-039 Amendment 1 (issue #339): attest deploy and stop outcomes on this
     // Agent's own chain, once it has joined. Before join there is no provider id
     // to sign for. Each attestation names a lease that is on chain, so without a
@@ -1590,7 +1593,7 @@ async fn handle_start(dev: bool) -> Result<()> {
         chain_verifier.clone(),
     ) {
         (true, Some(provider_id), Some(verifier)) => Some(Arc::new(
-            agent_api::providerevents::ProviderEventEmitter::new(
+            agent_api::providerevents::ProviderEventEmitter::with_settings(
                 identity_manager.clone(),
                 provider_id,
                 Arc::new(event_emit::ControlPlaneSubmitter {
@@ -1605,6 +1608,7 @@ async fn handle_start(dev: bool) -> Result<()> {
                     dev,
                     state: Arc::clone(&local_state),
                 }),
+                emitter_settings,
             ),
         )),
         _ => None,
@@ -4071,6 +4075,28 @@ fn provider_events_enabled() -> bool {
             .ok()
             .as_deref(),
     )
+}
+
+/// The emitter's settings from the Agent config. Snapshots are emitted only
+/// when `provider_snapshot_emission` is set, so by default the emitter behaves
+/// as before. An invalid interval is an error, not a silent default.
+fn snapshot_emission_settings(
+    config: &AgentConfig,
+) -> Result<agent_api::providerevents::EmitterSettings> {
+    let snapshot_policy = if config.agent.provider_snapshot_emission {
+        Some(
+            agent_core::provider_snapshot::SnapshotPolicy::new(
+                config.agent.provider_snapshot_interval,
+            )
+            .map_err(|e| anyhow::anyhow!("provider_snapshot_interval: {e}"))?,
+        )
+    } else {
+        None
+    };
+    Ok(agent_api::providerevents::EmitterSettings {
+        snapshot_policy,
+        ..Default::default()
+    })
 }
 
 /// Only the exact value "true" turns the flag on.

@@ -406,7 +406,24 @@ struct Signer {
     /// Subjects whose head has been checked against the Control Plane in
     /// this run. Never held across an await.
     checked: StdMutex<HashSet<Vec<u8>>>,
+    /// The snapshot cadence, or `None` when snapshots are not emitted.
+    snapshot_policy: Option<agent_core::provider_snapshot::SnapshotPolicy>,
+    /// Per subject: the sequence of its last snapshot (0 for none), and whether a
+    /// snapshot job is already queued. In memory: a restart counts from 0, which
+    /// at worst emits one extra snapshot.
+    snapshot_state: StdMutex<HashMap<Vec<u8>, SnapshotState>>,
 }
+
+/// Snapshot bookkeeping for one subject.
+#[derive(Default, Clone, Copy)]
+struct SnapshotState {
+    last: u64,
+    queued: bool,
+}
+
+/// The event type of a snapshot job. The job is queued after an entry, and its
+/// payload is built when it is signed, from the head then.
+const SNAPSHOT_JOB: &str = agent_core::provider_snapshot::PROVIDER_SNAPSHOT_EVENT_TYPE;
 
 impl Signer {
     fn subject_id(&self, workload_id: &str) -> Vec<u8> {
@@ -464,6 +481,25 @@ impl Signer {
             ),
             None => (1, [0u8; 32]),
         };
+        // A snapshot covers the entry just before it: its sequence and event id
+        // are the current head, read here so a queued snapshot is never stale.
+        let snapshot_payload;
+        let payload: &[u8] = if job.event_type == SNAPSHOT_JOB {
+            if sequence < 2 {
+                return Err(Failure::refused("a snapshot has no entry to cover"));
+            }
+            snapshot_payload = agent_core::provider_snapshot::encode_payload(
+                &agent_core::provider_snapshot::ProviderSnapshotPayload {
+                    covered_sequence: sequence - 1,
+                    covered_event_id: hex::encode(prev_event_hash),
+                    anchor_sequence: sequence - 1,
+                },
+            )
+            .map_err(Failure::refused_from)?;
+            &snapshot_payload
+        } else {
+            &job.payload
+        };
         let anchor = match self.anchors.anchor_for_lease(job.lease_id).await {
             Ok(anchor) => anchor,
             Err(e) if e.downcast_ref::<PermanentRefusal>().is_some() => {
@@ -480,7 +516,7 @@ impl Signer {
             sequence,
             prev_event_hash,
             event_type: &job.event_type,
-            payload: &job.payload,
+            payload,
             chain_anchor: Some(anchor),
         };
         let signed = sign_entry(&*self.identity, &fields)
@@ -498,6 +534,32 @@ impl Signer {
         let signed = self.send_outbox(&subject, &envelope).await?;
         self.finish(job, &subject)?;
         Ok(signed)
+    }
+
+    /// After an entry is accepted: whether a snapshot job should now be queued
+    /// for its subject. Records a finished snapshot as the subject's last.
+    fn snapshot_after(&self, job: &Job, subject: &[u8]) -> Result<bool> {
+        let Some(policy) = self.snapshot_policy else {
+            return Ok(false);
+        };
+        let Some((head, _)) = self.heads.head(PROVIDER_ATTESTED, subject)? else {
+            return Ok(false);
+        };
+        let mut state = self
+            .snapshot_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = state.entry(subject.to_vec()).or_default();
+        if job.event_type == SNAPSHOT_JOB {
+            entry.last = head;
+            entry.queued = false;
+            return Ok(false);
+        }
+        if entry.queued || !policy.due(entry.last, head) {
+            return Ok(false);
+        }
+        entry.queued = true;
+        Ok(true)
     }
 
     /// Sends the stored envelope, then advances the head to it. A send that
@@ -786,6 +848,9 @@ impl Failure {
 /// Tuning for the emitter. The defaults are the production values.
 #[derive(Clone)]
 pub struct EmitterSettings {
+    /// Snapshot cadence for provider-attested SNAPSHOT entries (ADR-039
+    /// Amendment 2). `None`, the default, emits none.
+    pub snapshot_policy: Option<agent_core::provider_snapshot::SnapshotPolicy>,
     /// Delays between retries of one entry. The last delay repeats until the
     /// entry is accepted; an empty list means a 30 second cap.
     pub retry_delays: Vec<Duration>,
@@ -802,6 +867,7 @@ impl Default for EmitterSettings {
             retry_delays: DEFAULT_RETRY_DELAYS.to_vec(),
             park_delays: DEFAULT_PARK_DELAYS.to_vec(),
             queue_limit: DEFAULT_QUEUE_LIMIT,
+            snapshot_policy: None,
         }
     }
 }
@@ -868,8 +934,13 @@ impl ProviderEventEmitter {
             anchors,
             checker,
             checked: StdMutex::new(HashSet::new()),
+            snapshot_policy: settings.snapshot_policy,
+            snapshot_state: StdMutex::new(HashMap::new()),
         });
         let (jobs, mut queue) = mpsc::unbounded_channel::<Job>();
+        // A weak handle: the worker must not keep its own queue open, or it never stops
+        // when the emitter is dropped.
+        let snapshot_jobs = jobs.downgrade();
         let queued = Arc::new(AtomicUsize::new(0));
         match signer.heads.pending() {
             Ok(items) => {
@@ -968,6 +1039,31 @@ impl ProviderEventEmitter {
                         match outcome {
                             Step::Done(Ok(signed)) => {
                                 worker_queued.fetch_sub(1, Ordering::SeqCst);
+                                // ADR-039 Amendment 2: when this entry makes a snapshot
+                                // due, queue one for the subject, after it.
+                                match worker.snapshot_after(&job, &subject) {
+                                    Ok(true) => match encode_job(&job.workload_id, job.lease_id, SNAPSHOT_JOB, b"") {
+                                        Ok(encoded) => match worker.heads.push_pending(&encoded) {
+                                            Ok(id) => {
+                                                worker_queued.fetch_add(1, Ordering::SeqCst);
+                                                if let Some(queue_tx) = snapshot_jobs.upgrade() {
+                                                    let _ = queue_tx.send(Job {
+                                                    id,
+                                                    workload_id: job.workload_id.clone(),
+                                                    lease_id: job.lease_id,
+                                                    event_type: SNAPSHOT_JOB.to_string(),
+                                                    payload: Vec::new(),
+                                                        reply: None,
+                                                    });
+                                                }
+                                            }
+                                            Err(e) => warn!(workload_id = %job.workload_id, error = %e, "snapshot could not be queued; the next entry tries again"),
+                                        },
+                                        Err(e) => warn!(workload_id = %job.workload_id, error = %e, "snapshot could not be encoded"),
+                                    },
+                                    Ok(false) => {}
+                                    Err(e) => warn!(workload_id = %job.workload_id, error = %e, "snapshot state unreadable"),
+                                }
                                 if let Some(reply) = job.reply {
                                     let _ = reply.send(Ok(signed));
                                 }
@@ -1513,6 +1609,7 @@ mod tests {
             park_delays: vec![Duration::from_millis(5)],
             retry_delays: vec![Duration::from_millis(1); 3],
             queue_limit: DEFAULT_QUEUE_LIMIT,
+            snapshot_policy: None,
         }
     }
 
@@ -1522,6 +1619,62 @@ mod tests {
             Arc::new(MemoryHeads::default()),
             Arc::new(FixedAnchors { refuse: false }),
         )
+    }
+
+    fn emitter_with_snapshots(
+        submitter: Arc<RecordingSubmitter>,
+        policy: Option<agent_core::provider_snapshot::SnapshotPolicy>,
+    ) -> ProviderEventEmitter {
+        ProviderEventEmitter::with_settings(
+            Arc::new(SeedIdentity(SigningKey::from_bytes(&[0x42; 32]))),
+            "provider-a".to_string(),
+            submitter.clone(),
+            Arc::new(MemoryHeads::default()),
+            Arc::new(FixedAnchors { refuse: false }),
+            submitter,
+            EmitterSettings {
+                snapshot_policy: policy,
+                ..fast_settings()
+            },
+        )
+    }
+
+    /// ADR-039 Amendment 2: with snapshots on, one is queued once the interval
+    /// of entries has been accepted, and it covers the entry just before it.
+    #[tokio::test]
+    async fn a_snapshot_follows_each_interval_when_emission_is_on() {
+        let submitter = Arc::new(RecordingSubmitter::default());
+        let policy = agent_core::provider_snapshot::SnapshotPolicy::new(2).unwrap();
+        let emitter = Arc::new(emitter_with_snapshots(submitter.clone(), Some(policy)));
+        spawn_attest(&emitter, "RUNNING").await.unwrap().unwrap();
+        spawn_attest(&emitter, "STOPPED").await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while submitter.sent.lock().unwrap().len() < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the snapshot was sent");
+        let sent = submitter.sent.lock().unwrap().clone();
+        assert_eq!(sent[2].event_type, "SNAPSHOT");
+        assert_eq!(sent[2].sequence, 3);
+        let payload = agent_core::provider_snapshot::decode_payload(&sent[2].payload).unwrap();
+        assert_eq!(payload.covered_sequence, 2);
+        assert_eq!(payload.anchor_sequence, 2);
+        assert_eq!(payload.covered_event_id, sent[1].event_id);
+    }
+
+    /// With emission off (the default), the same entries send no snapshot.
+    #[tokio::test]
+    async fn no_snapshot_is_sent_when_emission_is_off() {
+        let submitter = Arc::new(RecordingSubmitter::default());
+        let emitter = Arc::new(emitter_with_snapshots(submitter.clone(), None));
+        spawn_attest(&emitter, "RUNNING").await.unwrap().unwrap();
+        spawn_attest(&emitter, "STOPPED").await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let sent = submitter.sent.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(sent.iter().all(|e| e.event_type != "SNAPSHOT"));
     }
 
     /// EA8: one refusal from the Control Plane parks the subject and retries it
@@ -1893,6 +2046,7 @@ mod tests {
                 park_delays: vec![],
                 retry_delays: vec![],
                 queue_limit: 2,
+                snapshot_policy: None,
             },
         );
         emitter.record("w1", 9, "RUNNING", b"{}".to_vec());
