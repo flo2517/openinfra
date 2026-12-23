@@ -58,6 +58,7 @@ func callerFixture(t *testing.T, facts LeaseFacts) (*IngressCaller, *fakeLeases,
 	if err != nil {
 		t.Fatal(err)
 	}
+	c.SetServedConsumer(facts.Consumer)
 	return c, reader, d, store, key
 }
 

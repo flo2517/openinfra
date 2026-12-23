@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -291,6 +292,7 @@ func TestRestartWithTheRealCallerAndStore(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		c.SetServedConsumer(facts.Consumer)
 		return store, c
 	}
 
@@ -400,5 +402,49 @@ func TestTheJoinsMemoryIsBounded(t *testing.T) {
 	}
 	if got := refreshedRoutes(t, d, map[uint64]Target{maxDeclaredLeases + 1: target("127.0.0.1:443", 1)}); len(got) != 0 {
 		t.Fatalf("a lease past the bound routed: %v", got)
+	}
+}
+
+// GC16: a declaration for a lease of another consumer is refused before anything is stored.
+func TestALeaseOfAnotherConsumerIsRefusedBeforeAnythingIsStored(t *testing.T) {
+	c, reader, d, store, _ := callerFixture(t, activeFacts())
+	reader.facts.Consumer = [32]byte{0xEE} // another tenant's lease
+	joined := NewDeclared()
+	dec, err := joined.Decide(context.Background(), c, d, 100)
+	if err == nil || dec.Open {
+		t.Fatalf("a lease of another consumer was accepted: %+v, %v", dec, err)
+	}
+	if _, ok := store.Last(7, callerGateway); ok {
+		t.Fatal("a refused lease of another consumer reached the revision store")
+	}
+	if len(joined.routes) != 0 {
+		t.Fatal("a refused lease of another consumer reached the join")
+	}
+}
+
+// GC16: a full join answers the declaration with a retryable error, not a 204.
+func TestAFullJoinAnswersARetryableErrorNotAccepted(t *testing.T) {
+	joined := NewDeclared()
+	for lease := uint64(1); lease <= maxDeclaredLeases; lease++ {
+		joined.record(IngressDeclaration{Lease: lease, Revision: 1, Expiry: 1000}, Decision{Open: true, Port: 443, Recorded: true})
+	}
+	c, _, d, _, _ := callerFixture(t, activeFacts())
+	d.Lease = maxDeclaredLeases + 1
+	d, _ = Sign(ingressKey(t), IngressDeclaration{Label: "shop", Lease: maxDeclaredLeases + 1, Port: 443, Genesis: ingressDraft().Genesis, Gateway: callerGateway, Revision: 1, Expiry: 9000, Account: d.Account})
+	dec, err := joined.Decide(context.Background(), c, d, 100)
+	if !errors.Is(err, ErrIngressDecision) {
+		t.Fatalf("a full join answered %+v, %v; want ErrIngressDecision", dec, err)
+	}
+	if len(joined.routes) != maxDeclaredLeases {
+		t.Fatal("a full join stored a new lease")
+	}
+}
+
+// GC16: a closed decision for a lease the join does not hold is not stored.
+func TestAClosedDecisionForAnUnknownLeaseIsNotStored(t *testing.T) {
+	joined := NewDeclared()
+	joined.record(IngressDeclaration{Lease: 9, Revision: 2}, Decision{Recorded: true})
+	if _, ok := joined.routes[9]; ok {
+		t.Fatal("a closed decision for an unknown lease took a place in the join")
 	}
 }

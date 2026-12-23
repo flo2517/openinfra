@@ -44,7 +44,15 @@ type IngressCaller struct {
 	ownGenesis [32]byte
 	reader     LeaseReader
 	store      *RevisionStore
+	// served is the consumer of the group this gateway serves (GC16). Zero means not set,
+	// and then every declaration is refused.
+	served [32]byte
 }
+
+// SetServedConsumer names the consumer of the replica group this gateway serves. Only
+// the leases of that consumer can be declared, so the join and the revision store are
+// filled by the group's own tenant and by no one else (GC16).
+func (c *IngressCaller) SetServedConsumer(consumer [32]byte) { c.served = consumer }
 
 // NewIngressCaller returns a caller for one gateway account on one chain, named
 // by its genesis hash.
@@ -103,6 +111,11 @@ func (c *IngressCaller) Decide(ctx context.Context, d IngressDeclaration, head u
 	digest, err := d.Digest()
 	if err != nil {
 		return refused("declaration does not encode", err)
+	}
+	// GC16: a lease of another consumer is refused before anything is stored, so no other
+	// account can fill the join or the revision store.
+	if c.served == ([32]byte{}) || facts.Consumer != c.served {
+		return refused("the lease is not in the group this gateway serves", ErrIngressRefused)
 	}
 	if err := c.store.Accept(d.Lease, c.gateway, d.Revision, digest); err != nil {
 		return refused("revision is not newer than the last recorded, or the store is broken", err)

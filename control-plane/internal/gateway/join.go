@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 )
 
@@ -58,28 +59,39 @@ func (d *Declared) Decide(ctx context.Context, c *IngressCaller, decl IngressDec
 	// revision to open it again.
 	if dec.Recorded {
 		d.mu.Lock()
-		d.record(decl, dec)
+		berr := d.record(decl, dec)
 		d.mu.Unlock()
+		if berr != nil && err == nil {
+			// GC16: the join is full. The declaration is not applied, and the answer is
+			// a retryable 503 (ErrIngressDecision), not a 204 that never routes.
+			return Decision{Recorded: true}, fmt.Errorf("%w: %v", ErrIngressDecision, berr)
+		}
 	}
 	return dec, err
 }
 
-// record applies one decision. Callers hold d.mu.
-func (d *Declared) record(decl IngressDeclaration, dec Decision) {
+// record applies one decision. Callers hold d.mu. It returns an error only when the join
+// is full and the decision would open a new lease (GC16).
+func (d *Declared) record(decl IngressDeclaration, dec Decision) error {
 	cur, seen := d.routes[decl.Lease]
 	if seen && decl.Revision <= cur.revision {
-		return // GJ1: not above the highest revision applied for this lease
-	}
-	if !seen && len(d.routes) >= maxDeclaredLeases {
-		return // bounded memory: a new lease past the bound is not stored, so it opens nothing
+		return nil // GJ1: not above the highest revision applied for this lease
 	}
 	switch {
 	case dec.Open:
+		if !seen && len(d.routes) >= maxDeclaredLeases {
+			return errJoinFull
+		}
 		d.routes[decl.Lease] = declaredRoute{revision: decl.Revision, open: true, port: dec.Port, expiry: decl.Expiry}
-	case dec.Recorded:
+	case dec.Recorded && seen:
+		// A closed decision is stored only for a lease that already has an entry (GC16):
+		// a refusal for a new lease does not take a place in the bounded join.
 		d.routes[decl.Lease] = declaredRoute{revision: decl.Revision}
 	}
+	return nil
 }
+
+var errJoinFull = errors.New("the join holds the maximum number of leases")
 
 // Joined is the RouteSource the route builder reads. It passes the chain's view
 // of a group through, but keeps only the leases whose latest applied declaration

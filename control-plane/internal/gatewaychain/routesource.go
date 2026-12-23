@@ -28,8 +28,13 @@ type RecordFetcher interface {
 	Fetch(ctx context.Context, lease, block uint64, accept func([]byte) bool) ([]byte, error)
 }
 
-// fetchConcurrency bounds the record reads of one refresh (GC14).
-const fetchConcurrency = 8
+// fetchConcurrency bounds the record reads of one refresh (GC14). recordBudget is the one
+// time budget for all of a refresh's record reads (GC14b): a silent mailbox cannot hold a
+// refresh past it, and the leases then use their kept records.
+const (
+	fetchConcurrency = 8
+	recordBudget     = 3 * time.Second
+)
 
 // kept is the last verified record of a lease, with the key it verified under (GC14).
 type kept struct {
@@ -83,6 +88,9 @@ func (s *RouteSource) FinalizedView(ctx context.Context, consumer, commitment [3
 	if s.Now != nil {
 		now = s.Now
 	}
+	// GC14b: one budget for every record read of this refresh.
+	fctx, cancel := context.WithTimeout(ctx, recordBudget)
+	defer cancel()
 	var (
 		wg  sync.WaitGroup
 		vmu sync.Mutex
@@ -107,7 +115,7 @@ func (s *RouteSource) FinalizedView(ctx context.Context, consumer, commitment [3
 		go func(lease uint64, facts blockchainbridge.LeaseFacts, present [32]byte) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			t, ok := s.resolve(ctx, lease, number, facts.Provider, present, now())
+			t, ok := s.resolve(fctx, lease, number, facts.Provider, present, now())
 			vmu.Lock()
 			defer vmu.Unlock()
 			if ok {
@@ -147,6 +155,14 @@ func (s *RouteSource) resolve(ctx context.Context, lease, number uint64, provide
 		rec, err := gateway.VerifyLeaseRecord(wire, s.Genesis, provider, lease, ed25519.PublicKey(present[:]), now)
 		if err == nil {
 			t := gateway.Target{Endpoint: rec.HostPort, Port: rec.Port, Account: provider, Genesis: s.Genesis, Key: append([]byte(nil), present[:]...)}
+			// GC17: a record older than the one kept under the same key does not replace it,
+			// and the newer kept address is the one served.
+			s.mu.Lock()
+			k, have := s.keep[lease]
+			s.mu.Unlock()
+			if have && k.key == present && k.signedAt > rec.SignedAt && now.Unix() < int64(k.signedAt)+int64(k.lifetime) {
+				return k.target, true
+			}
 			s.remember(lease, kept{target: t, signedAt: rec.SignedAt, lifetime: rec.Lifetime, key: present, lease: lease})
 			return t, true
 		}
