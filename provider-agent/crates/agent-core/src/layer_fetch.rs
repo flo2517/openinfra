@@ -1059,6 +1059,13 @@ fn check_pax_records(data: &[u8]) -> Result<(), CountError> {
         if key.starts_with("GNU.sparse.") {
             return Err(CountError::Refused("a layer has a sparse tar entry"));
         }
+        // Extended attributes are refused on purpose (ADR-057 Amendment 1): a file capability in a
+        // tenant's image would be a privilege granted by accident.
+        if key.contains(".xattr.") || key.starts_with("SCHILY.xattr") {
+            return Err(CountError::Refused(
+                "a layer carries extended attributes, which are refused",
+            ));
+        }
         if !PAX_KEYS.contains(&key) {
             return Err(CountError::Refused("a PAX record is not allowed"));
         }
@@ -2921,6 +2928,20 @@ mod layer_deploy_tests {
         ));
     }
 
+    /// Extended attributes (`SCHILY.xattr.*`) are refused with their own reason: a file capability in a
+    /// tenant's image is a privilege that must not be granted by accident (ADR-057 Amendment 1).
+    #[test]
+    fn extended_attributes_are_refused_with_their_own_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut entries = pax_file("SCHILY.xattr.security.capability=AAAA");
+        entries.extend(tar_file(b"bin/tool", &[0u8; 16]));
+        let layer = write_layer(&dir, "xattr", &archive(&[entries]));
+        assert!(refused(
+            count_layer(&layer, MIB),
+            "a layer carries extended attributes, which are refused"
+        ));
+    }
+
     /// FN13g: an entry of a type not on the list is refused, whatever it would write.
     #[test]
     fn an_entry_of_an_unknown_type_is_refused() {
@@ -2991,6 +3012,24 @@ mod layer_deploy_tests {
         entries.push(tar_header_named(b"dir/hard", 0, b'1').to_vec());
         let layer = write_layer(&dir, "ordinary", &gzip(&archive(&entries)));
         assert_eq!(count_layer(&layer, MIB), Ok(700));
+    }
+
+    /// Run by suite 98 on a layer a real builder wrote, with `FN13_LAYER_FILE` set to its path:
+    /// `cargo test -p agent-core layer_fetch::layer_deploy_tests::layer_file_is_counted -- --ignored --exact --nocapture`.
+    #[test]
+    #[ignore = "run by the e2e suite with FN13_LAYER_FILE"]
+    fn layer_file_is_counted() {
+        let path = std::env::var("FN13_LAYER_FILE").expect("set FN13_LAYER_FILE to a layer file");
+        let cancel = AtomicBool::new(false);
+        let count = unpacked_bytes_of(
+            Path::new(&path),
+            DEFAULT_UNPACKED_CAP_BYTES,
+            &cancel,
+            None,
+            MAX_TAR_ENTRIES,
+        );
+        println!("FN13_LAYER_COUNT {count:?}");
+        assert!(count.is_ok(), "the layer is refused: {count:?}");
     }
 
     /// FN13d: the count stops at the cancel flag and at the deadline, and a missing layer is a read
