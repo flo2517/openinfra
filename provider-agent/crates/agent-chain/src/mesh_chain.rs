@@ -177,7 +177,8 @@ impl ChainMesh {
         let seen = self.highest.fetch_max(number, Ordering::Relaxed);
         if number < seen {
             return Err(ChainError::Source(format!(
-                "the source's finalized head went back, from block {seen} to {number}"
+                "the source's finalized head went back, from block {seen} to {number}; \
+                 restart the Agent if the chain was started again"
             )));
         }
         let behind = status
