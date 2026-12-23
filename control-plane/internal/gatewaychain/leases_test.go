@@ -18,13 +18,6 @@ type fakeChain struct {
 	heads []string // the heads the reads were taken at, in order
 }
 
-func (f *fakeChain) ReadHead(context.Context) (string, error) {
-	if f.err != nil {
-		return "", f.err
-	}
-	return f.head, nil
-}
-
 func (f *fakeChain) FinalizedLeaseFactsAt(_ context.Context, head string, _ uint64) (blockchainbridge.LeaseFacts, bool, error) {
 	f.heads = append(f.heads, head)
 	return f.facts, f.found, f.err
