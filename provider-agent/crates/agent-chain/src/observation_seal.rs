@@ -30,11 +30,11 @@ use thiserror::Error;
 use crate::hybridkem::{self, HybridKemError, PrivateKey, PublicKey};
 
 /// HPKE `info` domain for observation batches (ADR-053 §2).
-pub const INFO_DOMAIN: &[u8] = b"openinfra-observation-v1\0";
+pub const INFO_DOMAIN: &[u8] = b"openinfra-observation-v2\0";
 /// Domain prefix of the signed message, before the composite framing.
-pub const SIGNED_DOMAIN: &[u8] = b"openinfra-observation-batch-v1\0";
+pub const SIGNED_DOMAIN: &[u8] = b"openinfra-observation-batch-v2\0";
 /// Composite signature context for observation batches.
-pub const SIGNATURE_CONTEXT: &str = "openinfra-observation-v1";
+pub const SIGNATURE_CONTEXT: &str = "openinfra-observation-v2";
 
 /// The plaintext contract, generated from protocol/proto/openinfra/observation/v1.
 pub mod proto {
@@ -47,7 +47,9 @@ pub const PROTO_VERSION: u32 = 1;
 pub const MAX_PLAINTEXT_BYTES: usize = 1024 * 1024;
 pub const MAX_RECORDS: usize = 4096;
 pub const MAX_GAPS: usize = 4096;
-const HEADER_TAIL_LEN: usize = 8 + 1 + 8 + 8;
+/// Segment fields: id (16), predecessor flag (1), predecessor segment (16), predecessor head (32).
+const SEGMENT_LEN: usize = 16 + 1 + 16 + 32;
+const HEADER_TAIL_LEN: usize = 8 + 1 + 8 + 8 + SEGMENT_LEN;
 const GENESIS_HASH_LEN: usize = 32;
 
 /// The part of a batch that is signed and bound into the HPKE `info`.
@@ -57,6 +59,23 @@ pub struct BatchHeader {
     pub stream: Stream,
     pub first_sequence: u64,
     pub last_sequence: u64,
+    /// The segment this batch belongs to (OW1b). Signed, digested and bound into `info`.
+    pub segment: Segment,
+}
+
+/// The segment of a stream an Agent run writes in. Every batch names its segment; the first
+/// batch of a segment also names the segment it continues and that segment's last head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Segment {
+    pub id: [u8; 16],
+    pub predecessor: Option<Predecessor>,
+}
+
+/// The last batch of the segment a new segment continues: its segment id and link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Predecessor {
+    pub segment: [u8; 16],
+    pub head: [u8; 32],
 }
 
 /// A batch as it leaves the Agent: the only form a sink ever sees.
@@ -209,7 +228,9 @@ pub fn open_batch(
     let info = info(genesis_hash, &sealed.header);
     let plaintext = hybridkem::open(recipient, &info, &sealed.envelope).map_err(SealError::Open)?;
 
-    let (header, records, gaps, previous_digest) = decode(&plaintext)?;
+    let (mut header, records, gaps, previous_digest) = decode(&plaintext)?;
+    // The segment is not in the plaintext; it is authenticated by the signature and `info`.
+    header.segment = sealed.header.segment;
     if header != sealed.header {
         return Err(SealError::Malformed(
             "decoded header differs from the sealed header",
@@ -262,12 +283,10 @@ fn validate_batch(
 }
 
 fn info(genesis_hash: &[u8; GENESIS_HASH_LEN], header: &BatchHeader) -> Vec<u8> {
-    let mut info = Vec::with_capacity(INFO_DOMAIN.len() + GENESIS_HASH_LEN + 8 + 1 + 8);
+    let mut info = Vec::with_capacity(INFO_DOMAIN.len() + GENESIS_HASH_LEN + HEADER_TAIL_LEN);
     info.extend_from_slice(INFO_DOMAIN);
     info.extend_from_slice(genesis_hash);
-    info.extend_from_slice(&header.lease_id.to_le_bytes());
-    info.push(stream_byte(header.stream));
-    info.extend_from_slice(&header.first_sequence.to_le_bytes());
+    info.extend_from_slice(&header_tail(header));
     info
 }
 
@@ -285,6 +304,15 @@ fn header_tail(header: &BatchHeader) -> [u8; HEADER_TAIL_LEN] {
     tail[8] = stream_byte(header.stream);
     tail[9..17].copy_from_slice(&header.first_sequence.to_le_bytes());
     tail[17..25].copy_from_slice(&header.last_sequence.to_le_bytes());
+    tail[25..41].copy_from_slice(&header.segment.id);
+    match header.segment.predecessor {
+        Some(predecessor) => {
+            tail[41] = 1;
+            tail[42..58].copy_from_slice(&predecessor.segment);
+            tail[58..90].copy_from_slice(&predecessor.head);
+        }
+        None => tail[41] = 0,
+    }
     tail
 }
 
@@ -396,6 +424,7 @@ fn decode(bytes: &[u8]) -> Result<DecodedBatch, SealError> {
     let stream = stream_from_proto(message.stream)?;
     let header = BatchHeader {
         lease_id: message.lease_id,
+        segment: Segment::default(),
         stream,
         first_sequence: message.first_sequence,
         last_sequence: message.last_sequence,
@@ -447,6 +476,7 @@ mod tests {
             stream: Stream::Stdout,
             first_sequence: 0,
             last_sequence: 2,
+            segment: Segment::default(),
         }
     }
 
@@ -774,6 +804,7 @@ mod tests {
         let (pk, sk, signer) = keys();
         let header = BatchHeader {
             lease_id: 42,
+            segment: Segment::default(),
             stream: Stream::Metrics,
             first_sequence: 0,
             last_sequence: 2,
@@ -794,8 +825,27 @@ mod tests {
     /// keys in it are test keys, not real identities.
     const GO_VECTOR_PATH: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../../control-plane/internal/observationbatch/testdata/observation_batch_proto_v1.json"
+        "/../../../control-plane/internal/observationbatch/testdata/observation_batch_proto_v2.json"
     );
+
+    /// The segment a vector batch names (see `batch_to_json`).
+    pub(super) fn segment_from_json(batch: &serde_json::Value) -> Segment {
+        let id: [u8; 16] = hex::decode(batch["segment_id_hex"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let predecessor = match (
+            batch["predecessor_segment_hex"].as_str(),
+            batch["predecessor_head_hex"].as_str(),
+        ) {
+            (Some(segment), Some(head)) => Some(Predecessor {
+                segment: hex::decode(segment).unwrap().try_into().unwrap(),
+                head: hex::decode(head).unwrap().try_into().unwrap(),
+            }),
+            _ => None,
+        };
+        Segment { id, predecessor }
+    }
 
     fn stream_from_name(name: &str) -> Stream {
         match name {
@@ -817,6 +867,9 @@ mod tests {
             "stream": sealed.header.stream.as_str(),
             "first_sequence": sealed.header.first_sequence,
             "last_sequence": sealed.header.last_sequence,
+            "segment_id_hex": hex::encode(sealed.header.segment.id),
+            "predecessor_segment_hex": sealed.header.segment.predecessor.map(|p| hex::encode(p.segment)),
+            "predecessor_head_hex": sealed.header.segment.predecessor.map(|p| hex::encode(p.head)),
             "previous_digest_hex": hex::encode(previous),
             "envelope_hex": hex::encode(&sealed.envelope),
             "digest_hex": hex::encode(sealed.digest),
@@ -848,11 +901,18 @@ mod tests {
         // Stdout batch with a gap in the middle.
         let stdout_records = vec![record(0, b"hello"), record(2, SECRET_LINE)];
         let stdout_gaps = vec![gap()];
+        let stdout_segment = Segment {
+            id: [0x11; 16],
+            predecessor: None,
+        };
         let stdout_sealed = seal_batch(
             &pk,
             &GENESIS,
             &signer,
-            header(42),
+            BatchHeader {
+                segment: stdout_segment,
+                ..header(42)
+            },
             &stdout_records,
             &stdout_gaps,
         )
@@ -881,6 +941,10 @@ mod tests {
         let metric_records = pipeline.take_records();
         let metrics_header = BatchHeader {
             lease_id: 42,
+            segment: Segment {
+                id: [0x33; 16],
+                predecessor: None,
+            },
             stream: Stream::Metrics,
             first_sequence: 0,
             last_sequence: 2,
@@ -890,8 +954,17 @@ mod tests {
 
         // A second stdout batch that continues the first: it carries the first's link.
         let continuation_records = vec![record(3, b"after the first batch")];
+        // A new segment of the stdout stream: it names the first segment and that segment's
+        // last head, which is the link this batch carries.
         let continuation_header = BatchHeader {
             lease_id: 42,
+            segment: Segment {
+                id: [0x22; 16],
+                predecessor: Some(Predecessor {
+                    segment: stdout_segment.id,
+                    head: batch_link(&stdout_sealed),
+                }),
+            },
             stream: Stream::Stdout,
             first_sequence: 3,
             last_sequence: 3,
@@ -909,7 +982,7 @@ mod tests {
         .unwrap();
 
         let vector = serde_json::json!({
-            "format": "openinfra-observation-go-vector-v1",
+            "format": "openinfra-observation-go-vector-v2",
             "genesis_hex": hex::encode(GENESIS),
             "recipient_seed_hex": hex::encode(sk.to_bytes()),
             "signer_public_key_hex": hex::encode(signer.public_key()),
@@ -936,6 +1009,7 @@ mod tests {
         let link = batch_link(&first);
         let next_header = BatchHeader {
             lease_id: 42,
+            segment: Segment::default(),
             stream: Stream::Stdout,
             first_sequence: 1,
             last_sequence: 1,
@@ -975,6 +1049,7 @@ mod tests {
             let sealed = SealedBatch {
                 header: BatchHeader {
                     lease_id: batch["lease_id"].as_u64().unwrap(),
+                    segment: segment_from_json(batch),
                     stream: stream_from_name(batch["stream"].as_str().unwrap()),
                     first_sequence: batch["first_sequence"].as_u64().unwrap(),
                     last_sequence: batch["last_sequence"].as_u64().unwrap(),
@@ -1008,12 +1083,13 @@ mod tests {
 /// the Go reader opens, and see the same declared gap (ADR-053 Amendment 4).
 #[cfg(test)]
 mod committed_vector_tests {
+    use super::tests::segment_from_json;
     use super::*;
     use serde_json::Value;
 
     const VECTOR: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../../control-plane/internal/observationbatch/testdata/observation_batch_proto_v1.json"
+        "/../../../control-plane/internal/observationbatch/testdata/observation_batch_proto_v2.json"
     );
 
     fn unhex(s: &str) -> Vec<u8> {
@@ -1043,6 +1119,7 @@ mod committed_vector_tests {
         let sealed = SealedBatch {
             header: BatchHeader {
                 lease_id: first["lease_id"].as_u64().unwrap(),
+                segment: segment_from_json(first),
                 stream,
                 first_sequence: first["first_sequence"].as_u64().unwrap(),
                 last_sequence: first["last_sequence"].as_u64().unwrap(),

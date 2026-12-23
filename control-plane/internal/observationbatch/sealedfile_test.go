@@ -50,7 +50,7 @@ func TestUnmarshalSealedRefusesMalformedInput(t *testing.T) {
 // oversizeEnvelope rewrites the envelope length to one beyond the limit.
 func oversizeEnvelope(good []byte) []byte {
 	out := append([]byte(nil), good...)
-	const lenOffset = 4 + 1 + 8 + 1 + 8 + 8
+	const lenOffset = 4 + 1 + 8 + 1 + 8 + 8 + 16 + 1 + 16 + 32
 	n := uint32(MaxEnvelopeBytes + 1)
 	out[lenOffset] = byte(n)
 	out[lenOffset+1] = byte(n >> 8)

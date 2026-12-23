@@ -10,13 +10,14 @@ import (
 // reader parses before any check. It carries no chain link of its own: the link is
 // inside the encrypted plaintext.
 //
-//	"OISB" | version u8 (1) | lease u64 | stream u8 | first u64 | last u64 |
+//	"OISB" | version u8 (2) | lease u64 | stream u8 | first u64 | last u64 |
+//	segment id (16) | predecessor flag u8 | predecessor segment (16) | predecessor head (32) |
 //	envelope_len u32 | envelope | digest (32) | signature_len u32 | signature
 
 var sealedMagic = []byte("OISB")
 
 const (
-	sealedVersion = 1
+	sealedVersion = 2
 	// MaxEnvelopeBytes bounds an envelope: the plaintext limit plus the HPKE
 	// encapsulation and tag, with room to spare.
 	MaxEnvelopeBytes = MaxPlaintextBytes + 64*1024
@@ -29,13 +30,22 @@ func MarshalSealed(s Sealed) ([]byte, error) {
 	if len(s.Envelope) > MaxEnvelopeBytes || len(s.Signature) > MaxSignatureBytes {
 		return nil, fmt.Errorf("%w: sealed batch exceeds a size limit", ErrMalformed)
 	}
-	out := make([]byte, 0, 4+1+8+1+8+8+4+len(s.Envelope)+32+4+len(s.Signature))
+	out := make([]byte, 0, 4+1+8+1+8+8+16+1+16+32+4+len(s.Envelope)+32+4+len(s.Signature))
 	out = append(out, sealedMagic...)
 	out = append(out, sealedVersion)
 	out = binary.LittleEndian.AppendUint64(out, s.Header.LeaseID)
 	out = append(out, byte(s.Header.Stream))
 	out = binary.LittleEndian.AppendUint64(out, s.Header.FirstSequence)
 	out = binary.LittleEndian.AppendUint64(out, s.Header.LastSequence)
+	out = append(out, s.Header.Segment.ID[:]...)
+	if p := s.Header.Segment.Predecessor; p != nil {
+		out = append(out, 1)
+		out = append(out, p.Segment[:]...)
+		out = append(out, p.Head[:]...)
+	} else {
+		out = append(out, 0)
+		out = append(out, make([]byte, 16+32)...)
+	}
 	out = binary.LittleEndian.AppendUint32(out, uint32(len(s.Envelope)))
 	out = append(out, s.Envelope...)
 	out = append(out, s.Digest[:]...)
@@ -59,6 +69,25 @@ func UnmarshalSealed(b []byte) (Sealed, error) {
 	s.Header.Stream = Stream(r.take(1)[0])
 	s.Header.FirstSequence = r.u64()
 	s.Header.LastSequence = r.u64()
+	copy(s.Header.Segment.ID[:], r.take(16))
+	flag := r.take(1)
+	var predecessorSegment [16]byte
+	var predecessorHead [32]byte
+	copy(predecessorSegment[:], r.take(16))
+	copy(predecessorHead[:], r.take(32))
+	if r.err != nil {
+		return Sealed{}, fmt.Errorf("%w: truncated sealed batch", ErrMalformed)
+	}
+	switch flag[0] {
+	case 0:
+		if predecessorSegment != ([16]byte{}) || predecessorHead != ([32]byte{}) {
+			return Sealed{}, fmt.Errorf("%w: predecessor bytes without a predecessor", ErrMalformed)
+		}
+	case 1:
+		s.Header.Segment.Predecessor = &Predecessor{Segment: predecessorSegment, Head: predecessorHead}
+	default:
+		return Sealed{}, fmt.Errorf("%w: predecessor flag is not 0 or 1", ErrMalformed)
+	}
 	envelopeLen := r.u32()
 	if envelopeLen > MaxEnvelopeBytes {
 		return Sealed{}, fmt.Errorf("%w: envelope exceeds its size limit", ErrMalformed)

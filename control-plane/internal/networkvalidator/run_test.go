@@ -199,7 +199,7 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 		// #231 slice 2 (ADR-047 §3), and the 18/10 sync for #231 slice 3
 		// (ADR-047 §4 -- settle_provider_reward), and the 20/12 sync for #333
 		// (ADR-049 stage A -- the inert pallet-governance).
-		return map[string]any{"specVersion": 36, "transactionVersion": 23}, nil
+		return map[string]any{"specVersion": 37, "transactionVersion": 24}, nil
 	case "chain_getBlockHash":
 		return fixedHashHex, nil
 	case "chain_getFinalizedHead":

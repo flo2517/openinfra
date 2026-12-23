@@ -9,7 +9,7 @@ import (
 // A sealed file written by the Rust Agent (agent-chain, observation_chain) must parse
 // here and re-encode to the same bytes: the two sides share one layout.
 func TestRustSealedFileRoundTripsByteForByte(t *testing.T) {
-	raw, err := os.ReadFile("testdata/sealed_rust_v1.bin")
+	raw, err := os.ReadFile("testdata/sealed_rust_v2.bin")
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}

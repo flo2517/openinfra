@@ -221,16 +221,13 @@ enum Fetched {
     Settled(DeliveryOutcome),
 }
 
-/// The delivery component: the Agent's mailbox client + envelope opener +
-/// commitment verifier. Constructed once per process (agent-cli, pull
-/// mode) from the configured [`ChainVerifier`], the Agent's X-Wing seed,
-/// the operator-configured mailbox base URLs, and the deploy hook.
-pub struct SpecDelivery {
+/// The Agent's way to the mailboxes named for a lease, shared by spec delivery
+/// and the mesh's peer records: one HTTP client, the lease's on-chain locators
+/// under the address policy, and the operator's own.
+#[derive(Clone)]
+pub(crate) struct Mailboxes {
     verifier: Arc<dyn ChainVerifier>,
-    private_key: Arc<PrivateKey>,
-    previous_keys: Arc<Vec<PrivateKey>>,
-    mailboxes: Vec<String>,
-    handler: Arc<dyn VerifiedSpecHandler>,
+    operator: Vec<String>,
     http: reqwest::Client,
     /// #300: the explicit dev/E2E opt-in (DEFAULT OFF) letting on-chain
     /// locators name non-public addresses; operator-configured mailboxes
@@ -240,6 +237,154 @@ pub struct SpecDelivery {
     /// production). On-chain locators are resolved ONCE through it and
     /// dialled at the checked IP.
     resolver: Arc<dyn HostResolver>,
+}
+
+impl Mailboxes {
+    pub(crate) fn new(
+        verifier: Arc<dyn ChainVerifier>,
+        operator: &[String],
+        options: DeliveryOptions,
+    ) -> Result<Self, String> {
+        let mut validated = Vec::with_capacity(operator.len());
+        for mailbox in operator {
+            validated.push(validate_mailbox_base(mailbox)?);
+        }
+        let http = reqwest::Client::builder()
+            .timeout(HTTP_REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| format!("mailbox HTTP client: {error}"))?;
+        Ok(Self {
+            verifier,
+            operator: validated,
+            http,
+            allow_non_public_locators_dev: options.allow_non_public_locators_dev,
+            resolver: options
+                .resolver
+                .unwrap_or_else(|| Arc::new(SystemHostResolver)),
+        })
+    }
+
+    pub(crate) fn verifier(&self) -> &Arc<dyn ChainVerifier> {
+        &self.verifier
+    }
+
+    /// The lease's on-chain `DeliveryLocators` (the `schedule_workload`
+    /// `delivery` argument's storage, ADR-045 §4): absent/empty = none.
+    /// Each locator is the fixed 128-byte array's ASCII content trimmed at
+    /// its trailing NULs, validated like an operator-configured mailbox. A
+    /// locator that fails validation is skipped loudly (chain data is
+    /// untrusted input like any mailbox answer).
+    async fn onchain_locators(&self, lease_id: u64) -> Result<Vec<String>, ChainError> {
+        let value = self
+            .verifier
+            .read_storage_finalized(&codec::delivery_locators_storage_key(lease_id))
+            .await?;
+        let Some(bytes) = value else {
+            return Ok(Vec::new());
+        };
+        let raw = codec::decode_delivery_locators(&bytes)?;
+        let mut locators = Vec::with_capacity(raw.len());
+        for locator in raw {
+            let trimmed = trim_nul_terminator(&locator);
+            match std::str::from_utf8(trimmed) {
+                Ok(text) => match validate_mailbox_base(text) {
+                    Ok(base) => locators.push(base),
+                    Err(reason) => warn!(
+                        lease_id,
+                        %reason,
+                        "on-chain delivery locator refused (a locator names a public service \
+                         endpoint; this Agent dials http:// only -- ADR-048's no-implicit-transport-default \
+                         posture); skipping it"
+                    ),
+                },
+                Err(error) => warn!(
+                    lease_id,
+                    %error,
+                    "on-chain delivery locator is not UTF-8; skipping it"
+                ),
+            }
+        }
+        Ok(locators)
+    }
+
+    /// The lease's on-chain locators first (the tenant named them in
+    /// schedule_workload), then the operator-configured mailboxes. Each
+    /// remembers where it came from (#300).
+    pub(crate) async fn named_for(&self, lease_id: u64) -> Result<Vec<Candidate>, ChainError> {
+        let mut candidates: Vec<Candidate> = self
+            .onchain_locators(lease_id)
+            .await?
+            .into_iter()
+            .map(|base| Candidate {
+                base,
+                onchain: true,
+            })
+            .collect();
+        candidates.extend(self.operator.iter().cloned().map(|base| Candidate {
+            base,
+            onchain: false,
+        }));
+        Ok(candidates)
+    }
+
+    /// A request for `path` at `candidate`. An on-chain locator is resolved
+    /// once, every answer checked against the non-public policy, and dialled
+    /// at the checked IP, never the hostname (the DNS-rebinding defence); the
+    /// error is why the policy refused it. Operator-configured mailboxes are
+    /// exempt and are dialled by their configured URL.
+    pub(crate) async fn request(
+        &self,
+        candidate: &Candidate,
+        method: reqwest::Method,
+        path: &str,
+    ) -> Result<reqwest::RequestBuilder, String> {
+        if !candidate.onchain {
+            let url = format!("{}{path}", candidate.base);
+            return Ok(self.http.request(method, url));
+        }
+        let target = resolve_locator_target(
+            self.resolver.as_ref(),
+            self.allow_non_public_locators_dev,
+            &candidate.base,
+        )
+        .await?;
+        let url = format!("{}{}{path}", target.base, target.path);
+        // The mailbox still sees the URL the tenant named: the dial goes to
+        // the checked IP, the header preserves the authority.
+        Ok(self
+            .http
+            .request(method, url)
+            .header(reqwest::header::HOST, target.host_header))
+    }
+}
+
+/// The body of a mailbox's answer, or `None` once it passes `limit`: enforced
+/// while streaming, since the server is untrusted.
+pub(crate) async fn bounded_body(
+    response: &mut reqwest::Response,
+    limit: usize,
+) -> Result<Option<Vec<u8>>, reqwest::Error> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        body.extend_from_slice(&chunk);
+        if body.len() > limit {
+            return Ok(None);
+        }
+    }
+    Ok(Some(body))
+}
+
+/// The delivery component: the Agent's mailbox client + envelope opener +
+/// commitment verifier. Constructed once per process (agent-cli, pull
+/// mode) from the configured [`ChainVerifier`], the Agent's X-Wing seed,
+/// the operator-configured mailbox base URLs, and the deploy hook.
+pub struct SpecDelivery {
+    verifier: Arc<dyn ChainVerifier>,
+    private_key: Arc<PrivateKey>,
+    previous_keys: Arc<Vec<PrivateKey>>,
+    channel: Mailboxes,
+    handler: Arc<dyn VerifiedSpecHandler>,
 }
 
 impl SpecDelivery {
@@ -262,6 +407,11 @@ impl SpecDelivery {
             handler,
             DeliveryOptions::default(),
         )
+    }
+
+    /// The lease's on-chain `DeliveryLocators`, those that pass validation.
+    pub async fn onchain_locators(&self, lease_id: u64) -> Result<Vec<String>, ChainError> {
+        self.channel.onchain_locators(lease_id).await
     }
 
     /// Also opens envelopes sealed to the keys replaced by rotations.
@@ -294,26 +444,12 @@ impl SpecDelivery {
         handler: Arc<dyn VerifiedSpecHandler>,
         options: DeliveryOptions,
     ) -> Result<Self, String> {
-        let mut validated = Vec::with_capacity(mailboxes.len());
-        for mailbox in &mailboxes {
-            validated.push(validate_mailbox_base(mailbox)?);
-        }
-        let http = reqwest::Client::builder()
-            .timeout(HTTP_REQUEST_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|error| format!("mailbox HTTP client: {error}"))?;
         Ok(Self {
+            channel: Mailboxes::new(verifier.clone(), &mailboxes, options)?,
             verifier,
             private_key: Arc::new(private_key),
             previous_keys: Arc::default(),
-            mailboxes: validated,
             handler,
-            http,
-            allow_non_public_locators_dev: options.allow_non_public_locators_dev,
-            resolver: options
-                .resolver
-                .unwrap_or_else(|| Arc::new(SystemHostResolver)),
         })
     }
 
@@ -387,26 +523,8 @@ impl SpecDelivery {
             }
         };
 
-        // -- 3. The locators: the lease's on-chain delivery locators first
-        // (the tenant named them in schedule_workload), then the
-        // operator-configured mailboxes. Each candidate remembers WHERE it
-        // came from (#300): on-chain locators go through the address
-        // policy + resolve-once-dial-the-IP below; operator-configured
-        // mailboxes are exempt (the operator configured them) and are
-        // dialled as before.
-        let mut candidates: Vec<Candidate> = self
-            .onchain_locators(lease_id)
-            .await?
-            .into_iter()
-            .map(|base| Candidate {
-                base,
-                onchain: true,
-            })
-            .collect();
-        candidates.extend(self.mailboxes.iter().cloned().map(|base| Candidate {
-            base,
-            onchain: false,
-        }));
+        // -- 3. The locators: the lease's on-chain ones, then the operator's.
+        let candidates = self.channel.named_for(lease_id).await?;
         if candidates.is_empty() {
             // No locator anywhere: the spec cannot arrive through a
             // channel this Agent knows -- the timeout owns the fail-closed
@@ -442,38 +560,29 @@ impl SpecDelivery {
         let mut saw_mismatch = false;
         for candidate in &candidates {
             let base = &candidate.base;
-            // #300: an on-chain locator is resolved ONCE, every answer is
-            // checked against the non-public policy, and the dial goes to
-            // the checked IP -- never the hostname (the DNS-rebinding
-            // defence). A refused locator is a SKIPPED CANDIDATE (exactly
-            // like a failed fetch: named, logged, next candidate) -- never
-            // a veto (the no-veto loop above stands). Operator-configured
-            // mailboxes are exempt and dial as before.
-            let dial = if candidate.onchain {
-                match resolve_locator_target(
-                    self.resolver.as_ref(),
-                    self.allow_non_public_locators_dev,
-                    base,
-                )
+            // A refused locator is a SKIPPED CANDIDATE (exactly like a
+            // failed fetch: named, logged, next candidate) -- never a veto
+            // (the no-veto loop above stands).
+            let path = format!("/envelopes/{lease_id}");
+            let request = match self
+                .channel
+                .request(candidate, reqwest::Method::GET, &path)
                 .await
-                {
-                    Ok(target) => Some(target),
-                    Err(reason) => {
-                        warn!(
-                            lease_id,
-                            locator = %base,
-                            %reason,
-                            "on-chain delivery locator refused by the address policy (#300); \
-                             skipping it (a refused locator is a skipped candidate, never a veto)"
-                        );
-                        failures.push(format!("{base}: {reason}"));
-                        continue;
-                    }
+            {
+                Ok(request) => request,
+                Err(reason) => {
+                    warn!(
+                        lease_id,
+                        locator = %base,
+                        %reason,
+                        "on-chain delivery locator refused by the address policy (#300); \
+                         skipping it (a refused locator is a skipped candidate, never a veto)"
+                    );
+                    failures.push(format!("{base}: {reason}"));
+                    continue;
                 }
-            } else {
-                None
             };
-            match self.fetch_envelope(base, lease_id, dial.as_ref()).await? {
+            match self.fetch_envelope(base, &path, request).await? {
                 Fetch::Envelope(envelope) => {
                     // -- 4. Open: wrong key / lease / chain / tampering all
                     // fail here, by construction (the AEAD + the bound
@@ -602,66 +711,13 @@ impl SpecDelivery {
         Ok(Fetched::Settled(DeliveryOutcome::Nothing))
     }
 
-    /// The lease's on-chain `DeliveryLocators` (the `schedule_workload`
-    /// `delivery` argument's storage, ADR-045 §4): absent/empty = none.
-    /// Each locator is the fixed 128-byte array's ASCII content trimmed at
-    /// its trailing NULs, validated like an operator-configured mailbox. A
-    /// locator that fails validation is skipped loudly (chain data is
-    /// untrusted input like any mailbox answer).
-    pub async fn onchain_locators(&self, lease_id: u64) -> Result<Vec<String>, ChainError> {
-        let value = self
-            .verifier
-            .read_storage_finalized(&codec::delivery_locators_storage_key(lease_id))
-            .await?;
-        let Some(bytes) = value else {
-            return Ok(Vec::new());
-        };
-        let raw = codec::decode_delivery_locators(&bytes)?;
-        let mut locators = Vec::with_capacity(raw.len());
-        for locator in raw {
-            let trimmed = trim_nul_terminator(&locator);
-            match std::str::from_utf8(trimmed) {
-                Ok(text) => match validate_mailbox_base(text) {
-                    Ok(base) => locators.push(base),
-                    Err(reason) => warn!(
-                        lease_id,
-                        %reason,
-                        "on-chain delivery locator refused (a locator names a public service \
-                         endpoint; this Agent dials http:// only -- ADR-048's no-implicit-transport-default \
-                         posture); skipping it"
-                    ),
-                },
-                Err(error) => warn!(
-                    lease_id,
-                    %error,
-                    "on-chain delivery locator is not UTF-8; skipping it"
-                ),
-            }
-        }
-        Ok(locators)
-    }
-
-    /// One mailbox's answer for this lease. `dial` (on-chain locators
-    /// only, #300) overrides the URL origin with the checked resolved IP
-    /// and preserves the locator's authority as the `Host` header;
-    /// operator-configured mailboxes pass `None` and are fetched by their
-    /// configured URL, as before.
+    /// One mailbox's answer for this lease, from its `request` for `path`.
     async fn fetch_envelope(
         &self,
         base: &str,
-        lease_id: u64,
-        dial: Option<&DialTarget>,
+        path: &str,
+        request: reqwest::RequestBuilder,
     ) -> Result<Fetch, ChainError> {
-        let url = match dial {
-            Some(target) => format!("{}{}/envelopes/{}", target.base, target.path, lease_id),
-            None => format!("{base}/envelopes/{lease_id}"),
-        };
-        let mut request = self.http.get(&url);
-        if let Some(target) = dial {
-            // The mailbox still sees the URL the tenant named: the dial
-            // goes to the checked IP, the header preserves the authority.
-            request = request.header(reqwest::header::HOST, target.host_header.as_str());
-        }
         let mut response = match request.send().await {
             Ok(response) => response,
             Err(error) => {
@@ -674,29 +730,20 @@ impl SpecDelivery {
         };
         match response.status().as_u16() {
             200 => {
-                // Bounded body: the ADR's 256 KiB cap, enforced while
-                // streaming (an unbounded .bytes() on an untrusted server
-                // is exactly the exhaustion this bound exists to prevent).
-                let mut body = Vec::new();
-                loop {
-                    match response.chunk().await {
-                        Ok(Some(chunk)) => {
-                            body.extend_from_slice(&chunk);
-                            if body.len() > MAX_ENVELOPE_BYTES {
-                                return Ok(Fetch::Unusable(format!(
-                                    "envelope exceeds the {}-byte bound (ADR-045 §4)",
-                                    MAX_ENVELOPE_BYTES
-                                )));
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(error) => {
-                            return Ok(Fetch::Unusable(format!(
-                                "mailbox {base}: body read failed: {error}"
-                            )));
-                        }
+                let body = match bounded_body(&mut response, MAX_ENVELOPE_BYTES).await {
+                    Ok(Some(body)) => body,
+                    Ok(None) => {
+                        return Ok(Fetch::Unusable(format!(
+                            "envelope exceeds the {}-byte bound (ADR-045 §4)",
+                            MAX_ENVELOPE_BYTES
+                        )));
                     }
-                }
+                    Err(error) => {
+                        return Ok(Fetch::Unusable(format!(
+                            "mailbox {base}: body read failed: {error}"
+                        )));
+                    }
+                };
                 if body.len() < hybridkem::ENCAPSULATION_LEN + hybridkem::TAG_LEN {
                     return Ok(Fetch::Unusable(format!(
                         "envelope too short: {} bytes",
@@ -708,7 +755,7 @@ impl SpecDelivery {
             404 => Ok(Fetch::None),
             410 => Ok(Fetch::Gone),
             other => Ok(Fetch::Unusable(format!(
-                "mailbox answered HTTP {other} for {url}"
+                "mailbox answered HTTP {other} for {base}{path}"
             ))),
         }
     }
@@ -734,9 +781,9 @@ impl SpecDelivery {
 /// A delivery candidate and where it came from (#300): on-chain locators
 /// (tenant-named) go through the address policy + resolve-once-dial-the-
 /// IP; operator-configured mailboxes are exempt and dial as before.
-struct Candidate {
-    base: String,
-    onchain: bool,
+pub(crate) struct Candidate {
+    pub(crate) base: String,
+    pub(crate) onchain: bool,
 }
 
 /// What one mailbox GET concluded.
@@ -766,13 +813,14 @@ enum Fetch {
 /// | Loopback | `127.0.0.0/8`, `::1/128` |
 /// | Link-local (incl. `169.254.169.254`, the cloud metadata address) | `169.254.0.0/16`, `fe80::/10` |
 /// | IETF protocol assignments | `192.0.0.0/24` |
-/// | Documentation (RFC 5737 / RFC 3849) | `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `2001:db8::/32` |
+/// | Documentation (RFC 5737 / RFC 3849) | `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `2001:db8::/32`, `3fff::/20` |
 /// | Benchmarking (RFC 2544) | `198.18.0.0/15` |
 /// | Deprecated site-local (RFC 3879) | `fec0::/10` |
 /// | Multicast / reserved / broadcast | `224.0.0.0/4`, `240.0.0.0/4` (incl. `255.255.255.255`), `ff00::/8` |
 /// | Unspecified | `::/128` |
 /// | Unique-local addresses (ULA) | `fc00::/7` |
 /// | NAT64 local-use (RFC 8215) | `64:ff9b:1::/48` |
+/// | Tunnelled IPv4 (6to4, Teredo) | `2002::/16`, `2001::/32`: the IPv4 reached is inside and may be a private one |
 /// | Deprecated IPv4-compatible (RFC 4291) | the `::/96` remainder (after `::`, `::1`, mapped) -- refused outright: obsolete format, stack-dependent routing, no legitimate mailbox uses it |
 /// | IPv4-mapped / NAT64-translated | `::ffff:0:0/96`, `64:ff9b::/96` -- the embedded v4 address is checked against the v4 rows (a mapped PUBLIC address stays public) |
 ///
@@ -895,6 +943,15 @@ fn non_public_v6_reason(ip: Ipv6Addr) -> Option<&'static str> {
     }
     if in6(0x2001_0DB8_0000_0000_0000_0000_0000_0000, 32) {
         return Some("2001:db8::/32 (RFC 3849 documentation)");
+    }
+    if in6(0x2002_0000_0000_0000_0000_0000_0000_0000, 16) {
+        return Some("2002::/16 (6to4, RFC 3056)");
+    }
+    if in6(0x2001_0000_0000_0000_0000_0000_0000_0000, 32) {
+        return Some("2001::/32 (Teredo, RFC 4380)");
+    }
+    if in6(0x3FFF_0000_0000_0000_0000_0000_0000_0000, 20) {
+        return Some("3fff::/20 (RFC 9637 documentation)");
     }
     None
 }
@@ -1234,6 +1291,9 @@ mod tests {
             "ff0e::1",
             "2001:db8::1",
             "64:ff9b:1::1",
+            "2002:0a00:0001::1",
+            "2001::1",
+            "3fff:fff::1",
             // ... and the IPv4-embedded shapes: mapped and
             // NAT64-translated (the embedded v4 decides) plus the
             // deprecated compatible form (refused outright).

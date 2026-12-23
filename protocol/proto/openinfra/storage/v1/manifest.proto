@@ -1,0 +1,33 @@
+syntax = "proto3";
+
+package openinfra.storage.v1;
+
+option go_package = "github.com/openinfra/network/protocol/generated/go/storage/v1;storagev1";
+
+// The list of a bucket's objects that a tenant publishes (ADR-074 §2). It is
+// the tenant's own format: it is sealed before it leaves the tenant's machine,
+// no node reads it, and no service exchanges it.
+message BucketManifest {
+  // 1.
+  uint32 version = 1;
+  string bucket_name = 2;
+  // 32 bytes. A reader requires it to match the pointer that named the
+  // manifest, as it does the sequence.
+  bytes bucket_id = 3;
+  uint64 sequence = 4;
+  repeated BucketManifestEntry entries = 5;
+}
+
+message BucketManifestEntry {
+  string name = 1;
+  // 16 bytes.
+  bytes object_id = 2;
+  // 32 bytes.
+  bytes blob_id = 3;
+  // The object's data key, wrapped to the tenant secrets root (ADR-068 §4).
+  bytes wrapped_key = 4;
+  uint64 size_bytes = 5;
+  int64 modified_unix = 6;
+  // The nodes that hold the blob, as <account>@<host>:<port>.
+  repeated string holders = 7;
+}

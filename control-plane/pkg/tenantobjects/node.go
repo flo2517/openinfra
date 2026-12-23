@@ -197,7 +197,11 @@ func (n *node) put(ctx context.Context, id Hash, blob io.Reader, size uint64) er
 	return err
 }
 
-// get downloads the blob id, which must be size bytes, and calls accept with
+// anyBlobSize lets get take the size the node declares, which must be that of
+// a padded blob: a manifest pointer does not carry one.
+const anyBlobSize = 0
+
+// get downloads the blob id, which must be size bytes (or anyBlobSize), and calls accept with
 // each leaf after checking it against id. Nothing the node says is trusted:
 // the leaf hashes must rebuild id, and each leaf must match its hash.
 func (n *node) get(ctx context.Context, id Hash, size uint64, accept func(index, count uint64, leaf []byte) error) error {
@@ -212,6 +216,12 @@ func (n *node) get(ctx context.Context, id Hash, size uint64, accept func(index,
 		return err
 	}
 	header := first.GetHeader()
+	if size == anyBlobSize {
+		if header == nil || !isBlobSize(header.SizeBytes) {
+			return ErrCorrupt
+		}
+		size = header.SizeBytes
+	}
 	count := (size + LeafSize - 1) / LeafSize
 	if header == nil || header.SizeBytes != size || uint64(len(header.LeafHashes)) != count {
 		return ErrCorrupt

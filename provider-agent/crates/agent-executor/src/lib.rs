@@ -2004,6 +2004,9 @@ pub struct ImageLayerRecords {
     pub blob_dir: std::path::PathBuf,
     /// ID2: the disk limit for stored layers, from the switch (`OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES`).
     pub disk_limit_bytes: u64,
+    /// ADR-077 LS3/LS8: the finalized-lease liveness answer the function fetch and the sweep
+    /// read. `None` when the Agent has no chain source.
+    pub liveness: Option<agent_core::layer_liveness::LeaseLiveness>,
 }
 
 pub struct DockerExecutor {
@@ -4908,6 +4911,10 @@ mod tests {
             .map(|(file, _, count)| (file, count))
             .collect();
         let expected = [
+            // ADR-077 I2: the finalized lease's consumer, for a function's tie.
+            ("agent-api/src/functionsweep.rs", 1),
+            // ADR-077 I2: the finalized lease's consumer, for a function's tenant.
+            ("agent-api/src/specdelivery.rs", 1),
             ("agent-chain/src/delivery.rs", 1),
             // The definition.
             ("agent-core/src/tenant.rs", 1),
@@ -9954,6 +9961,7 @@ mod tests {
                 mirror: MIRROR.to_string(),
                 blob_dir,
                 disk_limit_bytes: u64::MAX,
+                liveness: None,
             })
         }
 
@@ -10131,6 +10139,99 @@ mod tests {
                 0
             );
             assert!(engine.removed_images.lock().unwrap().is_empty());
+        }
+
+        // ADR-077 I2 for functions. A function starts only from an image its own lease's
+        // fetched copy holds; another tenant's copy, or a lease that never fetched it, never counts.
+        fn tied_function(
+            layers: &Arc<RwLock<LeaseLayers>>,
+            key: LeaseKey,
+            manifest: &Digest,
+        ) -> crate::function_target::DockerFunctionTarget {
+            let docker =
+                crate::function_target::connect().expect("a client; no daemon is contacted");
+            crate::function_target::DockerFunctionTarget::new(
+                docker,
+                format!("docker.io/library/fn@{manifest}"),
+                128,
+            )
+            .with_tie(crate::function_target::FunctionTie {
+                layers: layers.clone(),
+                key,
+                mirror: "127.0.0.1:5055".to_string(),
+            })
+        }
+
+        #[test]
+        fn two_tenants_on_one_digest_only_the_one_that_fetched_it_starts() {
+            let mut layers = LeaseLayers::new();
+            let (_, manifest) = accept(&mut layers, tenant(1), 42, 7);
+            let layers = Arc::new(RwLock::new(layers));
+            let owner = LeaseKey {
+                tenant: tenant(1),
+                lease: 42,
+            };
+            assert!(tied_function(&layers, owner, &manifest).check_tie().is_ok());
+            // Tenant 2 names the same digest and never brought the image.
+            let other = LeaseKey {
+                tenant: tenant(2),
+                lease: 43,
+            };
+            assert_eq!(
+                tied_function(&layers, other, &manifest).check_tie(),
+                Err(crate::function_target::TIE_REFUSED.to_string())
+            );
+            // The same tenant on a lease that never fetched it is refused too.
+            let same_tenant_other_lease = LeaseKey {
+                tenant: tenant(1),
+                lease: 43,
+            };
+            assert!(tied_function(&layers, same_tenant_other_lease, &manifest)
+                .check_tie()
+                .is_err());
+            // A function with no tie at all is refused.
+            let untied = crate::function_target::DockerFunctionTarget::new(
+                crate::function_target::connect().expect("client"),
+                format!("docker.io/library/fn@{manifest}"),
+                128,
+            );
+            assert!(untied.check_tie().is_err());
+        }
+
+        #[test]
+        fn the_tie_ends_with_the_lease() {
+            let mut layers = LeaseLayers::new();
+            let (_, manifest) = accept(&mut layers, tenant(1), 42, 7);
+            let layers = Arc::new(RwLock::new(layers));
+            let key = LeaseKey {
+                tenant: tenant(1),
+                lease: 42,
+            };
+            assert!(tied_function(&layers, key, &manifest).check_tie().is_ok());
+            layers.write().unwrap().end_lease_number(42, MIRROR);
+            assert!(tied_function(&layers, key, &manifest).check_tie().is_err());
+        }
+
+        #[test]
+        fn after_a_restart_the_function_is_refused_until_its_image_is_fetched_again() {
+            let mut before = LeaseLayers::new();
+            let (_, manifest) = accept(&mut before, tenant(1), 42, 7);
+            let key = LeaseKey {
+                tenant: tenant(1),
+                lease: 42,
+            };
+            let before = Arc::new(RwLock::new(before));
+            assert!(tied_function(&before, key, &manifest).check_tie().is_ok());
+            // A restart loses the grant (it lives in memory only). Re-registration passes no
+            // tenant, so the function is untied; with the same key on fresh records it has no grant.
+            let fresh = Arc::new(RwLock::new(LeaseLayers::new()));
+            assert!(tied_function(&fresh, key, &manifest).check_tie().is_err());
+            // The image is fetched and opened again for that lease: the tie returns.
+            let mut again = LeaseLayers::new();
+            let (_, refetched) = accept(&mut again, tenant(1), 42, 7);
+            assert_eq!(refetched, manifest);
+            let again = Arc::new(RwLock::new(again));
+            assert!(tied_function(&again, key, &manifest).check_tie().is_ok());
         }
     }
 }

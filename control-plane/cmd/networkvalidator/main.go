@@ -380,17 +380,24 @@ func runLoop(chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Regi
 		fmt.Println("networkvalidator: VALIDATOR_ALLOW_PRIVATE_ENDPOINTS=true: private and other non-public agent addresses are dialed (dev only)")
 	}
 	// ADR-013 amendment §3: with VALIDATOR_ENDPOINT_MAILBOXES set (a comma-separated
-	// list of http:// mailbox URLs), each Agent's endpoint comes from its signed
+	// list of https:// mailbox URLs), each Agent's endpoint comes from its signed
 	// record, keyed on its account. The dashboard stays the fallback for a provider
 	// that never had a record. Unset, the validator behaves as before.
 	var records *networkvalidator.RecordReader
+	// RR9f: https is the mailbox transport; http only for a dev run.
+	allowHTTPMailboxes := os.Getenv("VALIDATOR_ALLOW_HTTP_MAILBOXES") == "true"
+	if allowHTTPMailboxes {
+		fmt.Println("networkvalidator: VALIDATOR_ALLOW_HTTP_MAILBOXES=true: mailboxes may be plain http, and anyone on the path can answer \"no record\" for them (dev only)")
+	}
 	if raw := os.Getenv("VALIDATOR_ENDPOINT_MAILBOXES"); raw != "" {
 		var mailboxes []networkvalidator.Mailbox
-		for _, item := range strings.Split(raw, ",") {
-			mailbox, err := networkvalidator.ParseMailbox(strings.TrimSpace(item))
+		needsCA := false
+		for index, item := range strings.Split(raw, ",") {
+			mailbox, err := networkvalidator.ParseMailbox(strings.TrimSpace(item), allowHTTPMailboxes)
 			if err != nil {
-				return fmt.Errorf("VALIDATOR_ENDPOINT_MAILBOXES: %w", err)
+				return fmt.Errorf("VALIDATOR_ENDPOINT_MAILBOXES entry %d: %w", index+1, err)
 			}
+			needsCA = needsCA || mailbox.TLS()
 			mailboxes = append(mailboxes, mailbox)
 		}
 		genesisCtx, genesisCancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -406,6 +413,19 @@ func runLoop(chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Regi
 		var genesis [32]byte
 		copy(genesis[:], genesisBytes)
 		records = networkvalidator.NewRecordReader(mailboxes, genesis, allowPrivateEndpoints)
+		if needsCA {
+			caFile := os.Getenv("VALIDATOR_ENDPOINT_MAILBOX_CA_FILE")
+			if caFile == "" {
+				return errors.New("VALIDATOR_ENDPOINT_MAILBOX_CA_FILE is required with https:// mailboxes: the PEM certificates that sign theirs")
+			}
+			bundle, err := os.ReadFile(caFile)
+			if err != nil {
+				return fmt.Errorf("VALIDATOR_ENDPOINT_MAILBOX_CA_FILE: %w", err)
+			}
+			if err := records.TrustMailboxCAs(bundle); err != nil {
+				return fmt.Errorf("VALIDATOR_ENDPOINT_MAILBOX_CA_FILE: %w", err)
+			}
+		}
 		// RR10b: one mailbox alone gives no verdict unless the switch is set.
 		if os.Getenv("VALIDATOR_SINGLE_MAILBOX_VERDICTS") == "true" {
 			records.AllowSingleMailboxVerdicts()

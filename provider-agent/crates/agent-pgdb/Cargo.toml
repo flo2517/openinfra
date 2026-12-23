@@ -17,5 +17,10 @@ sha2 = "0.10"
 hex = "0.4"
 thiserror = "1.0"
 tokio = { version = "1.0", features = ["full"] }
+agent-tls = { path = "../agent-tls" }
+x509-parser = "0.16"
+rustls = "0.23"
+rustls-pemfile = "2"
 
 [dev-dependencies]
+rcgen = "0.13"

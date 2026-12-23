@@ -16,11 +16,19 @@ pub struct LeaseWindow {
     pub head: u64,
 }
 
-/// The finalized-lease read a function's fetch needs: the lease and the head it was read at.
+/// One finalized-lease read: the finalized head it was checked at, and the lease if one is
+/// finalized there. `lease` is `(view, ends_at)`. The head is always reported, even when no lease
+/// is found, so a lagging node's "not found" can be told apart from a lease that is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaseRead {
+    pub head: u64,
+    pub lease: Option<(LeaseView, u32)>,
+}
+
+/// The finalized-lease read a function's fetch needs.
 #[async_trait::async_trait]
 pub trait FinalizedLeaseWindows: Send + Sync {
-    /// `Ok(None)` when no lease with this id is finalized.
-    async fn lease_window(&self, lease_id: u64) -> Result<Option<LeaseWindow>, CallerAuthError>;
+    async fn lease_read(&self, lease_id: u64) -> Result<LeaseRead, CallerAuthError>;
 }
 
 /// Maps one finalized-lease read to the fetch's answer, for this Agent and this tenant.
@@ -92,22 +100,31 @@ pub fn liveness_closure(
         // The task applies the timeout itself, so an abandoned read ends with the timeout.
         // The receiver's own timeout is a backstop with a small margin for the task to report.
         handle.spawn(async move {
-            let read = tokio::time::timeout(timeout, leases.lease_window(lease)).await;
+            let read = tokio::time::timeout(timeout, leases.lease_read(lease)).await;
             let finalized = match read {
-                Ok(Ok(window)) => Ok(window),
+                Ok(Ok(read)) => Ok(read),
                 Ok(Err(_)) | Err(_) => Err(()),
             };
             // A dropped receiver means the caller gave up; nothing to do.
             let _ = sender.send(finalized);
         });
         let finalized = match receiver.recv_timeout(timeout + LIVENESS_BACKSTOP_MARGIN) {
-            Ok(Ok(Some(mut window))) => {
-                let seen = highest_head.fetch_max(window.head, std::sync::atomic::Ordering::SeqCst);
-                window.head = seen.max(window.head);
-                Ok(Some(window))
+            Ok(Ok(read)) => {
+                // LS8: an answer from a head below the highest one seen is not judged on its
+                // own state (a lagging node may say a lease is Ended, or not known at all). It
+                // is Unknown, so the fetch waits and asks again.
+                let seen = highest_head.fetch_max(read.head, std::sync::atomic::Ordering::SeqCst);
+                if read.head < seen {
+                    Err(())
+                } else {
+                    Ok(read.lease.map(|(view, ends_at)| LeaseWindow {
+                        view,
+                        ends_at,
+                        head: read.head,
+                    }))
+                }
             }
-            Ok(other) => other,
-            Err(_) => Err(()),
+            Ok(Err(())) | Err(_) => Err(()),
         };
         live_read(finalized, tenant.account(), this_provider)
     })
@@ -244,11 +261,11 @@ mod bridge_tests {
     const TENANT: [u8; 32] = [1; 32];
     const AGENT: [u8; 32] = [3; 32];
 
-    struct Fixed(Option<LeaseWindow>);
+    struct Fixed(LeaseRead);
 
     #[async_trait::async_trait]
     impl FinalizedLeaseWindows for Fixed {
-        async fn lease_window(&self, _: u64) -> Result<Option<LeaseWindow>, CallerAuthError> {
+        async fn lease_read(&self, _: u64) -> Result<LeaseRead, CallerAuthError> {
             Ok(self.0)
         }
     }
@@ -257,9 +274,21 @@ mod bridge_tests {
 
     #[async_trait::async_trait]
     impl FinalizedLeaseWindows for Slow {
-        async fn lease_window(&self, _: u64) -> Result<Option<LeaseWindow>, CallerAuthError> {
+        async fn lease_read(&self, _: u64) -> Result<LeaseRead, CallerAuthError> {
             tokio::time::sleep(Duration::from_secs(5)).await;
-            Ok(None)
+            Ok(LeaseRead {
+                head: 0,
+                lease: None,
+            })
+        }
+    }
+
+    struct Sequence(std::sync::Mutex<std::collections::VecDeque<LeaseRead>>);
+
+    #[async_trait::async_trait]
+    impl FinalizedLeaseWindows for Sequence {
+        async fn lease_read(&self, _: u64) -> Result<LeaseRead, CallerAuthError> {
+            Ok(self.0.lock().unwrap().pop_front().expect("a read"))
         }
     }
 
@@ -267,18 +296,26 @@ mod bridge_tests {
         TenantAccount::from_committed_lease(TENANT)
     }
 
-    fn live_window(state: LeaseViewState) -> LeaseWindow {
-        LeaseWindow {
-            view: LeaseView::new(AGENT, TENANT, state),
-            ends_at: 1000,
-            head: 900,
+    fn read(state: LeaseViewState, head: u64, ends_at: u32) -> LeaseRead {
+        LeaseRead {
+            head,
+            lease: Some((LeaseView::new(AGENT, TENANT, state), ends_at)),
         }
+    }
+
+    fn closure_over(reads: Vec<LeaseRead>, timeout: Duration) -> LeaseLiveness {
+        liveness_closure(
+            std::sync::Arc::new(Sequence(std::sync::Mutex::new(reads.into_iter().collect()))),
+            tokio::runtime::Handle::current(),
+            AGENT,
+            timeout,
+        )
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn from_a_blocking_thread_it_returns_the_real_answer() {
         let closure = liveness_closure(
-            std::sync::Arc::new(Fixed(Some(live_window(LeaseViewState::Active)))),
+            std::sync::Arc::new(Fixed(read(LeaseViewState::Active, 900, 1000))),
             tokio::runtime::Handle::current(),
             AGENT,
             LIVENESS_READ_TIMEOUT,
@@ -292,7 +329,7 @@ mod bridge_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn from_an_async_task_it_does_not_panic_and_answers() {
         let closure = liveness_closure(
-            std::sync::Arc::new(Fixed(Some(live_window(LeaseViewState::Created)))),
+            std::sync::Arc::new(Fixed(read(LeaseViewState::Created, 900, 1000))),
             tokio::runtime::Handle::current(),
             AGENT,
             LIVENESS_READ_TIMEOUT,
@@ -300,36 +337,36 @@ mod bridge_tests {
         assert_eq!(closure(tenant(), 9), LiveRead::Live);
     }
 
-    struct Sequence(std::sync::Mutex<std::collections::VecDeque<LeaseWindow>>);
-
-    #[async_trait::async_trait]
-    impl FinalizedLeaseWindows for Sequence {
-        async fn lease_window(&self, _: u64) -> Result<Option<LeaseWindow>, CallerAuthError> {
-            Ok(self.0.lock().unwrap().pop_front())
-        }
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stale_head_cannot_make_an_ended_lease_live_again() {
-        let past_end = LeaseWindow {
-            view: LeaseView::new(AGENT, TENANT, LeaseViewState::Active),
-            ends_at: 1000,
-            head: 1001,
-        };
-        let stale = LeaseWindow {
-            head: 500,
-            ..past_end
-        };
-        let closure = liveness_closure(
-            std::sync::Arc::new(Sequence(std::sync::Mutex::new(
-                [past_end, stale].into_iter().collect(),
-            ))),
-            tokio::runtime::Handle::current(),
-            AGENT,
+        // LS6: the second answer is from an older head, so it is not judged on its own state.
+        // LS8: it is Unknown (the fetch waits), not Live and not Ended.
+        let closure = closure_over(
+            vec![
+                read(LeaseViewState::Active, 1001, 1000),
+                read(LeaseViewState::Active, 500, 1000),
+            ],
             LIVENESS_READ_TIMEOUT,
         );
         assert_eq!(closure(tenant(), 9), LiveRead::Ended);
-        assert_eq!(closure(tenant(), 9), LiveRead::Ended);
+        assert_eq!(closure(tenant(), 9), LiveRead::Unknown);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lagging_node_that_does_not_know_the_lease_is_unknown_not_ended() {
+        // LS8: "not found" at a head below the highest seen says nothing about the lease.
+        let closure = closure_over(
+            vec![
+                read(LeaseViewState::Active, 950, 1000),
+                LeaseRead {
+                    head: 940,
+                    lease: None,
+                },
+            ],
+            LIVENESS_READ_TIMEOUT,
+        );
+        assert_eq!(closure(tenant(), 9), LiveRead::Live);
+        assert_eq!(closure(tenant(), 9), LiveRead::Unknown);
     }
 
     #[tokio::test(flavor = "multi_thread")]

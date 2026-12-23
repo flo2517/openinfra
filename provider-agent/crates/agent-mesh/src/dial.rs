@@ -44,6 +44,8 @@ pub struct Dialer {
     destinations: BTreeMap<IpAddr, Destination>,
     /// By node: the addresses it announced, and when each was first.
     announced: BTreeMap<Node, Vec<(IpAddr, Instant)>>,
+    /// Addresses of records past their deadline: when each had its one burst.
+    old: BTreeMap<IpAddr, Instant>,
 }
 
 impl Dialer {
@@ -123,6 +125,13 @@ impl Dialer {
         }
     }
 
+    /// Whether to send handshakes to the address of a record past its
+    /// deadline: one burst per start of the Agent, never forgotten.
+    pub fn may_dial_old(&mut self, address: IpAddr, now: Instant) -> bool {
+        let since = *self.old.entry(address).or_insert(now);
+        now.duration_since(since) < DIAL
+    }
+
     /// Forgets what has not been used for a long while. A node's count and an
     /// address's history outlast its lease, so leaving and joining again
     /// does not reset them.
@@ -172,6 +181,22 @@ mod tests {
         assert!(dialled(&mut dialer, start, 900, 2400).is_empty());
         dialer.announced(A, ip(1), start + Duration::from_secs(2700));
         assert_eq!(dialled(&mut dialer, start, 2700, 3600), burst(2700));
+    }
+
+    #[test]
+    fn an_old_records_address_gets_one_burst() {
+        let start = Instant::now();
+        let mut dialer = Dialer::default();
+        let asked = |dialer: &mut Dialer, from: u64| {
+            (from..from + 60)
+                .step_by(5)
+                .filter(|&s| dialer.may_dial_old(ip(1), start + Duration::from_secs(s)))
+                .count()
+        };
+        assert_eq!(asked(&mut dialer, 0), 6);
+        dialer.answered(ip(1));
+        dialer.prune(start + Duration::from_secs(10_000));
+        assert_eq!(asked(&mut dialer, 20_000), 0);
     }
 
     #[test]

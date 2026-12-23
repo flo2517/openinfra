@@ -14,9 +14,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::ops::RangeInclusive;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixStream};
@@ -27,10 +28,13 @@ use crate::addressing::{interface_name, overlay_address, MAX_MEMBERS, PREFIX_LEN
 use crate::protocol::{read_line, Handshake, Peer, Request, Response};
 use crate::reconcile::reachable;
 use crate::secret::Key;
+use crate::watch::Watch;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often the helper looks for interfaces the Agent has stopped caring for.
+const SILENT_CHECK: Duration = Duration::from_secs(15);
 /// Seconds (ADR-065 §7).
 const KEEPALIVE: &str = "25";
 /// Where `ip`, `wg` and `nsenter` are looked for, whatever the helper was
@@ -71,6 +75,8 @@ pub struct Helper<C> {
     link: LinkKind,
     /// One change at a time: two requests for a lease must not interleave.
     lock: Mutex<()>,
+    /// Held only while the lock above is.
+    watch: std::sync::Mutex<Watch>,
 }
 
 impl LinkKind {
@@ -313,6 +319,7 @@ impl<C: Containers> Helper<C> {
             ports,
             link,
             lock: Mutex::new(()),
+            watch: std::sync::Mutex::default(),
         }
     }
 
@@ -372,6 +379,37 @@ impl<C: Containers> Helper<C> {
         find_link(&listing, name, self.link.reported_kind())
     }
 
+    /// Keeps the list of interfaces in `file`, so that it outlives this process.
+    pub fn remembering(mut self, file: PathBuf) -> std::io::Result<Self> {
+        self.watch = std::sync::Mutex::new(Watch::load(file, Instant::now())?);
+        Ok(self)
+    }
+
+    fn watch(&self) -> std::sync::MutexGuard<'_, Watch> {
+        // Poisoned only by a panic while holding it: the list stays usable.
+        self.watch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Removes each interface whose peers nobody has set for too long, with
+    /// its peers. The Agent attaches it again if it comes back.
+    pub async fn remove_silent(&self, now: Instant) {
+        let _guard = self.lock.lock().await;
+        let silent = self.watch().silent(now);
+        for (lease_id, container_id) in silent {
+            match self.detach(lease_id, &container_id).await {
+                Ok(()) => {
+                    tracing::warn!(lease_id, "no peer set from the Agent: interface removed");
+                    self.watch().detached(lease_id);
+                }
+                Err(error) => {
+                    tracing::warn!(lease_id, %error, "cannot remove a silent interface")
+                }
+            }
+        }
+    }
+
     pub async fn handle(&self, request: Request) -> Response {
         let _guard = self.lock.lock().await;
         let result = match request {
@@ -384,19 +422,26 @@ impl<C: Containers> Helper<C> {
             } => self
                 .attach(lease_id, &container_id, slot, listen_port, &private_key)
                 .await
-                .map(|()| Vec::new()),
+                .map(|()| {
+                    self.watch()
+                        .attached(lease_id, &container_id, Instant::now());
+                    Vec::new()
+                }),
             Request::SetPeers {
                 lease_id,
                 container_id,
                 peers,
-            } => self.set_peers(lease_id, &container_id, &peers).await,
+            } => self
+                .set_peers(lease_id, &container_id, &peers)
+                .await
+                .inspect(|_| self.watch().peers_set(lease_id, Instant::now())),
             Request::Detach {
                 lease_id,
                 container_id,
-            } => self
-                .detach(lease_id, &container_id)
-                .await
-                .map(|()| Vec::new()),
+            } => self.detach(lease_id, &container_id).await.map(|()| {
+                self.watch().detached(lease_id);
+                Vec::new()
+            }),
         };
         match result {
             Ok(handshakes) => Response {
@@ -585,6 +630,14 @@ pub async fn serve<C: Containers + 'static>(
     agent_uid: u32,
 ) -> std::io::Result<()> {
     let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let silent = Arc::clone(&helper);
+    tokio::spawn(async move {
+        let mut ticks = tokio::time::interval(SILENT_CHECK);
+        loop {
+            ticks.tick().await;
+            silent.remove_silent(Instant::now()).await;
+        }
+    });
     loop {
         // Never closed, so this only waits for a place.
         let place = Arc::clone(&connections)
