@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -60,10 +61,35 @@ type AgentEndpoint struct {
 // This is the piece ADR-013's Context section identifies as previously
 // missing entirely: pallet-provider-registry stores no endpoint, so an
 // independently operated validator has no other way to learn it.
+//
+// Answers are kept for a short time. The dashboard allows few lookups per
+// minute and address, and a round asks for each provider once per dimension:
+// without this, a few registered providers the dashboard does not know use up
+// the allowance in every round, and those listed after them are never scored.
 type EndpointResolver struct {
 	baseURL string
 	http    *http.Client
+
+	mu      sync.Mutex
+	answers map[string]endpointAnswer
+	now     func() time.Time
 }
+
+// endpointAnswer is one kept dashboard answer: an endpoint, or that the
+// dashboard has none.
+type endpointAnswer struct {
+	endpoint AgentEndpoint
+	err      error
+	until    time.Time
+}
+
+const (
+	// endpointHold is about the time one round's challenges of a provider take.
+	endpointHold = time.Minute
+	// noEndpointHold delays the first score of a provider that has just joined
+	// by this much at most.
+	noEndpointHold = 2 * time.Minute
+)
 
 // NewEndpointResolver validates baseURL once at construction (an http/
 // https URL with a host) rather than on every lookup.
@@ -75,7 +101,12 @@ func NewEndpointResolver(baseURL string) (*EndpointResolver, error) {
 	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 		return nil, fmt.Errorf("dashboard base URL %q must be an absolute http(s) URL", baseURL)
 	}
-	return &EndpointResolver{baseURL: parsed.String(), http: &http.Client{Timeout: endpointLookupTimeout}}, nil
+	return &EndpointResolver{
+		baseURL: parsed.String(),
+		http:    &http.Client{Timeout: endpointLookupTimeout},
+		answers: map[string]endpointAnswer{},
+		now:     time.Now,
+	}, nil
 }
 
 // Resolve fetches {agent_endpoint, public_key} for providerID (the
@@ -87,25 +118,55 @@ func NewEndpointResolver(baseURL string) (*EndpointResolver, error) {
 // comment) is reported as a plain error; callers in the challenge loop
 // should treat it as "cannot challenge this provider this tick" rather
 // than a fatal condition.
+//
+// A 404 and a complete endpoint are kept (see EndpointResolver). Any other
+// failure is asked again, and so is an endpoint with no declared bandwidth,
+// which the provider's next heartbeat brings.
 func (resolver *EndpointResolver) Resolve(ctx context.Context, providerID string) (AgentEndpoint, error) {
+	resolver.mu.Lock()
+	held, ok := resolver.answers[providerID]
+	resolver.mu.Unlock()
+	if ok && resolver.now().Before(held.until) {
+		return held.endpoint, held.err
+	}
+	endpoint, status, err := resolver.lookup(ctx, providerID)
+	var hold time.Duration
+	switch {
+	case status == http.StatusNotFound:
+		hold = noEndpointHold
+	case err == nil && endpoint.DeclaredIngressMbps > 0 && endpoint.DeclaredEgressMbps > 0:
+		hold = endpointHold
+	}
+	resolver.mu.Lock()
+	defer resolver.mu.Unlock()
+	if hold == 0 {
+		delete(resolver.answers, providerID)
+	} else {
+		resolver.answers[providerID] = endpointAnswer{endpoint: endpoint, err: err, until: resolver.now().Add(hold)}
+	}
+	return endpoint, err
+}
+
+// lookup asks the dashboard once. status is 0 when it did not answer.
+func (resolver *EndpointResolver) lookup(ctx context.Context, providerID string) (endpoint AgentEndpoint, status int, err error) {
 	lookupCtx, cancel := context.WithTimeout(ctx, endpointLookupTimeout)
 	defer cancel()
 	target := resolver.baseURL + "/api/v1/agent-endpoint/" + url.PathEscape(providerID)
 	request, err := http.NewRequestWithContext(lookupCtx, http.MethodGet, target, nil)
 	if err != nil {
-		return AgentEndpoint{}, fmt.Errorf("build agent-endpoint request: %w", err)
+		return AgentEndpoint{}, 0, fmt.Errorf("build agent-endpoint request: %w", err)
 	}
 	response, err := resolver.http.Do(request)
 	if err != nil {
-		return AgentEndpoint{}, fmt.Errorf("call agent-endpoint discovery: %w", err)
+		return AgentEndpoint{}, 0, fmt.Errorf("call agent-endpoint discovery: %w", err)
 	}
 	defer response.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(response.Body, 4096))
 	if err != nil {
-		return AgentEndpoint{}, fmt.Errorf("read agent-endpoint response: %w", err)
+		return AgentEndpoint{}, response.StatusCode, fmt.Errorf("read agent-endpoint response: %w", err)
 	}
 	if response.StatusCode != http.StatusOK {
-		return AgentEndpoint{}, fmt.Errorf("agent-endpoint discovery for provider %s returned HTTP %d: %s", providerID, response.StatusCode, body)
+		return AgentEndpoint{}, response.StatusCode, fmt.Errorf("agent-endpoint discovery for provider %s returned HTTP %d: %s", providerID, response.StatusCode, body)
 	}
 	var decoded struct {
 		AgentEndpoint string `json:"agent_endpoint"`
@@ -119,22 +180,22 @@ func (resolver *EndpointResolver) Resolve(ctx context.Context, providerID string
 		BandwidthEgressMbps  int32 `json:"bandwidth_egress_mbps"`
 	}
 	if err := json.Unmarshal(body, &decoded); err != nil {
-		return AgentEndpoint{}, fmt.Errorf("decode agent-endpoint response: %w", err)
+		return AgentEndpoint{}, response.StatusCode, fmt.Errorf("decode agent-endpoint response: %w", err)
 	}
 	publicKey, err := hex.DecodeString(decoded.PublicKey)
 	if err != nil || len(publicKey) != ed25519.PublicKeySize {
-		return AgentEndpoint{}, fmt.Errorf("agent-endpoint discovery for provider %s returned an invalid public key", providerID)
+		return AgentEndpoint{}, response.StatusCode, fmt.Errorf("agent-endpoint discovery for provider %s returned an invalid public key", providerID)
 	}
 	if decoded.AgentEndpoint == "" {
-		return AgentEndpoint{}, fmt.Errorf("agent-endpoint discovery for provider %s returned an empty endpoint", providerID)
+		return AgentEndpoint{}, response.StatusCode, fmt.Errorf("agent-endpoint discovery for provider %s returned an empty endpoint", providerID)
 	}
 	dialed, err := url.Parse(decoded.AgentEndpoint)
 	if err != nil || dialed.Scheme != "https" || dialed.Hostname() == "" || dialed.Port() == "" {
-		return AgentEndpoint{}, fmt.Errorf("agent-endpoint discovery for provider %s returned an endpoint that is not https://host:port", providerID)
+		return AgentEndpoint{}, response.StatusCode, fmt.Errorf("agent-endpoint discovery for provider %s returned an endpoint that is not https://host:port", providerID)
 	}
 	port, err := strconv.ParseUint(dialed.Port(), 10, 16)
 	if err != nil || port == 0 {
-		return AgentEndpoint{}, fmt.Errorf("agent-endpoint discovery for provider %s returned an invalid port", providerID)
+		return AgentEndpoint{}, response.StatusCode, fmt.Errorf("agent-endpoint discovery for provider %s returned an invalid port", providerID)
 	}
 	return AgentEndpoint{
 		AgentEndpoint:       decoded.AgentEndpoint,
@@ -143,5 +204,5 @@ func (resolver *EndpointResolver) Resolve(ctx context.Context, providerID string
 		PublicKey:           publicKey,
 		DeclaredIngressMbps: decoded.BandwidthIngressMbps,
 		DeclaredEgressMbps:  decoded.BandwidthEgressMbps,
-	}, nil
+	}, response.StatusCode, nil
 }
