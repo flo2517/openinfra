@@ -146,13 +146,13 @@ func (r *PostgresRepository) AcceptEvidence(ctx context.Context, request AcceptR
 	if !ok {
 		return Result{Outcome: OutcomeTotalsDecreased}, nil
 	}
-	// The baseline the counters being charged start from: the time the Control
-	// Plane received the previous accepted statement of this lease and workload,
-	// read under the same cursor lock. MU7: the provider's signed period end never
-	// sets it, since a date signed in advance would move the baseline.
+	// The baseline the counters being charged start from: for each accepted
+	// statement, the earlier of its period end and its receipt time, latest
+	// across statements, read under the same cursor lock (MU7, MU7b). The
+	// provider's date can only move the baseline earlier, never into the epoch.
 	var previousAcceptedAt *time.Time
 	if err := tx.QueryRow(ctx, `
-		SELECT MAX(received_at) FROM metering_evidence
+		SELECT MAX(LEAST(period_end, received_at)) FROM metering_evidence
 		WHERE provider_id = $1 AND lease_id = $2 AND workload_id = $3`,
 		request.ProviderID, request.LeaseID, request.WorkloadID,
 	).Scan(&previousAcceptedAt); err != nil {
@@ -408,6 +408,32 @@ func (r *PostgresRepository) ListRunningWorkloads(ctx context.Context, afterWork
 		WHERE state = 'RUNNING' AND provider_id IS NOT NULL AND workload_id::text > $1
 		ORDER BY workload_id::text
 		LIMIT $2`, afterWorkloadID, limit)
+	if err != nil {
+		return nil, err
+	}
+	return scanRunningWorkloads(rows)
+}
+
+// LookupWorkloads returns the RUNNING or final-statement-eligible workloads
+// among ids, with their providers (MU10). A retry the page no longer holds is
+// looked up here, so it is not dropped just because the page moved on.
+func (r *PostgresRepository) LookupWorkloads(ctx context.Context, ids []string) ([]RunningWorkload, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT w.workload_id::text, w.provider_id
+		FROM workloads w
+		WHERE w.provider_id IS NOT NULL
+		  AND w.workload_id::text = ANY($1)
+		  AND (
+		        w.state = 'RUNNING'
+		     OR (w.state IN ('STOPPED', 'FAILED')
+		         AND w.updated_at > now() - make_interval(secs => $2)
+		         AND NOT EXISTS (
+		               SELECT 1 FROM metering_evidence e
+		               WHERE e.workload_id = w.workload_id AND e.final_statement)))
+		ORDER BY w.workload_id::text`, ids, FinalStatementGraceSeconds)
 	if err != nil {
 		return nil, err
 	}

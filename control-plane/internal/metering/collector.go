@@ -59,6 +59,9 @@ type CollectableWorkloadLister interface {
 	// grace window and have no accepted final statement yet, in workload_id
 	// order after afterWorkloadID ("" is the first page).
 	ListFinalStatementWorkloads(ctx context.Context, afterWorkloadID string, limit int) ([]RunningWorkload, error)
+	// LookupWorkloads returns the eligible workloads among ids, so a retry the
+	// lists no longer hold is still asked (MU10).
+	LookupWorkloads(ctx context.Context, ids []string) ([]RunningWorkload, error)
 }
 
 // UsageFetcher pulls one signed MeteringSummary from the provider's Agent.
@@ -150,13 +153,36 @@ func (c *Collector) Sweep(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// MU10: a retry that the two lists do not hold is looked up by id.
+	c.mu.Lock()
+	var missing []string
+	inLists := make(map[string]bool, len(stopped)+len(running))
+	for _, workload := range stopped {
+		inLists[workload.WorkloadID] = true
+	}
+	for _, workload := range running {
+		inLists[workload.WorkloadID] = true
+	}
+	for id := range c.pending {
+		if !inLists[id] {
+			missing = append(missing, id)
+		}
+	}
+	c.mu.Unlock()
+	var found []RunningWorkload
+	if len(missing) > 0 {
+		found, err = c.lister.LookupWorkloads(ctx, missing)
+		if err != nil {
+			return err
+		}
+	}
 	if len(running) < collectorBatch {
 		c.cursor = ""
 	} else {
 		c.cursor = running[len(running)-1].WorkloadID
 	}
 
-	work := c.takeWork(stopped, running)
+	work := c.takeWork(stopped, running, found)
 	if len(work) == 0 {
 		return ctx.Err()
 	}
@@ -185,7 +211,7 @@ func (c *Collector) Sweep(ctx context.Context) error {
 
 // takeWork builds this round's list, retries first, and forgets read times
 // that are older than the spacing.
-func (c *Collector) takeWork(stopped, running []RunningWorkload) []RunningWorkload {
+func (c *Collector) takeWork(stopped, running, found []RunningWorkload) []RunningWorkload {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.now()
@@ -204,7 +230,10 @@ func (c *Collector) takeWork(stopped, running []RunningWorkload) []RunningWorklo
 	}
 	// MU9: a retry is asked of the provider the fresh lists name now, never of
 	// the one it was first put with. A retry no list names any more is dropped.
-	fresh := make(map[string]RunningWorkload, len(stopped)+len(running))
+	fresh := make(map[string]RunningWorkload, len(stopped)+len(running)+len(found))
+	for _, workload := range found {
+		fresh[workload.WorkloadID] = workload
+	}
 	for _, workload := range stopped {
 		fresh[workload.WorkloadID] = workload
 	}
