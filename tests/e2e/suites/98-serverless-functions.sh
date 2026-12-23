@@ -158,7 +158,7 @@ genesis_hex="$(curl -s -H 'content-type: application/json' \
 invoke_as() {
   "$E2E_BIN_DIR/tenantctl" functions invoke \
     --wallet "$1" --agent "127.0.0.1:${tenant_port}" --agent-key-hex "$agent_account" \
-    --genesis-hex "$genesis_hex" --provider-hex "$provider_id" \
+    --genesis-hex "$genesis_hex" --provider-hex "$agent_account" \
     --lease-id "$2" --input "$3" 2>"$test_dir/invoke.err"
 }
 # The owner's call on a function whose input "hi" is hex 6869. The fixture decodes OI_INVOKE_BODY
@@ -203,7 +203,7 @@ agent_account="$(cd "$agent_dir" && "$E2E_BIN_DIR/agent-cli" account 2>/dev/null
   || { dump_placement; fail "step 1: lease $lease went to provider '$provider_out', not this suite's Agent account $agent_account (join id $provider_id, zone $run_zone)"; }
 grep -q '^delivered:' "$submit_out" || { dump_placement; fail "step 1: the spec envelope was not delivered (see $submit_out)"; }
 wait_until 180 3 "step 1: the owner's call returns ok:hi|" owner_call_ok \
-  || { dump_placement; fail "step 1: the owner's call never returned ok:hi| (last error: $(cat "$test_dir/invoke.err" 2>/dev/null))"; }
+  || { dump_placement; cp "$agent_dir/start.log" "${E2E_AGENT_LOG_COPY:-/tmp/agent-98-start.log}" 2>/dev/null || true; fail "step 1: the owner's call never returned ok:hi| (last error: $(cat "$test_dir/invoke.err" 2>/dev/null); the Agent log is kept at ${E2E_AGENT_LOG_COPY:-/tmp/agent-98-start.log})"; }
 log "step 1 ok: lease $lease, owner call returned ok:hi|"
 
 # --- step 2: a second tenant calling the same function and lease is refused --
