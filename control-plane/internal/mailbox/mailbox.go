@@ -705,6 +705,7 @@ func (s *Server) SweepOnce(ctx context.Context) int {
 	deleted := s.sweepSnapshotOrders(ctx)
 	deleted += s.sweepPeerRecords(ctx)
 	deleted += s.sweepLayers(ctx)
+	deleted += s.sweepSecretUpdates(ctx)
 	for _, leaseID := range s.store.LeaseIDs() {
 		didDelete, err := s.deleteIfDone(ctx, leaseID)
 		if err != nil {
@@ -730,8 +731,8 @@ func (s *Server) RunSweeper(ctx context.Context, interval time.Duration) {
 			return
 		case <-ticker.C:
 			if deleted := s.SweepOnce(ctx); deleted > 0 {
-				s.log.Info("sweep deleted envelopes for confirmed/terminal leases",
-					"deleted", deleted, "held", s.store.Len())
+				s.log.Info("sweep deleted held entries",
+					"deleted", deleted, "held_envelopes", s.store.Len())
 			}
 		}
 	}
