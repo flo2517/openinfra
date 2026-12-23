@@ -102,7 +102,12 @@ pub fn decide(answers: &[Result<(), GrantedRefusal>], quorum: usize) -> Result<(
     if answers.len() - final_refusals.len() < quorum {
         // A quorum can no longer be reached: the object is final. The reason is the first final
         // refusal when there is one; fewer answers than a quorum with none is retryable (no panic).
-        let reason = final_refusals.first().map(|r| (*r).clone());
+        // SG38: ALREADY_EXISTS names a fork, so it is the reason when one is among the finals.
+        let reason = final_refusals
+            .iter()
+            .find(|r| r.code == tonic::Code::AlreadyExists)
+            .or_else(|| final_refusals.first())
+            .map(|r| (*r).clone());
         return Err(reason.unwrap_or(GrantedRefusal {
             code: tonic::Code::Unavailable,
             message: "too few storage nodes answered for a write quorum".to_string(),
@@ -822,6 +827,21 @@ mod tests {
         });
         let reason = decide(&[unavailable.clone(), unavailable], 2).unwrap_err();
         assert_eq!(reason.code, tonic::Code::Unavailable);
+    }
+
+    /// SG38: when one node reports a fork and another a permission refusal, the reason is the fork.
+    #[test]
+    fn a_lost_quorum_reports_a_fork_before_a_permission_refusal() {
+        let fork = Err(GrantedRefusal {
+            code: tonic::Code::AlreadyExists,
+            message: "other bytes".into(),
+        });
+        let denied = Err(GrantedRefusal {
+            code: tonic::Code::PermissionDenied,
+            message: "not in the grant".into(),
+        });
+        let reason = decide(&[denied, fork], 2).unwrap_err();
+        assert_eq!(reason.code, tonic::Code::AlreadyExists);
     }
 
     /// Fewer answers than a quorum, with none final, is a retryable refusal and never a panic.
