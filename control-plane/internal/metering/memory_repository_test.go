@@ -28,6 +28,7 @@ type memoryRepository struct {
 
 	cursors        map[string]uint64 // key: providerID+"/"+workloadID
 	totals         map[string]Usage  // key: providerID+"/"+leaseID+"/"+workloadID
+	lastPeriodEnd  map[string]*time.Time
 	evidenceBySeq  map[string]storedEvidence
 	invoiceByEvID  map[string]storedInvoiceLine
 	rejections     []Rejection
@@ -53,6 +54,7 @@ func newMemoryRepository() *memoryRepository {
 		workloads:           make(map[string]WorkloadRef),
 		cursors:             make(map[string]uint64),
 		totals:              make(map[string]Usage),
+		lastPeriodEnd:       make(map[string]*time.Time),
 		evidenceBySeq:       make(map[string]storedEvidence),
 		invoiceByEvID:       make(map[string]storedInvoiceLine),
 		disputes:            make(map[string]Dispute),
@@ -111,11 +113,13 @@ func (r *memoryRepository) AcceptEvidence(_ context.Context, request AcceptReque
 	if !ok {
 		return Result{Outcome: OutcomeTotalsDecreased}, nil
 	}
-	charge, err := request.Price(added)
+	charge, err := request.Price(added, Baseline{PreviousPeriodEnd: r.lastPeriodEnd[totalsKey], WorkloadCreatedAt: request.WorkloadCreatedAt})
 	if err != nil {
 		return Result{Outcome: OutcomeChargeOverflow}, nil
 	}
 	r.totals[totalsKey] = request.Totals
+	periodEnd := request.PeriodEnd
+	r.lastPeriodEnd[totalsKey] = &periodEnd
 
 	r.cursors[key] = request.Sequence
 	evidenceID := uuid.NewString()

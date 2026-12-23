@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -50,15 +51,16 @@ func (r *PostgresRepository) Workload(ctx context.Context, workloadID string) (W
 	var providerID *string
 	var leaseID *int64
 	var consumerID *string
-	err := r.pool.QueryRow(ctx, `SELECT provider_id, lease_id, owner_id::text FROM workloads WHERE workload_id = $1`, workloadID).
-		Scan(&providerID, &leaseID, &consumerID)
+	var createdAt time.Time
+	err := r.pool.QueryRow(ctx, `SELECT provider_id, lease_id, owner_id::text, created_at FROM workloads WHERE workload_id = $1`, workloadID).
+		Scan(&providerID, &leaseID, &consumerID, &createdAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return WorkloadRef{}, ErrWorkloadNotFound
 	}
 	if err != nil {
 		return WorkloadRef{}, err
 	}
-	ref := WorkloadRef{ConsumerID: consumerID}
+	ref := WorkloadRef{ConsumerID: consumerID, CreatedAt: createdAt}
 	if providerID != nil {
 		ref.ProviderID = *providerID
 	}
@@ -144,7 +146,17 @@ func (r *PostgresRepository) AcceptEvidence(ctx context.Context, request AcceptR
 	if !ok {
 		return Result{Outcome: OutcomeTotalsDecreased}, nil
 	}
-	charge, err := request.Price(added)
+	// The baseline the counters being charged start from: the latest period end
+	// accepted for this lease and workload, read under the same cursor lock.
+	var previousPeriodEnd *time.Time
+	if err := tx.QueryRow(ctx, `
+		SELECT MAX(period_end) FROM metering_evidence
+		WHERE provider_id = $1 AND lease_id = $2 AND workload_id = $3`,
+		request.ProviderID, request.LeaseID, request.WorkloadID,
+	).Scan(&previousPeriodEnd); err != nil {
+		return Result{}, err
+	}
+	charge, err := request.Price(added, Baseline{PreviousPeriodEnd: previousPeriodEnd, WorkloadCreatedAt: request.WorkloadCreatedAt})
 	if err != nil || !chargeFitsBigint(charge) {
 		return Result{Outcome: OutcomeChargeOverflow}, nil
 	}
@@ -367,19 +379,29 @@ func nilIfEmpty(b []byte) []byte {
 	return b
 }
 
-// ListRunningWorkloads returns up to limit RUNNING workloads that hold a
-// provider, for the usage collector. Order is by workload_id so a bounded
-// sweep is deterministic.
-func (r *PostgresRepository) ListRunningWorkloads(ctx context.Context, limit int) ([]RunningWorkload, error) {
+// ListCollectableWorkloads returns up to limit workloads, after
+// afterWorkloadID in workload_id order, that the collector should read: RUNNING
+// workloads that hold a provider, and workloads that left RUNNING within
+// graceSeconds and have no accepted final statement yet. The cursor compares
+// the text form so it matches the Go side.
+func (r *PostgresRepository) ListCollectableWorkloads(ctx context.Context, afterWorkloadID string, limit int) ([]RunningWorkload, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
 	rows, err := r.pool.Query(ctx, `
-		SELECT workload_id, provider_id
-		FROM workloads
-		WHERE state = 'RUNNING' AND provider_id IS NOT NULL
-		ORDER BY workload_id
-		LIMIT $1`, limit)
+		SELECT w.workload_id::text, w.provider_id
+		FROM workloads w
+		WHERE w.provider_id IS NOT NULL
+		  AND w.workload_id::text > $1
+		  AND (
+		        w.state = 'RUNNING'
+		     OR (w.state IN ('STOPPED', 'FAILED')
+		         AND w.updated_at > now() - make_interval(secs => $3)
+		         AND NOT EXISTS (
+		               SELECT 1 FROM metering_evidence e
+		               WHERE e.workload_id = w.workload_id AND e.final_statement)))
+		ORDER BY w.workload_id::text
+		LIMIT $2`, afterWorkloadID, limit, FinalStatementGraceSeconds)
 	if err != nil {
 		return nil, err
 	}
