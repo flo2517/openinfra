@@ -117,7 +117,13 @@ func run(args []string) error {
 			if skipped > 0 {
 				logger.Warn("mailbox: skipped provider keys that do not decode in the live list", "skipped", skipped)
 			}
-			return live, err
+			// A record is signed with, and filed under, the key the provider
+			// signs with now (ADR-049 Amendment 6).
+			keys := make(map[[32]byte]uint8, len(live))
+			for _, provider := range live {
+				keys[provider.Key] = provider.Status
+			}
+			return keys, err
 		}
 		recordsStop = make(chan struct{})
 		go records.RunProviderRefresh(recordsStop, source)

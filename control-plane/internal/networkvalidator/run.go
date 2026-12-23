@@ -212,7 +212,14 @@ func tick(ctx context.Context, cfg LoopConfig, self [32]byte, done map[roundKey]
 	if err != nil {
 		cfg.Logger.Warn("networkvalidator: could not read live providers; keeping the last good set", "error", err, "live_providers", len(ls.set))
 	}
-	ls.update(liveRead, err, time.Now())
+	statuses := make(map[[32]byte]uint8, len(liveRead))
+	for account, provider := range liveRead {
+		statuses[account] = provider.Status
+	}
+	ls.update(statuses, err, time.Now())
+	if err == nil && cfg.Challenger != nil && cfg.Challenger.config.Records != nil {
+		cfg.Challenger.config.Records.SetSigningKeys(liveRead)
+	}
 
 	// A validator that asked to leave, or was removed, is still a candidate of
 	// the rounds in flight. Agents admit the active set only and refuse it, and

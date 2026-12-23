@@ -1268,11 +1268,15 @@ func (r *Registrar) finalizedProvider(ctx context.Context, provider [32]byte) (b
 	if !found {
 		return 0, false, headBytes, number, nil
 	}
-	status, err := decodeProviderRecord(provider, value)
+	current, err := currentKeyFor(ctx, r.rpc, provider, value, head)
 	if err != nil {
 		return 0, false, nil, 0, err
 	}
-	return status, true, headBytes, number, nil
+	record, err := decodeProviderRecord(provider, current, value)
+	if err != nil {
+		return 0, false, nil, 0, err
+	}
+	return record.Status, true, headBytes, number, nil
 }
 
 func providerStorageKey(provider [32]byte) string {
