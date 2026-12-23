@@ -13,6 +13,7 @@ import { visibleText } from './src/visible-text.js';
 import { pinFinalized } from './src/finalized-rpc.js';
 import { readNetwork } from './src/mesh.js';
 import { readBucket } from './src/bucket.js';
+import { readQueue } from './src/queue.js';
 import { gpuLabel } from './src/gpu-label.js';
 import { checkRuntime } from './src/verified-runtime.js';
 import { createRuntimeGate } from './src/runtime-gate.js';
@@ -22,7 +23,7 @@ const bodyElement = document.getElementById('catalogue-body');
 const catalogueStatus = document.getElementById('catalogue-status');
 const CATALOGUE_REFRESH_MS = 60_000;
 const RUNTIME_RECHECK_MS = 30_000;
-const ACTION_BUTTONS = () => [document.querySelector('#lease-form button'), document.querySelector('#deploy-form button'), document.querySelector('#mesh-form button'), document.querySelector('#bucket-form button')];
+const ACTION_BUTTONS = () => [document.querySelector('#lease-form button'), document.querySelector('#deploy-form button'), document.querySelector('#mesh-form button'), document.querySelector('#bucket-form button'), document.querySelector('#queue-form button')];
 
 function renderStatus(status) {
   statusElement.textContent = status.text;
@@ -75,6 +76,11 @@ function clearFigures() {
   bucketDetail.hidden = true;
   for (const dd of bucketDetail.querySelectorAll('dd')) dd.textContent = '';
   document.getElementById('bucket-status').textContent = '';
+  // CR16: the queue record view, the same rule.
+  const queueDetail = document.getElementById('queue-detail');
+  queueDetail.hidden = true;
+  for (const dd of queueDetail.querySelectorAll('dd')) dd.textContent = '';
+  document.getElementById('queue-status').textContent = '';
 }
 
 async function main() {
@@ -156,6 +162,7 @@ async function main() {
   wireLeaseDetail(connection, () => last, gate);
   wireMeshView(connection, gate);
   wireBucketView(connection, gate);
+  wireQueueView(connection, gate);
   wireDeployPreview(gate);
 
   // CR13: each check gets a number; an answer older than the last one applied is dropped,
@@ -273,8 +280,10 @@ function wireMeshView(connection, gate) {
   const form = document.getElementById('mesh-form');
   const status = document.getElementById('mesh-status');
   const body = document.getElementById('mesh-body');
+  let latest = 0;
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
+    const mine = ++latest;
     body.replaceChildren();
     if (!gate.allowed()) {
       status.textContent = 'Runtime non vérifié : aucun réseau lu.';
@@ -287,18 +296,22 @@ function wireMeshView(connection, gate) {
       tenant = hexBytes(data.get('tenant'));
       tag = hexBytes(data.get('tag'));
     } catch (error) {
+      if (mine !== latest) return;
       status.textContent = 'Saisie invalide : ' + visibleText(error.message);
       return;
     }
     status.textContent = 'Lecture en cours…';
     try {
       const rpc = await pinFinalized((method, params) => connection.request(method, params));
+      if (mine !== latest) return;
       const runtime = await checkRuntime(rpc);
+      if (mine !== latest) return;
       if (!runtime.verified || !gate.allowed()) {
         status.textContent = 'Runtime non vérifié : aucun réseau lu.';
         return;
       }
       const network = await readNetwork(rpc, tenant, tag);
+      if (mine !== latest) return;
       if (!gate.allowed()) {
         status.textContent = 'Runtime non vérifié : aucun réseau lu.';
         return;
@@ -310,6 +323,7 @@ function wireMeshView(connection, gate) {
       status.textContent = `${network.slots.length} créneau(x), ${network.members.length} bail(s) occupant un créneau. Lu au bloc finalisé.`;
       for (const member of network.members) appendMeshRow(body, member);
     } catch (error) {
+      if (mine !== latest) return;
       status.textContent = 'Lecture du réseau impossible : ' + visibleText(error.message);
     }
   });
@@ -318,13 +332,15 @@ function wireMeshView(connection, gate) {
 function appendMeshRow(body, member) {
   const row = document.createElement('tr');
   const m = member.membership;
+  // CR17: only a coherent row shows the record's figures; an incoherent or absent one shows none.
+  const show = member.status === 'ok' && m;
   const cells = [
     String(member.slot),
     String(member.leaseId),
     member.status === 'ok' ? 'occupé' : member.status === 'absent' ? 'absent de la chaîne' : 'incohérent (non affiché)',
-    m ? visibleText(m.consumer) : '',
-    m ? (m.wgPublicKey ? visibleText(m.wgPublicKey) : 'pas encore publiée') : '',
-    m ? m.deposit.toString() : '',
+    show ? visibleText(m.consumer) : '',
+    show ? (m.wgPublicKey ? visibleText(m.wgPublicKey) : 'pas encore publiée') : '',
+    show ? m.deposit.toString() : '',
   ];
   for (const value of cells) {
     const cell = document.createElement('td');
@@ -348,8 +364,10 @@ function wireBucketView(connection, gate) {
   const form = document.getElementById('bucket-form');
   const status = document.getElementById('bucket-status');
   const detail = document.getElementById('bucket-detail');
+  let latest = 0;
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
+    const mine = ++latest;
     detail.hidden = true;
     if (!gate.allowed()) {
       status.textContent = 'Runtime non vérifié : aucun pointeur lu.';
@@ -362,18 +380,22 @@ function wireBucketView(connection, gate) {
       owner = hexBytes(data.get('owner'));
       bucket = hexBytes(data.get('bucket'));
     } catch (error) {
+      if (mine !== latest) return;
       status.textContent = 'Saisie invalide : ' + visibleText(error.message);
       return;
     }
     status.textContent = 'Lecture en cours…';
     try {
       const rpc = await pinFinalized((method, params) => connection.request(method, params));
+      if (mine !== latest) return;
       const runtime = await checkRuntime(rpc);
+      if (mine !== latest) return;
       if (!runtime.verified || !gate.allowed()) {
         status.textContent = 'Runtime non vérifié : aucun pointeur lu.';
         return;
       }
       const pointer = await readBucket(rpc, owner, bucket);
+      if (mine !== latest) return;
       if (!gate.allowed()) {
         status.textContent = 'Runtime non vérifié : aucun pointeur lu.';
         return;
@@ -391,6 +413,66 @@ function wireBucketView(connection, gate) {
       detail.hidden = false;
       status.textContent = 'Pointeur lu au bloc finalisé.';
     } catch (error) {
+      if (mine !== latest) return;
+      status.textContent = 'Forme de donnée inconnue ou lecture impossible : ' + visibleText(error.message);
+    }
+  });
+}
+
+// wireQueueView reads one queue record: the commitment an owner published, its
+// version and whether it is retired (ADR-060). Read-only, at the finalized block,
+// gated, textContent only. A record that does not decode is never shown in part.
+function wireQueueView(connection, gate) {
+  const form = document.getElementById('queue-form');
+  const status = document.getElementById('queue-status');
+  const detail = document.getElementById('queue-detail');
+  let latest = 0;
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const mine = ++latest;
+    detail.hidden = true;
+    if (!gate.allowed()) {
+      status.textContent = 'Runtime non vérifié : aucune file lue.';
+      return;
+    }
+    let owner;
+    let queue;
+    try {
+      const data = new FormData(form);
+      owner = hexBytes(data.get('owner'));
+      queue = hexBytes(data.get('queue'));
+    } catch (error) {
+      if (mine !== latest) return;
+      status.textContent = 'Saisie invalide : ' + visibleText(error.message);
+      return;
+    }
+    status.textContent = 'Lecture en cours…';
+    try {
+      const rpc = await pinFinalized((method, params) => connection.request(method, params));
+      if (mine !== latest) return;
+      const runtime = await checkRuntime(rpc);
+      if (mine !== latest) return;
+      if (!runtime.verified || !gate.allowed()) {
+        status.textContent = 'Runtime non vérifié : aucune file lue.';
+        return;
+      }
+      const record = await readQueue(rpc, owner, queue);
+      if (mine !== latest) return;
+      if (!gate.allowed()) {
+        status.textContent = 'Runtime non vérifié : aucune file lue.';
+        return;
+      }
+      if (!record) {
+        status.textContent = 'Aucune file pour ce propriétaire et cet identifiant.';
+        return;
+      }
+      document.getElementById('queue-commitment').textContent = visibleText(record.commitment);
+      document.getElementById('queue-version').textContent = String(record.version);
+      document.getElementById('queue-retired').textContent = record.retired ? 'oui' : 'non';
+      detail.hidden = false;
+      status.textContent = 'File lue au bloc finalisé.';
+    } catch (error) {
+      if (mine !== latest) return;
       status.textContent = 'Forme de donnée inconnue ou lecture impossible : ' + visibleText(error.message);
     }
   });
