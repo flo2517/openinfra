@@ -208,8 +208,10 @@ impl FinalityTracker {
 /// ADR-049 Amendment 6: 33/21 -> 34/22 -- pallet-keys. The Agent's calls are
 /// not re-encoded.
 /// 34/22 -> 35/22: measured call weights.
-pub const EXPECTED_SPEC_VERSION: u32 = 35;
-pub const EXPECTED_TRANSACTION_VERSION: u32 = 22;
+/// 35/22 -> 36/23: schedule_replica_group (ADR-038 Amendments 1 and 2). This
+/// Agent does not sign it.
+pub const EXPECTED_SPEC_VERSION: u32 = 36;
+pub const EXPECTED_TRANSACTION_VERSION: u32 = 23;
 
 /// The runtime version pair an Agent build was compiled for (see
 /// [`EXPECTED_SPEC_VERSION`]/[`EXPECTED_TRANSACTION_VERSION`]): what a source

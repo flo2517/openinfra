@@ -462,7 +462,9 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 34 -> 35, transaction_version stays 22: measured weights for
     // resource-market, rewards, availability, provider-slashing and
     // provider-registry. No call, event or storage changes.
-    spec_version: 35,
+    // 35 -> 36, transaction_version 22 -> 23: schedule_replica_group added
+    // (ADR-038 Amendments 1 and 2). No storage migration.
+    spec_version: 36,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -624,7 +626,8 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // vocabulary the bridge does not speak. No EXISTING call is
     // re-encoded. The agent-chain build constants are synced to 20/12 in
     // this same PR.
-    transaction_version: 22,
+    // 22 -> 23: schedule_replica_group joins the call space.
+    transaction_version: 23,
     system_version: 1,
 };
 
@@ -1140,6 +1143,9 @@ parameter_types! {
     /// PerConsumer starts at 16"). A lease leaves the bound at
     /// confirmation, abandonment, or terminalization.
     pub const MaxPendingPerConsumer: u32 = 16;
+    /// Replicas per group (ADR-038 Amendment 1). Raising it takes a runtime
+    /// upgrade with `schedule_replica_group` measured again.
+    pub const MaxReplicasPerGroup: u32 = 8;
     /// ADR-046 §2: the heartbeat refund window -- at most one refunded
     /// `submit_heartbeat` per 5 blocks. The ADR names the duty and leaves
     /// the window to the implementation; 5 blocks is the on-chain
@@ -1820,6 +1826,16 @@ impl pallet_openinfra_lease::OnLeaseTerminal<interface::AccountId, BlockNumberFo
 pub struct SchedulingWeightInfo;
 
 impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
+    fn schedule_replica_group(n: u32, _delivery_locators: u32) -> Weight {
+        // Measured over the full candidate mirror with two locators per
+        // replica: ref_time 29_003_889_000 + 36_401_880_492 x n ps, reads
+        // 5130 + 2 x n, writes 6 + 6 x n, proof_size 3_017_017 + 2_475 x n.
+        // A candidate is read from the database once however many replicas
+        // scan it. The reads assume the candidate bound the suite runs at.
+        let n = u64::from(n);
+        measured(29_003_889_000, 3_017_017, 5_130 + 2 * n, 6 + 6 * n)
+            .saturating_add(Weight::from_parts(36_401_880_492, 2_475).saturating_mul(n))
+    }
     fn schedule_workload() -> Weight {
         // Measured (CI run 48224883320, min-squares fit over the
         // Linear<1, 1024> sweep): ref_time 60_995_000 + 18_353_448 x n ps,
@@ -2046,6 +2062,7 @@ impl pallet_scheduling::Config for Runtime {
     type SchedulingDeposit = SchedulingDeposit;
     type SchedulingDepositPerHundredBytes = SchedulingDepositPerHundredBytes;
     type MaxPendingPerConsumer = MaxPendingPerConsumer;
+    type MaxReplicasPerGroup = MaxReplicasPerGroup;
     // ADR-038 §3's "benchmarked O(N)" weight, wired MEASURED (issue
     // #253): SchedulingWeightInfo above carries the frame_benchmarking
     // suite's fitted constants (CI run 48224883320 -- base + N x
@@ -4775,6 +4792,29 @@ mod tests {
         });
     }
 
+    /// A replica group of any allowed size has to fit in one extrinsic, or
+    /// the chain refuses it before it runs.
+    #[test]
+    fn every_replica_group_size_fits_in_a_block() {
+        use polkadot_sdk::frame_support::{dispatch::DispatchClass, traits::Get};
+        use polkadot_sdk::frame_system::limits::BlockWeights;
+
+        let limits: BlockWeights = <Runtime as frame_system::Config>::BlockWeights::get();
+        let max = limits
+            .get(DispatchClass::Normal)
+            .max_extrinsic
+            .expect("normal extrinsics are bounded");
+        let most = <Runtime as pallet_scheduling::Config>::MaxReplicasPerGroup::get();
+        for replicas in 1..=most {
+            let weight =
+                <SchedulingWeightInfo as pallet_scheduling::WeightInfo>::schedule_replica_group(
+                    replicas,
+                    replicas * 2,
+                );
+            assert!(weight.all_lte(max), "{replicas} replicas: {weight:?}");
+        }
+    }
+
     /// Every call measured here has to fit in one extrinsic
     /// with its arguments at their bounds: its declared weight plus the
     /// signed extensions'. A call that does not is refused before it runs.
@@ -4810,6 +4850,24 @@ mod tests {
 
         let who = interface::AccountId::from([1u8; 32]);
         let hash = [1u8; 32];
+        let replicas = <Runtime as pallet_scheduling::Config>::MaxReplicasPerGroup::get();
+        let delivery = pallet_scheduling::BoundedDelivery::try_from(vec![
+            [0u8; pallet_scheduling::MAX_DELIVERY_LOCATOR_LEN];
+            2
+        ])
+        .expect("two locators");
+        let requirements = pallet_scheduling::BoundedRequirements {
+            cpu_millicores: 1,
+            ram_mb: 1,
+            storage_gb: 1,
+        };
+        let constraints = pallet_scheduling::BoundedConstraints::<Runtime> {
+            required_zone: vec![b'z'; MaxZoneLen::get() as usize]
+                .try_into()
+                .expect("at the bound"),
+            min_reputation_bps: 10_000,
+            requires_vm: true,
+        };
 
         let price = pallet_escrow::PriceSchedule {
             cpu_core_second: 1,
@@ -4836,6 +4894,21 @@ mod tests {
 
         let dimension = pallet_network_validator::ScoreDimension::Compute;
         let calls: Vec<RuntimeCall> = vec![
+            pallet_scheduling::Call::schedule_replica_group {
+                group_commitment: hash,
+                workload_id_hashes: vec![hash; replicas as usize]
+                    .try_into()
+                    .expect("at the bound"),
+                deliveries: vec![delivery; replicas as usize]
+                    .try_into()
+                    .expect("at the bound"),
+                profile: pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+                requirements,
+                constraints,
+                duration: 1,
+                spec_version: pallet_scheduling::SPEC_VERSION_V2,
+            }
+            .into(),
             pallet_escrow::Call::release_payout { lease_id: 1 }.into(),
             pallet_escrow::Call::fund_escrow {
                 lease_id: 1,
