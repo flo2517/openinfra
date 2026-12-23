@@ -7,6 +7,7 @@
       "calls": [
         {"name": "schedule_workload", "index": 0, "args": [{"name": "workload_id_hash", "type": "[u8; 32]"}, {"name": "profile", "type": "u8"}, {"name": "requirements", "type": "BoundedRequirements"}, {"name": "constraints", "type": "BoundedConstraints"}, {"name": "duration", "type": "u32"}, {"name": "spec_version", "type": "u8"}, {"name": "delivery", "type": "BoundedVec"}]},
         {"name": "abandon_unstarted_lease", "index": 1, "args": [{"name": "lease_id", "type": "u64"}]},
+        {"name": "cancel_unstarted_lease", "index": 6, "args": [{"name": "lease_id", "type": "u64"}]},
         {"name": "confirm_deployed", "index": 2, "args": [{"name": "lease_id", "type": "u64"}]},
         {"name": "set_on_chain_scheduling", "index": 3, "args": [{"name": "enabled", "type": "bool"}]},
         {"name": "confirm_deployed_by_provider", "index": 4, "args": [{"name": "lease_id", "type": "u64"}]}

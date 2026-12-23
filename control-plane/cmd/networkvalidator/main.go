@@ -106,7 +106,7 @@ func run(args []string) error {
 		if err := registrar.RequestExit(ctx); err != nil {
 			return fmt.Errorf("request_exit: %w", err)
 		}
-		fmt.Println("request_exit submitted; stake unlocks after the unbonding period")
+		fmt.Println("request_exit submitted; run `status` to confirm it (governance keeps three admitted validators). The stake unlocks after the unbonding period")
 		return nil
 	case "withdraw":
 		if len(args) != 1 {
@@ -138,6 +138,11 @@ func run(args []string) error {
 			return err
 		}
 		return runUpgradeCommand(ctx, registrar, command)
+	case "expire-dispute":
+		if len(args) != 4 {
+			return errors.New("usage: networkvalidator expire-dispute <provider-hex> <round> <dimension>")
+		}
+		return expireDispute(ctx, registrar, args[1], args[2], args[3])
 	default:
 		return usageError()
 	}
@@ -149,23 +154,42 @@ func run(args []string) error {
 // dispute_round's authorization is reachable from this binary: a
 // provider has no independent chain-signing path in this MVP.
 func dispute(ctx context.Context, registrar *blockchainbridge.Registrar, providerHex, roundArg, dimensionArg string) error {
-	provider, err := parseAccountHex(providerHex)
-	if err != nil {
-		return fmt.Errorf("parse provider: %w", err)
-	}
-	round, err := strconv.ParseUint(roundArg, 10, 64)
-	if err != nil {
-		return fmt.Errorf("parse round: %w", err)
-	}
-	dimension, err := blockchainbridge.ParseScoreDimension(dimensionArg)
+	provider, round, dimension, err := parseRoundArgs(providerHex, roundArg, dimensionArg)
 	if err != nil {
 		return err
 	}
 	if err := registrar.DisputeRound(ctx, provider, round, dimension); err != nil {
 		return fmt.Errorf("dispute_round: %w", err)
 	}
-	fmt.Printf("dispute_round submitted for provider=%s round=%d dimension=%s; the score rolled back to its pre-round value pending resolve_dispute\n", providerHex, round, dimension)
+	fmt.Printf("dispute_round submitted for provider=%s round=%d dimension=%s; it reserves a dispute bond, burned if governance rejects the dispute and returned otherwise\n", providerHex, round, dimension)
 	return nil
+}
+
+// expireDispute rejects a dispute governance has not ruled on in time, so
+// the validators counted in the round are no longer held by it.
+func expireDispute(ctx context.Context, registrar *blockchainbridge.Registrar, providerHex, roundArg, dimensionArg string) error {
+	provider, round, dimension, err := parseRoundArgs(providerHex, roundArg, dimensionArg)
+	if err != nil {
+		return err
+	}
+	if err := registrar.ExpireDispute(ctx, provider, round, dimension); err != nil {
+		return fmt.Errorf("expire_dispute: %w", err)
+	}
+	fmt.Printf("expire_dispute submitted for provider=%s round=%d dimension=%s\n", providerHex, round, dimension)
+	return nil
+}
+
+func parseRoundArgs(providerHex, roundArg, dimensionArg string) (provider [32]byte, round uint64, dimension blockchainbridge.ScoreDimension, err error) {
+	provider, err = parseAccountHex(providerHex)
+	if err != nil {
+		return provider, 0, 0, fmt.Errorf("parse provider: %w", err)
+	}
+	round, err = strconv.ParseUint(roundArg, 10, 64)
+	if err != nil {
+		return provider, 0, 0, fmt.Errorf("parse round: %w", err)
+	}
+	dimension, err = blockchainbridge.ParseScoreDimension(dimensionArg)
+	return provider, round, dimension, err
 }
 
 func parseAccountHex(value string) ([32]byte, error) {
@@ -198,6 +222,15 @@ func printStatus(ctx context.Context, chain *blockchainbridge.RPCClient, registr
 		fmt.Printf("withdrawable_at: block %d\n", record.AvailableAt)
 	}
 	if record.Status == blockchainbridge.ValidatorActive {
+		first, admitted, err := chain.FinalizedGovernanceMembership(ctx, account)
+		if err != nil {
+			return fmt.Errorf("read governance membership: %w", err)
+		}
+		if admitted {
+			fmt.Printf("governance: admitted, votes on proposals from %d\n", first)
+		} else {
+			fmt.Println("governance: not admitted (the sitting validators admit a new one)")
+		}
 		fmt.Println("note: run `networkvalidator run` to start challenging assigned providers and submitting evidence")
 	}
 	return nil
@@ -316,6 +349,13 @@ func runLoop(chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Regi
 		var genesis [32]byte
 		copy(genesis[:], genesisBytes)
 		records = networkvalidator.NewRecordReader(mailboxes, genesis, allowPrivateEndpoints)
+		// RR10b: one mailbox alone gives no verdict unless the switch is set.
+		if os.Getenv("VALIDATOR_SINGLE_MAILBOX_VERDICTS") == "true" {
+			records.AllowSingleMailboxVerdicts()
+			fmt.Println("networkvalidator: VALIDATOR_SINGLE_MAILBOX_VERDICTS=true: one mailbox can give a \"no record\" or refused verdict (test setting)")
+		} else if len(mailboxes) == 1 {
+			fmt.Println("networkvalidator: WARNING one mailbox configured: no \"no record\" or refused verdict is given. Set VALIDATOR_SINGLE_MAILBOX_VERDICTS=true for a test setting, or configure two mailboxes")
+		}
 		fmt.Printf("networkvalidator: endpoints from signed records (%d mailboxes); the dashboard only for providers with no record\n", len(mailboxes))
 	}
 
@@ -370,5 +410,5 @@ func runLoop(chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Regi
 }
 
 func usageError() error {
-	return errors.New("usage: networkvalidator <register <stake> | status | request-exit | withdraw | run | dispute <provider-hex> <round> <dimension> | propose-upgrade | approve-upgrade | reject-proposal | execute-upgrade | apply-upgrade>")
+	return errors.New("usage: networkvalidator <register <stake> | status | request-exit | withdraw | run | dispute <provider-hex> <round> <dimension> | expire-dispute <provider-hex> <round> <dimension> | propose-upgrade | approve-upgrade | reject-proposal | execute-upgrade | apply-upgrade>")
 }

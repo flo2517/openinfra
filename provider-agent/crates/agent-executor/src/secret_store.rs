@@ -162,11 +162,16 @@ impl SecretStore {
                 "workload_id must be a UUID".to_string(),
             ));
         }
-        validate_secrets(&[SecretFile {
+        // The validation copy is wiped as soon as the check has run (SU8).
+        let mut probe = [SecretFile {
             name: name.to_string(),
             value: value.to_vec(),
-        }])
-        .map_err(|reason| {
+        }];
+        let checked = validate_secrets(&probe);
+        for file in probe.iter_mut() {
+            zeroize::Zeroize::zeroize(&mut file.value);
+        }
+        checked.map_err(|reason| {
             ExecutorError::InvalidRequest(format!("the rotated secret is refused: {reason}"))
         })?;
         if self.require_memory_backed {

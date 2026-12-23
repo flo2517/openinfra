@@ -181,6 +181,19 @@ func TestEncodeDisputeRoundCallMatchesPalletFieldOrder(t *testing.T) {
 	}
 }
 
+func TestEncodeExpireDisputeCallMatchesPalletFieldOrder(t *testing.T) {
+	var provider [32]byte
+	provider[0] = 0xAB
+	want := []byte{networkValidatorPalletIndex, 9}
+	want = append(want, provider[:]...)
+	want = binary.LittleEndian.AppendUint64(want, 12)
+	want = append(want, byte(DimensionNetwork))
+
+	if got := encodeExpireDisputeCall(provider, 12, DimensionNetwork); string(got) != string(want) {
+		t.Fatalf("encodeExpireDisputeCall() = %x, want %x", got, want)
+	}
+}
+
 func TestEncodeResolveDisputeCallMatchesPalletFieldOrder(t *testing.T) {
 	var provider [32]byte
 	provider[0] = 0xEF

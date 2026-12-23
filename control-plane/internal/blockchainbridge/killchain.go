@@ -68,6 +68,13 @@ func (r *Registrar) SubmitCall(ctx context.Context, call []byte) ([32]byte, erro
 	return r.submitSigned(ctx, call, nonce, version, genesis)
 }
 
+// SubmitCallAndWait submits an encoded call from the registrar's account and waits
+// for its inclusion. A call that is included and fails returns the pallet's error
+// by name (for example DisputeWindowOpen), which a caller must not read as success.
+func (r *Registrar) SubmitCallAndWait(ctx context.Context, call []byte) (Included, error) {
+	return r.submitIncluded(ctx, call, false)
+}
+
 // FinalizedEscrowState returns the finalized escrow state name for a lease
 // ("Funded", "Settled", ...) and whether an escrow record exists.
 func (r *Registrar) FinalizedEscrowState(ctx context.Context, leaseID uint64) (string, bool, error) {
