@@ -683,3 +683,250 @@ usage fee — explicitly deferred to a follow-up ADR, §8), ADR-012 (§2 trust/t
 classification, §4 replay-protection convention, §6 gate table — no gate applies), ADR-014
 (wallet-based login — extended, not replaced, by this ADR's need for real extrinsic signing),
 ADR-018 (slashing precedent this ADR's dispute-consequence design follows).
+
+## Amendment 1 (2026-12-21): lease parties, usage bounds, held payouts, final statements
+
+### Status
+
+Proposed. The repository owner approved the direction on 2026-12-21; the text is reviewed with the
+pull request that implements it. It supersedes the parts of §3, §4 and §6 named below. Everything
+else in this ADR stands.
+
+### 1. An escrow belongs to the lease's parties
+
+`fund_escrow` requires the caller to be the lease's `consumer` and the `provider` argument to be the
+lease's `provider` (`NotLeaseConsumer`, `NotLeaseProvider`). This replaces §3's decoupling of `payer`
+from `consumer`. The `LeaseExists` check becomes a read-only `LeaseInspector` returning the lease's
+parties and, when the scheduler placed it on-chain, its reserved resources.
+
+Consequence: a lease the Control Plane created from its own account can only be funded by that
+account. A tenant funds its own escrow for a lease it holds on-chain (for example one it created with
+`schedule_workload`).
+
+### 2. A charge is bounded by the funded limits and elapsed chain time
+
+The payer declares `UsageLimits` at funding: CPU millicores, RAM MB, storage GB and network MB per
+second. For a lease with on-chain resources, the CPU, RAM and storage limits must equal them
+(`UsageLimitsMismatch`). Bandwidth is not scheduled on-chain, so it is the payer's declaration alone.
+
+Each counter is billed up to its limit times the chain seconds elapsed since funding. The counters
+are totals since the lease began (§6), so the bound applies to the whole lease: a statement that
+catches up after a gap is payable in full, and no sequence of statements is payable above it. The
+chain clock is `pallet-timestamp`. The limits and the funding time are stored in a new map,
+`EscrowTerms`.
+
+### 3. A charge is held until the dispute window ends
+
+`stream_settle` and `complete_and_payout` record the charge but leave it reserved on the payer's
+account. It is paid to the provider once more than `DisputeWindow` blocks have passed, by the next
+settlement call or by the new signed call `release_payout`, which anyone may submit. The protocol
+fee (ADR-030) applies at the rate in force when the amount is paid.
+
+Each escrow holds at most two tranches in a new map, `PayoutHolds`: the older one keeps its date,
+later charges join the newer one and move its date to that of the latest charge.
+
+`release_payout` pays only the provider recorded in the escrow, so who submits it changes nothing but
+who pays the transaction fee. The normal caller is that provider's Agent, in `chain_mode` `verify`
+or `pull`: no Control Plane or other central service has to be available for a payout. It reads the
+hold from finalized state, records each attempt in local state before sending it, re-sends only
+after the call's mortal era has ended, slows to one attempt a day after three for the same hold, and
+sends at most `chain.payout_release_daily_limit` calls a day (default 20, 0 disables). The pallet
+removes a tranche in the call that pays it, so a repeated call cannot pay twice. The Agent does not
+depend on its disk to find what it is owed: at start-up and then about once an hour it walks
+`PayoutHolds` (at most 1024 keys a minute, resuming where it stopped) for escrows that name its
+account. An Agent that lost its disk therefore collects its held charges once its identity key is
+restored. Without that key the amounts still go to the old account, which only its key can spend.
+
+A refund returns only what has not been charged. A dispute freezes held charges: `PayProvider(amount)`
+is the provider's total for the escrow, bounded below by what was already paid and above by what is
+still reserved, and `RefundPayer` returns the held charges too. A disputed escrow releases nothing
+until it is resolved. A settled escrow keeps counting as open for the payer until its last held
+charge is paid.
+
+### 4. The signed summary says whether it is final
+
+`MeteringSummary` gains `final_statement`, set by the Provider Agent on the last statement of a
+workload that can run no more (§6). `complete_and_payout` requires it to be true (`StatementNotFinal`) and
+`stream_settle` requires it to be false (`StatementIsFinal`). The flag is part of the signed bytes,
+appended after `gpu_seconds`, and the signing domain becomes `openinfra-metering-v2`. A statement
+signed under v1 is no longer accepted.
+
+### 5. Upgrade
+
+The runtime change bumps `spec_version`, and `transaction_version` because `fund_escrow` and
+`MeteringSummary` change shape. `EscrowRecord` is unchanged and the new maps are additive, so
+there is no storage migration. An escrow funded before the upgrade has no terms: its statements are
+billed as signed, and its new charges are held like any other. The Provider Agent, the Control Plane
+and the runtime must be upgraded together, since statements signed with v1 are refused.
+
+### 6. A statement carries running totals
+
+Accepted 2026-12-22, decided by the coordinator under Florian's delegation.
+
+The six counters of `MeteringSummary` are totals since the lease began, not figures for
+`period_start..period_end`. The signed layout keeps the fields and their order.
+
+- The escrow keeps the totals it has settled in `SettledUsage`. A statement with any total below them
+  is refused (`TotalBelowSettled`). The chain compares the two network directions as one figure.
+- The charge is the price of the billable totals (§2) minus what is already settled, so charging in
+  one statement or in ten gives the same amount. A statement that never reaches the chain is covered
+  by the next one.
+- `complete_and_payout`, like `stream_settle`, charges at most what is left of `max_charge` and then
+  leaves the escrow `Degraded`, instead of refusing the statement. This replaces §4.2's
+  `ChargedAmountExceedsCap` check.
+- Disputes and refunds apply to the settled amount, as before.
+- The Agent stores the totals before signing them, so they survive a restart. The meter starts from
+  zero again and only adds to them.
+- An Agent that lost its local state reads `Escrows` and `SettledUsage` from finalized state before
+  it signs, and starts from what is settled, including the last sequence and period end. Usage it had
+  reported but that was never settled is then billed only once new usage passes it. With
+  `chain_mode = off` there is no such read: the chain refuses its statements until the new totals
+  pass the settled ones.
+- The Control Plane refuses a total below the highest one it accepted for the lease and its
+  workload, and the invoice line prices what a statement adds.
+- The closing call does not depend on one sender. When the escrow of a stopped, failed or lost
+  workload is still open after `chain.close_escrow_wait_secs` (one hour by default), the Agent
+  (`chain_mode` `verify` or `pull`) signs a final statement of the totals and calls
+  `complete_and_payout` itself. It tries five times, one hour apart, then logs an error. These calls
+  and `release_payout` share the daily budget of `chain.payout_release_daily_limit`, and `0` disables
+  both.
+- A final statement is signed only once nothing can run on the lease again. The Agent first closes
+  the workload for good: its identifier is recorded as closed and refused from then on, and the
+  lease is refused to any other workload once its closing statement is signed. This ends the retries
+  of the Control Plane. A lost workload whose container still runs is left alone. A statement the
+  Control Plane asks for is marked final only for such a workload, or when the lease's term is over;
+  any other stop gets a partial statement (with `chain_mode = off`, a stop still gets a final one).
+- While a workload runs, the Agent sends a partial statement itself (`stream_settle`) every
+  `chain.partial_statement_secs` (one hour, `0` off), each lease at its own point of the period. It
+  is skipped when it would collect less than `chain.partial_statement_min_charge` (10, above the
+  call's fee), when the escrow is paused or disputed, and once the lease is over. The provider pays
+  the fee: it is collecting its own pay.
+- Usage counts up to the last real sample. A failed or lost workload is not sampled, and one that
+  recovers starts from a new baseline.
+- A charge too large for the balance type is capped like any other charge above `max_charge`.
+
+Known limits:
+
+- A lease running at the upgrade keeps what was already charged, and its totals start at zero with
+  the new Agent. Usage between the chain upgrade and the Agent upgrade is not billed. An escrow
+  funded before the upgrade has no usage limits.
+- If no statement is accepted for the refund window, the payer can take back what was not charged.
+- Usage above the locked `max_charge` or the funded limits is not paid.
+- An Agent that lost its local state loses the usage it had not settled, and does not close escrows
+  of workloads it no longer has a record of.
+- A machine that dies for good is paid what the chain had accepted: at most the usage since its last
+  partial statement is lost.
+- With `chain_mode = off` the Agent closes nothing: a closing statement that the Control Plane fails
+  to deliver stays undelivered until someone submits it.
+- The Agent notices a failed or lost container when it restarts or when an operation on it fails.
+  A container that disappears under a workload still recorded as running is not closed this way.
+- A host restart that leaves containers stopped marks them failed: without a retry within the wait,
+  their leases are closed.
+
+## Amendment 2 (2026-12-22): disputes, exhausted escrows, early stops
+
+### Status
+
+Accepted by the repository owner on 2026-12-22. It supersedes the parts of §4 named below. §5 was
+accepted the same day, decided by the coordinator under the owner's delegation.
+
+### 1. A dispute nobody rules on ends after 7 days
+
+`resolve_dispute` had no deadline, so a dispute could hold both sides' money for ever. A dispute
+with no ruling after 7 days lapses: the provider is paid for what its accepted statements measured
+and the payer gets the rest. The escrow returns to the state it had before the dispute, and the
+usual rules finish it. The next `refund_escrow`, `release_payout`, settlement or dispute call
+applies the lapse, so there is no new call and no block hook. A lapse is only applied by a call
+that succeeds, so `release_payout`, which anyone may send, succeeds when it applies one, also with
+nothing to pay: no deposit can stay held.
+
+- Time spent under a dispute counts toward no deadline (refund, dispute window, payout hold), and
+  time under the emergency pause counts toward none either.
+- A lapsed dispute uses up only the opener's right to dispute that escrow. The other side may still
+  dispute it once.
+
+### 2. Opening a dispute costs a deposit
+
+`dispute_escrow` holds 10 tokens of the caller (a balances hold with its own reason, ADR-046 §3).
+The deposit is lost only when the ruling goes against the caller, so it comes back when the dispute
+lapses.
+
+A lost deposit is burned. After a split ruling the caller gets it back only if the ruling gives them
+more than the signed measurements alone would: an equal amount burns the deposit for both sides.
+
+Only the payer can dispute a settled escrow (`Completed`, `Refunded` or `Degraded`). Nothing above
+the measured amounts is still reserved there, so no ruling could give the provider more, and its
+deposit would always be lost (`SettledDisputeByProvider`).
+
+### 3. An exhausted escrow
+
+The tenant is warned and the Provider Agent stops the container one hour later. The warning is the
+chain's record of the escrow (`Degraded`) and the Agent's log. A chain that cannot be read stops
+nothing. The Agent also counts for itself: when what it has measured and not yet collected is more
+than what is left in the escrow, the same rule applies, whatever the escrow's state. Without this,
+a tenant could fund the minimum, dispute at once, and run for 7 days for that amount.
+
+### 4. An early stop
+
+A provider that ends a healthy lease early loses only its future income: the chain cannot tell a
+failure from a choice. A penalty for a breach is taken from the bond (ADR-036). The provider's other
+payments continue.
+
+### 5. An escrow follows the lease's term
+
+The tenant could take everything back while the workload still ran, and a provider could be paid for
+a lease it never started.
+
+- Neither settlement call takes a statement for a lease still `Created` (`LeaseNotStarted`).
+- Once the lease is over (terminal, or its end block reached), `stream_settle` is refused
+  (`LeaseOver`) and only the closing statement is taken.
+- No usage counts after the lease's end. The chain dates an end from its block number, at one block
+  time a block: blocks that were never produced make it later than the true end, never earlier.
+- `refund_escrow` waits for the end of a started lease (`LeaseStillRunning`), and counts its refund
+  window from that end. For a lease still `Created` the window runs from funding, as before.
+- An accepted closing statement moves an `Active` lease to `Completed`, with the usual terminal
+  effects. It cannot fail, and it leaves a lease in any other state alone.
+- `expire_lease` also takes a `Disputed` lease once its end block has passed. This amends ADR-045
+  Amendment 2, under which only an adjudication left that state. After the end block a lease
+  dispute has no effect: anyone expires the lease, and the provider's reward follows as if it had
+  not been disputed.
+- `request_completion` also takes a `Disputed` lease: the tenant gives up its dispute and ends the
+  lease. Without this, a tenant that disputed a dead provider's lease could not get its money back
+  before the end block. This amends ADR-045 Amendment 2 too. The dispute flag decides no money.
+
+### 6. What the Provider Agent does (`chain_mode` `verify` or `pull`)
+
+- `chain.payment`, unset by default, states the provider's minimum prices, the statement schema it
+  accepts and `min_funded_secs` (one hour). Set, the Agent reads the escrow in finalized state and
+  starts a lease only when the escrow is `Funded`, names this provider, this lease and its consumer,
+  prices every item at or above the minimum, bills limits that cover what the workload asks for, and
+  still holds `min_funded_secs` of use at those limits. A chain that cannot be read refuses the
+  start. Unset, a lease with no escrow runs as before.
+- `chain.exhausted_stop_secs` (one hour, `0` off): a running workload whose escrow is `Degraded`,
+  `Refunded` or `Completed`, or holds less than what the Agent measured and has not collected, is
+  warned about and stopped this long after, and such a lease is not started again. A lease with no
+  escrow is not concerned. The Agent measures the workload at each look. The wait restarts with
+  the Agent.
+
+Once a dispute has lapsed, the Agent sends the closing statement or `release_payout` itself, which
+applies the lapse.
+
+The watch has a cost: each minute, for every running workload with an escrow, one container
+measurement, two flushed writes to local state and about six finalized reads. A sample of the watch
+and one of the hourly settlement can also reach the meter out of order. The meter then reads the
+older one as a counter reset and bills nothing for the gap between the two, a negligible amount.
+
+Known limits:
+
+- A delivered function is checked when it is registered, and is not removed when its escrow runs
+  out later.
+- The Control Plane's settlement relay holds its rows while an escrow reads as `Disputed`, and does
+  not work out a lapse itself: a call of one of the parties applies it first.
+- A dispute opened before this change has no deadline and holds no deposit.
+
+### 7. Which leases have an escrow
+
+Decided by the coordinator under the owner's delegation. For v3.0 the tenant funds the escrow of its
+own lease, on the path where it signs itself (`tenantctl escrow fund`). A lease the Control Plane
+creates in its own name has no on-chain escrow. That is the older custodial path, not the v3.0 one,
+and not a gap in it. A provider that sets `chain.payment` therefore runs only funded leases.

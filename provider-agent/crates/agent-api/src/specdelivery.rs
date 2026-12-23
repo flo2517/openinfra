@@ -103,6 +103,12 @@ pub struct SpecDeliveryHandler {
     /// Serializes the admission of function deliveries, so two deliveries cannot both
     /// pass the cap check before either is stored.
     function_gate: tokio::sync::Mutex<()>,
+    /// The provider's minimum terms and its chain account. When set, a lease
+    /// starts only on an escrow that meets them.
+    payment: Option<(agent_core::PaymentSettings, [u8; 32])>,
+    /// The provider's chain account, when `chain.exhausted_stop_secs` is on: a
+    /// lease whose escrow to it can pay nothing more is not started.
+    exhausted_for: Option<[u8; 32]>,
 }
 
 /// The caps on delivered functions (ADR-061 Stage 1, config `functions`).
@@ -144,7 +150,63 @@ impl SpecDeliveryHandler {
             functions: None,
             delivered_caps: None,
             function_gate: tokio::sync::Mutex::new(()),
+            payment: None,
+            exhausted_for: None,
         }
+    }
+
+    /// Turns on the provider's minimum terms (`[chain.payment]`).
+    pub fn with_payment_terms(
+        mut self,
+        settings: agent_core::PaymentSettings,
+        account: [u8; 32],
+    ) -> Self {
+        self.payment = Some((settings, account));
+        self
+    }
+
+    /// Refuses to start a lease whose money already ran out.
+    pub fn with_exhaustion_check(mut self, account: [u8; 32]) -> Self {
+        self.exhausted_for = Some(account);
+        self
+    }
+
+    /// Refused while the lease's escrow does not meet the provider's terms.
+    /// The delivery is tried again at the next cycle, so a tenant may fund
+    /// after scheduling, up to the deployment timeout.
+    async fn check_payment(
+        &self,
+        lease_id: u64,
+        workload_id: Option<&str>,
+        asked: &agent_chain::payout::Limits,
+    ) -> Result<(), String> {
+        // A lease whose money ran out is not started again. What this Agent
+        // already measured counts. A chain that cannot be read refuses
+        // nothing here.
+        if let Some(account) = self.exhausted_for.as_ref() {
+            let measured = match workload_id {
+                Some(workload_id) => self
+                    .local_state
+                    .metering_totals(workload_id, &lease_id.to_string())
+                    .map_err(|error| format!("local state read failed: {error}"))?,
+                None => Default::default(),
+            };
+            let exhausted =
+                agent_chain::terms::exhausted(&*self.verifier, lease_id, account, &measured).await;
+            if matches!(exhausted, Ok(true)) {
+                return Err(format!(
+                    "lease {lease_id} is not started, its escrow can pay nothing more"
+                ));
+            }
+        }
+        let Some((settings, account)) = self.payment.as_ref() else {
+            return Ok(());
+        };
+        agent_chain::terms::check(&*self.verifier, settings, lease_id, account, asked)
+            .await
+            .map_err(|refusal| {
+                format!("lease {lease_id} is not started, its escrow is refused: {refusal}")
+            })
     }
 
     /// A verified function spec: validated, checked against the lease and its
@@ -211,6 +273,17 @@ impl SpecDeliveryHandler {
         }
         // Admission: the caps count what is stored now, excluding this lease, so the
         // share of a lease that ended is free again once its record is removed.
+        if !stored {
+            // A function's CPU and storage are the lease's on-chain resources,
+            // which the chain already makes the funded limits.
+            let asked = agent_chain::payout::Limits {
+                cpu_millicores: 0,
+                ram_mb: u64::from(block.memory_mb),
+                storage_gb: 0,
+                network_mb_per_second: 0,
+            };
+            self.check_payment(lease_id, None, &asked).await?;
+        }
         let _admission = self.function_gate.lock().await;
         // FC1: without both caps a delivered function is refused, whatever else the
         // config holds. A missing cap is no limit, so there is no admission without them.
@@ -278,6 +351,7 @@ impl SpecDeliveryHandler {
 #[async_trait]
 impl VerifiedSpecHandler for SpecDeliveryHandler {
     async fn on_verified_spec(&self, verified: VerifiedSpec) -> Result<(), String> {
+        let tenant = verified.tenant();
         let VerifiedSpec {
             lease_id,
             spec_bytes,
@@ -414,6 +488,20 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             verify_tenant_key(&request.tenant_public_key, &lease.consumer)?;
         }
 
+        // -- The provider's minimum terms, for a workload not yet started: a
+        // running one is never refused here.
+        if !records
+            .iter()
+            .any(|record| record.phase.consumes_capacity())
+        {
+            self.check_payment(
+                lease_id,
+                Some(&request.workload_id),
+                &crate::asked_limits(&request),
+            )
+            .await?;
+        }
+
         // -- Deploy through the SAME executor the push path uses (its own
         // validations -- limits required, lease_end required, capacity --
         // run unchanged), then queue the confirmation exactly as the push
@@ -422,7 +510,7 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         // durable mapping.
         let container_id = self
             .executor
-            .deploy(request.clone())
+            .deploy_for_tenant(request.clone(), tenant)
             .await
             .map_err(|error| format!("executor refused the deploy: {error}"))?;
         info!(
@@ -736,8 +824,8 @@ mod tests {
         (state, dir)
     }
 
-    fn handler(
-        executor: Arc<RecordingExecutor>,
+    fn handler<E: Executor + 'static>(
+        executor: Arc<E>,
         confirmation: u32,
     ) -> (SpecDeliveryHandler, tempfile::TempDir) {
         let (state, dir) = local_state();
@@ -750,6 +838,33 @@ mod tests {
             ),
             dir,
         )
+    }
+
+    /// With minimum terms set, a delivery whose escrow cannot be read starts
+    /// nothing; the watcher tries it again later.
+    #[tokio::test]
+    async fn a_delivery_is_not_started_when_the_escrow_is_refused() {
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let handler = handler.with_payment_terms(
+            agent_core::PaymentSettings {
+                min_price_cpu_core_second: 1,
+                min_price_ram_mb_second: 0,
+                min_price_storage_gb_second: 0,
+                min_price_network_mb: 0,
+                min_funded_secs: 3_600,
+                metering_schema_version: 1,
+            },
+            [0x11; 32],
+        );
+        let refusal = handler
+            .on_verified_spec(verified(spec_bytes("tenant-wl-1", 1.0, 256)))
+            .await
+            .expect_err("refused");
+        assert!(refusal.contains("its escrow is refused"), "{refusal}");
+        assert!(executor.deploys.lock().unwrap().is_empty());
     }
 
     /// A successful delivery queues exactly one deploy confirmation; a refused delivery
@@ -839,6 +954,54 @@ mod tests {
             refused_submitter.pending(),
             0,
             "a refused delivery queues no confirmation"
+        );
+    }
+
+    struct TenantRecorder(std::sync::Mutex<Vec<agent_core::TenantAccount>>);
+
+    #[async_trait]
+    impl Executor for TenantRecorder {
+        async fn deploy(&self, _req: DeployRequest) -> anyhow::Result<String> {
+            anyhow::bail!("a verified spec has a tenant")
+        }
+        async fn deploy_for_tenant(
+            &self,
+            _req: DeployRequest,
+            tenant: agent_core::TenantAccount,
+        ) -> anyhow::Result<String> {
+            self.0.lock().unwrap().push(tenant);
+            Ok("container-pull-1".to_string())
+        }
+        async fn stop(&self, _workload_id: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn get_status(&self, _workload_id: &str) -> anyhow::Result<crate::WorkloadStatus> {
+            anyhow::bail!("not needed by this hook")
+        }
+        async fn usage_summary(
+            &self,
+            _workload_id: &str,
+            _now: u64,
+            _max_period_seconds: u64,
+        ) -> anyhow::Result<crate::UsageSample> {
+            anyhow::bail!("not needed by this hook")
+        }
+    }
+
+    #[tokio::test]
+    async fn the_tenant_is_the_lease_consumer_whatever_the_spec_says() {
+        let executor = Arc::new(TenantRecorder(std::sync::Mutex::new(Vec::new())));
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let handler: &dyn VerifiedSpecHandler = &handler;
+
+        handler
+            .on_verified_spec(verified(spec_bytes("tenant-wl-1", 1.5, 256)))
+            .await
+            .expect("deploy must succeed");
+
+        assert_eq!(
+            *executor.0.lock().unwrap(),
+            vec![agent_core::TenantAccount::from_committed_lease([0x22; 32])]
         );
     }
 

@@ -39,6 +39,24 @@ refuses to deploy until the policy is loaded on the Docker host.
 The Agent probes with a small pinned busybox image (`executor.isolation_probe_image`), pulled on
 first use. A host without registry access needs it loaded beforehand.
 
+## Networks between one tenant's workloads
+
+Off by default. With `OPENINFRA_AGENT_TENANT_NETWORKS=true`, the workloads of one tenant reach each
+other on a network of their own, by address or as `openinfra-<workload_id>` (ADR-079 §6). Only
+specs delivered to the Agent have a tenant (chain mode `pull`): pushed deployments stay isolated.
+
+- A tenant is an account, not a person. List in
+  `OPENINFRA_AGENT_TENANT_NETWORK_DENIED_ACCOUNTS` (32-byte hex, comma-separated) every account that
+  submits workloads for several people, such as a Control Plane or a reseller that delivers specs
+  under its own account: their workloads then stay isolated from each other. With tenant networks
+  on, the Agent does not start until the list is set: put the Control Plane's account in it, or
+  `none` (`[]` in the configuration file) if no such account exists.
+- A host holds 16 such networks, one per tenant. Docker's default address pools hold about 31
+  networks in all, shared with anything else on the host; `default-address-pools` in `daemon.json`
+  raises that.
+- Reload the network policy with the current Agent first (`network-policy apply`): an older one does
+  not cover these networks, and the deploy is refused.
+
 ## Disk quota
 
 Every workload gets a size limit on its filesystem and on each of its volumes
@@ -118,6 +136,19 @@ The script (1) discovers the chain node's p2p identity from its logs, (2) export
 ### E2E coverage
 
 `tests/e2e/suites/60-agent-chain-verify.sh` carries the #228 E2E acceptance criteria: a push whose lease was never finalized on chain is refused `lease_absent` (which also carries the "push-without-lease" row and the "not yet finalized" reading — reads target the finalized head only); a real lease of *another* provider pushed to this Agent is refused `lease_provider_mismatch` (ADR-044's compromised-pusher threat row); the Agent is killed **literally** (SIGKILL) between local `RUNNING` and the on-chain confirmation, restarted, and its confirmation lands **exactly once** (ADR-044 required test 7's E2E half); and a disposable **pull-mode** Agent (Phase B) is the suite's only schedulable candidate for a submitted workload — the verified push deploys it while the Agent's finalized-chain watch loop discovers the same lease and converges on the local record, so push+pull deploy **exactly once** (asserted at the watcher's convergence log, the Control Plane's view, and the Docker container count). The rows are reported row by row per ADR-043 §2. `off`-mode equivalence is structural: the wiring is opt-in/default-off and no existing suite is modified; a full `tests/e2e/run.sh` matrix run proves it.
+
+### Eclipse rule for the light client (ADR-044 Amendment 5)
+
+The light client checks finality and state itself, so a boot peer cannot forge either. Keeping the Agent on a stale but valid view is the remaining risk, and the eclipse rule raises its cost. It needs two settings in the `chain:` section of `config.yaml`:
+
+- `chain_spec_sha256`: the sha256 (hex) of the chain spec file. The Agent refuses to start if the file does not match. Without it the Agent is *unpinned*, which counts as below the rule.
+- `min_boot_peers` (default 2): the number of distinct boot peers the spec must list. Peers are distinct when neither their peer id nor their address was already counted.
+
+`eclipse_enforcement` is `warn` by default in this release. Below the rule the Agent logs `ECLIPSE_RISK` and keeps taking new work. With `refuse` it refuses new deployments on both paths until the rule is met. Running workloads and signed stops are never affected.
+
+Two configured peers do not prove two honest ones. Finality proofs protect against forged state. The rule only makes keeping an Agent on stale state more expensive. The staleness bound (`max_finality_stale_secs`) refuses new work on its own in every mode.
+
+The staleness bound covers a finalized head that stops. It does not cover a head that is slowed down: a head that still moves, for example one block per limit, counts as healthy while each new block arrives inside the limit. A check on the finalized block's timestamp for that case is planned as a separate change.
 
 ### Phase B (pull) dispatch — `chain_mode: pull` (ADR-044 §4, issue #228)
 

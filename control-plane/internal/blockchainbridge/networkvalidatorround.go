@@ -45,6 +45,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 )
 
 // metadataMagic is the 4-byte prefix of every Substrate runtime metadata
@@ -57,8 +58,11 @@ var metadataMagic = [4]byte{0x6d, 0x65, 0x74, 0x61}
 // networkValidatorStorageKey relies on for storage reads.
 const networkValidatorPalletName = "NetworkValidator"
 
-// roundLengthConstantName is the pallet constant this reader extracts.
-const roundLengthConstantName = "RoundLength"
+// The pallet constants this reader is asked for.
+const (
+	roundLengthConstantName = "RoundLength"
+	minQuorumConstantName   = "MinQuorum"
+)
 
 // supportedMetadataVersions, highest first: the metadata versions this
 // reader can walk. v14, v15 and v16 differ in the fields they carry
@@ -104,6 +108,35 @@ var metadataPrimitiveWidths = map[byte]int{
 // documented fallback -- see internal/networkvalidator.ResolveRoundLength;
 // nothing here should silently substitute a value.
 func (c *RPCClient) NetworkValidatorRoundLength(ctx context.Context) (uint64, error) {
+	length, err := c.networkValidatorConstant(ctx, roundLengthConstantName)
+	if err != nil {
+		return 0, err
+	}
+	if length == 0 {
+		return 0, errors.New("runtime's RoundLength constant is zero -- the pallet rejects every round-bound extrinsic with it, so a daemon must not adopt this value")
+	}
+	return length, nil
+}
+
+// NetworkValidatorQuorum reads pallet-network-validator's MinQuorum runtime
+// constant: how many submissions close_round needs. The daemon uses it to
+// decide whether a close is worth calling at all, so it follows the chain
+// rather than a copy. It fails like NetworkValidatorRoundLength, and also on
+// a zero or oversized value.
+func (c *RPCClient) NetworkValidatorQuorum(ctx context.Context) (uint32, error) {
+	quorum, err := c.networkValidatorConstant(ctx, minQuorumConstantName)
+	if err != nil {
+		return 0, err
+	}
+	if quorum == 0 || quorum > math.MaxUint32 {
+		return 0, fmt.Errorf("runtime's MinQuorum constant is %d, not a usable quorum", quorum)
+	}
+	return uint32(quorum), nil
+}
+
+// networkValidatorConstant reads one integer constant of the NetworkValidator
+// pallet from the chain's metadata.
+func (c *RPCClient) networkValidatorConstant(ctx context.Context, name string) (uint64, error) {
 	versions, err := c.metadataVersions(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("read runtime metadata versions: %w", err)
@@ -116,14 +149,11 @@ func (c *RPCClient) NetworkValidatorRoundLength(ctx context.Context) (uint64, er
 	if err != nil {
 		return 0, fmt.Errorf("read runtime metadata v%d: %w", version, err)
 	}
-	length, err := roundLengthFromMetadata(blob, version)
+	value, err := constantFromMetadata(blob, version, name)
 	if err != nil {
-		return 0, fmt.Errorf("extract %s.%s from metadata v%d: %w", networkValidatorPalletName, roundLengthConstantName, version, err)
+		return 0, fmt.Errorf("extract %s.%s from metadata v%d: %w", networkValidatorPalletName, name, version, err)
 	}
-	if length == 0 {
-		return 0, errors.New("runtime's RoundLength constant is zero -- the pallet rejects every round-bound extrinsic with it, so a daemon must not adopt this value")
-	}
-	return length, nil
+	return value, nil
 }
 
 // metadataVersions asks the runtime which metadata versions it supports
@@ -225,10 +255,16 @@ func (c *RPCClient) stateCall(ctx context.Context, method string, input []byte) 
 	return decodeHex(result)
 }
 
-// roundLengthFromMetadata walks a metadata payload (the bytes after the
-// magic/version prefix) of the given metadata version and returns the
-// NetworkValidator pallet's RoundLength constant value.
+// roundLengthFromMetadata returns the NetworkValidator pallet's RoundLength
+// constant from a metadata payload.
 func roundLengthFromMetadata(payload []byte, version uint32) (uint64, error) {
+	return constantFromMetadata(payload, version, roundLengthConstantName)
+}
+
+// constantFromMetadata walks a metadata payload (the bytes after the
+// magic/version prefix) of the given metadata version and returns the
+// NetworkValidator pallet's integer constant named constantName.
+func constantFromMetadata(payload []byte, version uint32, constantName string) (uint64, error) {
 	r := &metadataReader{data: payload}
 	// Types registered while skipping the registry: type id -> SCALE
 	// width in bytes, for integer primitives only (0 = non-integer).
@@ -253,15 +289,15 @@ func roundLengthFromMetadata(payload []byte, version uint32) (uint64, error) {
 			}
 			continue
 		}
-		return roundLengthConstant(r, primitiveWidths, version)
+		return palletConstant(r, primitiveWidths, version, constantName)
 	}
 	return 0, fmt.Errorf("no pallet named %q in metadata -- the chain predates pallet-network-validator's round binding (ADR-047 §1)", networkValidatorPalletName)
 }
 
-// roundLengthConstant reads the NetworkValidator pallet's remaining
-// metadata (storage, calls, event -- all skipped) and extracts the
-// RoundLength constant from its constants list.
-func roundLengthConstant(r *metadataReader, primitiveWidths map[uint32]int, version uint32) (uint64, error) {
+// palletConstant reads the NetworkValidator pallet's remaining metadata
+// (storage, calls, event -- all skipped) and extracts one constant from its
+// constants list.
+func palletConstant(r *metadataReader, primitiveWidths map[uint32]int, version uint32, constantName string) (uint64, error) {
 	if err := skipPalletStorageOption(r, version); err != nil {
 		return 0, fmt.Errorf("skip NetworkValidator storage metadata: %w", err)
 	}
@@ -290,7 +326,7 @@ func roundLengthConstant(r *metadataReader, primitiveWidths map[uint32]int, vers
 		if err != nil {
 			return 0, fmt.Errorf("decode constant %q value: %w", name, err)
 		}
-		if name != roundLengthConstantName {
+		if name != constantName {
 			// Not the target: skip its docs (and v16's deprecation info)
 			// and keep looking.
 			if err := skipConstantTail(r, version); err != nil {
@@ -300,10 +336,10 @@ func roundLengthConstant(r *metadataReader, primitiveWidths map[uint32]int, vers
 		}
 		width, ok := primitiveWidths[typeID]
 		if !ok || width == 0 {
-			return 0, fmt.Errorf("constant %q has type id %d, which is not an integer primitive in the type registry", roundLengthConstantName, typeID)
+			return 0, fmt.Errorf("constant %q has type id %d, which is not an integer primitive in the type registry", constantName, typeID)
 		}
 		if len(value) != width {
-			return 0, fmt.Errorf("constant %q value is %d bytes, want %d for its integer type", roundLengthConstantName, len(value), width)
+			return 0, fmt.Errorf("constant %q value is %d bytes, want %d for its integer type", constantName, len(value), width)
 		}
 		var length uint64
 		for i := len(value) - 1; i >= 0; i-- {
@@ -311,7 +347,7 @@ func roundLengthConstant(r *metadataReader, primitiveWidths map[uint32]int, vers
 		}
 		return length, nil
 	}
-	return 0, fmt.Errorf("pallet %q exposes no %s constant -- the chain predates ADR-047 §1's round binding", networkValidatorPalletName, roundLengthConstantName)
+	return 0, fmt.Errorf("pallet %q exposes no %s constant -- the chain predates it", networkValidatorPalletName, constantName)
 }
 
 // metadataReader is a cursor over a SCALE-encoded byte slice. Every read

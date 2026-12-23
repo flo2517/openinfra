@@ -12,7 +12,7 @@ The runtime is composed of 6 independent pallets. Communication is handled via:
 | `provider-registry` | `register_provider` | `Providers` | `ProviderRegistered` |
 | `resource-market` | `announce_offer` | `Offers` | `ResourceAnnounced` |
 | `lease` | `create_lease` | `Leases` | `LeaseCreated` |
-| `reputation` | `submit_score` | `ReputationScores` | `ReputationUpdated` |
+| `reputation` | none (written by `network-validator` round aggregation) | `ReputationScores`, `ReputationVectors` | `VectorUpdated` |
 | `rewards` | `settle_provider_reward` | `RewardBalances` | `RewardSettled` |
 | `availability` | `submit_heartbeat` | `LastHeartbeat` | `HeartbeatReceived` |
 

@@ -31,8 +31,10 @@ pub mod openinfra {
     }
 }
 
+pub mod escrowwatch;
 pub mod functions;
 pub mod functionsweep;
+pub mod providerevents;
 pub mod secrets;
 pub mod specdelivery;
 
@@ -40,8 +42,11 @@ pub use openinfra::agent::v1 as proto;
 
 use crate::openinfra::shared::v1::MeteringSummary;
 use crate::proto::*;
+use agent_chain::metering::{Statement, MAX_METERING_PERIOD_SECONDS, METERING_SCHEMA_VERSION};
+use agent_chain::payout::read_metering_floor;
 use agent_chain::submit::ConfirmationSubmitter;
 use agent_chain::verifier::ChainVerifier;
+use agent_core::local_state::UsageTotals;
 use agent_core::{
     disconnect::DisconnectState,
     identity::IdentityManager,
@@ -112,28 +117,9 @@ pub const MAX_BANDWIDTH_PROBE_BYTES: usize = 8 * 1024 * 1024;
 const BANDWIDTH_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const BANDWIDTH_RATE_LIMIT_MAX_CALLS: u32 = 10;
 
-// ADR-029 §6 / issue #20: GetUsageSummary's signing domain, and the
-// explicit metering-evidence schema version this Agent build produces
-// (ADR-029 §1/§7 -- a future dimension/unit change bumps this rather
-// than silently reinterpreting old evidence). Mirrored verbatim on the
-// Control Plane side (control-plane/internal/metering) for both the
-// domain string and the canonical byte layout below -- deliberately a
-// hand-rolled encoding, not a proto marshal, for the same reason
-// SolveChallenge/MeasureBandwidth already use one (agreement no longer
-// depends on prost and protobuf-go producing byte-identical output).
-const METERING_DOMAIN: &[u8] = b"openinfra-metering-v1\0";
 /// ADR-050 stage 1: composite signature context of metering evidence; must
 /// equal the Control Plane's metering.CompositeContext.
 const METERING_COMPOSITE_CONTEXT: &str = "openinfra/metering/v1";
-const METERING_SCHEMA_VERSION: u32 = 1;
-// Bounds one GetUsageSummary call's claimed period_end - period_start
-// (ADR-029 §6/§7's MaxMeteringPeriodSeconds, mirrored here on the
-// producing side; the Control Plane enforces its own bound
-// independently and is the authoritative check). One hour: short enough
-// that a lost/delayed relay does not accumulate an unbounded backlog of
-// unbilled usage in a single summary, long enough not to require a
-// GetUsageSummary call more than once an hour under normal operation.
-const MAX_METERING_PERIOD_SECONDS: u64 = 3600;
 
 // ADR-044 §3 / issue #228: the two additive `bytes` fields on the
 // proto-generated DeployRequest (+48 bytes) push CmdDeploy's size
@@ -175,18 +161,12 @@ pub struct WorkloadStatus {
 /// `lease_id`/`sequence`/`period_start`/`period_end` are real, sourced
 /// from the Agent's own durable local state
 /// (`agent_core::local_state::LocalState::next_metering_period`) -- not
-/// stubs. **The five usage counters are honest zero stubs in this PR**:
-/// no per-container CPU/RAM/storage/network metric collection exists
-/// yet anywhere in this codebase (bollard's container stats API is
-/// unused; `agent-inventory` only reads host-level, not per-container,
-/// resources). Wiring real collection is explicitly out of scope here
-/// and tracked as its own follow-up issue (see the implementing PR's
-/// description) -- returning fabricated non-zero numbers instead would
-/// violate this repository's "never fake numbers as real" instruction
-/// far more than an honest, documented zero does. Every value here still
-/// flows through the same signed, bounded, replay-resistant evidence
-/// pipeline a later PR's real collector will populate without any wire
-/// or schema change.
+/// stubs.
+///
+/// The six counters are totals since the lease began (ADR-029 Amendment 1),
+/// kept beside the cursor. CPU and RAM of containers grow with the metered
+/// usage (ADR-078); nothing adds to the others yet, so they stay at zero
+/// unless recovered from the chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageSample {
     pub lease_id: String,
@@ -199,11 +179,24 @@ pub struct UsageSample {
     pub network_egress_mb: u64,
     pub network_ingress_mb: u64,
     pub gpu_seconds: u64,
+    /// True on the last statement of a stopped workload (ADR-029 Amendment
+    /// 1): the chain accepts it only on the closing settlement call.
+    pub final_statement: bool,
 }
 
 #[async_trait]
 pub trait Executor: Send + Sync {
     async fn deploy(&self, req: DeployRequest) -> anyhow::Result<String>;
+    /// `deploy` for a request whose tenant the Agent verified itself
+    /// (`VerifiedSpec::tenant`). The default ignores the tenant, so the
+    /// workload is treated like any other.
+    async fn deploy_for_tenant(
+        &self,
+        req: DeployRequest,
+        _tenant: agent_core::TenantAccount,
+    ) -> anyhow::Result<String> {
+        self.deploy(req).await
+    }
     async fn stop(&self, workload_id: &str) -> anyhow::Result<()>;
     async fn get_status(&self, workload_id: &str) -> anyhow::Result<WorkloadStatus>;
     /// `now`/`max_period_seconds` are passed down rather than read
@@ -230,6 +223,12 @@ pub trait Executor: Send + Sync {
     /// overrides this for real.
     async fn delete_volume(&self, _volume_id: &str) -> anyhow::Result<()> {
         anyhow::bail!("this executor does not support Cinder volumes")
+    }
+    /// Makes a stopped, failed or lost workload final, before its lease is
+    /// closed (ADR-029 Amendment 1): nothing may run it again. `true` once it
+    /// is final, `false` when it still runs.
+    async fn retire(&self, _workload_id: &str) -> anyhow::Result<bool> {
+        Ok(false)
     }
 }
 
@@ -261,6 +260,10 @@ pub struct AgentGrpcServer {
     /// to tell this Agent's own deployments from foreign ones. The executor
     /// writes it (before `deploy` returns); the server only reads.
     pub local_state: Arc<LocalState>,
+    /// ADR-039 Amendment 1 (issue #339): signs and submits this Agent's deploy and stop
+    /// attestations. `None` when the Agent has not joined (no provider id), so
+    /// nothing is attested.
+    pub provider_events: Option<Arc<providerevents::ProviderEventEmitter>>,
 }
 
 /// Sentinel key for a MeasureBandwidth caller this handler could not
@@ -390,66 +393,200 @@ fn bandwidth_signed_bytes(
     signed
 }
 
-/// Builds the exact byte sequence signed (and, hashed, correlated as
-/// `evidence_hash`) for a `GetUsageSummary` response (ADR-029 §6, issue
-/// #20). Mirrored byte-for-byte in Go by
-/// `control-plane/internal/metering`'s verification code -- a mismatch
-/// there means every metering signature fails verification.
-///
-/// ```text
-/// METERING_DOMAIN
-///   ++ be_u32(len(workload_id)) ++ workload_id
-///   ++ be_u32(len(lease_id)) ++ lease_id
-///   ++ be_u64(sequence)
-///   ++ be_u64(period_start)
-///   ++ be_u64(period_end)
-///   ++ be_u32(metering_schema_version)
-///   ++ be_u64(cpu_core_seconds)
-///   ++ be_u64(ram_mb_seconds)
-///   ++ be_u64(storage_gb_seconds)
-///   ++ be_u64(network_egress_mb)
-///   ++ be_u64(network_ingress_mb)
-///   ++ be_u64(gpu_seconds)
-/// ```
-///
-/// `workload_id`/`lease_id` are variable-length and get an explicit
-/// big-endian u32 length prefix (matching `solve_challenge`'s and
-/// `bandwidth_signed_bytes`'s existing framing convention for
-/// variable-length fields); every counter is already fixed-width.
+/// The bytes signed (and hashed into `evidence_hash`) for a
+/// `GetUsageSummary` response (ADR-029 §6, issue #20). The layout is
+/// [`agent_chain::metering`]'s, shared with the Agent's own closing call.
 fn metering_signed_bytes(summary: &MeteringSummary) -> Vec<u8> {
-    let mut signed = Vec::with_capacity(
-        METERING_DOMAIN.len()
-            + 4
-            + summary.workload_id.len()
-            + 4
-            + summary.lease_id.len()
-            + 8 * 8
-            + 4,
-    );
-    signed.extend_from_slice(METERING_DOMAIN);
-    signed.extend_from_slice(&(summary.workload_id.len() as u32).to_be_bytes());
-    signed.extend_from_slice(summary.workload_id.as_bytes());
-    signed.extend_from_slice(&(summary.lease_id.len() as u32).to_be_bytes());
-    signed.extend_from_slice(summary.lease_id.as_bytes());
-    signed.extend_from_slice(&summary.sequence.to_be_bytes());
-    signed.extend_from_slice(&summary.period_start.to_be_bytes());
-    signed.extend_from_slice(&summary.period_end.to_be_bytes());
-    signed.extend_from_slice(&summary.metering_schema_version.to_be_bytes());
-    signed.extend_from_slice(&summary.cpu_core_seconds.to_be_bytes());
-    signed.extend_from_slice(&summary.ram_mb_seconds.to_be_bytes());
-    signed.extend_from_slice(&summary.storage_gb_seconds.to_be_bytes());
-    signed.extend_from_slice(&summary.network_egress_mb.to_be_bytes());
-    signed.extend_from_slice(&summary.network_ingress_mb.to_be_bytes());
-    signed.extend_from_slice(&summary.gpu_seconds.to_be_bytes());
-    signed
+    Statement {
+        workload_id: &summary.workload_id,
+        lease_id: &summary.lease_id,
+        sequence: summary.sequence,
+        period_start: summary.period_start,
+        period_end: summary.period_end,
+        schema_version: summary.metering_schema_version,
+        totals: UsageTotals {
+            cpu_core_seconds: summary.cpu_core_seconds,
+            ram_mb_seconds: summary.ram_mb_seconds,
+            storage_gb_seconds: summary.storage_gb_seconds,
+            network_egress_mb: summary.network_egress_mb,
+            network_ingress_mb: summary.network_ingress_mb,
+            gpu_seconds: summary.gpu_seconds,
+        },
+        final_statement: summary.final_statement,
+    }
+    .signed_bytes()
 }
+
+/// Bound on the chain read of one usage summary; the Control Plane gives the
+/// whole call 10 s.
+const METERING_FLOOR_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// This Agent's gRPC service implementation.
 impl AgentGrpcServer {
+    /// ADR-029 Amendment 1: an Agent that lost its state starts the lease's
+    /// totals from what the chain has settled. Without the read the statement
+    /// goes out as it is: the chain refuses a lower total, and the next call
+    /// reads again.
+    async fn recover_metering_floor(&self, workload_id: &str) {
+        let Some(chain) = self.chain.as_ref() else {
+            return;
+        };
+        let Ok(record) = self.local_state.workload(workload_id) else {
+            return;
+        };
+        let Ok(lease_id) = record.lease_id.parse::<u64>() else {
+            return;
+        };
+        let read = async {
+            let account = self
+                .chain_account()
+                .await
+                .map_err(|status| status.message().to_string())?;
+            read_metering_floor(&**chain, &account, lease_id)
+                .await
+                .map_err(|error| error.to_string())
+        };
+        let floor = match tokio::time::timeout(METERING_FLOOR_TIMEOUT, read).await {
+            Ok(Ok(Some(floor))) => floor,
+            Ok(Ok(None)) => return,
+            Ok(Err(error)) => {
+                warn!(workload_id, %error, "could not read the settled usage totals");
+                return;
+            }
+            Err(_) => {
+                warn!(workload_id, "reading the settled usage totals timed out");
+                return;
+            }
+        };
+        if let Err(error) =
+            self.local_state
+                .raise_metering_floor(workload_id, &record.lease_id, floor)
+        {
+            warn!(workload_id, %error, "could not store the settled usage totals");
+        }
+    }
+
+    /// The provider's minimum terms (`[chain.payment]`), for a workload not
+    /// yet started. Unset lets every verified deploy through.
+    async fn check_payment(&self, req: &DeployRequest) -> Result<(), Status> {
+        let payment = self.config.chain.payment.as_ref();
+        if payment.is_none() && self.config.chain.exhausted_stop_secs == 0 {
+            return Ok(());
+        }
+        let refused = |reason: String| {
+            warn!(
+                lease_id = %req.lease_id,
+                workload_id = %req.workload_id,
+                %reason,
+                "deploy refused: escrow terms"
+            );
+            Status::failed_precondition(format!(
+                "escrow_terms (lease_id={}, workload_id={}): {reason}",
+                req.lease_id, req.workload_id
+            ))
+        };
+        let Some(chain) = self.chain.as_ref() else {
+            return match payment {
+                Some(_) => Err(refused("no chain to read the escrow from".into())),
+                None => Ok(()),
+            };
+        };
+        let records = self
+            .local_state
+            .workloads_for_lease(&req.lease_id)
+            .map_err(|error| Status::internal(format!("local state read failed: {error}")))?;
+        if records
+            .iter()
+            .any(|record| record.workload_id == req.workload_id && record.phase.consumes_capacity())
+        {
+            return Ok(());
+        }
+        let lease_id: u64 = match req.lease_id.parse() {
+            Ok(lease_id) => lease_id,
+            Err(_) if payment.is_none() => return Ok(()),
+            Err(_) => return Err(refused("the lease id is not a chain lease id".into())),
+        };
+        let account = self.chain_account().await?;
+        let budget = Duration::from_secs(self.config.chain.verification_timeout_secs);
+        // A lease whose money ran out is not started again, also without terms.
+        // What this Agent already measured counts. A chain that cannot be read
+        // refuses nothing here.
+        if self.config.chain.exhausted_stop_secs > 0 {
+            let measured = self
+                .local_state
+                .metering_totals(&req.workload_id, &req.lease_id)
+                .map_err(|error| Status::internal(format!("local state read failed: {error}")))?;
+            let exhausted = agent_chain::terms::exhausted(&**chain, lease_id, &account, &measured);
+            if matches!(tokio::time::timeout(budget, exhausted).await, Ok(Ok(true))) {
+                return Err(refused("its escrow can pay nothing more".into()));
+            }
+        }
+        let Some(settings) = payment else {
+            return Ok(());
+        };
+        match tokio::time::timeout(
+            budget,
+            agent_chain::terms::check(&**chain, settings, lease_id, &account, &asked_limits(req)),
+        )
+        .await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(refusal)) => Err(refused(refusal.to_string())),
+            Err(_elapsed) => Err(refused("the chain did not answer in time".into())),
+        }
+    }
+
     /// This Agent's on-chain account: its Ed25519 identity public key
     /// (ADR-044 §1.2 -- the same 32-byte key the Control Plane bridge
     /// registered the provider under, so check 1 compares the lease's
     /// `provider` against the Agent's own identity).
+    /// Whether nothing can run on this lease again: the workload is closed for
+    /// good here, or the lease's term is over in finalized state. A chain that
+    /// cannot be read says no. With `chain_mode = off` there is no chain to
+    /// ask: only another running workload of the lease says no.
+    async fn may_sign_final(&self, workload_id: &str, lease_id: &str) -> bool {
+        // A final statement ends the lease under anything else running on it.
+        let others_run = self
+            .local_state
+            .workloads_for_lease(lease_id)
+            .map_or(true, |records| {
+                records.iter().any(|record| {
+                    record.workload_id != workload_id && record.phase.consumes_capacity()
+                })
+            });
+        if others_run {
+            return false;
+        }
+        let Some(chain) = self.chain.as_ref() else {
+            return true;
+        };
+        if matches!(self.local_state.is_retired(workload_id), Ok(true)) {
+            return true;
+        }
+        let Ok(lease_id) = lease_id.parse::<u64>() else {
+            return false;
+        };
+        let read = async {
+            let head = chain.finalized_head().await?;
+            let lease = chain.read_lease(lease_id).await?;
+            Ok::<_, agent_chain::verifier::ChainError>(lease.is_some_and(|lease| {
+                use agent_chain::codec::LeaseState;
+                matches!(lease.state, LeaseState::Completed | LeaseState::Expired)
+                    || head.number >= u64::from(lease.end)
+            }))
+        };
+        match tokio::time::timeout(METERING_FLOOR_TIMEOUT, read).await {
+            Ok(Ok(over)) => over,
+            _ => {
+                warn!(
+                    workload_id,
+                    "could not read the lease; signing a partial statement"
+                );
+                false
+            }
+        }
+    }
+
     async fn chain_account(&self) -> Result<[u8; 32], Status> {
         let public_key = self
             .identity_manager
@@ -646,6 +783,7 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                 }
             }
         }
+        self.check_payment(&req).await?;
 
         let (tx, rx) = oneshot::channel();
 
@@ -687,6 +825,29 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                                  the confirmation cannot be queued"
                             );
                         }
+                    }
+                }
+                // ADR-039 Amendment 1 (issue #339): attest the running state on the Agent's own
+                // chain. Awaited inline so attestations for one workload keep the
+                // order they were produced in. A failed submission is logged and
+                // does not fail the deploy, which has already happened.
+                if let Some(emitter) = self.provider_events.as_ref() {
+                    let payload = serde_json::json!({
+                        "state": "RUNNING",
+                        "container_id": container_id,
+                    })
+                    .to_string();
+                    match req.lease_id.parse::<u64>() {
+                        Ok(lease_id) => emitter.record(
+                            &req.workload_id,
+                            lease_id,
+                            "RUNNING",
+                            payload.into_bytes(),
+                        ),
+                        Err(_) => error!(
+                            workload_id = %req.workload_id,
+                            "deploy succeeded but lease_id is not a u64: not attested"
+                        ),
                     }
                 }
                 Ok(Response::new(DeployResponse {
@@ -863,12 +1024,19 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_secs())
             .unwrap_or(0);
+        self.recover_metering_floor(&req.workload_id).await;
         let sample = self
             .executor
             .usage_summary(&req.workload_id, now, MAX_METERING_PERIOD_SECONDS)
             .await
             .map_err(executor_status_error)?;
 
+        // A final statement ends the lease on chain (ADR-029 Amendment 2): a
+        // stopped workload that may still be started again gets a partial one.
+        let final_statement = sample.final_statement
+            && self
+                .may_sign_final(&req.workload_id, &sample.lease_id)
+                .await;
         let summary = MeteringSummary {
             workload_id: req.workload_id,
             lease_id: sample.lease_id,
@@ -882,6 +1050,7 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
             network_egress_mb: sample.network_egress_mb,
             network_ingress_mb: sample.network_ingress_mb,
             gpu_seconds: sample.gpu_seconds,
+            final_statement,
         };
         let signed = metering_signed_bytes(&summary);
         let signature = self
@@ -962,6 +1131,14 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
 
         let (tx, rx) = oneshot::channel();
 
+        let attested_workload_id = req.workload_id.clone();
+        // Read before the stop runs: the attestation needs the lease the
+        // workload was deployed under.
+        let attested_lease: Option<u64> = self
+            .local_state
+            .workload(&attested_workload_id)
+            .ok()
+            .and_then(|record| record.lease_id.parse::<u64>().ok());
         let event = AgentEvent::CmdStop {
             workload_id: req.workload_id,
             responder: tx,
@@ -973,10 +1150,25 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
         }
 
         match tokio::time::timeout(Duration::from_secs(30), rx).await {
-            Ok(Ok(Ok(_))) => Ok(Response::new(StopResponse {
-                success: true,
-                error: "".to_string(),
-            })),
+            Ok(Ok(Ok(_))) => {
+                // ADR-039 Amendment 1 (issue #339): attest the stop on the Agent's own chain.
+                // See the deploy hook for why this is awaited and non-fatal.
+                if let (Some(emitter), Some(lease_id)) =
+                    (self.provider_events.as_ref(), attested_lease)
+                {
+                    let payload = serde_json::json!({ "state": "STOPPED" }).to_string();
+                    emitter.record(
+                        &attested_workload_id,
+                        lease_id,
+                        "STOPPED",
+                        payload.into_bytes(),
+                    );
+                }
+                Ok(Response::new(StopResponse {
+                    success: true,
+                    error: "".to_string(),
+                }))
+            }
             Ok(Ok(Err(e))) => Ok(Response::new(StopResponse {
                 success: false,
                 error: e,
@@ -1037,6 +1229,30 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
 //     (verification_timeout_secs, default 10 s); expiry = refusal, never a
 //     hang and never a pass.
 // ---------------------------------------------------------------------------
+
+/// What a deploy asks for, in the units of the escrow's usage limits: the
+/// committed definition's requirements, or the pushed limits where higher.
+/// Egress is in megabits there and bills as megabytes, rounded up.
+pub(crate) fn asked_limits(req: &DeployRequest) -> agent_chain::payout::Limits {
+    let requirements = crate::openinfra::shared::v1::WorkloadDefinition::decode(
+        req.workload_definition.as_slice(),
+    )
+    .ok()
+    .and_then(|definition| definition.requirements)
+    .unwrap_or_default();
+    let limits = req.limits.unwrap_or_default();
+    let cpu = f64::from(requirements.cpu.max(limits.cpu_cores));
+    let egress_mbps = requirements
+        .bandwidth
+        .map_or(0, |bandwidth| bandwidth.egress_mbps)
+        .max(limits.egress_mbps);
+    agent_chain::payout::Limits {
+        cpu_millicores: (cpu * 1000.0).round() as u32,
+        ram_mb: requirements.ram_mb.max(limits.memory_mb).max(0) as u64,
+        storage_gb: requirements.storage_gb.max(0) as u64,
+        network_mb_per_second: (egress_mbps.max(0) as u64).div_ceil(8),
+    }
+}
 
 /// The canonical commitment formula, byte-identical to the Control Plane's
 /// `canonicalResourceHash` (control-plane/internal/orchestrator/worker.go:
@@ -1259,6 +1475,21 @@ async fn run_predeploy_verification(
             "lease state is {:?}: only a Created or Active lease authorizes deployment",
             lease.state
         )));
+    }
+    // The closing statement of this lease is signed: nothing runs on it again,
+    // also before the chain has taken the statement.
+    let genesis = chain
+        .signing_genesis_hash()
+        .await
+        .map_err(verification_error)?;
+    if local_state
+        .closing_attempt(&genesis, lease_id)
+        .map_err(verification_error)?
+        .is_some_and(|attempt| attempt.attempts > 0)
+    {
+        return Err(PreDeployRefusal::LeaseNotLive(
+            "this Agent has signed the closing statement of this lease".to_string(),
+        ));
     }
     if head.number >= u64::from(lease.end) {
         return Err(PreDeployRefusal::LeaseExpired {
@@ -1602,6 +1833,7 @@ mod tests {
             chain: None,
             confirmations: None,
             local_state,
+            provider_events: None,
         };
         (server, dir)
     }
@@ -1614,6 +1846,294 @@ mod tests {
     /// by observing the request actually reach the event bus (not
     /// short-circuited by the disconnected-mode check), not merely by
     /// inspecting DisconnectState directly.
+    /// Records every envelope the Agent submits, as the Control Plane would see it.
+    #[derive(Default)]
+    struct RecordingEvents(std::sync::Mutex<Vec<crate::openinfra::shared::v1::EventEnvelope>>);
+
+    #[async_trait::async_trait]
+    impl crate::providerevents::EventSubmitter for RecordingEvents {
+        async fn submit(
+            &self,
+            envelope: crate::openinfra::shared::v1::EventEnvelope,
+        ) -> anyhow::Result<()> {
+            self.0.lock().unwrap().push(envelope);
+            Ok(())
+        }
+    }
+
+    /// Anchors every lease at one fixed block; the chain is not under test here.
+    struct FixedLeaseAnchors;
+
+    #[async_trait::async_trait]
+    impl crate::providerevents::LeaseAnchorSource for FixedLeaseAnchors {
+        async fn anchor_for_lease(
+            &self,
+            lease_id: u64,
+        ) -> anyhow::Result<agent_core::eventlog::ChainAnchor> {
+            Ok(agent_core::eventlog::ChainAnchor {
+                lease_id,
+                block_hash: [1u8; 32],
+            })
+        }
+    }
+
+    /// Waits until `expected` envelopes have arrived, or a short deadline passes.
+    /// Attestations are queued, so the RPC can return before they are sent.
+    async fn settle(events: &RecordingEvents, expected: usize) {
+        for _ in 0..200 {
+            if events.0.lock().unwrap().len() >= expected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // A short extra pause so an unexpected extra envelope would show up.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    fn attesting_server(
+        executor: Arc<dyn Executor>,
+        event_bus: mpsc::Sender<AgentEvent>,
+        events: Arc<RecordingEvents>,
+    ) -> (AgentGrpcServer, tempfile::TempDir) {
+        attesting_server_with(executor, event_bus, events, Arc::new(FixedLeaseAnchors))
+    }
+
+    fn attesting_server_with(
+        executor: Arc<dyn Executor>,
+        event_bus: mpsc::Sender<AgentEvent>,
+        events: Arc<RecordingEvents>,
+        anchors: Arc<dyn crate::providerevents::LeaseAnchorSource>,
+    ) -> (AgentGrpcServer, tempfile::TempDir) {
+        let (identity, identity_dir) = test_identity();
+        let state_dir = tempfile::tempdir().expect("tempdir");
+        let local_state = Arc::new(
+            agent_core::local_state::LocalState::open(state_dir.path()).expect("open state"),
+        );
+        struct NoStoredHead;
+        #[async_trait::async_trait]
+        impl crate::providerevents::ProviderHeadSource for NoStoredHead {
+            async fn stored_head(
+                &self,
+                _subject_id: &[u8],
+            ) -> anyhow::Result<Option<crate::openinfra::shared::v1::EventEnvelope>> {
+                Ok(None)
+            }
+        }
+        let emitter = Arc::new(crate::providerevents::ProviderEventEmitter::new(
+            identity.clone(),
+            "provider-a".to_string(),
+            events,
+            local_state.clone(),
+            anchors,
+            Arc::new(NoStoredHead),
+        ));
+        let server = AgentGrpcServer {
+            config: AgentConfig::default(),
+            event_bus,
+            identity_manager: identity,
+            inventory_manager: Arc::new(InventoryManager::new()),
+            executor,
+            bandwidth_rate_limiter: BandwidthRateLimiter::new(),
+            disconnect_state: DisconnectState::new(),
+            chain: None,
+            confirmations: None,
+            local_state,
+            provider_events: Some(emitter),
+        };
+        (server, identity_dir)
+    }
+
+    #[tokio::test]
+    async fn a_successful_deploy_is_attested_as_running() {
+        let events = Arc::new(RecordingEvents::default());
+        let (event_bus, mut receiver) = mpsc::channel(4);
+        let (server, _dir) = attesting_server(Arc::new(NoopExecutor), event_bus, events.clone());
+        tokio::spawn(async move {
+            if let Some(AgentEvent::CmdDeploy { responder, .. }) = receiver.recv().await {
+                let _ = responder.send(Ok("container-1".to_string()));
+            }
+        });
+        let response = provider_agent_service_server::ProviderAgentService::deploy(
+            &server,
+            Request::new(deploy_request(
+                "workload-9",
+                "9",
+                "busybox:1.36",
+                Vec::new(),
+                None,
+            )),
+        )
+        .await
+        .expect("deploy")
+        .into_inner();
+        assert!(response.success);
+        assert_eq!(response.container_id, "container-1");
+
+        settle(&events, 1).await;
+        let sent = events.0.lock().unwrap();
+        assert_eq!(sent.len(), 1, "one attestation for one successful deploy");
+        assert_eq!(sent[0].event_type, "RUNNING");
+        assert_eq!(sent[0].subject_id, b"provider-a:workload-9".to_vec());
+        assert_eq!(sent[0].sequence, 1);
+        let payload: serde_json::Value =
+            serde_json::from_slice(&sent[0].payload).expect("payload is JSON");
+        assert_eq!(payload["state"], "RUNNING");
+        assert_eq!(payload["container_id"], "container-1");
+    }
+
+    /// Refuses every anchor, as a lease that is not finalized yet would be.
+    struct RefusingAnchors;
+
+    #[async_trait::async_trait]
+    impl crate::providerevents::LeaseAnchorSource for RefusingAnchors {
+        async fn anchor_for_lease(
+            &self,
+            _lease_id: u64,
+        ) -> anyhow::Result<agent_core::eventlog::ChainAnchor> {
+            anyhow::bail!("lease is not finalized on chain")
+        }
+    }
+
+    /// Never answers, as a stalled RPC would not.
+    struct StalledAnchors;
+
+    #[async_trait::async_trait]
+    impl crate::providerevents::LeaseAnchorSource for StalledAnchors {
+        async fn anchor_for_lease(
+            &self,
+            _lease_id: u64,
+        ) -> anyhow::Result<agent_core::eventlog::ChainAnchor> {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            anyhow::bail!("unreachable in the test")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_anchor_does_not_fail_the_deploy() {
+        let events = Arc::new(RecordingEvents::default());
+        let (event_bus, mut receiver) = mpsc::channel(4);
+        let (server, _dir) = attesting_server_with(
+            Arc::new(NoopExecutor),
+            event_bus,
+            events.clone(),
+            Arc::new(RefusingAnchors),
+        );
+        tokio::spawn(async move {
+            if let Some(AgentEvent::CmdDeploy { responder, .. }) = receiver.recv().await {
+                let _ = responder.send(Ok("container-1".to_string()));
+            }
+        });
+        let response = provider_agent_service_server::ProviderAgentService::deploy(
+            &server,
+            Request::new(deploy_request(
+                "workload-9",
+                "9",
+                "busybox:1.36",
+                Vec::new(),
+                None,
+            )),
+        )
+        .await
+        .expect("deploy")
+        .into_inner();
+        assert!(response.success);
+        settle(&events, 0).await;
+        assert!(events.0.lock().unwrap().is_empty(), "nothing attested");
+    }
+
+    #[tokio::test]
+    async fn a_stalled_anchor_does_not_delay_the_stop() {
+        let events = Arc::new(RecordingEvents::default());
+        let (event_bus, mut receiver) = mpsc::channel(4);
+        let (server, _dir) = attesting_server_with(
+            Arc::new(NoopExecutor),
+            event_bus,
+            events.clone(),
+            Arc::new(StalledAnchors),
+        );
+        server
+            .local_state
+            .reserve_workload(&workload_record("w1", "9", WorkloadPhase::Running), 8)
+            .expect("reserve workload");
+        tokio::spawn(async move {
+            if let Some(AgentEvent::CmdStop { responder, .. }) = receiver.recv().await {
+                let _ = responder.send(Ok(()));
+            }
+        });
+        let started = std::time::Instant::now();
+        let response = provider_agent_service_server::ProviderAgentService::stop(
+            &server,
+            Request::new(StopRequest {
+                workload_id: "w1".to_string(),
+            }),
+        )
+        .await
+        .expect("stop")
+        .into_inner();
+        assert!(response.success);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the stop must not wait on the anchor read"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_successful_stop_is_attested_on_the_agents_own_chain() {
+        let events = Arc::new(RecordingEvents::default());
+        let (event_bus, mut receiver) = mpsc::channel(4);
+        let (server, _dir) = attesting_server(Arc::new(NoopExecutor), event_bus, events.clone());
+        server
+            .local_state
+            .reserve_workload(&workload_record("w1", "9", WorkloadPhase::Running), 8)
+            .expect("reserve workload");
+        tokio::spawn(async move {
+            if let Some(AgentEvent::CmdStop { responder, .. }) = receiver.recv().await {
+                let _ = responder.send(Ok(()));
+            }
+        });
+        let response = provider_agent_service_server::ProviderAgentService::stop(
+            &server,
+            Request::new(StopRequest {
+                workload_id: "w1".to_string(),
+            }),
+        )
+        .await
+        .expect("stop")
+        .into_inner();
+        assert!(response.success);
+
+        settle(&events, 1).await;
+        let sent = events.0.lock().unwrap();
+        assert_eq!(sent.len(), 1, "one attestation for one successful stop");
+        assert_eq!(sent[0].event_type, "STOPPED");
+        assert_eq!(sent[0].subject_type, "PROVIDER_ATTESTED");
+        assert_eq!(sent[0].subject_id, b"provider-a:w1".to_vec());
+        assert_eq!(sent[0].sequence, 1);
+    }
+
+    #[tokio::test]
+    async fn a_refused_stop_is_not_attested() {
+        let events = Arc::new(RecordingEvents::default());
+        let (event_bus, mut receiver) = mpsc::channel(4);
+        let (server, _dir) = attesting_server(Arc::new(NoopExecutor), event_bus, events.clone());
+        tokio::spawn(async move {
+            if let Some(AgentEvent::CmdStop { responder, .. }) = receiver.recv().await {
+                let _ = responder.send(Err("no such workload".to_string()));
+            }
+        });
+        let response = provider_agent_service_server::ProviderAgentService::stop(
+            &server,
+            Request::new(StopRequest {
+                workload_id: "w1".to_string(),
+            }),
+        )
+        .await
+        .expect("stop")
+        .into_inner();
+        assert!(!response.success);
+        assert!(events.0.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn deploy_is_allowed_below_the_disconnect_threshold() {
         let (identity, _dir) = test_identity();
@@ -1633,6 +2153,7 @@ mod tests {
             chain: None,
             confirmations: None,
             local_state,
+            provider_events: None,
         });
         server.disconnect_state.record_failure();
         server.disconnect_state.record_failure();
@@ -1786,6 +2307,7 @@ mod tests {
             chain: None,
             confirmations: None,
             local_state,
+            provider_events: None,
         });
         for _ in 0..agent_core::disconnect::DISCONNECT_THRESHOLD {
             server.disconnect_state.record_failure();
@@ -2106,6 +2628,7 @@ mod tests {
             network_egress_mb: 0,
             network_ingress_mb: 0,
             gpu_seconds: 0,
+            final_statement: false,
         }
     }
 
@@ -2276,10 +2799,11 @@ mod tests {
             network_egress_mb: 512,
             network_ingress_mb: 256,
             gpu_seconds: 0,
+            final_statement: false,
         };
         let signed = metering_signed_bytes(&summary);
 
-        const EXPECTED_WIRE_BYTES_HEX: &str = "6f70656e696e6672612d6d65746572696e672d7631000000002432323232323232322d323232322d323232322d323232322d3232323232323232323232320000000234320000000000000007000000006553f100000000006553ff10000000010000000000000e100000000000fa00000000000000000064000000000000020000000000000001000000000000000000";
+        const EXPECTED_WIRE_BYTES_HEX: &str = "6f70656e696e6672612d6d65746572696e672d7632000000002432323232323232322d323232322d323232322d323232322d3232323232323232323232320000000234320000000000000007000000006553f100000000006553ff10000000010000000000000e100000000000fa0000000000000000006400000000000002000000000000000100000000000000000000";
         assert_eq!(
             hex::encode(&signed),
             EXPECTED_WIRE_BYTES_HEX,
@@ -2311,9 +2835,9 @@ mod tests {
         );
         assert_eq!(
             hex::encode(&signature),
-            "58698a07b133dae02aad9eda2d3ce20991cfeae5fcad6b380f7fe0074233826\
-             f7181d50929242193ffb3ef0dd8dd0ec717143282e3e6798534f64678342b74\
-             0e"
+            "02f87a1c084c12d8a49f8dfb1069e06c49eee2758816481bdfcfa0fa7d87178\
+             1a72f8378c5b992be85078b7bb87bce8f6fa9a1a09db1f75681ac3e1f30d239\
+             00"
         );
     }
 
@@ -2609,6 +3133,7 @@ mod tests {
     fn workload_record(workload_id: &str, lease_id: &str, phase: WorkloadPhase) -> WorkloadRecord {
         WorkloadRecord {
             tenant: None,
+            tenant_network: false,
             volume_uuid: None,
             tenant_key: None,
             gpu_devices: Vec::new(),
@@ -2685,6 +3210,7 @@ mod tests {
             chain,
             confirmations,
             local_state,
+            provider_events: None,
         };
         (server, receiver, dir)
     }
@@ -3597,6 +4123,407 @@ mod tests {
     }
 
     // --- The success path (ADR-044 required test 3, Agent-side half) --------
+
+    // The same file checks the Go Control Plane and the TypeScript and Python
+    // SDKs.
+    #[test]
+    fn metering_signed_bytes_equal_the_shared_vectors() {
+        use ed25519_dalek::Signer;
+
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../sdk/vectors/metering-statement.json"
+        ))
+        .expect("vectors parse");
+        let seed: [u8; 32] = hex::decode(vectors["test_only_seed"].as_str().expect("seed"))
+            .expect("hex")
+            .try_into()
+            .expect("32 bytes");
+        let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let statements = vectors["statements"].as_array().expect("statements");
+        assert!(!statements.is_empty());
+        for vector in statements {
+            let text = |name: &str| vector[name].as_str().expect("string").to_string();
+            let number = |name: &str| text(name).parse::<u64>().expect("u64");
+            let summary = MeteringSummary {
+                workload_id: text("workload_id"),
+                lease_id: text("lease_id"),
+                sequence: number("sequence"),
+                period_start: number("period_start"),
+                period_end: number("period_end"),
+                metering_schema_version: vector["metering_schema_version"]
+                    .as_u64()
+                    .expect("version") as u32,
+                cpu_core_seconds: number("cpu_core_seconds"),
+                ram_mb_seconds: number("ram_mb_seconds"),
+                storage_gb_seconds: number("storage_gb_seconds"),
+                network_egress_mb: number("network_egress_mb"),
+                network_ingress_mb: number("network_ingress_mb"),
+                gpu_seconds: number("gpu_seconds"),
+                final_statement: vector["final_statement"].as_bool().expect("flag"),
+            };
+            let signed = metering_signed_bytes(&summary);
+            assert_eq!(hex::encode(&signed), text("signed_bytes"));
+            assert_eq!(hex::encode(key.sign(&signed).to_bytes()), text("signature"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_usage_summary_starts_from_what_the_chain_settled() {
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let chain = Arc::new(MockChain::new());
+        // An escrow of this Agent: payer, provider, lease .. schema, last
+        // sequence 40, state .. options, last period end.
+        let mut escrow = vec![0x22; 32];
+        escrow.extend_from_slice(&account);
+        escrow.extend_from_slice(&[0; 8 + 8 + 4 * 8 + 2]);
+        escrow.extend_from_slice(&40u64.to_le_bytes());
+        escrow.extend_from_slice(&[0; 1 + 4 + 1 + 1 + 8]);
+        escrow.extend_from_slice(&1_700_000_000u64.to_le_bytes());
+        escrow.extend_from_slice(&[0, 0]);
+        let settled: Vec<u8> = [900u64, 0, 0, 0, 0]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        {
+            let mut storage = chain.storage.lock().unwrap();
+            storage.insert(agent_chain::payout::escrow_storage_key(7), escrow);
+            storage.insert(agent_chain::payout::settled_usage_storage_key(7), settled);
+        }
+        let (server, _receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(Arc::clone(&chain) as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        let local_state = Arc::clone(&server.local_state);
+        local_state
+            .reserve_workload(
+                &workload_record("workload-7", "7", WorkloadPhase::Running),
+                4,
+            )
+            .expect("reserve");
+
+        server.recover_metering_floor("workload-7").await;
+
+        let period = local_state
+            .next_metering_period("workload-7", 1_700_000_060, 3600)
+            .expect("period");
+        assert_eq!((period.sequence, period.period_start), (41, 1_700_000_000));
+        let totals = local_state
+            .add_metering_usage("workload-7", "7", Default::default())
+            .expect("totals");
+        assert_eq!(totals.cpu_core_seconds, 900);
+    }
+
+    #[tokio::test]
+    async fn a_statement_is_final_only_once_nothing_can_run_on_the_lease() {
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let chain = Arc::new(MockChain::new());
+        let (server, _receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(Arc::clone(&chain) as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        server
+            .local_state
+            .reserve_workload(
+                &workload_record("workload-7", "7", WorkloadPhase::Stopped),
+                4,
+            )
+            .expect("reserve");
+        let lease = |state| agent_chain::codec::Lease {
+            provider: account,
+            consumer: [0x22; 32],
+            resource_hash: [0x33; 32],
+            start: 1,
+            end: u32::MAX,
+            state,
+        };
+        let set = |lease: agent_chain::codec::Lease| {
+            chain
+                .storage
+                .lock()
+                .unwrap()
+                .insert(agent_chain::codec::leases_storage_key(7), lease.encode());
+        };
+        use agent_chain::codec::LeaseState;
+
+        // Unknown or running: a stop may be followed by a new start.
+        assert!(!server.may_sign_final("workload-7", "7").await);
+        set(lease(LeaseState::Active));
+        assert!(!server.may_sign_final("workload-7", "7").await);
+
+        set(lease(LeaseState::Completed));
+        assert!(server.may_sign_final("workload-7", "7").await);
+        set(agent_chain::codec::Lease {
+            end: 0,
+            ..lease(LeaseState::Active)
+        });
+        assert!(server.may_sign_final("workload-7", "7").await);
+
+        set(lease(LeaseState::Active));
+        server
+            .local_state
+            .retire_workload("workload-7")
+            .expect("retire");
+        assert!(server.may_sign_final("workload-7", "7").await);
+
+        // Another workload of the lease still runs.
+        server
+            .local_state
+            .reserve_workload(
+                &workload_record("workload-7b", "7", WorkloadPhase::Running),
+                4,
+            )
+            .expect("reserve");
+        assert!(!server.may_sign_final("workload-7", "7").await);
+    }
+
+    #[tokio::test]
+    async fn without_a_chain_a_statement_is_not_final_while_the_lease_runs_elsewhere() {
+        let (identity, _dir) = test_identity();
+        let (server, _receiver, _state_dir) =
+            verify_test_server(identity, None, None, AgentConfig::default());
+        assert!(server.may_sign_final("workload-7", "7").await);
+        server
+            .local_state
+            .reserve_workload(
+                &workload_record("workload-7b", "7", WorkloadPhase::Running),
+                4,
+            )
+            .expect("reserve");
+        assert!(!server.may_sign_final("workload-7", "7").await);
+    }
+
+    /// A `pallet_escrow::EscrowRecord` of lease 7 paying `provider`, in `state`.
+    fn escrow_of_lease_7(provider: [u8; 32], state: u8) -> Vec<u8> {
+        let mut value = vec![0x22; 32];
+        value.extend_from_slice(&provider);
+        value.extend_from_slice(&7u64.to_le_bytes());
+        value.extend_from_slice(&[0; 8 + 4 * 8 + 2 + 8]);
+        value.push(state);
+        value.extend_from_slice(&[0; 4 + 1 + 1 + 8 + 8 + 1 + 1]);
+        value
+    }
+
+    #[derive(Default)]
+    struct StopRecorder {
+        stops: std::sync::Mutex<Vec<String>>,
+        /// What a sample adds to the totals, and where.
+        measures: Option<(Arc<LocalState>, u64)>,
+    }
+
+    #[async_trait]
+    impl Executor for StopRecorder {
+        async fn deploy(&self, _req: DeployRequest) -> anyhow::Result<String> {
+            anyhow::bail!("not used")
+        }
+        async fn stop(&self, workload_id: &str) -> anyhow::Result<()> {
+            self.stops.lock().unwrap().push(workload_id.to_string());
+            Ok(())
+        }
+        async fn get_status(&self, _workload_id: &str) -> anyhow::Result<WorkloadStatus> {
+            anyhow::bail!("not used")
+        }
+        async fn usage_summary(
+            &self,
+            workload_id: &str,
+            _now: u64,
+            _max_period_seconds: u64,
+        ) -> anyhow::Result<UsageSample> {
+            if let Some((local_state, cpu_core_seconds)) = self.measures.as_ref() {
+                let lease_id = local_state.workload(workload_id)?.lease_id;
+                local_state.add_metering_usage(
+                    workload_id,
+                    &lease_id,
+                    agent_core::local_state::UsageTotals {
+                        cpu_core_seconds: *cpu_core_seconds,
+                        ..Default::default()
+                    },
+                )?;
+            }
+            anyhow::bail!("the totals are read from local state")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_disputed_escrow_that_cannot_pay_for_the_usage_stops_the_workload() {
+        // 100 left at one unit a CPU second. Disputed: the chain takes no
+        // statement, so only the Agent's own count says when it runs out.
+        for (cpu_core_seconds, stopped) in [(60, false), (101, true)] {
+            let provider = [0x11; 32];
+            let chain = Arc::new(MockChain::new());
+            let dir = tempfile::tempdir().expect("tempdir");
+            let local_state =
+                Arc::new(LocalState::open(dir.path().join("state.json")).expect("local state"));
+            local_state
+                .reserve_workload(
+                    &workload_record("workload-7", "7", WorkloadPhase::Running),
+                    4,
+                )
+                .expect("reserve");
+            let mut escrow = escrow_of_lease_7(provider, 3);
+            // max_charge, then the CPU price.
+            escrow[72..80].copy_from_slice(&100u64.to_le_bytes());
+            escrow[80..88].copy_from_slice(&1u64.to_le_bytes());
+            chain
+                .storage
+                .lock()
+                .unwrap()
+                .insert(agent_chain::payout::escrow_storage_key(7), escrow);
+
+            // Each look measures the same again from nothing: the first one
+            // already tells.
+            let recorder = Arc::new(StopRecorder {
+                measures: Some((Arc::clone(&local_state), cpu_core_seconds)),
+                ..Default::default()
+            });
+            let mut watch = crate::escrowwatch::EscrowWatch::new(
+                Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+                Arc::clone(&local_state),
+                Arc::clone(&recorder) as Arc<dyn Executor>,
+                provider,
+                Duration::from_secs(3600),
+            );
+            let start = std::time::Instant::now();
+            watch.poll(start).await;
+            assert!(recorder.stops.lock().unwrap().is_empty());
+            if !stopped {
+                continue;
+            }
+            watch.poll(start + Duration::from_secs(3600)).await;
+            assert_eq!(*recorder.stops.lock().unwrap(), vec!["workload-7"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_workload_with_an_exhausted_escrow_is_stopped_after_the_wait() {
+        let provider = [0x11; 32];
+        let chain = Arc::new(MockChain::new());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_state =
+            Arc::new(LocalState::open(dir.path().join("state.json")).expect("local state"));
+        for (id, lease) in [("workload-7", "7"), ("workload-free", "8")] {
+            local_state
+                .reserve_workload(&workload_record(id, lease, WorkloadPhase::Running), 4)
+                .expect("reserve");
+        }
+        let executor = Arc::new(StopRecorder::default());
+        let hour = Duration::from_secs(3_600);
+        let mut watch = escrowwatch::EscrowWatch::new(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            local_state,
+            Arc::clone(&executor) as Arc<dyn Executor>,
+            provider,
+            hour,
+        );
+        let start = std::time::Instant::now();
+        let set = |state: u8| {
+            chain.storage.lock().unwrap().insert(
+                agent_chain::payout::escrow_storage_key(7),
+                escrow_of_lease_7(provider, state),
+            );
+        };
+        let stops = || executor.stops.lock().unwrap().clone();
+
+        // Funded: nothing to do, however long it lasts.
+        set(0);
+        watch.poll(start).await;
+        watch.poll(start + 2 * hour).await;
+        assert!(stops().is_empty());
+
+        // Degraded: warned, then stopped one wait later, not before.
+        set(4);
+        watch.poll(start + 2 * hour).await;
+        watch.poll(start + 3 * hour - Duration::from_secs(1)).await;
+        assert!(stops().is_empty());
+        watch.poll(start + 3 * hour).await;
+        assert_eq!(stops(), ["workload-7"]);
+    }
+
+    /// Without any minimum terms, a lease whose money already ran out is not
+    /// started again.
+    #[tokio::test]
+    async fn a_push_on_an_exhausted_escrow_is_refused_without_terms() {
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let definition = definition(2.0, 4096, None);
+        let image =
+            "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        let chain = Arc::new(MockChain::new());
+        chain.with_lease(7, &lease_for(account, &definition, image));
+        chain.storage.lock().unwrap().insert(
+            agent_chain::payout::escrow_storage_key(7),
+            escrow_of_lease_7(account, 4),
+        );
+        let (server, mut receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(Arc::clone(&chain) as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        let request = Request::new(deploy_request(
+            "workload-7",
+            "7",
+            image,
+            definition,
+            Some(limits(2.0, 4096, 0)),
+        ));
+        let refusal = server.deploy(request).await.expect_err("refused");
+        assert!(
+            refusal.message().contains("can pay nothing more"),
+            "{}",
+            refusal.message()
+        );
+        assert!(receiver.try_recv().is_err(), "nothing reached the executor");
+    }
+
+    /// With minimum terms set, a verified push on a lease with no escrow is
+    /// refused; without them the same push passes (the test below).
+    #[tokio::test]
+    async fn a_push_is_refused_when_the_lease_has_no_escrow_and_terms_are_asked() {
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let definition = definition(2.0, 4096, None);
+        let image =
+            "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        let chain = Arc::new(MockChain::new());
+        chain.with_lease(7, &lease_for(account, &definition, image));
+        let mut config = AgentConfig::default();
+        config.chain.payment = Some(agent_core::PaymentSettings {
+            min_price_cpu_core_second: 1,
+            min_price_ram_mb_second: 0,
+            min_price_storage_gb_second: 0,
+            min_price_network_mb: 0,
+            min_funded_secs: 3_600,
+            metering_schema_version: 1,
+        });
+        let (server, mut receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(Arc::clone(&chain) as Arc<dyn ChainVerifier>),
+            None,
+            config,
+        );
+        let request = Request::new(deploy_request(
+            "workload-7",
+            "7",
+            image,
+            definition,
+            Some(limits(2.0, 4096, 0)),
+        ));
+        let refusal = server.deploy(request).await.expect_err("refused");
+        assert_eq!(refusal.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            refusal.message().contains("escrow_terms")
+                && refusal.message().contains("has no escrow"),
+            "{}",
+            refusal.message()
+        );
+        assert!(receiver.try_recv().is_err(), "nothing reached the executor");
+    }
 
     #[tokio::test]
     async fn a_matching_push_deploys_and_the_confirmation_lands_from_the_agents_own_account() {

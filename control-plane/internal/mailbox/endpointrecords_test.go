@@ -1,0 +1,367 @@
+package mailbox
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/hex"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/openinfra/network/internal/endpointrecord"
+)
+
+var epGenesis = [32]byte{0x47}
+
+const epNow uint64 = 1_800_000_000
+
+// epRecord builds a wire record for the key derived from seed, signed at signedAt.
+func epRecord(t *testing.T, seed byte, signedAt uint64, endpoint string) ([]byte, [32]byte) {
+	t.Helper()
+	key := ed25519.NewKeyFromSeed(append([]byte{seed}, make([]byte, 31)...))
+	pub := key.Public().(ed25519.PublicKey)
+	var body []byte
+	body = append(body, 0, 0, 0, 1)
+	body = append(body, epGenesis[:]...)
+	body = append(body, pub...)
+	body = append(body, u64(signedAt)...)
+	body = append(body, 0, 0, 0, byte(len(endpoint)))
+	body = append(body, endpoint...)
+	body = append(body, u64(1000)...)
+	body = append(body, u64(500)...)
+	body = append(body, make([]byte, 32)...)
+	msg := append([]byte(endpointrecord.RecordDomain), body...)
+	wire := append(body, ed25519.Sign(key, msg)...)
+	var k [32]byte
+	copy(k[:], pub)
+	return wire, k
+}
+
+func u64(v uint64) []byte {
+	b := make([]byte, 8)
+	for i := 7; i >= 0; i-- {
+		b[i] = byte(v)
+		v >>= 8
+	}
+	return b
+}
+
+// listOf is a provider source that reports each listed key as Active.
+func listOf(known ...[32]byte) ProviderSource {
+	return func() (map[[32]byte]uint8, error) {
+		m := map[[32]byte]uint8{}
+		for _, k := range known {
+			m[k] = ProviderStatusActive
+		}
+		return m, nil
+	}
+}
+
+// storeAt returns a store at epNow whose list has been read once from src.
+// A nil src leaves the list unread, so the store refuses everything.
+func storeAt(src ProviderSource) *EndpointRecordStore {
+	s := NewEndpointRecordStore(epGenesis)
+	s.now = func() uint64 { return epNow }
+	s.clock = func() time.Time { return time.Unix(int64(epNow), 0) }
+	if src != nil {
+		_ = s.RefreshProviders(src)
+	}
+	return s
+}
+
+func TestTheNewestRecordWinsAndAnOlderOneIsRefused(t *testing.T) {
+	wire1, key := epRecord(t, 1, epNow-100, "a.example:7443")
+	wire2, _ := epRecord(t, 1, epNow-10, "b.example:7443")
+	s := storeAt(listOf(key))
+	if _, err := s.Put(wire1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(wire2, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(wire1, nil); !errors.Is(err, ErrRecordStale) {
+		t.Fatalf("an older record must be refused, got %v", err)
+	}
+	got, ok := s.Get(key)
+	if !ok || !bytes.Equal(got, wire2) {
+		t.Fatal("the newest record must be the one held")
+	}
+}
+
+func TestAnUnregisteredKeyIsRefused(t *testing.T) {
+	wire, _ := epRecord(t, 2, epNow-5, "a:1")
+	s := storeAt(listOf())
+	if _, err := s.Put(wire, nil); !errors.Is(err, ErrProviderUnknown) {
+		t.Fatalf("want ErrProviderUnknown, got %v", err)
+	}
+}
+
+// A store whose list was never read refuses every record (fail closed).
+func TestBeforeTheFirstReadEveryRecordIsRefused(t *testing.T) {
+	wire, _ := epRecord(t, 4, epNow-5, "a:1")
+	s := storeAt(nil)
+	if _, err := s.Put(wire, nil); !errors.Is(err, ErrRegistryDown) {
+		t.Fatalf("with no list the store must refuse, got %v", err)
+	}
+}
+
+func TestAFailingFirstReadLeavesTheStoreRefusing(t *testing.T) {
+	wire, key := epRecord(t, 3, epNow-5, "a:1")
+	s := NewEndpointRecordStore(epGenesis)
+	s.now = func() uint64 { return epNow }
+	s.clock = func() time.Time { return time.Unix(int64(epNow), 0) }
+	failing := func() (map[[32]byte]uint8, error) { return nil, errors.New("chain down") }
+	if err := s.RefreshProviders(failing); err == nil {
+		t.Fatal("a failed read must be reported")
+	}
+	if _, err := s.Put(wire, nil); !errors.Is(err, ErrRegistryDown) {
+		t.Fatalf("want ErrRegistryDown, got %v", err)
+	}
+	_ = key
+}
+
+func TestAWrongChainRecordIsRefusedBeforeTheList(t *testing.T) {
+	wire, key := epRecord(t, 5, epNow-5, "a:1")
+	s := NewEndpointRecordStore([32]byte{0x99})
+	s.now = func() uint64 { return epNow }
+	s.clock = func() time.Time { return time.Unix(int64(epNow), 0) }
+	_ = s.RefreshProviders(listOf(key))
+	if _, err := s.Put(wire, nil); !errors.Is(err, endpointrecord.ErrWrongChain) {
+		t.Fatalf("want ErrWrongChain, got %v", err)
+	}
+}
+
+func TestPutThenGetOverHTTP(t *testing.T) {
+	wire, key := epRecord(t, 6, epNow-5, "203.0.113.9:7443")
+	srv := &Server{}
+	srv.endpoints = storeAt(listOf(key))
+	h := srv.Handler()
+	path := endpointRecordsPathBase + hex.EncodeToString(key[:])
+
+	put := httptest.NewRequest(http.MethodPut, path, bytes.NewReader(wire))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, put)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("PUT: want 204, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	get := httptest.NewRequest(http.MethodGet, path, nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, get)
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), wire) {
+		t.Fatalf("GET: want the stored record, got %d", rec.Code)
+	}
+}
+
+func TestTheHTTPPathMustMatchTheRecordsKey(t *testing.T) {
+	wire, key := epRecord(t, 7, epNow-5, "a:1")
+	srv := &Server{}
+	other := make([]byte, 32)
+	other[0] = 0xff
+	srv.endpoints = storeAt(listOf(key, [32]byte{0xff}))
+	path := endpointRecordsPathBase + hex.EncodeToString(other)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPut, path, bytes.NewReader(wire)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("a record under another key's path must be 400, got %d", rec.Code)
+	}
+	if _, held := srv.endpoints.Get(key); held {
+		t.Fatal("a mismatched PUT must not store the record under its own key")
+	}
+}
+
+func TestAMalformedPathIsRefused(t *testing.T) {
+	srv := &Server{}
+	srv.endpoints = storeAt(listOf())
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, endpointRecordsPathBase+"nothex", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("want 400, got %d", rec.Code)
+	}
+}
+
+func TestTheIdenticalRecordAgainIsAcceptedAndADifferentOneAtTheSameTimeIsNot(t *testing.T) {
+	wire, key := epRecord(t, 8, epNow-5, "a:1")
+	other, _ := epRecord(t, 8, epNow-5, "b:1")
+	s := storeAt(listOf(key))
+	if _, err := s.Put(wire, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(wire, nil); err != nil {
+		t.Fatalf("the identical record again must be accepted, got %v", err)
+	}
+	if _, err := s.Put(other, nil); !errors.Is(err, ErrRecordStale) {
+		t.Fatalf("a different record at the same signed_at must be refused, got %v", err)
+	}
+}
+
+// A mailbox that restarts loses its memory. The Agent's next re-send of its
+// current bytes refills it, with no new signature.
+func TestAMailboxThatLostItsMemoryIsRefilledByTheAgentsResend(t *testing.T) {
+	wire, key := epRecord(t, 9, epNow-5, "203.0.113.5:7443")
+	before := storeAt(listOf(key))
+	if _, err := before.Put(wire, nil); err != nil {
+		t.Fatal(err)
+	}
+	after := storeAt(listOf(key)) // the restart: an empty store
+	if _, ok := after.Get(key); ok {
+		t.Fatal("a restarted store starts empty")
+	}
+	if _, err := after.Put(wire, nil); err != nil {
+		t.Fatalf("the Agent's resend must refill the store, got %v", err)
+	}
+	if got, ok := after.Get(key); !ok || !bytes.Equal(got, wire) {
+		t.Fatal("the store must hold the resent record")
+	}
+}
+
+// KS2: only Verified and Active admit; Registered and Suspended are refused.
+func TestOnlyVerifiedAndActiveProvidersAreAdmitted(t *testing.T) {
+	wire, key := epRecord(t, 10, epNow-5, "a:1")
+	s := NewEndpointRecordStore(epGenesis)
+	s.now = func() uint64 { return epNow }
+	s.clock = func() time.Time { return time.Unix(int64(epNow), 0) }
+	for status, wantErr := range map[uint8]error{0: ErrProviderNotLive, 3: ErrProviderNotLive, 4: ErrProviderNotLive, 1: nil, 2: nil} {
+		st := status
+		_ = s.RefreshProviders(func() (map[[32]byte]uint8, error) { return map[[32]byte]uint8{key: st}, nil })
+		_, err := s.Put(wire, nil)
+		if wantErr == nil && err != nil {
+			t.Fatalf("status %d must be admitted, got %v", st, err)
+		}
+		if wantErr != nil && !errors.Is(err, wantErr) {
+			t.Fatalf("status %d must be refused, got %v", st, err)
+		}
+	}
+}
+
+// KS4: admission reads the list, not the chain: many PUTs cost one read.
+func TestAdmissionReadsNoChainPerRequest(t *testing.T) {
+	var keys [][32]byte
+	var wires [][]byte
+	for seed := byte(20); seed < 25; seed++ {
+		w, k := epRecord(t, seed, epNow-5, "a:1")
+		wires = append(wires, w)
+		keys = append(keys, k)
+	}
+	reads := 0
+	src := func() (map[[32]byte]uint8, error) {
+		reads++
+		m := map[[32]byte]uint8{}
+		for _, k := range keys {
+			m[k] = ProviderStatusActive
+		}
+		return m, nil
+	}
+	s := storeAt(src)
+	for _, w := range wires {
+		if _, err := s.Put(w, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if reads != 1 {
+		t.Fatalf("five PUTs must cost one list read, got %d", reads)
+	}
+}
+
+// KS4: a kept list admits for at most five minutes, then refuses until a read.
+func TestAKeptListExpiresAfterFiveMinutes(t *testing.T) {
+	wire, key := epRecord(t, 30, epNow-5, "a:1")
+	now := time.Unix(int64(epNow), 0)
+	s := NewEndpointRecordStore(epGenesis)
+	s.now = func() uint64 { return epNow }
+	s.clock = func() time.Time { return now }
+	_ = s.RefreshProviders(listOf(key))
+	failing := func() (map[[32]byte]uint8, error) { return nil, errors.New("chain down") }
+	_ = s.RefreshProviders(failing) // keeps the last list
+	now = now.Add(4 * time.Minute)
+	if _, err := s.Put(wire, nil); err != nil {
+		t.Fatalf("a list kept under five minutes must admit, got %v", err)
+	}
+	now = now.Add(2 * time.Minute)
+	if _, err := s.Put(wire, nil); !errors.Is(err, ErrRegistryDown) {
+		t.Fatalf("a list older than five minutes must refuse, got %v", err)
+	}
+}
+
+// KS4: a provider that joins is admitted at the next list read.
+func TestAProviderThatJoinsIsAdmittedAtTheNextRead(t *testing.T) {
+	wire, key := epRecord(t, 31, epNow-5, "a:1")
+	s := storeAt(listOf())
+	if _, err := s.Put(wire, nil); !errors.Is(err, ErrProviderUnknown) {
+		t.Fatalf("before the list shows it, the key is unknown, got %v", err)
+	}
+	_ = s.RefreshProviders(listOf(key))
+	if _, err := s.Put(wire, nil); err != nil {
+		t.Fatalf("after the next read the provider must be admitted, got %v", err)
+	}
+}
+
+// KS1: a full store gives up its expired records before it refuses a new one.
+func TestAFullStoreEvictsExpiredRecordsBeforeRefusing(t *testing.T) {
+	wire, key := epRecord(t, 13, epNow-5, "a:1")
+	s := storeAt(listOf(key))
+	for i := 0; i < MaxEndpointRecords; i++ {
+		var k [32]byte
+		k[0], k[1] = byte(i), byte(i>>8)
+		k[2] = 0xee
+		s.records[k] = []byte{1}
+		s.signedAt[k] = epNow - 90000
+	}
+	if _, err := s.Put(wire, nil); err != nil {
+		t.Fatalf("expired records must make room, got %v", err)
+	}
+	if len(s.records) != 1 {
+		t.Fatalf("the expired records must be removed, %d left", len(s.records))
+	}
+}
+
+// KS1: a full store of live records still refuses a new key.
+func TestAFullStoreOfLiveRecordsStillRefuses(t *testing.T) {
+	wire, key := epRecord(t, 14, epNow-5, "a:1")
+	s := storeAt(listOf(key))
+	for i := 0; i < MaxEndpointRecords; i++ {
+		var k [32]byte
+		k[0], k[1] = byte(i), byte(i>>8)
+		k[2] = 0xdd
+		s.records[k] = []byte{1}
+		s.signedAt[k] = epNow - 5
+	}
+	if _, err := s.Put(wire, nil); !errors.Is(err, ErrTooManyRecords) {
+		t.Fatalf("want ErrTooManyRecords, got %v", err)
+	}
+}
+
+// Each source has a PUT budget per minute, then is refused until it recovers.
+func TestOneSourceCannotExceedItsPutBudget(t *testing.T) {
+	s := storeAt(listOf())
+	for i := 0; i < maxPutsPerSourcePerMinute; i++ {
+		if !s.allowPut("198.51.100.1") {
+			t.Fatalf("PUT %d within budget was refused", i+1)
+		}
+	}
+	if s.allowPut("198.51.100.1") {
+		t.Fatal("the PUT past the budget must be refused")
+	}
+	if !s.allowPut("198.51.100.2") {
+		t.Fatal("another source must not share the budget")
+	}
+}
+
+// KS2: IPv6 sources are counted per /64, so one host cannot multiply its budget
+// by changing the low bits of its address.
+func TestIPv6SourcesShareTheBudgetOfTheirSlash64(t *testing.T) {
+	a := httptest.NewRequest(http.MethodPut, "/", nil)
+	a.RemoteAddr = "[2001:db8:1:2::1]:4000"
+	b := httptest.NewRequest(http.MethodPut, "/", nil)
+	b.RemoteAddr = "[2001:db8:1:2:ffff::9]:4001"
+	c := httptest.NewRequest(http.MethodPut, "/", nil)
+	c.RemoteAddr = "[2001:db8:1:3::1]:4002"
+	if sourceOf(a) != sourceOf(b) {
+		t.Fatal("two addresses in one /64 must share a budget")
+	}
+	if sourceOf(a) == sourceOf(c) {
+		t.Fatal("addresses in different /64s must not share a budget")
+	}
+}

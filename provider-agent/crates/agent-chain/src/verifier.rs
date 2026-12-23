@@ -54,6 +54,8 @@ pub struct LagStatus {
 #[derive(Debug)]
 pub(crate) struct FinalityTracker {
     last_number: u64,
+    /// The block hash at `last_number`, when the head was recorded with one.
+    last_hash: Option<[u8; 32]>,
     last_advance: Instant,
     initialized: bool,
 }
@@ -62,8 +64,28 @@ impl FinalityTracker {
     pub(crate) fn new() -> Self {
         Self {
             last_number: 0,
+            last_hash: None,
             last_advance: Instant::now(),
             initialized: false,
+        }
+    }
+
+    /// Records a finalized head by number and block hash. The hash is kept
+    /// with the floor, so a later head at the same number must be the same block.
+    pub(crate) fn record_head(&mut self, number: u64, hash: [u8; 32], now: Instant) -> Duration {
+        if !self.initialized || number > self.last_number {
+            self.last_hash = Some(hash);
+        }
+        self.observe(number, now)
+    }
+
+    /// The highest finalized head this source has trusted, once it has seen one:
+    /// its number and block hash. A rebuilt client may not report a head below it,
+    /// or a different block at the same number.
+    pub(crate) fn floor(&self) -> Option<(u64, [u8; 32])> {
+        match (self.initialized, self.last_hash) {
+            (true, Some(hash)) => Some((self.last_number, hash)),
+            _ => None,
         }
     }
 
@@ -176,8 +198,10 @@ impl FinalityTracker {
 /// pallet-provider-registry loses `StatusOrigin`; provider verification is a
 /// governance act and `set_status(Verified -> Active)` is refused for every
 /// origin. No call is re-encoded.
-pub const EXPECTED_SPEC_VERSION: u32 = 27;
-pub const EXPECTED_TRANSACTION_VERSION: u32 = 16;
+/// ADR-029 Amendment 1: 28/17 -> 29/18 -- pallet-escrow's calls change shape.
+/// This Agent signs none of them; its pins move with the runtime.
+pub const EXPECTED_SPEC_VERSION: u32 = 29;
+pub const EXPECTED_TRANSACTION_VERSION: u32 = 18;
 
 /// The runtime version pair an Agent build was compiled for (see
 /// [`EXPECTED_SPEC_VERSION`]/[`EXPECTED_TRANSACTION_VERSION`]): what a source
@@ -202,6 +226,12 @@ pub enum ReadinessRefusal {
     FinalityLag { lag: u64, max: u64 },
     #[error("finalized head has not advanced for {stale_secs}s (bound {bound_secs}s): finality appears stalled")]
     FinalityStalled { stale_secs: u64, bound_secs: u64 },
+    #[error("ECLIPSE_RISK: {boot_peers} distinct boot peers (minimum {minimum}), chain spec pinned: {pinned}; new deployments are refused until the minimum and a pin are met (ADR-044 Amendment 5)")]
+    EclipseRisk {
+        boot_peers: usize,
+        minimum: usize,
+        pinned: bool,
+    },
 }
 
 /// The readiness gate as a pure function (design §3.2 check 0): runtime
@@ -345,6 +375,23 @@ pub trait ChainVerifier: Send + Sync {
     /// (OptionQuery/ValueQuery absence), never an error.
     async fn read_storage_finalized(&self, key: &[u8]) -> Result<Option<Vec<u8>>, ChainError>;
 
+    /// The active Network Validator set at the verified finalized head
+    /// (`pallet_network_validator::ActiveValidatorSet`). The chain is the only
+    /// authority for who may challenge an Agent when the source is a chain
+    /// client (ADR-013 amendment, validator allowlist). An absent value is an
+    /// empty set, never an error.
+    async fn read_active_validator_set(&self) -> Result<Vec<[u8; 32]>, ChainError> {
+        let value = self
+            .read_storage_finalized(&crate::codec::active_validator_set_storage_key())
+            .await?;
+        match value {
+            None => Ok(Vec::new()),
+            Some(bytes) => {
+                crate::codec::decode_active_validator_set(&bytes).map_err(ChainError::Decode)
+            }
+        }
+    }
+
     /// Enumerate storage keys under a prefix at the verified finalized head
     /// (`state_getKeysPaged`), at most `count` per call, optionally resuming
     /// after `start_key` (the pagination seam; `None` = from the beginning of
@@ -453,7 +500,11 @@ pub trait ChainVerifier: Send + Sync {
             max_finality_lag,
             max_finality_stale,
         )
-        .map_err(ChainError::Readiness)
+        .map_err(ChainError::Readiness)?;
+        match crate::eclipse::eclipse_refusal(self.eclipse_guard().as_ref()) {
+            Some(refusal) => Err(ChainError::Readiness(refusal)),
+            None => Ok(()),
+        }
     }
 
     /// The runtime versions this verifier accepts. Build-time constants
@@ -471,6 +522,12 @@ pub trait ChainVerifier: Send + Sync {
     /// wall-clock bound"): the finalized head must have advanced within this
     /// window.
     fn max_finality_stale(&self) -> Duration;
+
+    /// ADR-044 Amendment 5: the eclipse rule's state for this source. `None`
+    /// for a source with no boot peers (the operator node).
+    fn eclipse_guard(&self) -> Option<crate::eclipse::EclipseGuard> {
+        None
+    }
 }
 
 #[cfg(test)]

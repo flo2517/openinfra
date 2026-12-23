@@ -13,3 +13,16 @@ members = [
     "crates/agent-cli",
 ]
 resolver = "2"
+
+# The embedded smoldot client runs with debug assertions off in every profile,
+# as the release image does (`cargo build --release`). smoldot-light 0.17.2's
+# network task uses single-slot `debug_assert!`s (network_service.rs:1277) that
+# panic in a debug build and are compiled out in release. The E2E suites build
+# the dev profile, so without this they test a different binary from the one
+# we ship. Only these two packages are affected; everything else keeps the
+# dev profile's assertions.
+[profile.dev.package.smoldot-light]
+debug-assertions = false
+
+[profile.dev.package.smoldot]
+debug-assertions = false

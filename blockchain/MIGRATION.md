@@ -80,3 +80,13 @@ The runtime registers `MigrateEscrowPeriodBlock`, a `VersionedMigration<1, 2>` (
 No operator gate (no `try-runtime` hook) is registered for this migration, unlike #271's: there is nothing to refuse -- the worst outcome for any entry is the skip-and-leave-it-inert above, and the chain keeps producing blocks throughout. Verification after the upgrade: the pallet's storage version reads 2, and `Escrows` entries written by the new code carry the field (the migration's tests plant garbage values and assert the neighbours survive).
 
 Control Plane decoder: `decodeEscrowRecord` (`control-plane/internal/blockchainbridge/escrow.go`) reads the new field in lockstep, at the position the Rust struct declares it (between `last_period_end` and `last_streamed_at`). The decoder is strict (every byte consumed or the decode fails), so a layout change is a loud error, not a silent misread -- and the bridge's exact-match `supportedSpecVersion` gate (18 as of this migration) means no spec-17 bridge ever talks to a spec-18 chain, or vice versa. The CP only READS `EscrowRecord` (it never writes it).
+
+## Spec 28: providers that are already Active
+
+From spec 28, a provider that starts to unbond goes back to `Verified`, and only a bond in state `Active` of at least
+`MinStake` can make a provider `Active`. There is no one-time cleanup: on a chain upgraded in place, a provider that was
+already `Active` with an exiting or withdrawn bond keeps that status until its next status change. A new chain has none.
+
+On a chain that is upgraded in place (such as a testnet), check `providerRegistry.providers` against
+`providerRegistry.providerBonds` after the upgrade. Governance can suspend a provider found that way
+(`providerRegistry.set_status(provider, Suspended)`); it then needs an active bond to come back.

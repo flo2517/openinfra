@@ -1013,3 +1013,12 @@ bound on-chain) is its own amendment and is not decided here.
    keeping a root arm on `Registered → Verified` for the dev chain only, keeps a sudo key on the
    bridge and so postpones item 4. The first runtime change follows the recommended answer unless
    the owner picks the alternative.
+
+## Note: the windows are durations, counted at 3 s a block (2026-12-21)
+
+The owner approved this ADR's windows as durations, but the block counts above assume 6 s blocks
+and the runtime produces one every 3 s. The owner chose to keep 3 s slots and double the counts:
+`VotingPeriod` is 3,600 blocks (~3 hours), `ExecutionDelay` and `ExecutionWindow` are 28,800 blocks
+(~1 day). The runtime derives them, and the other day and 30-minute windows (bond unbonding, slash
+appeal, escrow refund and dispute, validator dispute), from `BLOCK_TIME_MS`; a runtime test checks
+the durations. Block counts quoted elsewhere in earlier ADRs are the former 6 s figures.

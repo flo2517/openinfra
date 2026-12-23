@@ -102,6 +102,11 @@ func Submit(ctx context.Context, c *Client, opts SubmitOptions) (SubmitResult, e
 		return result, err
 	}
 
+	// -- Step 0: the spec's limits are checked once, before anything is signed.
+	if err := ValidateSpecLimits(opts.Spec); err != nil {
+		return result, err
+	}
+
 	// -- Step 1: the spec, its commitment, and the signed request.
 	if len(opts.Params.DeliveryLocators) == 0 {
 		return result, errors.New("tenantclient: at least one delivery locator is required (ADR-045 §4: the Agent polls the lease's locators)")
