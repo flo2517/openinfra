@@ -53,7 +53,8 @@ tenantctl object rm-name --key storage.key --chain $chain --nodes $nodes --name 
 ```
 
 - A node serves ten pages of 1,000 names a minute. A listing cannot prove that nothing was left out.
-- `rm-name` deletes the bytes on each node given. The node keeps the name, marked `deleted`, so that "written then removed" does not look like "never written".
+- `rm-name` deletes the bytes on each node given. The node keeps the name, marked `deleted`, so that "written then removed" does not look like "never written". While its grant still holds, the Agent can send the same bytes again, and the name is then `held` again.
+- A node takes these writes only if its operator turned `storage.write_grants` on.
 
 ## Let one reader read some objects (read grant)
 

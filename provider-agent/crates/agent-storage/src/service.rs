@@ -121,7 +121,7 @@ impl Service {
             max_streams
         };
         Self {
-            books: Arc::new(Books::new(store.root().to_path_buf())),
+            books: Arc::new(Books::new(Arc::clone(&store))),
             account: None,
             listed: Arc::default(),
             store,
@@ -302,11 +302,10 @@ impl Service {
                 state.refuse();
             }
         };
-        let terms =
-            write::check(grant, &peer.key, &account, self.store.grant_keys()).map_err(|error| {
-                forged(&error);
-                Status::permission_denied(error.to_string())
-            })?;
+        let terms = write::check(grant, &account, self.store.grant_keys()).map_err(|error| {
+            forged(&error);
+            Status::permission_denied(error.to_string())
+        })?;
         write::check_name(&terms, &header.name)
             .map_err(|error| Status::permission_denied(error.to_string()))?;
         let id = hash(&header.blob_id)?;
@@ -317,13 +316,20 @@ impl Service {
             .map_err(write_lease_refusal)?
             .ok_or_else(|| Status::permission_denied("the grant is of another chain"))?;
         let end = match seen.lease {
-            Some((provider, end)) if provider == peer.key => end,
+            Some((provider, end)) if provider == terms.agent => end,
             _ => {
                 return Err(Status::permission_denied(
-                    "the lease of the grant is not one of this writer",
+                    "the lease of the grant is not one of its agent",
                 ))
             }
         };
+        // The agent's present key, so that a rotation does not stop its logs.
+        if seen.provider_key != Some(peer.key) {
+            forged(&WriteError::OtherWriter);
+            return Err(Status::permission_denied(
+                WriteError::OtherWriter.to_string(),
+            ));
+        }
         let until = terms
             .expiry_height
             .min(end.saturating_add(write::END_MARGIN_BLOCKS));
@@ -334,6 +340,11 @@ impl Service {
         if let Some(state) = &peer.reader {
             state.granted();
         }
+        let held = match self.store.size(&terms.tenant, &id).await {
+            Ok(_) => true,
+            Err(StoreError::NotFound) => false,
+            Err(error) => return Err(status(error)),
+        };
         let books = Arc::clone(&self.books);
         let (name, size) = (header.name.clone(), header.size_bytes);
         let limits = (terms.max_day_bytes, terms.max_total_bytes);
@@ -345,6 +356,7 @@ impl Service {
                 id,
                 size,
                 seen.finalized,
+                held,
                 limits,
             )
         })
@@ -365,7 +377,9 @@ impl Service {
             }
             upload.write(&data).await.map_err(status)?;
         }
-        upload.commit().await.map_err(status)?;
+        // The name is on disk before the bytes are a blob, so that the node
+        // holds no granted bytes without a name.
+        upload.seal().await.map_err(status)?;
         let accepted_height = match claim {
             Claim::Known(height) => height,
             Claim::New(place) => {
@@ -374,6 +388,7 @@ impl Service {
                 height
             }
         };
+        upload.commit().await.map_err(status)?;
         Ok(PutGrantedBlobResponse {
             blob_id: header.blob_id,
             size_bytes: size,
@@ -488,9 +503,9 @@ fn book_refusal(error: BookError) -> Status {
     match error {
         BookError::Conflict => Status::already_exists(message),
         BookError::Busy => Status::unavailable(message),
-        BookError::DayLimit | BookError::TotalLimit | BookError::TooMany => {
-            Status::resource_exhausted(message)
-        }
+        BookError::DayLimit | BookError::TotalLimit => Status::resource_exhausted(message),
+        BookError::Foreign => Status::permission_denied(message),
+        BookError::Store(source) => status(source),
         BookError::Damaged => {
             tracing::warn!("a journal of named blobs is damaged");
             Status::internal(message)
@@ -522,9 +537,10 @@ fn status(error: StoreError) -> Status {
         | StoreError::TooSmall { .. }
         | StoreError::SizeMismatch
         | StoreError::DigestMismatch => Status::invalid_argument(message),
-        StoreError::TooLarge { .. } | StoreError::TenantQuota | StoreError::NodeQuota => {
-            Status::resource_exhausted(message)
-        }
+        StoreError::TooLarge { .. }
+        | StoreError::TenantQuota
+        | StoreError::NodeQuota
+        | StoreError::TooManyNames => Status::resource_exhausted(message),
         StoreError::NotFound => Status::not_found(message),
         StoreError::NoSuchLeaf => Status::out_of_range(message),
         StoreError::Corrupt => Status::data_loss(message),

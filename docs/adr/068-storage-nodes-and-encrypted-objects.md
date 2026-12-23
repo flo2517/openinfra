@@ -319,7 +319,7 @@ logs matter most when the provider is gone.
    height u64, node count u8 (at most 3), node accounts [32] each. No trailing bytes.
 2. **Scope.** A node takes a grant only from a tenant it lists with the matching `grant_key_id`, only when
    the grant names that node's account and no account twice, and only over a connection authenticated with
-   the agent key it names. It covers `observation/<lease>/<stream>/<segment>/<leaf>` of an allowed stream,
+   the agent key it names. That key is the account's present key on the finalized chain. It covers `observation/<lease>/<stream>/<segment>/<leaf>` of an allowed stream,
    where the leaf is `<20 digits>.sealed` or `head-<20 digits>-<20 digits or none>.head`. It gives no
    right to read, delete or replace.
 3. **Lease and expiry.** At each put the node reads the lease on the finalized chain: its provider is the
@@ -328,7 +328,10 @@ logs matter most when the provider is gone.
 4. **Names and limits.** Names and counts are per storage key and lease, and the bytes also count against
    that key's quota on the node. A day is a fixed window of 28,800 finalized blocks, so up to twice the
    day limit can be written across a boundary. The name is on disk before the put is acknowledged, and the
-   counts are read back from the names, so a restart resets neither. The same bytes under a held name
+   counts are read back from the names, so a restart resets neither. The name is on disk before its bytes
+   are put in place, so the node holds no granted bytes without a name. A write counts what it takes on
+   disk, its bytes and its leaf cache in whole 4 KiB blocks, as the quota does. The names a node keeps for
+   one storage key are bounded, and their journals count against its quota. The same bytes under a held name
    succeed, with the height of the first acceptance, and are not counted again. Other bytes are refused.
 5. **Finding the logs again.** With its storage key, the tenant lists its names under a prefix that starts
    with `observation/<lease>/`: at most 1,000 per page with a start-after cursor, ten pages a minute. Each

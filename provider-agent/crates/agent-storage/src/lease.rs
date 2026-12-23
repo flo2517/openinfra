@@ -42,6 +42,9 @@ pub trait Leases: Send + Sync {
 pub struct Seen {
     /// The lease's provider and recorded end block, if the chain has it.
     pub lease: Option<([u8; 32], u64)>,
+    /// The key that acts for that provider at this height: its own account
+    /// until it has rotated (ADR-049 Amendment 6).
+    pub provider_key: Option<[u8; 32]>,
     /// The finalized height of this view.
     pub finalized: u64,
 }

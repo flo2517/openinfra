@@ -25,9 +25,20 @@ pub type TenantKey = [u8; 32];
 /// The allocation unit a blob's disk use is rounded up to.
 const DISK_BLOCK: u64 = 4096;
 
+/// Names one storage key has on this node, over all leases, whatever its quota
+/// (ADR-068 Amendment 2): a bound on the memory their journals take.
+pub const MAX_NAMES: u64 = 1_000_000;
+/// A storage key gets one name for each of these bytes of its quota.
+const QUOTA_PER_NAME: u64 = 1024;
+
+/// The disk a journal of `length` bytes takes.
+fn journal_bytes(length: u64) -> u64 {
+    length.div_ceil(DISK_BLOCK) * DISK_BLOCK
+}
+
 /// The disk a blob of `size` bytes takes, which is what quotas count: its
 /// content and its leaf cache, each in whole blocks.
-fn disk_bytes(size: u64) -> u64 {
+pub(crate) fn disk_bytes(size: u64) -> u64 {
     size.div_ceil(DISK_BLOCK) * DISK_BLOCK
         + (merkle::leaf_count(size) * 32).div_ceil(DISK_BLOCK) * DISK_BLOCK
 }
@@ -65,6 +76,8 @@ pub enum StoreError {
     SizeMismatch,
     #[error("the content does not match blob_id")]
     DigestMismatch,
+    #[error("this storage key holds as many names as it may")]
+    TooManyNames,
     #[error("the node does not hold this blob")]
     NotFound,
     #[error("the blob has no leaf with this index")]
@@ -83,16 +96,23 @@ struct Usage {
     reserved: HashMap<TenantKey, u64>,
     /// Tenants with a replacement of a held blob under way above their quota.
     replacing: HashSet<TenantKey>,
+    /// Disk taken by the journals of a tenant's names.
+    journals: HashMap<TenantKey, u64>,
+    /// Names a tenant holds or is writing.
+    names: HashMap<TenantKey, u64>,
 }
 
 impl Usage {
     fn of(&self, tenant: &TenantKey) -> u64 {
         self.held.get(tenant).copied().unwrap_or(0)
             + self.reserved.get(tenant).copied().unwrap_or(0)
+            + self.journals.get(tenant).copied().unwrap_or(0)
     }
 
     fn total(&self) -> u64 {
-        self.held.values().sum::<u64>() + self.reserved.values().sum::<u64>()
+        self.held.values().sum::<u64>()
+            + self.reserved.values().sum::<u64>()
+            + self.journals.values().sum::<u64>()
     }
 }
 
@@ -172,18 +192,70 @@ fn walk(
     Ok(())
 }
 
-/// The disk the blobs below `root` take, for the capacity the Agent
-/// advertises when no store is open in this process.
+/// The disk the blobs and the journals below `root` take, for the capacity the
+/// Agent advertises when no store is open in this process.
 pub fn held_bytes(root: &Path) -> io::Result<u64> {
     let mut total = 0;
     walk(root, |_, size| total += disk_bytes(size), |_, _| {})?;
+    crate::books::scan(root, false, |_, _, length| total += journal_bytes(length))?;
     Ok(total)
 }
 
 impl Store {
-    /// The disk all held blobs take.
+    /// The disk all held blobs and journals take.
     pub fn held_total(&self) -> u64 {
-        self.usage().held.values().sum()
+        let usage = self.usage();
+        usage.held.values().sum::<u64>() + usage.journals.values().sum::<u64>()
+    }
+
+    /// Counts one more name of `tenant`, if it may have one.
+    pub(crate) fn take_name(&self, tenant: &TenantKey) -> Result<(), StoreError> {
+        let quota = *self
+            .limits
+            .tenants
+            .get(tenant)
+            .ok_or(StoreError::UnknownTenant)?;
+        let allowed = (quota / QUOTA_PER_NAME).min(MAX_NAMES);
+        let mut usage = self.usage();
+        let names = usage.names.entry(*tenant).or_default();
+        if *names >= allowed {
+            return Err(StoreError::TooManyNames);
+        }
+        *names += 1;
+        Ok(())
+    }
+
+    /// Gives back a name that was not written down.
+    pub(crate) fn drop_name(&self, tenant: &TenantKey) {
+        let mut usage = self.usage();
+        let names = usage.names.entry(*tenant).or_default();
+        *names = names.saturating_sub(1);
+    }
+
+    /// Charges a journal of `tenant` that is about to grow from `from` to `to`
+    /// bytes to its quota.
+    pub(crate) fn grow_journal(
+        &self,
+        tenant: &TenantKey,
+        from: u64,
+        to: u64,
+    ) -> Result<(), StoreError> {
+        let more = journal_bytes(to).saturating_sub(journal_bytes(from));
+        if more == 0 {
+            return Ok(());
+        }
+        let mut usage = self.usage();
+        self.check_quota(&usage, tenant, more)?;
+        *usage.journals.entry(*tenant).or_default() += more;
+        Ok(())
+    }
+
+    /// Undoes [`Store::grow_journal`] for a line that was not written.
+    pub(crate) fn shrink_journal(&self, tenant: &TenantKey, from: u64, to: u64) {
+        let less = journal_bytes(to).saturating_sub(journal_bytes(from));
+        let mut usage = self.usage();
+        let journals = usage.journals.entry(*tenant).or_default();
+        *journals = journals.saturating_sub(less);
     }
 
     pub(crate) fn tenant_count(&self) -> usize {
@@ -211,6 +283,10 @@ impl Store {
         for path in leftovers {
             fs::remove_file(path)?;
         }
+        crate::books::scan(root, true, |tenant, names, length| {
+            *usage.names.entry(tenant).or_default() += names;
+            *usage.journals.entry(tenant).or_default() += journal_bytes(length);
+        })?;
         Ok(Arc::new(Self {
             root: root.to_path_buf(),
             blobs,
@@ -516,13 +592,19 @@ impl Upload {
         Ok(())
     }
 
-    /// Checks the size and the identifier, then makes the blob durable.
-    pub async fn commit(mut self) -> Result<(), StoreError> {
+    /// Checks the size and the identifier and syncs the bytes, which are still
+    /// no blob: a caller that has to write something down first does it between
+    /// this and [`Upload::commit`].
+    pub(crate) async fn seal(&mut self) -> Result<(), StoreError> {
+        if self.file.is_none() {
+            return Ok(());
+        }
         if self.written != self.size {
             return Err(StoreError::SizeMismatch);
         }
         if !self.leaf.is_empty() {
             self.leaves.push(merkle::leaf_hash(&self.leaf));
+            self.leaf.clear();
         }
         if merkle::root(&self.leaves) != Some(self.id) {
             return Err(StoreError::DigestMismatch);
@@ -530,8 +612,12 @@ impl Upload {
         let mut file = self.file.take().ok_or(StoreError::SizeMismatch)?;
         file.flush().await?;
         file.sync_all().await?;
-        drop(file);
+        Ok(())
+    }
 
+    /// Checks the size and the identifier, then makes the blob durable.
+    pub async fn commit(mut self) -> Result<(), StoreError> {
+        self.seal().await?;
         let store = Arc::clone(&self.store);
         let target = store.blob_path(&self.tenant, &self.id);
         let cost = disk_bytes(self.size);

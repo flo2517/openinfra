@@ -65,6 +65,9 @@ pub struct Terms {
     pub tenant: TenantKey,
     pub genesis: [u8; 32],
     pub lease: u64,
+    /// The account of the Agent the writes come from. That its present key
+    /// opened the connection is checked against the chain.
+    pub agent: [u8; 32],
     pub streams: u8,
     pub max_day_bytes: u64,
     pub max_total_bytes: u64,
@@ -93,12 +96,11 @@ impl Reader<'_> {
     }
 }
 
-/// Checks that `grant` lets `writer` write on the node `node`. `keys` holds,
-/// per tenant that may grant, the short id of its composite key. The lease,
-/// the expiry and the name are the caller's to check.
+/// Checks that `grant` lets an Agent write on the node `node`, an account.
+/// `keys` holds, per tenant that may grant, the short id of its composite key.
+/// The writer, the lease, the expiry and the name are the caller's to check.
 pub fn check(
     grant: &WriteGrant,
-    writer: &[u8; 32],
     node: &[u8; 32],
     keys: &HashMap<TenantKey, [u8; 32]>,
 ) -> Result<Terms, WriteError> {
@@ -139,9 +141,6 @@ pub fn check(
         return Err(WriteError::Malformed);
     }
     // The cheap refusals come before the signatures.
-    if &agent != writer {
-        return Err(WriteError::OtherWriter);
-    }
     if keys.get(&tenant) != Some(&composite::short_id(&grant.public_key)) {
         return Err(WriteError::UnknownKey);
     }
@@ -154,6 +153,7 @@ pub fn check(
         tenant,
         genesis,
         lease,
+        agent,
         streams,
         max_day_bytes,
         max_total_bytes,
@@ -218,6 +218,7 @@ mod tests {
             tenant: [0; 32],
             genesis: [0; 32],
             lease: 42,
+            agent: [0; 32],
             streams: 0b001,
             max_day_bytes: 0,
             max_total_bytes: 0,

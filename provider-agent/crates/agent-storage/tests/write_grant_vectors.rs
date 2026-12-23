@@ -58,7 +58,16 @@ fn the_node_agrees_with_the_shared_vectors() {
         if !text(case, "listed_grant_key_id").is_empty() {
             listed.insert(tenant, hash(case, "listed_grant_key_id"));
         }
-        let verdict = write::check(&grant, &hash(case, "writer"), &hash(case, "node"), &listed);
+        // The node reads who `writer` acts for on the chain: here it is the
+        // writer's own account.
+        let writer = hash(case, "writer");
+        let verdict = write::check(&grant, &hash(case, "node"), &listed).and_then(|accepted| {
+            if accepted.agent == writer {
+                Ok(accepted)
+            } else {
+                Err(WriteError::OtherWriter)
+            }
+        });
         let expected = match text(case, "expect") {
             "ok" => {
                 accepted = Some(verdict.unwrap_or_else(|error| panic!("{name}: {error}")));
@@ -78,6 +87,7 @@ fn the_node_agrees_with_the_shared_vectors() {
     assert_eq!(accepted.tenant, tenant);
     assert_eq!(accepted.genesis, hash(terms, "genesis"));
     assert_eq!(accepted.lease, number(terms, "lease"));
+    assert_eq!(accepted.agent, hash(terms, "agent"));
     assert_eq!(u64::from(accepted.streams), number(terms, "streams"));
     assert_eq!(accepted.max_day_bytes, number(terms, "max_day_bytes"));
     assert_eq!(accepted.max_total_bytes, number(terms, "max_total_bytes"));
