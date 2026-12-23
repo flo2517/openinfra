@@ -1,0 +1,688 @@
+use super::*;
+use crate::protocol::Peer;
+use std::sync::{Arc, Mutex};
+
+const OWN: u64 = 1;
+const OTHER: u64 = 2;
+const CONSUMER: AccountId = [7; 32];
+const TAG: NetworkTag = [8; 32];
+
+#[derive(Default)]
+struct State {
+    head: u64,
+    lag: u64,
+    down: bool,
+    memberships: HashMap<u64, Membership>,
+    leases: HashMap<u64, LeaseState>,
+    published: Vec<(u64, Key)>,
+    records: Vec<PeerRecord>,
+    requests: Vec<Request>,
+    handshakes: Vec<Handshake>,
+    helper_down: bool,
+}
+
+/// One fake for the chain, the mailboxes and the helper.
+#[derive(Clone, Default)]
+struct Fake(Arc<Mutex<State>>);
+
+impl Fake {
+    fn with<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
+        change(&mut self.0.lock().unwrap())
+    }
+
+    fn join(&self, lease_id: u64, slot: u8) {
+        self.with(|s| {
+            let membership = Membership {
+                consumer: CONSUMER,
+                network_tag: TAG,
+                slot,
+                wg_public_key: None,
+            };
+            s.memberships.insert(lease_id, membership);
+            let open = LeaseState {
+                open: true,
+                end_block: 1_000,
+            };
+            s.leases.insert(lease_id, open);
+        });
+    }
+
+    fn set_key(&self, lease_id: u64, key: Key) {
+        self.with(|s| s.memberships.get_mut(&lease_id).unwrap().wg_public_key = Some(key));
+    }
+
+    /// Finality catches up with every key submitted.
+    fn finalize(&self) {
+        let published = self.with(|s| std::mem::take(&mut s.published));
+        for (lease_id, key) in published {
+            self.set_key(lease_id, key);
+        }
+    }
+
+    /// The peer's key is on-chain and its record delivered.
+    fn peer(&self, lease_id: u64, slot: u8, key: u8, sequence: u64) {
+        self.join(lease_id, slot);
+        self.set_key(lease_id, Key([key; 32]));
+        self.with(|s| {
+            s.records.retain(|r| r.sender_lease_id != lease_id);
+            s.records.push(PeerRecord {
+                sender_node: [9; 32],
+                sender_lease_id: lease_id,
+                wg_public_key: Key([key; 32]),
+                endpoint: Some("203.0.113.9:51820".parse().unwrap()),
+                preshared_key: Key([5; 32]),
+                sequence,
+                deadline_block: 900,
+            });
+        });
+    }
+
+    fn requests(&self) -> Vec<Request> {
+        self.with(|s| std::mem::take(&mut s.requests))
+    }
+}
+
+impl MeshChain for Fake {
+    async fn head(&self) -> Result<Head, String> {
+        self.with(|s| {
+            if s.down {
+                return Err("down".into());
+            }
+            Ok(Head {
+                hash: [0; 32],
+                number: s.head,
+                finality_lag: s.lag,
+            })
+        })
+    }
+
+    async fn membership(&self, _: BlockHash, id: u64) -> Result<Option<Membership>, String> {
+        Ok(self.with(|s| s.memberships.get(&id).cloned()))
+    }
+
+    async fn slots(
+        &self,
+        _: BlockHash,
+        consumer: AccountId,
+        tag: NetworkTag,
+    ) -> Result<Vec<Option<u64>>, String> {
+        Ok(self.with(|s| {
+            let mut slots = vec![None; 16];
+            for (id, m) in &s.memberships {
+                if m.consumer == consumer && m.network_tag == tag {
+                    slots[usize::from(m.slot)] = Some(*id);
+                }
+            }
+            slots
+        }))
+    }
+
+    async fn lease(&self, _: BlockHash, id: u64) -> Result<Option<LeaseState>, String> {
+        Ok(self.with(|s| s.leases.get(&id).copied()))
+    }
+
+    async fn publish_mesh_key(&self, lease_id: u64, key: Key) -> Result<(), String> {
+        self.with(|s| s.published.push((lease_id, key)));
+        Ok(())
+    }
+}
+
+impl PeerRecords for Fake {
+    async fn exchange(&self, _turn: Turn<'_>) -> Vec<PeerRecord> {
+        self.with(|s| s.records.clone())
+    }
+
+    async fn forget(&self, _lease_id: u64) {}
+}
+
+impl MeshHelper for Fake {
+    async fn call(&self, request: Request) -> Result<Vec<Handshake>, String> {
+        self.with(|s| {
+            if s.helper_down {
+                return Err("helper down".into());
+            }
+            s.requests.push(request);
+            Ok(s.handshakes.clone())
+        })
+    }
+}
+
+type Tested = Controller<Fake, Fake, Fake>;
+
+struct World {
+    fake: Fake,
+    dir: tempfile::TempDir,
+    start: Instant,
+}
+
+impl World {
+    fn new() -> Self {
+        let fake = Fake::default();
+        fake.with(|s| s.head = 100);
+        fake.join(OWN, 0);
+        World {
+            fake,
+            dir: tempfile::tempdir().unwrap(),
+            start: Instant::now(),
+        }
+    }
+
+    fn controller(&self, ports: RangeInclusive<u16>) -> Tested {
+        Controller::open(
+            self.fake.clone(),
+            self.fake.clone(),
+            self.fake.clone(),
+            self.dir.path().join("mesh"),
+            ports,
+            |_| None,
+        )
+        .unwrap()
+    }
+
+    fn at(&self, seconds: u64) -> Now {
+        Now {
+            monotonic: self.start + Duration::from_secs(seconds),
+            unix: 10_000 + seconds,
+        }
+    }
+
+    async fn pass(&self, controller: &mut Tested) -> Report {
+        self.pass_at(controller, 0).await
+    }
+
+    async fn pass_at(&self, controller: &mut Tested, seconds: u64) -> Report {
+        let leases = [local(OWN)];
+        let mut reports = controller.reconcile(&leases, self.at(seconds)).await;
+        reports.remove(&OWN).unwrap()
+    }
+}
+
+fn local(lease_id: u64) -> LocalLease {
+    LocalLease {
+        lease_id,
+        container_id: format!("{lease_id:012x}"),
+        tenant_signed: true,
+    }
+}
+
+fn peers_set(requests: &[Request]) -> Vec<Peer> {
+    requests
+        .iter()
+        .rev()
+        .find_map(|r| match r {
+            Request::SetPeers { peers, .. } => Some(peers.clone()),
+            _ => None,
+        })
+        .expect("set_peers was called")
+}
+
+/// A first pass publishes the own key, and finality shows it: records are
+/// only exchanged from then on.
+async fn published(world: &World, controller: &mut Tested) {
+    world.pass(controller).await;
+    world.fake.finalize();
+    world.fake.requests();
+}
+
+fn attached_key(requests: &[Request]) -> Key {
+    requests
+        .iter()
+        .find_map(|r| match r {
+            Request::Attach { private_key, .. } => Some(public_of(private_key)),
+            _ => None,
+        })
+        .expect("attach was called")
+}
+
+#[tokio::test]
+async fn a_joined_lease_publishes_its_key_and_meets_its_peers() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    let report = world.pass(&mut controller).await;
+    assert_eq!(
+        report,
+        Report::Meshed {
+            published: false,
+            peers: Vec::new()
+        }
+    );
+    let own = attached_key(&world.fake.requests());
+    assert_eq!(
+        world.fake.with(|s| s.published.clone()),
+        [(OWN, own.clone())]
+    );
+    // Not submitted again while finality is on its way.
+    world.pass(&mut controller).await;
+    assert_eq!(world.fake.with(|s| s.published.len()), 1);
+    world.fake.finalize();
+
+    world.fake.peer(OTHER, 1, 2, 1);
+    let report = world.pass(&mut controller).await;
+    let peers = peers_set(&world.fake.requests());
+    assert_eq!(peers.len(), 1);
+    assert_eq!((peers[0].slot, &peers[0].public_key), (1, &Key([2; 32])));
+    // Configured, but not reachable without a handshake.
+    assert_eq!(
+        report,
+        Report::Meshed {
+            published: true,
+            peers: vec![PeerReport {
+                lease_id: OTHER,
+                state: PeerState::Configured,
+                link: Link::Waiting
+            }]
+        }
+    );
+    world.fake.with(|s| {
+        s.handshakes = vec![Handshake {
+            public_key: Key([2; 32]),
+            at: Some(9_999),
+            endpoint: None,
+        }]
+    });
+    let Report::Meshed { peers, .. } = world.pass(&mut controller).await else {
+        panic!("meshed");
+    };
+    assert_eq!(peers[0].link, Link::Connected);
+}
+
+#[tokio::test]
+async fn a_peer_that_rotates_leaves_or_expires_is_dropped() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    published(&world, &mut controller).await;
+    world.fake.peer(OTHER, 1, 2, 1);
+    world.pass(&mut controller).await;
+    assert_eq!(peers_set(&world.fake.requests()).len(), 1);
+
+    // Its key changes on-chain before its new record arrives.
+    world.fake.set_key(OTHER, Key([3; 32]));
+    world.pass(&mut controller).await;
+    assert!(peers_set(&world.fake.requests()).is_empty());
+    world.fake.peer(OTHER, 1, 3, 2);
+    world.pass(&mut controller).await;
+    let peers = peers_set(&world.fake.requests());
+    assert_eq!(peers[0].public_key, Key([3; 32]));
+
+    // Past its end block, with no terminal transition.
+    world
+        .fake
+        .with(|s| s.leases.get_mut(&OTHER).unwrap().end_block = 100);
+    world.pass(&mut controller).await;
+    assert!(peers_set(&world.fake.requests()).is_empty());
+
+    // Gone from the network.
+    world.fake.peer(OTHER, 1, 3, 3);
+    world.pass(&mut controller).await;
+    assert_eq!(peers_set(&world.fake.requests()).len(), 1);
+    world.fake.with(|s| s.memberships.remove(&OTHER));
+    world.pass(&mut controller).await;
+    assert!(peers_set(&world.fake.requests()).is_empty());
+}
+
+#[tokio::test]
+async fn leaving_detaches_and_rejoining_takes_a_new_key_but_no_old_record() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    published(&world, &mut controller).await;
+    world.fake.peer(OTHER, 1, 2, 5);
+    world.pass(&mut controller).await;
+    let first = attached_key(&world.fake.requests());
+
+    world.fake.with(|s| s.memberships.remove(&OWN));
+    assert_eq!(world.pass(&mut controller).await, Report::NotMeshed);
+    assert!(matches!(
+        world.fake.requests()[..],
+        [Request::Detach { lease_id: OWN, .. }]
+    ));
+    assert!(controller.keys.leases().unwrap().is_empty());
+    // Nothing more to do on the next pass.
+    world.pass(&mut controller).await;
+    assert!(world.fake.requests().is_empty());
+
+    world.fake.join(OWN, 0);
+    world.fake.peer(OTHER, 1, 2, 4);
+    world.pass(&mut controller).await;
+    assert_ne!(attached_key(&world.fake.requests()), first);
+    world.fake.finalize();
+    world.pass(&mut controller).await;
+    let requests = world.fake.requests();
+    // Sequence 4 is older than what this lease had accepted.
+    assert!(peers_set(&requests).is_empty());
+}
+
+#[tokio::test]
+async fn an_own_rotation_takes_over_once_the_chain_shows_it() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    world.pass(&mut controller).await;
+    let old = attached_key(&world.fake.requests());
+    world.fake.finalize();
+
+    controller.rotate(OWN).unwrap();
+    world.pass(&mut controller).await;
+    // The old key stays on the interface until the new one is finalized.
+    assert_eq!(attached_key(&world.fake.requests()), old);
+    let new = world.fake.with(|s| s.published[0].1.clone());
+    assert_ne!(new, old);
+    world.fake.finalize();
+
+    let report = world.pass(&mut controller).await;
+    assert_eq!(attached_key(&world.fake.requests()), new);
+    assert!(matches!(
+        report,
+        Report::Meshed {
+            published: true,
+            ..
+        }
+    ));
+    assert!(controller.keys.staged(OWN).unwrap().is_none());
+    assert!(world.fake.with(|s| s.published.is_empty()));
+}
+
+#[tokio::test]
+async fn an_old_view_drops_every_peer_and_so_does_a_long_outage() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    published(&world, &mut controller).await;
+    world.fake.peer(OTHER, 1, 2, 1);
+    world.pass(&mut controller).await;
+    world.fake.requests();
+
+    world.fake.with(|s| s.lag = MAX_FINALITY_LAG + 1);
+    assert_eq!(world.pass(&mut controller).await, Report::Stale);
+    assert!(peers_set(&world.fake.requests()).is_empty());
+    world.fake.with(|s| s.lag = 0);
+    world.pass(&mut controller).await;
+    world.fake.requests();
+
+    // Unreadable: kept for as long as the finality bound, then dropped.
+    world.fake.with(|s| s.down = true);
+    let report = world.pass_at(&mut controller, 60).await;
+    assert!(matches!(report, Report::Failed(_)));
+    assert!(world.fake.requests().is_empty());
+    world.pass_at(&mut controller, 61).await;
+    assert!(peers_set(&world.fake.requests()).is_empty());
+
+    // Just restarted and unable to read: the interface may still have peers.
+    drop(controller);
+    let mut restarted = world.controller(51820..=51821);
+    world.pass_at(&mut restarted, 0).await;
+    assert!(peers_set(&world.fake.requests()).is_empty());
+}
+
+#[tokio::test]
+async fn a_restart_keeps_the_port_the_key_and_the_records() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    published(&world, &mut controller).await;
+    world.fake.peer(OTHER, 1, 2, 1);
+    world.pass(&mut controller).await;
+    let before = world.fake.requests();
+    drop(controller);
+
+    let mut restarted = world.controller(51820..=51821);
+    world.pass(&mut restarted).await;
+    assert_eq!(world.fake.requests(), before);
+    let state = world.dir.path().join("mesh").join(STATE_FILE);
+    let mode = std::os::unix::fs::PermissionsExt::mode(&fs::metadata(state).unwrap().permissions());
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[tokio::test]
+async fn a_custodial_lease_is_never_meshed() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    let lease = LocalLease {
+        tenant_signed: false,
+        ..local(OWN)
+    };
+    let reports = controller.reconcile(&[lease], world.at(0)).await;
+    assert_eq!(reports[&OWN], Report::Refused);
+    assert!(world.fake.requests().is_empty());
+    assert!(world.fake.with(|s| s.published.is_empty()));
+}
+
+#[tokio::test]
+async fn a_workload_that_is_gone_is_detached_and_its_port_freed() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51820);
+    world.fake.join(OTHER, 1);
+    let both = [local(OWN), local(OTHER)];
+    let reports = controller.reconcile(&both, world.at(0)).await;
+    assert_eq!(reports[&OTHER], Report::Failed("no mesh port left".into()));
+    world.fake.requests();
+
+    let reports = controller.reconcile(&[local(OTHER)], world.at(0)).await;
+    assert!(matches!(reports[&OTHER], Report::Meshed { .. }));
+    let requests = world.fake.requests();
+    assert!(matches!(
+        &requests[0],
+        Request::Detach { lease_id: OWN, container_id } if container_id == "000000000001"
+    ));
+    assert_eq!(controller.keys.leases().unwrap(), [OTHER]);
+}
+
+#[tokio::test]
+async fn a_replaced_container_loses_the_old_interface_and_keeps_the_key() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    world.pass(&mut controller).await;
+    let key = attached_key(&world.fake.requests());
+
+    let lease = LocalLease {
+        container_id: "ffffffffffff".into(),
+        ..local(OWN)
+    };
+    controller.reconcile(&[lease], world.at(0)).await;
+    let requests = world.fake.requests();
+    assert!(matches!(
+        &requests[0],
+        Request::Detach { container_id, .. } if container_id == "000000000001"
+    ));
+    assert_eq!(attached_key(&requests), key);
+}
+
+#[tokio::test]
+async fn the_key_outlives_an_interface_that_could_not_be_removed() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    world.pass(&mut controller).await;
+    world.fake.with(|s| {
+        s.memberships.remove(&OWN);
+        s.helper_down = true;
+    });
+    assert!(matches!(
+        world.pass(&mut controller).await,
+        Report::Failed(_)
+    ));
+    assert_eq!(controller.keys.leases().unwrap(), [OWN]);
+    world.fake.with(|s| s.helper_down = false);
+    assert_eq!(world.pass(&mut controller).await, Report::NotMeshed);
+    assert!(controller.keys.leases().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_peer_that_never_answers_is_dialled_less_and_less() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    published(&world, &mut controller).await;
+    world.fake.peer(OTHER, 1, 2, 1);
+
+    let mut dialled = Vec::new();
+    for seconds in (0..3_600).step_by(15) {
+        world.pass_at(&mut controller, seconds).await;
+        let peer = peers_set(&world.fake.requests()).remove(0);
+        assert_eq!(peer.endpoint.is_none(), peer.forget_endpoint);
+        if peer.endpoint.is_some() {
+            dialled.push(seconds);
+        }
+    }
+    assert_eq!(dialled, [0, 15, 150, 165, 780, 795]);
+
+    // A connected peer keeps the address WireGuard has for it.
+    world.fake.with(|s| {
+        s.handshakes = vec![Handshake {
+            public_key: Key([2; 32]),
+            at: Some(13_600),
+            endpoint: Some("203.0.113.9:40000".parse().unwrap()),
+        }]
+    });
+    // The first pass only learns of the handshake.
+    world.pass_at(&mut controller, 3_600).await;
+    world.fake.requests();
+    world.pass_at(&mut controller, 3_615).await;
+    let peer = peers_set(&world.fake.requests()).remove(0);
+    assert_eq!((peer.endpoint, peer.forget_endpoint), (None, false));
+}
+
+fn handshake(key: u8, at: Option<u64>) -> Handshake {
+    Handshake {
+        public_key: Key([key; 32]),
+        at,
+        endpoint: None,
+    }
+}
+
+/// The one peer's report.
+fn only(report: Report) -> PeerReport {
+    let Report::Meshed { peers, .. } = report else {
+        panic!("not meshed: {report:?}");
+    };
+    assert_eq!(peers.len(), 1);
+    peers[0]
+}
+
+/// A connected peer, as the start of a session.
+async fn connected(world: &World, controller: &mut Tested) {
+    published(world, controller).await;
+    world.fake.peer(OTHER, 1, 2, 1);
+    world
+        .fake
+        .with(|s| s.handshakes = vec![handshake(2, Some(10_000))]);
+    assert_eq!(only(world.pass(controller).await).link, Link::Connected);
+    world.fake.requests();
+}
+
+/// ADR-065 §6: unreachable after 3 minutes without a handshake, and never
+/// connected without one.
+#[tokio::test]
+async fn a_partitioned_peer_is_unreachable_after_three_minutes() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    published(&world, &mut controller).await;
+    world.fake.peer(OTHER, 1, 2, 1);
+    for (seconds, link) in [
+        (0, Link::Waiting),
+        (180, Link::Waiting),
+        (181, Link::Unreachable),
+    ] {
+        let report = only(world.pass_at(&mut controller, seconds).await);
+        assert_eq!(report.link, link, "at {seconds} s");
+    }
+
+    // It answers, then the path is cut: 3 minutes after that handshake.
+    world
+        .fake
+        .with(|s| s.handshakes = vec![handshake(2, Some(10_200))]);
+    let report = only(world.pass_at(&mut controller, 200).await);
+    assert_eq!(report.link, Link::Connected);
+    let report = only(world.pass_at(&mut controller, 380).await);
+    assert_eq!(report.link, Link::Connected);
+    let report = only(world.pass_at(&mut controller, 381).await);
+    assert_eq!(report.link, Link::Unreachable);
+
+    // The helper forgetting the handshake does not restart the count.
+    world.fake.with(|s| s.handshakes = vec![handshake(2, None)]);
+    let report = only(world.pass_at(&mut controller, 390).await);
+    assert_eq!(report.link, Link::Unreachable);
+}
+
+/// ADR-065 §6: expiry holds at the end block, with no terminal transition,
+/// while the session runs.
+#[tokio::test]
+async fn expiry_mid_session_removes_the_peer_then_the_interface() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    connected(&world, &mut controller).await;
+
+    world
+        .fake
+        .with(|s| s.leases.get_mut(&OTHER).unwrap().end_block = s.head);
+    let report = only(world.pass(&mut controller).await);
+    assert!(peers_set(&world.fake.requests()).is_empty());
+    assert_eq!(report.state, PeerState::LeaseEnded);
+    assert_ne!(report.link, Link::Connected);
+
+    // The own lease's end takes the interface and the key with it.
+    world
+        .fake
+        .with(|s| s.leases.get_mut(&OWN).unwrap().end_block = s.head);
+    assert_eq!(world.pass(&mut controller).await, Report::NotMeshed);
+    assert!(matches!(
+        world.fake.requests()[..],
+        [Request::Detach { lease_id: OWN, .. }]
+    ));
+    assert!(controller.keys.leases().unwrap().is_empty());
+}
+
+/// ADR-065 §6: a revoked peer is gone in the first pass that reads the
+/// finalized revocation, even while its handshake is recent.
+#[tokio::test]
+async fn revocation_removes_a_connected_peer_in_the_next_pass() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    connected(&world, &mut controller).await;
+    world.fake.with(|s| s.memberships.remove(&OTHER));
+    let report = world.pass(&mut controller).await;
+    assert!(peers_set(&world.fake.requests()).is_empty());
+    assert_eq!(
+        report,
+        Report::Meshed {
+            published: true,
+            peers: Vec::new()
+        }
+    );
+}
+
+/// ADR-065 §3: a record under a key the chain does not show configures
+/// nothing, and neither does one from a lease that is not a member.
+#[tokio::test]
+async fn a_wrong_key_or_a_stranger_configures_no_peer() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    published(&world, &mut controller).await;
+    world.fake.peer(OTHER, 1, 2, 1);
+    // The record still carries key 2; the chain now shows key 3.
+    world.fake.set_key(OTHER, Key([3; 32]));
+    let report = only(world.pass(&mut controller).await);
+    assert!(peers_set(&world.fake.requests()).is_empty());
+    assert_eq!(report.state, PeerState::NoRecord);
+
+    // A record from a lease the network does not list.
+    world.fake.peer(OTHER, 1, 3, 2);
+    world.fake.with(|s| s.memberships.remove(&OTHER));
+    world.pass(&mut controller).await;
+    assert!(peers_set(&world.fake.requests()).is_empty());
+}
+
+/// Blocks are turned into time with a constant; this fails if the runtime's
+/// block time moves without it.
+#[test]
+fn the_block_time_is_the_runtimes() {
+    let runtime = include_str!("../../../../../blockchain/runtime/src/lib.rs");
+    // The runtime names the block time, or only pallet-timestamp's half of it.
+    let after = |marker: &str, end: char| {
+        runtime
+            .split_once(marker)
+            .and_then(|(_, rest)| rest.split_once(end))
+            .and_then(|(number, _)| number.replace('_', "").parse::<u64>().ok())
+    };
+    let block = after("pub const BLOCK_TIME_MS: u64 = ", ';').or_else(|| {
+        after("type MinimumPeriod = frame::traits::ConstU64<", '>').map(|period| 2 * period)
+    });
+    assert_eq!(
+        BLOCK_TIME,
+        Duration::from_millis(block.expect("the runtime's block time"))
+    );
+}

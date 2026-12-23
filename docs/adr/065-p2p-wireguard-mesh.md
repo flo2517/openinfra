@@ -154,3 +154,25 @@ Each was accepted with the recommended answer.
 3. **Addresses.** Keep provider addresses off-chain, encrypted in mailboxes, at the cost of depending on a mailbox to establish a tunnel? Recommended: yes.
 4. **Privilege.** Allow a small privileged helper on the provider host? Recommended: yes.
 5. **Post-quantum.** Include the X-Wing pre-shared key in the first release? Recommended: yes.
+
+## Amendment 1: bounding what a member can make Agents send
+
+**Status: Accepted 2026-12-22, decided by the coordinator under Florian's delegation** (technical ADRs; money, security, the owner's machine and the project's goal stay the owner's).
+
+**Problem.** An Agent cannot check that the address in a peer record is the sender's. A member provider can name any public address, and each Agent that shares a network with it then sends WireGuard handshake initiations there.
+
+**What changes.**
+
+- An Agent neither advertises nor dials an address that is not public: private, loopback, link-local, carrier-grade NAT, multicast, documentation and reserved ranges, by the same rule as mailbox locators. A declared development network (a setting that is off by default) allows private ranges, never loopback, link-local or group addresses.
+- An address that does not answer gets a burst of 30 seconds, another after 2 minutes, a last one after 10 more minutes, and is then abandoned. After abandonment, a newly announced record buys one burst, no sooner than 30 minutes later. The count belongs to the address, whoever names it, on whatever port.
+- An Agent dials at most 4 different addresses announced by one provider within an hour, whatever leases that provider holds.
+- A handshake that comes back from an address clears its count. A connected peer is left to WireGuard's own endpoint tracking.
+- A peer record is valid for about one hour (1,200 blocks of 3 seconds) and sent again at half that time, so a wrong or old address does not outlive it by much.
+
+**What remains (accepted in the first release).** A member can still aim the Agents it shares a network with at a third party. Per Agent and target this is about 30 packets (under 6 KB) over 13 minutes, then about 10 packets every 30 minutes for as long as the member keeps sending records. It adds up over Agents: up to 15 in one network, more if the member holds leases in many tenants' networks. No workload traffic goes there, since nothing is sent without a completed handshake.
+
+The bounds are held by the running Agent. They are kept in memory, so a restart starts them again. An Agent that stops leaves the interface as it last set it, and the kernel goes on retrying those addresses until the interface is removed. An Agent must reconcile at least every 15 seconds for the figures above to hold.
+
+**Cost to honest peers.** After an outage longer than 13 minutes, two peers may take about 30 more minutes to reconnect. It is sooner if one of the two Agents restarted, since it starts its counts again and dials.
+
+Since the count belongs to the address, a member can also delay another member's first connection by up to about 30 minutes, by naming that member's real address in its own record before that member joins or returns. It cannot be kept out longer: each burst dials every record that names the address, and its answer clears the count. This is an accepted limit.

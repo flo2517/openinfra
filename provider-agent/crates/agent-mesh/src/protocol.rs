@@ -26,6 +26,10 @@ pub struct Peer {
     /// Never optional: every pair of members has one (ADR-065 §4), and the
     /// helper brings up no peer without it.
     pub preshared_key: Key,
+    /// Stop sending to the address the interface has for this peer, unless a
+    /// handshake with it is recent.
+    #[serde(default)]
+    pub forget_endpoint: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +59,9 @@ pub struct Handshake {
     pub public_key: Key,
     /// Seconds since the Unix epoch; `None` if there never was one.
     pub at: Option<u64>,
+    /// Where the interface sends to this peer now.
+    #[serde(default)]
+    pub endpoint: Option<SocketAddr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

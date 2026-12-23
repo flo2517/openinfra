@@ -1,0 +1,711 @@
+//! ADR-065 §6: the Agent's loop body. It reads finalized membership, keeps one
+//! key per meshed lease and publishes its public half, turns the network's
+//! member list and the peer records received into a peer set, and has the
+//! helper apply it. Nothing calls it unless the mesh is enabled.
+//!
+//! The chain, the peer records and the helper are traits: the chain adapter
+//! needs `pallet-mesh` in the runtime, and records need the mailbox operations
+//! of ADR-065 slice 2.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::future::Future;
+use std::io;
+use std::net::IpAddr;
+use std::ops::RangeInclusive;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::dial::Dialer;
+use crate::keys::{public_of, KeyStore};
+use crate::private_file;
+use crate::protocol::{Handshake, HelperClient, Peer, Request};
+use crate::reconcile::{
+    desired, reachable, Desired, Member, PeerRecord, PeerState, RecordBook, View,
+    UNREACHABLE_AFTER_SECS,
+};
+use crate::secret::Key;
+
+/// ADR-044's `MaxFinalityLag`, in blocks.
+pub const MAX_FINALITY_LAG: u64 = 20;
+/// The runtime's slot: twice its `MinimumPeriod`. A test below holds it to
+/// the runtime's source.
+pub const BLOCK_TIME: Duration = Duration::from_secs(3);
+const UNREACHABLE_AFTER: Duration = Duration::from_secs(UNREACHABLE_AFTER_SECS);
+/// Blocks before a key that has not shown up on-chain is submitted again.
+const REPUBLISH_AFTER: u64 = 20;
+const STATE_FILE: &str = "state.json";
+
+pub type AccountId = [u8; 32];
+pub type NetworkTag = [u8; 32];
+pub type BlockHash = [u8; 32];
+
+/// The finalized head a pass reads at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Head {
+    pub hash: BlockHash,
+    pub number: u64,
+    /// How many blocks old it is.
+    pub finality_lag: u64,
+}
+
+/// `pallet-mesh::Memberships`, without the deposit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Membership {
+    pub consumer: AccountId,
+    pub network_tag: NetworkTag,
+    pub slot: u8,
+    pub wg_public_key: Option<Key>,
+}
+
+/// What of a lease decides whether it can be a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaseState {
+    /// Created or Active.
+    pub open: bool,
+    pub end_block: u64,
+}
+
+/// The finalized chain, as far as the mesh reads and writes it (ADR-065 §8).
+pub trait MeshChain: Send + Sync {
+    fn head(&self) -> impl Future<Output = Result<Head, String>> + Send;
+    fn membership(
+        &self,
+        at: BlockHash,
+        lease_id: u64,
+    ) -> impl Future<Output = Result<Option<Membership>, String>> + Send;
+    /// `pallet-mesh::Networks`: the index is the slot.
+    fn slots(
+        &self,
+        at: BlockHash,
+        consumer: AccountId,
+        network_tag: NetworkTag,
+    ) -> impl Future<Output = Result<Vec<Option<u64>>, String>> + Send;
+    fn lease(
+        &self,
+        at: BlockHash,
+        lease_id: u64,
+    ) -> impl Future<Output = Result<Option<LeaseState>, String>> + Send;
+    /// Submits `publish_mesh_key`. The key counts once finalized state shows it.
+    fn publish_mesh_key(
+        &self,
+        lease_id: u64,
+        public_key: Key,
+    ) -> impl Future<Output = Result<(), String>> + Send;
+}
+
+/// One lease's turn at exchanging records, with the network as finalized.
+#[derive(Debug, Clone, Copy)]
+pub struct Turn<'a> {
+    pub head: Head,
+    pub lease_id: u64,
+    pub consumer: AccountId,
+    pub network_tag: NetworkTag,
+    pub slot: u8,
+    /// The key on the interface, which finalized state shows.
+    pub public_key: &'a Key,
+    pub listen_port: u16,
+    /// The network's members, this lease included.
+    pub members: &'a [Member],
+}
+
+/// The peer record exchange (ADR-065 §3).
+pub trait PeerRecords: Send + Sync {
+    /// Sends the live peers what they lack, and returns the records received,
+    /// the newest of each sender, verified and decrypted.
+    fn exchange(&self, turn: Turn<'_>) -> impl Future<Output = Vec<PeerRecord>> + Send;
+    /// Drops what was kept to send on behalf of a lease that left the mesh.
+    fn forget(&self, lease_id: u64) -> impl Future<Output = ()> + Send;
+}
+
+/// The privileged helper.
+pub trait MeshHelper: Send + Sync {
+    fn call(&self, request: Request)
+        -> impl Future<Output = Result<Vec<Handshake>, String>> + Send;
+}
+
+impl MeshHelper for HelperClient {
+    async fn call(&self, request: Request) -> Result<Vec<Handshake>, String> {
+        HelperClient::call(self, &request)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// A workload running on this provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalLease {
+    pub lease_id: u64,
+    pub container_id: String,
+    /// The Agent verified the spec as signed by the tenant (ADR-045 v2). A
+    /// custodial spec is never meshed (ADR-065 §1).
+    pub tenant_signed: bool,
+}
+
+/// The two clocks of a pass.
+#[derive(Debug, Clone, Copy)]
+pub struct Now {
+    pub monotonic: Instant,
+    pub unix: u64,
+}
+
+/// Whether traffic can reach a peer (ADR-065 §6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Link {
+    /// A handshake within the last 3 minutes. Never said without one.
+    Connected,
+    /// No handshake yet, and not 3 minutes since the peer was first listed.
+    Waiting,
+    /// No handshake for 3 minutes, whatever the reason ([`PeerState`]).
+    Unreachable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerReport {
+    pub lease_id: u64,
+    pub state: PeerState,
+    pub link: Link,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Report {
+    /// In no network, or ended: nothing is configured.
+    NotMeshed,
+    /// Its spec is not tenant-signed.
+    Refused,
+    /// The chain view is too old: the interface stays, without peers.
+    Stale,
+    Meshed {
+        /// Finalized state shows the lease's current key.
+        published: bool,
+        peers: Vec<PeerReport>,
+    },
+    /// Why the pass could not do its work for this lease.
+    Failed(String),
+}
+
+/// What survives a restart for one lease, next to its key.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct LeaseRecord {
+    container_id: String,
+    /// Where the interface was put, until it is detached.
+    attached: Option<(NetworkTag, u8)>,
+    port: Option<u16>,
+    /// Holds pre-shared keys: the state file is private like a key file.
+    book: RecordBook,
+}
+
+pub struct Controller<C, R, H> {
+    chain: C,
+    records: R,
+    helper: H,
+    keys: KeyStore,
+    directory: PathBuf,
+    ports: RangeInclusive<u16>,
+    refuse_endpoint: fn(IpAddr) -> Option<&'static str>,
+    state: BTreeMap<u64, LeaseRecord>,
+    /// The state file as last written.
+    saved: Zeroizing<Vec<u8>>,
+    /// When each lease's chain reads last all succeeded.
+    read_at: HashMap<u64, Instant>,
+    /// The key submitted for a lease, and at which block.
+    submitted: HashMap<u64, (Key, u64)>,
+    /// What bounds the handshakes sent to addresses that do not answer.
+    dialer: Dialer,
+    /// The handshakes the helper last reported, by lease.
+    handshakes: HashMap<u64, Vec<Handshake>>,
+    /// By lease and peer: the last handshake, or else when the peer was first
+    /// listed.
+    heard: BTreeMap<(u64, u64), Instant>,
+}
+
+/// What to say of one peer, keeping `since` at its last handshake.
+fn link(handshake: Option<&Handshake>, since: &mut Instant, now: Now) -> Link {
+    if let Some(at) = handshake.and_then(|h| h.at) {
+        let age = Duration::from_secs(now.unix.saturating_sub(at));
+        if let Some(last) = now.monotonic.checked_sub(age) {
+            *since = last;
+        }
+    }
+    if reachable(handshake, now.unix) {
+        Link::Connected
+    } else if now.monotonic.saturating_duration_since(*since) > UNREACHABLE_AFTER {
+        Link::Unreachable
+    } else {
+        Link::Waiting
+    }
+}
+
+/// Leaves each peer's address only where the interface should be sending
+/// handshakes to it: a connected peer keeps what WireGuard learned, and one
+/// that does not answer is rationed.
+fn ration(
+    dialer: &mut Dialer,
+    book: &RecordBook,
+    members: &[Member],
+    last: &[Handshake],
+    peers: &mut [Peer],
+    now: Now,
+) {
+    for peer in peers {
+        let handshake = last.iter().find(|h| h.public_key == peer.public_key);
+        if reachable(handshake, now.unix) {
+            let heard = handshake.and_then(|h| h.endpoint).map(|e| e.ip());
+            if let (Some(heard), Some(announced)) = (heard, peer.endpoint) {
+                if heard.to_canonical() == announced.ip().to_canonical() {
+                    dialer.answered(announced.ip());
+                }
+            }
+            peer.endpoint = None;
+            continue;
+        }
+        let record = members
+            .iter()
+            .find(|m| m.slot == peer.slot)
+            .and_then(|m| book.record(m.lease_id));
+        let dial = match (record, peer.endpoint) {
+            (Some(record), Some(endpoint)) => {
+                dialer.may_dial(record.sender_node, endpoint.ip(), now.monotonic)
+            }
+            _ => false,
+        };
+        if !dial {
+            peer.endpoint = None;
+            peer.forget_endpoint = true;
+        }
+    }
+}
+
+impl<C: MeshChain, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
+    /// `refuse_endpoint` is the Agent's rule for addresses it will not dial.
+    pub fn open(
+        chain: C,
+        records: R,
+        helper: H,
+        directory: impl Into<PathBuf>,
+        ports: RangeInclusive<u16>,
+        refuse_endpoint: fn(IpAddr) -> Option<&'static str>,
+    ) -> io::Result<Self> {
+        let directory = directory.into();
+        let keys = KeyStore::open(&directory)?;
+        let state: BTreeMap<u64, LeaseRecord> = match fs::read(directory.join(STATE_FILE)) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "mesh state file"))?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(error) => return Err(error),
+        };
+        let mut dialer = Dialer::default();
+        let now = Instant::now();
+        for record in state.values() {
+            for (node, address) in record.book.addresses() {
+                if let Some(address) = address {
+                    dialer.announced(node, address, now);
+                }
+            }
+        }
+        Ok(Self {
+            chain,
+            records,
+            helper,
+            keys,
+            directory,
+            ports,
+            refuse_endpoint,
+            state,
+            saved: Zeroizing::default(),
+            read_at: HashMap::new(),
+            submitted: HashMap::new(),
+            dialer,
+            handshakes: HashMap::new(),
+            heard: BTreeMap::new(),
+        })
+    }
+
+    /// Starts replacing a lease's key: the new one is published, and takes
+    /// over once finalized state shows it.
+    pub fn rotate(&mut self, lease_id: u64) -> io::Result<()> {
+        self.keys.stage(lease_id).map(drop)
+    }
+
+    /// One pass over every workload the Agent runs. A lease the controller
+    /// knows that is not listed is taken out of the mesh.
+    pub async fn reconcile(&mut self, leases: &[LocalLease], now: Now) -> BTreeMap<u64, Report> {
+        let listed: BTreeSet<u64> = leases.iter().map(|l| l.lease_id).collect();
+        let mut gone: BTreeSet<u64> = self.state.keys().copied().collect();
+        gone.extend(self.keys.leases().unwrap_or_default());
+        let mut reports = BTreeMap::new();
+        for lease_id in gone.difference(&listed) {
+            if let Err(error) = self.leave(*lease_id, true).await {
+                reports.insert(*lease_id, Report::Failed(error));
+            }
+        }
+        self.dialer.prune(now.monotonic);
+        let head = self.chain.head().await;
+        for lease in leases {
+            let report = match self.one(lease, &head, now).await {
+                Ok(report) => report,
+                Err(error) => Report::Failed(error),
+            };
+            reports.insert(lease.lease_id, report);
+        }
+        if let Err(error) = self.save() {
+            tracing::warn!(%error, "cannot save the mesh state");
+        }
+        reports
+    }
+
+    async fn one(
+        &mut self,
+        lease: &LocalLease,
+        head: &Result<Head, String>,
+        now: Now,
+    ) -> Result<Report, String> {
+        let lease_id = lease.lease_id;
+        if !lease.tenant_signed {
+            self.leave(lease_id, false).await?;
+            return Ok(Report::Refused);
+        }
+        let read = match head {
+            Ok(head) => self.read(*head, lease_id).await,
+            Err(error) => Err(error.clone()),
+        };
+        let (head, found) = match read {
+            Ok(read) => read,
+            Err(error) => {
+                // A short outage keeps the tunnels; a longer one, or none
+                // ever read since the start, drops every peer.
+                let grace = BLOCK_TIME * MAX_FINALITY_LAG as u32;
+                let recent = self
+                    .read_at
+                    .get(&lease_id)
+                    .is_some_and(|at| now.monotonic.duration_since(*at) <= grace);
+                if !recent {
+                    self.drop_peers(lease_id).await?;
+                }
+                return Err(format!("cannot read the chain: {error}"));
+            }
+        };
+        self.read_at.insert(lease_id, now.monotonic);
+
+        let Some((membership, ended, members)) = found else {
+            self.leave(lease_id, false).await?;
+            return Ok(Report::NotMeshed);
+        };
+        let open = members.iter().any(|m| {
+            m.lease_id == lease_id
+                && m.open
+                && head.number.saturating_add(head.finality_lag) < m.end_block
+        });
+        if ended || !open {
+            self.leave(lease_id, true).await?;
+            return Ok(Report::NotMeshed);
+        }
+
+        // Moved to another network or slot: the old interface and key go.
+        let place = (membership.network_tag, membership.slot);
+        let moved = self
+            .state
+            .get(&lease_id)
+            .and_then(|r| r.attached)
+            .is_some_and(|attached| attached != place);
+        if moved {
+            self.leave(lease_id, false).await?;
+        }
+
+        // A new container: whatever the old one had is taken away.
+        let replaced = self
+            .state
+            .get(&lease_id)
+            .is_some_and(|r| r.attached.is_some() && r.container_id != lease.container_id);
+        if replaced {
+            self.detach(lease_id).await?;
+        }
+
+        let stale = head.finality_lag > MAX_FINALITY_LAG;
+        let (private, published) = self
+            .key(lease_id, membership.wg_public_key.as_ref(), head, stale)
+            .await?;
+        let port = self.port(lease_id)?;
+        let record = self.state.entry(lease_id).or_default();
+        record.container_id = lease.container_id.clone();
+        // Saved before the call, so that a half-done attach is detached even
+        // after a crash.
+        record.attached = Some(place);
+        self.save()
+            .map_err(|error| format!("mesh state: {error}"))?;
+        let public_key = public_of(&private);
+        self.helper
+            .call(Request::Attach {
+                lease_id,
+                container_id: lease.container_id.clone(),
+                slot: membership.slot,
+                listen_port: port,
+                private_key: private,
+            })
+            .await?;
+
+        // Peers would refuse a record under a key the chain does not show.
+        let received = if published && !stale {
+            let turn = Turn {
+                head,
+                lease_id,
+                consumer: membership.consumer,
+                network_tag: membership.network_tag,
+                slot: membership.slot,
+                public_key: &public_key,
+                listen_port: port,
+                members: &members,
+            };
+            self.records.exchange(turn).await
+        } else {
+            Vec::new()
+        };
+        for received in received {
+            let sender = members
+                .iter()
+                .find(|m| m.lease_id == received.sender_lease_id);
+            let record = self.state.entry(lease_id).or_default();
+            if let Some(sender) = sender {
+                let announced = received.endpoint.map(|e| (received.sender_node, e.ip()));
+                // A refusal is normal: the same record is offered every pass.
+                match record
+                    .book
+                    .accept(received, sender, head.number, self.refuse_endpoint)
+                {
+                    Ok(()) => {
+                        if let Some((node, address)) = announced {
+                            self.dialer.announced(node, address, now.monotonic);
+                        }
+                    }
+                    Err(error) => tracing::debug!(lease_id, %error, "peer record not taken"),
+                }
+            }
+        }
+
+        let view = View {
+            own_lease_id: lease_id,
+            finalized_block: head.number,
+            finality_lag: head.finality_lag,
+            max_finality_lag: MAX_FINALITY_LAG,
+            members: &members,
+        };
+        let book = &self.state.entry(lease_id).or_default().book;
+        match desired(&view, book) {
+            Desired::Detach => {
+                self.leave(lease_id, true).await?;
+                Ok(Report::NotMeshed)
+            }
+            Desired::Stale => {
+                self.drop_peers(lease_id).await?;
+                Ok(Report::Stale)
+            }
+            Desired::Peers { mut peers, states } => {
+                if let Some(record) = self.state.get(&lease_id) {
+                    let handshakes = self.handshakes.get(&lease_id);
+                    ration(
+                        &mut self.dialer,
+                        &record.book,
+                        &members,
+                        handshakes.map_or(&[], Vec::as_slice),
+                        &mut peers,
+                        now,
+                    );
+                }
+                let handshakes = self
+                    .helper
+                    .call(Request::SetPeers {
+                        lease_id,
+                        container_id: lease.container_id.clone(),
+                        peers,
+                    })
+                    .await?;
+                self.handshakes.insert(lease_id, handshakes.clone());
+                self.heard.retain(|(own, peer), _| {
+                    *own != lease_id || states.iter().any(|(listed, _)| listed == peer)
+                });
+                let peers = states
+                    .into_iter()
+                    .map(|(peer, state)| {
+                        let key = members
+                            .iter()
+                            .find(|m| m.lease_id == peer)
+                            .and_then(|m| m.wg_public_key.as_ref());
+                        let handshake = key
+                            .filter(|_| state == PeerState::Configured)
+                            .and_then(|key| handshakes.iter().find(|h| h.public_key == *key));
+                        let since = self.heard.entry((lease_id, peer)).or_insert(now.monotonic);
+                        PeerReport {
+                            lease_id: peer,
+                            state,
+                            link: link(handshake, since, now),
+                        }
+                    })
+                    .collect();
+                Ok(Report::Meshed { published, peers })
+            }
+        }
+    }
+
+    /// The lease's membership and its network's members, all at `head`. The
+    /// flag says that the lease itself is over, not merely out of a network.
+    #[allow(clippy::type_complexity)]
+    async fn read(
+        &self,
+        head: Head,
+        lease_id: u64,
+    ) -> Result<(Head, Option<(Membership, bool, Vec<Member>)>), String> {
+        let at = head.hash;
+        let Some(own) = self.chain.membership(at, lease_id).await? else {
+            return Ok((head, None));
+        };
+        let ended = !self
+            .chain
+            .lease(at, lease_id)
+            .await?
+            .is_some_and(|l| l.open);
+        let slots = self.chain.slots(at, own.consumer, own.network_tag).await?;
+        let mut members = Vec::new();
+        for (slot, occupant) in slots.into_iter().enumerate() {
+            let Some(occupant) = occupant else { continue };
+            let Some(membership) = self.chain.membership(at, occupant).await? else {
+                continue;
+            };
+            let Some(state) = self.chain.lease(at, occupant).await? else {
+                continue;
+            };
+            // Only what the membership itself confirms.
+            let consistent = membership.consumer == own.consumer
+                && membership.network_tag == own.network_tag
+                && usize::from(membership.slot) == slot;
+            if consistent {
+                members.push(Member {
+                    lease_id: occupant,
+                    slot: membership.slot,
+                    wg_public_key: membership.wg_public_key,
+                    open: state.open,
+                    end_block: state.end_block,
+                });
+            }
+        }
+        Ok((head, Some((own, ended, members))))
+    }
+
+    /// The private key to configure, after publishing whatever the chain is
+    /// missing, and whether the chain shows it.
+    async fn key(
+        &mut self,
+        lease_id: u64,
+        on_chain: Option<&Key>,
+        head: Head,
+        stale: bool,
+    ) -> Result<(Key, bool), String> {
+        let failed = |error: io::Error| format!("mesh key: {error}");
+        let staged = self.keys.staged(lease_id).map_err(failed)?;
+        if let Some(staged) = &staged {
+            if on_chain == Some(&public_of(staged)) {
+                self.keys.promote(lease_id).map_err(failed)?;
+            }
+        }
+        let private = self.keys.private_key(lease_id).map_err(failed)?;
+        let published = on_chain == Some(&public_of(&private));
+        // What the chain should show next.
+        let wanted = match self.keys.staged(lease_id).map_err(failed)? {
+            Some(next) => public_of(&next),
+            None => public_of(&private),
+        };
+        let pending = self.submitted.get(&lease_id).is_some_and(|(key, block)| {
+            *key == wanted && head.number < block.saturating_add(REPUBLISH_AFTER)
+        });
+        if on_chain != Some(&wanted) && !pending && !stale {
+            self.chain
+                .publish_mesh_key(lease_id, wanted.clone())
+                .await?;
+            self.submitted.insert(lease_id, (wanted, head.number));
+        }
+        Ok((private, published))
+    }
+
+    /// The port the lease already has, or the lowest one free.
+    fn port(&mut self, lease_id: u64) -> Result<u16, String> {
+        if let Some(port) = self.state.get(&lease_id).and_then(|r| r.port) {
+            if self.ports.contains(&port) {
+                return Ok(port);
+            }
+        }
+        let used: BTreeSet<u16> = self.state.values().filter_map(|r| r.port).collect();
+        let free = self
+            .ports
+            .clone()
+            .find(|port| !used.contains(port))
+            .ok_or("no mesh port left")?;
+        self.state.entry(lease_id).or_default().port = Some(free);
+        Ok(free)
+    }
+
+    /// Takes the peers off an interface the controller put somewhere.
+    async fn drop_peers(&mut self, lease_id: u64) -> Result<(), String> {
+        let Some(record) = self.state.get(&lease_id).filter(|r| r.attached.is_some()) else {
+            return Ok(());
+        };
+        let request = Request::SetPeers {
+            lease_id,
+            container_id: record.container_id.clone(),
+            peers: Vec::new(),
+        };
+        self.helper.call(request).await.map(drop)
+    }
+
+    /// Removes the interface the controller put somewhere, if it did.
+    async fn detach(&mut self, lease_id: u64) -> Result<(), String> {
+        let Some(record) = self.state.get_mut(&lease_id) else {
+            return Ok(());
+        };
+        if record.attached.is_some() {
+            let request = Request::Detach {
+                lease_id,
+                container_id: record.container_id.clone(),
+            };
+            self.helper.call(request).await?;
+            record.attached = None;
+        }
+        Ok(())
+    }
+
+    /// Removes the lease's interface and key. `ended` also forgets the
+    /// senders' sequences; a lease that only left a network may rejoin it, and
+    /// must not then take an old record again.
+    async fn leave(&mut self, lease_id: u64, ended: bool) -> Result<(), String> {
+        // The key stays until the interface is known to be gone.
+        self.detach(lease_id).await?;
+        self.keys
+            .destroy(lease_id)
+            .map_err(|error| format!("mesh key: {error}"))?;
+        self.records.forget(lease_id).await;
+        self.submitted.remove(&lease_id);
+        self.heard.retain(|(own, _), _| *own != lease_id);
+        if ended {
+            self.state.remove(&lease_id);
+            self.read_at.remove(&lease_id);
+        } else if let Some(record) = self.state.get_mut(&lease_id) {
+            record.port = None;
+            record.book.forget_records();
+        }
+        Ok(())
+    }
+
+    fn save(&mut self) -> io::Result<()> {
+        let bytes = Zeroizing::new(serde_json::to_vec(&self.state)?);
+        if bytes == self.saved {
+            return Ok(());
+        }
+        private_file::replace(&self.directory.join(STATE_FILE), &bytes)?;
+        self.saved = bytes;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;
