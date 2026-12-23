@@ -203,9 +203,98 @@ func TestATenantCannotHoldMoreThanFiveOpenDisputes(t *testing.T) {
 	if _, err := f.service.RaiseDispute(ctx, lines[5], DisputePartyPayer, "sixth"); !errors.Is(err, ErrDisputeLimitReached) {
 		t.Fatalf("sixth open dispute: err = %v, want ErrDisputeLimitReached", err)
 	}
-	// The limit counts the tenant's disputes on all lines, whatever the party.
+	// Each party has its own slots: the payer's five do not block the provider.
+	if _, err := f.service.RaiseDispute(ctx, lines[5], DisputePartyProvider, "provider's first"); err != nil {
+		t.Fatalf("provider's first dispute on a tenant line: %v", err)
+	}
+}
+
+func TestEachPartysOpenDisputesAreCountedSeparately(t *testing.T) {
+	f, lines := consumerFixtureWithLines(t, 6)
+	ctx := t.Context()
+
+	for i := 0; i < 5; i++ {
+		if _, err := f.service.RaiseDispute(ctx, lines[i], DisputePartyPayer, "payer"); err != nil {
+			t.Fatalf("payer dispute %d: %v", i+1, err)
+		}
+		if _, err := f.service.RaiseDispute(ctx, lines[i], DisputePartyProvider, "provider"); err != nil {
+			t.Fatalf("provider dispute %d on the same line as the payer's: %v", i+1, err)
+		}
+	}
+	if _, err := f.service.RaiseDispute(ctx, lines[5], DisputePartyPayer, "payer's sixth"); !errors.Is(err, ErrDisputeLimitReached) {
+		t.Fatalf("payer's sixth: err = %v, want ErrDisputeLimitReached", err)
+	}
 	if _, err := f.service.RaiseDispute(ctx, lines[5], DisputePartyProvider, "provider's sixth"); !errors.Is(err, ErrDisputeLimitReached) {
-		t.Fatalf("provider's dispute past the limit: err = %v, want ErrDisputeLimitReached", err)
+		t.Fatalf("provider's sixth: err = %v, want ErrDisputeLimitReached", err)
+	}
+	if _, err := f.service.RaiseDispute(ctx, lines[5], DisputePartyOperator, "operator's first"); err != nil {
+		t.Fatalf("operator's first dispute: %v", err)
+	}
+}
+
+func TestAProviderRepeatReturnsItsOpenDispute(t *testing.T) {
+	f, lines := consumerFixtureWithTwoLines(t)
+	ctx := t.Context()
+
+	first, err := f.service.RaiseDispute(ctx, lines[0], DisputePartyProvider, "first")
+	if err != nil || first.Reused {
+		t.Fatalf("first: %+v, err=%v", first, err)
+	}
+	again, err := f.service.RaiseDispute(ctx, lines[0], DisputePartyProvider, "again")
+	if err != nil || !again.Reused || again.DisputeID != first.DisputeID {
+		t.Fatalf("repeat = %+v, err=%v, want the provider's open dispute %s", again, err, first.DisputeID)
+	}
+	// The payer's dispute on the same line is a different party's and opens normally.
+	if payer, err := f.service.RaiseDispute(ctx, lines[0], DisputePartyPayer, "payer"); err != nil || payer.Reused {
+		t.Fatalf("payer on the same line = %+v, err=%v, want a new dispute", payer, err)
+	}
+}
+
+func TestAnOperatorResolutionFreesAPayerSlot(t *testing.T) {
+	f, lines := consumerFixtureWithLines(t, 6)
+	ctx := t.Context()
+
+	var first Dispute
+	for i := 0; i < 5; i++ {
+		d, err := f.service.RaiseDispute(ctx, lines[i], DisputePartyPayer, "open")
+		if err != nil {
+			t.Fatalf("dispute %d: %v", i+1, err)
+		}
+		if i == 0 {
+			first = d
+		}
+	}
+	if _, err := f.service.RaiseDispute(ctx, lines[5], DisputePartyPayer, "sixth"); !errors.Is(err, ErrDisputeLimitReached) {
+		t.Fatalf("sixth before resolution: err = %v, want ErrDisputeLimitReached", err)
+	}
+	resolved, err := f.service.ResolveDispute(ctx, first.DisputeID, DisputeStatusResolvedRefundPayer)
+	if err != nil || resolved.Status != DisputeStatusResolvedRefundPayer {
+		t.Fatalf("resolve: %+v, err=%v", resolved, err)
+	}
+	if _, err := f.service.RaiseDispute(ctx, lines[5], DisputePartyPayer, "after resolution"); err != nil {
+		t.Fatalf("after resolution: %v", err)
+	}
+}
+
+func TestResolveRefusesWhatIsNotAnOpenDispute(t *testing.T) {
+	f, lines := consumerFixtureWithTwoLines(t)
+	ctx := t.Context()
+
+	d, err := f.service.RaiseDispute(ctx, lines[0], DisputePartyPayer, "open")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.service.ResolveDispute(ctx, d.DisputeID, DisputeStatusOpen); !errors.Is(err, ErrInvalidDisputeOutcome) {
+		t.Fatalf("open as an outcome: err = %v, want ErrInvalidDisputeOutcome", err)
+	}
+	if _, err := f.service.ResolveDispute(ctx, "00000000-0000-0000-0000-000000000000", DisputeStatusResolvedPayProvider); !errors.Is(err, ErrDisputeNotFound) {
+		t.Fatalf("unknown dispute: err = %v, want ErrDisputeNotFound", err)
+	}
+	if _, err := f.service.ResolveDispute(ctx, d.DisputeID, DisputeStatusResolvedPayProvider); err != nil {
+		t.Fatalf("first resolution: %v", err)
+	}
+	if _, err := f.service.ResolveDispute(ctx, d.DisputeID, DisputeStatusResolvedRefundPayer); !errors.Is(err, ErrDisputeNotOpen) {
+		t.Fatalf("second resolution: err = %v, want ErrDisputeNotOpen", err)
 	}
 }
 

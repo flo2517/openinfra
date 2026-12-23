@@ -303,10 +303,10 @@ func (r *PostgresRepository) InvoiceLineExists(ctx context.Context, invoiceLineI
 	return exists, err
 }
 
-// InsertDispute stores a dispute. For a payer's repeat on a line that already
-// has an open payer dispute, the database writes nothing (migration 000034) and
-// the open dispute is returned with Reused set. A tenant at the open-dispute
-// limit gets ErrDisputeLimitReached.
+// InsertDispute stores a dispute. When the same party already has an open
+// dispute on the line, the database writes nothing (migration 000034) and that
+// open dispute is returned with Reused set. A tenant at the open-dispute limit
+// for this party gets ErrDisputeLimitReached.
 func (r *PostgresRepository) InsertDispute(ctx context.Context, dispute Dispute) (Dispute, error) {
 	dispute.DisputeID = uuid.NewString()
 	err := r.pool.QueryRow(ctx, `
@@ -316,8 +316,8 @@ func (r *PostgresRepository) InsertDispute(ctx context.Context, dispute Dispute)
 		dispute.DisputeID, dispute.InvoiceLineID, string(dispute.RaisedBy), dispute.Reason, string(dispute.Status),
 	).Scan(&dispute.RaisedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
-		// The trigger skipped the insert: an open payer dispute is already there.
-		return r.openPayerDispute(ctx, dispute.InvoiceLineID)
+		// The trigger skipped the insert: this party's open dispute is already there.
+		return r.openDispute(ctx, dispute.InvoiceLineID, dispute.RaisedBy)
 	}
 	if err != nil {
 		var pgErr *pgconn.PgError
@@ -329,15 +329,15 @@ func (r *PostgresRepository) InsertDispute(ctx context.Context, dispute Dispute)
 	return dispute, nil
 }
 
-// openPayerDispute returns the open payer dispute on a line, marked Reused.
-func (r *PostgresRepository) openPayerDispute(ctx context.Context, invoiceLineID string) (Dispute, error) {
+// openDispute returns the open dispute that `party` has on a line, marked Reused.
+func (r *PostgresRepository) openDispute(ctx context.Context, invoiceLineID string, party DisputeParty) (Dispute, error) {
 	var dispute Dispute
 	var raisedBy, status string
 	err := r.pool.QueryRow(ctx, `
 		SELECT dispute_id, invoice_line_id, raised_by, reason, status, raised_at
 		FROM metering_disputes
-		WHERE invoice_line_id = $1 AND status = 'open' AND raised_by = 'payer'`,
-		invoiceLineID,
+		WHERE invoice_line_id = $1 AND status = 'open' AND raised_by = $2`,
+		invoiceLineID, string(party),
 	).Scan(&dispute.DisputeID, &dispute.InvoiceLineID, &raisedBy, &dispute.Reason, &status, &dispute.RaisedAt)
 	if err != nil {
 		return Dispute{}, err
@@ -345,6 +345,37 @@ func (r *PostgresRepository) openPayerDispute(ctx context.Context, invoiceLineID
 	dispute.RaisedBy = DisputeParty(raisedBy)
 	dispute.Status = DisputeStatus(status)
 	dispute.Reused = true
+	return dispute, nil
+}
+
+// ResolveDispute records the outcome of an open dispute. It moves the dispute
+// out of 'open' and frees its slot under the limits; it does not move money.
+// A dispute that is not open gets ErrDisputeNotOpen, an unknown id gets
+// ErrDisputeNotFound.
+func (r *PostgresRepository) ResolveDispute(ctx context.Context, disputeID string, outcome DisputeStatus) (Dispute, error) {
+	var dispute Dispute
+	var raisedBy, status string
+	err := r.pool.QueryRow(ctx, `
+		UPDATE metering_disputes SET status = $2
+		WHERE dispute_id = $1 AND status = 'open'
+		RETURNING dispute_id, invoice_line_id, raised_by, reason, status, raised_at`,
+		disputeID, string(outcome),
+	).Scan(&dispute.DisputeID, &dispute.InvoiceLineID, &raisedBy, &dispute.Reason, &status, &dispute.RaisedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		var exists bool
+		if err := r.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM metering_disputes WHERE dispute_id = $1)`, disputeID).Scan(&exists); err != nil {
+			return Dispute{}, err
+		}
+		if !exists {
+			return Dispute{}, ErrDisputeNotFound
+		}
+		return Dispute{}, ErrDisputeNotOpen
+	}
+	if err != nil {
+		return Dispute{}, err
+	}
+	dispute.RaisedBy = DisputeParty(raisedBy)
+	dispute.Status = DisputeStatus(status)
 	return dispute, nil
 }
 

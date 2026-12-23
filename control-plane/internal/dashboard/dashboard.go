@@ -349,6 +349,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/my/invoice-lines/{invoice_line_id}", s.requireRole(userauth.RoleTenant, s.myInvoiceLine))
 	mux.HandleFunc("GET /api/v1/my/invoice-lines/{invoice_line_id}/disputes", s.requireRole(userauth.RoleTenant, s.myInvoiceLineDisputes))
 	mux.HandleFunc("POST /api/v1/my/invoice-lines/{invoice_line_id}/disputes", s.requireRole(userauth.RoleTenant, s.raiseMyInvoiceLineDispute))
+	mux.HandleFunc("POST /api/v1/operator/disputes/{dispute_id}/resolve", s.requireRole(userauth.RoleOperatorAdmin, s.resolveDispute))
 	mux.HandleFunc("GET /api/v1/operator/queue", s.requireRole(userauth.RoleOperatorReadOnly, s.operatorQueue))
 	mux.HandleFunc("GET /api/v1/operator/workers", s.requireRole(userauth.RoleOperatorReadOnly, s.operatorWorkers))
 	mux.HandleFunc("GET /api/v1/operator/audit", s.requireRole(userauth.RoleOperatorReadOnly, s.operatorAudit))

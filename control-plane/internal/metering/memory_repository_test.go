@@ -169,13 +169,11 @@ func (r *memoryRepository) InvoiceLineExists(_ context.Context, invoiceLineID st
 func (r *memoryRepository) InsertDispute(_ context.Context, dispute Dispute) (Dispute, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	// Same rule as the database (migration 000034): one open payer dispute per line.
-	if dispute.RaisedBy == DisputePartyPayer {
-		for _, existing := range r.disputes {
-			if existing.InvoiceLineID == dispute.InvoiceLineID && existing.RaisedBy == DisputePartyPayer && existing.Status == DisputeStatusOpen {
-				existing.Reused = true
-				return existing, nil
-			}
+	// Same rule as the database (migration 000034): one open dispute per line and party.
+	for _, existing := range r.disputes {
+		if existing.InvoiceLineID == dispute.InvoiceLineID && existing.RaisedBy == dispute.RaisedBy && existing.Status == DisputeStatusOpen {
+			existing.Reused = true
+			return existing, nil
 		}
 	}
 	dispute.DisputeID = uuid.NewString()
@@ -191,6 +189,21 @@ func (r *memoryRepository) GetDispute(_ context.Context, disputeID string) (Disp
 	if !ok {
 		return Dispute{}, fmt.Errorf("dispute %s not found", disputeID)
 	}
+	return dispute, nil
+}
+
+func (r *memoryRepository) ResolveDispute(_ context.Context, disputeID string, outcome DisputeStatus) (Dispute, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	dispute, ok := r.disputes[disputeID]
+	if !ok {
+		return Dispute{}, ErrDisputeNotFound
+	}
+	if dispute.Status != DisputeStatusOpen {
+		return Dispute{}, ErrDisputeNotOpen
+	}
+	dispute.Status = outcome
+	r.disputes[disputeID] = dispute
 	return dispute, nil
 }
 

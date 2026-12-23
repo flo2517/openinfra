@@ -18,10 +18,12 @@ const (
 	auditActionWorkloadStop   = "workload.stop"
 	auditActionWorkloadSubmit = "workload.submit"
 	auditActionAPIKeyIssue    = "api_key.issue"
+	auditActionDisputeResolve = "dispute.resolve"
 
 	auditTargetWorkload = "workload"
 	auditTargetUser     = "user"
 	auditTargetAPIKey   = "api_key"
+	auditTargetDispute  = "dispute"
 
 	auditOutcomeSuccess = "success"
 	auditOutcomeDenied  = "denied"
