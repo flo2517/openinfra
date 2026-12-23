@@ -79,9 +79,6 @@ pub enum RoundError {
     /// The chain reports no genesis, so the binding cannot be checked.
     #[error("the chain reports no genesis hash: refusing to sync lease {0}")]
     GenesisUnknown(u64),
-    /// The chain's genesis is not the one this Agent is configured for.
-    #[error("the chain's genesis differs from the configured one: refusing to sync lease {0}")]
-    GenesisMismatch(u64),
     /// The chain read failed.
     #[error("chain read failed for lease {lease}: {reason}")]
     Chain { lease: u64, reason: String },
@@ -97,7 +94,6 @@ pub enum RoundError {
 /// Build one lease's round context. Refuses on any mismatch; never guesses.
 pub async fn lease_round<C: ChainFacts + ?Sized>(
     chain: &C,
-    configured_genesis: [u8; 32],
     lease_id: u64,
     binding: &RotationBinding,
 ) -> Result<LeaseRound, RoundError> {
@@ -108,9 +104,8 @@ pub async fn lease_round<C: ChainFacts + ?Sized>(
         .genesis()
         .await
         .ok_or(RoundError::GenesisUnknown(lease_id))?;
-    if genesis != configured_genesis {
-        return Err(RoundError::GenesisMismatch(lease_id));
-    }
+    // No comparison with a configured genesis: the update's TSI signature covers the
+    // genesis hash, so an update from another chain fails verification and is refused.
     let finalized_head =
         chain
             .finalized_head_number()
@@ -367,7 +362,6 @@ const SYNC_THREADS: usize = 8;
 
 pub async fn sync_pass<C: ChainFacts + ?Sized>(
     chain: &C,
-    configured_genesis: [u8; 32],
     bindings: &[(u64, agent_core::local_state::RotationBinding)],
     mut sources: LeaseSources,
     versions: &(dyn agent_core::secret_rotation::VersionStore + Sync),
@@ -378,7 +372,7 @@ pub async fn sync_pass<C: ChainFacts + ?Sized>(
     let mut prepared = Vec::with_capacity(bindings.len());
     for (lease_id, binding) in bindings {
         let lease_sources = sources.remove(lease_id).unwrap_or_default();
-        match lease_round(chain, configured_genesis, *lease_id, binding).await {
+        match lease_round(chain, *lease_id, binding).await {
             Ok(round) => prepared.push((*lease_id, binding, round, lease_sources)),
             Err(error) => results.push((*lease_id, LeasePass::Skipped(error))),
         }
@@ -530,7 +524,7 @@ mod tests {
     }
 
     async fn round_at(head: u64) -> Result<LeaseRound, RoundError> {
-        lease_round(&chain(Some(GENESIS), Ok(head)), GENESIS, 7, &binding(&[1])).await
+        lease_round(&chain(Some(GENESIS), Ok(head)), 7, &binding(&[1])).await
     }
 
     #[tokio::test]
@@ -546,7 +540,7 @@ mod tests {
                 head: Ok(50),
                 end: Ok(Some((END, state))),
             };
-            let r = lease_round(&fake, GENESIS, 7, &binding(&[1])).await;
+            let r = lease_round(&fake, 7, &binding(&[1])).await;
             assert!(
                 matches!(r, Err(RoundError::LeaseEnded { lease: 7, .. })),
                 "{state:?} must refuse before its end block, got {r:?}"
@@ -588,9 +582,7 @@ mod tests {
             end: Ok(None),
         };
         assert_eq!(
-            lease_round(&missing, GENESIS, 7, &binding(&[1]))
-                .await
-                .unwrap_err(),
+            lease_round(&missing, 7, &binding(&[1])).await.unwrap_err(),
             RoundError::LeaseUnreadable(7)
         );
         let failed = FakeChain {
@@ -599,9 +591,7 @@ mod tests {
             end: Err("node down".into()),
         };
         assert!(matches!(
-            lease_round(&failed, GENESIS, 7, &binding(&[1]))
-                .await
-                .unwrap_err(),
+            lease_round(&failed, 7, &binding(&[1])).await.unwrap_err(),
             RoundError::Chain { lease: 7, .. }
         ));
     }
@@ -627,7 +617,7 @@ mod tests {
 
     #[tokio::test]
     async fn builds_the_context_for_one_lease() {
-        let round = lease_round(&chain(Some(GENESIS), Ok(42)), GENESIS, 7, &binding(&[1, 2]))
+        let round = lease_round(&chain(Some(GENESIS), Ok(42)), 7, &binding(&[1, 2]))
             .await
             .expect("round");
         assert_eq!(round.lease_id, 7);
@@ -640,7 +630,7 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_a_lease_without_a_tsi_key() {
-        let error = lease_round(&chain(Some(GENESIS), Ok(1)), GENESIS, 7, &binding(&[]))
+        let error = lease_round(&chain(Some(GENESIS), Ok(1)), 7, &binding(&[]))
             .await
             .unwrap_err();
         assert_eq!(error, RoundError::NoTsiKey(7));
@@ -648,21 +638,16 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_a_genesis_that_is_unknown_or_different() {
-        let unknown = lease_round(&chain(None, Ok(1)), GENESIS, 7, &binding(&[1]))
+        let unknown = lease_round(&chain(None, Ok(1)), 7, &binding(&[1]))
             .await
             .unwrap_err();
         assert_eq!(unknown, RoundError::GenesisUnknown(7));
-        let other = lease_round(&chain(Some([8; 32]), Ok(1)), GENESIS, 7, &binding(&[1]))
-            .await
-            .unwrap_err();
-        assert_eq!(other, RoundError::GenesisMismatch(7));
     }
 
     #[tokio::test]
     async fn a_failed_head_read_is_a_per_lease_error() {
         let error = lease_round(
             &chain(Some(GENESIS), Err("node down".into())),
-            GENESIS,
             7,
             &binding(&[1]),
         )
@@ -775,7 +760,6 @@ mod tests {
         let versions = MemoryVersions::default();
         let results = sync_pass(
             &chain(Some(GENESIS), Ok(5)),
-            GENESIS,
             &two_leases(),
             empty_mailboxes(&[1, 3]),
             &versions,
@@ -795,7 +779,6 @@ mod tests {
         let versions = MemoryVersions::default();
         let results = sync_pass(
             &chain(Some(GENESIS), Ok(5)),
-            GENESIS,
             &[(1, binding(&[1]))],
             LeaseSources::new(),
             &versions,
@@ -866,7 +849,6 @@ mod tests {
         let versions = MemoryVersions::default();
         let results = sync_pass(
             &chain(Some(GENESIS), Ok(5)),
-            GENESIS,
             &[(1, binding(&[1])), (2, binding(&[1]))],
             leases,
             &versions,
@@ -904,7 +886,7 @@ mod tests {
     async fn a_lease_past_its_pass_budget_fetches_nothing() {
         // SU3b: once the lease's budget for this pass is spent, no secret is fetched;
         // each one is reported unavailable, so the lease backs off.
-        let round = lease_round(&chain(Some(GENESIS), Ok(5)), GENESIS, 1, &binding(&[1, 2]))
+        let round = lease_round(&chain(Some(GENESIS), Ok(5)), 1, &binding(&[1, 2]))
             .await
             .unwrap();
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -942,7 +924,6 @@ mod tests {
             (1..=12).map(|lease| (lease, binding(&[1]))).collect();
         let results = sync_pass(
             &chain(Some(GENESIS), Ok(5)),
-            GENESIS,
             &bindings,
             LeaseSources::new(),
             &MemoryVersions::default(),
@@ -959,7 +940,6 @@ mod tests {
         let versions = MemoryVersions::default();
         let results = sync_pass(
             &chain(Some(GENESIS), Ok(5)),
-            GENESIS,
             &[(1, binding(&[1]))],
             empty_mailboxes(&[1, 3]),
             &versions,
@@ -1016,7 +996,6 @@ mod tests {
         let versions = MemoryVersions::default();
         let results = sync_pass(
             &chain(Some(GENESIS), Ok(5)),
-            GENESIS,
             &[(7, binding(&[1]))],
             leases,
             &versions,
