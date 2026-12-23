@@ -64,15 +64,39 @@ applies, are read-only in the container.
 What a workload wrote is not destroyed while its lease runs. A container that never started and
 fails is removed with its volumes, which are empty. One that ran, or may have, and fails to start
 again is left stopped and kept with them: it keeps the workload's slot and its size limits, a retry
-starts it again where the deploy is accepted, and a stop or the lease's end removes it. On the
-tenant-signed path a confirmed lease whose workload failed is not deployed again, so there it stays
-until then. A container whose security rules cannot be installed is stopped and kept like any other;
-one that cannot be stopped is removed, and its volumes stay. In doubt it is kept: a container runs
-under an init process, so one whose program is missing counts as started. A container removed by
-someone else leaves its volumes behind: the Agent labels the ones it makes, keeps them while the
-lease runs, and removes them when the workload is stopped or its lease ends. A retry creates a new
-container and does not give it those volumes. A named volume is never removed this way. A workload
-whose container is gone keeps no tenant network, which holds no data.
+starts it again where the deploy is accepted, and a stop or the lease's end removes it. A container
+whose security rules cannot be installed is stopped and kept like any other; one that cannot be
+stopped is removed, and its volumes stay. If the removal fails too, the container stays up without
+those rules until a later pass stops it: the Agent keeps the workload failed, across its own
+restarts, and retries on each heartbeat. In doubt it is kept: a container runs under an init
+process, so one whose program is missing counts as started. A container removed by someone else
+leaves its volumes behind: the Agent labels the ones it makes, keeps them while the lease runs, and
+removes them when the workload is stopped or its lease ends. A retry creates a new container and
+does not give it those volumes. A named volume is never removed this way. A workload whose container
+is gone keeps no tenant network, which holds no data, and a failed one gives its slot back. That is
+also how an operator frees the slot of a workload the Agent still keeps: remove the container with
+Docker. Its volumes stay until the stop or the lease's end. A stop that failed is retried by the
+Agent, across its own restarts, until it completes.
+
+On the tenant-signed path a confirmed lease is not deployed again, and a mailbox drops its spec
+(ADR-045 §4). The Agent starts the kept container of a failed workload itself instead, while the
+finalized lease is confirmed and running and matches the workload's own record of the verified
+deploy: the same commitment and the same tenant. It goes through the checks of a first start, passes
+the same escrow check as a first start (ADR-029), sends no second confirmation, and waits longer
+after each attempt, up to an hour. A stop is final: it erases that record of the commitment before
+anything else, so a container whose removal fails is not started again. A workload with secrets has
+no such record, since they cannot be written again without the spec: it stays stopped, with its
+data, until the stop or the lease's end. A workload deployed before commitments were recorded is not
+restarted either. A container that exited with status 0 since the host booted is taken as finished,
+so a job that finished before a reboot runs again after it. Rules that were never installed for a
+start, because the Agent stopped in between, are installed when it returns as on a first start: if
+that fails, the workload is stopped and marked failed (ADR-035 §3 covers the reapplication of rules
+already installed). On a paid lease, the Agent closes the escrow of a workload that stayed failed
+(ADR-029 Amendment 1): it first marks the workload closed, which no restart undoes, and removes its
+container and data only once the closing is final on chain. If the closing fails, the data stays
+until the stop or the lease's end.
+A closing the Agent gave up on is still watched: if the escrow closes by another path, the container
+and data are removed then.
 
 A function container (ADR-061) has a read-only root, and a function image that declares a volume is
 refused. Every container, a probe included, is created through one check in the Agent: a network the

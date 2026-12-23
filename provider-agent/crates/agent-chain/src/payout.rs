@@ -913,6 +913,7 @@ pub fn spawn_payout_loop(
         let timing = SubmitTiming::default();
         let mut discovery = Discovery::default();
         let mut closed = BTreeSet::new();
+        let mut given_up = BTreeSet::new();
         loop {
             if let Err(error) = sweep(
                 &*verifier,
@@ -941,7 +942,9 @@ pub fn spawn_payout_loop(
                 daily_limit,
                 timing: &timing,
             };
-            if let Err(error) = crate::closing::sweep(&closer, now, &mut closed).await {
+            if let Err(error) =
+                crate::closing::sweep(&closer, now, &mut closed, &mut given_up).await
+            {
                 warn!(%error, "closing sweep skipped; retried later");
             }
             tokio::time::sleep(PAYOUT_CHECK_INTERVAL).await;
@@ -1381,6 +1384,7 @@ mod tests {
                         volume_uuid: None,
                         security_group_rules: None,
                         security_groups_applied: false,
+                        verified_deploy: None,
                     },
                     10,
                 )
