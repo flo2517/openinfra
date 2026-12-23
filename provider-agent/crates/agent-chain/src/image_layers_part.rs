@@ -39,13 +39,40 @@ pub const MAX_NODES: usize = 8;
 /// The largest plaintext of one object (ADR-068: 256 MiB).
 pub const MAX_OBJECT_SIZE: u64 = 256 << 20;
 
-/// `info` of the layer part for a lease: the domain, the genesis hash, then the lease id.
-pub fn layers_info(genesis_hash: &[u8; 32], lease_id: u64) -> Vec<u8> {
-    let mut info = Vec::with_capacity(LAYERS_INFO_DOMAIN.len() + 32 + 8);
-    info.extend_from_slice(LAYERS_INFO_DOMAIN);
+/// One kind of sealed part (ADR-077 Amendment 1 for image layers, ADR-068 Amendment 2 for log
+/// grants): the domain of its frame signature and the domain of its sealing. A signature of one
+/// kind never verifies as another, and a part sealed as one kind never opens as another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PartKind {
+    pub signature_domain: &'static [u8],
+    pub info_domain: &'static [u8],
+}
+
+/// The image-layers kind. Its domains are the ones the functions without a kind use.
+pub const IMAGE_LAYERS: PartKind = PartKind {
+    signature_domain: SIGNATURE_DOMAIN,
+    info_domain: LAYERS_INFO_DOMAIN,
+};
+
+/// The log-grant kind: the tenant's write grant for a lease's logs, sealed to the lease's provider
+/// (ADR-068 Amendment 2). Its domains are its own, shared with the Go mailbox's `envelopesig.LogGrant`.
+pub const LOG_GRANT: PartKind = PartKind {
+    signature_domain: b"openinfra-log-grant-part-sig-v1\0",
+    info_domain: b"openinfra-log-grant-part-v1\0",
+};
+
+/// `info` of a part of `kind` for a lease: the kind's domain, the genesis hash, then the lease id.
+pub fn info_for(kind: PartKind, genesis_hash: &[u8; 32], lease_id: u64) -> Vec<u8> {
+    let mut info = Vec::with_capacity(kind.info_domain.len() + 32 + 8);
+    info.extend_from_slice(kind.info_domain);
     info.extend_from_slice(genesis_hash);
     info.extend_from_slice(&lease_id.to_le_bytes());
     info
+}
+
+/// `info` of the layer part for a lease: the domain, the genesis hash, then the lease id.
+pub fn layers_info(genesis_hash: &[u8; 32], lease_id: u64) -> Vec<u8> {
+    info_for(IMAGE_LAYERS, genesis_hash, lease_id)
 }
 
 /// One layer as the part gives it. It holds a data key, so it has no `Debug` and is never logged.
@@ -233,8 +260,19 @@ pub fn signed_message(
     not_after_unix: u64,
     sealed: &[u8],
 ) -> Vec<u8> {
+    signed_message_for(IMAGE_LAYERS, genesis_hash, lease_id, not_after_unix, sealed)
+}
+
+/// [`signed_message`] for a part of `kind`: the kind's signature domain, then the same fields.
+pub fn signed_message_for(
+    kind: PartKind,
+    genesis_hash: &[u8; 32],
+    lease_id: u64,
+    not_after_unix: u64,
+    sealed: &[u8],
+) -> Vec<u8> {
     use sha2::{Digest, Sha256};
-    let mut message = SIGNATURE_DOMAIN.to_vec();
+    let mut message = kind.signature_domain.to_vec();
     message.extend_from_slice(genesis_hash);
     message.extend_from_slice(&lease_id.to_le_bytes());
     message.extend_from_slice(&not_after_unix.to_le_bytes());
@@ -245,6 +283,17 @@ pub fn signed_message(
 /// Checks an outer frame's consumer signature (LY1, LY5) and returns its `not_after` and the
 /// sealed part. Ed25519 and Sr25519 only (ADR-048); any other scheme byte is refused.
 pub fn verify_frame(
+    genesis_hash: &[u8; 32],
+    lease_id: u64,
+    consumer: &[u8; 32],
+    outer: &[u8],
+) -> Result<(u64, Vec<u8>), PartError> {
+    verify_frame_for(IMAGE_LAYERS, genesis_hash, lease_id, consumer, outer)
+}
+
+/// [`verify_frame`] for a part of `kind`.
+pub fn verify_frame_for(
+    kind: PartKind,
     genesis_hash: &[u8; 32],
     lease_id: u64,
     consumer: &[u8; 32],
@@ -261,7 +310,7 @@ pub fn verify_frame(
             .map_err(|_| PartError::Signature)?,
     );
     let sealed = &outer[OUTER_HEADER_BYTES..];
-    let message = signed_message(genesis_hash, lease_id, not_after, sealed);
+    let message = signed_message_for(kind, genesis_hash, lease_id, not_after, sealed);
     let valid = match scheme {
         SCHEME_ED25519 => {
             use ed25519_dalek::{Signature, VerifyingKey};
@@ -310,10 +359,23 @@ pub fn open(
     lease_id: u64,
     envelope: &[u8],
 ) -> Result<LayersPart, PartError> {
-    let info = layers_info(genesis_hash, lease_id);
-    let plain =
-        Zeroizing::new(hybridkem::open(private_key, &info, envelope).map_err(|_| PartError::Open)?);
+    let plain = open_plain(IMAGE_LAYERS, private_key, genesis_hash, lease_id, envelope)?;
     parse(&plain)
+}
+
+/// Opens the sealing of a part of `kind` and returns its plaintext, unparsed. The plaintext is
+/// zeroed when it is dropped.
+pub fn open_plain(
+    kind: PartKind,
+    private_key: &PrivateKey,
+    genesis_hash: &[u8; 32],
+    lease_id: u64,
+    envelope: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, PartError> {
+    let info = info_for(kind, genesis_hash, lease_id);
+    Ok(Zeroizing::new(
+        hybridkem::open(private_key, &info, envelope).map_err(|_| PartError::Open)?,
+    ))
 }
 
 #[cfg(test)]
@@ -608,5 +670,54 @@ mod tests {
             parse(&vec![b' '; MAX_LAYERS_PART_BYTES + 1]).err(),
             Some(PartError::TooLarge)
         );
+    }
+
+    /// The shared log-grant frame vector: the Go mailbox writes it and checks it (ADR-068
+    /// Amendment 2). The same bytes must verify as a log grant and must not verify as image layers.
+    const SHARED_LOG_GRANT: &str = include_str!("../testdata/log-grant-frame.json");
+
+    fn log_grant_field(name: &str) -> serde_json::Value {
+        let value: serde_json::Value = serde_json::from_str(SHARED_LOG_GRANT).unwrap();
+        value[name].clone()
+    }
+
+    fn log_grant_hex(name: &str) -> Vec<u8> {
+        hex::decode(log_grant_field(name).as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn the_shared_log_grant_vector_checks_the_same_bytes_as_go() {
+        let genesis: [u8; 32] = log_grant_hex("genesis").try_into().unwrap();
+        let consumer: [u8; 32] = log_grant_hex("consumer").try_into().unwrap();
+        let lease_id = log_grant_field("lease_id").as_u64().unwrap();
+        let not_after = log_grant_field("not_after").as_u64().unwrap();
+        let frame = log_grant_hex("frame");
+        let sealed = log_grant_hex("sealed");
+        assert_eq!(log_grant_field("kind").as_str(), Some("log-grant"));
+        assert_eq!(
+            signed_message_for(LOG_GRANT, &genesis, lease_id, not_after, &sealed),
+            log_grant_hex("message")
+        );
+        let (checked_not_after, checked_sealed) =
+            verify_frame_for(LOG_GRANT, &genesis, lease_id, &consumer, &frame).unwrap();
+        assert_eq!(checked_not_after, not_after);
+        assert_eq!(checked_sealed, sealed);
+    }
+
+    /// A log-grant frame never verifies as image layers, and an image-layers frame never verifies
+    /// as a log grant: the kinds have their own domains.
+    #[test]
+    fn a_frame_of_one_kind_does_not_verify_as_the_other() {
+        let genesis: [u8; 32] = log_grant_hex("genesis").try_into().unwrap();
+        let consumer: [u8; 32] = log_grant_hex("consumer").try_into().unwrap();
+        let lease_id = log_grant_field("lease_id").as_u64().unwrap();
+        let grant_frame = log_grant_hex("frame");
+        assert!(verify_frame(&genesis, lease_id, &consumer, &grant_frame).is_err());
+        let layers: serde_json::Value =
+            serde_json::from_str(include_str!("../testdata/image-layers-frame.json")).unwrap();
+        let layers_frame = hex::decode(layers["frame"].as_str().unwrap()).unwrap();
+        assert!(verify_frame_for(LOG_GRANT, &genesis, lease_id, &consumer, &layers_frame).is_err());
+        assert_ne!(LOG_GRANT.info_domain, IMAGE_LAYERS.info_domain);
+        assert_ne!(LOG_GRANT.signature_domain, IMAGE_LAYERS.signature_domain);
     }
 }
