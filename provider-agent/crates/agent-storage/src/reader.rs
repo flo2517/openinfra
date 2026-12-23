@@ -140,6 +140,30 @@ pub fn decode_read_grant(bytes: &[u8]) -> Result<ReadGrant, String> {
     ReadGrant::decode(bytes).map_err(|_| "the layer part's read grant does not decode".to_string())
 }
 
+/// The DER prefix of a PKCS#8 Ed25519 private key (RFC 8410), before the 32-byte seed.
+const ED25519_PKCS8_PREFIX: [u8; 16] = [
+    0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+];
+
+/// The client identity of this Agent's storage reads: a self-signed certificate over the
+/// Agent's Ed25519 key (the same key the storage node pins from the provider record).
+pub fn ed25519_client_identity(seed: &[u8; 32]) -> Result<ClientIdentity, String> {
+    let mut pkcs8 = ED25519_PKCS8_PREFIX.to_vec();
+    pkcs8.extend_from_slice(seed);
+    let key = rcgen::KeyPair::try_from(pkcs8.as_slice())
+        .map_err(|_| "the Agent's key does not load for storage reads".to_string())?;
+    let cert = rcgen::CertificateParams::new(vec!["agent.local".to_string()])
+        .map_err(|_| "the storage client certificate does not build".to_string())?
+        .self_signed(&key)
+        .map_err(|_| "the storage client certificate does not sign".to_string())?;
+    Ok(ClientIdentity {
+        certificate: cert.der().clone(),
+        key: rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+            pkcs8,
+        )),
+    })
+}
+
 /// The sources of one lease's image, from the nodes its part names: one holder per node, each
 /// under the same grant and locators. The node keys are the caller's (from the finalized
 /// registry), and the addresses are already checked (RH3). Nothing dials until a read is asked;
