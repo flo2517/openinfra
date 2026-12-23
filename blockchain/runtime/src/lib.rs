@@ -9022,6 +9022,20 @@ mod tests {
                 ),
                 frame_system::Error::<Runtime>::Unauthorized
             );
+            // An upgrade landing in between drops open proposals, not what an
+            // executed one authorised.
+            assert_ok!(Governance::propose(
+                RuntimeOrigin::signed(validators[0].clone()),
+                alloc::boxed::Box::new(RuntimeCall::Escrow(pallet_escrow::Call::set_paused {
+                    paused: false
+                })),
+            ));
+            System::set_block_number(System::block_number() + 1);
+            <Governance as frame_support::traits::Hooks<_>>::on_runtime_upgrade();
+            assert_noop!(
+                Governance::vote(RuntimeOrigin::signed(validators[0].clone()), 3, true),
+                pallet_governance::Error::<Runtime>::RuntimeChanged
+            );
             assert_ok!(System::apply_authorized_upgrade(
                 RuntimeOrigin::signed(interface::AccountId::from([78u8; 32])),
                 code,

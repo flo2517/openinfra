@@ -376,6 +376,12 @@ pub mod pallet {
     pub type ActiveProposals<T: Config> =
         StorageMap<_, Blake2_128Concat, T::AccountId, u32, ValueQuery>;
 
+    /// First block of the runtime version now running, unset until the first
+    /// upgrade that has this pallet. A proposal made before it was written for
+    /// another runtime.
+    #[pallet::storage]
+    pub type RuntimeSince<T: Config> = StorageValue<_, BlockNumberFor<T>, OptionQuery>;
+
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
     pub enum Event<T: Config> {
@@ -473,10 +479,18 @@ pub mod pallet {
         TooManyMembers,
         /// Only a member that is not an active validator can be removed.
         StillActive,
+        /// The runtime was upgraded since the proposal was made: propose it
+        /// again.
+        RuntimeChanged,
     }
 
     #[pallet::hooks]
     impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
+        fn on_runtime_upgrade() -> Weight {
+            RuntimeSince::<T>::put(frame_system::Pallet::<T>::block_number());
+            T::DbWeight::get().reads_writes(1, 1)
+        }
+
         fn integrity_test() {
             assert!(
                 !T::VotingPeriod::get().is_zero(),
@@ -563,6 +577,7 @@ pub mod pallet {
                 proposal.status == ProposalStatus::Voting,
                 Error::<T>::NotVoting
             );
+            ensure!(!Self::is_stale(&proposal), Error::<T>::RuntimeChanged);
 
             let now = frame_system::Pallet::<T>::block_number();
             ensure!(
@@ -629,6 +644,7 @@ pub mod pallet {
             else {
                 return Err(Error::<T>::NotApproved.into());
             };
+            ensure!(!Self::is_stale(&proposal), Error::<T>::RuntimeChanged);
             let now = frame_system::Pallet::<T>::block_number();
             ensure!(now >= executable_at, Error::<T>::TimelockActive);
             ensure!(now < expires_at, Error::<T>::ExecutionWindowClosed);
@@ -683,7 +699,8 @@ pub mod pallet {
 
         /// Remove a proposal whose window has closed: a proposal still
         /// collecting votes at its voting deadline, or an approved one at
-        /// the end of its execution window. Permissionless; frees the
+        /// the end of its execution window. A proposal made before the last
+        /// runtime upgrade is removable at once. Permissionless; frees the
         /// proposer's slot.
         #[pallet::call_index(3)]
         #[pallet::weight(T::WeightInfo::expire())]
@@ -698,7 +715,7 @@ pub mod pallet {
                 ProposalStatus::Approved { expires_at, .. } => expires_at,
             };
             ensure!(
-                frame_system::Pallet::<T>::block_number() >= deadline,
+                Self::is_stale(&proposal) || frame_system::Pallet::<T>::block_number() >= deadline,
                 Error::<T>::NotExpired
             );
 
@@ -789,6 +806,11 @@ pub mod pallet {
                 Error::<T>::Halted
             );
             Ok(())
+        }
+
+        /// Made before the runtime version now running.
+        fn is_stale(proposal: &ProposalOf<T>) -> bool {
+            RuntimeSince::<T>::get().is_some_and(|since| proposal.created_at < since)
         }
 
         fn admitted_for(who: &T::AccountId, proposal_id: u32) -> bool {
