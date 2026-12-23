@@ -169,6 +169,8 @@ The staleness bound covers a finalized head that stops. It does not cover a head
 
 `agent-cli init --chain-spec <path>` (ADR-044 Amendment 2) writes `chain_mode: pull` with the spec's absolute path, after loading and validating the spec; without `--chain-spec` it keeps `off` and logs why, since `pull` cannot start without a chain spec. An existing `config.yaml` is never rewritten by a later release.
 
+**Getting paid.** In `off` the Agent starts no payout loop and no partial statement (ADR-029 Amendments 1 and 2), so a provider left in `off` is not paid. `agent-cli start` and `join` log and print that warning, and `agent-cli doctor` shows a `Payment:` line. For the container image, set `OPENINFRA_AGENT_CHAIN_SPEC_PATH` (a mounted chain spec file) to get a `pull` config on first start, and `OPENINFRA_AGENT_CHAIN_MODE=verify` to choose verify instead; a mode without a spec is refused at start.
+
 Rollout and upgrade path (ADR-044 Amendment 2). An install is in `off`, `verify` or `pull`, and any of the three moves to any other by one config edit and a restart. The machinery is the same for all of them: the exported chain spec, the `light_client` source against the chain's peers, the `./local/chain` mount.
 
 | From | To `pull` | Back |
