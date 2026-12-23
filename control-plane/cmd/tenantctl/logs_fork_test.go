@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -75,4 +77,27 @@ func hex16(b byte) string {
 		out = append(out, '0', '0')
 	}
 	return string(out)
+}
+
+// SG14: a file whose signature does not verify is refused before the fork check, so an unsigned
+// file cannot make the reader accuse the provider of a fork.
+func TestUnsignedBatchesAreRefusedNotForked(t *testing.T) {
+	dir := t.TempDir()
+	pub := make([]byte, 1984) // any key: the signatures below do not verify under it
+	for i, seg := range []byte{1, 2} {
+		blob, err := observationbatch.MarshalSealed(observationbatch.Sealed{
+			Header: observationbatch.Header{LeaseID: 42, Stream: observationbatch.StreamStdout, FirstSequence: 4, LastSequence: 4, Segment: observationbatch.Segment{ID: [16]byte{seg}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		name := filepath.Join(dir, string(rune('a'+i))+".sealed")
+		if err := os.WriteFile(name, blob, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, forks, err := readSealedBatchesConsent(dir, 42, observationbatch.StreamStdout, pub, nil)
+	if err == nil || !strings.Contains(err.Error(), "before any fork check") {
+		t.Fatalf("unsigned batches were not refused before the fork check: forks %d, err %v", len(forks), err)
+	}
 }

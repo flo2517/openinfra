@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -140,7 +143,7 @@ func runLogs(args []string) error {
 		}
 		consents = append(consents, c)
 	}
-	batches, forks, err := readSealedBatchesConsent(dir, *leaseID, stream, consents)
+	batches, forks, err := readSealedBatchesConsent(dir, *leaseID, stream, composite, consents)
 	if err != nil {
 		return err
 	}
@@ -152,15 +155,20 @@ func runLogs(args []string) error {
 	if err != nil {
 		return err
 	}
-	heads, refusedHeads, err := readHeads(dir, *leaseID, stream, composite)
+	heads, refusedHeads, err := readHeads(dir, *leaseID, stream, composite, genesis)
 	if err != nil {
 		return err
 	}
-	finalized, err := queueregistry.NewChainReader(queueregistry.NewHTTPRPC(endpoints[0]), "").FinalizedHeight()
+	rpc := queueregistry.NewHTTPRPC(endpoints[0])
+	finalized, err := queueregistry.NewChainReader(rpc, "").FinalizedHeight()
 	if err != nil {
 		return fmt.Errorf("read the finalized height: %w", err)
 	}
-	reportHeads(os.Stderr, heads, refusedHeads, report, finalized)
+	heads, offChain, err := headsOnChain(rpc, heads, finalized)
+	if err != nil {
+		return err
+	}
+	reportHeads(os.Stderr, heads, refusedHeads+offChain, report, finalized)
 	if err := applyProgress(progressPath(*pinPath), genesis, *leaseID, *streamName, report, *acceptLaterStart, os.Stderr); err != nil {
 		return err
 	}
@@ -322,42 +330,103 @@ func checkCoverage(h observationbatch.Header, records []observationbatch.Record,
 // first sequence. Files that belong to another lease or stream are skipped.
 // maxSealedFileBytes bounds one sealed file before it is read: the envelope and signature
 // limits plus the fixed layout's header.
+// maxHeadFileBytes bounds one head file: the fixed layout plus a composite signature.
+const maxHeadFileBytes = 64 * 1024
+
 const maxSealedFileBytes = observationbatch.MaxEnvelopeBytes + observationbatch.MaxSignatureBytes + 1024
 
-// readHeads reads the stream's signed heads from dir and verifies each under the head domain
-// with the provider's key. A head that fails is counted, never used, and the reader says so.
-func readHeads(dir string, leaseID uint64, stream observationbatch.Stream, signer []byte) ([]observationbatch.Head, int, error) {
+// headsKept is how many heads per segment the reader fetches and verifies: the newest few. Older
+// heads stay in the store (SG17); the reader does not download or verify all of them.
+const headsKept = 3
+
+var headHeightInName = regexp.MustCompile(`head-(\d{20})-`)
+
+// readHeads reads the stream's newest signed heads from dir, per segment, and verifies each under
+// the head domain with the provider's key and against the chain's genesis (SG15). A head that
+// fails is counted, never used, and the reader says so.
+func readHeads(dir string, leaseID uint64, stream observationbatch.Stream, signer []byte, genesis [32]byte) ([]observationbatch.Head, int, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, 0, fmt.Errorf("read the batches directory: %w", err)
 	}
-	var heads []observationbatch.Head
-	refused := 0
+	type candidate struct {
+		name   string
+		height uint64
+	}
+	bySegment := map[string][]candidate{}
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), observationbatch.HeadSuffix) {
 			continue
 		}
-		info, err := entry.Info()
-		if err != nil {
-			return nil, 0, fmt.Errorf("stat %s: %w", entry.Name(), err)
+		name := entry.Name()
+		var height uint64
+		group := name
+		if m := headHeightInName.FindStringSubmatchIndex(name); m != nil {
+			fmt.Sscanf(name[m[2]:m[3]], "%d", &height)
+			group = name[:m[0]]
 		}
-		if info.Size() > maxSealedFileBytes {
-			return nil, 0, fmt.Errorf("%s: %d bytes is over the sealed-file limit", entry.Name(), info.Size())
+		bySegment[group] = append(bySegment[group], candidate{name: name, height: height})
+	}
+	var heads []observationbatch.Head
+	refused := 0
+	for _, list := range bySegment {
+		sort.Slice(list, func(i, j int) bool { return list[i].height > list[j].height })
+		if len(list) > headsKept {
+			list = list[:headsKept]
 		}
-		blob, err := os.ReadFile(filepath.Join(dir, entry.Name()))
-		if err != nil {
-			return nil, 0, fmt.Errorf("read %s: %w", entry.Name(), err)
-		}
-		head, err := observationbatch.DecodeHead(blob)
-		if err != nil || observationbatch.VerifyHead(signer, head) != nil {
-			refused++
-			continue
-		}
-		if head.LeaseID == leaseID && head.Stream == stream {
-			heads = append(heads, head)
+		for _, c := range list {
+			info, err := os.Stat(filepath.Join(dir, c.name))
+			if err != nil {
+				return nil, 0, fmt.Errorf("stat %s: %w", c.name, err)
+			}
+			if info.Size() > maxHeadFileBytes {
+				refused++
+				continue
+			}
+			blob, err := os.ReadFile(filepath.Join(dir, c.name))
+			if err != nil {
+				return nil, 0, fmt.Errorf("read %s: %w", c.name, err)
+			}
+			head, err := observationbatch.DecodeHead(blob)
+			if err != nil || observationbatch.VerifyHead(signer, head) != nil || head.Genesis != genesis {
+				refused++
+				continue
+			}
+			if head.LeaseID == leaseID && head.Stream == stream {
+				heads = append(heads, head)
+			}
 		}
 	}
 	return heads, refused, nil
+}
+
+// headsOnChain keeps the heads whose block hash is the hash of the finalized block at their height
+// (SG15). A head at a height above the reader's finalized height cannot be checked yet and is kept
+// with "age unknown" from reportHeads. Returns the kept heads and how many were refused.
+func headsOnChain(rpc queueregistry.RPC, heads []observationbatch.Head, finalized uint64) ([]observationbatch.Head, int, error) {
+	var kept []observationbatch.Head
+	refused := 0
+	for _, h := range heads {
+		if h.Height > finalized {
+			kept = append(kept, h)
+			continue
+		}
+		raw, err := rpc.Call("chain_getBlockHash", h.Height)
+		if err != nil {
+			return nil, 0, fmt.Errorf("read the finalized block at height %d: %w", h.Height, err)
+		}
+		var text string
+		if err := json.Unmarshal(raw, &text); err != nil {
+			return nil, 0, fmt.Errorf("chain_getBlockHash: %w", err)
+		}
+		want, err := hex.DecodeString(strings.TrimPrefix(text, "0x"))
+		if err != nil || len(want) != 32 || !bytes.Equal(want, h.BlockHash[:]) {
+			refused++
+			continue
+		}
+		kept = append(kept, h)
+	}
+	return kept, refused, nil
 }
 
 // reportHeads says what the newest verified head shows (SG4). It never says the stream is
@@ -367,8 +436,20 @@ func reportHeads(report io.Writer, heads []observationbatch.Head, refused int, f
 		fmt.Fprintf(report, "%d signed head(s) did not verify and are not used\n", refused)
 	}
 	if len(heads) == 0 {
-		fmt.Fprintln(report, "no signed head is readable: a silent provider cannot be told from a stopped one, so nothing is shown as current")
+		fmt.Fprintln(report, "no signed head is readable: a head exists only once a batch is recorded, and a silent provider cannot be told from a stopped one, so nothing is shown as current")
 		return
+	}
+	// SG18: two verified heads of one segment that disagree at one sequence are proof, whatever
+	// the newest one says.
+	for i := range heads {
+		for j := i + 1; j < len(heads); j++ {
+			a, b := heads[i], heads[j]
+			if a.Segment == b.Segment && a.Covered != nil && b.Covered != nil &&
+				a.Covered.LastSequence == b.Covered.LastSequence && a.Covered.Link != b.Covered.Link {
+				fmt.Fprintf(report, "two signed heads of segment %x disagree at sequence %d (heights %d and %d): the provider's record was changed\n",
+					a.Segment, a.Covered.LastSequence, a.Height, b.Height)
+			}
+		}
 	}
 	newest := heads[0]
 	for _, h := range heads[1:] {
@@ -486,17 +567,45 @@ func findForks(sorted []observationbatch.Sealed, consents []ForkConsent) ([]fork
 	return forks, nil
 }
 
+// readSealedBatches lists a lease's batches without checking their signatures. It is for tests
+// that build the listing themselves; the reader uses readSealedBatchesConsent.
 func readSealedBatches(dir string, leaseID uint64, stream observationbatch.Stream) ([]observationbatch.Sealed, error) {
-	batches, _, err := readSealedBatchesConsent(dir, leaseID, stream, nil)
-	return batches, err
+	batches, err := listSealedBatches(dir, leaseID, stream)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := findForks(batches, nil); err != nil {
+		return nil, err
+	}
+	return batches, nil
 }
 
-// readSealedBatchesConsent is readSealedBatches with the forks the operator accepts by name.
-// It returns the batches and the named forks; a fork the consents do not name is an error.
-func readSealedBatchesConsent(dir string, leaseID uint64, stream observationbatch.Stream, consents []ForkConsent) ([]observationbatch.Sealed, []fork, error) {
+// readSealedBatchesConsent lists a lease's batches, verifies each signature with the provider's key
+// before anything else (SG14), and then looks for forks (SG13, SG6). An unsigned or forged file is an
+// error that names the file, never a fork.
+func readSealedBatchesConsent(dir string, leaseID uint64, stream observationbatch.Stream, signer []byte, consents []ForkConsent) ([]observationbatch.Sealed, []fork, error) {
+	batches, err := listSealedBatches(dir, leaseID, stream)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, sealed := range batches {
+		if err := observationbatch.VerifySignature(signer, sealed); err != nil {
+			return nil, nil, fmt.Errorf("batch starting at sequence %d: %w; the listing is refused before any fork check", sealed.Header.FirstSequence, err)
+		}
+	}
+	forks, err := findForks(batches, consents)
+	if err != nil {
+		return nil, nil, err
+	}
+	return batches, forks, nil
+}
+
+// listSealedBatches reads the lease's .sealed files from dir, sorted by first sequence. The order is
+// not a chain order when two segments both start at one sequence: findForks decides that.
+func listSealedBatches(dir string, leaseID uint64, stream observationbatch.Stream) ([]observationbatch.Sealed, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, nil, fmt.Errorf("read the batches directory: %w", err)
+		return nil, fmt.Errorf("read the batches directory: %w", err)
 	}
 	var out []observationbatch.Sealed
 	for _, entry := range entries {
@@ -505,31 +614,25 @@ func readSealedBatchesConsent(dir string, leaseID uint64, stream observationbatc
 		}
 		info, err := entry.Info()
 		if err != nil {
-			return nil, nil, fmt.Errorf("stat %s: %w", entry.Name(), err)
+			return nil, fmt.Errorf("stat %s: %w", entry.Name(), err)
 		}
 		if info.Size() > maxSealedFileBytes {
-			return nil, nil, fmt.Errorf("%s: %d bytes is over the sealed-file limit", entry.Name(), info.Size())
+			return nil, fmt.Errorf("%s: %d bytes is over the sealed-file limit", entry.Name(), info.Size())
 		}
 		blob, err := os.ReadFile(filepath.Join(dir, entry.Name()))
 		if err != nil {
-			return nil, nil, fmt.Errorf("read %s: %w", entry.Name(), err)
+			return nil, fmt.Errorf("read %s: %w", entry.Name(), err)
 		}
 		sealed, err := observationbatch.UnmarshalSealed(blob)
 		if err != nil {
-			return nil, nil, fmt.Errorf("%s: %w", entry.Name(), err)
+			return nil, fmt.Errorf("%s: %w", entry.Name(), err)
 		}
 		if sealed.Header.LeaseID == leaseID && sealed.Header.Stream == stream {
 			out = append(out, sealed)
 		}
 	}
-	// Batches are ordered by their first sequence only, which is not a chain order when two
-	// segments both start at one sequence: findForks refuses an unnamed fork before anything is printed.
 	sort.Slice(out, func(i, j int) bool { return out[i].Header.FirstSequence < out[j].Header.FirstSequence })
-	forks, err := findForks(out, consents)
-	if err != nil {
-		return nil, nil, err
-	}
-	return out, forks, nil
+	return out, nil
 }
 
 func logStream(name string) (observationbatch.Stream, error) {

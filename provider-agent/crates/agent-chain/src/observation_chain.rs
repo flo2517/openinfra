@@ -34,7 +34,9 @@ use agent_core::observation::{GapRecord, Record, Stream};
 use thiserror::Error;
 
 use crate::hybridkem::PublicKey;
-use crate::observation_head::{encode_head, head_due, head_object_name, seal_head, Covered};
+use crate::observation_head::{
+    encode_head, head_due, head_object_name, seal_head, Anchor, Covered,
+};
 use crate::observation_seal::{
     batch_link, check_sealed, seal_batch_linked, BatchHeader, Predecessor, SealError, SealedBatch,
     Segment, NO_PREVIOUS_LINK,
@@ -648,7 +650,11 @@ impl<S: BatchStore> BatchWriter<S> {
     /// covering what is recorded. Nothing is written before the segment has a recorded batch,
     /// and nothing less than `HEAD_INTERVAL_BLOCKS` after the last head: `Ok(None)` then. A head
     /// that is not stored is not counted, so the next call tries again.
-    pub fn write_head(&mut self, height: u64) -> Result<Option<String>, ChainError> {
+    pub fn write_head(
+        &mut self,
+        height: u64,
+        block_hash: [u8; 32],
+    ) -> Result<Option<String>, ChainError> {
         if !self.enabled {
             return Err(ChainError::Disabled);
         }
@@ -669,7 +675,11 @@ impl<S: BatchStore> BatchWriter<S> {
             self.state.stream,
             segment,
             Some(covered),
-            height,
+            Anchor {
+                height,
+                genesis: self.genesis,
+                block_hash,
+            },
         )
         .map_err(|error| ChainError::Store(error.to_string()))?;
         let name = head_object_name(
@@ -1156,13 +1166,13 @@ mod tests {
         create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
         let mut writer = open_writer(&f, MemoryStore::new(), true).unwrap();
         assert_eq!(
-            writer.write_head(1_000).unwrap(),
+            writer.write_head(1_000, [0xbb; 32]).unwrap(),
             None,
             "nothing recorded yet"
         );
         writer.write(header(0, 0), &[record(0)], &[]).unwrap();
         let name = writer
-            .write_head(2_000)
+            .write_head(2_000, [0xbb; 32])
             .unwrap()
             .expect("a head once a batch is recorded");
         assert_eq!(
@@ -1198,14 +1208,17 @@ mod tests {
         create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
         let mut writer = open_writer(&f, MemoryStore::new(), true).unwrap();
         writer.write(header(0, 0), &[record(0)], &[]).unwrap();
-        let first = writer.write_head(100).unwrap().unwrap();
+        let first = writer.write_head(100, [0xbb; 32]).unwrap().unwrap();
         let interval = crate::observation_head::HEAD_INTERVAL_BLOCKS;
         assert_eq!(
-            writer.write_head(100 + interval - 1).unwrap(),
+            writer.write_head(100 + interval - 1, [0xbb; 32]).unwrap(),
             None,
             "not due before the interval of finalized blocks"
         );
-        let second = writer.write_head(100 + interval).unwrap().unwrap();
+        let second = writer
+            .write_head(100 + interval, [0xbb; 32])
+            .unwrap()
+            .unwrap();
         assert_ne!(
             first, second,
             "each head has its own name, so none is overwritten"
@@ -1224,7 +1237,7 @@ mod tests {
         create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
         let mut writer = open_writer(&f, MemoryStore::new(), true).unwrap();
         writer.write(header(0, 0), &[record(0)], &[]).unwrap();
-        writer.write_head(5_000).unwrap();
+        writer.write_head(5_000, [0xbb; 32]).unwrap();
         let sealed: Vec<String> = writer
             .store
             .names()
@@ -1243,7 +1256,10 @@ mod tests {
         let f = fixture();
         create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
         let mut writer = open_writer(&f, MemoryStore::new(), false).unwrap();
-        assert!(matches!(writer.write_head(1), Err(ChainError::Disabled)));
+        assert!(matches!(
+            writer.write_head(1, [0xbb; 32]),
+            Err(ChainError::Disabled)
+        ));
         assert!(writer.store.names().is_empty());
     }
 

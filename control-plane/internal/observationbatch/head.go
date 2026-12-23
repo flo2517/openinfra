@@ -25,7 +25,7 @@ const (
 
 	headMagic   = "OISH"
 	headVersion = 1
-	headFixed   = len(headMagic) + 1 + 8 + 1 + 16 + 1 + 8 + 32 + 8 + 4
+	headFixed   = len(headMagic) + 1 + 8 + 1 + 16 + 1 + 8 + 32 + 8 + 32 + 32 + 4
 )
 
 // ErrHeadSignature is returned when a head's signature does not verify under the head domain.
@@ -37,20 +37,24 @@ type HeadCover struct {
 	Link         [32]byte
 }
 
-// Head is a signed head. Covered is nil until the segment has a recorded batch.
+// Head is a signed head. Covered is nil until the segment has a recorded batch. Genesis is the
+// chain the head belongs to, and BlockHash the hash of the finalized block at Height (SG15): a
+// head of another chain never passes, and a head cannot be signed in advance.
 type Head struct {
 	LeaseID   uint64
 	Stream    Stream
 	Segment   [16]byte
 	Covered   *HeadCover
 	Height    uint64
+	Genesis   [32]byte
+	BlockHash [32]byte
 	Signature []byte
 }
 
 // headFields is the fixed layout after the domain: lease, stream, segment, the cover flag and
-// the cover (zero when absent), then the finalized height.
+// the cover (zero when absent), the finalized height, the genesis, then the block hash.
 func headFields(h Head) []byte {
-	out := make([]byte, 0, 8+1+16+1+8+32+8)
+	out := make([]byte, 0, 8+1+16+1+8+32+8+32+32)
 	out = binary.LittleEndian.AppendUint64(out, h.LeaseID)
 	out = append(out, byte(h.Stream))
 	out = append(out, h.Segment[:]...)
@@ -62,7 +66,9 @@ func headFields(h Head) []byte {
 		out = append(out, 0)
 		out = append(out, make([]byte, 8+32)...)
 	}
-	return binary.LittleEndian.AppendUint64(out, h.Height)
+	out = binary.LittleEndian.AppendUint64(out, h.Height)
+	out = append(out, h.Genesis[:]...)
+	return append(out, h.BlockHash[:]...)
 }
 
 func headSignedMessage(h Head) []byte {
@@ -120,6 +126,10 @@ func DecodeHead(blob []byte) (Head, error) {
 	}
 	h.Height = binary.LittleEndian.Uint64(blob[at:])
 	at += 8
+	copy(h.Genesis[:], blob[at:at+32])
+	at += 32
+	copy(h.BlockHash[:], blob[at:at+32])
+	at += 32
 	sigLen := binary.LittleEndian.Uint32(blob[at:])
 	at += 4
 	if uint64(len(blob)-at) != uint64(sigLen) {

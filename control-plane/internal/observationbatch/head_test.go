@@ -26,6 +26,9 @@ func TestRustHeadVerifiesHere(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode: %v", err)
 	}
+	if head.Genesis != filled(0xaa) || head.BlockHash != filled(0xbb) {
+		t.Fatalf("the genesis or the block hash differs from the Rust test values")
+	}
 	if head.LeaseID != 42 || head.Stream != StreamStdout || head.Height != 1234 {
 		t.Fatalf("fields: %+v", head)
 	}
@@ -69,4 +72,12 @@ func TestDecodeHeadRefusesNonCanonicalAbsentCover(t *testing.T) {
 	if _, err := DecodeHead(v2); err == nil {
 		t.Fatal("version 2 decoded")
 	}
+}
+
+func filled(b byte) [32]byte {
+	var out [32]byte
+	for i := range out {
+		out[i] = b
+	}
+	return out
 }

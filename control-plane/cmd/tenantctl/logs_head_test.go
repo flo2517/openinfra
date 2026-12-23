@@ -40,14 +40,14 @@ func TestReadHeadsKeepsVerifiedAndCountsRefused(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "bad.head"), bad, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	heads, refused, err := readHeads(dir, 42, observationbatch.StreamStdout, pub)
+	heads, refused, err := readHeads(dir, 42, observationbatch.StreamStdout, pub, filled(0xaa))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(heads) != 1 || refused != 1 {
 		t.Fatalf("heads %d refused %d", len(heads), refused)
 	}
-	other, _, err := readHeads(dir, 7, observationbatch.StreamStdout, pub)
+	other, _, err := readHeads(dir, 7, observationbatch.StreamStdout, pub, filled(0xaa))
 	if err != nil || len(other) != 0 {
 		t.Fatalf("another lease's head was kept: %d, %v", len(other), err)
 	}
@@ -83,5 +83,41 @@ func TestReportHeadsNeverSaysComplete(t *testing.T) {
 				t.Fatalf("the report claims completeness:\n%s", text)
 			}
 		})
+	}
+}
+
+// SG15: a head of another chain (another genesis) is refused, even with a valid signature.
+func TestReadHeadsRefusesAnotherGenesis(t *testing.T) {
+	blob, pub := headRustVector(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "head.head"), blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	heads, refused, err := readHeads(dir, 42, observationbatch.StreamStdout, pub, filled(0x01))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(heads) != 0 || refused != 1 {
+		t.Fatalf("a head of another chain was kept: %d kept, %d refused", len(heads), refused)
+	}
+}
+
+func filled(b byte) [32]byte {
+	var out [32]byte
+	for i := range out {
+		out[i] = b
+	}
+	return out
+}
+
+// SG18: two verified heads of one segment that disagree at one sequence are reported as proof.
+func TestReportHeadsShowsTwoHeadsThatDisagree(t *testing.T) {
+	seg := [16]byte{7}
+	a := observationbatch.Head{Segment: seg, Height: 100, Covered: &observationbatch.HeadCover{LastSequence: 9, Link: [32]byte{1}}}
+	b := observationbatch.Head{Segment: seg, Height: 120, Covered: &observationbatch.HeadCover{LastSequence: 9, Link: [32]byte{2}}}
+	var out bytes.Buffer
+	reportHeads(&out, []observationbatch.Head{a, b}, 0, logReport{Spans: []linkSpan{{Last: 9, Link: [32]byte{2}}}, Last: 9}, 120)
+	if !strings.Contains(out.String(), "disagree at sequence 9") {
+		t.Fatalf("two disagreeing heads were not reported:\n%s", out.String())
 	}
 }

@@ -229,7 +229,7 @@ impl<S: BatchStore> Running<S> {
 /// The chain's finalized block number, as the worker reads it for heads (SG4). `None` when the
 /// chain cannot be read now: no head is written then, and nothing is guessed. The source must be
 /// cheap (it is read on each worker wake); the chain read is the caller's to cache.
-pub type HeightSource = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+pub type HeightSource = Arc<dyn Fn() -> Option<(u64, [u8; 32])> + Send + Sync>;
 
 /// Starts one stream's pipeline without heads: the bounded queue and its worker thread.
 /// Refused when the `slots` are all taken.
@@ -406,10 +406,10 @@ impl Worker {
     /// wake with nothing due writes nothing. A failed head is logged and tried again at the next
     /// wake; a missing head is what the reader reports, so nothing is hidden.
     fn heartbeat<S: BatchStore>(&self, writer: &mut BatchWriter<S>) {
-        let Some(height) = (self.height)() else {
+        let Some((height, block_hash)) = (self.height)() else {
             return;
         };
-        if let Err(error) = writer.write_head(height) {
+        if let Err(error) = writer.write_head(height, block_hash) {
             warn!(%error, "observation head not written");
         }
     }
@@ -675,7 +675,7 @@ mod tests {
             Stream::Stdout,
             config(2),
             &slots(),
-            Arc::new(|| Some(1_000)),
+            Arc::new(|| Some((1_000, [0x77; 32]))),
         )
         .unwrap();
         for sequence in [0, 1, 2] {
@@ -698,6 +698,14 @@ mod tests {
         let decoded = crate::observation_head::decode_head(&bytes).unwrap();
         crate::observation_head::check_head(&f.signer.public_key(), &decoded).unwrap();
         assert_eq!(decoded.height, 1_000);
+        assert_eq!(
+            decoded.block_hash, [0x77; 32],
+            "the head names the finalized block"
+        );
+        assert_eq!(
+            decoded.genesis, GENESIS,
+            "the head names the chain it belongs to"
+        );
 
         let names: Vec<String> = store
             .names()
