@@ -175,8 +175,15 @@ pub fn granted_messages(
     Ok((messages, blob_id))
 }
 
-/// One granted put to one node. Returns the finalized height the node accepted the name at. A
-/// refusal is its message; the caller decides what a refusal means (retry, hold, or stop).
+/// Why one granted put to one node did not succeed: the node's gRPC code, so the caller can
+/// tell a final refusal from one that may pass later, and the node's message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantedRefusal {
+    pub code: tonic::Code,
+    pub message: String,
+}
+
+/// One granted put to one node. Returns the finalized height the node accepted the name at.
 pub async fn put_granted_one(
     target: &NodeTarget,
     identity: &ClientIdentity,
@@ -184,18 +191,31 @@ pub async fn put_granted_one(
     name: &str,
     bytes: &[u8],
     call_timeout: Duration,
-) -> Result<u64, String> {
-    let (messages, _) = granted_messages(grant, name, bytes).map_err(|e| e.to_string())?;
+) -> Result<u64, GrantedRefusal> {
+    let (messages, _) = granted_messages(grant, name, bytes).map_err(|e| GrantedRefusal {
+        code: tonic::Code::InvalidArgument,
+        message: e.to_string(),
+    })?;
+    let unreachable = |message: String| GrantedRefusal {
+        code: tonic::Code::Unavailable,
+        message,
+    };
     let mut client = connect(target, identity, call_timeout)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| unreachable(e.to_string()))?;
     let answer = tokio::time::timeout(
         call_timeout,
         client.put_granted_blob(tokio_stream::iter(messages)),
     )
     .await
-    .map_err(|_| "the node did not answer in time".to_string())?
-    .map_err(|status| status.message().to_string())?;
+    .map_err(|_| GrantedRefusal {
+        code: tonic::Code::DeadlineExceeded,
+        message: "the node did not answer in time".to_string(),
+    })?
+    .map_err(|status| GrantedRefusal {
+        code: status.code(),
+        message: status.message().to_string(),
+    })?;
     Ok(answer.into_inner().accepted_height)
 }
 

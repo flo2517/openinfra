@@ -6,6 +6,9 @@ edition = "2021"
 [dependencies]
 prost = "0.13"
 agent-core = { path = "../agent-core" }
+# ADR-068 Amendment 2: the granted writer for tenant logs (granted_store.rs).
+agent-storage = { path = "../agent-storage" }
+tonic = "0.12"
 # ADR-065: the chain adapter of the mesh controller, and the peer record it
 # consumes.
 agent-mesh = { path = "../agent-mesh" }
