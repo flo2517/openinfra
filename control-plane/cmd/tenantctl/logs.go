@@ -668,7 +668,7 @@ func reportHeads(report io.Writer, heads []observationbatch.Head, refused int, f
 		fmt.Fprintf(report, "%d signed head(s) did not verify and are not used\n", refused)
 	}
 	if len(heads) == 0 {
-		fmt.Fprintln(report, "no signed head is readable: a head exists only once a batch is recorded, and a silent provider cannot be told from a stopped one, so nothing is shown as current")
+		fmt.Fprintln(report, "no signed head is readable: a stream writes its start head when it starts (SG18), so this is a stream that never started, or a head that is withheld; nothing is shown as current")
 		return
 	}
 	// SG18: two verified heads of one segment that disagree at one sequence are proof, whatever
@@ -697,7 +697,7 @@ func reportHeads(report io.Writer, heads []observationbatch.Head, refused int, f
 		fmt.Fprintf(report, "the newest head is %d finalized blocks old\n", age)
 	}
 	if newest.Covered == nil {
-		fmt.Fprintln(report, "the newest head covers no batch yet")
+		fmt.Fprintf(report, "the stream started at height %d and has recorded no batch: silent, which is not the same as no head\n", newest.Height)
 		return
 	}
 	if len(found.Spans) == 0 {

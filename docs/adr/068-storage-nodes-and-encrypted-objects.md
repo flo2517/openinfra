@@ -342,7 +342,9 @@ logs matter most when the provider is gone.
 6. **What the reader does.** It asks every node its grant names and takes the union. The same name with
    different bytes on two nodes is a fork, and both are kept. A batch found on one node only is accepted
    if its signature verifies. The writer also stores a signed head at a fixed pace, with or without
-   activity, so that silence is a stored fact.
+   activity, so that silence is a stored fact. Before its first batch a run writes one start head, which
+   covers no batch and is written once per run (SG18). A stream that started and wrote nothing is then
+   "started, silent", not "no head at all".
 
 ### What it does not give
 

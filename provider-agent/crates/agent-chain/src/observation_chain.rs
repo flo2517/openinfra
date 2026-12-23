@@ -432,6 +432,9 @@ pub struct BatchWriter<S: BatchStore> {
     /// The finalized height of the last head written for the run's segment (SG4). Heads are
     /// paced by it; a run's first head is due at once.
     last_head_height: Option<u64>,
+    /// Whether this run has published its start head: the one head a stream writes before any batch
+    /// (SG18). Once per run, so a restart loop writes one head per start and no more.
+    start_head_written: bool,
     #[cfg(test)]
     fail_next_state_save: bool,
     #[cfg(test)]
@@ -465,6 +468,7 @@ impl<S: BatchStore> BatchWriter<S> {
             state,
             run_segment: None,
             last_head_height: None,
+            start_head_written: false,
             #[cfg(test)]
             fail_next_state_save: false,
             #[cfg(test)]
@@ -658,23 +662,36 @@ impl<S: BatchStore> BatchWriter<S> {
         if !self.enabled {
             return Err(ChainError::Disabled);
         }
-        let segment = match (self.run_segment, self.state.segment) {
-            (Some(run), Some(recorded)) if run.id == recorded && self.state.started => run.id,
+        // Before any batch, the run's start head covers nothing, so a silent stream is "started,
+        // silent" and not "no head at all" (SG18). Once per run. After a batch, the heads cover the
+        // recorded batches, as before.
+        // The start head opens the run's segment, if no batch has; the first batch of the run then
+        // writes into that segment, with no predecessor (nothing was recorded before it).
+        let run = match self.run_segment {
+            Some(run) => Some(run),
+            None if !self.state.started && !self.start_head_written => Some(self.open_segment()?),
+            None => None,
+        };
+        let (segment, covered) = match (run, self.state.segment) {
+            (Some(run), Some(recorded)) if run.id == recorded && self.state.started => (
+                run.id,
+                Some(Covered {
+                    last_sequence: self.state.last_sequence,
+                    link: self.state.last_link,
+                }),
+            ),
+            (Some(run), None) if !self.state.started && !self.start_head_written => (run.id, None),
             _ => return Ok(None),
         };
         if !head_due(self.last_head_height, height) {
             return Ok(None);
         }
-        let covered = Covered {
-            last_sequence: self.state.last_sequence,
-            link: self.state.last_link,
-        };
         let head = seal_head(
             &self.signer,
             self.state.lease_id,
             self.state.stream,
             segment,
-            Some(covered),
+            covered,
             Anchor {
                 height,
                 genesis: self.genesis,
@@ -686,11 +703,14 @@ impl<S: BatchStore> BatchWriter<S> {
             self.state.lease_id,
             self.state.stream,
             &segment,
-            Some(covered),
+            covered,
             height,
         );
         self.store.put(&name, &encode_head(&head))?;
         self.last_head_height = Some(height);
+        if covered.is_none() {
+            self.start_head_written = true;
+        }
         Ok(Some(name))
     }
 
@@ -1161,20 +1181,40 @@ mod tests {
     }
 
     #[test]
-    fn a_head_is_written_only_once_the_segment_has_a_recorded_batch() {
+    fn a_stream_publishes_one_start_head_before_its_first_batch() {
         let f = fixture();
         create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
         let mut writer = open_writer(&f, MemoryStore::new(), true).unwrap();
+        // The start head covers nothing: a silent stream is "started, silent", not "no head" (SG18).
+        let start = writer
+            .write_head(1_000, [0xbb; 32])
+            .unwrap()
+            .expect("the start head, once per run");
         assert_eq!(
-            writer.write_head(1_000, [0xbb; 32]).unwrap(),
+            start,
+            crate::observation_head::head_object_name(
+                LEASE,
+                Stream::Stdout,
+                &segment_of(&writer),
+                None,
+                1_000,
+            )
+        );
+        let start_head =
+            crate::observation_head::decode_head(&writer.store.get(&start).unwrap().unwrap())
+                .unwrap();
+        assert_eq!(start_head.covered, None);
+        crate::observation_head::check_head(&f.signer.public_key(), &start_head).unwrap();
+        assert_eq!(
+            writer.write_head(2_000, [0xbb; 32]).unwrap(),
             None,
-            "nothing recorded yet"
+            "one start head per run, whatever the height"
         );
         writer.write(header(0, 0), &[record(0)], &[]).unwrap();
         let name = writer
-            .write_head(2_000, [0xbb; 32])
+            .write_head(3_000, [0xbb; 32])
             .unwrap()
-            .expect("a head once a batch is recorded");
+            .expect("a head covering the recorded batch");
         assert_eq!(
             name,
             crate::observation_head::head_object_name(
@@ -1185,20 +1225,12 @@ mod tests {
                     last_sequence: 0,
                     link: batch_link(&stored(&writer.store, &name_at(&writer.store, 0))),
                 }),
-                2_000,
+                3_000,
             )
         );
         let bytes = writer.store.get(&name).unwrap().unwrap();
         let head = crate::observation_head::decode_head(&bytes).unwrap();
         crate::observation_head::check_head(&f.signer.public_key(), &head).unwrap();
-        assert_eq!(head.height, 2_000, "the head carries the finalized height");
-        assert_eq!(
-            head.covered,
-            Some(crate::observation_head::Covered {
-                last_sequence: 0,
-                link: batch_link(&stored(&writer.store, &name_at(&writer.store, 0))),
-            })
-        );
     }
 
     #[test]

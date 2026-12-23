@@ -481,3 +481,19 @@ func TestAnotherStopEndsTheSegmentAfterFewTries(t *testing.T) {
 		t.Fatalf("a down node was waited out %d times", waits)
 	}
 }
+
+// SG18: a stream that started and never wrote has a start head covering nothing; the report says
+// "started, silent", and not "no head".
+func TestReportHeadsSaysStartedSilentForAStartHead(t *testing.T) {
+	var out strings.Builder
+	start := observationbatch.Head{Height: 1_000}
+	reportHeads(&out, []observationbatch.Head{start}, 0, logReport{}, 1_010)
+	if !strings.Contains(out.String(), "started at height 1000 and has recorded no batch: silent") {
+		t.Fatalf("a start head reads as: %q", out.String())
+	}
+	var none strings.Builder
+	reportHeads(&none, nil, 0, logReport{}, 1_010)
+	if !strings.Contains(none.String(), "never started, or a head that is withheld") {
+		t.Fatalf("no head reads as: %q", none.String())
+	}
+}
