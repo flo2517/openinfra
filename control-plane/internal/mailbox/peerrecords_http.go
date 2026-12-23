@@ -221,9 +221,9 @@ func (s *Server) putPeerRecord(w http.ResponseWriter, r *http.Request, recipient
 		signer:   signer,
 		bytes:    body,
 	}
-	if err := s.peers.put(recipient, sender, finalized, held); err != nil {
+	if err := s.admit(len(body), func() error { return s.peers.put(recipient, sender, finalized, held) }); err != nil {
 		status := http.StatusConflict
-		if errors.Is(err, ErrStoreFull) {
+		if errors.Is(err, ErrStoreFull) || errors.Is(err, ErrByteBudget) {
 			status = http.StatusServiceUnavailable
 		}
 		writeError(w, status, err.Error())
@@ -307,14 +307,14 @@ func (s *Server) getPeerRecords(w http.ResponseWriter, r *http.Request, recipien
 
 // sweepPeerRecords drops what is held for leases that ended, and records past
 // their deadline. Confirmation ends neither.
-func (s *Server) sweepPeerRecords(ctx context.Context) int {
+func (s *Server) sweepPeerRecords(ctx context.Context, chain ChainValidator) int {
 	if s.peers == nil {
 		return 0
 	}
 	deleted := 0
-	finalized, finalizedErr := s.validator.FinalizedBlock(ctx)
+	finalized, finalizedErr := chain.FinalizedBlock(ctx)
 	for _, leaseID := range s.peers.recipients() {
-		facts, exists, err := s.validator.Lease(ctx, leaseID)
+		facts, exists, err := chain.Lease(ctx, leaseID)
 		if err != nil {
 			s.log.Warn("sweep: deletion check failed; retrying on the next sweep", "lease_id", leaseID, "err", err)
 			continue
