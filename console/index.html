@@ -50,6 +50,21 @@
     <p id="deploy-errors" role="alert" hidden></p>
     <pre id="deploy-summary" hidden></pre>
     <p>Appel encodé (à comparer avec le décodage du signataire) : <code id="deploy-call"></code></p>
+    <h2>Stockage : pointeur de bucket (lecture)</h2>
+    <form id="bucket-form">
+      <label>Compte du propriétaire (hex, 32 octets) <input name="owner" required autocomplete="off"></label>
+      <label>Clé du bucket (hex, 32 octets) <input name="bucket" required autocomplete="off"></label>
+      <button type="submit" disabled>Lire le pointeur</button>
+    </form>
+    <p id="bucket-status" role="status"></p>
+    <dl id="bucket-detail" hidden>
+      <dt>Séquence</dt><dd id="bucket-sequence"></dd>
+      <dt>Identifiant du manifeste</dt><dd id="bucket-manifest"></dd>
+      <dt>Adresse du blob</dt><dd id="bucket-blob"></dd>
+      <dt>Détenteurs</dt><dd id="bucket-holders"></dd>
+      <dt>Mis à jour au bloc</dt><dd id="bucket-updated"></dd>
+      <dt>Dépôt</dt><dd id="bucket-deposit"></dd>
+    </dl>
     <h2>Fournisseurs (offres finalisées)</h2>
     <p id="catalogue-status" role="status"></p>
     <table>
