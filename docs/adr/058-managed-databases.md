@@ -518,8 +518,8 @@ Decision.
 2. The access file gets one more line, and it accepts only a client certificate: `hostssl replication openinfra_backup 0.0.0.0/0 cert clientcert=verify-full`. The database line is `replication`, so a normal connection by this role to any database is refused.
 3. A job certificate is made for one job and valid for ten minutes. The leaf key is generated in memory by the Agent for that job and is mounted read-only in the job's secrets mount. It is never written to the Agent's disk. The job's CN is `openinfra_backup`.
 4. The signing CA is made at provision, one per database. Its key stays on the Agent, in the Agent's local state with mode 0600. Only its certificate is mounted into the database (as its client CA). No container receives the CA key. A leaf from one database's CA is refused by another database.
-5. The job's server check uses `PGSSLMODE=verify-full` with the server certificate (already in this section's code, DP24).
-6. A database created before this amendment has no backup role and no client CA. The backup job refuses it, which is the fail-closed default. The role and the CA are added by the same maintenance step that section 5 already uses for password rotation, so the admin login is not reopened outside that step. That step is not designed yet; the backup of an older database waits for it.
+5. The job's server check uses `PGSSLMODE=verify-full` with the database's own CA as the trust root (`PGSSLROOTCERT`). The server certificate is signed by that CA, so the server certificate itself is not a usable root (tested: "certificate verify failed"). The job sets `PGREQUIREAUTH=none`, not `scram-sha-256`: a certificate login sends no password request, so the scram requirement refuses every connection (tested).
+6. No database exists yet, so no database lacks the role. A database created without the role is recreated, not migrated. The maintenance step for a database that already exists is not designed, and the feature is not opened to real tenants until it is.
 
 What the answers are (the coordinator's three questions).
 - Who signs the certificate: the Agent, with the per-database CA key that stays on the Agent. Where the key lives: the Agent's local state, 0600, never in a container and never in an environment variable.
@@ -528,4 +528,9 @@ What the answers are (the coordinator's three questions).
 
 Rejected alternative. Keep the admin's login window open for the job, so the job creates its own role. This reopens the admin login that init closed, for every backup, and a crash in that window leaves a login-capable admin. Rejected.
 
-Not yet proven: the client-certificate line on PostgreSQL 16 and 18; that a replication connection with a certificate and no password is accepted by `pg_basebackup -X fetch`; the maintenance step for older databases.
+Tested (PostgreSQL 16.x, local server, this amendment's access line; script tests/e2e/checks/backup-role-cert-check.sh):
+- A valid certificate from the database's CA takes a base backup with `-X fetch` to stdout (48 MB tar).
+- Refused: no client certificate; an expired certificate; a certificate from another database's authority; a valid certificate with `PGREQUIREAUTH=scram-sha-256`; a normal connection to the tenant database with a valid certificate (`pg_hba` has no line for it); a server checked against another database's CA.
+- `-X stream` with a tar on stdout: "cannot stream write-ahead logs in tar mode to stdout" (confirms DP24).
+
+Not yet tested: PostgreSQL 18 (no image pulled: Docker is not running in this container); the ten-minute validity (the test certificates are valid for days, so only "expired" is tested); and the job's own run with the code's configuration. These are the first tests of the code that follows.
