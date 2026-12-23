@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/openinfra/network/internal/compositesig"
+	"github.com/openinfra/network/internal/tenantsecrets"
 )
 
 // ADR-051 §4 (Stage 2) holding area for signed SecretUpdates. The mailbox
@@ -38,9 +39,9 @@ const MaxSecretsPerLease = 16
 // of envelopes and TSI signatures held for all of them.
 const (
 	DefaultMaxSecretLeases = 1024
-	DefaultMaxSecretBytes  = 64 << 20
+	DefaultMaxSecretBytes  = 144 << 20
 	// DefaultMaxSecretBytesPerConsumer is one consumer account's share.
-	DefaultMaxSecretBytesPerConsumer = 8 << 20
+	DefaultMaxSecretBytesPerConsumer = 18 << 20
 )
 
 // secretLeaseShare is how many times the average (the byte bound divided by the
@@ -108,14 +109,16 @@ func NewSecretUpdateStore() *SecretUpdateStore {
 }
 
 // newSecretUpdateStore builds a store with these bounds. The share of one lease
-// follows from them. Neither share is ever below one update of the largest size.
+// follows from them. Neither share is ever below a lease's full allowance under
+// ADR-051 Q2 (MaxSecretsPerLease values of the largest size), so a lease within
+// it can always rotate every one of its secrets.
 func newSecretUpdateStore(maxLeases, maxBytes, maxPerConsumer int) *SecretUpdateStore {
-	largest := MaxSecretUpdateBytes + compositesig.Composite87.SignatureSize()
+	allowance := MaxSecretsPerLease * (MinEnvelopeBytes + tenantsecrets.MaxSecretBytes + compositesig.Composite87.SignatureSize())
 	return &SecretUpdateStore{
 		maxLeases:      maxLeases,
 		maxBytes:       maxBytes,
-		maxPerLease:    max(secretLeaseShare*(maxBytes/maxLeases), largest),
-		maxPerConsumer: max(maxPerConsumer, largest),
+		maxPerLease:    max(secretLeaseShare*(maxBytes/maxLeases), allowance),
+		maxPerConsumer: max(maxPerConsumer, allowance),
 		perConsumer:    map[[32]byte]int{},
 		leases:         map[uint64]*heldSecrets{},
 	}

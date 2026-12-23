@@ -12,7 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/secretupdate"
+	"github.com/openinfra/network/internal/tenantsecrets"
 )
 
 // One byte budget covers every store: what one holds counts against the others.
@@ -109,20 +111,19 @@ func TestSweepReadsEachLeaseOnce(t *testing.T) {
 	}
 }
 
-// One lease cannot take more than its share of the secret update bytes, and one
-// update of the largest size always fits.
+// One lease cannot take more than its share of the secret update bytes.
 func TestSecretUpdateBytesAreLimitedPerLease(t *testing.T) {
 	server, validator, _, _ := testServer(t)
 	validator.withLease(5, LeaseStateActive, true)
 	h := server.Handler()
 	body := make([]byte, MaxSecretUpdateBytes)
 	codes := []int{}
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 6; i++ {
 		sid := sec(byte(i))
 		codes = append(codes, putSecret(h, 5, sid, 1, body, consumerSecretSig(5, sid, 1, body)).Code)
 	}
-	if codes[0] != http.StatusOK || codes[2] != http.StatusTooManyRequests {
-		t.Fatalf("statuses = %v, want the first accepted and the third refused with 429", codes)
+	if codes[0] != http.StatusOK || codes[5] != http.StatusTooManyRequests {
+		t.Fatalf("statuses = %v, want the first accepted and the sixth refused with 429", codes)
 	}
 }
 
@@ -131,7 +132,7 @@ func TestSecretUpdateBytesAreLimitedPerConsumer(t *testing.T) {
 	server, validator, _, _ := testServer(t)
 	h := server.Handler()
 	body := make([]byte, MaxSecretUpdateBytes)
-	for lease := uint64(1); lease <= 48; lease++ {
+	for lease := uint64(1); lease <= 96; lease++ {
 		validator.withLease(lease, LeaseStateActive, true)
 		rec := putSecret(h, lease, secretTestSID(), 1, body, consumerSecretSig(lease, secretTestSID(), 1, body))
 		if rec.Code == http.StatusTooManyRequests {
@@ -147,7 +148,7 @@ func TestSecretUpdateBytesAreLimitedPerConsumer(t *testing.T) {
 			t.Fatalf("lease %d: status = %d", lease, rec.Code)
 		}
 	}
-	t.Fatal("one consumer stored 12 MiB: there is no share per consumer")
+	t.Fatal("one consumer stored 25 MiB: there is no share per consumer")
 }
 
 // The image-layers and log-grant routes are off unless they are configured.
@@ -168,4 +169,23 @@ func consumerOf(key ed25519.PrivateKey) [32]byte {
 	var account [32]byte
 	copy(account[:], key.Public().(ed25519.PublicKey))
 	return account
+}
+
+// ADR-051 Q2 allows a lease 16 secrets of 64 KiB. A lease that uses all of it
+// stores them and rotates every one, whatever the store's configured size.
+func TestSecretUpdateFullAllowanceCanAlwaysRotate(t *testing.T) {
+	envelope := make([]byte, MinEnvelopeBytes+tenantsecrets.MaxSecretBytes)
+	tsi := make([]byte, compositesig.Composite87.SignatureSize())
+	for name, st := range map[string]*SecretUpdateStore{
+		"default":     NewSecretUpdateStore(),
+		"small store": newSecretUpdateStore(1024, 2<<20, 1),
+	} {
+		for version := uint64(1); version <= 2; version++ {
+			for i := 0; i < MaxSecretsPerLease; i++ {
+				if err := st.Put(5, testConsumerAccount(), sec(byte(i)), version, 1000, tsi, envelope); err != nil {
+					t.Fatalf("%s: secret %d version %d: %v", name, i, version, err)
+				}
+			}
+		}
+	}
 }
