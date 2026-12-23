@@ -462,6 +462,8 @@ impl Worker {
             stream: self.stream,
             first_sequence: first,
             last_sequence: pending.last,
+            // The writer sets the segment: the caller's value is replaced.
+            segment: Default::default(),
         };
         match writer.write(header, &pending.records, &pending.gaps) {
             Ok(_) => *pending = Pending::default(),

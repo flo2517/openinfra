@@ -24,13 +24,17 @@ type logsVector struct {
 		Stream        string `json:"stream"`
 		FirstSequence uint64 `json:"first_sequence"`
 		LastSequence  uint64 `json:"last_sequence"`
-		EnvelopeHex   string `json:"envelope_hex"`
-		DigestHex     string `json:"digest_hex"`
-		SignatureHex  string `json:"signature_hex"`
+		SegmentIDHex  string `json:"segment_id_hex"`
+		// Null on a segment's batches that name no predecessor.
+		PredecessorSegmentHex *string `json:"predecessor_segment_hex"`
+		PredecessorHeadHex    *string `json:"predecessor_head_hex"`
+		EnvelopeHex           string  `json:"envelope_hex"`
+		DigestHex             string  `json:"digest_hex"`
+		SignatureHex          string  `json:"signature_hex"`
 	} `json:"batches"`
 }
 
-const logsVectorPath = "../../internal/observationbatch/testdata/observation_batch_proto_v1.json"
+const logsVectorPath = "../../internal/observationbatch/testdata/observation_batch_proto_v2.json"
 
 func loadLogsVector(t *testing.T) (logsVector, *hybridkem.PrivateKey, [32]byte, []byte) {
 	t.Helper()
@@ -54,6 +58,23 @@ func loadLogsVector(t *testing.T) (logsVector, *hybridkem.PrivateKey, [32]byte, 
 	return v, sk, genesis, signer
 }
 
+// segmentOf builds a batch's segment from the vector fields.
+func segmentOf(t *testing.T, id string, predSegment, predHead *string) observationbatch.Segment {
+	t.Helper()
+	var seg observationbatch.Segment
+	idBytes, _ := hex.DecodeString(id)
+	copy(seg.ID[:], idBytes)
+	if predSegment != nil && predHead != nil {
+		p := observationbatch.Predecessor{}
+		ps, _ := hex.DecodeString(*predSegment)
+		ph, _ := hex.DecodeString(*predHead)
+		copy(p.Segment[:], ps)
+		copy(p.Head[:], ph)
+		seg.Predecessor = &p
+	}
+	return seg
+}
+
 func (v logsVector) sealed(t *testing.T, i int) observationbatch.Sealed {
 	t.Helper()
 	b := v.Batches[i]
@@ -62,7 +83,7 @@ func (v logsVector) sealed(t *testing.T, i int) observationbatch.Sealed {
 		stream = observationbatch.StreamMetrics
 	}
 	var s observationbatch.Sealed
-	s.Header = observationbatch.Header{LeaseID: b.LeaseID, Stream: stream, FirstSequence: b.FirstSequence, LastSequence: b.LastSequence}
+	s.Header = observationbatch.Header{LeaseID: b.LeaseID, Stream: stream, FirstSequence: b.FirstSequence, LastSequence: b.LastSequence, Segment: segmentOf(t, b.SegmentIDHex, b.PredecessorSegmentHex, b.PredecessorHeadHex)}
 	s.Envelope, _ = hex.DecodeString(b.EnvelopeHex)
 	d, _ := hex.DecodeString(b.DigestHex)
 	copy(s.Digest[:], d)

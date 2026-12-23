@@ -14,7 +14,7 @@ import (
 	observationv1 "github.com/openinfra/network/protocol/generated/go/observation/v1"
 )
 
-// vector mirrors testdata/observation_batch_proto_v1.json, written by the Rust test
+// vector mirrors testdata/observation_batch_proto_v2.json, written by the Rust test
 // write_go_vector in provider-agent/crates/agent-chain/src/observation_seal.rs.
 type vector struct {
 	Format             string        `json:"format"`
@@ -25,15 +25,19 @@ type vector struct {
 }
 
 type vectorBatch struct {
-	LeaseID           uint64 `json:"lease_id"`
-	Stream            string `json:"stream"`
-	FirstSequence     uint64 `json:"first_sequence"`
-	LastSequence      uint64 `json:"last_sequence"`
-	PreviousDigestHex string `json:"previous_digest_hex"`
-	EnvelopeHex       string `json:"envelope_hex"`
-	DigestHex         string `json:"digest_hex"`
-	SignatureHex      string `json:"signature_hex"`
-	Records           []struct {
+	LeaseID       uint64 `json:"lease_id"`
+	Stream        string `json:"stream"`
+	FirstSequence uint64 `json:"first_sequence"`
+	LastSequence  uint64 `json:"last_sequence"`
+	SegmentIDHex  string `json:"segment_id_hex"`
+	// The predecessor fields are null on a segment's batches that name none.
+	PredecessorSegmentHex *string `json:"predecessor_segment_hex"`
+	PredecessorHeadHex    *string `json:"predecessor_head_hex"`
+	PreviousDigestHex     string  `json:"previous_digest_hex"`
+	EnvelopeHex           string  `json:"envelope_hex"`
+	DigestHex             string  `json:"digest_hex"`
+	SignatureHex          string  `json:"signature_hex"`
+	Records               []struct {
 		Sequence     uint64 `json:"sequence"`
 		ReceivedAtMs uint64 `json:"received_at_ms"`
 		PayloadHex   string `json:"payload_hex"`
@@ -46,7 +50,7 @@ type vectorBatch struct {
 	} `json:"gaps"`
 }
 
-const vectorPath = "testdata/observation_batch_proto_v1.json"
+const vectorPath = "testdata/observation_batch_proto_v2.json"
 
 func loadVector(t *testing.T) (vector, *hybridkem.PrivateKey, [32]byte, []byte) {
 	t.Helper()
@@ -58,7 +62,7 @@ func loadVector(t *testing.T) (vector, *hybridkem.PrivateKey, [32]byte, []byte) 
 	if err := json.Unmarshal(raw, &v); err != nil {
 		t.Fatalf("parse vector: %v", err)
 	}
-	if v.Format != "openinfra-observation-go-vector-v1" {
+	if v.Format != "openinfra-observation-go-vector-v2" {
 		t.Fatalf("unexpected vector format %q", v.Format)
 	}
 	seed := mustHex(t, v.RecipientSeedHex)
@@ -94,6 +98,26 @@ func streamOf(t *testing.T, name string) Stream {
 	return 0
 }
 
+// segment builds a batch's segment from the vector fields (see control-plane's vector
+// generator): a predecessor is set only when both of its fields are.
+func (b vectorBatch) segment(t *testing.T) Segment {
+	t.Helper()
+	return segmentFields(t, b.SegmentIDHex, b.PredecessorSegmentHex, b.PredecessorHeadHex)
+}
+
+func segmentFields(t *testing.T, id string, predSegment, predHead *string) Segment {
+	t.Helper()
+	var seg Segment
+	copy(seg.ID[:], mustHex(t, id))
+	if predSegment != nil && predHead != nil {
+		p := Predecessor{}
+		copy(p.Segment[:], mustHex(t, *predSegment))
+		copy(p.Head[:], mustHex(t, *predHead))
+		seg.Predecessor = &p
+	}
+	return seg
+}
+
 func sealedOf(t *testing.T, b vectorBatch) Sealed {
 	t.Helper()
 	var digest [32]byte
@@ -104,6 +128,7 @@ func sealedOf(t *testing.T, b vectorBatch) Sealed {
 			Stream:        streamOf(t, b.Stream),
 			FirstSequence: b.FirstSequence,
 			LastSequence:  b.LastSequence,
+			Segment:       b.segment(t),
 		},
 		Envelope:  mustHex(t, b.EnvelopeHex),
 		Digest:    digest,
