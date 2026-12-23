@@ -1,0 +1,262 @@
+//! The image-layers part of a lease's delivery (ADR-077, "the layer part").
+//!
+//! A pull-mode Agent gets its lease's sealed spec from the tenant's mailbox (ADR-045 §4). The
+//! image's layers need one more part: the read grant the tenant signed for this lease and this
+//! Agent (ADR-068 Amendment 1), and, for each layer digest, where its blob is and how to open it.
+//! That part is its own envelope kind, `image-layers`, next to the spec and not inside it, so the
+//! committed spec stays as it is (the existing kinds are not touched).
+//!
+//! The part is HPKE-sealed to the Agent's own key, under its own `info` (the domain below, the
+//! chain's genesis and the lease id), so it cannot be opened for another lease or read as a spec.
+//! The channel is untrusted: any mismatch fails the open, and a wrong map can only make a read
+//! fail, since every byte read is checked against its layer digest.
+//!
+//! Renewal: the same lease may get a later part with a later `not_after_unix`. The Agent keeps
+//! the latest part whose `not_after_unix` has not passed; a part never widens the blobs of the
+//! one it replaces beyond what the grant it carries names.
+
+use std::collections::HashSet;
+
+use serde::Deserialize;
+
+use crate::hybridkem::{self, PrivateKey};
+
+/// The HPKE info domain of the layer part (NUL included, as the spec envelope's).
+pub const LAYERS_INFO_DOMAIN: &[u8] = b"openinfra-image-layers-part-v1\0";
+/// The mailbox path suffix of this envelope kind: `GET {locator}/envelopes/{lease_id}/image-layers`.
+pub const LAYERS_PATH_SUFFIX: &str = "image-layers";
+/// The largest sealed part the Agent reads (bounds the layer map as well).
+pub const MAX_LAYERS_PART_BYTES: usize = 64 * 1024;
+/// The most layers one image may have.
+pub const MAX_LAYERS: usize = 512;
+/// The largest encoded read grant the part may carry.
+pub const MAX_GRANT_BYTES: usize = 16 * 1024;
+/// The largest plaintext of one object (ADR-068: 256 MiB).
+pub const MAX_OBJECT_SIZE: u64 = 256 << 20;
+
+/// `info` of the layer part for a lease: the domain, the genesis hash, then the lease id.
+pub fn layers_info(genesis_hash: &[u8; 32], lease_id: u64) -> Vec<u8> {
+    let mut info = Vec::with_capacity(LAYERS_INFO_DOMAIN.len() + 32 + 8);
+    info.extend_from_slice(LAYERS_INFO_DOMAIN);
+    info.extend_from_slice(genesis_hash);
+    info.extend_from_slice(&lease_id.to_le_bytes());
+    info
+}
+
+/// One layer as the part gives it. It holds a data key, so it has no `Debug` and is never logged.
+#[derive(Clone)]
+pub struct LayerEntry {
+    pub digest: String,
+    pub blob: [u8; 32],
+    pub object_id: [u8; 16],
+    pub key: [u8; 32],
+    pub size: u64,
+}
+
+/// The opened part: the grant (encoded, as the storage node reads it), when it ends, and the layers.
+pub struct LayersPart {
+    pub grant: Vec<u8>,
+    pub not_after_unix: u64,
+    pub layers: Vec<LayerEntry>,
+}
+
+/// Why a part is refused. The reason names the rule, never a key or a byte of the part.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PartError {
+    #[error("the layer part does not open for this lease")]
+    Open,
+    #[error("the layer part is not valid JSON of the expected shape")]
+    Shape,
+    #[error("the layer part is larger than {MAX_LAYERS_PART_BYTES} bytes")]
+    TooLarge,
+    #[error("the layer part lists more than {MAX_LAYERS} layers")]
+    TooManyLayers,
+    #[error("the layer part names a layer twice")]
+    Duplicate,
+    #[error("the layer part has a field of the wrong size or form")]
+    Field,
+    #[error("the layer part's grant is too large")]
+    Grant,
+}
+
+#[derive(Deserialize)]
+struct Wire {
+    grant: String,
+    not_after_unix: u64,
+    layers: Vec<WireLayer>,
+}
+
+#[derive(Deserialize)]
+struct WireLayer {
+    digest: String,
+    blob: String,
+    object_id: String,
+    key: String,
+    size: u64,
+}
+
+fn is_layer_digest(text: &str) -> bool {
+    text.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+fn fixed<const N: usize>(text: &str) -> Result<[u8; N], PartError> {
+    let bytes = hex::decode(text).map_err(|_| PartError::Field)?;
+    bytes.try_into().map_err(|_| PartError::Field)
+}
+
+/// Parses the opened plaintext of a layer part. Duplicate digests, oversized fields and malformed
+/// hex are refused by name.
+pub fn parse(plain: &[u8]) -> Result<LayersPart, PartError> {
+    if plain.len() > MAX_LAYERS_PART_BYTES {
+        return Err(PartError::TooLarge);
+    }
+    let wire: Wire = serde_json::from_slice(plain).map_err(|_| PartError::Shape)?;
+    if wire.layers.len() > MAX_LAYERS {
+        return Err(PartError::TooManyLayers);
+    }
+    let grant = hex::decode(&wire.grant).map_err(|_| PartError::Field)?;
+    if grant.is_empty() || grant.len() > MAX_GRANT_BYTES {
+        return Err(PartError::Grant);
+    }
+    let mut seen = HashSet::new();
+    let mut layers = Vec::with_capacity(wire.layers.len());
+    for layer in wire.layers {
+        if !is_layer_digest(&layer.digest) {
+            return Err(PartError::Field);
+        }
+        if !seen.insert(layer.digest.clone()) {
+            return Err(PartError::Duplicate);
+        }
+        if layer.size == 0 || layer.size > MAX_OBJECT_SIZE {
+            return Err(PartError::Field);
+        }
+        layers.push(LayerEntry {
+            digest: layer.digest,
+            blob: fixed(&layer.blob)?,
+            object_id: fixed(&layer.object_id)?,
+            key: fixed(&layer.key)?,
+            size: layer.size,
+        });
+    }
+    Ok(LayersPart {
+        grant,
+        not_after_unix: wire.not_after_unix,
+        layers,
+    })
+}
+
+/// Opens the sealed layer part of `lease_id` with the Agent's key, then parses it.
+pub fn open(
+    private_key: &PrivateKey,
+    genesis_hash: &[u8; 32],
+    lease_id: u64,
+    envelope: &[u8],
+) -> Result<LayersPart, PartError> {
+    let info = layers_info(genesis_hash, lease_id);
+    let plain = hybridkem::open(private_key, &info, envelope).map_err(|_| PartError::Open)?;
+    parse(&plain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GENESIS: [u8; 32] = [0xaa; 32];
+
+    fn part_json(layers: &[(&str, u64)], grant_hex: &str) -> Vec<u8> {
+        let layers: Vec<serde_json::Value> = layers
+            .iter()
+            .map(|(digest, size)| {
+                serde_json::json!({
+                    "digest": digest,
+                    "blob": "11".repeat(32),
+                    "object_id": "22".repeat(16),
+                    "key": "33".repeat(32),
+                    "size": size,
+                })
+            })
+            .collect();
+        serde_json::to_vec(&serde_json::json!({
+            "grant": grant_hex,
+            "not_after_unix": 1_900_000_000u64,
+            "layers": layers,
+        }))
+        .unwrap()
+    }
+
+    fn digest(byte: char) -> String {
+        format!("sha256:{}", byte.to_string().repeat(64))
+    }
+
+    fn sealed_for(lease_id: u64, plain: &[u8]) -> (PrivateKey, Vec<u8>) {
+        let (public, private) = hybridkem::generate_keypair().unwrap();
+        let info = layers_info(&GENESIS, lease_id);
+        let envelope = hybridkem::seal(&public, &info, plain).unwrap();
+        (private, envelope)
+    }
+
+    #[test]
+    fn a_part_opens_for_its_lease_and_parses() {
+        let plain = part_json(&[(&digest('a'), 10), (&digest('b'), 20)], "0102");
+        let (private, envelope) = sealed_for(7, &plain);
+        let part = open(&private, &GENESIS, 7, &envelope).unwrap();
+        assert_eq!(part.grant, vec![1, 2]);
+        assert_eq!(part.not_after_unix, 1_900_000_000);
+        assert_eq!(part.layers.len(), 2);
+        assert_eq!(part.layers[1].size, 20);
+    }
+
+    #[test]
+    fn a_part_does_not_open_for_another_lease_or_genesis() {
+        let plain = part_json(&[(&digest('a'), 10)], "01");
+        let (private, envelope) = sealed_for(7, &plain);
+        assert_eq!(
+            open(&private, &GENESIS, 8, &envelope).err(),
+            Some(PartError::Open)
+        );
+        assert_eq!(
+            open(&private, &[0xbb; 32], 7, &envelope).err(),
+            Some(PartError::Open)
+        );
+    }
+
+    #[test]
+    fn a_layer_named_twice_is_refused() {
+        let plain = part_json(&[(&digest('a'), 10), (&digest('a'), 10)], "01");
+        assert_eq!(parse(&plain).err(), Some(PartError::Duplicate));
+    }
+
+    #[test]
+    fn malformed_fields_are_refused_by_name() {
+        assert_eq!(
+            parse(&part_json(&[("sha256:xyz", 10)], "01")).err(),
+            Some(PartError::Field)
+        );
+        assert_eq!(
+            parse(&part_json(&[(&digest('a'), 0)], "01")).err(),
+            Some(PartError::Field)
+        );
+        assert_eq!(parse(&part_json(&[], "")).err(), Some(PartError::Grant));
+        assert_eq!(parse(b"not json").err(), Some(PartError::Shape));
+    }
+
+    #[test]
+    fn the_part_is_bounded_in_size_and_in_layers() {
+        // 513 layers of full entries are over the byte bound, which is refused first. The layer
+        // count bound is the second line of defence for tiny entries.
+        let too_many: Vec<(String, u64)> = (0..=MAX_LAYERS)
+            .map(|i| (format!("sha256:{i:064x}"), 1))
+            .collect();
+        let refs: Vec<(&str, u64)> = too_many.iter().map(|(d, s)| (d.as_str(), *s)).collect();
+        assert!(parse(&part_json(&refs, "01")).is_err());
+        assert_eq!(
+            parse(&vec![b' '; MAX_LAYERS_PART_BYTES + 1]).err(),
+            Some(PartError::TooLarge)
+        );
+    }
+}

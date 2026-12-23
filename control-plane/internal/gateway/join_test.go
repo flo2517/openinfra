@@ -25,7 +25,7 @@ func chainView(number uint64) FinalizedView {
 func joinedView(t *testing.T, d *Declared, number uint64) FinalizedView {
 	t.Helper()
 	j := &Joined{inner: &fakeView{view: chainView(number), found: true}, declared: d}
-	v, _, err := j.FinalizedView(context.Background(), [32]byte{7})
+	v, _, err := j.FinalizedView(context.Background(), [32]byte{6}, [32]byte{7})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +130,7 @@ func TestAnEndpointOtherThanThePublishedOneIsNotListed(t *testing.T) {
 
 	view := viewWith(100, map[uint64]Target{7: target("127.0.0.1:444", 1)})
 	j := &Joined{inner: &fakeView{view: view, found: true}, declared: joined}
-	got, _, _ := j.FinalizedView(context.Background(), [32]byte{7})
+	got, _, _ := j.FinalizedView(context.Background(), [32]byte{6}, [32]byte{7})
 	if len(got.Targets) != 0 {
 		t.Fatal("the chain endpoint must match the endpoint the Agent published (GR1)")
 	}
@@ -152,7 +152,7 @@ func TestARefusedOlderRevisionLeavesTheRouteOpen(t *testing.T) {
 
 func TestAChainErrorPassesThroughUnchanged(t *testing.T) {
 	j := &Joined{inner: &fakeView{err: errJoinNeedsSources}, declared: NewDeclared()}
-	if _, _, err := j.FinalizedView(context.Background(), [32]byte{7}); err == nil {
+	if _, _, err := j.FinalizedView(context.Background(), [32]byte{6}, [32]byte{7}); err == nil {
 		t.Fatal("a chain read error must reach the route builder")
 	}
 }
