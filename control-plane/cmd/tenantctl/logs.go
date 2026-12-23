@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -45,6 +46,7 @@ func runLogs(args []string) error {
 	root := flags.String("root", "", "the tenant's secrets root file (with --from-storage)")
 	key := flags.String("key", "", "the wallet seed file, for the storage client key (with --from-storage)")
 	acceptLaterStart := flags.Bool("accept-later-start", false, "accept that the stream now starts later, e.g. after retention removed its old batches (shorter or re-sealed streams still alert). For a single read by a person, not for scripts: it moves the remembered start")
+	acceptFork := flags.String("accept-fork", "", "accept named forks, comma-separated, each <sequence>:<segment>:<segment> (SG6). A named fork is reported with both branches; its records are not printed yet")
 	raw := flags.Bool("raw", false, "print payload control bytes as they are (default: escaped, so a payload cannot forge or hide a report line)")
 	strict := flags.Bool("strict", false, "exit 3 when a gap is declared, 4 when the stream has no closing record (for scripts)")
 	if err := flags.Parse(args); err != nil {
@@ -126,9 +128,24 @@ func runLogs(args []string) error {
 		}
 		defer os.RemoveAll(dir)
 	}
-	batches, err := readSealedBatches(dir, *leaseID, stream)
+	var consents []ForkConsent
+	for _, text := range strings.Split(*acceptFork, ",") {
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		c, err := parseForkConsent(strings.TrimSpace(text))
+		if err != nil {
+			return err
+		}
+		consents = append(consents, c)
+	}
+	batches, forks, err := readSealedBatchesConsent(dir, *leaseID, stream, consents)
 	if err != nil {
 		return err
+	}
+	if len(forks) > 0 {
+		reportForks(os.Stderr, forks)
+		return errors.New("the stream forks, and the records of a forked stream are not printed yet: nothing is shown as complete")
 	}
 	report, err := reportVerifiedLogs(os.Stdout, os.Stderr, observationKey, genesis, composite, batches, time.Now(), *raw)
 	if err != nil {
@@ -297,28 +314,99 @@ func checkCoverage(h observationbatch.Header, records []observationbatch.Record,
 // limits plus the fixed layout's header.
 const maxSealedFileBytes = observationbatch.MaxEnvelopeBytes + observationbatch.MaxSignatureBytes + 1024
 
-// checkNoFork refuses a listing in which two different batches start at one sequence (SG13):
-// the reader would print one of them at random. Naming the fork lets the reader stop before it
-// prints either branch. Identical batches (the same link) are not a fork.
-func checkNoFork(sorted []observationbatch.Sealed) error {
+// ForkConsent names one fork the operator accepts (SG6): the sequence two batches start at and
+// the two segments they start in. It never covers a whole lease: a new fork needs a new consent.
+type ForkConsent struct {
+	Sequence uint64
+	First    [16]byte
+	Second   [16]byte
+}
+
+// parseForkConsent reads "<sequence>:<segment hex>:<segment hex>" (the order of the two
+// segments does not matter; both must be 16 bytes of hex and differ).
+func parseForkConsent(text string) (ForkConsent, error) {
+	parts := strings.Split(text, ":")
+	if len(parts) != 3 {
+		return ForkConsent{}, errors.New("--accept-fork wants <sequence>:<segment>:<segment>")
+	}
+	var c ForkConsent
+	if _, err := fmt.Sscanf(parts[0], "%d", &c.Sequence); err != nil {
+		return ForkConsent{}, fmt.Errorf("--accept-fork sequence: %w", err)
+	}
+	first, err := hex.DecodeString(parts[1])
+	if err != nil || len(first) != 16 {
+		return ForkConsent{}, errors.New("--accept-fork: the first segment must be 16 bytes of hex")
+	}
+	second, err := hex.DecodeString(parts[2])
+	if err != nil || len(second) != 16 {
+		return ForkConsent{}, errors.New("--accept-fork: the second segment must be 16 bytes of hex")
+	}
+	copy(c.First[:], first)
+	copy(c.Second[:], second)
+	if c.First == c.Second {
+		return ForkConsent{}, errors.New("--accept-fork: the two segments must differ")
+	}
+	return c, nil
+}
+
+func (c ForkConsent) matches(sequence uint64, a, b [16]byte) bool {
+	return c.Sequence == sequence && ((c.First == a && c.Second == b) || (c.First == b && c.Second == a))
+}
+
+// reportForks shows both branches of each accepted fork: the segment, and the sequences and
+// link of the batch that starts there, so neither branch is taken for the other.
+func reportForks(report io.Writer, forks []fork) {
+	for _, f := range forks {
+		for _, b := range []observationbatch.Sealed{f.A, f.B} {
+			fmt.Fprintf(report, "fork at sequence %d, branch in segment %x: sequences %d through %d, link %x\n",
+				f.Sequence, b.Header.Segment.ID, b.Header.FirstSequence, b.Header.LastSequence, observationbatch.Link(b))
+		}
+	}
+}
+
+// fork is a sequence two different batches start at, with their two segments.
+type fork struct {
+	Sequence uint64
+	A, B     observationbatch.Sealed
+}
+
+// findForks lists the forks in a listing sorted by first sequence (SG13). A fork not named by a
+// consent is refused by name, before anything is printed; a named one is returned for the
+// report. Identical batches (the same link) are not a fork.
+func findForks(sorted []observationbatch.Sealed, consents []ForkConsent) ([]fork, error) {
+	var forks []fork
 	for i := 1; i < len(sorted); i++ {
 		a, b := sorted[i-1], sorted[i]
-		if a.Header.FirstSequence != b.Header.FirstSequence {
+		if a.Header.FirstSequence != b.Header.FirstSequence || observationbatch.Link(a) == observationbatch.Link(b) {
 			continue
 		}
-		if observationbatch.Link(a) == observationbatch.Link(b) {
-			continue
+		sa, sb := a.Header.Segment.ID, b.Header.Segment.ID
+		accepted := false
+		for _, c := range consents {
+			if c.matches(a.Header.FirstSequence, sa, sb) {
+				accepted = true
+			}
 		}
-		return fmt.Errorf("fork at sequence %d: two batches start there, in segments %x and %x; nothing is printed",
-			a.Header.FirstSequence, a.Header.Segment.ID, b.Header.Segment.ID)
+		if !accepted {
+			return nil, fmt.Errorf("fork at sequence %d: two batches start there, in segments %x and %x; nothing is printed (accept it by name with --accept-fork %d:%x:%x)",
+				a.Header.FirstSequence, sa, sb, a.Header.FirstSequence, sa, sb)
+		}
+		forks = append(forks, fork{Sequence: a.Header.FirstSequence, A: a, B: b})
 	}
-	return nil
+	return forks, nil
 }
 
 func readSealedBatches(dir string, leaseID uint64, stream observationbatch.Stream) ([]observationbatch.Sealed, error) {
+	batches, _, err := readSealedBatchesConsent(dir, leaseID, stream, nil)
+	return batches, err
+}
+
+// readSealedBatchesConsent is readSealedBatches with the forks the operator accepts by name.
+// It returns the batches and the named forks; a fork the consents do not name is an error.
+func readSealedBatchesConsent(dir string, leaseID uint64, stream observationbatch.Stream, consents []ForkConsent) ([]observationbatch.Sealed, []fork, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, fmt.Errorf("read the batches directory: %w", err)
+		return nil, nil, fmt.Errorf("read the batches directory: %w", err)
 	}
 	var out []observationbatch.Sealed
 	for _, entry := range entries {
@@ -327,30 +415,31 @@ func readSealedBatches(dir string, leaseID uint64, stream observationbatch.Strea
 		}
 		info, err := entry.Info()
 		if err != nil {
-			return nil, fmt.Errorf("stat %s: %w", entry.Name(), err)
+			return nil, nil, fmt.Errorf("stat %s: %w", entry.Name(), err)
 		}
 		if info.Size() > maxSealedFileBytes {
-			return nil, fmt.Errorf("%s: %d bytes is over the sealed-file limit", entry.Name(), info.Size())
+			return nil, nil, fmt.Errorf("%s: %d bytes is over the sealed-file limit", entry.Name(), info.Size())
 		}
 		blob, err := os.ReadFile(filepath.Join(dir, entry.Name()))
 		if err != nil {
-			return nil, fmt.Errorf("read %s: %w", entry.Name(), err)
+			return nil, nil, fmt.Errorf("read %s: %w", entry.Name(), err)
 		}
 		sealed, err := observationbatch.UnmarshalSealed(blob)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", entry.Name(), err)
+			return nil, nil, fmt.Errorf("%s: %w", entry.Name(), err)
 		}
 		if sealed.Header.LeaseID == leaseID && sealed.Header.Stream == stream {
 			out = append(out, sealed)
 		}
 	}
 	// Batches are ordered by their first sequence only, which is not a chain order when two
-	// segments both start at one sequence: checkNoFork refuses that before anything is printed.
+	// segments both start at one sequence: findForks refuses an unnamed fork before anything is printed.
 	sort.Slice(out, func(i, j int) bool { return out[i].Header.FirstSequence < out[j].Header.FirstSequence })
-	if err := checkNoFork(out); err != nil {
-		return nil, err
+	forks, err := findForks(out, consents)
+	if err != nil {
+		return nil, nil, err
 	}
-	return out, nil
+	return out, forks, nil
 }
 
 func logStream(name string) (observationbatch.Stream, error) {
