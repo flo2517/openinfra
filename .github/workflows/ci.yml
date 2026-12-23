@@ -351,6 +351,11 @@ jobs:
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent
         run: cargo fmt --all -- --check
+      - name: Check the container entrypoint refuses unsafe values
+        if: steps.guard.outputs.run == 'true'
+        run: |
+          bash -n provider-agent/docker/entrypoint.sh
+          provider-agent/docker/entrypoint-selftest.sh
       - name: Lint
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent
