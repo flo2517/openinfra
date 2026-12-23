@@ -239,7 +239,7 @@ func (s *Store) Append(e queueentry.Entry, signature, ciphertext []byte) error {
 			return ErrAlreadyStored
 		}
 		// ADR-084 S3: the conflicting entry is kept durably as the proof of the fork.
-		if err := s.recordFork(old, e, signature); err != nil {
+		if err := s.recordFork(e, signature, ciphertext); err != nil {
 			return fmt.Errorf("%w; the rejection record was not written: %v", ErrFork, err)
 		}
 		return ErrFork
@@ -351,7 +351,6 @@ func (s *Store) Sweep() (int, error) {
 			s.freedSegments++
 		}
 	}
-	removed += s.sweepForkRecords(cutoff)
 	return removed, nil
 }
 
