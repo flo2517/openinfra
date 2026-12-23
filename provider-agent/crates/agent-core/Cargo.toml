@@ -27,6 +27,8 @@ libc = "0.2"
 # workspace through rustls), short id via blake2-rfc (already used by agent-chain).
 aws-lc-rs = "1.18"
 blake2-rfc = "0.2"
+# FN13: the unpacked size of a gzip layer is counted by decompressing it (pure Rust backend).
+flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
 # ADR-067 Sr25519 request signatures (ADR-014 wallets, ADR-045 consumers); same major as the workspace lock.
 schnorrkel = "0.11"
 
