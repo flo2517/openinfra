@@ -131,6 +131,12 @@ func run(args []string) error {
 			return errors.New("usage: networkvalidator dispute <provider-hex> <round> <dimension>")
 		}
 		return dispute(ctx, registrar, args[1], args[2], args[3])
+	case "propose-upgrade", "approve-upgrade", "reject-proposal", "execute-upgrade", "apply-upgrade":
+		command, err := parseUpgradeCommand(args)
+		if err != nil {
+			return err
+		}
+		return runUpgradeCommand(ctx, registrar, command)
 	default:
 		return usageError()
 	}
@@ -307,5 +313,5 @@ func runLoop(chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Regi
 }
 
 func usageError() error {
-	return errors.New("usage: networkvalidator <register <stake> | status | request-exit | withdraw | run | dispute <provider-hex> <round> <dimension>>")
+	return errors.New("usage: networkvalidator <register <stake> | status | request-exit | withdraw | run | dispute <provider-hex> <round> <dimension> | propose-upgrade | approve-upgrade | reject-proposal | execute-upgrade | apply-upgrade>")
 }

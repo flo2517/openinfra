@@ -502,8 +502,11 @@ const (
 	// provider's own activate() is the only way to Active). No call is added,
 	// removed or re-encoded, so transaction_version is unchanged. The Control
 	// Plane's EnsureActive is READ-ONLY from here on: it signs no Sudo::sudo.
-	supportedSpecVersion        = 28
-	supportedTransactionVersion = 17
+	// spec_version 28 -> 29, transaction_version 17 -> 18 (ADR-029 Amendment
+	// 1): pallet-escrow's fund_escrow takes usage limits, MeteringSummary
+	// gains final_statement and release_payout is added.
+	supportedSpecVersion        = 29
+	supportedTransactionVersion = 18
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0
@@ -694,7 +697,8 @@ func (r *Registrar) EnsureLeaseCompleted(ctx context.Context, leaseID uint64) (F
 	if lease.State == leaseStateCompleted {
 		return lease, nil
 	}
-	if lease.State != leaseStateActive {
+	// A consumer also ends a lease it disputes (ADR-029 Amendment 2).
+	if lease.State != leaseStateActive && lease.State != leaseStateDisputed {
 		return FinalizedLease{}, fmt.Errorf("lease %d cannot transition from state %d to Completed", leaseID, lease.State)
 	}
 	expected := lease
@@ -734,7 +738,7 @@ func (r *Registrar) EnsureLeaseCompleted(ctx context.Context, leaseID uint64) (F
 		if lease.State == leaseStateCompleted {
 			return lease, nil
 		}
-		if lease.State != leaseStateActive {
+		if lease.State != leaseStateActive && lease.State != leaseStateDisputed {
 			return FinalizedLease{}, fmt.Errorf("lease %d reached unexpected state %d while completing", leaseID, lease.State)
 		}
 		select {
@@ -1257,10 +1261,11 @@ func (r *Registrar) finalizedProvider(ctx context.Context, provider [32]byte) (b
 	if !found {
 		return 0, false, headBytes, number, nil
 	}
-	if len(value) != 65 || !equal32(value[:32], provider[:]) || !equal32(value[32:64], provider[:]) {
-		return 0, false, nil, 0, errors.New("provider registry returned an invalid identity record")
+	status, err := decodeProviderRecord(provider, value)
+	if err != nil {
+		return 0, false, nil, 0, err
 	}
-	return value[64], true, headBytes, number, nil
+	return status, true, headBytes, number, nil
 }
 
 func providerStorageKey(provider [32]byte) string {

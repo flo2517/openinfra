@@ -164,7 +164,12 @@ func (r *Registrar) SetEscrowPaused(ctx context.Context, paused, finalityStalled
 	return included, nil
 }
 
-// submitIncluded signs call with this account, submits it once and waits until
+// submitIncluded is submitChecked with nothing to check.
+func (r *Registrar) submitIncluded(ctx context.Context, call []byte, finalityStalled bool) (Included, error) {
+	return r.submitChecked(ctx, call, finalityStalled, nil)
+}
+
+// submitChecked signs call with this account, submits it once and waits until
 // a block holds it, then reports a failed dispatch as an error. The nonce
 // counts the pool, since other processes may sign with the same key.
 //
@@ -172,7 +177,11 @@ func (r *Registrar) SetEscrowPaused(ctx context.Context, paused, finalityStalled
 // every other call of the bridge, and searched for in finalized blocks. With
 // true it is anchored at a recent best block and searched for on the best
 // chain.
-func (r *Registrar) submitIncluded(ctx context.Context, call []byte, finalityStalled bool) (Included, error) {
+//
+// check, when set, reads what the call refers to at the block the call is
+// signed from, and can refuse to sign. The call is valid only on chains holding
+// that block, so what check saw there is so on every one of them.
+func (r *Registrar) submitChecked(ctx context.Context, call []byte, finalityStalled bool, check func(context.Context, EraAnchor) error) (Included, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -188,6 +197,11 @@ func (r *Registrar) submitIncluded(ctx context.Context, call []byte, finalitySta
 	}
 	if err != nil {
 		return Included{}, err
+	}
+	if check != nil {
+		if err := check(ctx, anchor); err != nil {
+			return Included{}, err
+		}
 	}
 	nonce, err := r.pendingAccountNonce(ctx)
 	if err != nil {

@@ -1,0 +1,454 @@
+//! The statements of a running lease, sent by the Agent itself on a period
+//! (ADR-029 Amendment 2).
+//!
+//! `stream_settle` pays what was measured so far and leaves the escrow open.
+//! The chain sees nothing but what it has accepted, so without these a machine
+//! that dies for good is paid nothing for the time it ran.
+//!
+//! Each lease sends at its own point of the period. One is skipped, never
+//! caught up, when there is too little to collect, when the escrow or the
+//! lease takes no partial statement, or when the send fails.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use agent_core::identity::IdentityManager;
+use agent_core::local_state::{LocalState, UsageTotals, WorkloadPhase};
+use sha2::{Digest, Sha256};
+use tracing::{info, warn};
+
+use crate::codec::LeaseState;
+use crate::metering::{Statement, METERING_SCHEMA_VERSION};
+use crate::payout::{
+    decode_funded_terms, escrow_paused_storage_key, escrow_storage_key, read_metering_floor,
+    read_standing, unsettled_charge, ReleaseError,
+};
+use crate::submit::sign_and_submit;
+use crate::verifier::{ChainError, ChainVerifier};
+
+/// How often the leases are looked at. A period is far longer.
+const POLL_EVERY: Duration = Duration::from_secs(60);
+
+/// One measurement of a workload: the window and the lease's running totals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sample {
+    pub sequence: u64,
+    pub period_start: u64,
+    pub period_end: u64,
+    pub totals: UsageTotals,
+}
+
+#[async_trait::async_trait]
+pub trait Sampler: Send + Sync {
+    async fn sample(&self, workload_id: &str, now_unix: u64) -> Result<Sample, String>;
+}
+
+/// The operator's settings.
+#[derive(Debug, Clone, Copy)]
+pub struct PartialPolicy {
+    /// `chain.partial_statement_secs`; `0` sends none.
+    pub period_secs: u64,
+    /// `chain.partial_statement_min_charge`: a statement that would collect
+    /// less is not worth its fee.
+    pub min_charge: u64,
+}
+
+/// What [`PartialSettler::settle`] did for one lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartialOutcome {
+    /// The escrow or the lease takes no partial statement now.
+    NotOpen,
+    Paused,
+    BelowMinimum {
+        charge: u64,
+    },
+    Sent {
+        charge: u64,
+    },
+}
+
+pub struct PartialSettler {
+    pub verifier: Arc<dyn ChainVerifier>,
+    pub identity: Arc<dyn IdentityManager>,
+    pub local_state: Arc<LocalState>,
+    pub sampler: Arc<dyn Sampler>,
+    pub account: [u8; 32],
+    pub policy: PartialPolicy,
+    /// The period each lease was last looked at in.
+    slots: HashMap<u64, u64>,
+}
+
+/// Where in the period a lease sends, so that leases do not all send at once.
+fn offset(genesis: &[u8; 32], lease_id: u64, period_secs: u64) -> u64 {
+    let digest = Sha256::new()
+        .chain_update(genesis)
+        .chain_update(lease_id.to_le_bytes())
+        .finalize();
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&digest[..8]);
+    u64::from_le_bytes(first) % period_secs.max(1)
+}
+
+impl PartialSettler {
+    pub fn new(
+        verifier: Arc<dyn ChainVerifier>,
+        identity: Arc<dyn IdentityManager>,
+        local_state: Arc<LocalState>,
+        sampler: Arc<dyn Sampler>,
+        account: [u8; 32],
+        policy: PartialPolicy,
+    ) -> Self {
+        Self {
+            verifier,
+            identity,
+            local_state,
+            sampler,
+            account,
+            policy,
+            slots: HashMap::new(),
+        }
+    }
+
+    pub async fn run(mut self) {
+        if self.policy.period_secs == 0 {
+            info!("chain.partial_statement_secs = 0: this Agent sends no partial statement");
+            return;
+        }
+        loop {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0);
+            if let Err(error) = self.poll(now).await {
+                warn!(%error, "partial statements skipped; retried later");
+            }
+            tokio::time::sleep(POLL_EVERY).await;
+        }
+    }
+
+    /// One look at every running workload: those whose turn came are settled.
+    pub async fn poll(&mut self, now_unix: u64) -> Result<(), ReleaseError> {
+        let period = self.policy.period_secs;
+        if period == 0 {
+            return Ok(());
+        }
+        self.verifier.readiness().await?;
+        let genesis = self.verifier.signing_genesis_hash().await?;
+        for record in self.local_state.workloads()? {
+            if record.phase != WorkloadPhase::Running {
+                continue;
+            }
+            let Ok(lease_id) = record.lease_id.parse::<u64>() else {
+                continue;
+            };
+            let slot =
+                now_unix.saturating_add(period - offset(&genesis, lease_id, period)) / period;
+            // The first look only notes the period: a restart sends nothing early.
+            match self.slots.insert(lease_id, slot) {
+                Some(last) if last < slot => {}
+                _ => continue,
+            }
+            match self.settle(&record.workload_id, lease_id, now_unix).await {
+                Ok(PartialOutcome::Sent { charge }) => {
+                    info!(lease_id, charge, "partial statement sent (stream_settle)")
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    warn!(%error, lease_id, "partial statement not sent; the next period tries again")
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn settle(
+        &self,
+        workload_id: &str,
+        lease_id: u64,
+        now_unix: u64,
+    ) -> Result<PartialOutcome, ReleaseError> {
+        let verifier = &*self.verifier;
+        let Some(bytes) = verifier
+            .read_storage_finalized(&escrow_storage_key(lease_id))
+            .await?
+        else {
+            return Ok(PartialOutcome::NotOpen);
+        };
+        let terms = decode_funded_terms(&bytes)?;
+        if terms.provider != self.account {
+            return Ok(PartialOutcome::NotOpen);
+        }
+        let head = verifier.finalized_head().await?.number;
+        let facts = crate::payout::decode_escrow_facts(&bytes)?;
+        if !read_standing(verifier, lease_id, &facts, head)
+            .await?
+            .takes_statements
+        {
+            return Ok(PartialOutcome::NotOpen);
+        }
+        // Once the lease is over, only the closing statement is taken.
+        match verifier.read_lease(lease_id).await? {
+            Some(lease)
+                if matches!(lease.state, LeaseState::Active | LeaseState::Disputed)
+                    && head < u64::from(lease.end) => {}
+            _ => return Ok(PartialOutcome::NotOpen),
+        }
+        let paused = verifier
+            .read_storage_finalized(&escrow_paused_storage_key())
+            .await?
+            .is_some_and(|bytes| bytes != [0]);
+        if paused {
+            return Ok(PartialOutcome::Paused);
+        }
+        let Some(settled) = read_metering_floor(verifier, &self.account, lease_id).await? else {
+            return Ok(PartialOutcome::NotOpen);
+        };
+        let lease = lease_id.to_string();
+        self.local_state
+            .raise_metering_floor(workload_id, &lease, settled)?;
+        let sample = self
+            .sampler
+            .sample(workload_id, now_unix)
+            .await
+            .map_err(ReleaseError::Sample)?;
+        let charge = unsettled_charge(&terms.price, &sample.totals, &settled);
+        if charge == 0 || charge < self.policy.min_charge {
+            return Ok(PartialOutcome::BelowMinimum { charge });
+        }
+
+        let statement = Statement {
+            workload_id,
+            lease_id: &lease,
+            sequence: sample.sequence,
+            period_start: sample.period_start,
+            period_end: sample.period_end,
+            schema_version: METERING_SCHEMA_VERSION,
+            totals: sample.totals,
+            final_statement: false,
+        };
+        let signature: [u8; 64] = self
+            .identity
+            .sign(&statement.signed_bytes())
+            .await
+            .ok()
+            .and_then(|signature| signature.try_into().ok())
+            .ok_or_else(|| ChainError::Rpc("the identity could not sign the statement".into()))?;
+        let call = statement.stream_settle_call(lease_id, &signature);
+        sign_and_submit(verifier, &*self.identity, &self.account, &call).await?;
+        Ok(PartialOutcome::Sent { charge })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::TestChain;
+    use agent_core::identity::Ed25519IdentityManager;
+    use agent_core::local_state::WorkloadRecord;
+    use std::sync::atomic::Ordering;
+
+    const NOW: u64 = 1_700_000_000;
+
+    struct Measures(UsageTotals);
+
+    #[async_trait::async_trait]
+    impl Sampler for Measures {
+        async fn sample(&self, _workload_id: &str, now_unix: u64) -> Result<Sample, String> {
+            Ok(Sample {
+                sequence: 4,
+                period_start: now_unix - 60,
+                period_end: now_unix,
+                totals: self.0,
+            })
+        }
+    }
+
+    struct Setup {
+        chain: Arc<TestChain>,
+        settler: PartialSettler,
+        account: [u8; 32],
+        _dir: tempfile::TempDir,
+    }
+
+    /// An `Escrows` value of lease 7: two units a CPU second.
+    fn escrow(chain: &TestChain, provider: &[u8; 32], state: u8) {
+        let mut value = vec![0x22; 32];
+        value.extend_from_slice(provider);
+        value.extend_from_slice(&7u64.to_le_bytes());
+        value.extend_from_slice(&1_000u64.to_le_bytes());
+        for price in [2u64, 0, 0, 0] {
+            value.extend_from_slice(&price.to_le_bytes());
+        }
+        value.extend_from_slice(&1u16.to_le_bytes());
+        value.extend_from_slice(&[0; 8]);
+        value.push(state);
+        value.extend_from_slice(&[0; 4 + 1 + 1 + 8 + 8 + 1 + 1]);
+        chain
+            .storage
+            .lock()
+            .unwrap()
+            .insert(escrow_storage_key(7), value);
+    }
+
+    fn setup(cpu_core_seconds: u64) -> Setup {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("identity.key");
+        std::fs::write(&key_path, [9u8; 32]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let identity = Arc::new(Ed25519IdentityManager::new(key_path).unwrap());
+        let account = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32])
+            .verifying_key()
+            .to_bytes();
+        let state = Arc::new(LocalState::open(dir.path().join("state")).unwrap());
+        state
+            .reserve_workload(
+                &WorkloadRecord {
+                    workload_id: "workload-7".into(),
+                    lease_id: "7".into(),
+                    image: "example:tag".into(),
+                    spec_hash: [1; 32],
+                    container_id: None,
+                    vm_handle: None,
+                    runtime: Default::default(),
+                    phase: WorkloadPhase::Running,
+                    egress_mbps: 0,
+                    rate_limited: false,
+                    lease_end: None,
+                    gpu_devices: Vec::new(),
+                    volume_mounts: Vec::new(),
+                    volume_uuid: None,
+                    security_group_rules: None,
+                    security_groups_applied: false,
+                    tenant: None,
+                    tenant_network: false,
+                    tenant_key: None,
+                },
+                4,
+            )
+            .unwrap();
+        let chain = Arc::new(TestChain::new());
+        escrow(&chain, &account, 0);
+        chain.with_lease(7, &chain.lease(account, LeaseState::Active));
+        let settler = PartialSettler::new(
+            chain.clone(),
+            identity,
+            state,
+            Arc::new(Measures(UsageTotals {
+                cpu_core_seconds,
+                ..UsageTotals::default()
+            })),
+            account,
+            PartialPolicy {
+                period_secs: 3600,
+                min_charge: 10,
+            },
+        );
+        Setup {
+            chain,
+            settler,
+            account,
+            _dir: dir,
+        }
+    }
+
+    async fn settle(setup: &Setup) -> PartialOutcome {
+        setup.settler.settle("workload-7", 7, NOW).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_running_lease_is_settled_once_a_period_at_its_own_offset() {
+        let mut setup = setup(90);
+        let genesis = setup.chain.signing_genesis_hash().await.unwrap();
+        let offset = offset(&genesis, 7, 3600);
+        // The start of a period of this lease.
+        let turn = (NOW / 3600) * 3600 + offset;
+
+        setup.settler.poll(turn - 10).await.unwrap();
+        assert_eq!(setup.chain.submission_count(), 0);
+        setup.settler.poll(turn).await.unwrap();
+        assert_eq!(setup.chain.submission_count(), 1);
+        setup.settler.poll(turn + 3599).await.unwrap();
+        assert_eq!(setup.chain.submission_count(), 1);
+        setup.settler.poll(turn + 3600).await.unwrap();
+        assert_eq!(setup.chain.submission_count(), 2);
+
+        // A stream_settle call of the measured totals, signed, not final.
+        let extrinsic = setup.chain.submitted_extrinsics().remove(0);
+        let signature: [u8; 64] = extrinsic[extrinsic.len() - 64..].try_into().unwrap();
+        let statement = Statement {
+            workload_id: "workload-7",
+            lease_id: "7",
+            sequence: 4,
+            period_start: turn - 60,
+            period_end: turn,
+            schema_version: METERING_SCHEMA_VERSION,
+            totals: UsageTotals {
+                cpu_core_seconds: 90,
+                ..UsageTotals::default()
+            },
+            final_statement: false,
+        };
+        assert!(extrinsic.ends_with(&statement.stream_settle_call(7, &signature)));
+        ed25519_dalek::VerifyingKey::from_bytes(&setup.account)
+            .unwrap()
+            .verify_strict(
+                &statement.signed_bytes(),
+                &ed25519_dalek::Signature::from_bytes(&signature),
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn nothing_is_sent_for_less_than_it_is_worth() {
+        // Two units a second: four seconds collect 8, under the minimum of 10.
+        let setup = setup(4);
+        assert_eq!(
+            settle(&setup).await,
+            PartialOutcome::BelowMinimum { charge: 8 }
+        );
+        assert_eq!(setup.chain.submission_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn only_an_open_escrow_of_a_running_term_is_settled() {
+        let setup = setup(90);
+        assert_eq!(settle(&setup).await, PartialOutcome::Sent { charge: 180 });
+
+        for state in [
+            LeaseState::Created,
+            LeaseState::Completed,
+            LeaseState::Expired,
+        ] {
+            setup
+                .chain
+                .with_lease(7, &setup.chain.lease(setup.account, state));
+            assert_eq!(settle(&setup).await, PartialOutcome::NotOpen);
+        }
+        setup
+            .chain
+            .with_lease(7, &setup.chain.lease(setup.account, LeaseState::Active));
+        setup.chain.finalized_number.store(5_000, Ordering::SeqCst);
+        assert_eq!(settle(&setup).await, PartialOutcome::NotOpen);
+        setup.chain.finalized_number.store(100, Ordering::SeqCst);
+
+        escrow(&setup.chain, &[8; 32], 0);
+        assert_eq!(settle(&setup).await, PartialOutcome::NotOpen);
+        escrow(&setup.chain, &setup.account, 1);
+        assert_eq!(settle(&setup).await, PartialOutcome::NotOpen);
+
+        escrow(&setup.chain, &setup.account, 0);
+        setup
+            .chain
+            .storage
+            .lock()
+            .unwrap()
+            .insert(escrow_paused_storage_key(), vec![1]);
+        assert_eq!(settle(&setup).await, PartialOutcome::Paused);
+        assert_eq!(setup.chain.submission_count(), 1);
+    }
+}
