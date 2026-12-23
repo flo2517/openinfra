@@ -10,6 +10,9 @@
 //! The sequence only moves forward by one, so an older pointer cannot be
 //! replayed over a newer one, and two publications from the same base cannot
 //! both succeed.
+//!
+//! A removed bucket id must not be used again: a new record starts at sequence
+//! 1. A client keeps the highest sequence it saw for a bucket.
 
 pub use pallet::*;
 

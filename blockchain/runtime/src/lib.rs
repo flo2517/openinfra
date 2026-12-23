@@ -1990,13 +1990,13 @@ impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
     fn abandon_unstarted_lease() -> Weight {
         // Measured: a lease with max-shape delivery locators that is also a
         // member of a full mesh network, so every removal has a key to remove.
-        measured(184_561_000, 5_336, 14, 11)
+        measured(204_376_000, 5_490, 16, 13)
     }
 
     /// Measured (`SchedulingBench`): a funded escrow, cancelled inside the
     /// fee window.
     fn cancel_unstarted_lease() -> Weight {
-        measured(354_958_000, 5_684, 21, 16)
+        measured(354_958_000, 5_838, 21, 16)
     }
 
     fn confirm_deployed() -> Weight {
@@ -2067,24 +2067,24 @@ impl pallet_openinfra_lease::WeightInfo for LeaseWeightInfo {
 
     fn expire_lease() -> Weight {
         // Measured with the terminal hook, on a member of a full mesh network.
-        measured(199_300_000, 5_336, 14, 11)
+        measured(199_300_000, 5_490, 16, 13)
     }
 
     fn dispute_lease() -> Weight {
         // Measured: Active -> Disputed fires no hook.
-        measured(27_860_000, 3_689, 5, 3)
+        measured(36_302_000, 3_689, 5, 3)
     }
 
     fn resolve_lease_dispute() -> Weight {
         // Measured: Disputed -> Completed runs the terminal hook. Governance
         // adds its own weight on top.
-        measured(209_300_000, 5_413, 15, 12)
+        measured(209_300_000, 5_567, 17, 14)
     }
 
     fn request_completion() -> Weight {
         // Measured with the terminal hook, on a member of a full mesh network.
         // A Disputed lease takes the same arm.
-        measured(266_700_000, 5_336, 14, 11)
+        measured(266_700_000, 5_490, 16, 13)
     }
 }
 
@@ -2800,11 +2800,11 @@ impl pallet_queue_registry::WeightInfo for QueueRegistryWeightInfo {
     }
 
     fn update_commitment() -> Weight {
-        measured(20_579_000, 285, 5, 3)
+        measured(24_700_000, 300, 5, 3)
     }
 
     fn retire() -> Weight {
-        measured(15_841_000, 285, 5, 3)
+        measured(24_786_000, 300, 5, 3)
     }
 }
 
@@ -2929,20 +2929,20 @@ fn measured(ref_time: u64, proof_size: u64, reads: u64, writes: u64) -> Weight {
 pub struct EscrowWeightInfo;
 impl pallet_escrow::WeightInfo for EscrowWeightInfo {
     fn fund_escrow() -> Weight {
-        measured(92_531_000, 4_274, 13, 6)
+        measured(92_531_000, 4_378, 13, 6)
     }
 
     fn stream_settle() -> Weight {
-        measured(279_273_000, 10_384, 24, 11)
+        measured(279_273_000, 10_454, 24, 11)
     }
 
     fn complete_and_payout() -> Weight {
         // Also completes the lease, which leaves a full mesh network.
-        measured(605_293_000, 14_120, 33, 21)
+        measured(605_293_000, 14_311, 35, 23)
     }
 
     fn refund_escrow() -> Weight {
-        measured(154_090_000, 4_670, 16, 8)
+        measured(154_090_000, 4_707, 16, 8)
     }
 
     fn dispute_escrow() -> Weight {
@@ -2970,7 +2970,7 @@ impl pallet_escrow::WeightInfo for EscrowWeightInfo {
     }
 
     fn set_treasury_account() -> Weight {
-        measured(16_782_000, 3_551, 5, 3)
+        measured(17_014_000, 3_551, 5, 3)
     }
 }
 
@@ -4304,6 +4304,142 @@ mod tests {
                 "the terminal block is a property of the lease, recorded regardless"
             );
         });
+    }
+
+    /// ADR-054: every way a lease ends gives its GPUs back on the real ledger,
+    /// exactly once, and a disputed lease keeps them.
+    #[test]
+    fn every_lease_end_releases_its_gpus_once() {
+        use frame_support::{assert_ok, BoundedVec};
+        use pallet_openinfra_lease::LeaseState;
+        use pallet_resource_market::CommittedGpus;
+        use pallet_scheduling::Pallet as Scheduling;
+        use polkadot_sdk::sp_runtime::BuildStorage;
+        let mut storage = frame_system::GenesisConfig::<Runtime>::default()
+            .build_storage()
+            .unwrap();
+        let tenant = interface::AccountId::from([1_u8; 32]);
+        pallet_balances::GenesisConfig::<Runtime> {
+            balances: vec![
+                (interface::AccountId::from([3_u8; 32]), 1_000_000),
+                (tenant.clone(), 1_000_000),
+            ],
+            ..Default::default()
+        }
+        .assimilate_storage(&mut storage)
+        .unwrap();
+        let mut ext: sp_io::TestExternalities = storage.into();
+        ext.execute_with(|| {
+            System::set_block_number(1);
+            let provider = setup_provider(false);
+            assert_ok!(Scheduling::<Runtime>::set_on_chain_scheduling(
+                governance_origin(),
+                true
+            ));
+            assert_ok!(
+                pallet_resource_market::Pallet::<Runtime>::declare_offer_gpu(
+                    RuntimeOrigin::signed(provider.clone()),
+                    6,
+                    BoundedVec::try_from(b"nvidia-t4".to_vec()).unwrap()
+                )
+            );
+            let schedule = |seed: u8| {
+                Scheduling::<Runtime>::schedule_workload(
+                    RuntimeOrigin::signed(tenant.clone()),
+                    [seed; 32],
+                    pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+                    pallet_scheduling::BoundedRequirements {
+                        cpu_millicores: 100,
+                        ram_mb: 10,
+                        storage_gb: 1,
+                        gpu_count: 1,
+                    },
+                    pallet_scheduling::BoundedConstraints {
+                        required_zone: BoundedVec::default(),
+                        min_reputation_bps: 0,
+                        requires_vm: false,
+                    },
+                    100,
+                    pallet_scheduling::SPEC_VERSION_V1,
+                    pallet_scheduling::BoundedDelivery::default(),
+                )
+            };
+            let leases: Vec<u64> = (0x60..0x66)
+                .map(|seed| {
+                    assert_ok!(schedule(seed));
+                    pallet_scheduling::ScheduledWorkloads::<Runtime>::get([seed; 32])
+                        .unwrap()
+                        .lease_id
+                })
+                .collect();
+            let held = || CommittedGpus::<Runtime>::get(&provider);
+            assert_eq!(held(), 6);
+            assert!(schedule(0x66).is_err(), "no GPU is left");
+
+            // Cancelled before it starts.
+            assert_ok!(Scheduling::<Runtime>::cancel_unstarted_lease(
+                RuntimeOrigin::signed(tenant.clone()),
+                leases[0]
+            ));
+            assert_eq!(held(), 5);
+
+            for lease in &leases[1..5] {
+                assert_ok!(drive_lease(*lease, LeaseState::Active));
+            }
+            // Completed.
+            assert_ok!(drive_lease(leases[1], LeaseState::Completed));
+            assert_eq!(held(), 4);
+            // Disputed keeps the GPU, the resolution releases it.
+            assert_ok!(drive_lease(leases[2], LeaseState::Disputed));
+            assert_eq!(held(), 4);
+            assert_ok!(drive_lease(leases[2], LeaseState::Completed));
+            assert_eq!(held(), 3);
+            // Abandoned: it never started.
+            System::set_block_number(
+                1 + <Runtime as pallet_scheduling::Config>::DeploymentTimeout::get(),
+            );
+            let abandon = |lease| {
+                Scheduling::<Runtime>::abandon_unstarted_lease(
+                    RuntimeOrigin::signed(tenant.clone()),
+                    lease,
+                )
+            };
+            assert_ok!(abandon(leases[5]));
+            assert_eq!(held(), 2);
+            // Expired. Abandoning it afterwards gives nothing back twice.
+            System::set_block_number(
+                pallet_openinfra_lease::Leases::<Runtime>::get(leases[3])
+                    .unwrap()
+                    .end
+                    .max(System::block_number()),
+            );
+            assert_ok!(drive_lease(leases[3], LeaseState::Expired));
+            assert_eq!(held(), 1);
+            for lease in [leases[0], leases[1], leases[2], leases[3], leases[5]] {
+                let _ = abandon(lease);
+            }
+            assert_eq!(held(), 1, "the last running lease keeps its GPU");
+        });
+    }
+
+    /// ADR-073 Amendment 2: the storage key and value the Go reader decodes
+    /// (`internal/queueregistry`, `TestReaderMatchesTheRuntime`).
+    #[test]
+    fn queue_registry_storage_layout() {
+        let owner = interface::AccountId::from([5_u8; 32]);
+        let key = pallet_queue_registry::Queues::<Runtime>::hashed_key_for(&owner, [9_u8; 32]);
+        let value = pallet_queue_registry::QueueRecord {
+            commitment: [2; 32],
+            version: 3,
+            retired: true,
+        }
+        .encode();
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(hex(&key), "670cb6c350ddd61762549522235660d5b5cd230cad01da4acb0378dad6ed82e97761d915d8128235013205e44e6f9d400505050505050505050505050505050505050505050505050505050505050505c31a7a4064b2bdc1adbe1a0157befeb00909090909090909090909090909090909090909090909090909090909090909");
+        assert_eq!(
+            hex(&value),
+            "02020202020202020202020202020202020202020202020202020202020202020300000001"
+        );
     }
 
     // --- ADR-047 §4 (issue #231 slice 3): settle_provider_reward -------
