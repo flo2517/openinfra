@@ -33,6 +33,8 @@ type AgentEndpoint struct {
 	// refresh, set for an endpoint read from a record, asks the reader once for a
 	// fresh record. The dial uses it after the Agent's key does not match the pin.
 	refresh func(ctx context.Context) (AgentEndpoint, bool)
+	// answers is what each mailbox said when no record was held (RR12), for the log.
+	answers string
 	// DeclaredIngressMbps/DeclaredEgressMbps are ADR-015 §5's "the
 	// provider's own declared ResourceCapability.Bandwidth" -- the figure
 	// MeasureBandwidth's measured throughput is scored against. Both are

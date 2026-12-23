@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -378,7 +379,29 @@ func (r *RecordReader) lookup(ctx context.Context, account [32]byte, registered 
 	if have {
 		return r.answer(account, held, now)
 	}
-	return r.verdict(outcomes, r.now())
+	decidedAt := r.now()
+	endpoint, source := r.verdict(outcomes, decidedAt)
+	endpoint.answers = r.describe(outcomes, decidedAt)
+	return endpoint, source
+}
+
+// describe says what each mailbox answered in one read, and when (RR12). It goes
+// into the reason of a failed score, which the evidence hash covers.
+func (r *RecordReader) describe(outcomes []mailboxOutcome, now time.Time) string {
+	parts := make([]string, 0, len(outcomes))
+	for i, outcome := range outcomes {
+		answer := "no usable answer"
+		switch outcome {
+		case outcomeMissing:
+			answer = "404"
+		case outcomeRefused:
+			answer = "refused record"
+		case outcomeRecord:
+			answer = "record"
+		}
+		parts = append(parts, r.mailboxes[i].String()+": "+answer)
+	}
+	return "at " + now.UTC().Format(time.RFC3339) + " " + strings.Join(parts, ", ")
 }
 
 // noteOutcomes records, per mailbox, the time of its last usable answer (RR9d, RR9e).

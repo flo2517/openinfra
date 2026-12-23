@@ -26,9 +26,17 @@
 #      ProcessedLeases, a K2 to K5 workload), so this suite REPORTS the reward points
 #      and does not assert them: the row is not complete until a lease is settled.
 #
+#   7. A second provider joins and publishes nothing. It is scored failed: a round
+#      closes at 0 with three submissions in every dimension and its reputation goes
+#      to 0 (step 5). Then its Agent starts and publishes, and the same rounds and
+#      reputation go back to a full pass (step 6).
+#
+# The stack's own Agent publishes no record either, so this suite leaves it at 0 on
+# the chain: run it last on a stack.
+#
 # Layout note: the mailbox and the Agent listen on 0.0.0.0 so the validator containers
 # reach them through host.docker.internal (the mailbox's PUT route is then open on the
-# host network: a dev run only). Steps 2 and 3 wait at most 20 and 40 minutes, so set
+# host network: a dev run only). The steps end at most 70 minutes after the validators start, so set
 # E2E_SUITE_TIMEOUT_SECONDS=5400: a wait that runs out must reach its own failure
 # message and logs, not the runner's timeout.
 set -euo pipefail
@@ -66,16 +74,19 @@ preflight
 
 suite_name="89-endpoint-records-kill"
 mailbox_port=28090
+mailbox2_port=28092 # a "no record" verdict needs two mailboxes that answer (RR9d)
 agent_port=28091
+late_port=28093
 chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
 
 # On a failed step, print the logs a reviewer needs: the mailbox, the Agent and
 # the validator's Go check.
 dump_logs() {
-  log "--- mailbox.log (tail) ---"; tail -n 40 "${mailbox_log:-/dev/null}" >&2 || true
+  log "--- mailbox.log (tail) ---"; tail -n 40 "${mailbox_log:-/dev/null}" "${mailbox2_log:-/dev/null}" >&2 || true
   log "--- agent start.log (tail) ---"; tail -n 60 "${agent_log:-/dev/null}" >&2 || true
   # The tail above is all heartbeat errors once the Control Plane is down: the publisher's
   # lines (what was signed, PUT and its answer) are older, so pick them out too.
+  if [[ -s "${late_log:-}" ]]; then log "--- the late provider's Agent (tail) ---"; tail -n 60 "$late_log" >&2 || true; fi
   log "--- agent endpoint and publish lines (last 60) ---"
   grep -iE 'endpoint|publish|signed|mailbox' "${agent_log:-/dev/null}" 2>/dev/null | tail -n 60 >&2 || true
   if [[ -n "${record_url:-}" ]]; then
@@ -85,7 +96,7 @@ dump_logs() {
   for svc in networkvalidator networkvalidator-2 networkvalidator-3; do
     log "--- $svc (tail) ---"; "${compose[@]}" logs --no-color --tail 60 "$svc" >&2 2>/dev/null || true
   done
-  for f in k6-before.log k6-before.json k6-after.log k6-after.json; do
+  for f in k6-before.log k6-before.json k6-after.log k6-after.json k6-late-down.json k6-late-up.json k6-assert.log; do
     [[ -s "${work_dir:-}/$f" ]] && { log "--- $f (tail) ---"; tail -n 120 "$work_dir/$f" >&2; }
   done
   return 0
@@ -114,37 +125,47 @@ log "control-plane STOPPED for the K6 body"
 work_dir="$(mktemp -d)"
 register_cleanup "rm -rf \"$work_dir\""
 mailbox_log="$work_dir/mailbox.log"
+mailbox2_log="$work_dir/mailbox2.log"
 agent_log="$work_dir/agent.log"
 check_log="$work_dir/check.log"
 
-# --- the provider joins with no Control Plane (suite 85's steps) ---------------
-agent_dir="$work_dir/agent"
-mkdir -p "$agent_dir"
-(cd "$agent_dir" && "$E2E_BIN_DIR/agent-cli" init >/dev/null) || fail "agent-cli init failed"
-prepare_agent_for_bonded_join "$agent_dir" "k6-agent" || fail "could not fund and point the K6 provider at the dev node"
-agent_account="$(cd "$agent_dir" && "$E2E_BIN_DIR/agent-cli" account)"
-[[ "$agent_account" =~ ^[0-9a-f]{64}$ ]] || fail "no 64-hex account: '$agent_account'"
-
+# --- the providers join with no Control Plane (suite 85's steps) ---------------
 agent_step() {
-  local step="$1"
-  if ! last_out="$(cd "$agent_dir" && "$E2E_BIN_DIR/agent-cli" "$step" 2>&1)"; then
-    fail "agent-cli $step failed for $agent_account: $last_out"
+  local dir="$1" step="$2"
+  if ! last_out="$(cd "$dir" && "$E2E_BIN_DIR/agent-cli" "$step" 2>&1)"; then
+    fail "agent-cli $step failed in $dir: $last_out"
   fi
   log "agent-cli $step: $last_out"
 }
-agent_step register
-agent_step bond
-
 validator_dir="$repo_root/deployments/local/validators"
-verify_out="$(cd "$repo_root/control-plane" && SUBSTRATE_RPC_URL="$chain_rpc" \
-  "$E2E_BIN_DIR/controlplane-admin" verify-provider "$agent_account" \
-    --validator-key "$validator_dir/validator-key.pem" \
-    --validator-key "$validator_dir/validator-2-key.pem" \
-    --validator-key "$validator_dir/validator-3-key.pem" 2>&1)" \
-  || fail "governance verification of the K6 provider failed: $verify_out"
-log "governance verification: $verify_out"
-agent_step activate
-grep -qE '^(Activated|Already active)' <<<"$last_out" || fail "activate did not report Active: $last_out"
+# Sets joined_account.
+join_provider() {
+  local dir="$1" label="$2" verify_out
+  mkdir -p "$dir"
+  (cd "$dir" && "$E2E_BIN_DIR/agent-cli" init >/dev/null) || fail "agent-cli init failed for $label"
+  prepare_agent_for_bonded_join "$dir" "$label" || fail "could not fund and point $label at the dev node"
+  joined_account="$(cd "$dir" && "$E2E_BIN_DIR/agent-cli" account)"
+  [[ "$joined_account" =~ ^[0-9a-f]{64}$ ]] || fail "no 64-hex account: '$joined_account'"
+  agent_step "$dir" register
+  agent_step "$dir" bond
+  verify_out="$(cd "$repo_root/control-plane" && SUBSTRATE_RPC_URL="$chain_rpc" \
+    "$E2E_BIN_DIR/controlplane-admin" verify-provider "$joined_account" \
+      --validator-key "$validator_dir/validator-key.pem" \
+      --validator-key "$validator_dir/validator-2-key.pem" \
+      --validator-key "$validator_dir/validator-3-key.pem" 2>&1)" \
+    || fail "governance verification of $label failed: $verify_out"
+  log "governance verification: $verify_out"
+  agent_step "$dir" activate
+  grep -qE '^(Activated|Already active)' <<<"$last_out" || fail "activate did not report Active: $last_out"
+}
+agent_dir="$work_dir/agent"
+join_provider "$agent_dir" "k6-agent"
+agent_account="$joined_account"
+# The late provider: live on the chain, its Agent not started before step 6.
+late_dir="$work_dir/late"
+late_log="$work_dir/late.log"
+join_provider "$late_dir" "k6-late"
+late_account="$joined_account"
 
 if svc_running control-plane; then
   fail "control-plane was running during K6 -- the row would not prove a no-CP publish"
@@ -156,58 +177,76 @@ chain_spec_path="$work_dir/chain-spec-dev.json"
 export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/30333/p2p/$peer_id" \
   || fail "chain spec export failed"
 
-# --- configure the Agent daemon: verify mode, loopback listen, absolute state ---
-(
-  cd "$agent_dir"
-  sed -i "s/^  listen_address: .*/  listen_address: 0.0.0.0:${agent_port}/" config.yaml
-  sed -i "s#^  advertised_endpoint: ''#  advertised_endpoint: https://host.docker.internal:${agent_port}#" config.yaml
-  sed -i "s|^  state_path: .*|  state_path: ${agent_dir}/.openinfra-state|" config.yaml
-  sed -i "s/^  chain_mode: off$/  chain_mode: verify/" config.yaml
-  sed -i "s|^  chain_spec_path: ''$|  chain_spec_path: '${chain_spec_path}'|" config.yaml
-  grep -q "^  chain_mode: verify$" config.yaml || { echo "chain_mode was not set" >&2; exit 1; }
-  grep -q "^  advertised_endpoint: https://host.docker.internal:${agent_port}$" config.yaml || { echo "advertised_endpoint was not set" >&2; exit 1; }
-) || fail "could not configure the K6 Agent"
+# --- configure the Agent daemons: verify mode, absolute state -------------------
+configure_agent() {
+  local dir="$1" port="$2"
+  (
+    cd "$dir"
+    sed -i "s/^  listen_address: .*/  listen_address: 0.0.0.0:${port}/" config.yaml
+    sed -i "s#^  advertised_endpoint: ''#  advertised_endpoint: https://host.docker.internal:${port}#" config.yaml
+    sed -i "s|^  state_path: .*|  state_path: ${dir}/.openinfra-state|" config.yaml
+    sed -i "s/^  chain_mode: off$/  chain_mode: verify/" config.yaml
+    sed -i "s|^  chain_spec_path: ''$|  chain_spec_path: '${chain_spec_path}'|" config.yaml
+    grep -q "^  chain_mode: verify$" config.yaml || { echo "chain_mode was not set" >&2; exit 1; }
+    grep -q "^  advertised_endpoint: https://host.docker.internal:${port}$" config.yaml || { echo "advertised_endpoint was not set" >&2; exit 1; }
+  ) || fail "could not configure the Agent in $dir"
+}
+configure_agent "$agent_dir" "$agent_port"
+configure_agent "$late_dir" "$late_port"
 
 # --- the mailbox: its own process, the record route on -------------------------
 if [[ ! -x "$E2E_BIN_DIR/mailbox" ]]; then
   ( cd "$repo_root/control-plane" && go build -o "$E2E_BIN_DIR/mailbox" ./cmd/mailbox ) || fail "building the mailbox failed"
 fi
-( "$E2E_BIN_DIR/mailbox" --chain "$chain_rpc" --listen "0.0.0.0:${mailbox_port}" \
-    --endpoint-records --sweep-secs 0 ) >"$mailbox_log" 2>&1 &
-mailbox_pid=$!
-register_cleanup "kill $mailbox_pid >/dev/null 2>&1 || true; wait $mailbox_pid 2>/dev/null || true"
-mailbox_ready=0
-# An unknown provider answers 503 for six minutes after a start (RR10a), then 404:
-# both mean the record route is up.
-for _ in $(seq 1 60); do
-  code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${mailbox_port}/endpoint-records/0000000000000000000000000000000000000000000000000000000000000000" || true)"
-  if [[ "$code" == "404" || "$code" == "503" ]]; then mailbox_ready=1; break; fi
-  sleep 1
-done
-(( mailbox_ready == 1 )) || fail_with_logs "the mailbox did not answer on :${mailbox_port}"
-log "mailbox up on :${mailbox_port} with the endpoint-record route"
+start_mailbox() {
+  local port="$1" log_file="$2" pid code
+  ( exec "$E2E_BIN_DIR/mailbox" --chain "$chain_rpc" --listen "0.0.0.0:${port}" \
+      --endpoint-records --sweep-secs 0 ) >"$log_file" 2>&1 &
+  pid=$!
+  register_cleanup "kill $pid >/dev/null 2>&1 || true; wait $pid 2>/dev/null || true"
+  # An unknown provider answers 503 for six minutes after a start (RR10a), then 404:
+  # both mean the record route is up.
+  for _ in $(seq 1 60); do
+    code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port}/endpoint-records/0000000000000000000000000000000000000000000000000000000000000000" || true)"
+    if [[ "$code" == "404" || "$code" == "503" ]]; then
+      log "mailbox up on :${port} with the endpoint-record route"
+      return 0
+    fi
+    sleep 1
+  done
+  fail_with_logs "the mailbox did not answer on :${port}"
+}
+start_mailbox "$mailbox_port" "$mailbox_log"
+start_mailbox "$mailbox2_port" "$mailbox2_log"
 
 # --- the Agent daemon: publishes its record without a Control Plane -----------
 eval "$(agent_server_tls_env)"
-(
-  cd "$agent_dir"
-  exec env AGENT_ENDPOINT_MAILBOXES="http://127.0.0.1:${mailbox_port}" \
-    AGENT_ENDPOINT_INGRESS_KBPS=2000 AGENT_ENDPOINT_EGRESS_KBPS=1000 \
-    "$E2E_BIN_DIR/agent-cli" start
-) >"$agent_log" 2>&1 &
-agent_pid=$!
-register_cleanup "kill $agent_pid >/dev/null 2>&1 || true; wait $agent_pid 2>/dev/null || true"
-
-# --- the mailbox holds the record (publisher tick 30 s; genesis retry 30 s) ----
+start_agent() {
+  local dir="$1" log_file="$2" pid
+  (
+    cd "$dir"
+    exec env AGENT_ENDPOINT_MAILBOXES="http://127.0.0.1:${mailbox_port},http://127.0.0.1:${mailbox2_port}" \
+      AGENT_ENDPOINT_INGRESS_KBPS=2000 AGENT_ENDPOINT_EGRESS_KBPS=1000 \
+      "$E2E_BIN_DIR/agent-cli" start
+  ) >"$log_file" 2>&1 &
+  pid=$!
+  register_cleanup "kill $pid >/dev/null 2>&1 || true; wait $pid 2>/dev/null || true"
+}
+# The mailbox holds the record within the publisher's tick (30 s) and its genesis
+# retry (30 s).
+wait_for_record() {
+  local account="$1"
+  for _ in $(seq 1 180); do
+    if [[ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${mailbox_port}/endpoint-records/${account}")" == "200" ]]; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
 record_url="http://127.0.0.1:${mailbox_port}/endpoint-records/${agent_account}"
-record_ready=0
-for _ in $(seq 1 180); do
-  if [[ "$(curl -s -o /dev/null -w '%{http_code}' "$record_url")" == "200" ]]; then
-    record_ready=1; break
-  fi
-  sleep 1
-done
-(( record_ready == 1 )) || fail_with_logs "the mailbox never held a record for $agent_account with the Control Plane stopped"
+start_agent "$agent_dir" "$agent_log"
+wait_for_record "$agent_account" || fail_with_logs "the mailbox never held a record for $agent_account with the Control Plane stopped"
 log "the mailbox holds the Agent's record with the Control Plane stopped"
 
 # --- the Go check: fallback off, batched read, address from the record ---------
@@ -248,17 +287,20 @@ provider_id="$(printf '%s' "$agent_account" | xxd -r -p | sha256sum | cut -d' ' 
 
 # The snapshot helper: runs TestK6Snapshot for the rounds around the run.
 snapshot() {
-  local out="$1" from="$2" to="$3"
+  local account="$1" out="$2" from="$3" to="$4"
   ( cd "$repo_root/control-plane" && \
-    E2E_CHAIN_RPC="$chain_rpc" E2E_K6_PROVIDER="$agent_account" \
+    E2E_CHAIN_RPC="$chain_rpc" E2E_K6_PROVIDER="$account" \
     E2E_K6_OUT="$out" E2E_K6_ROUND_FROM="$from" E2E_K6_ROUND_TO="$to" \
     go test ./internal/networkvalidator/ -run TestK6Snapshot -count=1 -v )
 }
 
 # Step 4 (before): the reputation and reward state before any challenge.
 before_snap="$work_dir/k6-before.json"
-snapshot "$before_snap" "$start_round" "$((start_round + 3))" >"$work_dir/k6-before.log" 2>&1 \
+snapshot "$agent_account" "$before_snap" "$start_round" "$((start_round + 3))" >"$work_dir/k6-before.log" 2>&1 \
   || fail_with_logs "step 4 (before): the finalized snapshot failed: see the log above"
+late_before="$work_dir/k6-late-before.json"
+snapshot "$late_account" "$late_before" "$start_round" "$((start_round + 3))" >"$work_dir/k6-before.log" 2>&1 \
+  || fail_with_logs "step 5 (before): the finalized snapshot failed: see the log above"
 log "step 4 (before) snapshot taken from finalized state"
 
 # Reachability probe, for the log only: can a container with the validators' host
@@ -290,10 +332,11 @@ if (( ${#validators_before[@]} > 0 )); then
   register_cleanup "env -u VALIDATOR_ENDPOINT_MAILBOXES -u VALIDATOR_DASHBOARD_FALLBACK ${compose[*]} up -d --no-deps ${validators_before[*]} >/dev/null 2>&1 || true"
 fi
 export COMPOSE_PROFILES=multi-node
-export VALIDATOR_ENDPOINT_MAILBOXES="http://host.docker.internal:${mailbox_port}"
+export VALIDATOR_ENDPOINT_MAILBOXES="http://host.docker.internal:${mailbox_port},http://host.docker.internal:${mailbox2_port}"
 export VALIDATOR_DASHBOARD_FALLBACK=off
 "${compose[@]}" up -d --no-deps networkvalidator networkvalidator-2 networkvalidator-3 >/dev/null \
   || fail_with_logs "could not start the three validators"
+validators_start=$SECONDS
 register_cleanup "${compose[*]} stop networkvalidator networkvalidator-2 networkvalidator-3 >/dev/null 2>&1 || true"
 
 # Each check polls for up to 60 s: a validator logs its start lines a moment after
@@ -327,10 +370,9 @@ done
 # passes. A score of 0 (no record, dial failed, bad signature) does not count: only
 # "score_bps=10000" shows that the Agent answered. awk reads all of its input, so a
 # long log cannot break the pipe.
-challenge_wait=1200 # a round is about 5 min
-step_start=$SECONDS
+challenge_until=$((validators_start + 900)) # a round is about 5 min
 challenged_ok=0
-while (( SECONDS - step_start < challenge_wait )); do
+while (( SECONDS < challenge_until )); do
   challenged_ok=0
   for svc in networkvalidator networkvalidator-2 networkvalidator-3; do
     logs_out="$("${compose[@]}" logs --no-color "$svc" 2>/dev/null || true)"
@@ -342,25 +384,54 @@ while (( SECONDS - step_start < challenge_wait )); do
   sleep 5
 done
 (( challenged_ok == 3 )) || fail_with_logs "step 2 FAIL: only $challenged_ok of 3 validators got a full pass from the Agent"
-log "step 2 pass: all three validators challenged the Agent at the record's address and it passed ($((SECONDS - step_start)) s)"
+log "step 2 pass: all three validators challenged the Agent at the record's address and it passed ($((SECONDS - validators_start)) s after the start)"
 
-# Steps 3 and 4, read from finalized state: every dimension has a round closed with
-# three submissions and a full-pass score, and the reputation vector carries it.
-close_wait=2400 # a round closes within three rounds of its end, about 15 min
-step_start=$SECONDS
-round_closed=0
-after_snap="$work_dir/k6-after.json"
-while (( SECONDS - step_start < close_wait )); do
-  if end_round="$(current_round)" \
-     && snapshot "$after_snap" "$start_round" "$end_round" >"$work_dir/k6-after.log" 2>&1 \
-     && ( cd "$repo_root/control-plane" && E2E_K6_BEFORE="$before_snap" E2E_K6_AFTER="$after_snap" \
-          go test ./internal/networkvalidator/ -run TestK6Assert -count=1 -v ) >"$work_dir/k6-assert.log" 2>&1; then
-    round_closed=1; break
-  fi
-  sleep 30
+# The chain steps read finalized state until it holds or the time is up: every
+# dimension has a round closed with three submissions, the latest one at the wanted
+# score, and the reputation moved from the "before" snapshot to that score.
+wait_for_score() {
+  local account="$1" before="$2" after="$3" score="$4" until_second="$5" to
+  : >"$work_dir/k6-assert.log"
+  while (( SECONDS < until_second )); do
+    if to="$(current_round)" \
+       && snapshot "$account" "$after" "$start_round" "$to" >"$work_dir/k6-after.log" 2>&1 \
+       && ( cd "$repo_root/control-plane" && E2E_K6_BEFORE="$before" E2E_K6_AFTER="$after" E2E_K6_SCORE="$score" \
+            go test ./internal/networkvalidator/ -run TestK6Assert -count=1 -v ) >"$work_dir/k6-assert.log" 2>&1 \
+       && grep -q -- "--- PASS: TestK6Assert" "$work_dir/k6-assert.log"; then
+      cat "$work_dir/k6-assert.log" >&2
+      return 0
+    fi
+    sleep 30
+  done
+  return 1
+}
+
+# Steps 3 and 4: the Agent's rounds close at a full pass. A round closes within three
+# rounds of its end, about 15 min.
+wait_for_score "$agent_account" "$before_snap" "$work_dir/k6-after.json" 10000 $((validators_start + 2100)) \
+  || fail_with_logs "steps 3 and 4 FAIL: see the assertion and the last snapshot below"
+log "steps 3 and 4 pass: every dimension closed with 3 submissions and a full pass, and the reputation carries it ($((SECONDS - validators_start)) s after the start)"
+
+# Step 5: the late provider is live and publishes nothing, so it is marked down. The
+# validators wait ten minutes for a provider they only just saw (RR9b), then a round
+# has to end and close.
+late_url="http://127.0.0.1:${mailbox_port}/endpoint-records/${late_account}"
+wait_for_score "$late_account" "$late_before" "$work_dir/k6-late-down.json" 0 $((validators_start + 2700)) \
+  || fail_with_logs "step 5 FAIL: the provider without a record was not marked down: see the assertion and the last snapshot below"
+late_code="$(curl -s -o /dev/null -w '%{http_code}' "$late_url" || true)"
+[[ "$late_code" == "404" ]] || fail_with_logs "step 5 FAIL: the mailbox answers $late_code, not 404, for the provider without a record"
+for svc in networkvalidator networkvalidator-2 networkvalidator-3; do
+  logs_out="$("${compose[@]}" logs --no-color "$svc" 2>/dev/null || true)"
+  awk -v id="provider=${late_account}" \
+    'index($0, id) && /scored failed without a challenge/ && /nonce=/ && /: 404/ { found = 1 } END { exit !found }' <<<"$logs_out" \
+    || fail_with_logs "step 5 FAIL: $svc did not log what the mailboxes answered for its failed score (RR12)"
 done
-cat "$work_dir/k6-assert.log" >&2 2>/dev/null || true
-(( round_closed == 1 )) || fail_with_logs "steps 3 and 4 FAIL: see the assertion above and the last snapshot below"
-grep -q -- "--- PASS: TestK6Assert" "$work_dir/k6-assert.log" || fail_with_logs "steps 3 and 4 FAIL: the assertion was skipped"
-log "steps 3 and 4 pass: every dimension closed with 3 submissions and a full pass, and the reputation carries it ($((SECONDS - step_start)) s)"
+log "step 5 pass: a live provider that publishes no record is scored 0 by three validators, which log why ($((SECONDS - validators_start)) s after the start)"
+
+# Step 6: its Agent starts and publishes, and the score comes back.
+start_agent "$late_dir" "$late_log"
+wait_for_record "$late_account" || fail_with_logs "step 6 FAIL: the mailbox never held the late provider's record"
+wait_for_score "$late_account" "$work_dir/k6-late-down.json" "$work_dir/k6-late-up.json" 10000 $((validators_start + 4200)) \
+  || fail_with_logs "step 6 FAIL: the score did not come back after the provider published: see the assertion and the last snapshot below"
+log "step 6 pass: once the provider published its address, its score came back to a full pass ($((SECONDS - validators_start)) s after the start)"
 log "K6 row: reward points are reported above; rewards need a settled lease, which suite 90's K6 row covers"

@@ -180,12 +180,12 @@ func (c *ChallengeClient) endpointFor(ctx context.Context, providerID string, ac
 			return AgentEndpoint{}, fmt.Errorf("provider %s is not Verified or Active on the chain; not dialed", providerID)
 		case SourceNone:
 			if c.config.NoDashboardFallback {
-				return AgentEndpoint{}, fmt.Errorf("provider %s has no signed endpoint record and the dashboard fallback is off; not dialed: %w", providerID, errNoSignedRecord)
+				return AgentEndpoint{}, fmt.Errorf("provider %s has no signed endpoint record and the dashboard fallback is off; not dialed (%s): %w", providerID, endpoint.answers, errNoSignedRecord)
 			}
 		case SourceRefused:
 			// RR9c: the provider published a record the validator refuses. It is not
 			// dialed, and the dashboard is not asked for it.
-			return AgentEndpoint{}, fmt.Errorf("provider %s: %w", providerID, errBadSignedEndpoint)
+			return AgentEndpoint{}, fmt.Errorf("provider %s (%s): %w", providerID, endpoint.answers, errBadSignedEndpoint)
 		case SourceUnanswered:
 			// RR9b: a mailbox did not answer, so the lack of a record is not the
 			// provider's fault. Not dialed and not scored; the caller tries again later.
