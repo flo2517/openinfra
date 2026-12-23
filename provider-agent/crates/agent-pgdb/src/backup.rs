@@ -7,7 +7,10 @@
 //! allows writes. A refused fence refuses the backup; there is no clean-stop fallback for a
 //! writer that is not current.
 
-use crate::{validate_ident, validate_image, PgError, PgSpec, Placement, SECRETS_MOUNT_PATH};
+use crate::{
+    validate_ident, validate_image, PgError, PgSpec, Placement, SECRETS_MOUNT_PATH,
+    SERVER_CERT_NAME,
+};
 use agent_core::epoch_fence::EpochFence;
 use agent_executor::{ContainerEngine, ContainerSpec};
 use std::path::PathBuf;
@@ -76,6 +79,11 @@ pub async fn backup_job(
             // Refuses any server that does not answer with SCRAM: a container under the database's
             // name gets no clear password (review DP1).
             "PGREQUIREAUTH=scram-sha-256".to_string(),
+            // DP24: the server's certificate is checked, host name included, against the server
+            // certificate the Agent mounted. Without this the job would accept any server answering
+            // under the database's name.
+            "PGSSLMODE=verify-full".to_string(),
+            format!("PGSSLROOTCERT={SECRETS_MOUNT_PATH}/{SERVER_CERT_NAME}"),
         ],
         cmd: vec![
             "pg_basebackup".into(),
@@ -88,8 +96,10 @@ pub async fn backup_job(
             "-D".into(),
             "-".into(),
             "-Ft".into(),
+            // DP24: `-X stream` cannot write a tar to stdout (PostgreSQL refuses it). `fetch` collects
+            // the WAL the backup needs after the data, so the tar is complete and consistent.
             "-X".into(),
-            "stream".into(),
+            "fetch".into(),
             "-c".into(),
             "fast".into(),
             "-w".into(),
