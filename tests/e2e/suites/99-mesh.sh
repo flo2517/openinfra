@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Suite 99: ADR-065, the kill test's K8 -- two workloads of one tenant network,
 # on two providers, reach each other with the Control Plane STOPPED. Two
-# disposable pull-mode Agents (zones k8a and k8b), tenant-signed workloads,
+# disposable pull-mode Agents (two zones of this run), tenant-signed workloads,
 # membership by the tenant's own transactions (tenantctl mesh), and the real
 # openinfra-mesh-helper with kernel WireGuard.
 #
@@ -16,6 +16,10 @@
 #   UNREACHABLE    = 210 s from a cut path to "unreachable" (3 minutes, §6)
 #   SILENT_HELPER  = 150 s from an Agent stopping to its interface being gone
 #                    (the helper's 120 s, its 15 s check, and margin)
+#   STALE          = 150 s from the chain stopping to no peer left
+#                    (20 blocks of 3 s, 10 s between passes, and margin)
+#   REFUSED        = 40 s during which a served record must change nothing
+#                    (four passes; each row first checks that it was served)
 #
 # Rows:
 #   1  before the network, no workload has a mesh interface               (C2)
@@ -29,13 +33,14 @@
 #   7  a member of a live Agent leaves and is cut off                 (C3, C5)
 #   8  a lease that ends while connected is cut off                       (C4)
 #   9  mesh off on A: no interface, no traffic                            (C13)
+#  10  a mailbox that lies serves A records signed with B's key: one under a
+#      WireGuard key the chain does not show and an expired one give no peer;
+#      after a newer one is taken, an older one changes nothing          (C6, C9)
+#  11  A without the development switch refuses B's private address        (C12)
+#  12  the chain stops: every peer is dropped. Last, the node stays down   (C10)
 #
-# Not proven here, proven by unit tests of agent-mesh: a record under a key the
-# chain does not show (C6) and replayed or expired records (C9) in
-# records_are_refused_when_replayed_expired_forged_or_private; a stale
-# finality (C10) in an_old_view_drops_every_peer_and_so_does_a_long_outage.
-# C12 (private address refused) is NOT shown: one machine, so both Agents run
-# with OPENINFRA_MESH_ALLOW_NON_PUBLIC_DEV=true.
+# One machine, so both Agents run with OPENINFRA_MESH_ALLOW_NON_PUBLIC_DEV=true,
+# in every row but 11, where A runs without it.
 # "Two providers" are two accounts and two Agents on one Docker engine; the
 # workload bridge between them is checked to carry nothing.
 #
@@ -74,6 +79,8 @@ image="$(docker inspect --format='{{index .RepoDigests 0}}' "$image_tag")"
 REVOKE_BOUND=25
 UNREACHABLE_BOUND=210
 SILENT_HELPER_BOUND=150
+STALE_BOUND=150
+REFUSED_WAIT=40
 network="e2e-k8"
 
 if [[ -z "${E2E_BIN_DIR:-}" ]]; then
@@ -84,6 +91,9 @@ fi
 log "building the mailbox and tenantctl"
 ( cd "$repo_root/control-plane" && go build -o "$E2E_BIN_DIR/mailbox" ./cmd/mailbox )
 ( cd "$repo_root/control-plane" && go build -o "$E2E_BIN_DIR/tenantctl" ./cmd/tenantctl )
+cargo build --quiet --manifest-path "$repo_root/provider-agent/Cargo.toml" -p agent-chain --example mesh_record \
+  || fail "the record tool did not build"
+forge="$repo_root/provider-agent/target/debug/examples/mesh_record"
 
 test_dir="$(mktemp -d)"
 register_cleanup "rm -rf \"$test_dir\""
@@ -152,16 +162,28 @@ export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/30333/p2p/$peer_id"
 mailbox_port=28099
 mailbox_url="http://127.0.0.1:${mailbox_port}"
 mailbox_log="$test_dir/mailbox.log"
-( exec "$E2E_BIN_DIR/mailbox" --chain "$chain_rpc" --listen "127.0.0.1:${mailbox_port}" --max-leases 64 --sweep-secs 10 --peer-records ) \
-  >"$mailbox_log" 2>&1 &
-mailbox_pid=$!
-register_cleanup "kill $mailbox_pid >/dev/null 2>&1 || true; wait $mailbox_pid 2>/dev/null || true"
-mailbox_answers() { curl -s -o /dev/null -w '%{http_code}' "$mailbox_url/envelopes/1" | grep -qE '404|400'; }
-wait_until 15 1 "the mailbox" mailbox_answers || fail "the mailbox never answered (see $mailbox_log)"
+# Any answer: on a used chain, lease 1 may be over and answer 410.
+mailbox_answers() { curl -s -o /dev/null "$mailbox_url/envelopes/1"; }
+mailbox_pid=""
+start_mailbox() {
+  "$E2E_BIN_DIR/mailbox" --chain "$chain_rpc" --listen "127.0.0.1:${mailbox_port}" --max-leases 64 --sweep-secs 10 --peer-records \
+    >>"$mailbox_log" 2>&1 &
+  mailbox_pid=$!
+  register_cleanup "kill $mailbox_pid >/dev/null 2>&1 || true; wait $mailbox_pid 2>/dev/null || true"
+  wait_until 15 1 "the mailbox" mailbox_answers || fail "the mailbox never answered (see $mailbox_log)"
+}
+stop_mailbox() { # whichever holds the port
+  kill "$mailbox_pid" 2>/dev/null || true
+  wait "$mailbox_pid" 2>/dev/null || true
+}
+start_mailbox
 
 # --- two providers ------------------------------------------------------------
 declare -a agent_dirs=()
-declare -a zones=(k8a k8b)
+# Offers outlive their Agents on chain: zones of this run only, so that no
+# workload goes to a dead Agent of an earlier one.
+zone_suffix="$(date +%s)-$$"
+declare -a zones=("k8a-$zone_suffix" "k8b-$zone_suffix")
 agent_env() { # index: what that Agent's process is started with
   export OPENINFRA_MESH_ENABLED=true
   export OPENINFRA_MESH_HELPER_SOCKET="$mesh_socket"
@@ -207,6 +229,7 @@ new_tenant tenant
 new_tenant other
 
 declare -A lease=() cont=() address=()
+network_tag=""
 running_container() { docker ps -q --filter "name=openinfra-$1" | grep -q .; }
 submit() { # name tenant zone [duration-blocks]
   local workload out
@@ -216,7 +239,7 @@ submit() { # name tenant zone [duration-blocks]
     --mailboxes "$mailbox_url" --image "$image" --workload-id "$workload" \
     --cpu-millicores 250 --ram-mb 128 --storage-gb 1 --zone "$3" \
     --duration-blocks "${4:-20000}" --wait-secs 120 >"$out" 2>&1 \
-    || { cat "$out" >&2; fail "tenantctl submit failed for $1"; }
+    || { cat "$out" >&2; fail "tenantctl submit failed for $1 (a scheduling decision that never finalizes usually means the chain's OnChainSchedulingEnabled flag is off: 'make dev-up' turns it on)"; }
   lease[$1]="$(sed -n 's/^lease: *//p' "$out" | head -1)"
   wait_until 240 3 "workload $1" running_container "$workload" || fail "workload $1 never ran"
   cont[$1]="$(docker ps -q --filter "name=openinfra-$workload" | head -1)"
@@ -249,6 +272,7 @@ join() { # name tenant
   slot="$(sed -n 's/.*slot \([0-9]*\).*/\1/p' <<<"$out")"
   [[ "$slot" =~ ^[0-9]+$ ]] || fail "no slot in: $out"
   address[$1]="10.254.0.$((slot + 1))"
+  network_tag="$(sed -n 's/^network tag: //p' <<<"$out")"
 }
 leave() { mesh remove --wallet "$test_dir/tenant.key" --lease-id "${lease[$1]}" >/dev/null || fail "mesh remove failed for $1"; }
 status_of() { (cd "${agent_dirs[$1]}" && "$E2E_BIN_DIR/agent-cli" status); } # agent index
@@ -262,10 +286,10 @@ dump_and_fail() {
   fail "$1"
 }
 
-submit a tenant k8a
-submit b tenant k8b
-submit n tenant k8a # joins nothing
-submit o other k8a  # another tenant, a network of the same name
+submit a tenant "${zones[0]}"
+submit b tenant "${zones[1]}"
+submit n tenant "${zones[0]}" # joins nothing
+submit o other "${zones[0]}"  # another tenant, a network of the same name
 
 # --- row 1 ----------------------------------------------------------------------
 for w in a b n o; do
@@ -286,7 +310,8 @@ register_cleanup "docker rm -f openinfra-e2e-capture >/dev/null 2>&1 || true"
 
 # The capture does see a nonce sent in clear: without this, row 2 proves nothing.
 capture_start control
-bridge_a="$(docker inspect -f '{{(index .NetworkSettings.Networks "openinfra-workloads").IPAddress}}' "${cont[a]}")"
+# Whatever the Agent's workload network is called: the container is in one.
+bridge_a="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${cont[a]}")"
 curl -s -m 5 "http://$bridge_a:8080/nonce" >/dev/null || fail "row 2: the host cannot read A's nonce over the bridge"
 capture_stop
 grep -aqF "$(nonce_of a)" "$test_dir/control.pcap" || fail "row 2: the capture does not see clear traffic"
@@ -370,7 +395,7 @@ wait_until "$REVOKE_BOUND" 1 "B's interface to go" is interfaces b 0 || dump_and
 log "row 7  a member that leaves is cut off within the bound: PASS"
 
 # --- row 8 (C4) -----------------------------------------------------------------------------
-submit e tenant k8b 300 # about 15 minutes
+submit e tenant "${zones[1]}" 300 # about 15 minutes
 join e tenant
 wait_until 180 3 "A to fetch E's nonce" fetches a e || dump_and_fail "row 8: E was never reached"
 wait_until 960 10 "A to drop E at its end block" is peers a 0 || dump_and_fail "row 8: A keeps an ended lease"
@@ -389,3 +414,114 @@ wait_until "$REVOKE_BOUND" 1 "A's interface to go" is interfaces a 0 \
 cut_off a b || fail "row 9: traffic still passes with the mesh off"
 cut_off b a || fail "row 9: B still reads A's nonce with A's mesh off"
 log "row 9  mesh off leaves no interface and no traffic: PASS"
+
+# --- row 10 (C6, C9): a mailbox that lies -----------------------------------------------------
+genesis="$(node_genesis_hash)"
+[[ -n "$genesis" ]] || fail "row 10: cannot read the genesis hash"
+consumer="$("$E2E_BIN_DIR/tenantctl" account --wallet "$test_dir/tenant.key")"
+rpc_result() { # method params
+  curl -sf -H 'content-type: application/json' --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\",\"params\":$2}" "$chain_rpc" |
+    python3 -c 'import json, sys; print(json.dumps(json.load(sys.stdin)["result"]))'
+}
+finalized() {
+  local head
+  head="$(rpc_result chain_getFinalizedHead '[]')"
+  rpc_result chain_getHeader "[$head]" | python3 -c 'import json, sys; print(int(json.load(sys.stdin)["number"], 16))'
+}
+wg_key() { wg_in "$1" wg show all public-key | awk '{print $2}' | base64 -d | od -An -tx1 | tr -d ' \n'; }
+says() { status_of "$1" | grep -q "peer lease ${lease[$2]}: [a-z]* ($3)"; } # agent index, workload, state
+has_endpoint() { wg_in a wg show all endpoints | grep -qF "$1"; }
+rejoin_both() { # A in the lower slot: B's records then carry no encapsulation
+  leave a
+  leave b
+  join a tenant
+  join b tenant
+  ((${address[a]##*.} < ${address[b]##*.})) || fail "A did not get the lower slot"
+}
+
+forged="$test_dir/forged.hex"
+fake_log="$test_dir/fake-mailbox.log"
+: >"$forged"
+stop_agent 0
+stop_mailbox
+rejoin_both
+python3 "$repo_root/tests/e2e/fixtures/fake-peer-mailbox.py" "$mailbox_port" "${lease[a]}" "$forged" >"$fake_log" 2>&1 &
+mailbox_pid=$!
+register_cleanup "kill $mailbox_pid >/dev/null 2>&1 || true; wait $mailbox_pid 2>/dev/null || true"
+agent_env 0
+launch_agent "${agent_dirs[0]}" "${agent_dirs[0]}/agent.pid" || fail "row 10: A's Agent did not restart"
+wait_until 120 3 "both keys on chain, no record" says 0 b "no peer record" || dump_and_fail "row 10: A does not see B's key"
+wait_until 60 2 "B's interface" is interfaces b 1 || dump_and_fail "row 10: B has no interface"
+a_key="$(wg_key a)"
+b_key="$(wg_key b)"
+[[ ${#a_key} -eq 64 && ${#b_key} -eq 64 ]] || fail "row 10: cannot read the WireGuard keys"
+
+record() { # wg-key sequence deadline ip:port -- signed by B, sealed to A
+  "$forge" "${agent_dirs[1]}/identity.key" "${agent_dirs[0]}/encryption.key" "$genesis" "$consumer" "$network_tag" \
+    "${lease[b]}" "${lease[a]}" "$1" "$a_key" "$2" "$3" "$4"
+}
+served() { grep -c "served 1 record" "$fake_log" || true; }
+serve() { # the same: put it in the lying mailbox and wait until A has read it
+  record "$@" >"$forged.new" || fail "the record tool failed"
+  mv "$forged.new" "$forged"
+  local before
+  before="$(served)"
+  read_again() { (($(served) >= before + 2)); }
+  wait_until 60 2 "A to read the record" read_again || dump_and_fail "row 10: A never read the served record"
+}
+stays_without_peer() { # what it was
+  sleep "$REFUSED_WAIT"
+  is peers a 0 || dump_and_fail "row 10: A took $1"
+}
+
+block="$(finalized)"
+serve "$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')" $((block + 600)) $((block + 900)) 10.203.0.1:51931
+stays_without_peer "a record under a key the chain does not show"
+block="$(finalized)"
+serve "$b_key" $((block - 2)) $((block - 1)) 10.203.0.1:51931
+stays_without_peer "an expired record"
+# The control: the same tool and mailbox do give A a peer.
+block="$(finalized)"
+sequence=$((block + 600))
+serve "$b_key" "$sequence" $((block + 1100)) 10.203.0.1:51931
+wait_until 60 3 "A to take a good record" has_endpoint 10.203.0.1:51931 || dump_and_fail "row 10: A did not take a good record"
+serve "$b_key" $((sequence - 500)) $((block + 1100)) 10.203.0.2:51932
+for _ in $(seq 1 8); do
+  ! has_endpoint 10.203.0.2: || dump_and_fail "row 10: A took an older record after a newer one"
+  sleep $((REFUSED_WAIT / 8))
+done
+serve "$b_key" $((sequence + 1)) $((block + 1100)) 10.203.0.3:51933
+wait_until 60 3 "A to take a newer record" has_endpoint 10.203.0.3:51933 || dump_and_fail "row 10: A did not take a newer record"
+stop_mailbox
+log "row 10 a key the chain does not show, an expired and a replayed record are refused: PASS"
+
+# --- row 11 (C12) -----------------------------------------------------------------------------
+[[ "$mesh_endpoint" =~ ^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.) ]] \
+  || fail "row 11: this host's address $mesh_endpoint is public: nothing private to refuse"
+stop_agent 0
+start_mailbox
+rejoin_both
+agent_env 0
+# No development switch, and so no private endpoint of its own to announce.
+unset OPENINFRA_MESH_ALLOW_NON_PUBLIC_DEV OPENINFRA_MESH_ENDPOINT
+launch_agent "${agent_dirs[0]}" "${agent_dirs[0]}/agent.pid" || fail "row 11: A's Agent did not restart"
+wait_until 120 3 "A to see B's key" says 0 b "no peer record" || dump_and_fail "row 11: A does not see B's key"
+sleep "$REFUSED_WAIT"
+is peers a 0 || dump_and_fail "row 11: A took a private address without the development switch"
+cut_off a b || fail "row 11: A reads B's nonce"
+# The control: with the switch, the same two reach each other again.
+stop_agent 0
+agent_env 0
+launch_agent "${agent_dirs[0]}" "${agent_dirs[0]}/agent.pid" || fail "row 11: A's Agent did not restart"
+wait_until 180 3 "A to fetch B's nonce" fetches a b || dump_and_fail "row 11: no traffic with the switch back"
+log "row 11 a private address is refused without the development switch: PASS"
+
+# --- row 12 (C10), last: the chain stops ------------------------------------------------------
+register_cleanup "${compose[*]} start blockchain-node >/dev/null 2>&1 || true"
+"${compose[@]}" stop blockchain-node >/dev/null || fail "row 12: could not stop the chain node"
+no_peers() { is peers a 0 && is peers b 0; }
+wait_until "$STALE_BOUND" 3 "every peer to be dropped" no_peers \
+  || dump_and_fail "row 12: peers remain ${STALE_BOUND}s after the chain stopped"
+cut_off a b || fail "row 12: A still reads B's nonce"
+cut_off b a || fail "row 12: B still reads A's nonce"
+log "row 12 the chain stopped, every peer is dropped: PASS"
