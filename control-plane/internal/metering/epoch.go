@@ -30,6 +30,20 @@ func NewEpoch(start, now time.Time) (Epoch, error) {
 	return Epoch{Set: true, Start: start}, nil
 }
 
+// BaselineInEpoch reports whether the counters a statement adds start inside
+// the epoch. They start at the previous accepted statement's period end, or,
+// for the first statement, at the workload's creation. An unset epoch never
+// qualifies. (MU5)
+func (e Epoch) BaselineInEpoch(b Baseline) bool {
+	if !e.Set {
+		return false
+	}
+	if b.PreviousPeriodEnd != nil {
+		return !b.PreviousPeriodEnd.Before(e.Start)
+	}
+	return !b.WorkloadCreatedAt.Before(e.Start)
+}
+
 // Charges reports whether a period starting at periodStart is priced.
 func (e Epoch) Charges(periodStart time.Time) bool {
 	return e.Set && !periodStart.Before(e.Start)

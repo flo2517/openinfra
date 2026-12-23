@@ -120,6 +120,18 @@ type WorkloadRef struct {
 	ProviderID string
 	LeaseID    int64
 	ConsumerID *string
+	// CreatedAt is when the workload was created. The Agent's counters start
+	// once it runs, so a workload created after an epoch has no usage before it.
+	CreatedAt time.Time
+}
+
+// Baseline says where the counters a statement adds start (see AcceptRequest's
+// Price). PreviousPeriodEnd is the period end of the last accepted statement of
+// this lease and workload, nil when there is none. WorkloadCreatedAt bounds the
+// usage before the first accepted statement.
+type Baseline struct {
+	PreviousPeriodEnd *time.Time
+	WorkloadCreatedAt time.Time
 }
 
 var ErrProviderNotFound = errors.New("metering: provider not found")
@@ -173,8 +185,13 @@ type AcceptRequest struct {
 	CompositeSignature []byte
 	EvidenceHash       [32]byte
 	PriceVersion       uint32
-	// Price is the charge for what a statement adds.
-	Price func(added Usage) (Charge, error)
+	// WorkloadCreatedAt is the workload's creation time, passed to Price through
+	// its Baseline.
+	WorkloadCreatedAt time.Time
+	// Price is the charge for what a statement adds. The repository passes the
+	// Baseline it read under the cursor lock, so the price gate can tell whether
+	// the counters being charged start inside the epoch.
+	Price func(added Usage, baseline Baseline) (Charge, error)
 }
 
 // Rejection is one quarantined/refused submission, written to
@@ -296,7 +313,15 @@ func (s *Service) RecordUsage(ctx context.Context, providerID string, response *
 			fmt.Sprintf("current price version %d has no schedule", CurrentPriceVersion))
 	}
 	periodStart := time.Unix(int64(summary.PeriodStart), 0).UTC()
-	price := func(added Usage) (Charge, error) {
+	price := func(added Usage, baseline Baseline) (Charge, error) {
+		// ADR-078 §4 (MU5): the counters a statement adds start at the previous
+		// accepted statement, or at the workload's creation for the first one.
+		// Charge them only when that start is inside the epoch, so usage from
+		// before the epoch is never billed, even when the first accepted
+		// statement comes after the epoch.
+		if !s.epoch.BaselineInEpoch(baseline) {
+			return Charge{}, nil
+		}
 		return ChargeForPeriod(s.epoch, periodStart, schedule, added.CPUCoreSeconds, added.RAMMBSeconds, added.StorageGBSeconds, added.NetworkEgressMB, added.NetworkIngressMB)
 	}
 
@@ -323,6 +348,7 @@ func (s *Service) RecordUsage(ctx context.Context, providerID string, response *
 		CompositeSignature: compositeSignature,
 		EvidenceHash:       hash,
 		PriceVersion:       CurrentPriceVersion,
+		WorkloadCreatedAt:  workload.CreatedAt,
 		Price:              price,
 	})
 	if err != nil {
