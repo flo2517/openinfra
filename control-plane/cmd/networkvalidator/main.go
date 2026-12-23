@@ -316,6 +316,13 @@ func runLoop(chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Regi
 		var genesis [32]byte
 		copy(genesis[:], genesisBytes)
 		records = networkvalidator.NewRecordReader(mailboxes, genesis, allowPrivateEndpoints)
+		// RR10b: one mailbox alone gives no verdict unless the switch is set.
+		if os.Getenv("VALIDATOR_SINGLE_MAILBOX_VERDICTS") == "true" {
+			records.AllowSingleMailboxVerdicts()
+			fmt.Println("networkvalidator: VALIDATOR_SINGLE_MAILBOX_VERDICTS=true: one mailbox can give a \"no record\" or refused verdict (test setting)")
+		} else if len(mailboxes) == 1 {
+			fmt.Println("networkvalidator: WARNING one mailbox configured: no \"no record\" or refused verdict is given. Set VALIDATOR_SINGLE_MAILBOX_VERDICTS=true for a test setting, or configure two mailboxes")
+		}
 		fmt.Printf("networkvalidator: endpoints from signed records (%d mailboxes); the dashboard only for providers with no record\n", len(mailboxes))
 	}
 

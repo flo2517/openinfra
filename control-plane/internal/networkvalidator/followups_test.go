@@ -288,3 +288,15 @@ func TestAMailboxURLWithUserinfoIsRefused(t *testing.T) {
 		t.Fatalf("String() = %q", m.String())
 	}
 }
+
+// RR10b: with one configured mailbox and no switch, its 404 gives no verdict.
+func TestOneMailboxWithoutTheSwitchGivesNoVerdict(t *testing.T) {
+	account := accountOf(rrKey(36))
+	var gets atomic.Int32
+	only := fakeMailbox(t, accountOf(rrKey(37)), nil, &gets)
+	reader := readerAt(t, rrNow, only.URL)
+	reader.singleMailboxVerdicts = false
+	if _, src := reader.Endpoint(context.Background(), account, true); src != SourceUnanswered {
+		t.Fatalf("one mailbox without the switch: source=%v, want SourceUnanswered", src)
+	}
+}
