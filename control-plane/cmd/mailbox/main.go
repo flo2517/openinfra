@@ -76,6 +76,9 @@ func run(args []string) error {
 	peerRecords := flags.Bool("peer-records", false, "serve the mesh peer record route (/peer-records/, ADR-065 §3): meshed providers PUT records sealed to each other and GET their own. Off by default: the route answers 404 and nothing is stored")
 	endpointWarmup := flags.Duration("endpoint-warmup", 6*time.Minute, "with --endpoint-records: a GET for an unknown provider answers 404 only once the mailbox could accept records for this long, and 503 before: the time counts from the first provider list read after a start or an outage, since Agents resend every 300 s (RR10a, RR10c). 0 disables it, for dev only")
 	endpointRecords := flags.Bool("endpoint-records", false, "serve the endpoint-record route (/endpoint-records/, ADR-013 amendment §2): providers PUT their signed endpoint records and validators GET them. Off by default: the route answers 404 and nothing is stored")
+	leaseRecords := flags.Bool("lease-records", false, "serve the signed lease endpoint record route (/lease-endpoint-records/, ADR-069 Amendment 3): Agents PUT their signed record for each lease, registered gateways GET it signed. Off by default: the route answers 404 and nothing is stored. Needs --lease-mailbox-id")
+	leaseMailboxID := flags.String("lease-mailbox-id", "", "with --lease-records: the public base URL this mailbox is served at, exactly as gateways and Agents are configured to name it (normalised to lower case, no final slash). Gateways sign it into every read")
+	leaseDevHTTP := flags.Bool("lease-dev-http", false, "with --lease-records: serve the signed read over plain http to a loopback connection only. Dev only; production is https")
 	sweepSeconds := flags.Int("sweep-secs", 30, "the deletion sweep's cadence in seconds (0 disables the background sweep; the lazy per-Get deletion still runs)")
 	flags.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: mailbox --chain <json-rpc-endpoint> [--listen addr] [--max-leases n] [--sweep-secs n] [--tls-listen addr --tls-cert file --tls-key file]")
@@ -110,6 +113,22 @@ func run(args []string) error {
 	server := mailbox.NewServer(store, mailbox.NewRPCValidator(rpc), logger)
 	if *snapshotOrders {
 		server.EnableSnapshotOrders(mailbox.DefaultMaxSnapshotLeases)
+	}
+	if *leaseRecords {
+		if *leaseMailboxID == "" {
+			return errors.New("--lease-records needs --lease-mailbox-id: the signed read names the mailbox")
+		}
+		genesisCtx, genesisCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		genesis, err := chainGenesis(genesisCtx, rpc)
+		genesisCancel()
+		if err != nil {
+			return fmt.Errorf("read the chain genesis for the lease records: %w", err)
+		}
+		leases := server.EnableLeaseEndpointRecords(mailbox.NewRPCValidator(rpc), genesis, mailbox.DefaultMaxLeasesPerProvider, mailbox.DefaultMaxLeaseRecords)
+		if err := leases.SetLeaseMailboxID(*leaseMailboxID, !*leaseDevHTTP); err != nil {
+			return fmt.Errorf("--lease-mailbox-id: %w", err)
+		}
+		logger.Info("mailbox: lease endpoint record route on", "https_required", !*leaseDevHTTP)
 	}
 	if *peerRecords {
 		server.EnablePeerRecords(mailbox.NewRPCValidator(rpc), *maxLeases)
@@ -236,4 +255,19 @@ func loadTLSConfig(certFile, keyFile string) (*tls.Config, error) {
 		CurvePreferences: pki.CurvePreferences(),
 		Certificates:     []tls.Certificate{certificate},
 	}, nil
+}
+
+// chainGenesis reads the chain's genesis block hash as 32 bytes (the signed records bind it).
+func chainGenesis(ctx context.Context, rpc *blockchainbridge.RPCClient) ([32]byte, error) {
+	var genesis [32]byte
+	genesisHex, err := rpc.BlockHash(ctx, 0)
+	if err != nil {
+		return genesis, err
+	}
+	b, err := hex.DecodeString(strings.TrimPrefix(genesisHex, "0x"))
+	if err != nil || len(b) != 32 {
+		return genesis, fmt.Errorf("the chain genesis %q is not a 32-byte hash", genesisHex)
+	}
+	copy(genesis[:], b)
+	return genesis, nil
 }
