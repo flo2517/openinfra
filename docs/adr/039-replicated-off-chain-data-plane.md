@@ -848,3 +848,69 @@ for `PROVIDER_ATTESTED` only. `WORKLOAD_LIFECYCLE` keeps its terminal-snapshot t
    makes a chain resumable, and pruning waits for EW1.
 7. **Agent emitter.** The Agent emits the snapshot on its own branch, through the same pending queue
    as other attestations, so a crash cannot lose it. That work follows this amendment.
+
+## Amendment 3 — the tenant's signatures are its finalized calls (Proposed, 2026-12-22)
+
+Status: Proposed. A technical choice, decided by the coordinator under the repository owner's delegation. Security reads this text and the code together before any code using it goes in a PR.
+
+Context. A lease's scheduling call carries a version as an argument, not as state. A version 2 call is signed by the consumer's account key, and `schedule_workload` and `request_completion` are finalized in blocks. On the custodial paths the Control Plane's bridge account signs the scheduling and stop calls. The chain proves only that the signing account signed; it does not prove that the account is a tenant. The event log holds no tenant entries and no tenant key.
+
+Decision.
+
+1. **Scope.** K9 finds the lease's scheduling call: the call in the scheduling block whose first argument equals the lease's `resource_hash` and which is signed by the lease's consumer. Three results:
+   - exactly one such call, version 2: checked against the tenant's signature, the proof for v3.0 over pull;
+   - exactly one such call, version 1: reported as `custodial, no tenant signature`, never as passed;
+   - none, or more than one (a version 1 call that made the lease and a version 2 call that failed): reported as `not verified`.
+   The same rules read the scheduling block as the completion block below: a call counts for one lease only, and the result does not depend on the order of the block.
+   A configured bridge account forces `custodial, no tenant signature`, because the bridge can also sign version 2 calls. The result names the consumer account. It never says "tenant" for an account the chain cannot tie to a tenant.
+
+2. **Commitment.** A `PROVIDER_ATTESTED` RUNNING entry carries the commitment only when the Agent verified it, in the field `spec_commitment`, as 64 lower-case hex characters. The value is the lease's `resource_hash`, which schedule_workload keeps. A lease's commitment is fixed for its life: a change of spec needs a new schedule call and a new lease. Deploy-time secrets are inside the v2 commitment. SecretUpdates after deploy are not. The v1 commitment covers the workload definition and image only.
+   The Agent signs only a commitment it verified itself. On the pull path, that is the delivery already checked. On the push path, the Agent reads the lease's commitment from the chain and checks the received spec against it. If it cannot, the entry carries `commitment_status` `not verified` and no commitment field at all, and K9 reports it as unchecked. A hash passed along by the Control Plane is never trusted.
+
+3. **Stop reason.** A stop entry carries `stop_reason`, one of:
+   - `TENANT_REQUESTED`. The Agent writes it only when the same test K9 applies has passed for the lease: the lease is Completed, `TerminalLeaseBlocks[lease]` = N, the body of block N holds `request_completion(lease)` signed by the lease's consumer, and N is at or before the anchor block's number. Success is not checked for a direct call: the extrinsic is in a finalized block, so the consumer's signature on "complete this lease" is valid, and the state already says the lease is Completed with terminal block N. If another call completed the lease first in the same block, the tenant still asked. Success of a call is in the block's events, which a pruned node does not keep, so requiring it would need an archive node. "The lease is Completed" alone is not reading the tenant's call.
+   - `CONTROL_PLANE_REQUESTED`. Written by the Stop RPC. A Stop RPC that finds the workload already stopped by another path still writes this reason; that is truthful and never a pass. The lease has no requester field, so this cannot be checked on chain. On a tenant-signed lease it gets its own result and is never passed as a tenant stop. On a custodial lease the result is `custodial, no tenant signature`.
+   - `LEASE_ENDED`. K9 passes the entry when the lease record's `end` is at or before the anchor block's number AND the lease's state is not Created. Nothing else of the state is read. A lease past its end that is still Active passes; a lease still Created whose `end` an abandon or a tenant cancel pulled to now does not.
+   - `GOVERNANCE`, `PROVIDER_STATEMENT`, `PROVIDER_FAULT`, `ABANDONED`. v3.0 implements no check for these. K9 reports them as `not verified`.
+   A tenant cancel of a lease that never started (`cancel_unstarted_lease`) has no reason of its own in v3.0. K9 reports the stop as `not verified`. A later amendment may give it a form of `TENANT_REQUESTED`.
+   A reason check compares with the anchor, which the provider picks when it signs. K9 proves that the label agrees with the chain, not when the container stopped. A pass is never a proof of uptime.
+
+4. **Reading state.** A call found in a block body does not prove that it succeeded. K9 uses the lease record and `TerminalLeaseBlocks`, which are never removed, and reads only the one block body it needs. No archive node is needed. If that block's body is pruned, K9 reports `not verified`. A tenant call in a block after the anchor does not pass.
+
+   The completion rule, which both the Control Plane's and the Agent's readers implement, is this. A direct `request_completion` signed by the consumer for this lease wins. Otherwise, a wrapped call for this lease by the consumer, or any unknown wrapper in the block, gives `not verified`. Otherwise the result is not found. A call for another lease never counts. The result does not depend on the order of the block. A wrapper is any call that can carry another call: `keys.act_as`, governance proposals, sudo, a batch. A reader that meets a wrapper it does not know reports `not verified`, never a failure, and never skips the wrapper as if it were absent.
+   A wrapped call (`act_as`, pallet-keys) is looked at ONLY when no direct call gives a result. A direct call that passes wins. Where no direct call is found but a wrapped one is, the result is `not verified`, never failed: a reader must not turn a passing lease into `not verified` because the block also holds a wrapped call with the same arguments, and anyone can place a failing wrapped call in a block for a fee. The success of a wrapped call is in the block's events, which a pruned node does not keep, and the key history is not read in v3.0. A later amendment may add the route through key history.
+
+5. **Signer.** K9 checks that the entry's signer is the provider of the lease it anchors to. Today the anchor check only looks whether the lease id exists (EA5). The code PR adds the provider check. When the provider has any key history, a signer that does not match is `not verified`, never failed, until K9 reads the key that was valid at the anchor block. A provider that rotated its key must never show as failed: a failure reads as a forged entry, and would be an accusation against an honest provider, backwards in time.
+
+6. **Layout and reader rules.** The payload is part of the signed bytes, so its layout number is signed too. A reader accepts a payload only when:
+   - it is byte-equal to the canonical form of what it parsed: keys sorted, no white space;
+   - no key appears twice, and no key is unknown to its layout;
+   - `layout` is the integer 2 (not 2.0, not "2");
+   - `container_id` is 1 to 128 characters of letters, digits, `_`, `.`, `:` and `-`. The builder refuses any other value and writes no entry;
+   - the keys of each state are exact: RUNNING has `commitment_status`, `container_id`, `layout`, `state`, and `spec_commitment` only when verified; STOPPED has `layout`, `state` and `stop_reason`. A missing key is `not verified`;
+   - `state` equals the envelope's `event_type`;
+   - `commitment_status` `verified` comes with a 64 lower-case hex `spec_commitment`, and `not verified` comes with none;
+   - `stop_reason` appears on STOPPED and on no other state.
+   Anything else is `not verified`, never passed. Unknown values of `layout`, `state`, `commitment_status` or `stop_reason` are `not verified`, so values can be added later without a new layout.
+   A second RUNNING on a subject means a restart of a kept container. An entry of the old layout (no `layout` field) is never read as this one.
+   The exact bytes of the three layouts (RUNNING verified, RUNNING not verified, STOPPED) are fixed in a vector file that the Rust Agent and the Go reader both test.
+
+Consequences.
+
+- The tenant signs nothing new. The tenant's workflow is unchanged.
+- A custodial lease passes only as `custodial, no tenant signature`. That is not a pass for tenant intent.
+- The deploy and stop payloads change once, with their layout, before the switch goes on in any environment.
+- Today the entries are written only on the Control Plane's Deploy and Stop RPCs. Nothing is written on the pull path, for a stop by the watcher, the lease-expiry sweep or the closing. So no entry carries a verified commitment, `TENANT_REQUESTED` or `LEASE_ENDED` until those paths are wired; the layout has room for them.
+
+Tests required (in the code PR).
+
+- Scope: one version 2 call; one version 1 call; no scheduling call; two calls for the same lease.
+- A RUNNING entry whose `spec_commitment` differs from `resource_hash` fails K9.
+- A `not verified` entry carries no commitment value and reads as unchecked.
+- `TENANT_REQUESTED` without a successful `request_completion` by the consumer fails. A tenant call in a block after the anchor does not pass.
+- `LEASE_ENDED`: before the record's end fails; at the end with the lease still Active passes; at the end with the lease Created does not pass.
+- `CONTROL_PLANE_REQUESTED` on a tenant-signed lease gives its own result.
+- `GOVERNANCE`, the other unchecked reasons, and `act_as` calls report `not verified`.
+- An entry signed by a key that is not the lease's provider fails.
+- Each reader rule in point 6 is tested, in Rust and in Go, on the same vector file.
+- Lease records and `TerminalLeaseBlocks` are never removed; a lease that never started has no end block.

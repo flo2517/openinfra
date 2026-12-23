@@ -1219,10 +1219,6 @@ mod tests {
             Ok(Vec::new())
         }
 
-        fn genesis_hash(&self) -> Option<[u8; 32]> {
-            Some(self.genesis)
-        }
-
         async fn signing_genesis_hash(&self) -> Result<[u8; 32], ChainError> {
             Ok(self.genesis)
         }

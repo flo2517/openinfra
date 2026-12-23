@@ -593,7 +593,7 @@ mod tests {
             .expect("chain_mode=pull builds a verifier");
         assert_eq!(verifier.source_name(), "operator_node");
         assert_eq!(
-            verifier.genesis_hash(),
+            verifier.signing_genesis_hash().await.ok(),
             Some([0xcdu8; 32]),
             "the genesis binding must come from the chain, not the config"
         );
@@ -748,7 +748,7 @@ mod tests {
             "the configured wall-clock bound must reach the source"
         );
         assert_eq!(
-            verifier.genesis_hash(),
+            verifier.signing_genesis_hash().await.ok(),
             Some([0xcdu8; 32]),
             "the genesis binding must come from the chain, not the config"
         );
