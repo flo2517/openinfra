@@ -129,6 +129,31 @@ service_container_id() {
   "${compose[@]}" ps -q "$1" 2>/dev/null
 }
 
+# control_plane_env <name> -- the value of an environment variable in the
+# Control Plane container that is actually running, empty when it is not set.
+control_plane_env() {
+  docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$(service_container_id control-plane)" \
+    | sed -n "s/^$1=//p" | tr -d '[:space:]'
+}
+
+# compose_agent_mode -- the chain mode the Compose Agent runs in (off, verify or
+# pull), from its own log since it last started; fails when the log does not say.
+# The config file is not the answer: the running process read it once, at start.
+compose_agent_mode() {
+  local cid agent_log
+  cid="$(service_container_id provider-agent)" && [[ -n "$cid" ]] || return 1
+  agent_log="$(docker logs --since "$(docker inspect --format '{{.State.StartedAt}}' "$cid")" "$cid" 2>&1)"
+  if grep -q "chain_mode = pull: the finalized-chain watch loop" <<<"$agent_log"; then
+    echo pull
+  elif grep -q "with chain_mode off the Agent" <<<"$agent_log"; then
+    echo off
+  elif grep -q "chain_mode = verify|pull: the auto-bond loop" <<<"$agent_log"; then
+    echo verify
+  else
+    return 1
+  fi
+}
+
 # wait_service_healthy <service> [timeout_s] -- polls Docker's own health
 # status for a service with a healthcheck (deployments/docker-compose.yml
 # defines one for every service these suites touch), falling back to
