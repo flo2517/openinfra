@@ -66,6 +66,9 @@ impl Settings {
 /// What the loop signs with: the identity seed, the served TLS key's pin (the record's
 /// key_fingerprint) and the record endpoint (`host:port`).
 pub struct Inputs {
+    /// The provider's account, the one its leases name (LP13): it does not change on a key
+    /// rotation, while `seed`, the present key, does.
+    pub account: [u8; 32],
     pub seed: [u8; 32],
     pub key_fingerprint: [u8; 32],
     pub host_port: String,
@@ -83,11 +86,11 @@ pub fn port_of(host_port: &str) -> Result<u16> {
 }
 
 /// The lease specs to publish: one per lease that is Active on the chain and belongs to this
-/// provider. A lease that is not Active, is missing, or is someone else's is left out, so
+/// provider account. A lease that is not Active, is missing, or is someone else's is left out, so
 /// the publisher forgets it (LP10).
 pub fn live_specs(
     reads: &[(u64, Option<LeaseView>)],
-    provider: [u8; 32],
+    account: [u8; 32],
     genesis: [u8; 32],
     key_fingerprint: [u8; 32],
     host_port: &str,
@@ -97,12 +100,20 @@ pub fn live_specs(
         .iter()
         .filter_map(|(lease_id, view)| {
             let view = view.as_ref()?;
-            if !matches!(view.state, LeaseViewState::Active) || view.provider != provider {
+            if !matches!(view.state, LeaseViewState::Active) {
+                return None;
+            }
+            if view.provider != account {
+                // LP13: say so, rather than skip a lease with no word.
+                warn!(
+                    lease = lease_id,
+                    "lease record: skipped, the lease names another provider account"
+                );
                 return None;
             }
             Some(LeaseSpec {
                 lease_id: *lease_id,
-                provider,
+                provider: account,
                 genesis,
                 port,
                 key_fingerprint,
@@ -135,9 +146,7 @@ async fn run(
     chain: Arc<dyn ChainVerifier>,
     lease_ids: LeaseIds,
 ) {
-    let provider = SigningKey::from_bytes(&inputs.seed)
-        .verifying_key()
-        .to_bytes();
+    let provider = inputs.account;
     let genesis = await_genesis(chain.as_ref()).await;
     let mut publisher = LeaseRecordPublisher::new(SignedAtStore::new(inputs.store_path.clone()));
     let mut ticker = tokio::time::interval(Duration::from_secs(TICK_SECS));
@@ -420,6 +429,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("dir");
         let inputs = Inputs {
+            account: provider,
             seed,
             key_fingerprint: [4u8; 32],
             host_port: "203.0.113.5:8443".to_string(),
@@ -449,6 +459,63 @@ mod tests {
         verifying
             .verify(signed, &Signature::from_slice(signature).expect("sig"))
             .expect("the published record verifies with the Agent's key");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// LP13: after a key rotation the present key differs from the account the leases name.
+    /// The loop still publishes, for the account, signed by the present key.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rotated_key_still_publishes_for_its_account() {
+        let account = [1u8; 32];
+        let seed = [6u8; 32];
+        let present = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+        assert_ne!(present, account, "the test needs a rotated key");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let mailbox =
+            parse_mailbox_url(&format!("http://127.0.0.1:{port}"), true).expect("mailbox");
+        let tls: Arc<TlsConnect> = Arc::new(
+            |_stream: DeadlineStream, _name: &str| -> std::io::Result<Box<dyn Connection>> {
+                Err(std::io::Error::other("no TLS in this test"))
+            },
+        );
+        let settings = Settings {
+            mailboxes: vec![mailbox],
+            tls,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "lease-records-rot-{}-{}",
+            std::process::id(),
+            unix_now()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let inputs = Inputs {
+            account,
+            seed,
+            key_fingerprint: [4u8; 32],
+            host_port: "203.0.113.5:8443".to_string(),
+            store_path: dir.join("lease-signed-at"),
+        };
+        let chain: Arc<dyn ChainVerifier> = Arc::new(FakeChain {
+            lease: lease_value(account, 1),
+        });
+        spawn(settings, inputs, chain, Box::new(|| Ok(vec![7u64]))).expect("spawn");
+        let (_request, body) = tokio::time::timeout(Duration::from_secs(20), one_put(listener))
+            .await
+            .expect("a record is published after the rotation");
+        let (signed, signature) = body.split_at(body.len() - 64);
+        // The record names the account (signed bytes: domain 31, version 1, genesis 32, lease 8).
+        assert_eq!(
+            &signed[71..103],
+            &account,
+            "the record names the account, not the present key"
+        );
+        VerifyingKey::from_bytes(&present)
+            .expect("key")
+            .verify(signed, &Signature::from_slice(signature).expect("sig"))
+            .expect("the record is signed by the present key");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

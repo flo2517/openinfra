@@ -68,3 +68,40 @@ func TestAllAnswersEarlyEndTheWaitAtOnce(t *testing.T) {
 		t.Fatalf("the fetch waited %v although every answer had arrived", time.Since(start))
 	}
 }
+
+// GC20: when every mailbox answers after a second, the record is still taken. The wait
+// starts at the first verified answer, not at the start of the fetch.
+func TestSlowMailboxesStillGiveTheRecord(t *testing.T) {
+	slow := func() *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(1500 * time.Millisecond)
+			_, _ = w.Write([]byte("1"))
+		}))
+	}
+	a, b := slow(), slow()
+	defer a.Close()
+	defer b.Close()
+	_, priv, _ := ed25519.GenerateKey(nil)
+	c := LeaseRecordClient{HTTP: &http.Client{Timeout: 5 * time.Second}, Dev: true, Key: priv, Mailboxes: []string{a.URL, b.URL}}
+	wire, err := c.Fetch(context.Background(), 7, 1, func([]byte) (uint64, bool) { return 1, true })
+	if err != nil || string(wire) != "1" {
+		t.Fatalf("fetch = %q, %v; want the record once the mailboxes answer", wire, err)
+	}
+}
+
+// GC20: a silent set of mailboxes ends at the overall limit, not at a multiple of it.
+func TestSilentMailboxesEndAtTheLimit(t *testing.T) {
+	silent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer silent.Close()
+	_, priv, _ := ed25519.GenerateKey(nil)
+	c := LeaseRecordClient{HTTP: &http.Client{Timeout: 10 * time.Second}, Dev: true, Key: priv, Mailboxes: []string{silent.URL}}
+	start := time.Now()
+	if _, err := c.Fetch(context.Background(), 7, 1, func([]byte) (uint64, bool) { return 0, true }); err == nil {
+		t.Fatal("a silent mailbox gave a record")
+	}
+	if took := time.Since(start); took > RecordLimit+time.Second {
+		t.Fatalf("the fetch took %v; the limit is %v", took, RecordLimit)
+	}
+}

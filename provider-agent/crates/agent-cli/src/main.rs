@@ -1940,6 +1940,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                 "lease records are NOT published: both agent.lease_records in config.yaml and --lease-records are needed"
             ),
             (true, true) => match (lease_chain, lease_records::Settings::load(published_mailboxes.as_ref())) {
+                (Some(_), Ok(Some(_))) if chain_account.is_none() => error!("lease records are NOT published: the provider account is not known"),
                 (_, Err(error)) => error!(error = %format!("{error:#}"), "lease records are NOT published: the mailbox list is malformed"),
                 (_, Ok(None)) => error!("lease records are NOT published: the chain spec publishes no mailbox"),
                 (None, Ok(Some(_))) => error!("lease records are NOT published: they need a chain (chain_mode)"),
@@ -1957,6 +1958,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                                 lease_state_path.display()
                             ));
                             let inputs = lease_records::Inputs {
+                                account: chain_account.unwrap_or_default(),
                                 seed,
                                 key_fingerprint: pin,
                                 host_port,

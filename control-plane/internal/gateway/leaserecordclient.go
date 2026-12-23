@@ -43,14 +43,20 @@ func NormalMailbox(raw string) string {
 	return strings.TrimSuffix(strings.ToLower(raw), "/")
 }
 
-// RecordWait is how long Fetch collects answers after it starts, once every mailbox
-// has been asked (GC19). An answer that arrives early ends the wait at once.
+// RecordWait is how long Fetch keeps collecting after the first verified answer (GC19, GC20):
+// the wait starts at that answer, so a slow mailbox set does not look like no record.
+// An answer that arrives early ends the wait at once once all have answered.
 const RecordWait = time.Second
 
+// RecordLimit bounds one Fetch from its start (GC20). It sits inside the route source's
+// per-read budget, so a silent set of mailboxes cannot hold a refresh.
+const RecordLimit = 2500 * time.Millisecond
+
 // Fetch returns the newest verified wire record of lease, read at block. Every mailbox is
-// asked at once. Answers are collected until all have arrived or RecordWait has passed,
-// and the answer with the highest signed_at that verifies is kept (GC19): a fast mailbox
-// with an older record that is still valid does not win.
+// asked at once. After the first verified answer, collection goes on for RecordWait (GC19),
+// and it never runs past RecordLimit from the start (GC20). The answer with the highest
+// signed_at that verifies is kept: a fast mailbox with an older record that is still valid
+// does not win.
 //
 // accept checks one mailbox's answer. It returns the record's signed_at and whether it
 // verifies (GC13). A nil accept refuses nothing and ranks every answer equal.
@@ -97,9 +103,16 @@ func (c LeaseRecordClient) Fetch(ctx context.Context, lease, block uint64, accep
 		best     []byte
 		bestRank uint64
 		last     error
-		timer    = time.NewTimer(RecordWait)
+		limit    = time.NewTimer(RecordLimit)
+		graceT   *time.Timer
+		grace    <-chan time.Time // set at the first verified answer (GC20)
 	)
-	defer timer.Stop()
+	defer limit.Stop()
+	defer func() {
+		if graceT != nil {
+			graceT.Stop()
+		}
+	}()
 	for got := 0; got < n; got++ {
 		select {
 		case a := <-ch:
@@ -111,8 +124,14 @@ func (c LeaseRecordClient) Fetch(ctx context.Context, lease, block uint64, accep
 			if best == nil || rank > bestRank {
 				best, bestRank = a.wire, rank
 			}
-		case <-timer.C:
-			got = n // the wait is over: keep what has verified
+			if grace == nil {
+				graceT = time.NewTimer(RecordWait)
+				grace = graceT.C
+			}
+		case <-grace:
+			got = n // the wait after the first verified answer is over
+		case <-limit.C:
+			got = n
 		case <-ctx.Done():
 			got = n
 		}
