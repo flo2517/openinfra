@@ -3,6 +3,7 @@ members = [
     "node",
     "pallets/availability",
     "pallets/gateway",
+    "pallets/epoch",
     "pallets/escrow",
     "pallets/governance",
     "pallets/keys",

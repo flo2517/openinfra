@@ -83,6 +83,7 @@ pub trait Config:
     + pallet_timestamp::Config
     + pallet_gateway::Config
     + pallet_storage::Config
+    + pallet_epoch::Config
     + pallet_queue_registry::Config
 {
     /// ADR-046 §3 (issue #230): endows `who` with `amount` of the
@@ -410,6 +411,7 @@ pub fn fill_mirror<T: Config>(member: Option<&T::AccountId>) {
 
 pub mod availability;
 pub mod benchmarks;
+pub mod epoch;
 pub mod escrow;
 pub mod gateway;
 pub mod keys;

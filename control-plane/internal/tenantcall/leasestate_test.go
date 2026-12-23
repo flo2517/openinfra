@@ -65,7 +65,10 @@ func TestAnUnknownRuntimeIsRefused(t *testing.T) {
 	if err := CheckRuntime(41, 28); err != nil {
 		t.Fatalf("spec 41 / tx 28 adds the queue registry and must pass: %v", err)
 	}
-	if err := CheckRuntime(42, 28); !errors.Is(err, ErrUnknownRuntime) {
+	if err := CheckRuntime(42, 29); err != nil {
+		t.Fatalf("spec 42 / tx 29 adds the write epoch and must pass: %v", err)
+	}
+	if err := CheckRuntime(43, 29); !errors.Is(err, ErrUnknownRuntime) {
 		t.Fatalf("an unknown runtime must be refused: %v", err)
 	}
 }

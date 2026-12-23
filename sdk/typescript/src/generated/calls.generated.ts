@@ -47,29 +47,29 @@ export function checkedVariant(name: string, value: number, members: number[]): 
   return value;
 }
 
-export interface Args144 {
+export interface Args146 {
   cpuMillicores: number;
   ramMb: bigint;
   storageGb: bigint;
   gpuCount: number;
 }
 
-export function encodeArgs144(value: Args144): Uint8Array {
+export function encodeArgs146(value: Args146): Uint8Array {
   return concatAll([leBytes(value.cpuMillicores, 4, "value.cpuMillicores"), leBytes(value.ramMb, 8, "value.ramMb"), leBytes(value.storageGb, 8, "value.storageGb"), leBytes(value.gpuCount, 1, "value.gpuCount")]);
 }
 
-export interface Args145 {
+export interface Args147 {
   requiredZone: Uint8Array;
   minReputationBps: number;
   requiresVm: boolean;
 }
 
-export function encodeArgs145(value: Args145): Uint8Array {
+export function encodeArgs147(value: Args147): Uint8Array {
   return concatAll([concatAll([compact(BigInt(value.requiredZone.length)), value.requiredZone]), leBytes(value.minReputationBps, 2, "value.minReputationBps"), Uint8Array.of(value.requiresVm ? 1 : 0)]);
 }
 
 /** Scheduling::schedule_workload: pallet 19, call 0. */
-export function encodeSchedulingScheduleWorkloadCall(args: { workloadIdHash: Uint8Array; profile: number; requirements: Args144; constraints: Args145; duration: number; specVersion: number; delivery: Uint8Array[] }): Uint8Array {
+export function encodeSchedulingScheduleWorkloadCall(args: { workloadIdHash: Uint8Array; profile: number; requirements: Args146; constraints: Args147; duration: number; specVersion: number; delivery: Uint8Array[] }): Uint8Array {
   return concatAll([
     Uint8Array.of(19, 0),
     fixedBytes(args.workloadIdHash, 32),

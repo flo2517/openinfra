@@ -8638,6 +8638,7 @@ dependencies = [
  "frame-system",
  "log",
  "pallet-availability",
+ "pallet-epoch",
  "pallet-escrow",
  "pallet-gateway",
  "pallet-governance",
@@ -9630,6 +9631,20 @@ dependencies = [
  "sp-npos-elections",
  "sp-runtime",
  "sp-staking",
+]
+
+[[package]]
+name = "pallet-epoch"
+version = "0.1.0"
+dependencies = [
+ "frame-support",
+ "frame-system",
+ "pallet-balances",
+ "parity-scale-codec",
+ "scale-info",
+ "sp-core",
+ "sp-io",
+ "sp-runtime",
 ]
 
 [[package]]
@@ -10664,6 +10679,7 @@ dependencies = [
  "frame-support",
  "frame-system",
  "pallet-availability",
+ "pallet-epoch",
  "pallet-escrow",
  "pallet-gateway",
  "pallet-governance",

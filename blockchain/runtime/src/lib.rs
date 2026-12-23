@@ -479,7 +479,9 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // index 23, two new calls. No storage migration.
     // ADR-073: 40 -> 41, transaction_version 27 -> 28. pallet-queue-registry at
     // index 24, three new calls. No storage migration.
-    spec_version: 41,
+    // ADR-076: 41 -> 42, transaction_version 28 -> 29. pallet-epoch at
+    // index 25, three new calls. No storage migration.
+    spec_version: 42,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -647,7 +649,8 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 25 -> 26: declare_offer_gpu, and gpu_count in both schedule calls.
     // 26 -> 27: pallet-storage's two calls (index 23).
     // 27 -> 28: pallet-queue-registry's three calls (index 24).
-    transaction_version: 28,
+    // 28 -> 29: pallet-epoch's three calls (index 25).
+    transaction_version: 29,
     system_version: 1,
 };
 
@@ -995,6 +998,11 @@ mod runtime {
     // own RUNTIME_PALLET_INDEX.
     #[runtime::pallet_index(24)]
     pub type QueueRegistry = pallet_queue_registry::Pallet<Runtime>;
+
+    // ADR-076 (#350): on-chain epoch record for fencing replicated volumes and
+    // database groups. Index 25: 22 is pallet-mesh (ADR-065, #447), 23 pallet-storage (ADR-074), 24 the queue registry (ADR-073).
+    #[runtime::pallet_index(25)]
+    pub type Epoch = pallet_epoch::Pallet<Runtime>;
     #[runtime::pallet_index(27)]
     pub type Keys = pallet_keys::Pallet<Runtime>;
 }
@@ -1197,6 +1205,9 @@ parameter_types! {
     /// per-state floor as the other ADR-046 §3 deposits. The record's size
     /// is bounded by type.
     pub const BucketDeposit: u64 = 10;
+    /// ADR-076 Amendment 1: held from the tenant per epoch record, the same
+    /// floor as the other ADR-046 §3 deposits.
+    pub const EpochDeposit: u64 = 10;
     /// ADR-046 §4: the per-account bound on unconfirmed scheduled
     /// leases -- the ADR's proposed 16, accepted verbatim ("MaxPending-
     /// PerConsumer starts at 16"). A lease leaves the bound at
@@ -2385,6 +2396,29 @@ impl pallet_gateway::Config for Runtime {
     type WeightInfo = GatewayWeightInfo;
 }
 
+/// Measured (`EpochBench`).
+pub struct EpochWeightInfo;
+impl pallet_epoch::WeightInfo for EpochWeightInfo {
+    fn create() -> Weight {
+        measured(54_330_000, 103, 6, 4)
+    }
+
+    fn advance() -> Weight {
+        measured(16_250_000, 230, 5, 3)
+    }
+
+    fn remove() -> Weight {
+        measured(50_370_000, 385, 6, 4)
+    }
+}
+
+impl pallet_epoch::Config for Runtime {
+    type Currency = Balances;
+    type RuntimeHoldReason = RuntimeHoldReason;
+    type EpochDeposit = EpochDeposit;
+    type WeightInfo = EpochWeightInfo;
+}
+
 impl pallet_availability::Config for Runtime {
     // ADR-047 §3 (issue #231 slice 2/6): ChallengeOrigin is GONE with
     // issue_challenge -- root no longer issues on-chain challenges;
@@ -3218,6 +3252,7 @@ mod benches {
         [pallet_network_validator, RatingsBench::<Runtime>]
         [pallet_mesh, MeshBench::<Runtime>]
         [pallet_gateway, GatewayBench::<Runtime>]
+        [pallet_epoch, EpochBench::<Runtime>]
         [pallet_queue_registry, QueueRegistryBench::<Runtime>]
         // ADR-074: pallet-storage's two extrinsics.
         [pallet_storage, StorageBench::<Runtime>]
@@ -3317,6 +3352,7 @@ impl_runtime_apis! {
                 keys::KeysBench,
                 mesh::MeshBench,
                 gateway::GatewayBench,
+                epoch::EpochBench,
                 queue_registry::QueueRegistryBench,
                 market::MarketBench,
                 ratings::RatingsBench,
@@ -3345,6 +3381,7 @@ impl_runtime_apis! {
                 keys::KeysBench,
                 mesh::MeshBench,
                 gateway::GatewayBench,
+                epoch::EpochBench,
                 queue_registry::QueueRegistryBench,
                 market::MarketBench,
                 ratings::RatingsBench,
@@ -5104,6 +5141,20 @@ mod tests {
             }
             .into(),
             pallet_storage::Call::remove_bucket { bucket_id: hash }.into(),
+            pallet_epoch::Call::create {
+                resource: hash,
+                writer: who.clone(),
+                group_hash: hash,
+            }
+            .into(),
+            pallet_epoch::Call::advance {
+                resource: hash,
+                expected_epoch: 1,
+                new_writer: who.clone(),
+                group_hash: hash,
+            }
+            .into(),
+            pallet_epoch::Call::remove { resource: hash }.into(),
             pallet_queue_registry::Call::register {
                 queue_id_hash: hash,
                 commitment: hash,
@@ -9048,6 +9099,7 @@ mod tests {
                 "Mesh",
                 "BucketStorage",
                 "QueueRegistry",
+                "Epoch",
                 "Gateway",
                 "Keys",
             ]
@@ -9067,6 +9119,7 @@ mod tests {
             ("mesh", include_str!("../../pallets/mesh/src/lib.rs")),
             ("gateway", include_str!("../../pallets/gateway/src/lib.rs")),
             ("storage", include_str!("../../pallets/storage/src/lib.rs")),
+            ("epoch", include_str!("../../pallets/epoch/src/lib.rs")),
             (
                 "queue-registry",
                 include_str!("../../pallets/queue-registry/src/lib.rs"),

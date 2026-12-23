@@ -216,8 +216,9 @@ impl FinalityTracker {
 /// GPUs reserved for a lease.
 /// ADR-074: 39/26 -> 40/27 -- pallet-storage. No call this Agent signs changes.
 /// ADR-073: 40/27 -> 41/28 -- pallet-queue-registry. No call this Agent signs changes.
-pub const EXPECTED_SPEC_VERSION: u32 = 41;
-pub const EXPECTED_TRANSACTION_VERSION: u32 = 28;
+/// ADR-076: 41/28 -> 42/29 -- pallet-epoch. No call this Agent signs changes.
+pub const EXPECTED_SPEC_VERSION: u32 = 42;
+pub const EXPECTED_TRANSACTION_VERSION: u32 = 29;
 
 /// The runtime version pair an Agent build was compiled for (see
 /// [`EXPECTED_SPEC_VERSION`]/[`EXPECTED_TRANSACTION_VERSION`]): what a source

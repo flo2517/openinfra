@@ -18,6 +18,7 @@ polkadot-sdk = { version = "=2606.0.0", default-features = false, features = ["p
 log = { version = "0.4", default-features = false }
 pallet-availability = { path = "../pallets/availability", default-features = false }
 pallet-gateway = { path = "../pallets/gateway", default-features = false }
+pallet-epoch = { path = "../pallets/epoch", default-features = false }
 pallet-escrow = { path = "../pallets/escrow", default-features = false }
 # ADR-049 §1 / §8 stage A (issue #333): validator-quorum governance, inert.
 pallet-governance = { path = "../pallets/governance", default-features = false }
@@ -125,6 +126,7 @@ std = [
     "polkadot-sdk/std",
     "pallet-availability/std",
     "pallet-gateway/std",
+    "pallet-epoch/std",
     "pallet-escrow/std",
     "pallet-governance/std",
     "pallet-keys/std",

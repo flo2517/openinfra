@@ -53,3 +53,21 @@ Status: Accepted by the repository owner, 2026-12-22 (answer to the decision car
 ### Tenant-facing statement
 
 Creating a database or a volume locks a deposit of 10 base units. Removing the resource through the Agent returns the whole deposit. If the database is never removed, or the key that signs its removal is lost, the deposit stays locked on chain, and no one can recover it on the tenant's behalf.
+
+## Implementation notes: removal and record key (pallet-epoch)
+
+These notes say how `pallet-epoch` applies Amendment 1. They are not part of the accepted text.
+
+1. **Deposit.** `create` holds `EpochDeposit` from the tenant (ADR-046 §3) and stores the amount held in
+   the record.
+2. **Removal.** `remove(resource_id)`, signed by the tenant, deletes the record and releases that amount.
+   The tenant calls it when the database or volume ends. A member that finds no record refuses writes
+   (Decision 5).
+3. **Key.** Records are stored under `(tenant account, resource_id)`. No other account can claim an id
+   first, or recreate a removed record. A member reads the record of the tenant named in its group
+   definition.
+4. **No reuse.** A new record starts at epoch 1, so a removed `resource_id` must not be used again. A
+   restored or new group takes a new id (ADR-058 §5). The chain does not enforce this: keeping a mark for
+   every removed id would be state that no deposit pays for.
+
+`advance` by an account with no record for that id is refused as `UnknownResource`.
