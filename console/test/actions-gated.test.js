@@ -34,3 +34,12 @@ test('the catalogue refresh refuses while the gate is closed', () => {
   const refresh = app.slice(app.indexOf('const refreshCatalogue'), app.indexOf('const checkGate'));
   assert.match(refresh, /if \(!gate\.allowed\(\)\) return;/);
 });
+
+// CR10 and CR4: the reads re-check the gate after their await, the catalogue and the
+// lease read at the pinned finalized block, and a new finalized head re-checks the gate.
+test('reads are pinned to the finalized block and re-checked after each await', () => {
+  assert.match(app, /pinFinalized\(/);
+  assert.match(app, /if \(!gate\.allowed\(\)\) return;\n\s+renderCatalogue/);
+  assert.match(app, /const lease = await readLease\(rpc, leaseId\);\n\s+\/\/ CR10[\s\S]*?if \(!gate\.allowed\(\)\)/);
+  assert.match(app, /tick\(\);\n\s+checkGate\(\);/);
+});

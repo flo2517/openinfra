@@ -9,6 +9,8 @@ import { NETWORK_CONFIGURED } from './src/network-config.js';
 import { encodeScheduleWorkload } from '@openinfra/tenant-sdk/browser';
 import { preview } from './src/deploy-preview.js';
 import { readLease, remainingBlocks } from './src/lease.js';
+import { visibleText } from './src/visible-text.js';
+import { pinFinalized } from './src/finalized-rpc.js';
 import { checkRuntime } from './src/verified-runtime.js';
 import { createRuntimeGate } from './src/runtime-gate.js';
 
@@ -34,7 +36,7 @@ function renderCatalogue(result) {
       entry.offer.ram.toString(),
       entry.offer.storage.toString(),
       entry.available ? `${entry.available.cpu} CPU / ${entry.available.ram} RAM / ${entry.available.storage} stockage` : 'incohérent',
-      new TextDecoder().decode(entry.offer.zone) || '(non déclaré)',
+      visibleText(new TextDecoder().decode(entry.offer.zone)) || '(non déclaré)',
     ];
     for (const value of cells) {
       const cell = document.createElement('td');
@@ -107,13 +109,17 @@ async function main() {
       if (!head) return;
       last = { number: head.number, seenAtMs: Date.now() };
       tick();
+      checkGate();
     },
   });
 
   const refreshCatalogue = async () => {
     if (!gate.allowed()) return;
     try {
-      const result = await listProviders((method, params) => connection.request(method, params), RESOURCE_MARKET_BOUNDS);
+      const rpc = await pinFinalized((method, params) => connection.request(method, params));
+      const result = await listProviders(rpc, RESOURCE_MARKET_BOUNDS);
+      // CR10: the gate may have closed while the reads were in flight.
+      if (!gate.allowed()) return;
       renderCatalogue(result);
     } catch (error) {
       note('catalogue: ' + error.message);
@@ -136,7 +142,7 @@ async function main() {
 
   const checkGate = async () => {
     try {
-      const runtime = await checkRuntime(gateRpc);
+      const runtime = await checkRuntime(await pinFinalized(gateRpc));
       gate.update(runtime);
       if (!runtime.verified) {
         catalogueStatus.textContent = `Runtime non vérifié (spec_version ${runtime.specVersion}) : aucun chiffre affiché.`;
@@ -194,15 +200,22 @@ function wireLeaseDetail(connection, lastHead, gate) {
     }
     status.textContent = 'Lecture en cours…';
     try {
-      const lease = await readLease((method, params) => connection.request(method, params), leaseId);
+      const rpc = await pinFinalized((method, params) => connection.request(method, params));
+      const lease = await readLease(rpc, leaseId);
+      // CR10: a read that returns after the gate closed is not shown.
+      if (!gate.allowed()) {
+        status.textContent = 'Runtime non vérifié : aucun bail lu.';
+        detail.hidden = true;
+        return;
+      }
       if (!lease) {
         status.textContent = 'Aucun bail avec cet identifiant.';
         detail.hidden = true;
         return;
       }
       const head = lastHead();
-      document.getElementById('lease-provider').textContent = lease.provider;
-      document.getElementById('lease-consumer').textContent = lease.consumer;
+      document.getElementById('lease-provider').textContent = visibleText(lease.provider);
+      document.getElementById('lease-consumer').textContent = visibleText(lease.consumer);
       document.getElementById('lease-start').textContent = String(lease.start);
       document.getElementById('lease-end').textContent = String(lease.end);
       document.getElementById('lease-state').textContent = lease.state;
