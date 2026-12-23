@@ -1419,6 +1419,11 @@ async fn handle_start(dev: bool) -> Result<()> {
                         Arc::clone(verifier),
                         Arc::clone(&local_state),
                     );
+                    // ADR-039 Amendment 1: RUNNING for each pull deploy, when the
+                    // attestation switch is on (no emitter, no record).
+                    if let Some(emitter) = provider_events.clone() {
+                        handler = handler.with_attestor(emitter);
+                    }
                     if config.functions.enabled {
                         let docker = agent_executor::function_target::connect().map_err(|e| {
                             anyhow::anyhow!("connect to Docker for the functions: {e}")

@@ -109,6 +109,16 @@ pub struct SpecDeliveryHandler {
     /// The provider's chain account, when `chain.exhausted_stop_secs` is on: a
     /// lease whose escrow to it can pay nothing more is not started.
     exhausted_for: Option<[u8; 32]>,
+    /// Records the RUNNING state of a deployed lease on the Agent's own chain
+    /// (ADR-039 Amendment 1), when the attestation switch is on. Unset = nothing
+    /// is written.
+    attestor: Option<Arc<dyn RunningAttestor>>,
+}
+
+/// Records a workload's RUNNING state (ADR-039 Amendment 1). The attestation
+/// emitter implements it; tests use a recorder.
+pub trait RunningAttestor: Send + Sync {
+    fn record_running(&self, workload_id: &str, lease_id: u64, payload: Vec<u8>);
 }
 
 /// The caps on delivered functions (ADR-061 Stage 1, config `functions`).
@@ -123,6 +133,13 @@ impl SpecDeliveryHandler {
     /// refused before it is stored or registered.
     pub fn with_delivered_caps(mut self, caps: DeliveredCaps) -> Self {
         self.delivered_caps = Some(caps);
+        self
+    }
+
+    /// Records each pull deploy's RUNNING state through `attestor`. Without it
+    /// nothing is written.
+    pub fn with_attestor(mut self, attestor: Arc<dyn RunningAttestor>) -> Self {
+        self.attestor = Some(attestor);
         self
     }
 
@@ -152,6 +169,7 @@ impl SpecDeliveryHandler {
             function_gate: tokio::sync::Mutex::new(()),
             payment: None,
             exhausted_for: None,
+            attestor: None,
         }
     }
 
@@ -524,10 +542,13 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
 
         // -- The provider's minimum terms, for a workload not yet started: a
         // running one is never refused here.
-        if !records
+        let already_running = records
             .iter()
-            .any(|record| record.phase.consumes_capacity())
-        {
+            .any(|record| record.phase.consumes_capacity());
+        // RUNNING is written only for the first deploy of this lease: no local
+        // record yet. The executor writes the record, so a redelivery finds it.
+        let first_deploy = records.is_empty();
+        if !already_running {
             self.check_payment(
                 lease_id,
                 Some(&request.workload_id),
@@ -570,6 +591,23 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                 },
             ) {
                 warn!(lease_id, %error, "the verified deploy is not recorded: this workload cannot be restarted if it fails");
+            }
+        }
+        // ADR-039 Amendment 1: RUNNING is written once, for the first deploy of a
+        // lease with no running record. A deploy over a running record (a
+        // restarted Agent that finds the container) writes nothing new.
+        if first_deploy {
+            if let Some(attestor) = self.attestor.as_ref() {
+                match crate::attestation_payload::running(
+                    &container_id,
+                    crate::attestation_payload::Commitment::Verified(lease.resource_hash),
+                ) {
+                    Ok(payload) => attestor.record_running(&request.workload_id, lease_id, payload),
+                    Err(reason) => warn!(
+                        lease_id,
+                        "deploy succeeded but the attestation was refused ({reason}): not attested"
+                    ),
+                }
             }
         }
         if let Some(submitter) = self.confirmations.as_ref() {
@@ -1215,6 +1253,151 @@ mod tests {
             lease_end.seconds as u64 * 1000 + (lease_end.nanos as u64) / 1_000_000,
             expected_ms
         );
+    }
+
+    /// Records each RUNNING state the handler asks to write (ADR-039 Amendment 1).
+    #[derive(Default)]
+    struct RecordingAttestor(std::sync::Mutex<Vec<(String, u64, Vec<u8>)>>);
+
+    impl super::RunningAttestor for RecordingAttestor {
+        fn record_running(&self, workload_id: &str, lease_id: u64, payload: Vec<u8>) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((workload_id.to_string(), lease_id, payload));
+        }
+    }
+
+    /// An executor whose every deploy fails.
+    struct FailingDeploys;
+
+    #[async_trait]
+    impl Executor for FailingDeploys {
+        async fn deploy(&self, _req: DeployRequest) -> anyhow::Result<String> {
+            anyhow::bail!("docker is down")
+        }
+        async fn restart_kept(
+            &self,
+            _workload_id: &str,
+            _consumer: [u8; 32],
+        ) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+        async fn stop(&self, _workload_id: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn get_status(&self, _workload_id: &str) -> anyhow::Result<crate::WorkloadStatus> {
+            anyhow::bail!("not needed")
+        }
+        async fn usage_summary(
+            &self,
+            _workload_id: &str,
+            _now: u64,
+            _max_period_seconds: u64,
+        ) -> anyhow::Result<crate::UsageSample> {
+            anyhow::bail!("not needed")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pull_deploy_records_running_once_with_the_verified_commitment() {
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let attestor = Arc::new(RecordingAttestor::default());
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let handler = handler.with_attestor(attestor.clone());
+        handler
+            .on_verified_spec(verified(spec_bytes("tenant-wl-1", 1.5, 256)))
+            .await
+            .expect("deploy must succeed");
+
+        let recorded = attestor.0.lock().unwrap();
+        assert_eq!(recorded.len(), 1, "one RUNNING for one deploy");
+        assert_eq!(recorded[0].0, "tenant-wl-1");
+        assert_eq!(recorded[0].1, 4294967303);
+        let payload = String::from_utf8(recorded[0].2.clone()).unwrap();
+        assert!(
+            payload.contains("\"state\":\"RUNNING\"")
+                && payload.contains("\"commitment_status\":\"verified\""),
+            "{payload}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_pull_deploy_records_nothing() {
+        let attestor = Arc::new(RecordingAttestor::default());
+        let (handler, _dir) = handler(Arc::new(FailingDeploys), 0);
+        let handler = handler.with_attestor(attestor.clone());
+        handler
+            .on_verified_spec(verified(spec_bytes("tenant-wl-1", 1.5, 256)))
+            .await
+            .expect_err("the executor refused the deploy");
+        assert!(
+            attestor.0.lock().unwrap().is_empty(),
+            "no RUNNING for a deploy that failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_redelivery_over_a_local_record_writes_no_second_running() {
+        // The executor persists the record of a deployed lease; this one is
+        // planted the same way, as a restarted Agent would find it.
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let attestor = Arc::new(RecordingAttestor::default());
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        handler
+            .local_state
+            .reserve_workload(
+                &agent_core::local_state::WorkloadRecord {
+                    tenant: None,
+                    tenant_network: false,
+                    volume_uuid: None,
+                    tenant_key: None,
+                    gpu_devices: Vec::new(),
+                    workload_id: "tenant-wl-1".to_string(),
+                    lease_id: "4294967303".to_string(),
+                    image: "docker.io/library/nginx:latest".to_string(),
+                    spec_hash: [0x42; 32],
+                    container_id: Some("container-1".to_string()),
+                    vm_handle: None,
+                    runtime: agent_core::local_state::WorkloadRuntime::Container,
+                    phase: agent_core::local_state::WorkloadPhase::Running,
+                    egress_mbps: 0,
+                    rate_limited: false,
+                    lease_end: Some(17_000_003_600),
+                    volume_mounts: Vec::new(),
+                    security_group_rules: None,
+                    security_groups_applied: false,
+                    verified_deploy: None,
+                },
+                8,
+            )
+            .expect("plant the running record");
+        let handler = handler.with_attestor(attestor.clone());
+        handler
+            .on_verified_spec(verified(spec_bytes("tenant-wl-1", 1.5, 256)))
+            .await
+            .expect("a redelivery over the local record");
+        assert!(
+            attestor.0.lock().unwrap().is_empty(),
+            "a deploy over an existing record writes no RUNNING"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_no_attestor_a_pull_deploy_succeeds_and_writes_nothing() {
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        handler
+            .on_verified_spec(verified(spec_bytes("tenant-wl-1", 1.5, 256)))
+            .await
+            .expect("deploy must succeed with the switch off");
+        assert_eq!(executor.deploys.lock().unwrap().len(), 1);
     }
 
     /// Records what the function branch registers.
