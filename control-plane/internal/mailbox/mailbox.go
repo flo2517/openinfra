@@ -424,8 +424,10 @@ type Logger interface {
 type Server struct {
 	store *Store
 	// layers holds the image-layers parts (ADR-077 Amendment 1), one per lease.
-	layers  *LayersStore
-	secrets *SecretUpdateStore
+	layers *LayersStore
+	// logGrants holds the log-grant parts (ADR-068 Amendment 2), one per lease.
+	logGrants *LayersStore
+	secrets   *SecretUpdateStore
 	// orders is nil unless EnableSnapshotOrders was called: with the route off the
 	// snapshot order mailbox holds nothing and answers 404 like any unknown path.
 	orders *SnapshotOrderStore
@@ -449,6 +451,7 @@ func NewServer(store *Store, validator ChainValidator, log Logger) *Server {
 	return &Server{
 		store:     store,
 		layers:    NewLayersStore(defaultLayersLeases, defaultLayersPerConsumer),
+		logGrants: NewLayersStoreFor(envelopesig.LogGrant, defaultLayersLeases, defaultLayersPerConsumer),
 		secrets:   NewSecretUpdateStore(),
 		validator: validator,
 		log:       log,
@@ -486,6 +489,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/envelopes/", func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, LayersPathSuffix) {
 			s.layersRoute(w, r)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, LogGrantPathSuffix) {
+			s.logGrantRoute(w, r)
 			return
 		}
 		leaseID, err := leaseIDFromPath(r.URL.Path)

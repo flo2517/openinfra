@@ -90,7 +90,7 @@ jobs:
           DEFAULT_MODE: ${{ inputs.agent_chain_mode }}
         run: |
           set -euo pipefail
-          allowed="10 20 40 50 60 70 71 75 76 80 82 84 85 86 87 88 89 90 91 92 94 95 96 97 98 99"
+          allowed="00 10 20 40 50 60 70 71 75 76 80 82 84 85 86 87 88 89 90 91 92 94 95 96 97 98 99"
           lines=()
           IFS=',' read -r -a groups <<< "$GROUPS"
           [[ ${#groups[@]} -gt 0 ]] || { echo "e2e-suites: no groups given" >&2; exit 1; }
@@ -155,7 +155,7 @@ jobs:
           REQUESTED: ${{ inputs.suites }}
         run: |
           set -euo pipefail
-          allowed="10 20 40 50 60 70 71 75 76 80 82 84 85 86 87 88 89 90 91 92 94 95 96 97 98 99"
+          allowed="00 10 20 40 50 60 70 71 75 76 80 82 84 85 86 87 88 89 90 91 92 94 95 96 97 98 99"
           names=()
           for token in $REQUESTED; do
             case " $allowed " in
@@ -196,7 +196,7 @@ jobs:
 
       # A run on main needs the node image cache saved for its own commit. The
       # node-image-cache run of the same push saves it, so wait for that run
-      # (up to 45 minutes). Otherwise the run restores an older entry and
+      # (up to 5 minutes; after that the run falls back to the latest main entry). Otherwise the run restores an older entry and
       # rebuilds the workspace layers in every job.
       - name: On main, wait for the node image cache run to finish
         if: github.ref == 'refs/heads/main'
@@ -204,13 +204,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
-          for i in $(seq 1 45); do
+          for i in $(seq 1 5); do
             busy=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow node-image-cache.yml --branch main --limit 10 --json status --jq '[.[] | select(.status != "completed")] | length' 2>/dev/null || echo 0)
             if [[ "$busy" == "0" ]]; then echo "node-image-cache has finished"; exit 0; fi
             echo "node-image-cache still running ($busy run(s)); waiting a minute"
             sleep 60
           done
-          echo "::warning::node-image-cache is still running after 45 minutes; the node layers may be rebuilt"
+          echo "::warning::node-image-cache is still running after 5 minutes; falling back to the latest main cache, so the node layers may be rebuilt"
 
       - name: Restore the node image cache (exact key, else the latest on main)
         id: restore-node
@@ -337,7 +337,7 @@ jobs:
             # blocks, about 30 minutes) before its reward row; suite 84 waits for block 540;
             # suites 88 and 89 (K6) wait for validator rounds to close.
             suite_limit=1800
-            case " $name " in *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 76-"*|*" 80-"*|*" 84-"*|*" 85-"*|*" 86-"*|*" 87-"*|*" 88-"*|*" 91-"*|*" 92-"*|*" 95-"*|*" 97-"*|*" 99-"*|*" 10-"*|*" 20-"*|*" 50-"*|*" 96-"*|*" 98-"*) suite_limit=3600 ;; esac
+            case " $name " in *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 00-"*|*" 76-"*|*" 80-"*|*" 84-"*|*" 85-"*|*" 86-"*|*" 87-"*|*" 88-"*|*" 91-"*|*" 92-"*|*" 95-"*|*" 97-"*|*" 99-"*|*" 10-"*|*" 20-"*|*" 50-"*|*" 96-"*|*" 98-"*) suite_limit=3600 ;; esac
             out="$RUNNER_TEMP/suite-output-$name.txt"
             E2E_FUNCTIONS="$fn" E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" \
               E2E_SUITE_TIMEOUT_SECONDS="$suite_limit" tests/e2e/run.sh "$name" 2>&1 | tee "$out" || rc=$?
@@ -482,7 +482,7 @@ jobs:
           SUITES: ${{ matrix.suites }}
         run: |
           set -euo pipefail
-          allowed="10 20 40 50 60 70 71 75 76 80 82 84 85 86 87 88 89 90 91 92 94 95 96 97 98 99"
+          allowed="00 10 20 40 50 60 70 71 75 76 80 82 84 85 86 87 88 89 90 91 92 94 95 96 97 98 99"
           names=()
           for token in $SUITES; do
             case " $allowed " in
@@ -523,7 +523,7 @@ jobs:
       # cannot add entries and push the repository past its cache limit.
       # A run on main needs the node image cache saved for its own commit. The
       # node-image-cache run of the same push saves it, so wait for that run
-      # (up to 45 minutes). Otherwise the run restores an older entry and
+      # (up to 5 minutes; after that the run falls back to the latest main entry). Otherwise the run restores an older entry and
       # rebuilds the workspace layers in every job.
       - name: On main, wait for the node image cache run to finish
         if: github.ref == 'refs/heads/main'
@@ -531,13 +531,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
-          for i in $(seq 1 45); do
+          for i in $(seq 1 5); do
             busy=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow node-image-cache.yml --branch main --limit 10 --json status --jq '[.[] | select(.status != "completed")] | length' 2>/dev/null || echo 0)
             if [[ "$busy" == "0" ]]; then echo "node-image-cache has finished"; exit 0; fi
             echo "node-image-cache still running ($busy run(s)); waiting a minute"
             sleep 60
           done
-          echo "::warning::node-image-cache is still running after 45 minutes; the node layers may be rebuilt"
+          echo "::warning::node-image-cache is still running after 5 minutes; falling back to the latest main cache, so the node layers may be rebuilt"
 
       - name: Restore the node image cache (exact key, else the latest on main)
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -607,7 +607,7 @@ jobs:
             case " $name " in *" 98-"*) fn=1 ;; esac
             rc=0
             suite_limit=1800
-            case " $name " in *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 76-"*|*" 80-"*|*" 84-"*|*" 85-"*|*" 86-"*|*" 87-"*|*" 88-"*|*" 91-"*|*" 92-"*|*" 95-"*|*" 97-"*|*" 99-"*|*" 10-"*|*" 20-"*|*" 50-"*|*" 96-"*|*" 98-"*) suite_limit=3600 ;; esac
+            case " $name " in *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 00-"*|*" 76-"*|*" 80-"*|*" 84-"*|*" 85-"*|*" 86-"*|*" 87-"*|*" 88-"*|*" 91-"*|*" 92-"*|*" 95-"*|*" 97-"*|*" 99-"*|*" 10-"*|*" 20-"*|*" 50-"*|*" 96-"*|*" 98-"*) suite_limit=3600 ;; esac
             out="$RUNNER_TEMP/suite-output-$name.txt"
             E2E_FUNCTIONS="$fn" E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" \
               E2E_SUITE_TIMEOUT_SECONDS="$suite_limit" tests/e2e/run.sh "$name" 2>&1 | tee "$out" || rc=$?
