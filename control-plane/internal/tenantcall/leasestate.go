@@ -18,7 +18,7 @@ type KnownRuntime struct {
 // SupportedRuntimes lists the versions whose lease layouts are checked.
 // Each row is a separate runtime. Spec 29 and tx 18 is the runtime the
 // committed fixtures were generated from; spec 32 and tx 21 is main after #721.
-var SupportedRuntimes = []KnownRuntime{{Spec: 29, Tx: 18}, {Spec: 32, Tx: 21}}
+var SupportedRuntimes = []KnownRuntime{{Spec: 29, Tx: 18}, {Spec: 32, Tx: 21}, {Spec: 33, Tx: 21}}
 
 // ErrUnknownRuntime is returned for a runtime version this reader does not know.
 var ErrUnknownRuntime = errors.New("tenantcall: unknown runtime version refused")

@@ -104,7 +104,12 @@ func (c *RPCClient) ReadTenantRequested(ctx context.Context, leaseID uint64, anc
 			out.Answer = tenantcall.AnswerNotVerified
 			return out, nil
 		}
-		schedules = tenantcall.ReadSchedules(rawExtrinsics(block.Extrinsics))
+		schedules, err = tenantcall.ReadSchedules(parentVersion.SpecVersion, parentVersion.TransactionVersion, rawExtrinsics(block.Extrinsics))
+		if err != nil {
+			out.Scope = tenantcall.ScopeNotVerified
+			out.Answer = tenantcall.AnswerNotVerified
+			return out, nil
+		}
 	}
 	out.Scope = tenantcall.ScheduleScope(schedules, lease.ResourceHash, lease.Consumer, bridge)
 

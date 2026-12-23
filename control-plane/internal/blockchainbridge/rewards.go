@@ -3,7 +3,10 @@ package blockchainbridge
 import (
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
+
+	"golang.org/x/crypto/blake2b"
 )
 
 // ProviderRewardPoints reads pallet-rewards' RewardBalances map at
@@ -57,4 +60,33 @@ func decodeRewardPoints(data []byte) (uint64, error) {
 		return 0, errors.New("reward points have an unexpected encoded length")
 	}
 	return binary.LittleEndian.Uint64(data), nil
+}
+
+// processedLeaseStorageKey is pallet-rewards' ProcessedLeases[lease_id] key: a
+// Blake2_128Concat map over the u64 lease id, like escrowStorageKey.
+func processedLeaseStorageKey(leaseID uint64) string {
+	encoded := make([]byte, 8)
+	binary.LittleEndian.PutUint64(encoded, leaseID)
+	key := append(twox128([]byte("Rewards")), twox128([]byte("ProcessedLeases"))...)
+	digest, _ := blake2b.New(16, nil)
+	_, _ = digest.Write(encoded)
+	key = append(key, digest.Sum(nil)...)
+	key = append(key, encoded...)
+	return "0x" + hex.EncodeToString(key)
+}
+
+// LatestProcessedLeasePoints reads the points the pallet credited for a lease at
+// the current finalized head. ProcessedLeases is OptionQuery: found=false means no
+// record, which is a failure for a settled lease, not zero points.
+func (c *RPCClient) LatestProcessedLeasePoints(ctx context.Context, leaseID uint64) (uint64, bool, error) {
+	head, err := c.FinalizedHead(ctx)
+	if err != nil {
+		return 0, false, err
+	}
+	value, found, err := c.Storage(ctx, processedLeaseStorageKey(leaseID), head)
+	if err != nil || !found {
+		return 0, found, err
+	}
+	points, err := decodeRewardPoints(value)
+	return points, true, err
 }

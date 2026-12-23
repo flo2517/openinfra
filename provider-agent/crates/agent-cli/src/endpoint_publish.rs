@@ -116,10 +116,55 @@ struct Held {
     provider: [u8; 32],
     wire: Vec<u8>,
     signed_at: u64,
-    /// PB7: per mailbox (same order as the targets), when the record was last
-    /// PUT to it, whether or not the PUT was accepted. One mailbox that accepted
-    /// does not hold back the others.
-    last_put: Vec<Option<u64>>,
+    /// PB7: one entry per mailbox (same order as the targets). One mailbox that
+    /// accepted does not hold back the others, and one that refuses is retried.
+    mailboxes: Vec<PutState>,
+}
+
+/// PB7b: what the publisher knows about one mailbox's copy of the held record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PutState {
+    /// When this mailbox last accepted the record (204), if it ever did.
+    accepted: Option<u64>,
+    /// Refusals or failures since the last accepted PUT.
+    failures: u32,
+    /// The earliest time the next PUT to this mailbox is due.
+    next_try: u64,
+}
+
+impl PutState {
+    pub(crate) const NEW: PutState = PutState {
+        accepted: None,
+        failures: 0,
+        next_try: 0,
+    };
+}
+
+/// PB7b: the wait after `failures` consecutive failures: 30 s, 60 s, 120 s, 240 s,
+/// then the full resend interval. A failure is retried soon, because a first PUT
+/// is often refused while the mailbox's provider list is still being read.
+pub(crate) fn retry_after(failures: u32) -> u64 {
+    let shift = failures.saturating_sub(1).min(4);
+    (30u64 << shift).min(publisher::RESEND_INTERVAL_SECS)
+}
+
+/// PB7b: the state after one PUT attempt at `now`. Only an accepted PUT gives the
+/// full resend interval; a failure waits `retry_after`.
+pub(crate) fn after_put(state: PutState, now: u64, accepted: bool) -> PutState {
+    if accepted {
+        PutState {
+            accepted: Some(now),
+            failures: 0,
+            next_try: now + publisher::RESEND_INTERVAL_SECS,
+        }
+    } else {
+        let failures = state.failures.saturating_add(1);
+        PutState {
+            accepted: state.accepted,
+            failures,
+            next_try: now + retry_after(failures),
+        }
+    }
 }
 
 /// Runs the publisher until the process exits. `genesis` is asked for the chain's
@@ -173,7 +218,7 @@ pub fn spawn<G, Fut>(
                 // The oldest PUT over all mailboxes: a mailbox never reached (None)
                 // makes the record due, so it is sent again.
                 held.as_ref()
-                    .and_then(|h| h.last_put.iter().copied().min().flatten()),
+                    .and_then(|h| h.mailboxes.iter().map(|m| m.accepted).min().flatten()),
                 now,
                 // The served key is fixed for this process (PB2): a change needs a restart.
                 false,
@@ -214,7 +259,7 @@ pub fn spawn<G, Fut>(
                             provider,
                             wire,
                             signed_at,
-                            last_put: vec![None; settings.targets.len()],
+                            mailboxes: vec![PutState::NEW; settings.targets.len()],
                         })
                     }
                     Err(error) => {
@@ -232,38 +277,42 @@ pub fn spawn<G, Fut>(
             // A mailbox is due when its own last PUT is a resend interval old.
             let mut puts = Vec::new();
             for (index, mailbox) in settings.targets.iter().enumerate() {
-                let due = record.last_put[index]
-                    .is_none_or(|at| now.saturating_sub(at) >= publisher::RESEND_INTERVAL_SECS);
-                if !due {
+                if now < record.mailboxes[index].next_try {
                     continue;
                 }
-                record.last_put[index] = Some(now);
                 let mailbox: MailboxUrl = mailbox.clone();
                 let provider = record.provider;
                 let wire = record.wire.clone();
                 let host = mailbox.host_header.clone();
                 puts.push((
+                    index,
                     host,
                     tokio::task::spawn_blocking(move || {
                         publisher::publish_to_mailbox(&mailbox, &provider, &wire, PUT_TIMEOUT)
                     }),
                 ));
             }
-            for (host, put) in puts {
+            for (index, host, put) in puts {
                 // The bound covers a lookup that hangs, which the blocking task cannot
                 // be cancelled from: the loop stops waiting for it and moves on.
-                match tokio::time::timeout(PUT_TIMEOUT + Duration::from_secs(2), put).await {
-                    Ok(Ok(Ok(()))) => {}
+                let accepted = match tokio::time::timeout(PUT_TIMEOUT + Duration::from_secs(2), put)
+                    .await
+                {
+                    Ok(Ok(Ok(()))) => true,
                     Ok(Ok(Err(error))) => {
-                        warn!(mailbox = %host, %error, "endpoint publisher: a mailbox refused or was unreachable")
+                        warn!(mailbox = %host, %error, "endpoint publisher: a mailbox refused or was unreachable; retrying after a backoff");
+                        false
                     }
                     Ok(Err(error)) => {
-                        warn!(mailbox = %host, %error, "endpoint publisher: the PUT task failed")
+                        warn!(mailbox = %host, %error, "endpoint publisher: the PUT task failed");
+                        false
                     }
                     Err(_) => {
-                        warn!(mailbox = %host, "endpoint publisher: a mailbox did not answer in time")
+                        warn!(mailbox = %host, "endpoint publisher: a mailbox did not answer in time");
+                        false
                     }
-                }
+                };
+                record.mailboxes[index] = after_put(record.mailboxes[index], now, accepted);
             }
         }
     });
@@ -381,6 +430,47 @@ mod tests {
         assert_eq!(record.endpoint, "203.0.113.7:7443");
         assert_eq!(record.key_pin, [7u8; 32]);
         assert_eq!((record.ingress_kbps, record.egress_kbps), (1000, 500));
+    }
+
+    /// PB7b: only an accepted PUT gives the full resend interval; a refused one is
+    /// retried after 30 s, then 60 s, 120 s, 240 s, and the interval at most.
+    #[test]
+    fn a_refused_put_is_retried_soon_and_only_an_accepted_one_waits_the_interval() {
+        let now = 1_000u64;
+        let refused = after_put(PutState::NEW, now, false);
+        assert_eq!(refused.next_try, now + 30);
+        assert_eq!(refused.accepted, None);
+        let again = after_put(refused, now + 30, false);
+        assert_eq!(again.next_try, now + 30 + 60);
+        let accepted = after_put(again, now + 90, true);
+        assert_eq!(
+            accepted.next_try,
+            now + 90 + publisher::RESEND_INTERVAL_SECS
+        );
+        assert_eq!(accepted.failures, 0);
+        assert_eq!(accepted.accepted, Some(now + 90));
+        let waits: Vec<u64> = (1..=6).map(retry_after).collect();
+        assert_eq!(
+            waits,
+            vec![
+                30,
+                60,
+                120,
+                240,
+                publisher::RESEND_INTERVAL_SECS,
+                publisher::RESEND_INTERVAL_SECS
+            ]
+        );
+    }
+
+    /// PB7b: a failure after an accepted PUT keeps the time of that acceptance, so the
+    /// Agent's own "every mailbox accepted recently" check still sees it.
+    #[test]
+    fn a_failure_after_an_accepted_put_keeps_the_acceptance_time() {
+        let accepted = after_put(PutState::NEW, 500, true);
+        let failed = after_put(accepted, 900, false);
+        assert_eq!(failed.accepted, Some(500));
+        assert_eq!(failed.failures, 1);
     }
 
     /// PB9: the genesis is asked for again after each failure, until it answers.

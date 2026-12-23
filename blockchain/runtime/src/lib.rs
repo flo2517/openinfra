@@ -16,6 +16,12 @@ use polkadot_sdk::{
 };
 
 mod migrations;
+#[cfg(any(test, feature = "finality-recovery"))]
+mod recovery;
+#[cfg(feature = "finality-recovery")]
+type RecoveryStep = recovery::ReplaceAuthorities;
+#[cfg(not(feature = "finality-recovery"))]
+type RecoveryStep = ();
 mod signature;
 pub use signature::AccountSignature;
 // Golden-byte fixtures (issue #276 item 1): the cross-workspace encoding
@@ -25,6 +31,9 @@ pub use signature::AccountSignature;
 mod golden_fixtures;
 #[cfg(test)]
 mod metadata_export;
+
+/// The most block authors (Aura) and finality voters (GRANDPA) the chain takes.
+pub const MAX_AUTHORITIES: u32 = 16;
 
 /// The block time every block-counted duration below derives from: Aura's
 /// slot, twice pallet-timestamp's `MinimumPeriod`. Audit #341: the windows
@@ -444,7 +453,9 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // emergency set only (§7) and secp256k1 signatures are refused (§4).
     // ADR-045 Amendment 7: bumped 31 -> 32, transaction_version 20 -> 21.
     // pallet-scheduling gains cancel_unstarted_lease; no migration.
-    spec_version: 32,
+    // 32 -> 33, transaction_version stays 21: the runtime gains the
+    // `finality-recovery` build feature. No call, event or storage changes.
+    spec_version: 33,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -1065,6 +1076,8 @@ impl frame_system::Config for Runtime {
         migrations::MigrateEscrowPeriodBlock,
         migrations::MigrateValidatorRoundSets,
         migrations::MigrateGovernanceMembers,
+        // Replaces the voters in the emergency runtime only (recovery.rs).
+        RecoveryStep,
     );
 }
 
@@ -1077,7 +1090,7 @@ impl pallet_timestamp::Config for Runtime {
 impl pallet_aura::Config for Runtime {
     type AuthorityId = sp_consensus_aura::sr25519::AuthorityId;
     type DisabledValidators = ();
-    type MaxAuthorities = frame::traits::ConstU32<16>;
+    type MaxAuthorities = frame::traits::ConstU32<MAX_AUTHORITIES>;
     type AllowMultipleBlocksPerSlot = frame::traits::ConstBool<false>;
     type SlotDuration = pallet_aura::MinimumPeriodTimesTwo<Runtime>;
 }
@@ -1085,7 +1098,7 @@ impl pallet_aura::Config for Runtime {
 impl pallet_grandpa::Config for Runtime {
     type RuntimeEvent = RuntimeEvent;
     type WeightInfo = ();
-    type MaxAuthorities = frame::traits::ConstU32<16>;
+    type MaxAuthorities = frame::traits::ConstU32<MAX_AUTHORITIES>;
     type MaxNominators = frame::traits::ConstU32<0>;
     type MaxSetIdSessionEntries = frame::traits::ConstU64<0>;
     type KeyOwnerProof = sp_core::Void;

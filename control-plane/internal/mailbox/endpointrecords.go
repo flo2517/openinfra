@@ -93,6 +93,11 @@ type EndpointRecordStore struct {
 	providers    map[[32]byte]uint8
 	providersAt  time.Time
 	puts         map[string][]time.Time
+	// started and warmup (RR10a): for warmup after start, a GET for an account
+	// the store does not hold answers 503, not 404, so a validator does not read a
+	// restart as "no record" while the Agents' next PUTs are still due.
+	started time.Time
+	warmup  time.Duration
 }
 
 // NewEndpointRecordStore returns an empty store for one chain. It refuses
@@ -106,7 +111,23 @@ func NewEndpointRecordStore(chainGenesis [32]byte) *EndpointRecordStore {
 		signedAt:     map[[32]byte]uint64{},
 		providers:    map[[32]byte]uint8{},
 		puts:         map[string][]time.Time{},
+		started:      time.Now(),
 	}
+}
+
+// SetWarmup sets how long after start a missing record answers 503 (RR10a). Zero
+// disables it, for a dev run that must not wait.
+func (s *EndpointRecordStore) SetWarmup(d time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.warmup = d
+}
+
+// Warming reports whether the store is inside its warm-up window.
+func (s *EndpointRecordStore) Warming() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.warmup > 0 && s.clock().Sub(s.started) < s.warmup
 }
 
 // RefreshProviders reads the provider list through src and, on success,
@@ -300,6 +321,13 @@ func (s *Server) endpointRecordsHandler(w http.ResponseWriter, r *http.Request) 
 	case http.MethodGet:
 		wire, ok := s.endpoints.Get(key)
 		if !ok {
+			if s.endpoints.Warming() {
+				// RR10a: unknown during warm-up is not a verdict. The validator reads 503
+				// as a failure and waits.
+				w.Header().Set("Retry-After", "60")
+				writeError(w, http.StatusServiceUnavailable, "the endpoint-record store is warming up after a start; no verdict yet")
+				return
+			}
 			writeError(w, http.StatusNotFound, "no endpoint record for this provider")
 			return
 		}

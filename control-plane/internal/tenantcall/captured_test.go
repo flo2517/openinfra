@@ -87,7 +87,10 @@ func TestTheCapturedBlocksGiveTheTenantCompletionAndScope(t *testing.T) {
 
 	var scheduled capturedBlock
 	readCaptured(t, "schedule-block.json", &scheduled)
-	sched := ReadSchedules(capturedRaw(t, scheduled.Extrinsics))
+	sched, err := ReadSchedules(32, 21, capturedRaw(t, scheduled.Extrinsics))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got := ScheduleScope(sched, lease.ResourceHash, consumer, Account{}); got != ScopeTenantSigned {
 		t.Fatalf("the captured schedule (version 2, signed by the consumer) must give tenant-signed, got %v", got)
 	}
