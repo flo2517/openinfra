@@ -142,7 +142,7 @@ type WorkloadReconciler interface {
 // degrade to an empty allowlist rather than fail the heartbeat -- liveness
 // must never depend on the chain being reachable.
 type ValidatorSource interface {
-	LatestActiveNetworkValidators(ctx context.Context) ([][32]byte, error)
+	LatestActiveValidatorKeys(ctx context.Context) ([][32]byte, error)
 }
 
 // EventExporter is SubscribeEvents' (ADR-039 §10, issue #33) read
@@ -543,7 +543,7 @@ func (s *Service) activeValidators(ctx context.Context) [][]byte {
 	if s.validators == nil {
 		return nil
 	}
-	accounts, err := s.validators.LatestActiveNetworkValidators(ctx)
+	accounts, err := s.validators.LatestActiveValidatorKeys(ctx)
 	if err != nil {
 		slog.Warn("active validator set unavailable; pushing empty allowlist", "error", err)
 		return nil

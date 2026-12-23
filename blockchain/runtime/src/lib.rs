@@ -459,7 +459,10 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 21 -> 22. New pallet-keys (index 27), the CheckRetiredKey extension
     // (no bytes on the wire) and register_provider refusing any key but
     // the one the signer acts with. No storage migration.
-    spec_version: 34,
+    // 34 -> 35, transaction_version stays 22: measured weights for
+    // resource-market, rewards, availability, provider-slashing and
+    // provider-registry. No call, event or storage changes.
+    spec_version: 35,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -1478,84 +1481,37 @@ impl pallet_provider_registry::ProviderSlashInspector<interface::AccountId>
     }
 }
 
-/// `pallet-provider-registry`'s WeightInfo -- issue #229 slice 1
-/// (ADR-045 §3): the pallet's pre-existing wiring was the flat `()` stub
-/// for all six of its extrinsics (ADR-038 §3 names the sibling pallets'
-/// stubbed weights as pre-existing follow-up work, and this change does
-/// not silently re-weight them). The NEW permissionless extrinsic
-/// `set_encryption_key` gets its own method per the #253/ADR-038 §3
-/// discipline ("weights are benchmarked, not stubbed" for new
-/// permissionless surfaces): DERIVED for now (the pre-#253 interim
-/// pattern, #250's shape) -- the ref_time component is an order-of-
-/// magnitude estimate anchored to the measured O(1) sibling
-/// set_on_chain_scheduling (8_369_000 ps, CI run 48224883320), and the
-/// DbWeight terms price the actual read/write set (the Providers
-/// registration read + the EncryptionKeys write + the event). The
-/// benchmark suite exists -- `pallet-scheduling-benchmarks`'s
-/// `ProviderRegistryBench`, registered under `pallet_provider_registry`
-/// in define_benchmarks! -- but the Benchmarks CI job's `--pallet` list
-/// names only pallet_scheduling and pallet_openinfra_lease, so the
-/// measurement needs that one-line list extension (a .github follow-up,
-/// out of this slice's authorized surface; named in the PR). Replace
-/// with the measured figures when that run lands.
+/// Measured (`ProviderRegistryBench`): each call that moves a provider in or
+/// out of the scheduling mirror runs against the full list.
 pub struct ProviderRegistryWeightInfo;
 
 impl pallet_provider_registry::WeightInfo for ProviderRegistryWeightInfo {
     fn register_provider() -> Weight {
-        // Pre-existing flat stub, unchanged by issue #229 (see the
-        // struct comment).
-        Weight::from_parts(10_000, 0)
+        measured(27_040_000, 3_576, 7, 4)
     }
 
     fn set_status() -> Weight {
-        Weight::from_parts(10_000, 0)
+        measured(77_460_000, 36_789, 9, 4)
     }
 
     fn bond_stake() -> Weight {
-        Weight::from_parts(10_000, 0)
+        measured(52_660_000, 3_796, 9, 4)
     }
 
     fn request_unbond() -> Weight {
-        Weight::from_parts(10_000, 0)
+        measured(89_550_000, 46_496, 12, 5)
     }
 
     fn withdraw_unbonded() -> Weight {
-        Weight::from_parts(10_000, 0)
+        measured(64_960_000, 13_668, 11, 4)
     }
 
     fn set_encryption_key() -> Weight {
-        // DERIVED -- see the struct comment for the provenance and the
-        // replacement path.
-        //
-        // Issue #230 (ADR-046 §3): reads 2 -> 10, writes 2 -> 6 --
-        // DERIVED: the first call holds the encryption-key deposit
-        // (pallet-balances 50's MutateHold path, counted from its
-        // implementation: ensure_can_hold's reducible-balance +
-        // providers + Holds reads, decrease_balance's Account R+W,
-        // increase_balance_on_hold's Holds read + set_balance_on_hold's
-        // Account R+W + Holds R+W -- 7R + 3W), the idempotency check's
-        // balance_on_hold read (1R), and the Held event (~1W). The
-        // weight covers the FIRST-set worst case; a rotation skips the
-        // hold (the balance check) and is strictly cheaper -- the
-        // declared weight stays the upper bound, the repo's convention.
-        // RE-FIT from the first Benchmarks CI run including this change
-        // (named in the PR; the ProviderRegistryBench suite seeds a
-        // fresh provider, so the measured path carries the hold).
-        let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(8_000_000, 0)
-            .saturating_add(db.reads(10))
-            .saturating_add(db.writes(6))
+        measured(79_560_000, 3_751, 7, 5)
     }
 
     fn activate() -> Weight {
-        // DERIVED until the Benchmarks CI run measures `ProviderRegistryBench`'s
-        // `activate` (issue #335): Providers read + write, ProviderBonds read,
-        // the scheduling-mirror notification (provider-registry, resource-market
-        // and reputation reads, a bounded mirror write) and the event.
-        let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(20_000_000, 0)
-            .saturating_add(db.reads(8))
-            .saturating_add(db.writes(3))
+        measured(76_340_000, 36_789, 9, 4)
     }
 }
 
@@ -1585,11 +1541,24 @@ impl pallet_provider_registry::Config for Runtime {
     type SlashInspector = ProviderSlashInspectorBridge;
     type MinStake = MinProviderStake;
     type UnbondingPeriod = ProviderUnbondingPeriod;
-    // Issue #229 slice 1: the NEW set_encryption_key extrinsic carries a
-    // derived weight (ProviderRegistryWeightInfo's doc names the
-    // provenance and the measured replacement path); the six pre-existing
-    // methods keep their former flat () values verbatim.
     type WeightInfo = ProviderRegistryWeightInfo;
+}
+
+/// Measured (`MarketBench`): an offer change that joins or leaves a full
+/// scheduling mirror.
+pub struct ResourceMarketWeightInfo;
+impl pallet_resource_market::WeightInfo for ResourceMarketWeightInfo {
+    fn announce_offer() -> Weight {
+        measured(74_100_000, 36_710, 8, 4)
+    }
+
+    fn remove_offer() -> Weight {
+        measured(72_230_000, 36_742, 8, 5)
+    }
+
+    fn declare_offer_attributes() -> Weight {
+        measured(22_210_000, 3_701, 5, 3)
+    }
 }
 
 impl pallet_resource_market::Config for Runtime {
@@ -1600,7 +1569,7 @@ impl pallet_resource_market::Config for Runtime {
     type MaxZoneLen = MaxZoneLen;
     // ADR-038 §3: every announce/remove notifies the scheduling mirror.
     type SchedulableMirror = Scheduling;
-    type WeightInfo = ();
+    type WeightInfo = ResourceMarketWeightInfo;
 }
 
 // --- ADR-038: pallet-scheduling's bridges -------------------------------
@@ -2283,6 +2252,18 @@ impl pallet_openinfra_rewards::ReputationInspector<interface::AccountId>
     }
 }
 
+/// Measured (`RewardsBench`): a settlement of a streamed escrow.
+pub struct RewardsWeightInfo;
+impl pallet_openinfra_rewards::WeightInfo for RewardsWeightInfo {
+    fn claim_reward() -> Weight {
+        measured(20_780_000, 3_681, 5, 3)
+    }
+
+    fn settle_provider_reward() -> Weight {
+        measured(73_150_000, 4_783, 13, 4)
+    }
+}
+
 impl pallet_openinfra_rewards::Config for Runtime {
     type MaxResourceUnits = MaxRewardResourceUnits;
     type MaxDuration = MaxRewardDuration;
@@ -2296,7 +2277,20 @@ impl pallet_openinfra_rewards::Config for Runtime {
     type SchedulingInspector = RewardsSchedulingBridge;
     type EscrowInspector = RewardsEscrowBridge;
     type ReputationInspector = RewardsReputationBridge;
-    type WeightInfo = ();
+    type WeightInfo = RewardsWeightInfo;
+}
+
+/// Measured (`AvailabilityBench`): a refunded heartbeat, and a proof with the
+/// longest signature.
+pub struct AvailabilityWeightInfo;
+impl pallet_availability::WeightInfo for AvailabilityWeightInfo {
+    fn submit_heartbeat() -> Weight {
+        measured(30_790_000, 3_788, 6, 4)
+    }
+
+    fn submit_proof() -> Weight {
+        measured(41_550_000, 3_899, 7, 5)
+    }
 }
 
 impl pallet_availability::Config for Runtime {
@@ -2313,7 +2307,7 @@ impl pallet_availability::Config for Runtime {
     // ADR-046 §2 (issue #230): the heartbeat duty-refund window.
     type HeartbeatRefundInterval = HeartbeatRefundInterval;
     type MaxProofSamples = frame::traits::ConstU32<10_000>;
-    type WeightInfo = ();
+    type WeightInfo = AvailabilityWeightInfo;
 }
 
 /// Applies closed-round aggregates to the reputation vector, mapping the
@@ -2915,6 +2909,27 @@ impl pallet_provider_slashing::ProviderStakeSlasher<interface::AccountId, u64>
     }
 }
 
+/// Measured (`SlashingBench`): a slash that suspends the provider and takes it
+/// out of a full scheduling mirror.
+pub struct ProviderSlashingWeightInfo;
+impl pallet_provider_slashing::WeightInfo for ProviderSlashingWeightInfo {
+    fn record_breach() -> Weight {
+        measured(56_390_000, 8_828, 9, 3)
+    }
+
+    fn appeal_slash() -> Weight {
+        measured(22_590_000, 3_662, 5, 3)
+    }
+
+    fn resolve_slash_appeal() -> Weight {
+        measured(114_900_000, 36_892, 11, 9)
+    }
+
+    fn execute_slash() -> Weight {
+        measured(112_700_000, 36_892, 11, 9)
+    }
+}
+
 impl pallet_provider_slashing::Config for Runtime {
     type Balance = u64;
     type AvailabilityRoundOracle = AvailabilityRoundOracleBridge;
@@ -2929,7 +2944,7 @@ impl pallet_provider_slashing::Config for Runtime {
     type BreachRounds = ProviderBreachRounds;
     type ProviderSlashAmount = ProviderSlashAmount;
     type SlashAppealWindow = SlashAppealWindow;
-    type WeightInfo = ();
+    type WeightInfo = ProviderSlashingWeightInfo;
 }
 
 /// FRAME's `types_common::BlockOf` with [`AccountSignature`] in place of
@@ -3039,6 +3054,10 @@ mod benches {
         [pallet_governance, GovernanceBench::<Runtime>]
         [pallet_escrow, EscrowBench::<Runtime>]
         [pallet_keys, KeysBench::<Runtime>]
+        [pallet_resource_market, MarketBench::<Runtime>]
+        [pallet_openinfra_rewards, RewardsBench::<Runtime>]
+        [pallet_availability, AvailabilityBench::<Runtime>]
+        [pallet_provider_slashing, SlashingBench::<Runtime>]
         [pallet_network_validator, RatingsBench::<Runtime>]
     );
 }
@@ -3131,9 +3150,13 @@ impl_runtime_apis! {
         ) {
             use frame_benchmarking::BenchmarkList;
             use pallet_scheduling_benchmarks::{
+                availability::AvailabilityBench,
                 escrow::EscrowBench,
                 keys::KeysBench,
+                market::MarketBench,
                 ratings::RatingsBench,
+                rewards::RewardsBench,
+                slashing::SlashingBench,
                 GovernanceBench, LeaseBench, ProviderRegistryBench, SchedulingBench,
             };
 
@@ -3152,9 +3175,13 @@ impl_runtime_apis! {
         ) -> Result<Vec<frame_benchmarking::BenchmarkBatch>, alloc::string::String> {
             use frame_benchmarking::BenchmarkBatch;
             use pallet_scheduling_benchmarks::{
+                availability::AvailabilityBench,
                 escrow::EscrowBench,
                 keys::KeysBench,
+                market::MarketBench,
                 ratings::RatingsBench,
+                rewards::RewardsBench,
+                slashing::SlashingBench,
                 GovernanceBench, LeaseBench, ProviderRegistryBench, SchedulingBench,
             };
             use sp_storage::TrackedStorageKey;

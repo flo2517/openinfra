@@ -14,7 +14,7 @@ pub const CALL_REQUEST_COMPLETION: u8 = 2;
 
 /// Runtime rows: spec 29 / tx 18 (the committed fixtures) and spec 32 / tx 21
 /// (main after #721). Any other version is refused.
-pub const SUPPORTED_RUNTIMES: &[(u32, u32)] = &[(29, 18), (32, 21), (33, 21), (34, 22)];
+pub const SUPPORTED_RUNTIMES: &[(u32, u32)] = &[(29, 18), (32, 21), (33, 21), (34, 22), (35, 22)];
 
 pub const LEASE_RECORD_LEN: usize = 32 + 32 + 32 + 4 + 4 + 1;
 
@@ -323,7 +323,7 @@ pub fn read_block_for(
     raw: &[Vec<u8>],
 ) -> Result<Vec<crate::tenant_call::Extrinsic>, EnvelopeError> {
     check_runtime(spec, tx)?;
-    if !((tx == 21 && (spec == 32 || spec == 33)) || (tx == 22 && spec == 34)) {
+    if !((tx == 21 && (spec == 32 || spec == 33)) || (tx == 22 && (spec == 34 || spec == 35))) {
         return Err(EnvelopeError::Unknown("no block reader for this row"));
     }
     let zero = Account([0u8; 32]);
@@ -477,7 +477,8 @@ mod tests {
         assert!(check_runtime(32, 21).is_ok());
         assert!(check_runtime(33, 21).is_ok());
         assert!(check_runtime(34, 22).is_ok());
-        assert!(check_runtime(35, 22).is_err());
+        assert!(check_runtime(35, 22).is_ok());
+        assert!(check_runtime(36, 22).is_err());
     }
 
     #[test]
@@ -752,6 +753,6 @@ mod shared_cases {
             assert_eq!(got, f[3], "{} {}", f[0], f[1]);
             n += 1;
         }
-        assert_eq!(n, 61);
+        assert_eq!(n, 62);
     }
 }

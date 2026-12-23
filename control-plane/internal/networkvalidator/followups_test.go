@@ -91,6 +91,34 @@ func TestRecentlyLiveWindowIsTenMinutesFromEntry(t *testing.T) {
 	}
 }
 
+// A provider that rotated publishes its record under the new key: the window
+// starts again.
+func TestAKeyChangeRestartsTheRecentlyLiveWindow(t *testing.T) {
+	ls := newLiveState()
+	now := time.Unix(int64(rrNow), 0)
+	p := [32]byte{5}
+	ls.update(map[[32]byte]uint8{p: 2}, nil, now)
+	ls.noteKeys(map[[32]byte]blockchainbridge.LiveProvider{p: {Key: p}}, now)
+	later := now.Add(time.Hour)
+	ls.noteKeys(map[[32]byte]blockchainbridge.LiveProvider{p: {Key: p}}, later)
+	if ls.recentlyLive(p, later) {
+		t.Fatal("the same key must not restart the window")
+	}
+	ls.noteKeys(map[[32]byte]blockchainbridge.LiveProvider{p: {Key: [32]byte{6}}}, later)
+	if !ls.recentlyLive(p, later.Add(9*time.Minute)) {
+		t.Fatal("a new key must restart the window")
+	}
+	// A provider that keeps changing its key cannot keep the window open.
+	ls.noteKeys(map[[32]byte]blockchainbridge.LiveProvider{p: {Key: [32]byte{7}}}, later.Add(30*time.Minute))
+	if ls.recentlyLive(p, later.Add(31*time.Minute)) {
+		t.Fatal("a second change within the hour must not restart the window")
+	}
+	ls.noteKeys(map[[32]byte]blockchainbridge.LiveProvider{p: {Key: [32]byte{8}}}, later.Add(2*time.Hour))
+	if !ls.recentlyLive(p, later.Add(2*time.Hour)) {
+		t.Fatal("a change after the hour restarts it")
+	}
+}
+
 // RR9b: the scoring rule for a live provider with no record. Only an established
 // provider whose counted mailboxes answered 404 is scored failed; a provider that
 // just became live, a provider not live, and any other error are not.
