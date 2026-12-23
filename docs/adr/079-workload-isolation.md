@@ -73,7 +73,10 @@ process, so one whose program is missing counts as started. A container removed 
 leaves its volumes behind: the Agent labels the ones it makes, keeps them while the lease runs, and
 removes them when the workload is stopped or its lease ends. A retry creates a new container and
 does not give it those volumes. A named volume is never removed this way. A workload whose container
-is gone keeps no tenant network, which holds no data.
+is gone keeps no tenant network, which holds no data, and a failed one gives its slot back. That is
+also how an operator frees the slot of a workload the Agent still keeps: remove the container with
+Docker. Its volumes stay until the stop or the lease's end. A stop that failed is retried by the
+Agent, across its own restarts, until it completes.
 
 On the tenant-signed path a confirmed lease is not deployed again, and a mailbox drops its spec
 (ADR-045 §4). The Agent starts the kept container of a failed workload itself instead, while the
@@ -92,6 +95,8 @@ already installed). On a paid lease, the Agent closes the escrow of a workload t
 (ADR-029 Amendment 1): it first marks the workload closed, which no restart undoes, and removes its
 container and data only once the closing is final on chain. If the closing fails, the data stays
 until the stop or the lease's end.
+A closing the Agent gave up on is still watched: if the escrow closes by another path, the container
+and data are removed then.
 
 A function container (ADR-061) has a read-only root, and a function image that declares a volume is
 refused. Every container, a probe included, is created through one check in the Agent: a network the
