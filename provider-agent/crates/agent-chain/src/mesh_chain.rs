@@ -8,6 +8,7 @@
 //! of the moment; a block finalized between two reads gives a view that the
 //! next pass corrects.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use agent_core::identity::IdentityManager;
@@ -115,6 +116,9 @@ pub struct ChainMesh {
     identity: Arc<dyn IdentityManager>,
     /// The provider account: the identity's public key.
     account: AccountId,
+    /// The highest finalized block seen. A source behind it (a lagging node
+    /// behind a balancer) still shows members that have left.
+    highest: Arc<AtomicU64>,
 }
 
 impl ChainMesh {
@@ -127,6 +131,7 @@ impl ChainMesh {
             verifier,
             identity,
             account,
+            highest: Arc::default(),
         }
     }
 
@@ -169,6 +174,12 @@ impl ChainMesh {
         self.check_version().await?;
         let status = self.verifier.lag_status().await?;
         let number = status.finalized.number;
+        let seen = self.highest.fetch_max(number, Ordering::Relaxed);
+        if number < seen {
+            return Err(ChainError::Source(format!(
+                "the source's finalized head went back, from block {seen} to {number}"
+            )));
+        }
         let behind = status
             .announced
             .map_or(0, |best| best.number.saturating_sub(number));
@@ -348,6 +359,18 @@ mod tests {
         assert_eq!(mesh.provider(at, 7).await.unwrap().unwrap().signer, [6; 32]);
         chain.with_lease(7, &chain.lease([5; 32], LeaseState::Completed));
         assert!(!mesh.lease(at, 7).await.unwrap().unwrap().open);
+    }
+
+    #[tokio::test]
+    async fn a_source_that_goes_back_is_not_read() {
+        let chain = Arc::new(TestChain::new());
+        let (mesh, _dir) = mesh(&chain);
+        chain.finalized_number.store(100, Ordering::SeqCst);
+        assert_eq!(mesh.head().await.map(|h| h.number), Ok(100));
+        chain.finalized_number.store(99, Ordering::SeqCst);
+        assert!(mesh.clone().head().await.is_err());
+        chain.finalized_number.store(100, Ordering::SeqCst);
+        assert!(mesh.head().await.is_ok());
     }
 
     #[tokio::test]

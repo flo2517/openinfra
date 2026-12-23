@@ -426,7 +426,12 @@ impl<C: MeshChain, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
             return Ok(Report::Refused);
         }
         let read = match head {
-            Ok(head) => self.read(*head, lease_id).await,
+            Ok(head) => match self.read(*head, lease_id).await {
+                // Each read is at the source's head of the moment: looked at
+                // again, so that a source that went back gives no view.
+                Ok(read) => self.chain.head().await.map(|_| read),
+                Err(error) => Err(error),
+            },
             Err(error) => Err(error.clone()),
         };
         let (head, found) = match read {
