@@ -232,8 +232,9 @@ jq --arg url1 "https://${mailbox_host}:${mailbox_tls_port}" --rawfile ca1 "$work
 validator_spec="$validator_dir/e2e-89-chain-spec.json"
 install -m 0644 "$chain_spec_path" "$validator_spec" || fail "could not give the chain spec to the validators"
 register_cleanup "rm -f \"$validator_spec\""
-list_hash="$(cd "$repo_root/control-plane" && go run ./cmd/networkvalidator mailboxes "$chain_spec_path" | tee /dev/stderr \
-  | sed -n 's/^2 mailboxes, counting as 2; list hash \([0-9a-f]\{64\}\)$/\1/p')" || true
+list_check="$(cd "$repo_root/control-plane" && go run ./cmd/networkvalidator mailboxes "$chain_spec_path" 2>&1)" || true
+log "the published mailbox list: $list_check"
+list_hash="$(sed -n 's/^2 mailboxes, counting as 2; list hash \([0-9a-f]\{64\}\)$/\1/p' <<<"$list_check")"
 [[ -n "$list_hash" ]] || fail "the published list is not two mailboxes that count as two"
 
 configure_agent "$agent_dir" "$agent_port"
