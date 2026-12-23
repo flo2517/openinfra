@@ -9,7 +9,6 @@
 # kind lease: input = Leases value (hex); expected = refused | ok <state> <start> <end>
 # kind scope: input = calls (signer:hash:version separated by ';', '-' for none), bridge (B or '-'), consumer (C or B);
 #   (signature types 0x00 Ed25519 and 0x01 Sr25519 accepted; 0x02 refused)
-#   (signature types 0x00 Ed25519 and 0x01 Sr25519 accepted; 0x02 refused)
 #   signer C = consumer (0xc0 x32), O = another (0x01 x32), B = bridge (0xb0 x32);
 #   hash H1 = 0x33 x32, H2 = 0x99 x32; expected = tenant | custodial | not_verified
 #   (a consumer equal to the bridge is custodial before any call is counted)
