@@ -560,3 +560,278 @@ mod publish_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+/// One lease the Agent serves and publishes a record for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseSpec {
+    pub lease_id: u64,
+    pub provider: [u8; 32],
+    pub genesis: [u8; 32],
+    pub port: u16,
+    pub key_fingerprint: [u8; 32],
+    pub lifetime: u32,
+    pub host_port: String,
+}
+
+/// What one pass did for one lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sent {
+    /// A new record was signed and sent, for the reason given.
+    Signed(Due),
+    /// The held record was sent again, without signing.
+    Resent,
+}
+
+/// The Agent's publish loop state: the held record per lease, and the saved signed_at.
+/// `step` is one pass; the caller runs it on a timer.
+pub struct LeaseRecordPublisher {
+    store: SignedAtStore,
+    held: BTreeMap<u64, Published>,
+}
+
+impl LeaseRecordPublisher {
+    pub fn new(store: SignedAtStore) -> Self {
+        Self {
+            store,
+            held: BTreeMap::new(),
+        }
+    }
+
+    pub fn held(&self, lease: u64) -> Option<&Published> {
+        self.held.get(&lease)
+    }
+
+    /// One pass. With no mailboxes configured nothing is signed or sent (off). A lease
+    /// absent from `leases` has ended: its record and its saved signed_at are dropped.
+    /// A new record is signed only through `prepare_record`, which saves before signing.
+    /// When no mailbox accepts it, the record is held with sent_at 0, so the next pass
+    /// sends the same bytes again.
+    pub fn step(
+        &mut self,
+        now: u64,
+        seed: &[u8; 32],
+        leases: &[LeaseSpec],
+        mailboxes: &[MailboxUrl],
+        timeout: Duration,
+        tls: Option<&TlsConnect>,
+    ) -> Result<Vec<(u64, Sent)>, PublishError> {
+        if mailboxes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let key = SigningKey::from_bytes(seed).verifying_key().to_bytes();
+        let live: Vec<u64> = leases.iter().map(|l| l.lease_id).collect();
+        let ended: Vec<u64> = self
+            .held
+            .keys()
+            .copied()
+            .filter(|l| !live.contains(l))
+            .collect();
+        for lease in ended {
+            self.held.remove(&lease);
+            self.store.forget(lease)?;
+        }
+        let mut out = Vec::new();
+        for spec in leases {
+            let reason = due(self.held.get(&spec.lease_id), key, &spec.host_port, now);
+            let Some(reason) = reason else { continue };
+            if reason == Due::Resend {
+                let current = self
+                    .held
+                    .get(&spec.lease_id)
+                    .expect("a resend has a held record")
+                    .clone();
+                let results =
+                    publish_lease_record(mailboxes, spec.lease_id, &current.wire, timeout, tls);
+                if results.iter().any(Result::is_ok) {
+                    if let Some(p) = self.held.get_mut(&spec.lease_id) {
+                        p.sent_at = now;
+                    }
+                }
+                out.push((spec.lease_id, Sent::Resent));
+                continue;
+            }
+            let record = LeaseRecord {
+                genesis: spec.genesis,
+                lease_id: spec.lease_id,
+                provider: spec.provider,
+                port: spec.port,
+                key_fingerprint: spec.key_fingerprint,
+                signed_at: 0,
+                lifetime: spec.lifetime,
+                host_port: spec.host_port.clone(),
+            };
+            let wire = prepare_record(&self.store, record, seed, now)?;
+            let signed_at = self.store.load(spec.lease_id)?;
+            let results = publish_lease_record(mailboxes, spec.lease_id, &wire, timeout, tls);
+            let delivered = results.iter().any(Result::is_ok);
+            self.held.insert(
+                spec.lease_id,
+                Published {
+                    wire,
+                    signed_at,
+                    lifetime: spec.lifetime,
+                    key,
+                    host_port: spec.host_port.clone(),
+                    sent_at: if delivered { now } else { 0 },
+                },
+            );
+            out.push((spec.lease_id, Sent::Signed(reason)));
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod loop_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    /// A loopback mailbox that accepts `n` PUTs, answers 204 and returns the bodies.
+    fn mailbox(n: usize) -> (String, std::thread::JoinHandle<Vec<Vec<u8>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for _ in 0..n {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut seen = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let read = stream.read(&mut buf).unwrap();
+                    seen.extend_from_slice(&buf[..read]);
+                    if let Some(at) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&seen[..at]).to_string();
+                        let length: usize = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("Content-Length: "))
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        if seen.len() >= at + 4 + length {
+                            bodies.push(seen[at + 4..at + 4 + length].to_vec());
+                            break;
+                        }
+                    }
+                }
+                stream
+                    .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+            }
+            bodies
+        });
+        (url, handle)
+    }
+
+    fn spec(lease: u64) -> LeaseSpec {
+        LeaseSpec {
+            lease_id: lease,
+            provider: [0x40; 32],
+            genesis: [0x6e; 32],
+            port: 8443,
+            key_fingerprint: [0x80; 32],
+            lifetime: 3600,
+            host_port: "203.0.113.7:8443".into(),
+        }
+    }
+
+    fn store(name: &str) -> SignedAtStore {
+        let dir = std::env::temp_dir().join(format!("lrpl-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        SignedAtStore::new(dir.join("signed_at"))
+    }
+
+    #[test]
+    fn with_no_mailboxes_nothing_is_signed() {
+        let mut p = LeaseRecordPublisher::new(store("off"));
+        let out = p
+            .step(
+                1000,
+                &[1; 32],
+                &[spec(7)],
+                &[],
+                Duration::from_secs(1),
+                None,
+            )
+            .unwrap();
+        assert!(out.is_empty());
+        assert!(p.held(7).is_none());
+    }
+
+    #[test]
+    fn a_record_is_signed_once_then_resent_with_the_same_bytes() {
+        let (url, server) = mailbox(2);
+        let mailboxes = vec![parse_mailbox_url(&url, true).unwrap()];
+        let mut p = LeaseRecordPublisher::new(store("resend"));
+        let seed = [1u8; 32];
+        let now = 1_798_000_000;
+        let first = p
+            .step(
+                now,
+                &seed,
+                &[spec(7)],
+                &mailboxes,
+                Duration::from_secs(5),
+                None,
+            )
+            .unwrap();
+        assert_eq!(first, vec![(7, Sent::Signed(Due::Start))]);
+        assert!(p
+            .step(
+                now + 10,
+                &seed,
+                &[spec(7)],
+                &mailboxes,
+                Duration::from_secs(5),
+                None
+            )
+            .unwrap()
+            .is_empty());
+        let again = p
+            .step(
+                now + RESEND_SECS,
+                &seed,
+                &[spec(7)],
+                &mailboxes,
+                Duration::from_secs(5),
+                None,
+            )
+            .unwrap();
+        assert_eq!(again, vec![(7, Sent::Resent)]);
+        let bodies = server.join().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(
+            bodies[0], bodies[1],
+            "a resend must carry the same signed bytes"
+        );
+    }
+
+    #[test]
+    fn a_lease_that_ends_is_forgotten_with_its_saved_signed_at() {
+        let (url, server) = mailbox(1);
+        let mailboxes = vec![parse_mailbox_url(&url, true).unwrap()];
+        let saved = store("ended");
+        let mut p = LeaseRecordPublisher::new(saved.clone());
+        p.step(
+            1000,
+            &[1; 32],
+            &[spec(7)],
+            &mailboxes,
+            Duration::from_secs(5),
+            None,
+        )
+        .unwrap();
+        assert!(saved.load(7).unwrap() > 0);
+        p.step(
+            1010,
+            &[1; 32],
+            &[],
+            &mailboxes,
+            Duration::from_secs(5),
+            None,
+        )
+        .unwrap();
+        assert!(p.held(7).is_none());
+        assert_eq!(saved.load(7), Ok(0));
+        server.join().unwrap();
+    }
+}
