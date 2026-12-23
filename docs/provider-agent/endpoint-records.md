@@ -56,6 +56,8 @@ must use common mailboxes: a provider the validators find no record of is scored
   add one of the list, or unset the variable.
 - A new list is a new spec file and a restart. Update the Agents first, then the
   validators, and update `chain_spec_sha256` where it is set.
+- **Upgrade note:** an Agent whose chain spec file was replaced without updating
+  `chain_spec_sha256` no longer starts. Before the list existed it could start.
 
 To publish or change the list, write the entries in a JSON file (`url`, `operator`,
 `ca`), put them in the spec, and check the result before you publish it:
