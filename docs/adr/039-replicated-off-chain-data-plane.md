@@ -947,3 +947,24 @@ Limit. The chain holds no workload id. This rule proves that the provider holds 
 Before a real network: one workload per lease at ingest, and a maximum size per entry. Neither exists yet.
 
 Tests required. RUNNING then STOPPED stored for an unrecorded workload; a lease held by another provider, an absent lease, no anchor, a workload id that is not a canonical UUID, and `WORKLOAD_LIFECYCLE` are each refused; a recorded workload never reads the chain; an unreachable chain records no rejection; a fork block, a block above the finalized head and a record of the wrong length give no provider.
+
+## Amendment 5 — a notice before a planned stop (Proposed, 2026-12-23)
+
+Status: Proposed. The coordinator decides technical ADR changes under the repository owner's delegation. This amendment adds a signed NOTICE entry. It changes no existing entry, layout or reader rule.
+
+Context. A tenant learns that its workload has stopped only from the Agent's STOPPED entry, after the stop. For some stops the Agent knows the time in advance: an escrow that can pay nothing more is stopped one wait (`chain.exhausted_stop_secs`, one hour by default, ADR-029 Amendment 2 §3) after it is first seen. The tenant should be able to read that before the stop, in the same signed log as the stop.
+
+Decision.
+1. The Agent writes a NOTICE entry (event type `NOTICE`, class PROVIDER_ATTESTED, layout 2) when it first sees a stop that it has planned. The first cause is `ESCROW_EXHAUSTED`. The payload is `{"cause":"ESCROW_EXHAUSTED","layout":2,"planned_stop_unix":<u64>,"state":"NOTICE"}`, keys sorted, no spaces. `planned_stop_unix` is the planned stop in Unix seconds on the Agent's clock: the time of the notice plus the wait.
+2. A NOTICE is not a lifecycle state. A reader reports it beside the lifecycle and does not let it change the state. The state is the last RUNNING or STOPPED entry's, as before.
+3. A stop that nobody planned in advance (a provider failure, a governance stop, a stop the Control Plane asks for) gets no NOTICE. It is the STOPPED entry itself, with its reason, at the moment of the stop, as now.
+4. The notice is written once per first sight of the exhausted escrow. A restart of the Agent writes it again, because the wait is counted by the process (ADR-029 Amendment 2 §3).
+5. Nothing is added to the chain. The notice is off-chain, signed by the provider like every other entry, and it adds no runtime change.
+
+Not in this amendment. A notice for the end of a lease (`LEASE_END`, planned as a block number, written when the Agent starts the workload) is a second cause with its own payload field, and is a follow-up. So is a read path for `tenantctl`: `tenantctl` never talks to a Control Plane (ADR-062), and the event log is read today by `observe` (cmd/observe), which is the tenant-side reader. Showing notices in `tenantctl` needs a decision on where it reads the log from.
+
+Consequences. An older reader that does not know NOTICE refuses the log, as it refuses any unknown state (attestobserve rejects unknown states by design). The readers in this repository are updated in the same change. A provider that runs an older Agent writes no notices, and a tenant reads no notice for that lease: silence means nothing was planned, and the STOPPED entry remains the record.
+
+Tests. The Rust payload function is pinned by the shared vector file `provider-agent/crates/agent-api/testdata/attestation-layout-2.txt`, which the Go reader also reads. The escrow watch test writes one NOTICE, with the cause and a planned stop, and the workload is stopped one wait later. The Go observer tests show a NOTICE after RUNNING as a listed notice with the lifecycle state unchanged, and refuse non-canonical notices (unknown cause, leading zero, extra key, decimal number).
+
+Open questions for the accepting reviewer. (a) Should the Agent also write a notice when a stop is planned by the Control Plane (a drain), or is that outside this amendment? (b) Should `LEASE_END` be written as the first notice after this one, or should it wait for the `tenantctl` read path?

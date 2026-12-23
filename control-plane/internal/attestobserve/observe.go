@@ -72,6 +72,14 @@ type TenantCalls struct {
 }
 
 // Result is what observe prints for one lease's attested log.
+// Notice is a planned stop the Agent signed (ADR-039 Amendment 5): its cause and
+// the planned Unix time, on the Agent's clock.
+type Notice struct {
+	Sequence        uint64 `json:"sequence"`
+	Cause           string `json:"cause"`
+	PlannedStopUnix uint64 `json:"planned_stop_unix"`
+}
+
 type Result struct {
 	Format           string      `json:"format"`
 	Statement        string      `json:"statement"`
@@ -94,6 +102,7 @@ type Result struct {
 	WhoScheduled     string      `json:"who_scheduled"`
 	WhoAsked         string      `json:"who_asked"`
 	Signers          []Signer    `json:"signers"`
+	Notices          []Notice    `json:"notices,omitempty"`
 	TenantCalls      TenantCalls `json:"tenant_calls"`
 	Limits           []string    `json:"limits"`
 }
@@ -185,6 +194,9 @@ func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt
 			return Result{}, fmt.Errorf("attestobserve: entry %d: its state is %s but its event is %s", entry.Sequence, p.State, entry.EventType)
 		}
 		payloads[i] = p
+		if p.State == "NOTICE" {
+			result.Notices = append(result.Notices, Notice{Sequence: entry.Sequence, Cause: p.Cause, PlannedStopUnix: p.PlannedStopUnix})
+		}
 		check := "provider"
 		if export.ProviderKeyHistory {
 			// The provider has rotated its key, so no single key can be checked:
@@ -206,7 +218,14 @@ func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt
 
 	// The state is the last entry's. The stop shown is the first STOPPED after
 	// the last RUNNING: a late Stop RPC writes a second STOPPED.
-	result.State = payloads[len(payloads)-1].State
+	// A NOTICE is a planned stop, not a lifecycle state: the state is the last
+	// lifecycle entry's.
+	for i := len(payloads) - 1; i >= 0; i-- {
+		if payloads[i].State != "NOTICE" {
+			result.State = payloads[i].State
+			break
+		}
+	}
 	lastRunning := -1
 	for i, p := range payloads {
 		if p.State != "RUNNING" {
