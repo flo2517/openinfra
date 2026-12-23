@@ -42,8 +42,12 @@ export E2E_REPO_ROOT="$repo_root"
 preflight() {
   local missing=0 t svc
   for t in TestK6Assert TestK6RecordReaderAgainstALiveMailbox TestK6Snapshot; do
-    if ! (cd "$repo_root/control-plane" && go test -list "^${t}\$" ./internal/networkvalidator/ 2>/dev/null) | grep -qx "$t"; then
-      echo "preflight: test $t is not in control-plane/internal/networkvalidator" >&2; missing=1
+    # -buildvcs=false: the checkout's VCS state can make go test refuse to build, and
+    # that must not read as "test missing" (run 51239128765 did exactly that).
+    listed="$(cd "$repo_root/control-plane" && go test -buildvcs=false -list "^${t}\$" ./internal/networkvalidator/ 2>&1)" || true
+    if ! grep -qx "$t" <<<"$listed"; then
+      echo "preflight: test $t is not listed in control-plane/internal/networkvalidator. go test said:" >&2
+      echo "$listed" | tail -n 5 >&2; missing=1
     fi
   done
   for svc in control-plane networkvalidator networkvalidator-2 networkvalidator-3; do
