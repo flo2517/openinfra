@@ -2702,6 +2702,9 @@ parameter_types! {
     // stage D) is far larger and needs its own preimage mechanism, which
     // ADR-049 §7 leaves to that stage.
     pub const GovernanceMaxCallSize: u32 = 4_096;
+    // Ended proposals kept on chain, approved ones and others apart (ADR-049
+    // Amendment 7).
+    pub const GovernanceMaxEndedProposals: u32 = 256;
 }
 
 /// `pallet-governance`'s weights: measured (`GovernanceBench`, 256 bonded
@@ -2739,15 +2742,15 @@ impl pallet_governance::WeightInfo for GovernanceWeightInfo {
 
     fn execute() -> Weight {
         measured(
-            1_806_000_000,
-            33_239 + Self::SUSPENDED_PROOF,
-            264 + Self::SUSPENDED_READS,
-            4,
+            1_870_000_000,
+            33_281 + Self::SUSPENDED_PROOF,
+            265 + Self::SUSPENDED_READS,
+            6,
         )
     }
 
     fn expire() -> Weight {
-        measured(56_000_000, 4_508, 7, 4)
+        measured(80_000_000, 12_933, 8, 6)
     }
 
     fn admit_validator() -> Weight {
@@ -2773,6 +2776,7 @@ impl pallet_governance::Config for Runtime {
     type MinActiveValidators = GovernanceMinActiveValidators;
     type MaxCallSize = GovernanceMaxCallSize;
     type MaxVotes = MaxNetworkValidators;
+    type MaxEndedProposals = GovernanceMaxEndedProposals;
     type WeightInfo = GovernanceWeightInfo;
 }
 
@@ -8283,6 +8287,7 @@ mod tests {
                 provider: provider.clone(),
                 status: pallet_provider_registry::ProviderStatus::Verified,
             });
+            let proposed_index = [call.encode()[0], call.encode()[1]];
             assert_noop!(
                 Governance::propose(
                     RuntimeOrigin::signed(interface::AccountId::from([77u8; 32])),
@@ -8362,6 +8367,17 @@ mod tests {
                 "the executed proposal verified the provider"
             );
             assert!(pallet_governance::Proposals::<Runtime>::get(0).is_none());
+
+            // Amendment 7: its result stays readable.
+            let ended = pallet_governance::EndedProposals::<Runtime>::get((true, 0))
+                .expect("the executed proposal is archived");
+            assert_eq!(ended.call_index, proposed_index);
+            assert_eq!((ended.approvals, ended.rejections), (3, 0));
+            assert_eq!((ended.created_at, ended.ended_at), (1, executable_at));
+            assert_eq!(
+                ended.outcome,
+                pallet_governance::ProposalOutcome::Executed { as_root: false }
+            );
         });
     }
 
