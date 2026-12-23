@@ -1623,9 +1623,14 @@ async fn handle_start(dev: bool) -> Result<()> {
                 Duration::from_secs(config.chain.exhausted_stop_secs),
             );
             if let Some(emitter) = provider_events.as_ref() {
-                watch = watch.with_notices(
-                    Arc::clone(emitter) as Arc<dyn agent_api::escrowwatch::NoticeSink>
-                );
+                watch =
+                    watch
+                        .with_notices(
+                            Arc::clone(emitter) as Arc<dyn agent_api::escrowwatch::NoticeSink>
+                        )
+                        .with_stops(
+                            Arc::clone(emitter) as Arc<dyn agent_api::escrowwatch::StopSink>
+                        );
             }
             tokio::spawn(watch.run());
         }
