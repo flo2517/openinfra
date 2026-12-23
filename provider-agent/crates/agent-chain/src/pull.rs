@@ -401,8 +401,10 @@ impl PullWatcher {
             }
             match stop.stop_workload(&record.workload_id).await {
                 Ok(()) => {
-                    // Record before the phase is stored: a crash in between
-                    // repeats the stop and writes one more entry, never loses it.
+                    // Recorded after the stop. The executor stores Stopped before
+                    // this point and the watcher does not revisit Stopped records,
+                    // so a crash or a failed terminal read after the stop loses this
+                    // entry. That only leaves an entry out, never a false one (a limit).
                     if lease.state == LeaseState::Completed {
                         match self.terminal_at_or_before_head(lease_id).await {
                             Ok(true) => stop.record_lease_completed(&record.workload_id, lease_id),
