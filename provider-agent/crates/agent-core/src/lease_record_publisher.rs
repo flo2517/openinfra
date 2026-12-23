@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use ed25519_dalek::{Signer, SigningKey};
 
@@ -58,11 +59,23 @@ impl std::fmt::Display for PublishError {
 #[derive(Debug, Clone)]
 pub struct SignedAtStore {
     path: PathBuf,
+    /// LP5: one lock for the whole file. Clones share it, so two leases prepared at
+    /// the same time cannot lose each other's value.
+    lock: Arc<Mutex<()>>,
 }
 
 impl SignedAtStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    fn guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn read_all(&self) -> Result<BTreeMap<u64, u64>, PublishError> {
@@ -112,22 +125,33 @@ impl SignedAtStore {
     /// The saved signed_at of `lease`, or 0 when none is saved. An unreadable file is an
     /// error: the Agent does not start again at 0.
     pub fn load(&self, lease: u64) -> Result<u64, PublishError> {
-        Ok(self.read_all()?.get(&lease).copied().unwrap_or(0))
+        let _g = self.guard();
+        self.load_unlocked(lease)
     }
 
     pub fn save(&self, lease: u64, value: u64) -> Result<(), PublishError> {
-        let mut all = self.read_all()?;
-        all.insert(lease, value);
-        self.write_all(&all)
+        let _g = self.guard();
+        self.save_unlocked(lease, value)
     }
 
     /// Drops the value of a lease that has ended.
     pub fn forget(&self, lease: u64) -> Result<(), PublishError> {
+        let _g = self.guard();
         let mut all = self.read_all()?;
         if all.remove(&lease).is_some() {
             self.write_all(&all)?;
         }
         Ok(())
+    }
+
+    fn load_unlocked(&self, lease: u64) -> Result<u64, PublishError> {
+        Ok(self.read_all()?.get(&lease).copied().unwrap_or(0))
+    }
+
+    fn save_unlocked(&self, lease: u64, value: u64) -> Result<(), PublishError> {
+        let mut all = self.read_all()?;
+        all.insert(lease, value);
+        self.write_all(&all)
     }
 }
 
@@ -135,7 +159,11 @@ impl SignedAtStore {
 /// when the result itself, not only the saved value, would be more than the skew ahead
 /// of now (LP1: readers refuse a record that far ahead).
 pub fn next_signed_at(saved: u64, now: u64) -> Result<u64, PublishError> {
-    let candidate = now.max(saved + 1);
+    // LP6: a saved value at u64::MAX (a damaged file) has no successor: refused, not wrapped.
+    let Some(successor) = saved.checked_add(1) else {
+        return Err(PublishError::ClockBehindSaved { saved, now });
+    };
+    let candidate = now.max(successor);
     if candidate > now + FUTURE_SKEW_SECS {
         return Err(PublishError::ClockBehindSaved { saved, now });
     }
@@ -154,15 +182,18 @@ pub fn prepare_record(
     record
         .check_shape()
         .map_err(|_| PublishError::Store("the record's shape is refused".into()))?;
-    let saved = store.load(record.lease_id)?;
+    // LP5: the load, the choice and the save happen under one lock, so no other lease
+    // can read the file between them.
+    let _g = store.guard();
+    let saved = store.load_unlocked(record.lease_id)?;
     record.signed_at = next_signed_at(saved, now)?;
-    store.save(record.lease_id, record.signed_at)?;
+    store.save_unlocked(record.lease_id, record.signed_at)?;
     Ok(sign_record(&record, present_seed))
 }
 
 /// Signs the record's signed bytes with the provider's present key and returns the wire form
 /// (signed bytes followed by the 64-byte signature), which is what the mailboxes store.
-pub fn sign_record(record: &LeaseRecord, present_seed: &[u8; 32]) -> Vec<u8> {
+fn sign_record(record: &LeaseRecord, present_seed: &[u8; 32]) -> Vec<u8> {
     let signed = record.signed_bytes();
     let signature = SigningKey::from_bytes(present_seed)
         .sign(&signed)
@@ -490,5 +521,42 @@ mod publish_tests {
             None,
         );
         assert!(matches!(results[0], Err(MailboxPublishError::TooLarge(_))));
+    }
+
+    #[test]
+    fn a_saved_value_at_the_top_of_the_range_is_refused_not_wrapped() {
+        assert!(next_signed_at(u64::MAX, 1000).is_err());
+    }
+
+    #[test]
+    fn two_leases_prepared_at_once_keep_both_values() {
+        let dir = std::env::temp_dir().join(format!("lrp-conc-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = SignedAtStore::new(dir.join("signed_at"));
+        let seed = [1u8; 32];
+        let make = |lease: u64| LeaseRecord {
+            genesis: [0x6e; 32],
+            lease_id: lease,
+            provider: [0x40; 32],
+            port: 8443,
+            key_fingerprint: [0x80; 32],
+            signed_at: 0,
+            lifetime: 3600,
+            host_port: "203.0.113.7:8443".into(),
+        };
+        let handles: Vec<_> = (1..=8u64)
+            .map(|lease| {
+                let store = store.clone();
+                let record = make(lease);
+                std::thread::spawn(move || prepare_record(&store, record, &seed, 1_000).unwrap())
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        for lease in 1..=8u64 {
+            assert_eq!(store.load(lease), Ok(1_000), "lease {lease} lost its value");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }
