@@ -26,8 +26,10 @@ suite list is checked against the allowlist before any shell runs. The token has
 branch; a second run waits.
 
 The on-chain scheduling flag (`OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED`)
-is set to `true` in `.env` when suite 60 or 70 is requested, and `false`
-otherwise.
+is set to `true` in `.env` when suite 60, 70, 86, 90, 91 or 99 is requested, and
+`false` otherwise. Suite 90 also gets the Compose Agent in `pull` mode: the chain
+can only place a workload on an Agent with an offer, and an Agent in `off` mode
+publishes none. Locally, `make dev-up` already starts it in `pull`.
 
 ## Disk on the runner
 
