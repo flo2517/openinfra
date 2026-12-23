@@ -176,13 +176,28 @@ fn hex_lower(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// What the admission needs from the chain: finalized storage and the finalized head number.
+pub trait EpochChain:
+    agent_chain::epoch_reader::FinalizedStorage + FinalizedHeight + Send + Sync
+{
+}
+
+impl<T> EpochChain for T where
+    T: agent_chain::epoch_reader::FinalizedStorage + FinalizedHeight + Send + Sync + ?Sized
+{
+}
+
 /// The production database admission (ADR-075, Amendments 1 and 2). It creates a database through
 /// `place` and removes it through `withdraw`. It refuses without an epoch source, and it creates
 /// nothing while `enabled` is false: `place` refuses a block when the flag is off (ADR-058).
 pub struct PgDatabaseAdmission {
     pub engine: std::sync::Arc<dyn agent_executor::ContainerEngine>,
     pub store: agent_executor::SecretStore,
-    pub epochs: std::sync::Arc<EpochSnapshot>,
+    /// DP35: the chain the placement reads the record of this (tenant, group) from. A placement never
+    /// uses a snapshot shared with other databases. `None` refuses every admission.
+    pub chain: Option<std::sync::Arc<dyn EpochChain>>,
+    /// The chain's genesis hash; the resource id of a group is derived from it.
+    pub genesis: [u8; 32],
     /// DP28: the per-database epochs the gate pass reads.
     pub board: std::sync::Arc<EpochBoard>,
     /// DP27: the executor's operation lock, from `DockerExecutor::operation_lock`.
@@ -198,13 +213,17 @@ pub struct PgDatabaseAdmission {
 }
 
 impl PgDatabaseAdmission {
-    fn path(&self) -> crate::caller::DatabasePath<'_> {
+    fn path<'a>(&'a self, epochs: &'a EpochSnapshot) -> crate::caller::DatabasePath<'a> {
         crate::caller::DatabasePath {
             me: self.me.clone(),
             enabled: self.enabled,
             container_bytes: self.container_bytes,
             max_staleness_ms: self.max_staleness_ms,
-            epochs: self.epochs.as_ref(),
+            wall_unix: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0),
+            epochs,
             board: Some(self.board.as_ref()),
             operations: Some(self.operations.as_ref()),
             policy: self.policy.as_ref(),
@@ -222,12 +241,24 @@ impl agent_api::specdelivery::DatabaseAdmission for PgDatabaseAdmission {
         block: &agent_api::proto::DatabaseBlock,
         lease: &agent_api::specdelivery::VerifiedDatabaseLease,
     ) -> Result<bool, String> {
-        require_epoch_source(Some(self.epochs.as_ref())).map_err(|e| e.to_string())?;
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .map_err(|_| "the clock is before 1970".to_string())?;
-        let path = self.path();
+        let Some(chain) = self.chain.as_ref() else {
+            return Err(require_epoch_source(None)
+                .map_err(|e| e.to_string())
+                .unwrap_err());
+        };
+        // DP35: this group's own record, read now; nothing else's.
+        let group = agent_chain::epoch_reader::check_group_id(&block.group_id)
+            .map_err(|reason| format!("the database group id: {reason}"))?;
+        let resource = agent_chain::epoch_reader::database_resource_id(&self.genesis, &group);
+        let own = EpochSnapshot::new();
+        refresh_epoch(&own, chain.as_ref(), &lease.tenant.account(), &resource).await;
+        // DP32: the fence reads a monotonic clock; wall time is only for dates (see `path`).
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let now_ms = START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis() as u64;
+        let path = self.path(&own);
         match crate::caller::place(
             self.engine.as_ref(),
             &self.store,
@@ -254,7 +285,8 @@ impl agent_api::specdelivery::DatabaseAdmission for PgDatabaseAdmission {
         &self,
         lease: &agent_api::specdelivery::VerifiedDatabaseLease,
     ) -> Result<(), String> {
-        let path = self.path();
+        let none = EpochSnapshot::new();
+        let path = self.path(&none);
         crate::caller::withdraw(
             self.engine.as_ref(),
             &self.store,

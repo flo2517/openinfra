@@ -31,6 +31,9 @@ pub struct DatabasePath<'a> {
     pub container_bytes: i64,
     /// Staleness bound of the write fence, in milliseconds.
     pub max_staleness_ms: u64,
+    /// DP32: wall-clock seconds (Unix time) for lease ends and retention dates. The write fence uses
+    /// `now_ms`, a monotonic clock, so a clock set back cannot keep an old writer writing.
+    pub wall_unix: i64,
     pub epochs: &'a dyn EpochReader,
     /// DP28: when set, the gate reads each database's own epoch from the board, not `epochs`.
     pub board: Option<&'a crate::epoch_source::EpochBoard>,
@@ -169,6 +172,12 @@ pub async fn place(
     let Some(block) = block else {
         return Ok(None);
     };
+    // DP33: a placement holds the operation lock, so a gate pass cannot start a container that a
+    // withdraw or a placement is working on.
+    let _operation = match path.operations {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
     gate(path, Some(block))?;
     let key = database_key(&tenant, lease_id);
     let spec = spec_from_block(block, key, path.container_bytes)?;
@@ -278,8 +287,8 @@ pub async fn place(
                     let _ = path.state.end_volume_retention(&key);
                 }
                 Err(_) => {
-                    let until = (now_ms / 1000) as i64
-                        + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS;
+                    let until =
+                        path.wall_unix + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS;
                     let _ = path.state.retain_volume_until(&key, until);
                 }
             }
@@ -304,6 +313,11 @@ pub async fn withdraw(
     lease_id: &str,
 ) -> Result<bool, PgError> {
     use agent_core::local_state::WorkloadPhase;
+    // DP33: a withdraw holds the operation lock, as a gate pass does.
+    let _operation = match path.operations {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
     let id = crate::database_secret_key(database_key(tenant, lease_id));
     let Ok(mut record) = path.state.workload(&id) else {
         return Ok(false);
@@ -403,11 +417,16 @@ pub async fn recheck_write_gate(
         .collect();
     let mut pass = GatePass::default();
     let mut failures = Vec::new();
-    for mut record in records {
-        // DP27: one lock for this record's read, engine call and write.
+    for listed in records {
+        // DP27: one lock for this record's read, engine call and write. The record is read again under
+        // the lock; the listing made before the wait is not used for any decision or write.
         let _operation = match path.operations {
             Some(lock) => Some(lock.lock().await),
             None => None,
+        };
+        let mut record = match path.state.workload(&listed.workload_id) {
+            Ok(record) => record,
+            Err(_) => continue,
         };
         let state = memory
             .entry(record.workload_id.clone())
@@ -434,7 +453,7 @@ pub async fn recheck_write_gate(
             // No new observation: the fence keeps its last one and only the staleness bound can stop it.
             Err(_) => state.fence.check_write(now_ms).is_ok(),
         };
-        let now_s = (now_ms / 1000) as i64;
+        let now_s = path.wall_unix;
         match (record.phase, still_writer) {
             (WorkloadPhase::Starting | WorkloadPhase::Running, false) => {
                 // DP27: decide on the record as it is now, under the lock.
