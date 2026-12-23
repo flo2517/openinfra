@@ -33,18 +33,36 @@ export function concat(...parts) {
     }
     return out;
 }
-export function u16le(value) {
+/**
+ * Refuses a number that is not an integer within [min, max], naming the field.
+ * Non-integers, NaN, infinities and unsafe integers are refused too: the
+ * DataView writers below would otherwise wrap them into a different value.
+ */
+export function checkedInteger(name, value, min, max) {
+    if (!Number.isSafeInteger(value) || value < min || value > max) {
+        throw new RangeError(`${name} must be an integer from ${min} to ${max}, got ${value}`);
+    }
+    return value;
+}
+/** The bigint form of checkedInteger. */
+export function checkedBigInt(name, value, min, max) {
+    if (typeof value !== "bigint" || value < min || value > max) {
+        throw new RangeError(`${name} must be an integer from ${min} to ${max}, got ${String(value)}`);
+    }
+    return value;
+}
+export function u16le(name, value) {
     const out = new Uint8Array(2);
-    new DataView(out.buffer).setUint16(0, value, true);
+    new DataView(out.buffer).setUint16(0, checkedInteger(name, value, 0, 0xffff), true);
     return out;
 }
-export function u32le(value) {
+export function u32le(name, value) {
     const out = new Uint8Array(4);
-    new DataView(out.buffer).setUint32(0, value, true);
+    new DataView(out.buffer).setUint32(0, checkedInteger(name, value, 0, 0xffffffff), true);
     return out;
 }
-export function u64le(value) {
+export function u64le(name, value) {
     const out = new Uint8Array(8);
-    new DataView(out.buffer).setBigUint64(0, value, true);
+    new DataView(out.buffer).setBigUint64(0, checkedBigInt(name, value, 0n, (1n << 64n) - 1n), true);
     return out;
 }
