@@ -479,6 +479,17 @@ window and removable from the next one; a second clearing is refused; a committe
 dispute window and while a dispute is open; closing rounds one after the other keeps the number of
 stored committees constant.
 
+## Amendment 5: availability proofs come one after the other (Proposed, 2026-12-23)
+
+- `submit_proof` accepts only the sequence that follows the last accepted one. A lower one is a
+  replay (`ProofSequenceReplay`), a higher one a gap (`ProofSequenceGap`). A provider reads the last
+  sequence on chain and signs the next; a proof lost on the way is signed again with the same number.
+- A proof never moves a provider's last heartbeat to an earlier block.
+- The runtime still does not verify the provider's signature in a proof (unchanged).
+
+Tests required: a gap is refused and the next number still accepted; an older observation leaves
+the heartbeat where it is.
+
 ## Verification
 
 Checked against source: `blockchain/pallets/network-validator/src/lib.rs:485-500,549-800,988-1010`;
