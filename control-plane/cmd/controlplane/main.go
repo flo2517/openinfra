@@ -357,6 +357,7 @@ func run() error {
 			slog.Warn("OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED is not a parsable boolean; keeping off-chain scheduling", "value", raw, "error", parseErr)
 		case parsed:
 			worker.SetOnChainScheduler(registrar)
+			workloadService.EnableGPUWorkloads()
 			slog.Info("on-chain workload scheduling enabled on the Control Plane side (also requires the chain-side OnChainSchedulingEnabled flag)")
 		}
 	}

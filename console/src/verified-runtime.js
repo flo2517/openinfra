@@ -3,7 +3,10 @@
 // metadata and source) must list the same spec_version; a test enforces that.
 // The page shows no amount, count or lease field unless the chain's spec_version
 // is in this list, and says so instead.
-export const VERIFIED_SPEC_VERSIONS = Object.freeze([36, 37]);
+// Spec 38 (ADR-054) added the GPU fields to an offer and to schedule_workload. The
+// decoders and the vendored encoder follow that layout only, so an older chain is
+// not verified: a longer list would show wrong offers and prepare wrong calls.
+export const VERIFIED_SPEC_VERSIONS = Object.freeze([38]);
 
 // checkRuntime reads the chain's spec_version and reports whether it is verified.
 export async function checkRuntime(rpc) {

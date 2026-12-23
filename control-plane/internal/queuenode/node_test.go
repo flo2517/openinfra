@@ -39,7 +39,7 @@ func (f fakeLeases) Consumer(id uint64) ([32]byte, bool) {
 // fakeRegistry is a finalized head at a fixed height; Queue is not used here.
 type fakeRegistry struct{ height uint64 }
 
-func (r fakeRegistry) Queue([32]byte) (queueregistry.Record, error) {
+func (r fakeRegistry) Queue(_, _ [32]byte) (queueregistry.Record, error) {
 	return queueregistry.Record{}, errors.New("not used by the node tests")
 }
 

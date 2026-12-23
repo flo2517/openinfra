@@ -28,6 +28,9 @@ type verifiedPoint struct {
 	FirstSequence uint64 `json:"first_sequence"`
 	LastSequence  uint64 `json:"last_sequence"`
 	LastLinkHex   string `json:"last_link_hex"`
+	// HeadHeight is the highest checked head height seen for this stream (SG18). A later read
+	// whose newest checked head is lower has lost a head: withheld or rolled back.
+	HeadHeight uint64 `json:"head_height,omitempty"`
 }
 
 type progressFile struct {
@@ -145,6 +148,9 @@ func progressAlerts(prev *verifiedPoint, r logReport, acceptLaterStart bool) []s
 			alerts = append(alerts, fmt.Sprintf("the stream was sealed differently at sequence %d: its batch link is not the one verified before", prev.LastSequence))
 		}
 	}
+	if prev.HeadHeight > 0 && r.HeadHeight < prev.HeadHeight {
+		alerts = append(alerts, fmt.Sprintf("the newest checked head is at height %d, but a head at height %d was seen before: a head was withheld or the store rolled back", r.HeadHeight, prev.HeadHeight))
+	}
 	if r.From > prev.FirstSequence && !acceptLaterStart {
 		alerts = append(alerts, fmt.Sprintf("the stream now starts at sequence %d, later than the %d it was verified from before (pass --accept-later-start if retention removed the old batches)", r.From, prev.FirstSequence))
 	}
@@ -178,6 +184,10 @@ func applyProgress(path string, genesis [32]byte, lease uint64, stream string, r
 	if !ok {
 		return errors.New("progress: the verified point is not in any batch")
 	}
+	headHeight := r.HeadHeight
+	if prev := findPoint(file, genesisHex, lease, stream); prev != nil && prev.HeadHeight > headHeight {
+		headHeight = prev.HeadHeight
+	}
 	setPoint(&file, verifiedPoint{
 		GenesisHex:    genesisHex,
 		LeaseID:       lease,
@@ -185,6 +195,7 @@ func applyProgress(path string, genesis [32]byte, lease uint64, stream string, r
 		FirstSequence: r.From,
 		LastSequence:  r.Last,
 		LastLinkHex:   hex.EncodeToString(link[:]),
+		HeadHeight:    headHeight,
 	})
 	return writeProgress(path, file)
 }
