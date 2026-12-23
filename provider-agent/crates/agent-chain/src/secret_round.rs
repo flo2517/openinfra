@@ -266,7 +266,9 @@ type SourceList = Vec<Box<dyn agent_core::secret_rotation::UpdateSource + Send +
 
 /// Resolves the mailbox sources of many leases, at most [`SYNC_THREADS`] at once, each
 /// under [`SOURCE_DEADLINE`]. A lease whose resolution panics or expires gets an empty
-/// list (logged), and the others are not held up by it.
+/// list (logged), and the others are not held up by it. The deadline ends the wait, not
+/// the resolver thread behind it (`lookup_host` cannot be cancelled), so a timed-out
+/// lookup can outlive its slot by one blocking-pool thread.
 pub async fn gather_sources<F, Fut>(leases: Vec<u64>, resolve: F) -> LeaseSources
 where
     F: Fn(u64) -> Fut + Send + Sync + 'static,
@@ -1100,6 +1102,8 @@ mod tests {
                     // The lookup that never answers: only its own deadline ends it.
                     std::future::pending::<()>().await;
                 }
+                // Every other lookup takes a second, so all twelve would overlap without the bound.
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 r.fetch_sub(1, Ordering::SeqCst);
                 Vec::new()
             }
