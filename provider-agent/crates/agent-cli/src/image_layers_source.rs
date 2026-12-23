@@ -45,6 +45,26 @@ impl StorageLayerFactory {
         }
     }
 
+    /// LY11a: only a part that was read and then turned out wrong could end the deployment, and a
+    /// mailbox's answer never does. Every lookup that yields no usable part is a retry, so the start
+    /// limit (LY11) is the only end. The reason of an invalid part is kept for the log.
+    pub(crate) fn part_from_lookup(
+        lookup: Result<LayersLookup, String>,
+    ) -> Result<agent_chain::image_layers_part::LayersPart, SourceError> {
+        match lookup {
+            Ok(LayersLookup::Found(part)) => Ok(part),
+            Ok(LayersLookup::Absent) => Err(SourceError::Retry(
+                "no image-layers part for this lease yet".to_string(),
+            )),
+            Ok(LayersLookup::Invalid(reason)) => Err(SourceError::Retry(format!(
+                "the image-layers part is not usable yet: {reason}"
+            ))),
+            Err(error) => Err(SourceError::Retry(format!(
+                "the image-layers part could not be read yet: {error}"
+            ))),
+        }
+    }
+
     /// One deployment's sources. A mailbox that does not answer, or a part not published yet, is
     /// `Retry` (LY11). An invalid or refused part is `Refuse`, and the reason names the rule.
     async fn sources(&self, lease: u64) -> Result<Vec<SourceRef>, SourceError> {
@@ -59,14 +79,11 @@ impl StorageLayerFactory {
         let provider = self.provider.ok_or_else(|| {
             refuse("this Agent has no chain account, so no image-layers part can be read")
         })?;
-        let part = match delivery.fetch_layers_part(lease, provider).await {
-            Ok(LayersLookup::Found(part)) => part,
-            Ok(LayersLookup::Absent) => {
-                return Err(retry("no image-layers part for this lease yet"))
-            }
-            Ok(LayersLookup::Invalid(reason)) => return Err(SourceError::Refuse(reason)),
-            Err(_) => return Err(retry("the image-layers part could not be read yet")),
-        };
+        let lookup = delivery
+            .fetch_layers_part(lease, provider)
+            .await
+            .map_err(|error| error.to_string());
+        let part = Self::part_from_lookup(lookup)?;
         if part.nodes.is_empty() {
             return Err(refuse(
                 "the lease's image-layers part names no storage node",
@@ -222,5 +239,26 @@ impl agent_api::specdelivery::ImageLayersPrepare for OrdinaryImagePrepare {
                 | agent_api::functionsweep::PullError::Mismatch(reason)
                 | agent_api::functionsweep::PullError::Unavailable(reason) => reason,
             })
+    }
+}
+
+#[cfg(test)]
+mod ly11a_tests {
+    use super::*;
+
+    #[test]
+    fn a_mailbox_answer_that_is_not_a_usable_part_is_always_a_retry() {
+        for lookup in [
+            Ok(LayersLookup::Absent),
+            Ok(LayersLookup::Invalid(
+                "the layer part does not open for this lease".into(),
+            )),
+            Err("the mailbox did not answer".to_string()),
+        ] {
+            match StorageLayerFactory::part_from_lookup(lookup) {
+                Err(SourceError::Retry(_)) => {}
+                other => panic!("expected a retry, got {:?}", other.err()),
+            }
+        }
     }
 }

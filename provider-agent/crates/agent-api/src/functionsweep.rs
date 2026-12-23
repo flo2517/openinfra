@@ -111,6 +111,14 @@ pub async fn start_deadline_passed(
     let Some(record) = scheduled else {
         return false;
     };
+    // LY11b: a deployment already confirmed on chain is past its start. Only the lease's end
+    // (checked above) can end its wait. A failed read keeps waiting.
+    let Ok(confirmed_at) = chain.read_confirmation(lease_id).await else {
+        return false;
+    };
+    if confirmed_at != 0 {
+        return false;
+    }
     let Ok(head) = chain.finalized_head().await else {
         return false;
     };
@@ -584,6 +592,7 @@ mod recovery_tests {
         reachable: Mutex<bool>,
         scheduled: Mutex<Option<agent_chain::codec::SchedulingRecord>>,
         head: Mutex<u64>,
+        confirmed: Mutex<u32>,
     }
 
     #[async_trait]
@@ -610,6 +619,9 @@ mod recovery_tests {
         }
         async fn lag_status(&self) -> Result<agent_chain::verifier::LagStatus, ChainError> {
             unimplemented!()
+        }
+        async fn read_confirmation(&self, _lease_id: u64) -> Result<u32, ChainError> {
+            Ok(*self.confirmed.lock().unwrap())
         }
         async fn read_storage_finalized(&self, _key: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
             Ok(None)
@@ -789,6 +801,7 @@ mod recovery_tests {
             reachable: Mutex::new(true),
             scheduled: Mutex::new(None),
             head: Mutex::new(0),
+            confirmed: Mutex::new(0),
         }
     }
 
@@ -816,6 +829,34 @@ mod recovery_tests {
             "the lease's end passes it"
         );
         assert!(!start_deadline_passed(&chain, 7, 5, 4).await);
+    }
+
+    /// LY11b: a deployment already confirmed on chain is not abandoned at the start limit after an
+    /// Agent restart. Its lease end still ends the wait, and the confirmation is read per call.
+    #[tokio::test]
+    async fn a_confirmed_deployment_is_not_abandoned_at_the_start_limit() {
+        let chain = chain_with(7, lease(5, LeaseState::Active));
+        let timeout = u64::from(agent_chain::pull::DEPLOYMENT_TIMEOUT_BLOCKS);
+        *chain.scheduled.lock().unwrap() = Some(agent_chain::codec::SchedulingRecord {
+            workload_id_hash: [0; 32],
+            provider: [1; 32],
+            cpu: 1,
+            ram: 1,
+            storage: 1,
+            scheduled_at: 100,
+        });
+        *chain.head.lock().unwrap() = 100 + timeout + 10;
+        *chain.confirmed.lock().unwrap() = 0;
+        assert!(start_deadline_passed(&chain, 7, u64::MAX, 0).await);
+        *chain.confirmed.lock().unwrap() = 99 + timeout as u32;
+        assert!(
+            !start_deadline_passed(&chain, 7, u64::MAX, 0).await,
+            "confirmed: still waiting"
+        );
+        assert!(
+            start_deadline_passed(&chain, 7, 5, 5).await,
+            "the lease end still passes it"
+        );
     }
 
     fn fetch_with(outcome: Result<(), FunctionFetchError>) -> Fetch {

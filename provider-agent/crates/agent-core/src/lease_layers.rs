@@ -675,6 +675,11 @@ impl LeaseLayers {
         self.pending.iter().cloned().collect()
     }
 
+    /// IL1: references a pass did not reach are queued, so the next pass gets them.
+    pub fn queue_removals(&mut self, references: impl IntoIterator<Item = String>) {
+        self.pending.extend(references);
+    }
+
     /// Records that Docker removed this reference.
     pub fn finish_removal(&mut self, reference: &str) {
         self.pending.remove(reference);

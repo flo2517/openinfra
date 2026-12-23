@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -122,6 +123,11 @@ func runPublishPart(args []string, stdout, stderr io.Writer) error {
 		if len(layer.Objects) == 0 {
 			return fmt.Errorf("layer %s has no stored object", layer.Digest)
 		}
+		// LY12: the part names one object per layer. A layer stored as several would be read from
+		// its first object only and fail its digest on every read, so it is refused before signing.
+		if err := checkOneObject(layer.Digest, len(layer.Objects)); err != nil {
+			return err
+		}
 		names = append(names, layer.Objects[0])
 		digestOf[layer.Objects[0]] = layer.Digest
 	}
@@ -133,6 +139,10 @@ func runPublishPart(args []string, stdout, stderr io.Writer) error {
 	for _, value := range splitLocators(nodesRaw) {
 		address, err := tenantobjects.ParseNodeAddress(value)
 		if err != nil {
+			return err
+		}
+		// LY12: the Agent refuses a host name, so it is refused here before anything is signed.
+		if err := checkIPHost(value, address.HostPort); err != nil {
 			return err
 		}
 		nodes = append(nodes, address)
@@ -333,4 +343,22 @@ func putLayersPart(ctx context.Context, client *http.Client, locator string, lea
 	defer response.Body.Close()
 	_, _ = io.Copy(io.Discard, response.Body)
 	return response.StatusCode, nil
+}
+
+// checkOneObject refuses a layer stored as more than one object (LY12).
+func checkOneObject(digest string, objects int) error {
+	if objects > 1 {
+		return fmt.Errorf("layer %s is stored as %d objects; a part names one object per layer", digest, objects)
+	}
+	return nil
+}
+
+// checkIPHost refuses a node whose host is a name, not an IP address (LY12): the Agent refuses
+// those, so the part would fail on every read.
+func checkIPHost(value, hostPort string) error {
+	host, _, err := net.SplitHostPort(hostPort)
+	if err != nil || net.ParseIP(host) == nil {
+		return fmt.Errorf("node %q: the host must be an IP address; the Agent refuses a host name", value)
+	}
+	return nil
 }

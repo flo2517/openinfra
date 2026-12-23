@@ -442,17 +442,73 @@ const IMAGE_REMOVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// IL1: the most removals one pass asks Docker for. The rest wait for the next pass.
 const MAX_IMAGE_REMOVALS_PER_PASS: usize = 16;
 
-/// One removal, bounded by `IMAGE_REMOVE_TIMEOUT`. A timeout keeps the reference for a later pass.
-async fn bounded_removal(engine: &dyn ContainerEngine, reference: &str) -> Result<(), String> {
+/// What one bounded removal came to (IL1).
+enum Removal {
+    Done,
+    /// Docker answered no: the reference is kept for a later pass.
+    Failed(String),
+    /// Docker did not answer in time: the pass stops here, and the rest waits.
+    TimedOut,
+}
+
+/// One removal, bounded by `IMAGE_REMOVE_TIMEOUT`.
+async fn bounded_removal(engine: &dyn ContainerEngine, reference: &str) -> Removal {
     match tokio::time::timeout(
         IMAGE_REMOVE_TIMEOUT,
         engine.remove_image_reference(reference),
     )
     .await
     {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(error)) => Err(error.to_string()),
-        Err(_) => Err("the daemon did not answer in time".to_string()),
+        Ok(Ok(())) => Removal::Done,
+        Ok(Err(error)) => Removal::Failed(error.to_string()),
+        Err(_) => Removal::TimedOut,
+    }
+}
+
+/// IL1: where the next pass starts in the pending list, so that references which keep failing
+/// do not starve the rest. Each pass moves on by one pass's worth.
+static REMOVAL_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The references one pass asks Docker for: a window of the pending list, rotated by the cursor.
+fn removal_window(pending: &[String], cursor: usize) -> Vec<String> {
+    let n = pending.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let start = cursor % n;
+    (0..n.min(MAX_IMAGE_REMOVALS_PER_PASS))
+        .map(|i| pending[(start + i) % n].clone())
+        .collect()
+}
+
+/// The cursor for the next pass: each pass moves on by one window.
+fn next_removal_cursor() -> usize {
+    REMOVAL_CURSOR.fetch_add(
+        MAX_IMAGE_REMOVALS_PER_PASS,
+        std::sync::atomic::Ordering::Relaxed,
+    )
+}
+
+#[cfg(test)]
+mod il1_window_tests {
+    use super::*;
+
+    #[test]
+    fn a_pass_takes_a_window_that_moves_on_so_no_reference_is_starved() {
+        let pending: Vec<String> = (0..40).map(|i| format!("r{i:02}")).collect();
+        let first = removal_window(&pending, 0);
+        let second = removal_window(&pending, MAX_IMAGE_REMOVALS_PER_PASS);
+        let third = removal_window(&pending, 2 * MAX_IMAGE_REMOVALS_PER_PASS);
+        assert_eq!(first.len(), MAX_IMAGE_REMOVALS_PER_PASS);
+        assert_eq!(first[0], "r00");
+        assert_eq!(second[0], "r16");
+        assert_eq!(third[0], "r32");
+        let mut reached: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for pass in 0..3 {
+            reached.extend(removal_window(&pending, pass * MAX_IMAGE_REMOVALS_PER_PASS));
+        }
+        assert_eq!(reached.len(), 40);
+        assert!(removal_window(&[], 5).is_empty());
     }
 }
 
@@ -2400,6 +2456,21 @@ impl DockerExecutor {
     /// so the listener refuses the lease. Its references stay pending until Docker
     /// confirms each removal, and every pending reference is retried here. Blobs no live
     /// lease covers are deleted. A failure is logged and never blocks the stop.
+    /// KC16b: the stop finished, so no container is left for the workload. A record that no longer
+    /// exists has nothing left to keep, so it counts as finished.
+    fn stop_finished(&self, workload_id: &str) -> bool {
+        match self.state.workload(workload_id) {
+            // A stop that removed the container ends in Stopped; a failed workload's stop ends
+            // only when its container was removed (discard_container clears the id).
+            Ok(record) => match record.phase {
+                WorkloadPhase::Stopped => true,
+                WorkloadPhase::Failed => record.container_id.is_none(),
+                _ => false,
+            },
+            Err(_) => true,
+        }
+    }
+
     async fn release_image_layers(&self, workload_id: &str) {
         if self.image_layers.is_none() {
             return;
@@ -2451,16 +2522,20 @@ impl DockerExecutor {
             Err(_) => return 0,
         };
         let mut confirmed = 0;
-        for reference in pending.into_iter().take(MAX_IMAGE_REMOVALS_PER_PASS) {
+        for reference in removal_window(&pending, next_removal_cursor()) {
             match bounded_removal(self.engine.as_ref(), &reference).await {
-                Ok(()) => {
+                Removal::Done => {
                     if let Ok(mut guard) = layers.records.write() {
                         guard.finish_removal(&reference);
                     }
                     confirmed += 1;
                 }
-                Err(error) => {
+                Removal::Failed(error) => {
                     warn!(%reference, %error, "image layers: reference kept, retried later")
+                }
+                Removal::TimedOut => {
+                    warn!("image layers: the daemon did not answer in time; the pass stops");
+                    break;
                 }
             }
         }
@@ -2525,12 +2600,30 @@ impl DockerExecutor {
             }
         }
         let mut removed = 0;
-        for reference in stale.into_iter().take(MAX_IMAGE_REMOVALS_PER_PASS) {
-            match bounded_removal(self.engine.as_ref(), &reference).await {
-                Ok(()) => removed += 1,
-                Err(error) => {
-                    warn!(%reference, %error, "image layers: stale reference not removed")
+        let mut queued = Vec::new();
+        let mut stopped = false;
+        for (index, reference) in stale.iter().enumerate() {
+            if stopped || index >= MAX_IMAGE_REMOVALS_PER_PASS {
+                queued.push(reference.clone());
+                continue;
+            }
+            match bounded_removal(self.engine.as_ref(), reference).await {
+                Removal::Done => removed += 1,
+                Removal::Failed(error) => {
+                    warn!(%reference, %error, "image layers: stale reference not removed");
+                    queued.push(reference.clone());
                 }
+                Removal::TimedOut => {
+                    warn!("image layers: the daemon did not answer in time; the pass stops");
+                    stopped = true;
+                    queued.push(reference.clone());
+                }
+            }
+        }
+        // IL1: what this pass did not reach waits in the pending list for the next pass.
+        if !queued.is_empty() {
+            if let Ok(mut guard) = layers.records.write() {
+                guard.queue_removals(queued);
             }
         }
         removed += self.retry_image_removals().await;
@@ -3972,8 +4065,9 @@ impl Executor for DockerExecutor {
         let result = self.stop_locked(workload_id).await;
         // KC16: the network and the image layers are released only once the stop has finished. A
         // failed stop may leave the container running, so its network and its layers stay until a
-        // later pass finishes the stop.
-        if result.is_ok() {
+        // later pass finishes the stop. KC16b: a stop that answered Ok but could not remove the
+        // container (the record still names it) is not finished either.
+        if result.is_ok() && self.stop_finished(workload_id) {
             if let Some(account) = self.tenant_of_workload(workload_id) {
                 self.release_tenant_network(account).await;
             }
@@ -3991,7 +4085,7 @@ impl Executor for DockerExecutor {
     async fn remove_retired(&self, workload_id: &str) -> Result<()> {
         let _guard = self.operation_lock.lock().await;
         let result = self.remove_retired_locked(workload_id).await;
-        if result.is_ok() {
+        if result.is_ok() && self.stop_finished(workload_id) {
             if let Some(account) = self.tenant_of_workload(workload_id) {
                 self.release_tenant_network(account).await;
             }
@@ -6813,6 +6907,37 @@ mod tests {
             .await
             .expect("stopped"));
         assert_eq!(engine.started.lock().expect("started").len(), 1);
+    }
+
+    /// KC16b: a stop that answered Ok but left the container on the record is not finished, so the
+    /// network and the layers stay until a later stop removes it.
+    #[tokio::test]
+    async fn kc16b_a_stop_that_left_the_container_is_not_finished_until_it_is_removed() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        engine.security_group_failures.lock().expect("lock").insert(
+            "container-1".to_string(),
+            "nft: Operation not permitted".to_string(),
+        );
+        set(&engine.fail_stop, true);
+        set(&engine.fail_remove, true);
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = ruled_request();
+        let workload_id = request.workload_id.clone();
+        executor.deploy(request).await.expect_err("no rules");
+        assert!(!executor.stop_finished(&workload_id));
+
+        set(&engine.fail_stop, false);
+        set(&engine.fail_remove, true);
+        let _ = executor.stop(&workload_id).await;
+        assert!(
+            !executor.stop_finished(&workload_id),
+            "the container is still on the record"
+        );
+
+        set(&engine.fail_remove, false);
+        executor.stop(&workload_id).await.expect("stop");
+        assert!(executor.stop_finished(&workload_id));
     }
 
     #[tokio::test]
