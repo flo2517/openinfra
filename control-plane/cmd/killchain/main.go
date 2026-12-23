@@ -47,7 +47,7 @@ func main() {
 
 func run(ctx context.Context, args []string, out *os.File) (int, error) {
 	if len(args) == 0 {
-		return 1, errors.New("usage: killchain {round|reputation|reward|settle-reward|escrow-state|settle-escrow} [flags]")
+		return 1, errors.New("usage: killchain {round|reputation|reward|processed-lease|settle-reward|escrow-state|settle-escrow} [flags]")
 	}
 	cmd, rest := args[0], args[1:]
 	flags := flag.NewFlagSet(cmd, flag.ContinueOnError)
@@ -112,6 +112,20 @@ func run(ctx context.Context, args []string, out *os.File) (int, error) {
 		}
 		fmt.Fprintf(out, "compute=%d storage=%d network=%d availability=%d reliability=%d global=%d\n",
 			vector.Compute, vector.Storage, vector.Network, vector.Availability, vector.Reliability, vector.Global)
+		return 0, nil
+
+	case "processed-lease":
+		// Prints the points ProcessedLeases holds for the lease at the finalized head, or
+		// "missing" when the pallet has no record (a settle that did not credit it).
+		points, found, err := rpc.LatestProcessedLeasePoints(ctx, *lease)
+		if err != nil {
+			return 1, err
+		}
+		if !found {
+			fmt.Fprintln(out, "missing")
+			return 0, nil
+		}
+		fmt.Fprintln(out, points)
 		return 0, nil
 
 	case "reward":

@@ -117,21 +117,34 @@ points_before="$("$kc" reward -rpc "$E2E_HOOK_CHAIN_RPC" -provider "$E2E_HOOK_PR
 if [[ "$k7_status" != "pass" ]]; then
   k6_status="fail"; k6_note="settle_provider_reward needs the escrow settled (K7), which did not pass: $k7_note"
 elif settle_reward_out="$("$kc" settle-reward -rpc "$E2E_HOOK_CHAIN_RPC" -key "$key_file" -lease "$lease" 2>&1)"; then
-  points_after=""
+  # settle-reward waits for inclusion and fails by name on a dispatch error. Here, the
+  # pallet's own record of what it credited is the reference: ProcessedLeases[lease]
+  # is written once, with the points, when the settle succeeds. The check proves the
+  # lease was credited exactly once and that the provider's balance moved by that
+  # amount. It does NOT prove the formula is right; the formula's unit tests in
+  # blockchain/pallets/rewards are the place for that.
+  processed=""
   for _ in $(seq 1 40); do
-    points_after="$("$kc" reward -rpc "$E2E_HOOK_CHAIN_RPC" -provider "$E2E_HOOK_PROVIDER" 2>/dev/null)" || points_after=""
-    if [[ -n "$points_before" && -n "$points_after" && "$points_after" -gt "$points_before" ]]; then
+    processed="$("$kc" processed-lease -rpc "$E2E_HOOK_CHAIN_RPC" -lease "$lease" 2>/dev/null)" || processed=""
+    if [[ -n "$processed" && "$processed" != "missing" ]]; then
       break
     fi
     sleep 3
   done
-  if [[ -n "$points_before" && -n "$points_after" && "$points_after" -gt "$points_before" ]] \
-      && "$kc" reputation -rpc "$E2E_HOOK_CHAIN_RPC" -provider "$E2E_HOOK_PROVIDER" >/dev/null 2>&1; then
+  points_after="$("$kc" reward -rpc "$E2E_HOOK_CHAIN_RPC" -provider "$E2E_HOOK_PROVIDER" 2>/dev/null)" || points_after=""
+  if [[ "$processed" == "missing" || -z "$processed" ]]; then
+    k6_status="fail"; k6_note="settle_provider_reward was included, but the pallet holds no ProcessedLeases record for lease $lease, so the lease was not credited"
+  elif [[ "$processed" -eq 0 ]]; then
+    k6_status="fail"; k6_note="ProcessedLeases for lease $lease is 0: nothing was credited"
+  elif [[ -z "$points_before" || -z "$points_after" ]]; then
+    k6_status="fail"; k6_note="the provider's points could not be read before or after the settle (before=${points_before:-unreadable}, after=${points_after:-unreadable})"
+  elif (( points_after - points_before != processed )); then
+    k6_status="fail"; k6_note="the provider's points moved by $((points_after - points_before)) but the pallet credited $processed for lease $lease"
+  elif "$kc" reputation -rpc "$E2E_HOOK_CHAIN_RPC" -provider "$E2E_HOOK_PROVIDER" >/dev/null 2>&1; then
     k6_status="pass"
-    k6_note="settle_provider_reward for lease $lease raised the provider's reward points $points_before -> $points_after and a reputation vector exists. Not asserted: validator challenges and round closure (#361)."
+    k6_note="lease $lease was credited exactly once: ProcessedLeases holds $processed and the provider's points moved $points_before -> $points_after by the same amount, with a reputation vector present. This proves exactly-once crediting, not that the reward formula is right (the formula's own unit tests cover that). Not asserted: validator challenges and round closure (#361)."
   else
-    k6_status="fail"
-    k6_note="settle_provider_reward submitted ($settle_reward_out) but reward points did not rise ($points_before -> ${points_after:-unreadable})"
+    k6_status="fail"; k6_note="the points match the pallet's record but no reputation vector exists for the provider"
   fi
 else
   k6_status="fail"; k6_note="settle_provider_reward was refused: $settle_reward_out"

@@ -219,6 +219,22 @@ else
   [[ -n "$k9_note" ]] || k9_note="K9 failed without a note"
 fi
 
+
+# Suite 85 is the evidence for K1. Run it as a child process: it owns its own
+# fixtures and cleanup trap, and run.sh's contract is one suite per process.
+sub85_log="$sub_log_dir/suite-85.log"
+log "running suite 85 (evidence for K1) with the Control Plane stopped; log: $sub85_log"
+if bash "$repo_root/tests/e2e/suites/85-provider-join-no-cp.sh" >"$sub85_log" 2>&1; then
+  sub85_status="pass"
+  row_status[K1]="pass"; row_note[K1]="suite 85 : register, bond, vérification par gouvernance et activate par l'Agent ; Control Plane arrêté"
+else
+  sub85_status="fail"
+  row_status[K1]="fail"; row_note[K1]="suite 85 a échoué ; journal : $sub85_log"
+fi
+
+
+# ORDER (review, 23 Dec): suite 85 (K1) runs before suites 70 and 91 (K2-K7), so K6 is the
+# last reward step, after K7 and K9. The K9 row is computed above; its status is set here.
 # Suite 70 is the evidence for K2-K4. Run it as a child process: it owns its
 # own fixtures and cleanup trap, and run.sh's contract is one suite per process.
 # Suite 91 runs suite 70 with a hook (issue #338, ADR-047 slice 5): suite 70
@@ -289,18 +305,6 @@ fi
 
 row_status[K9]="$row_k9"
 row_note[K9]="$k9_note"
-
-# Suite 85 is the evidence for K1. Run it as a child process: it owns its own
-# fixtures and cleanup trap, and run.sh's contract is one suite per process.
-sub85_log="$sub_log_dir/suite-85.log"
-log "running suite 85 (evidence for K1) with the Control Plane stopped; log: $sub85_log"
-if bash "$repo_root/tests/e2e/suites/85-provider-join-no-cp.sh" >"$sub85_log" 2>&1; then
-  sub85_status="pass"
-  row_status[K1]="pass"; row_note[K1]="suite 85 : register, bond, vérification par gouvernance et activate par l'Agent ; Control Plane arrêté"
-else
-  sub85_status="fail"
-  row_status[K1]="fail"; row_note[K1]="suite 85 a échoué ; journal : $sub85_log"
-fi
 
 
 {
