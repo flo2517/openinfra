@@ -39,7 +39,7 @@ func setupInputs(t *testing.T, ownerHex string, maxReceives string) (wallet, rep
 }
 
 func setupArgs(t *testing.T, wallet, replicas, policy, out, version string) []string {
-	return []string{"--wallet", wallet, "--chain", fakeChain(t, [32]byte{1}), "--queue-id-hex", hex.EncodeToString([]byte("orders")),
+	return []string{"--wallet", wallet, "--chain", fakeChain(t, [32]byte{1}), "--nonce-hex", strings.Repeat("07", 32),
 		"--replicas-file", replicas, "--policy-file", policy, "--version", version, "--out", out}
 }
 
@@ -86,7 +86,7 @@ func TestSetupRefusesOlderAndDifferentPolicies(t *testing.T) {
 		t.Fatalf("an older version must be refused, got %v", err)
 	}
 	_, _, changed := setupInputs(t, hexOwner(t, wallet), "4")
-	if err := runQueueSetup([]string{"--wallet", wallet, "--chain", fakeChain(t, [32]byte{1}), "--queue-id-hex", hex.EncodeToString([]byte("orders")),
+	if err := runQueueSetup([]string{"--wallet", wallet, "--chain", fakeChain(t, [32]byte{1}), "--nonce-hex", strings.Repeat("07", 32),
 		"--replicas-file", replicas, "--policy-file", changed, "--version", "2", "--out", out}, &bytes.Buffer{}); err == nil ||
 		!strings.Contains(err.Error(), "different policy") {
 		t.Fatalf("a different policy under the same version must be refused, got %v", err)

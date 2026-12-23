@@ -25,12 +25,12 @@ func runQueueCreate(args []string, out io.Writer) error {
 	genesisOpts := genesisFlags(fs)
 	walletPath := fs.String("wallet", "", "the tenant's wallet seed file or keystore (the queue's owner)")
 	chainRPC := fs.String("chain", "", "the chain's JSON-RPC endpoint (loopback, or remote with --trust-rpc)")
-	queueIDHex := fs.String("queue-id-hex", "", "optional 32-byte random queue id; generated when empty")
+	nonceHex := fs.String("nonce-hex", "", "optional 32-byte random nonce; generated when empty. The queue id is derived from the owner and this nonce")
 	replicasFile := fs.String("replicas-file", "", "the replica set: one provider id (64 hex chars) per line; sorted and hashed here, duplicates refused")
 	policyFile := fs.String("policy-file", "", "the policy: key=value lines for replication_factor, write_quorum, retention_days, max_receives")
 	trustRPC := fs.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint (prints a warning on every run)")
 	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: tenantctl queue create --wallet <seed-file> --chain <json-rpc> --replicas-file <file> --policy-file <file> [--queue-id-hex <hex32>] [--trust-rpc]")
+		fmt.Fprintln(os.Stderr, "usage: tenantctl queue create --wallet <seed-file> --chain <json-rpc> --replicas-file <file> --policy-file <file> [--nonce-hex <hex32>] [--trust-rpc]")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -43,7 +43,7 @@ func runQueueCreate(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	queueID, err := queueIDBytes(*queueIDHex)
+	nonce, err := nonceBytes(*nonceHex)
 	if err != nil {
 		return err
 	}
@@ -67,6 +67,8 @@ func runQueueCreate(args []string, out io.Writer) error {
 	if policyOwner != owner {
 		return errors.New("--policy-file names an owner other than this wallet's account")
 	}
+	id := tenantclient.QueueIDFromNonce(owner, nonce)
+	queueID := id[:]
 	idHash := tenantclient.QueueIDHash(owner, queueID)
 	commitment := tenantclient.QueueCommitment(queueID, owner, replicaSet, policy)
 
@@ -80,26 +82,29 @@ func runQueueCreate(args []string, out io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(out, "queue_id: %s\n", hex.EncodeToString(queueID))
+	fmt.Fprintf(out, "nonce: %s\n", hex.EncodeToString(nonce[:]))
 	fmt.Fprintf(out, "queue_id_hash: %s\n", hex.EncodeToString(idHash[:]))
 	fmt.Fprintf(out, "commitment: %s\n", hex.EncodeToString(commitment[:]))
 	fmt.Fprintf(out, "submitted register: %s\n", extrinsic)
 	return nil
 }
 
-// queueIDBytes returns the given 32-byte id, or 32 fresh random bytes.
-func queueIDBytes(raw string) ([]byte, error) {
+// nonceBytes returns the given 32-byte nonce, or 32 fresh random bytes. The
+// queue id is derived from the owner and this nonce (tenantclient.QueueIDFromNonce).
+func nonceBytes(raw string) ([32]byte, error) {
+	var nonce [32]byte
 	if raw == "" {
-		id := make([]byte, 32)
-		if _, err := rand.Read(id); err != nil {
-			return nil, fmt.Errorf("random queue id: %w", err)
+		if _, err := rand.Read(nonce[:]); err != nil {
+			return nonce, fmt.Errorf("random nonce: %w", err)
 		}
-		return id, nil
+		return nonce, nil
 	}
-	id, err := hex.DecodeString(raw)
-	if err != nil || len(id) != 32 {
-		return nil, errors.New("--queue-id-hex must be 32 bytes of hex")
+	b, err := hex.DecodeString(raw)
+	if err != nil || len(b) != 32 {
+		return nonce, errors.New("--nonce-hex must be 32 bytes of hex")
 	}
-	return id, nil
+	copy(nonce[:], b)
+	return nonce, nil
 }
 
 // readReplicaAndPolicy reads the two commitment inputs from their files and
