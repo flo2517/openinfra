@@ -51,6 +51,12 @@ the Control Plane, and a rule for a provider that will not copy.
 
 - Storage nodes of ADR-068, `r = 3` on distinct accounts, `w = 2` to succeed. The provider does not count itself
   as one of the three.
+- The provider writes its copies with its own storage key, as an ordinary storage tenant. A node takes a write
+  only from a key it lists (ADR-068), so each node must list the provider's key. No write grant is needed: a grant
+  is given by the owner of a storage space to a writer (ADR-068 Amendment 2), and here the owner and the writer are
+  the same party. Amendment 2 is a Proposed draft on the `claude/storage-write-grant` branch, not on main, and it
+  covers an Agent writing a tenant's logs, which is a different case. **Open:** how a provider's key comes to be
+  listed on the nodes of other providers, which is part of question 4.
 - Storage is paid per node under ADR-081. Who pays for the copies is question 4 below.
 
 ### 4. The fingerprint on chain
