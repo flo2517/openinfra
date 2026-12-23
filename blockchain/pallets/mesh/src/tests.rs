@@ -267,3 +267,37 @@ fn only_the_provider_of_a_live_member_publishes_a_key() {
         );
     });
 }
+
+#[test]
+fn a_key_names_one_member_of_a_network() {
+    new_test_ext().execute_with(|| {
+        let publish = |lease_id: u64, key: [u8; 32]| {
+            Mesh::publish_mesh_key(RuntimeOrigin::signed(PROVIDER), lease_id, key)
+        };
+        for lease_id in 1..=3 {
+            assert_ok!(join(TENANT, lease_id));
+        }
+        assert_ok!(publish(1, KEY));
+        // Neither a first key nor a rotation can copy it.
+        assert_noop!(publish(2, KEY), Error::<Test>::KeyAlreadyInNetwork);
+        assert_ok!(publish(3, [11; 32]));
+        assert_noop!(publish(3, KEY), Error::<Test>::KeyAlreadyInNetwork);
+        assert_eq!(Mesh::memberships(3).unwrap().wg_public_key, Some([11; 32]));
+        // Its own key again is not a copy.
+        assert_ok!(publish(1, KEY));
+
+        // Free again once its member rotated it away, or left.
+        assert_ok!(publish(1, [12; 32]));
+        assert_ok!(publish(2, KEY));
+        assert_ok!(Mesh::leave_network(RuntimeOrigin::signed(TENANT), 2));
+        assert_ok!(publish(3, KEY));
+
+        // Another network is another interface.
+        assert_ok!(Mesh::join_network(
+            RuntimeOrigin::signed(TENANT),
+            4,
+            [8; 32]
+        ));
+        assert_ok!(publish(4, KEY));
+    });
+}

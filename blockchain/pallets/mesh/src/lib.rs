@@ -164,6 +164,8 @@ pub mod pallet {
         NotAMember,
         NetworkFull,
         InvalidPublicKey,
+        /// Another member of the same network already shows this key.
+        KeyAlreadyInNetwork,
         InsufficientDepositFunds,
     }
 
@@ -238,7 +240,9 @@ pub mod pallet {
         }
 
         /// The lease's provider publishes, or rotates, the lease's WireGuard
-        /// public key. Only the latest key is kept.
+        /// public key. Only the latest key is kept. A key that another member
+        /// of the network shows is refused: a peer is identified by its key, so
+        /// a copy would cut the first member off.
         #[pallet::call_index(2)]
         #[pallet::weight(T::WeightInfo::publish_mesh_key())]
         pub fn publish_mesh_key(
@@ -252,11 +256,16 @@ pub mod pallet {
             ensure!(lease.live, Error::<T>::LeaseNotLive);
             // The all-zero string is not a usable X25519 public key.
             ensure!(wg_public_key != [0u8; 32], Error::<T>::InvalidPublicKey);
-            Memberships::<T>::try_mutate(lease_id, |membership| -> DispatchResult {
-                let membership = membership.as_mut().ok_or(Error::<T>::NotAMember)?;
-                membership.wg_public_key = Some(wg_public_key);
-                Ok(())
-            })?;
+            let mut membership = Memberships::<T>::get(lease_id).ok_or(Error::<T>::NotAMember)?;
+            let taken = Networks::<T>::get(&membership.consumer, membership.network_tag)
+                .iter()
+                .flatten()
+                .filter(|member| **member != lease_id)
+                .filter_map(Memberships::<T>::get)
+                .any(|member| member.wg_public_key == Some(wg_public_key));
+            ensure!(!taken, Error::<T>::KeyAlreadyInNetwork);
+            membership.wg_public_key = Some(wg_public_key);
+            Memberships::<T>::insert(lease_id, membership);
             Self::deposit_event(Event::MeshKeyPublished {
                 lease_id,
                 wg_public_key,

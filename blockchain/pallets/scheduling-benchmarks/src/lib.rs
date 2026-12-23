@@ -202,12 +202,27 @@ pub fn fund_scheduled_escrow<T: Config>(consumer: &T::AccountId, lease_id: u64) 
 /// The mesh network every suite joins.
 pub const MESH_TAG: [u8; 32] = [7; 32];
 
-/// Fills `consumer`'s network with other leases to one short of
-/// `MaxNetworkMembers`, so the free-slot scan and the slot vector are at
-/// their largest.
+/// Fills `consumer`'s network with other members, each with its key, to one
+/// short of `MaxNetworkMembers`, so the free-slot scan, the slot vector and the
+/// search for a repeated key are at their largest.
 pub fn fill_network<T: Config>(consumer: &T::AccountId) {
     let others = <T as pallet_mesh::Config>::MaxNetworkMembers::get() - 1;
-    let slots: Vec<Option<u64>> = (0..others).map(|i| Some(u64::MAX - u64::from(i))).collect();
+    let slots: Vec<Option<u64>> = (0..others)
+        .map(|i| {
+            let lease_id = u64::MAX - u64::from(i);
+            pallet_mesh::Memberships::<T>::insert(
+                lease_id,
+                pallet_mesh::Membership::<T> {
+                    consumer: consumer.clone(),
+                    network_tag: MESH_TAG,
+                    slot: i as u8,
+                    wg_public_key: Some([100 + i as u8; 32]),
+                    deposit: <T as pallet_mesh::Config>::MembershipDeposit::get(),
+                },
+            );
+            Some(lease_id)
+        })
+        .collect();
     let slots: frame_support::BoundedVec<
         Option<u64>,
         <T as pallet_mesh::Config>::MaxNetworkMembers,

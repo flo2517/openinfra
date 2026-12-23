@@ -1773,15 +1773,15 @@ impl pallet_mesh::Config for Runtime {
 pub struct MeshWeightInfo;
 impl pallet_mesh::WeightInfo for MeshWeightInfo {
     fn join_network() -> Weight {
-        measured(97_340_000, 4_673, 10, 6)
+        measured(137_265_000, 5_097, 10, 6)
     }
 
     fn publish_mesh_key() -> Weight {
-        measured(28_060_000, 4_340, 7, 3)
+        measured(136_910_000, 43_768, 23, 3)
     }
 
     fn leave_network() -> Weight {
-        measured(62_190_000, 4_129, 8, 6)
+        measured(91_339_000, 4_535, 8, 6)
     }
 }
 
@@ -1962,13 +1962,13 @@ impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
     fn abandon_unstarted_lease() -> Weight {
         // Measured: a lease with max-shape delivery locators that is also a
         // member of a full mesh network, so every removal has a key to remove.
-        measured(143_400_000, 4_930, 14, 11)
+        measured(184_561_000, 5_336, 14, 11)
     }
 
     /// Measured (`SchedulingBench`): a funded escrow, cancelled inside the
     /// fee window.
     fn cancel_unstarted_lease() -> Weight {
-        measured(301_500_000, 5_361, 21, 16)
+        measured(354_958_000, 5_684, 21, 16)
     }
 
     fn confirm_deployed() -> Weight {
@@ -2039,7 +2039,7 @@ impl pallet_openinfra_lease::WeightInfo for LeaseWeightInfo {
 
     fn expire_lease() -> Weight {
         // Measured with the terminal hook, on a member of a full mesh network.
-        measured(199_300_000, 4_930, 14, 11)
+        measured(199_300_000, 5_336, 14, 11)
     }
 
     fn dispute_lease() -> Weight {
@@ -2050,13 +2050,13 @@ impl pallet_openinfra_lease::WeightInfo for LeaseWeightInfo {
     fn resolve_lease_dispute() -> Weight {
         // Measured: Disputed -> Completed runs the terminal hook. Governance
         // adds its own weight on top.
-        measured(209_300_000, 5_007, 15, 12)
+        measured(209_300_000, 5_413, 15, 12)
     }
 
     fn request_completion() -> Weight {
         // Measured with the terminal hook, on a member of a full mesh network.
         // A Disputed lease takes the same arm.
-        measured(266_700_000, 4_930, 14, 11)
+        measured(266_700_000, 5_336, 14, 11)
     }
 }
 
@@ -2797,7 +2797,8 @@ impl pallet_escrow::WeightInfo for EscrowWeightInfo {
     }
 
     fn complete_and_payout() -> Weight {
-        measured(420_961_000, 13_305, 31, 19)
+        // Also completes the lease, which leaves a full mesh network.
+        measured(605_293_000, 14_120, 33, 21)
     }
 
     fn refund_escrow() -> Weight {
@@ -5593,7 +5594,7 @@ mod tests {
                     &tenant,
                 )
             };
-            for lease_id in [completed, abandoned, cancelled] {
+            for (key, lease_id) in [(9_u8, completed), (10, abandoned), (11, cancelled)] {
                 assert_ok!(Mesh::join_network(
                     RuntimeOrigin::signed(tenant.clone()),
                     lease_id,
@@ -5602,7 +5603,7 @@ mod tests {
                 assert_ok!(Mesh::publish_mesh_key(
                     RuntimeOrigin::signed(provider.clone()),
                     lease_id,
-                    [9_u8; 32]
+                    [key; 32]
                 ));
             }
             assert_eq!(held(), 3 * MeshMembershipDeposit::get());
