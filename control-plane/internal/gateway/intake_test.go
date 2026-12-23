@@ -208,3 +208,21 @@ func TestARefusedDeclarationStillAnswers409(t *testing.T) {
 		t.Fatalf("status = %d for a forged declaration; want 409", rec.Code)
 	}
 }
+
+// GC3c: the intake never decides at a head below one it has already used.
+func TestTheIntakeNeverGoesBackToAnOlderHead(t *testing.T) {
+	c, _, decl, _, _ := callerFixture(t, activeFacts())
+	heads := []uint64{100, 99}
+	i := 0
+	in, _ := NewIntake(c, NewDeclared(), func(context.Context) (string, uint64, error) {
+		n := heads[i]
+		i++
+		return "0x1", n, nil
+	})
+	if rec := post(t, in, wireOf(decl)); rec.Code == http.StatusServiceUnavailable {
+		t.Fatal("the first request was refused")
+	}
+	if rec := post(t, in, wireOf(decl)); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("a lower head was used: status %d", rec.Code)
+	}
+}

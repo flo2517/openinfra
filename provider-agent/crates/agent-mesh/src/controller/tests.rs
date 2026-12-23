@@ -25,6 +25,7 @@ struct State {
     /// The helper refuses these two calls, and takes the others.
     attach_refused: bool,
     detach_refused: bool,
+    genesis: u8,
 }
 
 /// One fake for the chain, the mailboxes and the helper.
@@ -48,6 +49,7 @@ impl Fake {
             let open = LeaseState {
                 open: true,
                 end_block: 1_000,
+                signer: [9; 32],
             };
             s.leases.insert(lease_id, open);
         });
@@ -73,6 +75,11 @@ impl Fake {
             s.records.retain(|r| r.sender_lease_id != lease_id);
             s.records.push(PeerRecord {
                 sender_node: [9; 32],
+                signer: [9; 32],
+                // Filled by the exchange from the turn it is asked in.
+                consumer: CONSUMER,
+                network_tag: TAG,
+                recipient_key: Key([0; 32]),
                 sender_lease_id: lease_id,
                 wg_public_key: Key([key; 32]),
                 endpoint: Some("203.0.113.9:51820".parse().unwrap()),
@@ -98,6 +105,7 @@ impl MeshChain for Fake {
                 hash: [0; 32],
                 number: s.head,
                 finality_lag: s.lag,
+                genesis: [s.genesis; 32],
             })
         })
     }
@@ -139,8 +147,15 @@ impl MeshChain for Fake {
 }
 
 impl PeerRecords for Fake {
-    async fn exchange(&self, _turn: Turn<'_>) -> Vec<PeerRecord> {
-        self.with(|s| s.records.clone())
+    async fn exchange(&self, turn: Turn<'_>) -> Arrived {
+        let mut records = self.with(|s| s.records.clone());
+        for record in &mut records {
+            record.recipient_key = turn.public_key.clone();
+        }
+        Arrived {
+            records,
+            preshared: BTreeMap::new(),
+        }
     }
 
     async fn forget(&self, _lease_id: u64) {}
@@ -879,4 +894,91 @@ fn a_state_file_others_can_read_is_refused() {
         |_| None,
     );
     assert!(opened.is_err());
+}
+
+/// Past its deadline a record still configures its peer (ADR-065 Amendment 2):
+/// nothing on chain has changed. Its address is dialled once, then left.
+#[tokio::test]
+async fn an_old_record_keeps_the_peer_and_its_address_is_dialled_once() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    published(&world, &mut controller).await;
+    world.fake.peer(OTHER, 1, 2, 1);
+    world.pass(&mut controller).await;
+    // The deadline passes and nothing newer arrives.
+    world.fake.with(|s| {
+        s.head = 900;
+        s.records.clear();
+    });
+    let report = only(world.pass_at(&mut controller, 0).await);
+    assert_eq!(report.state, PeerState::OldRecord);
+    let peers = peers_set(&world.fake.requests());
+    assert!(peers[0].endpoint.is_some() && !peers[0].forget_endpoint);
+    world.pass_at(&mut controller, 60).await;
+    let peers = peers_set(&world.fake.requests());
+    assert!(peers[0].endpoint.is_none() && peers[0].forget_endpoint);
+    // Much later, still no second burst.
+    world.pass_at(&mut controller, 3_600).await;
+    assert!(peers_set(&world.fake.requests())[0].endpoint.is_none());
+    // An address the peer's own handshake came from is left to WireGuard.
+    let roamed = Handshake {
+        public_key: Key([2; 32]),
+        at: Some(13_590),
+        endpoint: Some("198.51.100.4:51821".parse().unwrap()),
+    };
+    world.fake.with(|s| s.handshakes = vec![roamed]);
+    world.pass_at(&mut controller, 3_605).await;
+    let report = only(world.pass_at(&mut controller, 3_610).await);
+    assert_eq!(report.link, Link::Connected);
+    let peers = peers_set(&world.fake.requests());
+    assert_eq!((peers[0].endpoint, peers[0].forget_endpoint), (None, false));
+}
+
+#[tokio::test]
+async fn an_old_records_address_is_not_dialled_a_day_later() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    published(&world, &mut controller).await;
+    world.fake.peer(OTHER, 1, 2, 1);
+    world.pass(&mut controller).await;
+    world.fake.with(|s| {
+        s.head = 900 + 28_801;
+        s.records.clear();
+        for lease in s.leases.values_mut() {
+            lease.end_block = 100_000;
+        }
+    });
+    let report = only(world.pass(&mut controller).await);
+    assert_eq!(report.state, PeerState::OldRecord);
+    assert!(peers_set(&world.fake.requests())[0].endpoint.is_none());
+}
+
+/// What was verified once is not verified again: a changed signing key or
+/// another chain drops it.
+#[tokio::test]
+async fn a_replaced_signer_or_another_chain_drops_the_record() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    published(&world, &mut controller).await;
+    world.fake.peer(OTHER, 1, 2, 1);
+    world.pass(&mut controller).await;
+    assert_eq!(peers_set(&world.fake.requests()).len(), 1);
+
+    world
+        .fake
+        .with(|s| s.leases.get_mut(&OTHER).unwrap().signer = [1; 32]);
+    let report = only(world.pass(&mut controller).await);
+    assert_eq!(report.state, PeerState::KeyMismatch);
+    assert!(peers_set(&world.fake.requests()).is_empty());
+
+    world.fake.with(|s| {
+        s.leases.get_mut(&OTHER).unwrap().signer = [9; 32];
+        s.records.clear();
+    });
+    world.pass(&mut controller).await;
+    assert_eq!(peers_set(&world.fake.requests()).len(), 1);
+    world.fake.with(|s| s.genesis = 1);
+    let report = only(world.pass(&mut controller).await);
+    assert_eq!(report.state, PeerState::NoRecord);
+    assert!(peers_set(&world.fake.requests()).is_empty());
 }

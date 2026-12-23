@@ -66,6 +66,17 @@ type meshChain struct {
 	memberships map[uint64]Membership
 	// present maps an account to the key it rotated to.
 	present map[[32]byte][32]byte
+	// heads counts the times the finalized head was fixed.
+	heads int
+}
+
+type meshHead struct{ *meshChain }
+
+func (h meshHead) FinalizedBlock() uint64 { return h.finalized }
+
+func (c *meshChain) AtHead(context.Context) (MeshHead, error) {
+	c.heads++
+	return meshHead{c}, nil
 }
 
 func (c *meshChain) Lease(_ context.Context, id uint64) (LeaseFacts, bool, error) {
@@ -77,14 +88,14 @@ func (c *meshChain) Genesis(context.Context) ([32]byte, error)       { return c.
 func (c *meshChain) FinalizedBlock(context.Context) (uint64, error) {
 	return c.finalized, nil
 }
-func (c *meshChain) PresentKey(_ context.Context, account [32]byte) ([32]byte, error) {
-	if key, ok := c.present[account]; ok {
+func (h meshHead) PresentKey(_ context.Context, account [32]byte) ([32]byte, error) {
+	if key, ok := h.present[account]; ok {
 		return key, nil
 	}
 	return account, nil
 }
-func (c *meshChain) Membership(_ context.Context, id uint64) (Membership, bool, error) {
-	membership, ok := c.memberships[id]
+func (h meshHead) Membership(_ context.Context, id uint64) (Membership, bool, error) {
+	membership, ok := h.memberships[id]
 	return membership, ok, nil
 }
 
@@ -275,6 +286,54 @@ func TestPeerRecordStoreBounds(t *testing.T) {
 	}
 	if err := store.put(2, 1, 0, heldPeerRecord{}); err != ErrStoreFull {
 		t.Fatalf("a second recipient: %v", err)
+	}
+}
+
+func TestOneRequestReadsOneHead(t *testing.T) {
+	m := newMesh(t)
+	m.expect("put", m.put(2, 1, m.record(1, 2, 5)), 200)
+	status, _ := m.get(2, 2, 1000)
+	m.expect("get", status, 200)
+	if m.chain.heads != 2 {
+		t.Fatalf("%d heads for two requests", m.chain.heads)
+	}
+}
+
+func TestPeerRecordStoreBoundsItsBytes(t *testing.T) {
+	store := NewPeerRecordStore(8)
+	store.maxBytes = 10
+	record := func(sequence uint64, size int) heldPeerRecord {
+		return heldPeerRecord{sequence: sequence, deadline: 100, bytes: filled(1, size)}
+	}
+	expect := func(what string, got, want error) {
+		t.Helper()
+		if got != want {
+			t.Errorf("%s: %v, want %v", what, got, want)
+		}
+	}
+	expect("first", store.put(1, 1, 0, record(1, 6)), nil)
+	expect("over", store.put(2, 1, 0, record(1, 5)), ErrStoreFull)
+	expect("a longer replacement that does not fit", store.put(1, 1, 0, record(2, 11)), ErrStoreFull)
+	expect("a replacement counts once", store.put(1, 1, 0, record(3, 10)), nil)
+	store.forget(1)
+	expect("freed", store.put(2, 1, 0, record(1, 10)), nil)
+	store.drop(2, store.list(2)[0])
+	if store.size != 0 {
+		t.Errorf("%d bytes counted for nothing held", store.size)
+	}
+}
+
+func TestASourceOfFalseSignaturesIsTurnedAway(t *testing.T) {
+	m := newMesh(t)
+	forged := m.record(1, 2, 6)
+	forged.Signature = ed25519.Sign(m.keys[2], peerRecordSignedMessage(m.chain.genesis, forged))
+	for range maxBadSignaturesPerMinute {
+		m.expect("forged", m.put(2, 1, forged), 403)
+	}
+	read := m.chain.heads
+	m.expect("past the bound", m.put(2, 1, forged), 429)
+	if m.chain.heads != read {
+		t.Fatal("the chain was read for a source past its bound")
 	}
 }
 

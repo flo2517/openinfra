@@ -25,7 +25,7 @@ use crate::private_file;
 use crate::private_file::require_private;
 use crate::protocol::{Handshake, HelperClient, Peer, Request};
 use crate::reconcile::{
-    desired, reachable, Desired, Member, PeerRecord, PeerState, RecordBook, View,
+    desired, reachable, Desired, Member, PeerRecord, PeerState, Recipient, RecordBook, View,
     UNREACHABLE_AFTER_SECS,
 };
 use crate::secret::Key;
@@ -51,6 +51,8 @@ pub struct Head {
     pub number: u64,
     /// How many blocks old it is.
     pub finality_lag: u64,
+    /// The chain this is: what was kept from another is forgotten.
+    pub genesis: BlockHash,
 }
 
 /// `pallet-mesh::Memberships`, without the deposit.
@@ -68,6 +70,8 @@ pub struct LeaseState {
     /// Created or Active.
     pub open: bool,
     pub end_block: u64,
+    /// The key the lease's provider signs with now.
+    pub signer: [u8; 32],
 }
 
 /// The finalized chain, as far as the mesh reads and writes it (ADR-065 §8).
@@ -115,11 +119,19 @@ pub struct Turn<'a> {
 
 /// The peer record exchange (ADR-065 §3).
 pub trait PeerRecords: Send + Sync {
-    /// Sends the live peers what they lack, and returns the records received,
-    /// the newest of each sender, verified and decrypted.
-    fn exchange(&self, turn: Turn<'_>) -> impl Future<Output = Vec<PeerRecord>> + Send;
+    /// Hands the exchange this pass's view and takes what has arrived. It
+    /// does not wait on the network: a pass is never held up by a mailbox.
+    fn exchange(&self, turn: Turn<'_>) -> impl Future<Output = Arrived> + Send;
     /// Drops what was kept to send on behalf of a lease that left the mesh.
     fn forget(&self, lease_id: u64) -> impl Future<Output = ()> + Send;
+}
+
+/// What an exchange has for a lease: the records received, verified and
+/// decrypted, and the current pre-shared keys this end makes.
+#[derive(Debug, Default, Clone)]
+pub struct Arrived {
+    pub records: Vec<PeerRecord>,
+    pub preshared: BTreeMap<u64, Key>,
 }
 
 /// The privileged helper.
@@ -196,6 +208,8 @@ struct LeaseRecord {
     /// Where the interface was put, until it is detached.
     attached: Option<(NetworkTag, u8)>,
     port: Option<u16>,
+    /// The chain the records below come from.
+    genesis: BlockHash,
     /// Holds pre-shared keys: the state file is private like a key file.
     book: RecordBook,
 }
@@ -204,6 +218,8 @@ pub struct Controller<C, R, H> {
     chain: C,
     records: R,
     helper: H,
+    /// The chain of the last head read.
+    genesis: BlockHash,
     keys: KeyStore,
     directory: PathBuf,
     ports: RangeInclusive<u16>,
@@ -225,6 +241,10 @@ pub struct Controller<C, R, H> {
     /// listed.
     heard: BTreeMap<(u64, u64), Instant>,
 }
+
+/// How long past its record's deadline an address is still dialled at all:
+/// 24 hours.
+const OLD_ADDRESS_BLOCKS: u64 = 24 * 3_600 / BLOCK_TIME.as_secs();
 
 /// What to say of one peer, keeping `since` at its last handshake.
 fn link(handshake: Option<&Handshake>, since: &mut Instant, now: Now) -> Link {
@@ -252,6 +272,7 @@ fn ration(
     members: &[Member],
     last: &[Handshake],
     peers: &mut [Peer],
+    block: u64,
     now: Now,
 ) {
     for peer in peers {
@@ -270,7 +291,12 @@ fn ration(
             .iter()
             .find(|m| m.slot == peer.slot)
             .and_then(|m| book.record(m.lease_id));
+        let old = record.is_some_and(|r| r.deadline_block <= block);
         let dial = match (record, peer.endpoint) {
+            (Some(record), Some(endpoint)) if old => {
+                block <= record.deadline_block.saturating_add(OLD_ADDRESS_BLOCKS)
+                    && dialer.may_dial_old(endpoint.ip(), now.monotonic)
+            }
             (Some(record), Some(endpoint)) => {
                 dialer.may_dial(record.sender_node, endpoint.ip(), now.monotonic)
             }
@@ -278,7 +304,11 @@ fn ration(
         };
         if !dial {
             peer.endpoint = None;
-            peer.forget_endpoint = true;
+            // Past the deadline WireGuard keeps an address of its own, learned
+            // from a handshake; only the record's is taken away.
+            let learned = handshake.and_then(|h| h.endpoint).map(|e| e.ip());
+            let recorded = record.and_then(|r| r.endpoint).map(|e| e.ip());
+            peer.forget_endpoint = !old || learned.is_none() || learned == recorded;
         }
     }
 }
@@ -320,6 +350,7 @@ impl<C: MeshChain, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
             chain,
             records,
             helper,
+            genesis: [0; 32],
             keys,
             directory,
             ports,
@@ -355,6 +386,9 @@ impl<C: MeshChain, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
         }
         self.dialer.prune(now.monotonic);
         let head = self.chain.head().await;
+        if let Ok(head) = &head {
+            self.on_chain_of(head.genesis);
+        }
         for lease in leases {
             let report = match self.one(lease, &head, now).await {
                 Ok(report) => report,
@@ -366,6 +400,18 @@ impl<C: MeshChain, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
             tracing::warn!(%error, "cannot save the mesh state");
         }
         reports
+    }
+
+    /// Records and sequences are not verified again once stored, so what was
+    /// kept from another chain is forgotten.
+    fn on_chain_of(&mut self, genesis: BlockHash) {
+        for record in self.state.values_mut() {
+            if record.genesis != genesis {
+                record.genesis = genesis;
+                record.book = RecordBook::default();
+            }
+        }
+        self.genesis = genesis;
     }
 
     async fn one(
@@ -380,7 +426,12 @@ impl<C: MeshChain, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
             return Ok(Report::Refused);
         }
         let read = match head {
-            Ok(head) => self.read(*head, lease_id).await,
+            Ok(head) => match self.read(*head, lease_id).await {
+                // Each read is at the source's head of the moment: looked at
+                // again, so that a source that went back gives no view.
+                Ok(read) => self.chain.head().await.map(|_| read),
+                Err(error) => Err(error),
+            },
             Err(error) => Err(error.clone()),
         };
         let (head, found) = match read {
@@ -429,11 +480,25 @@ impl<C: MeshChain, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
             (recent, found, self.state.get(&lease_id))
         {
             if record.attached == Some((membership.network_tag, membership.slot)) {
+                let own = self
+                    .keys
+                    .private_key(lease_id)
+                    .ok()
+                    .map(|private| Recipient {
+                        consumer: membership.consumer,
+                        network_tag: membership.network_tag,
+                        public_key: public_of(&private),
+                    });
+                let Some(own) = own else {
+                    return self.drop_all(lease_id).await;
+                };
                 let view = View {
                     own_lease_id: lease_id,
                     finalized_block: head.number,
                     finality_lag: head.finality_lag,
                     max_finality_lag: MAX_FINALITY_LAG,
+                    own: &own,
+                    preshared: &BTreeMap::new(),
                     members,
                 };
                 if let Desired::Peers { peers, .. } = desired(&view, &record.book) {
@@ -455,9 +520,13 @@ impl<C: MeshChain, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
             }
         }
         if kept.is_empty() || self.set_peers(lease_id, kept).await.is_err() {
-            if let Err(error) = self.drop_peers(lease_id).await {
-                tracing::warn!(lease_id, %error, "cannot take the peers off");
-            }
+            self.drop_all(lease_id).await;
+        }
+    }
+
+    async fn drop_all(&mut self, lease_id: u64) {
+        if let Err(error) = self.drop_peers(lease_id).await {
+            tracing::warn!(lease_id, %error, "cannot take the peers off");
         }
     }
 
@@ -521,7 +590,9 @@ impl<C: MeshChain, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
             )
             .await?;
         let port = self.port(lease_id)?;
+        let genesis = self.genesis;
         let record = self.state.entry(lease_id).or_default();
+        record.genesis = genesis;
         record.container_id = lease.container_id.clone();
         // Saved before the call, so that a half-done attach is detached even
         // after a crash.
@@ -539,8 +610,13 @@ impl<C: MeshChain, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
             })
             .await?;
 
+        let own = Recipient {
+            consumer: membership.consumer,
+            network_tag: membership.network_tag,
+            public_key: public_key.clone(),
+        };
         // Peers would refuse a record under a key the chain does not show.
-        let received = if published && !stale {
+        let arrived = if published && !stale {
             let turn = Turn {
                 head,
                 lease_id,
@@ -553,9 +629,9 @@ impl<C: MeshChain, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
             };
             self.records.exchange(turn).await
         } else {
-            Vec::new()
+            Arrived::default()
         };
-        for received in received {
+        for received in arrived.records {
             let sender = members
                 .iter()
                 .find(|m| m.lease_id == received.sender_lease_id);
@@ -565,7 +641,7 @@ impl<C: MeshChain, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
                 // A refusal is normal: the same record is offered every pass.
                 match record
                     .book
-                    .accept(received, sender, head.number, self.refuse_endpoint)
+                    .accept(received, sender, &own, head.number, self.refuse_endpoint)
                 {
                     Ok(()) => {
                         if let Some((node, address)) = announced {
@@ -582,6 +658,8 @@ impl<C: MeshChain, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
             finalized_block: head.number,
             finality_lag: head.finality_lag,
             max_finality_lag: MAX_FINALITY_LAG,
+            own: &own,
+            preshared: &arrived.preshared,
             members,
         };
         let book = &self.state.entry(lease_id).or_default().book;
@@ -603,6 +681,7 @@ impl<C: MeshChain, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
                         members,
                         handshakes.map_or(&[], Vec::as_slice),
                         &mut peers,
+                        head.number.saturating_add(head.finality_lag),
                         now,
                     );
                 }
@@ -619,7 +698,9 @@ impl<C: MeshChain, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
                             .find(|m| m.lease_id == peer)
                             .and_then(|m| m.wg_public_key.as_ref());
                         let handshake = key
-                            .filter(|_| state == PeerState::Configured)
+                            .filter(|_| {
+                                matches!(state, PeerState::Configured | PeerState::OldRecord)
+                            })
                             .and_then(|key| handshakes.iter().find(|h| h.public_key == *key));
                         let since = self.heard.entry((lease_id, peer)).or_insert(now.monotonic);
                         PeerReport {
@@ -672,6 +753,7 @@ impl<C: MeshChain, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
                     wg_public_key: membership.wg_public_key,
                     open: state.open,
                     end_block: state.end_block,
+                    signer: state.signer,
                 });
             }
         }
