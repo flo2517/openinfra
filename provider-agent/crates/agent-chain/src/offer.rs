@@ -58,9 +58,18 @@ pub struct DesiredOffer {
     /// ADR-054 §3.4: GPUs to declare; 0 with an empty class means none.
     pub gpu_count: u8,
     pub gpu_class: String,
+    /// The host's GPUs could not be read: whatever the chain holds stays, so
+    /// one failed probe does not withdraw a declared offer.
+    pub gpus_unknown: bool,
 }
 
 impl DesiredOffer {
+    /// Leaves the finalized GPU declaration as it is.
+    pub fn with_unknown_gpus(mut self) -> Self {
+        self.gpus_unknown = true;
+        self
+    }
+
     /// Declares GPU capacity (`agent_inventory::offered_gpus`); without this
     /// the offer declares none.
     pub fn with_gpus(mut self, gpus: Option<(u8, &str)>) -> Self {
@@ -88,6 +97,7 @@ impl DesiredOffer {
             virtualization_capable,
             gpu_count: 0,
             gpu_class: String::new(),
+            gpus_unknown: false,
         }
     }
 }
@@ -235,7 +245,10 @@ pub fn decide_offer(
     {
         return OfferPlan::DeclareAttributes;
     }
-    if current.gpu_count != desired.gpu_count || current.gpu_class != desired.gpu_class.as_bytes() {
+    if !desired.gpus_unknown
+        && (current.gpu_count != desired.gpu_count
+            || current.gpu_class != desired.gpu_class.as_bytes())
+    {
         return OfferPlan::DeclareGpu;
     }
     OfferPlan::InSync
@@ -416,6 +429,7 @@ mod tests {
             virtualization_capable: true,
             gpu_count: 0,
             gpu_class: String::new(),
+            gpus_unknown: false,
         }
     }
 
@@ -432,6 +446,23 @@ mod tests {
         assert_eq!(declare_offer_gpu_call(&offer), expected);
     }
 
+    #[test]
+    fn unread_gpus_leave_the_finalized_declaration_alone() {
+        let declared = desired().with_gpus(Some((2, "nvidia-t4")));
+        let current = decode_offer(&offer_bytes(&declared, "eu", true)).unwrap();
+        let active = Some(ProviderStatus::Active);
+        assert_eq!(
+            decide_offer(active, Some(&current), &desired()),
+            OfferPlan::DeclareGpu,
+            "a host read as having none withdraws them"
+        );
+        let unread = desired().with_unknown_gpus();
+        assert_eq!(
+            decide_offer(active, Some(&current), &unread),
+            OfferPlan::InSync
+        );
+    }
+
     fn offer_bytes(offer: &DesiredOffer, zone: &str, vm: bool) -> Vec<u8> {
         let mut value = Vec::new();
         value.extend_from_slice(&offer.cpu_millicores.to_le_bytes());
@@ -441,8 +472,9 @@ mod tests {
         value.extend_from_slice(&codec::compact_encode(zone.len() as u64));
         value.extend_from_slice(zone.as_bytes());
         value.push(u8::from(vm));
-        value.push(0); // gpu_count
-        value.extend_from_slice(&codec::compact_encode(0)); // gpu_class
+        value.push(offer.gpu_count);
+        value.extend_from_slice(&codec::compact_encode(offer.gpu_class.len() as u64));
+        value.extend_from_slice(offer.gpu_class.as_bytes());
         value
     }
 
