@@ -146,11 +146,10 @@ func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt
 	if export.Lease != strconv.FormatUint(leaseID, 10) {
 		return Result{}, errors.New("attestobserve: the export is for another lease")
 	}
-	last := entries[len(entries)-1]
-	lastAnchor := "0x" + hex.EncodeToString(last.ChainAnchor.BlockHash[:])
-	if lastAnchor != export.Anchor {
-		return Result{}, errors.New("attestobserve: the export is for another anchor than the log's last entry")
+	if err := checkHead(export); err != nil {
+		return Result{}, err
 	}
+	last := entries[len(entries)-1]
 
 	result := Result{
 		Format:    Format,
@@ -175,6 +174,7 @@ func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt
 
 	payloads := make([]Payload, len(entries))
 	var reasons []string
+	historyReason := false
 	for i, entry := range entries {
 		p, err := DecodePayload(entry.Payload)
 		if err != nil {
@@ -185,14 +185,17 @@ func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt
 		}
 		payloads[i] = p
 		check := "provider"
-		if entry.SignerPublicKey != opt.Provider {
-			if !export.ProviderKeyHistory {
-				return Result{}, fmt.Errorf("attestobserve: entry %d is signed by a key that is not the lease's provider", entry.Sequence)
-			}
-			// With key history, an entry of any other key is unverified, and it
-			// makes the whole result not verified: a stranger's key never passes.
+		if export.ProviderKeyHistory {
+			// The provider has rotated its key, so no single key can be checked:
+			// every entry is unverified, whatever key signed it. The old key is
+			// retired and may be the one a thief holds.
 			check = "not verified: the provider has key history"
-			reasons = append(reasons, fmt.Sprintf("entry %d is signed by a key that cannot be checked against the provider's history", entry.Sequence))
+			if !historyReason {
+				reasons = append(reasons, "the provider has key history: its entries cannot be checked against one key")
+				historyReason = true
+			}
+		} else if entry.SignerPublicKey != opt.Provider {
+			return Result{}, fmt.Errorf("attestobserve: entry %d is signed by a key that is not the lease's provider", entry.Sequence)
 		}
 		result.Signers = append(result.Signers, Signer{
 			Sequence: entry.Sequence, EventType: entry.EventType,
@@ -210,9 +213,14 @@ func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt
 		}
 		lastRunning = i
 		// The commitment, when verified, is the lease's own resource hash.
-		if p.CommitmentStatus == "verified" && p.SpecCommitment != strings.ToLower(export.ResourceHash) {
+		if p.CommitmentStatus == "verified" && p.SpecCommitment != strings.TrimPrefix(strings.ToLower(export.ResourceHash), "0x") {
 			return Result{}, fmt.Errorf("attestobserve: entry %d: its spec commitment is not the lease's resource hash", entries[i].Sequence)
 		}
+	}
+	if lastRunning < 0 {
+		reasons = append(reasons, "the log has no RUNNING entry: the deploy is not attested")
+	} else if payloads[lastRunning].CommitmentStatus != "verified" {
+		reasons = append(reasons, "the RUNNING entry's commitment is not verified")
 	}
 	stop := -1
 	for i := lastRunning + 1; i < len(payloads); i++ {
@@ -242,7 +250,17 @@ func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt
 	}
 
 	result.WhoAsked = whoAsked(export)
+	if stop < 0 {
+		// Without a stop, the export is for the log's last entry.
+		lastAnchor := "0x" + hex.EncodeToString(last.ChainAnchor.BlockHash[:])
+		if lastAnchor != export.Anchor {
+			return Result{}, errors.New("attestobserve: the export is for another anchor than the log's last entry")
+		}
+	}
 	if stop >= 0 {
+		// A late Stop RPC can add a second STOPPED with another anchor. The
+		// export is for the STOPPED entry shown, which is the first after the
+		// last RUNNING.
 		stopEntry := entries[stop]
 		anchor := "0x" + hex.EncodeToString(stopEntry.ChainAnchor.BlockHash[:])
 		if anchor != export.Anchor {
@@ -312,4 +330,28 @@ func whoAsked(export blockchainbridge.TenantExport) string {
 	default:
 		return "not verified"
 	}
+}
+
+// checkHead refuses an export whose head is below its anchor, or whose lease
+// is terminal at the anchor but reads another state or terminal block at the
+// head: the reading is then from another chain or a stale node.
+func checkHead(export blockchainbridge.TenantExport) error {
+	head, err := strconv.ParseUint(export.HeadNumber, 10, 64)
+	if err != nil {
+		return errors.New("attestobserve: the export's finalized head is not a number")
+	}
+	anchorNumber, err := strconv.ParseUint(export.AnchorNumber, 10, 64)
+	if err != nil {
+		return errors.New("attestobserve: the export's anchor number is not a number")
+	}
+	if head < anchorNumber {
+		return fmt.Errorf("attestobserve: the finalized head %d is below the anchor %d", head, anchorNumber)
+	}
+	switch export.State {
+	case "completed", "expired", "disputed":
+		if export.HeadState != export.State || export.HeadTerminalBlock != export.TerminalBlock {
+			return fmt.Errorf("attestobserve: the lease is %s at the anchor but reads %s with terminal block %s at the head", export.State, export.HeadState, export.HeadTerminalBlock)
+		}
+	}
+	return nil
 }
