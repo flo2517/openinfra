@@ -37,9 +37,9 @@ mod suite {
         );
 
         #[extrinsic_call]
-        _(RawOrigin::Signed(owner), ID, [2; 32]);
+        _(RawOrigin::Signed(owner.clone()), ID, [2; 32]);
 
-        assert!(pallet_queue_registry::Queues::<T>::contains_key(ID));
+        assert!(pallet_queue_registry::Queues::<T>::contains_key(&owner, ID));
     }
 
     #[benchmark]
@@ -47,10 +47,10 @@ mod suite {
         let owner = registered::<T>();
 
         #[extrinsic_call]
-        _(RawOrigin::Signed(owner), ID, [3; 32]);
+        _(RawOrigin::Signed(owner.clone()), ID, [3; 32]);
 
         assert_eq!(
-            pallet_queue_registry::Queues::<T>::get(ID).map(|r| r.version),
+            pallet_queue_registry::Queues::<T>::get(&owner, ID).map(|r| r.version),
             Some(2)
         );
     }
@@ -60,10 +60,10 @@ mod suite {
         let owner = registered::<T>();
 
         #[extrinsic_call]
-        _(RawOrigin::Signed(owner), ID);
+        _(RawOrigin::Signed(owner.clone()), ID);
 
         assert_eq!(
-            pallet_queue_registry::Queues::<T>::get(ID).map(|r| r.retired),
+            pallet_queue_registry::Queues::<T>::get(&owner, ID).map(|r| r.retired),
             Some(true)
         );
     }

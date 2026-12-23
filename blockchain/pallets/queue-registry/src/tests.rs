@@ -13,14 +13,14 @@ fn r_q1_only_owner_updates_and_version_increments() {
         assert_ok!(QueueRegistry::register(RuntimeOrigin::signed(1), Q1, C1));
         assert_noop!(
             QueueRegistry::update_commitment(RuntimeOrigin::signed(2), Q1, C2),
-            Error::<Test>::NotOwner
+            Error::<Test>::NotFound
         );
         assert_ok!(QueueRegistry::update_commitment(
             RuntimeOrigin::signed(1),
             Q1,
             C2
         ));
-        let rec = Queues::<Test>::get(Q1).unwrap();
+        let rec = Queues::<Test>::get(1, Q1).unwrap();
         assert_eq!(rec.commitment, C2);
         assert_eq!(rec.version, 2);
     });
@@ -31,9 +31,23 @@ fn r_q1_register_rejects_duplicates() {
     new_test_ext().execute_with(|| {
         assert_ok!(QueueRegistry::register(RuntimeOrigin::signed(1), Q1, C1));
         assert_noop!(
-            QueueRegistry::register(RuntimeOrigin::signed(2), Q1, C2),
+            QueueRegistry::register(RuntimeOrigin::signed(1), Q1, C2),
             Error::<Test>::AlreadyRegistered
         );
+    });
+}
+
+/// Amendment 2: an account that registers someone else's hash first takes
+/// nothing from the owner, and neither can touch the other's record.
+#[test]
+fn another_account_cannot_take_a_queue_id() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(QueueRegistry::register(RuntimeOrigin::signed(2), Q1, C2));
+        assert_ok!(QueueRegistry::register(RuntimeOrigin::signed(1), Q1, C1));
+        assert_ok!(QueueRegistry::retire(RuntimeOrigin::signed(2), Q1));
+        let owned = Queues::<Test>::get(1, Q1).unwrap();
+        assert_eq!((owned.commitment, owned.retired), (C1, false));
+        assert!(Queues::<Test>::get(2, Q1).unwrap().retired);
     });
 }
 
@@ -46,25 +60,23 @@ fn r_q2_retire_blocks_updates_and_keeps_record_readable() {
             QueueRegistry::update_commitment(RuntimeOrigin::signed(1), Q1, C2),
             Error::<Test>::Retired
         );
-        let rec = Queues::<Test>::get(Q1).unwrap();
+        let rec = Queues::<Test>::get(1, Q1).unwrap();
         assert!(rec.retired);
         assert_eq!(rec.commitment, C1);
     });
 }
 
 #[test]
-fn r_q3_record_holds_only_owner_commitment_version_and_flag() {
+fn r_q3_record_holds_only_commitment_version_and_flag() {
     new_test_ext().execute_with(|| {
         assert_ok!(QueueRegistry::register(RuntimeOrigin::signed(1), Q1, C1));
-        let rec = Queues::<Test>::get(Q1).unwrap();
+        let rec = Queues::<Test>::get(1, Q1).unwrap();
         // The record type has exactly these fields; no name, endpoint or payload.
         let crate::QueueRecord {
-            owner,
             commitment,
             version,
             retired,
         } = rec;
-        assert_eq!(owner, 1);
         assert_eq!(commitment, C1);
         assert_eq!(version, 1);
         assert!(!retired);

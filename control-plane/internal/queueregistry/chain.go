@@ -22,9 +22,9 @@ import (
 // names the pallet differently is read by setting it.
 const DefaultPallet = "QueueRegistry"
 
-// recordLen is the SCALE length of a QueueRecord: owner (32), commitment (32),
+// recordLen is the SCALE length of a QueueRecord: commitment (32),
 // version (u32 little-endian), retired (one byte, 0 or 1).
-const recordLen = 32 + 32 + 4 + 1
+const recordLen = 32 + 4 + 1
 
 // twox128 is the Substrate storage hash for pallet and item names.
 func twox128(b []byte) []byte {
@@ -41,12 +41,14 @@ func blake2b128(b []byte) []byte {
 	return h.Sum(nil)
 }
 
-// StorageKey is the key of Queues[queueIDHash] in the given pallet:
-// twox128(pallet) ++ twox128("Queues") ++ blake2_128(key) ++ key.
-func StorageKey(pallet string, queueIDHash [32]byte) []byte {
+// StorageKey is the key of Queues[owner][queueIDHash] in the given pallet:
+// twox128(pallet) ++ twox128("Queues"), then blake2_128(k) ++ k for each key.
+func StorageKey(pallet string, owner, queueIDHash [32]byte) []byte {
 	var out []byte
 	out = append(out, twox128([]byte(pallet))...)
 	out = append(out, twox128([]byte("Queues"))...)
+	out = append(out, blake2b128(owner[:])...)
+	out = append(out, owner[:]...)
 	out = append(out, blake2b128(queueIDHash[:])...)
 	return append(out, queueIDHash[:]...)
 }
@@ -59,10 +61,9 @@ func DecodeRecord(raw []byte) (Record, error) {
 	}
 	var r Record
 	r.Found = true
-	copy(r.Owner[:], raw[0:32])
-	copy(r.Commitment[:], raw[32:64])
-	r.Version = binary.LittleEndian.Uint32(raw[64:68])
-	switch raw[68] {
+	copy(r.Commitment[:], raw[0:32])
+	r.Version = binary.LittleEndian.Uint32(raw[32:36])
+	switch raw[36] {
 	case 0:
 	case 1:
 		r.Retired = true
@@ -168,14 +169,14 @@ func (c *ChainReader) FinalizedHeight() (uint64, error) {
 	return n, err
 }
 
-// Queue reads the record for a queue id hash at the finalized block. A missing
+// Queue reads the record of an owner's queue id hash at the finalized block. A missing
 // entry is Found false, not an error; a read or decode failure is an error.
-func (c *ChainReader) Queue(queueIDHash [32]byte) (Record, error) {
+func (c *ChainReader) Queue(owner, queueIDHash [32]byte) (Record, error) {
 	hash, _, err := c.finalized()
 	if err != nil {
 		return Record{}, err
 	}
-	key := "0x" + hex.EncodeToString(StorageKey(c.Pallet, queueIDHash))
+	key := "0x" + hex.EncodeToString(StorageKey(c.Pallet, owner, queueIDHash))
 	raw, err := c.RPC.Call("state_getStorage", key, hash)
 	if err != nil {
 		return Record{}, err
