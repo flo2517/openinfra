@@ -19,6 +19,7 @@ use pallet_openinfra_lease::LeaseState;
 pub trait WeightInfo {
     fn schedule_workload() -> Weight;
     fn abandon_unstarted_lease() -> Weight;
+    fn cancel_unstarted_lease() -> Weight;
     fn confirm_deployed() -> Weight;
     fn set_on_chain_scheduling() -> Weight;
     fn confirm_deployed_by_provider() -> Weight;
@@ -39,6 +40,9 @@ impl WeightInfo for () {
         Weight::from_parts(10_000, 0)
     }
     fn abandon_unstarted_lease() -> Weight {
+        Weight::from_parts(10_000, 0)
+    }
+    fn cancel_unstarted_lease() -> Weight {
         Weight::from_parts(10_000, 0)
     }
     fn confirm_deployed() -> Weight {
@@ -158,6 +162,11 @@ pub trait LeaseCreator<AccountId, BlockNumber> {
     /// after abandonment there is no lease left to activate). A no-op for
     /// a lease in any other state.
     fn close_unstarted_lease(lease_id: u64);
+    /// The tenant cancelled this unstarted lease (ADR-045 Amendment 7):
+    /// cleanup beyond what abandonment does, such as closing its escrow.
+    /// Required, so that no runtime cancels a lease and keeps the tenant's
+    /// money locked.
+    fn lease_cancelled(lease_id: u64);
 }
 
 /// The mirror-maintenance seam (ADR-038 §3): pallet-resource-market and
@@ -203,9 +212,9 @@ pub mod pallet {
         dispatch::{DispatchResultWithPostInfo, Pays, PostDispatchInfo},
         ensure,
         pallet_prelude::*,
-        sp_runtime::traits::{SaturatedConversion, Saturating},
+        sp_runtime::traits::{SaturatedConversion, Saturating, Zero},
         traits::{
-            tokens::{fungible::MutateHold, Precision},
+            tokens::{fungible::MutateHold, Fortitude, Precision},
             ConstU32, EnsureOrigin, Get,
         },
     };
@@ -525,6 +534,10 @@ pub mod pallet {
         /// unconfirmed lease's capacity may be released.
         #[pallet::constant]
         type DeploymentTimeout: Get<BlockNumberFor<Self>>;
+        /// ADR-045 Amendment 7: a tenant cancelling an unstarted lease fewer
+        /// than this many blocks after scheduling loses `SchedulingDeposit`.
+        #[pallet::constant]
+        type CancelFeeWindow: Get<BlockNumberFor<Self>>;
         /// ADR-046 §3 (issue #230): the currency the per-lease scheduling
         /// deposit is held in -- [`MutateHold`] only, never
         /// `Currency::reserve` (the ADR's words: a plain reserve would be
@@ -801,6 +814,14 @@ pub mod pallet {
             ram: u64,
             storage: u64,
         },
+        /// The tenant cancelled a lease that had not started (ADR-045
+        /// Amendment 7). `deposit_burned` is zero after `CancelFeeWindow`.
+        LeaseCancelled {
+            lease_id: u64,
+            consumer: T::AccountId,
+            provider: T::AccountId,
+            deposit_burned: BalanceOf<T>,
+        },
         /// A deployment the Agent authoritatively confirmed, reported by
         /// the trusted relayer origin. Blocks abandon_unstarted_lease for
         /// this lease.
@@ -902,6 +923,11 @@ pub mod pallet {
         /// The lease is still `Created`: the provider activates it before
         /// confirming its deployment (see ensure_lease_confirmable).
         LeaseNotStarted,
+        /// Only the tenant who scheduled the lease may cancel it.
+        NotTheLeaseConsumer,
+        /// Only a lease that is still `Created` can be cancelled: an active
+        /// one is ended with `request_completion`.
+        LeaseNotCancellable,
     }
 
     #[pallet::call]
@@ -1232,33 +1258,7 @@ pub mod pallet {
                 Error::<T>::DeploymentTimeoutNotElapsed
             );
 
-            // A lease can end (completed or expired) without ever being
-            // confirmed; pallet-lease's terminal hook released its capacity
-            // then. Only the record is left to remove.
-            if !matches!(
-                T::LeaseCreator::lease_state(lease_id),
-                Some(LeaseState::Completed | LeaseState::Expired)
-            ) {
-                T::CapacityLedger::release(
-                    &record.provider,
-                    record.cpu,
-                    record.ram,
-                    record.storage,
-                );
-            }
-            ScheduledLeases::<T>::remove(lease_id);
-            // Abandonment ends the lease: it can no longer be activated.
-            T::LeaseCreator::close_unstarted_lease(lease_id);
-            // ADR-045 §4 (issue #229 slice 2): the delivery locators die
-            // with the workload's scheduling record. Abandonment IS an
-            // end for the workload -- and the ONLY end a record-less
-            // start ever gets: an abandoned lease stays `Created` in
-            // pallet-lease forever (the transition table has no terminal
-            // arm out of Created), so the #252 hook can never fire for
-            // it and a hook-only removal would orphan the locators
-            // permanently. Idempotent like every removal here (an
-            // unconditional kill; absent = no-op).
-            DeliveryLocators::<T>::remove(lease_id);
+            Self::release_unstarted(lease_id, &record);
             // ADR-046 §3/§4 (issue #230): the scheduling-side end of the
             // lease's life -- deposit released, pending slot freed. The
             // consumer lookup rides the record read above (the hash is
@@ -1281,6 +1281,56 @@ pub mod pallet {
                 actual_weight: None,
                 pays_fee: Pays::No,
             })
+        }
+
+        /// ADR-045 Amendment 7: the tenant ends a lease that has not started,
+        /// without waiting for `DeploymentTimeout`. Capacity, locators,
+        /// the pending slot and any funded escrow are released at once, and the lease can no longer be activated.
+        ///
+        /// Fewer than `CancelFeeWindow` blocks after scheduling,
+        /// `SchedulingDeposit` is burned from the held deposit (the per-byte
+        /// part is returned). Later the provider is late, and the whole
+        /// deposit is returned. The normal fee applies in both cases.
+        #[pallet::call_index(6)]
+        #[pallet::weight(T::WeightInfo::cancel_unstarted_lease())]
+        pub fn cancel_unstarted_lease(origin: OriginFor<T>, lease_id: u64) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            let record = ScheduledLeases::<T>::get(lease_id).ok_or(Error::<T>::UnknownLease)?;
+            ensure!(
+                Self::consumer_of_record(&record).as_ref() == Some(&who),
+                Error::<T>::NotTheLeaseConsumer
+            );
+            ensure!(
+                T::LeaseCreator::lease_state(lease_id) == Some(LeaseState::Created),
+                Error::<T>::LeaseNotCancellable
+            );
+            ensure!(
+                DeployConfirmations::<T>::get(lease_id) == BlockNumberFor::<T>::zero(),
+                Error::<T>::AlreadyDeployConfirmed
+            );
+
+            let now = frame_system::Pallet::<T>::block_number();
+            let early = now
+                < record
+                    .scheduled_at
+                    .saturating_add(T::CancelFeeWindow::get());
+
+            Self::release_unstarted(lease_id, &record);
+            T::LeaseCreator::lease_cancelled(lease_id);
+            let deposit_burned = if early {
+                Self::burn_base_deposit(&who, lease_id)?
+            } else {
+                Zero::zero()
+            };
+            Self::release_deposit(&who, lease_id);
+            Self::remove_pending(&who, lease_id);
+            Self::deposit_event(Event::LeaseCancelled {
+                lease_id,
+                consumer: who,
+                provider: record.provider,
+                deposit_burned,
+            });
+            Ok(())
         }
 
         /// The deploy-confirmed marker's relayer writer: the trusted relayer
@@ -1577,6 +1627,53 @@ pub mod pallet {
         /// funds).
         fn consumer_of_record(record: &SchedulingRecord<T>) -> Option<T::AccountId> {
             ScheduledWorkloads::<T>::get(record.workload_id_hash).map(|workload| workload.consumer)
+        }
+
+        /// Releases what an unstarted lease holds on the provider's side and
+        /// ends its term: the part abandonment and cancellation share.
+        fn release_unstarted(lease_id: u64, record: &SchedulingRecord<T>) {
+            // A lease can end (completed or expired) without ever being
+            // confirmed; pallet-lease's terminal hook released its capacity
+            // then. Only the record is left to remove.
+            if !matches!(
+                T::LeaseCreator::lease_state(lease_id),
+                Some(LeaseState::Completed | LeaseState::Expired)
+            ) {
+                T::CapacityLedger::release(
+                    &record.provider,
+                    record.cpu,
+                    record.ram,
+                    record.storage,
+                );
+            }
+            ScheduledLeases::<T>::remove(lease_id);
+            // The lease can no longer be activated.
+            T::LeaseCreator::close_unstarted_lease(lease_id);
+            // ADR-045 §4 (issue #229 slice 2): the delivery locators die with
+            // the scheduling record. This is the only end a lease that never
+            // started gets: it stays `Created`, so the terminal hook (#252)
+            // never fires for it.
+            DeliveryLocators::<T>::remove(lease_id);
+        }
+
+        /// Burns `SchedulingDeposit` from what is held for `lease_id`, and
+        /// records the rest as still held. Returns the amount burned.
+        fn burn_base_deposit(
+            consumer: &T::AccountId,
+            lease_id: u64,
+        ) -> Result<BalanceOf<T>, DispatchError> {
+            let Some(held) = SchedulingDeposits::<T>::get(lease_id) else {
+                return Ok(Zero::zero());
+            };
+            let burned = T::Currency::burn_held(
+                &HoldReason::SchedulingDeposit.into(),
+                consumer,
+                held.min(T::SchedulingDeposit::get()),
+                Precision::BestEffort,
+                Fortitude::Force,
+            )?;
+            SchedulingDeposits::<T>::insert(lease_id, held.saturating_sub(burned));
+            Ok(burned)
         }
 
         /// Releases `lease_id`'s scheduling deposit: BestEffort unhold
