@@ -1570,22 +1570,6 @@ async fn handle_start(dev: bool) -> Result<()> {
             );
         }
     }
-    // ADR-029 Amendment 2 §3: warn, then stop, a workload whose escrow can pay
-    // nothing more.
-    if config.chain.exhausted_stop_secs > 0 {
-        if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
-            tokio::spawn(
-                agent_api::escrowwatch::EscrowWatch::new(
-                    Arc::clone(verifier),
-                    Arc::clone(&local_state),
-                    Arc::clone(&executor),
-                    account,
-                    Duration::from_secs(config.chain.exhausted_stop_secs),
-                )
-                .run(),
-            );
-        }
-    }
     // Issue #228 Phase B + ADR-045 §4 (issue #229 slice 2): the pull mode's
     // autonomous machinery, wired now that the executor exists -- the
     // fail-closed abandon submitter, the spec-delivery component (mailbox
@@ -1625,6 +1609,27 @@ async fn handle_start(dev: bool) -> Result<()> {
         )),
         _ => None,
     };
+
+    // ADR-029 Amendment 2 §3: warn, then stop, a workload whose escrow can pay
+    // nothing more. The warning is also a signed NOTICE when attestation is on
+    // (ADR-039 Amendment 5).
+    if config.chain.exhausted_stop_secs > 0 {
+        if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
+            let mut watch = agent_api::escrowwatch::EscrowWatch::new(
+                Arc::clone(verifier),
+                Arc::clone(&local_state),
+                Arc::clone(&executor),
+                account,
+                Duration::from_secs(config.chain.exhausted_stop_secs),
+            );
+            if let Some(emitter) = provider_events.as_ref() {
+                watch = watch.with_notices(
+                    Arc::clone(emitter) as Arc<dyn agent_api::escrowwatch::NoticeSink>
+                );
+            }
+            tokio::spawn(watch.run());
+        }
+    }
 
     if config.chain.chain_mode == agent_core::ChainMode::Pull {
         if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
