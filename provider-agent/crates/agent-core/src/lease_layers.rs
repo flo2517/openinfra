@@ -757,6 +757,11 @@ impl LeaseLayers {
             .collect()
     }
 
+    /// The lease a name belongs to, for the serve path's liveness check (FN7).
+    pub fn key_of_name(&self, name: &LeaseName) -> Option<LeaseKey> {
+        self.by_name.get(name).copied()
+    }
+
     pub fn entry_by_name(&self, name: &LeaseName) -> Option<&LeaseEntry> {
         let key = self.by_name.get(name)?;
         self.by_key.get(key)

@@ -16,9 +16,9 @@ use std::sync::{Arc, RwLock};
 struct Dir(PathBuf);
 
 impl BlobStore for Dir {
-    fn blob_path(&self, digest: &Digest) -> Option<PathBuf> {
+    fn open_blob(&self, digest: &Digest) -> Option<agent_core::lease_mirror::BlobHandle> {
         let path = self.0.join(digest.as_str().replace(':', "_"));
-        path.is_file().then_some(path)
+        agent_core::lease_mirror::open_plain_blob(&path)
     }
 }
 
@@ -72,6 +72,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         leases.clone(),
         Arc::new(Dir(dir)) as Arc<dyn BlobStore>,
         config,
+        Some(Arc::new(|_, _| agent_core::layer_fetch::LiveRead::Live)),
     )
     .await
     .map_err(|e| format!("serve: {e:?}"))?;
