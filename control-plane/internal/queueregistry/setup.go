@@ -220,6 +220,12 @@ func (s *Store) Install(chain Chain, b *Bundle) (*Admitted, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if cur, ok := s.byQueue[string(b.QueueID)]; ok {
+		// Queue ids are only unique per owner. Until admissions are keyed by
+		// (owner, queue id), one node serves one owner per raw id, so a second
+		// owner's bundle must not replace the first one's files and policy.
+		if cur.Policy.Owner != a.Policy.Owner {
+			return nil, ErrOtherOwner
+		}
 		switch {
 		case cur.Version > a.Version:
 			return nil, ErrOlderPolicy
