@@ -110,6 +110,29 @@ func accountsFromKeys(keys []string) ([][32]byte, int, error) {
 	return accounts, skipped, nil
 }
 
+// KeysWithPrefix returns every storage key under prefix at blockHash.
+func (c *RPCClient) KeysWithPrefix(ctx context.Context, prefix, blockHash string) ([][]byte, error) {
+	var keys [][]byte
+	startKey := ""
+	for {
+		page, err := c.stateGetKeysPaged(ctx, prefix, maxProviderKeysPerPage, startKey, blockHash)
+		if err != nil {
+			return nil, err
+		}
+		for _, key := range page {
+			decoded, err := decodeHex(key)
+			if err != nil {
+				return nil, err
+			}
+			keys = append(keys, decoded)
+		}
+		if len(page) < maxProviderKeysPerPage {
+			return keys, nil
+		}
+		startKey = page[len(page)-1]
+	}
+}
+
 // stateGetKeysPaged calls state_getKeysPaged(prefix, count, startKey, at)
 // -- a safelisted RPC method distinct from RPCClient's other read helpers
 // in rpc.go because it's the only one this package needs that returns a
