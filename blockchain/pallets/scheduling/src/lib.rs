@@ -465,7 +465,7 @@ pub mod pallet {
     /// deliberate act rather than an accident. Judgment call (named in the
     /// PR): ADR-038 §2 does not specify lease-id allocation for
     /// schedule_workload -- this is the implementation-level resolution.
-    pub const LEASE_ID_SPACE_BASE: u64 = 1u64 << 32;
+    pub const LEASE_ID_SPACE_BASE: u64 = pallet_openinfra_lease::RESERVED_ID_BASE;
 
     /// The bound on the occupied-id skip loop in lease-id allocation. The loop
     /// is bounded because runtime code may not iterate an unbounded set
@@ -1232,7 +1232,20 @@ pub mod pallet {
                 Error::<T>::DeploymentTimeoutNotElapsed
             );
 
-            T::CapacityLedger::release(&record.provider, record.cpu, record.ram, record.storage);
+            // A lease can end (completed or expired) without ever being
+            // confirmed; pallet-lease's terminal hook released its capacity
+            // then. Only the record is left to remove.
+            if !matches!(
+                T::LeaseCreator::lease_state(lease_id),
+                Some(LeaseState::Completed | LeaseState::Expired)
+            ) {
+                T::CapacityLedger::release(
+                    &record.provider,
+                    record.cpu,
+                    record.ram,
+                    record.storage,
+                );
+            }
             ScheduledLeases::<T>::remove(lease_id);
             // Abandonment ends the lease: it can no longer be activated.
             T::LeaseCreator::close_unstarted_lease(lease_id);

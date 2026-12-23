@@ -33,7 +33,7 @@ func TestMeteringSignedBytesMatchRustFixture(t *testing.T) {
 		GpuSeconds:            0,
 	}
 
-	const expectedWireBytesHex = "6f70656e696e6672612d6d65746572696e672d7631000000002432323232323232322d323232322d323232322d323232322d3232323232323232323232320000000234320000000000000007000000006553f100000000006553ff10000000010000000000000e100000000000fa00000000000000000064000000000000020000000000000001000000000000000000"
+	const expectedWireBytesHex = "6f70656e696e6672612d6d65746572696e672d7632000000002432323232323232322d323232322d323232322d323232322d3232323232323232323232320000000234320000000000000007000000006553f100000000006553ff10000000010000000000000e100000000000fa0000000000000000006400000000000002000000000000000100000000000000000000"
 
 	signed := signedBytes(summary)
 	if got := hex.EncodeToString(signed); got != expectedWireBytesHex {
@@ -41,7 +41,7 @@ func TestMeteringSignedBytesMatchRustFixture(t *testing.T) {
 	}
 
 	const fixturePublicKeyHex = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"
-	const fixtureSignatureHex = "58698a07b133dae02aad9eda2d3ce20991cfeae5fcad6b380f7fe0074233826f7181d50929242193ffb3ef0dd8dd0ec717143282e3e6798534f64678342b740e"
+	const fixtureSignatureHex = "02f87a1c084c12d8a49f8dfb1069e06c49eee2758816481bdfcfa0fa7d871781a72f8378c5b992be85078b7bb87bce8f6fa9a1a09db1f75681ac3e1f30d23900"
 
 	publicKey, err := hex.DecodeString(fixturePublicKeyHex)
 	if err != nil {
@@ -90,6 +90,7 @@ func TestSignedBytesChangeWhenAnyFieldChanges(t *testing.T) {
 		func(s *sharedv1.MeteringSummary) { s.NetworkEgressMb = 2 },
 		func(s *sharedv1.MeteringSummary) { s.NetworkIngressMb = 2 },
 		func(s *sharedv1.MeteringSummary) { s.GpuSeconds = 2 },
+		func(s *sharedv1.MeteringSummary) { s.FinalStatement = true },
 	}
 	for i, mutate := range variants {
 		variant := baseSummary()

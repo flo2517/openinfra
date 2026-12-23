@@ -1,6 +1,8 @@
 mod authz;
+mod chain_allowlist;
 mod channel_binding;
 mod disk_waiver;
+mod endpoint_publish;
 #[allow(dead_code)] // wired by the deploy/stop emission change, see event_emit.rs
 mod event_emit;
 mod float;
@@ -146,6 +148,24 @@ enum Commands {
     /// its local network and cloud metadata.
     #[command(subcommand)]
     NetworkPolicy(network_policy::NetworkPolicyCommand),
+    /// Provider-signed attestations: list the workloads stopped by the
+    /// Control Plane, and clear a stop (ADR-039 Amendment 1, EA7).
+    #[command(subcommand)]
+    Attestation(AttestationCommand),
+}
+
+#[derive(Subcommand)]
+enum AttestationCommand {
+    /// List the workloads whose attestations were refused for good, and why.
+    /// Nothing is signed for them until one is cleared.
+    Stops,
+    /// Clears the stop of one workload, so its attestations are sent again.
+    /// The stored, unaccepted entry is sent first; nothing is signed at a
+    /// sequence that is already used.
+    ClearStop {
+        /// The workload id (the part after the provider id in the subject).
+        workload_id: String,
+    },
 }
 
 /// The config `init` writes (ADR-044 Amendment 2). `pull` is the default
@@ -651,6 +671,61 @@ mod image_layers_start_tests {
     }
 }
 
+/// The closing loop's way to remove a failed or lost workload for good.
+struct RetireWithExecutor(Arc<dyn Executor>);
+
+#[async_trait::async_trait]
+impl agent_chain::closing::Retire for RetireWithExecutor {
+    async fn retire(&self, workload_id: &str) -> std::result::Result<bool, String> {
+        self.0
+            .retire(workload_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn remove_retired(&self, workload_id: &str) -> std::result::Result<(), String> {
+        self.0
+            .remove_retired(workload_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// The partial statements' way to measure a running workload.
+struct SampleWithExecutor(Arc<dyn Executor>);
+
+#[async_trait::async_trait]
+impl agent_chain::partial::Sampler for SampleWithExecutor {
+    async fn sample(
+        &self,
+        workload_id: &str,
+        now_unix: u64,
+    ) -> std::result::Result<agent_chain::partial::Sample, String> {
+        let sample = self
+            .0
+            .usage_summary(
+                workload_id,
+                now_unix,
+                agent_chain::metering::MAX_METERING_PERIOD_SECONDS,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(agent_chain::partial::Sample {
+            sequence: sample.sequence,
+            period_start: sample.period_start,
+            period_end: sample.period_end,
+            totals: agent_core::local_state::UsageTotals {
+                cpu_core_seconds: sample.cpu_core_seconds,
+                ram_mb_seconds: sample.ram_mb_seconds,
+                storage_gb_seconds: sample.storage_gb_seconds,
+                network_egress_mb: sample.network_egress_mb,
+                network_ingress_mb: sample.network_ingress_mb,
+                gpu_seconds: sample.gpu_seconds,
+            },
+        })
+    }
+}
+
 /// ADR-077: starts the loopback OCI mirror when `OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR`
 /// is true. The bind must be loopback (default 127.0.0.1:5055). Until the layer fetch
 /// fills a store (piece 4), the mirror serves no blobs.
@@ -758,6 +833,11 @@ async fn handle_start(dev: bool) -> Result<()> {
     // disconnect gate is dropped in `pull` mode inside agent-api (ADR-044
     // §5 amending ADR-028 §2: the chain is the anchor for new work).
     let chain_verifier = agent_chain::build_verifier(&config.chain).await?;
+    // Minimum terms are read from the chain: without one, every deploy would
+    // be refused, so say so at start instead.
+    if config.chain.payment.is_some() && chain_verifier.is_none() {
+        anyhow::bail!("chain.payment needs a chain source: set chain_mode to verify or pull");
+    }
     // ADR-077: the loopback OCI mirror starts only when the owner turns it on.
     let image_layers_dir = config
         .executor
@@ -986,6 +1066,21 @@ async fn handle_start(dev: bool) -> Result<()> {
     // (even in --dev, where it's never read) so report_heartbeat_with_state
     // has one signature regardless of mode.
     let validator_allowlist = ValidatorAllowlist::new();
+    // ADR-013 amendment §1: with a chain client the finalized validator set is
+    // the only authority; the Control Plane's push is ignored from here on.
+    if let Some(verifier) = chain_verifier.clone() {
+        validator_allowlist.enable_chain_authority();
+        let list_path = config.security.key_path.with_file_name("validator-set.txt");
+        let spec_file_sha256 = std::fs::read(&config.chain.chain_spec_path)
+            .ok()
+            .map(|bytes| <[u8; 32]>::from(<sha2::Sha256 as sha2::Digest>::digest(&bytes)));
+        chain_allowlist::spawn(
+            verifier,
+            validator_allowlist.clone(),
+            list_path,
+            spec_file_sha256,
+        );
+    }
     // ADR-028 §1/§2: one DisconnectState per process, shared between the
     // heartbeat loop below (the only writer: record_success/
     // record_failure) and AgentGrpcServer's deploy() handler (the reader
@@ -1180,6 +1275,70 @@ async fn handle_start(dev: bool) -> Result<()> {
         vm_executor.map(|vm| vm as Arc<dyn Executor>),
         Arc::clone(&local_state),
     ));
+    // ADR-029 Amendment 1: the Agent collects its own held escrow charges once
+    // their hold ends (release_payout), within the configured daily fee budget,
+    // and closes the escrow of a finished workload that nobody else closed.
+    if matches!(
+        config.chain.chain_mode,
+        agent_core::ChainMode::Verify | agent_core::ChainMode::Pull
+    ) {
+        if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
+            agent_chain::payout::spawn_payout_loop(
+                Arc::clone(verifier),
+                identity_manager.clone(),
+                account,
+                Arc::clone(&local_state),
+                config.chain.payout_release_daily_limit,
+                config.chain.close_escrow_wait_secs,
+                Arc::new(RetireWithExecutor(Arc::clone(&executor))),
+            );
+        }
+    }
+    // ADR-029 Amendment 2: a partial statement of each running lease on a
+    // period, so that usage already measured is paid even if this machine dies.
+    if matches!(
+        config.chain.chain_mode,
+        agent_core::ChainMode::Verify | agent_core::ChainMode::Pull
+    ) {
+        if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
+            tokio::spawn(
+                agent_chain::partial::PartialSettler::new(
+                    Arc::clone(verifier),
+                    identity_manager.clone(),
+                    Arc::clone(&local_state),
+                    Arc::new(SampleWithExecutor(Arc::clone(&executor))),
+                    account,
+                    agent_chain::partial::PartialPolicy {
+                        period_secs: config.chain.partial_statement_secs,
+                        min_charge: config.chain.partial_statement_min_charge,
+                    },
+                )
+                .run(),
+            );
+        }
+        if config.chain.payment.is_none() {
+            warn!(
+                "chain.payment is not set: leases are started without checking that they \
+                 are paid for"
+            );
+        }
+    }
+    // ADR-029 Amendment 2 §3: warn, then stop, a workload whose escrow can pay
+    // nothing more.
+    if config.chain.exhausted_stop_secs > 0 {
+        if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
+            tokio::spawn(
+                agent_api::escrowwatch::EscrowWatch::new(
+                    Arc::clone(verifier),
+                    Arc::clone(&local_state),
+                    Arc::clone(&executor),
+                    account,
+                    Duration::from_secs(config.chain.exhausted_stop_secs),
+                )
+                .run(),
+            );
+        }
+    }
     // Issue #228 Phase B + ADR-045 §4 (issue #229 slice 2): the pull mode's
     // autonomous machinery, wired now that the executor exists -- the
     // fail-closed abandon submitter, the spec-delivery component (mailbox
@@ -1216,6 +1375,9 @@ async fn handle_start(dev: bool) -> Result<()> {
             let sync_key = encryption_keypair
                 .as_ref()
                 .map(|(private, _)| private.clone());
+            // The handler also restarts kept containers, behind the same
+            // payment check as a first start.
+            let mut restarts = None;
             let delivery = match encryption_keypair {
                 Some((private, _public)) => {
                     // ADR-061 Stage 1 / ADR-045 Amendment 5: one invocation service for the whole
@@ -1249,7 +1411,14 @@ async fn handle_start(dev: bool) -> Result<()> {
                             );
                         }
                     }
+                    if config.chain.exhausted_stop_secs > 0 {
+                        handler = handler.with_exhaustion_check(account);
+                    }
+                    if let Some(settings) = config.chain.payment.clone() {
+                        handler = handler.with_payment_terms(settings, account);
+                    }
                     let handler = Arc::new(handler);
+                    restarts = Some(Arc::clone(&handler));
                     Some(Arc::new(
                         agent_chain::delivery::SpecDelivery::with_options(
                             Arc::clone(verifier),
@@ -1297,7 +1466,10 @@ async fn handle_start(dev: bool) -> Result<()> {
                 Arc::clone(&local_state),
                 abandon_submitter,
                 delivery,
-                Some(Arc::new(ExecutorTerminalStop(Arc::clone(&executor)))),
+                Some(Arc::new(ExecutorLeaseActions {
+                    executor: Arc::clone(&executor),
+                    restarts,
+                })),
             );
             info!(
                 mailboxes = config.chain.mailboxes.len(),
@@ -1378,6 +1550,11 @@ async fn handle_start(dev: bool) -> Result<()> {
         )),
         _ => None,
     };
+    // The endpoint-record publisher's inputs, taken before the server state moves them.
+    let publisher_chain = chain_verifier.clone();
+    let publisher_endpoint = config.agent.advertised_endpoint.clone();
+    let publisher_key_path = config.security.key_path.clone();
+    let publisher_state_path = config.executor.state_path.clone();
     let server = AgentGrpcServer {
         config,
         event_bus,
@@ -1432,6 +1609,44 @@ async fn handle_start(dev: bool) -> Result<()> {
             validator_allowlist.clone(),
         )
         .await?;
+        // ADR-013 amendment §2: the endpoint-record publisher. It pins the
+        // certificate this listener was started with (PB2) and runs with or without
+        // a Control Plane (PB1); its genesis comes from the chain, retried until it
+        // answers. Off unless mailboxes are configured.
+        if let Some(settings) = endpoint_publish::Settings::from_env()? {
+            let pin = endpoint_publish::tls_key_pin(
+                std::str::from_utf8(&certificate)
+                    .map_err(|_| anyhow::anyhow!("the serving certificate is not PEM"))?,
+            )?;
+            match (publisher_chain, publisher_endpoint.is_empty()) {
+                (Some(verifier), false) => {
+                    let seed = Ed25519IdentityManager::new(publisher_key_path)?.ed25519_seed();
+                    let state_path = PathBuf::from(format!(
+                        "{}-endpoint-signed-at",
+                        publisher_state_path.display()
+                    ));
+                    endpoint_publish::spawn(
+                        settings,
+                        seed,
+                        pin,
+                        publisher_endpoint,
+                        state_path,
+                        move || {
+                            let verifier = Arc::clone(&verifier);
+                            async move {
+                                verifier
+                                    .signing_genesis_hash()
+                                    .await
+                                    .map_err(|error| anyhow::anyhow!("{error}"))
+                            }
+                        },
+                    );
+                }
+                _ => tracing::error!(
+                    "AGENT_ENDPOINT_MAILBOXES is set, but the endpoint publisher needs a chain (chain_mode) and an advertised_endpoint: it is NOT publishing"
+                ),
+            }
+        }
         // A removed or added key applies without a restart.
         authz::spawn_reload(portals.clone(), || {
             Ok(load_trusted_config()?.control_plane.load_portal_keys()?)
@@ -2576,6 +2791,33 @@ fn load_config() -> Result<AgentConfig> {
 }
 
 /// `load_config`, refusing a file that another account can write.
+/// `attestation stops` and `attestation clear-stop`. Both read the local state
+/// only; clearing never signs anything.
+fn handle_attestation(command: AttestationCommand) -> Result<()> {
+    let config = load_trusted_config()?;
+    let state = LocalState::open(&config.executor.state_path)?;
+    match command {
+        AttestationCommand::Stops => {
+            let stops = state.list_event_refused()?;
+            if stops.is_empty() {
+                println!("No attestation stops.");
+            }
+            for (subject, reason) in stops {
+                println!("{subject}: {reason}");
+            }
+        }
+        AttestationCommand::ClearStop { workload_id } => {
+            let provider_id = config.agent.id.clone().ok_or_else(|| {
+                anyhow::anyhow!("provider is not joined; no provider id to clear a stop for")
+            })?;
+            let subject = format!("{provider_id}:{workload_id}");
+            state.clear_event_refused("PROVIDER_ATTESTED", subject.as_bytes())?;
+            println!("Cleared the stop of {workload_id}. Its stored entry is sent again first.");
+        }
+    }
+    Ok(())
+}
+
 fn load_trusted_config() -> Result<AgentConfig> {
     parse_config(&agent_core::trusted_file::read_trusted(
         std::path::Path::new("config.yaml"),
@@ -2880,17 +3122,29 @@ fn control_plane_client_identity(state: &LocalState) -> Result<Option<(String, S
         .map(|leaf| (leaf.certificate_pem, leaf.private_key_pem)))
 }
 
-/// ADR-043 K5: the pull watcher's terminal-lease sweep stops a container
-/// through the executor (the same stop the gRPC Stop path runs).
-struct ExecutorTerminalStop(Arc<dyn agent_api::Executor>);
+/// The pull watcher's actions on a deployed workload go through the executor:
+/// the stop the gRPC Stop path runs (ADR-043 K5). A kept container is
+/// restarted through the delivery handler (ADR-079 §4).
+struct ExecutorLeaseActions {
+    executor: Arc<dyn agent_api::Executor>,
+    /// `None` without a delivery component: nothing is restarted.
+    restarts: Option<Arc<agent_api::specdelivery::SpecDeliveryHandler>>,
+}
 
 #[async_trait::async_trait]
-impl agent_chain::pull::TerminalStop for ExecutorTerminalStop {
+impl agent_chain::pull::LeaseActions for ExecutorLeaseActions {
     async fn stop_workload(&self, workload_id: &str) -> Result<(), String> {
-        self.0
+        self.executor
             .stop(workload_id)
             .await
             .map_err(|error| error.to_string())
+    }
+
+    async fn restart_kept(&self, workload_id: &str, consumer: [u8; 32]) -> Result<bool, String> {
+        match self.restarts.as_ref() {
+            Some(handler) => handler.restart_kept(workload_id, consumer).await,
+            None => Ok(false),
+        }
     }
 }
 
@@ -3039,6 +3293,7 @@ async fn main() -> Result<()> {
         Commands::Activate => handle_activate().await?,
         Commands::Account => handle_account().await?,
         Commands::NetworkPolicy(command) => network_policy::run(command).await?,
+        Commands::Attestation(command) => handle_attestation(command)?,
         Commands::Status => error!("status is not implemented"),
     }
     Ok(())

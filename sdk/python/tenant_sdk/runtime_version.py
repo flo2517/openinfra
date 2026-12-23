@@ -2,5 +2,5 @@
 # The runtime's declared versions, read from its metadata (ADR-062 §5). The preflight refuses
 # to sign against any other pair.
 
-SPEC_VERSION = 27
-TRANSACTION_VERSION = 16
+SPEC_VERSION = 29
+TRANSACTION_VERSION = 18

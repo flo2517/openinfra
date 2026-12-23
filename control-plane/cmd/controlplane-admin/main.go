@@ -55,6 +55,13 @@
 //     read-back value from finalized storage, never an assumed success.
 //     make dev-up wires `--enable` in after the dev funding step,
 //     idempotently.
+//   - set-escrow-pause (ADR-049 §7): the emergency circuit breaker on
+//     pallet-escrow, sent with the sudo key. --finality-stalled is for a
+//     chain that stopped finalizing, where a call signed from the finalized
+//     head is refused: it signs from a recent best block instead. Off unless
+//     passed; refused while finality keeps up, while the node is syncing and
+//     with --resume
+//     (internal/blockchainbridge/recovery.go).
 //   - verify-provider (ADR-049 Amendment 3, issue #337): DEV TOOL. A provider
 //     is verified (Registered -> Verified) by a governance proposal run by
 //     the validators, never by the Control Plane. This subcommand plays the
@@ -68,10 +75,6 @@
 //     dev spec (no override flag: production validators propose and vote with
 //     their own tooling). Idempotent: already Verified/Active is a no-op
 //     (exit 0), a live identical proposal is resumed. make dev-up runs it.
-//   - set-dev-treasury: DEV TOOL. Sets pallet-escrow's treasury account when
-//     none is set (sudo-wrapped set_treasury_account), without which no escrow
-//     can be settled. Refuses any chain that is not a dev spec and never
-//     replaces an account. make dev-up runs it.
 //   - portal-key (ADR-027 Amendment 1): prints the public key an Agent
 //     operator pins to accept this Portal. Read-only, needs no credential.
 //
@@ -130,8 +133,8 @@ func run(args []string) error {
 		return runFundAccount(ctx, args)
 	case "set-on-chain-scheduling":
 		return runSetOnChainScheduling(ctx, args)
-	case "set-dev-treasury":
-		return runSetDevTreasury(ctx, args)
+	case "set-escrow-pause":
+		return runSetEscrowPause(ctx, args)
 	case "verify-provider":
 		return runVerifyProvider(ctx, args)
 	case "export-workload-log":
@@ -686,17 +689,43 @@ func runSetOnChainScheduling(ctx context.Context, args []string) error {
 	return nil
 }
 
-// runSetDevTreasury gives a development chain a treasury account, without which
-// no escrow can be settled (ADR-030: the fee is not zero by default). It never
-// replaces an account and refuses any chain that is not a dev spec: on a real
-// network, who receives the fees is the owner's and governance's choice.
-func runSetDevTreasury(ctx context.Context, args []string) error {
-	if len(args) != 2 {
-		return errors.New("usage: controlplane-admin set-dev-treasury <account-hex>")
+const setEscrowPauseUsage = "usage: controlplane-admin set-escrow-pause --pause [--finality-stalled] | --resume"
+
+type escrowPauseArgs struct {
+	pause, finalityStalled bool
+}
+
+func parseSetEscrowPause(args []string) (escrowPauseArgs, error) {
+	var parsed escrowPauseArgs
+	given := false
+	for _, arg := range args {
+		switch arg {
+		case "--pause", "--resume":
+			if given {
+				return escrowPauseArgs{}, errors.New("set-escrow-pause takes exactly one of --pause or --resume")
+			}
+			parsed.pause = arg == "--pause"
+			given = true
+		case "--finality-stalled":
+			parsed.finalityStalled = true
+		default:
+			return escrowPauseArgs{}, fmt.Errorf("unknown argument %q -- %s", arg, setEscrowPauseUsage)
+		}
 	}
-	account, err := parseAccountHex(args[1])
+	if !given {
+		return escrowPauseArgs{}, errors.New(setEscrowPauseUsage)
+	}
+	if parsed.finalityStalled && !parsed.pause {
+		return escrowPauseArgs{}, blockchainbridge.ErrResumeNeedsFinality
+	}
+	return parsed, nil
+}
+
+// runSetEscrowPause pauses or resumes pallet-escrow with the sudo key.
+func runSetEscrowPause(ctx context.Context, args []string) error {
+	parsed, err := parseSetEscrowPause(args[1:])
 	if err != nil {
-		return fmt.Errorf("parse account: %w", err)
+		return err
 	}
 	rpcURL := os.Getenv("SUBSTRATE_RPC_URL")
 	if rpcURL == "" {
@@ -704,48 +733,34 @@ func runSetDevTreasury(ctx context.Context, args []string) error {
 	}
 	signerKeyFile := os.Getenv("SUBSTRATE_SIGNER_KEY_FILE")
 	if signerKeyFile == "" {
-		return errors.New("SUBSTRATE_SIGNER_KEY_FILE is required (the dev chain's bridge/sudo key)")
+		return errors.New("SUBSTRATE_SIGNER_KEY_FILE is required (the sudo key)")
 	}
 	chain, err := blockchainbridge.NewRPCClient(rpcURL, &http.Client{})
 	if err != nil {
 		return fmt.Errorf("configure Substrate RPC client: %w", err)
 	}
-	chainName, err := chain.SystemChain(ctx)
-	if err != nil {
-		return fmt.Errorf("read the chain spec name (system_chain): %w", err)
-	}
-	if !blockchainbridge.IsDevChainSpecName(chainName) {
-		return fmt.Errorf("REFUSING to set a treasury account: the chain at %s reports spec name %q, which is not a dev spec", rpcURL, chainName)
-	}
 	registrar, err := blockchainbridge.NewRegistrarFromPKCS8File(chain, signerKeyFile)
 	if err != nil {
-		return fmt.Errorf("configure bridge signer: %w", err)
+		return fmt.Errorf("configure signer: %w", err)
 	}
-	// The bridge key also signs for the Control Plane, so a submission can
-	// lose its nonce: each attempt re-reads finalized state first.
-	const maxAttempts = 5
-	for attempt := 1; ; attempt++ {
-		attemptCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-		already, state, err := registrar.EnsureTreasuryAccount(attemptCtx, account)
-		cancel()
-		if err == nil {
-			if already {
-				fmt.Printf("a treasury account is already set (%x) -- nothing submitted\n", state.Account)
-			} else {
-				fmt.Printf("treasury account %x set (read back from finalized storage, head %s)\n", state.Account, state.Head)
-			}
-			return nil
-		}
-		if attempt >= maxAttempts {
-			return fmt.Errorf("set_treasury_account failed after %d attempts: %w", maxAttempts, err)
-		}
-		fmt.Fprintf(os.Stderr, "controlplane-admin: attempt %d failed (%v) -- retrying in 3s\n", attempt, err)
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(3 * time.Second):
-		}
+	if parsed.finalityStalled {
+		fmt.Fprintln(os.Stderr, "controlplane-admin: --finality-stalled: the call will be signed from a block that is NOT finalized, and is dropped if that block is reorganised away")
 	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	result, err := registrar.SetEscrowPaused(ctx, parsed.pause, parsed.finalityStalled)
+	if err != nil {
+		if errors.Is(err, blockchainbridge.ErrFinalityStalled) {
+			return fmt.Errorf("set_paused(%t): %w -- run again with --finality-stalled", parsed.pause, err)
+		}
+		return fmt.Errorf("set_paused(%t): %w", parsed.pause, err)
+	}
+	state := "finalized"
+	if !result.Final {
+		state = "NOT finalized: check it again once finality resumes; sending the pause again is safe"
+	}
+	fmt.Printf("escrow paused=%t in block %d (%s)\n", parsed.pause, result.Block, state)
+	return nil
 }
 
 // runVerifyProvider is ADR-049 Amendment 3's dev verification tool -- see the
@@ -878,5 +893,5 @@ func parseUpholdOrReject(value string) (bool, error) {
 }
 
 func usageError() error {
-	return errors.New("usage: controlplane-admin <create-user <display-name> | issue-key <user-id> | revoke-key <key-id> | grant-role <user-id> <tenant|operator_readonly|operator_admin> | create-project <name> <owner-user-id> | set-quota <project-id> <max-cpu-millicores> <max-ram-mb> <max-storage-gb> <max-workloads> | revoke-provider <provider-id> | resolve-dispute <provider-hex> <round> <dimension> <uphold|reject> | fund-account <account-hex> <amount> | set-on-chain-scheduling --enable|--disable [--i-know-this-is-not-dev] | set-dev-treasury <account-hex> | verify-provider <provider-hex> --validator-key <pem-file> [--validator-key <pem-file> ...] [--timeout <duration>] [--timelock-wait <duration>] | portal-key [agent-client-certificate.pem]>")
+	return errors.New("usage: controlplane-admin <create-user <display-name> | issue-key <user-id> | revoke-key <key-id> | grant-role <user-id> <tenant|operator_readonly|operator_admin> | create-project <name> <owner-user-id> | set-quota <project-id> <max-cpu-millicores> <max-ram-mb> <max-storage-gb> <max-workloads> | revoke-provider <provider-id> | resolve-dispute <provider-hex> <round> <dimension> <uphold|reject> | fund-account <account-hex> <amount> | set-on-chain-scheduling --enable|--disable [--i-know-this-is-not-dev] | set-escrow-pause --pause [--finality-stalled] | --resume | verify-provider <provider-hex> --validator-key <pem-file> [--validator-key <pem-file> ...] [--timeout <duration>] [--timelock-wait <duration>] | portal-key [agent-client-certificate.pem]>")
 }

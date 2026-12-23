@@ -59,8 +59,14 @@ pub struct ValidatorAllowlist {
 #[derive(Debug, Default)]
 struct PushedValidators {
     keys: HashSet<[u8; 32]>,
-    /// `None` until the first heartbeat answers.
+    /// `None` until the first heartbeat answers (or the first chain read).
     at: Option<Instant>,
+    /// The keys came from the finalized chain: they do not expire (EP3).
+    from_chain: bool,
+    /// A chain client exists: the Control Plane's push is ignored (ADR-013
+    /// amendment §1). Set before the first read, so the set fails closed
+    /// (empty) until the chain has answered.
+    chain_authoritative: bool,
 }
 
 impl ValidatorAllowlist {
@@ -68,26 +74,76 @@ impl ValidatorAllowlist {
         Self::default()
     }
 
+    /// The Control Plane's heartbeat push. Ignored once a chain client has
+    /// taken authority over the set (`enable_chain_authority`).
     pub fn set(&self, keys: impl IntoIterator<Item = [u8; 32]>) {
         let mut guard = self
             .pushed
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = PushedValidators {
-            keys: keys.into_iter().collect(),
-            at: Some(Instant::now()),
-        };
+        if guard.chain_authoritative {
+            return;
+        }
+        guard.keys = keys.into_iter().collect();
+        guard.at = Some(Instant::now());
+        guard.from_chain = false;
+    }
+
+    /// Takes authority over the set for a chain client: from now on the
+    /// Control Plane's push is ignored. The set stays empty until a chain
+    /// list arrives (or a persisted one is loaded).
+    pub fn enable_chain_authority(&self) {
+        let mut guard = self
+            .pushed
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.chain_authoritative = true;
+    }
+
+    /// Replaces the set with the finalized chain's active validators. It does
+    /// not expire (EP3): the last finalized list stays in force.
+    pub fn set_from_chain(&self, keys: impl IntoIterator<Item = [u8; 32]>) {
+        let mut guard = self
+            .pushed
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.keys = keys.into_iter().collect();
+        guard.at = Some(Instant::now());
+        guard.from_chain = true;
+        guard.chain_authoritative = true;
+    }
+
+    /// Whether a chain read would change the set (the file is written only then).
+    pub(crate) fn chain_keys_differ(&self, keys: &[[u8; 32]]) -> bool {
+        let guard = self
+            .pushed
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fresh: HashSet<[u8; 32]> = keys.iter().copied().collect();
+        guard.keys != fresh
+    }
+
+    /// How many keys the set holds (for the chain loop's empty-read guard).
+    pub fn admitted_count(&self) -> usize {
+        self.pushed
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys
+            .len()
     }
 
     pub fn contains(&self, key: &[u8; 32]) -> bool {
         self.contains_at(key, Instant::now())
     }
 
-    fn contains_at(&self, key: &[u8; 32], now: Instant) -> bool {
+    pub(crate) fn contains_at(&self, key: &[u8; 32], now: Instant) -> bool {
         let guard = self
             .pushed
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.from_chain {
+            return guard.keys.contains(key);
+        }
         guard
             .at
             .is_some_and(|at| now.saturating_duration_since(at) < VALIDATOR_ALLOWLIST_TTL)

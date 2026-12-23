@@ -91,7 +91,10 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 	defer f.mu.Unlock()
 	switch method {
 	case "state_getRuntimeVersion":
-		// specVersion 27, transactionVersion 16, not 26/16: issue #337 (ADR-049
+		// specVersion 29, transactionVersion 18: ADR-029 Amendment 1 (escrow).
+		// Before that, specVersion 28, transactionVersion 17, not 27/16: audit #341
+		// (pallet-reputation's three extrinsics removed).
+		// Before that, specVersion 27, transactionVersion 16, not 26/16: issue #337 (ADR-049
 		// Amendment 3: provider verification by governance, StatusOrigin
 		// deleted -- a runtime/storage-semantics change, no call encoding change).
 		// Before that, specVersion 26, transactionVersion 16, not 25/15: issue #337 (ADR-045
@@ -185,7 +188,7 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 		// #231 slice 2 (ADR-047 §3), and the 18/10 sync for #231 slice 3
 		// (ADR-047 §4 -- settle_provider_reward), and the 20/12 sync for #333
 		// (ADR-049 stage A -- the inert pallet-governance).
-		return map[string]any{"specVersion": 27, "transactionVersion": 16}, nil
+		return map[string]any{"specVersion": 29, "transactionVersion": 18}, nil
 	case "chain_getBlockHash":
 		return fixedHashHex, nil
 	case "chain_getFinalizedHead":

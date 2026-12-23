@@ -1,0 +1,478 @@
+//! The Agent's side of the endpoint record (ADR-013 amendment §2): it signs its
+//! own record and PUTs it to each configured mailbox, over the same plain-HTTP
+//! style the secret pull uses, dialing an address that was checked once.
+//!
+//! Off unless mailbox targets are configured. Republished at start, on any
+//! change of its endpoint or bandwidth, and whenever less than a third of the
+//! record's lifetime remains.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
+
+use ed25519_dalek::SigningKey;
+
+use crate::endpoint_record::{EndpointRecord, MAX_LIFETIME_SECS, MAX_RECORD_BYTES};
+
+/// One mailbox to publish to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishTarget {
+    pub addr: SocketAddr,
+    /// The `Host` header and any path prefix, as the configured URL had them.
+    pub host: String,
+    pub path_prefix: String,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum PublishError {
+    #[error("the record is {0} bytes; the bound is {MAX_RECORD_BYTES}")]
+    TooLarge(usize),
+    #[error("could not reach the mailbox")]
+    Unreachable,
+    #[error("the mailbox answered {0}, not 204")]
+    Refused(u16),
+    #[error("the mailbox's reply was not HTTP")]
+    BadReply,
+}
+
+/// Republish once less than a third of the lifetime remains.
+pub fn refresh_due(signed_at: u64, now: u64) -> bool {
+    now.saturating_sub(signed_at) >= MAX_LIFETIME_SECS - MAX_LIFETIME_SECS / 3
+}
+
+/// How often the current record is sent again while it is still valid: a
+/// mailbox that lost its memory is refilled within this interval.
+pub const RESEND_INTERVAL_SECS: u64 = 300;
+
+/// What the Agent does on a tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishAction {
+    /// Sign a new record (none yet, or the lifetime runs low), then publish it.
+    Sign,
+    /// Send the same signed bytes again to every mailbox.
+    Resend,
+    /// Nothing is due.
+    Wait,
+}
+
+/// The tick's decision. `signed_at` is the record held (None before the first
+/// signing); `last_sent` is when the held bytes were last PUT; `pin_changed`
+/// is true when the Agent's TLS key is no longer the one the held record pins.
+/// A key change re-signs at once: a single pin cannot cover the old key and
+/// the new one, so the record must change the moment the key does.
+pub fn next_action(
+    signed_at: Option<u64>,
+    last_sent: Option<u64>,
+    now: u64,
+    pin_changed: bool,
+) -> PublishAction {
+    match signed_at {
+        None => PublishAction::Sign,
+        Some(_) if pin_changed => PublishAction::Sign,
+        Some(signed) if refresh_due(signed, now) => PublishAction::Sign,
+        Some(_) => match last_sent {
+            Some(sent) if now.saturating_sub(sent) < RESEND_INTERVAL_SECS => PublishAction::Wait,
+            _ => PublishAction::Resend,
+        },
+    }
+}
+
+/// The signed_at for a new record. It strictly increases over the last one
+/// this Agent signed, including after a restart or a clock that moved back, so
+/// the mailbox's newer-signed_at rule always accepts it.
+pub fn next_signed_at(now: u64, last_signed: Option<u64>) -> u64 {
+    match last_signed {
+        Some(last) => now.max(last.saturating_add(1)),
+        None => now,
+    }
+}
+
+/// Builds and signs the record for this Agent. `key` is the provider's
+/// identity key; its public half is the record's provider key.
+pub fn sign_record(
+    key: &SigningKey,
+    chain_genesis: [u8; 32],
+    signed_at: u64,
+    endpoint: &str,
+    ingress_kbps: u64,
+    egress_kbps: u64,
+    key_pin: [u8; 32],
+) -> Result<(Vec<u8>, [u8; 32]), PublishError> {
+    let record = EndpointRecord {
+        chain_genesis,
+        provider_public_key: key.verifying_key().to_bytes(),
+        signed_at,
+        endpoint: endpoint.to_string(),
+        ingress_kbps,
+        egress_kbps,
+        key_pin,
+    };
+    let wire = record.sign(key).map_err(|_| PublishError::BadReply)?;
+    Ok((wire, record.provider_public_key))
+}
+
+/// PUTs the wire record to `/endpoint-records/{key_hex}` on the target. The
+/// reply must be 204. The connection and both directions are bounded by
+/// `timeout`.
+pub fn publish(
+    target: &PublishTarget,
+    provider_key: &[u8; 32],
+    wire: &[u8],
+    timeout: Duration,
+) -> Result<(), PublishError> {
+    if wire.len() > MAX_RECORD_BYTES {
+        return Err(PublishError::TooLarge(wire.len()));
+    }
+    let hex: String = provider_key.iter().map(|b| format!("{b:02x}")).collect();
+    let path = format!(
+        "{}/endpoint-records/{hex}",
+        target.path_prefix.trim_end_matches('/')
+    );
+    let head = format!(
+        "PUT {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        target.host,
+        wire.len()
+    );
+    // One deadline for the whole exchange (PB4): connect, send and the reply
+    // share `timeout`, so a mailbox that drips its reply cannot hold the others.
+    let deadline = std::time::Instant::now() + timeout;
+    let remaining = || -> Result<Duration, PublishError> {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            Err(PublishError::Unreachable)
+        } else {
+            Ok(left)
+        }
+    };
+    let mut stream = TcpStream::connect_timeout(&target.addr, remaining()?)
+        .map_err(|_| PublishError::Unreachable)?;
+    stream
+        .set_write_timeout(Some(remaining()?))
+        .map_err(|_| PublishError::Unreachable)?;
+    stream
+        .write_all(head.as_bytes())
+        .map_err(|_| PublishError::Unreachable)?;
+    stream
+        .write_all(wire)
+        .map_err(|_| PublishError::Unreachable)?;
+    // Read until the status line is complete or the reply is too large: the
+    // code needs only the status line, and a mailbox may keep the connection open.
+    let mut reply = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while !reply.contains(&b'\n') && reply.len() < 16 * 1024 {
+        stream
+            .set_read_timeout(Some(remaining()?))
+            .map_err(|_| PublishError::Unreachable)?;
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => reply.extend_from_slice(&chunk[..n]),
+            Err(_) => return Err(PublishError::Unreachable),
+        }
+    }
+    let status_line = reply
+        .split(|b| *b == b'\n')
+        .next()
+        .ok_or(PublishError::BadReply)?;
+    let text = std::str::from_utf8(status_line).map_err(|_| PublishError::BadReply)?;
+    let code: u16 = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .ok_or(PublishError::BadReply)?;
+    if code == 204 {
+        Ok(())
+    } else {
+        Err(PublishError::Refused(code))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn fake_mailbox(answer: &'static str) -> (PublishTarget, std::thread::JoinHandle<Vec<u8>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                seen.extend_from_slice(&buf[..n]);
+                if let Some(at) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&seen[..at]).to_string();
+                    let length: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Content-Length: "))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    if seen.len() >= at + 4 + length {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            stream.write_all(answer.as_bytes()).unwrap();
+            seen
+        });
+        (
+            PublishTarget {
+                addr,
+                host: "mailbox.test".to_string(),
+                path_prefix: String::new(),
+            },
+            handle,
+        )
+    }
+
+    fn key() -> SigningKey {
+        SigningKey::from_bytes(&[9u8; 32])
+    }
+
+    #[test]
+    fn publish_puts_the_record_under_the_providers_key() {
+        let (target, server) = fake_mailbox("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+        let (wire, provider) =
+            sign_record(&key(), [0x47; 32], 1_000, "a.example:7443", 1, 1, [0; 32]).unwrap();
+        publish(&target, &provider, &wire, Duration::from_secs(5)).unwrap();
+        let seen = server.join().unwrap();
+        let text = String::from_utf8_lossy(&seen);
+        let hex: String = provider.iter().map(|b| format!("{b:02x}")).collect();
+        assert!(text.starts_with(&format!("PUT /endpoint-records/{hex} HTTP/1.1")));
+        assert!(seen.ends_with(&wire));
+    }
+
+    #[test]
+    fn a_reply_other_than_204_is_a_refusal() {
+        let (target, server) = fake_mailbox("HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n");
+        let (wire, provider) =
+            sign_record(&key(), [0x47; 32], 1_000, "a.example:7443", 1, 1, [0; 32]).unwrap();
+        assert_eq!(
+            publish(&target, &provider, &wire, Duration::from_secs(5)),
+            Err(PublishError::Refused(409))
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn an_unreachable_mailbox_is_reported() {
+        let target = PublishTarget {
+            addr: "127.0.0.1:1".parse().unwrap(),
+            host: "x".into(),
+            path_prefix: String::new(),
+        };
+        let (wire, provider) =
+            sign_record(&key(), [0x47; 32], 1_000, "a.example:7443", 1, 1, [0; 32]).unwrap();
+        assert_eq!(
+            publish(&target, &provider, &wire, Duration::from_millis(300)),
+            Err(PublishError::Unreachable)
+        );
+    }
+
+    #[test]
+    fn the_agent_signs_first_then_resends_on_the_interval_then_resigns_when_low() {
+        let signed = 1_000_000;
+        assert_eq!(next_action(None, None, signed, false), PublishAction::Sign);
+        assert_eq!(
+            next_action(Some(signed), None, signed, false),
+            PublishAction::Resend
+        );
+        assert_eq!(
+            next_action(Some(signed), Some(signed), signed + 10, false),
+            PublishAction::Wait
+        );
+        assert_eq!(
+            next_action(
+                Some(signed),
+                Some(signed),
+                signed + RESEND_INTERVAL_SECS,
+                false
+            ),
+            PublishAction::Resend
+        );
+        assert_eq!(
+            next_action(
+                Some(signed),
+                Some(signed + 1),
+                signed + MAX_LIFETIME_SECS - MAX_LIFETIME_SECS / 3,
+                false
+            ),
+            PublishAction::Sign
+        );
+    }
+
+    #[test]
+    fn a_tls_key_change_resigns_at_once() {
+        let signed = 1_000_000;
+        assert_eq!(
+            next_action(Some(signed), Some(signed), signed + 10, true),
+            PublishAction::Sign
+        );
+    }
+
+    #[test]
+    fn signed_at_strictly_increases_across_clock_steps_and_restarts() {
+        assert_eq!(next_signed_at(500, None), 500);
+        assert_eq!(next_signed_at(600, Some(500)), 600);
+        // The clock moved back: the new record is still newer than the last.
+        assert_eq!(next_signed_at(400, Some(500)), 501);
+        // Two signings in the same second are still strictly ordered.
+        assert_eq!(next_signed_at(600, Some(600)), 601);
+    }
+
+    #[test]
+    fn a_record_is_refreshed_before_a_third_of_its_life_remains() {
+        let signed = 1_000_000;
+        assert!(!refresh_due(signed, signed + MAX_LIFETIME_SECS / 2));
+        assert!(refresh_due(
+            signed,
+            signed + MAX_LIFETIME_SECS - MAX_LIFETIME_SECS / 3
+        ));
+    }
+}
+
+/// Why a configured mailbox URL is refused.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum TargetError {
+    #[error("the mailbox URL must start with http://")]
+    NotHttp,
+    #[error("the mailbox URL has no host")]
+    NoHost,
+    #[error("the mailbox URL's port is not a number")]
+    BadPort,
+    #[error("the mailbox host does not resolve")]
+    Unresolved,
+}
+
+/// A configured mailbox as written. Its host and port are checked here; its name
+/// is not resolved until it is used (PB3), so a name that no longer resolves
+/// cannot stop the Agent from starting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailboxUrl {
+    pub host: String,
+    pub port: u16,
+    /// The `Host` header as configured: `host` or `host:port`, IPv6 in brackets.
+    pub host_header: String,
+    /// The path prefix, without a trailing slash.
+    pub path_prefix: String,
+}
+
+/// Checks an `http://host[:port][/prefix]` mailbox URL (ADR-013 amendment §5).
+/// `https://` is refused, as it is for the secret pull: the envelope does not
+/// ride the transport. IPv6 literals are written in brackets.
+pub fn parse_mailbox_url(url: &str) -> Result<MailboxUrl, TargetError> {
+    let rest = url.strip_prefix("http://").ok_or(TargetError::NotHttp)?;
+    let (authority, path_prefix) = match rest.find('/') {
+        Some(i) => (&rest[..i], rest[i..].trim_end_matches('/').to_string()),
+        None => (rest, String::new()),
+    };
+    if authority.is_empty() {
+        return Err(TargetError::NoHost);
+    }
+    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+        let end = inner.find(']').ok_or(TargetError::NoHost)?;
+        let port = match &inner[end + 1..] {
+            "" => 80,
+            tail => tail
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .ok_or(TargetError::BadPort)?,
+        };
+        (inner[..end].to_string(), port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => (
+                host.to_string(),
+                port.parse::<u16>().map_err(|_| TargetError::BadPort)?,
+            ),
+            None => (authority.to_string(), 80),
+        }
+    };
+    if host.is_empty() {
+        return Err(TargetError::NoHost);
+    }
+    Ok(MailboxUrl {
+        host,
+        port,
+        host_header: authority.to_string(),
+        path_prefix,
+    })
+}
+
+/// Resolves a mailbox at the moment it is used. A name that does not resolve is
+/// `Unresolved`, and the caller tries again on the next tick (PB3).
+pub fn resolve(mailbox: &MailboxUrl) -> Result<PublishTarget, TargetError> {
+    use std::net::ToSocketAddrs;
+    let addr = (mailbox.host.as_str(), mailbox.port)
+        .to_socket_addrs()
+        .map_err(|_| TargetError::Unresolved)?
+        .next()
+        .ok_or(TargetError::Unresolved)?;
+    Ok(PublishTarget {
+        addr,
+        host: mailbox.host_header.clone(),
+        path_prefix: mailbox.path_prefix.clone(),
+    })
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    #[test]
+    fn an_http_url_with_a_port_and_prefix_parses() {
+        let m = parse_mailbox_url("http://mail.example:7000/mail/").unwrap();
+        assert_eq!((m.host.as_str(), m.port), ("mail.example", 7000));
+        assert_eq!(m.host_header, "mail.example:7000");
+        assert_eq!(m.path_prefix, "/mail");
+    }
+
+    #[test]
+    fn a_url_without_a_port_uses_port_80() {
+        let m = parse_mailbox_url("http://mail.example").unwrap();
+        assert_eq!(m.port, 80);
+        assert_eq!(m.path_prefix, "");
+    }
+
+    #[test]
+    fn an_ipv6_literal_parses_with_its_brackets_in_the_host_header() {
+        let m = parse_mailbox_url("http://[::1]:7000/x").unwrap();
+        assert_eq!((m.host.as_str(), m.port), ("::1", 7000));
+        assert_eq!(m.host_header, "[::1]:7000");
+        assert_eq!(parse_mailbox_url("http://[::1]").unwrap().port, 80);
+    }
+
+    #[test]
+    fn https_and_a_missing_host_or_a_bad_port_are_refused() {
+        assert_eq!(
+            parse_mailbox_url("https://mail.example"),
+            Err(TargetError::NotHttp)
+        );
+        assert_eq!(parse_mailbox_url("http://"), Err(TargetError::NoHost));
+        assert_eq!(parse_mailbox_url("http://:7000"), Err(TargetError::NoHost));
+        assert_eq!(
+            parse_mailbox_url("http://mail.example:port"),
+            Err(TargetError::BadPort)
+        );
+        assert_eq!(
+            parse_mailbox_url("http://[::1]x"),
+            Err(TargetError::BadPort)
+        );
+    }
+
+    #[test]
+    fn an_unresolvable_name_parses_and_fails_only_at_resolution() {
+        let m = parse_mailbox_url("http://mailbox.invalid:7000").expect("the URL is well formed");
+        assert_eq!(resolve(&m), Err(TargetError::Unresolved));
+    }
+
+    #[test]
+    fn a_literal_address_resolves_without_a_lookup() {
+        let target = resolve(&parse_mailbox_url("http://127.0.0.1:7000").unwrap()).unwrap();
+        assert_eq!(target.addr.port(), 7000);
+    }
+}

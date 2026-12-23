@@ -88,9 +88,12 @@ func newSettlementFixture(t *testing.T) (context.Context, *settlementFixture) {
 		INSERT INTO metering_evidence (
 			evidence_id, provider_id, workload_id, lease_id, sequence, period_start, period_end,
 			metering_schema_version, cpu_core_seconds, ram_mb_seconds, storage_gb_seconds,
-			network_egress_mb, network_ingress_mb, gpu_seconds, signature, evidence_hash
+			network_egress_mb, network_ingress_mb, gpu_seconds, signature, evidence_hash,
+			total_cpu_core_seconds, total_ram_mb_seconds, total_storage_gb_seconds,
+			total_network_egress_mb, total_network_ingress_mb
 		) VALUES ($1,$2,$3,42,1, now() - interval '1 hour', now(), 1, 10, 20, 30, 5, 5, 0,
-		          decode(repeat('5a', 64), 'hex'), decode(repeat('ab', 32), 'hex'))`,
+		          decode(repeat('5a', 64), 'hex'), decode(repeat('ab', 32), 'hex'),
+		          100, 200, 300, 50, 60)`,
 		evidenceID, providerID, workloadID); err != nil {
 		t.Fatalf("seed evidence: %v", err)
 	}
@@ -178,6 +181,40 @@ func TestClaimQueuedIsExclusiveBetweenWorkers(t *testing.T) {
 		t.Fatalf("claimed row evidence signature length = %d, want 64", len(winner.Evidence.Signature))
 	}
 }
+
+// TestClaimQueuedHoldsTheClosingRowBehindEarlierPeriods: the closing
+// settlement ends the escrow, so it is not claimable while an earlier
+// period of the same lease is still queued or in flight.
+func TestClaimQueuedHoldsTheClosingRowBehindEarlierPeriods(t *testing.T) {
+	ctx, f := newSettlementFixture(t)
+	earlier := f.seedSettlement(t, 42, 1, settlementKindStream, settlementStatusQueued, 0, 0)
+	closing := f.seedSettlement(t, 42, 2, settlementKindTerminal, settlementStatusQueued, 0, 0)
+	store := &settlementStore{pool: f.pool}
+
+	for _, step := range []string{"earlier queued", "earlier submitting"} {
+		claimed, err := store.claimQueued(ctx, 4, time.Minute)
+		if err != nil {
+			t.Fatalf("%s: claim: %v", step, err)
+		}
+		for _, row := range claimed {
+			if row.Settlement.SettlementID == closing {
+				t.Fatalf("%s: closing row claimed too early", step)
+			}
+		}
+	}
+
+	if err := store.setStatus(ctx, earlier, settlementStatusFinalized, ""); err != nil {
+		t.Fatalf("finalize earlier row: %v", err)
+	}
+	claimed, err := store.claimQueued(ctx, 4, time.Minute)
+	if err != nil {
+		t.Fatalf("claim after finalization: %v", err)
+	}
+	if len(claimed) != 1 || claimed[0].Settlement.SettlementID != closing {
+		t.Fatalf("claimed %+v, want exactly the closing row", claimed)
+	}
+}
+
 func TestClaimQueuedReturnsEvidenceWithRow(t *testing.T) {
 	ctx, f := newSettlementFixture(t)
 	settlementID := f.seedSettlement(t, 42, 1, settlementKindStream, settlementStatusQueued, 0, 0)
@@ -192,6 +229,12 @@ func TestClaimQueuedReturnsEvidenceWithRow(t *testing.T) {
 	}
 	if claimed[0].Evidence.LeaseID != 42 || claimed[0].Evidence.Sequence != 1 {
 		t.Fatalf("evidence join mismatch: %+v", claimed[0].Evidence)
+	}
+	// The call on chain carries the signed totals, not what the row added.
+	evidence := claimed[0].Evidence
+	if evidence.CPUCoreSeconds != 100 || evidence.RAMMBSeconds != 200 || evidence.StorageGBSeconds != 300 ||
+		evidence.NetworkEgressMB != 50 || evidence.NetworkIngressMB != 60 {
+		t.Fatalf("evidence counters = %+v, want the signed totals", evidence)
 	}
 	stored := f.settlement(t, settlementID)
 	if stored.Status != settlementStatusSubmitting || stored.Attempts != 1 {

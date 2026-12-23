@@ -1,7 +1,10 @@
 use crate::{
     self as pallet_provider_registry, BondStatus, Error, ProviderInspector, ProviderStatus,
 };
-use frame_support::{assert_noop, assert_ok, derive_impl, parameter_types, traits::ConstU64};
+use frame_support::{
+    assert_noop, assert_ok, derive_impl, parameter_types, traits::ConstU64,
+    traits::ReservableCurrency,
+};
 use sp_runtime::BuildStorage;
 
 type Block = frame_system::mocking::MockBlock<Test>;
@@ -662,6 +665,52 @@ fn slash_bond_caps_at_reserved_balance() {
         assert_eq!(slashed, 100);
         let bond = ProviderRegistry::provider_bonds(PROVIDER).expect("bond remains, zeroed");
         assert_eq!(bond.stake, 0);
+    });
+}
+
+#[test]
+fn a_slash_leaves_other_reserved_balance_alone() {
+    new_test_ext().execute_with(|| {
+        register(PROVIDER, 1);
+        assert_ok!(ProviderRegistry::bond_stake(
+            RuntimeOrigin::signed(PROVIDER),
+            100
+        ));
+        assert_ok!(<Balances as ReservableCurrency<u64>>::reserve(
+            &PROVIDER, 50
+        ));
+        let (slashed, _) = ProviderRegistry::slash_bond(&PROVIDER, 10_000);
+        assert_eq!(slashed, 100);
+        assert_eq!(Balances::reserved_balance(PROVIDER), 50);
+    });
+}
+
+#[test]
+fn unbonding_takes_an_active_provider_out_of_service() {
+    new_test_ext().execute_with(|| {
+        register_and_verify(PROVIDER, 1);
+        bond(PROVIDER);
+        assert_ok!(ProviderRegistry::activate(RuntimeOrigin::signed(PROVIDER)));
+        assert_ok!(ProviderRegistry::request_unbond(RuntimeOrigin::signed(
+            PROVIDER
+        )));
+        assert_eq!(status_of(PROVIDER), ProviderStatus::Verified);
+        // An exiting bond does not back an activation.
+        assert_noop!(
+            ProviderRegistry::activate(RuntimeOrigin::signed(PROVIDER)),
+            Error::<Test>::InsufficientBondForActive
+        );
+        System::set_block_number(System::block_number() + UnbondingPeriod::get());
+        assert_ok!(ProviderRegistry::withdraw_unbonded(RuntimeOrigin::signed(
+            PROVIDER
+        )));
+        assert_noop!(
+            ProviderRegistry::activate(RuntimeOrigin::signed(PROVIDER)),
+            Error::<Test>::InsufficientBondForActive
+        );
+        // A new bond does.
+        bond(PROVIDER);
+        assert_ok!(ProviderRegistry::activate(RuntimeOrigin::signed(PROVIDER)));
     });
 }
 

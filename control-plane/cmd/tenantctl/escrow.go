@@ -7,7 +7,9 @@ package main
 //
 //	tenantctl escrow fund   --wallet <seed> --chain <rpc> --lease <id> --provider <hex>
 //	                        --max-charge <units> --price-cpu <n> --price-ram <n>
-//	                        --price-storage <n> --price-network <n> --schema <n> [--yes] [--wait-secs <n>]
+//	                        --price-storage <n> --price-network <n> --schema <n>
+//	                        --cpu-millicores <n> --ram-mb <n> --storage-gb <n>
+//	                        --network-mb-per-second <n> [--yes] [--wait-secs <n>]
 //	tenantctl escrow status --chain <rpc> --lease <id>
 //
 // fund prints the escrow it is about to create and asks for confirmation on
@@ -15,9 +17,11 @@ package main
 // whose consumer is not the signer, a lease that is not on chain, and a lease
 // that already has an escrow.
 //
-// The encoding lives in one place: blockchainbridge.EncodeFundEscrowCall. The
-// escrow patches for ADR-029 Amendment 1 add a usage-limits argument to
-// fund_escrow; when that lands, only that encoder and the flags feeding it change.
+// The four usage limits bound what each second of chain time can be billed
+// (ADR-029 Amendment 1). For a scheduled lease the CPU, RAM and storage limits
+// must equal what the lease reserved, or the chain refuses the call.
+//
+// The encoding lives in one place: blockchainbridge.EncodeFundEscrowCall.
 
 import (
 	"bufio"
@@ -28,6 +32,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -45,6 +50,7 @@ type escrowFundRequest struct {
 	maxCharge   uint64
 	price       blockchainbridge.OnchainPriceSchedule
 	schema      uint16
+	limits      blockchainbridge.OnchainUsageLimits
 	yes         bool
 	waitSeconds int
 	genesis     genesisOptions
@@ -77,6 +83,7 @@ func parseEscrowFund(args []string, stderr io.Writer) (escrowFundRequest, error)
 	fs := flag.NewFlagSet("escrow fund", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var lease, provider, maxCharge, cpu, ram, storage, network, schema string
+	var limitCPU, limitRAM, limitStorage, limitNetwork string
 	fs.StringVar(&req.wallet, "wallet", "", "tenant wallet seed (the payer)")
 	fs.StringVar(&req.chain, "chain", "", "chain RPC endpoint")
 	fs.StringVar(&lease, "lease", "", "lease id (u64)")
@@ -87,6 +94,10 @@ func parseEscrowFund(args []string, stderr io.Writer) (escrowFundRequest, error)
 	fs.StringVar(&storage, "price-storage", "", "price per storage GB-second (u64)")
 	fs.StringVar(&network, "price-network", "", "price per network MB (u64)")
 	fs.StringVar(&schema, "schema", "", "metering schema version (u16)")
+	fs.StringVar(&limitCPU, "cpu-millicores", "", "most CPU billed, in millicores (u32); the lease's reserved figure if it was scheduled")
+	fs.StringVar(&limitRAM, "ram-mb", "", "most RAM billed, in MB (u64); the lease's reserved figure if it was scheduled")
+	fs.StringVar(&limitStorage, "storage-gb", "", "most storage billed, in GB (u64); the lease's reserved figure if it was scheduled")
+	fs.StringVar(&limitNetwork, "network-mb-per-second", "", "most network billed, egress and ingress together, in MB per second (u64)")
 	fs.BoolVar(&req.yes, "yes", false, "sign without asking for confirmation (scripts)")
 	fs.IntVar(&req.waitSeconds, "wait-secs", 120, "seconds to wait for the escrow to appear in finalized state")
 	genesisOpts := genesisFlags(fs)
@@ -99,12 +110,15 @@ func parseEscrowFund(args []string, stderr io.Writer) (escrowFundRequest, error)
 		"--wallet": req.wallet, "--chain": req.chain, "--lease": lease, "--provider": provider,
 		"--max-charge": maxCharge, "--price-cpu": cpu, "--price-ram": ram,
 		"--price-storage": storage, "--price-network": network, "--schema": schema,
+		"--cpu-millicores": limitCPU, "--ram-mb": limitRAM,
+		"--storage-gb": limitStorage, "--network-mb-per-second": limitNetwork,
 	} {
 		if value == "" {
 			missing = append(missing, name)
 		}
 	}
 	if len(missing) > 0 {
+		sort.Strings(missing)
 		return req, fmt.Errorf("escrow fund: missing %s", strings.Join(missing, ", "))
 	}
 	var err error
@@ -131,6 +145,23 @@ func parseEscrowFund(args []string, stderr io.Writer) (escrowFundRequest, error)
 		return req, fmt.Errorf("--schema %q is not a u16", schema)
 	}
 	req.schema = uint16(parsed)
+	millicores, err := strconv.ParseUint(limitCPU, 10, 32)
+	if err != nil {
+		return req, fmt.Errorf("--cpu-millicores %q is not a u32", limitCPU)
+	}
+	req.limits.CPUMillicores = uint32(millicores)
+	for _, limit := range []struct {
+		name, value string
+		dst         *uint64
+	}{
+		{"--ram-mb", limitRAM, &req.limits.RAMMB},
+		{"--storage-gb", limitStorage, &req.limits.StorageGB},
+		{"--network-mb-per-second", limitNetwork, &req.limits.NetworkMBPerSecond},
+	} {
+		if *limit.dst, err = strconv.ParseUint(limit.value, 10, 64); err != nil {
+			return req, fmt.Errorf("%s %q is not a u64", limit.name, limit.value)
+		}
+	}
 	if req.waitSeconds <= 0 {
 		return req, errors.New("--wait-secs must be positive")
 	}
@@ -260,6 +291,7 @@ func runEscrowFund(ctx context.Context, req escrowFundRequest, stdin io.Reader, 
 	fmt.Fprintf(stdout, "  price per storage-GB-s: %d\n", req.price.StorageGBSecond)
 	fmt.Fprintf(stdout, "  price per network-MB: %d\n", req.price.NetworkMB)
 	fmt.Fprintf(stdout, "  metering schema:      %d\n", req.schema)
+	printUsageLimits(stdout, req.limits)
 	if !req.yes {
 		ok, err := confirmEscrowFund(stdin, stdout)
 		if err != nil {
@@ -281,7 +313,7 @@ func runEscrowFund(ctx context.Context, req escrowFundRequest, stdin io.Reader, 
 	if err != nil {
 		return err
 	}
-	call := blockchainbridge.EncodeFundEscrowCall(req.lease, req.provider, req.maxCharge, req.price, req.schema)
+	call := blockchainbridge.EncodeFundEscrowCall(req.lease, req.provider, req.maxCharge, req.price, req.schema, req.limits)
 	hash, err := client.SignAndSubmit(ctx, call, nonce, version, genesis)
 	if err != nil {
 		return fmt.Errorf("submit fund_escrow: %w", err)
@@ -302,11 +334,18 @@ func runEscrowFund(ctx context.Context, req escrowFundRequest, stdin io.Reader, 
 			if err := verifyEscrowMatches(got, signer, req); err != nil {
 				return fmt.Errorf("lease %d: %w", req.lease, err)
 			}
+			limits, ok, err := blockchainbridge.FinalizedEscrowLimits(ctx, client.RPC(), req.lease)
+			if err != nil {
+				return fmt.Errorf("read escrow terms back: %w", err)
+			}
+			if !ok || limits != req.limits {
+				return fmt.Errorf("lease %d: the usage limits on chain differ from what was signed (%+v)", req.lease, limits)
+			}
 			fmt.Fprintf(stdout, "escrow for lease %d is %s in finalized state, and matches what was signed\n", req.lease, got.State)
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("the escrow for lease %d is not in finalized state after %ds: %s", req.lease, req.waitSeconds, describeUnfinalizedEscrow(ctx, client, hash))
+			return fmt.Errorf("the escrow for lease %d is not in finalized state after %ds (submitted %s); check the chain before retrying, and for a scheduled lease check that the CPU, RAM and storage limits equal what it reserved", req.lease, req.waitSeconds, hash)
 		}
 		select {
 		case <-ctx.Done():
@@ -333,7 +372,21 @@ func runEscrowStatus(ctx context.Context, chain string, lease uint64, stdout io.
 	fmt.Fprintf(stdout, "  payer:      %x\n", escrow.Payer)
 	fmt.Fprintf(stdout, "  provider:   %x\n", escrow.Provider)
 	fmt.Fprintf(stdout, "  max charge: %d\n", escrow.MaxCharge)
+	limits, ok, err := blockchainbridge.FinalizedEscrowLimits(ctx, rpc, lease)
+	if err != nil {
+		return err
+	}
+	if ok {
+		printUsageLimits(stdout, limits)
+	}
 	return nil
+}
+
+func printUsageLimits(stdout io.Writer, limits blockchainbridge.OnchainUsageLimits) {
+	fmt.Fprintf(stdout, "  limit, cpu millicores: %d\n", limits.CPUMillicores)
+	fmt.Fprintf(stdout, "  limit, ram MB:         %d\n", limits.RAMMB)
+	fmt.Fprintf(stdout, "  limit, storage GB:     %d\n", limits.StorageGB)
+	fmt.Fprintf(stdout, "  limit, network MB/s:   %d\n", limits.NetworkMBPerSecond)
 }
 
 func decode32Hex(value string) ([32]byte, error) {

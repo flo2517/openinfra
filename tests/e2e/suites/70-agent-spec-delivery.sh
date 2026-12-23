@@ -232,7 +232,7 @@ agent_port=50130
 # tenant's lease can land on another provider, and this pull Agent only discovers
 # leases naming its own account. A per-run zone limits the candidate set to it.
 zone_70="e2e-70-$(date +%s)-$RANDOM"
-provider_id="$(E2E_AGENT_ZONE="$zone_70" start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "http://127.0.0.1:${mailbox_port}")" \
+provider_id="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_ZONE="$zone_70" start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "http://127.0.0.1:${mailbox_port}")" \
   || fail "pull agent failed to join/start"
 log "pull agent joined as $provider_id (chain_mode: pull, mailbox http://127.0.0.1:${mailbox_port}, port $agent_port)"
 
@@ -400,6 +400,22 @@ if [[ "$row1_provider" != "$pull_account" ]]; then
 fi
 grep -q "delivery:.*HTTP 200" "$tenant_out" || fail "row 1: the envelope was not delivered (HTTP 200 expected; see $tenant_out)"
 log "row 1: tenant submitted + delivered (lease $row1_lease, provider $row1_provider) with NO Control Plane running"
+
+# The Agent asks for payment terms, so it refuses this lease until the tenant
+# funds its escrow, then takes the delivery on a later scan. The limits are the
+# ones submitted above.
+"$E2E_BIN_DIR/tenantctl" escrow fund \
+  --wallet "$tenant_seed" \
+  --chain "$chain_rpc" \
+  --lease "$row1_lease" \
+  --provider "$row1_provider" \
+  --max-charge 100 \
+  --price-cpu 1 --price-ram 0 --price-storage 0 --price-network 0 \
+  --schema 1 \
+  --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --network-mb-per-second 0 \
+  --yes >"$test_dir/tenant-row1-escrow.out" 2>&1 \
+  || { cat "$test_dir/tenant-row1-escrow.out" >&2; fail "row 1: tenantctl escrow fund failed"; }
+log "row 1: the tenant funded the escrow of lease $row1_lease"
 
 # The Agent deploys (its watcher polls the mailbox; the spec verifies; the
 # executor deploys; the confirmation is enqueued). Bounded at 180 s (the

@@ -62,6 +62,9 @@ const (
 	OutcomeUnknownWorkload
 	OutcomeWorkloadProviderMismatch
 	OutcomeLeaseMismatch
+	// OutcomeTotalsDecreased: a total is below one already accepted for the
+	// lease (ADR-029 Amendment 1).
+	OutcomeTotalsDecreased
 )
 
 func (o Outcome) String() string {
@@ -94,6 +97,8 @@ func (o Outcome) String() string {
 		return "workload_provider_mismatch"
 	case OutcomeLeaseMismatch:
 		return "lease_mismatch"
+	case OutcomeTotalsDecreased:
+		return "totals_decreased"
 	default:
 		return "unknown"
 	}
@@ -147,24 +152,29 @@ type Repository interface {
 // AcceptRequest is a fully validated submission, ready for the
 // repository's atomic accept-or-classify step.
 type AcceptRequest struct {
-	ProviderID                                     string
-	WorkloadID                                     string
-	LeaseID                                        int64
-	ConsumerID                                     *string
-	Sequence                                       uint64
-	PeriodStart                                    time.Time
-	PeriodEnd                                      time.Time
-	SchemaVersion                                  uint32
-	CPUCoreSeconds, RAMMBSeconds, StorageGBSeconds uint64
-	NetworkEgressMB, NetworkIngressMB, GPUSeconds  uint64
-	Signature                                      []byte
+	ProviderID    string
+	WorkloadID    string
+	LeaseID       int64
+	ConsumerID    *string
+	Sequence      uint64
+	PeriodStart   time.Time
+	PeriodEnd     time.Time
+	SchemaVersion uint32
+	// Totals are the signed figures. The repository bills what they add to
+	// the lease's highest accepted ones, under its own lock.
+	Totals Usage
+	// FinalStatement is the signed closing-statement flag (ADR-029
+	// Amendment 1); it decides the settlement kind.
+	FinalStatement bool
+	Signature      []byte
 	// CompositeSignature is the VERIFIED ADR-050 composite signature, nil
 	// when the Agent sent none or the provider has no registered composite
 	// key to verify it against.
 	CompositeSignature []byte
 	EvidenceHash       [32]byte
 	PriceVersion       uint32
-	Charge             Charge
+	// Price is the charge for what a statement adds.
+	Price func(added Usage) (Charge, error)
 }
 
 // Rejection is one quarantined/refused submission, written to
@@ -286,32 +296,34 @@ func (s *Service) RecordUsage(ctx context.Context, providerID string, response *
 			fmt.Sprintf("current price version %d has no schedule", CurrentPriceVersion))
 	}
 	periodStart := time.Unix(int64(summary.PeriodStart), 0).UTC()
-	charge, err := ChargeForPeriod(s.epoch, periodStart, schedule, summary.CpuCoreSeconds, summary.RamMbSeconds, summary.StorageGbSeconds, summary.NetworkEgressMb, summary.NetworkIngressMb)
-	if err != nil {
-		return s.reject(ctx, providerID, summary, summary.Sequence, OutcomeChargeOverflow, err.Error())
+	price := func(added Usage) (Charge, error) {
+		return ChargeForPeriod(s.epoch, periodStart, schedule, added.CPUCoreSeconds, added.RAMMBSeconds, added.StorageGBSeconds, added.NetworkEgressMB, added.NetworkIngressMB)
 	}
 
 	hash := evidenceHash(signedBytes(summary))
 	result, err := s.repository.AcceptEvidence(ctx, AcceptRequest{
-		ProviderID:         providerID,
-		WorkloadID:         summary.WorkloadId,
-		LeaseID:            leaseID,
-		ConsumerID:         workload.ConsumerID,
-		Sequence:           summary.Sequence,
-		PeriodStart:        time.Unix(int64(summary.PeriodStart), 0).UTC(),
-		PeriodEnd:          periodEnd,
-		SchemaVersion:      summary.MeteringSchemaVersion,
-		CPUCoreSeconds:     summary.CpuCoreSeconds,
-		RAMMBSeconds:       summary.RamMbSeconds,
-		StorageGBSeconds:   summary.StorageGbSeconds,
-		NetworkEgressMB:    summary.NetworkEgressMb,
-		NetworkIngressMB:   summary.NetworkIngressMb,
-		GPUSeconds:         summary.GpuSeconds,
+		ProviderID:    providerID,
+		WorkloadID:    summary.WorkloadId,
+		LeaseID:       leaseID,
+		ConsumerID:    workload.ConsumerID,
+		Sequence:      summary.Sequence,
+		PeriodStart:   periodStart,
+		PeriodEnd:     periodEnd,
+		SchemaVersion: summary.MeteringSchemaVersion,
+		Totals: Usage{
+			CPUCoreSeconds:   summary.CpuCoreSeconds,
+			RAMMBSeconds:     summary.RamMbSeconds,
+			StorageGBSeconds: summary.StorageGbSeconds,
+			NetworkEgressMB:  summary.NetworkEgressMb,
+			NetworkIngressMB: summary.NetworkIngressMb,
+			GPUSeconds:       summary.GpuSeconds,
+		},
+		FinalStatement:     summary.FinalStatement,
 		Signature:          response.Signature,
 		CompositeSignature: compositeSignature,
 		EvidenceHash:       hash,
 		PriceVersion:       CurrentPriceVersion,
-		Charge:             charge,
+		Price:              price,
 	})
 	if err != nil {
 		return Result{}, err

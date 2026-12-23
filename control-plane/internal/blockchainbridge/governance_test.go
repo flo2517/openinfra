@@ -887,9 +887,9 @@ func TestVerifyProviderWaitsOutTheTimelockBeforeExecuting(t *testing.T) {
 
 func TestVerifyProviderFailsFastOnAProductionLengthTimelock(t *testing.T) {
 	f := newGovFixture(t, 3)
-	f.chain.execDelay = 14_400 // the default runtime: ~1 day
-	f.chain.execWindow = 14_400
-	f.chain.votingPeriod = 1_800
+	f.chain.execDelay = 28_800 // the default runtime: ~1 day
+	f.chain.execWindow = 28_800
+	f.chain.votingPeriod = 3_600
 	f.opts.MaxTimelockWait = time.Minute
 	_, err := f.run(t)
 	if err == nil || !strings.Contains(err.Error(), "fast-governance") {

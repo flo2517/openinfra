@@ -27,6 +27,7 @@ type memoryRepository struct {
 	workloads           map[string]WorkloadRef
 
 	cursors        map[string]uint64 // key: providerID+"/"+workloadID
+	totals         map[string]Usage  // key: providerID+"/"+leaseID+"/"+workloadID
 	evidenceBySeq  map[string]storedEvidence
 	invoiceByEvID  map[string]storedInvoiceLine
 	rejections     []Rejection
@@ -51,6 +52,7 @@ func newMemoryRepository() *memoryRepository {
 		compositeSignatures: make(map[string][]byte),
 		workloads:           make(map[string]WorkloadRef),
 		cursors:             make(map[string]uint64),
+		totals:              make(map[string]Usage),
 		evidenceBySeq:       make(map[string]storedEvidence),
 		invoiceByEvID:       make(map[string]storedInvoiceLine),
 		disputes:            make(map[string]Dispute),
@@ -104,6 +106,17 @@ func (r *memoryRepository) AcceptEvidence(_ context.Context, request AcceptReque
 		}, nil
 	}
 
+	totalsKey := fmt.Sprintf("%s/%d/%s", request.ProviderID, request.LeaseID, request.WorkloadID)
+	added, ok := request.Totals.Since(r.totals[totalsKey])
+	if !ok {
+		return Result{Outcome: OutcomeTotalsDecreased}, nil
+	}
+	charge, err := request.Price(added)
+	if err != nil {
+		return Result{Outcome: OutcomeChargeOverflow}, nil
+	}
+	r.totals[totalsKey] = request.Totals
+
 	r.cursors[key] = request.Sequence
 	evidenceID := uuid.NewString()
 	r.evidenceBySeq[seqKey(request.ProviderID, request.WorkloadID, request.Sequence)] = storedEvidence{
@@ -111,9 +124,9 @@ func (r *memoryRepository) AcceptEvidence(_ context.Context, request AcceptReque
 	}
 	r.compositeSignatures[evidenceID] = request.CompositeSignature
 	invoiceLineID := uuid.NewString()
-	r.invoiceByEvID[evidenceID] = storedInvoiceLine{invoiceLineID: invoiceLineID, totalAmount: request.Charge.TotalAmount}
+	r.invoiceByEvID[evidenceID] = storedInvoiceLine{invoiceLineID: invoiceLineID, totalAmount: charge.TotalAmount}
 	r.invoiceLineIDs[invoiceLineID] = true
-	return Result{Outcome: OutcomeAccepted, EvidenceID: evidenceID, InvoiceLineID: invoiceLineID, TotalAmount: request.Charge.TotalAmount}, nil
+	return Result{Outcome: OutcomeAccepted, EvidenceID: evidenceID, InvoiceLineID: invoiceLineID, TotalAmount: charge.TotalAmount}, nil
 }
 
 func (r *memoryRepository) RecordRejection(_ context.Context, rejection Rejection) error {
