@@ -14,11 +14,15 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/hybridkem"
@@ -51,6 +55,9 @@ func runLogs(args []string) error {
 	key := flags.String("key", "", "the wallet seed file, for the storage client key (with --from-storage)")
 	acceptLaterStart := flags.Bool("accept-later-start", false, "accept that the stream now starts later, e.g. after retention removed its old batches (shorter or re-sealed streams still alert). For a single read by a person, not for scripts: it moves the remembered start")
 	oldHeads := flags.Bool("old-heads", false, "list the head objects the tenant could remove: all but the newest three verified per segment, never the head the saved progress relies on. Read-only: nothing is deleted (deletion waits for the storage listing)")
+	deleteOldHeads := flags.Bool("delete-old-heads", false, "delete the old heads --old-heads lists, from the storage nodes in --nodes (SG17); needs --yes")
+	yes := flags.Bool("yes", false, "confirm the deletion (with --delete-old-heads)")
+	nodesFlag := flags.String("nodes", "", "the storage nodes, <account>@<host>:<port>,... (with --delete-old-heads)")
 	acceptFork := flags.String("accept-fork", "", "accept named forks, comma-separated, each <sequence>:<segment>:<segment> (SG6). A named fork is reported with both branches; its records are not printed yet")
 	raw := flags.Bool("raw", false, "print payload control bytes as they are (default: escaped, so a payload cannot forge or hide a report line)")
 	strict := flags.Bool("strict", false, "exit 3 when a gap is declared, 4 when the stream has no closing record (for scripts)")
@@ -174,7 +181,8 @@ func runLogs(args []string) error {
 	}
 	reportHeads(os.Stderr, heads, refusedHeads+offChain, report, finalized)
 	report.HeadHeight = newestHeight(heads)
-	if *oldHeads {
+	var deleteNames []string
+	if *oldHeads || *deleteOldHeads {
 		file, err := readProgress(progressPath(*pinPath))
 		if err != nil {
 			return fmt.Errorf("--old-heads: the progress file cannot be read, so nothing is listed: %w", err)
@@ -187,13 +195,21 @@ func runLogs(args []string) error {
 		if err != nil {
 			return err
 		}
+		deleteNames = names
 		for _, name := range names {
 			fmt.Fprintf(os.Stdout, "old head (not deleted): %s\n", name)
 		}
-		fmt.Fprintf(os.Stderr, "%d old head(s) listed; deleting them needs the storage listing (ADR-068 slice 4)\n", len(names))
+		fmt.Fprintf(os.Stderr, "%d old head(s) listed; add --delete-old-heads --yes with --nodes and --key to delete them\n", len(names))
 	}
 	if err := applyProgress(progressPath(*pinPath), genesis, *leaseID, *streamName, report, *acceptLaterStart, os.Stderr); err != nil {
 		return err
+	}
+	// SG25: the deletion runs only after the progress check passed and was saved, so the alert of
+	// a changed stream is printed before the evidence is removed.
+	if *deleteOldHeads {
+		if err := deleteListedHeads(dir, *leaseID, stream, composite, genesis, deleteNames, *key, *nodesFlag, *chainRPC, *trustRPC, *yes, os.Stdout, os.Stderr); err != nil {
+			return err
+		}
 	}
 	if *strict {
 		return report.strictError()
@@ -399,6 +415,7 @@ func readHeads(dir string, leaseID uint64, stream observationbatch.Stream, signe
 	var heads []observationbatch.Head
 	refused := 0
 	for _, list := range bySegment {
+		heightsDone := map[uint64]bool{}
 		// The height in a name is a hint: nobody signed it (SG19). Go down the list, newest name
 		// first, until headsKept heads verify, with a bound on the tries.
 		sort.Slice(list, func(i, j int) bool { return list[i].height > list[j].height })
@@ -411,10 +428,14 @@ func readHeads(dir string, leaseID uint64, stream observationbatch.Stream, signe
 			if err != nil {
 				return nil, 0, err
 			}
-			if !ok {
+			if !ok || !headNameMatches(c.name, head, stream) {
 				refused++
 				continue
 			}
+			if heightsDone[head.Height] {
+				continue // one head per height (SG24)
+			}
+			heightsDone[head.Height] = true
 			heads = append(heads, head)
 			kept++
 		}
@@ -477,6 +498,7 @@ func oldHeadNames(dir string, leaseID uint64, stream observationbatch.Stream, si
 		head observationbatch.Head
 	}
 	bySegment := map[[16]byte][]candidate{}
+	hashAt := map[uint64][32]byte{}
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), observationbatch.HeadSuffix) {
 			continue
@@ -485,39 +507,62 @@ func oldHeadNames(dir string, leaseID uint64, stream observationbatch.Stream, si
 		if err != nil {
 			return nil, err
 		}
-		if !ok || !headNameMatches(entry.Name(), head) || head.Height > finalized+headAheadSlack {
+		if !ok || !headNameMatches(entry.Name(), head, stream) || head.Height > finalized+headAheadSlack {
 			continue
 		}
 		if head.Height > finalized {
 			continue // within the slack: not checkable yet, so never listed
 		}
-		onChain, err := headOnChain(rpc, head)
-		if err != nil {
-			return nil, err
+		// One chain call per height, not per file (SG24), and each head is compared with that
+		// height's hash, never with another head's verdict (SG27).
+		want, seen := hashAt[head.Height]
+		if !seen {
+			want, err = chainBlockHash(rpc, head.Height)
+			if err != nil {
+				return nil, err
+			}
+			hashAt[head.Height] = want
 		}
-		if !onChain {
+		if head.BlockHash != want {
 			continue
 		}
 		bySegment[head.Segment] = append(bySegment[head.Segment], candidate{name: entry.Name(), head: head})
 	}
 	var names []string
 	for segment, list := range bySegment {
-		for i := range list {
-			for j := i + 1; j < len(list); j++ {
-				a, b := list[i].head, list[j].head
-				if a.Covered != nil && b.Covered != nil && a.Covered.LastSequence == b.Covered.LastSequence && a.Covered.Link != b.Covered.Link {
-					return nil, fmt.Errorf("segment %x has two checked heads that disagree at sequence %d: nothing is listed for removal", segment, a.Covered.LastSequence)
-				}
+		// Two checked heads that disagree at one sequence: grouped by sequence, so the check is
+		// linear in the number of heads, not every pair (SG24).
+		links := map[uint64][32]byte{}
+		for _, c := range list {
+			if c.head.Covered == nil {
+				continue
+			}
+			seq := c.head.Covered.LastSequence
+			if link, ok := links[seq]; ok && link != c.head.Covered.Link {
+				return nil, fmt.Errorf("segment %x has two checked heads that disagree at sequence %d: nothing is listed for removal", segment, seq)
+			}
+			links[seq] = c.head.Covered.Link
+		}
+		// Count one height once (SG24): the newest `keep` distinct heights are kept, with every
+		// name at those heights; a second name at a height is never a second "newest" head.
+		var heights []uint64
+		seen := map[uint64]bool{}
+		for _, c := range list {
+			if !seen[c.head.Height] {
+				seen[c.head.Height] = true
+				heights = append(heights, c.head.Height)
 			}
 		}
-		sort.Slice(list, func(i, j int) bool {
-			if list[i].head.Height != list[j].head.Height {
-				return list[i].head.Height > list[j].head.Height
+		sort.Slice(heights, func(i, j int) bool { return heights[i] > heights[j] })
+		kept := map[uint64]bool{}
+		for i, h := range heights {
+			if i < keep {
+				kept[h] = true
 			}
-			return list[i].name < list[j].name
-		})
-		for i, c := range list {
-			if i < keep || c.head.Height == mustKeepHeight {
+		}
+		sort.Slice(list, func(i, j int) bool { return list[i].name < list[j].name })
+		for _, c := range list {
+			if kept[c.head.Height] || c.head.Height == mustKeepHeight {
 				continue
 			}
 			names = append(names, c.name)
@@ -529,26 +574,58 @@ func oldHeadNames(dir string, leaseID uint64, stream observationbatch.Stream, si
 
 // headNameMatches reports whether a head file's name carries the head's own signed height and
 // cover (SG21): a copy of a head under another name is not counted.
-func headNameMatches(name string, h observationbatch.Head) bool {
+//
+// The whole name is compared, segment included (SG24): the name the writer makes for the head,
+// with "/" written as "_" as the local copy has it. A copy under another segment's prefix is not
+// the head's own name.
+func headNameMatches(name string, h observationbatch.Head, stream observationbatch.Stream) bool {
+	label, err := streamLabel(stream)
+	if err != nil {
+		return false
+	}
 	cover := "none"
 	if h.Covered != nil {
 		cover = fmt.Sprintf("%020d", h.Covered.LastSequence)
 	}
-	return strings.HasSuffix(name, fmt.Sprintf("head-%020d-%s%s", h.Height, cover, observationbatch.HeadSuffix))
+	want := fmt.Sprintf("observation_%d_%s_%x_head-%020d-%s%s", h.LeaseID, label, h.Segment, h.Height, cover, observationbatch.HeadSuffix)
+	return name == want
+}
+
+// streamLabel is the stream's name in an object name.
+func streamLabel(stream observationbatch.Stream) (string, error) {
+	switch stream {
+	case observationbatch.StreamStdout:
+		return "stdout", nil
+	case observationbatch.StreamStderr:
+		return "stderr", nil
+	default:
+		return "", fmt.Errorf("no name for stream %d", stream)
+	}
+}
+
+// chainBlockHash is the hash of the finalized block at a height.
+func chainBlockHash(rpc queueregistry.RPC, height uint64) ([32]byte, error) {
+	var out [32]byte
+	raw, err := rpc.Call("chain_getBlockHash", height)
+	if err != nil {
+		return out, fmt.Errorf("read the finalized block at height %d: %w", height, err)
+	}
+	var text string
+	if err := json.Unmarshal(raw, &text); err != nil {
+		return out, fmt.Errorf("chain_getBlockHash: %w", err)
+	}
+	want, err := hex.DecodeString(strings.TrimPrefix(text, "0x"))
+	if err != nil || len(want) != 32 {
+		return out, fmt.Errorf("chain_getBlockHash at height %d: not a 32-byte hash", height)
+	}
+	copy(out[:], want)
+	return out, nil
 }
 
 // headOnChain reports whether a head's block hash is the hash of the finalized block at its height.
 func headOnChain(rpc queueregistry.RPC, h observationbatch.Head) (bool, error) {
-	raw, err := rpc.Call("chain_getBlockHash", h.Height)
-	if err != nil {
-		return false, fmt.Errorf("read the finalized block at height %d: %w", h.Height, err)
-	}
-	var text string
-	if err := json.Unmarshal(raw, &text); err != nil {
-		return false, fmt.Errorf("chain_getBlockHash: %w", err)
-	}
-	want, err := hex.DecodeString(strings.TrimPrefix(text, "0x"))
-	return err == nil && len(want) == 32 && bytes.Equal(want, h.BlockHash[:]), nil
+	want, err := chainBlockHash(rpc, h.Height)
+	return err == nil && want == h.BlockHash, err
 }
 
 // headsOnChain keeps the heads whose block hash is the hash of the finalized block at their height
@@ -591,7 +668,7 @@ func reportHeads(report io.Writer, heads []observationbatch.Head, refused int, f
 		fmt.Fprintf(report, "%d signed head(s) did not verify and are not used\n", refused)
 	}
 	if len(heads) == 0 {
-		fmt.Fprintln(report, "no signed head is readable: a head exists only once a batch is recorded, and a silent provider cannot be told from a stopped one, so nothing is shown as current")
+		fmt.Fprintln(report, "no signed head is readable: a stream writes its start head when it starts (SG18), so this is a stream that never started, or a head that is withheld; nothing is shown as current")
 		return
 	}
 	// SG18: two verified heads of one segment that disagree at one sequence are proof, whatever
@@ -620,7 +697,7 @@ func reportHeads(report io.Writer, heads []observationbatch.Head, refused int, f
 		fmt.Fprintf(report, "the newest head is %d finalized blocks old\n", age)
 	}
 	if newest.Covered == nil {
-		fmt.Fprintln(report, "the newest head covers no batch yet")
+		fmt.Fprintf(report, "the stream started at height %d and has recorded no batch: silent, which is not the same as no head\n", newest.Height)
 		return
 	}
 	if len(found.Spans) == 0 {
@@ -844,4 +921,249 @@ func fetchObservationObjects(ctx context.Context, endpoint, index, rootPath, key
 		return "", fmt.Errorf("fetch the lease's batches: %w", err)
 	}
 	return dir, nil
+}
+
+// deleteListedHeads deletes the old heads --old-heads listed, on the storage nodes, and nothing
+// else (SG17). It refuses when any head in the folder cannot be read or verified, when a listed
+// name is the newest verified head of its segment, or when --yes is missing. The local name of a
+// head is its object name with "_" for "/", and no part of an object name has "_" in it.
+func deleteListedHeads(dir string, leaseID uint64, stream observationbatch.Stream, signer []byte, genesis [32]byte, names []string, keyPath, nodesValue, chainValue string, trustRPC, yes bool, stdout, stderr io.Writer) error {
+	if len(names) == 0 {
+		fmt.Fprintln(stderr, "no old heads to delete")
+		return nil
+	}
+	if keyPath == "" || nodesValue == "" || chainValue == "" {
+		return errors.New("--delete-old-heads needs --key, --nodes and --chain")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("read the batches directory: %w", err)
+	}
+	label, err := streamLabel(stream)
+	if err != nil {
+		return err
+	}
+	newest := map[[16]byte]uint64{}
+	for _, entry := range entries {
+		// Heads of the other stream are not this stream's to check (SG28).
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), observationbatch.HeadSuffix) || !strings.Contains(entry.Name(), "_"+label+"_") {
+			continue
+		}
+		head, ok, err := readVerifiedHead(dir, entry.Name(), signer, genesis, leaseID, stream)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("%s cannot be read or verified: nothing is deleted", entry.Name())
+		}
+		if head.Height >= newest[head.Segment] {
+			newest[head.Segment] = head.Height
+		}
+	}
+	listed := map[string]bool{}
+	for _, name := range names {
+		listed[name] = true
+	}
+	for _, entry := range entries {
+		if !listed[entry.Name()] {
+			continue
+		}
+		head, _, err := readVerifiedHead(dir, entry.Name(), signer, genesis, leaseID, stream)
+		if err != nil {
+			return err
+		}
+		if head.Height >= newest[head.Segment] {
+			return fmt.Errorf("%s is the newest verified head of its segment: nothing is deleted", entry.Name())
+		}
+	}
+	objects, segments, bySegment := groupBySegment(names)
+	if !yes {
+		for _, object := range objects {
+			fmt.Fprintf(stdout, "would delete: %s\n", object)
+		}
+		return fmt.Errorf("%d old head(s) would be deleted: pass --yes to delete them", len(objects))
+	}
+	// The wallet is read only after the genesis it signs for is pinned (the genesis pin rule).
+	if err := checkStoredGenesis(keyPath, genesis, false); err != nil {
+		return err
+	}
+	seed, err := loadWalletSeed(keyPath)
+	if err != nil {
+		return err
+	}
+	key := ed25519.NewKeyFromSeed(seed)
+	zeroBytes(seed)
+	endpoints, err := tenantclient.ParseEndpoints(chainValue)
+	if err != nil {
+		return fmt.Errorf("--chain: %w", err)
+	}
+	if len(endpoints) != 1 {
+		return errors.New("--chain: delete takes one endpoint")
+	}
+	if err := checkChainTrust(endpoints, trustRPC, stderr); err != nil {
+		return err
+	}
+	bridge, err := blockchainbridge.NewRPCClient(endpoints[0], &http.Client{Timeout: 15 * time.Second})
+	if err != nil {
+		return err
+	}
+	store, err := tenantobjects.Open(tenantobjects.Config{Key: key, Keys: tenantobjects.Registry{RPC: bridge}})
+	if err != nil {
+		return err
+	}
+	var nodeList []tenantobjects.NodeAddress
+	for _, value := range splitLocators(nodesValue) {
+		node, err := tenantobjects.ParseNodeAddress(value)
+		if err != nil {
+			return err
+		}
+		nodeList = append(nodeList, node)
+	}
+	// SG28: before anything is deleted, every node must hold the bytes the tenant has under each
+	// name: the blob id of the local file is what the node lists for it.
+	want := make(map[string]tenantobjects.Hash, len(names))
+	for _, name := range names {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			return fmt.Errorf("read %s to check it: %w", name, err)
+		}
+		id, err := tenantobjects.BlobIDOf(data)
+		if err != nil {
+			return err
+		}
+		want[strings.ReplaceAll(name, "_", "/")] = id
+	}
+	for _, node := range nodeList {
+		if err := store.CheckNamedIDs(context.Background(), node, want); err != nil {
+			return err
+		}
+	}
+	var failures []error
+	for _, node := range nodeList {
+		// One call per segment (SG26): the node lists the common prefix of a call, so a segment's
+		// own prefix keeps each listing short. A stop names where it was, so a run can resume.
+		del := func(ctx context.Context, names []string) ([]string, error) {
+			return store.DeleteNamed(ctx, node, names)
+		}
+		wait := func(d time.Duration) error {
+			time.Sleep(d)
+			return nil
+		}
+		if err := deleteAllSegments(context.Background(), del, segments, bySegment, wait, node.String(), stdout, stderr); err != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", node, err))
+		}
+	}
+	return errors.Join(failures...)
+}
+
+// groupBySegment turns the local names into object names and groups them by segment (SG26): one
+// DeleteNamed call per segment, in the order the names were listed. The segment of an object is
+// its name up to "/head-".
+func groupBySegment(names []string) (objects, segments []string, bySegment map[string][]string) {
+	bySegment = map[string][]string{}
+	for _, name := range names {
+		object := strings.ReplaceAll(name, "_", "/")
+		objects = append(objects, object)
+		segment := object
+		if i := strings.Index(object, "/head-"); i >= 0 {
+			segment = object[:i]
+		}
+		if _, seen := bySegment[segment]; !seen {
+			segments = append(segments, segment)
+		}
+		bySegment[segment] = append(bySegment[segment], object)
+	}
+	return objects, segments, bySegment
+}
+
+// deletePace is the wait between two runs when the node stops the deletion (the node serves ten
+// pages a minute, shared by every segment of the node).
+const deletePace = time.Minute
+
+// maxDeleteRuns bounds the runs of one segment, so a node that never ends the segment stops the command.
+const maxDeleteRuns = 100_000
+
+// maxOtherStops bounds the stops that are not the pace (the node is down or refuses): those end the
+// segment after this many, with no wait for a minute each (SG26c).
+const maxOtherStops = 3
+
+// maxIdleRuns bounds the runs in a row that delete nothing, so a node that never progresses ends
+// the command, after about this many paces.
+const maxIdleRuns = 60
+
+// namedDelete is DeleteNamed on one node.
+type namedDelete func(ctx context.Context, names []string) ([]string, error)
+
+// deleteAllSegments deletes every segment's names on one node. A segment that fails does not stop
+// the others (SG26b): the pace is shared by the node's segments, so a segment that finds the pace
+// used up waits, and the rest still run. The failures are joined.
+func deleteAllSegments(ctx context.Context, del namedDelete, segments []string, bySegment map[string][]string, wait func(time.Duration) error, node string, stdout, stderr io.Writer) error {
+	var failures []error
+	for _, segment := range segments {
+		if err := deleteSegmentUntilDone(ctx, del, bySegment[segment], wait, node, stdout, stderr); err != nil {
+			failures = append(failures, fmt.Errorf("segment %s: %w", segment, err))
+		}
+	}
+	return errors.Join(failures...)
+}
+
+// deleteSegmentUntilDone deletes the names of one segment, and keeps going after the node stops it.
+// A stop says every name up to After is handled (storage's StoppedError), so the next run starts
+// with the names after it, after the pace. A run that deletes nothing is waited out too, and only
+// maxIdleRuns of them in a row end the segment. A name the node does not list is reported and
+// finishes the segment. Anything else that fails ends it.
+func deleteSegmentUntilDone(ctx context.Context, del namedDelete, names []string, wait func(time.Duration) error, node string, stdout, stderr io.Writer) error {
+	remaining := slices.Clone(names)
+	sort.Strings(remaining)
+	idle, otherStops := 0, 0
+	for runs := 1; len(remaining) > 0; runs++ {
+		if runs > maxDeleteRuns {
+			return fmt.Errorf("%d name(s) still listed after %d runs: stopping", len(remaining), runs)
+		}
+		deleted, err := del(ctx, remaining)
+		for _, name := range deleted {
+			fmt.Fprintf(stdout, "%s: deleted %q\n", node, name)
+		}
+		if errors.Is(err, tenantobjects.ErrNotNamed) {
+			fmt.Fprintf(stderr, "%s: %v\n", node, err)
+		}
+		var stopped *tenantobjects.StoppedError
+		if !errors.As(err, &stopped) {
+			if err != nil && !errors.Is(err, tenantobjects.ErrNotNamed) {
+				return err
+			}
+			return nil
+		}
+		if len(deleted) == 0 && stopped.After == "" {
+			idle++
+			if idle >= maxIdleRuns {
+				return fmt.Errorf("no progress in %d runs: %w", idle, stopped)
+			}
+		} else {
+			idle = 0
+		}
+		var next []string
+		for _, name := range remaining {
+			if name > stopped.After {
+				next = append(next, name)
+			}
+		}
+		// Only the pace is waited out. Any other stop (the node is down, or refuses) ends the segment
+		// after maxOtherStops tries (SG26c).
+		pace := status.Code(stopped.Err) == codes.ResourceExhausted
+		if !pace {
+			otherStops++
+			if otherStops >= maxOtherStops {
+				return fmt.Errorf("%d name(s) left after %d stops that are not the pace: %w", len(next), otherStops, stopped)
+			}
+		}
+		fmt.Fprintf(stderr, "%s: paused after %q with %d name(s) left; continuing\n", node, stopped.After, len(next))
+		remaining = next
+		if len(remaining) > 0 && pace {
+			if err := wait(deletePace); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+fs2 = "0.4"
 prost = "0.13"
 agent-core = { path = "../agent-core" }
 # ADR-065: the chain adapter of the mesh controller, and the peer record it

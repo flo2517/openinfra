@@ -67,6 +67,7 @@ dependencies = [
  "async-trait",
  "blake2-rfc",
  "ed25519-dalek",
+ "fs2",
  "hex",
  "hpke",
  "prost",
