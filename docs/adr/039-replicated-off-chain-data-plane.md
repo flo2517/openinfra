@@ -950,7 +950,7 @@ Tests required. RUNNING then STOPPED stored for an unrecorded workload; a lease 
 
 ## Amendment 5 — a notice before a planned stop (Proposed, 2026-12-23)
 
-Status: Proposed. The coordinator decides technical ADR changes under the repository owner's delegation. This amendment adds a signed NOTICE entry. It changes no existing entry, layout or reader rule.
+Status: Accepted, decided by the coordinator under Florian's delegation. This amendment adds a signed NOTICE entry. It changes no existing entry, layout or reader rule.
 
 Context. A tenant learns that its workload has stopped only from the Agent's STOPPED entry, after the stop. For some stops the Agent knows the time in advance. Two cases are known in advance: an escrow that can pay nothing more is stopped one wait (`chain.exhausted_stop_secs`, one hour by default, ADR-029 Amendment 2 §3) after it is first seen; and a lease's term ends at a block that the Agent reads when it deploys. The tenant should read the planned stop before it happens, in the same signed log as the stop.
 
@@ -960,17 +960,20 @@ Decision.
    - `LEASE_END`, written once when the Agent starts a workload, from the lease's own `end` block. Payload: `{"cause":"LEASE_END","layout":2,"planned_stop_block":<u64>,"state":"NOTICE"}`. The planned stop is the block at which the term ends.
    Keys are sorted, with no spaces. Each cause has exactly one planned-stop key.
 2. A NOTICE is not a lifecycle state. A reader reports it beside the lifecycle and does not let it change the state. The state is the last RUNNING or STOPPED entry's, as before.
-3. A stop that nobody planned in advance (a provider failure, a governance stop, a stop the Control Plane asks for) gets no NOTICE. It is the STOPPED entry itself, with its reason, at the moment of the stop, as now.
+3. A stop that nobody planned in advance (a provider failure, a governance stop, a stop the Control Plane asks for) is not announced by a NOTICE. It is the STOPPED entry itself, with its reason, at the moment of the stop, as now. The absence of a NOTICE proves nothing: it may mean that none was planned, or that the Agent did not write one (the push path, a restart, a write that failed). A reader must not infer from the absence that no stop was planned.
 4. A restart of the Agent writes an escrow notice again, because the wait is counted by the process (ADR-029 Amendment 2 §3). A LEASE_END notice is written at each deploy of the workload.
+4a. A notice is never withdrawn. When an escrow is refilled before its planned stop, the Agent writes no entry that cancels the notice: the notice stays in the signed log, and the log then shows whatever the Agent does next, a STOPPED entry or none. A reader must show the notice as the planned stop at the time it names, and must not show it as cancelled.
 5. Nothing is added to the chain. The notice is off-chain, signed by the provider like every other entry, and it adds no runtime change.
 6. The tenant's reader is `observe` (cmd/observe). It lists each notice with its cause and its planned time, in words: a Unix time with its UTC form for ESCROW_EXHAUSTED, and a block for LEASE_END.
 
 Not in this amendment.
 - `tenantctl` does not read notices. It never talks to a Control Plane (ADR-062), and the signed log is read by `observe`. Any tenantctl reader needs a separate decision on its read path.
-- The push deploy path (the Control Plane's verified push, `chain_mode` other than pull) writes no LEASE_END notice. The default pull path does. A tenant on a push-deployed Agent reads no LEASE_END notice for that lease: silence means nothing was planned, and the STOPPED entry remains the record.
+- The push deploy path (the Control Plane's verified push, `chain_mode` other than pull) writes no LEASE_END notice. The default pull path does. A tenant on a push-deployed Agent reads no LEASE_END notice for that lease. That absence proves nothing about the planned end (see decision 3), and the STOPPED entry remains the record of the stop.
 - A LEASE_END notice is the planned end of the term, not a promise. A tenant that stops early is recorded by the STOPPED entry, which has its own reason.
 
 Consequences. An older reader that does not know NOTICE refuses the log, as it refuses any unknown state (attestobserve rejects unknown states by design). The readers in this repository are updated in the same change.
+
+Upgrade notes. Update the readers (observe and attestobserve) before the Agents: a reader that does not know NOTICE refuses every log that carries one, so an Agent on the new version must not write a NOTICE to a log that an old reader has to read.
 
 Tests. The Rust payloads are pinned by the shared vector file `provider-agent/crates/agent-api/testdata/attestation-layout-2.txt`, which the Go reader also reads. The escrow watch test writes one ESCROW_EXHAUSTED notice and stops the workload one wait later. The pull deploy test writes one LEASE_END notice, at the lease's end block, after the RUNNING entry. The Go observer tests show a NOTICE after RUNNING as a listed notice with the lifecycle state unchanged, state the planned time in words, and refuse non-canonical notices (unknown cause, leading zero, extra or missing key, decimal number).
 
@@ -979,12 +982,12 @@ Open questions for the accepting reviewer. (a) Should the Agent also write a not
 
 ## Amendment 6 — the stop reasons the Agent writes (Proposed, 2026-12-23)
 
-Status: Proposed. The coordinator decides technical ADR changes under the repository owner's delegation. This amendment writes stop reasons that no entry carried before. It changes no existing entry, layout or reader rule. Issue #800 asks for the four stop reasons that no entry carried.
+Status: Accepted, decided by the coordinator under Florian's delegation, except open question (a), which stays with Florian. This amendment writes stop reasons that no entry carried before. It changes no existing entry, layout or reader rule. Issue #800 asks for the four stop reasons that no entry carried.
 
 Context. Of the eight stop reasons, the Agent wrote two (`CONTROL_PLANE_REQUESTED` and `LEASE_COMPLETED`). Four others were defined but never written: `GOVERNANCE`, `PROVIDER_STATEMENT`, `PROVIDER_FAULT`, `ABANDONED`. A reason is written only where the Agent itself knows the cause. Where it does not, a false reason would be worse than none.
 
 Decision.
-1. `PROVIDER_STATEMENT` is written. When the escrow watch (ADR-029 Amendment 2 §3) stops a running workload whose escrow can pay nothing more, after the wait, the Agent writes a STOPPED entry with that reason, once the stop has succeeded. This is the provider's own decision to end a healthy lease early (ADR-029 Amendment 2 §4). Payload: `{"layout":2,"state":"STOPPED","stop_reason":"PROVIDER_STATEMENT"}`. A stop that fails writes nothing; the watch tries again on its next wait.
+1. `PROVIDER_STATEMENT` is written. When the escrow watch (ADR-029 Amendment 2 §3) stops a running workload whose escrow can pay nothing more, after the wait, the Agent writes a STOPPED entry with that reason, once the stop has succeeded. The stop comes from a tenant that no longer pays: the escrow is exhausted, and the Agent acts on the lapse of funding. This cause alone never justifies a penalty, so the reason is evidence of the stop and not of a breach. Otherwise an honest provider would be signing against itself. Payload: `{"layout":2,"state":"STOPPED","stop_reason":"PROVIDER_STATEMENT"}`. A stop that fails writes nothing; the watch tries again on its next wait.
 2. `ABANDONED` is written. When the Agent's abandonment of a lease that never started lands (`abandon_unstarted_lease`, verified in finalized state), the Agent writes a STOPPED entry with that reason. The lease's spec never arrived, so the Agent has no workload identifier for it. The Agent files the entry under the commitment the lease's scheduling record carries (`workload_id_hash`), written as `0x` and lowercase hex: subject `<provider id>:0x<hash>`. The scheduling record is read before the abandonment removes it. Payload: `{"layout":2,"state":"STOPPED","stop_reason":"ABANDONED"}`.
    The reader finds the entry from the tenant's spec: it computes the spec's commitment (`sha256("openinfra-spec-v2\0" || spec_bytes)`, the same value the scheduling record carries on the tenant-signed path) and names the subject from it. The commitment is pinned by the shared vector file `testdata/spec-hash-v2.json`, which the Go and Rust sides both read. No change on chain.
 3. `PROVIDER_FAULT` is not written by this amendment. The coordinator decided this: the reason carries a penalty from the bond (ADR-029 §4), so the rule is a money rule and stays with the repository owner. See open question (a).
@@ -1000,6 +1003,8 @@ Not in this amendment. The reader's rules for the new reasons are the existing o
 
 Tests. One Rust test per written reason. The escrow watch test stops a workload one wait after the warning and asserts one PROVIDER_STATEMENT entry with the exact bytes; a second test asserts that a stop which fails writes no entry. The abandon test asserts one entry for the lease, under the scheduling record's hash, after the abandonment lands. The Go test finds the ABANDONED entry from a tenant spec through `attestobserve.AbandonedSubject`, and another spec names another subject. The payloads are pinned by `testdata/attestation-layout-2.txt`, which the Go reader also reads.
 
-Open questions for the accepting reviewer.
+Upgrade notes. Update the readers (observe and attestobserve) before the Agents: a reader that does not know the new reasons, or the ABANDONED subject rule, must not meet an entry it cannot read. An Agent on the new version writes ABANDONED and PROVIDER_STATEMENT only after its reader is updated.
+
+Open questions for the accepting reviewer. Question (a) stays with the repository owner, because it carries a penalty from the bond.
 (a) PROVIDER_FAULT. Proposal, not decided: write it only when the Agent's own enforcement fails on a running workload and the Agent stops that workload itself (for example, its security rules can no longer be applied). Leave a container that exits by itself unwritten until a rule separates a failure of the tenant's program from a failure of the host. The owner decides the rule because the reason carries a bond penalty (ADR-029 §4).
 (b) Should a restart before the abandonment is seen (and so before the hash is read) write the entry from the chain's scheduling record, if the record is still there when the watcher next looks? Today it writes nothing in that case.

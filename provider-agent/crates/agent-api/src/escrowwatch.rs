@@ -199,9 +199,10 @@ impl EscrowWatch {
                                     "workload stopped: its escrow can pay nothing more"
                                 );
                                 if let Some(sink) = self.stops.as_ref() {
-                                    // The provider's own decision to end a healthy
-                                    // lease early (ADR-029 Amendment 2 §4), written
-                                    // only once the stop has happened.
+                                    // The stop comes from an escrow the tenant no
+                                    // longer funds (ADR-029 Amendment 2 §3), so it is
+                                    // evidence of the stop and never of a breach.
+                                    // Written only once the stop has happened.
                                     sink.stopped(
                                         &id,
                                         lease_id,
