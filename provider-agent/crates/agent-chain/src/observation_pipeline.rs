@@ -613,10 +613,22 @@ mod tests {
 
     /// Every sequence from 0 to `upto` is either a record or inside a declared gap,
     /// exactly once, and each batch links to the one before it.
+    /// The names in sequence order. A name carries a random segment (SG9), so names do not
+    /// sort in log order: order by the first sequence each batch decodes to.
+    fn in_sequence_order(f: &Fixture, store: &impl BatchStore, names: &[String]) -> Vec<String> {
+        let mut keyed: Vec<(u64, String)> = names
+            .iter()
+            .map(|name| (opened(f, store, name).header.first_sequence, name.clone()))
+            .collect();
+        keyed.sort();
+        keyed.into_iter().map(|(_, name)| name).collect()
+    }
+
     fn assert_no_silent_gap(f: &Fixture, store: &impl BatchStore, names: &[String], upto: u64) {
+        let names = in_sequence_order(f, store, names);
         let mut seen = vec![0u32; (upto + 1) as usize];
         let mut previous: Option<[u8; 32]> = None;
-        for name in names {
+        for name in &names {
             let sealed = decode_sealed(&store.get(name).unwrap().unwrap()).unwrap();
             let batch = open_batch(&f.secret, &GENESIS, &f.signer.public_key(), &sealed).unwrap();
             if let Some(link) = previous {
@@ -674,7 +686,7 @@ mod tests {
         let writer = running.finish();
         assert_eq!(writer.recorded().map(|(last, _)| last), Some(5));
 
-        let names = store.names();
+        let names = in_sequence_order(&f, &store, &store.names());
         assert_eq!(names.len(), 2);
         let second = opened(&f, &store, &names[1]);
         assert_eq!(second.header.first_sequence, 2);
@@ -1160,7 +1172,7 @@ mod tests {
         }
         running.finish();
 
-        let names = store.names();
+        let names = in_sequence_order(&f, &store, &store.names());
         assert_eq!(names.len(), 2);
         let second = opened(&f, &store, &names[1]);
         assert_eq!(second.header.first_sequence, 2);
