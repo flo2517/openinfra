@@ -8,17 +8,58 @@
 use crate::lease_layers::{Digest, LeaseLayers, LeaseName};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
-/// Where finished, verified blobs live. The fetch path writes a file only after
-/// its digest matched, so this store never re-hashes on a request (I7).
+/// An opened blob: the file the response streams from, and its length taken from that
+/// same file (K3). Opening it is the only way to serve a blob, so a check made when it is
+/// opened is made on the file that is sent (FN7).
+pub struct BlobHandle {
+    pub file: std::fs::File,
+    pub size: u64,
+}
+
+impl std::fmt::Debug for BlobHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlobHandle")
+            .field("size", &self.size)
+            .finish()
+    }
+}
+
+impl PartialEq for BlobHandle {
+    fn eq(&self, other: &Self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        if self.size != other.size {
+            return false;
+        }
+        match (self.file.metadata(), other.file.metadata()) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for BlobHandle {}
+
+/// Opens a file as a blob, with no checks beyond opening it. For stores whose files were
+/// verified when they were written, and for tests.
+pub fn open_plain_blob(path: &std::path::Path) -> Option<BlobHandle> {
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    meta.is_file().then(|| BlobHandle {
+        file,
+        size: meta.len(),
+    })
+}
+
+/// Where finished, verified blobs live. The fetch path writes a file only after its digest
+/// matched. A store that re-checks a file does so in `open_blob`, on the file it returns.
 pub trait BlobStore: Send + Sync {
-    fn blob_path(&self, digest: &Digest) -> Option<PathBuf>;
+    fn open_blob(&self, digest: &Digest) -> Option<BlobHandle>;
 }
 
 #[derive(Debug, Clone)]
@@ -80,7 +121,7 @@ pub fn listener_config(enabled: bool, bind: &str) -> Result<ListenerConfig, Star
 pub struct NoBlobs;
 
 impl BlobStore for NoBlobs {
-    fn blob_path(&self, _digest: &Digest) -> Option<PathBuf> {
+    fn open_blob(&self, _digest: &Digest) -> Option<BlobHandle> {
         None
     }
 }
@@ -98,9 +139,9 @@ pub fn check_bind(addr: SocketAddr) -> Result<(), StartError> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Decision {
     Status(u16),
-    /// Send the file at `path`. `manifest_media_type` is set for manifests only.
+    /// Send the opened blob. `manifest_media_type` is set for manifests only.
     Serve {
-        path: PathBuf,
+        blob: BlobHandle,
         digest: Digest,
         manifest_media_type: Option<String>,
     },
@@ -143,9 +184,9 @@ pub fn decide(
         }
         None
     };
-    match blobs.blob_path(&digest) {
-        Some(path) => Decision::Serve {
-            path,
+    match blobs.open_blob(&digest) {
+        Some(blob) => Decision::Serve {
+            blob,
             digest,
             manifest_media_type,
         },
@@ -344,20 +385,13 @@ async fn handle(
     match decision {
         Decision::Status(code) => write_status(stream, code).await,
         Decision::Serve {
-            path,
+            blob,
             digest,
             manifest_media_type,
         } => {
-            // K3: open once, take the length from that handle, send exactly that many bytes.
-            let file = match tokio::fs::File::open(&path).await {
-                Ok(file) => file,
-                Err(_) => return write_status(stream, 404).await,
-            };
-            let meta = file.metadata().await?;
-            if !meta.is_file() {
-                return write_status(stream, 404).await;
-            }
-            let len = meta.len();
+            // K3: the length comes from the opened handle, and exactly that many bytes are sent.
+            let len = blob.size;
+            let file = tokio::fs::File::from_std(blob.file);
             let mut head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nDocker-Content-Digest: {digest}\r\nConnection: close\r\n"
             );
@@ -426,12 +460,12 @@ mod tests {
 
     struct Files {
         _dir: tempfile::TempDir,
-        map: HashMap<Digest, PathBuf>,
+        map: HashMap<Digest, std::path::PathBuf>,
     }
 
     impl BlobStore for Files {
-        fn blob_path(&self, digest: &Digest) -> Option<PathBuf> {
-            self.map.get(digest).cloned()
+        fn open_blob(&self, digest: &Digest) -> Option<BlobHandle> {
+            self.map.get(digest).and_then(|path| open_plain_blob(path))
         }
     }
 
@@ -486,9 +520,9 @@ mod tests {
 
     struct Counting<'a>(&'a Files, AtomicU32);
     impl BlobStore for Counting<'_> {
-        fn blob_path(&self, digest: &Digest) -> Option<PathBuf> {
+        fn open_blob(&self, digest: &Digest) -> Option<BlobHandle> {
             self.1.fetch_add(1, Ordering::SeqCst);
-            self.0.blob_path(digest)
+            self.0.open_blob(digest)
         }
     }
 
