@@ -59,6 +59,14 @@ jobs:
           BUILDX_KEY: buildx-cache-${{ hashFiles('blockchain/**', 'control-plane/**', 'provider-agent/**', 'protocol/**', 'deployments/**', '**/Cargo.lock', '**/go.sum') }}
         run: echo "key=$BUILDX_KEY" >> "$GITHUB_OUTPUT"
 
+      # Suite 90 (K8, mesh) runs in this job with on-chain scheduling on, so it needs
+      # the WireGuard kernel module, as the E2E workflow loads it for suites 90 and 99.
+      - name: Load WireGuard for suite 90
+        run: |
+          sudo modprobe wireguard
+          lsmod | grep -q "^wireguard " || { echo "::error::WireGuard did not load: suite 90 needs the module"; exit 1; }
+          echo "WireGuard loaded"
+
       - name: Bring up the dev stack
         uses: ./.github/actions/dev-stack
         with:
