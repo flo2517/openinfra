@@ -54,21 +54,9 @@ func TestAnUnknownRuntimeIsRefused(t *testing.T) {
 		t.Fatalf("spec 37 / tx 24 adds the mesh and must pass: %v", err)
 	}
 	if err := CheckRuntime(38, 25); err != nil {
-		t.Fatalf("spec 38 / tx 25 adds the gateway registry and must pass: %v", err)
+		t.Fatalf("spec 38 / tx 25 adds the gateways, GPUs, storage, queues and write epoch and must pass: %v", err)
 	}
-	if err := CheckRuntime(39, 26); err != nil {
-		t.Fatalf("spec 39 / tx 26 adds GPUs and must pass: %v", err)
-	}
-	if err := CheckRuntime(40, 27); err != nil {
-		t.Fatalf("spec 40 / tx 27 adds bucket storage and must pass: %v", err)
-	}
-	if err := CheckRuntime(41, 28); err != nil {
-		t.Fatalf("spec 41 / tx 28 adds the queue registry and must pass: %v", err)
-	}
-	if err := CheckRuntime(42, 29); err != nil {
-		t.Fatalf("spec 42 / tx 29 adds the write epoch and must pass: %v", err)
-	}
-	if err := CheckRuntime(43, 29); !errors.Is(err, ErrUnknownRuntime) {
+	if err := CheckRuntime(39, 25); !errors.Is(err, ErrUnknownRuntime) {
 		t.Fatalf("an unknown runtime must be refused: %v", err)
 	}
 }

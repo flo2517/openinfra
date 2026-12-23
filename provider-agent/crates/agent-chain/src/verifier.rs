@@ -211,14 +211,12 @@ impl FinalityTracker {
 /// 35/22 -> 36/23: schedule_replica_group (ADR-038 Amendments 1 and 2). This
 /// Agent does not sign it.
 /// 36/23 -> 37/24: pallet-mesh (ADR-065). No call this Agent signs changes.
-/// ADR-069: 37/24 -> 38/25 -- pallet-gateway. No call this Agent signs changes.
-/// ADR-054: 38/25 -> 39/26 -- the Agent signs declare_offer_gpu and reads the
-/// GPUs reserved for a lease.
-/// ADR-074: 39/26 -> 40/27 -- pallet-storage. No call this Agent signs changes.
-/// ADR-073: 40/27 -> 41/28 -- pallet-queue-registry. No call this Agent signs changes.
-/// ADR-076: 41/28 -> 42/29 -- pallet-epoch. No call this Agent signs changes.
-pub const EXPECTED_SPEC_VERSION: u32 = 42;
-pub const EXPECTED_TRANSACTION_VERSION: u32 = 29;
+/// 37/24 -> 38/25: the Agent signs declare_offer_gpu and reads the GPUs reserved
+/// for a lease (ADR-054). It signs none of the calls of pallet-storage (ADR-074),
+/// pallet-queue-registry (ADR-073), pallet-epoch (ADR-076) or pallet-gateway
+/// (ADR-069).
+pub const EXPECTED_SPEC_VERSION: u32 = 38;
+pub const EXPECTED_TRANSACTION_VERSION: u32 = 25;
 
 /// The runtime version pair an Agent build was compiled for (see
 /// [`EXPECTED_SPEC_VERSION`]/[`EXPECTED_TRANSACTION_VERSION`]): what a source

@@ -469,19 +469,16 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 36 -> 37, transaction_version 23 -> 24: pallet-mesh at index 22 (ADR-065),
     // three new calls. A lease leaves its network when it ends, is cancelled
     // or is abandoned. No storage migration.
-    // ADR-069: 37 -> 38, transaction_version 24 -> 25. pallet-gateway at
-    // index 26, three new calls. InitBondAmount writes the starting bond.
-    // ADR-054 slices 2 and 3: 38 -> 39, transaction_version 25 -> 26.
-    // declare_offer_gpu is added, ResourceOffer gains the GPU fields
-    // (MigrateResourceOfferGpu) and BoundedRequirements gains gpu_count,
-    // which re-encodes schedule_workload and schedule_replica_group.
-    // ADR-074: 39 -> 40, transaction_version 26 -> 27. pallet-storage at
-    // index 23, two new calls. No storage migration.
-    // ADR-073: 40 -> 41, transaction_version 27 -> 28. pallet-queue-registry at
-    // index 24, three new calls. No storage migration.
-    // ADR-076: 41 -> 42, transaction_version 28 -> 29. pallet-epoch at
-    // index 25, three new calls. No storage migration.
-    spec_version: 42,
+    // 37 -> 38, transaction_version 24 -> 25: five additions in one version.
+    // ADR-069: pallet-gateway at index 26, three new calls. InitBondAmount
+    // writes the starting bond.
+    // ADR-054 slices 2 and 3: declare_offer_gpu is added, ResourceOffer gains
+    // the GPU fields (MigrateResourceOfferGpu) and BoundedRequirements gains
+    // gpu_count, which re-encodes schedule_workload and schedule_replica_group.
+    // ADR-074: pallet-storage at index 23, two new calls.
+    // ADR-073: pallet-queue-registry at index 24, three new calls.
+    // ADR-076: pallet-epoch at index 25, three new calls.
+    spec_version: 38,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -645,12 +642,10 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // this same PR.
     // 22 -> 23: schedule_replica_group joins the call space.
     // 23 -> 24: pallet-mesh's three calls (index 22).
-    // 24 -> 25: pallet-gateway's three calls (index 26).
-    // 25 -> 26: declare_offer_gpu, and gpu_count in both schedule calls.
-    // 26 -> 27: pallet-storage's two calls (index 23).
-    // 27 -> 28: pallet-queue-registry's three calls (index 24).
-    // 28 -> 29: pallet-epoch's three calls (index 25).
-    transaction_version: 29,
+    // 24 -> 25: the calls of pallet-storage (index 23), pallet-queue-registry
+    // (24), pallet-epoch (25) and pallet-gateway (26), declare_offer_gpu, and
+    // gpu_count in both schedule calls.
+    transaction_version: 25,
     system_version: 1,
 };
 
@@ -1000,7 +995,7 @@ mod runtime {
     pub type QueueRegistry = pallet_queue_registry::Pallet<Runtime>;
 
     // ADR-076 (#350): on-chain epoch record for fencing replicated volumes and
-    // database groups. Index 25: 22 is pallet-mesh (ADR-065, #447), 23 pallet-storage (ADR-074), 24 the queue registry (ADR-073).
+    // database groups.
     #[runtime::pallet_index(25)]
     pub type Epoch = pallet_epoch::Pallet<Runtime>;
     #[runtime::pallet_index(27)]
