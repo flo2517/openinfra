@@ -310,57 +310,141 @@ pub async fn withdraw(
 /// finalized epoch. A database whose Agent is no longer the writer, or whose epoch cannot be read, is
 /// stopped. Its volume is kept for the retention: the writer that follows may need the data. The caller
 /// runs this periodically and once after a restart. Returns the stopped database record ids.
+/// One database's gate memory: its fence. Whether the gate stopped it is kept on disk
+/// (`LocalState::mark_gate_stop`), so it survives an Agent restart.
+pub struct GateState {
+    pub fence: EpochFence<String>,
+}
+
+/// DP15: one gate state per database, kept across passes.
+pub type GateMemory = std::collections::HashMap<String, GateState>;
+
+/// What one gate pass did: the databases it stopped and the ones it started again.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct GatePass {
+    pub stopped: Vec<String>,
+    pub restarted: Vec<String>,
+}
+
+/// The volume a database container mounts, derived from its record id (see `place`).
+pub fn database_volume_name(workload_id: &str) -> String {
+    format!("openinfra-pgdata-{workload_id}")
+}
+
+/// DP15: the write gate, per database. A read that fails is retried, not treated as a stop; a
+/// database stops only when its fence refuses writes: a finalized read that says another writer, an
+/// epoch that went back, or the last observation older than the staleness bound. A stop is
+/// reversible: it stops the container and keeps the volume and the secrets, and it starts no
+/// retention clock, which belongs to the lease's end. When the fence allows writes again, a
+/// database the gate stopped is started again. One failing database does not end the pass.
 pub async fn recheck_write_gate(
     engine: &dyn ContainerEngine,
     path: &DatabasePath<'_>,
     now_ms: u64,
-) -> Result<Vec<String>, PgError> {
-    use agent_core::local_state::{WorkloadPhase, DATABASE_VOLUME_RETENTION_SECS};
-    let live: Vec<_> = path
+    memory: &mut GateMemory,
+) -> Result<GatePass, PgError> {
+    use agent_core::local_state::WorkloadPhase;
+    let records: Vec<_> = path
         .state
         .workloads()
         .map_err(|error| PgError::Refused(format!("the records are not read: {error}")))?
         .into_iter()
-        .filter(|record| {
-            agent_core::local_state::is_database_record_id(&record.workload_id)
-                && matches!(
-                    record.phase,
-                    WorkloadPhase::Starting | WorkloadPhase::Running
-                )
-        })
+        .filter(|record| agent_core::local_state::is_database_record_id(&record.workload_id))
         .collect();
-    if live.is_empty() {
-        return Ok(Vec::new());
-    }
-    // No reader, or a read that does not verify, counts as not the writer (DP15: "no reader" is refused).
-    let still_writer = match path.epochs.finalized() {
-        Ok(observed) => {
-            let mut fence = EpochFence::new(path.me.clone(), path.max_staleness_ms);
-            fence.observe(observed, now_ms).is_ok() && fence.check_write(now_ms).is_ok()
+    let read = path.epochs.finalized();
+    let stopped_by_gate: std::collections::HashSet<String> = path
+        .state
+        .gate_stopped_ids()
+        .map_err(|error| PgError::Refused(format!("the gate record is not read: {error}")))?
+        .into_iter()
+        .collect();
+    let mut pass = GatePass::default();
+    let mut failures = Vec::new();
+    for mut record in records {
+        let state = memory
+            .entry(record.workload_id.clone())
+            .or_insert_with(|| GateState {
+                fence: EpochFence::new(path.me.clone(), path.max_staleness_ms),
+            });
+        let still_writer = match &read {
+            // A finalized read that verifies moves the fence on; a read that says another writer or
+            // an epoch that went back refuses it.
+            Ok(observed) => {
+                state.fence.observe(observed.clone(), now_ms).is_ok()
+                    && state.fence.check_write(now_ms).is_ok()
+            }
+            // No new observation: the fence keeps its last one and only the staleness bound can stop it.
+            Err(_) => state.fence.check_write(now_ms).is_ok(),
+        };
+        match (record.phase, still_writer) {
+            (WorkloadPhase::Starting | WorkloadPhase::Running, false) => {
+                if let Some(container) = record.container_id.clone() {
+                    if let Err(error) = engine.stop(&container).await {
+                        failures.push(format!(
+                            "{}: the container could not be stopped: {error}",
+                            record.workload_id
+                        ));
+                        continue;
+                    }
+                }
+                record.phase = WorkloadPhase::Stopped;
+                if let Err(error) = path.state.store_workload(&record) {
+                    failures.push(format!("{}: not recorded: {error}", record.workload_id));
+                    continue;
+                }
+                if let Err(error) = path.state.mark_gate_stop(&record.workload_id) {
+                    failures.push(format!(
+                        "{}: stop not recorded: {error}",
+                        record.workload_id
+                    ));
+                    continue;
+                }
+                pass.stopped.push(record.workload_id.clone());
+            }
+            (WorkloadPhase::Stopped, true) if stopped_by_gate.contains(&record.workload_id) => {
+                let Some(container) = record.container_id.clone() else {
+                    continue;
+                };
+                let volume = database_volume_name(&record.workload_id);
+                if let Err(error) = engine
+                    .start(
+                        &container,
+                        agent_core::gate::StartMounts::Volumes(&[volume.as_str()]),
+                    )
+                    .await
+                {
+                    failures.push(format!(
+                        "{}: the container could not be started again: {error}",
+                        record.workload_id
+                    ));
+                    continue;
+                }
+                record.phase = WorkloadPhase::Running;
+                if let Err(error) = path.state.store_workload(&record) {
+                    failures.push(format!("{}: not recorded: {error}", record.workload_id));
+                    continue;
+                }
+                if let Err(error) = path.state.clear_gate_stop(&record.workload_id) {
+                    failures.push(format!(
+                        "{}: restart not recorded: {error}",
+                        record.workload_id
+                    ));
+                    continue;
+                }
+                pass.restarted.push(record.workload_id.clone());
+            }
+            _ => {}
         }
-        Err(_) => false,
-    };
-    if still_writer {
-        return Ok(Vec::new());
     }
-    let until = (now_ms / 1000) as i64 + DATABASE_VOLUME_RETENTION_SECS;
-    let mut stopped = Vec::new();
-    for mut record in live {
-        if let Some(container) = record.container_id.clone() {
-            engine.stop(&container).await.map_err(|error| {
-                PgError::Refused(format!("the database could not be stopped: {error}"))
-            })?;
-        }
-        path.state
-            .retain_volume_until(&record.workload_id, until)
-            .map_err(|error| PgError::Refused(format!("the retention is not recorded: {error}")))?;
-        record.phase = WorkloadPhase::Retained;
-        path.state
-            .store_workload(&record)
-            .map_err(|error| PgError::Refused(format!("the database is not recorded: {error}")))?;
-        stopped.push(record.workload_id.clone());
+    if failures.is_empty() {
+        Ok(pass)
+    } else {
+        Err(PgError::Refused(format!(
+            "the write gate could not act on {} database(s): {}",
+            failures.len(),
+            failures.join("; ")
+        )))
     }
-    Ok(stopped)
 }
 
 /// The local-state record of a database: its workload id is the database key, never the id the

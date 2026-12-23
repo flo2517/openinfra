@@ -15,7 +15,9 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 # shellcheck source=tests/e2e/lib/managed-db.sh
 . "$repo_root/tests/e2e/lib/managed-db.sh"
 
-: "${MDB_PG18_IMAGE:?set MDB_PG18_IMAGE to the pinned postgres:18 digest reference}"
+# The pinned PostgreSQL 18 digest (the same one the real-image check uses); MDB_PG18_IMAGE may override it.
+MDB_PG18_IMAGE="${MDB_PG18_IMAGE:-postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579}"
+export MDB_PG18_IMAGE
 mdb_require_digest "$MDB_PG18_IMAGE"
 work="$(mktemp -d)"
 net="mdb93-tenant"

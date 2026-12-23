@@ -1,0 +1,210 @@
+//! The write gate's epoch source in production (ADR-076, ADR-044 Amendment 3).
+//!
+//! The gate's `EpochReader` is synchronous, but the chain read is async. The Agent's
+//! timer reads the finalized epoch record (agent-chain `epoch_reader`) and stores the
+//! result here; the gate reads the stored value. A missing or failed read is stored too,
+//! so the gate sees "no answer" and refuses to write on it. The gate never reads the
+//! chain itself.
+
+use std::sync::Mutex;
+
+use agent_core::epoch_fence::Observation;
+
+use crate::caller::EpochReader;
+use crate::PgError;
+
+#[derive(Default)]
+pub struct EpochSnapshot {
+    latest: Mutex<Option<Result<Observation<String>, String>>>,
+}
+
+impl EpochSnapshot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Stores a finalized read: the epoch, its writer as the gate formats accounts, and the
+    /// height of the finalized block it was served at.
+    pub fn record_finalized(&self, epoch: u32, writer: String, finalized_height: u64) {
+        *self.latest.lock().expect("epoch snapshot") = Some(Ok(Observation {
+            epoch,
+            writer,
+            finalized_height,
+        }));
+    }
+
+    /// Stores a read that failed or found no record. The gate refuses to write on it.
+    pub fn record_failed(&self, reason: String) {
+        *self.latest.lock().expect("epoch snapshot") = Some(Err(reason));
+    }
+}
+
+impl EpochReader for EpochSnapshot {
+    fn finalized(&self) -> Result<Observation<String>, PgError> {
+        match self.latest.lock().expect("epoch snapshot").as_ref() {
+            Some(Ok(observed)) => Ok(observed.clone()),
+            Some(Err(reason)) => Err(PgError::Refused(format!("the epoch is not read: {reason}"))),
+            None => Err(PgError::Refused(
+                "the epoch has not been read from the finalized chain yet".into(),
+            )),
+        }
+    }
+}
+
+/// Admission refuses to create a database when no epoch source is configured (DP16/DL-gate):
+/// without the gate running, a database could start and keep writing after another writer took
+/// over. Every admission calls this first.
+pub fn require_epoch_source(source: Option<&EpochSnapshot>) -> Result<(), PgError> {
+    match source {
+        Some(_) => Ok(()),
+        None => Err(PgError::Refused(
+            "no epoch source is configured; a database is not admitted without the write gate"
+                .into(),
+        )),
+    }
+}
+
+/// Reads the finalized epoch record of `(account, resource)` into `snapshot`, with the height of the
+/// finalized block it was served at. A missing record or a failed read is stored as a failure, so
+/// the gate refuses to write on it. The timer calls this; the gate never reads the chain itself.
+pub async fn refresh_epoch<S: agent_chain::epoch_reader::FinalizedStorage + ?Sized>(
+    snapshot: &EpochSnapshot,
+    storage: &S,
+    account: &[u8; 32],
+    resource: &[u8; 32],
+    finalized_height: u64,
+) {
+    match agent_chain::epoch_reader::read_epoch_entry(storage, account, resource).await {
+        Ok(Some(entry)) => snapshot.record_finalized(
+            entry.epoch,
+            format!("0x{}", hex_lower(&entry.writer)),
+            finalized_height,
+        ),
+        Ok(None) => snapshot.record_failed("no epoch record for this resource".into()),
+        Err(error) => snapshot.record_failed(error.to_string()),
+    }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The production database admission. It refuses without an epoch source (`require_epoch_source`),
+/// and it admits nothing yet: the admission itself is built after this gate is wired. The flag
+/// stays off, so the Agent never reaches this with a database to create.
+pub struct GatedDatabaseAdmission {
+    pub source: Option<std::sync::Arc<EpochSnapshot>>,
+}
+
+#[async_trait::async_trait]
+impl agent_api::specdelivery::DatabaseAdmission for GatedDatabaseAdmission {
+    async fn admit(
+        &self,
+        _block: &agent_api::proto::DatabaseBlock,
+        _lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+    ) -> Result<bool, String> {
+        require_epoch_source(self.source.as_deref()).map_err(|e| e.to_string())?;
+        Err("the managed database admission is not built yet; the flag stays off".into())
+    }
+
+    async fn withdraw(
+        &self,
+        _lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+    ) -> Result<(), String> {
+        // Nothing is admitted, so nothing was created here to undo (DP14).
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod gate_wiring_tests {
+    use super::*;
+    use agent_chain::epoch_reader::{epochs_storage_key, FinalizedStorage};
+    use async_trait::async_trait;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    struct Mem {
+        map: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl FinalizedStorage for Mem {
+        async fn read_storage_finalized(&self, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
+            if self.fail {
+                return Err("node down".into());
+            }
+            Ok(self.map.lock().unwrap().get(key).cloned())
+        }
+    }
+
+    fn record(epoch: u32, writer: [u8; 32]) -> Vec<u8> {
+        let mut out = epoch.to_le_bytes().to_vec();
+        out.extend_from_slice(&writer);
+        out.extend_from_slice(&[9u8; 32]);
+        out.extend_from_slice(&5u64.to_le_bytes());
+        out
+    }
+
+    #[tokio::test]
+    async fn refresh_stores_the_finalized_writer_and_a_failure_stores_a_refusal() {
+        let account = [1u8; 32];
+        let resource = [2u8; 32];
+        let snap = EpochSnapshot::new();
+        let mem = Mem {
+            map: Mutex::new(HashMap::from([(
+                epochs_storage_key(&account, &resource),
+                record(4, [3u8; 32]),
+            )])),
+            fail: false,
+        };
+        refresh_epoch(&snap, &mem, &account, &resource, 12).await;
+        let o = snap.finalized().expect("stored");
+        assert_eq!((o.epoch, o.finalized_height), (4, 12));
+        assert_eq!(o.writer, format!("0x{}", "03".repeat(32)));
+        let down = Mem {
+            map: Mutex::new(HashMap::new()),
+            fail: true,
+        };
+        refresh_epoch(&snap, &down, &account, &resource, 13).await;
+        assert!(snap.finalized().is_err());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_read_yet_is_a_refusal_not_a_writer() {
+        let s = EpochSnapshot::new();
+        assert!(s.finalized().is_err());
+    }
+
+    #[test]
+    fn a_stored_finalized_read_is_what_the_gate_sees() {
+        let s = EpochSnapshot::new();
+        s.record_finalized(4, "agent-a".into(), 12);
+        let o = s.finalized().expect("read");
+        assert_eq!(
+            (o.epoch, o.writer.as_str(), o.finalized_height),
+            (4, "agent-a", 12)
+        );
+    }
+
+    #[test]
+    fn a_failed_read_overwrites_an_earlier_good_one() {
+        let s = EpochSnapshot::new();
+        s.record_finalized(4, "agent-a".into(), 12);
+        s.record_failed("node down".into());
+        assert!(s.finalized().is_err());
+    }
+
+    #[test]
+    fn admission_without_a_source_is_refused() {
+        assert!(require_epoch_source(None).is_err());
+        let s = EpochSnapshot::new();
+        assert!(require_epoch_source(Some(&s)).is_ok());
+    }
+}

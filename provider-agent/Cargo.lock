@@ -219,6 +219,7 @@ name = "agent-pgdb"
 version = "0.1.0"
 dependencies = [
  "agent-api",
+ "agent-chain",
  "agent-core",
  "agent-executor",
  "agent-tls",
