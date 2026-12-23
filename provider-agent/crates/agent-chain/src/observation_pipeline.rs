@@ -226,6 +226,14 @@ impl<S: BatchStore> Running<S> {
     }
 }
 
+/// How long a head that failed to store waits before the next try (SG16).
+pub const HEAD_RETRY_WAIT: Duration = Duration::from_secs(30);
+
+/// Whether a head try is due: nothing waits, or the wait has passed (SG16).
+pub fn head_attempt_due(retry_at: Option<Instant>, now: Instant) -> bool {
+    retry_at.is_none_or(|at| now >= at)
+}
+
 /// The chain's finalized block number, as the worker reads it for heads (SG4). `None` when the
 /// chain cannot be read now: no head is written then, and nothing is guessed. The source must be
 /// cheap (it is read on each worker wake); the chain read is the caller's to cache.
@@ -358,12 +366,14 @@ impl Worker {
         }
 
         let mut stopping = false;
+        // SG16: after a failed head, no new try until this instant.
+        let mut head_retry_at: Option<Instant> = None;
         loop {
             if self.stop.load(Ordering::SeqCst) {
                 stopping = true;
             }
             if !stopping {
-                self.heartbeat(&mut writer);
+                self.heartbeat(&mut writer, &mut head_retry_at);
             }
             if stopping {
                 match rx.try_recv() {
@@ -403,14 +413,26 @@ impl Worker {
     }
 
     /// Writes a head when one is due (SG4): the writer paces heads by finalized blocks, so a
-    /// wake with nothing due writes nothing. A failed head is logged and tried again at the next
-    /// wake; a missing head is what the reader reports, so nothing is hidden.
-    fn heartbeat<S: BatchStore>(&self, writer: &mut BatchWriter<S>) {
+    /// wake with nothing due writes nothing. A failed head is logged, and the next try waits
+    /// `HEAD_RETRY_WAIT` (SG16), so a dead store does not block each record. A missing head is
+    /// what the reader reports, so nothing is hidden.
+    fn heartbeat<S: BatchStore>(
+        &self,
+        writer: &mut BatchWriter<S>,
+        retry_at: &mut Option<Instant>,
+    ) {
+        if !head_attempt_due(*retry_at, Instant::now()) {
+            return;
+        }
         let Some((height, block_hash)) = (self.height)() else {
             return;
         };
-        if let Err(error) = writer.write_head(height, block_hash) {
-            warn!(%error, "observation head not written");
+        match writer.write_head(height, block_hash) {
+            Ok(_) => *retry_at = None,
+            Err(error) => {
+                warn!(%error, "observation head not written; the next try waits");
+                *retry_at = Some(Instant::now() + HEAD_RETRY_WAIT);
+            }
         }
     }
 
@@ -662,6 +684,22 @@ mod tests {
     /// exactly once, and each batch links to the one before it.
     /// The names in sequence order. A name carries a random segment (SG9), so names do not
     /// sort in log order: order by the first sequence each batch decodes to.
+    /// SG16: a failed head waits before the next try; a head due at once has no wait.
+    #[test]
+    fn a_failed_head_waits_before_the_next_try() {
+        let now = Instant::now();
+        assert!(head_attempt_due(None, now), "no failure yet: try at once");
+        let retry_at = now + HEAD_RETRY_WAIT;
+        assert!(
+            !head_attempt_due(Some(retry_at), now),
+            "still inside the wait"
+        );
+        assert!(
+            head_attempt_due(Some(retry_at), retry_at),
+            "the wait has passed"
+        );
+    }
+
     /// SG4 through the pipeline: a head is written at the finalized height once a batch is
     /// recorded, it verifies under the head domain, and the batches still form their chain.
     #[test]
