@@ -16,9 +16,7 @@ use agent_chain::callerauth_leases::read_finalized_lease;
 use agent_chain::verifier::ChainVerifier;
 use agent_core::callerauth::{LeaseView, LeaseViewState};
 use agent_core::endpoint_publisher::{MailboxUrl, TlsConnect};
-use agent_core::lease_record_publisher::{
-    LeaseRecordPublisher, LeaseSpec, Sent, SignedAtStore, MAX_LEASE_RECORD_BYTES,
-};
+use agent_core::lease_record_publisher::{LeaseRecordPublisher, LeaseSpec, Sent, SignedAtStore};
 use agent_core::local_state::LocalState;
 use anyhow::{Context, Result};
 use ed25519_dalek::SigningKey;
@@ -299,6 +297,7 @@ mod tests {
     };
     use agent_chain::ChainError;
     use agent_core::endpoint_publisher::{parse_mailbox_url, Connection, DeadlineStream};
+    use agent_core::lease_record_publisher::MAX_LEASE_RECORD_BYTES;
     use ed25519_dalek::{Signature, Verifier, VerifyingKey};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
