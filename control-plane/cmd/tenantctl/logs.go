@@ -175,13 +175,15 @@ func runLogs(args []string) error {
 	reportHeads(os.Stderr, heads, refusedHeads+offChain, report, finalized)
 	report.HeadHeight = newestHeight(heads)
 	if *oldHeads {
-		var mustKeep uint64
-		if file, err := readProgress(progressPath(*pinPath)); err == nil {
-			if point := findPoint(file, hex.EncodeToString(genesis[:]), *leaseID, *streamName); point != nil {
-				mustKeep = point.HeadHeight
-			}
+		file, err := readProgress(progressPath(*pinPath))
+		if err != nil {
+			return fmt.Errorf("--old-heads: the progress file cannot be read, so nothing is listed: %w", err)
 		}
-		names, err := oldHeadNames(dir, *leaseID, stream, composite, genesis, headsKept, mustKeep)
+		var mustKeep uint64
+		if point := findPoint(file, hex.EncodeToString(genesis[:]), *leaseID, *streamName); point != nil {
+			mustKeep = point.HeadHeight
+		}
+		names, err := oldHeadNames(dir, *leaseID, stream, composite, genesis, rpc, finalized, headsKept, mustKeep)
 		if err != nil {
 			return err
 		}
@@ -459,19 +461,22 @@ func newestHeight(heads []observationbatch.Head) uint64 {
 	return highest
 }
 
-// oldHeadNames lists the head objects of a stream that could be removed: per segment, all but the
-// newest `keep` verified heads, and never a head at mustKeepHeight, the one the saved progress relies
-// on. Every head file is verified, because the listing decides what is kept. Nothing is deleted here.
-func oldHeadNames(dir string, leaseID uint64, stream observationbatch.Stream, signer []byte, genesis [32]byte, keep int, mustKeepHeight uint64) ([]string, error) {
+// oldHeadNames lists the head objects of a stream that could be removed (SG23, SG21). Only a head
+// that verifies, whose name matches its signed height and cover, and whose block hash is the
+// finalized block at its height can count. Per segment, all but the newest `keep` checked heads are
+// listed, never the head at mustKeepHeight (the progress head). A head that is unchecked, far ahead,
+// or whose name does not match is never listed. A segment whose checked heads disagree is refused,
+// and an unreadable progress file stops the listing. Nothing is deleted here.
+func oldHeadNames(dir string, leaseID uint64, stream observationbatch.Stream, signer []byte, genesis [32]byte, rpc queueregistry.RPC, finalized uint64, keep int, mustKeepHeight uint64) ([]string, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, fmt.Errorf("read the batches directory: %w", err)
 	}
-	type verified struct {
+	type candidate struct {
 		name string
 		head observationbatch.Head
 	}
-	bySegment := map[[16]byte][]verified{}
+	bySegment := map[[16]byte][]candidate{}
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), observationbatch.HeadSuffix) {
 			continue
@@ -480,27 +485,70 @@ func oldHeadNames(dir string, leaseID uint64, stream observationbatch.Stream, si
 		if err != nil {
 			return nil, err
 		}
-		if ok {
-			bySegment[head.Segment] = append(bySegment[head.Segment], verified{name: entry.Name(), head: head})
+		if !ok || !headNameMatches(entry.Name(), head) || head.Height > finalized+headAheadSlack {
+			continue
 		}
+		if head.Height > finalized {
+			continue // within the slack: not checkable yet, so never listed
+		}
+		onChain, err := headOnChain(rpc, head)
+		if err != nil {
+			return nil, err
+		}
+		if !onChain {
+			continue
+		}
+		bySegment[head.Segment] = append(bySegment[head.Segment], candidate{name: entry.Name(), head: head})
 	}
 	var names []string
-	for _, list := range bySegment {
+	for segment, list := range bySegment {
+		for i := range list {
+			for j := i + 1; j < len(list); j++ {
+				a, b := list[i].head, list[j].head
+				if a.Covered != nil && b.Covered != nil && a.Covered.LastSequence == b.Covered.LastSequence && a.Covered.Link != b.Covered.Link {
+					return nil, fmt.Errorf("segment %x has two checked heads that disagree at sequence %d: nothing is listed for removal", segment, a.Covered.LastSequence)
+				}
+			}
+		}
 		sort.Slice(list, func(i, j int) bool {
 			if list[i].head.Height != list[j].head.Height {
 				return list[i].head.Height > list[j].head.Height
 			}
 			return list[i].name < list[j].name
 		})
-		for i, v := range list {
-			if i < keep || v.head.Height == mustKeepHeight {
+		for i, c := range list {
+			if i < keep || c.head.Height == mustKeepHeight {
 				continue
 			}
-			names = append(names, v.name)
+			names = append(names, c.name)
 		}
 	}
 	sort.Strings(names)
 	return names, nil
+}
+
+// headNameMatches reports whether a head file's name carries the head's own signed height and
+// cover (SG21): a copy of a head under another name is not counted.
+func headNameMatches(name string, h observationbatch.Head) bool {
+	cover := "none"
+	if h.Covered != nil {
+		cover = fmt.Sprintf("%020d", h.Covered.LastSequence)
+	}
+	return strings.HasSuffix(name, fmt.Sprintf("head-%020d-%s%s", h.Height, cover, observationbatch.HeadSuffix))
+}
+
+// headOnChain reports whether a head's block hash is the hash of the finalized block at its height.
+func headOnChain(rpc queueregistry.RPC, h observationbatch.Head) (bool, error) {
+	raw, err := rpc.Call("chain_getBlockHash", h.Height)
+	if err != nil {
+		return false, fmt.Errorf("read the finalized block at height %d: %w", h.Height, err)
+	}
+	var text string
+	if err := json.Unmarshal(raw, &text); err != nil {
+		return false, fmt.Errorf("chain_getBlockHash: %w", err)
+	}
+	want, err := hex.DecodeString(strings.TrimPrefix(text, "0x"))
+	return err == nil && len(want) == 32 && bytes.Equal(want, h.BlockHash[:]), nil
 }
 
 // headsOnChain keeps the heads whose block hash is the hash of the finalized block at their height

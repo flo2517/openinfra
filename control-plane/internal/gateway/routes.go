@@ -34,7 +34,14 @@ type FinalizedView struct {
 // RouteSource reads a group's view at the finalized head. The chain reader
 // that satisfies it is not wired yet (ADR-069 scope, see the PR).
 type RouteSource interface {
-	FinalizedView(ctx context.Context, commitment [32]byte) (FinalizedView, bool, error)
+	FinalizedView(ctx context.Context, consumer, commitment [32]byte) (FinalizedView, bool, error)
+}
+
+// Group names one replica group on chain: the consumer that placed it and the
+// commitment. A commitment alone does not name a group (the consumer is part of the key).
+type Group struct {
+	Consumer   [32]byte
+	Commitment [32]byte
 }
 
 // EndpointProber proves that an endpoint is owned by its lease (ADR-069 Amendment 1).
@@ -60,7 +67,7 @@ type RouteBuilder struct {
 	prober    EndpointProber
 	now       func() time.Time
 	ttl       time.Duration
-	group     [32]byte
+	group     Group
 	routed    map[uint64]bool
 	endpoints map[uint64]string
 }
@@ -68,7 +75,7 @@ type RouteBuilder struct {
 // NewRouteBuilder returns a builder for one group. The observation ttl is the
 // longest a route may live without a refresh, so it should be at least the
 // refresh interval plus slack.
-func NewRouteBuilder(gw *Gateway, src RouteSource, prober EndpointProber, group [32]byte, ttl time.Duration, now func() time.Time) (*RouteBuilder, error) {
+func NewRouteBuilder(gw *Gateway, src RouteSource, prober EndpointProber, group Group, ttl time.Duration, now func() time.Time) (*RouteBuilder, error) {
 	if gw == nil || src == nil || prober == nil || now == nil {
 		return nil, errors.New("route builder needs a gateway, a source, a prober and a clock")
 	}
@@ -80,7 +87,7 @@ func NewRouteBuilder(gw *Gateway, src RouteSource, prober EndpointProber, group 
 
 // Refresh rebuilds the group's routes from one finalized view.
 func (b *RouteBuilder) Refresh(ctx context.Context) error {
-	view, found, err := b.src.FinalizedView(ctx, b.group)
+	view, found, err := b.src.FinalizedView(ctx, b.group.Consumer, b.group.Commitment)
 	if err != nil {
 		// A failed read keeps the last proven routes. Their observations expire
 		// at ttl, which is the revocation bound, so a revoked tenant cannot

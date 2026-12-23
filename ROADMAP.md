@@ -92,7 +92,7 @@ Progressively remove centralized frontend, database, scheduler, and operational 
 
 ## v4.0 — P2P Mesh & Global Fabric
 
-Full P2P WireGuard mesh, DHT discovery, Virtual VPC and decentralized ingress/DNS. Stage 2 of ADR-012 §5: remove the Control Plane from the packet path. Depends on #36, because peer authentication cannot rest on a Control-Plane-issued allowlist once the Control Plane is no longer in the path.
+Full P2P WireGuard mesh with peer discovery through mailbox records (ADR-065), a private network per tenant (K8: the workloads one tenant puts in one network reach each other over WireGuard; unlike a cloud VPC it has no subnets, route tables or security groups, only membership, at most 16 leases per network, and no tunnel for a lease in no network), and decentralized ingress/DNS. DHT geo-discovery is #56, in v5.0. Stage 2 of ADR-012 §5: remove the Control Plane from the packet path. Depends on #36, because peer authentication cannot rest on a Control-Plane-issued allowlist once the Control Plane is no longer in the path.
 
 Issues #53 (P2P mesh), #54 (gateway nodes), #55 (decentralized DNS) — all gated by ADR-020.
 
