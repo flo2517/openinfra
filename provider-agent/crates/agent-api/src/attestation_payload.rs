@@ -96,6 +96,32 @@ pub fn stopped(reason: StopReason) -> Vec<u8> {
     .into_bytes()
 }
 
+/// Why a stop is planned. Written in a NOTICE entry (ADR-039 Amendment 5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeCause {
+    /// The lease's escrow can pay nothing more. The workload is stopped once
+    /// the Agent's wait (`chain.exhausted_stop_secs`) has run out.
+    EscrowExhausted,
+}
+
+impl NoticeCause {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NoticeCause::EscrowExhausted => "ESCROW_EXHAUSTED",
+        }
+    }
+}
+
+/// Payload of a NOTICE entry, layout 2: the cause and the planned stop as a
+/// Unix time in seconds, on the Agent's clock. Keys sorted by hand.
+pub fn notice(cause: NoticeCause, planned_stop_unix: u64) -> Vec<u8> {
+    format!(
+        "{{\"cause\":\"{}\",\"layout\":{LAYOUT},\"planned_stop_unix\":{planned_stop_unix},\"state\":\"NOTICE\"}}",
+        cause.as_str()
+    )
+    .into_bytes()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,6 +206,7 @@ mod vector_tests {
             String::from_utf8(running("c1", Commitment::NotVerified).unwrap()).unwrap(),
             String::from_utf8(stopped(StopReason::ControlPlaneRequested)).unwrap(),
             String::from_utf8(stopped(StopReason::LeaseCompleted)).unwrap(),
+            String::from_utf8(notice(NoticeCause::EscrowExhausted, 1_700_000_000)).unwrap(),
         ];
         assert_eq!(want, got.iter().map(|s| s.as_str()).collect::<Vec<_>>());
     }
