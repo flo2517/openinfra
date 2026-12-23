@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -119,9 +120,9 @@ func NewEndpointResolver(baseURL string) (*EndpointResolver, error) {
 // should treat it as "cannot challenge this provider this tick" rather
 // than a fatal condition.
 //
-// A 404 and a complete endpoint are kept (see EndpointResolver). Any other
-// failure is asked again, and so is an endpoint with no declared bandwidth,
-// which the provider's next heartbeat brings.
+// Every answer the dashboard gives about the provider is kept (see
+// EndpointResolver), usable or not: a 200 for endpointHold, a 404 for
+// noEndpointHold. No answer, or a refusal to give one, is asked again.
 func (resolver *EndpointResolver) Resolve(ctx context.Context, providerID string) (AgentEndpoint, error) {
 	resolver.mu.Lock()
 	held, ok := resolver.answers[providerID]
@@ -131,19 +132,19 @@ func (resolver *EndpointResolver) Resolve(ctx context.Context, providerID string
 	}
 	endpoint, status, err := resolver.lookup(ctx, providerID)
 	var hold time.Duration
-	switch {
-	case status == http.StatusNotFound:
-		hold = noEndpointHold
-	case err == nil && endpoint.DeclaredIngressMbps > 0 && endpoint.DeclaredEgressMbps > 0:
+	switch status {
+	case http.StatusOK:
 		hold = endpointHold
+	case http.StatusNotFound:
+		hold = noEndpointHold
+	default:
+		return endpoint, err
 	}
+	now := resolver.now()
 	resolver.mu.Lock()
 	defer resolver.mu.Unlock()
-	if hold == 0 {
-		delete(resolver.answers, providerID)
-	} else {
-		resolver.answers[providerID] = endpointAnswer{endpoint: endpoint, err: err, until: resolver.now().Add(hold)}
-	}
+	maps.DeleteFunc(resolver.answers, func(_ string, held endpointAnswer) bool { return !now.Before(held.until) })
+	resolver.answers[providerID] = endpointAnswer{endpoint: endpoint, err: err, until: now.Add(hold)}
 	return endpoint, err
 }
 

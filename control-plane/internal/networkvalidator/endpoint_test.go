@@ -20,6 +20,7 @@ type limitedDashboard struct {
 	count   int
 	known   string
 	egress  int
+	port    int
 	lookups int
 }
 
@@ -35,14 +36,14 @@ func (d *limitedDashboard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case path.Base(r.URL.Path) != d.known:
 		http.NotFound(w, r)
 	default:
-		fmt.Fprintf(w, `{"agent_endpoint":"https://agent:50051","public_key":"%s","bandwidth_ingress_mbps":100,"bandwidth_egress_mbps":%d}`,
-			strings.Repeat("ab", 32), d.egress)
+		fmt.Fprintf(w, `{"agent_endpoint":"https://agent:%d","public_key":"%s","bandwidth_ingress_mbps":100,"bandwidth_egress_mbps":%d}`,
+			d.port, strings.Repeat("ab", 32), d.egress)
 	}
 }
 
 func newLimitedDashboard(t *testing.T) (*limitedDashboard, *EndpointResolver) {
 	t.Helper()
-	dashboard := &limitedDashboard{now: time.Unix(1_800_000_000, 0), limit: 10, known: "live", egress: 100}
+	dashboard := &limitedDashboard{now: time.Unix(1_800_000_000, 0), limit: 10, known: "live", egress: 100, port: 50051}
 	server := httptest.NewServer(dashboard)
 	t.Cleanup(server.Close)
 	resolver, err := NewEndpointResolver(server.URL)
@@ -74,7 +75,7 @@ func TestDepartedProvidersDoNotUseUpTheLookupsOfALiveOne(t *testing.T) {
 	}
 }
 
-func TestOnlyA404AndACompleteEndpointAreKept(t *testing.T) {
+func TestEveryAnswerAboutAProviderIsKept(t *testing.T) {
 	dashboard, resolver := newLimitedDashboard(t)
 	ask := func(provider string, want int) {
 		t.Helper()
@@ -96,10 +97,17 @@ func TestOnlyA404AndACompleteEndpointAreKept(t *testing.T) {
 	dashboard.now = dashboard.now.Add(time.Second)
 	ask("departed", 1)
 
-	// No declared bandwidth yet: the next heartbeat brings it.
-	dashboard.egress = 0
+	// An address the validator refuses, or no declared bandwidth yet.
+	dashboard.port = 0
 	ask("live", 1)
+	ask("live", 0)
+	dashboard.now = dashboard.now.Add(endpointHold)
+	dashboard.port, dashboard.egress = 50051, 0
 	ask("live", 1)
+	ask("live", 0)
+	if len(resolver.answers) != 2 {
+		t.Fatalf("%d answers held, want the two that have not expired", len(resolver.answers))
+	}
 
 	// A refusal by the rate limit says nothing about the provider.
 	dashboard.limit = 0

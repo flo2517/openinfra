@@ -240,6 +240,25 @@ agent_port=50130
 # leases naming its own account. A per-run zone limits the candidate set to it.
 zone_70="e2e-70-$(date +%s)-$RANDOM"
 rotate_key="${E2E_SUITE70_ROTATE_KEY:-}"
+# K9 attested log (issue #339): the pull Agent writes signed entries only when
+# its attestation switch is on. The switch is set here, for this test stack
+# only; the default stays off everywhere else.
+# Not when a suite 70 hook is set (suite 91, which suite 90 calls): that hook waits
+# out the escrow dispute window, 601 blocks, and the attested check then needs the
+# runtime version at the lease's schedule block, whose state the dev node has
+# pruned by then (it keeps 256 blocks). Suite 70 on its own is what proves it.
+# Nor in the rotation run (suite 71), which ends before the attested check.
+k9_attested=0
+if [[ "${E2E_K9_ATTESTATION:-}" == "1" && -z "${E2E_SUITE70_HOOK:-}" && -z "$rotate_key" ]]; then
+  k9_attested=1
+fi
+if [[ "$k9_attested" == "1" ]]; then
+  export OPENINFRA_AGENT_ATTESTATION_ENABLED=true
+  # Its entries are accepted only over a connection in its own name, so it must
+  # enroll at join, as a real provider does.
+  export E2E_AGENT_ENROLL=1
+  log "K9 attestation: the pull Agent runs with OPENINFRA_AGENT_ATTESTATION_ENABLED=true (this test stack only)"
+fi
 provider_id="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_ZONE="$zone_70" E2E_AGENT_NO_JOIN="$rotate_key" \
   E2E_AGENT_QUICK_STATEMENTS="$rotate_key" \
   start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "http://127.0.0.1:${mailbox_port}")" \
@@ -582,12 +601,20 @@ if [[ -n "$rotate_key" ]]; then
   exit 0
 fi
 
+# The configured custodial (bridge) account, the public half of the dev
+# bridge key that generate-dev-certs.sh writes next to the signing key. Only the
+# public account is read here; the signing key is never printed.
+bridge_account_file="$repo_root/deployments/local/certs/bridge-public.hex"
+[[ -f "$bridge_account_file" ]] || fail "row 1 K9: the dev bridge public key is missing ($bridge_account_file); run deployments/scripts/generate-dev-certs.sh"
+k9_bridge_account="$(tr -d '[:space:]' < "$bridge_account_file")"
+[[ "$k9_bridge_account" =~ ^[0-9a-f]{64}$ ]] || fail "row 1 K9: the dev bridge public key is not 32 bytes of hex"
+
 # --- row 1, K9: the live TENANT_REQUESTED check (ADR-039 Amendment 3, #339) ---
 # The lease the tenant just stopped itself must read holds: Completed, its
 # terminal block holds the consumer's own request_completion, and its schedule
 # call is tenant-signed. Any other answer fails the suite.
 k9_log="$test_dir/k9-wiring.log"
-if ! ( cd "$repo_root/control-plane" && OPENINFRA_K9_WIRING_RPC="$chain_rpc" OPENINFRA_K9_WIRING_LEASE="$row1_lease" OPENINFRA_K9_WIRING_EXPECT=holds go test ./internal/blockchainbridge/ -run '^TestK9WiringAgainstALiveNode$' -count=1 -v ) >"$k9_log" 2>&1; then
+if ! ( cd "$repo_root/control-plane" && OPENINFRA_K9_WIRING_RPC="$chain_rpc" OPENINFRA_K9_WIRING_LEASE="$row1_lease" OPENINFRA_K9_WIRING_BRIDGE="$k9_bridge_account" OPENINFRA_K9_WIRING_EXPECT=holds go test ./internal/blockchainbridge/ -run '^TestK9WiringAgainstALiveNode$' -count=1 -v ) >"$k9_log" 2>&1; then
   tail -40 "$k9_log" >&2
   fail "row 1 K9: the live TENANT_REQUESTED check did not hold for lease $row1_lease (see $k9_log)"
 fi
@@ -612,6 +639,28 @@ if [[ -n "${E2E_SUITE70_HOOK:-}" ]]; then
     bash "$E2E_SUITE70_HOOK" || log "suite 70 hook exited non-zero (its own result file says why)"
 fi
 
+
+# --- row 1, K9 attested (issue #339): the Agent's own signed log, read with the
+# Control Plane back up, exported, and joined by observe with it stopped again.
+# Runs only when k9_attested is 1 (the switch above is on only then).
+if [[ "$k9_attested" == "1" ]]; then
+  E2E_HOOK_LEASE="$row1_lease" \
+  E2E_HOOK_PROVIDER="$row1_provider" \
+  E2E_HOOK_WORKLOAD="$row1_workload" \
+  E2E_HOOK_CHAIN_RPC="$chain_rpc" \
+  E2E_HOOK_REPO_ROOT="$repo_root" \
+  E2E_HOOK_TEST_DIR="$test_dir" \
+  E2E_HOOK_BRIDGE="$k9_bridge_account" \
+  E2E_HOOK_AGENT_LOG="$agent_dir/start.log" \
+    bash "$repo_root/tests/e2e/lib/k9_attested_hook.sh" >"$test_dir/k9-attested.out" 2>&1 \
+    || { cat "$test_dir/k9-attested.out" >&2; fail "row 1 K9 attested: the Agent's signed log did not join the chain's state (see $test_dir/k9-attested.out)"; }
+  log "$(grep -v '^K9_ATTESTED_STATUS' "$test_dir/k9-attested.out" | tail -n 1)"
+  echo "row 1 K9 attested  signed log + tenant-call export joined by observe: PASS (LEASE_COMPLETED, consumer-signed; the export is read by the exporter, not checked here)"
+elif [[ "${E2E_K9_ATTESTATION:-}" == "1" ]]; then
+  echo "row 1 K9 attested  SKIPPED: this run carries another suite's hook; only suite 70 run on its own proves the attested log"
+else
+  echo "row 1 K9 attested  SKIPPED: E2E_K9_ATTESTATION is not 1, so the attested-log check did not run (its switch is off in this stack)"
+fi
 
 # --- row 2: mismatched spec refused ------------------------------------------
 # Schedule a lease committing spec A (tenantctl --no-deliver: sealed, not
@@ -642,6 +691,15 @@ if [[ "$row2_rc" != "0" ]]; then
 fi
 row2_lease="$(sed -n 's/^lease: *//p' "$row2_out" | head -1)"
 [[ "$row2_lease" =~ ^[0-9]+$ ]] || fail "row 2: tenantctl did not report a lease id (see $row2_out)"
+# Row 2's lease is never completed (its spec is refused, and nothing stops
+# it), so the live tenant-request check on it must NOT hold: it reads not verified.
+row2_k9_log="$test_dir/k9-wiring-row2.log"
+if ! ( cd "$repo_root/control-plane" && OPENINFRA_K9_WIRING_RPC="$chain_rpc" OPENINFRA_K9_WIRING_LEASE="$row2_lease" OPENINFRA_K9_WIRING_BRIDGE="$k9_bridge_account" OPENINFRA_K9_WIRING_EXPECT=not-verified go test ./internal/blockchainbridge/ -run '^TestK9WiringAgainstALiveNode$' -count=1 -v ) >"$row2_k9_log" 2>&1; then
+  tail -40 "$row2_k9_log" >&2
+  fail "row 2 K9: the live check on the never-completed lease $row2_lease held or did not run (see $row2_k9_log)"
+fi
+grep -q "K9WIRING lease=$row2_lease " "$row2_k9_log" || fail "row 2 K9: the wiring check did not run for lease $row2_lease (see $row2_k9_log)"
+log "$(grep 'K9WIRING' "$row2_k9_log" | head -1)"
 
 # Spec B: a DIFFERENT image (=> a different v2 commitment) sealed to the
 # same provider key under the same (genesis, lease) info.

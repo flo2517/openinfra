@@ -20,7 +20,7 @@
 #   7. a second `agent-cli rotate-key` -- this one is submitted by the first new
 #      key, through Keys.act_as, so it proves that key acts for the account.
 #
-# Being paid with a rotated key is suite 99.
+# Being paid with a rotated key is suite 71.
 #
 # The exit in step 4 takes the fresh validator out of the active set again, so
 # the dev stack keeps its three validators.

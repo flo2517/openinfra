@@ -26,7 +26,7 @@ on:
       suites:
         description: >-
           Single mode: suite numbers to run, in order, separated by spaces.
-          Allowed: 40 60 70 75 76 80 84 85 86 88 89 90 91 92 94 95 97 98 99.
+          Allowed: 40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 94 95 97 98.
           Suites 60, 70 and 86 need the on-chain scheduling flag, which this workflow
           sets for the whole run.
         required: true
@@ -38,13 +38,13 @@ on:
           spaces, run in that order on the group's stack. Same allowlist as single mode.
           A suite that is missing from tests/e2e/suites makes the run red.
         required: false
-        default: "90,84,94,60 70,40 75,88,89"
+        default: "90,84,94,60,70,71,40 75,88,89"
         type: string
       k9_attestation:
         description: >-
           Set E2E_K9_ATTESTATION=1 for every group of this run: suite 70 turns on the
           pull Agent's attestation switch (this stack only) and runs the attested-log
-          check. Suite 90 runs suite 70 inside, so it gets the flag through the environment.
+          check. Request suite 70 itself: inside suites 90 and 91 that check is skipped.
         required: false
         default: false
         type: boolean
@@ -78,7 +78,7 @@ jobs:
           GROUPS: ${{ inputs.groups }}
         run: |
           set -euo pipefail
-          allowed="40 60 70 75 76 80 84 85 86 88 89 90 91 92 94 95 97 98 99"
+          allowed="40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 94 95 97 98"
           lines=()
           IFS=',' read -r -a groups <<< "$GROUPS"
           [[ ${#groups[@]} -gt 0 ]] || { echo "e2e-suites: no groups given" >&2; exit 1; }
@@ -138,7 +138,7 @@ jobs:
           REQUESTED: ${{ inputs.suites }}
         run: |
           set -euo pipefail
-          allowed="40 60 70 75 76 80 84 85 86 88 89 90 91 92 94 95 97 98 99"
+          allowed="40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 94 95 97 98"
           names=()
           for token in $REQUESTED; do
             case " $allowed " in
@@ -311,9 +311,17 @@ jobs:
             # suites 88 and 89 (K6) wait for validator rounds to close.
             suite_limit=1800
             case " $name " in *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 91-"*) suite_limit=3600 ;; *" 84-"*|*" 88-"*) suite_limit=3600 ;; esac
+            out="$RUNNER_TEMP/suite-output-$name.txt"
             E2E_FUNCTIONS="$fn" E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" \
-              E2E_SUITE_TIMEOUT_SECONDS="$suite_limit" tests/e2e/run.sh "$name" || rc=$?
+              E2E_SUITE_TIMEOUT_SECONDS="$suite_limit" tests/e2e/run.sh "$name" 2>&1 | tee "$out" || rc=$?
             echo "::endgroup::"
+            # With k9_attestation on, suite 70 run on its own must print its
+            # attested row as PASS. SKIPPED does not count: suite 70 skips the row
+            # when a hook (suite 90's or 91's) runs it inside.
+            if [[ "${E2E_K9_ATTESTATION:-}" == "1" && "$name" == 70-* ]] && ! grep -qE '^row 1 K9 attested .*: PASS' "$out"; then
+              echo "::error::suite $name: the attested K9 row is not PASS (SKIPPED is not a pass)"
+              rc=1
+            fi
             if [[ $rc -eq 0 ]]; then
               summary+="$name: PASS"$'\n'
             else
@@ -447,7 +455,7 @@ jobs:
           SUITES: ${{ matrix.suites }}
         run: |
           set -euo pipefail
-          allowed="40 60 70 75 76 80 84 85 86 88 89 90 91 92 94 95 97 98 99"
+          allowed="40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 94 95 97 98"
           names=()
           for token in $SUITES; do
             case " $allowed " in
@@ -565,9 +573,17 @@ jobs:
             rc=0
             suite_limit=1800
             case " $name " in *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 91-"*) suite_limit=3600 ;; *" 84-"*|*" 88-"*) suite_limit=3600 ;; esac
+            out="$RUNNER_TEMP/suite-output-$name.txt"
             E2E_FUNCTIONS="$fn" E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" \
-              E2E_SUITE_TIMEOUT_SECONDS="$suite_limit" tests/e2e/run.sh "$name" || rc=$?
+              E2E_SUITE_TIMEOUT_SECONDS="$suite_limit" tests/e2e/run.sh "$name" 2>&1 | tee "$out" || rc=$?
             echo "::endgroup::"
+            # With k9_attestation on, suite 70 run on its own must print its
+            # attested row as PASS. SKIPPED does not count: suite 70 skips the row
+            # when a hook (suite 90's or 91's) runs it inside.
+            if [[ "${E2E_K9_ATTESTATION:-}" == "1" && "$name" == 70-* ]] && ! grep -qE '^row 1 K9 attested .*: PASS' "$out"; then
+              echo "::error::suite $name: the attested K9 row is not PASS (SKIPPED is not a pass)"
+              rc=1
+            fi
             if [[ $rc -eq 0 ]]; then
               summary+="$name: PASS"$'\n'
             else
