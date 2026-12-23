@@ -137,13 +137,19 @@ mod tests {
                         wrapper: WRAPPER_NONE.into(),
                         identity: who("K"),
                         inner: None,
-                        outer: Some(Call { name: call(p[3]), lease: p[2].parse().unwrap() }),
+                        outer: Some(Call {
+                            name: call(p[3]),
+                            lease: p[2].parse().unwrap(),
+                        }),
                     },
                     "w" => Extrinsic {
                         signer: who("K"),
                         wrapper: WRAPPER_ACT_AS.into(),
                         identity: who(p[1]),
-                        inner: Some(Call { name: call(p[3]), lease: p[2].parse().unwrap() }),
+                        inner: Some(Call {
+                            name: call(p[3]),
+                            lease: p[2].parse().unwrap(),
+                        }),
                         outer: None,
                     },
                     other => panic!("unknown item {other}"),
@@ -183,15 +189,24 @@ mod tests {
         let block = parse_items("u;w,C,1,rc;d,C,1,rc");
         let mut rev = block.clone();
         rev.reverse();
-        assert_eq!(find_completion(&block, &who("C"), 1), find_completion(&rev, &who("C"), 1));
+        assert_eq!(
+            find_completion(&block, &who("C"), 1),
+            find_completion(&rev, &who("C"), 1)
+        );
     }
 
     #[test]
     fn a_provider_with_key_history_is_never_shown_as_failed() {
         let provider = Account([0x77; 32]);
         let other = Account([0x88; 32]);
-        assert_eq!(check_signer(&other, &provider, true), SignerResult::NotVerified);
+        assert_eq!(
+            check_signer(&other, &provider, true),
+            SignerResult::NotVerified
+        );
         assert_eq!(check_signer(&other, &provider, false), SignerResult::Fails);
-        assert_eq!(check_signer(&provider, &provider, true), SignerResult::Matches);
+        assert_eq!(
+            check_signer(&provider, &provider, true),
+            SignerResult::Matches
+        );
     }
 }

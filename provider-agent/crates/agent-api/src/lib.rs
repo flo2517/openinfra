@@ -31,14 +31,14 @@ pub mod openinfra {
     }
 }
 
+pub mod attestation_payload;
 pub mod escrowwatch;
 pub mod functions;
-pub mod attestation_payload;
 pub mod functionsweep;
 pub mod providerevents;
-pub mod tenant_call;
 pub mod secrets;
 pub mod specdelivery;
+pub mod tenant_call;
 
 pub use openinfra::agent::v1 as proto;
 
@@ -854,19 +854,18 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                     // deploy with no verified record is "not verified".
                     let commitment = match self.local_state.workload(&req.workload_id) {
                         Ok(record) => match record.verified_deploy {
-                            Some(deploy) => crate::attestation_payload::Commitment::Verified(deploy.commitment),
+                            Some(deploy) => {
+                                crate::attestation_payload::Commitment::Verified(deploy.commitment)
+                            }
                             None => crate::attestation_payload::Commitment::NotVerified,
                         },
                         Err(_) => crate::attestation_payload::Commitment::NotVerified,
                     };
                     let payload = crate::attestation_payload::running(&container_id, commitment);
                     match (req.lease_id.parse::<u64>(), payload) {
-                        (Ok(lease_id), Ok(payload)) => emitter.record(
-                            &req.workload_id,
-                            lease_id,
-                            "RUNNING",
-                            payload,
-                        ),
+                        (Ok(lease_id), Ok(payload)) => {
+                            emitter.record(&req.workload_id, lease_id, "RUNNING", payload)
+                        }
                         (_, Err(reason)) => error!(
                             workload_id = %req.workload_id,
                             "deploy succeeded but the attestation was refused ({reason}): not attested"

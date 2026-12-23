@@ -7,8 +7,6 @@
 //! spec commitment only when the Agent verified it itself, and a stop reason.
 //! The Control Plane never supplies either value.
 
-
-
 /// The layout version written into every layout 2 entry.
 pub const LAYOUT: u64 = 2;
 
@@ -56,7 +54,9 @@ pub enum Commitment {
 /// rule 6). The vectors in `testdata/attestation-layout-2.txt` lock them.
 pub fn running(container_id: &str, commitment: Commitment) -> Result<Vec<u8>, String> {
     if !valid_container_id(container_id) {
-        return Err(format!("container id {container_id:?} is not an allowed id"));
+        return Err(format!(
+            "container id {container_id:?} is not an allowed id"
+        ));
     }
     let id = serde_json::to_string(container_id).expect("string");
     let text = match commitment {

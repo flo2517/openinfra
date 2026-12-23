@@ -596,8 +596,7 @@ impl Signer {
         if envelope.subject_type != PROVIDER_ATTESTED || envelope.subject_id != subject {
             return Err(Failure::parked("control plane head names another subject"));
         }
-        let (sequence, event_id) =
-            envelope_position(&envelope).map_err(|e| Failure::Parked(e))?;
+        let (sequence, event_id) = envelope_position(&envelope).map_err(|e| Failure::Parked(e))?;
         let signed = signed_from_envelope(&envelope).map_err(|e| Failure::Parked(e))?;
         let own_key = decode_own_key(&self.identity)
             .await
@@ -1656,7 +1655,10 @@ mod tests {
             None
         );
         assert!(
-            heads.refused(PROVIDER_ATTESTED, b"provider-a:w1").unwrap().is_none(),
+            heads
+                .refused(PROVIDER_ATTESTED, b"provider-a:w1")
+                .unwrap()
+                .is_none(),
             "a parked subject is not stopped for good"
         );
         job.abort();
