@@ -294,10 +294,12 @@ func runLoop(chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Regi
 	// record, keyed on its account. The dashboard stays the fallback for a provider
 	// that never had a record. Unset, the validator behaves as before.
 	var records *networkvalidator.RecordReader
+	// RR9f: https is the mailbox transport; http only for a dev run.
+	allowHTTPMailboxes := os.Getenv("VALIDATOR_ALLOW_HTTP_MAILBOXES") == "true"
 	if raw := os.Getenv("VALIDATOR_ENDPOINT_MAILBOXES"); raw != "" {
 		var mailboxes []networkvalidator.Mailbox
 		for _, item := range strings.Split(raw, ",") {
-			mailbox, err := networkvalidator.ParseMailbox(strings.TrimSpace(item))
+			mailbox, err := networkvalidator.ParseMailbox(strings.TrimSpace(item), allowHTTPMailboxes)
 			if err != nil {
 				return fmt.Errorf("VALIDATOR_ENDPOINT_MAILBOXES: %w", err)
 			}

@@ -2,6 +2,7 @@ package networkvalidator
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/openinfra/network/internal/endpointrecord"
+	"github.com/openinfra/network/internal/pki"
 )
 
 // ADR-013 amendment §3: the validator learns a provider's address from its
@@ -203,18 +205,26 @@ type Mailbox struct {
 // String is the mailbox's base URL, for logs. It never shows userinfo (RR10).
 func (m Mailbox) String() string { return m.base.Redacted() }
 
-// ParseMailbox checks a mailbox base URL once, at construction.
-func ParseMailbox(raw string) (Mailbox, error) {
+// ParseMailbox checks a mailbox base URL once, at construction. https:// is the
+// route's transport (RR9f): the system roots verify it, and the record is signed in
+// any case. http:// is accepted only when allowHTTP is set, a dev setting.
+// Credentials are refused before anything is printed, so a password is never logged.
+func ParseMailbox(raw string, allowHTTP bool) (Mailbox, error) {
 	parsed, err := url.Parse(raw)
 	if err != nil {
 		return Mailbox{}, fmt.Errorf("parse mailbox URL: %w", err)
 	}
-	if parsed.Scheme != "http" || parsed.Host == "" {
-		return Mailbox{}, fmt.Errorf("mailbox URL %q must be an absolute http:// URL", raw)
-	}
 	if parsed.User != nil {
 		// RR10: credentials in a mailbox URL would reach logs and proxies; refuse them.
 		return Mailbox{}, fmt.Errorf("mailbox URL %q must not contain userinfo", parsed.Redacted())
+	}
+	switch {
+	case parsed.Scheme == "https" && parsed.Host != "":
+	case parsed.Scheme == "http" && parsed.Host != "" && allowHTTP:
+	case parsed.Scheme == "http" && parsed.Host != "":
+		return Mailbox{}, fmt.Errorf("mailbox URL %q is http://: set VALIDATOR_ALLOW_HTTP_MAILBOXES=true for a dev run, or use https://", parsed.Redacted())
+	default:
+		return Mailbox{}, fmt.Errorf("mailbox URL %q must be an absolute https:// URL", parsed.Redacted())
 	}
 	return Mailbox{base: parsed}, nil
 }
@@ -261,6 +271,14 @@ func NewRecordReader(mailboxes []Mailbox, genesis [32]byte, allowPrivate bool) *
 		allowPrivate: allowPrivate,
 		http: &http.Client{
 			Timeout: recordReadTimeout,
+			// RR9f: https to the mailbox with the system roots, TLS 1.3 only, and the
+			// key-exchange groups ADR-048 allows (X25519MLKEM768, X25519; no NIST curves).
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{
+					MinVersion:       tls.VersionTLS13,
+					CurvePreferences: pki.CurvePreferences(),
+				},
+			},
 			// RR5: a mailbox cannot send the GET somewhere else. A redirect is
 			// answered as the 3xx it is, which is not a record.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
