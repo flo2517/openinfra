@@ -16,6 +16,13 @@ on:
         required: true
         default: "60 70"
         type: string
+      k9_attestation:
+        description: >-
+          Set E2E_K9_ATTESTATION=1 for this run: suite 70 turns on the pull Agent's
+          attestation switch (this stack only) and runs the attested-log check.
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -184,6 +191,7 @@ jobs:
       - name: Run the requested suites, one after another
         env:
           NAMES: ${{ steps.plan.outputs.names }}
+          E2E_K9_ATTESTATION: ${{ inputs.k9_attestation && '1' || '' }}
         run: |
           set -uo pipefail
           # Every requested suite runs, even after a failure. Each run is

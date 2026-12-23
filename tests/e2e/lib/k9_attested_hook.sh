@@ -18,8 +18,8 @@
 # and the time of the stop is not proved (observe prints these as its limits).
 #
 # Inputs (from suite 70): E2E_HOOK_LEASE, E2E_HOOK_PROVIDER (chain account, hex),
-# E2E_HOOK_WORKLOAD, E2E_HOOK_CHAIN_RPC, E2E_HOOK_REPO_ROOT, E2E_BIN_DIR, and
-# E2E_HOOK_TEST_DIR for its files. Exits non-zero with the reason on any failure.
+# E2E_HOOK_WORKLOAD, E2E_HOOK_CHAIN_RPC, E2E_HOOK_REPO_ROOT, E2E_HOOK_BRIDGE (the
+# configured custodial account, 32 bytes of hex), E2E_BIN_DIR, and E2E_HOOK_TEST_DIR. Exits non-zero with the reason on any failure.
 
 set -euo pipefail
 
@@ -27,7 +27,8 @@ log() { echo "[k9-attested] $*" >&2; }
 fail() { log "FAIL: $*"; exit 1; }
 
 : "${E2E_HOOK_LEASE:?}" "${E2E_HOOK_PROVIDER:?}" "${E2E_HOOK_WORKLOAD:?}"
-: "${E2E_HOOK_CHAIN_RPC:?}" "${E2E_HOOK_REPO_ROOT:?}" "${E2E_BIN_DIR:?}" "${E2E_HOOK_TEST_DIR:?}"
+: "${E2E_HOOK_CHAIN_RPC:?}" "${E2E_HOOK_REPO_ROOT:?}" "${E2E_BIN_DIR:?}" "${E2E_HOOK_TEST_DIR:?}" "${E2E_HOOK_BRIDGE:?}"
+[[ "$E2E_HOOK_BRIDGE" =~ ^(0x)?[0-9a-fA-F]{64}$ ]] || fail "E2E_HOOK_BRIDGE is not a 32-byte account: pass the configured bridge account"
 
 repo_root="$E2E_HOOK_REPO_ROOT"
 work="$E2E_HOOK_TEST_DIR/k9-attested"
@@ -76,18 +77,23 @@ done
 [[ "$exported" == "1" ]] || fail "the Control Plane did not hold the Agent's RUNNING and STOPPED entries within 240s (see the Agent's log)"
 log "the Control Plane holds the Agent's RUNNING and STOPPED entries for $subject"
 
-# The last entry's anchor is the anchor the export must name.
+# The export names the anchor of the STOPPED entry shown: the first STOPPED after
+# the last RUNNING (a late Stop RPC can add a second one). With no STOPPED, it is
+# the last entry's anchor.
 anchor="$(python3 - "$log_file" <<'PY'
 import json, sys
 entries = json.load(open(sys.argv[1]))["entries"]
-print("0x" + entries[-1]["chain_anchor"]["block_hash"].removeprefix("0x").lower())
+last_running = max((i for i, e in enumerate(entries) if e["event_type"] == "RUNNING"), default=-1)
+stops = [e for i, e in enumerate(entries) if i > last_running and e["event_type"] == "STOPPED"]
+shown = stops[0] if stops else entries[-1]
+print("0x" + shown["chain_anchor"]["block_hash"].removeprefix("0x").lower())
 PY
 )"
 [[ "$anchor" =~ ^0x[0-9a-f]{64}$ ]] || fail "the last entry names no anchor hash"
 
 # 2. The tenant-call export at that anchor, read from the chain node.
 export_file="$work/tenant-export.json"
-"$E2E_BIN_DIR/k9export" -rpc "$E2E_HOOK_CHAIN_RPC" -lease "$E2E_HOOK_LEASE" -anchor "$anchor" -bridge none >"$export_file" \
+"$E2E_BIN_DIR/k9export" -rpc "$E2E_HOOK_CHAIN_RPC" -lease "$E2E_HOOK_LEASE" -anchor "$anchor" -bridge "$E2E_HOOK_BRIDGE" >"$export_file" \
   || fail "k9export refused lease $E2E_HOOK_LEASE at anchor $anchor"
 
 # The genesis the operator expects comes from the chain node itself, not from the export.

@@ -559,10 +559,13 @@ if [[ "${E2E_K9_ATTESTATION:-}" == "1" ]]; then
   E2E_HOOK_CHAIN_RPC="$chain_rpc" \
   E2E_HOOK_REPO_ROOT="$repo_root" \
   E2E_HOOK_TEST_DIR="$test_dir" \
+  E2E_HOOK_BRIDGE="$k9_bridge_account" \
     bash "$repo_root/tests/e2e/lib/k9_attested_hook.sh" >"$test_dir/k9-attested.out" 2>&1 \
     || { cat "$test_dir/k9-attested.out" >&2; fail "row 1 K9 attested: the Agent's signed log did not join the chain's state (see $test_dir/k9-attested.out)"; }
   log "$(grep -v '^K9_ATTESTED_STATUS' "$test_dir/k9-attested.out" | tail -n 1)"
   echo "row 1 K9 attested  signed log + tenant-call export joined by observe: PASS (LEASE_COMPLETED, consumer-signed; the export is read by the exporter, not checked here)"
+else
+  echo "row 1 K9 attested  SKIPPED: E2E_K9_ATTESTATION is not 1, so the attested-log check did not run (its switch is off in this stack)"
 fi
 
 # --- row 2: mismatched spec refused ------------------------------------------
