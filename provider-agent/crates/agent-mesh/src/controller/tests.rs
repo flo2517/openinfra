@@ -222,7 +222,7 @@ fn local(lease_id: u64) -> LocalLease {
     LocalLease {
         lease_id,
         container_id: format!("{lease_id:012x}"),
-        tenant_signed: true,
+        tenant: Some(CONSUMER),
     }
 }
 
@@ -455,13 +455,32 @@ async fn a_custodial_lease_is_never_meshed() {
     let world = World::new();
     let mut controller = world.controller(51820..=51821);
     let lease = LocalLease {
-        tenant_signed: false,
+        tenant: None,
         ..local(OWN)
     };
     let reports = controller.reconcile(&[lease], world.at(0)).await;
     assert_eq!(reports[&OWN], Report::Refused);
     assert!(world.fake.requests().is_empty());
     assert!(world.fake.with(|s| s.published.is_empty()));
+}
+
+/// ADR-065 §1: the workload's tenant and the network's must be one.
+#[tokio::test]
+async fn a_workload_of_another_tenant_is_never_meshed() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    published(&world, &mut controller).await;
+    let leases = [LocalLease {
+        tenant: Some([1; 32]),
+        ..local(OWN)
+    }];
+    let report = controller.reconcile(&leases, world.at(0)).await;
+    assert_eq!(report[&OWN], Report::Refused);
+    assert!(matches!(
+        world.fake.requests()[..],
+        [Request::Detach { lease_id: OWN, .. }]
+    ));
+    assert!(controller.keys.leases().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -791,6 +810,23 @@ async fn an_interface_that_cannot_be_removed_keeps_no_peer() {
     assert_eq!(on_interface(&world), Vec::<u8>::new());
 }
 
+/// The same for a key staged by a rotation.
+#[tokio::test]
+async fn a_staged_key_another_member_shows_first_is_replaced() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    published(&world, &mut controller).await;
+    world.pass(&mut controller).await;
+    controller.rotate(OWN).unwrap();
+    world.pass(&mut controller).await;
+    let first = world.fake.with(|s| s.published.pop()).unwrap().1;
+    world.fake.join(2, 1);
+    world.fake.set_key(2, first.clone());
+    world.pass(&mut controller).await;
+    let second = world.fake.with(|s| s.published.pop()).unwrap().1;
+    assert_ne!(first, second);
+}
+
 /// The chain refuses a key another member shows, so the Agent makes another.
 #[tokio::test]
 async fn a_key_another_member_shows_first_is_replaced() {
@@ -822,4 +858,25 @@ fn the_block_time_is_the_runtimes() {
         BLOCK_TIME,
         Duration::from_millis(block.expect("the runtime's block time"))
     );
+}
+
+/// The state file holds pre-shared keys.
+#[test]
+fn a_state_file_others_can_read_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let world = World::new();
+    drop(world.controller(51820..=51821));
+    let state = world.dir.path().join("mesh").join(STATE_FILE);
+    std::fs::write(&state, b"{}").unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let fake = world.fake.clone();
+    let opened = Controller::open(
+        fake.clone(),
+        fake.clone(),
+        fake,
+        world.dir.path().join("mesh"),
+        51820..=51821,
+        |_| None,
+    );
+    assert!(opened.is_err());
 }

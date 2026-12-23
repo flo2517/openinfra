@@ -1,4 +1,5 @@
 pub mod function_tie;
+pub mod function_wiring;
 pub mod image_layers_switch;
 pub mod layer_dir_source;
 pub mod layer_fetch;
@@ -31,6 +32,7 @@ pub mod keyfile;
 pub mod local_state;
 pub mod observation;
 pub mod portal_keys;
+pub mod provider_key_statement;
 pub mod provider_snapshot;
 pub mod queue_entry;
 pub mod secret_pull;
@@ -81,6 +83,40 @@ pub struct AgentConfig {
     /// written before this field existed changes nothing.
     #[serde(default)]
     pub secret_sync: SecretSyncSettings,
+    /// ADR-065: the WireGuard mesh between a tenant's leases. Off by default,
+    /// so a config written before this field existed changes nothing.
+    #[serde(default)]
+    pub mesh: MeshSettings,
+}
+
+/// ADR-065 §5 and §9. It needs `chain.chain_mode: pull` and
+/// `openinfra-mesh-helper` running on the host.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct MeshSettings {
+    pub enabled: bool,
+    /// The socket of `openinfra-mesh-helper`.
+    pub helper_socket: PathBuf,
+    /// Keys and state of the meshed leases. Empty: `mesh` beside the identity
+    /// key.
+    pub directory: PathBuf,
+    /// The UDP ports the operator opened, `FIRST-LAST`.
+    pub ports: String,
+    /// A declared development network: private addresses are accepted. Never
+    /// in production.
+    pub allow_non_public_dev: bool,
+}
+
+impl Default for MeshSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            helper_socket: PathBuf::from("/run/openinfra/mesh.sock"),
+            directory: PathBuf::new(),
+            ports: "51820-51999".to_string(),
+            allow_non_public_dev: false,
+        }
+    }
 }
 
 /// ADR-051 §4: the pass that pulls signed SecretUpdates from the mailboxes and
@@ -311,11 +347,12 @@ pub struct ReservedFunctionSettings {
 pub fn validate_functions_on_listener(
     settings: &FunctionsSettings,
     tenant_listener_enabled: bool,
+    tie_active: bool,
 ) -> Result<(), String> {
-    if settings.enabled && tenant_listener_enabled {
+    if settings.enabled && tenant_listener_enabled && !tie_active {
         return Err(
-            "functions on the tenant listener are blocked until each function image is tied to \
-             its tenant (FI1, ADR-077): turn off functions.enabled or tenant_listener.enabled"
+            "functions on the tenant listener need the image-to-tenant tie (FI1, ADR-077): \
+             turn on the image layers mirror, or turn off functions.enabled or tenant_listener.enabled"
                 .into(),
         );
     }
@@ -1123,6 +1160,7 @@ impl Default for AgentConfig {
             functions: FunctionsSettings::default(),
             tenant_listener: TenantListenerSettings::default(),
             secret_sync: SecretSyncSettings::default(),
+            mesh: MeshSettings::default(),
         }
     }
 }
@@ -1146,8 +1184,16 @@ mod function_listener_tests {
 
     #[test]
     fn functions_are_refused_on_the_tenant_listener_until_the_image_is_tied() {
-        assert!(validate_functions_on_listener(&on(4, 512), true).is_err());
-        assert!(validate_functions_on_listener(&on(4, 512), false).is_ok());
+        assert!(validate_functions_on_listener(&on(4, 512), true, false).is_err());
+        assert!(validate_functions_on_listener(&on(4, 512), false, false).is_ok());
+    }
+
+    #[test]
+    fn the_tenant_listener_block_is_lifted_only_when_the_tie_is_active() {
+        assert!(validate_functions_on_listener(&on(4, 512), true, true).is_ok());
+        let mut disabled = on(4, 512);
+        disabled.enabled = false;
+        assert!(validate_functions_on_listener(&disabled, true, false).is_ok());
     }
 
     #[test]

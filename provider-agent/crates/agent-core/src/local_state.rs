@@ -2128,7 +2128,7 @@ mod tests {
                 .add_metering_usage("x", "8", cpu(1))
                 .expect("other lease");
         }
-        let state = LocalState::open(directory.path()).expect("reopen");
+        let state = LocalState::open_bounded(directory.path()).expect("reopen");
         assert_eq!(
             state.add_metering_usage("w", "7", cpu(5)).expect("second"),
             cpu(35)
@@ -2208,11 +2208,11 @@ mod tests {
             state.store_function(&record).expect("store");
         }
         {
-            let state = LocalState::open(&path).expect("reopen");
+            let state = LocalState::open_bounded(&path).expect("reopen");
             assert_eq!(state.functions().expect("read"), vec![record.clone()]);
             state.remove_function(9).expect("remove");
         }
-        let state = LocalState::open(&path).expect("reopen again");
+        let state = LocalState::open_bounded(&path).expect("reopen again");
         assert!(state.functions().expect("read").is_empty());
     }
 }
@@ -2235,7 +2235,7 @@ mod rotation_binding_tests {
             state.remove_rotation_binding("lease-9").unwrap();
             assert_eq!(state.rotation_binding("lease-9").unwrap(), None);
         }
-        let reopened = LocalState::open(&path).expect("reopen");
+        let reopened = LocalState::open_bounded(&path).expect("reopen");
         assert_eq!(reopened.rotation_binding("lease-9").unwrap(), None);
     }
 
@@ -2321,7 +2321,7 @@ mod event_head_tests {
             state.remove_pending_attestation(first).unwrap();
             (first, second)
         };
-        let state = LocalState::open(dir.path()).unwrap();
+        let state = LocalState::open_bounded(dir.path()).unwrap();
         let pending = state.pending_attestations().unwrap();
         assert_eq!(pending, vec![(second, b"two".to_vec())]);
         assert!(first < second);
@@ -2341,7 +2341,7 @@ mod event_head_tests {
                 .advance_event_head("PROVIDER_ATTESTED", b"p:w1", 2, [2u8; 32])
                 .unwrap();
         }
-        let state = LocalState::open(dir.path()).unwrap();
+        let state = LocalState::open_bounded(dir.path()).unwrap();
         assert_eq!(
             state.event_head("PROVIDER_ATTESTED", b"p:w1").unwrap(),
             Some((2, [2u8; 32]))

@@ -45,6 +45,7 @@ pub mod eclipse;
 pub mod encryption;
 pub mod gateway_registry;
 pub mod hybridkem;
+pub mod mesh_chain;
 pub mod metering;
 pub mod observation_chain;
 pub mod observation_pipeline;

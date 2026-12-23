@@ -849,9 +849,9 @@ for `PROVIDER_ATTESTED` only. `WORKLOAD_LIFECYCLE` keeps its terminal-snapshot t
 7. **Agent emitter.** The Agent emits the snapshot on its own branch, through the same pending queue
    as other attestations, so a crash cannot lose it. That work follows this amendment.
 
-## Amendment 3 — the tenant's signatures are its finalized calls (Proposed, 2026-12-22)
+## Amendment 3 — the tenant's signatures are its finalized calls (Accepted 2026-12-23, by Florian)
 
-Status: Proposed. A technical choice, decided by the coordinator under the repository owner's delegation. Security reads this text and the code together before any code using it goes in a PR.
+Status: Accepted by Florian, the repository owner, on 2026-12-23: a tenant's finalized calls on chain are its signature.
 
 Context. A lease's scheduling call carries a version as an argument, not as state. A version 2 call is signed by the consumer's account key, and `schedule_workload` and `request_completion` are finalized in blocks. On the custodial paths the Control Plane's bridge account signs the scheduling and stop calls. The chain proves only that the signing account signed; it does not prove that the account is a tenant. The event log holds no tenant entries and no tenant key.
 
@@ -901,9 +901,9 @@ Consequences.
 - The tenant signs nothing new. The tenant's workflow is unchanged.
 - A custodial lease passes only as `custodial, no tenant signature`. That is not a pass for tenant intent.
 - The deploy and stop payloads change once, with their layout, before the switch goes on in any environment.
-- Accepting this amendment replaces the sentence of issue #339 that asks tenants to sign the events they emit. The log would hold no tenant entry. A lease scheduled by the Control Plane's account would never pass as the tenant's. A tenant action that never becomes a finalized call (a secret update, for example) would have no proof here.
+- This amendment replaces the sentence of issue #339 that asks tenants to sign the events they emit. The log holds no tenant entry. A lease scheduled by the Control Plane's account never passes as the tenant's. A tenant action that never becomes a finalized call (a secret update, for example) has no proof here.
 
-What is built (2026-12-23). This list describes the code on main and does not change the status above.
+What is built (2026-12-23). This list describes the code on main, not the whole design above.
 
 - Scheduling call (point 1): the tenant-call export reads it in the scheduling block, and `observe` prints it as `who_scheduled`: `consumer-signed`, `custodial` or `not verified`. A lease whose value is not `consumer-signed` never gets the verdict `verified`. The export is a node's reading; `observe` does not check it again.
 - RUNNING is written on the push path (Deploy RPC) and on the pull path. The commitment is `verified` on the pull path, and on the push path when the Agent checked the spec against the chain.

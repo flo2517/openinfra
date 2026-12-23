@@ -16,3 +16,4 @@ pub mod protocol;
 pub mod reconcile;
 pub mod secret;
 pub mod socket;
+mod watch;

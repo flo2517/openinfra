@@ -262,3 +262,115 @@ Without the record, Option A is not in force, and the sensitive site keeps the h
 
 References: RFC 8657 (`accounturi`, `validationmethods`), RFC 8659 (CAA, including the CNAME rule in section 3), and https://letsencrypt.org/docs/caa/.
 
+## Amendment 3: the endpoint of a lease, as a signed off-chain record (Accepted, 2026-12-23)
+
+Status: Accepted (2026-12-23, decided by the coordinator under Florian's delegation for technical ADRs). It adds no public port, no deposit and no charge. Replaces the on-chain version of 2026-12-22, which is withdrawn. Nothing here is wired yet. Depends on the ADR-013 endpoint record (Amendment 1, PR #784) for the wire style and the address rules, and on the chain reads named below.
+
+## Why
+
+A gateway routes a tenant's public name to the Agent's host and port for one lease (ADR-069 §2). The address is not written on chain: many providers run from home, and an on-chain value is public and kept forever. The address moves into a signed record served by the mailboxes. The chain still decides who may be routed: the lease state and the provider's present key.
+
+## The record
+
+Signed bytes, in this order, with no other field and no trailing bytes:
+
+| field | encoding |
+|---|---|
+| domain | `openinfra/ingress-endpoint/v1` followed by a NUL byte |
+| version | u8, 1 |
+| genesis | 32 bytes, the chain's genesis hash; a record for another chain is refused |
+| lease_id | u64, little endian |
+| provider | 32 bytes, the lease's provider account |
+| port | u16 |
+| key_fingerprint | 32 bytes, BLAKE2b-256 of the Agent's composite public key |
+| signed_at | u64, unix seconds |
+| lifetime | u32 seconds, at most 3600 |
+| host_port_len | u32, at most 64 |
+| host_port | ASCII, no whitespace, `literal-IP:port`, length host_port_len |
+
+Byte order is little endian for every integer. The signed bytes are at most 217 bytes; the 256-byte limit is on the signed bytes, without the 64-byte signature (281 bytes on the wire). The Go and Rust readers each check a committed test vector, and both refuse trailing bytes and any length out of range.
+
+The domain differs from the K6 record's domain, so neither record can pass as the other. This record has its own verify function and its own mailbox route.
+
+The record holds no key. The provider field must be the lease's provider account, and the signature is checked with that account's present signing key, read from finalized chain state; a rotation is followed by the chain read. Nothing else in the record is trusted for the key.
+
+The host must be a literal IP address. Names are refused. The address rules of ADR-013 Amendment 1 apply (no private, loopback, link-local, carrier-grade NAT, multicast, documentation, benchmark or Teredo ranges unless a development flag allows it). The gateway checks the address again at dial time and dials the address it checked.
+
+## Who publishes, and when
+
+The provider's Agent signs and publishes to each configured mailbox at start, on any change of address, on a change of its signing key (at once), and when less than a third of the lifetime remains. The Agent signs nothing while its saved signed_at is more than 60 s ahead of its clock. Before sending, the Agent saves the last signed_at on disk, and signed_at strictly rises from one record to the next, including after a restart or a clock that moved back. The same signed bytes are sent again every 300 s while the record is valid.
+
+Publication is off unless mailbox URLs are configured. At least two mailboxes, of different operators, are configured in a public deployment.
+
+## Who may store a record
+
+A mailbox accepts a record only when it is signed by the present key of the lease's own provider, and the lease is Active and before its end. A record whose signed_at is more than 60 s ahead of the mailbox's clock is refused. The highest signed_at is kept with the key that signed it; when the provider's present key changes, the mailbox drops the record of the old key and starts again. The store keeps one record per lease, limits the number of leases per provider and in total, and drops a lease's record when the lease ends. A check against a list of providers is not enough.
+
+## Who may read a record
+
+Records are served only to registered gateways, through a signed request. A copy of a record that someone already holds stays readable and verifiable for as long as its signature is valid, so the record is a link between a lease, a key and an address that can be kept. This is stated to providers.
+
+## Reader rules (what a gateway checks)
+
+Key, lease state and challenge are read at one finalized block.
+
+1. Take the newest valid record for the lease. The gateway keeps the highest signed_at per lease on disk, together with the key that signed it, and never accepts a lower one, including after a restart. The highest signed_at starts again when the provider's present key changes. A record whose signed_at is more than 60 s ahead of the gateway's clock is refused.
+2. Verify the signature against the present key from chain. A record held from earlier is checked again with the present key at each refresh, not only on arrival.
+3. The lease is Active and its end is in the future. An Active lease past its end is not live.
+4. A record past its lifetime (signed_at plus lifetime) counts as missing.
+5. The port in the record must equal the port in host_port, and the port must match the tenant's declaration of the route. The gateway checks this against the declaration it holds.
+6. The composite-key challenge must answer under key_fingerprint before traffic passes. A host that is not the provider cannot answer, so no route opens for a third party.
+7. Before a challenge is sent to an address that has not proved itself, the gateway's rate bounds apply: few attempts per address and few addresses per provider per hour, as set in ADR-065 Amendment 1. The gateway starts with its own ranges and the reserved ranges listed above already excluded, never with an empty list.
+
+## What opens and what closes
+
+Opening: a route opens only when rules 1 to 7 hold. A missing or expired record opens no new route.
+
+Closing, and when:
+
+- The lease is not Active, or its end has passed (chain): the route is refused at the next refresh, and open connections are closed. The bound is two finalized blocks plus one refresh, as ADR-069 §4 requires.
+- A newer valid record gives another address: open connections are closed at the next refresh.
+- The chain view is too old: more than 20 blocks behind the finalized head, or the finalized head has not advanced for 60 s. No new connection, and open connections are closed at that limit. A gateway kept from the chain cannot tell how far behind it is, so both halves are needed; without this, it would keep a revoked route open.
+- The provider's present key changed: no new connection until a record under the new key is held. Open connections are closed if none is held within 300 s.
+- A challenge fails on a refresh: the route is refused and open connections are closed.
+- The fingerprint changes for a lease: that lease's connections are closed, a new challenge is started, and the change is logged.
+
+During a mailbox outage the held address keeps serving open connections and their challenges, and opens nothing new. A mailbox outage closes nothing. The record is only the address; the chain and the challenge decide access, so open connections keep running while the lease is Active and the challenge holds. A mailbox that hides or delays a record can stop new connections after at most an hour (the lifetime), and cannot redirect traffic.
+
+## Strength of the fingerprint
+
+The fingerprint is as strong as the provider's Ed25519 key, no more. Whoever holds that key can sign a different fingerprint. The on-chain form made a change a public event; this form does not. The protection is the detection above: a changed fingerprint closes the lease's connections, starts a new challenge, and is logged. The pass-through design helps as well: the tenant's TLS key is in the workload, so an impostor reached by a route sees only ciphertext.
+
+## Replay
+
+A captured record is valid at most `lifetime` after signed_at (at most one hour). Lease id and port are signed, so it cannot serve another lease. The highest signed_at wins, so an older address is refused. A replayed old address fails the challenge, because only the provider's composite key answers.
+
+## Connections already open, and privacy
+
+Open connections are kept through a mailbox outage, as above, and closed by the rules in "What opens and what closes".
+
+Privacy: one record per lease links an address to a tenant's lease. Only registered gateways can read it, and the address is not on chain.
+
+## Runtime
+
+No pallet storage, no lease hook, no spec bump for the address. Needed from the runtime: the present provider key read, the lease read (Active and end), and the finalized head number. The on-chain endpoint draft is withdrawn.
+
+## Open items for the coordinator
+
+1. The ADR-013 Amendment 1 text (PR #784) must be accepted first; the wire style is taken from it.
+2. Lifetime: 3600 s, as proposed.
+3. Mailbox operators: two, of different operators, before the public slice.
+
+## Tests
+
+- A record signed under the K6 domain fails verification as a lease record, and the reverse.
+- The committed test vector gives the same bytes and the same result in Go and Rust.
+- Trailing bytes, a host_port over 64 bytes, a name in place of a literal address, and a record for another genesis are refused.
+- The highest signed_at wins, also after a restart; a lower one is refused.
+- A held record is refused when the present key no longer matches.
+- A record past its lifetime, or a lease past its end, opens no route.
+- A port that differs from the declaration's port is refused.
+- A failed challenge on refresh closes open connections; a mailbox outage closes none.
+- A chain view more than 20 blocks behind closes open connections and admits no new one.
+- A changed fingerprint closes the lease's connections and starts a new challenge.
+- An unproven address receives no more challenges than the rate bound allows.
