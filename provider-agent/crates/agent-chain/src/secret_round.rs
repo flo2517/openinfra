@@ -10,6 +10,7 @@
 //! mailbox locators are NOT read here: the sync loop reads them from the
 //! lease's on-chain delivery locators each round (the chain is the authority).
 
+use crate::codec::LeaseState;
 use agent_core::local_state::RotationBinding;
 use agent_core::secret_rotation::Context;
 
@@ -25,9 +26,9 @@ pub trait ChainFacts: Send + Sync {
     /// The genesis hash the chain is bound to, when the source knows it. Async: the
     /// light source binds it only after its sync, so the synchronous view is None there.
     async fn genesis(&self) -> Option<[u8; 32]>;
-    /// The lease's on-chain `end` block: `Ok(None)` when no such lease is
-    /// recorded, `Err` when the read itself fails.
-    async fn lease_end(&self, lease_id: u64) -> Result<Option<u64>, String>;
+    /// The lease's on-chain `end` block and state: `Ok(None)` when no such lease
+    /// is recorded, `Err` when the read itself fails.
+    async fn lease_facts(&self, lease_id: u64) -> Result<Option<(u64, LeaseState)>, String>;
 }
 
 impl<T: ChainVerifier + ?Sized> ChainFacts for T {
@@ -42,10 +43,10 @@ impl<T: ChainVerifier + ?Sized> ChainFacts for T {
         ChainVerifier::signing_genesis_hash(self).await.ok()
     }
 
-    async fn lease_end(&self, lease_id: u64) -> Result<Option<u64>, String> {
+    async fn lease_facts(&self, lease_id: u64) -> Result<Option<(u64, LeaseState)>, String> {
         ChainVerifier::read_lease(self, lease_id)
             .await
-            .map(|lease| lease.map(|lease| u64::from(lease.end)))
+            .map(|lease| lease.map(|lease| (u64::from(lease.end), lease.state)))
             .map_err(|error| error.to_string())
     }
 }
@@ -118,17 +119,22 @@ pub async fn lease_round<C: ChainFacts + ?Sized>(
                 lease: lease_id,
                 reason,
             })?;
-    // The runtime treats a lease as live while block_number < end, so the
-    // first block at `end` already ends it. An unreadable lease refuses too.
-    let end = chain
-        .lease_end(lease_id)
+    // A lease is live while its state is not terminal and block_number < end: the
+    // same rule the terminal-lease sweep applies (SU7). Completed, Expired and
+    // Disputed leases refuse even before their end block. An unreadable lease refuses.
+    let (end, state) = chain
+        .lease_facts(lease_id)
         .await
         .map_err(|reason| RoundError::Chain {
             lease: lease_id,
             reason,
         })?
         .ok_or(RoundError::LeaseUnreadable(lease_id))?;
-    if finalized_head >= end {
+    let terminal = matches!(
+        state,
+        LeaseState::Completed | LeaseState::Expired | LeaseState::Disputed
+    );
+    if terminal || finalized_head >= end {
         return Err(RoundError::LeaseEnded {
             lease: lease_id,
             end,
@@ -209,6 +215,23 @@ impl LeaseFailures {
 
     pub fn count(&self, lease_id: u64) -> u32 {
         self.failures.get(&lease_id).copied().unwrap_or(0)
+    }
+}
+
+/// Whether a lease's pass counts as a failure for the back-off (SU5). A stale
+/// version is success: the mailbox keeps serving the newest update after it was
+/// applied, so a pass that finds the current version is the normal state. An
+/// unreachable mailbox, any other refusal, or a skipped lease is a failure.
+pub fn pass_failed(pass: &LeasePass) -> bool {
+    use agent_core::secret_rotation::{Refusal, SyncOutcome};
+    match pass {
+        LeasePass::Skipped(_) => true,
+        LeasePass::Synced(entries) => entries.iter().any(|entry| match entry.outcome {
+            SyncOutcome::SourceUnavailable => true,
+            SyncOutcome::Refused(Refusal::StaleVersion) => false,
+            SyncOutcome::Refused(_) => true,
+            SyncOutcome::Applied(_) | SyncOutcome::NothingPending => false,
+        }),
     }
 }
 
@@ -325,6 +348,23 @@ fn combine(
 ///
 /// A failing lease never stops the others. The caller decides the backoff from
 /// [`LeaseFailures`].
+/// The most time one lease may take in one pass (SU3b). Each fetch already has its
+/// own deadline; this bounds the sum over a lease's secrets and sources.
+pub const LEASE_PASS_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The lease the last pass dispatched last (SU3c).
+static LAST_SERVED: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+
+/// The index of the first lease after `last` in `ids` (sorted), wrapping to 0.
+fn first_after(ids: &[u64], last: Option<u64>) -> usize {
+    last.and_then(|last| ids.iter().position(|id| *id > last))
+        .unwrap_or(0)
+}
+
+/// Leases synced at the same time. One slow mailbox must not hold up the other
+/// leases (SU3): each lease's fetches run on their own OS thread.
+const SYNC_THREADS: usize = 8;
+
 pub async fn sync_pass<C: ChainFacts + ?Sized>(
     chain: &C,
     configured_genesis: [u8; 32],
@@ -335,45 +375,117 @@ pub async fn sync_pass<C: ChainFacts + ?Sized>(
     mount_for: &(dyn Fn(u64) -> Box<dyn agent_core::secret_rotation::SecretMount> + Sync),
 ) -> Vec<(u64, LeasePass)> {
     let mut results = Vec::with_capacity(bindings.len());
+    let mut prepared = Vec::with_capacity(bindings.len());
     for (lease_id, binding) in bindings {
         let lease_sources = sources.remove(lease_id).unwrap_or_default();
-        let round = match lease_round(chain, configured_genesis, *lease_id, binding).await {
-            Ok(round) => round,
-            Err(error) => {
-                results.push((*lease_id, LeasePass::Skipped(error)));
-                continue;
-            }
-        };
-        let context = round.context();
-        let mount = mount_for(*lease_id);
-        let entries = binding
-            .secret_names
-            .iter()
-            .map(|name| {
-                let outcomes = lease_sources
-                    .iter()
-                    .map(|source| {
-                        agent_core::secret_rotation::sync_secret(
-                            &context,
-                            source.as_ref(),
-                            versions,
-                            opener,
-                            mount.as_ref(),
-                            *lease_id,
-                            name,
-                        )
-                    })
-                    .collect();
-                PassEntry {
-                    lease_id: *lease_id,
-                    secret_name: name.clone(),
-                    outcome: combine(outcomes),
-                }
-            })
-            .collect();
-        results.push((*lease_id, LeasePass::Synced(entries)));
+        match lease_round(chain, configured_genesis, *lease_id, binding).await {
+            Ok(round) => prepared.push((*lease_id, binding, round, lease_sources)),
+            Err(error) => results.push((*lease_id, LeasePass::Skipped(error))),
+        }
     }
+    // Each pass starts after the lease the previous pass served last, so the same
+    // slow leases never always go first (SU3c).
+    prepared.sort_by_key(|entry| entry.0);
+    let last = LAST_SERVED.lock().ok().and_then(|guard| *guard);
+    let ids: Vec<u64> = prepared.iter().map(|entry| entry.0).collect();
+    prepared.rotate_left(first_after(&ids, last));
+    // The fetches block on the mailbox, so they run off the async workers. A queue
+    // of SYNC_THREADS workers takes the next lease as soon as it is free, so one slow
+    // lease never holds back the others (SU3b).
+    let synced = off_the_async_workers(|| {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let done = std::sync::Mutex::new(Vec::with_capacity(prepared.len()));
+        std::thread::scope(|scope| {
+            let workers = SYNC_THREADS.min(prepared.len()).max(1);
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let Some((lease_id, binding, round, lease_sources)) = prepared.get(index)
+                    else {
+                        break;
+                    };
+                    // Each lease's budget starts when a worker takes it up (SU3c).
+                    let deadline = std::time::Instant::now() + LEASE_PASS_BUDGET;
+                    let pass = LeasePass::Synced(sync_lease(
+                        round,
+                        binding,
+                        lease_sources,
+                        versions,
+                        opener,
+                        mount_for,
+                        deadline,
+                    ));
+                    if let Ok(mut done) = done.lock() {
+                        done.push((*lease_id, pass));
+                    }
+                });
+            }
+        });
+        done.into_inner().unwrap_or_default()
+    });
+    if let Some(served_last) = prepared.last().map(|entry| entry.0) {
+        if let Ok(mut guard) = LAST_SERVED.lock() {
+            *guard = Some(served_last);
+        }
+    }
+    results.extend(synced);
+    // Binding order, as the caller expects, whichever leases were skipped.
+    results.sort_by_key(|(lease, _)| bindings.iter().position(|(id, _)| id == lease));
     results
+}
+
+/// One lease's secrets, each synced from every source of the lease.
+fn sync_lease(
+    round: &LeaseRound,
+    binding: &agent_core::local_state::RotationBinding,
+    lease_sources: &[Box<dyn agent_core::secret_rotation::UpdateSource + Send + Sync>],
+    versions: &(dyn agent_core::secret_rotation::VersionStore + Sync),
+    opener: &(dyn agent_core::secret_rotation::EnvelopeOpener + Sync),
+    mount_for: &(dyn Fn(u64) -> Box<dyn agent_core::secret_rotation::SecretMount> + Sync),
+    deadline: std::time::Instant,
+) -> Vec<PassEntry> {
+    let context = round.context();
+    let mount = mount_for(round.lease_id);
+    binding
+        .secret_names
+        .iter()
+        .map(|name| {
+            // Past the lease's budget for this pass, the secret is not fetched: it is
+            // reported as unavailable, so the lease backs off like any failed pass.
+            let outcomes = lease_sources
+                .iter()
+                .map(|source| {
+                    if std::time::Instant::now() >= deadline {
+                        return agent_core::secret_rotation::SyncOutcome::SourceUnavailable;
+                    }
+                    agent_core::secret_rotation::sync_secret(
+                        &context,
+                        source.as_ref(),
+                        versions,
+                        opener,
+                        mount.as_ref(),
+                        round.lease_id,
+                        name,
+                    )
+                })
+                .collect();
+            PassEntry {
+                lease_id: round.lease_id,
+                secret_name: name.clone(),
+                outcome: combine(outcomes),
+            }
+        })
+        .collect()
+}
+
+/// Runs blocking work without stalling the async workers when the runtime allows it.
+fn off_the_async_workers<T>(work: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(work)
+        }
+        _ => work(),
+    }
 }
 
 #[cfg(test)]
@@ -383,7 +495,7 @@ mod tests {
     struct FakeChain {
         genesis: Option<[u8; 32]>,
         head: Result<u64, String>,
-        end: Result<Option<u64>, String>,
+        end: Result<Option<(u64, LeaseState)>, String>,
     }
 
     impl ChainFacts for FakeChain {
@@ -393,7 +505,7 @@ mod tests {
         async fn genesis(&self) -> Option<[u8; 32]> {
             self.genesis
         }
-        async fn lease_end(&self, _lease_id: u64) -> Result<Option<u64>, String> {
+        async fn lease_facts(&self, _lease_id: u64) -> Result<Option<(u64, LeaseState)>, String> {
             self.end.clone()
         }
     }
@@ -413,12 +525,33 @@ mod tests {
         FakeChain {
             genesis,
             head,
-            end: Ok(Some(END)),
+            end: Ok(Some((END, LeaseState::Active))),
         }
     }
 
     async fn round_at(head: u64) -> Result<LeaseRound, RoundError> {
         lease_round(&chain(Some(GENESIS), Ok(head)), GENESIS, 7, &binding(&[1])).await
+    }
+
+    #[tokio::test]
+    async fn a_terminal_lease_refuses_before_its_end_block() {
+        // SU7: a lease completed, expired or disputed before `end` is not live.
+        for state in [
+            LeaseState::Completed,
+            LeaseState::Expired,
+            LeaseState::Disputed,
+        ] {
+            let fake = FakeChain {
+                genesis: Some(GENESIS),
+                head: Ok(50),
+                end: Ok(Some((END, state))),
+            };
+            let r = lease_round(&fake, GENESIS, 7, &binding(&[1])).await;
+            assert!(
+                matches!(r, Err(RoundError::LeaseEnded { lease: 7, .. })),
+                "{state:?} must refuse before its end block, got {r:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -471,6 +604,25 @@ mod tests {
                 .unwrap_err(),
             RoundError::Chain { lease: 7, .. }
         ));
+    }
+
+    #[test]
+    fn a_stale_version_is_success_for_the_back_off() {
+        // SU5: after one rotation the mailbox still serves that version, so a stale
+        // answer must not put the lease into back-off.
+        use agent_core::secret_rotation::{Refusal, SyncOutcome};
+        let entry = |outcome| PassEntry {
+            lease_id: 7,
+            secret_name: "db".to_string(),
+            outcome,
+        };
+        let stale = LeasePass::Synced(vec![entry(SyncOutcome::Refused(Refusal::StaleVersion))]);
+        assert!(!pass_failed(&stale));
+        let unreachable = LeasePass::Synced(vec![entry(SyncOutcome::SourceUnavailable)]);
+        assert!(pass_failed(&unreachable));
+        let bad = LeasePass::Synced(vec![entry(SyncOutcome::Refused(Refusal::BadSignature))]);
+        assert!(pass_failed(&bad));
+        assert!(pass_failed(&LeasePass::Skipped(RoundError::NoTsiKey(7))));
     }
 
     #[tokio::test]
@@ -657,6 +809,149 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    /// A source that waits for the other lease's fetch: it passes only when the two
+    /// leases fetch at the same time, as one slow mailbox must not hold up another.
+    struct Rendezvous {
+        mine: std::sync::mpsc::Sender<()>,
+        other: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl agent_core::secret_rotation::UpdateSource for Rendezvous {
+        fn fetch(
+            &self,
+            _lease_id: u64,
+            _secret_id: &[u8; 32],
+        ) -> Result<Option<agent_core::secret_rotation::Update>, agent_core::secret_rotation::Failed>
+        {
+            let _ = self.mine.send(());
+            let other = self
+                .other
+                .lock()
+                .map_err(|_| agent_core::secret_rotation::Failed)?;
+            match other.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(()) => Ok(None),
+                Err(_) => Err(agent_core::secret_rotation::Failed),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn two_leases_fetch_at_the_same_time_not_one_after_the_other() {
+        // SU3: lease 1 cannot finish its fetch until lease 2 has started its own.
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let mut leases = LeaseSources::new();
+        leases.insert(
+            1,
+            vec![Box::new(Rendezvous {
+                mine: tx1,
+                other: std::sync::Mutex::new(rx2),
+            })
+                as Box<
+                    dyn agent_core::secret_rotation::UpdateSource + Send + Sync,
+                >],
+        );
+        leases.insert(
+            2,
+            vec![Box::new(Rendezvous {
+                mine: tx2,
+                other: std::sync::Mutex::new(rx1),
+            })
+                as Box<
+                    dyn agent_core::secret_rotation::UpdateSource + Send + Sync,
+                >],
+        );
+        let versions = MemoryVersions::default();
+        let results = sync_pass(
+            &chain(Some(GENESIS), Ok(5)),
+            GENESIS,
+            &[(1, binding(&[1])), (2, binding(&[1]))],
+            leases,
+            &versions,
+            &NoOpener,
+            &|_| Box::new(NullMount) as Box<dyn SecretMount>,
+        )
+        .await;
+        for (lease, pass) in &results {
+            match pass {
+                LeasePass::Synced(entries) => assert_eq!(
+                    entries[0].outcome,
+                    SyncOutcome::NothingPending,
+                    "lease {lease} waited for the other lease instead of running with it"
+                ),
+                other => panic!("lease {lease}: {other:?}"),
+            }
+        }
+    }
+
+    struct Counting(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl agent_core::secret_rotation::UpdateSource for Counting {
+        fn fetch(
+            &self,
+            _lease_id: u64,
+            _secret_id: &[u8; 32],
+        ) -> Result<Option<agent_core::secret_rotation::Update>, agent_core::secret_rotation::Failed>
+        {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lease_past_its_pass_budget_fetches_nothing() {
+        // SU3b: once the lease's budget for this pass is spent, no secret is fetched;
+        // each one is reported unavailable, so the lease backs off.
+        let round = lease_round(&chain(Some(GENESIS), Ok(5)), GENESIS, 1, &binding(&[1, 2]))
+            .await
+            .unwrap();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sources: Vec<Box<dyn agent_core::secret_rotation::UpdateSource + Send + Sync>> =
+            vec![Box::new(Counting(std::sync::Arc::clone(&calls)))];
+        let entries = sync_lease(
+            &round,
+            &binding(&[1, 2]),
+            &sources,
+            &MemoryVersions::default(),
+            &NoOpener,
+            &|_| Box::new(NullMount) as Box<dyn SecretMount>,
+            std::time::Instant::now(),
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(entries
+            .iter()
+            .all(|entry| entry.outcome == SyncOutcome::SourceUnavailable));
+    }
+
+    #[test]
+    fn a_pass_starts_after_the_lease_the_last_pass_served() {
+        // SU3c: after lease 2, the next pass starts at 3; after the last, it wraps to 1.
+        let ids = [1, 2, 3];
+        assert_eq!(first_after(&ids, None), 0);
+        assert_eq!(first_after(&ids, Some(2)), 2);
+        assert_eq!(first_after(&ids, Some(3)), 0);
+        assert_eq!(first_after(&ids, Some(0)), 0);
+    }
+
+    #[tokio::test]
+    async fn many_leases_come_back_in_binding_order() {
+        // SU3b: the worker queue takes leases in any order; results keep binding order.
+        let bindings: Vec<(u64, agent_core::local_state::RotationBinding)> =
+            (1..=12).map(|lease| (lease, binding(&[1]))).collect();
+        let results = sync_pass(
+            &chain(Some(GENESIS), Ok(5)),
+            GENESIS,
+            &bindings,
+            LeaseSources::new(),
+            &MemoryVersions::default(),
+            &NoOpener,
+            &|_| Box::new(NullMount) as Box<dyn SecretMount>,
+        )
+        .await;
+        let order: Vec<u64> = results.iter().map(|(lease, _)| *lease).collect();
+        assert_eq!(order, (1..=12).collect::<Vec<u64>>());
     }
 
     #[tokio::test]

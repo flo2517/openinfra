@@ -340,6 +340,14 @@ pub enum ChainError {
 /// trust anchors (the light client verifies GRANDPA finality itself; the
 /// operator node is the operator's own trusted node, fenced to loopback /
 /// local sockets).
+/// The genesis the secret-sync pass checks each lease's binding against: the value
+/// the verifier binds after sync (`signing_genesis_hash`). `genesis_hash` is the
+/// synchronous view and answers None on a source that binds only after sync (the
+/// light source), so the pass must not read it. None = the chain has not answered.
+pub async fn bound_genesis_for_sync(verifier: &dyn ChainVerifier) -> Option<[u8; 32]> {
+    verifier.signing_genesis_hash().await.ok()
+}
+
 #[async_trait]
 pub trait ChainVerifier: Send + Sync {
     /// The source's human-readable name (logging/diagnostics).
@@ -855,5 +863,70 @@ mod tests {
     fn finality_tracker_staleness_is_none_before_the_first_observation() {
         let tracker = FinalityTracker::new();
         assert_eq!(tracker.staleness(Instant::now()), None);
+    }
+
+    /// A source like the light one: `genesis_hash` answers None, and the post-sync
+    /// binding is only available through `signing_genesis_hash`.
+    struct AfterSyncGenesis {
+        bound: Option<[u8; 32]>,
+    }
+
+    #[async_trait]
+    impl ChainVerifier for AfterSyncGenesis {
+        fn source_name(&self) -> &'static str {
+            "after_sync_genesis"
+        }
+        async fn finalized_head(&self) -> Result<FinalizedHead, ChainError> {
+            unimplemented!()
+        }
+        async fn runtime_version(&self) -> Result<RuntimeVersionInfo, ChainError> {
+            unimplemented!()
+        }
+        async fn lag_status(&self) -> Result<LagStatus, ChainError> {
+            unimplemented!()
+        }
+        async fn read_storage_finalized(&self, _key: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
+            unimplemented!()
+        }
+        async fn read_storage_keys_paged(
+            &self,
+            _prefix: &[u8],
+            _count: u32,
+            _start_key: Option<&[u8]>,
+        ) -> Result<Vec<Vec<u8>>, ChainError> {
+            unimplemented!()
+        }
+        async fn signing_genesis_hash(&self) -> Result<[u8; 32], ChainError> {
+            self.bound
+                .ok_or_else(|| ChainError::NotSynced("not synced".into()))
+        }
+        async fn account_nonce(&self, _account: &[u8; 32]) -> Result<u64, ChainError> {
+            unimplemented!()
+        }
+        async fn submit_extrinsic(&self, _extrinsic: &[u8]) -> Result<(), ChainError> {
+            unimplemented!()
+        }
+        fn expected_runtime_version(&self) -> ExpectedRuntimeVersion {
+            expected()
+        }
+        fn max_finality_lag(&self) -> u64 {
+            5
+        }
+        fn max_finality_stale(&self) -> Duration {
+            Duration::from_secs(7)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_sync_genesis_is_the_post_sync_binding_not_the_sync_view() {
+        // A source whose synchronous view is None must still give the sync pass its
+        // genesis once the chain has bound it (the light source's real case).
+        let synced = AfterSyncGenesis {
+            bound: Some([7u8; 32]),
+        };
+        assert_eq!(bound_genesis_for_sync(&synced).await, Some([7u8; 32]));
+        // Before the chain answers, the pass has no genesis and must skip, not guess.
+        let unsynced = AfterSyncGenesis { bound: None };
+        assert_eq!(bound_genesis_for_sync(&unsynced).await, None);
     }
 }

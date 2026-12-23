@@ -18,7 +18,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::secret_rotation::{
     Context, EnvelopeOpener, Failed, SecretMount, SyncOutcome, Update, UpdateSource, VersionStore,
@@ -36,7 +36,11 @@ const MAX_HEAD_BYTES: usize = 16 * 1024;
 /// Pulls pending updates over plain HTTP from one mailbox.
 pub struct HttpUpdateSource {
     pub addr: SocketAddr,
+    /// Longest wait for any single read or write.
     pub timeout: Duration,
+    /// Longest the whole exchange may take, from connect to the last byte (SU3).
+    /// A mailbox that trickles bytes cannot hold the fetch past this.
+    pub total_timeout: Duration,
     /// Largest sealed envelope accepted in a reply (ADR-051 bound, 256 KiB).
     pub max_body: usize,
     /// The locator's path prefix ("" for none), kept as the configured URL had it.
@@ -50,6 +54,7 @@ impl HttpUpdateSource {
         Self {
             addr,
             timeout,
+            total_timeout: timeout,
             max_body,
             path_prefix: String::new(),
             host_header: None,
@@ -64,11 +69,14 @@ impl HttpUpdateSource {
     }
 
     fn request(&self, lease_id: u64, secret_id: &[u8; 32]) -> Result<Vec<u8>, Failed> {
-        let mut stream =
-            TcpStream::connect_timeout(&self.addr, self.timeout).map_err(|_| Failed)?;
-        stream
-            .set_read_timeout(Some(self.timeout))
-            .map_err(|_| Failed)?;
+        let deadline = Instant::now() + self.total_timeout;
+        let left = |now: Instant| {
+            deadline
+                .checked_duration_since(now)
+                .filter(|d| !d.is_zero())
+        };
+        let connect = left(Instant::now()).ok_or(Failed)?.min(self.timeout);
+        let mut stream = TcpStream::connect_timeout(&self.addr, connect).map_err(|_| Failed)?;
         stream
             .set_write_timeout(Some(self.timeout))
             .map_err(|_| Failed)?;
@@ -76,6 +84,13 @@ impl HttpUpdateSource {
             .host_header
             .clone()
             .unwrap_or_else(|| self.addr.to_string());
+        // SU4: the path and host are written into the request text, so each must
+        // be visible ASCII with no space. A value with CR, LF or a space is refused
+        // before anything is sent.
+        let safe = |t: &str| t.bytes().all(|b| (0x21..=0x7e).contains(&b));
+        if !safe(&self.path_prefix) || !safe(&host) {
+            return Err(Failed);
+        }
         let request = format!(
             "GET {}/secret-updates/{lease_id}/{} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n",
             self.path_prefix,
@@ -83,13 +98,23 @@ impl HttpUpdateSource {
         );
         stream.write_all(request.as_bytes()).map_err(|_| Failed)?;
         // Read at most the head plus the body cap, plus one byte to notice an
-        // oversize reply without buffering it.
-        let limit = (MAX_HEAD_BYTES + self.max_body + 1) as u64;
+        // oversize reply without buffering it. Each read waits no longer than
+        // the time left on the whole exchange (SU3).
+        let limit = MAX_HEAD_BYTES + self.max_body + 1;
         let mut raw = Vec::new();
-        stream
-            .take(limit)
-            .read_to_end(&mut raw)
-            .map_err(|_| Failed)?;
+        let mut chunk = [0u8; 8192];
+        while raw.len() < limit {
+            let remaining = left(Instant::now()).ok_or(Failed)?;
+            stream
+                .set_read_timeout(Some(remaining.min(self.timeout)))
+                .map_err(|_| Failed)?;
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                Err(_) => return Err(Failed),
+            }
+        }
+        raw.truncate(limit);
         Ok(raw)
     }
 }
@@ -107,7 +132,13 @@ impl UpdateSource for HttpUpdateSource {
         match code {
             "404" => return Ok(None),
             "200" => {}
-            _ => return Err(Failed),
+            other => {
+                tracing::warn!(
+                    status = other,
+                    "secret sync: the mailbox answered with a status other than 200 or 404"
+                );
+                return Err(Failed);
+            }
         }
 
         let mut version = None;
@@ -152,11 +183,11 @@ impl UpdateSource for HttpUpdateSource {
     }
 }
 
+/// The end of the response head, searched within its first 16 KiB only (SU2).
+/// The body may be any size up to the ADR bound, so only the head is capped.
 fn find_head_end(raw: &[u8]) -> Option<usize> {
-    if raw.len() > MAX_HEAD_BYTES {
-        return None;
-    }
-    raw.windows(4).position(|w| w == b"\r\n\r\n")
+    let head_scope = &raw[..raw.len().min(MAX_HEAD_BYTES)];
+    head_scope.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
 /// One running workload's secret to keep in step with the mailbox.
@@ -310,6 +341,78 @@ mod tests {
             ],
             &env,
         )
+    }
+
+    #[test]
+    fn a_locator_with_a_line_break_is_refused_before_any_request() {
+        // SU4: a path with CR LF would add lines to the request. The source refuses
+        // it without connecting, and the request text never carries the break.
+        let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let source = HttpUpdateSource::new(addr, Duration::from_secs(1), 1024).with_locator(
+            "/x HTTP/1.1\r\nHost: victim.example\r\n\r\nPOST /admin",
+            "h.example",
+        );
+        assert!(source
+            .fetch(LEASE, &secret_update::secret_id("db-password"))
+            .is_err());
+    }
+
+    #[test]
+    fn a_body_over_16_kib_is_fetched_when_the_head_is_short() {
+        // SU2: the 16 KiB bound applies to the head only; a 64 KiB envelope (a
+        // full secret) must come through, since the ADR bound is 256 KiB.
+        let k = tsi();
+        let pk = k.public_key();
+        let kk = tsi();
+        let body = vec![0x5au8; 64 * 1024];
+        let served = body.clone();
+        let addr = serve(1, move |_| update_reply(&kk, 1, &served));
+        let source = HttpUpdateSource::new(addr, Duration::from_secs(5), 256 * 1024);
+        let root = tmpdir("big-body");
+        let mount = FileMount { root: root.clone() };
+        let versions = MemoryVersions::default();
+        let outcomes = sync_round(
+            &ctx(&pk),
+            &source,
+            &versions,
+            &PassOpener,
+            &mount,
+            &[SyncTarget {
+                lease_id: LEASE,
+                secret_name: "db-password".to_string(),
+            }],
+        );
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(fs::read(root.join("7").join("db-password")).unwrap(), body);
+    }
+
+    #[test]
+    fn a_mailbox_that_trickles_bytes_is_cut_off_at_the_total_deadline() {
+        // SU3: one byte every 200 ms never completes a reply; the exchange must end
+        // at its total deadline, not after one timeout per byte.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n");
+                for _ in 0..100 {
+                    std::thread::sleep(Duration::from_millis(200));
+                    if stream.write_all(b"X").is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let mut source = HttpUpdateSource::new(addr, Duration::from_secs(5), 256 * 1024);
+        source.total_timeout = Duration::from_millis(600);
+        let started = std::time::Instant::now();
+        let r = source.fetch(LEASE, &secret_update::secret_id("db-password"));
+        assert!(r.is_err(), "a trickling reply must be refused");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the exchange ran {:?}, past its 600 ms total deadline",
+            started.elapsed()
+        );
     }
 
     #[test]
