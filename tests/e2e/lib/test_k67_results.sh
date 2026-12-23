@@ -42,5 +42,22 @@ fi
 printf 'K7_STATUS=fail\nK7_STATUS=pass\n' >"$tmp/twice.env"
 [[ "$(k67_fact "$tmp/twice.env" K7_STATUS)" == "pass" ]] && echo "ok   last value wins" || { echo "FAIL last value wins"; failures=$((failures+1)); }
 
+same() { # same <description> <got> <want>
+  if [[ "$2" == "$3" ]]; then echo "ok   $1"; else echo "FAIL $1 (got '$2', want '$3')"; failures=$((failures+1)); fi
+}
+
+# 6. only "pass" passes: a row that was not exercised is reported like a failure
+same "every row passed" "$(k67_not_passed K6=pass K7=pass)" ""
+same "a row not exercised is not passed" "$(k67_not_passed K5=pass "K6=non disponible" K7=fail K9= | tr '\n' ' ')" "K6 K7 K9 "
+
+# 7. what a usage summary costs; a missing figure is not a zero
+printf '{\n  "cpu_core_seconds": 2,\n  "ram_mb_seconds": 40,\n  "storage_gb_seconds": 9\n}\n' >"$tmp/usage.json"
+same "CPU and memory are charged" "$(summary_charge "$tmp/usage.json")" "42"
+printf '{\n  "cpu_core_seconds": 0,\n  "ram_mb_seconds": 0\n}\n' >"$tmp/zero.json"
+same "zero usage costs zero" "$(summary_charge "$tmp/zero.json")" "0"
+printf '{\n  "cpu_core_seconds": 2\n}\n' >"$tmp/half.json"
+same "a missing figure gives nothing" "$(summary_charge "$tmp/half.json")" ""
+same "a missing summary gives nothing" "$(summary_charge "$tmp/absent.json")" ""
+
 if (( failures > 0 )); then echo "$failures case(s) failed"; exit 1; fi
 echo "all cases pass"

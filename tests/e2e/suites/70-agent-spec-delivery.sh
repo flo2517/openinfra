@@ -259,7 +259,9 @@ if [[ "$k9_attested" == "1" ]]; then
   export E2E_AGENT_ENROLL=1
   log "K9 attestation: the pull Agent runs with OPENINFRA_AGENT_ATTESTATION_ENABLED=true (this test stack only)"
 fi
-provider_id="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_ZONE="$zone_70" E2E_AGENT_NO_JOIN="$rotate_key" \
+# Memory has a price in row 1 (below), and the escrow must cover the Agent's
+# minimum at the workload's limits: one second keeps that within the tenant's funds.
+provider_id="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_MIN_FUNDED_SECS=1 E2E_AGENT_ZONE="$zone_70" E2E_AGENT_NO_JOIN="$rotate_key" \
   E2E_AGENT_QUICK_STATEMENTS="$rotate_key" \
   start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "http://127.0.0.1:${mailbox_port}")" \
   || fail "pull agent failed to join/start"
@@ -458,24 +460,20 @@ fi
 grep -q "delivery:.*HTTP 200" "$tenant_out" || fail "row 1: the envelope was not delivered (HTTP 200 expected; see $tenant_out)"
 log "row 1: tenant submitted + delivered (lease $row1_lease, provider $row1_provider) with NO Control Plane running"
 
-# The idle test image uses memory and no measurable CPU, so the rotation run
-# prices memory: its statements then charge something.
-max_charge=100
-price_ram=0
-if [[ -n "$rotate_key" ]]; then
-  max_charge=500
-  price_ram=1
-fi
+# The rotation run waits longer, for partial statements.
+max_charge=300
+[[ -z "$rotate_key" ]] || max_charge=500
 # The Agent asks for payment terms, so it refuses this lease until the tenant
 # funds its escrow, then takes the delivery on a later scan. The limits are the
-# ones submitted above.
+# ones submitted above. Memory is priced because the workload is idle: it holds
+# memory but uses no whole second of CPU, so a CPU price alone would charge zero.
 "$E2E_BIN_DIR/tenantctl" escrow fund \
   --wallet "$tenant_seed" \
   --chain "$chain_rpc" \
   --lease "$row1_lease" \
   --provider "$row1_provider" \
   --max-charge "$max_charge" \
-  --price-cpu 1 --price-ram "$price_ram" --price-storage 0 --price-network 0 \
+  --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 \
   --schema 1 \
   --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --network-mb-per-second 0 \
   --yes >"$test_dir/tenant-row1-escrow.out" 2>&1 \
@@ -538,10 +536,8 @@ log "row 1: the escrow of lease $row1_lease, funded above, is the one the K6/K7 
 
 echo "row 1  submission with no Control Plane: PASS (tenant-signed schedule_workload -> mailbox -> Agent pull-deploy -> on-chain confirmation; CP stopped for the whole row)"
 
+( cd "$repo_root/control-plane" && go build -o "$E2E_BIN_DIR/killchain" ./cmd/killchain ) || fail "row 1: could not build cmd/killchain"
 if [[ -n "$rotate_key" ]]; then
-  [[ -x "$E2E_BIN_DIR/killchain" ]] \
-    || ( cd "$repo_root/control-plane" && go build -o "$E2E_BIN_DIR/killchain" ./cmd/killchain ) \
-    || fail "rotation: could not build cmd/killchain"
   # "<state> <charged>" of the lease's escrow on the finalized head.
   escrow_charged() { "$E2E_BIN_DIR/killchain" escrow-charged -rpc "$chain_rpc" -lease "$row1_lease"; }
   partially_paid() {
@@ -554,6 +550,25 @@ if [[ -n "$rotate_key" ]]; then
     || { tail -30 "$agent_dir/start.log" >&2 || true; fail "rotation: no partial statement was accepted (escrow: $(escrow_charged 2>&1 || true))"; }
   partial_escrow="$(escrow_charged)"
   echo "row R1  partial statement with the new key: PASS (stream_settle accepted, escrow: $partial_escrow)"
+else
+  # The workload runs until the Agent's signed usage is worth a payment: a statement
+  # with no usage closes the escrow just as well, and pays nothing. The Agent
+  # measures between two readings, so the first one always bills zero. The minimum is
+  # above the smallest payout the Agent releases by itself (8).
+  # shellcheck source=tests/e2e/lib/k67_results.sh
+  . "$repo_root/tests/e2e/lib/k67_results.sh"
+  row1_min_charge=20
+  row1_usage_reached() {
+    local certs="$repo_root/deployments/local/certs" charge
+    "$E2E_BIN_DIR/killchain" fetch-usage -agent "https://127.0.0.1:${agent_port}" -provider "$row1_provider" \
+      -workload "$row1_workload" -cert "$certs/client.crt" -client-key "$certs/client.key" -ca "$certs/ca.crt" \
+      -summary "$test_dir/row1-usage.json" >"$test_dir/row1-usage.out" 2>&1 || return 1
+    charge="$(summary_charge "$test_dir/row1-usage.json")"
+    [[ -n "$charge" ]] && (( charge >= row1_min_charge ))
+  }
+  wait_until 240 5 "the Agent's signed usage to be worth $row1_min_charge" row1_usage_reached \
+    || { cat "$test_dir/row1-usage.json" "$test_dir/row1-usage.out" >&2 || true; fail "row 1: the Agent's signed usage for $row1_workload never reached $row1_min_charge: it does not measure the container, so nothing would be paid"; }
+  log "row 1: the Agent signed a usage worth $(summary_charge "$test_dir/row1-usage.json") for the running workload"
 fi
 
 # --- row 1, K5: the tenant stops its own running workload (ADR-043 K5, ADR-045
@@ -580,9 +595,12 @@ grep -q "Completed on the finalized head" "$row1_stop_out" || fail "row 1 K5: te
 log "row 1 K5: the tenant's signed stop finalized (lease $row1_lease Completed, Control Plane still stopped)"
 
 # The Agent removes the container: the workload's container must be gone
-# (not merely stopped), bounded at 120 s.
-wait_until 120 3 "the Agent to remove the container of the stopped workload" \
-  bash -c "[[ -z \"\$(docker ps -a --filter name=openinfra-${row1_workload} --format '{{.ID}}')\" ]]" \
+# (not merely stopped), bounded at 120 s. A docker error is not a removal.
+row1_container_removed() {
+  local ids
+  ids="$(docker ps -a --filter "name=openinfra-${row1_workload}" --format '{{.ID}}')" && [[ -z "$ids" ]]
+}
+wait_until 120 3 "the Agent to remove the container of the stopped workload" row1_container_removed \
   || { tail -30 "$agent_dir/start.log" >&2 || true; fail "row 1 K5: the Agent did not remove the container for $row1_workload after the tenant's stop (see $agent_dir/start.log)"; }
 echo "row 1 K5  tenant-signed stop with no Control Plane: PASS (request_completion signed by the consumer -> finalized Completed -> Agent removed the container)"
 

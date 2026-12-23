@@ -864,9 +864,11 @@ start_chain_mode_agent() {
     if [[ -n "${E2E_AGENT_PAYMENT:-}" ]]; then
       # [chain.payment] (ADR-029 Amendment 2): the Agent starts a lease only
       # once its escrow is funded on these terms. Opt-in: a suite that sets it
-      # must fund every lease it expects to see deployed.
-      sed -i "s/^  chain_mode: ${mode}$/&\n  payment:\n    min_price_cpu_core_second: 1\n    min_funded_secs: 60/" config.yaml
-      grep -q '^    min_funded_secs: 60$' config.yaml || { echo "config.yaml: chain.payment was not added" >&2; exit 1; }
+      # must fund every lease it expects to see deployed. The escrow must cover
+      # E2E_AGENT_MIN_FUNDED_SECS (default 60) at the workload's limits.
+      local funded_secs="${E2E_AGENT_MIN_FUNDED_SECS:-60}"
+      sed -i "s/^  chain_mode: ${mode}$/&\n  payment:\n    min_price_cpu_core_second: 1\n    min_funded_secs: ${funded_secs}/" config.yaml
+      grep -q "^    min_funded_secs: ${funded_secs}\$" config.yaml || { echo "config.yaml: chain.payment was not added" >&2; exit 1; }
     fi
     grep -q "^  chain_spec_path: '${chain_spec_path}'\$" config.yaml || { echo "config.yaml: chain_spec_path was not set" >&2; exit 1; }
     grep -q '^  source: light_client$' config.yaml || { echo "config.yaml: unexpected chain source (expected the light_client default)" >&2; exit 1; }
