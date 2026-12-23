@@ -1,0 +1,21 @@
+{
+  "cases": [
+    {
+      "name": "one config, no layers",
+      "media_type": "application/vnd.docker.distribution.manifest.v2+json",
+      "config": {"mediaType": "application/vnd.docker.container.image.v1+json", "size": 1, "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111"},
+      "layers": [],
+      "bytes": "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.docker.distribution.manifest.v2+json\",\"config\":{\"mediaType\":\"application/vnd.docker.container.image.v1+json\",\"size\":1,\"digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\"},\"layers\":[]}"
+    },
+    {
+      "name": "config and two layers",
+      "media_type": "application/vnd.oci.image.manifest.v1+json",
+      "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "size": 1234, "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222"},
+      "layers": [
+        {"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "size": 99, "digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333"},
+        {"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "size": 7, "digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444"}
+      ],
+      "bytes": "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"config\":{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\"size\":1234,\"digest\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\"},\"layers\":[{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar+gzip\",\"size\":99,\"digest\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\"},{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar+gzip\",\"size\":7,\"digest\":\"sha256:4444444444444444444444444444444444444444444444444444444444444444\"}]}"
+    }
+  ]
+}

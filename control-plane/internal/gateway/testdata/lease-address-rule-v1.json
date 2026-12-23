@@ -1,0 +1,138 @@
+[
+  {
+    "addr": "203.0.113.7",
+    "refused": true
+  },
+  {
+    "addr": "127.0.0.1",
+    "refused": true
+  },
+  {
+    "addr": "0.0.0.0",
+    "refused": true
+  },
+  {
+    "addr": "169.254.169.254",
+    "refused": true
+  },
+  {
+    "addr": "10.0.0.5",
+    "refused": true
+  },
+  {
+    "addr": "172.16.0.1",
+    "refused": true
+  },
+  {
+    "addr": "192.168.1.1",
+    "refused": true
+  },
+  {
+    "addr": "100.64.0.9",
+    "refused": true
+  },
+  {
+    "addr": "100.127.255.255",
+    "refused": true
+  },
+  {
+    "addr": "224.0.0.1",
+    "refused": true
+  },
+  {
+    "addr": "255.255.255.255",
+    "refused": true
+  },
+  {
+    "addr": "198.18.0.1",
+    "refused": true
+  },
+  {
+    "addr": "192.0.2.1",
+    "refused": true
+  },
+  {
+    "addr": "198.51.100.1",
+    "refused": true
+  },
+  {
+    "addr": "8.8.8.8",
+    "refused": false
+  },
+  {
+    "addr": "1.1.1.1",
+    "refused": false
+  },
+  {
+    "addr": "240.0.0.1",
+    "refused": true
+  },
+  {
+    "addr": "192.0.0.1",
+    "refused": true
+  },
+  {
+    "addr": "169.254.0.1",
+    "refused": true
+  },
+  {
+    "addr": "100.63.255.255",
+    "refused": false
+  },
+  {
+    "addr": "100.128.0.1",
+    "refused": false
+  },
+  {
+    "addr": "::1",
+    "refused": true
+  },
+  {
+    "addr": "::",
+    "refused": true
+  },
+  {
+    "addr": "fe80::1",
+    "refused": true
+  },
+  {
+    "addr": "fc00::1",
+    "refused": true
+  },
+  {
+    "addr": "fd00::1",
+    "refused": true
+  },
+  {
+    "addr": "ff02::1",
+    "refused": true
+  },
+  {
+    "addr": "2001:db8::7",
+    "refused": true
+  },
+  {
+    "addr": "2001:4860:4860::8888",
+    "refused": false
+  },
+  {
+    "addr": "2606:4700:4700::1111",
+    "refused": false
+  },
+  {
+    "addr": "3fff::1",
+    "refused": true
+  },
+  {
+    "addr": "::ffff:8.8.8.8",
+    "refused": false
+  },
+  {
+    "addr": "2002::1",
+    "refused": true
+  },
+  {
+    "addr": "64:ff9b::808:808",
+    "refused": true
+  }
+]
