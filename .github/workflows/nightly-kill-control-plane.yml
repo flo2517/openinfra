@@ -63,8 +63,8 @@ jobs:
         uses: ./.github/actions/dev-stack
         with:
           buildx-cache-dir: ${{ runner.temp }}/buildx-cache
-          # Same settings as suite 90's parallel group: pull mode, flag off.
-          onchain-scheduling: "false"
+          # Same settings as suite 90's parallel group: pull mode, on-chain scheduling on (#959).
+          onchain-scheduling: "true"
           agent-chain-mode: pull
 
       # Only main saves: a branch restores and never adds a copy to the cache pool.
