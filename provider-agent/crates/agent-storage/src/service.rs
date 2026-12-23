@@ -1,18 +1,20 @@
 //! `openinfra.storage.v1.StorageNodeService`. The tenant is the Ed25519 key of
-//! the TLS client certificate. Only a read can name another, with a grant that
-//! tenant signed for the certificate's key (ADR-068 Amendment 1).
+//! the TLS client certificate. Another key can act for a tenant only with a
+//! grant that tenant signed for it: a read of named blobs (ADR-068
+//! Amendment 1), or a write of a lease's observation objects (Amendment 2).
 
 // `tonic::Status` is the error of every handler's signature, large as it is.
 #![allow(clippy::result_large_err)]
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
+use crate::books::{BookError, Books, Claim};
 use crate::grant::{self, Allowances, GrantError, Granted};
 use crate::lease::{Gate, LeaseError, Leases};
 use crate::limit::{PerKey, Place};
@@ -21,11 +23,13 @@ use crate::readers::ReaderState;
 use crate::server::Peer;
 use crate::storagev1::storage_node_service_server::StorageNodeService;
 use crate::storagev1::{
-    get_blob_response, put_blob_request, ChallengeBlobRequest, ChallengeBlobResponse,
-    DeleteBlobRequest, DeleteBlobResponse, GetBlobHeader, GetBlobRequest, GetBlobResponse,
-    PutBlobRequest, PutBlobResponse, ReadGrant,
+    get_blob_response, put_blob_request, put_granted_blob_request, ChallengeBlobRequest,
+    ChallengeBlobResponse, DeleteBlobRequest, DeleteBlobResponse, GetBlobHeader, GetBlobRequest,
+    GetBlobResponse, ListNamedBlobsRequest, ListNamedBlobsResponse, NamedBlob, PutBlobRequest,
+    PutBlobResponse, PutGrantedBlobRequest, PutGrantedBlobResponse, ReadGrant,
 };
 use crate::store::{Store, StoreError, TenantKey};
+use crate::write::{self, WriteError};
 
 /// Time bounds of one call.
 #[derive(Debug, Clone, Copy)]
@@ -62,6 +66,11 @@ impl Default for Timeouts {
 
 /// Calls one reader has at once.
 const MAX_CALLS_PER_READER: usize = 2;
+/// The most names of one page of a listing.
+pub const MAX_LIST: u32 = 1000;
+/// Listings a tenant key gets in [`LIST_WINDOW`].
+pub const LISTS_PER_WINDOW: usize = 10;
+const LIST_WINDOW: Duration = Duration::from_secs(60);
 
 /// The places of one call, held until it ends.
 struct Permit {
@@ -80,6 +89,8 @@ struct Read {
     permit: Permit,
 }
 
+type Listings = HashMap<TenantKey, VecDeque<tokio::time::Instant>>;
+
 #[derive(Debug, Clone)]
 pub struct Service {
     store: Arc<Store>,
@@ -91,6 +102,12 @@ pub struct Service {
     allowances: Arc<Allowances>,
     /// The lease of every grant is checked here.
     leases: Arc<Gate>,
+    /// The names written under write grants.
+    books: Arc<Books>,
+    /// The node's own account, which a write grant has to name.
+    account: Option<[u8; 32]>,
+    /// When each tenant key last listed its names.
+    listed: Arc<Mutex<Listings>>,
     timeouts: Timeouts,
 }
 
@@ -104,6 +121,9 @@ impl Service {
             max_streams
         };
         Self {
+            books: Arc::new(Books::new(Arc::clone(&store))),
+            account: None,
+            listed: Arc::default(),
             store,
             streams: Arc::new(Semaphore::new(max_streams)),
             tenant_streams: PerKey::new(per_tenant),
@@ -119,6 +139,14 @@ impl Service {
     /// this the node serves no grant.
     pub fn with_leases(mut self, leases: Arc<dyn Leases>) -> Self {
         self.leases = Arc::new(Gate::new(leases));
+        self
+    }
+
+    /// Takes the writes of a grant that names `account`, the provider account
+    /// this node runs under. Without this, or without [`Service::with_leases`],
+    /// the node takes none.
+    pub fn writing_as(mut self, account: [u8; 32]) -> Self {
+        self.account = Some(account);
         self
     }
 
@@ -221,20 +249,170 @@ impl Service {
         })
     }
 
+    async fn message<T>(&self, stream: &mut Streaming<T>) -> Result<Option<T>, Status> {
+        tokio::time::timeout(self.timeouts.idle, stream.message())
+            .await
+            .map_err(|_| Status::deadline_exceeded("the upload stalled"))?
+    }
+
     async fn next(
         &self,
         stream: &mut Streaming<PutBlobRequest>,
     ) -> Result<Option<put_blob_request::Part>, Status> {
-        let message = tokio::time::timeout(self.timeouts.idle, stream.message())
-            .await
-            .map_err(|_| Status::deadline_exceeded("the upload stalled"))??;
-        match message {
+        match self.message(stream).await? {
             None => Ok(None),
             Some(message) => message
                 .part
                 .map(Some)
                 .ok_or_else(|| Status::invalid_argument("a message carries no part")),
         }
+    }
+
+    /// One write under a grant: the grant, then the lease on the chain, then
+    /// the limits, then the bytes. The name is written down before the writer
+    /// is told it is held.
+    async fn receive_granted(
+        &self,
+        peer: &Peer,
+        mut stream: Streaming<PutGrantedBlobRequest>,
+    ) -> Result<PutGrantedBlobResponse, Status> {
+        let part = |message: Option<PutGrantedBlobRequest>| match message {
+            None => Ok(None),
+            Some(message) => message
+                .part
+                .map(Some)
+                .ok_or_else(|| Status::invalid_argument("a message carries no part")),
+        };
+        let Some(put_granted_blob_request::Part::Header(header)) =
+            part(self.message(&mut stream).await?)?
+        else {
+            return Err(Status::invalid_argument(
+                "the first message must be the header",
+            ));
+        };
+        let account = self
+            .account
+            .ok_or_else(|| Status::permission_denied("this node takes no write grant"))?;
+        let grant = header
+            .grant
+            .as_ref()
+            .ok_or_else(|| Status::permission_denied("no write grant was presented"))?;
+        let forged = |error: &WriteError| {
+            if let Some(state) = peer.reader.as_ref().filter(|_| error.is_forged()) {
+                state.refuse();
+            }
+        };
+        let terms = write::check(grant, &account, self.store.grant_keys()).map_err(|error| {
+            forged(&error);
+            Status::permission_denied(error.to_string())
+        })?;
+        write::check_name(&terms, &header.name)
+            .map_err(|error| Status::permission_denied(error.to_string()))?;
+        let id = hash(&header.blob_id)?;
+        let seen = self
+            .leases
+            .observe(&terms.genesis, terms.lease)
+            .await
+            .map_err(write_lease_refusal)?
+            .ok_or_else(|| Status::permission_denied("the grant is of another chain"))?;
+        let end = match seen.lease {
+            Some((provider, end)) if provider == terms.agent => end,
+            _ => {
+                return Err(Status::permission_denied(
+                    "the lease of the grant is not one of its agent",
+                ))
+            }
+        };
+        // The agent's present key, so that a rotation does not stop its logs.
+        if seen.provider_key != Some(peer.key) {
+            forged(&WriteError::OtherWriter);
+            return Err(Status::permission_denied(
+                WriteError::OtherWriter.to_string(),
+            ));
+        }
+        let until = terms
+            .expiry_height
+            .min(end.saturating_add(write::END_MARGIN_BLOCKS));
+        if seen.finalized >= until {
+            return Err(Status::permission_denied("the write grant has expired"));
+        }
+        // An honest writer: its connection is kept.
+        if let Some(state) = &peer.reader {
+            state.granted();
+        }
+        let held = match self.store.size(&terms.tenant, &id).await {
+            Ok(_) => true,
+            Err(StoreError::NotFound) => false,
+            Err(error) => return Err(status(error)),
+        };
+        let books = Arc::clone(&self.books);
+        let (name, size) = (header.name.clone(), header.size_bytes);
+        let limits = (terms.max_day_bytes, terms.max_total_bytes);
+        let claim = blocking(move || {
+            books.claim(
+                terms.tenant,
+                terms.lease,
+                &name,
+                id,
+                size,
+                seen.finalized,
+                held,
+                limits,
+            )
+        })
+        .await?;
+        // The bytes are taken even for a name already held, which restores a
+        // copy that was lost.
+        let mut upload = self
+            .store
+            .begin_granted_put(terms.tenant, id, size)
+            .await
+            .map_err(status)?;
+        while let Some(next) = part(self.message(&mut stream).await?)? {
+            let put_granted_blob_request::Part::Data(data) = next else {
+                return Err(Status::invalid_argument("a second header"));
+            };
+            if data.len() > LEAF_BYTES {
+                return Err(Status::invalid_argument("a data message is above 1 MiB"));
+            }
+            upload.write(&data).await.map_err(status)?;
+        }
+        // The name is on disk before the bytes are a blob, so that the node
+        // holds no granted bytes without a name.
+        upload.seal().await.map_err(status)?;
+        let accepted_height = match claim {
+            Claim::Known(height) => height,
+            Claim::New(place) => {
+                let height = place.height();
+                blocking(move || place.record()).await?;
+                height
+            }
+        };
+        upload.commit().await.map_err(status)?;
+        Ok(PutGrantedBlobResponse {
+            blob_id: header.blob_id,
+            size_bytes: size,
+            accepted_height,
+        })
+    }
+
+    /// Counts a listing of `tenant`, or refuses it.
+    fn count_listing(&self, tenant: TenantKey) -> Result<(), Status> {
+        let now = tokio::time::Instant::now();
+        let mut listed = self
+            .listed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Only listed tenants get here, which bounds the map.
+        let times = listed.entry(tenant).or_default();
+        while times.front().is_some_and(|at| now - *at >= LIST_WINDOW) {
+            times.pop_front();
+        }
+        if times.len() >= LISTS_PER_WINDOW {
+            return Err(Status::resource_exhausted("too many listings"));
+        }
+        times.push_back(now);
+        Ok(())
     }
 
     async fn receive(
@@ -306,6 +484,49 @@ fn lease_refusal(error: LeaseError) -> Status {
     }
 }
 
+fn write_lease_refusal(error: LeaseError) -> Status {
+    match error {
+        LeaseError::NoChain => {
+            Status::permission_denied("this node reads no chain: it takes no write grant")
+        }
+        LeaseError::Unreadable => {
+            Status::unavailable("the lease of the grant cannot be read on the chain")
+        }
+        LeaseError::NotRunning => {
+            Status::permission_denied("the lease of the grant does not run for this key")
+        }
+    }
+}
+
+fn book_refusal(error: BookError) -> Status {
+    let message = error.to_string();
+    match error {
+        BookError::Conflict => Status::already_exists(message),
+        BookError::Busy => Status::unavailable(message),
+        BookError::DayLimit | BookError::TotalLimit => Status::resource_exhausted(message),
+        BookError::Foreign => Status::permission_denied(message),
+        BookError::Store(source) => status(source),
+        BookError::Damaged => {
+            tracing::warn!("a journal of named blobs is damaged");
+            Status::internal(message)
+        }
+        BookError::Io(source) => {
+            tracing::warn!(error = %source, "a journal of named blobs failed");
+            Status::unavailable(message)
+        }
+    }
+}
+
+/// Runs `work`, which reads or syncs a journal, off the async threads.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, BookError> + Send + 'static,
+) -> Result<T, Status> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|_| Status::internal("a journal task stopped"))?
+        .map_err(book_refusal)
+}
+
 /// The status of a store failure. An input/output error keeps its detail in
 /// the node's log: it can name local paths.
 fn status(error: StoreError) -> Status {
@@ -316,9 +537,10 @@ fn status(error: StoreError) -> Status {
         | StoreError::TooSmall { .. }
         | StoreError::SizeMismatch
         | StoreError::DigestMismatch => Status::invalid_argument(message),
-        StoreError::TooLarge { .. } | StoreError::TenantQuota | StoreError::NodeQuota => {
-            Status::resource_exhausted(message)
-        }
+        StoreError::TooLarge { .. }
+        | StoreError::TenantQuota
+        | StoreError::NodeQuota
+        | StoreError::TooManyNames => Status::resource_exhausted(message),
         StoreError::NotFound => Status::not_found(message),
         StoreError::NoSuchLeaf => Status::out_of_range(message),
         StoreError::Corrupt => Status::data_loss(message),
@@ -442,5 +664,88 @@ impl StorageNodeService for Service {
         let id = hash(&request.into_inner().blob_id)?;
         let deleted = self.store.delete(&tenant, &id).map_err(status)?;
         Ok(Response::new(DeleteBlobResponse { deleted }))
+    }
+
+    async fn put_granted_blob(
+        &self,
+        request: Request<Streaming<PutGrantedBlobRequest>>,
+    ) -> Result<Response<PutGrantedBlobResponse>, Status> {
+        let peer = request
+            .extensions()
+            .get::<Peer>()
+            .cloned()
+            .ok_or_else(|| Status::permission_denied("no client key was presented"))?;
+        // A connection that forged a grant has no other looked at.
+        if peer.reader.as_ref().is_some_and(|state| state.is_refused()) {
+            return Err(Status::permission_denied("the connection is closing"));
+        }
+        // Taken before anything is read or verified. A busy node is
+        // `UNAVAILABLE` here, so that for a writer `RESOURCE_EXHAUSTED` always
+        // means a limit or a quota, which trying again at once cannot pass.
+        let busy = || Status::unavailable("the node is serving too many calls");
+        let _permit = Permit {
+            _caller: self.calls_of_reader.take(peer.key).ok_or_else(busy)?,
+            _readers: Some(
+                Arc::clone(&self.reader_streams)
+                    .try_acquire_owned()
+                    .map_err(|_| busy())?,
+            ),
+            _node: Arc::clone(&self.streams)
+                .try_acquire_owned()
+                .map_err(|_| busy())?,
+        };
+        tokio::time::timeout(
+            self.timeouts.upload,
+            self.receive_granted(&peer, request.into_inner()),
+        )
+        .await
+        .map_err(|_| Status::deadline_exceeded("the upload took too long"))?
+        .map(Response::new)
+    }
+
+    async fn list_named_blobs(
+        &self,
+        request: Request<ListNamedBlobsRequest>,
+    ) -> Result<Response<ListNamedBlobsResponse>, Status> {
+        let tenant = self.tenant(&request)?;
+        let _permit = self.permit(tenant)?;
+        self.count_listing(tenant)?;
+        let ListNamedBlobsRequest {
+            prefix,
+            start_after,
+            limit,
+        } = request.into_inner();
+        if limit > MAX_LIST {
+            return Err(Status::invalid_argument("a page holds at most 1000 names"));
+        }
+        let limit = if limit == 0 { MAX_LIST } else { limit } as usize;
+        let lease = write::lease_of(&prefix)
+            .map(|(lease, _)| lease)
+            .ok_or_else(|| {
+                Status::invalid_argument("the prefix must start with observation/<lease>/")
+            })?;
+        let books = Arc::clone(&self.books);
+        let (names, more) =
+            blocking(move || books.list(tenant, lease, &prefix, &start_after, limit)).await?;
+        let mut entries = Vec::with_capacity(names.len());
+        for (name, entry) in names {
+            let held = match self.store.size(&tenant, &entry.blob_id).await {
+                Ok(_) => true,
+                Err(StoreError::NotFound) => false,
+                Err(error) => return Err(status(error)),
+            };
+            entries.push(NamedBlob {
+                name,
+                blob_id: entry.blob_id.to_vec(),
+                size_bytes: entry.size,
+                accepted_height: entry.height,
+                held,
+            });
+        }
+        Ok(Response::new(ListNamedBlobsResponse {
+            entries,
+            more,
+            finalized_height: self.leases.finalized_height().await,
+        }))
     }
 }

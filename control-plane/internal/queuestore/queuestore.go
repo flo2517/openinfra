@@ -9,6 +9,7 @@
 package queuestore
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -228,13 +229,11 @@ func (s *Store) Append(e queueentry.Entry, signature, ciphertext []byte) error {
 		if err != nil {
 			return err
 		}
-		if oldHash == entryHash {
-			// The same entry, perhaps signed again (composite signatures are hedged):
-			// no conflict, so nothing is recorded (QG19).
+		if oldHash == entryHash && bytes.Equal(old.Ciphertext, ciphertext) && bytes.Equal(old.Signature, signature) {
 			return ErrAlreadyStored
 		}
 		// ADR-084 S3: the conflicting entry is kept durably as the proof of the fork.
-		if err := s.recordFork(old, e, signature); err != nil {
+		if err := s.recordFork(e, signature, ciphertext); err != nil {
 			return fmt.Errorf("%w; the rejection record was not written: %v", ErrFork, err)
 		}
 		return ErrFork
@@ -343,7 +342,6 @@ func (s *Store) Sweep() (int, error) {
 			s.freedSegments++
 		}
 	}
-	removed += s.sweepForkRecords(cutoff)
 	return removed, nil
 }
 

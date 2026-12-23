@@ -131,7 +131,7 @@ pub async fn rotate_once(
 
 /// The key that acts for `account` at the finalized head: its own until it has
 /// rotated.
-pub(crate) async fn present_key<V: ChainVerifier + ?Sized>(
+pub async fn present_key<V: ChainVerifier + ?Sized>(
     verifier: &V,
     account: &[u8; 32],
 ) -> Result<[u8; 32], ChainError> {

@@ -22,6 +22,8 @@ type Payload struct {
 	ContainerID      string // RUNNING
 	SpecCommitment   string // RUNNING, when verified: 64 lowercase hex
 	StopReason       string // STOPPED
+	Cause            string // NOTICE: ESCROW_EXHAUSTED
+	PlannedStopUnix  uint64 // NOTICE: the planned stop, Unix seconds on the Agent's clock
 }
 
 // ErrPayload is returned for any payload that is not exactly one layout 2 value.
@@ -75,6 +77,24 @@ func DecodePayload(raw []byte) (Payload, error) {
 			return Payload{}, fmt.Errorf("%w: stop reason %q is not known", ErrPayload, p.StopReason)
 		}
 		canonical = fmt.Sprintf(`{"layout":2,"state":"STOPPED","stop_reason":"%s"}`, p.StopReason)
+	case "NOTICE":
+		// ADR-039 Amendment 5: a stop the Agent has planned. It is not a lifecycle
+		// state; the observer reports it beside the lifecycle.
+		p.State = state
+		p.Cause = unquote(fields["cause"])
+		if p.Cause != "ESCROW_EXHAUSTED" {
+			return Payload{}, fmt.Errorf("%w: notice cause %q is not known", ErrPayload, p.Cause)
+		}
+		planned := fields["planned_stop_unix"]
+		if len(planned) == 0 {
+			return Payload{}, fmt.Errorf("%w: a notice needs its planned stop", ErrPayload)
+		}
+		value, err := strconv.ParseUint(string(planned), 10, 64)
+		if err != nil {
+			return Payload{}, fmt.Errorf("%w: planned stop: %v", ErrPayload, err)
+		}
+		p.PlannedStopUnix = value
+		canonical = fmt.Sprintf(`{"cause":"%s","layout":2,"planned_stop_unix":%d,"state":"NOTICE"}`, p.Cause, p.PlannedStopUnix)
 	default:
 		return Payload{}, fmt.Errorf("%w: state %q", ErrPayload, state)
 	}
