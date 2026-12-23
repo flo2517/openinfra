@@ -74,11 +74,18 @@ fi
 record K7_STATUS "$k7_status"; record K7_NOTE "$k7_note"
 
 # --- K6 -------------------------------------------------------------------
-# settle_provider_reward needs the escrow settled and the dispute window (300
-# blocks, EscrowDisputeWindow) passed since settlement. The settlement height
-# is taken as the finalized head right after K7 reads Settled, which is at or
-# after the real settled_at, so waiting for head >= settle_head + 301 is
-# always long enough. Bounded: 300 polls of 3 s.
+# settle_provider_reward needs the escrow settled and the dispute window passed
+# since settlement: `now > settled_at + DisputeWindow`. The runtime sets
+# EscrowDisputeWindow to 30 * MINUTES, i.e. 600 blocks at BLOCK_TIME_MS 3000
+# (blockchain/runtime/src/lib.rs). The window is NOT shortened for this test: the
+# proof has to hold for the real runtime. The settlement height is the finalized
+# head read right after K7 reads Settled, which is at or after the real settled_at,
+# so waiting for finalized head >= settle_head + 601 is always long enough.
+# Bounded: 700 polls of 3 s (about 35 minutes), enough for 601 blocks plus finality.
+# (The earlier version waited 301 blocks in 300 polls, about 15 minutes: the
+# window was still open and the settle was refused with DisputeWindowOpen. It
+# printed as "submitted but points did not rise", which was the silent failure.)
+EscrowDisputeWindowBlocks=600
 finalized_height() {
   local rpc="$1" head_hash header
   head_hash="$(curl -s -H 'content-type: application/json' \
@@ -97,8 +104,8 @@ if [[ "$k7_status" == "pass" ]]; then
   settle_head="$(finalized_height "$E2E_HOOK_CHAIN_RPC" 2>/dev/null)" || settle_head=""
 fi
 if [[ "$k7_status" == "pass" && -n "$settle_head" ]]; then
-  wait_target=$((settle_head + 301))
-  for _ in $(seq 1 300); do
+  wait_target=$((settle_head + EscrowDisputeWindowBlocks + 1))
+  for _ in $(seq 1 700); do
     now_head="$(finalized_height "$E2E_HOOK_CHAIN_RPC" 2>/dev/null)" || now_head=""
     if [[ -n "$now_head" && "$now_head" -ge "$wait_target" ]]; then
       break
