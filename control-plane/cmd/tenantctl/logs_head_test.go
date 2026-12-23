@@ -181,3 +181,28 @@ func TestProgressAlertsWhenAHeadWasWithheld(t *testing.T) {
 		t.Fatalf("an unchanged head alerted: %v", alerts)
 	}
 }
+
+// The old-heads listing keeps the newest verified heads per segment and never the progress head.
+func TestOldHeadNamesKeepsNewestAndTheProgressHead(t *testing.T) {
+	blob, pub := headRustVector(t)
+	dir := t.TempDir()
+	for i := 0; i < 3; i++ {
+		name := "head-" + strings.Repeat("0", 19) + string(rune('0'+i)) + "-none.head"
+		if err := os.WriteFile(filepath.Join(dir, name), blob, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	names, err := oldHeadNames(dir, 42, observationbatch.StreamStdout, pub, filled(0xaa), 3, 0)
+	if err != nil || len(names) != 0 {
+		t.Fatalf("with three kept, nothing is old: %v %v", names, err)
+	}
+	names, err = oldHeadNames(dir, 42, observationbatch.StreamStdout, pub, filled(0xaa), 2, 0)
+	if err != nil || len(names) != 1 {
+		t.Fatalf("keeping two of three leaves one old head: %v %v", names, err)
+	}
+	// All three have the same signed height (1234): keeping only the progress height keeps them all.
+	names, err = oldHeadNames(dir, 42, observationbatch.StreamStdout, pub, filled(0xaa), 2, 1234)
+	if err != nil || len(names) != 0 {
+		t.Fatalf("the progress head was listed for removal: %v %v", names, err)
+	}
+}

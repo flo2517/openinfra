@@ -50,6 +50,7 @@ func runLogs(args []string) error {
 	root := flags.String("root", "", "the tenant's secrets root file (with --from-storage)")
 	key := flags.String("key", "", "the wallet seed file, for the storage client key (with --from-storage)")
 	acceptLaterStart := flags.Bool("accept-later-start", false, "accept that the stream now starts later, e.g. after retention removed its old batches (shorter or re-sealed streams still alert). For a single read by a person, not for scripts: it moves the remembered start")
+	oldHeads := flags.Bool("old-heads", false, "list the head objects the tenant could remove: all but the newest three verified per segment, never the head the saved progress relies on. Read-only: nothing is deleted (deletion waits for the storage listing)")
 	acceptFork := flags.String("accept-fork", "", "accept named forks, comma-separated, each <sequence>:<segment>:<segment> (SG6). A named fork is reported with both branches; its records are not printed yet")
 	raw := flags.Bool("raw", false, "print payload control bytes as they are (default: escaped, so a payload cannot forge or hide a report line)")
 	strict := flags.Bool("strict", false, "exit 3 when a gap is declared, 4 when the stream has no closing record (for scripts)")
@@ -173,6 +174,22 @@ func runLogs(args []string) error {
 	}
 	reportHeads(os.Stderr, heads, refusedHeads+offChain, report, finalized)
 	report.HeadHeight = newestHeight(heads)
+	if *oldHeads {
+		var mustKeep uint64
+		if file, err := readProgress(progressPath(*pinPath)); err == nil {
+			if point := findPoint(file, hex.EncodeToString(genesis[:]), *leaseID, *streamName); point != nil {
+				mustKeep = point.HeadHeight
+			}
+		}
+		names, err := oldHeadNames(dir, *leaseID, stream, composite, genesis, headsKept, mustKeep)
+		if err != nil {
+			return err
+		}
+		for _, name := range names {
+			fmt.Fprintf(os.Stdout, "old head (not deleted): %s\n", name)
+		}
+		fmt.Fprintf(os.Stderr, "%d old head(s) listed; deleting them needs the storage listing (ADR-068 slice 4)\n", len(names))
+	}
 	if err := applyProgress(progressPath(*pinPath), genesis, *leaseID, *streamName, report, *acceptLaterStart, os.Stderr); err != nil {
 		return err
 	}
@@ -440,6 +457,50 @@ func newestHeight(heads []observationbatch.Head) uint64 {
 		}
 	}
 	return highest
+}
+
+// oldHeadNames lists the head objects of a stream that could be removed: per segment, all but the
+// newest `keep` verified heads, and never a head at mustKeepHeight, the one the saved progress relies
+// on. Every head file is verified, because the listing decides what is kept. Nothing is deleted here.
+func oldHeadNames(dir string, leaseID uint64, stream observationbatch.Stream, signer []byte, genesis [32]byte, keep int, mustKeepHeight uint64) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("read the batches directory: %w", err)
+	}
+	type verified struct {
+		name string
+		head observationbatch.Head
+	}
+	bySegment := map[[16]byte][]verified{}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), observationbatch.HeadSuffix) {
+			continue
+		}
+		head, ok, err := readVerifiedHead(dir, entry.Name(), signer, genesis, leaseID, stream)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			bySegment[head.Segment] = append(bySegment[head.Segment], verified{name: entry.Name(), head: head})
+		}
+	}
+	var names []string
+	for _, list := range bySegment {
+		sort.Slice(list, func(i, j int) bool {
+			if list[i].head.Height != list[j].head.Height {
+				return list[i].head.Height > list[j].head.Height
+			}
+			return list[i].name < list[j].name
+		})
+		for i, v := range list {
+			if i < keep || v.head.Height == mustKeepHeight {
+				continue
+			}
+			names = append(names, v.name)
+		}
+	}
+	sort.Strings(names)
+	return names, nil
 }
 
 // headsOnChain keeps the heads whose block hash is the hash of the finalized block at their height
