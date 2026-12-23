@@ -202,9 +202,6 @@ mod recovery_tests {
             }
             Ok(self.leases.lock().unwrap().get(&lease_id).cloned())
         }
-        fn genesis_hash(&self) -> Option<[u8; 32]> {
-            None
-        }
         async fn signing_genesis_hash(&self) -> Result<[u8; 32], ChainError> {
             unimplemented!()
         }
