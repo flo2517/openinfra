@@ -55,3 +55,16 @@ func TestSubmitWithoutAFunctionFlagStillNeedsAnImage(t *testing.T) {
 		t.Fatalf("a workload still needs --image, got: %v", err)
 	}
 }
+
+// A function is pinned by its own flag: a valid digest must pass the image check without --image,
+// and fail later, at the wallet read (the wallet here does not exist).
+func TestSubmitAcceptsAPinnedFunctionWithoutImage(t *testing.T) {
+	digest := "busybox@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	err := run(functionSubmitArgs("--function-image", digest, "--function-memory-mb", "128"))
+	if err != nil && strings.Contains(err.Error(), "must be pinned") {
+		t.Fatalf("a pinned function image must not be refused as a tag without --image: %v", err)
+	}
+	if err == nil || !strings.Contains(err.Error(), "wallet") {
+		t.Fatalf("a valid function submit must reach the wallet read, got: %v", err)
+	}
+}
