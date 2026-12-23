@@ -65,6 +65,7 @@ func run(args []string) error {
 	listen := flags.String("listen", "127.0.0.1:8081", "the listen address (the safe default is loopback; a public mailbox binds externally at the operator's choice)")
 	maxLeases := flags.Int("max-leases", 1024, "the held-lease bound: Puts beyond it are refused (503), bounding the mailbox's resource use")
 	snapshotOrders := flags.Bool("snapshot-orders", false, "serve the snapshot order route (/snapshot-orders/). Off by default: the route answers 404 and nothing is stored until the snapshot caller exists (ADR-057)")
+	endpointWarmup := flags.Duration("endpoint-warmup", 6*time.Minute, "with --endpoint-records: for this long after a start, a GET for an unknown provider answers 503, not 404, since Agents resend every 300 s (RR10a). 0 disables it, for dev only")
 	endpointRecords := flags.Bool("endpoint-records", false, "serve the endpoint-record route (/endpoint-records/, ADR-013 amendment §2): providers PUT their signed endpoint records and validators GET them. Off by default: the route answers 404 and nothing is stored")
 	sweepSeconds := flags.Int("sweep-secs", 30, "the deletion sweep's cadence in seconds (0 disables the background sweep; the lazy per-Get deletion still runs)")
 	flags.Usage = func() {
@@ -106,6 +107,7 @@ func run(args []string) error {
 		var genesis [32]byte
 		copy(genesis[:], genesisBytes)
 		records := server.EnableEndpointRecords(genesis)
+		records.SetWarmup(*endpointWarmup)
 		// The live provider list (Verified or Active) is read at a fixed interval;
 		// a read that fails keeps the last list (see RefreshProviders).
 		source := func() (map[[32]byte]uint8, error) {

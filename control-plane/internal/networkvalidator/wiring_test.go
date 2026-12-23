@@ -193,7 +193,8 @@ func TestAMailboxRedirectIsNotFollowed(t *testing.T) {
 	}))
 	t.Cleanup(redirecting.Close)
 	_, source := readerAt(t, rrNow, redirecting.URL).Endpoint(context.Background(), account, true)
-	if source != SourceNone || served.Load() != 0 {
+	// A redirect is not a record and not a 404: the mailbox did not answer (RR9b).
+	if source != SourceUnanswered || served.Load() != 0 {
 		t.Fatalf("a redirect must not be followed: source=%v, target asked %d times", source, served.Load())
 	}
 }
