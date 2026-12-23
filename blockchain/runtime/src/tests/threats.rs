@@ -148,9 +148,7 @@ fn upheld(provider: &interface::AccountId, round: u64) -> RuntimeCall {
 /// members admit it. They add nothing to any tally and cannot admit each
 /// other.
 ///
-/// It holds at every share of the validator set. Ratings committees are another
-/// matter: they are drawn from every bonded validator, so only the bond limits
-/// Sybils there (ADR-049, Threat model).
+/// It holds at every share of the validator set.
 #[test]
 fn sybil_validators_get_no_say_in_governance() {
     let members: Vec<_> = (1..=3).map(id).collect();
@@ -332,8 +330,8 @@ fn a_bribed_validator_cannot_leave_with_its_bond_before_the_ruling() {
 /// Must hold: an owner who rotates first leaves the thief with nothing. A thief
 /// who rotates first locks the owner out (a limit ADR-049 Amendment 6 states),
 /// but cannot pass anything alone. Once the other members suspend the identity,
-/// its standing approvals no longer count, it has no say in governance, and
-/// while suspended it does no ratings work.
+/// its standing approvals no longer count, and it has no say in governance and
+/// does no ratings work.
 ///
 /// The others can suspend while the thief holds at most a third of the members'
 /// keys. Above a third, nothing passes without the thief; at two thirds the
