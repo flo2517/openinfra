@@ -211,7 +211,7 @@ jobs:
       - name: Test the E2E chain reader
         if: steps.guard.outputs.run == 'true'
         working-directory: tests/e2e/tools/chainverify
-        run: go vet ./... && go test ./...
+        run: go vet ./... && go test -count=1 ./...
 
   provider-agent:
     name: Provider Agent / Rust
