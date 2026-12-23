@@ -672,7 +672,18 @@ mod shared_cases {
         }
     }
 
+    /// Takes an optional leading "@spec/tx" off a case's input.
+    fn runtime_of(input: &str, default: (u32, u32)) -> ((u32, u32), &str) {
+        let Some((head, rest)) = input.strip_prefix('@').and_then(|i| i.split_once(' ')) else {
+            return (default, input);
+        };
+        let (spec, tx) = head.split_once('/').unwrap();
+        ((spec.parse().unwrap(), tx.parse().unwrap()), rest)
+    }
+
     fn run(kind: &str, input: &str) -> String {
+        let ((spec, tx), input) =
+            runtime_of(input, if kind == "block" { (32, 21) } else { (36, 23) });
         let f: Vec<&str> = input.split_whitespace().collect();
         match kind {
             "envelope" => match decode_signed_extrinsic(&hex::decode(input).unwrap_or_default()) {
@@ -728,7 +739,7 @@ mod shared_cases {
             }
             "schedules" => {
                 let raw: Vec<Vec<u8>> = input.split(';').map(|i| hex::decode(i).unwrap()).collect();
-                let calls = read_schedules(36, 23, &raw).unwrap();
+                let calls = read_schedules(spec, tx, &raw).unwrap();
                 scope_name(schedule_scope(&calls, &hash("H1"), &account("C"), None))
             }
             "terminal" => {
@@ -756,7 +767,7 @@ mod shared_cases {
                 } else {
                     Vec::new()
                 };
-                let exts = read_block_for(32, 21, &account("C"), lease, &raw).unwrap();
+                let exts = read_block_for(spec, tx, &account("C"), lease, &raw).unwrap();
                 match find_completion(&exts, &account("C"), lease) {
                     TcResult::Found => "found".into(),
                     TcResult::NotVerified => "not_verified".into(),
@@ -799,6 +810,6 @@ mod shared_cases {
             assert_eq!(got, f[3], "{} {}", f[0], f[1]);
             n += 1;
         }
-        assert_eq!(n, 67);
+        assert_eq!(n, 75);
     }
 }

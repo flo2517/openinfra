@@ -32,8 +32,8 @@ func TestTheSharedK9CasesGiveTheSameAnswers(t *testing.T) {
 		}
 		n++
 	}
-	if n != 67 {
-		t.Fatalf("read %d cases, the file has 67", n)
+	if n != 75 {
+		t.Fatalf("read %d cases, the file has 75", n)
 	}
 }
 
@@ -55,6 +55,19 @@ func k9Scope(scope Scope) string {
 	default:
 		return "not_verified"
 	}
+}
+
+// k9Runtime takes an optional leading "@spec/tx" off a case's input.
+func k9Runtime(t *testing.T, in string, spec, tx uint32) (uint32, uint32, string) {
+	t.Helper()
+	if !strings.HasPrefix(in, "@") {
+		return spec, tx, in
+	}
+	head, rest, _ := strings.Cut(in, " ")
+	if _, err := fmt.Sscanf(head, "@%d/%d", &spec, &tx); err != nil {
+		t.Fatalf("runtime of case %q: %v", head, err)
+	}
+	return spec, tx, rest
 }
 
 func runK9Case(t *testing.T, kind, in string) string {
@@ -96,11 +109,12 @@ func runK9Case(t *testing.T, kind, in string) string {
 		}
 		return k9Scope(ScheduleScope(calls, k9Hash("H1"), k9Account(f[2]), bridge))
 	case "schedules":
+		spec, tx, in := k9Runtime(t, in, 36, 23)
 		var raw [][]byte
 		for _, item := range strings.Split(in, ";") {
 			raw = append(raw, unhexOrDie(t, item))
 		}
-		calls, err := ReadSchedules(36, 23, raw)
+		calls, err := ReadSchedules(spec, tx, raw)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -129,6 +143,7 @@ func runK9Case(t *testing.T, kind, in string) string {
 			return "not_verified"
 		}
 	case "block":
+		spec, tx, in := k9Runtime(t, in, 32, 21)
 		f := strings.Fields(in)
 		lease, _ := strconv.ParseUint(f[0], 10, 64)
 		var raw [][]byte
@@ -137,7 +152,7 @@ func runK9Case(t *testing.T, kind, in string) string {
 				raw = append(raw, unhexOrDie(t, item))
 			}
 		}
-		exts, err := ReadBlockFor(32, 21, k9Account("C"), lease, raw)
+		exts, err := ReadBlockFor(spec, tx, k9Account("C"), lease, raw)
 		if err != nil {
 			t.Fatal(err)
 		}
