@@ -73,6 +73,13 @@ chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
 dump_logs() {
   log "--- mailbox.log (tail) ---"; tail -n 40 "${mailbox_log:-/dev/null}" >&2 || true
   log "--- agent start.log (tail) ---"; tail -n 60 "${agent_log:-/dev/null}" >&2 || true
+  # The tail above is all heartbeat errors once the Control Plane is down: the publisher's
+  # lines (what was signed, PUT and its answer) are older, so pick them out too.
+  log "--- agent endpoint and publish lines (last 60) ---"
+  grep -iE 'endpoint|publish|signed|mailbox' "${agent_log:-/dev/null}" 2>/dev/null | tail -n 60 >&2 || true
+  if [[ -n "${record_url:-}" ]]; then
+    log "--- the mailbox now answers for the Agent's record: HTTP $(curl -s -o /dev/null -w '%{http_code}' "$record_url" 2>/dev/null || echo 000) ---"
+  fi
   log "--- validator check (tail) ---"; tail -n 40 "${check_log:-/dev/null}" >&2 || true
   for svc in networkvalidator networkvalidator-2 networkvalidator-3; do
     log "--- $svc (tail) ---"; "${compose[@]}" logs --no-color --tail 60 "$svc" >&2 2>/dev/null || true
