@@ -49,7 +49,7 @@ on:
           spaces, run in that order on the group's stack. Same allowlist as single mode. Put "pull:" in front of a group (for example "pull:90") to run that group's stack with the Compose Agent in pull mode; other groups use agent_chain_mode.
           A suite that is missing from tests/e2e/suites makes the run red.
         required: false
-        default: "90,84,94,60,70,71,40 75 87,88,89,85,76,80,86,91,92,95,97,10,20,50,96,98"
+        default: "pull:90,84,94,60,70,pull:71,40 75 87,88,89,85,76,80,86,91,92,95,97,10,20,50,96,98"
         type: string
       k9_attestation:
         description: >-
