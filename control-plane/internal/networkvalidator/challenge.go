@@ -153,6 +153,10 @@ func NewChallengeClient(config ChallengeClientConfig) *ChallengeClient {
 	return &ChallengeClient{config: config}
 }
 
+// errNoSignedRecord: the provider is listed and has no signed record held, and the
+// dashboard fallback is off (VALIDATOR_DASHBOARD_FALLBACK=off). See challenge.
+var errNoSignedRecord = errors.New("no signed endpoint record")
+
 // endpointFor returns the Agent endpoint for a provider. A held record is the
 // answer, expired or not: the dashboard replaces a record only when the reader
 // never held one (SourceNone), and a provider the chain does not list is not
@@ -172,7 +176,7 @@ func (c *ChallengeClient) endpointFor(ctx context.Context, providerID string, ac
 			return AgentEndpoint{}, fmt.Errorf("provider %s is not Verified or Active on the chain; not dialed", providerID)
 		case SourceNone:
 			if c.config.NoDashboardFallback {
-				return AgentEndpoint{}, fmt.Errorf("provider %s has no signed endpoint record and the dashboard fallback is off; not dialed", providerID)
+				return AgentEndpoint{}, fmt.Errorf("provider %s has no signed endpoint record and the dashboard fallback is off; not dialed: %w", providerID, errNoSignedRecord)
 			}
 		}
 	}
@@ -205,16 +209,24 @@ func (c *ChallengeClient) challenge(ctx context.Context, providerID string, acco
 	if err != nil {
 		return ChallengeResult{}, err
 	}
-	endpoint, err := c.endpointFor(ctx, providerID, account, registered)
-	if err != nil {
-		return ChallengeResult{}, fmt.Errorf("resolve agent endpoint for provider %s: %w", providerID, err)
-	}
-
 	payload := make([]byte, challengePayloadSize)
 	if _, err := rand.Read(payload); err != nil {
 		return ChallengeResult{}, fmt.Errorf("generate challenge payload: %w", err)
 	}
 	payloadHash := sha256.Sum256(payload)
+
+	endpoint, err := c.endpointFor(ctx, providerID, account, registered)
+	if err != nil {
+		// RR9: a live provider that never published a signed record, with the
+		// dashboard fallback off, is a challenge it cannot answer. It is scored as
+		// failed (as an unreachable Agent is), not left as "could not attempt", so
+		// the round is not retried every tick with no backoff.
+		if errors.Is(err, errNoSignedRecord) {
+			return ChallengeResult{ScoreBps: failingScoreBps, SampleCount: 1, PayloadHash: payloadHash, Reason: err.Error()}, nil
+		}
+		return ChallengeResult{}, fmt.Errorf("resolve agent endpoint for provider %s: %w", providerID, err)
+	}
+
 	challengeID := uuid.NewString()
 
 	callCtx, cancel := context.WithTimeout(ctx, c.config.DialTimeout+c.config.ChallengeTimeout)

@@ -406,10 +406,8 @@ pub fn parse_mailbox_url(url: &str) -> Result<MailboxUrl, TargetError> {
 /// Resolves a mailbox at the moment it is used. A name that does not resolve is
 /// `Unresolved`, and the caller tries again on the next tick (PB3).
 pub fn resolve(mailbox: &MailboxUrl) -> Result<PublishTarget, TargetError> {
-    use std::net::ToSocketAddrs;
-    let addr = (mailbox.host.as_str(), mailbox.port)
-        .to_socket_addrs()
-        .map_err(|_| TargetError::Unresolved)?
+    let addr = resolve_all(mailbox)?
+        .into_iter()
         .next()
         .ok_or(TargetError::Unresolved)?;
     Ok(PublishTarget {
@@ -417,6 +415,52 @@ pub fn resolve(mailbox: &MailboxUrl) -> Result<PublishTarget, TargetError> {
         host: mailbox.host_header.clone(),
         path_prefix: mailbox.path_prefix.clone(),
     })
+}
+
+/// Every address a mailbox name resolves to, in the resolver's order (PB7). The
+/// lookup has no timeout of its own, so callers run it on a blocking thread.
+pub fn resolve_all(mailbox: &MailboxUrl) -> Result<Vec<SocketAddr>, TargetError> {
+    use std::net::ToSocketAddrs;
+    let addrs: Vec<SocketAddr> = (mailbox.host.as_str(), mailbox.port)
+        .to_socket_addrs()
+        .map_err(|_| TargetError::Unresolved)?
+        .collect();
+    if addrs.is_empty() {
+        return Err(TargetError::Unresolved);
+    }
+    Ok(addrs)
+}
+
+/// PUTs a record to a mailbox given by name (PB7): the name is resolved, then each
+/// address is tried in turn within one deadline. An address that cannot be reached
+/// moves on to the next; a mailbox that answers (accepts or refuses) ends the
+/// attempt. Meant to run on a blocking thread.
+pub fn publish_to_mailbox(
+    mailbox: &MailboxUrl,
+    provider_key: &[u8; 32],
+    wire: &[u8],
+    timeout: Duration,
+) -> Result<(), PublishError> {
+    let deadline = std::time::Instant::now() + timeout;
+    let addrs = resolve_all(mailbox).map_err(|_| PublishError::Unreachable)?;
+    let mut last = PublishError::Unreachable;
+    for addr in addrs {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let target = PublishTarget {
+            addr,
+            host: mailbox.host_header.clone(),
+            path_prefix: mailbox.path_prefix.clone(),
+        };
+        match publish(&target, provider_key, wire, left) {
+            Ok(()) => return Ok(()),
+            Err(PublishError::Unreachable) => last = PublishError::Unreachable,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last)
 }
 
 #[cfg(test)]
@@ -512,10 +556,12 @@ pub fn record_endpoint(advertised: &str) -> Result<String, EndpointFormError> {
         let (inner, port) = bracketed
             .split_once("]:")
             .ok_or_else(|| refuse("is not [ipv6]:port"))?;
-        if inner.parse::<std::net::Ipv6Addr>().is_err() {
-            return Err(refuse("has no valid IPv6 address"));
-        }
-        (format!("[{inner}]"), port)
+        // RR1b: the parsed address, in its canonical text (RFC 5952), not the
+        // text as written: the validator reads only the canonical form.
+        let addr = inner
+            .parse::<std::net::Ipv6Addr>()
+            .map_err(|_| refuse("has no valid IPv6 address"))?;
+        (format!("[{addr}]"), port)
     } else {
         let (host, port) = rest.rsplit_once(':').ok_or_else(|| refuse("has no port"))?;
         if let Ok(addr) = host.parse::<std::net::Ipv4Addr>() {

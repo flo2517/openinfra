@@ -129,9 +129,14 @@ func run(args []string) error {
 		Addr:              *listen,
 		Handler:           server.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
-		// No write/read idle timeout games: the bodies are bounded (256
-		// KiB) and the connections are short-lived by design (the Agent
-		// polls; the tenant Puts once per lease).
+		// MR1: a slow client cannot hold a connection open for ever. The bodies
+		// are bounded (256 KiB) and the connections are short-lived by design
+		// (the Agent polls; the tenant Puts once per lease), so these bounds are
+		// generous for honest use.
+		ReadTimeout:    30 * time.Second,
+		WriteTimeout:   30 * time.Second,
+		IdleTimeout:    60 * time.Second,
+		MaxHeaderBytes: 16 << 10,
 	}
 	errCh := make(chan error, 1)
 	go func() {

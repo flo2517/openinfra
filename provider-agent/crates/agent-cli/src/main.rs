@@ -1587,6 +1587,15 @@ async fn handle_start(dev: bool) -> Result<()> {
             anyhow::bail!("plaintext development Agent requires a loopback listen address")
         }
         info!(%addr, "gRPC server listening in loopback plaintext development mode");
+        // PB9: the endpoint publisher runs only with TLS, so a configured mailbox is
+        // not used in dev mode. Say so, rather than ignoring it silently.
+        match endpoint_publish::Settings::from_env() {
+            Ok(Some(_)) => warn!(
+                "AGENT_ENDPOINT_MAILBOXES is set, but this is the --dev plaintext listener: the endpoint publisher is off"
+            ),
+            Ok(None) => {}
+            Err(error) => warn!(%error, "AGENT_ENDPOINT_MAILBOXES is malformed; the endpoint publisher is off in dev mode"),
+        }
         tonic::transport::Server::builder()
             .add_service(service)
             .serve(addr)

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"strings"
@@ -128,8 +129,26 @@ func (s *EndpointRecordStore) RefreshProviders(src ProviderSource) error {
 
 // RunProviderRefresh reads the list at once and then every ProviderListInterval
 // until stop is closed. A failed read keeps the last list (see RefreshProviders).
+// MR2: the first failure of an outage is logged with its error, and the first
+// successful read after it (and the first read at all) is logged, so an outage
+// is visible rather than silent.
 func (s *EndpointRecordStore) RunProviderRefresh(stop <-chan struct{}, src ProviderSource) {
-	_ = s.RefreshProviders(src)
+	failing, seen := false, false
+	refresh := func() {
+		err := s.RefreshProviders(src)
+		if err != nil {
+			if !failing {
+				slog.Warn("endpoint records: provider list read failed; keeping the last list", "error", err)
+			}
+			failing = true
+			return
+		}
+		if failing || !seen {
+			slog.Info("endpoint records: provider list read ok")
+		}
+		failing, seen = false, true
+	}
+	refresh()
 	ticker := time.NewTicker(ProviderListInterval)
 	defer ticker.Stop()
 	for {
@@ -137,7 +156,7 @@ func (s *EndpointRecordStore) RunProviderRefresh(stop <-chan struct{}, src Provi
 		case <-stop:
 			return
 		case <-ticker.C:
-			_ = s.RefreshProviders(src)
+			refresh()
 		}
 	}
 }
