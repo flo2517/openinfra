@@ -127,8 +127,9 @@
 # never joins the Control Plane, changes its signing key with `agent-cli
 # rotate-key` before the tenant submits, and the run ends after row 1 with two
 # payment rows: a partial statement and the closing statement, both signed by
-# the new key and sent by the Agent itself, accepted on chain. Rows 2 and 3
-# do not run.
+# the new key and sent by the Agent itself, accepted on chain. Its encryption
+# key changes too (ADR-045 test 9): a spec sealed before the rotation and one
+# sealed after it both open (rows E1 and E2). Rows 2 and 3 do not run.
 #
 # Infra gating: this suite needs the FULL stack; CI's e2e-migrations job
 # runs only suite 30 -- the full matrix, suite 70 included, runs locally
@@ -301,6 +302,11 @@ wait_until 180 5 "the pull agent's on-chain resource offer (the Control Plane's 
   || fail "the pull agent's on-chain resource offer never landed within 180s (account $agent_chain_account) -- check the Control Plane's resourcemarket reconciler (docker compose logs control-plane); row 1's submission would revert NoEligibleProvider without it"
 log "the pull agent's on-chain resource offer is present (the candidate fact row 1's submission needs)"
 
+# The Agent's own line for one workload deployed from its sealed spec.
+deployed_from_spec() {
+  grep "pull-path deploy succeeded from a verified tenant-signed spec" "$agent_dir/start.log" | grep -qF "$1"
+}
+
 if [[ -n "$rotate_key" ]]; then
   # The offer is two calls (the second declares the zone): wait for both.
   wait_until 120 2 "the Agent's whole offer (start.log)" \
@@ -331,6 +337,40 @@ PY
   wait_until 60 1 "the Agent to exit" bash -c "! kill -0 $old_pid 2>/dev/null || grep -q '^State:.Z' /proc/$old_pid/status" \
     || fail "rotation: the Agent did not exit"
   cp "$agent_dir/start.log" "$agent_dir/start-before-rotation.log"
+
+  # ADR-045 test 9: a lease from before the rotation, with its spec sealed to the
+  # key on chain at that time. It is delivered while the Agent is stopped, so the
+  # Agent opens it for the first time after the rotation, with its replaced key.
+  before_seed="$test_dir/tenant-before.key"
+  (umask 077 && head -c 32 /dev/urandom >"$before_seed")
+  before_account="$("$E2E_BIN_DIR/tenantctl" account --wallet "$before_seed")" \
+    || fail "rotation: tenantctl account failed for the earlier tenant"
+  SUBSTRATE_RPC_URL="$chain_rpc" "$repo_root/deployments/scripts/fund-dev-providers.sh" \
+    "$before_account:suite70-tenant-before" >/dev/null \
+    || fail "rotation: could not fund the earlier tenant"
+  docker pull -q registry.k8s.io/pause:3.9 >/dev/null
+  before_workload="$(uuidgen)"
+  before_out="$test_dir/tenant-before.out"
+  "$E2E_BIN_DIR/tenantctl" submit --wallet "$before_seed" --chain "$chain_rpc" \
+    --mailboxes "http://127.0.0.1:${mailbox_port}" \
+    --image "$(docker inspect --format='{{index .RepoDigests 0}}' registry.k8s.io/pause:3.9)" \
+    --workload-id "$before_workload" --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
+    --zone "$zone_70" --duration-blocks 20000 --wait-secs 120 >"$before_out" 2>&1 \
+    || { cat "$before_out" >&2; fail "rotation: the earlier tenant's submission failed"; }
+  before_lease="$(sed -n 's/^lease: *//p' "$before_out" | head -1)"
+  [[ "$before_lease" =~ ^[0-9]+$ ]] || fail "rotation: no lease id for the earlier tenant (see $before_out)"
+  grep -qE "^provider: *$agent_chain_account\$" "$before_out" && grep -q "delivery:.*HTTP 200" "$before_out" \
+    || { cat "$before_out" >&2; fail "rotation: the earlier lease is not on this Agent, or its spec was not delivered"; }
+  "$E2E_BIN_DIR/tenantctl" escrow fund --wallet "$before_seed" --chain "$chain_rpc" \
+    --lease "$before_lease" --provider "$agent_chain_account" --max-charge 600 \
+    --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 --schema 1 \
+    --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --network-mb-per-second 0 \
+    --yes >"$before_out.escrow" 2>&1 \
+    || { cat "$before_out.escrow" >&2; fail "rotation: the earlier tenant could not fund its escrow"; }
+  [[ "$(onchain_encryption_key)" == "$old_encryption_key" ]] \
+    || fail "rotation: the encryption key changed before the rotation, so the earlier spec proves nothing"
+  log "rotation: lease $before_lease holds a spec sealed to the key about to be replaced"
+
   # The rotation burns a fee and moves a float to the new key; the bond has
   # taken most of what the account was funded with, so top it up first.
   SUBSTRATE_RPC_URL="$chain_rpc" "$repo_root/deployments/scripts/fund-dev-providers.sh" \
@@ -350,6 +390,12 @@ PY
     || fail "rotation: the encryption key on chain did not change (now '${new_encryption_key:0:80}')"
   log "rotation: the encryption key on chain changed from ${old_encryption_key:0:18}... to ${new_encryption_key:0:18}..."
   log "rotation: the Agent runs with its new key"
+  wait_until 180 3 "the Agent to deploy the lease from before the rotation" deployed_from_spec "$before_workload" \
+    || { grep -E "$before_lease|refused" "$agent_dir/start.log" | tail -20 >&2 || true
+         fail "rotation: the Agent did not open the spec of lease $before_lease, sealed to its replaced key (see $agent_dir/start.log)"; }
+  before_container() { [[ "$(docker ps --filter "name=openinfra-${before_workload}" --format '{{.ID}}' | wc -l)" == "1" ]]; }
+  before_container || fail "rotation: no running container for lease $before_lease"
+  echo "row E1  spec sealed to the replaced encryption key: PASS (lease $before_lease, opened after the rotation, container running)"
 fi
 
 # --- THE AC: stop the Control Plane ------------------------------------------
@@ -509,7 +555,7 @@ log "row 1: the tenant funded the escrow of lease $row1_lease"
 # seconds). The log line is the Agent's own; the MARKER below is the
 # chain's evidence.
 wait_until 180 3 "the Agent to deploy the delivered spec (start.log)" \
-  grep -q "pull-path deploy succeeded from a verified tenant-signed spec" "$agent_dir/start.log" \
+  deployed_from_spec "$row1_workload" \
   || {
     # The refusal reason is logged ONCE per lease (mark_once) and would
     # scroll out of a plain tail -- surface it explicitly before the dump.
@@ -519,6 +565,8 @@ wait_until 180 3 "the Agent to deploy the delivered spec (start.log)" \
     fail "row 1: the Agent never deployed the delivered spec (see $agent_dir/start.log)"
   }
 log "row 1: the Agent deployed the verified spec (pull-path deploy succeeded)"
+[[ -z "$rotate_key" ]] \
+  || echo "row E2  spec sealed to the new encryption key: PASS (lease $row1_lease, submitted after the key changed on chain)"
 
 # The on-chain confirmation marker (common.sh's chainverify-backed helper --
 # the chain, not the Agent's log, is the evidence). The confirmation is
@@ -639,6 +687,17 @@ if [[ -n "$rotate_key" ]]; then
   wait_until 420 5 "the Agent's closing statement signed by the new key to be accepted" closed \
     || { tail -30 "$agent_dir/start.log" >&2 || true; fail "rotation: the escrow was not closed by the Agent (escrow: $(escrow_charged 2>&1 || true))"; }
   echo "row R2  closing statement with the new key: PASS (complete_and_payout sent by the Agent, escrow: $(escrow_charged))"
+  # The lease from before the rotation ran all along; its tenant stops it.
+  before_container || fail "rotation: the container of lease $before_lease did not keep running"
+  "$E2E_BIN_DIR/tenantctl" stop --wallet "$before_seed" --chain "$chain_rpc" \
+    --lease-id "$before_lease" --wait-secs 120 >"$before_out.stop" 2>&1 \
+    || { cat "$before_out.stop" >&2; fail "rotation: the earlier tenant could not stop its workload"; }
+  before_removed() {
+    local ids
+    ids="$(docker ps -a --filter "name=openinfra-${before_workload}" --format '{{.ID}}')" && [[ -z "$ids" ]]
+  }
+  wait_until 120 3 "the Agent to remove the earlier workload" before_removed \
+    || fail "rotation: the Agent did not remove the container of lease $before_lease"
   log "rotation run done: rows 2 and 3 are not run"
   exit 0
 fi
