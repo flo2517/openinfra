@@ -26,6 +26,7 @@ package blockchainbridge
 //     funding script's chain-spec guard surviving the switch.
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -34,6 +35,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -70,9 +72,7 @@ func newPKCS8TestRegistrar(t *testing.T, rpc *RPCClient, name string) *Registrar
 // extrinsicNonce decodes a signed extrinsic's nonce: signCall's layout is
 // Compact(len) ++ version(1) signerType(1) account(32) sigType(1)
 // signature(64) ++ era(2, MORTAL since ADR-046/#230) ++ Compact(nonce) ++
-// Compact(tip) ++ call -- parseSettlementCall's walk, stopped after the
-// nonce (its call parse only understands escrow settlements; the funding
-// transfers below are pallet_balances calls).
+// Compact(tip) ++ call.
 func extrinsicNonce(raw []byte) (uint64, bool) {
 	_, offset, err := decodeCompactUint(raw)
 	if err != nil {
@@ -97,11 +97,10 @@ func sealedBlockExtrinsics(t *testing.T, chain *mockChain, number uint64) [][]by
 	t.Helper()
 	chain.mu.Lock()
 	defer chain.mu.Unlock()
-	fork := chain.forks[chain.active]
-	if number >= uint64(len(fork.blocks)) {
-		t.Fatalf("sealed block %d beyond fork %q's %d blocks", number, chain.active, len(fork.blocks))
+	if number >= uint64(len(chain.blocks)) {
+		t.Fatalf("sealed block %d is beyond the chain's %d blocks", number, len(chain.blocks))
 	}
-	return fork.blocks[number].extrinsics
+	return chain.blocks[number].extrinsics
 }
 
 func accountNonce(t *testing.T, chain *mockChain, account [32]byte) uint32 {
@@ -138,8 +137,8 @@ func TestFundAccountFromDedicatedFunderKeyKeepsNoncesIndependent(t *testing.T) {
 	}
 
 	var dest, otherDest [32]byte
-	copy(dest[:], bytesRepeat(0xDD, 32))
-	copy(otherDest[:], bytesRepeat(0xEE, 32))
+	copy(dest[:], bytes.Repeat([]byte{0xDD}, 32))
+	copy(otherDest[:], bytes.Repeat([]byte{0xEE}, 32))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -160,9 +159,7 @@ func TestFundAccountFromDedicatedFunderKeyKeepsNoncesIndependent(t *testing.T) {
 			// The Control Plane's side of the same race: a direct
 			// submission on the bridge key (SubmitDirect is the
 			// plumbing the registrar's own methods build on; the
-			// call itself is immaterial -- the mock's mini-pallet
-			// ignores it, exactly as a non-settlement extrinsic
-			// would move no escrow state).
+			// call itself is immaterial -- the mock executes none).
 			errs[1] = bridge.SubmitDirect(ctx, encodeTransferAllowDeathCall(otherDest, 1))
 		}()
 		wg.Wait()
@@ -206,6 +203,31 @@ func TestFundAccountFromDedicatedFunderKeyKeepsNoncesIndependent(t *testing.T) {
 }
 
 // --- the dev-stack wiring facts #312 rests on (drift tests) ------------------
+
+// Every file the compose node builds its genesis from must reach the Agent's
+// spec export too: a spec missing one has another genesis hash, and the Agent's
+// light client then finds no peer.
+func TestAgentChainSpecExportTakesTheComposeGenesisFiles(t *testing.T) {
+	repoRoot := filepath.Join("..", "..", "..")
+	compose, err := os.ReadFile(filepath.Join(repoRoot, "deployments", "docker-compose.yml"))
+	if err != nil {
+		t.Fatalf("read docker-compose.yml: %v", err)
+	}
+	export, err := os.ReadFile(filepath.Join(repoRoot, "deployments", "scripts", "export-agent-chain-spec.sh"))
+	if err != nil {
+		t.Fatalf("read export-agent-chain-spec.sh: %v", err)
+	}
+	names := regexp.MustCompile(`(?m)^\s+(OPENINFRA_DEV_[A-Z_]+_FILE):`).FindAllStringSubmatch(string(compose), -1)
+	if len(names) < 3 {
+		t.Fatalf("found %d genesis files in docker-compose.yml, expected the sudo, funder and governance ones", len(names))
+	}
+	for _, name := range names {
+		if !strings.Contains(string(export), "docker_env+=(-e "+name[1]+"=") &&
+			!strings.Contains(string(export), "docker_env=(-e "+name[1]+"=") {
+			t.Errorf("docker-compose.yml gives the node %s, the spec export does not pass it on", name[1])
+		}
+	}
+}
 
 func TestFunderSignerWiringMatchesTheDevStack(t *testing.T) {
 	repoRoot := filepath.Join("..", "..", "..")

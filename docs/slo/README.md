@@ -18,16 +18,16 @@ All ratios and percentiles are over a rolling 30 days.
 | SLI-4 | Workload interruption | Workloads that were `RUNNING` and then ended `FAILED` | ≤ 1 % | `queries.sql` |
 | SLI-5 | Finality delay | Time between a node showing a block as best and showing it as finalized | p50 ≤ 12 s, p99 ≤ 30 s | [`measure-chain-slo.py`](../../deployments/scripts/measure-chain-slo.py) |
 | SLI-6 | Chain liveness | Longest period without finality progress, and block interval (slots are 3 s) | no stall > 60 s; block interval p95 ≤ 6 s | `measure-chain-slo.py` |
-| SLI-7 | Settlement delay | Time from metering evidence queued for settlement to finalized on chain | p95 ≤ 60 s, p99 ≤ 10 min | `queries.sql` |
-| SLI-8 | Settlement failure | Settlements ending `failed_terminal`, out of those that ended | ≤ 0.1 % | `queries.sql` |
+| SLI-7 | Settlement delay | Time from the Agent signing a settlement statement to its acceptance in a finalized block | p95 ≤ 60 s, p99 ≤ 10 min | not measured, see [gap 6](#gaps) |
+| SLI-8 | Settlement failure | Leases whose closing statement the chain never accepted, out of ended leases with a funded escrow | ≤ 0.1 % | not measured, see [gap 6](#gaps) |
 
 Why these values:
 
 - **SLI-2:** the orchestrator polls every second, one deploy attempt is capped at 75 s, and the first retry waits 5 s. A p95 of 90 s allows a cold image pull plus lease finalization. It does not allow repeated retries.
 - **SLI-5 and SLI-6:** with 3 s slots and GRANDPA, finality a few blocks behind the best block is normal. 30 s is about ten blocks.
-- **SLI-7:** the settlement relay polls every 2 s, so the delay is mostly inclusion and finality.
+- **SLI-7:** the Agent submits a statement as soon as it is signed, so the delay is mostly inclusion and finality.
 
-Settlement delay here means evidence to finalized inclusion. The time until funds can no longer be contested is set by the runtime's dispute and refund windows, not by performance.
+Settlement delay here means statement to finalized inclusion. The time until funds can no longer be contested is set by the runtime's dispute and refund windows, not by performance.
 
 ## Operator objective for a Portal
 
@@ -62,3 +62,4 @@ These are needed before the objectives can be called measured:
 3. **The SQL indicators are one Portal's view.** A workload submitted with no Control Plane leaves no row there. The signed event log of #339 and the chain are the place to measure that path.
 4. **No metrics endpoint.** The Control Plane and the Agent expose no metrics, so nothing alerts when a budget is burning.
 5. **No stop delay (kill-test row K5).** The event log records that a workload stopped, not when the stop was asked for.
+6. **No settlement measurement.** The provider's own Agent settles, and a provider is paid only in `chain_mode` `verify` or `pull` ([ADR-029](../adr/029-metering-billing-escrow-settlement.md), Amendment 2 §8). No database sees that path, so SLI-7 and SLI-8 need a reader of the chain's escrow events and of the Agent's log.

@@ -9,8 +9,14 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"log/slog"
+	"net"
+	"net/netip"
 	"net/url"
+	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -96,6 +102,17 @@ const (
 // ChallengeClientConfig configures dialing an Agent's mTLS gRPC server.
 type ChallengeClientConfig struct {
 	Resolver *EndpointResolver
+	// Records, if non-nil, is asked first for the provider's endpoint from its
+	// signed endpoint record (ADR-013 amendment §2), keyed on the account. The
+	// dashboard Resolver is used only when Records knows no valid record.
+	Records *RecordReader
+	// AllowPrivateEndpoints is the dev option: an endpoint in a private or other
+	// non-public range is dialed. Off in production (RR3).
+	AllowPrivateEndpoints bool
+	// NoDashboardFallback turns the dashboard fallback off: a provider with no
+	// signed record ever held is not dialed (a challenge that cannot be attempted).
+	// The K6 suite sets it, so a run cannot pass through the dashboard.
+	NoDashboardFallback bool
 	// ClientCertificate is presented as this validator's mTLS client
 	// identity -- see blockchainbridge.Registrar.ClientIdentity.
 	ClientCertificate tls.Certificate
@@ -136,6 +153,50 @@ func NewChallengeClient(config ChallengeClientConfig) *ChallengeClient {
 	return &ChallengeClient{config: config}
 }
 
+// errBadSignedEndpoint: the provider signed a record that verifies and fails the
+// endpoint rule (RR9c). The provider's own answer: a failed challenge.
+var errBadSignedEndpoint = errors.New("the provider's signed endpoint record fails the endpoint rule")
+
+// errNoSignedRecord: the provider is listed and has no signed record held, and the
+// dashboard fallback is off (VALIDATOR_DASHBOARD_FALLBACK=off). See challenge.
+var errNoSignedRecord = errors.New("no signed endpoint record")
+
+// endpointFor returns the Agent endpoint for a provider. A held record is the
+// answer, expired or not: the dashboard replaces a record only when the reader
+// never held one (SourceNone), and a provider the chain does not list is not
+// dialed at all.
+func (c *ChallengeClient) endpointFor(ctx context.Context, providerID string, account *[32]byte, registered bool) (AgentEndpoint, error) {
+	if account != nil && c.config.Records != nil {
+		endpoint, source := c.config.Records.Endpoint(ctx, *account, registered)
+		switch source {
+		case SourceRecord, SourceExpired:
+			acct := *account
+			endpoint.refresh = func(ctx context.Context) (AgentEndpoint, bool) {
+				fresh, src := c.config.Records.Refresh(ctx, acct, registered)
+				return fresh, src == SourceRecord || src == SourceExpired
+			}
+			return endpoint, nil
+		case SourceNotLive:
+			return AgentEndpoint{}, fmt.Errorf("provider %s is not Verified or Active on the chain; not dialed", providerID)
+		case SourceNone:
+			if c.config.NoDashboardFallback {
+				return AgentEndpoint{}, fmt.Errorf("provider %s has no signed endpoint record and the dashboard fallback is off; not dialed (%s): %w", providerID, endpoint.answers, errNoSignedRecord)
+			}
+		case SourceRefused:
+			// RR9c: the provider published a record the validator refuses. It is not
+			// dialed, and the dashboard is not asked for it.
+			return AgentEndpoint{}, fmt.Errorf("provider %s (%s): %w", providerID, endpoint.answers, errBadSignedEndpoint)
+		case SourceUnanswered:
+			// RR9b: a mailbox did not answer, so the lack of a record is not the
+			// provider's fault. Not dialed and not scored; the caller tries again later.
+			if c.config.NoDashboardFallback {
+				return AgentEndpoint{}, fmt.Errorf("provider %s: no mailbox answered for its record and the dashboard fallback is off; not dialed", providerID)
+			}
+		}
+	}
+	return c.config.Resolver.Resolve(ctx, providerID)
+}
+
 // Challenge resolves providerID's Agent endpoint, dials it over mTLS,
 // sends a fresh randomized challenge for dimension, and verifies the
 // response. It never returns a non-nil error for a challenge that simply
@@ -147,12 +208,25 @@ func NewChallengeClient(config ChallengeClientConfig) *ChallengeClient {
 // attempted at all (e.g. discovery failed, dimension is invalid) --
 // distinct from "attempted and failed."
 func (c *ChallengeClient) Challenge(ctx context.Context, providerID string, dimension blockchainbridge.ScoreDimension) (ChallengeResult, error) {
+	return c.challenge(ctx, providerID, nil, false, dimension)
+}
+
+// ChallengeAccount is Challenge keyed on the provider's chain account: the
+// endpoint comes from its signed record when one is held. registered reports
+// whether the chain lists the account as Verified or Active.
+func (c *ChallengeClient) ChallengeAccount(ctx context.Context, account [32]byte, registered bool, dimension blockchainbridge.ScoreDimension) (ChallengeResult, error) {
+	return c.challenge(ctx, providerIDHex(account), &account, registered, dimension)
+}
+
+func (c *ChallengeClient) challenge(ctx context.Context, providerID string, account *[32]byte, registered bool, dimension blockchainbridge.ScoreDimension) (ChallengeResult, error) {
 	challengeType, err := challengeTypeForDimension(dimension)
 	if err != nil {
 		return ChallengeResult{}, err
 	}
-	endpoint, err := c.config.Resolver.Resolve(ctx, providerID)
+	endpoint, err := c.endpointFor(ctx, providerID, account, registered)
 	if err != nil {
+		// errNoSignedRecord is returned as is (wrapped): the caller decides whether
+		// a provider with no record is scored failed (see run.go, RR9b).
 		return ChallengeResult{}, fmt.Errorf("resolve agent endpoint for provider %s: %w", providerID, err)
 	}
 
@@ -249,16 +323,71 @@ func (c *ChallengeClient) callSolveChallenge(ctx context.Context, endpoint Agent
 // the two call sites; the security discussion in callSolveChallenge's
 // doc comment applies unchanged to every caller of dial.
 func (c *ChallengeClient) dial(ctx context.Context, endpoint AgentEndpoint) (*grpc.ClientConn, error) {
-	parsed, err := url.Parse(endpoint.AgentEndpoint)
-	if err != nil || parsed.Scheme != "https" || parsed.Host == "" {
-		return nil, fmt.Errorf("agent endpoint %q is not a valid https address", endpoint.AgentEndpoint)
+	connection, mismatch, err := c.dialOnce(ctx, endpoint)
+	if err != nil && mismatch && endpoint.refresh != nil {
+		// RR4: the Agent's key does not match the pin in the record. One fresh
+		// read, and one more dial if the pin changed.
+		if fresh, ok := endpoint.refresh(ctx); ok && fresh.KeyPin != endpoint.KeyPin {
+			connection, _, err = c.dialOnce(ctx, fresh)
+		}
 	}
+	return connection, err
+}
+
+// dialOnce resolves the endpoint's host once, refuses the whole endpoint if any
+// address it resolves to is not public (RR3), and dials the first checked address
+// with the name kept for certificate verification. mismatch reports a key that
+// does not match the record's pin.
+func (c *ChallengeClient) dialOnce(ctx context.Context, endpoint AgentEndpoint) (connection *grpc.ClientConn, mismatch bool, err error) {
+	host, port := endpoint.Host, endpoint.Port
+	if host == "" {
+		parsed, parseErr := url.Parse(endpoint.AgentEndpoint)
+		if parseErr != nil || parsed.Scheme != "https" || parsed.Hostname() == "" {
+			return nil, false, fmt.Errorf("agent endpoint %q is not a valid https address", endpoint.AgentEndpoint)
+		}
+		number, _ := strconv.ParseUint(parsed.Port(), 10, 16)
+		host, port = parsed.Hostname(), uint16(number)
+	}
+	if port == 0 {
+		return nil, false, fmt.Errorf("agent endpoint %q has no port", host)
+	}
+
+	dialCtx, cancel := context.WithTimeout(ctx, c.config.DialTimeout)
+	defer cancel()
+	addrs, err := resolveAgentAddrs(dialCtx, host)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, addr := range addrs {
+		if !addressAllowed(addr, c.config.AllowPrivateEndpoints) {
+			return nil, false, fmt.Errorf("agent %s resolves to %s, which is not a public address; refused", host, addr)
+		}
+	}
+
+	pin := endpoint.KeyPin
+	unpinned := pin == [32]byte{}
+	if unpinned {
+		slog.Default().Warn("networkvalidator: the agent's key is not pinned; its record carries no pin", "host", host)
+	}
+	var pinMismatch atomic.Bool
 	tlsConfig := &tls.Config{
 		MinVersion:       tls.VersionTLS13,
 		Certificates:     []tls.Certificate{c.config.ClientCertificate},
-		ServerName:       parsed.Hostname(),
+		ServerName:       host,
 		CurvePreferences: pki.CurvePreferences(),
-		VerifyConnection: pki.RequireEd25519Leaf,
+		VerifyConnection: func(state tls.ConnectionState) error {
+			if err := pki.RequireEd25519Leaf(state); err != nil {
+				return err
+			}
+			if unpinned {
+				return nil
+			}
+			if sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo) != pin {
+				pinMismatch.Store(true)
+				return errors.New("the agent's key does not match the pin in its record")
+			}
+			return nil
+		},
 	}
 	if c.config.AgentServerCAPool != nil {
 		tlsConfig.RootCAs = c.config.AgentServerCAPool
@@ -268,10 +397,9 @@ func (c *ChallengeClient) dial(ctx context.Context, endpoint AgentEndpoint) (*gr
 		tlsConfig.InsecureSkipVerify = true //nolint:gosec // documented gap, see AgentServerTrustGap
 	}
 
-	dialCtx, cancel := context.WithTimeout(ctx, c.config.DialTimeout)
-	defer cancel()
-	connection, err := grpc.DialContext(
-		dialCtx, parsed.Host,
+	target := net.JoinHostPort(addrs[0].String(), strconv.Itoa(int(port)))
+	connection, err = grpc.DialContext(
+		dialCtx, target,
 		grpc.WithTransportCredentials(credentials.NewTLS(tlsConfig)),
 		grpc.WithBlock(),
 		// grpc-go's default per-message limit (4 MiB, both directions)
@@ -288,9 +416,25 @@ func (c *ChallengeClient) dial(ctx context.Context, endpoint AgentEndpoint) (*gr
 		),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("dial agent %s: %w", parsed.Host, err)
+		return nil, pinMismatch.Load(), fmt.Errorf("dial agent %s: %w", host, err)
 	}
-	return connection, nil
+	return connection, false, nil
+}
+
+// resolveAgentAddrs returns the addresses an endpoint host stands for: the literal
+// itself, or every address the name resolves to (RR3).
+func resolveAgentAddrs(ctx context.Context, host string) ([]netip.Addr, error) {
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return []netip.Addr{addr}, nil
+	}
+	found, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return nil, fmt.Errorf("resolve agent %s: %w", host, err)
+	}
+	if len(found) == 0 {
+		return nil, fmt.Errorf("agent %s resolves to no address", host)
+	}
+	return found, nil
 }
 
 // signedChallengeBytes reproduces exactly what agent-api's solve_challenge

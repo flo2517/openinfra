@@ -6,9 +6,12 @@
 //! touches interfaces and network namespaces.
 
 pub mod addressing;
+pub mod controller;
+pub mod dial;
 pub mod docker;
 pub mod helper;
 pub mod keys;
+pub mod private_file;
 pub mod protocol;
 pub mod reconcile;
 pub mod secret;

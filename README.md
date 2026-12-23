@@ -22,7 +22,7 @@ OpenInfra Network is an MVP of a decentralized provider cloud. Independent provi
 3. **Run.** The Agent runs the container through Docker. A workload is reported `RUNNING` only once its lease is `Active` at a **finalized** block and the Agent has confirmed the container is up.
 4. **Account.** Availability evidence from Network Validators feeds reputation, and escrowed payments and Reward Points settle on chain.
 
-**Agent chain access** ([ADR-044](docs/adr/044-agent-chain-access-and-pull-dispatch.md)) is opt-in through `chain_mode`, which is `off` by default.
+**Agent chain access** ([ADR-044](docs/adr/044-agent-chain-access-and-pull-dispatch.md)) is opt-in through `chain_mode`, which is `off` by default. A provider is paid from an escrow only in `verify` or `pull` mode, where its Agent submits its own signed statements.
 - In `verify` mode, the Agent checks every pushed deploy against finalized chain state with an embedded smoldot light client, and signs its own deploy confirmation.
 - In `pull` mode, it also discovers its leases from the chain, and abandons leases that never receive a spec.
 
@@ -57,7 +57,7 @@ The index is the `#[runtime::pallet_index]` in `construct_runtime`. It is part o
 | 14 | `pallet-openinfra-rewards` | Reward Points accounting | `claim_reward`, `settle_provider_reward` (ADR-047 §4; the root-gated `calculate_reward` was removed in ADR-047 §7 step 4) |
 | 15 | `pallet-availability` | Heartbeats and availability proofs ([ADR-047 §3](docs/adr/047-validator-driven-challenges-and-derived-rewards.md): root-issued challenges removed — validator rounds are the challenge mechanism) | `submit_heartbeat`, `submit_proof` |
 | 16 | `pallet-network-validator` | Validator identity, stake, evidence rounds (`MinQuorum` 3) and disputes ([ADR-011](docs/adr/011-network-validator-protocol.md)) | `register_validator`, `submit_evidence`, `close_round`, `dispute_round` |
-| 17 | `pallet-escrow` | Lease payments: escrow, metering-gated payout, streaming settlement, disputes ([ADR-029](docs/adr/029-metering-billing-escrow-settlement.md)) | `fund_escrow`, `complete_and_payout`, `stream_settle`, `dispute_escrow` |
+| 17 | `pallet-escrow` | Lease payments: escrow, metering-gated payout, streaming settlement, disputes ([ADR-029](docs/adr/029-metering-billing-escrow-settlement.md)) | `fund_escrow`, `complete_and_payout`, `stream_settle`, `release_payout`, `dispute_escrow` |
 | 18 | `pallet-provider-slashing` | Slashing stake for missed availability, with appeal ([ADR-036](docs/adr/036-provider-slashing-economics.md)) | `record_breach`, `appeal_slash`, `execute_slash` |
 | 19 | `pallet-scheduling` | The on-chain scheduling decision and deploy confirmation ([ADR-038](docs/adr/038-on-chain-workload-orchestration.md)) | `schedule_workload`, `confirm_deployed_by_provider`, `abandon_unstarted_lease`, `set_on_chain_scheduling` |
 | 21 | `pallet-governance` | Validator-quorum governance, two thirds of the active validator set plus a timelock ([ADR-049](docs/adr/049-decentralized-identity-governance-validators.md) stage A: **inert**, no runtime origin accepts it yet) | `propose`, `vote`, `execute`, `expire` |

@@ -644,12 +644,6 @@ impl ChainVerifier for OperatorNodeSource {
         crate::verifier::parse_keys_response("state_getKeysPaged", &value)
     }
 
-    fn genesis_hash(&self) -> Option<[u8; 32]> {
-        // The operator source binds the genesis at construction (fail-closed:
-        // an unbindable node is a construction error), so this is always Some.
-        Some(self.genesis_hash)
-    }
-
     async fn signing_genesis_hash(&self) -> Result<[u8; 32], ChainError> {
         // Bound at construction from the node's own chain_getBlockHash(0)
         // (fail-closed): always available here (design §4.2).

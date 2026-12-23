@@ -7,7 +7,7 @@
 //! configures a mesh only in a namespace that is that container's alone, and
 //! only for a container that cannot administer it.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -16,15 +16,16 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 
 use crate::addressing::{interface_name, overlay_address, MAX_MEMBERS, PREFIX_LEN};
 use crate::protocol::{read_line, Handshake, Peer, Request, Response};
+use crate::reconcile::reachable;
 use crate::secret::Key;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -225,19 +226,24 @@ fn check_confined(container: &Container) -> Result<(), String> {
 /// A peer's endpoint is reached from the host namespace, so it must name
 /// another host.
 fn usable_endpoint(endpoint: SocketAddr) -> bool {
-    let address = endpoint.ip().to_canonical();
+    endpoint.port() != 0 && usable_address(endpoint.ip())
+}
+
+/// Whether an address can name another host at all. The floor no setting
+/// lowers: the helper refuses a whole call that names one below it.
+pub fn usable_address(address: IpAddr) -> bool {
+    let address = address.to_canonical();
     let local_or_group = match address {
         IpAddr::V4(v4) => v4.is_link_local() || v4.is_broadcast() || v4.octets()[0] == 0,
         IpAddr::V6(v6) => v6.segments()[0] & 0xffc0 == 0xfe80,
     };
-    endpoint.port() != 0
-        && !address.is_loopback()
+    !address.is_loopback()
         && !address.is_unspecified()
         && !address.is_multicast()
         && !local_or_group
 }
 
-fn check_peers(peers: &[Peer]) -> Result<(), String> {
+pub(crate) fn check_peers(peers: &[Peer]) -> Result<(), String> {
     if peers.len() >= usize::from(MAX_MEMBERS) {
         return Err("more peers than a network can have".into());
     }
@@ -257,17 +263,47 @@ fn check_peers(peers: &[Peer]) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_handshakes(output: &str) -> Vec<Handshake> {
-    output
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// From `wg show <name> latest-handshakes` and `endpoints`.
+fn parse_handshakes(handshakes: &str, endpoints: &str) -> Vec<Handshake> {
+    let endpoints: BTreeMap<&str, SocketAddr> = endpoints
+        .lines()
+        .filter_map(|line| {
+            let (key, endpoint) = line.split_once('\t')?;
+            Some((key, endpoint.trim().parse().ok()?))
+        })
+        .collect();
+    handshakes
         .lines()
         .filter_map(|line| {
             let (key, at) = line.split_once('\t')?;
             Some(Handshake {
                 public_key: Key::from_base64(key)?,
                 at: at.trim().parse().ok().filter(|&at| at != 0),
+                endpoint: endpoints.get(key).copied(),
             })
         })
         .collect()
+}
+
+/// The peers WireGuard is sending to without a recent answer.
+fn stale_endpoints(peers: &[Handshake], now_unix: u64) -> BTreeSet<[u8; 32]> {
+    peers
+        .iter()
+        .filter(|h| h.endpoint.is_some() && !reachable(Some(h), now_unix))
+        .map(|h| h.public_key.0)
+        .collect()
+}
+
+async fn handshakes(ns: &Namespace, name: &str) -> Result<Vec<Handshake>, String> {
+    let at = run_in(ns, &["wg", "show", name, "latest-handshakes"], None).await?;
+    let endpoints = run_in(ns, &["wg", "show", name, "endpoints"], None).await?;
+    Ok(parse_handshakes(&at, &endpoints))
 }
 
 impl<C: Containers> Helper<C> {
@@ -485,8 +521,15 @@ impl<C: Containers> Helper<C> {
                 run_in(&ns, &["wg", "set", &name, "peer", text, "remove"], None).await?;
             }
         }
+        let stale = stale_endpoints(&handshakes(&ns, &name).await?, unix_now());
         for peer in peers {
             let key = peer.public_key.to_base64();
+            // `wg` cannot clear an endpoint: the peer is removed and added
+            // again without one.
+            if peer.forget_endpoint && stale.contains(&peer.public_key.0) {
+                let remove = ["wg", "set", &name, "peer", &key, "remove"];
+                run_in(&ns, &remove, None).await?;
+            }
             let address = overlay_address(peer.slot).ok_or("slot out of range")?;
             let allowed = format!("{address}/32");
             let endpoint = peer.endpoint.map(|e| e.to_string());
@@ -509,8 +552,7 @@ impl<C: Containers> Helper<C> {
             }
             run_in(&ns, &argv, Some(psk.as_bytes())).await?;
         }
-        let shown = run_in(&ns, &["wg", "show", &name, "latest-handshakes"], None).await?;
-        Ok(parse_handshakes(&shown))
+        handshakes(&ns, &name).await
     }
 
     async fn detach(&self, lease_id: u64, container_id: &str) -> Result<(), String> {
@@ -532,19 +574,30 @@ impl<C: Containers> Helper<C> {
     }
 }
 
+/// Connections answered at once. The Agent makes one request at a time; more
+/// wait in the socket's backlog, so that they cannot use up the helper.
+const MAX_CONNECTIONS: usize = 8;
+
 /// Serves `listener` for the one user allowed to call: `agent_uid`.
 pub async fn serve<C: Containers + 'static>(
     helper: Arc<Helper<C>>,
     listener: UnixListener,
     agent_uid: u32,
 ) -> std::io::Result<()> {
+    let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
+        // Never closed, so this only waits for a place.
+        let place = Arc::clone(&connections)
+            .acquire_owned()
+            .await
+            .map_err(std::io::Error::other)?;
         let (stream, _) = listener.accept().await?;
         let helper = Arc::clone(&helper);
         tokio::spawn(async move {
             if let Err(error) = answer(helper, stream, agent_uid).await {
                 tracing::warn!(%error, "mesh helper connection failed");
             }
+            drop(place);
         });
     }
 }
@@ -717,6 +770,7 @@ mod tests {
             slot,
             endpoint: None,
             preshared_key: Key([9; 32]),
+            forget_endpoint: false,
         };
         let local = Peer {
             endpoint: Some("127.0.0.1:51820".parse().unwrap()),
@@ -759,6 +813,7 @@ mod tests {
                 slot: 1,
                 endpoint: None,
                 preshared_key: Key([2; 32]),
+                forget_endpoint: false,
             }],
         })
         .unwrap();
@@ -800,11 +855,65 @@ mod tests {
     }
 
     #[test]
+    fn only_an_unanswered_endpoint_counts_as_stale() {
+        let key = |n: u8| Key([n; 32]);
+        let line = |n: u8, value: &str| format!("{}\t{value}\n", *key(n).to_base64());
+        let endpoints = [
+            line(1, "93.184.216.1:1"),
+            line(2, "[2606:2800::1]:1"),
+            line(3, "93.184.216.3:1"),
+            line(4, "(none)"),
+        ]
+        .concat();
+        let at = [line(1, "990"), line(2, "700"), line(3, "0"), line(4, "0")].concat();
+        let peers = parse_handshakes(&at, &endpoints);
+        assert_eq!(peers[0].endpoint, "93.184.216.1:1".parse().ok());
+        assert_eq!(
+            stale_endpoints(&peers, 1_000),
+            BTreeSet::from([[2; 32], [3; 32]])
+        );
+    }
+
+    #[test]
     fn handshakes_are_read_from_wg_output() {
         let key = Key([3; 32]).to_base64();
-        let parsed = parse_handshakes(&format!("{0}\t0\n{0}\t17\ngarbage\n", *key));
+        let parsed = parse_handshakes(&format!("{0}\t0\n{0}\t17\ngarbage\n", *key), "");
         assert_eq!(parsed.len(), 2);
         assert_eq!((parsed[0].at, parsed[1].at), (None, Some(17)));
+    }
+
+    #[tokio::test]
+    async fn connections_beyond_the_limit_wait_for_a_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("mesh.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let uid = std::fs::metadata(&socket).unwrap().uid();
+        let helper = Arc::new(Helper::new(
+            One(container("true", "7")),
+            51820..=51999,
+            LinkKind::Kernel,
+        ));
+        tokio::spawn(serve(helper, listener, uid));
+        // Callers that connect and say nothing.
+        let mut idle = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            idle.push(UnixStream::connect(&socket).await.unwrap());
+        }
+        let client = crate::protocol::HelperClient::new(&socket);
+        // Refused on its port before any command runs.
+        let request = attach(ID, 0, 53);
+        let call = client.call(&request);
+        tokio::pin!(call);
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut call).await;
+        assert!(early.is_err(), "answered beyond the limit");
+        idle.pop();
+        let answered = tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .expect("a place was freed");
+        assert!(matches!(
+            answered,
+            Err(crate::protocol::CallError::Refused(_))
+        ));
     }
 
     #[tokio::test]

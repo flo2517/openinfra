@@ -17,6 +17,24 @@ pub trait IdentityManager: Send + Sync {
         public_key: &[u8],
     ) -> Result<bool, IdentityError>;
 
+    /// ADR-049 Amendment 6: the identity this key acts for, when the key is
+    /// not the identity's own, as after a rotation. `None` for a key that
+    /// signs for itself.
+    async fn acts_for(&self) -> Result<Option<[u8; 32]>, IdentityError> {
+        Ok(None)
+    }
+
+    /// The chain account the provider's records are keyed by: the identity
+    /// this key acts for, else the key's own public half.
+    async fn account(&self) -> Result<[u8; 32], IdentityError> {
+        if let Some(identity) = self.acts_for().await? {
+            return Ok(identity);
+        }
+        let public_key =
+            hex::decode(self.get_public_key().await?).map_err(|_| IdentityError::InvalidKey)?;
+        public_key.try_into().map_err(|_| IdentityError::InvalidKey)
+    }
+
     /// ADR-050 stage 1: a composite Ed25519 + ML-DSA-65 signature over
     /// `message` under the surface context `ctx`, by the composite identity
     /// built on this identity key. `Ok(None)` means this manager has no
@@ -34,6 +52,8 @@ pub trait IdentityManager: Send + Sync {
 pub struct Ed25519IdentityManager {
     signing_key: SigningKey,
     key_path: PathBuf,
+    /// The identity this key was rotated in for, from [`account_path`].
+    acts_for: Option<[u8; 32]>,
     /// The composite identity, loaded (or created) on first use.
     composite: std::sync::OnceLock<CompositeKeyPair>,
 }
@@ -48,8 +68,10 @@ impl Ed25519IdentityManager {
                     .try_into()
                     .map_err(|_| IdentityError::InvalidKey)?,
             );
+            let acts_for = read_acts_for(&key_path, &signing_key)?;
             let identity = Self {
                 signing_key,
+                acts_for,
                 key_path,
                 composite: std::sync::OnceLock::new(),
             };
@@ -74,6 +96,7 @@ impl Ed25519IdentityManager {
         Ok(Self {
             signing_key,
             key_path,
+            acts_for: None,
             composite: std::sync::OnceLock::new(),
         })
     }
@@ -93,10 +116,84 @@ impl Ed25519IdentityManager {
         self.signing_key.to_bytes()
     }
 
+    /// The key file's path plus `.account`: the identity account, once the
+    /// key has been rotated (ADR-049 Amendment 6).
+    pub fn account_path(&self) -> PathBuf {
+        with_suffix(&self.key_path, ".account")
+    }
+
+    /// The key file's path plus `.next`: the key a rotation is moving to,
+    /// kept there until the chain has taken it.
+    pub fn next_key_path(&self) -> PathBuf {
+        with_suffix(&self.key_path, ".next")
+    }
+
+    /// The key of a rotation in progress, if one is on disk.
+    pub fn next_key(&self) -> Result<Option<NextKey>, IdentityError> {
+        let path = self.next_key_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        Ok(Some(NextKey(read_signing_key(&path)?)))
+    }
+
+    /// The key file's path plus `.next.deadline`: the last block at which a
+    /// rotation signed with the next key can still land.
+    fn next_deadline_path(&self) -> PathBuf {
+        with_suffix(&self.key_path, ".next.deadline")
+    }
+
+    /// The deadline of the rotation in progress. `None` when none was written:
+    /// nothing was signed with that key.
+    pub fn next_key_deadline(&self) -> Result<Option<u32>, IdentityError> {
+        let path = self.next_deadline_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let data = keyfile::read_private_key(&path).map_err(load_error)?;
+        Ok(data.as_slice().try_into().ok().map(u32::from_le_bytes))
+    }
+
+    /// A new next key for a rotation that is valid until `deadline`, written
+    /// to disk before anything is signed with it. It replaces the key of an
+    /// earlier attempt: call it only once that one can no longer land.
+    pub fn generate_next_key(&self, deadline: u32) -> Result<NextKey, IdentityError> {
+        for path in [self.next_deadline_path(), self.next_key_path()] {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(IdentityError::KeyGenFailure),
+            }
+        }
+        let key = SigningKey::generate(&mut OsRng);
+        write_private_key(&self.next_key_path(), &key.to_bytes())?;
+        write_private_key(&self.next_deadline_path(), &deadline.to_le_bytes())?;
+        Ok(NextKey(key))
+    }
+
+    /// Makes the next key this identity's key. Call it only once the chain
+    /// shows that key as the present key: it replaces the key file.
+    pub fn adopt_next_key(self) -> Result<Self, IdentityError> {
+        let identity = match self.acts_for {
+            Some(identity) => identity,
+            None => self.signing_key.verifying_key().to_bytes(),
+        };
+        // Written first: stopped between the two steps, the old key still
+        // reads its own account and the next run finishes the rotation.
+        let account_path = self.account_path();
+        if !account_path.exists() {
+            write_private_key(&account_path, &identity)?;
+        }
+        std::fs::rename(self.next_key_path(), &self.key_path)
+            .and_then(|()| keyfile::sync_directory_of(&self.key_path))
+            .map_err(|_| IdentityError::KeyGenFailure)?;
+        // Left behind, it would only describe a key that is no longer "next".
+        let _ = std::fs::remove_file(self.next_deadline_path());
+        Self::new(self.key_path)
+    }
+
     pub fn mldsa_seed_path(&self) -> PathBuf {
-        let mut path = self.key_path.clone().into_os_string();
-        path.push(".mldsa");
-        PathBuf::from(path)
+        with_suffix(&self.key_path, ".mldsa")
     }
 
     /// The ADR-050 composite Ed25519 + ML-DSA-65 identity built on this
@@ -136,6 +233,47 @@ impl Ed25519IdentityManager {
     }
 }
 
+/// A key that a rotation is moving the identity to.
+pub struct NextKey(SigningKey);
+
+impl NextKey {
+    pub fn public_key(&self) -> [u8; 32] {
+        self.0.verifying_key().to_bytes()
+    }
+
+    pub fn sign(&self, message: &[u8]) -> [u8; 64] {
+        self.0.sign(message).to_bytes()
+    }
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut path = path.as_os_str().to_os_string();
+    path.push(suffix);
+    PathBuf::from(path)
+}
+
+fn read_signing_key(path: &Path) -> Result<SigningKey, IdentityError> {
+    let data = keyfile::read_private_key(path).map_err(load_error)?;
+    Ok(SigningKey::from_bytes(
+        data.as_slice()
+            .try_into()
+            .map_err(|_| IdentityError::InvalidKey)?,
+    ))
+}
+
+fn read_acts_for(key_path: &Path, key: &SigningKey) -> Result<Option<[u8; 32]>, IdentityError> {
+    let path = with_suffix(key_path, ".account");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let data = keyfile::read_private_key(&path).map_err(load_error)?;
+    let identity: [u8; 32] = data
+        .as_slice()
+        .try_into()
+        .map_err(|_| IdentityError::InvalidKey)?;
+    Ok((identity != key.verifying_key().to_bytes()).then_some(identity))
+}
+
 fn write_private_key(path: &Path, bytes: &[u8]) -> Result<(), IdentityError> {
     keyfile::write_private_key(path, bytes).map_err(|_| IdentityError::KeyGenFailure)
 }
@@ -159,6 +297,10 @@ impl IdentityManager for Ed25519IdentityManager {
     async fn sign(&self, message: &[u8]) -> Result<Vec<u8>, IdentityError> {
         let signature = self.signing_key.sign(message);
         Ok(signature.to_bytes().to_vec())
+    }
+
+    async fn acts_for(&self) -> Result<Option<[u8; 32]>, IdentityError> {
+        Ok(self.acts_for)
     }
 
     async fn sign_composite(
@@ -307,5 +449,45 @@ mod tests {
             set_mode(exposed, 0o600);
         }
         assert!(Ed25519IdentityManager::new(key_path).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_rotated_key_acts_for_the_first_keys_account() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("identity.key");
+        let identity = Ed25519IdentityManager::generate(path.clone()).unwrap();
+        let first = identity.account().await.unwrap();
+        assert_eq!(identity.acts_for().await.unwrap(), None);
+        assert!(identity.next_key().unwrap().is_none());
+
+        let dropped = identity.generate_next_key(7).unwrap().public_key();
+        // Another attempt replaces the key and its deadline.
+        let next = identity.generate_next_key(9).unwrap().public_key();
+        assert_ne!(next, dropped);
+        assert_eq!(identity.next_key().unwrap().unwrap().public_key(), next);
+        assert_eq!(identity.next_key_deadline().unwrap(), Some(9));
+        let rotated = identity.adopt_next_key().unwrap();
+        assert_eq!(rotated.get_public_key().await.unwrap(), hex::encode(next));
+        assert_eq!(rotated.acts_for().await.unwrap(), Some(first));
+        assert!(rotated.next_key().unwrap().is_none());
+        assert!(rotated.next_key_deadline().unwrap().is_none());
+
+        // A second rotation keeps the account.
+        rotated.generate_next_key(11).unwrap();
+        let again = rotated.adopt_next_key().unwrap();
+        assert_eq!(again.account().await.unwrap(), first);
+        let reloaded = Ed25519IdentityManager::new(path).unwrap();
+        assert_eq!(reloaded.account().await.unwrap(), first);
+    }
+
+    #[tokio::test]
+    async fn an_account_file_written_before_the_key_changed_is_ignored() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("identity.key");
+        let identity = Ed25519IdentityManager::generate(path.clone()).unwrap();
+        let own = identity.account().await.unwrap();
+        write_private_key(&identity.account_path(), &own).unwrap();
+        let reloaded = Ed25519IdentityManager::new(path).unwrap();
+        assert_eq!(reloaded.acts_for().await.unwrap(), None);
     }
 }

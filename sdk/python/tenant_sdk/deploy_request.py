@@ -100,7 +100,11 @@ def _secret_file(s: SpecSecret) -> bytes:
 
 
 def encode_spec_payload(p: SpecPayloadInputs) -> bytes:
-    """The DeployRequest payload for BuildSpecBytes (the bytes after the salt)."""
+    """The DeployRequest payload for BuildSpecBytes (the bytes after the salt).
+
+    This encoder does not call check_spec_limits: it gives the exact bytes, and the
+    acceptance of the limits is checked separately (spec_limits.py).
+    """
     out = bytearray()
     out += _string_field(1, p.workload_id)
     out += _string_field(3, p.image)

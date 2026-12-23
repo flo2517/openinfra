@@ -293,112 +293,32 @@ func TestPostgresDisputeLifecycleIsInspectable(t *testing.T) {
 	}
 }
 
-// TestPostgresAcceptanceEnqueuesSettlementOutboxRow is issue #51 slice
-// 1's core enqueue guarantee (design §3.2/§3.4 layer 1): accepting
-// evidence writes the escrow_settlements outbox row in the SAME
-// transaction, with the evidence's own lease/sequence/period/charge, so
-// accepted evidence and its chain-settlement intent commit or roll back
-// together.
-func TestPostgresAcceptanceEnqueuesSettlementOutboxRow(t *testing.T) {
+// The signed final flag is stored as signed: false for an ordinary statement,
+// true for the closing one (ADR-029 Amendment 1).
+func TestPostgresStoresTheSignedFinalFlag(t *testing.T) {
 	ctx, f := newPostgresFixture(t)
-	response := f.signedResponse(1, uint64(f.now.Unix()))
-
-	result, err := f.service.RecordUsage(ctx, f.providerID, response)
-	if err != nil || result.Outcome != OutcomeAccepted {
-		t.Fatalf("acceptance: outcome=%s err=%v", result.Outcome, err)
-	}
-
-	var (
-		settlementID string
-		leaseID      int64
-		sequence     int64
-		kind         string
-		chargeTotal  int64
-		status       string
-		attempts     int
-		evidenceID   string
-	)
-	err = f.pool.QueryRow(ctx, `
-		SELECT settlement_id, lease_id, sequence, kind, charge_total, status, attempts, evidence_id
-		FROM escrow_settlements WHERE evidence_id = $1`, result.EvidenceID).
-		Scan(&settlementID, &leaseID, &sequence, &kind, &chargeTotal, &status, &attempts, &evidenceID)
-	if err != nil {
-		t.Fatalf("read settlement outbox row: %v", err)
-	}
-	if leaseID != 42 || sequence != 1 {
-		t.Fatalf("outbox lease/sequence = %d/%d, want 42/1", leaseID, sequence)
-	}
-	if kind != "stream" {
-		t.Fatalf("outbox kind = %s, want stream (slice 1 enqueues stream only)", kind)
-	}
-	if chargeTotal != int64(result.TotalAmount) {
-		t.Fatalf("outbox charge_total = %d, want the accepted charge %d", chargeTotal, result.TotalAmount)
-	}
-	if status != "queued" || attempts != 0 {
-		t.Fatalf("outbox status/attempts = %s/%d, want queued/0", status, attempts)
-	}
-	if evidenceID != result.EvidenceID {
-		t.Fatalf("outbox evidence_id = %s, want %s", evidenceID, result.EvidenceID)
+	for sequence, final := range []bool{false, true} {
+		response := f.signedResponse(uint64(sequence+1), uint64(f.now.Unix()))
+		response.Summary.FinalStatement = final
+		response.Signature = ed25519.Sign(f.privateKey, signedBytes(response.Summary))
+		result, err := f.service.RecordUsage(ctx, f.providerID, response)
+		if err != nil || result.Outcome != OutcomeAccepted {
+			t.Fatalf("acceptance: outcome=%s err=%v", result.Outcome, err)
+		}
+		var stored bool
+		if err := f.pool.QueryRow(ctx, `SELECT final_statement FROM metering_evidence WHERE evidence_id = $1`,
+			result.EvidenceID).Scan(&stored); err != nil {
+			t.Fatal(err)
+		}
+		if stored != final {
+			t.Fatalf("stored final_statement = %t, signed %t", stored, final)
+		}
 	}
 }
 
-// TestPostgresDuplicateAcceptanceDoesNotDuplicateOutboxRow: the UNIQUE
-// (lease_id, sequence) key plus ON CONFLICT DO NOTHING make a duplicated
-// acceptance a structural no-op for the outbox -- the exactly-once
-// enqueue key of design §3.4 layer 1.
-func TestPostgresDuplicateAcceptanceDoesNotDuplicateOutboxRow(t *testing.T) {
-	ctx, f := newPostgresFixture(t)
-	response := f.signedResponse(1, uint64(f.now.Unix()))
-
-	first, err := f.service.RecordUsage(ctx, f.providerID, response)
-	if err != nil || first.Outcome != OutcomeAccepted {
-		t.Fatalf("first acceptance: outcome=%s err=%v", first.Outcome, err)
-	}
-	second, err := f.service.RecordUsage(ctx, f.providerID, response)
-	if err != nil || second.Outcome != OutcomeDuplicate {
-		t.Fatalf("second acceptance: outcome=%s err=%v", second.Outcome, err)
-	}
-
-	var count int
-	if err := f.pool.QueryRow(ctx, `
-		SELECT count(*) FROM escrow_settlements WHERE lease_id = 42 AND sequence = 1`).Scan(&count); err != nil {
-		t.Fatal(err)
-	}
-	if count != 1 {
-		t.Fatalf("outbox rows for (42, 1) = %d, want exactly 1", count)
-	}
-}
-
-// TestPostgresRejectedAcceptanceEnqueuesNothing: a quarantined submission
-// (here: a corrupted signature) writes its rejection audit row but never
-// a settlement outbox row -- the outbox only ever carries accepted
+// metering_evidence admits lease_id 0: a workload not yet leased can carry
 // evidence.
-func TestPostgresRejectedAcceptanceEnqueuesNothing(t *testing.T) {
-	ctx, f := newPostgresFixture(t)
-	response := f.signedResponse(1, uint64(f.now.Unix()))
-	response.Signature[0] ^= 0xFF
-
-	result, err := f.service.RecordUsage(ctx, f.providerID, response)
-	if err != nil || result.Outcome != OutcomeInvalidSignature {
-		t.Fatalf("outcome = %s, want invalid_signature (err=%v)", result.Outcome, err)
-	}
-
-	var count int
-	if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM escrow_settlements`).Scan(&count); err != nil {
-		t.Fatal(err)
-	}
-	if count != 0 {
-		t.Fatalf("outbox rows = %d, want 0 for a rejected acceptance", count)
-	}
-}
-
-// TestPostgresAcceptanceWithoutPositiveLeaseSkipsOutboxEnqueue covers the
-// documented guard: metering_evidence admits lease_id >= 0 (a workload
-// not yet leased can carry evidence), while the outbox requires a
-// positive lease id -- there is no on-chain lease to settle against
-// otherwise, and a CHECK violation must not change #20's shipped
-// accept behavior for otherwise-valid evidence.
-func TestPostgresAcceptanceWithoutPositiveLeaseSkipsOutboxEnqueue(t *testing.T) {
+func TestPostgresAcceptsEvidenceOfAnUnleasedWorkload(t *testing.T) {
 	ctx, f := newPostgresFixture(t)
 
 	unleasedWorkloadID := uuid.NewString()
@@ -424,14 +344,6 @@ func TestPostgresAcceptanceWithoutPositiveLeaseSkipsOutboxEnqueue(t *testing.T) 
 	}
 	if result.Outcome != OutcomeAccepted {
 		t.Fatalf("outcome = %s, want accepted (evidence acceptance must not change)", result.Outcome)
-	}
-
-	var count int
-	if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM escrow_settlements WHERE lease_id = 0`).Scan(&count); err != nil {
-		t.Fatal(err)
-	}
-	if count != 0 {
-		t.Fatalf("outbox rows for lease 0 = %d, want 0 (no on-chain lease to settle)", count)
 	}
 }
 
@@ -491,35 +403,124 @@ func TestPostgresStoresTheVerifiedCompositeSignature(t *testing.T) {
 	}
 }
 
-// Evidence accepted while the lease's workload is STOPPING is its last period,
-// so its settlement row is terminal (issue #237). Otherwise it stays a stream.
-func TestPostgresEvidenceForAStoppingWorkloadIsTerminal(t *testing.T) {
+// TestPostgresBillsWhatTotalsAdd covers the running totals (ADR-029
+// Amendment 1) at the database boundary: a later statement is priced for what
+// it adds, covering any that never arrived, and one with a lower total is
+// refused without moving the cursor.
+func TestPostgresBillsWhatTotalsAdd(t *testing.T) {
 	ctx, f := newPostgresFixture(t)
-	if _, err := f.pool.Exec(ctx, `UPDATE workloads SET state = 'STOPPING' WHERE lease_id = 42`); err != nil {
+	f.service.WithEpoch(Epoch{Set: true, Start: f.now.Add(-time.Hour)})
+	submit := func(sequence, cpu uint64) Result {
+		t.Helper()
+		response := f.signedResponse(sequence, uint64(f.now.Unix()))
+		response.Summary.CpuCoreSeconds = cpu
+		response.Signature = ed25519.Sign(f.privateKey, signedBytes(response.Summary))
+		result, err := f.service.RecordUsage(ctx, f.providerID, response)
+		if err != nil {
+			t.Fatalf("RecordUsage: %v", err)
+		}
+		return result
+	}
+
+	first := submit(1, 1_000)
+	// Statements 2 to 6 never arrive.
+	later := submit(7, 7_000)
+	if first.Outcome != OutcomeAccepted || later.Outcome != OutcomeAccepted {
+		t.Fatalf("outcomes = %s, %s", first.Outcome, later.Outcome)
+	}
+	if lower := submit(8, 6_999); lower.Outcome != OutcomeTotalsDecreased {
+		t.Fatalf("outcome = %s, want totals_decreased", lower.Outcome)
+	}
+	// The refused sequence was not consumed, and unchanged totals cost nothing.
+	same := submit(8, 7_000)
+	if same.Outcome != OutcomeAccepted || same.TotalAmount != 0 {
+		t.Fatalf("same totals: outcome=%s amount=%d", same.Outcome, same.TotalAmount)
+	}
+
+	var added, signed int64
+	if err := f.pool.QueryRow(ctx, `SELECT cpu_core_seconds, total_cpu_core_seconds FROM metering_evidence WHERE evidence_id = $1`, later.EvidenceID).Scan(&added, &signed); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.service.RecordUsage(ctx, f.providerID, f.signedResponse(1, uint64(f.now.Unix()))); err != nil {
-		t.Fatalf("RecordUsage: %v", err)
+	if added != 6_000 || signed != 7_000 {
+		t.Fatalf("stored added=%d signed=%d, want 6000 and 7000", added, signed)
 	}
-	var kind string
-	if err := f.pool.QueryRow(ctx, `SELECT kind FROM escrow_settlements WHERE lease_id = 42 AND sequence = 1`).Scan(&kind); err != nil {
+	schedule, ok := LookupPriceSchedule(CurrentPriceVersion)
+	if !ok {
+		t.Fatal("no current price schedule")
+	}
+	want, err := ComputeCharge(schedule, 6_000, 0, 0, 0, 0)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if kind != "terminal" {
-		t.Fatalf("settlement kind = %s, want terminal for a stopping workload", kind)
+	if later.TotalAmount != want.TotalAmount {
+		t.Fatalf("amount = %d, want %d", later.TotalAmount, want.TotalAmount)
 	}
 }
 
-func TestPostgresEvidenceForARunningWorkloadStaysStream(t *testing.T) {
+// A row written before statements carried totals has zero total_* columns: the
+// first totals of a lease already running are billed as they are.
+func TestPostgresRowsFromBeforeTotalsCountAsZero(t *testing.T) {
 	ctx, f := newPostgresFixture(t)
-	if _, err := f.service.RecordUsage(ctx, f.providerID, f.signedResponse(1, uint64(f.now.Unix()))); err != nil {
-		t.Fatalf("RecordUsage: %v", err)
+	f.service.WithEpoch(Epoch{Set: true, Start: f.now.Add(-time.Hour)})
+	submit := func(sequence, cpu uint64) Result {
+		t.Helper()
+		response := f.signedResponse(sequence, uint64(f.now.Unix()))
+		response.Summary.CpuCoreSeconds = cpu
+		response.Signature = ed25519.Sign(f.privateKey, signedBytes(response.Summary))
+		result, err := f.service.RecordUsage(ctx, f.providerID, response)
+		if err != nil {
+			t.Fatalf("RecordUsage: %v", err)
+		}
+		return result
 	}
-	var kind string
-	if err := f.pool.QueryRow(ctx, `SELECT kind FROM escrow_settlements WHERE lease_id = 42 AND sequence = 1`).Scan(&kind); err != nil {
+
+	old := submit(1, 5_000)
+	if _, err := f.pool.Exec(ctx, `UPDATE metering_evidence SET total_cpu_core_seconds = 0 WHERE evidence_id = $1`, old.EvidenceID); err != nil {
 		t.Fatal(err)
 	}
-	if kind != "stream" {
-		t.Fatalf("settlement kind = %s, want stream for a running workload", kind)
+	first := submit(2, 300)
+	if first.Outcome != OutcomeAccepted {
+		t.Fatalf("outcome = %s, want accepted", first.Outcome)
+	}
+	var added int64
+	if err := f.pool.QueryRow(ctx, `SELECT cpu_core_seconds FROM metering_evidence WHERE evidence_id = $1`, first.EvidenceID).Scan(&added); err != nil {
+		t.Fatal(err)
+	}
+	if added != 300 {
+		t.Fatalf("added = %d, want 300", added)
+	}
+}
+
+// A lease number can start again on a new chain while the ledger is kept: the
+// totals of another workload under that number do not count.
+func TestPostgresTotalsOfAnotherWorkloadUnderTheSameLeaseDoNotCount(t *testing.T) {
+	ctx, f := newPostgresFixture(t)
+	f.service.WithEpoch(Epoch{Set: true, Start: f.now.Add(-time.Hour)})
+	submit := func(sequence, cpu uint64) Result {
+		t.Helper()
+		response := f.signedResponse(sequence, uint64(f.now.Unix()))
+		response.Summary.CpuCoreSeconds = cpu
+		response.Signature = ed25519.Sign(f.privateKey, signedBytes(response.Summary))
+		result, err := f.service.RecordUsage(ctx, f.providerID, response)
+		if err != nil {
+			t.Fatalf("RecordUsage: %v", err)
+		}
+		return result
+	}
+
+	old := submit(1, 5_000)
+	earlier := uuid.NewString()
+	if _, err := f.pool.Exec(ctx, `
+		INSERT INTO workloads (workload_id, request_id, owner_id, request_hash, definition, image, state, provider_id)
+		VALUES ($1,$2,$3,$4,$5,'test-image','STOPPED',$6)`,
+		earlier, uuid.NewString(), f.ownerID, make([]byte, 32), []byte("definition"), f.providerID,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.pool.Exec(ctx, `UPDATE metering_evidence SET workload_id = $2 WHERE evidence_id = $1`, old.EvidenceID, earlier); err != nil {
+		t.Fatal(err)
+	}
+	if first := submit(2, 300); first.Outcome != OutcomeAccepted {
+		t.Fatalf("outcome = %s, want accepted", first.Outcome)
 	}
 }

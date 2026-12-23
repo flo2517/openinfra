@@ -38,24 +38,30 @@ pub mod abandon;
 pub mod activate;
 pub mod bond;
 pub mod callerauth_leases;
+pub mod closing;
 pub mod codec;
 pub mod delivery;
 pub mod eclipse;
 pub mod encryption;
 pub mod gateway_registry;
 pub mod hybridkem;
+pub mod metering;
 pub mod observation_chain;
 pub mod observation_pipeline;
 pub mod observation_seal;
 pub mod offer;
+pub mod partial;
+pub mod payout;
 pub mod pull;
 pub mod register;
+pub mod rotation;
 pub mod secret_opener;
 pub mod secret_round;
 pub mod source_light;
 pub mod source_operator;
 pub mod ss58;
 pub mod submit;
+pub mod terms;
 #[cfg(test)]
 pub(crate) mod testutil;
 pub mod verifier;
@@ -303,7 +309,7 @@ pub async fn build_verifier(
     match settings.chain_mode {
         agent_core::ChainMode::Off => Ok(None),
         agent_core::ChainMode::Verify | agent_core::ChainMode::Pull => {
-            Ok(Some(build_source_verifier(settings).await?))
+            Ok(Some(build_source_verifier(settings, None).await?))
         }
     }
 }
@@ -323,7 +329,9 @@ pub async fn build_verifier(
 pub async fn build_verifier_any_mode(
     settings: &ChainSettings,
 ) -> Result<Arc<dyn ChainVerifier>, ChainError> {
-    build_source_verifier(settings).await
+    // A one-shot command may rebuild the light client once, then fails with
+    // a named message (the daemon rebuilds as often as a wedge needs).
+    build_source_verifier(settings, Some(1)).await
 }
 
 /// The source construction shared by [`build_verifier`] (mode-gated) and
@@ -331,6 +339,7 @@ pub async fn build_verifier_any_mode(
 /// for both callers -- only the mode decision differs.
 async fn build_source_verifier(
     settings: &ChainSettings,
+    rebuild_budget: Option<u32>,
 ) -> Result<Arc<dyn ChainVerifier>, ChainError> {
     match settings.source {
         agent_core::ChainSource::LightClient => {
@@ -391,11 +400,12 @@ async fn build_source_verifier(
             let (expected, max_finality_lag, max_finality_stale) =
                 source_light::LightClientSource::gates_from_settings(settings);
             Ok(Arc::new(
-                source_light::LightClientSource::connect_with_gates(
+                source_light::LightClientSource::connect_with_policy(
                     spec,
                     expected,
                     max_finality_lag,
                     max_finality_stale,
+                    rebuild_budget,
                 )
                 .await
                 .map_err(|error| ChainError::Source(format!("light client: {error}")))?
@@ -584,7 +594,7 @@ mod tests {
             .expect("chain_mode=pull builds a verifier");
         assert_eq!(verifier.source_name(), "operator_node");
         assert_eq!(
-            verifier.genesis_hash(),
+            verifier.signing_genesis_hash().await.ok(),
             Some([0xcdu8; 32]),
             "the genesis binding must come from the chain, not the config"
         );
@@ -739,7 +749,7 @@ mod tests {
             "the configured wall-clock bound must reach the source"
         );
         assert_eq!(
-            verifier.genesis_hash(),
+            verifier.signing_genesis_hash().await.ok(),
             Some([0xcdu8; 32]),
             "the genesis binding must come from the chain, not the config"
         );

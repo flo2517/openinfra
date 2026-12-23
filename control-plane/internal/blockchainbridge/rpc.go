@@ -16,6 +16,10 @@ import (
 
 const maxRPCResponseBytes = 1 << 20
 
+// maxRPCBlockResponseBytes bounds chain_getBlock alone: a block that applies a
+// runtime upgrade carries the whole code, more than maxRPCResponseBytes.
+const maxRPCBlockResponseBytes = 16 << 20
+
 type RPCError struct {
 	Code    int64           `json:"code"`
 	Message string          `json:"message"`
@@ -170,10 +174,7 @@ func (c *RPCClient) HeaderAt(ctx context.Context, hash string) (Header, error) {
 	return header, nil
 }
 
-// Block fetches a full block by hash via chain_getBlock. The issue #51
-// settlement relay uses it to find the block that included one of its
-// submitted extrinsics (comparing blake2_256 of each encoded extrinsic
-// against the hash author_submitExtrinsic returned).
+// Block fetches a full block by hash via chain_getBlock.
 func (c *RPCClient) Block(ctx context.Context, hash string) (Block, error) {
 	// A node answers with a signed block: the block is nested under "block",
 	// next to its justifications.
@@ -235,6 +236,23 @@ func (c *RPCClient) Storage(ctx context.Context, key, blockHash string) ([]byte,
 	return decoded, true, nil
 }
 
+// StorageHash returns the blake2_256 of the value at key, without reading it:
+// the way to check a value too large to fetch, such as the runtime code.
+func (c *RPCClient) StorageHash(ctx context.Context, key, blockHash string) ([32]byte, bool, error) {
+	var value *string
+	if err := c.callNullable(ctx, "state_getStorageHash", []any{key, blockHash}, &value); err != nil {
+		return [32]byte{}, false, err
+	}
+	if value == nil {
+		return [32]byte{}, false, nil
+	}
+	hash, err := fixedHash(*value)
+	if err != nil {
+		return [32]byte{}, false, err
+	}
+	return hash, true, nil
+}
+
 func (c *RPCClient) call(ctx context.Context, method string, params any, result any) error {
 	return c.callWithNullPolicy(ctx, method, params, result, false)
 }
@@ -274,7 +292,11 @@ func (c *RPCClient) callWithNullPolicy(ctx context.Context, method string, param
 		Result  json.RawMessage `json:"result"`
 		Error   *RPCError       `json:"error"`
 	}
-	decoder := json.NewDecoder(io.LimitReader(response.Body, maxRPCResponseBytes+1))
+	limit := int64(maxRPCResponseBytes)
+	if method == "chain_getBlock" {
+		limit = maxRPCBlockResponseBytes
+	}
+	decoder := json.NewDecoder(io.LimitReader(response.Body, limit+1))
 	if err := decoder.Decode(&envelope); err != nil {
 		return fmt.Errorf("decode Substrate RPC %s response: %w", method, err)
 	}
@@ -301,4 +323,15 @@ func decodeHex(value string) ([]byte, error) {
 		return nil, errors.New("hex value has odd length")
 	}
 	return hex.DecodeString(value[2:])
+}
+
+// PendingExtrinsics returns the encoded extrinsics in the node's transaction
+// pool (author_pendingExtrinsics). A caller compares them with a submitted
+// extrinsic's hash to tell "still pending" from "included, or dropped".
+func (c *RPCClient) PendingExtrinsics(ctx context.Context) ([]string, error) {
+	var pending []string
+	if err := c.call(ctx, "author_pendingExtrinsics", []any{}, &pending); err != nil {
+		return nil, err
+	}
+	return pending, nil
 }

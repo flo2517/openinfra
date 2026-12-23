@@ -328,9 +328,11 @@ instantaneous" discipline ADR-027 §4 already used for certificate revocation:
    pointing at a patched CID and recording the compromised CID's revocation (reason, timestamp) in the
    manifest's history — anyone who checks the canonical root (as the recommended access path in §3
    directs them to) stops being pointed at the bad release immediately.
-3. **The load-bearing cutoff for anything that matters, and it needs no propagation delay at
-   all**: §4's CORS/`allowed_login_origins` check already refuses credentialed API calls from any
-   origin the compromised release wasn't explicitly issued to trust. If the compromise is the release
+3. **The load-bearing cutoff for anything that matters, and it takes effect within 10 s**: §4's
+   CORS/`allowed_login_origins` check already refuses credentialed API calls from any origin the
+   compromised release wasn't explicitly issued to trust. The dashboard caches the trusted origins for
+   its `originAllowlistTTL` (10 s, `control-plane/internal/dashboard/cors.go`), so a revoke is not
+   felt in the same instant: it is felt within that window. If the compromise is the release
    itself (not a stolen origin), the same manifest update in step 2 also rotates
    `allowed_login_origins`, so even a still-reachable, still-pinned-by-third-parties copy of the old
    release can no longer complete a real login or reach the real API the moment that change is live —

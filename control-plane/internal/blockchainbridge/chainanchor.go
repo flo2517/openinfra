@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/openinfra/network/internal/tenantcall"
 )
 
 // anchorChain is the read surface ChainAnchorVerifier needs from a Substrate
@@ -35,43 +37,64 @@ func NewChainAnchorVerifier(chain anchorChain) *ChainAnchorVerifier {
 // finalized head, when it is not the canonical block at its height, or when
 // the lease is absent at that block.
 func (v *ChainAnchorVerifier) LeaseExistsAtBlock(leaseID uint64, blockHash [32]byte) (bool, error) {
+	_, found, err := v.leaseAtBlock(leaseID, blockHash)
+	return found, err
+}
+
+// LeaseProviderAtBlock returns the provider account the lease names at
+// blockHash, under the same finality and canonical-chain rules as
+// LeaseExistsAtBlock. A record it cannot decode is an error, never an answer.
+func (v *ChainAnchorVerifier) LeaseProviderAtBlock(leaseID uint64, blockHash [32]byte) ([32]byte, bool, error) {
+	value, found, err := v.leaseAtBlock(leaseID, blockHash)
+	if err != nil || !found {
+		return [32]byte{}, false, err
+	}
+	lease, err := tenantcall.DecodeLease(value)
+	if err != nil {
+		return [32]byte{}, false, fmt.Errorf("decode lease at anchor block: %w", err)
+	}
+	return lease.Provider, true, nil
+}
+
+// leaseAtBlock reads the raw lease record at a finalized canonical block.
+func (v *ChainAnchorVerifier) leaseAtBlock(leaseID uint64, blockHash [32]byte) ([]byte, bool, error) {
 	ctx := context.Background()
 	hash := "0x" + hex.EncodeToString(blockHash[:])
 	header, err := v.chain.HeaderAt(ctx, hash)
 	if err != nil {
-		return false, fmt.Errorf("read anchor block header: %w", err)
+		return nil, false, fmt.Errorf("read anchor block header: %w", err)
 	}
 	height, err := parseHeight(header.Number)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	finalizedHash, err := v.chain.FinalizedHead(ctx)
 	if err != nil {
-		return false, fmt.Errorf("read finalized head: %w", err)
+		return nil, false, fmt.Errorf("read finalized head: %w", err)
 	}
 	finalized, err := v.chain.HeaderAt(ctx, finalizedHash)
 	if err != nil {
-		return false, fmt.Errorf("read finalized header: %w", err)
+		return nil, false, fmt.Errorf("read finalized header: %w", err)
 	}
 	finalizedHeight, err := parseHeight(finalized.Number)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	if height > finalizedHeight {
-		return false, nil
+		return nil, false, nil
 	}
 	canonical, found, err := v.chain.BlockHashAt(ctx, height)
 	if err != nil {
-		return false, fmt.Errorf("read canonical block hash: %w", err)
+		return nil, false, fmt.Errorf("read canonical block hash: %w", err)
 	}
 	if !found || !strings.EqualFold(canonical, hash) {
-		return false, nil
+		return nil, false, nil
 	}
 	value, exists, err := v.chain.Storage(ctx, LeaseStorageKey(leaseID), hash)
 	if err != nil {
-		return false, fmt.Errorf("read lease at anchor block: %w", err)
+		return nil, false, fmt.Errorf("read lease at anchor block: %w", err)
 	}
-	return exists && len(value) > 0, nil
+	return value, exists && len(value) > 0, nil
 }
 
 func parseHeight(number string) (uint64, error) {

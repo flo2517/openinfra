@@ -39,6 +39,24 @@ refuses to deploy until the policy is loaded on the Docker host.
 The Agent probes with a small pinned busybox image (`executor.isolation_probe_image`), pulled on
 first use. A host without registry access needs it loaded beforehand.
 
+## Networks between one tenant's workloads
+
+Off by default. With `OPENINFRA_AGENT_TENANT_NETWORKS=true`, the workloads of one tenant reach each
+other on a network of their own, by address or as `openinfra-<workload_id>` (ADR-079 §6). Only
+specs delivered to the Agent have a tenant (chain mode `pull`): pushed deployments stay isolated.
+
+- A tenant is an account, not a person. List in
+  `OPENINFRA_AGENT_TENANT_NETWORK_DENIED_ACCOUNTS` (32-byte hex, comma-separated) every account that
+  submits workloads for several people, such as a Control Plane or a reseller that delivers specs
+  under its own account: their workloads then stay isolated from each other. With tenant networks
+  on, the Agent does not start until the list is set: put the Control Plane's account in it, or
+  `none` (`[]` in the configuration file) if no such account exists.
+- A host holds 16 such networks, one per tenant. Docker's default address pools hold about 31
+  networks in all, shared with anything else on the host; `default-address-pools` in `daemon.json`
+  raises that.
+- Reload the network policy with the current Agent first (`network-policy apply`): an older one does
+  not cover these networks, and the deploy is refused.
+
 ## Disk quota
 
 Every workload gets a size limit on its filesystem and on each of its volumes
@@ -77,6 +95,10 @@ outside the quota. An image that rewrites them at start fails.
 
 ## Docker boundary
 
+Supported Docker Engine versions: 27, 28 and 29
+([details](../docs/provider-agent/docker-executor.md#supported-docker-engine-versions)). The Agent
+warns at start about any other version, and logs `NOT PAID` when it cannot measure a running workload.
+
 The Agent does **not** mount `/var/run/docker.sock`. A dedicated, digest-pinned socket proxy exposes only Docker container, image, info, version, ping, and required `POST` endpoints on the internal `docker-executor` network. Only the Agent joins that network; the Control Plane and other services cannot reach the proxy. The proxy alone mounts the socket. This reduces accidental API exposure but is not a complete authorization boundary: Docker container creation can still imply host-level impact, and access to the Docker socket remains root-equivalent. The proxy also needs a writable container layer to render its HAProxy configuration at boot. Do not expose port `2375`, reuse this development configuration on an untrusted host, or attach unrelated services to `docker-executor`.
 
 Workloads retain Agent-enforced CPU, memory, PID, maximum-count, dropped-capability, and `no-new-privileges` controls. Images must already exist locally and be referenced by digest.
@@ -84,6 +106,8 @@ Workloads retain Agent-enforced CPU, memory, PID, maximum-count, dropped-capabil
 ## Chain verification (issue #228 Phase A, ADR-044)
 
 The Agent can verify every pushed `DeployRequest` against **finalized** chain state before the executor runs, and record its own deployment confirmation on chain with a provider-signed extrinsic. This is Phase A of [ADR-044](../docs/adr/044-agent-chain-access-and-pull-dispatch.md) (design: `docs/228-phase-a-design.md`); it ships behind `chain_mode`, whose rollout posture is ADR-044 §8's: **`off` by default** (today's behaviour, byte-identical deploy path), `verify` as an explicit opt-in, `pull` as Phase B's opt-in (ADR-044 §4 — see "Phase B (pull) dispatch" below). Rollback is a config change back to `off`, never a runtime authority re-grant.
+
+**Being paid requires `verify` or `pull`.** In those modes the Agent submits its own signed usage statements to the escrow. In `off` it submits nothing, and nobody else does it for it: the provider is not paid (ADR-029 Amendment 2 §8).
 
 In `verify` mode, every push passes five gates before the executor is called (design §3): check 0 readiness (synced light client, runtime-version exact match, ADR-044 §5's lag gate), then `lease_authorized` (the lease exists at the verified finalized head, names this Agent's own account, is `Active`, and has not reached its `end`), `resource_hash_bound` (the push's definition+image re-hash to the lease's on-chain commitment), `limits_within_commitment`, and `no_foreign_confirmation`. Any failure is an explicit `FAILED_PRECONDITION` refusal carrying the **check's name** — never a silent fallback to trusting the push. After a successful deploy, the Agent submits `confirm_deployed_by_provider(lease_id)` itself, signed with its own identity key (the same Ed25519 key the bridge registered the provider under), and counts it as confirmed only after re-reading the marker from its own verified finalized state. A restart resumes unconfirmed running deployments from the chain (the restart rescan), so a killed Agent confirms exactly once.
 
@@ -145,7 +169,15 @@ The staleness bound covers a finalized head that stops. It does not cover a head
 
 `agent-cli init --chain-spec <path>` (ADR-044 Amendment 2) writes `chain_mode: pull` with the spec's absolute path, after loading and validating the spec; without `--chain-spec` it keeps `off` and logs why, since `pull` cannot start without a chain spec. An existing `config.yaml` is never rewritten by a later release.
 
-Rollout: the same opt-in machinery as `verify` (the exported chain spec, the `light_client` source against the chain's peers, the `./local/chain` mount) — flip `chain_mode: pull` in `deployments/local/agent/config.yaml` instead of `verify` and restart the Agent service. The enable script (`enable-agent-chain-verify.sh`) flips `verify`; for `pull`, edit that one line by hand (or re-run the script and change `verify` → `pull`). Rollback: `chain_mode: off` + restart.
+Rollout and upgrade path (ADR-044 Amendment 2). An install is in `off`, `verify` or `pull`, and any of the three moves to any other by one config edit and a restart. The machinery is the same for all of them: the exported chain spec, the `light_client` source against the chain's peers, the `./local/chain` mount.
+
+| From | To `pull` | Back |
+|---|---|---|
+| A fresh dev stack | `make dev-up AGENT_CHAIN_MODE=pull` | `make dev-up` (default `off`) after `make dev-clean`, or edit the line below |
+| A running stack in `off` or `verify` | `deployments/scripts/enable-agent-chain-verify.sh --mode pull`, then `docker compose restart provider-agent` | set `chain_mode: off` in `deployments/local/agent/config.yaml`, restart |
+| An Agent outside Compose | `agent-cli init --chain-spec <path>` for a new install; for an existing `config.yaml` set `chain.chain_mode: pull` and `chain.chain_spec_path` by hand (a later release never rewrites a config) | `chain.chain_mode: off`, restart |
+
+The script refuses a `chain_spec_path` that points somewhere else and a `chain_mode` line it does not know; it never guesses. Its `--self-test` proves those contracts on fixture configs. A pushed `DeployRequest` is still accepted in `pull` when it matches a finalized lease, so a Control Plane that still pushes keeps working during the move. The compose default stays `off` until suites 60, 70, 80 and 90 pass in `pull` on a fresh stack (the amendment's exit criteria); the manual workflow "E2E suites (manual)" takes an `agent_chain_mode` input to run them.
 
 ### Spec delivery — the tenant-signed path (ADR-045 §3-§4, issue #229 slice 2)
 

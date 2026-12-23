@@ -49,6 +49,25 @@ pub fn local_testnet_chain_spec() -> Result<ChainSpec, String> {
 /// with `#` are ignored.
 pub const PUBLIC_TESTNET_AUTHORITIES_ENV: &str = "OPENINFRA_PUBLIC_TESTNET_AUTHORITIES_FILE";
 
+/// Environment variable giving the account that receives the protocol fees on
+/// the public testnet, as 32 bytes of hex. Required: with no treasury account
+/// no escrow can be settled (ADR-030), and there is no default because who
+/// receives the fees is the network owner's choice.
+pub const PUBLIC_TESTNET_TREASURY_ENV: &str = "OPENINFRA_PUBLIC_TESTNET_TREASURY";
+
+/// Environment variable naming the file of the accounts admitted to
+/// governance at genesis (ADR-049 Amendment 4), for the public testnet
+/// preset. One 32-byte account in hex per line; blank lines and lines
+/// starting with `#` are ignored. They still have to register as validators.
+pub const PUBLIC_TESTNET_GOVERNANCE_MEMBERS_ENV: &str =
+    "OPENINFRA_PUBLIC_TESTNET_GOVERNANCE_MEMBERS_FILE";
+
+/// The same list for the dev and local presets, optional there.
+pub const DEV_GOVERNANCE_MEMBERS_ENV: &str = "OPENINFRA_DEV_GOVERNANCE_MEMBERS_FILE";
+
+/// The runtime's governance floor (`GovernanceMinActiveValidators`).
+const MIN_GOVERNANCE_MEMBERS: usize = 3;
+
 /// The public testnet preset (issue #340). Unlike the dev and local presets
 /// it carries no keyring keys, no sudo key and no balance endowment: its
 /// authorities come from the operator-supplied file named by
@@ -74,7 +93,12 @@ pub fn public_testnet_chain_spec() -> Result<ChainSpec, String> {
         }
         Err(_) => (String::new(), 0),
     };
-    public_testnet_chain_spec_from(&contents, &allocation, cap)
+    let members_path = std::env::var(PUBLIC_TESTNET_GOVERNANCE_MEMBERS_ENV)
+        .map_err(|_| format!("{PUBLIC_TESTNET_GOVERNANCE_MEMBERS_ENV} is required"))?;
+    let members = std::fs::read_to_string(&members_path)
+        .map_err(|error| format!("read public testnet governance members: {error}"))?;
+    let treasury = std::env::var(PUBLIC_TESTNET_TREASURY_ENV).ok();
+    public_testnet_chain_spec_from(&contents, &members, &allocation, cap, treasury.as_deref())
 }
 
 /// Builds the public testnet spec from the authority file's contents. Split
@@ -82,11 +106,37 @@ pub fn public_testnet_chain_spec() -> Result<ChainSpec, String> {
 /// process environment.
 pub fn public_testnet_chain_spec_from(
     authority_contents: &str,
+    member_contents: &str,
     allocation_contents: &str,
     allocation_cap: u64,
+    treasury: Option<&str>,
 ) -> Result<ChainSpec, String> {
+    let treasury = treasury.ok_or_else(|| format!("{PUBLIC_TESTNET_TREASURY_ENV} is required"))?;
+    let treasury = AccountId::from(
+        decode_32_bytes(treasury.trim())
+            .map_err(|error| format!("{PUBLIC_TESTNET_TREASURY_ENV}: {error}"))?,
+    );
     let authorities = parse_public_testnet_authorities(authority_contents)?;
     let balances = parse_public_testnet_allocation(allocation_contents, allocation_cap)?;
+    // The fee cannot be paid to an account that does not exist, so the
+    // treasury must be in the allocation. Nothing is endowed implicitly.
+    let treasury_entry = serde_json::json!(treasury);
+    if !balances.iter().any(|entry| entry[0] == treasury_entry) {
+        return Err(format!(
+            "the {PUBLIC_TESTNET_TREASURY_ENV} account must be in the genesis allocation \
+             ({PUBLIC_TESTNET_ALLOCATION_ENV}), with at least 1 unit"
+        ));
+    }
+
+    let members = parse_governance_members(member_contents)?;
+    // With no sudo key, governance is the only authority this chain has:
+    // fewer members than its floor could never admit another one.
+    if members.len() < MIN_GOVERNANCE_MEMBERS {
+        return Err(format!(
+            "the governance members file lists {} account(s), at least {MIN_GOVERNANCE_MEMBERS} are needed",
+            members.len()
+        ));
+    }
 
     let aura_authorities: Vec<_> = authorities.iter().map(|(aura, _)| aura.clone()).collect();
     let grandpa_authorities: Vec<_> = authorities
@@ -104,6 +154,8 @@ pub fn public_testnet_chain_spec_from(
     .with_genesis_config_preset_name(sp_genesis_builder::DEV_RUNTIME_PRESET)
     .with_genesis_config_patch(serde_json::json!({
         "sudo": { "key": null },
+        "escrow": { "treasuryAccount": treasury },
+        "governance": { "members": members },
         "balances": { "balances": balances },
         "aura": { "authorities": aura_authorities },
         "grandpa": { "authorities": grandpa_authorities }
@@ -172,6 +224,30 @@ pub fn parse_public_testnet_allocation(
         entries.push(serde_json::json!([account, amount]));
     }
     Ok(entries)
+}
+
+/// Parses a governance members file (see
+/// [`PUBLIC_TESTNET_GOVERNANCE_MEMBERS_ENV`]). Rejects a malformed or
+/// repeated account.
+pub fn parse_governance_members(contents: &str) -> Result<Vec<AccountId>, String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut members = Vec::new();
+    for (index, line) in contents.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line_no = index + 1;
+        let bytes = decode_32_bytes(line)
+            .map_err(|error| format!("governance members line {line_no}: account {error}"))?;
+        if !seen.insert(bytes) {
+            return Err(format!(
+                "governance members line {line_no}: account listed twice"
+            ));
+        }
+        members.push(AccountId::from(bytes));
+    }
+    Ok(members)
 }
 
 /// Parses the public testnet authority file (see
@@ -271,9 +347,24 @@ fn chain_spec(
     // receive the same 1,000,000-unit float the funding scripts already
     // budget against.
     let mut balance_endowments = vec![serde_json::json!([sudo_account.clone(), 1_000_000])];
+    // The fees go to the funder, or to the sudo account without one: both
+    // exist at genesis, and with no treasury nothing could be settled.
+    let treasury_account = funder_account
+        .clone()
+        .unwrap_or_else(|| sudo_account.clone());
     if let Some(funder_account) = funder_account {
         balance_endowments.push(serde_json::json!([funder_account, 1_000_000]));
     }
+
+    // The dev stack's validator keys, admitted to governance from genesis
+    // (ADR-049 Amendment 4). Unset: nobody is, and governance is inert.
+    let members = match std::env::var(DEV_GOVERNANCE_MEMBERS_ENV) {
+        Ok(path) => parse_governance_members(
+            &std::fs::read_to_string(&path)
+                .map_err(|error| format!("read development governance members: {error}"))?,
+        )?,
+        Err(_) => Vec::new(),
+    };
 
     let aura_authorities: Vec<_> = authorities.iter().map(|(aura, _)| aura.clone()).collect();
     let grandpa_authorities: Vec<_> = authorities
@@ -291,6 +382,8 @@ fn chain_spec(
     .with_genesis_config_preset_name(sp_genesis_builder::DEV_RUNTIME_PRESET)
     .with_genesis_config_patch(serde_json::json!({
         "sudo": { "key": sudo_account },
+        "escrow": { "treasuryAccount": treasury_account },
+        "governance": { "members": members },
         "balances": { "balances": balance_endowments },
         "aura": { "authorities": aura_authorities },
         "grandpa": { "authorities": grandpa_authorities }
@@ -322,9 +415,13 @@ fn account_from_public_key_file(path: &str) -> Result<AccountId, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        account_from_public_key_file, parse_public_testnet_allocation,
+        account_from_public_key_file, parse_governance_members, parse_public_testnet_allocation,
         parse_public_testnet_authorities, public_testnet_chain_spec_from, AccountId,
     };
+
+    fn three_members() -> String {
+        [1u8, 2, 3].map(|n| hex::encode([n; 32])).join("\n")
+    }
 
     // write_key_file stages a public-key file under the system temp dir,
     // named per test case plus this process's id so parallel test threads
@@ -395,10 +492,17 @@ mod tests {
     }
 
     #[test]
-    fn public_testnet_spec_has_no_sudo_key_no_endowment_and_no_boot_nodes() {
+    fn public_testnet_spec_has_no_sudo_key_no_implicit_endowment_and_no_boot_nodes() {
         let line = format!("{} {}\n", "ab".repeat(32), "cd".repeat(32));
-        let spec = public_testnet_chain_spec_from(&line, "", 0)
-            .expect("one valid authority builds a spec");
+        let treasury = "ef".repeat(32);
+        let spec = public_testnet_chain_spec_from(
+            &line,
+            &three_members(),
+            &format!("{treasury} 1\n"),
+            1,
+            Some(&treasury),
+        )
+        .expect("one valid authority builds a spec");
         let json: serde_json::Value =
             serde_json::from_str(&spec.as_json(false).expect("the spec serializes to JSON"))
                 .expect("the spec JSON parses");
@@ -413,13 +517,26 @@ mod tests {
             patch["sudo"]["key"].is_null(),
             "no sudo key on the public testnet"
         );
-        assert!(
-            patch["balances"]["balances"]
-                .as_array()
-                .expect("balances is an array")
-                .is_empty(),
-            "no genesis endowment until ADR-059 Q11 is decided"
-        );
+        let balances = patch["balances"]["balances"]
+            .as_array()
+            .expect("balances is an array");
+        assert_eq!(balances.len(), 1, "only what the allocation lists");
+        // The fee recipient is the one given, not the dev preset's.
+        assert_eq!(patch["escrow"]["treasuryAccount"], balances[0][0]);
+    }
+
+    #[test]
+    fn public_testnet_spec_refuses_a_missing_or_unfunded_treasury() {
+        let line = format!("{} {}\n", "ab".repeat(32), "cd".repeat(32));
+        let allocation = format!("{} 1\n", "ef".repeat(32));
+        let refused = |treasury: Option<&str>| {
+            public_testnet_chain_spec_from(&line, &three_members(), &allocation, 1, treasury)
+                .err()
+                .expect("the spec is refused")
+        };
+        assert!(refused(None).contains("is required"));
+        assert!(refused(Some("ab")).contains("32 bytes"));
+        assert!(refused(Some(&"12".repeat(32))).contains("genesis allocation"));
     }
 
     #[test]
@@ -455,8 +572,14 @@ mod tests {
     fn public_testnet_spec_carries_the_allocation_it_is_given() {
         let authority = format!("{} {}\n", "ab".repeat(32), "cd".repeat(32));
         let allocation = format!("{} 1000000\n", "ef".repeat(32));
-        let spec = public_testnet_chain_spec_from(&authority, &allocation, 1_000_000)
-            .expect("a spec with an allocation builds");
+        let spec = public_testnet_chain_spec_from(
+            &authority,
+            &three_members(),
+            &allocation,
+            1_000_000,
+            Some(&"ef".repeat(32)),
+        )
+        .expect("a spec with an allocation builds");
         let json: serde_json::Value =
             serde_json::from_str(&spec.as_json(false).expect("the spec serializes"))
                 .expect("the spec JSON parses");
@@ -465,5 +588,31 @@ mod tests {
             .expect("balances is an array");
         assert_eq!(balances.len(), 1);
         assert_eq!(balances[0][1], 1_000_000);
+    }
+
+    #[test]
+    fn public_testnet_needs_enough_distinct_governance_members() {
+        let line = format!("{} {}", hex::encode([1u8; 32]), hex::encode([2u8; 32]));
+        let two = [1u8, 2].map(|n| hex::encode([n; 32])).join("\n");
+        let treasury = "ef".repeat(32);
+        let allocation = format!("{treasury} 1\n");
+        assert!(
+            public_testnet_chain_spec_from(&line, &two, &allocation, 1, Some(&treasury)).is_err()
+        );
+        assert!(parse_governance_members(&format!("{two}\n{two}")).is_err());
+        assert!(parse_governance_members("not-hex").is_err());
+
+        // The list reaches the runtime's genesis: building the state fails on
+        // an unknown field or a refused member.
+        let spec = public_testnet_chain_spec_from(
+            &line,
+            &three_members(),
+            &allocation,
+            1,
+            Some(&treasury),
+        )
+        .expect("three members build a spec");
+        polkadot_sdk::sp_runtime::BuildStorage::build_storage(&spec)
+            .expect("the genesis state builds with its members");
     }
 }

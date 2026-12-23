@@ -118,7 +118,8 @@ use crate::verifier::{ChainError, ChainVerifier};
 /// The DeployRequest fields this build supports. Field 17 is not one of them until
 /// the mirror is wired: a spec carrying it is refused (ADR-077, F17-1). Field 18 is the
 /// function block (ADR-045 Amendment 5): it is admitted only to the function table.
-pub const SUPPORTED_DEPLOY_FIELDS: &[u32] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16, 18, 20];
+pub const SUPPORTED_DEPLOY_FIELDS: &[u32] =
+    &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 18, 20];
 
 /// The ADR-045 §4 size bound on an envelope (256 KiB): a larger answer is
 /// refused, never buffered (the mailbox enforces the same bound on Put;
@@ -227,6 +228,7 @@ enum Fetched {
 pub struct SpecDelivery {
     verifier: Arc<dyn ChainVerifier>,
     private_key: Arc<PrivateKey>,
+    previous_keys: Arc<Vec<PrivateKey>>,
     mailboxes: Vec<String>,
     handler: Arc<dyn VerifiedSpecHandler>,
     http: reqwest::Client,
@@ -262,6 +264,26 @@ impl SpecDelivery {
         )
     }
 
+    /// Also opens envelopes sealed to the keys replaced by rotations.
+    pub fn with_previous_keys(mut self, previous: Vec<PrivateKey>) -> Self {
+        self.previous_keys = Arc::new(previous);
+        self
+    }
+
+    /// Opens with the current key, then with the replaced ones.
+    fn open_envelope(
+        &self,
+        info: &[u8],
+        envelope: &[u8],
+    ) -> Result<Vec<u8>, hybridkem::HybridKemError> {
+        hybridkem::open(&self.private_key, info, envelope).or_else(|error| {
+            self.previous_keys
+                .iter()
+                .find_map(|key| hybridkem::open(key, info, envelope).ok())
+                .ok_or(error)
+        })
+    }
+
     /// Builds the component with explicit [`DeliveryOptions`] (agent-cli
     /// passes the config's `allow_non_public_locators_dev` + the resolver
     /// seam; tests mock the resolver).
@@ -284,6 +306,7 @@ impl SpecDelivery {
         Ok(Self {
             verifier,
             private_key: Arc::new(private_key),
+            previous_keys: Arc::default(),
             mailboxes: validated,
             handler,
             http,
@@ -460,7 +483,7 @@ impl SpecDelivery {
                     // a second locator carrying a different envelope is
                     // itself suspicious -- and every candidate is verified
                     // identically, so nothing is trusted by order.
-                    let spec_bytes = match hybridkem::open(&self.private_key, &info, &envelope) {
+                    let spec_bytes = match self.open_envelope(&info, &envelope) {
                         Ok(spec_bytes) => spec_bytes,
                         Err(error) => {
                             warn!(
@@ -1071,6 +1094,14 @@ fn validate_mailbox_base(raw: &str) -> Result<String, String> {
             ))
         }
     };
+    // SU4: the locator becomes request text, so every byte must be visible ASCII.
+    // Control bytes (CR, LF) and spaces would let a locator add lines or requests.
+    if !trimmed.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(format!(
+            "mailbox locator {raw:?} holds a control byte or a space: it is refused, since \
+             the locator is written into the request line and headers"
+        ));
+    }
     if rest.is_empty() || rest.contains('@') || rest.contains('?') || rest.contains('#') {
         return Err(format!(
             "mailbox locator {raw:?} must be http://host[:port] with no credentials, \
@@ -1106,6 +1137,20 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+
+    #[test]
+    fn a_mailbox_locator_with_control_bytes_or_spaces_is_refused() {
+        // SU4: a CR, LF or space in a locator would be written into the request.
+        for bad in [
+            "http://h.example/x\r\nPOST /admin HTTP/1.1",
+            "http://h.example/a b",
+            "http://h.example/\tx",
+            "http://h.example/\x7f",
+        ] {
+            assert!(validate_mailbox_base(bad).is_err(), "accepted {bad:?}");
+        }
+        assert!(validate_mailbox_base("http://h.example:8081/prefix").is_ok());
+    }
 
     #[test]
     fn mailbox_base_validation() {

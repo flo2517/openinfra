@@ -54,6 +54,8 @@ pub struct LagStatus {
 #[derive(Debug)]
 pub(crate) struct FinalityTracker {
     last_number: u64,
+    /// The block hash at `last_number`, when the head was recorded with one.
+    last_hash: Option<[u8; 32]>,
     last_advance: Instant,
     initialized: bool,
 }
@@ -62,8 +64,28 @@ impl FinalityTracker {
     pub(crate) fn new() -> Self {
         Self {
             last_number: 0,
+            last_hash: None,
             last_advance: Instant::now(),
             initialized: false,
+        }
+    }
+
+    /// Records a finalized head by number and block hash. The hash is kept
+    /// with the floor, so a later head at the same number must be the same block.
+    pub(crate) fn record_head(&mut self, number: u64, hash: [u8; 32], now: Instant) -> Duration {
+        if !self.initialized || number > self.last_number {
+            self.last_hash = Some(hash);
+        }
+        self.observe(number, now)
+    }
+
+    /// The highest finalized head this source has trusted, once it has seen one:
+    /// its number and block hash. A rebuilt client may not report a head below it,
+    /// or a different block at the same number.
+    pub(crate) fn floor(&self) -> Option<(u64, [u8; 32])> {
+        match (self.initialized, self.last_hash) {
+            (true, Some(hash)) => Some((self.last_number, hash)),
+            _ => None,
         }
     }
 
@@ -176,8 +198,20 @@ impl FinalityTracker {
 /// pallet-provider-registry loses `StatusOrigin`; provider verification is a
 /// governance act and `set_status(Verified -> Active)` is refused for every
 /// origin. No call is re-encoded.
-pub const EXPECTED_SPEC_VERSION: u32 = 27;
-pub const EXPECTED_TRANSACTION_VERSION: u32 = 16;
+/// ADR-029 Amendment 1: 28/17 -> 29/18 -- pallet-escrow's calls change shape.
+/// This Agent signs none of them; its pins move with the runtime.
+/// spec_version 30 -> 31, transaction_version 19 -> 20: ADR-049 Amendment 4
+/// (new calls Governance::admit_validator and remove_member).
+/// ADR-045 Amendment 7: 31/20 -> 32/21 -- the tenant cancels an unstarted
+/// lease (new call). This Agent does not sign it.
+/// 32/21 -> 33/21: the runtime gains the `finality-recovery` build feature.
+/// ADR-049 Amendment 6: 33/21 -> 34/22 -- pallet-keys. The Agent's calls are
+/// not re-encoded.
+/// 34/22 -> 35/22: measured call weights.
+/// 35/22 -> 36/23: schedule_replica_group (ADR-038 Amendments 1 and 2). This
+/// Agent does not sign it.
+pub const EXPECTED_SPEC_VERSION: u32 = 36;
+pub const EXPECTED_TRANSACTION_VERSION: u32 = 23;
 
 /// The runtime version pair an Agent build was compiled for (see
 /// [`EXPECTED_SPEC_VERSION`]/[`EXPECTED_TRANSACTION_VERSION`]): what a source
@@ -316,6 +350,14 @@ pub enum ChainError {
 /// trust anchors (the light client verifies GRANDPA finality itself; the
 /// operator node is the operator's own trusted node, fenced to loopback /
 /// local sockets).
+/// The genesis the secret-sync pass checks each lease's binding against: the value
+/// the verifier binds after sync (`signing_genesis_hash`). `genesis_hash` is the
+/// synchronous view and answers None on a source that binds only after sync (the
+/// light source), so the pass must not read it. None = the chain has not answered.
+pub async fn bound_genesis_for_sync(verifier: &dyn ChainVerifier) -> Option<[u8; 32]> {
+    verifier.signing_genesis_hash().await.ok()
+}
+
 #[async_trait]
 pub trait ChainVerifier: Send + Sync {
     /// The source's human-readable name (logging/diagnostics).
@@ -342,6 +384,28 @@ pub trait ChainVerifier: Send + Sync {
     /// finalized-only rule). `None` = the key has no value at that head
     /// (OptionQuery/ValueQuery absence), never an error.
     async fn read_storage_finalized(&self, key: &[u8]) -> Result<Option<Vec<u8>>, ChainError>;
+
+    /// The keys of the active Network Validator set at the verified finalized
+    /// head (`pallet_network_validator::ActiveValidatorSet`), each validator's
+    /// present key: the set names identities, and a rotated one signs with
+    /// another key (ADR-049 Amendment 6). The chain is the only
+    /// authority for who may challenge an Agent when the source is a chain
+    /// client (ADR-013 amendment, validator allowlist). An absent value is an
+    /// empty set, never an error.
+    async fn read_active_validator_set(&self) -> Result<Vec<[u8; 32]>, ChainError> {
+        let value = self
+            .read_storage_finalized(&crate::codec::active_validator_set_storage_key())
+            .await?;
+        let Some(bytes) = value else {
+            return Ok(Vec::new());
+        };
+        let mut keys =
+            crate::codec::decode_active_validator_set(&bytes).map_err(ChainError::Decode)?;
+        for key in &mut keys {
+            *key = crate::rotation::present_key(self, key).await?;
+        }
+        Ok(keys)
+    }
 
     /// Enumerate storage keys under a prefix at the verified finalized head
     /// (`state_getKeysPaged`), at most `count` per call, optionally resuming
@@ -395,15 +459,6 @@ pub trait ChainVerifier: Send + Sync {
             None => Ok(0),
         }
     }
-
-    /// The genesis hash this source's chain is bound to (ADR-044 §7's
-    /// domain-binding value for extrinsic signatures; slice 2 uses it).
-    /// `None` = not bound yet / not available from the source's inputs (a
-    /// raw chain-spec export carries no precomputed hash; the light-client
-    /// source binds it post-sync in slice 2 via `chain_getBlockHash(0)`, the
-    /// operator-node source binds it at construction and always answers
-    /// `Some`).
-    fn genesis_hash(&self) -> Option<[u8; 32]>;
 
     /// The genesis BLOCK hash extrinsic signatures are bound to (ADR-044
     /// §7's domain-binding value, design §4.2). The async companion of
@@ -823,5 +878,70 @@ mod tests {
     fn finality_tracker_staleness_is_none_before_the_first_observation() {
         let tracker = FinalityTracker::new();
         assert_eq!(tracker.staleness(Instant::now()), None);
+    }
+
+    /// A source like the light one: `genesis_hash` answers None, and the post-sync
+    /// binding is only available through `signing_genesis_hash`.
+    struct AfterSyncGenesis {
+        bound: Option<[u8; 32]>,
+    }
+
+    #[async_trait]
+    impl ChainVerifier for AfterSyncGenesis {
+        fn source_name(&self) -> &'static str {
+            "after_sync_genesis"
+        }
+        async fn finalized_head(&self) -> Result<FinalizedHead, ChainError> {
+            unimplemented!()
+        }
+        async fn runtime_version(&self) -> Result<RuntimeVersionInfo, ChainError> {
+            unimplemented!()
+        }
+        async fn lag_status(&self) -> Result<LagStatus, ChainError> {
+            unimplemented!()
+        }
+        async fn read_storage_finalized(&self, _key: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
+            unimplemented!()
+        }
+        async fn read_storage_keys_paged(
+            &self,
+            _prefix: &[u8],
+            _count: u32,
+            _start_key: Option<&[u8]>,
+        ) -> Result<Vec<Vec<u8>>, ChainError> {
+            unimplemented!()
+        }
+        async fn signing_genesis_hash(&self) -> Result<[u8; 32], ChainError> {
+            self.bound
+                .ok_or_else(|| ChainError::NotSynced("not synced".into()))
+        }
+        async fn account_nonce(&self, _account: &[u8; 32]) -> Result<u64, ChainError> {
+            unimplemented!()
+        }
+        async fn submit_extrinsic(&self, _extrinsic: &[u8]) -> Result<(), ChainError> {
+            unimplemented!()
+        }
+        fn expected_runtime_version(&self) -> ExpectedRuntimeVersion {
+            expected()
+        }
+        fn max_finality_lag(&self) -> u64 {
+            5
+        }
+        fn max_finality_stale(&self) -> Duration {
+            Duration::from_secs(7)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_sync_genesis_is_the_post_sync_binding_not_the_sync_view() {
+        // A source whose synchronous view is None must still give the sync pass its
+        // genesis once the chain has bound it (the light source's real case).
+        let synced = AfterSyncGenesis {
+            bound: Some([7u8; 32]),
+        };
+        assert_eq!(bound_genesis_for_sync(&synced).await, Some([7u8; 32]));
+        // Before the chain answers, the pass has no genesis and must skip, not guess.
+        let unsynced = AfterSyncGenesis { bound: None };
+        assert_eq!(bound_genesis_for_sync(&unsynced).await, None);
     }
 }

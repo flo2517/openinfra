@@ -10,7 +10,11 @@
 //	reward         K6: print a provider's finalized reward points
 //	settle-reward  K6: submit settle_provider_reward(lease) as the registrar's account
 //	escrow-state   K7: print a lease's finalized escrow state
+//	escrow-charged print a lease's finalized escrow state and charged total
 //	settle-escrow  K7: submit complete_and_payout(lease, summary) from a JSON summary
+//	release-payout K7: submit release_payout(lease) once the dispute window is over
+//	payout         K7: print a lease's finalized payout: block, amount, protocol fee in
+//	               it, and what the provider's balance gained in that block
 //	fetch-usage    K7: fetch the provider-signed summary from its Agent over mTLS
 //	               (no Control Plane in the path) and write it as settle-escrow JSON
 //
@@ -19,6 +23,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -27,6 +32,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/openinfra/network/internal/agentmanager"
@@ -34,6 +40,9 @@ import (
 )
 
 const exitNotYet = 3
+
+// submitWaitTimeout bounds the wait for a submitted call's outcome.
+const submitWaitTimeout = 120 * time.Second
 
 func main() {
 	code, err := run(context.Background(), os.Args[1:], os.Stdout)
@@ -45,7 +54,7 @@ func main() {
 
 func run(ctx context.Context, args []string, out *os.File) (int, error) {
 	if len(args) == 0 {
-		return 1, errors.New("usage: killchain {round|reputation|reward|settle-reward|escrow-state|settle-escrow} [flags]")
+		return 1, errors.New("usage: killchain {round|reputation|reward|processed-lease|settle-reward|escrow-state|escrow-charged|settle-escrow|release-payout|payout} [flags]")
 	}
 	cmd, rest := args[0], args[1:]
 	flags := flag.NewFlagSet(cmd, flag.ContinueOnError)
@@ -54,6 +63,7 @@ func run(ctx context.Context, args []string, out *os.File) (int, error) {
 	round := flags.Uint64("round", 0, "round number")
 	dimension := flags.String("dimension", "compute", "score dimension name")
 	lease := flags.Uint64("lease", 0, "lease id")
+	fromBlock := flags.Uint64("from-block", 0, "payout: first block to look in")
 	keyFile := flags.String("key", "", "PKCS#8 PEM of the account that signs the submitted extrinsic")
 	summaryFile := flags.String("summary", "", "JSON file with the provider-signed metering summary")
 	agentEndpoint := flags.String("agent", "", "fetch-usage: Agent gRPC endpoint, host:port")
@@ -112,6 +122,20 @@ func run(ctx context.Context, args []string, out *os.File) (int, error) {
 			vector.Compute, vector.Storage, vector.Network, vector.Availability, vector.Reliability, vector.Global)
 		return 0, nil
 
+	case "processed-lease":
+		// Prints the points ProcessedLeases holds for the lease at the finalized head, or
+		// "missing" when the pallet has no record (a settle that did not credit it).
+		points, found, err := rpc.LatestProcessedLeasePoints(ctx, *lease)
+		if err != nil {
+			return 1, err
+		}
+		if !found {
+			fmt.Fprintln(out, "missing")
+			return 0, nil
+		}
+		fmt.Fprintln(out, points)
+		return 0, nil
+
 	case "reward":
 		id, err := parseAccount(*provider)
 		if err != nil {
@@ -139,16 +163,60 @@ func run(ctx context.Context, args []string, out *os.File) (int, error) {
 		fmt.Fprintln(out, state)
 		return 0, nil
 
+	case "escrow-charged":
+		view, found, err := blockchainbridge.FinalizedEscrowView(ctx, rpc, *lease)
+		if err != nil {
+			return 1, err
+		}
+		if !found {
+			return exitNotYet, nil
+		}
+		fmt.Fprintln(out, view.State, view.Charged)
+		return 0, nil
+
+	case "payout":
+		id, err := parseAccount(*provider)
+		if err != nil {
+			return 1, err
+		}
+		payout, found, err := blockchainbridge.FinalizedPayout(ctx, rpc, *lease, id, *fromBlock)
+		if err != nil {
+			return 1, err
+		}
+		if !found {
+			return exitNotYet, nil
+		}
+		fmt.Fprintln(out, payout.Block, payout.Amount, payout.Fee, payout.Credited)
+		return 0, nil
+
+	case "release-payout":
+		registrar, err := openRegistrar(rpc, *keyFile)
+		if err != nil {
+			return 1, err
+		}
+		waitCtx, cancel := context.WithTimeout(ctx, submitWaitTimeout)
+		defer cancel()
+		included, err := registrar.SubmitCallAndWait(waitCtx, blockchainbridge.EncodeReleasePayoutCall(*lease))
+		if err != nil {
+			return 1, err
+		}
+		fmt.Fprintf(out, "included in block %d (final=%t)\n", included.Block, included.Final)
+		return 0, nil
+
 	case "settle-reward":
 		registrar, err := openRegistrar(rpc, *keyFile)
 		if err != nil {
 			return 1, err
 		}
-		hash, err := registrar.SubmitCall(ctx, blockchainbridge.EncodeSettleProviderRewardCall(*lease))
+		// The call is awaited for inclusion, so a dispatch error (for example
+		// DisputeWindowOpen) is returned by name instead of reported as submitted.
+		waitCtx, cancel := context.WithTimeout(ctx, submitWaitTimeout)
+		defer cancel()
+		included, err := registrar.SubmitCallAndWait(waitCtx, blockchainbridge.EncodeSettleProviderRewardCall(*lease))
 		if err != nil {
 			return 1, err
 		}
-		fmt.Fprintf(out, "submitted 0x%x\n", hash)
+		fmt.Fprintf(out, "included in block %d (final=%t)\n", included.Block, included.Final)
 		return 0, nil
 
 	case "settle-escrow":
@@ -164,11 +232,27 @@ func run(ctx context.Context, args []string, out *os.File) (int, error) {
 		if err != nil {
 			return 1, err
 		}
+		sinceBlock, err := blockchainbridge.FinalizedNumber(ctx, rpc)
+		if err != nil {
+			return 1, err
+		}
 		hash, err := registrar.SubmitCall(ctx, call)
 		if err != nil {
 			return 1, err
 		}
 		fmt.Fprintf(out, "submitted 0x%x\n", hash)
+		// The node's pool accepts a call that then fails in its block, so the
+		// finalized outcome is read here and a failure is reported with its name.
+		waitCtx, cancel := context.WithTimeout(ctx, submitWaitTimeout)
+		defer cancel()
+		outcome, err := blockchainbridge.ExtrinsicOutcome(waitCtx, rpc, hash, sinceBlock)
+		if err != nil {
+			return 1, err
+		}
+		fmt.Fprintf(out, "%s\n", outcome)
+		if strings.Contains(outcome, "failed") {
+			return 1, errors.New("the settlement call failed: " + outcome)
+		}
 		return 0, nil
 	}
 	return 1, fmt.Errorf("unknown subcommand %q", cmd)
@@ -206,6 +290,7 @@ type summaryJSON struct {
 	NetworkEgressMB       uint64 `json:"network_egress_mb"`
 	NetworkIngressMB      uint64 `json:"network_ingress_mb"`
 	GPUSeconds            uint64 `json:"gpu_seconds"`
+	FinalStatement        bool   `json:"final_statement"`
 	MeteringSchemaVersion uint16 `json:"metering_schema_version"`
 	Signature             string `json:"signature"`
 }
@@ -239,6 +324,7 @@ func loadSummary(path string) (blockchainbridge.OnchainMeteringSummary, error) {
 		NetworkEgressMB:       in.NetworkEgressMB,
 		NetworkIngressMB:      in.NetworkIngressMB,
 		GPUSeconds:            in.GPUSeconds,
+		FinalStatement:        in.FinalStatement,
 		MeteringSchemaVersion: in.MeteringSchemaVersion,
 	}
 	copy(summary.Signature[:], sig)
@@ -253,15 +339,22 @@ func fetchUsage(ctx context.Context, out *os.File, endpoint, provider, workload,
 	if endpoint == "" || workload == "" || certFile == "" || keyFile == "" || caFile == "" || outFile == "" {
 		return 1, errors.New("fetch-usage needs -agent, -provider, -workload, -cert, -client-key, -ca and -summary (output)")
 	}
-	if _, err := parseAccount(provider); err != nil {
+	account, err := parseAccount(provider)
+	if err != nil {
 		return 1, err
 	}
 	client, err := agentmanager.NewMTLSClient(certFile, keyFile, caFile)
 	if err != nil {
 		return 1, err
 	}
+	// The chain account is the provider's Ed25519 public key; the provider id
+	// is hex(sha256(public key)), the Agent's own node id (join sets it). The
+	// Agent's identity check compares both with the registration, so both come
+	// from the account here, not from the raw flag.
+	providerID := sha256.Sum256(account[:])
 	response, err := client.FetchUsageSummary(ctx, agentmanager.RegisteredProvider{
-		ProviderID:    provider,
+		ProviderID:    hex.EncodeToString(providerID[:]),
+		PublicKey:     account[:],
 		AgentEndpoint: endpoint,
 	}, workload)
 	if err != nil {
@@ -287,6 +380,7 @@ func fetchUsage(ctx context.Context, out *os.File, endpoint, provider, workload,
 		NetworkEgressMB:       summary.GetNetworkEgressMb(),
 		NetworkIngressMB:      summary.GetNetworkIngressMb(),
 		GPUSeconds:            summary.GetGpuSeconds(),
+		FinalStatement:        summary.GetFinalStatement(),
 		MeteringSchemaVersion: uint16(summary.GetMeteringSchemaVersion()),
 		Signature:             hex.EncodeToString(response.GetSignature()),
 	}, "", "  ")

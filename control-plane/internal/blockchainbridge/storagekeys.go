@@ -45,12 +45,22 @@ func CompactUint(value uint64) []byte {
 // returned as the "0x"-prefixed hex string RPCClient.Storage takes.
 func MapStorageKey(pallet, item string, keyValue []byte) string {
 	key := append(twox128([]byte(pallet)), twox128([]byte(item))...)
+	return "0x" + hex.EncodeToString(append(key, blake2128Concat(keyValue)...))
+}
+
+// DoubleMapStorageKey is the key of a storage double map whose two keys both
+// use Blake2_128Concat.
+func DoubleMapStorageKey(pallet, item string, first, second []byte) string {
+	key := append(twox128([]byte(pallet)), twox128([]byte(item))...)
+	key = append(key, blake2128Concat(first)...)
+	return "0x" + hex.EncodeToString(append(key, blake2128Concat(second)...))
+}
+
+func blake2128Concat(value []byte) []byte {
 	// A nil key is always valid; the constructor can only reject invalid key sizes.
 	digest, _ := blake2b.New(16, nil)
-	_, _ = digest.Write(keyValue)
-	key = append(key, digest.Sum(nil)...)
-	key = append(key, keyValue...)
-	return "0x" + hex.EncodeToString(key)
+	_, _ = digest.Write(value)
+	return append(digest.Sum(nil), value...)
 }
 
 func u64KeyBytes(value uint64) []byte {
