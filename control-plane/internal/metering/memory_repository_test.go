@@ -130,7 +130,11 @@ func (r *memoryRepository) AcceptEvidence(_ context.Context, request AcceptReque
 	r.totals[totalsKey] = request.Totals
 	periodEnd := request.PeriodEnd
 	r.lastPeriodEnd[totalsKey] = &periodEnd
+	// MU7b: the earlier of the provider's period end and the receipt time.
 	accepted := request.AcceptedAt
+	if request.PeriodEnd.Before(accepted) {
+		accepted = request.PeriodEnd
+	}
 	r.lastAccepted[totalsKey] = &accepted
 
 	r.cursors[key] = request.Sequence
