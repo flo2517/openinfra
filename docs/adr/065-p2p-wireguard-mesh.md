@@ -92,6 +92,8 @@ The Agent recomputes the wanted peer set from **finalized** state on every new f
 - **Expiry**: the Agent removes the peer at the lease's `end` block even if no terminal transition has been written.
 - **Stale chain view**: if finality is older than ADR-044's `MaxFinalityLag` (20 blocks), the Agent removes all mesh peers and reports `mesh: stale`. Workloads keep running. This bounds how long a revoked peer can stay connected through a cut-off Agent.
 - **Unreachable peer**: no handshake within 3 minutes is reported per peer in the Agent's status and logs as unreachable. It is never reported as connected.
+- **Disputed lease**: counts as ended, since a dispute is only left towards an end. The Agent removes its interface and key, and its peers drop it.
+- **Stopped Agent**: the helper removes an interface whose peers nobody has set for 2 minutes, so a revocation does not wait for an Agent that is gone.
 - **Restart**: interfaces are reconciled from chain state; an interface with no matching live membership is deleted.
 
 ### 7. Reachability limit in the first release

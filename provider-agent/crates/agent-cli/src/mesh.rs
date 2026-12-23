@@ -23,8 +23,9 @@ use agent_mesh::helper::usable_address;
 use agent_mesh::protocol::HelperClient;
 use agent_mesh::reconcile::{PeerRecord, PeerState};
 use agent_mesh::secret::Key;
+use anyhow::Context;
 use tokio::time::MissedTickBehavior;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 /// Below ADR-065 §8's bound of 15 seconds, leaving room for a slow pass.
 const PERIOD: Duration = Duration::from_secs(10);
@@ -96,12 +97,14 @@ fn directory(config: &AgentConfig) -> PathBuf {
     }
 }
 
-/// The workloads the controller is told about: running containers that hold a
-/// lease. One left out is taken out of the mesh.
+/// The workloads the controller is told about: containers that hold a lease.
+/// One left out loses its key, so only a stopped or failed one is: a container
+/// Docker does not answer for yet (`Lost`) stays listed.
 fn local_leases(records: Vec<WorkloadRecord>) -> Vec<LocalLease> {
     records
         .into_iter()
-        .filter(|r| r.phase == WorkloadPhase::Running && r.runtime == WorkloadRuntime::Container)
+        .filter(|r| r.runtime == WorkloadRuntime::Container)
+        .filter(|r| !matches!(r.phase, WorkloadPhase::Stopped | WorkloadPhase::Failed))
         .filter_map(|r| {
             Some(LocalLease {
                 lease_id: r.lease_id.parse().ok()?,
@@ -161,6 +164,8 @@ impl Mesh {
             warn!("mesh.allow_non_public_dev is SET: development networks only");
         }
         let status = self.directory.join(STATUS_FILE);
+        // Refusing to start is the loud answer to a state that cannot be read;
+        // the helper then removes the interfaces nobody looks after.
         let mut controller = Controller::open(
             self.chain,
             NoRecords,
@@ -168,7 +173,8 @@ impl Mesh {
             &self.directory,
             self.ports,
             address_rule(self.allow_non_public_dev),
-        )?;
+        )
+        .with_context(|| format!("mesh state in {}", self.directory.display()))?;
         // What an earlier run reported is no longer known to be true.
         let _ = std::fs::remove_file(&status);
         let local_state = self.local_state;
@@ -220,7 +226,12 @@ pub fn take_down(config: &AgentConfig) {
     let mut controller = match opened {
         Ok(controller) => controller,
         Err(error) => {
-            warn!(%error, "mesh is off, but what it left cannot be read");
+            error!(
+                %error,
+                directory = %directory.display(),
+                "mesh is off, but what it left cannot be read: \
+                 openinfra-mesh-helper removes its interfaces after 2 minutes"
+            );
             return;
         }
     };
@@ -288,6 +299,7 @@ fn describe(lease_id: u64, report: &Report) -> String {
                     PeerState::Configured => "configured",
                     PeerState::NoKey => "no key on chain",
                     PeerState::NoRecord => "no peer record",
+                    PeerState::KeyRepeated => "key shown by two members",
                     PeerState::KeyMismatch => "record under another key",
                     PeerState::RecordExpired => "record expired",
                     PeerState::LeaseEnded => "lease ended",
@@ -357,10 +369,10 @@ mod tests {
         .expect("a record")
     }
 
-    /// ADR-065 §1: a running container that holds a lease, and nothing else,
-    /// is put to the controller, with the tenant its spec was verified for.
+    /// ADR-065 §1: a container that holds a lease is put to the controller,
+    /// with the tenant its spec was verified for. A stopped one is not.
     #[test]
-    fn the_controller_hears_of_running_containers_with_a_lease() {
+    fn the_controller_hears_of_containers_with_a_lease() {
         let mut vm = record("3", WorkloadPhase::Running);
         vm.runtime = WorkloadRuntime::Vm;
         let mut tenants = record("1", WorkloadPhase::Running);
@@ -370,7 +382,8 @@ mod tests {
             record("2", WorkloadPhase::Stopped),
             vm,
             record("", WorkloadPhase::Running),
-            record("4", WorkloadPhase::Running),
+            record("4", WorkloadPhase::Lost),
+            record("5", WorkloadPhase::Failed),
         ];
         let leases = local_leases(records);
         assert_eq!(
