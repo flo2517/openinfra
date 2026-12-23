@@ -296,7 +296,10 @@ for _ in $(seq 1 120); do
   challenged_ok=0
   for svc in networkvalidator networkvalidator-2 networkvalidator-3; do
     logs_out="$("${compose[@]}" logs --no-color "$svc" 2>/dev/null || true)"
-    if grep "provider_id=${provider_id}" <<<"$logs_out" | grep -q "challenge scored"; then
+    # A challenge that found no record scores 0 and says so: it does not count as
+    # the Agent being challenged at its address (review of run 51259776797).
+    if grep "provider_id=${provider_id}" <<<"$logs_out" | grep "challenge scored" \
+        | grep -vq "no signed endpoint record"; then
       challenged_ok=$((challenged_ok + 1))
     fi
   done
