@@ -217,4 +217,51 @@ async function loadProviderOnChain(){
 function loadValidatorViews(){loadValidatorScores();loadOpenRounds();loadProviderOnChain()}
 $('score-load').addEventListener('click',loadValidatorViews);
 $('score-provider-id').addEventListener('keydown',e=>{if(e.key==='Enter')loadValidatorViews()});
+
+// #795 governance: the live proposals and the results of the ended ones, from
+// GET /api/v1/governance (finalized chain state). Everything from the chain is
+// written with textContent, never as HTML. Loaded on page load and on demand,
+// not on the 10 s poll: each read costs the node several storage lookups.
+const governanceStageLabels={voting:'vote en cours',timelocked:'approuvée, délai avant exécution',executable:'exécutable',closed:'fermée, en attente de retrait',outdated:'périmée après une mise à jour'};
+const governanceOutcomeLabels={executed:'exécutée',failed:'échouée',expired:'expirée',outdated:'périmée après une mise à jour'};
+// Shortens a 0x account for a table cell; the full value stays in the JSON.
+function shortAccount(hex){return hex.length>14?`${hex.slice(0,8)}…${hex.slice(-4)}`:hex}
+function governanceVotesCell(votes){
+  if(!votes||!votes.length)return'aucun vote';
+  return votes.map(v=>`${shortAccount(v.validator)} ${v.approve?'pour':'contre'}`).join(', ');
+}
+function governanceCallCell(p){return p.call?`${p.call} (${shortAccount(p.call_hash)})`:shortAccount(p.call_hash)}
+function governanceLiveBlocks(p){
+  const parts=[`créée au bloc #${p.created_at_block}`,`vote jusqu'au bloc #${p.voting_ends_at_block}`];
+  if(p.executable_at_block)parts.push(`exécutable au bloc #${p.executable_at_block}`);
+  if(p.expires_at_block)parts.push(`expire au bloc #${p.expires_at_block}`);
+  return parts.join(', ');
+}
+async function loadGovernance(){
+  const warning=$('governance-warning');const liveRows=$('governance-rows');const endedRows=$('governance-ended-rows');const scan=$('governance-scan');
+  warning.hidden=true;warning.textContent='';scan.textContent='';liveRows.replaceChildren();endedRows.replaceChildren();
+  try{
+    const response=await fetch(window.openinfraApiUrl('/api/v1/governance'));
+    if(!response.ok)throw new Error(`HTTP ${response.status}`);
+    const data=await response.json();
+    scan.textContent=`Lu au bloc #${data.finalized_block} (${data.generated_at}).`;
+    text('governance-note',data.ended_total>data.ended.length
+      ?`Les résultats les plus anciens ont été retirés de la chaîne : ${data.ended.length} affichés sur ${data.ended_total}.`
+      :'Les propositions terminées gardent leur résultat sur la chaîne.');
+    if(!data.live.length)liveRows.append(row(['Aucune proposition vivante','—','—','—','—']));
+    for(const p of data.live){
+      liveRows.append(row([`#${p.proposal_id}`,governanceStageLabels[p.stage]||p.stage,governanceCallCell(p),`${p.votes.filter(v=>v.approve).length} pour / ${p.votes.length} vote(s) : ${governanceVotesCell(p.votes)}`,governanceLiveBlocks(p)]));
+    }
+    if(!data.ended.length)endedRows.append(row(['Aucune proposition terminée','—','—','—','—']));
+    for(const p of data.ended){
+      const outcome=(governanceOutcomeLabels[p.outcome]||p.outcome)+(p.error?` : ${p.error}`:'');
+      endedRows.append(row([`#${p.proposal_id}`,outcome,p.call?`${p.call} (${shortAccount(p.call_hash)})`:shortAccount(p.call_hash),`${p.approvals} pour / ${p.rejections} contre`,`créée au bloc #${p.created_at_block}, terminée au bloc #${p.ended_at_block}`]));
+    }
+  }catch(error){
+    warning.hidden=false;
+    warning.textContent='Historique de gouvernance indisponible : la chaîne ne répond pas, ou elle tourne une version antérieure qui ne garde pas l\'historique des propositions. Ce n\'est pas zéro proposition.';
+  }
+}
+$('governance-refresh').addEventListener('click',loadGovernance);
+loadGovernance();
 })();

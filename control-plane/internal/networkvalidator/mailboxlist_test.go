@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/openinfra/network/internal/pki"
 )
@@ -181,5 +182,47 @@ func TestAnOperatorsOwnListTakesOneCAFilePerMailbox(t *testing.T) {
 	}
 	if !SharesAMailbox(own, published) || SharesAMailbox(own, published[1:]) {
 		t.Fatal("a mailbox is the same whatever its spelling")
+	}
+}
+
+// RR17: A and C are one party through B. They stay one when B falls silent.
+func TestASilentMailboxStillTiesTheTwoItLinks(t *testing.T) {
+	shared, own := newTestAuthority(t, 51), newTestAuthority(t, 52)
+	entry := func(url, operator string, authority testAuthority) Mailbox {
+		mailbox, err := ParseMailbox(url, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mailbox.TrustCAs(authority.pem()); err != nil {
+			t.Fatal(err)
+		}
+		mailbox.operator = operator
+		return mailbox
+	}
+	a := entry("https://a.example", "One", own)
+	b := entry("https://b.example", "One", shared)
+	c := entry("https://c.example", "Two", shared)
+	now := time.Unix(int64(rrNow), 0)
+	verdict := func(mailboxes ...Mailbox) EndpointSource {
+		reader := NewRecordReader(mailboxes, rrGenesis, false)
+		reader.since = now.Add(-time.Hour)
+		outcomes := make([]mailboxOutcome, len(mailboxes))
+		for i := range outcomes {
+			outcomes[i] = outcomeMissing
+			reader.answeredAt[i] = now
+		}
+		if len(mailboxes) == 3 {
+			// The one in the middle has never answered.
+			outcomes[1] = outcomeFailed
+			delete(reader.answeredAt, 1)
+		}
+		_, source := reader.verdict(outcomes, now)
+		return source
+	}
+	if got := verdict(a, b, c); got != SourceUnanswered {
+		t.Fatalf("with the linking mailbox silent: %v, want no verdict", got)
+	}
+	if got := verdict(a, c); got != SourceNone {
+		t.Fatalf("two unlinked mailboxes: %v, want no record", got)
 	}
 }
