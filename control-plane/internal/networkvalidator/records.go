@@ -3,6 +3,7 @@ package networkvalidator
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -12,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/openinfra/network/internal/endpointrecord"
@@ -54,7 +56,14 @@ const (
 	// SourceNotLive: the chain does not list the account as Verified or Active.
 	// There is no endpoint to dial.
 	SourceNotLive
+	// SourceUnanswered: no record is held, and at least one mailbox did not answer
+	// 404 in this read (it was down, timed out, failed, or served a record that does
+	// not verify). Only a read in which every mailbox said 404 is SourceNone (RR9b).
+	SourceUnanswered
 )
+
+// errNoRecord: a mailbox answered 404 for the account: it has no record for it.
+var errNoRecord = errors.New("mailbox has no record for this account")
 
 // ValidEndpoint checks an endpoint for the EP4 grammar: host:port, where the host
 // is an IP literal or a DNS name of letter-digit-hyphen labels that is not made
@@ -244,19 +253,21 @@ func (r *RecordReader) lookup(ctx context.Context, account [32]byte, registered 
 	readCtx, cancel := context.WithTimeout(ctx, recordReadTimeout)
 	defer cancel()
 	var wg sync.WaitGroup
+	var unanswered atomic.Int32
 	for _, mailbox := range r.mailboxes {
 		wg.Add(1)
 		go func(mailbox Mailbox) {
 			defer wg.Done()
 			wire, err := r.fetch(readCtx, mailbox, account)
 			if err != nil {
+				if !errors.Is(err, errNoRecord) {
+					unanswered.Add(1)
+				}
 				return
 			}
 			rec, err := endpointrecord.Verify(wire, r.genesis, now)
-			if err != nil || rec.ProviderPublicKey != account {
-				return
-			}
-			if ValidEndpoint(rec.Endpoint, r.allowPrivate) != nil {
+			if err != nil || rec.ProviderPublicKey != account || ValidEndpoint(rec.Endpoint, r.allowPrivate) != nil {
+				unanswered.Add(1)
 				return
 			}
 			r.keep(account, rec, wire)
@@ -268,6 +279,9 @@ func (r *RecordReader) lookup(ctx context.Context, account [32]byte, registered 
 	held, have = r.cache[account]
 	r.mu.Unlock()
 	if !have {
+		if unanswered.Load() > 0 {
+			return AgentEndpoint{}, SourceUnanswered
+		}
 		return AgentEndpoint{}, SourceNone
 	}
 	return r.answer(account, held, now)
@@ -331,6 +345,10 @@ func (r *RecordReader) fetch(ctx context.Context, mailbox Mailbox, account [32]b
 		return nil, err
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxRecordBody))
+		return nil, errNoRecord
+	}
 	if response.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxRecordBody))
 		return nil, fmt.Errorf("mailbox answered %d", response.StatusCode)
