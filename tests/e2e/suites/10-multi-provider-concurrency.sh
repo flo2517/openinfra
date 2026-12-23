@@ -143,6 +143,7 @@ for i in $(seq 1 "$workload_count"); do
   [[ "$wid" =~ ^[0-9a-f-]{36}$ ]] || fail "submission $i did not return a valid workload_id: $(cat "$submissions_dir/submit-$i.out" "$submissions_dir/submit-$i.err")"
   workload_ids+=("$wid")
   register_cleanup "psql_exec \"DELETE FROM workloads WHERE workload_id='$wid';\" >/dev/null 2>&1 || true"
+  register_cleanup "release_workload \"$api_key\" \"$wid\""
 done
 distinct_workload_ids="$(printf '%s\n' "${workload_ids[@]}" | sort -u | wc -l)"
 [[ "$distinct_workload_ids" -eq "$workload_count" ]] || fail "expected $workload_count distinct workload_ids, got $distinct_workload_ids"
@@ -194,7 +195,8 @@ log "workloads were placed across $distinct_providers_used distinct provider(s) 
 container_ids_output="$(psql_exec "SELECT container_id FROM workloads WHERE workload_id IN ($workload_id_list) AND state='RUNNING';")"
 while IFS= read -r container_id; do
   [[ -z "$container_id" ]] && continue
-  register_cleanup "docker rm -f \"$container_id\" >/dev/null 2>&1 || true"
+  # No container removal here: each submitted workload is released by its
+  # cleanup above, which stops it through the Control Plane first (#152).
   [[ "$(docker inspect --format='{{.State.Running}}' "$container_id" 2>/dev/null)" == "true" ]] \
     || fail "container $container_id for a RUNNING workload is not actually running"
 done <<<"$container_ids_output"

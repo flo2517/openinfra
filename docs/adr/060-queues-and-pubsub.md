@@ -583,3 +583,109 @@ Status: **Proposed**. Built on `claude/queue-create` after the text is in, in it
 **Acks without a read.** An ack or a dead-letter with the right entry hash needs no message lease. It only marks the consumer's own share of that entry as done. A segment is freed only once every consumer on the policy's list has acked or dead-lettered every entry in it (see "Space" above), so one consumer's early ack cannot free an entry for the others.
 
 **Limits, stated.** An ack or a dead-letter needs no lease, only the entry hash. The hash is the only proof that the caller means this entry, so an ack from a consumer that never read the entry is accepted if it has the hash; it frees only that consumer's own space, and it harms no other consumer. The dead-letter ack has no separate signature: it is authenticated like every ack, by the consumer's caller credentials at the Agent route. The node cannot count deliveries, so a consumer that dead-letters before `max_receives` is not detected; only its own record enforces the limit, and it harms only itself, since its own messages are skipped while every other consumer still receives them. **Not built yet.** Owner access to dead letters: `DeadLetterRead` serves the consumer only, and the owner has no read path to another consumer's dead letters; owner read is a follow-up that needs its own design for how the owner authenticates to the node. The lease check in the handler for `DeadLetterRead` (and for `DeadLetters` and `Ack`) repeats the gate's check, so it is defence in depth: a test cannot reach it through the wire. There is no queue status command. The sweep runs on a timer in the node (`--sweep-every`, one minute by default) and frees nothing without a consumer list; a running node is not yet tested on a real chain.
+
+## Amendment 6: a separate dead-letter queue through the registry (Accepted 2026-12-23, technical part; decided by the coordinator under Florian's delegation)
+
+Proposed after the queue registry landed on `main` (ADR-073, runtime 38, owner-keyed records per its Amendment 2). Amendment 1
+deferred a separate dead-letter queue to this gate. Refs #351. Rewritten after the security review of #870 (QG1 to QG13): the first
+text could not be built on the store and node as they are, so it is replaced by the way below.
+
+### What it changes
+
+When a message reaches `max_receives`, the consumer that received it can forward it to a **dead-letter queue owned by that
+consumer**, a normal registered queue with its own id and retention. The forward is an ordinary `Append` by the consumer. The
+original signed entry is carried inside it, byte for byte, so the original producer's signature is kept and checked again by the
+reader. The node never trusts the forwarder about what the original said.
+
+### Who forwards, and the entry
+
+- Only the consumer that owns the dead-letter queue forwards, and only its own dead letters. The source queue's owner does not
+  co-sign: the entry was already delivered to this consumer, so forwarding gives no new right. Another consumer of the source
+  cannot fill this consumer's queue.
+- The dead-letter queue has one producer and one consumer, both the consumer account. The owner is the same account (ADR-073
+  Amendment 2). Writer and reader are one party, so a forged forward only fools its own author.
+- The outer entry is an ordinary entry in the consumer's own chain: its sequence, the previous entry hash, and a fresh deadline are the
+  consumer's. Its sealed body is the original entry unchanged: the core, the producer's signature, the producer's composite public
+  key, the ciphertext, the source owner, the source queue id, and the source policy version. The reader verifies the original
+  signature with the producer key it pinned from the source's commitment. No node check depends on the source's current policy, so
+  an owner who replaced a producer key (Amendment 4) does not strand old dead letters.
+- No new append path and no exemption in the node: the store takes the outer entry like any other, with its own sequence and
+  deadline. The original's sequence and deadline stay inside the sealed body.
+- **The signing key.** The consumer needs a composite signing key, which it does not have today (its key is the KEM key of
+  `consumer-key`). It is generated at setup with the composite scheme (ADR-050), and it is stored like a producer key (mode 0600, the
+  ML-DSA seed beside it). Its public key is the producer key of the dead-letter queue's policy. This is a new `tenantctl` step and no
+  on-chain fact. The composite key's Ed25519 half is the consumer's account, so this applies to Ed25519 accounts only.
+
+### Id, size, retention
+
+- Id: the id of ADR-073 Amendment 3, with owner = the consumer and nonce = `blake2b-256("openinfra/queue-dead/v1" || source_owner ||
+  len(source_queue_id) || source_queue_id)`, 32 bytes. That is, `queue_id = blake2b-256("openinfra/queue-raw-id/v1" || consumer ||
+  nonce)`. The nonce is derived, not random, so the consumer finds the same id again after losing its record (QG14). Two consumers of
+  one source get two ids, because the consumer is the owner in the outer hash (QG10). The node accepts this id as it accepts any id
+  of Amendment 3.
+- Size: an entry holds up to 256 KiB of signature and ciphertext, and the outer entry adds the composite key, its signature and the
+  seal. A dead letter near the limit therefore cannot be forwarded. The limit for a forwarded entry is lowered so the outer entry
+  fits, or the entry stays a marker only (QG6). The exact number is set in the first code PR, with a test at the limit.
+- Retention: at most 14 days, the maximum of Q3 (QG5). The default is the source's retention (Q4), which is 14 days at most as well.
+  A message forwarded late in the source's retention lives up to the dead-letter queue's full retention after that: a forward on day 13
+  of a 14-day source copy lives up to 14 more days (QG12). The node cannot refuse a late forward, because it does not see the source;
+  only the client can. A consumer that wants the copy gone early must delete it itself, which nothing does today.
+  Erasure follows §10: the ciphertext is deleted when the dead-letter queue's retention ends.
+
+### Marker, forward, and the state in between
+
+- The source marker stays as it is: final, counted like an ack for freeing space, never removed (QG13). A segment is freed only after the
+  source's retention, so the entry stays on the source until then in any case. Nothing new holds the source's space.
+- The forwarding state (pending, done at W replicas) lives in the consumer's own record, not on the source node.
+- **Saved before the first send.** The consumer saves the outer entry before its first send, as for a pending send (Amendment 4).
+- **A retry resends the same bytes.** A retry after a timeout sends the saved outer entry again, and the dead-letter queue answers
+  `already_stored`. Sealing again would give another hash and a fork refusal (QG11). After a lost local record a double is possible,
+  and the reader drops it by the inner entry hash.
+
+### Open for review (not decided here)
+
+- **The deposit (Florian's decision).** `register` is free on the testnet (ADR-073). Whether a registration needs a deposit stays open
+  for Florian. This amendment does not build it.
+- **The 64-queue quota (Florian's decision).** A queue owner has 64 queues, and `retire` gives no place back (ADR-073). A consumer of many
+  sources runs out of dead-letter queues. Whether a dead-letter queue is shared per consumer, or freed after use, stays open.
+- **Real network.** The code waits for both decisions before any real network. Off by default.
+- **Which node holds the dead-letter queue.** It needs the placement of the source queue (Amendment 2), with W of its own replicas,
+  and no Control Plane authority.
+
+### Tests required before code
+
+- A forward whose sealed original has a wrong producer signature or a wrong entry hash is refused by the reader.
+- The reader refuses an inner entry whose source owner or source queue id differs from the consumer's pinned source policy.
+- A forward whose outer entry is not the consumer's next sequence in its own chain is refused by the node.
+- A retry after a timeout resends the saved bytes and gets `already_stored`; a re-sealed copy is refused as a fork.
+- Two consumers of one source get different dead-letter queue ids.
+- The dead-letter queue refuses an append or a read by anyone but its consumer.
+- A dead letter at the size limit either forwards or is refused with its reason, and the test covers the limit.
+- Break each check on purpose and see the test fail (the same rule as QA3b).
+
+## Amendment 7: the consumer settles a dead letter explicitly (Accepted 2026-12-23, technical part; decided by the coordinator under Florian's delegation)
+
+Found by the native run of suite 83 on runtime 38. After a dead letter, the node skips the sequence on receive, but the
+consumer's record kept it as opened, and the client refused every later receive with "opened and not acknowledged". A plain
+ack of a dead letter is refused by the node, so the consumer had no call to move past it.
+
+The earlier text, which this amendment completes: §7 says a dead-lettered message is "not a deletion" (Dead letters). Amendment 1
+says the marker "is never redelivered, and cannot be acked" (Option 1, the marker of Stage Q1). Amendment 5 defines the
+dead-letter settle, `Ack` with `dead_letter` and the entry hash, which the node already serves (`DeadLetterAck`). Nothing in the
+text says how the client uses it, and the client had no call. This amendment writes that rule.
+
+1. **Receive never skips a dead letter silently.** A skipped message would be lost without anyone being told. The consumer settles
+   each dead letter explicitly, with `Ack` and `dead_letter = true` and the entry hash it delivered (`tenantctl queue ack
+   --dead-letter`). The node keeps the marker for that consumer only.
+2. **The normal path forwards it.** With a dead-letter queue configured, the consumer's client forwards the dead letter (ADR-060
+   Amendment 6, `internal/queuedead`) and settles it only once the forward is confirmed. The consumer then takes the next one.
+3. **Without a dead-letter queue**, the client settles with the one explicit call above. The message is then not redelivered and
+   not in the consumer's view, but it stays in the store until retention, as the marker does (Amendment 1).
+4. **A refused receive names the settle.** The refusal says which sequence to settle, and that the settle is `queue ack` or
+   `queue ack --dead-letter`, so a consumer is never stuck without knowing why.
+5. **A settle is per consumer.** Another consumer of the same queue keeps its own view of the sequence. The store test
+   `TestDeadLetterSettleDoesNotAffectAnotherConsumer` checks it.
+6. **A plain ack of a dead letter stays refused.** Only the explicit dead-letter settle moves a consumer past one.
+
+Unchanged: the node accepts a dead-letter only with the hash of the entry it stores (Amendment 5, QA3b); a repeated settle is
+idempotent; a sequence the consumer acknowledged cannot be dead-lettered (Amendment 5).

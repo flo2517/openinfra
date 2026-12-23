@@ -25,6 +25,7 @@ import (
 	"github.com/openinfra/network/internal/dashboard"
 	"github.com/openinfra/network/internal/eventlog"
 	"github.com/openinfra/network/internal/frontendrelease"
+	"github.com/openinfra/network/internal/metering"
 	"github.com/openinfra/network/internal/openstackapi"
 	"github.com/openinfra/network/internal/openstackapi/cinder"
 	"github.com/openinfra/network/internal/openstackapi/neutron"
@@ -40,6 +41,7 @@ import (
 	"github.com/openinfra/network/internal/wireguard"
 	"github.com/openinfra/network/internal/workloadapi"
 	"github.com/openinfra/network/migrations"
+	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
 	controlplanev1 "github.com/openinfra/network/protocol/generated/go/controlplane/v1"
 	"github.com/redis/go-redis/v9"
 	"google.golang.org/grpc"
@@ -107,6 +109,10 @@ func run() error {
 	}
 	chainCtx, chainCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer chainCancel()
+	genesisHash, err := chainClient.GenesisHash(chainCtx)
+	if err != nil {
+		return fmt.Errorf("read the chain's genesis hash: %w", err)
+	}
 	chainHealth, err := chainClient.Health(chainCtx)
 	if err != nil {
 		return fmt.Errorf("connect Substrate: %w", err)
@@ -399,6 +405,32 @@ func run() error {
 	// (none exist while the feature has never been used), and a lease
 	// scheduled before the flag was turned off must still be released.
 	go orchestrator.NewLeaseJanitor(workloadRepository, registrar, orchestrator.DefaultJanitorInterval).Run(ctx)
+	// Issue #147 / ADR-078: periodic usage collection. Off by default: when
+	// OPENINFRA_METERING_COLLECTOR_ENABLED is not true, nothing polls Agents
+	// for metering evidence. Even when on, the metering epoch stays unset
+	// unless the owner sets it, so the collected counters are recorded and
+	// priced at zero.
+	if raw := os.Getenv("OPENINFRA_METERING_COLLECTOR_ENABLED"); raw != "" {
+		enabled, parseErr := strconv.ParseBool(raw)
+		if parseErr != nil {
+			slog.Warn("OPENINFRA_METERING_COLLECTOR_ENABLED is not a parsable boolean; keeping metering collection off", "value", raw, "error", parseErr)
+		} else if enabled {
+			collectorInterval := time.Duration(envIntOrDefault("OPENINFRA_METERING_COLLECTOR_INTERVAL_SECONDS", int(metering.DefaultCollectorInterval/time.Second))) * time.Second
+			providerLookup := agentmanager.NewPostgresRegistry(pool)
+			meteringRepository := metering.NewPostgresRepository(pool)
+			fetchUsage := func(ctx context.Context, providerID, workloadID string) (*agentv1.GetUsageSummaryResponse, error) {
+				provider, err := providerLookup.GetProvider(ctx, providerID)
+				if err != nil {
+					return nil, err
+				}
+				return agentClient.FetchUsageSummary(ctx, provider, workloadID)
+			}
+			// An Agent's statement names the chain its lease is on (ADR-029 Amendment 3).
+			meteringService := metering.NewService(meteringRepository).WithGenesis(genesisHash)
+			go metering.NewCollector(meteringRepository, fetchUsage, meteringService, collectorInterval).Run(ctx)
+			slog.Info("metering usage collector enabled (evidence is recorded; the metering epoch decides pricing)", "interval", collectorInterval)
+		}
+	}
 	controlplanev1.RegisterControlPlaneServiceServer(server, service)
 	healthServer := health.NewServer()
 	healthServer.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
@@ -458,6 +490,7 @@ func run() error {
 	}
 	dashboardServer := dashboard.New(pool, redisClient, chainClient, walletService, userRepository, authLimiter, workloadService).
 		WithUserLimiter(limiter).
+		WithMetering(metering.NewPostgresRepository(pool)).
 		WithAllowedOrigins(allowedOrigins).
 		WithFrontendReleases(releaseRepository).
 		WithFrontendReleaseTrustKey(frontendReleaseTrustedKey).

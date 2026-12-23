@@ -1,6 +1,7 @@
 package mailbox
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"net/http"
@@ -28,11 +29,12 @@ import (
 // Refusals: 400 for a malformed path or header, 404 for an unknown lease, 503
 // when the chain cannot be read (fail closed), 409 for a lease that is not
 // Active (Created, Completed, Expired or Disputed), 403 for a signature that does
-// not verify as the consumer's, 409 for a stale version, 413 for an oversize body,
-// and 409 when the per-lease secret count is reached.
+// not verify as the consumer's, 409 for a stale version or a `not_after_block`
+// below the finalized head, 413 for an oversize body, 409 when the per-lease
+// secret count is reached, and 503 when the store is at its bound.
 //
-// `not_after_block` is checked by the Agent, not the mailbox. The mailbox has no
-// finalized-head fact, and a deadline it cannot judge is not a refusal it makes.
+// The mailbox refuses and drops updates past `not_after_block` so that it holds
+// nothing it cannot deliver. The Agent still checks the deadline itself.
 //
 // The consumer digest does not name the receiving mailbox. This is deliberate:
 // a tenant may post the same signed update to several mailboxes (there can be
@@ -47,6 +49,9 @@ const (
 	SecretTSISignatureHdr = "X-OpenInfra-Secret-TSI-Signature"
 	secretUpdatesPathBase = "/secret-updates/"
 )
+
+// ErrUpdateExpired reports a secret update whose not_after block has passed.
+var ErrUpdateExpired = errors.New("mailbox: secret update is past its not_after block")
 
 // ErrLeaseNotActive reports a secret update for a lease that is not Active.
 var ErrLeaseNotActive = errors.New("mailbox: lease is not Active; secret updates are refused")
@@ -130,6 +135,16 @@ func (s *Server) putSecretUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "mailbox: the signature does not verify against the lease's consumer")
 		return
 	}
+	head, err := s.validator.FinalizedBlock(r.Context())
+	if err != nil {
+		s.log.Warn("SecretUpdate PUT validation failed (finalized head unavailable); refusing", "lease_id", leaseID)
+		writeError(w, http.StatusServiceUnavailable, "mailbox: the finalized chain is unavailable; refusing")
+		return
+	}
+	if notAfter < head {
+		writeError(w, http.StatusConflict, ErrUpdateExpired.Error())
+		return
+	}
 	if err := s.secrets.Put(leaseID, sid, version, notAfter, tsiSig, body); err != nil {
 		switch err {
 		case ErrUpdateStale:
@@ -138,6 +153,8 @@ func (s *Server) putSecretUpdate(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusRequestEntityTooLarge, err.Error())
 		case ErrTooManySecrets:
 			writeError(w, http.StatusConflict, err.Error())
+		case ErrSecretStoreFull:
+			writeError(w, http.StatusServiceUnavailable, err.Error())
 		default:
 			writeError(w, http.StatusInternalServerError, "mailbox: secret update not stored")
 		}
@@ -175,4 +192,43 @@ func (s *Server) getSecretUpdate(w http.ResponseWriter, r *http.Request) {
 // Ed25519 half plus ML-DSA-65 or ML-DSA-87 (ADR-050 §1).
 func validTSISignatureLen(n int) bool {
 	return n == compositesig.Composite65.SignatureSize() || n == compositesig.Composite87.SignatureSize()
+}
+
+// ConfigureSecretUpdates sets the secret update store's bounds: the leases with
+// a pending update and the bytes held for all of them. It replaces the store, so
+// it is called before the server serves.
+func (s *Server) ConfigureSecretUpdates(maxLeases, maxBytes int) error {
+	if maxLeases < 1 || maxBytes < 1 {
+		return errors.New("mailbox: the secret update bounds must be at least 1")
+	}
+	s.secrets = newSecretUpdateStore(maxLeases, maxBytes)
+	return nil
+}
+
+// sweepSecretUpdates drops the updates past their not_after block, then those of
+// every lease that is over. A failed chain read keeps what is held until the
+// next sweep. Returns the number of updates dropped as expired plus the number
+// of leases dropped.
+func (s *Server) sweepSecretUpdates(ctx context.Context) int {
+	if len(s.secrets.LeaseIDs()) == 0 {
+		return 0
+	}
+	deleted := 0
+	if head, err := s.validator.FinalizedBlock(ctx); err != nil {
+		s.log.Warn("sweep: secret update expiry check failed; retrying on the next sweep", "err", err)
+	} else {
+		deleted += s.secrets.DeleteExpired(head)
+	}
+	for _, leaseID := range s.secrets.LeaseIDs() {
+		facts, exists, err := s.validator.Lease(ctx, leaseID)
+		if err != nil {
+			s.log.Warn("sweep: secret update check failed; retrying on the next sweep", "lease_id", leaseID, "err", err)
+			continue
+		}
+		if !exists || facts.State == LeaseStateCompleted || facts.State == LeaseStateExpired {
+			s.secrets.DeleteLease(leaseID)
+			deleted++
+		}
+	}
+	return deleted
 }

@@ -217,4 +217,35 @@ async function loadProviderOnChain(){
 function loadValidatorViews(){loadValidatorScores();loadOpenRounds();loadProviderOnChain()}
 $('score-load').addEventListener('click',loadValidatorViews);
 $('score-provider-id').addEventListener('keydown',e=>{if(e.key==='Enter')loadValidatorViews()});
+
+// #795 governance: the live proposals and their votes, read from finalized
+// storage by /api/v1/governance/proposals. Loaded on page load and on demand
+// (not on the 10 s poll): each proposal id in the window is a chain read.
+const governanceStatusLabels={voting:'vote en cours',approved:'approuvée, en attente d\'exécution'};
+// Shortens a 0x account for a table cell; the full value stays in the JSON.
+function shortAccount(hex){return hex.length>14?`${hex.slice(0,8)}…${hex.slice(-4)}`:hex}
+function governanceVotesCell(p){
+  if(!p.votes.length)return'aucun vote';
+  return p.votes.map(v=>`${shortAccount(v.voter)} ${v.approve?'pour':'contre'}`).join(', ');
+}
+async function loadGovernance(){
+  const warning=$('governance-warning');const rows=$('governance-rows');const scan=$('governance-scan');
+  warning.hidden=true;warning.textContent='';scan.textContent='';rows.replaceChildren();
+  try{
+    const response=await fetch(window.openinfraApiUrl('/api/v1/governance/proposals'));
+    if(!response.ok)throw new Error(`HTTP ${response.status}`);
+    const data=await response.json();
+    text('governance-closed-note',data.closed_note);
+    scan.textContent=data.next_proposal_id===0?'Aucune proposition n\'a encore été créée.':`Identifiants ${data.scanned_from} à ${data.next_proposal_id-1} lus au bloc ${shortAccount(data.finalized_block_hash)}.`;
+    if(!data.proposals.length){rows.append(row(['Aucune proposition vivante dans la fenêtre lue','—','—','—','—']));return}
+    for(const p of data.proposals){
+      const execWindow=p.status==='approved'?`exécutable au bloc #${p.executable_at_block}, expire au bloc #${p.expires_at_block}`:'—';
+      rows.append(row([`#${p.id} (créée au bloc #${p.created_at_block})`,governanceStatusLabels[p.status]||p.status,`pallet ${p.call_pallet_index} · appel ${p.call_index}`,`${p.approvals} pour / ${p.votes.length} vote(s) : ${governanceVotesCell(p)}`,execWindow]));
+    }
+  }catch(error){
+    warning.hidden=false;warning.textContent='Propositions de gouvernance indisponibles — ne pas confondre avec zéro proposition.';
+  }
+}
+$('governance-refresh').addEventListener('click',loadGovernance);
+loadGovernance();
 })();

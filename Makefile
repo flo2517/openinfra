@@ -267,6 +267,8 @@ dev-up:
 	run_agent_step activate; \
 	chain_mode_changed=0; \
 	if [ "$(AGENT_CHAIN_MODE)" != "off" ]; then \
+		echo "dev-up: stopping provider-agent while its config changes..."; \
+		docker compose --env-file .env -f deployments/docker-compose.yml $(COMPOSE_EXTRA) stop provider-agent || exit 1; \
 		echo "dev-up: moving the compose Provider Agent to chain_mode $(AGENT_CHAIN_MODE) (ADR-044 Amendment 2; its bond and activation are already on chain)..."; \
 		deployments/scripts/enable-agent-chain-verify.sh --mode $(AGENT_CHAIN_MODE) || { \
 			echo "dev-up: the core stack is up and healthy -- this failure is only in the Agent's chain mode switch." >&2; \
@@ -299,6 +301,10 @@ dev-up:
 		echo "dev-up: the compose Provider Agent did not reach an ACTIVE provider within 300s." >&2; \
 		echo "dev-up: the core stack is up and healthy -- check \`docker compose logs provider-agent\` (the join's bond step names every degraded state)." >&2; \
 		echo "dev-up: rerun \`make dev-up\` once the cause is addressed; no need to \`make dev-clean\` first." >&2; \
+		exit 1; \
+	fi; \
+	if [ "$(AGENT_CHAIN_MODE)" != "off" ] && ! grep -q '^  chain_mode: $(AGENT_CHAIN_MODE)$$' "$(CURDIR)/deployments/local/agent/config.yaml"; then \
+		echo "dev-up: the compose Provider Agent is ACTIVE, but its config does not read chain_mode $(AGENT_CHAIN_MODE) (deployments/local/agent/config.yaml)." >&2; \
 		exit 1; \
 	fi; \
 	echo "dev-up: the compose Provider Agent is ACTIVE -- a fresh stack reached it with no manual step (issue #305's test 8)"
