@@ -26,9 +26,9 @@ on:
       suites:
         description: >-
           Single mode: suite numbers to run, in order, separated by spaces.
-          Allowed: 40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 94 95 97 98.
-          Suites 60, 70 and 86 need the on-chain scheduling flag, which this workflow
-          sets for the whole run.
+          Allowed: 40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 94 95 96 97 98 99.
+          Suites 60, 70, 86 and 99 need the on-chain scheduling flag, which this
+          workflow sets for the whole run.
         required: true
         default: "60 70"
         type: string
@@ -89,7 +89,7 @@ jobs:
           GROUPS: ${{ inputs.groups }}
         run: |
           set -euo pipefail
-          allowed="40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 94 95 96 97 98"
+          allowed="40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 94 95 96 97 98 99"
           lines=()
           IFS=',' read -r -a groups <<< "$GROUPS"
           [[ ${#groups[@]} -gt 0 ]] || { echo "e2e-suites: no groups given" >&2; exit 1; }
@@ -149,7 +149,7 @@ jobs:
           REQUESTED: ${{ inputs.suites }}
         run: |
           set -euo pipefail
-          allowed="40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 94 95 96 97 98"
+          allowed="40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 94 95 96 97 98 99"
           names=()
           for token in $REQUESTED; do
             case " $allowed " in
@@ -163,13 +163,19 @@ jobs:
           [[ ${#names[@]} -gt 0 ]] || { echo "e2e-suites: no suites requested" >&2; exit 1; }
           onchain=false
           for n in "${names[@]}"; do
-            case "$n" in 60-*|70-*|86-*) onchain=true ;; esac
+            case "$n" in 60-*|70-*|86-*|99-*) onchain=true ;; esac
           done
           {
             echo "names=${names[*]}"
             echo "onchain=$onchain"
           } >> "$GITHUB_OUTPUT"
           echo "Running in order: ${names[*]} (on-chain scheduling: $onchain)"
+
+      # Suite 99 runs the mesh helper with kernel WireGuard: fail before the
+      # build if the runner's kernel lost the module.
+      - name: Load WireGuard for suite 99
+        if: contains(steps.plan.outputs.names, '99-')
+        run: sudo modprobe wireguard
 
       - name: Set up Go
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
@@ -467,7 +473,7 @@ jobs:
           SUITES: ${{ matrix.suites }}
         run: |
           set -euo pipefail
-          allowed="40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 94 95 96 97 98"
+          allowed="40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 94 95 96 97 98 99"
           names=()
           for token in $SUITES; do
             case " $allowed " in
@@ -480,13 +486,17 @@ jobs:
           done
           onchain=false
           for n in "${names[@]}"; do
-            case "$n" in 60-*|70-*|86-*) onchain=true ;; esac
+            case "$n" in 60-*|70-*|86-*|99-*) onchain=true ;; esac
           done
           {
             echo "names=${names[*]}"
             echo "onchain=$onchain"
           } >> "$GITHUB_OUTPUT"
           echo "Group in order: ${names[*]} (on-chain scheduling: $onchain)"
+
+      - name: Load WireGuard for suite 99
+        if: contains(steps.plan.outputs.names, '99-')
+        run: sudo modprobe wireguard
 
       - name: Set up Go
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
