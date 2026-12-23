@@ -142,7 +142,15 @@ impl Leases for ChainLeases {
             .lag_status()
             .await
             .map_err(|error| error.to_string())?;
-        Ok(running_provider(lease.as_ref(), &heads))
+        match running_provider(lease.as_ref(), &heads) {
+            // The reader presents the key that acts for the provider now, which
+            // is not its account once it has rotated (ADR-049 Amendment 6).
+            Some(account) => agent_chain::rotation::present_key(chain.as_ref(), &account)
+                .await
+                .map(Some)
+                .map_err(|error| error.to_string()),
+            None => Ok(None),
+        }
     }
 
     async fn observed_lease(&self, genesis: &[u8; 32], id: u64) -> Result<Option<Seen>, String> {
@@ -185,7 +193,7 @@ impl Leases for ChainLeases {
     }
 }
 
-/// The lease's provider, unless the lease is over. Its end is compared with the
+/// The account of the lease's provider, unless the lease is over. Its end is compared with the
 /// newest block the source knows of, so that late finality does not lengthen it.
 fn running_provider(lease: Option<&Lease>, heads: &LagStatus) -> Option<[u8; 32]> {
     let lease = lease?;
@@ -272,7 +280,9 @@ pub(crate) async fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_chain::verifier::FinalizedHead;
+    use agent_chain::verifier::{
+        ChainError, ExpectedRuntimeVersion, FinalizedHead, RuntimeVersionInfo,
+    };
     use agent_core::StorageTenant;
 
     fn settings() -> StorageSettings {
@@ -365,6 +375,97 @@ mod tests {
             assert!(!runs(state, &heads(50, Some(50))));
         }
         assert_eq!(running_provider(None, &heads(50, None)), None);
+    }
+
+    /// A finalized chain that holds what it is given.
+    struct Chain(std::collections::HashMap<Vec<u8>, Vec<u8>>);
+
+    #[async_trait::async_trait]
+    impl ChainVerifier for Chain {
+        fn source_name(&self) -> &'static str {
+            "test"
+        }
+        async fn finalized_head(&self) -> Result<FinalizedHead, ChainError> {
+            Ok(FinalizedHead {
+                hash: [0; 32],
+                number: 50,
+            })
+        }
+        async fn runtime_version(&self) -> Result<RuntimeVersionInfo, ChainError> {
+            Ok(RuntimeVersionInfo {
+                spec_version: 1,
+                transaction_version: 1,
+            })
+        }
+        async fn lag_status(&self) -> Result<LagStatus, ChainError> {
+            Ok(LagStatus {
+                finalized: self.finalized_head().await?,
+                announced: None,
+                finalized_head_stale: None,
+            })
+        }
+        async fn read_storage_finalized(&self, key: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
+            Ok(self.0.get(key).cloned())
+        }
+        async fn read_storage_keys_paged(
+            &self,
+            _prefix: &[u8],
+            _count: u32,
+            _start_key: Option<&[u8]>,
+        ) -> Result<Vec<Vec<u8>>, ChainError> {
+            unimplemented!("the storage node lists nothing")
+        }
+        async fn signing_genesis_hash(&self) -> Result<[u8; 32], ChainError> {
+            Ok([9; 32])
+        }
+        async fn account_nonce(&self, _account: &[u8; 32]) -> Result<u64, ChainError> {
+            unimplemented!("the storage node signs nothing")
+        }
+        async fn submit_extrinsic(&self, _extrinsic: &[u8]) -> Result<(), ChainError> {
+            unimplemented!("the storage node writes nothing")
+        }
+        fn expected_runtime_version(&self) -> ExpectedRuntimeVersion {
+            ExpectedRuntimeVersion {
+                spec_version: 1,
+                transaction_version: 1,
+            }
+        }
+        fn max_finality_lag(&self) -> u64 {
+            20
+        }
+        fn max_finality_stale(&self) -> std::time::Duration {
+            std::time::Duration::from_secs(60)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_grant_is_checked_against_the_present_key_of_the_provider() {
+        let lease = Lease {
+            provider: [1; 32],
+            consumer: [2; 32],
+            resource_hash: [3; 32],
+            start: 10,
+            end: 100,
+            state: LeaseState::Active,
+        };
+        let mut storage = std::collections::HashMap::from([(
+            agent_chain::codec::leases_storage_key(7),
+            lease.encode(),
+        )]);
+        let reader = |storage| async move {
+            ChainLeases(Arc::new(Chain(storage)))
+                .running_provider(&[9; 32], 7)
+                .await
+                .unwrap()
+        };
+        // Never rotated: its account is its key.
+        assert_eq!(reader(storage.clone()).await, Some([1; 32]));
+        storage.insert(
+            agent_chain::codec::map_storage_key("Keys", "CurrentKey", &[1; 32]),
+            vec![4; 32],
+        );
+        // Rotated: the new key, and no longer the old one.
+        assert_eq!(reader(storage).await, Some([4; 32]));
     }
 
     #[test]
