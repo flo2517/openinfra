@@ -135,12 +135,16 @@ func TestK6Snapshot(t *testing.T) {
 // score_bps * MaxReputation / 10_000.
 const k6MaxReputation = 1_000
 
-// k6Check returns what is missing for the K6 row, empty when it holds. In every
-// dimension a round must have closed with at least MinQuorum submissions and a
-// full-pass score (an Agent that fails its challenges also gets closed rounds, with
-// score 0), and the reputation vector must carry that score, where it did not before.
-func k6Check(before, after k6Snapshot) []string {
+// k6DefaultReputation is what the chain reads for a provider with no vector yet.
+const k6DefaultReputation = 500
+
+// k6Check returns what is missing for a provider to have moved to the wanted score,
+// empty when it holds. In every dimension the latest round closed with at least
+// MinQuorum submissions has that score (a full pass, or 0 for a provider that
+// publishes no address), and the reputation vector moved to it.
+func k6Check(before, after k6Snapshot, score uint16) []string {
 	var missing []string
+	want := uint32(score) * k6MaxReputation / 10_000
 	latest := map[int]k6Round{}
 	for _, round := range after.Rounds {
 		if !round.Closed || round.Submissions < int(blockchainbridge.NetworkValidatorMinQuorum) {
@@ -154,14 +158,18 @@ func k6Check(before, after k6Snapshot) []string {
 		round, ok := latest[index]
 		if !ok {
 			missing = append(missing, fmt.Sprintf("step 3 FAIL: %s has no closed round with at least %d submissions", dimension, blockchainbridge.NetworkValidatorMinQuorum))
-		} else if round.ScoreBps != passingScoreBps {
-			missing = append(missing, fmt.Sprintf("step 3 FAIL: %s closed round %d with score %d, not a full pass", dimension, round.Round, round.ScoreBps))
+		} else if round.ScoreBps != score {
+			missing = append(missing, fmt.Sprintf("step 3 FAIL: %s closed round %d with score %d, want %d", dimension, round.Round, round.ScoreBps, score))
 		}
 	}
 
 	values := func(snap k6Snapshot) ([]uint32, error) {
 		if !snap.HasRep {
-			return make([]uint32, len(k6Dimensions)), nil
+			held := make([]uint32, len(k6Dimensions))
+			for i := range held {
+				held[i] = k6DefaultReputation
+			}
+			return held, nil
 		}
 		var vector blockchainbridge.ReputationVector
 		if err := json.Unmarshal(snap.Reputation, &vector); err != nil {
@@ -175,8 +183,8 @@ func k6Check(before, after k6Snapshot) []string {
 		return append(missing, "step 4 FAIL: unreadable reputation: "+err.Error())
 	}
 	for index, dimension := range k6Dimensions {
-		if is[index] != k6MaxReputation {
-			missing = append(missing, fmt.Sprintf("step 4 FAIL: %s reputation is %d, want %d from the closed round", dimension, is[index], k6MaxReputation))
+		if is[index] != want {
+			missing = append(missing, fmt.Sprintf("step 4 FAIL: %s reputation is %d, want %d from the closed round", dimension, is[index], want))
 		} else if was[index] == is[index] {
 			missing = append(missing, fmt.Sprintf("step 4 FAIL: %s reputation was already %d before the run", dimension, was[index]))
 		}
@@ -203,75 +211,18 @@ func TestK6Assert(t *testing.T) {
 		return snap
 	}
 	before, after := load(beforePath), load(afterPath)
+	score, err := strconv.ParseUint(os.Getenv("E2E_K6_SCORE"), 10, 16)
+	if err != nil {
+		t.Fatalf("E2E_K6_SCORE: %v", err)
+	}
 	for _, round := range after.Rounds {
 		t.Logf("round %d %s: closed=%v submissions=%d score_bps=%d", round.Round, k6Dimensions[round.Dimension], round.Closed, round.Submissions, round.ScoreBps)
 	}
 	t.Logf("reputation before (found=%v): %s", before.HasRep, before.Reputation)
 	t.Logf("reputation after  (found=%v): %s", after.HasRep, after.Reputation)
 	t.Logf("rewards: points %d -> %d (not asserted: they need a settled lease)", before.RewardPts, after.RewardPts)
-	for _, problem := range k6Check(before, after) {
+	for _, problem := range k6Check(before, after, uint16(score)) {
 		t.Error(problem)
-	}
-}
-
-// TestK6NoRecord (suite 89 step 5): a live provider that published no signed record is
-// marked down. With the dashboard fallback off it is never dialed, so a round closed at
-// 0 for it can only be the "no record" verdict. It passes when one such provider has,
-// in every dimension, a round closed at 0 with a quorum, and a reputation of 0.
-func TestK6NoRecord(t *testing.T) {
-	client, k6Provider, ctx := k6Setup(t)
-	mailbox := os.Getenv("E2E_K6_MAILBOX")
-	if mailbox == "" {
-		t.Skip("E2E_K6_MAILBOX is not set")
-	}
-	from, errFrom := strconv.ParseUint(os.Getenv("E2E_K6_ROUND_FROM"), 10, 64)
-	to, errTo := strconv.ParseUint(os.Getenv("E2E_K6_ROUND_TO"), 10, 64)
-	if err := errors.Join(errFrom, errTo); err != nil {
-		t.Fatal(err)
-	}
-	live, _, err := client.FinalizedLiveProviders(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	proven := 0
-	for account, provider := range live {
-		if account == k6Provider {
-			continue
-		}
-		response, err := http.Get(mailbox + "/endpoint-records/" + hex.EncodeToString(provider.Key[:]))
-		if err != nil {
-			t.Fatal(err)
-		}
-		response.Body.Close()
-		if response.StatusCode != http.StatusNotFound {
-			t.Logf("provider %x: the mailbox answers %d, not counted", account[:4], response.StatusCode)
-			continue
-		}
-		vector, found, err := client.LatestReputationVector(ctx, account)
-		if err != nil {
-			t.Fatal(err)
-		}
-		held := []uint32{vector.Compute, vector.Storage, vector.Network, vector.Availability, vector.Reliability}
-		markedDown := 0
-		for index, dimension := range k6Dimensions {
-			for round := from; round <= to; round++ {
-				result, closed, err := client.FinalizedRoundResult(ctx, account, round, dimension)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if closed && result.ScoreBps == failingScoreBps && result.Submissions >= blockchainbridge.NetworkValidatorMinQuorum && found && held[index] == 0 {
-					t.Logf("provider %x: %s closed round %d at 0 with %d submissions", account[:4], dimension, round, result.Submissions)
-					markedDown++
-					break
-				}
-			}
-		}
-		if markedDown == len(k6Dimensions) {
-			proven++
-		}
-	}
-	if proven == 0 {
-		t.Fatalf("no live provider without a record is marked down in every dimension (%d live providers)", len(live))
 	}
 }
 
@@ -317,9 +268,25 @@ func TestK6CheckRefusesWhatDoesNotProveTheRow(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			before, after := good()
 			tc.change(&before, &after)
-			if missing := k6Check(before, after); (len(missing) == 0) != tc.holds {
+			if missing := k6Check(before, after, passingScoreBps); (len(missing) == 0) != tc.holds {
 				t.Fatalf("holds = %v, want %v: %v", len(missing) == 0, tc.holds, missing)
 			}
 		})
+	}
+
+	// The other direction, for a provider that publishes no address.
+	down := k6Snapshot{HasRep: true, Reputation: vector(0)}
+	for index := range k6Dimensions {
+		down.Rounds = append(down.Rounds, k6Round{Round: 9, Dimension: index, Submissions: 3, Closed: true})
+	}
+	_, up := good()
+	if missing := k6Check(k6Snapshot{}, down, failingScoreBps); len(missing) != 0 {
+		t.Errorf("a provider marked down from the default: %v", missing)
+	}
+	if len(k6Check(k6Snapshot{}, up, failingScoreBps)) == 0 {
+		t.Error("a full pass must not read as marked down")
+	}
+	if missing := k6Check(down, up, passingScoreBps); len(missing) != 0 {
+		t.Errorf("a score that comes back: %v", missing)
 	}
 }
