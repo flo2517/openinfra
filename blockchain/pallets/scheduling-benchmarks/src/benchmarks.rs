@@ -74,7 +74,7 @@ mod scheduling {
             // The lease seam's duration bound (the runtime's
             // MaxLeaseDuration): non-zero, in range, and its value does
             // not change the measured read/write set.
-            T::MaxDuration::get(),
+            <T as pallet_openinfra_lease::Config>::MaxDuration::get(),
             // ADR-045 §3: the v2 path -- the heavier per-candidate read
             // set (the encryption-key lookup), measured per candidate.
             pallet_scheduling::SPEC_VERSION_V2,
@@ -126,7 +126,7 @@ mod scheduling {
             pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
             requirements(),
             constraints::<T>(),
-            T::MaxDuration::get(),
+            <T as pallet_openinfra_lease::Config>::MaxDuration::get(),
             pallet_scheduling::SPEC_VERSION_V1,
             delivery(),
         ));
@@ -176,7 +176,7 @@ mod scheduling {
             pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
             requirements(),
             constraints::<T>(),
-            T::MaxDuration::get(),
+            <T as pallet_openinfra_lease::Config>::MaxDuration::get(),
             pallet_scheduling::SPEC_VERSION_V1,
             delivery(),
         ));
@@ -286,7 +286,7 @@ mod scheduling {
             pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
             requirements(),
             constraints::<T>(),
-            T::MaxDuration::get(),
+            <T as pallet_openinfra_lease::Config>::MaxDuration::get(),
             // Unmeasured setup call: the v1 (custodial) path -- the
             // measured run above is the v2 one.
             pallet_scheduling::SPEC_VERSION_V1,
@@ -358,7 +358,7 @@ mod lease {
             pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
             requirements(),
             constraints::<T>(),
-            T::MaxDuration::get(),
+            <T as pallet_openinfra_lease::Config>::MaxDuration::get(),
             pallet_scheduling::SPEC_VERSION_V1,
             delivery(),
         ));
@@ -405,7 +405,7 @@ mod lease {
             pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
             requirements(),
             constraints::<T>(),
-            T::MaxDuration::get(),
+            <T as pallet_openinfra_lease::Config>::MaxDuration::get(),
             pallet_scheduling::SPEC_VERSION_V1,
             delivery(),
         ));
@@ -480,7 +480,7 @@ mod lease {
             pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
             requirements(),
             constraints::<T>(),
-            T::MaxDuration::get(),
+            <T as pallet_openinfra_lease::Config>::MaxDuration::get(),
             pallet_scheduling::SPEC_VERSION_V1,
             delivery(),
         ));
@@ -550,6 +550,118 @@ mod provider_registry {
     use frame_system::RawOrigin;
     use pallet_provider_registry::Call;
 
+    /// A provider of `status`, bonded at the minimum with the funds reserved.
+    fn bonded<T: Config>(
+        status: pallet_provider_registry::ProviderStatus,
+        bond: pallet_provider_registry::BondStatus<frame_system::pallet_prelude::BlockNumberFor<T>>,
+    ) -> T::AccountId {
+        use frame_support::traits::{Get, ReservableCurrency};
+        let provider: T::AccountId = frame_benchmarking::account("provider", 0, 0);
+        crate::seed_candidate::<T>(&provider);
+        pallet_provider_registry::Providers::<T>::mutate(&provider, |record| {
+            record.as_mut().expect("seeded").status = status;
+        });
+        T::endow_account(&provider, BENCH_ENDOWMENT);
+        let stake = <T as pallet_provider_registry::Config>::MinStake::get();
+        <T as pallet_provider_registry::Config>::Currency::reserve(&provider, stake)
+            .expect("endowed");
+        pallet_provider_registry::ProviderBonds::<T>::insert(
+            &provider,
+            pallet_provider_registry::BondRecord {
+                stake,
+                status: bond,
+            },
+        );
+        provider
+    }
+
+    fn status_of<T: Config>(provider: &T::AccountId) -> pallet_provider_registry::ProviderStatus {
+        pallet_provider_registry::Providers::<T>::get(provider)
+            .expect("registered")
+            .status
+    }
+
+    #[benchmark]
+    fn register_provider() {
+        let provider: T::AccountId = frame_benchmarking::account("provider", 0, 0);
+        let public_key: [u8; 32] = frame_support::pallet_prelude::Encode::encode(&provider)
+            .try_into()
+            .expect("32 bytes");
+
+        #[extrinsic_call]
+        _(RawOrigin::Signed(provider.clone()), public_key);
+
+        assert!(pallet_provider_registry::Providers::<T>::contains_key(
+            &provider
+        ));
+    }
+
+    /// Reinstatement: the bond is read and the provider joins the mirror, in
+    /// its last free slot.
+    #[benchmark]
+    fn set_status() {
+        use pallet_provider_registry::{BondStatus, ProviderStatus};
+        let provider = bonded::<T>(ProviderStatus::Suspended, BondStatus::Active);
+        crate::fill_mirror::<T>(None);
+
+        #[extrinsic_call]
+        _(
+            T::governance_origin() as <T as frame_system::Config>::RuntimeOrigin,
+            provider.clone(),
+            ProviderStatus::Active,
+        );
+
+        assert_eq!(status_of::<T>(&provider), ProviderStatus::Active);
+    }
+
+    #[benchmark]
+    fn bond_stake() {
+        use frame_support::traits::Get;
+        let provider: T::AccountId = frame_benchmarking::account("provider", 0, 0);
+        crate::seed_candidate::<T>(&provider);
+        T::endow_account(&provider, BENCH_ENDOWMENT);
+        let amount = <T as pallet_provider_registry::Config>::MinStake::get();
+
+        #[extrinsic_call]
+        _(RawOrigin::Signed(provider.clone()), amount);
+
+        assert!(pallet_provider_registry::ProviderBonds::<T>::contains_key(
+            &provider
+        ));
+    }
+
+    /// The mirror's last member leaves it.
+    #[benchmark]
+    fn request_unbond() {
+        use pallet_provider_registry::{BondStatus, ProviderStatus};
+        let provider = bonded::<T>(ProviderStatus::Active, BondStatus::Active);
+        crate::fill_mirror::<T>(Some(&provider));
+
+        #[extrinsic_call]
+        _(RawOrigin::Signed(provider.clone()));
+
+        assert_eq!(status_of::<T>(&provider), ProviderStatus::Verified);
+        assert!(!pallet_scheduling::SchedulableProviders::<T>::get().contains(&provider));
+    }
+
+    #[benchmark]
+    fn withdraw_unbonded() {
+        use pallet_provider_registry::{BondStatus, ProviderStatus};
+        let provider = bonded::<T>(
+            ProviderStatus::Verified,
+            BondStatus::Exiting {
+                available_at: 0u32.into(),
+            },
+        );
+
+        #[extrinsic_call]
+        _(RawOrigin::Signed(provider.clone()));
+
+        assert!(!pallet_provider_registry::ProviderBonds::<T>::contains_key(
+            &provider
+        ));
+    }
+
     #[benchmark]
     fn set_encryption_key() {
         // A registered provider: the call's only gate before the write.
@@ -587,28 +699,13 @@ mod provider_registry {
     }
 
     /// ADR-049 §3 (stage C, issue #335): the provider's self-service,
-    /// bond-gated `Verified -> Active`. The measured dispatch reads the
-    /// provider record and its bond, writes the status, and fires the
-    /// runtime's real scheduling-mirror notification.
+    /// bond-gated `Verified -> Active`: the provider has an offer and joins
+    /// the mirror, in its last free slot.
     #[benchmark]
     fn activate() {
-        use frame_support::traits::Get;
-        let provider: T::AccountId = frame_benchmarking::account("provider", 0, 0);
-        pallet_provider_registry::Providers::<T>::insert(
-            &provider,
-            pallet_provider_registry::Provider {
-                owner: provider.clone(),
-                public_key: [0u8; 32],
-                status: pallet_provider_registry::ProviderStatus::Verified,
-            },
-        );
-        pallet_provider_registry::ProviderBonds::<T>::insert(
-            &provider,
-            pallet_provider_registry::BondRecord {
-                stake: <T as pallet_provider_registry::Config>::MinStake::get(),
-                status: pallet_provider_registry::BondStatus::Active,
-            },
-        );
+        use pallet_provider_registry::{BondStatus, ProviderStatus};
+        let provider = bonded::<T>(ProviderStatus::Verified, BondStatus::Active);
+        crate::fill_mirror::<T>(None);
 
         #[extrinsic_call]
         _(RawOrigin::Signed(provider.clone()));
@@ -620,6 +717,7 @@ mod provider_registry {
             pallet_provider_registry::ProviderStatus::Active,
             "the provider activated itself"
         );
+        assert!(pallet_scheduling::SchedulableProviders::<T>::get().contains(&provider));
     }
 }
 
