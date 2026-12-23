@@ -146,11 +146,13 @@ func run(ctx context.Context, args []string, out *os.File) (int, error) {
 		if err != nil {
 			return 1, err
 		}
-		hash, err := registrar.SubmitCall(ctx, blockchainbridge.EncodeSettleProviderRewardCall(*lease))
+		// The call is awaited for inclusion, so a dispatch error (for example
+		// DisputeWindowOpen) is returned by name instead of reported as submitted.
+		included, err := registrar.SubmitCallAndWait(ctx, blockchainbridge.EncodeSettleProviderRewardCall(*lease))
 		if err != nil {
 			return 1, err
 		}
-		fmt.Fprintf(out, "submitted 0x%x\n", hash)
+		fmt.Fprintf(out, "included in block %d (final=%t)\n", included.Block, included.Final)
 		return 0, nil
 
 	case "settle-escrow":
