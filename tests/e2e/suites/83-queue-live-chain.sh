@@ -245,6 +245,11 @@ done
 dead="$("$tenantctl" queue dead-letters "${recv[@]}" 2>/dev/null)" || fail "dead-letters read failed"
 grep -q "$(b64 'order #3')" <<<"$dead" || fail "message 3 is not dead-lettered: $dead"
 log "dead-letter: ok"
+# 5a. the consumer settles the dead letter explicitly (ADR-060 Amendment 7): a
+# plain ack is refused by the node, and receive refuses until the settle is done
+"$tenantctl" queue ack "${common[@]}" --producer-hex "$producer_id" --queue-id "$queue_id" --sequence 3 --dead-letter \
+  >"$work/settle3.out" 2>&1 || fail "settle of dead-lettered 3 failed: $(cat "$work/settle3.out")"
+log "dead letter settled: ok"
 
 # 5b. quorum read (ADR-060 Amendment 5): a plain send lands on one replica, so
 # the read over all three must either return the payload (a write quorum holds
