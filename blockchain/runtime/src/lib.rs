@@ -2387,6 +2387,10 @@ impl pallet_gateway::WeightInfo for GatewayWeightInfo {
     fn set_bond_amount() -> Weight {
         measured(11_183_000, 25, 4, 3)
     }
+
+    fn update() -> Weight {
+        measured(30_000_000, 173, 5, 3)
+    }
 }
 
 impl pallet_gateway::Config for Runtime {
@@ -5370,6 +5374,13 @@ mod tests {
             }
             .into(),
             pallet_gateway::Call::deregister {}.into(),
+            pallet_gateway::Call::update {
+                endpoint: vec![b'g'; MaxGatewayEndpointLen::get() as usize]
+                    .try_into()
+                    .expect("at the bound"),
+                transport_key: hash,
+            }
+            .into(),
             pallet_gateway::Call::set_bond_amount { amount: u64::MAX }.into(),
             pallet_storage::Call::set_manifest {
                 bucket_id: hash,
