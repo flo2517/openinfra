@@ -68,23 +68,3 @@ SELECT count(*) AS total,
        round(count(*) FILTER (WHERE failed_seq > ran_seq)::numeric / nullif(count(*), 0), 4) AS ratio
 FROM outcome
 WHERE ran_seq IS NOT NULL;
-
-\echo 'SLI-7 settlement delay (seconds): evidence queued to finalized on chain'
-WITH delay AS (
-    SELECT extract(epoch FROM updated_at - created_at) AS seconds
-    FROM escrow_settlements
-    WHERE status = 'finalized' AND created_at >= now() - (:window)::interval
-)
-SELECT count(*) AS total,
-       percentile_disc(0.50) WITHIN GROUP (ORDER BY seconds) AS p50,
-       percentile_disc(0.95) WITHIN GROUP (ORDER BY seconds) AS p95,
-       percentile_disc(0.99) WITHIN GROUP (ORDER BY seconds) AS p99
-FROM delay;
-
-\echo 'SLI-8 settlement failure ratio: failed_terminal out of finalized and failed_terminal'
-SELECT count(*) AS total,
-       count(*) FILTER (WHERE status = 'failed_terminal') AS failed,
-       round(count(*) FILTER (WHERE status = 'failed_terminal')::numeric / nullif(count(*), 0), 4) AS ratio
-FROM escrow_settlements
-WHERE status IN ('finalized', 'failed_terminal')
-  AND created_at >= now() - (:window)::interval;

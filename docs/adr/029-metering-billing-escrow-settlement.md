@@ -816,8 +816,8 @@ Known limits:
   of workloads it no longer has a record of.
 - A machine that dies for good is paid what the chain had accepted: at most the usage since its last
   partial statement is lost.
-- With `chain_mode = off` the Agent closes nothing: a closing statement that the Control Plane fails
-  to deliver stays undelivered until someone submits it.
+- With `chain_mode = off` the Agent submits nothing, so its provider is not paid from the escrow
+  (Amendment 2 §8).
 - The Agent notices a failed or lost container when it restarts or when an operation on it fails.
   A container that disappears under a workload still recorded as running is not closed this way.
 - A host restart that leaves containers stopped marks them failed: without a retry within the wait,
@@ -920,8 +920,6 @@ Known limits:
 
 - A delivered function is checked when it is registered, and is not removed when its escrow runs
   out later.
-- The Control Plane's settlement relay holds its rows while an escrow reads as `Disputed`, and does
-  not work out a lapse itself: a call of one of the parties applies it first.
 - A dispute opened before this change has no deadline and holds no deposit.
 
 ### 7. Which leases have an escrow
@@ -930,3 +928,15 @@ Decided by the coordinator under the owner's delegation. For v3.0 the tenant fun
 own lease, on the path where it signs itself (`tenantctl escrow fund`). A lease the Control Plane
 creates in its own name has no on-chain escrow. That is the older custodial path, not the v3.0 one,
 and not a gap in it. A provider that sets `chain.payment` therefore runs only funded leases.
+
+### 8. Who submits the statements
+
+Decided by the coordinator on 2026-12-23 under the owner's delegation. **Being paid requires
+`chain_mode` `verify` or `pull`.** From v3.0 a provider is paid through its own signed statements,
+which its own Agent submits. An Agent in `off`, the default, submits nothing: its provider is not
+paid, and the payer can take the escrow back after the refund window.
+
+The Control Plane's settlement relay (`docs/51-streaming-payments-design.md`, slice 1) is removed. No
+program ever started it. A late or lost statement needs no relay either: each one carries the totals
+since the lease began, so the next one covers it (Amendment 1), and the Agent retries the closing
+one. The calls stay open to any signer, so anyone who holds a signed statement can still submit it.

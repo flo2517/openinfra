@@ -30,6 +30,9 @@ impl DirLayerSource {
                 format!("image layers source {} is not a directory", root.display()),
             ));
         }
+        // LS2: the root is checked like a blob. A root that others can write lets them swap
+        // blobs and links in, so it is refused.
+        require_trusted_entry(&root, &meta)?;
         Ok(Self { root })
     }
 
@@ -63,13 +66,69 @@ impl LayerSource for DirLayerSource {
         if !meta.file_type().is_file() {
             return Ok(None);
         }
-        let file = File::open(&path)?;
-        // Check again on the open file, so a swap between the look and the open is caught.
-        if !file.metadata()?.file_type().is_file() {
+        // The open itself refuses a symlink (O_NOFOLLOW) and never blocks on a FIFO (O_NONBLOCK),
+        // so a swap made after the look above cannot be followed or wait on the Agent.
+        let file = open_blob(&path)?;
+        let opened = file.metadata()?;
+        if !opened.file_type().is_file() {
             return Ok(None);
         }
+        // LS2: the blob must be owned by the Agent's user or root, and neither its group nor
+        // others may write it, the same rule as the trusted files that name Portals.
+        require_trusted_entry(&path, &opened)?;
         Ok(Some(Box::new(file)))
     }
+}
+
+/// Opens a blob without following a link and without blocking on a FIFO.
+#[cfg(unix)]
+fn open_blob(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_blob(path: &Path) -> io::Result<File> {
+    File::open(path)
+}
+
+/// Refuses a blob or the root that someone other than the Agent's user or root could write.
+#[cfg(unix)]
+fn require_trusted_entry(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mode = metadata.mode() & 0o7777;
+    if mode & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} has mode {mode:04o}, so its group or others can write it",
+                path.display()
+            ),
+        ));
+    }
+    // SAFETY: geteuid takes no argument, touches no memory and cannot fail.
+    let own = unsafe { libc::geteuid() };
+    if metadata.uid() != own && metadata.uid() != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} belongs to uid {}, not to the Agent's user or root",
+                path.display(),
+                metadata.uid()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn require_trusted_entry(_: &Path, _: &fs::Metadata) -> io::Result<()> {
+    Ok(())
 }
 
 #[cfg(test)]
@@ -131,6 +190,49 @@ mod tests {
         fs::create_dir(dir.path().join("d".repeat(64))).expect("mkdir");
         let source = DirLayerSource::new(dir.path()).expect("source");
         assert!(source.open(&digest('d')).expect("open").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_blob_that_others_can_write_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("e".repeat(64));
+        fs::write(&path, b"layer bytes").expect("write");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).expect("chmod");
+        let source = DirLayerSource::new(dir.path()).expect("source");
+        let error = source.open(&digest('e')).err().expect("refused");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
+        assert!(source.open(&digest('e')).expect("open").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_root_that_others_can_write_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("dir");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o777)).expect("chmod");
+        assert!(DirLayerSource::new(dir.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_open_itself_refuses_a_link_and_a_fifo() {
+        let dir = tempfile::tempdir().expect("dir");
+        let outside = tempfile::NamedTempFile::new().expect("outside");
+        let link = dir.path().join("f".repeat(64));
+        std::os::unix::fs::symlink(outside.path(), &link).expect("link");
+        assert!(open_blob(&link).is_err());
+        let fifo = dir.path().join("g".repeat(64));
+        let c = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).expect("path");
+        // SAFETY: c is a valid NUL-terminated path that lives across the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        // With O_NONBLOCK this returns at once; without it the test would hang.
+        let opened = open_blob(&fifo).expect("fifo opens without blocking");
+        assert!(!opened.metadata().expect("meta").file_type().is_file());
     }
 
     #[test]

@@ -8,6 +8,12 @@ items to the sections carrying them; substance lands in §2.3 (criterion-1 resid
 (postscript), §3.6 (dispute origin), new §3.11-§3.13 (CP-kill end state, fees, reward
 eligibility), §4 (funding signer), §6 (Q1/Q4).
 
+**Superseded in part (2026-12-23).** The Control Plane relay and its `escrow_settlements` outbox
+(slice 1) are removed, and slice 2's collector and terminal enqueue were not built. The §3.11 end
+state applies: a provider is paid by the signed statements its own Agent submits, which requires
+`chain_mode` `verify` or `pull` (ADR-029 Amendment 2 §8). Read §3.2-§3.5, §3.9 and slices 1-2 as
+design history.
+
 **Scope note.** The on-chain half of #51 already landed via #183 (merged; see the issue comment by
 the repository owner): `pallet-escrow` gained `stream_settle`, `cumulative_charged`,
 `EscrowState::Degraded`, and 121/121 pallet tests pass. What remains open on #51 is exactly what

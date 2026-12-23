@@ -293,140 +293,32 @@ func TestPostgresDisputeLifecycleIsInspectable(t *testing.T) {
 	}
 }
 
-// TestPostgresAcceptanceEnqueuesSettlementOutboxRow is issue #51 slice
-// 1's core enqueue guarantee (design §3.2/§3.4 layer 1): accepting
-// evidence writes the escrow_settlements outbox row in the SAME
-// transaction, with the evidence's own lease/sequence/period/charge, so
-// accepted evidence and its chain-settlement intent commit or roll back
-// together.
-func TestPostgresAcceptanceEnqueuesSettlementOutboxRow(t *testing.T) {
+// The signed final flag is stored as signed: false for an ordinary statement,
+// true for the closing one (ADR-029 Amendment 1).
+func TestPostgresStoresTheSignedFinalFlag(t *testing.T) {
 	ctx, f := newPostgresFixture(t)
-	response := f.signedResponse(1, uint64(f.now.Unix()))
-
-	result, err := f.service.RecordUsage(ctx, f.providerID, response)
-	if err != nil || result.Outcome != OutcomeAccepted {
-		t.Fatalf("acceptance: outcome=%s err=%v", result.Outcome, err)
-	}
-
-	var (
-		settlementID string
-		leaseID      int64
-		sequence     int64
-		kind         string
-		chargeTotal  int64
-		status       string
-		attempts     int
-		evidenceID   string
-	)
-	err = f.pool.QueryRow(ctx, `
-		SELECT settlement_id, lease_id, sequence, kind, charge_total, status, attempts, evidence_id
-		FROM escrow_settlements WHERE evidence_id = $1`, result.EvidenceID).
-		Scan(&settlementID, &leaseID, &sequence, &kind, &chargeTotal, &status, &attempts, &evidenceID)
-	if err != nil {
-		t.Fatalf("read settlement outbox row: %v", err)
-	}
-	if leaseID != 42 || sequence != 1 {
-		t.Fatalf("outbox lease/sequence = %d/%d, want 42/1", leaseID, sequence)
-	}
-	if kind != "stream" {
-		t.Fatalf("outbox kind = %s, want stream (not a final statement)", kind)
-	}
-	if chargeTotal != int64(result.TotalAmount) {
-		t.Fatalf("outbox charge_total = %d, want the accepted charge %d", chargeTotal, result.TotalAmount)
-	}
-	if status != "queued" || attempts != 0 {
-		t.Fatalf("outbox status/attempts = %s/%d, want queued/0", status, attempts)
-	}
-	if evidenceID != result.EvidenceID {
-		t.Fatalf("outbox evidence_id = %s, want %s", evidenceID, result.EvidenceID)
+	for sequence, final := range []bool{false, true} {
+		response := f.signedResponse(uint64(sequence+1), uint64(f.now.Unix()))
+		response.Summary.FinalStatement = final
+		response.Signature = ed25519.Sign(f.privateKey, signedBytes(response.Summary))
+		result, err := f.service.RecordUsage(ctx, f.providerID, response)
+		if err != nil || result.Outcome != OutcomeAccepted {
+			t.Fatalf("acceptance: outcome=%s err=%v", result.Outcome, err)
+		}
+		var stored bool
+		if err := f.pool.QueryRow(ctx, `SELECT final_statement FROM metering_evidence WHERE evidence_id = $1`,
+			result.EvidenceID).Scan(&stored); err != nil {
+			t.Fatal(err)
+		}
+		if stored != final {
+			t.Fatalf("stored final_statement = %t, signed %t", stored, final)
+		}
 	}
 }
 
-// TestPostgresFinalStatementEnqueuesTheClosingSettlement: the signed flag
-// is stored with the evidence and makes the outbox row terminal (ADR-029
-// Amendment 1).
-func TestPostgresFinalStatementEnqueuesTheClosingSettlement(t *testing.T) {
-	ctx, f := newPostgresFixture(t)
-	response := f.signedResponse(1, uint64(f.now.Unix()))
-	response.Summary.FinalStatement = true
-	response.Signature = ed25519.Sign(f.privateKey, signedBytes(response.Summary))
-
-	result, err := f.service.RecordUsage(ctx, f.providerID, response)
-	if err != nil || result.Outcome != OutcomeAccepted {
-		t.Fatalf("acceptance: outcome=%s err=%v", result.Outcome, err)
-	}
-	var (
-		kind  string
-		final bool
-	)
-	if err := f.pool.QueryRow(ctx, `
-		SELECT es.kind, me.final_statement
-		FROM escrow_settlements es JOIN metering_evidence me USING (evidence_id)
-		WHERE es.evidence_id = $1`, result.EvidenceID).Scan(&kind, &final); err != nil {
-		t.Fatalf("read outbox row: %v", err)
-	}
-	if kind != "terminal" || !final {
-		t.Fatalf("outbox kind/final_statement = %s/%t, want terminal/true", kind, final)
-	}
-}
-
-// TestPostgresDuplicateAcceptanceDoesNotDuplicateOutboxRow: the UNIQUE
-// (lease_id, sequence) key plus ON CONFLICT DO NOTHING make a duplicated
-// acceptance a structural no-op for the outbox -- the exactly-once
-// enqueue key of design §3.4 layer 1.
-func TestPostgresDuplicateAcceptanceDoesNotDuplicateOutboxRow(t *testing.T) {
-	ctx, f := newPostgresFixture(t)
-	response := f.signedResponse(1, uint64(f.now.Unix()))
-
-	first, err := f.service.RecordUsage(ctx, f.providerID, response)
-	if err != nil || first.Outcome != OutcomeAccepted {
-		t.Fatalf("first acceptance: outcome=%s err=%v", first.Outcome, err)
-	}
-	second, err := f.service.RecordUsage(ctx, f.providerID, response)
-	if err != nil || second.Outcome != OutcomeDuplicate {
-		t.Fatalf("second acceptance: outcome=%s err=%v", second.Outcome, err)
-	}
-
-	var count int
-	if err := f.pool.QueryRow(ctx, `
-		SELECT count(*) FROM escrow_settlements WHERE lease_id = 42 AND sequence = 1`).Scan(&count); err != nil {
-		t.Fatal(err)
-	}
-	if count != 1 {
-		t.Fatalf("outbox rows for (42, 1) = %d, want exactly 1", count)
-	}
-}
-
-// TestPostgresRejectedAcceptanceEnqueuesNothing: a quarantined submission
-// (here: a corrupted signature) writes its rejection audit row but never
-// a settlement outbox row -- the outbox only ever carries accepted
+// metering_evidence admits lease_id 0: a workload not yet leased can carry
 // evidence.
-func TestPostgresRejectedAcceptanceEnqueuesNothing(t *testing.T) {
-	ctx, f := newPostgresFixture(t)
-	response := f.signedResponse(1, uint64(f.now.Unix()))
-	response.Signature[0] ^= 0xFF
-
-	result, err := f.service.RecordUsage(ctx, f.providerID, response)
-	if err != nil || result.Outcome != OutcomeInvalidSignature {
-		t.Fatalf("outcome = %s, want invalid_signature (err=%v)", result.Outcome, err)
-	}
-
-	var count int
-	if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM escrow_settlements`).Scan(&count); err != nil {
-		t.Fatal(err)
-	}
-	if count != 0 {
-		t.Fatalf("outbox rows = %d, want 0 for a rejected acceptance", count)
-	}
-}
-
-// TestPostgresAcceptanceWithoutPositiveLeaseSkipsOutboxEnqueue covers the
-// documented guard: metering_evidence admits lease_id >= 0 (a workload
-// not yet leased can carry evidence), while the outbox requires a
-// positive lease id -- there is no on-chain lease to settle against
-// otherwise, and a CHECK violation must not change #20's shipped
-// accept behavior for otherwise-valid evidence.
-func TestPostgresAcceptanceWithoutPositiveLeaseSkipsOutboxEnqueue(t *testing.T) {
+func TestPostgresAcceptsEvidenceOfAnUnleasedWorkload(t *testing.T) {
 	ctx, f := newPostgresFixture(t)
 
 	unleasedWorkloadID := uuid.NewString()
@@ -452,14 +344,6 @@ func TestPostgresAcceptanceWithoutPositiveLeaseSkipsOutboxEnqueue(t *testing.T) 
 	}
 	if result.Outcome != OutcomeAccepted {
 		t.Fatalf("outcome = %s, want accepted (evidence acceptance must not change)", result.Outcome)
-	}
-
-	var count int
-	if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM escrow_settlements WHERE lease_id = 0`).Scan(&count); err != nil {
-		t.Fatal(err)
-	}
-	if count != 0 {
-		t.Fatalf("outbox rows for lease 0 = %d, want 0 (no on-chain lease to settle)", count)
 	}
 }
 
@@ -516,41 +400,6 @@ func TestPostgresStoresTheVerifiedCompositeSignature(t *testing.T) {
 	// The schema bounds the column independently of the application.
 	if _, err := f.pool.Exec(ctx, `UPDATE metering_evidence SET composite_signature = $2 WHERE evidence_id = $1`, result.EvidenceID, []byte("short")); err == nil {
 		t.Fatal("schema accepted a composite signature of the wrong size")
-	}
-}
-
-// Only the signed final_statement flag makes a settlement terminal: the chain
-// refuses any other statement on complete_and_payout, so evidence accepted
-// while the workload is STOPPING stays a stream unless the Agent signed it as
-// final (issue #237, ADR-029 Amendment 1).
-func TestPostgresEvidenceForAStoppingWorkloadIsNotTerminalByItself(t *testing.T) {
-	ctx, f := newPostgresFixture(t)
-	if _, err := f.pool.Exec(ctx, `UPDATE workloads SET state = 'STOPPING' WHERE lease_id = 42`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.service.RecordUsage(ctx, f.providerID, f.signedResponse(1, uint64(f.now.Unix()))); err != nil {
-		t.Fatalf("RecordUsage: %v", err)
-	}
-	var kind string
-	if err := f.pool.QueryRow(ctx, `SELECT kind FROM escrow_settlements WHERE lease_id = 42 AND sequence = 1`).Scan(&kind); err != nil {
-		t.Fatal(err)
-	}
-	if kind != "stream" {
-		t.Fatalf("settlement kind = %s, want stream without the signed flag", kind)
-	}
-}
-
-func TestPostgresEvidenceForARunningWorkloadStaysStream(t *testing.T) {
-	ctx, f := newPostgresFixture(t)
-	if _, err := f.service.RecordUsage(ctx, f.providerID, f.signedResponse(1, uint64(f.now.Unix()))); err != nil {
-		t.Fatalf("RecordUsage: %v", err)
-	}
-	var kind string
-	if err := f.pool.QueryRow(ctx, `SELECT kind FROM escrow_settlements WHERE lease_id = 42 AND sequence = 1`).Scan(&kind); err != nil {
-		t.Fatal(err)
-	}
-	if kind != "stream" {
-		t.Fatalf("settlement kind = %s, want stream for a running workload", kind)
 	}
 }
 

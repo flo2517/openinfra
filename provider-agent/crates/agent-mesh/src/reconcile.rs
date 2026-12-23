@@ -7,6 +7,9 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 
+use serde::{Deserialize, Serialize};
+
+use crate::helper::usable_address;
 use crate::protocol::{Handshake, Peer};
 use crate::secret::Key;
 
@@ -26,9 +29,11 @@ pub struct Member {
 }
 
 /// A peer record whose signature and decryption already succeeded.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerRecord {
     pub sender_lease_id: u64,
+    /// The account of the provider that signed it.
+    pub sender_node: [u8; 32],
     pub wg_public_key: Key,
     pub endpoint: Option<SocketAddr>,
     pub preshared_key: Key,
@@ -49,25 +54,29 @@ pub enum RecordError {
 }
 
 /// The records accepted so far, and each sender's highest sequence.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct RecordBook {
     records: BTreeMap<u64, PeerRecord>,
     sequences: BTreeMap<u64, u64>,
 }
 
 impl RecordBook {
-    /// Restores the sequences saved before a restart, so that an old record
-    /// cannot be replayed into the new process.
-    pub fn with_sequences(sequences: BTreeMap<u64, u64>) -> Self {
-        Self {
-            records: BTreeMap::new(),
-            sequences,
-        }
+    /// The record held from a lease.
+    pub fn record(&self, sender_lease_id: u64) -> Option<&PeerRecord> {
+        self.records.get(&sender_lease_id)
     }
 
-    /// What the caller persists.
-    pub fn sequences(&self) -> &BTreeMap<u64, u64> {
-        &self.sequences
+    /// Who sent each record, and the address it names.
+    pub fn addresses(&self) -> impl Iterator<Item = ([u8; 32], Option<IpAddr>)> + '_ {
+        self.records
+            .values()
+            .map(|r| (r.sender_node, r.endpoint.map(|e| e.ip())))
+    }
+
+    /// Drops the records, keeping each sender's sequence: for a lease whose
+    /// key is gone, since the pre-shared key was bound to it.
+    pub fn forget_records(&mut self) {
+        self.records.clear();
     }
 
     /// `refuse_endpoint` gives the reason an address may not be dialled, or
@@ -91,8 +100,14 @@ impl RecordBook {
         if last.is_some_and(|&last| record.sequence <= last) {
             return Err(RecordError::Replayed);
         }
-        if let Some(reason) = record.endpoint.and_then(|e| refuse_endpoint(e.ip())) {
-            return Err(RecordError::Endpoint(reason));
+        if let Some(endpoint) = record.endpoint {
+            // What the helper would refuse, and the whole peer set with it.
+            if endpoint.port() == 0 || !usable_address(endpoint.ip()) {
+                return Err(RecordError::Endpoint("not another host's address"));
+            }
+            if let Some(reason) = refuse_endpoint(endpoint.ip()) {
+                return Err(RecordError::Endpoint(reason));
+            }
         }
         self.sequences
             .insert(record.sender_lease_id, record.sequence);
@@ -117,6 +132,9 @@ pub enum PeerState {
     Configured,
     NoKey,
     NoRecord,
+    /// Another live member shows the same key. WireGuard knows a peer by its
+    /// key, so neither is configured.
+    KeyRepeated,
     KeyMismatch,
     RecordExpired,
     LeaseEnded,
@@ -154,6 +172,12 @@ pub fn desired(view: &View<'_>, book: &RecordBook) -> Desired {
     if view.finality_lag > view.max_finality_lag {
         return Desired::Stale;
     }
+    let mut shown: BTreeMap<[u8; 32], usize> = BTreeMap::new();
+    for member in view.members.iter().filter(|m| live(m, now)) {
+        if let Some(key) = &member.wg_public_key {
+            *shown.entry(key.0).or_default() += 1;
+        }
+    }
     let mut peers = Vec::new();
     let mut states = Vec::new();
     for member in view.members {
@@ -163,6 +187,7 @@ pub fn desired(view: &View<'_>, book: &RecordBook) -> Desired {
         let state = match (&member.wg_public_key, book.records.get(&member.lease_id)) {
             _ if !live(member, now) => PeerState::LeaseEnded,
             (None, _) => PeerState::NoKey,
+            (Some(key), _) if shown.get(&key.0).is_some_and(|&n| n > 1) => PeerState::KeyRepeated,
             (Some(_), None) => PeerState::NoRecord,
             (Some(key), Some(record)) if record.wg_public_key != *key => PeerState::KeyMismatch,
             (Some(_), Some(record)) if record.deadline_block <= now => PeerState::RecordExpired,
@@ -172,6 +197,7 @@ pub fn desired(view: &View<'_>, book: &RecordBook) -> Desired {
                     slot: member.slot,
                     endpoint: record.endpoint,
                     preshared_key: record.preshared_key.clone(),
+                    forget_endpoint: false,
                 });
                 PeerState::Configured
             }
@@ -208,6 +234,7 @@ mod tests {
 
     fn record(sequence: u64) -> PeerRecord {
         PeerRecord {
+            sender_node: [9; 32],
             sender_lease_id: OTHER,
             wg_public_key: Key([OTHER as u8; 32]),
             endpoint: Some("203.0.113.9:51820".parse().unwrap()),
@@ -351,10 +378,23 @@ mod tests {
             book.accept(record(2), &sender, 100, |_| Some("private")),
             Err(RecordError::Endpoint("private"))
         );
+        // Below what the helper takes, whatever the Agent's rule says.
+        for unusable in ["203.0.113.9:0", "127.0.0.1:51820", "0.0.0.0:51820"] {
+            let mut record = record(2);
+            record.endpoint = Some(unusable.parse().unwrap());
+            assert!(
+                matches!(
+                    book.accept(record, &sender, 100, any_address),
+                    Err(RecordError::Endpoint(_))
+                ),
+                "{unusable}"
+            );
+        }
         // A refused record consumes no sequence number.
         assert_eq!(book.accept(record(2), &sender, 100, any_address), Ok(()));
         // Nor does a restart reopen the old ones.
-        let mut restarted = RecordBook::with_sequences(book.sequences().clone());
+        let saved = serde_json::to_vec(&book).unwrap();
+        let mut restarted: RecordBook = serde_json::from_slice(&saved).unwrap();
         assert_eq!(
             restarted.accept(record(2), &sender, 100, any_address),
             Err(RecordError::Replayed)
@@ -366,6 +406,7 @@ mod tests {
         let at = |at| Handshake {
             public_key: Key([0; 32]),
             at,
+            endpoint: None,
         };
         assert!(reachable(Some(&at(Some(1_000))), 1_180));
         assert!(!reachable(Some(&at(Some(1_000))), 1_181));
