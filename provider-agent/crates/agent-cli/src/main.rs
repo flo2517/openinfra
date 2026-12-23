@@ -139,9 +139,10 @@ enum Commands {
         /// The queue node's Ed25519 public key: 32 bytes, hex (its replica_key).
         #[arg(long)]
         node_key_hex: String,
-        /// Unix seconds the certificate starts at.
+        /// Unix seconds the certificate starts at. Defaults to now; refused more than
+        /// five minutes ahead (QG46).
         #[arg(long)]
-        issued_at: u64,
+        issued_at: Option<u64>,
         /// Unix seconds it ends at: at most 7 days after issued_at.
         #[arg(long)]
         not_after: u64,
@@ -2967,11 +2968,30 @@ fn parse_hex32(flag: &str, value: &str) -> Result<[u8; 32]> {
 
 /// ADR-084 amendment 1: the replica certificate, written offline. The identity signs
 /// it with its present key; the account is the one the certificate names.
-fn handle_replica_certificate(
+/// QG45: a certificate names only this provider's own account, the one the identity
+/// acts for. Another account would be a certificate the producer refuses.
+fn ensure_certificate_account(own: [u8; 32], account: [u8; 32]) -> Result<()> {
+    if own != account {
+        anyhow::bail!("--account-hex is not this provider's account; a certificate names only its own account");
+    }
+    Ok(())
+}
+
+/// QG46: a certificate may not start more than five minutes ahead of now, so a stolen
+/// set of files cannot hold a run of later weeks.
+fn resolve_issued_at(requested: Option<u64>, now: u64) -> Result<u64> {
+    let issued = requested.unwrap_or(now);
+    if issued > now + 300 {
+        anyhow::bail!("--issued-at is more than five minutes ahead of now");
+    }
+    Ok(issued)
+}
+
+async fn handle_replica_certificate(
     genesis_hex: &str,
     account_hex: &str,
     node_key_hex: &str,
-    issued_at: u64,
+    issued_at: Option<u64>,
     not_after: u64,
     out: &std::path::Path,
 ) -> Result<()> {
@@ -2980,6 +3000,11 @@ fn handle_replica_certificate(
     let account = parse_hex32("--account-hex", account_hex)?;
     let node_key = parse_hex32("--node-key-hex", node_key_hex)?;
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
+    ensure_certificate_account(identity.account().await?, account)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let issued_at = resolve_issued_at(issued_at, now)?;
     let cert = agent_core::queue_replica_cert::issue(
         &identity, account, genesis, node_key, issued_at, not_after,
     )?;
@@ -4096,14 +4121,17 @@ async fn main() -> Result<()> {
             issued_at,
             not_after,
             out,
-        } => handle_replica_certificate(
-            &genesis_hex,
-            &account_hex,
-            &node_key_hex,
-            issued_at,
-            not_after,
-            &out,
-        )?,
+        } => {
+            handle_replica_certificate(
+                &genesis_hex,
+                &account_hex,
+                &node_key_hex,
+                issued_at,
+                not_after,
+                &out,
+            )
+            .await?
+        }
         Commands::Start => handle_start(cli.dev).await?,
         Commands::Join => handle_join(cli.dev).await?,
         Commands::Heartbeat => handle_heartbeat(cli.dev).await?,
@@ -5043,5 +5071,26 @@ mod bond_state_access_tests {
         let access = open_bond_state_access(&path);
         assert!(matches!(access, BondStateAccess::Writer(_)));
         assert!(bond_marker_notice(agent_core::ChainMode::Off, &access).is_none());
+    }
+}
+
+#[cfg(test)]
+mod replica_certificate_checks {
+    use super::{ensure_certificate_account, resolve_issued_at};
+
+    #[test]
+    fn only_the_providers_own_account_is_accepted() {
+        // QG45
+        assert!(ensure_certificate_account([1; 32], [1; 32]).is_ok());
+        assert!(ensure_certificate_account([1; 32], [2; 32]).is_err());
+    }
+
+    #[test]
+    fn issued_at_defaults_to_now_and_refuses_the_future() {
+        // QG46
+        assert_eq!(resolve_issued_at(None, 1_000).unwrap(), 1_000);
+        assert_eq!(resolve_issued_at(Some(1_300), 1_000).unwrap(), 1_300);
+        assert!(resolve_issued_at(Some(1_301), 1_000).is_err());
+        assert!(resolve_issued_at(Some(1_000 + 365 * 24 * 3600), 1_000).is_err());
     }
 }
