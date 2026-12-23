@@ -60,11 +60,18 @@ func TestK6RecordReaderAgainstALiveMailbox(t *testing.T) {
 		t.Fatalf("the account is not Verified or Active on the chain")
 	}
 
-	mailbox, err := ParseMailbox(mailboxURL)
+	mailbox, err := ParseMailbox(mailboxURL, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	reader := NewRecordReader([]Mailbox{mailbox}, genesis, true) // the dev option: the local Agent is on loopback
+	bundle, err := os.ReadFile(os.Getenv("E2E_K6_MAILBOX_CA"))
+	if err != nil {
+		t.Fatalf("read E2E_K6_MAILBOX_CA: %v", err)
+	}
+	if err := reader.TrustMailboxCAs(bundle); err != nil {
+		t.Fatal(err)
+	}
 	endpoint, source := reader.Endpoint(ctx, account, true)
 	if source != SourceRecord {
 		t.Fatalf("the reader must hold the Agent's signed record, got source %v", source)

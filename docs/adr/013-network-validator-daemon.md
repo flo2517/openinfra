@@ -330,6 +330,10 @@ the dashboard's `agent-endpoint` route stay for deployments without them.
 - A mailbox, or anyone between it and the reader, cannot forge or change a record. They can withhold one,
   delay it, or serve an older one that is still valid. This is why a reader uses at least two mailboxes of
   different operators, and why it keeps the highest `signed_at` it has seen.
+- **Transport.** A record is signed, but "no record" is not, and it lowers a provider's score. The Agent and
+  the validator therefore reach mailboxes over `https://` (TLS 1.3, Ed25519 certificates, ADR-048), verified
+  with a CA file the operator configures, not with the system's authorities. `http://` needs a development
+  switch on each side.
 - **Privacy.** The record is public: anyone who knows a provider's key can GET it. It is a signed link
   between a key and an address, and **anyone who reads it can keep it for ever**. Expiry stops readers from
   acting on it; it does not erase it or make the signature less verifiable. Someone who polls the mailboxes
@@ -339,7 +343,8 @@ the dashboard's `agent-endpoint` route stay for deployments without them.
 
 ### §9. Where code and text differ
 
-Found while writing this amendment, at `aaa08283`. None is corrected here.
+Found while writing this amendment, at `aaa08283`. None is corrected here. A seventh, mailboxes
+reached over `http://` only, is closed: see "Transport" in §8.
 
 1. **The held record does not survive a validator restart.** The reviewed design kept the last valid
    record on disk. The code keeps it in memory. After a restart, a provider whose record has expired is
@@ -357,8 +362,6 @@ Found while writing this amendment, at `aaa08283`. None is corrected here.
 5. **Wrong-key error.** The Rust side reports a key that is not a curve point as `BadKey`, the Go side as
    `ErrBadSignature`. Both refuse the record, and the mailbox answers 403.
 6. **Encoding note.** The Rust comment says the endpoint is UTF-8. Both sides accept printable ASCII only.
-7. **Transport.** Mailbox URLs are `http://` only on both sides, and `https://` is refused. Requiring
-   `https://` is a separate change, needed before a network of several operators.
 
 ### Reuse by other readers
 

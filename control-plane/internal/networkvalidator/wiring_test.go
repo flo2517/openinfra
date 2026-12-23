@@ -123,7 +123,7 @@ func TestTheConfiguredAddressRecordGivesTheAddressTheValidatorDials(t *testing.T
 		_, _ = w.Write(wire)
 	}))
 	t.Cleanup(box.Close)
-	mailbox, err := ParseMailbox(box.URL)
+	mailbox, err := ParseMailbox(box.URL, true)
 	if err != nil {
 		t.Fatal(err)
 	}
