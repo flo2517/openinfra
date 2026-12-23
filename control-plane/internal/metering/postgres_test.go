@@ -588,3 +588,34 @@ func TestPostgresListCollectableWorkloadsFollowsTheFinalStatement(t *testing.T) 
 		t.Fatalf("a workload that stopped beyond the grace window must not be collected")
 	}
 }
+
+// MU5 on Postgres: the first accepted statement of a workload created before
+// the epoch is not priced, and the next one, whose counters start at an
+// in-epoch period end, is priced.
+func TestPostgresDoesNotBillPreEpochCountersOfAnOlderWorkload(t *testing.T) {
+	ctx, f := newPostgresFixture(t)
+	if _, err := f.pool.Exec(ctx, `UPDATE workloads SET created_at = $2 WHERE workload_id = $1`,
+		f.workloadID, f.now.Add(-2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	f.service.WithEpoch(Epoch{Set: true, Start: f.now.Add(-time.Hour)})
+
+	first, err := f.service.RecordUsage(ctx, f.providerID, f.signedResponse(1, uint64(f.now.Unix())))
+	if err != nil || first.Outcome != OutcomeAccepted {
+		t.Fatalf("first statement: outcome=%v err=%v", first.Outcome, err)
+	}
+	if first.TotalAmount != 0 {
+		t.Fatalf("first statement billed %d, want 0", first.TotalAmount)
+	}
+
+	second := f.signedResponse(2, uint64(f.now.Unix())+10)
+	second.Summary.CpuCoreSeconds += 100
+	second.Signature = ed25519.Sign(f.privateKey, signedBytes(second.Summary))
+	next, err := f.service.RecordUsage(ctx, f.providerID, second)
+	if err != nil || next.Outcome != OutcomeAccepted {
+		t.Fatalf("second statement: outcome=%v err=%v", next.Outcome, err)
+	}
+	if next.TotalAmount != 100 {
+		t.Fatalf("second statement billed %d, want 100", next.TotalAmount)
+	}
+}

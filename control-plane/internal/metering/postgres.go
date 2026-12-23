@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -50,15 +51,16 @@ func (r *PostgresRepository) Workload(ctx context.Context, workloadID string) (W
 	var providerID *string
 	var leaseID *int64
 	var consumerID *string
-	err := r.pool.QueryRow(ctx, `SELECT provider_id, lease_id, owner_id::text FROM workloads WHERE workload_id = $1`, workloadID).
-		Scan(&providerID, &leaseID, &consumerID)
+	var createdAt time.Time
+	err := r.pool.QueryRow(ctx, `SELECT provider_id, lease_id, owner_id::text, created_at FROM workloads WHERE workload_id = $1`, workloadID).
+		Scan(&providerID, &leaseID, &consumerID, &createdAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return WorkloadRef{}, ErrWorkloadNotFound
 	}
 	if err != nil {
 		return WorkloadRef{}, err
 	}
-	ref := WorkloadRef{ConsumerID: consumerID}
+	ref := WorkloadRef{ConsumerID: consumerID, CreatedAt: createdAt}
 	if providerID != nil {
 		ref.ProviderID = *providerID
 	}
@@ -144,7 +146,17 @@ func (r *PostgresRepository) AcceptEvidence(ctx context.Context, request AcceptR
 	if !ok {
 		return Result{Outcome: OutcomeTotalsDecreased}, nil
 	}
-	charge, err := request.Price(added)
+	// The baseline the counters being charged start from: the latest period end
+	// accepted for this lease and workload, read under the same cursor lock.
+	var previousPeriodEnd *time.Time
+	if err := tx.QueryRow(ctx, `
+		SELECT MAX(period_end) FROM metering_evidence
+		WHERE provider_id = $1 AND lease_id = $2 AND workload_id = $3`,
+		request.ProviderID, request.LeaseID, request.WorkloadID,
+	).Scan(&previousPeriodEnd); err != nil {
+		return Result{}, err
+	}
+	charge, err := request.Price(added, Baseline{PreviousPeriodEnd: previousPeriodEnd, WorkloadCreatedAt: request.WorkloadCreatedAt})
 	if err != nil || !chargeFitsBigint(charge) {
 		return Result{Outcome: OutcomeChargeOverflow}, nil
 	}

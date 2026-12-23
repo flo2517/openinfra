@@ -33,7 +33,7 @@ func newTestFixture(t *testing.T) *testFixture {
 	providerID := "provider-1"
 	workloadID := "11111111-1111-1111-1111-111111111111"
 	repository.publicKeys[providerID] = publicKey
-	repository.workloads[workloadID] = WorkloadRef{ProviderID: providerID, LeaseID: 42}
+	repository.workloads[workloadID] = WorkloadRef{ProviderID: providerID, LeaseID: 42, CreatedAt: time.Unix(1_700_000_000, 0).UTC().Add(-30 * time.Minute)}
 
 	service := NewService(repository)
 	now := time.Unix(1_700_000_000, 0).UTC()
@@ -407,5 +407,34 @@ func TestRaiseDisputeRejectsAnInvalidParty(t *testing.T) {
 	_, err = f.service.RaiseDispute(context.Background(), accepted.InvoiceLineID, DisputeParty("someone-else"), "reason")
 	if err != ErrInvalidDisputeParty {
 		t.Fatalf("err = %v, want ErrInvalidDisputeParty", err)
+	}
+}
+
+// MU5: usage from before the epoch is never billed. A workload created before
+// the epoch has its first accepted statement's counters starting at its
+// creation, so that statement is not priced; the next one starts at a period
+// end inside the epoch and is priced.
+func TestRecordUsageDoesNotBillPreEpochCountersOfAnOlderWorkload(t *testing.T) {
+	f := newTestFixture(t)
+	f.repository.workloads[f.workloadID] = WorkloadRef{ProviderID: f.providerID, LeaseID: 42, CreatedAt: f.now.Add(-2 * time.Hour)}
+	f.service.WithEpoch(Epoch{Set: true, Start: f.now.Add(-time.Hour)})
+
+	first, err := f.service.RecordUsage(context.Background(), f.providerID, f.signedResponse(1, uint64(f.now.Unix())))
+	if err != nil || first.Outcome != OutcomeAccepted {
+		t.Fatalf("first statement: outcome=%v err=%v", first.Outcome, err)
+	}
+	if first.TotalAmount != 0 {
+		t.Fatalf("first statement of an older workload billed %d, want 0 (its counters include pre-epoch usage)", first.TotalAmount)
+	}
+
+	second := f.signedResponse(2, uint64(f.now.Unix())+10)
+	second.Summary.CpuCoreSeconds += 100
+	second.Signature = ed25519.Sign(f.privateKey, signedBytes(second.Summary))
+	next, err := f.service.RecordUsage(context.Background(), f.providerID, second)
+	if err != nil || next.Outcome != OutcomeAccepted {
+		t.Fatalf("second statement: outcome=%v err=%v", next.Outcome, err)
+	}
+	if next.TotalAmount != 100 {
+		t.Fatalf("second statement billed %d, want 100 (only the counters added since an in-epoch period end)", next.TotalAmount)
 	}
 }
