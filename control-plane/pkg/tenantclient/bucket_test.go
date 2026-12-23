@@ -39,6 +39,8 @@ func TestBucketStorageCallEncodings(t *testing.T) {
 	}
 }
 
+// The bytes are the ones the runtime's own record encodes to, in
+// blockchain/runtime (bucket_record_encoding_matches_the_tenant_client).
 func TestBucketRecordDecoding(t *testing.T) {
 	record := binary.LittleEndian.AppendUint64(nil, 7)
 	record = append(record, repeated(3, 16)...)
