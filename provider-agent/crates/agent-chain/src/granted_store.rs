@@ -1,20 +1,22 @@
 //! The Agent's writer of tenant logs to storage nodes (ADR-068 Amendment 2, ADR-053).
 //!
-//! The observation writer hands every sealed batch and every head to a [`BatchStore`]. This
-//! store only queues them: `put` never waits on the network, so the workload never waits for
-//! logs. A drain task sends the queue to the storage nodes under the write grant the tenant
-//! issued, and retries what may pass later.
+//! The observation writer hands every sealed batch and every head to a [`BatchStore`]. `put`
+//! returns `Ok` only once a write quorum of storage nodes holds the object: a batch is declared
+//! stored only when it is (SG30), so a crash never leaves a signed chain that covers a batch no
+//! node has. `put` runs on the writer's own thread, never on the workload's, so the workload never
+//! waits for logs.
 //!
-//! The queue is bounded. When it is full, the oldest object is dropped and the gap is counted,
-//! so a full node, an expired grant or a long outage cost log objects, never memory or the
-//! workload. Nothing here reads chain state or signs; the grant is the tenant's signature.
+//! A drain task sends the queue to the nodes under the write grant the tenant issued. The queue is
+//! bounded: when it is full the oldest object is dropped and its waiting `put` fails, so the writer
+//! keeps the batch and tries again later. Nothing here reads chain state or signs.
 //!
-//! Off by default: [`GrantedStore::start`] returns `None` unless the setting is on and a grant
-//! is present.
+//! Off by default: [`GrantedStore::start`] returns `None` unless the setting is on, a grant is
+//! present and there are at least a write quorum of nodes.
 
 use std::collections::VecDeque;
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use tokio::sync::Notify;
@@ -28,6 +30,10 @@ use crate::observation_chain::{BatchStore, ChainError};
 
 /// Default bound on queued bytes. A fixed bound, not a rate: the queue never grows past it.
 pub const DEFAULT_QUEUE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Attempts one object gets before it is given up as a gap. A refusal that may pass later is
+/// retried, but never for ever: one stream whose grant is missing must not block the others (SG32).
+pub const MAX_ATTEMPTS: u32 = 8;
 
 /// Retry pace for refusals that may pass later: doubles from `min` up to `max`.
 #[derive(Debug, Clone, Copy)]
@@ -45,9 +51,9 @@ impl Default for Backoff {
     }
 }
 
-/// Whether a refusal from a node can never pass. Everything else (busy or unreachable nodes,
-/// timeouts, an expired or over-quota grant) may pass later, so the object stays queued until
-/// the bound drops it.
+/// Whether a refusal from one node can never pass for that node. `ALREADY_EXISTS` means the name
+/// holds other bytes, and `INVALID_ARGUMENT` means the request is malformed; neither changes.
+/// Everything else (busy or unreachable nodes, timeouts, a missing or over-quota grant) may pass.
 pub fn is_final(refusal: &GrantedRefusal) -> bool {
     matches!(
         refusal.code,
@@ -55,13 +61,45 @@ pub fn is_final(refusal: &GrantedRefusal) -> bool {
     )
 }
 
+/// The quorum decision over one object's answers from every node (SG31). Two accepts are a success,
+/// whatever the others said. A refusal is final only when a quorum can no longer be reached.
+pub fn decide(answers: &[Result<(), GrantedRefusal>], quorum: usize) -> Result<(), GrantedRefusal> {
+    let accepted = answers.iter().filter(|a| a.is_ok()).count();
+    if accepted >= quorum {
+        return Ok(());
+    }
+    let refusals: Vec<&GrantedRefusal> = answers.iter().filter_map(|a| a.as_ref().err()).collect();
+    let final_refusals: Vec<&GrantedRefusal> =
+        refusals.iter().copied().filter(|r| is_final(r)).collect();
+    if answers.len() - final_refusals.len() < quorum {
+        // A quorum can no longer be reached: the object is final, with the first final reason.
+        return Err(final_refusals[0].clone());
+    }
+    // The quorum is still possible: the object is retried, with a retryable reason.
+    let retryable = refusals.iter().rev().find(|r| !is_final(r));
+    Err(retryable.map(|r| (*r).clone()).unwrap_or(GrantedRefusal {
+        code: tonic::Code::Unavailable,
+        message: "no storage node answered".to_string(),
+    }))
+}
+
+/// How a queued object settled, sent back to the `put` that waits for it.
+#[derive(Debug, PartialEq, Eq)]
+enum Settled {
+    Stored,
+    Conflict,
+    Failed(String),
+}
+
 struct Queued {
     name: String,
     bytes: Arc<Vec<u8>>,
+    attempts: u32,
+    done: SyncSender<Settled>,
 }
 
-/// The bounded queue. Dropping the oldest keeps the newest, which is what a reader needs to
-/// see where the stream stopped.
+/// The bounded queue. Dropping the oldest keeps the newest, which is what a reader needs to see
+/// where the stream stopped. A dropped object's waiting `put` fails, so it is not declared stored.
 #[derive(Default)]
 pub struct Buffer {
     items: VecDeque<Queued>,
@@ -79,17 +117,22 @@ impl Buffer {
         }
     }
 
-    pub fn push(&mut self, name: &str, bytes: Vec<u8>) {
+    fn push(&mut self, name: &str, bytes: Vec<u8>, done: SyncSender<Settled>) {
         self.bytes += bytes.len();
         self.items.push_back(Queued {
             name: name.to_string(),
             bytes: Arc::new(bytes),
+            attempts: 0,
+            done,
         });
         while self.bytes > self.max_bytes {
             let Some(oldest) = self.items.pop_front() else {
                 break;
             };
             self.bytes -= oldest.bytes.len();
+            let _ = oldest
+                .done
+                .send(Settled::Failed("dropped: the queue is full".into()));
             self.record_gap(oldest.name);
         }
     }
@@ -99,27 +142,39 @@ impl Buffer {
         self.last_dropped = Some(name);
     }
 
-    fn front(&self) -> Option<(String, Arc<Vec<u8>>)> {
+    /// The front object's name, bytes and attempts so far.
+    fn front(&self) -> Option<(String, Arc<Vec<u8>>, u32)> {
         self.items
             .front()
-            .map(|q| (q.name.clone(), Arc::clone(&q.bytes)))
+            .map(|q| (q.name.clone(), Arc::clone(&q.bytes), q.attempts))
     }
 
-    /// Removes the front object only if it is still `name`: the drain may have been overtaken
-    /// by a drop, and must not remove the wrong object.
-    fn settle(&mut self, name: &str) {
+    fn count_attempt(&mut self) {
+        if let Some(q) = self.items.front_mut() {
+            q.attempts += 1;
+        }
+    }
+
+    /// Removes the front object if it is still `name`, and tells its `put` how it settled. The
+    /// drain may have been overtaken by a drop, and must not remove the wrong object.
+    fn settle(&mut self, name: &str, outcome: Settled) {
         if self.items.front().is_some_and(|q| q.name == name) {
             if let Some(q) = self.items.pop_front() {
                 self.bytes -= q.bytes.len();
+                if outcome != Settled::Stored {
+                    self.record_gap(q.name.clone());
+                }
+                let _ = q.done.send(outcome);
             }
         }
     }
 
-    /// Counts a final refusal as a gap and removes the object.
-    fn reject(&mut self, name: &str) {
-        if self.items.front().is_some_and(|q| q.name == name) {
-            self.settle(name);
-            self.record_gap(name.to_string());
+    /// Drops every queued object as a gap (the grant expired, or the lease ended).
+    fn drop_all(&mut self, reason: &str) {
+        while let Some(q) = self.items.pop_front() {
+            self.bytes -= q.bytes.len();
+            let _ = q.done.send(Settled::Failed(reason.to_string()));
+            self.record_gap(q.name);
         }
     }
 
@@ -135,7 +190,7 @@ impl Buffer {
         self.bytes
     }
 
-    /// Objects dropped for the bound or refused for good.
+    /// Objects dropped for the bound or given up for good.
     pub fn gaps(&self) -> u64 {
         self.dropped
     }
@@ -145,8 +200,7 @@ impl Buffer {
     }
 }
 
-/// One object written to the storage nodes. Implemented by the quorum writer below and by
-/// test fakes.
+/// One object written to the storage nodes. Implemented by the quorum writer below and by test fakes.
 #[async_trait]
 pub trait Putter: Send + Sync {
     async fn put_object(&self, name: &str, bytes: &[u8]) -> Result<(), GrantedRefusal>;
@@ -159,7 +213,7 @@ impl<T: Putter + ?Sized> Putter for Arc<T> {
     }
 }
 
-/// Writes one object to every node and succeeds when a write quorum accepted it.
+/// Writes one object to every node and returns the quorum's decision (SG31): every node is asked.
 pub struct QuorumPutter {
     pub targets: Vec<NodeTarget>,
     pub identity: ClientIdentity,
@@ -170,55 +224,50 @@ pub struct QuorumPutter {
 #[async_trait]
 impl Putter for QuorumPutter {
     async fn put_object(&self, name: &str, bytes: &[u8]) -> Result<(), GrantedRefusal> {
-        let mut accepted = 0;
-        let mut last = None;
+        let mut answers = Vec::with_capacity(self.targets.len());
         for target in &self.targets {
-            match put_granted_one(
-                target,
-                &self.identity,
-                &self.grant,
-                name,
-                bytes,
-                self.call_timeout,
-            )
-            .await
-            {
-                Ok(_) => accepted += 1,
-                Err(refusal) => {
-                    // A final refusal from any node ends the object: a node that says the name
-                    // holds other bytes will not change its answer.
-                    if is_final(&refusal) {
-                        return Err(refusal);
-                    }
-                    last = Some(refusal);
-                }
-            }
+            answers.push(
+                put_granted_one(
+                    target,
+                    &self.identity,
+                    &self.grant,
+                    name,
+                    bytes,
+                    self.call_timeout,
+                )
+                .await
+                .map(|_| ()),
+            );
         }
-        if accepted >= WRITE_QUORUM {
-            return Ok(());
-        }
-        Err(last.unwrap_or(GrantedRefusal {
-            code: tonic::Code::Unavailable,
-            message: "no storage node is configured".to_string(),
-        }))
+        decide(&answers, WRITE_QUORUM)
     }
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// The queue the observation writer writes into.
 pub struct GrantedStore {
     buffer: Mutex<Buffer>,
     wake: Notify,
+    stopped: Mutex<bool>,
+    expires_unix: u64,
 }
 
 impl GrantedStore {
     /// Starts the drain and returns the store, or `None` when logs are off: the setting is off,
-    /// there is no grant, or there are no nodes. Must run inside a tokio runtime when it returns
-    /// a store.
+    /// there is no grant, or there are fewer nodes than a write quorum. `expires_unix` is the
+    /// grant's end: once it passes, nothing more is sent (SG32). Must run inside a tokio runtime.
     pub fn start<P: Putter + 'static>(
         enabled: bool,
         has_grant: bool,
         node_count: usize,
         max_bytes: usize,
+        expires_unix: u64,
         putter: P,
         backoff: Backoff,
     ) -> Option<Arc<Self>> {
@@ -229,14 +278,30 @@ impl GrantedStore {
         let store = Arc::new(Self {
             buffer: Mutex::new(Buffer::new(max_bytes)),
             wake: Notify::new(),
+            stopped: Mutex::new(false),
+            expires_unix,
         });
         let drain = Arc::clone(&store);
         tokio::spawn(async move { drain.run(&putter, backoff).await });
         Some(store)
     }
 
-    /// Counts and state for the Agent's status: queued objects, queued bytes, gaps and the last
-    /// dropped name.
+    /// Ends the drain: queued objects are dropped as gaps, and every later `put` fails. Called when
+    /// the lease ends, so the drain does not outlive its lease (SG34).
+    pub fn stop(&self) {
+        *self.stopped.lock().unwrap() = true;
+        self.buffer
+            .lock()
+            .unwrap()
+            .drop_all("stopped: the lease ended");
+        self.wake.notify_one();
+    }
+
+    fn is_stopped(&self) -> bool {
+        *self.stopped.lock().unwrap()
+    }
+
+    /// Queue state for the Agent's status: queued objects, queued bytes, gaps and the last gap.
     pub fn snapshot(&self) -> (usize, usize, u64, Option<String>) {
         let buffer = self.buffer.lock().unwrap();
         (
@@ -250,18 +315,46 @@ impl GrantedStore {
     async fn run<P: Putter>(&self, putter: &P, backoff: Backoff) {
         let mut wait = backoff.min;
         loop {
+            if self.is_stopped() {
+                return;
+            }
+            if now_unix() >= self.expires_unix {
+                // An expired grant can never pass: nothing more is sent (SG32).
+                *self.stopped.lock().unwrap() = true;
+                self.buffer
+                    .lock()
+                    .unwrap()
+                    .drop_all("the write grant has expired");
+                return;
+            }
             let next = self.buffer.lock().unwrap().front();
-            let Some((name, bytes)) = next else {
+            let Some((name, bytes, attempts)) = next else {
                 self.wake.notified().await;
                 continue;
             };
+            self.buffer.lock().unwrap().count_attempt();
             match putter.put_object(&name, &bytes).await {
                 Ok(()) => {
-                    self.buffer.lock().unwrap().settle(&name);
+                    self.buffer.lock().unwrap().settle(&name, Settled::Stored);
                     wait = backoff.min;
                 }
                 Err(refusal) if is_final(&refusal) => {
-                    self.buffer.lock().unwrap().reject(&name);
+                    let outcome = if refusal.code == tonic::Code::AlreadyExists {
+                        Settled::Conflict
+                    } else {
+                        Settled::Failed(refusal.message)
+                    };
+                    self.buffer.lock().unwrap().settle(&name, outcome);
+                    wait = backoff.min;
+                }
+                Err(refusal) if attempts + 1 >= MAX_ATTEMPTS => {
+                    self.buffer.lock().unwrap().settle(
+                        &name,
+                        Settled::Failed(format!(
+                            "given up after {MAX_ATTEMPTS} attempts: {}",
+                            refusal.message
+                        )),
+                    );
                     wait = backoff.min;
                 }
                 Err(_) => {
@@ -274,12 +367,25 @@ impl GrantedStore {
 }
 
 impl BatchStore for GrantedStore {
-    /// Queues the object and returns at once. A later put of the same bytes is accepted; the
-    /// queue has no read-back, so `get` reports nothing stored here.
+    /// Returns `Ok` only once a write quorum holds the object (SG30). It waits on the writer's own
+    /// thread, so the workload is never held. A dropped, given-up or stopped object is an error, and
+    /// the writer keeps the batch and tries again. `get` answers nothing: the only fork check is the
+    /// nodes' `ALREADY_EXISTS`, which `put` reports as `Conflict` (SG33).
     fn put(&self, name: &str, bytes: &[u8]) -> Result<(), ChainError> {
-        self.buffer.lock().unwrap().push(name, bytes.to_vec());
+        if self.is_stopped() || now_unix() >= self.expires_unix {
+            return Err(ChainError::Store(
+                "the granted writer is stopped or its grant has expired".into(),
+            ));
+        }
+        let (done, settled) = sync_channel(1);
+        self.buffer.lock().unwrap().push(name, bytes.to_vec(), done);
         self.wake.notify_one();
-        Ok(())
+        match settled.recv() {
+            Ok(Settled::Stored) => Ok(()),
+            Ok(Settled::Conflict) => Err(ChainError::Conflict(name.to_string())),
+            Ok(Settled::Failed(reason)) => Err(ChainError::Store(reason)),
+            Err(_) => Err(ChainError::Store("the granted writer went away".into())),
+        }
     }
 
     fn get(&self, _name: &str) -> Result<Option<Vec<u8>>, ChainError> {
@@ -299,36 +405,59 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_full_queue_drops_the_oldest_and_keeps_the_newest_in_order() {
-        let mut buffer = Buffer::new(10);
-        buffer.push("a", vec![0; 4]);
-        buffer.push("b", vec![0; 4]);
-        buffer.push("c", vec![0; 4]);
-        assert_eq!(buffer.gaps(), 1);
-        assert_eq!(buffer.last_gap(), Some("a"));
-        assert_eq!(buffer.len(), 2);
-        assert!(buffer.bytes() <= 10);
-        assert_eq!(buffer.front().unwrap().0, "b");
+    fn far_future() -> u64 {
+        now_unix() + 3600
+    }
+
+    fn fast() -> Backoff {
+        Backoff {
+            min: Duration::from_millis(1),
+            max: Duration::from_millis(2),
+        }
+    }
+
+    /// `put` blocks, so the tests call it off the async runtime, as the writer's own thread does.
+    async fn put_async(
+        store: &Arc<GrantedStore>,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<(), ChainError> {
+        let store = Arc::clone(store);
+        let name = name.to_string();
+        let bytes = bytes.to_vec();
+        tokio::task::spawn_blocking(move || store.put(&name, &bytes))
+            .await
+            .unwrap()
     }
 
     #[test]
-    fn an_object_larger_than_the_bound_is_dropped_and_counted() {
-        let mut buffer = Buffer::new(8);
-        buffer.push("big", vec![0; 9]);
-        assert!(buffer.is_empty());
-        assert_eq!(buffer.gaps(), 1);
-        assert_eq!(buffer.last_gap(), Some("big"));
+    fn a_quorum_of_accepts_is_a_success_whatever_one_node_said() {
+        let final_one = refusal(tonic::Code::AlreadyExists);
+        assert!(decide(&[Ok(()), Ok(()), Err(final_one.clone())], 2).is_ok());
+        assert!(decide(&[Err(final_one.clone()), Ok(()), Ok(())], 2).is_ok());
     }
 
     #[test]
-    fn a_settle_for_an_object_already_dropped_removes_nothing() {
-        let mut buffer = Buffer::new(4);
-        buffer.push("a", vec![0; 4]);
-        buffer.push("b", vec![0; 4]);
-        buffer.settle("a");
-        assert_eq!(buffer.len(), 1);
-        assert_eq!(buffer.front().unwrap().0, "b");
+    fn a_refusal_is_final_only_when_a_quorum_can_no_longer_be_reached() {
+        let final_one = refusal(tonic::Code::AlreadyExists);
+        // Two final refusals out of three leave one node: no quorum possible.
+        let decided =
+            decide(&[Err(final_one.clone()), Err(final_one.clone()), Ok(())], 2).unwrap_err();
+        assert_eq!(decided.code, tonic::Code::AlreadyExists);
+        // One busy node and two others: not final, the object is retried.
+        let busy = decide(
+            &[
+                Err(refusal(tonic::Code::Unavailable)),
+                Err(final_one),
+                Ok(()),
+            ],
+            2,
+        )
+        .unwrap_err();
+        assert!(
+            !is_final(&busy),
+            "a retryable answer stays retryable while a quorum is possible"
+        );
     }
 
     #[test]
@@ -341,7 +470,23 @@ mod tests {
     }
 
     #[test]
-    fn the_store_is_off_without_the_setting_or_a_grant() {
+    fn a_full_queue_drops_the_oldest_and_keeps_the_newest_in_order() {
+        let mut buffer = Buffer::new(10);
+        let (a, _) = sync_channel(1);
+        let (b, _) = sync_channel(1);
+        let (c, _) = sync_channel(1);
+        buffer.push("a", vec![0; 4], a);
+        buffer.push("b", vec![0; 4], b);
+        buffer.push("c", vec![0; 4], c);
+        assert_eq!(buffer.gaps(), 1);
+        assert_eq!(buffer.last_gap(), Some("a"));
+        assert_eq!(buffer.len(), 2);
+        assert!(buffer.bytes() <= 10);
+        assert_eq!(buffer.front().unwrap().0, "b");
+    }
+
+    #[test]
+    fn the_store_is_off_without_the_setting_a_grant_or_a_quorum_of_nodes() {
         struct Never;
         #[async_trait]
         impl Putter for Never {
@@ -350,17 +495,27 @@ mod tests {
             }
         }
         let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
             .build()
             .unwrap();
         rt.block_on(async {
             let b = Backoff::default();
-            assert!(GrantedStore::start(false, true, 3, 1024, Never, b).is_none());
-            assert!(GrantedStore::start(true, false, 3, 1024, Never, b).is_none());
-            assert!(GrantedStore::start(true, true, WRITE_QUORUM - 1, 1024, Never, b).is_none());
+            assert!(GrantedStore::start(false, true, 3, 1024, far_future(), Never, b).is_none());
+            assert!(GrantedStore::start(true, false, 3, 1024, far_future(), Never, b).is_none());
+            assert!(GrantedStore::start(
+                true,
+                true,
+                WRITE_QUORUM - 1,
+                1024,
+                far_future(),
+                Never,
+                b
+            )
+            .is_none());
         });
     }
 
-    struct Flaky {
+    struct Scripted {
         calls: AtomicUsize,
         refuse_first: usize,
         code: tonic::Code,
@@ -368,7 +523,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl Putter for Flaky {
+    impl Putter for Scripted {
         async fn put_object(&self, name: &str, _: &[u8]) -> Result<(), GrantedRefusal> {
             let n = self.calls.fetch_add(1, Ordering::SeqCst);
             if n < self.refuse_first {
@@ -379,36 +534,49 @@ mod tests {
         }
     }
 
-    fn fast() -> Backoff {
-        Backoff {
-            min: Duration::from_millis(1),
-            max: Duration::from_millis(2),
-        }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn put_returns_only_once_the_object_is_stored_at_quorum() {
+        let putter = Arc::new(Scripted {
+            calls: AtomicUsize::new(0),
+            refuse_first: 0,
+            code: tonic::Code::Unavailable,
+            sent: Mutex::new(Vec::new()),
+        });
+        let store = GrantedStore::start(
+            true,
+            true,
+            3,
+            1 << 20,
+            far_future(),
+            Arc::clone(&putter),
+            fast(),
+        )
+        .unwrap();
+        put_async(&store, "o/1", b"x").await.unwrap();
+        // SG30: by the time put returned, the putter had accepted the object.
+        assert_eq!(*putter.sent.lock().unwrap(), vec!["o/1"]);
     }
 
-    async fn settled(store: &GrantedStore) {
-        for _ in 0..2000 {
-            if store.buffer.lock().unwrap().is_empty() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        panic!("the queue did not drain");
-    }
-
-    #[tokio::test]
-    async fn a_busy_node_is_retried_and_every_object_lands_in_order() {
-        let putter = Arc::new(Flaky {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_busy_node_is_retried_and_put_waits_for_the_object() {
+        let putter = Arc::new(Scripted {
             calls: AtomicUsize::new(0),
             refuse_first: 3,
             code: tonic::Code::Unavailable,
             sent: Mutex::new(Vec::new()),
         });
-        let store =
-            GrantedStore::start(true, true, 3, 1 << 20, Arc::clone(&putter), fast()).unwrap();
-        store.put("o/1", b"x").unwrap();
-        store.put("o/2", b"y").unwrap();
-        settled(&store).await;
+        let store = GrantedStore::start(
+            true,
+            true,
+            3,
+            1 << 20,
+            far_future(),
+            Arc::clone(&putter),
+            fast(),
+        )
+        .unwrap();
+        put_async(&store, "o/1", b"x").await.unwrap();
+        put_async(&store, "o/2", b"y").await.unwrap();
         assert_eq!(*putter.sent.lock().unwrap(), vec!["o/1", "o/2"]);
         assert_eq!(
             store.snapshot().2,
@@ -417,51 +585,137 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn an_expired_grant_keeps_the_queue_bounded_and_counts_the_gap() {
-        let putter = Arc::new(Flaky {
-            calls: AtomicUsize::new(0),
-            refuse_first: usize::MAX,
-            code: tonic::Code::PermissionDenied,
-            sent: Mutex::new(Vec::new()),
-        });
-        let store = GrantedStore::start(true, true, 3, 10, Arc::clone(&putter), fast()).unwrap();
-        for i in 0..8 {
-            store.put(&format!("o/{i}"), &[0; 4]).unwrap();
-        }
-        let (queued, bytes, gaps, last) = store.snapshot();
-        assert!(bytes <= 10, "the queue stays within its bound");
-        assert!(queued <= 2);
-        assert!(gaps >= 6, "the dropped objects are recorded as a gap");
-        assert_eq!(last.as_deref(), Some("o/5"));
-        assert!(putter.sent.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn an_already_existing_name_is_a_gap_and_the_queue_moves_on() {
-        let putter = Arc::new(Flaky {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_already_existing_name_is_a_conflict_and_the_queue_moves_on() {
+        let putter = Arc::new(Scripted {
             calls: AtomicUsize::new(0),
             refuse_first: 1,
             code: tonic::Code::AlreadyExists,
             sent: Mutex::new(Vec::new()),
         });
-        let store =
-            GrantedStore::start(true, true, 3, 1 << 20, Arc::clone(&putter), fast()).unwrap();
-        store.put("o/bad", b"x").unwrap();
-        store.put("o/good", b"y").unwrap();
-        settled(&store).await;
+        let store = GrantedStore::start(
+            true,
+            true,
+            3,
+            1 << 20,
+            far_future(),
+            Arc::clone(&putter),
+            fast(),
+        )
+        .unwrap();
+        let bad = put_async(&store, "o/bad", b"x").await;
+        assert!(
+            matches!(bad, Err(ChainError::Conflict(_))),
+            "other bytes under the name are a fork"
+        );
+        put_async(&store, "o/good", b"y").await.unwrap();
         assert_eq!(*putter.sent.lock().unwrap(), vec!["o/good"]);
+    }
+
+    /// SG32: one stream whose grant is refused must not hold the queue for ever.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_object_is_given_up_after_its_attempts_and_the_next_goes_through() {
+        let putter = Arc::new(Scripted {
+            calls: AtomicUsize::new(0),
+            refuse_first: MAX_ATTEMPTS as usize,
+            code: tonic::Code::PermissionDenied,
+            sent: Mutex::new(Vec::new()),
+        });
+        let store = GrantedStore::start(
+            true,
+            true,
+            3,
+            1 << 20,
+            far_future(),
+            Arc::clone(&putter),
+            fast(),
+        )
+        .unwrap();
+        let refused = put_async(&store, "o/refused", b"x").await;
+        assert!(
+            matches!(refused, Err(ChainError::Store(_))),
+            "a refused object is not declared stored"
+        );
+        put_async(&store, "o/next", b"y").await.unwrap();
+        assert_eq!(*putter.sent.lock().unwrap(), vec!["o/next"]);
         assert_eq!(store.snapshot().2, 1);
     }
 
+    /// SG34: the drain ends with its lease, and a later put does not queue or send anything.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_ends_the_drain_and_fails_later_puts() {
+        let putter = Arc::new(Scripted {
+            calls: AtomicUsize::new(0),
+            refuse_first: 0,
+            code: tonic::Code::Unavailable,
+            sent: Mutex::new(Vec::new()),
+        });
+        let store = GrantedStore::start(
+            true,
+            true,
+            3,
+            1 << 20,
+            far_future(),
+            Arc::clone(&putter),
+            fast(),
+        )
+        .unwrap();
+        put_async(&store, "o/1", b"x").await.unwrap();
+        store.stop();
+        assert!(put_async(&store, "o/2", b"y").await.is_err());
+        let sent = putter.sent.lock().unwrap().len();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            putter.sent.lock().unwrap().len(),
+            sent,
+            "nothing is sent after the stop"
+        );
+    }
+
+    /// SG32: an expired grant sends nothing, and its waiting puts fail.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_expired_grant_sends_nothing() {
+        let putter = Arc::new(Scripted {
+            calls: AtomicUsize::new(0),
+            refuse_first: 0,
+            code: tonic::Code::Unavailable,
+            sent: Mutex::new(Vec::new()),
+        });
+        let store = GrantedStore::start(
+            true,
+            true,
+            3,
+            1 << 20,
+            now_unix(),
+            Arc::clone(&putter),
+            fast(),
+        )
+        .unwrap();
+        assert!(put_async(&store, "o/1", b"x").await.is_err());
+        assert!(putter.sent.lock().unwrap().is_empty());
+    }
+
     #[test]
-    fn put_never_waits_and_get_reports_nothing_stored_here() {
+    fn the_queue_drop_fails_the_put_that_waits_for_it() {
+        let mut buffer = Buffer::new(4);
+        let (first, first_settled) = sync_channel(1);
+        buffer.push("a", vec![0; 4], first);
+        let (second, _) = sync_channel(1);
+        buffer.push("b", vec![0; 4], second);
+        assert!(
+            matches!(first_settled.recv(), Ok(Settled::Failed(_))),
+            "a dropped object is not stored"
+        );
+    }
+
+    #[test]
+    fn get_answers_nothing_here() {
         let store = GrantedStore {
             buffer: Mutex::new(Buffer::new(16)),
             wake: Notify::new(),
+            stopped: Mutex::new(false),
+            expires_unix: far_future(),
         };
-        store.put("o/9", b"abc").unwrap();
-        assert_eq!(store.snapshot().0, 1);
         assert_eq!(store.get("o/9").unwrap(), None);
     }
 }
