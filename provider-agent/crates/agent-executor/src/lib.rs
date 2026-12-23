@@ -1725,6 +1725,14 @@ impl ContainerEngine for BollardEngine {
             return Ok(None);
         };
         let reading = reading.map_err(container_error)?;
+        // When Docker could not collect, it answers with an empty reading, dated
+        // in year 1. That is no measurement: a container that runs has used CPU.
+        let cpu_total_ns = reading.cpu_stats.cpu_usage.total_usage;
+        if cpu_total_ns == 0 || reading.read.starts_with("0001-") {
+            return Err(ExecutorError::Engine(
+                "Docker answered with an empty usage reading".to_string(),
+            ));
+        }
         // Billing rule (to confirm by Florian): memory is the working set,
         // usage minus reclaimable file cache, so the kernel's page cache is
         // never billed to a tenant. Without the cache breakdown nothing is
@@ -1745,7 +1753,7 @@ impl ContainerEngine for BollardEngine {
             }
         };
         Ok(Some(ContainerUsage {
-            cpu_total_ns: reading.cpu_stats.cpu_usage.total_usage,
+            cpu_total_ns,
             memory_bytes,
         }))
     }
@@ -3959,20 +3967,29 @@ impl Executor for DockerExecutor {
         }
         let sampled_container = record.container_id.as_deref().filter(|_| !failed);
         let sampled = match sampled_container {
-            Some(container_id) => match self.engine.usage_counters(container_id).await {
-                Ok(counters) => {
-                    self.note_measured(workload_id);
-                    counters
-                }
-                Err(error) => {
-                    // The container of a workload that ended may be gone: its
-                    // totals are already stored.
-                    if record.phase == WorkloadPhase::Running {
-                        self.note_unmeasured(workload_id, &error);
+            Some(container_id) => {
+                match self
+                    .engine
+                    .usage_counters(container_id)
+                    .await
+                    .and_then(|counters| {
+                        counters
+                            .ok_or_else(|| ExecutorError::Engine("no usage reading".to_string()))
+                    }) {
+                    Ok(counters) => {
+                        self.note_measured(workload_id);
+                        Some(counters)
                     }
-                    None
+                    Err(error) => {
+                        // The container of a workload that ended may be gone: its
+                        // totals are already stored.
+                        if record.phase == WorkloadPhase::Running {
+                            self.note_unmeasured(workload_id, &error);
+                        }
+                        None
+                    }
                 }
-            },
+            }
             None => None,
         };
         // Egress comes from the workload's veth byte counter (the same host-side read the
@@ -8684,69 +8701,115 @@ mod tests {
         assert_eq!(stopped, vec![workload_id]);
     }
 
-    /// Answers one request as Docker 28 does: without `name` and `id` when the
-    /// client asks for a one-shot reading.
-    async fn docker_28_stats_server() -> std::net::SocketAddr {
+    /// Answers one usage request per item as Docker 28 does: the CPU seconds used, or
+    /// `None` for the empty answer Docker gives when it could not collect. A
+    /// one-shot answer has no `name` and no `id`. Any other request finds nothing.
+    async fn docker_28_stats_server(readings: Vec<Option<u64>>) -> BollardEngine {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
-        let address = listener.local_addr().expect("address");
+        let address = listener.local_addr().expect("address").to_string();
         tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept");
-            let mut request = Vec::new();
-            while !request.windows(4).any(|end| end == b"\r\n\r\n") {
-                let mut chunk = [0u8; 1024];
-                let read = stream.read(&mut chunk).await.expect("read");
-                assert!(read > 0, "request cut short");
-                request.extend_from_slice(&chunk[..read]);
+            let mut readings = readings.into_iter();
+            loop {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut request = Vec::new();
+                while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                    let mut chunk = [0u8; 1024];
+                    let read = stream.read(&mut chunk).await.expect("read");
+                    assert!(read > 0, "request cut short");
+                    request.extend_from_slice(&chunk[..read]);
+                }
+                let request = String::from_utf8_lossy(&request);
+                if !request.contains("/stats?") {
+                    stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{}")
+                        .await
+                        .expect("write");
+                    continue;
+                }
+                let reading = readings.next().expect("a reading for each request");
+                let cpu = serde_json::json!({
+                    "cpu_usage": {
+                        "total_usage": reading.unwrap_or(0) * 1_000_000_000,
+                        "usage_in_kernelmode": 0,
+                        "usage_in_usermode": 0
+                    },
+                    "throttling_data": {
+                        "periods": 0, "throttled_periods": 0, "throttled_time": 0
+                    }
+                });
+                let date = match reading {
+                    Some(_) => "2026-12-23T14:00:00Z",
+                    None => "0001-01-01T00:00:00Z",
+                };
+                let mut body = serde_json::json!({
+                    "read": date,
+                    "preread": "0001-01-01T00:00:00Z",
+                    "num_procs": 0,
+                    "pids_stats": {},
+                    "blkio_stats": {},
+                    "storage_stats": {},
+                    "memory_stats": {},
+                    "cpu_stats": cpu,
+                    "precpu_stats": cpu,
+                });
+                if !request.contains("one-shot=true") {
+                    body["name"] = "/probe".into();
+                    body["id"] = "probe".into();
+                }
+                let body = body.to_string();
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(answer.as_bytes()).await.expect("write");
             }
-            let cpu = serde_json::json!({
-                "cpu_usage": {
-                    "total_usage": 5_000_000_000u64,
-                    "usage_in_kernelmode": 0,
-                    "usage_in_usermode": 0
-                },
-                "throttling_data": {"periods": 0, "throttled_periods": 0, "throttled_time": 0}
-            });
-            let mut body = serde_json::json!({
-                "read": "2026-12-23T14:00:00Z",
-                "preread": "2026-12-23T13:59:59Z",
-                "num_procs": 0,
-                "pids_stats": {},
-                "blkio_stats": {},
-                "storage_stats": {},
-                "memory_stats": {"usage": 4096},
-                "cpu_stats": cpu,
-                "precpu_stats": cpu,
-            });
-            if !String::from_utf8_lossy(&request).contains("one-shot=true") {
-                body["name"] = "/probe".into();
-                body["id"] = "probe".into();
-            }
-            let body = body.to_string();
-            let answer = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
-                body.len()
-            );
-            stream.write_all(answer.as_bytes()).await.expect("write");
         });
-        address
+        let mut engine = BollardEngine::connect().expect("engine");
+        engine.docker =
+            Docker::connect_with_http(&address, 5, bollard::API_DEFAULT_VERSION).expect("client");
+        engine
     }
 
     #[tokio::test]
     async fn usage_is_read_from_a_docker_that_names_no_container_in_a_one_shot_answer() {
-        let address = docker_28_stats_server().await;
-        let mut engine = BollardEngine::connect().expect("engine");
-        engine.docker =
-            Docker::connect_with_http(&address.to_string(), 5, bollard::API_DEFAULT_VERSION)
-                .expect("client");
+        let engine = docker_28_stats_server(vec![Some(5)]).await;
         let usage = engine
             .usage_counters("probe")
             .await
             .expect("sample")
             .expect("reading");
         assert_eq!(usage.cpu_total_ns, 5_000_000_000);
+    }
+
+    #[tokio::test]
+    async fn an_empty_docker_answer_is_a_failed_sample_and_changes_no_total() {
+        let directory = tempfile::tempdir().expect("directory");
+        let workload = request(Uuid::new_v4(), Uuid::new_v4());
+        let workload_id = workload.workload_id.clone();
+        let fake = executor(Arc::new(FakeEngine::default()), directory.path(), 1);
+        fake.deploy(workload).await.expect("record");
+        let engine = docker_28_stats_server(vec![Some(1), Some(1_001), None, Some(1_031)]).await;
+        let executor = DockerExecutor {
+            engine: Arc::new(engine),
+            ..fake
+        };
+
+        let mut now = 1_700_000_000;
+        for (cpu_core_seconds, failures) in
+            [(0, None), (1_000, None), (1_000, Some(1)), (1_030, None)]
+        {
+            now += 60;
+            let sample = executor
+                .usage_summary(&workload_id, now, 3600)
+                .await
+                .expect("sample");
+            assert_eq!(sample.cpu_core_seconds, cpu_core_seconds);
+            let counted = executor.unmeasured_samples.lock().expect("samples");
+            assert_eq!(counted.get(&workload_id).copied(), failures);
+        }
     }
 
     #[test]
@@ -8793,11 +8856,16 @@ mod tests {
                 .expect("a statement is still possible")
         };
 
-        fails(true);
+        // No reading at all is a failure too.
         sample().await;
+        fails(true);
         sample().await;
         assert_eq!(failures(), Some(2));
         fails(false);
+        *engine.usage_reading.lock().expect("usage reading lock") = Some(ContainerUsage {
+            cpu_total_ns: 1,
+            memory_bytes: None,
+        });
         sample().await;
         assert_eq!(failures(), None);
 
