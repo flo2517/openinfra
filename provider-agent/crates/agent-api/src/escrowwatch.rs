@@ -16,7 +16,20 @@ use agent_chain::verifier::ChainVerifier;
 use agent_core::local_state::{LocalState, UsageTotals};
 use tracing::{debug, info, warn};
 
+use crate::attestation_payload::{self, NoticeCause};
 use crate::Executor;
+
+/// Where a NOTICE entry goes: the provider's own signed event log (ADR-039
+/// Amendment 5). The emitter implements it; tests record into a Vec.
+pub trait NoticeSink: Send + Sync {
+    fn notice(&self, workload_id: &str, lease_id: u64, payload: Vec<u8>);
+}
+
+impl NoticeSink for crate::providerevents::ProviderEventEmitter {
+    fn notice(&self, workload_id: &str, lease_id: u64, payload: Vec<u8>) {
+        self.record(workload_id, lease_id, "NOTICE", payload);
+    }
+}
 
 /// How often each running workload's escrow is read.
 const POLL_EVERY: Duration = Duration::from_secs(60);
@@ -29,6 +42,9 @@ pub struct EscrowWatch {
     grace: Duration,
     /// When each workload was first seen with nothing left to be paid with.
     exhausted_since: HashMap<String, Instant>,
+    /// Where the warning is also written as a signed NOTICE, when attestation
+    /// is on. Without it the warning is only the log line and the chain record.
+    notices: Option<Arc<dyn NoticeSink>>,
 }
 
 impl EscrowWatch {
@@ -46,7 +62,14 @@ impl EscrowWatch {
             account,
             grace,
             exhausted_since: HashMap::new(),
+            notices: None,
         }
+    }
+
+    /// Also writes each warning as a signed NOTICE entry.
+    pub fn with_notices(mut self, sink: Arc<dyn NoticeSink>) -> Self {
+        self.notices = Some(sink);
+        self
     }
 
     pub async fn run(mut self) {
@@ -129,6 +152,20 @@ impl EscrowWatch {
                             stops_in_secs = self.grace.as_secs(),
                             "the lease's escrow cannot pay for more: the workload will be stopped"
                         );
+                        if let Some(sink) = self.notices.as_ref() {
+                            // The planned stop, on the Agent's clock. Written once,
+                            // at the first sight; a restart writes it again.
+                            let now_unix = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|duration| duration.as_secs())
+                                .unwrap_or(0);
+                            let planned = now_unix.saturating_add(self.grace.as_secs());
+                            sink.notice(
+                                &id,
+                                lease_id,
+                                attestation_payload::notice(NoticeCause::EscrowExhausted, planned),
+                            );
+                        }
                         self.exhausted_since.insert(id, now);
                     }
                     Some(since) if now.duration_since(*since) >= self.grace => {

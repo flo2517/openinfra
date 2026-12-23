@@ -4557,6 +4557,20 @@ mod tests {
         }
     }
 
+    /// Records the NOTICE entries an escrow watch writes: (workload, lease, payload).
+    #[derive(Default)]
+    struct NoticeRecorder(std::sync::Mutex<Vec<(String, u64, String)>>);
+
+    impl escrowwatch::NoticeSink for NoticeRecorder {
+        fn notice(&self, workload_id: &str, lease_id: u64, payload: Vec<u8>) {
+            self.0.lock().unwrap().push((
+                workload_id.to_string(),
+                lease_id,
+                String::from_utf8(payload).expect("utf-8 payload"),
+            ));
+        }
+    }
+
     /// ADR-029 Amendment 2 §3 as an operator sees it: an exhausted escrow is
     /// warned about once in the Agent's log, the workload is stopped one wait
     /// later and not before, and the warning is not repeated while it waits.
@@ -4571,6 +4585,7 @@ mod tests {
         // A current-thread runtime runs every poll below on this thread, so
         // this subscriber sees all of them.
         let _guard = tracing::subscriber::set_default(subscriber);
+        let notices = Arc::new(NoticeRecorder::default());
 
         let provider = [0x11; 32];
         let chain = Arc::new(MockChain::new());
@@ -4591,7 +4606,8 @@ mod tests {
             Arc::clone(&executor) as Arc<dyn Executor>,
             provider,
             hour,
-        );
+        )
+        .with_notices(Arc::clone(&notices) as Arc<dyn escrowwatch::NoticeSink>);
         let start = std::time::Instant::now();
         let set = |state: u8| {
             chain.storage.lock().unwrap().insert(
@@ -4632,6 +4648,20 @@ mod tests {
                 .matches("its escrow can pay nothing more")
                 .count(),
             1
+        );
+
+        // The same warning, signed: one NOTICE for the lease and workload,
+        // with the cause and a planned stop one wait after it was written.
+        let recorded = notices.0.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1, "notices: {recorded:?}");
+        assert_eq!(recorded[0].0, "workload-7");
+        assert_eq!(recorded[0].1, 7);
+        assert!(
+            recorded[0]
+                .2
+                .starts_with(r#"{"cause":"ESCROW_EXHAUSTED","layout":2,"planned_stop_unix":"#),
+            "payload: {}",
+            recorded[0].2
         );
     }
 
