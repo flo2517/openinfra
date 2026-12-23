@@ -1,6 +1,7 @@
 package blockchainbridge
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -110,9 +111,19 @@ func accountsFromKeys(keys []string) ([][32]byte, int, error) {
 	return accounts, skipped, nil
 }
 
-// KeysWithPrefix returns every storage key under prefix at blockHash.
+// maxPrefixKeys bounds what KeysWithPrefix collects: a node chooses its own
+// answers, and must not be able to keep the caller paging for ever.
+const maxPrefixKeys = 16 * maxProviderKeysPerPage
+
+// KeysWithPrefix returns every storage key under prefix at blockHash. It refuses
+// a node whose pages leave the prefix, do not move forward or do not end.
 func (c *RPCClient) KeysWithPrefix(ctx context.Context, prefix, blockHash string) ([][]byte, error) {
+	want, err := decodeHex(prefix)
+	if err != nil {
+		return nil, err
+	}
 	var keys [][]byte
+	var last []byte
 	startKey := ""
 	for {
 		page, err := c.stateGetKeysPaged(ctx, prefix, maxProviderKeysPerPage, startKey, blockHash)
@@ -124,10 +135,17 @@ func (c *RPCClient) KeysWithPrefix(ctx context.Context, prefix, blockHash string
 			if err != nil {
 				return nil, err
 			}
+			if !bytes.HasPrefix(decoded, want) || bytes.Compare(decoded, last) <= 0 {
+				return nil, errors.New("blockchainbridge: the node's storage keys leave the prefix or do not move forward")
+			}
+			last = decoded
 			keys = append(keys, decoded)
 		}
 		if len(page) < maxProviderKeysPerPage {
 			return keys, nil
+		}
+		if len(keys) >= maxPrefixKeys {
+			return nil, fmt.Errorf("blockchainbridge: more than %d keys under one prefix", maxPrefixKeys)
 		}
 		startKey = page[len(page)-1]
 	}

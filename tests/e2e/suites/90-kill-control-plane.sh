@@ -13,8 +13,8 @@
 #     is coarse on purpose: suite 70 passing means these three rows pass;
 #     suite 70 failing marks all three as failed, with its log path.
 #
-#   - Every row must read "pass": a row that was not exercised fails the
-#     suite like a failed one. Rows:
+#   - Every row but a skipped K8 must read "pass": a row that was not exercised
+#     fails the suite like a failed one. Rows:
 #       K1  provider join without the Control Plane: suite 85, run as a child.
 #       K5  stop by the tenant with the Control Plane down: suite 70's row 1
 #           step after K4 (tenantctl stop, then the Agent removes the container).
@@ -27,7 +27,10 @@
 #           3, run as a child after the others. Two workloads of one tenant
 #           network on two providers reach each other with the Control Plane
 #           stopped, never in clear; a workload outside the network does not.
-#           Needs the WireGuard kernel module.
+#           Needs on-chain scheduling and the WireGuard kernel module, and,
+#           outside GitHub Actions, E2E_MESH_PRIVILEGED=1 (suite 99 starts a very
+#           privileged container). SKIPPED is accepted only with on-chain
+#           scheduling off; with it on, a skipped K8 fails the suite.
 #       K9  reconstruction of workload state by an authorized party: covered
 #           by the "K9" block below (ADR-043 §2, issue #339). One workload
 #           reaches RUNNING with the CP up; its signed WORKLOAD_LIFECYCLE log
@@ -39,6 +42,14 @@
 #
 # Report: one markdown file per run under tests/e2e/reports/ (override with
 # E2E_REPORT_DIR), with a line per row. Nightly CI uploads that directory.
+#
+# On-chain scheduling (issue #50): when the Control Plane runs with
+# OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED=true, the chain places the
+# K9 workload too. It can only choose a provider with an offer on chain, and the
+# Compose Agent publishes one only in pull (or verify) mode, so this suite then
+# requires pull, waits for that offer, and requires the workload on that Agent
+# with its deployment confirmed on chain. With the flag off, the K9 workload is
+# placed by the Control Plane, as before.
 #
 # Precondition: the full Compose stack is up (`make dev-up`). Suite 70 stops
 # the Control Plane for its own body and restores it in its cleanup trap, so
@@ -61,6 +72,34 @@ mkdir -p "$log_dir"
 export E2E_LOG_DIR="$log_dir"
 sub_log_dir="$log_dir/suite-90-files"
 mkdir -p "$sub_log_dir"
+
+# --- the Compose Agent runs in the mode asked for -----------------------------
+# AGENT_CHAIN_MODE is make dev-up's own variable, with its default. A stack asked
+# for pull whose Agent runs in off would prove nothing about pull.
+asked_mode="${AGENT_CHAIN_MODE:-pull}"
+wait_until 60 2 "the Compose Agent's log to name its chain mode" compose_agent_mode \
+  || fail "the Compose Agent's log does not say which chain mode it runs in (docker compose logs provider-agent)"
+agent_mode="$(compose_agent_mode)"
+[[ "$agent_mode" == "$asked_mode" ]] \
+  || fail "the Compose Agent runs in chain_mode $agent_mode, and $asked_mode was asked for (AGENT_CHAIN_MODE, default pull)"
+log "the Compose Agent runs in chain_mode $agent_mode, as asked"
+
+# --- on-chain scheduling: the Compose Agent must be a candidate --------------
+onchain_scheduling="$(control_plane_env OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED)"
+chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
+compose_agent_account=""
+if [[ "$onchain_scheduling" == "true" ]]; then
+  [[ "$agent_mode" == "pull" ]] \
+    || fail "the Control Plane schedules on chain and the Compose Agent runs in $agent_mode: suite 90 needs it in pull. Start the stack with: make dev-up AGENT_CHAIN_MODE=pull"
+  ensure_shared_binaries
+  ensure_chainverify_tool
+  compose_agent_account="$("${compose[@]}" exec -T provider-agent /usr/local/bin/openinfra-agent account | tr -d '[:space:]')"
+  [[ "$compose_agent_account" =~ ^[0-9a-f]{64}$ ]] || fail "could not read the Compose Agent's chain account: '$compose_agent_account'"
+  wait_until 180 5 "the Compose Agent's offer on chain" \
+    "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$compose_agent_account" \
+    || fail "the Compose Agent ($compose_agent_account) has no offer on chain after 180 s: the chain cannot schedule on it (docker compose logs provider-agent)"
+  log "on-chain scheduling is on; the Compose Agent's offer is on chain (account $compose_agent_account)"
+fi
 
 rows=(K1 K2 K3 K4 K5 K6 K7 K8 K9)
 declare -A row_status=()
@@ -111,6 +150,7 @@ k9_cmd_failed() {
 k9_observe_without_cp() {
   local user_out user_id api_key image_ref submit_out workload_id
   local get_out state provider_id container_id trust_key log_file view_file
+  local lease_id confirm_block compose_provider_id
   local state_in_view provider_in_view container_in_view workload_in_view
 
   ensure_shared_binaries
@@ -152,9 +192,35 @@ k9_observe_without_cp() {
     sleep 3
   done
   [[ -n "$container_id" ]] && register_cleanup "docker rm -f \"$container_id\" >/dev/null 2>&1 || true"
-  [[ "$state" == "WORKLOAD_STATE_RUNNING" ]] \
-    || { k9_note="workload $workload_id never reached RUNNING (last state: ${state:-none})"; return 1; }
+  if [[ "$state" != "WORKLOAD_STATE_RUNNING" ]]; then
+    k9_note="workload $workload_id never reached RUNNING (last state: ${state:-none})"
+    if [[ "$onchain_scheduling" == "true" ]]; then
+      local chosen
+      chosen="$("${compose[@]}" logs --no-color control-plane 2>/dev/null \
+        | grep "on-chain scheduling decision workload_id=$workload_id " | grep -oE 'provider_id=[0-9a-f]{64}' | tail -1 | cut -d= -f2)" || chosen=""
+      k9_note+="; provider chosen by the chain: ${chosen:-none}. If it is not the Compose Agent, a provider stopped by an earlier suite still has its offer on chain: start from a fresh stack (make dev-clean)"
+    fi
+    return 1
+  fi
   [[ -n "$provider_id" && -n "$container_id" ]] || { k9_note="RUNNING workload lacks provider_id or container_id"; return 1; }
+
+  # On-chain scheduling: only a lease the chain scheduled can carry a deployment
+  # confirmation, and only its provider can sign it.
+  if [[ "$onchain_scheduling" == "true" ]]; then
+    lease_id="$(psql_exec "SELECT lease_id FROM workloads WHERE workload_id='$workload_id';" | tr -d '[:space:]')"
+    [[ "$lease_id" =~ ^[0-9]+$ ]] || { k9_note="workload $workload_id is RUNNING with no on-chain lease (lease_id '$lease_id')"; return 1; }
+    compose_provider_id="$(psql_exec "SELECT provider_id FROM providers WHERE agent_endpoint='https://provider-agent:50052' ORDER BY registered_at DESC LIMIT 1;" | tr -d '[:space:]')"
+    [[ "$provider_id" == "$compose_provider_id" ]] \
+      || { k9_note="the chain placed workload $workload_id on provider $provider_id, not on the Compose Agent ($compose_provider_id)"; return 1; }
+    confirm_block=0
+    for _ in $(seq 1 24); do
+      confirm_block="$(deploy_confirmation_block "$lease_id")" || confirm_block=0
+      [[ "$confirm_block" != "0" ]] && break
+      sleep 5
+    done
+    [[ "$confirm_block" != "0" ]] || { k9_note="lease $lease_id was not confirmed on chain within 120 s: the chain did not schedule it, or the Agent's confirmation did not land"; return 1; }
+    log "K9: the chain scheduled lease $lease_id on the Compose Agent, which confirmed its deployment at block $confirm_block"
+  fi
 
   # Export the signed lifecycle log while the CP is up (it only reads Postgres),
   # and take the CP's signer key from its startup log: the trust anchor.
@@ -302,8 +368,14 @@ row_note[K9]="$k9_note"
 
 # Last: its two Agents leave offers on chain that no later suite should meet.
 sub99_log="$sub_log_dir/suite-99.log"
-log "running suite 99 rows 1 to 3 (evidence for K8); log: $sub99_log"
-if E2E_MESH_ROWS=k8 bash "$repo_root/tests/e2e/suites/99-mesh.sh" >"$sub99_log" 2>&1; then
+if [[ "$onchain_scheduling" != "true" ]]; then
+  sub99_status="SKIPPED"
+  row_status[K8]="SKIPPED"; row_note[K8]="planification on-chain désactivée pour ce run : voir la suite 99"
+elif [[ "${GITHUB_ACTIONS:-}" != "true" && "${E2E_MESH_PRIVILEGED:-}" != "1" ]]; then
+  sub99_status="SKIPPED"
+  row_status[K8]="SKIPPED"; row_note[K8]="conteneur privilégié non autorisé hors CI (E2E_MESH_PRIVILEGED=1) : voir la suite 99"
+elif log "running suite 99 rows 1 to 3 (evidence for K8); log: $sub99_log" &&
+  E2E_MESH_ROWS=k8 timeout 1500 bash "$repo_root/tests/e2e/suites/99-mesh.sh" >"$sub99_log" 2>&1; then
   sub99_status="pass"
   row_status[K8]="pass"; row_note[K8]="suite 99 lignes 1 à 3 : deux workloads d'un réseau, deux fournisseurs, Control Plane arrêté, rien en clair ; hors réseau, rien ne passe"
 else
@@ -318,6 +390,8 @@ fi
   echo
   echo "- Run: \`$E2E_RUN_ID\`"
   echo "- Date (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "- Mode de l'Agent du banc, lu dans son journal : $agent_mode"
+  echo "- Ordonnancement sur la chaîne : ${onchain_scheduling:-false}"
   echo "- Suite 85 (evidence K1): ${sub85_status:-not run}"
   echo "- Suite 70 (evidence K2-K4): $sub70_status"
   echo "- Suite 91 (K6, K7 via the suite 70 hook): $sub91_status"
@@ -333,13 +407,15 @@ fi
 cat "$report_file"
 log "report written to $report_file"
 
-# Every row must read "pass": one that was not exercised is not a success.
+# Every row must read "pass": one that was not exercised is not a success. A
+# skipped K8 is the one exception, and only when on-chain scheduling is off: it is
+# then proven, or not, by suite 99 itself.
 statuses=()
 for r in "${rows[@]}"; do
-  statuses+=("$r=${row_status[$r]}")
+  [[ "$r" == "K8" && "${row_status[$r]}" == "SKIPPED" && "$onchain_scheduling" != "true" ]] || statuses+=("$r=${row_status[$r]}")
 done
 not_passed="$(k67_not_passed "${statuses[@]}" | tr '\n' ' ')"
 if [[ -n "$not_passed" ]]; then
   fail "row(s) not passed: $not_passed-- see $report_file and $sub_log"
 fi
-log "K1 to K9 passed (see report)"
+log "K1 to K7 and K9 passed; K8: ${row_status[K8]} (see report)"

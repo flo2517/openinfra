@@ -65,6 +65,10 @@ const (
 	// OutcomeTotalsDecreased: a total is below one already accepted for the
 	// lease (ADR-029 Amendment 1).
 	OutcomeTotalsDecreased
+	// OutcomeUnchanged: the statement's totals equal the last accepted ones
+	// and it is not a final statement. Nothing is stored, the sequence cursor
+	// does not move, and it is not a rejection (MU4).
+	OutcomeUnchanged
 )
 
 func (o Outcome) String() string {
@@ -99,6 +103,8 @@ func (o Outcome) String() string {
 		return "lease_mismatch"
 	case OutcomeTotalsDecreased:
 		return "totals_decreased"
+	case OutcomeUnchanged:
+		return "unchanged"
 	default:
 		return "unknown"
 	}
@@ -120,6 +126,19 @@ type WorkloadRef struct {
 	ProviderID string
 	LeaseID    int64
 	ConsumerID *string
+	// CreatedAt is when the workload was created. The Agent's counters start
+	// once it runs, so a workload created after an epoch has no usage before it.
+	CreatedAt time.Time
+}
+
+// Baseline says where the counters a statement adds start (see AcceptRequest's
+// Price). PreviousAcceptedAt is the time the Control Plane accepted the last
+// accepted statement of this lease and workload, nil when there is none. It is
+// never the provider's own period end (MU7). WorkloadCreatedAt bounds the usage
+// before the first accepted statement.
+type Baseline struct {
+	PreviousAcceptedAt *time.Time
+	WorkloadCreatedAt  time.Time
 }
 
 var ErrProviderNotFound = errors.New("metering: provider not found")
@@ -173,8 +192,17 @@ type AcceptRequest struct {
 	CompositeSignature []byte
 	EvidenceHash       [32]byte
 	PriceVersion       uint32
-	// Price is the charge for what a statement adds.
-	Price func(added Usage) (Charge, error)
+	// WorkloadCreatedAt is the workload's creation time, passed to Price through
+	// its Baseline.
+	WorkloadCreatedAt time.Time
+	// AcceptedAt is the server's time when the statement was received. It is
+	// what the next statement's baseline is taken from (MU7): the provider's
+	// signed period end never sets a baseline.
+	AcceptedAt time.Time
+	// Price is the charge for what a statement adds. The repository passes the
+	// Baseline it read under the cursor lock, so the price gate can tell whether
+	// the counters being charged start inside the epoch.
+	Price func(added Usage, baseline Baseline) (Charge, error)
 }
 
 // Rejection is one quarantined/refused submission, written to
@@ -296,8 +324,21 @@ func (s *Service) RecordUsage(ctx context.Context, providerID string, response *
 			fmt.Sprintf("current price version %d has no schedule", CurrentPriceVersion))
 	}
 	periodStart := time.Unix(int64(summary.PeriodStart), 0).UTC()
-	price := func(added Usage) (Charge, error) {
-		return ChargeForPeriod(s.epoch, periodStart, schedule, added.CPUCoreSeconds, added.RAMMBSeconds, added.StorageGBSeconds, added.NetworkEgressMB, added.NetworkIngressMB)
+	price := func(added Usage, baseline Baseline) (Charge, error) {
+		// ADR-078 §4 (MU5): the counters a statement adds start at the previous
+		// accepted statement, or at the workload's creation for the first one.
+		// Charge them only when that start is inside the epoch, so usage from
+		// before the epoch is never billed, even when the first accepted
+		// statement comes after the epoch. The start is the server's own time
+		// (MU7), never the provider's period_start.
+		if !s.epoch.BaselineInEpoch(baseline) {
+			return Charge{}, nil
+		}
+		start := baseline.WorkloadCreatedAt
+		if baseline.PreviousAcceptedAt != nil {
+			start = *baseline.PreviousAcceptedAt
+		}
+		return ChargeForPeriod(s.epoch, start, schedule, added.CPUCoreSeconds, added.RAMMBSeconds, added.StorageGBSeconds, added.NetworkEgressMB, added.NetworkIngressMB)
 	}
 
 	hash := evidenceHash(signedBytes(summary))
@@ -323,12 +364,14 @@ func (s *Service) RecordUsage(ctx context.Context, providerID string, response *
 		CompositeSignature: compositeSignature,
 		EvidenceHash:       hash,
 		PriceVersion:       CurrentPriceVersion,
+		WorkloadCreatedAt:  workload.CreatedAt,
+		AcceptedAt:         s.now().UTC(),
 		Price:              price,
 	})
 	if err != nil {
 		return Result{}, err
 	}
-	if result.Outcome != OutcomeAccepted && result.Outcome != OutcomeDuplicate {
+	if result.Outcome != OutcomeAccepted && result.Outcome != OutcomeDuplicate && result.Outcome != OutcomeUnchanged {
 		detail := fmt.Sprintf("sequence=%d", summary.Sequence)
 		_ = s.repository.RecordRejection(ctx, Rejection{
 			ProviderID: providerID, WorkloadID: &summary.WorkloadId, Sequence: &summary.Sequence,

@@ -514,6 +514,7 @@ async fn handle_rotate_key() -> Result<()> {
         hex::encode(identity.account().await?),
         identity.get_public_key().await?
     );
+    println!("Start the Agent again: it signs and publishes its records under this key from its next start.");
     // Whoever had the old key may have had this one too.
     agent_chain::encryption::replace_key_pair(&config.chain.encryption_key_path).map_err(
         |error| anyhow::anyhow!("the signing key rotated, but not the encryption key: {error}"),
@@ -1303,10 +1304,9 @@ async fn handle_start(dev: bool) -> Result<()> {
     // the only authority; the Control Plane's push is ignored from here on.
     let mut published_mailboxes = None;
     if let Some(verifier) = chain_verifier.clone() {
-        let chain_spec = agent_chain::configured_chain_spec(&config.chain).unwrap_or_else(|error| {
-            tracing::error!(%error, "the chain spec file could not be read; the network's published mailbox list is NOT used");
-            None
-        });
+        // RR18: an unreadable file or a wrong pin stops the start, like a malformed
+        // list: the Agent would otherwise run and publish nowhere.
+        let chain_spec = agent_chain::configured_chain_spec(&config.chain)?;
         published_mailboxes = chain_spec
             .as_ref()
             .and_then(|spec| spec.endpoint_mailboxes().cloned());
@@ -1570,22 +1570,6 @@ async fn handle_start(dev: bool) -> Result<()> {
             );
         }
     }
-    // ADR-029 Amendment 2 §3: warn, then stop, a workload whose escrow can pay
-    // nothing more.
-    if config.chain.exhausted_stop_secs > 0 {
-        if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
-            tokio::spawn(
-                agent_api::escrowwatch::EscrowWatch::new(
-                    Arc::clone(verifier),
-                    Arc::clone(&local_state),
-                    Arc::clone(&executor),
-                    account,
-                    Duration::from_secs(config.chain.exhausted_stop_secs),
-                )
-                .run(),
-            );
-        }
-    }
     // Issue #228 Phase B + ADR-045 §4 (issue #229 slice 2): the pull mode's
     // autonomous machinery, wired now that the executor exists -- the
     // fail-closed abandon submitter, the spec-delivery component (mailbox
@@ -1595,6 +1579,9 @@ async fn handle_start(dev: bool) -> Result<()> {
     // keeps the push path as the only deploy trigger; the encryption-key
     // publication above still runs in verify mode -- eligibility is the
     // chain's decision, not the mode's).
+    // ADR-039 Amendment 2 (issue #213): the snapshot cadence, read before the
+    // emitter exists so a bad interval stops the start rather than the emitter.
+    let emitter_settings = snapshot_emission_settings(&config)?;
     // ADR-039 Amendment 1 (issue #339): attest deploy and stop outcomes on this
     // Agent's own chain, once it has joined. Before join there is no provider id
     // to sign for. Each attestation names a lease that is on chain, so without a
@@ -1606,7 +1593,7 @@ async fn handle_start(dev: bool) -> Result<()> {
         chain_verifier.clone(),
     ) {
         (true, Some(provider_id), Some(verifier)) => Some(Arc::new(
-            agent_api::providerevents::ProviderEventEmitter::new(
+            agent_api::providerevents::ProviderEventEmitter::with_settings(
                 identity_manager.clone(),
                 provider_id,
                 Arc::new(event_emit::ControlPlaneSubmitter {
@@ -1621,10 +1608,32 @@ async fn handle_start(dev: bool) -> Result<()> {
                     dev,
                     state: Arc::clone(&local_state),
                 }),
+                emitter_settings,
             ),
         )),
         _ => None,
     };
+
+    // ADR-029 Amendment 2 §3: warn, then stop, a workload whose escrow can pay
+    // nothing more. The warning is also a signed NOTICE when attestation is on
+    // (ADR-039 Amendment 5).
+    if config.chain.exhausted_stop_secs > 0 {
+        if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
+            let mut watch = agent_api::escrowwatch::EscrowWatch::new(
+                Arc::clone(verifier),
+                Arc::clone(&local_state),
+                Arc::clone(&executor),
+                account,
+                Duration::from_secs(config.chain.exhausted_stop_secs),
+            );
+            if let Some(emitter) = provider_events.as_ref() {
+                watch = watch.with_notices(
+                    Arc::clone(emitter) as Arc<dyn agent_api::escrowwatch::NoticeSink>
+                );
+            }
+            tokio::spawn(watch.run());
+        }
+    }
 
     if config.chain.chain_mode == agent_core::ChainMode::Pull {
         if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
@@ -1891,6 +1900,11 @@ async fn handle_start(dev: bool) -> Result<()> {
                     // converted; anything else is refused here, at start, not signed.
                     let record_endpoint = agent_core::endpoint_publisher::record_endpoint(&publisher_endpoint)
                         .map_err(|error| anyhow::anyhow!("endpoint publisher: {error}; the Agent does not start"))?;
+                    // HT4: a published list turns this on without a setting.
+                    info!(
+                        endpoint = %record_endpoint,
+                        "endpoint publisher: this address is public; anyone who knows this provider's key can read it from the mailboxes"
+                    );
                     let seed = Ed25519IdentityManager::new(publisher_key_path)?.ed25519_seed();
                     let state_path = PathBuf::from(format!(
                         "{}-endpoint-signed-at",
@@ -2052,6 +2066,8 @@ async fn handle_start(dev: bool) -> Result<()> {
                     > = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
                     // FN20: the chain is read for housekeeping at most once per 15 s, bounded.
                     let mut last_housekeeping: u64 = 0;
+                    // FN21: where the next refused-lease window starts, so every refusal is reached.
+                    let mut refused_offset: usize = 0;
                     loop {
                         let incoming = tie_queue.take();
                         let preparing_now = preparing.lock().map(|p| p.clone()).unwrap_or_default();
@@ -2113,12 +2129,11 @@ async fn handle_start(dev: bool) -> Result<()> {
                         // FN15: a refusal is kept until its lease ends; then it is cleared and the
                         // layers released (a refused function must not hold the disk).
                         let refused_leases = if housekeeping {
-                            tie_state
-                                .refused_function_leases()
-                                .unwrap_or_default()
-                                .into_iter()
-                                .take(16)
-                                .collect::<Vec<u64>>()
+                            let all = tie_state.refused_function_leases().unwrap_or_default();
+                            let (window, next) =
+                                agent_api::functionsweep::rotate_window(&all, refused_offset, 16);
+                            refused_offset = next;
+                            window
                         } else {
                             Vec::new()
                         };
@@ -2135,6 +2150,22 @@ async fn handle_start(dev: bool) -> Result<()> {
                             if ended {
                                 let _ = tie_state.clear_function_refusal(lease);
                                 tie_release.release_lease_layers(lease).await;
+                            }
+                        }
+                        // FN11b: a reference held for a lease that is neither registered, nor being prepared,
+                        // nor waiting is no longer needed (its function ended normally).
+                        if housekeeping {
+                            for lease in tie_pull.held() {
+                                let waiting_now = waiting
+                                    .lock()
+                                    .map(|queued| queued.contains_key(&lease))
+                                    .unwrap_or(true);
+                                if !tie_service.contains(lease)
+                                    && !preparing_now.contains_key(&lease)
+                                    && !waiting_now
+                                {
+                                    tie_pull.forget(lease).await;
+                                }
                             }
                         }
                         loop {
@@ -2214,16 +2245,20 @@ async fn handle_start(dev: bool) -> Result<()> {
                                 if let (Some(t), Ok(mut in_flight)) = (tenant, task_busy.lock()) {
                                     in_flight.remove(&t);
                                 }
-                                if let Ok(mut in_progress) = task_preparing.lock() {
-                                    in_progress.remove(&lease);
-                                }
                                 match outcome {
-                                    Ok((one, report)) => {
-                                        if let Ok(mut queued) = task_waiting.lock() {
-                                            for (kept_lease, kept) in one {
-                                                // A newer delivery for the lease is kept over this copy.
-                                                queued.entry(kept_lease).or_insert(kept);
-                                            }
+                                    Ok((mut one, report)) => {
+                                        // FN22: the entry goes back to waiting before it leaves preparing,
+                                        // so a delivery landing between the two cannot reset its count.
+                                        let kept = one.remove(&lease);
+                                        if let (Ok(mut queued), Ok(mut in_progress)) =
+                                            (task_waiting.lock(), task_preparing.lock())
+                                        {
+                                            agent_api::functionsweep::finish_preparation(
+                                                &mut queued,
+                                                &mut in_progress,
+                                                lease,
+                                                kept,
+                                            );
                                         }
                                         if !report.tied.is_empty()
                                             || !report.refused.is_empty()
@@ -2241,6 +2276,10 @@ async fn handle_start(dev: bool) -> Result<()> {
                                         }
                                     }
                                     Err(error) => {
+                                        // FN22: a failed preparation leaves the preparing map too.
+                                        if let Ok(mut in_progress) = task_preparing.lock() {
+                                            in_progress.remove(&lease);
+                                        }
                                         error!(%error, lease, "preparing a function failed; it stays refused");
                                     }
                                 }
@@ -2344,7 +2383,7 @@ async fn handle_start(dev: bool) -> Result<()> {
 }
 
 async fn handle_join(dev: bool) -> Result<()> {
-    let mut config = load_config()?;
+    let config = load_config()?;
     warn_if_unpaid(config.chain.chain_mode, "join");
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     // The bond step records the marker through one handle when it can get one
@@ -2716,8 +2755,7 @@ async fn handle_join(dev: bool) -> Result<()> {
     if joined.status != sharedv1::NodeStatus::Active as i32 {
         anyhow::bail!("Control Plane returned non-active provider status")
     }
-    config.agent.id = Some(joined.provider_id.clone());
-    persist_config(&config)?;
+    record_provider_id(std::path::Path::new("config.yaml"), &joined.provider_id)?;
 
     // ADR-027 §2/§5: persist the issued leaf identity so heartbeat/start
     // use it instead of any static TLS_CERT_FILE from here on, and so the
@@ -2819,21 +2857,25 @@ fn inventory_offer(
     config: &AgentConfig,
     inventory: &agent_inventory::SystemResources,
 ) -> agent_chain::offer::DesiredOffer {
-    agent_chain::offer::DesiredOffer::from_inventory(
+    let offer = agent_chain::offer::DesiredOffer::from_inventory(
         inventory.cpu_cores,
         inventory.total_memory_mb,
         inventory.total_storage_gb,
         &config.agent.zone,
         inventory.virtualization_capable,
-    )
+    );
     // Offer GPUs only if this Agent would actually pass them through.
-    .with_gpus(
-        config
-            .executor
-            .gpu_passthrough
-            .then(|| agent_inventory::offered_gpus(&inventory.gpu.devices))
-            .flatten(),
-    )
+    if !config.executor.gpu_passthrough {
+        return offer;
+    }
+    if let Some(error) = &inventory.gpu.error {
+        warn!(
+            %error,
+            "could not read this host's GPUs: the GPU part of the on-chain offer stays as it is"
+        );
+        return offer.with_unknown_gpus();
+    }
+    offer.with_gpus(agent_inventory::offered_gpus(&inventory.gpu.devices))
 }
 
 /// Whether a failed CompleteJoin is ADR-049 stage C's self-activation
@@ -3537,17 +3579,30 @@ fn parse_denied_accounts(raw: &str) -> Option<Vec<String>> {
 }
 
 fn persist_config(config: &AgentConfig) -> Result<()> {
-    let temporary = "config.yaml.tmp";
-    fs::write(temporary, serde_yaml::to_string(config)?)?;
-    drop_shared_write(temporary)?;
-    fs::rename(temporary, "config.yaml")?;
+    persist_config_at(std::path::Path::new("config.yaml"), config)
+}
+
+fn persist_config_at(path: &std::path::Path, config: &AgentConfig) -> Result<()> {
+    let temporary = path.with_extension("yaml.tmp");
+    fs::write(&temporary, serde_yaml::to_string(config)?)?;
+    drop_shared_write(&temporary)?;
+    fs::rename(&temporary, path)?;
     Ok(())
+}
+
+/// Writes the id a join returned. A join retries for minutes, so the file is
+/// read again here: writing back what was read at its start would undo an edit
+/// the operator made meanwhile, such as `chain_mode`.
+fn record_provider_id(path: &std::path::Path, provider_id: &str) -> Result<()> {
+    let mut config = parse_config(&fs::read_to_string(path)?)?;
+    config.agent.id = Some(provider_id.to_string());
+    persist_config_at(path, &config)
 }
 
 /// Whatever the umask, the Agent's own config.yaml must pass
 /// `load_trusted_config`. Other permission bits are left alone.
 #[cfg(unix)]
-fn drop_shared_write(path: &str) -> Result<()> {
+fn drop_shared_write(path: &std::path::Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mode = fs::metadata(path)?.permissions().mode();
     fs::set_permissions(path, fs::Permissions::from_mode(mode & !0o022))?;
@@ -3555,7 +3610,7 @@ fn drop_shared_write(path: &str) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn drop_shared_write(_: &str) -> Result<()> {
+fn drop_shared_write(_: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
@@ -4022,6 +4077,28 @@ fn provider_events_enabled() -> bool {
     )
 }
 
+/// The emitter's settings from the Agent config. Snapshots are emitted only
+/// when `provider_snapshot_emission` is set, so by default the emitter behaves
+/// as before. An invalid interval is an error, not a silent default.
+fn snapshot_emission_settings(
+    config: &AgentConfig,
+) -> Result<agent_api::providerevents::EmitterSettings> {
+    let snapshot_policy = if config.agent.provider_snapshot_emission {
+        Some(
+            agent_core::provider_snapshot::SnapshotPolicy::new(
+                config.agent.provider_snapshot_interval,
+            )
+            .map_err(|e| anyhow::anyhow!("provider_snapshot_interval: {e}"))?,
+        )
+    } else {
+        None
+    };
+    Ok(agent_api::providerevents::EmitterSettings {
+        snapshot_policy,
+        ..Default::default()
+    })
+}
+
 /// Only the exact value "true" turns the flag on.
 fn provider_events_flag(value: Option<&str>) -> bool {
     value == Some("true")
@@ -4144,6 +4221,29 @@ mod tests {
         assert!(initial_config(Some(&spec), Some(ChainMode::Off)).is_err());
         assert_eq!(parse_chain_mode("pull"), Ok(ChainMode::Pull));
         assert!(parse_chain_mode("banana").is_err());
+    }
+
+    /// The operator moves `chain_mode` while a join is still retrying: the id goes
+    /// into the file as it is when the join ends, not as it was when it started.
+    #[test]
+    fn a_config_changed_during_the_join_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        persist_config_at(&path, &AgentConfig::default()).unwrap();
+        let at_start = parse_config(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(at_start.chain.chain_mode, agent_core::ChainMode::Off);
+
+        let edited = fs::read_to_string(&path)
+            .unwrap()
+            .replace("chain_mode: off", "chain_mode: pull")
+            .replace("chain_spec_path: ''", "chain_spec_path: /run/spec.json");
+        fs::write(&path, &edited).unwrap();
+        record_provider_id(&path, "ab").unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            edited.replacen("id: null", "id: ab", 1)
+        );
     }
 
     /// A missing or invalid chain spec fails at init, never at first start,

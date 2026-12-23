@@ -39,11 +39,6 @@ jobs:
             control-plane/go.sum
             protocol/generated/go/go.sum
 
-      # K8 (suite 99, run by suite 90) uses kernel WireGuard: fail before the
-      # build if the runner's kernel lost the module.
-      - name: Load WireGuard
-        run: sudo modprobe wireguard
-
       - name: Restore the BuildKit build cache
         id: restore-buildx
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -71,7 +66,7 @@ jobs:
         uses: ./.github/actions/dev-stack
         with:
           buildx-cache-dir: ${{ runner.temp }}/buildx-cache
-          # Same settings as suite 90's parallel group: pull mode, on-chain scheduling on (#959).
+          # The chain places the workloads, on Agents that publish their offer.
           onchain-scheduling: "true"
           agent-chain-mode: pull
 
@@ -88,6 +83,7 @@ jobs:
       - name: Run suite 90 (K1-K9, row by row)
         env:
           E2E_SUITE_TIMEOUT_SECONDS: "5400"
+          AGENT_CHAIN_MODE: pull
         run: |
           set -o pipefail
           E2E_REPORT_DIR="$RUNNER_TEMP/kill-cp-reports" tests/e2e/run.sh 90-kill-control-plane
