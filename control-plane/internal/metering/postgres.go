@@ -366,3 +366,31 @@ func nilIfEmpty(b []byte) []byte {
 	}
 	return b
 }
+
+// ListRunningWorkloads returns up to limit RUNNING workloads that hold a
+// provider, for the usage collector. Order is by workload_id so a bounded
+// sweep is deterministic.
+func (r *PostgresRepository) ListRunningWorkloads(ctx context.Context, limit int) ([]RunningWorkload, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT workload_id, provider_id
+		FROM workloads
+		WHERE state = 'RUNNING' AND provider_id IS NOT NULL
+		ORDER BY workload_id
+		LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var workloads []RunningWorkload
+	for rows.Next() {
+		var workload RunningWorkload
+		if err := rows.Scan(&workload.WorkloadID, &workload.ProviderID); err != nil {
+			return nil, err
+		}
+		workloads = append(workloads, workload)
+	}
+	return workloads, rows.Err()
+}

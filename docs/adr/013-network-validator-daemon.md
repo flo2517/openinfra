@@ -422,7 +422,8 @@ It is the `endpointMailboxes` property of the chain spec:
 - Both print the SHA-256 of the list at start, the same value for the same list. `networkvalidator mailboxes
   <file>` checks a file and prints it.
 - An Agent that has a chain and an advertised endpoint publishes to **every** entry. This is new: with a
-  published list, publication is on without a setting.
+  published list, publication is on without a setting. The Agent says at start that the address is public.
+  An empty `advertised_endpoint` opts out, and validators then find no record.
 - An operator's own list (`AGENT_ENDPOINT_MAILBOXES`, `VALIDATOR_ENDPOINT_MAILBOXES`) replaces the published
   one, with a warning on both sides. If it has no mailbox in common with the published list, the validator
   logs an error at start and the Agent logs one at start and every hour.
@@ -432,7 +433,8 @@ It is the `endpointMailboxes` property of the chain spec:
 - Each mailbox is verified with its own CA only. There is no common pool.
 - "No record" and "refused" need mailboxes of two parties. Two mailboxes are one party if they have the same
   host, a CA key in common, or the same `operator`. The key is compared, not the certificate: a renewed
-  certificate for the same key is the same authority.
+  certificate for the same key is the same authority. Parties are formed once, on the whole list: a
+  mailbox that falls silent still ties the two it links.
 - The same rule applies to an operator's own list. It takes one CA file per mailbox, in the same order. A
   single file for all is accepted, and those mailboxes then count as one and give no such verdict.
 - Two names and two keys do not prove two operators. Whoever publishes the list vouches for that.
