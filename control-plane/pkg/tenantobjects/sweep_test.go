@@ -265,3 +265,44 @@ func TestARepublicationPublishesRepairsAloneAndNotTooOften(t *testing.T) {
 		t.Fatalf("got %+v, %v", status, err)
 	}
 }
+
+func TestASweepDoesNotKeepReadingForANodeThatLiesAboutItsCopy(t *testing.T) {
+	f := newFixture(t, 4)
+	if _, err := f.store.Put(context.Background(), "a", bytes.NewReader(pattern(3000)), f.addresses()[:3], false); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1000, 0)
+	w := &Sweeper{Store: f.store, Nodes: f.addresses(), Grace: time.Hour, now: func() time.Time { return now }}
+	f.nodes[0].set(func() { f.nodes[0].denies = true })
+	liar := f.nodes[0].address.String()
+
+	for pass := 1; pass <= AsideAfter; pass++ {
+		report, err := w.Pass(context.Background())
+		if err != nil || len(report.Short) != 1 {
+			t.Fatalf("pass %d: %+v, %v", pass, report.Short, err)
+		}
+		result := report.Short[0]
+		if result.Action != SweepIntact || len(result.Doubted) != 1 || result.Doubted[0] != liar ||
+			!bytes.Equal(result.IndexBefore, result.IndexAfter) || holds(f.nodes[3]) != 0 {
+			t.Fatalf("pass %d: %+v", pass, result)
+		}
+		if aside := len(report.Aside); (pass == AsideAfter) != (aside == 1) {
+			t.Fatalf("pass %d: %d set aside", pass, aside)
+		}
+		// Within the grace nothing is read again.
+		if pass < AsideAfter {
+			if short := sweep(t, w, 1); len(short) != 1 || short[0].Action != SweepWaiting {
+				t.Fatalf("within the grace of pass %d: %+v", pass, short)
+			}
+		}
+		now = now.Add(time.Hour)
+	}
+	// Its copy no longer counts: the fourth node takes one, and that ends it.
+	short := sweep(t, w, 1)
+	if len(short) != 1 || short[0].Action != SweepRepaired || holds(f.nodes[3]) != 1 {
+		t.Fatalf("a liar set aside: %+v", short)
+	}
+	if short = sweep(t, w, 1); len(short) != 0 {
+		t.Fatalf("after the copy elsewhere: %+v", short)
+	}
+}
