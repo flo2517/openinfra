@@ -24,6 +24,12 @@ type leaseVector struct {
 	HostPort    string `json:"host_port"`
 	WireHex     string `json:"wire_hex"`
 	ReadAt      int64  `json:"read_at"`
+	// Refusals are wire forms that the reader must refuse with the vector's context
+	// (LR4). Rust checks the same list.
+	Refusals []struct {
+		Name    string `json:"name"`
+		WireHex string `json:"wire_hex"`
+	} `json:"refusals"`
 }
 
 func loadVector(t *testing.T) (leaseVector, ed25519.PrivateKey, [32]byte, [32]byte) {
@@ -64,7 +70,7 @@ func TestTheCommittedVectorSignsAndVerifies(t *testing.T) {
 	if got := hex.EncodeToString(wire); got != v.WireHex {
 		t.Fatalf("wire bytes differ from the vector:\n got %s\nwant %s", got, v.WireHex)
 	}
-	got, err := VerifyLeaseRecord(wire, genesis, provider, priv.Public().(ed25519.PublicKey), time.Unix(v.ReadAt, 0))
+	got, err := VerifyLeaseRecord(wire, genesis, provider, v.LeaseID, priv.Public().(ed25519.PublicKey), time.Unix(v.ReadAt, 0))
 	if err != nil {
 		t.Fatalf("vector refused: %v", err)
 	}
@@ -113,7 +119,7 @@ func TestEveryRefusalInTheVectorIsRefused(t *testing.T) {
 		"dated 61s ahead":   {signedAhead(t, priv, base, v.ReadAt, 61), genesis, provider, key, now},
 	}
 	for name, c := range cases {
-		if _, err := VerifyLeaseRecord(c.wire, c.genesis, c.prov, c.key, c.at); err == nil {
+		if _, err := VerifyLeaseRecord(c.wire, c.genesis, c.prov, v.LeaseID, c.key, c.at); err == nil {
 			t.Fatalf("%s: accepted", name)
 		}
 	}
@@ -144,6 +150,88 @@ func TestTheShapeIsChecked(t *testing.T) {
 		mutate(&r)
 		if _, err := SignLeaseRecord(priv, r); err == nil {
 			t.Fatalf("%s: the signer accepted a bad shape", name)
+		}
+	}
+}
+
+// LR1: a record for another lease of the same provider is refused.
+func TestAnotherLeasesRecordIsRefused(t *testing.T) {
+	v, priv, genesis, provider := loadVector(t)
+	wire, _ := SignLeaseRecord(priv, recordFrom(v, genesis, provider))
+	if _, err := VerifyLeaseRecord(wire, genesis, provider, v.LeaseID+1, priv.Public().(ed25519.PublicKey), time.Unix(v.ReadAt, 0)); err == nil {
+		t.Fatal("a record for lease 7 verified as lease 8")
+	}
+}
+
+// LR2: one spelling of an address. Zones, IPv4-mapped IPv6, capitals and long zeros
+// are refused; the canonical text is accepted.
+func TestOnlyOneSpellingOfAnAddressIsAccepted(t *testing.T) {
+	v, priv, genesis, provider := loadVector(t)
+	for _, hp := range []string{
+		"[fe80::1%eth0]:8443",
+		"[::ffff:203.0.113.7]:8443",
+		"[2001:DB8::7]:8443",
+		"[2001:0db8:0000::7]:8443",
+		"203.0.113.07:8443",
+	} {
+		r := recordFrom(v, genesis, provider)
+		r.HostPort = hp
+		r.Port = 8443
+		wire, err := SignLeaseRecord(priv, r)
+		if err == nil {
+			_, err = VerifyLeaseRecord(wire, genesis, provider, v.LeaseID, priv.Public().(ed25519.PublicKey), time.Unix(v.ReadAt, 0))
+		}
+		if err == nil {
+			t.Fatalf("%s: accepted", hp)
+		}
+	}
+	canonical := recordFrom(v, genesis, provider)
+	canonical.HostPort = "[2001:db8::7]:8443"
+	wire, err := SignLeaseRecord(priv, canonical)
+	if err != nil {
+		t.Fatalf("the canonical IPv6 spelling was refused: %v", err)
+	}
+	if _, err := VerifyLeaseRecord(wire, genesis, provider, v.LeaseID, priv.Public().(ed25519.PublicKey), time.Unix(v.ReadAt, 0)); err != nil {
+		t.Fatalf("the canonical IPv6 spelling did not verify: %v", err)
+	}
+}
+
+// LR3: the address rule is a separate check, applied when a record is taken.
+func TestTheAddressRuleRefusesLoopbackAndMetadataAndUnspecified(t *testing.T) {
+	v, _, genesis, provider := loadVector(t)
+	for _, hp := range []string{"127.0.0.1:8443", "0.0.0.0:8443", "169.254.169.254:8443", "10.0.0.5:8443", "100.64.0.9:8443", "224.0.0.1:8443"} {
+		r := recordFrom(v, genesis, provider)
+		r.HostPort = hp
+		if err := CheckLeaseAddress(r, false); err == nil {
+			t.Fatalf("%s: passed the address rule", hp)
+		}
+	}
+	// The vector's address is in a documentation range, which the address rule refuses
+	// in production. The byte reader accepts it (the vector verifies), because the
+	// address rule is not part of the bytes.
+	if err := CheckLeaseAddress(recordFrom(v, genesis, provider), false); err == nil {
+		t.Fatal("a documentation address passed the address rule")
+	}
+}
+
+// LR4: every refusal in the vector is refused, with the vector's own context.
+func TestEveryVectorRefusalIsRefused(t *testing.T) {
+	v, priv, _, _ := loadVector(t)
+	if len(v.Refusals) == 0 {
+		t.Fatal("the vector has no refusals")
+	}
+	genesis, provider := [32]byte{}, [32]byte{}
+	g, _ := hex.DecodeString(v.GenesisHex)
+	p, _ := hex.DecodeString(v.ProviderHex)
+	copy(genesis[:], g)
+	copy(provider[:], p)
+	for _, r := range v.Refusals {
+		wire, err := hex.DecodeString(r.WireHex)
+		if err != nil {
+			t.Fatalf("%s: bad hex", r.Name)
+		}
+		if _, err := VerifyLeaseRecord(wire, genesis, provider, v.LeaseID, priv.Public().(ed25519.PublicKey), time.Unix(v.ReadAt, 0)); err == nil {
+			t.Fatalf("%s: accepted", r.Name)
 		}
 	}
 }
