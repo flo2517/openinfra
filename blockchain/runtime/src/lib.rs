@@ -9383,4 +9383,6 @@ mod tests {
             assert_eq!(&encoded[..2], &[RUNTIME_PALLET_INDEX, index]);
         }
     }
+
+    mod threats;
 }
