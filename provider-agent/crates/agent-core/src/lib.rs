@@ -182,6 +182,10 @@ pub struct StorageSettings {
     pub max_concurrent_streams: usize,
     /// The only tenants served.
     pub tenants: Vec<StorageTenant>,
+    /// Take the writes of a write grant (ADR-068 Amendment 2): an Agent that
+    /// a tenant with a `grant_key_id` allows may then store on this node. Off
+    /// by default, and it needs a `chain_mode` other than `off`.
+    pub write_grants: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -207,6 +211,7 @@ impl Default for StorageSettings {
             quota_bytes: 0,
             max_concurrent_streams: 16,
             tenants: Vec::new(),
+            write_grants: false,
         }
     }
 }
@@ -456,6 +461,20 @@ pub struct AgentSettings {
     // declared".
     #[serde(default)]
     pub zone: String,
+    /// Producer snapshot cadence for the signed event log (ADR-039 Amendment 2):
+    /// entries between SNAPSHOTs. A policy, not a protocol rule, so it is not
+    /// checked against the Control Plane. Must be at least 1.
+    #[serde(default = "default_provider_snapshot_interval")]
+    pub provider_snapshot_interval: u64,
+    /// Whether the Agent emits provider-attested SNAPSHOT entries at that
+    /// interval. Off by default: an emitted snapshot is a new entry the Control
+    /// Plane checks, so it is switched on deliberately.
+    #[serde(default)]
+    pub provider_snapshot_emission: bool,
+}
+
+fn default_provider_snapshot_interval() -> u64 {
+    provider_snapshot::PROVIDER_SNAPSHOT_INTERVAL
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -1150,6 +1169,8 @@ impl Default for AgentConfig {
                 bandwidth_ingress_mbps: 0,
                 bandwidth_egress_mbps: 0,
                 zone: String::new(),
+                provider_snapshot_interval: default_provider_snapshot_interval(),
+                provider_snapshot_emission: false,
             },
             security: SecuritySettings {
                 key_path: PathBuf::from("identity.key"),

@@ -117,3 +117,24 @@ The Decision keys a record by `queue_id_hash` alone. The hash commits to the own
 4. **Readers.** A reader names the owner of the queue it reads. The node takes it from the policy it checks.
 
 The hashes and vectors of Amendment 1 do not change.
+
+## Amendment 3: the queue id proves its owner (Accepted 2026-12-23, decided by the coordinator under Florian's delegation)
+
+Security review of the queue node (QG8, QG9, QG10): a queue id was a free 32-byte value, so two owners could pick the same id,
+and a node that kept files under the raw id could hand one owner's files to another. Ids are made so that they cannot collide across
+owners and cannot be claimed by another owner's bundle.
+
+1. **The id.** `queue_id = blake2b-256("openinfra/queue-raw-id/v1" || owner_account || nonce)`, where `nonce` is 32 random bytes chosen
+   by the owner at `queue create` (or given with `--nonce-hex`). The owner is in the preimage, so two owners cannot make the same id.
+2. **The bundle.** The setup bundle carries the `nonce`, and its signed preimage includes it. A node refuses a bundle whose `queue_id`
+   is not `queue_id(owner, nonce)` before it checks the signature. A bundle that names another owner's id therefore fails, even when
+   it is signed by a wallet that holds the other owner's key.
+3. **The chain.** The pallet is unchanged. It keys records by `(owner, queue_id_hash)` (Amendment 2), and `queue_id_hash` is still
+   `blake2b-256("openinfra/queue-id/v1" || owner || queue_id)`. The commitment still covers the queue id. No runtime change, no spec bump.
+4. **Requests.** Send, receive, ack and the other requests keep naming the queue id. Only `queue create` and `queue setup` change: `create`
+   prints the nonce, and `setup` takes `--nonce-hex` in place of `--queue-id-hex`.
+5. **Vectors.** `control-plane/pkg/tenantclient/testdata/queue-raw-id-vectors.json` holds the shared vectors. They were checked with an
+   independent blake2b. A future implementation of the id must reproduce them.
+
+Amendment 2's owner keying and Amendment 1's hashes and vectors do not change. A queue created before this amendment is not supported:
+no queue exists yet on a real network, so no migration is needed.
