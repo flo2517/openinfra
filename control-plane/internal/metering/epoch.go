@@ -38,8 +38,8 @@ func (e Epoch) BaselineInEpoch(b Baseline) bool {
 	if !e.Set {
 		return false
 	}
-	if b.PreviousPeriodEnd != nil {
-		return !b.PreviousPeriodEnd.Before(e.Start)
+	if b.PreviousAcceptedAt != nil {
+		return !b.PreviousAcceptedAt.Before(e.Start)
 	}
 	return !b.WorkloadCreatedAt.Before(e.Start)
 }
