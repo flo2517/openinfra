@@ -2,7 +2,9 @@ package metering
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"sync"
 	"time"
 
 	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
@@ -13,6 +15,10 @@ const (
 	// sweep cannot hold the process for an unbounded time when many Agents
 	// are slow to answer.
 	collectorBatch = 500
+	// collectorConcurrency bounds how many providers are read at once. Each
+	// provider's workloads are read one after another, so a slow provider only
+	// delays its own workloads.
+	collectorConcurrency = 8
 	// collectorFetchTimeout bounds one Agent round trip for one workload.
 	collectorFetchTimeout = 15 * time.Second
 	// DefaultCollectorInterval is the sweep cadence. Counters are cumulative,
@@ -26,9 +32,10 @@ type RunningWorkload struct {
 	ProviderID string
 }
 
-// RunningWorkloadLister lists RUNNING workloads that hold a provider.
+// RunningWorkloadLister lists RUNNING workloads that hold a provider, in
+// workload_id order, starting after afterWorkloadID ("" means the first page).
 type RunningWorkloadLister interface {
-	ListRunningWorkloads(ctx context.Context, limit int) ([]RunningWorkload, error)
+	ListRunningWorkloads(ctx context.Context, afterWorkloadID string, limit int) ([]RunningWorkload, error)
 }
 
 // UsageFetcher pulls one signed MeteringSummary from the provider's Agent.
@@ -47,6 +54,12 @@ type Collector struct {
 	fetch    UsageFetcher
 	service  *Service
 	interval time.Duration
+	// fetchTimeout bounds one Agent read; set from collectorFetchTimeout.
+	fetchTimeout time.Duration
+	// cursor is the last workload_id handled. The next sweep starts after it,
+	// and wraps to the first page once a page comes back short, so every
+	// workload is reached across sweeps when there are more than one batch.
+	cursor string
 }
 
 // NewCollector builds a collector; a non-positive interval uses
@@ -55,7 +68,7 @@ func NewCollector(lister RunningWorkloadLister, fetch UsageFetcher, service *Ser
 	if interval <= 0 {
 		interval = DefaultCollectorInterval
 	}
-	return &Collector{lister: lister, fetch: fetch, service: service, interval: interval}
+	return &Collector{lister: lister, fetch: fetch, service: service, interval: interval, fetchTimeout: collectorFetchTimeout}
 }
 
 // Run sweeps until ctx is done.
@@ -74,38 +87,77 @@ func (c *Collector) Run(ctx context.Context) {
 	}
 }
 
-// Sweep collects one summary per RUNNING workload. One workload's failure
-// never blocks the rest of the sweep; a failed or rejected summary is retried
-// by the next sweep, and the per-workload sequence cursor makes a repeated
-// summary idempotent.
+// Sweep collects one summary per RUNNING workload in the next batch. Batches
+// advance by cursor, so with more workloads than one batch every workload is
+// reached over successive sweeps. Providers are read concurrently, each
+// provider's workloads in turn. A provider whose read times out is skipped for
+// the rest of the sweep. A failed or rejected summary is retried by a later
+// sweep, and the per-workload sequence cursor makes a repeated summary
+// idempotent.
 func (c *Collector) Sweep(ctx context.Context) error {
-	workloads, err := c.lister.ListRunningWorkloads(ctx, collectorBatch)
+	workloads, err := c.lister.ListRunningWorkloads(ctx, c.cursor, collectorBatch)
 	if err != nil {
 		return err
 	}
-	for _, workload := range workloads {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		c.collectOne(ctx, workload)
+	if len(workloads) < collectorBatch {
+		c.cursor = ""
+	} else {
+		c.cursor = workloads[len(workloads)-1].WorkloadID
 	}
-	return nil
+	if len(workloads) == 0 {
+		return nil
+	}
+
+	var order []string
+	byProvider := make(map[string][]RunningWorkload)
+	for _, workload := range workloads {
+		if _, seen := byProvider[workload.ProviderID]; !seen {
+			order = append(order, workload.ProviderID)
+		}
+		byProvider[workload.ProviderID] = append(byProvider[workload.ProviderID], workload)
+	}
+
+	slots := make(chan struct{}, collectorConcurrency)
+	var wg sync.WaitGroup
+	for _, providerID := range order {
+		wg.Add(1)
+		go func(items []RunningWorkload) {
+			defer wg.Done()
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			for _, workload := range items {
+				if ctx.Err() != nil {
+					return
+				}
+				if timedOut := c.collectOne(ctx, workload); timedOut {
+					slog.Warn("metering provider timed out; skipping its other workloads this sweep", "provider_id", workload.ProviderID)
+					return
+				}
+			}
+		}(byProvider[providerID])
+	}
+	wg.Wait()
+	return ctx.Err()
 }
 
-func (c *Collector) collectOne(ctx context.Context, workload RunningWorkload) {
-	fetchCtx, cancel := context.WithTimeout(ctx, collectorFetchTimeout)
+// collectOne reads and records one workload. It reports whether the Agent
+// read hit this collector's own timeout.
+func (c *Collector) collectOne(ctx context.Context, workload RunningWorkload) (timedOut bool) {
+	fetchCtx, cancel := context.WithTimeout(ctx, c.fetchTimeout)
 	response, err := c.fetch(fetchCtx, workload.ProviderID, workload.WorkloadID)
+	timedOut = errors.Is(fetchCtx.Err(), context.DeadlineExceeded)
 	cancel()
 	if err != nil {
 		slog.Warn("metering summary fetch failed; will retry on a later sweep", "workload_id", workload.WorkloadID, "provider_id", workload.ProviderID, "error", err)
-		return
+		return timedOut
 	}
 	result, err := c.service.RecordUsage(ctx, workload.ProviderID, response)
 	if err != nil {
 		slog.Error("metering summary could not be recorded", "workload_id", workload.WorkloadID, "provider_id", workload.ProviderID, "error", err)
-		return
+		return false
 	}
 	if result.Outcome != OutcomeAccepted && result.Outcome != OutcomeDuplicate {
 		slog.Warn("metering summary refused", "workload_id", workload.WorkloadID, "provider_id", workload.ProviderID, "outcome", result.Outcome.String())
 	}
+	return false
 }
