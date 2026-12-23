@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net"
 	"net/http"
@@ -13,7 +14,6 @@ import (
 	"net/url"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/openinfra/network/internal/endpointrecord"
@@ -56,10 +56,36 @@ const (
 	// SourceNotLive: the chain does not list the account as Verified or Active.
 	// There is no endpoint to dial.
 	SourceNotLive
-	// SourceUnanswered: no record is held, and at least one mailbox did not answer
-	// 404 in this read (it was down, timed out, failed, or served a record that does
-	// not verify). Only a read in which every mailbox said 404 is SourceNone (RR9b).
+	// SourceUnanswered: no record is held, and the mailboxes that count did not give
+	// an answer that settles the question (one was down, timed out, failed, or served
+	// a record that does not verify). Nothing is scored (RR9b, RR9d).
 	SourceUnanswered
+	// SourceRefused: no usable record is held, but the provider itself signed a
+	// record that verifies (signature, key, chain, time) and fails the endpoint rule.
+	// That is the provider's answer, scored as a failed challenge (RR9c).
+	SourceRefused
+)
+
+// MailboxSilentAfter (RR9d): a mailbox that has not given a usable answer for this
+// long is left out of the count, with an error log, so one dead mailbox cannot keep
+// every provider without a record unscored. Before that it counts, and its failure
+// blocks the verdict for that read.
+const MailboxSilentAfter = 10 * time.Minute
+
+// minRecordMailboxes (RR9d, RR9e): a "no record" or refused verdict needs at least
+// min(this, configured) counted mailboxes, every counted one answering 404 for "no
+// record", and no counted mailbox failing in the same read. With one mailbox
+// configured it decides alone, a test setting.
+const minRecordMailboxes = 2
+
+// mailboxOutcome is what one mailbox said in one read.
+type mailboxOutcome int
+
+const (
+	outcomeFailed  mailboxOutcome = iota // down, timed out, a bad status, or a record that does not verify
+	outcomeMissing                       // 404: no record for this account
+	outcomeRefused                       // the provider's own record that fails the endpoint rule (RR9c)
+	outcomeRecord                        // a usable record of the provider's, kept
 )
 
 // errNoRecord: a mailbox answered 404 for the account: it has no record for it.
@@ -169,6 +195,9 @@ type Mailbox struct {
 	base *url.URL
 }
 
+// String is the mailbox's base URL, for logs. It never shows userinfo (RR10).
+func (m Mailbox) String() string { return m.base.Redacted() }
+
 // ParseMailbox checks a mailbox base URL once, at construction.
 func ParseMailbox(raw string) (Mailbox, error) {
 	parsed, err := url.Parse(raw)
@@ -177,6 +206,10 @@ func ParseMailbox(raw string) (Mailbox, error) {
 	}
 	if parsed.Scheme != "http" || parsed.Host == "" {
 		return Mailbox{}, fmt.Errorf("mailbox URL %q must be an absolute http:// URL", raw)
+	}
+	if parsed.User != nil {
+		// RR10: credentials in a mailbox URL would reach logs and proxies; refuse them.
+		return Mailbox{}, fmt.Errorf("mailbox URL %q must not contain userinfo", parsed.Redacted())
 	}
 	return Mailbox{base: parsed}, nil
 }
@@ -197,6 +230,13 @@ type RecordReader struct {
 
 	mu    sync.Mutex
 	cache map[[32]byte]cachedRecord
+	// since is the time the reader first looked (RR9d): a mailbox that has never
+	// answered is silent since then.
+	since time.Time
+	// answeredAt is when each mailbox, by index, last gave a usable answer (RR9d).
+	answeredAt map[int]time.Time
+	// excludedLogged is when each mailbox was last logged as left out (RR9d).
+	excludedLogged map[int]time.Time
 	// readAt is the time of the last read that returned a valid record for the
 	// account (RR5b). The recent-record shortcut keys on it, not on the record's
 	// signed_at: a record signed hours ago is still a fresh read when it arrived
@@ -217,9 +257,11 @@ func NewRecordReader(mailboxes []Mailbox, genesis [32]byte, allowPrivate bool) *
 			// answered as the 3xx it is, which is not a record.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-		now:    time.Now,
-		cache:  map[[32]byte]cachedRecord{},
-		readAt: map[[32]byte]time.Time{},
+		now:            time.Now,
+		cache:          map[[32]byte]cachedRecord{},
+		readAt:         map[[32]byte]time.Time{},
+		answeredAt:     map[int]time.Time{},
+		excludedLogged: map[int]time.Time{},
 	}
 }
 
@@ -243,6 +285,11 @@ func (r *RecordReader) lookup(ctx context.Context, account [32]byte, registered 
 	}
 	now := uint64(r.now().Unix())
 	r.mu.Lock()
+	if r.since.IsZero() {
+		r.since = r.now()
+	}
+	r.mu.Unlock()
+	r.mu.Lock()
 	held, have := r.cache[account]
 	lastRead, read := r.readAt[account]
 	r.mu.Unlock()
@@ -250,41 +297,115 @@ func (r *RecordReader) lookup(ctx context.Context, account [32]byte, registered 
 		return r.answer(account, held, now)
 	}
 
+	if len(r.mailboxes) == 0 {
+		return AgentEndpoint{}, SourceNone
+	}
 	readCtx, cancel := context.WithTimeout(ctx, recordReadTimeout)
 	defer cancel()
+	outcomes := make([]mailboxOutcome, len(r.mailboxes))
 	var wg sync.WaitGroup
-	var unanswered atomic.Int32
-	for _, mailbox := range r.mailboxes {
+	for i, mailbox := range r.mailboxes {
 		wg.Add(1)
-		go func(mailbox Mailbox) {
+		go func(i int, mailbox Mailbox) {
 			defer wg.Done()
 			wire, err := r.fetch(readCtx, mailbox, account)
 			if err != nil {
-				if !errors.Is(err, errNoRecord) {
-					unanswered.Add(1)
+				if errors.Is(err, errNoRecord) {
+					outcomes[i] = outcomeMissing
 				}
 				return
 			}
 			rec, err := endpointrecord.Verify(wire, r.genesis, now)
-			if err != nil || rec.ProviderPublicKey != account || ValidEndpoint(rec.Endpoint, r.allowPrivate) != nil {
-				unanswered.Add(1)
+			if err != nil || rec.ProviderPublicKey != account {
+				return
+			}
+			if ValidEndpoint(rec.Endpoint, r.allowPrivate) != nil {
+				// RR9c: the provider's own signed record, refused by the endpoint rule.
+				outcomes[i] = outcomeRefused
 				return
 			}
 			r.keep(account, rec, wire)
-		}(mailbox)
+			outcomes[i] = outcomeRecord
+		}(i, mailbox)
 	}
 	wg.Wait()
 
+	// RR9e: every read records every mailbox's outcome, whether or not a record is
+	// held at the end, so a mailbox that only ever serves records is not "silent".
+	r.noteOutcomes(outcomes, r.now())
 	r.mu.Lock()
 	held, have = r.cache[account]
 	r.mu.Unlock()
-	if !have {
-		if unanswered.Load() > 0 {
-			return AgentEndpoint{}, SourceUnanswered
-		}
-		return AgentEndpoint{}, SourceNone
+	if have {
+		return r.answer(account, held, now)
 	}
-	return r.answer(account, held, now)
+	return r.verdict(outcomes, r.now())
+}
+
+// noteOutcomes records, per mailbox, the time of its last usable answer (RR9d, RR9e).
+// A failed answer does not move that time.
+func (r *RecordReader) noteOutcomes(outcomes []mailboxOutcome, now time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i, outcome := range outcomes {
+		if outcome == outcomeMissing || outcome == outcomeRefused || outcome == outcomeRecord {
+			r.answeredAt[i] = now
+		}
+	}
+}
+
+// verdict decides, with no record held, what the reads say (RR9b, RR9c, RR9d).
+// Each read's outcome is recorded per mailbox. A mailbox silent for MailboxSilentAfter
+// is left out of the count, with an error log. Among the counted mailboxes:
+//   - any failure in this read: SourceUnanswered (nothing is scored);
+//   - otherwise a refused record of the provider's own: SourceRefused;
+//   - otherwise SourceNone, which is "no record", only when every counted mailbox
+//     answered 404 and at least min(minRecordMailboxes, configured) are counted.
+//   - Fewer than that many counted mailboxes is SourceUnanswered, for "none" and
+//     "refused" alike.
+func (r *RecordReader) verdict(outcomes []mailboxOutcome, now time.Time) (AgentEndpoint, EndpointSource) {
+	r.mu.Lock()
+	counted := 0
+	missing := 0
+	failed := false
+	refused := false
+	for i, outcome := range outcomes {
+		last, ok := r.answeredAt[i]
+		if !ok {
+			last = r.since
+		}
+		if now.Sub(last) > MailboxSilentAfter {
+			if at, logged := r.excludedLogged[i]; !logged || now.Sub(at) >= MailboxSilentAfter {
+				r.excludedLogged[i] = now
+				slog.Error("networkvalidator: mailbox left out of the endpoint-record count: no usable answer for over ten minutes",
+					"mailbox", r.mailboxes[i].String(), "silent_since", last)
+			}
+			continue
+		}
+		counted++
+		switch outcome {
+		case outcomeMissing:
+			missing++
+		case outcomeRefused:
+			refused = true
+		case outcomeFailed:
+			failed = true
+		}
+	}
+	r.mu.Unlock()
+	// RR9d: need = min(2, configured). Leaving a silent mailbox out may shrink the
+	// count, never below need. One configured mailbox decides alone (a test setting).
+	need := min(minRecordMailboxes, len(r.mailboxes))
+	switch {
+	case counted == 0 || failed || counted < need:
+		return AgentEndpoint{}, SourceUnanswered
+	case refused:
+		return AgentEndpoint{}, SourceRefused
+	case missing == counted:
+		return AgentEndpoint{}, SourceNone
+	default:
+		return AgentEndpoint{}, SourceUnanswered
+	}
 }
 
 // answer turns a held record into the endpoint and its source. An expired record

@@ -2,6 +2,7 @@ package networkvalidator
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -90,21 +91,135 @@ func TestRecentlyLiveWindowIsTenMinutesFromEntry(t *testing.T) {
 	}
 }
 
-// RR9b: the scoring rule. Only a live, established provider whose every mailbox
-// answered 404 is scored failed; a provider that just became live, a provider not
-// live, and any other error are not.
+// RR9b: the scoring rule for a live provider with no record. Only an established
+// provider whose counted mailboxes answered 404 is scored failed; a provider that
+// just became live, a provider not live, and any other error are not.
 func TestOnlyAnEstablishedProviderWithNoRecordIsScoredFailed(t *testing.T) {
-	if !scoredFailedForNoRecord(errNoSignedRecord, true, false) {
+	if !scoredFailed(errNoSignedRecord, true, false) {
 		t.Fatal("a live, established provider with no record must be scored failed")
 	}
-	if scoredFailedForNoRecord(errNoSignedRecord, true, true) {
+	if scoredFailed(errNoSignedRecord, true, true) {
 		t.Fatal("a provider that only just became live must not be scored failed")
 	}
-	if scoredFailedForNoRecord(errNoSignedRecord, false, false) {
+	if scoredFailed(errNoSignedRecord, false, false) {
 		t.Fatal("a provider that is not live must not be scored failed")
 	}
-	if scoredFailedForNoRecord(errTestRead, true, false) {
+	if scoredFailed(errTestRead, true, false) {
 		t.Fatal("any other error must not be scored failed")
+	}
+}
+
+// RR9c: a record the provider signed, with an address the endpoint rule refuses,
+// is the provider's answer: it is scored failed at once (no grace), it is not dialed
+// or resolved through the dashboard, and it is not kept.
+func TestAProviderSignedRefusedEndpointIsAFailedChallenge(t *testing.T) {
+	signer := rrKey(25)
+	account := accountOf(signer)
+	var mailboxGets, dashboardHits atomic.Int32
+	box := fakeMailbox(t, account, rrRecord(signer, rrGenesis, rrNow-10, "10.0.0.5:7443"), &mailboxGets)
+	dash := dashboardFor(t, account, "198.51.100.5:7443", &dashboardHits)
+	reader := readerAt(t, rrNow, box.URL)
+	client := clientFor(t, dash.URL, reader)
+
+	_, err := client.ChallengeAccount(context.Background(), account, true, blockchainbridge.DimensionCompute)
+	if !errors.Is(err, errBadSignedEndpoint) {
+		t.Fatalf("err = %v, want errBadSignedEndpoint", err)
+	}
+	if !scoredFailed(err, true, false) {
+		t.Fatal("the provider's own refused record must be scored failed at once")
+	}
+	if dashboardHits.Load() != 0 {
+		t.Fatalf("the dashboard must not be asked for a provider that published a record, asked %d times", dashboardHits.Load())
+	}
+	if _, src := reader.Endpoint(context.Background(), account, true); src != SourceRefused {
+		t.Fatalf("the refused record must not be kept: source=%v, want SourceRefused", src)
+	}
+}
+
+// RR9d: one dead mailbox does not veto a "no record" verdict for ever. Within the
+// silence window it counts and blocks; after MailboxSilentAfter it is left out, and
+// the other mailbox's 404 is enough.
+func TestADeadMailboxIsLeftOutAfterTenMinutes(t *testing.T) {
+	signer := rrKey(26)
+	account := accountOf(signer)
+	var gets atomic.Int32
+	live := fakeMailbox(t, accountOf(rrKey(27)), nil, &gets)
+	down := httptest.NewServer(http.NotFoundHandler())
+	downURL := down.URL
+	down.Close()
+	reader := readerAt(t, rrNow, live.URL, downURL)
+	clock := time.Unix(int64(rrNow), 0)
+	reader.now = func() time.Time { return clock }
+
+	if _, src := reader.Endpoint(context.Background(), account, true); src != SourceUnanswered {
+		t.Fatalf("with the dead mailbox counted, nothing settles: source=%v, want SourceUnanswered", src)
+	}
+	clock = clock.Add(MailboxSilentAfter + time.Minute)
+	// RR9d/RR9e: leaving the dead mailbox out leaves one counted of two configured,
+	// which is below the two needed, so there is still no verdict.
+	if _, src := reader.Endpoint(context.Background(), account, true); src != SourceUnanswered {
+		t.Fatalf("after ten minutes one counted of two configured is below two: source=%v, want SourceUnanswered", src)
+	}
+}
+
+// RR9d: with one mailbox configured, its 404 decides alone (a test setting).
+func TestOneConfiguredMailboxDecidesAlone(t *testing.T) {
+	signer := rrKey(31)
+	account := accountOf(signer)
+	var gets atomic.Int32
+	only := fakeMailbox(t, accountOf(rrKey(32)), nil, &gets)
+	reader := readerAt(t, rrNow, only.URL)
+	if _, src := reader.Endpoint(context.Background(), account, true); src != SourceNone {
+		t.Fatalf("the one configured mailbox answered 404: source=%v, want SourceNone", src)
+	}
+}
+
+// RR9e: a mailbox that only ever served records is not silent when a later read has
+// one failure. Mailbox B serves P1's record at t0 and t0+9 min, fails P2 at t0+11 min,
+// A answers 404: B's failure must block the verdict (SourceUnanswered), not be left out.
+func TestAMailboxThatOnlyServedRecordsIsNotLeftOutAtItsFirstFailure(t *testing.T) {
+	p1 := rrKey(33)
+	p2 := rrKey(34)
+	acc1 := accountOf(p1)
+	acc2 := accountOf(p2)
+	wire := rrRecord(p1, rrGenesis, rrNow-10, "198.51.100.7:7443")
+	b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/endpoint-records/"+hex.EncodeToString(acc1[:]) {
+			_, _ = w.Write(wire)
+			return
+		}
+		http.Error(w, "down", http.StatusInternalServerError)
+	}))
+	t.Cleanup(b.Close)
+	var aGets atomic.Int32
+	a := fakeMailbox(t, accountOf(rrKey(35)), nil, &aGets)
+	reader := readerAt(t, rrNow, a.URL, b.URL)
+	clock := time.Unix(int64(rrNow), 0)
+	reader.now = func() time.Time { return clock }
+
+	if _, src := reader.Endpoint(context.Background(), acc1, true); src != SourceRecord {
+		t.Fatalf("P1 at t0: source=%v, want SourceRecord", src)
+	}
+	clock = clock.Add(9 * time.Minute)
+	if _, src := reader.Endpoint(context.Background(), acc1, true); src != SourceRecord {
+		t.Fatalf("P1 at t0+9: source=%v, want SourceRecord", src)
+	}
+	clock = clock.Add(2 * time.Minute)
+	if _, src := reader.Endpoint(context.Background(), acc2, true); src != SourceUnanswered {
+		t.Fatalf("P2 at t0+11 with B failing: source=%v, want SourceUnanswered (B is not silent)", src)
+	}
+}
+
+// RR9d: with two counted mailboxes, "no record" needs both to answer 404 in the read.
+func TestNoRecordNeedsTheCountedMailboxesToAnswer(t *testing.T) {
+	signer := rrKey(28)
+	account := accountOf(signer)
+	var gets atomic.Int32
+	a := fakeMailbox(t, accountOf(rrKey(29)), nil, &gets)
+	b := fakeMailbox(t, accountOf(rrKey(30)), nil, &gets)
+	reader := readerAt(t, rrNow, a.URL, b.URL)
+	if _, src := reader.Endpoint(context.Background(), account, true); src != SourceNone {
+		t.Fatalf("two counted mailboxes that both answer 404 give no record: source=%v", src)
 	}
 }
 
@@ -157,5 +272,19 @@ func TestEveryMailboxDownSendsNoScore(t *testing.T) {
 	}
 	if dashboardHits.Load() != 0 {
 		t.Fatalf("the dashboard must not be asked with the fallback off, asked %d times", dashboardHits.Load())
+	}
+}
+
+// RR10: a mailbox URL with userinfo is refused, and its log form never shows it.
+func TestAMailboxURLWithUserinfoIsRefused(t *testing.T) {
+	if _, err := ParseMailbox("http://user:secret@127.0.0.1:28090/"); err == nil {
+		t.Fatal("a mailbox URL with userinfo must be refused")
+	}
+	m, err := ParseMailbox("http://127.0.0.1:28090/prefix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.String() != "http://127.0.0.1:28090/prefix" {
+		t.Fatalf("String() = %q", m.String())
 	}
 }

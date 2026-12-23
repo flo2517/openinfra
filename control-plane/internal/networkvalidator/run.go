@@ -234,6 +234,24 @@ func tick(ctx context.Context, cfg LoopConfig, self [32]byte, done map[roundKey]
 	return nil
 }
 
+// scoredFailed is the rule for a live provider's challenge that could not be dialed:
+//   - RR9c: a record the provider itself signed that fails the endpoint rule is a
+//     failed challenge at once, as a refused dial address already is;
+//   - RR9b: a live provider with no signed record, whose counted mailboxes answered
+//     404 (errNoSignedRecord), that has not only just become live, is scored failed.
+//
+// Everything else (a mailbox that did not answer, a provider not live) is not
+// scored: it is "could not attempt" and backs off.
+func scoredFailed(err error, registered, recentlyLive bool) bool {
+	if !registered {
+		return false
+	}
+	if errors.Is(err, errBadSignedEndpoint) {
+		return true
+	}
+	return errors.Is(err, errNoSignedRecord) && !recentlyLive
+}
+
 // RecentLiveWindow: a provider that entered the live set this recently is not
 // scored failed for a missing record (RR9b). Its record may simply not have
 // reached a mailbox yet.
@@ -279,13 +297,6 @@ func (ls *liveState) recentlyLive(provider [32]byte, now time.Time) bool {
 	return ok && now.Sub(since) < RecentLiveWindow
 }
 
-// scoredFailedForNoRecord is the RR9b rule: a live provider with no signed record,
-// whose every mailbox answered 404 (errNoSignedRecord), and that has not only just
-// become live, is scored failed. Everything else is not.
-func scoredFailedForNoRecord(err error, registered, recentlyLive bool) bool {
-	return errors.Is(err, errNoSignedRecord) && registered && !recentlyLive
-}
-
 func challengeAndSubmit(ctx context.Context, cfg LoopConfig, self [32]byte, key roundKey, ls *liveState, done map[roundKey]bool, pending map[roundKey]*pendingClose, lastUnscored map[roundKey]time.Time) {
 	providerID := providerIDHex(key.provider)
 	logger := cfg.Logger.With("provider_id", providerID, "round", key.round, "dimension", key.dimension.String())
@@ -323,7 +334,7 @@ func challengeAndSubmit(ctx context.Context, cfg LoopConfig, self [32]byte, key 
 		// down, the dashboard unreachable, a provider not live) is "could not
 		// attempt": nothing is submitted, and the key is not retried before
 		// UnscoredRetryInterval.
-		if scoredFailedForNoRecord(err, registered, ls.recentlyLive(key.provider, time.Now())) {
+		if scoredFailed(err, registered, ls.recentlyLive(key.provider, time.Now())) {
 			logger.Warn("networkvalidator: no signed record and every mailbox answered 404; scored failed", "reason", err.Error())
 			result = ChallengeResult{ScoreBps: failingScoreBps, SampleCount: 1, Reason: err.Error()}
 		} else {
