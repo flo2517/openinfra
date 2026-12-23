@@ -2,10 +2,11 @@
 # Suite 71: ADR-049 Amendment 6 -- a provider that changed its key is still paid.
 #
 # Suite 70 with E2E_SUITE70_ROTATE_KEY=1: an Agent changes its key, then deploys
-# a tenant's workload and is charged for it, above zero, by a partial statement
-# and by its closing statement, both signed by the new key (the chain refuses
-# the old one). Not waited for: the 30 minutes after which a charge is moved to
-# the provider's balance; that step reads no key.
+# a tenant's workload. A partial statement charges it above zero, and the
+# Agent's closing statement ends the escrow; both are signed by the new key (the
+# chain refuses the old one). The closing may add nothing to the total. Not
+# waited for: the 30 minutes after which a charge is moved to the provider's
+# balance; that step reads no key.
 #
 # Suite 88 covers the rotation commands and a rotated validator's score.
 #
