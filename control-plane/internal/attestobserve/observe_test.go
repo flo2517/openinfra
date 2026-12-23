@@ -43,6 +43,9 @@ const (
 	testGenesis = "0x1111111111111111111111111111111111111111111111111111111111111111"
 	runningJSON = `{"commitment_status":"not verified","container_id":"c1","layout":2,"state":"RUNNING"}`
 	stoppedJSON = `{"layout":2,"state":"STOPPED","stop_reason":"LEASE_COMPLETED"}`
+	// The commitment of a verified deploy is the lease's resource hash (33 bytes).
+	verifiedRunningJSON = `{"commitment_status":"verified","container_id":"c1","layout":2,"spec_commitment":"` +
+		"3333333333333333333333333333333333333333333333333333333333333333" + `","state":"RUNNING"}`
 )
 
 var anchorHash = [32]byte{0xaa, 0xaa, 0xaa}
@@ -82,7 +85,7 @@ func opts(provider [32]byte) Options {
 
 func TestTheStoppedLeaseIsShownWithItsReasonAndWhoAsked(t *testing.T) {
 	p := newSigner(t)
-	entries := chainOf(p, testLease, anchorHash, [2]string{"RUNNING", runningJSON}, [2]string{"STOPPED", stoppedJSON})
+	entries := chainOf(p, testLease, anchorHash, [2]string{"RUNNING", verifiedRunningJSON}, [2]string{"STOPPED", stoppedJSON})
 	got, err := Observe(entries, goodExport(p.PublicKey()), opts(p.PublicKey()))
 	if err != nil {
 		t.Fatal(err)
@@ -206,6 +209,7 @@ func TestATerminalBlockAfterTheAnchorIsNotVerified(t *testing.T) {
 	entries := chainOf(p, testLease, anchorHash, [2]string{"RUNNING", runningJSON}, [2]string{"STOPPED", stoppedJSON})
 	export := goodExport(p.PublicKey())
 	export.TerminalBlock = "150"
+	export.HeadTerminalBlock = "150"
 	got, err := Observe(entries, export, opts(p.PublicKey()))
 	if err != nil {
 		t.Fatal(err)
@@ -329,5 +333,104 @@ func TestTheExportRefusesUnknownRepeatedAndTrailingData(t *testing.T) {
 		if _, err := ParseExport([]byte(data)); err == nil {
 			t.Fatalf("%s must be refused", name)
 		}
+	}
+}
+
+// chainWithAnchors signs steps whose anchors differ, as a late Stop RPC does.
+type step struct {
+	event, payload string
+	anchor         [32]byte
+}
+
+func chainWithAnchors(signer eventlog.Signer, lease uint64, steps ...step) []eventlog.Entry {
+	var out []eventlog.Entry
+	prev := eventlog.ZeroHash
+	for i, s := range steps {
+		e := eventlog.Sign(signer, eventlog.SubjectProviderAttested, []byte(testSubject),
+			uint64(i+1), prev, s.event, []byte(s.payload), &eventlog.ChainAnchor{LeaseID: lease, BlockHash: s.anchor})
+		out = append(out, e)
+		prev = e.EventID
+	}
+	return out
+}
+
+func TestProviderSignedEntriesWithKeyHistoryAreNotVerified(t *testing.T) {
+	p := newSigner(t)
+	entries := chainOf(p, testLease, anchorHash, [2]string{"RUNNING", verifiedRunningJSON}, [2]string{"STOPPED", stoppedJSON})
+	export := goodExport(p.PublicKey())
+	export.ProviderKeyHistory = true
+	got, err := Observe(entries, export, opts(p.PublicKey()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Verdict != VerdictNotVerified {
+		t.Fatalf("the retired key of a rotated provider must not verify: %+v", got)
+	}
+}
+
+func TestALateStopWithAnotherAnchorIsChecked(t *testing.T) {
+	p := newSigner(t)
+	stopA := [32]byte{0xaa}
+	stopB := [32]byte{0xbb}
+	entries := chainWithAnchors(p, testLease,
+		step{"RUNNING", verifiedRunningJSON, anchorHash},
+		step{"STOPPED", stoppedJSON, stopA},
+		step{"STOPPED", stoppedJSON, stopB})
+	export := goodExport(p.PublicKey())
+	export.Anchor = hex0x(stopA)
+	got, err := Observe(entries, export, opts(p.PublicKey()))
+	if err != nil {
+		t.Fatalf("an honest late stop must not be refused: %v", err)
+	}
+	if got.Verdict != VerdictVerified {
+		t.Fatalf("the shown stop is the first: %+v", got)
+	}
+	export.Anchor = hex0x(stopB)
+	if _, err := Observe(entries, export, opts(p.PublicKey())); err == nil {
+		t.Fatal("the export must be for the STOPPED entry shown")
+	}
+}
+
+func TestALogWithoutARunningEntryIsNotVerified(t *testing.T) {
+	p := newSigner(t)
+	entries := chainOf(p, testLease, anchorHash, [2]string{"STOPPED", stoppedJSON})
+	got, err := Observe(entries, goodExport(p.PublicKey()), opts(p.PublicKey()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Verdict != VerdictNotVerified || !strings.Contains(strings.Join(got.Reasons, ";"), "no RUNNING") {
+		t.Fatalf("a deploy missing from the log is a reason: %+v", got)
+	}
+}
+
+func TestAnUnverifiedRunningCommitmentIsNotVerified(t *testing.T) {
+	p := newSigner(t)
+	entries := chainOf(p, testLease, anchorHash, [2]string{"RUNNING", runningJSON}, [2]string{"STOPPED", stoppedJSON})
+	got, err := Observe(entries, goodExport(p.PublicKey()), opts(p.PublicKey()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Verdict != VerdictNotVerified {
+		t.Fatalf("an unverified commitment is a reason: %+v", got)
+	}
+}
+
+func TestAHeadBelowTheAnchorIsRefused(t *testing.T) {
+	p := newSigner(t)
+	entries := chainOf(p, testLease, anchorHash, [2]string{"RUNNING", verifiedRunningJSON}, [2]string{"STOPPED", stoppedJSON})
+	export := goodExport(p.PublicKey())
+	export.HeadNumber = "99"
+	if _, err := Observe(entries, export, opts(p.PublicKey())); err == nil {
+		t.Fatal("a head below the anchor must be refused")
+	}
+}
+
+func TestATerminalLeaseWhoseHeadDiffersIsRefused(t *testing.T) {
+	p := newSigner(t)
+	entries := chainOf(p, testLease, anchorHash, [2]string{"RUNNING", verifiedRunningJSON}, [2]string{"STOPPED", stoppedJSON})
+	export := goodExport(p.PublicKey())
+	export.HeadTerminalBlock = "60"
+	if _, err := Observe(entries, export, opts(p.PublicKey())); err == nil {
+		t.Fatal("a terminal lease whose terminal block differs at the head must be refused")
 	}
 }
