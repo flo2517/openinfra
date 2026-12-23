@@ -33,8 +33,10 @@ pub mod openinfra {
 
 pub mod escrowwatch;
 pub mod functions;
+pub mod attestation_payload;
 pub mod functionsweep;
 pub mod providerevents;
+pub mod tenant_call;
 pub mod secrets;
 pub mod specdelivery;
 
@@ -843,19 +845,33 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                 // order they were produced in. A failed submission is logged and
                 // does not fail the deploy, which has already happened.
                 if let Some(emitter) = self.provider_events.as_ref() {
-                    let payload = serde_json::json!({
-                        "state": "RUNNING",
-                        "container_id": container_id,
-                    })
-                    .to_string();
-                    match req.lease_id.parse::<u64>() {
-                        Ok(lease_id) => emitter.record(
+                    // Layout 2 (ADR-039 Amendment 3). The commitment is
+                    // "not verified" until the verified-delivery path supplies
+                    // one (#712's VerifiedDeploy); no value is passed by the
+                    // Control Plane.
+                    // The commitment is verified only on the pull path, which
+                    // stores it with the deploy (#712's VerifiedDeploy). A push
+                    // deploy with no verified record is "not verified".
+                    let commitment = match self.local_state.workload(&req.workload_id) {
+                        Ok(record) => match record.verified_deploy {
+                            Some(deploy) => crate::attestation_payload::Commitment::Verified(deploy.commitment),
+                            None => crate::attestation_payload::Commitment::NotVerified,
+                        },
+                        Err(_) => crate::attestation_payload::Commitment::NotVerified,
+                    };
+                    let payload = crate::attestation_payload::running(&container_id, commitment);
+                    match (req.lease_id.parse::<u64>(), payload) {
+                        (Ok(lease_id), Ok(payload)) => emitter.record(
                             &req.workload_id,
                             lease_id,
                             "RUNNING",
-                            payload.into_bytes(),
+                            payload,
                         ),
-                        Err(_) => error!(
+                        (_, Err(reason)) => error!(
+                            workload_id = %req.workload_id,
+                            "deploy succeeded but the attestation was refused ({reason}): not attested"
+                        ),
+                        (Err(_), _) => error!(
                             workload_id = %req.workload_id,
                             "deploy succeeded but lease_id is not a u64: not attested"
                         ),
@@ -1167,13 +1183,12 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                 if let (Some(emitter), Some(lease_id)) =
                     (self.provider_events.as_ref(), attested_lease)
                 {
-                    let payload = serde_json::json!({ "state": "STOPPED" }).to_string();
-                    emitter.record(
-                        &attested_workload_id,
-                        lease_id,
-                        "STOPPED",
-                        payload.into_bytes(),
+                    // Layout 2. A stop through this RPC is asked by the Control
+                    // Plane: it has no tenant call to point to on chain.
+                    let payload = crate::attestation_payload::stopped(
+                        crate::attestation_payload::StopReason::ControlPlaneRequested,
                     );
+                    emitter.record(&attested_workload_id, lease_id, "STOPPED", payload);
                 }
                 Ok(Response::new(StopResponse {
                     success: true,
