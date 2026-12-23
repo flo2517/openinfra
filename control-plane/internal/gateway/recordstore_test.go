@@ -130,3 +130,21 @@ func hexZeros(n int) string {
 	}
 	return string(out)
 }
+
+// RS5: a higher record of the same key, read at a lower block, does not lower the block the key
+// is kept at, so an older key still cannot reset the value.
+func TestTheSameKeyNeverLowersItsBlock(t *testing.T) {
+	s := openRecordStoreT(t, filepath.Join(t.TempDir(), "kept.json"))
+	if err := s.Accept(7, 900, testKeyB, 20, digestOf("b1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Accept(7, 950, testKeyB, 12, digestOf("b2")); err != nil {
+		t.Fatalf("a higher record of the same key was refused: %v", err)
+	}
+	if _, _, block, _ := s.Kept(7); block != 20 {
+		t.Fatalf("the kept block went back to %d; want 20", block)
+	}
+	if err := s.Accept(7, 1000, testKeyA, 15, digestOf("a1")); !errors.Is(err, ErrStaleRecord) {
+		t.Fatalf("the older key reset the value after a lower block: %v", err)
+	}
+}

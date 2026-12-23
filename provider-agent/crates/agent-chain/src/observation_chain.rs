@@ -35,12 +35,12 @@ use thiserror::Error;
 
 use crate::hybridkem::PublicKey;
 use crate::observation_seal::{
-    batch_link, check_sealed, seal_batch_linked, BatchHeader, SealError, SealedBatch,
-    NO_PREVIOUS_LINK,
+    batch_link, check_sealed, seal_batch_linked, BatchHeader, Predecessor, SealError, SealedBatch,
+    Segment, NO_PREVIOUS_LINK,
 };
 
 const MAGIC: &[u8] = b"OISB";
-const SEALED_VERSION: u8 = 1;
+const SEALED_VERSION: u8 = 2;
 const STATE_FILE: &str = "chain.json";
 const PENDING_FILE: &str = "pending.sealed";
 
@@ -68,6 +68,8 @@ pub enum ChainError {
     Io(#[from] std::io::Error),
     #[error("state: {0}")]
     State(#[from] serde_json::Error),
+    #[error("the random source failed, so no segment id can be chosen: {0}")]
+    Random(String),
 }
 
 /// Where sealed batches are put. A put of identical bytes under an existing name
@@ -115,7 +117,20 @@ fn stream_from_byte(byte: u8) -> Result<Stream, ChainError> {
 /// Encodes a sealed batch in the fixed layout the Go reader parses.
 pub fn encode_sealed(sealed: &SealedBatch) -> Vec<u8> {
     let mut out = Vec::with_capacity(
-        4 + 1 + 8 + 1 + 8 + 8 + 4 + sealed.envelope.len() + 32 + 4 + sealed.signature.len(),
+        4 + 1
+            + 8
+            + 1
+            + 8
+            + 8
+            + 16
+            + 1
+            + 16
+            + 32
+            + 4
+            + sealed.envelope.len()
+            + 32
+            + 4
+            + sealed.signature.len(),
     );
     out.extend_from_slice(MAGIC);
     out.push(SEALED_VERSION);
@@ -123,6 +138,19 @@ pub fn encode_sealed(sealed: &SealedBatch) -> Vec<u8> {
     out.push(stream_byte(sealed.header.stream));
     out.extend_from_slice(&sealed.header.first_sequence.to_le_bytes());
     out.extend_from_slice(&sealed.header.last_sequence.to_le_bytes());
+    out.extend_from_slice(&sealed.header.segment.id);
+    match sealed.header.segment.predecessor {
+        Some(predecessor) => {
+            out.push(1);
+            out.extend_from_slice(&predecessor.segment);
+            out.extend_from_slice(&predecessor.head);
+        }
+        None => {
+            out.push(0);
+            out.extend_from_slice(&[0u8; 16]);
+            out.extend_from_slice(&[0u8; 32]);
+        }
+    }
     out.extend_from_slice(&(sealed.envelope.len() as u32).to_le_bytes());
     out.extend_from_slice(&sealed.envelope);
     out.extend_from_slice(&sealed.digest);
@@ -153,6 +181,25 @@ pub fn decode_sealed(bytes: &[u8]) -> Result<SealedBatch, ChainError> {
     let stream = stream_from_byte(take(1)?[0])?;
     let first_sequence = u64::from_le_bytes(take(8)?.try_into().unwrap());
     let last_sequence = u64::from_le_bytes(take(8)?.try_into().unwrap());
+    let segment_id: [u8; 16] = take(16)?.try_into().unwrap();
+    let flag = take(1)?[0];
+    let predecessor_segment: [u8; 16] = take(16)?.try_into().unwrap();
+    let predecessor_head: [u8; 32] = take(32)?.try_into().unwrap();
+    let predecessor = match flag {
+        0 => {
+            if predecessor_segment != [0u8; 16] || predecessor_head != [0u8; 32] {
+                return Err(ChainError::Malformed(
+                    "predecessor bytes without a predecessor",
+                ));
+            }
+            None
+        }
+        1 => Some(Predecessor {
+            segment: predecessor_segment,
+            head: predecessor_head,
+        }),
+        _ => return Err(ChainError::Malformed("predecessor flag")),
+    };
     let envelope_len = u32::from_le_bytes(take(4)?.try_into().unwrap()) as usize;
     let envelope = take(envelope_len)?.to_vec();
     let mut digest = [0u8; 32];
@@ -168,6 +215,10 @@ pub fn decode_sealed(bytes: &[u8]) -> Result<SealedBatch, ChainError> {
             stream,
             first_sequence,
             last_sequence,
+            segment: Segment {
+                id: segment_id,
+                predecessor,
+            },
         },
         envelope,
         digest,
@@ -232,6 +283,9 @@ struct ChainState {
     started: bool,
     last_sequence: u64,
     last_link: [u8; 32],
+    /// The segment of the last recorded batch (OW1b). Set when a batch is recorded, from the
+    /// batch itself, so a segment that recorded nothing is never named as a predecessor.
+    segment: Option<[u8; 16]>,
 }
 
 impl ChainState {
@@ -258,6 +312,7 @@ impl ChainState {
             "started": self.started,
             "last_sequence": self.last_sequence,
             "last_link_hex": hex::encode(self.last_link),
+            "segment_hex": self.segment.map(hex::encode),
         })
     }
 
@@ -273,7 +328,19 @@ impl ChainState {
         let last_link: [u8; 32] = link
             .try_into()
             .map_err(|_| ChainError::Malformed("state link length"))?;
+        let segment = match value["segment_hex"].as_str() {
+            None => None,
+            Some(text) => {
+                let bytes =
+                    hex::decode(text).map_err(|_| ChainError::Malformed("state segment"))?;
+                Some(
+                    <[u8; 16]>::try_from(bytes)
+                        .map_err(|_| ChainError::Malformed("state segment length"))?,
+                )
+            }
+        };
         Ok(Self {
+            segment,
             lease_id: value["lease_id"]
                 .as_u64()
                 .ok_or(ChainError::Malformed("state lease"))?,
@@ -324,6 +391,7 @@ pub fn create_stream(dir: &Path, lease_id: u64, stream: Stream) -> Result<(), Ch
         started: false,
         last_sequence: 0,
         last_link: NO_PREVIOUS_LINK,
+        segment: None,
     };
     write_atomic(&path, state.to_json().to_string().as_bytes())
 }
@@ -347,6 +415,10 @@ pub struct BatchWriter<S: BatchStore> {
     genesis: [u8; 32],
     signer: CompositeKeyPair,
     state: ChainState,
+    /// The segment this run writes in (OW1b), opened by the first batch of the run. Its
+    /// predecessor is named by that first batch only: cleared once a batch of the segment is
+    /// sealed into the pending file.
+    run_segment: Option<Segment>,
     #[cfg(test)]
     fail_next_state_save: bool,
 }
@@ -376,6 +448,7 @@ impl<S: BatchStore> BatchWriter<S> {
             genesis,
             signer,
             state,
+            run_segment: None,
             #[cfg(test)]
             fail_next_state_save: false,
         };
@@ -437,6 +510,7 @@ impl<S: BatchStore> BatchWriter<S> {
             started: true,
             last_sequence: header.last_sequence,
             last_link: batch_link(&sealed),
+            segment: Some(header.segment.id),
             ..self.state.clone()
         };
         self.save_state(&advanced)?;
@@ -471,6 +545,14 @@ impl<S: BatchStore> BatchWriter<S> {
                 got: header.first_sequence,
             });
         }
+        // The batch belongs to this run's segment. The first batch of a run opens the segment
+        // and names the segment it continues with that segment's last recorded head. Nothing is
+        // named when no batch was recorded before, so an empty segment is never a predecessor.
+        let segment = match self.run_segment {
+            Some(segment) => segment,
+            None => self.open_segment()?,
+        };
+        let header = BatchHeader { segment, ..header };
         let sealed = seal_batch_linked(
             &self.recipient,
             &self.genesis,
@@ -481,6 +563,11 @@ impl<S: BatchStore> BatchWriter<S> {
             gaps,
         )?;
         write_atomic(&self.pending_path(), &encode_sealed(&sealed))?;
+        // The predecessor is in the pending bytes now; later batches of the segment carry none.
+        self.run_segment = Some(Segment {
+            id: segment.id,
+            predecessor: None,
+        });
         self.recover()?;
         Ok(WrittenBatch {
             name: object_name(header.lease_id, header.stream, header.first_sequence),
@@ -488,6 +575,26 @@ impl<S: BatchStore> BatchWriter<S> {
             last_sequence: header.last_sequence,
             link: self.state.last_link,
         })
+    }
+
+    /// Chooses the segment this run writes in. The id comes from the OS random source, and a
+    /// failed read opens nothing.
+    fn open_segment(&mut self) -> Result<Segment, ChainError> {
+        use rand::RngCore;
+        let mut id = [0u8; 16];
+        rand::rngs::OsRng
+            .try_fill_bytes(&mut id)
+            .map_err(|error| ChainError::Random(error.to_string()))?;
+        let predecessor = match (self.state.started, self.state.segment) {
+            (true, Some(segment)) => Some(Predecessor {
+                segment,
+                head: self.state.last_link,
+            }),
+            _ => None,
+        };
+        let segment = Segment { id, predecessor };
+        self.run_segment = Some(segment);
+        Ok(segment)
     }
 
     /// Finishes the pending batch, if one is on disk, with its own bytes. Returns whether
@@ -543,6 +650,7 @@ mod tests {
             stream: Stream::Stdout,
             first_sequence: first,
             last_sequence: last,
+            segment: Segment::default(),
         }
     }
 
@@ -826,14 +934,142 @@ mod tests {
         let mut trailing = bytes.clone();
         trailing.push(0);
         assert!(decode_sealed(&trailing).is_err());
-        let mut version = bytes;
+        let mut version = bytes.clone();
         version[4] = 9;
         assert!(decode_sealed(&version).is_err());
+        // Version 1 is the layout before segments: refused.
+        let mut v1 = bytes;
+        v1[4] = 1;
+        assert!(decode_sealed(&v1).is_err());
+    }
+
+    #[test]
+    fn a_run_opens_one_segment_and_only_its_first_batch_names_a_predecessor() {
+        let f = fixture();
+        create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
+        let mut writer = open_writer(&f, MemoryStore::new(), true).unwrap();
+        writer.write(header(0, 0), &[record(0)], &[]).unwrap();
+        writer.write(header(1, 1), &[record(1)], &[]).unwrap();
+        let first = stored(&writer.store, &object_name(LEASE, Stream::Stdout, 0));
+        let second = stored(&writer.store, &object_name(LEASE, Stream::Stdout, 1));
+        assert_eq!(first.header.segment.predecessor, None);
+        assert_ne!(
+            first.header.segment.id, [0u8; 16],
+            "the id is random, not zero"
+        );
+        assert_eq!(
+            second.header.segment,
+            Segment {
+                id: first.header.segment.id,
+                predecessor: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_restarted_run_opens_a_new_segment_that_names_the_last_recorded_head() {
+        let f = fixture();
+        create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
+        let mut run1 = open_writer(&f, MemoryStore::new(), true).unwrap();
+        run1.write(header(0, 0), &[record(0)], &[]).unwrap();
+        run1.write(header(1, 1), &[record(1)], &[]).unwrap();
+        let last = stored(&run1.store, &object_name(LEASE, Stream::Stdout, 1));
+        let first_segment = last.header.segment.id;
+        let last_link = batch_link(&last);
+        let store = run1.store;
+
+        let mut run2 = open_writer(&f, store, true).unwrap();
+        run2.write(header(2, 2), &[record(2)], &[]).unwrap();
+        run2.write(header(3, 3), &[record(3)], &[]).unwrap();
+        let opened = stored(&run2.store, &object_name(LEASE, Stream::Stdout, 2));
+        let next = stored(&run2.store, &object_name(LEASE, Stream::Stdout, 3));
+        assert_ne!(opened.header.segment.id, first_segment);
+        assert_eq!(
+            opened.header.segment.predecessor,
+            Some(Predecessor {
+                segment: first_segment,
+                head: last_link,
+            })
+        );
+        assert_eq!(
+            next.header.segment,
+            Segment {
+                id: opened.header.segment.id,
+                predecessor: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_frozen_batch_keeps_its_segment_across_a_restart_and_the_next_run_names_it() {
+        let f = fixture();
+        create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
+        let mut run1 = open_writer(&f, MemoryStore::new(), true).unwrap();
+        run1.write(header(0, 0), &[record(0)], &[]).unwrap();
+        let first = stored(&run1.store, &object_name(LEASE, Stream::Stdout, 0));
+        let first_segment = first.header.segment.id;
+        let store = run1.store;
+
+        // Run 2: the put of its first batch is refused, so the batch stays pending.
+        store.fail_next_put();
+        let mut run2 = open_writer(&f, store, true).unwrap();
+        assert!(run2.write(header(1, 1), &[record(1)], &[]).is_err());
+        assert!(f.dir.path().join(PENDING_FILE).exists());
+        let store = run2.store;
+
+        // Run 3: the pending batch is finished with its own bytes, in its own segment.
+        let mut run3 = open_writer(&f, store, true).unwrap();
+        assert!(!f.dir.path().join(PENDING_FILE).exists());
+        let frozen = stored(&run3.store, &object_name(LEASE, Stream::Stdout, 1));
+        assert_eq!(
+            frozen.header.segment.predecessor,
+            Some(Predecessor {
+                segment: first_segment,
+                head: batch_link(&first),
+            })
+        );
+        let frozen_segment = frozen.header.segment.id;
+
+        run3.write(header(2, 2), &[record(2)], &[]).unwrap();
+        let after = stored(&run3.store, &object_name(LEASE, Stream::Stdout, 2));
+        assert_ne!(after.header.segment.id, frozen_segment);
+        assert_eq!(
+            after.header.segment.predecessor,
+            Some(Predecessor {
+                segment: frozen_segment,
+                head: batch_link(&frozen),
+            })
+        );
+    }
+
+    #[test]
+    fn a_changed_segment_id_fails_the_check_before_anything_is_put() {
+        let f = fixture();
+        let sealed = seal_batch_linked(
+            &f.recipient,
+            &GENESIS,
+            &f.signer,
+            BatchHeader {
+                segment: Segment {
+                    id: [7; 16],
+                    predecessor: None,
+                },
+                ..header(0, 0)
+            },
+            &NO_PREVIOUS_LINK,
+            &[record(0)],
+            &[],
+        )
+        .unwrap();
+        let mut moved = sealed.clone();
+        moved.header.segment.id[0] ^= 1;
+        assert!(check_sealed(&f.signer.public_key(), &sealed).is_ok());
+        assert!(check_sealed(&f.signer.public_key(), &moved).is_err());
     }
 
     const GO_SEALED_PATH: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../../control-plane/internal/observationbatch/testdata/sealed_rust_v1.bin"
+        "/../../../control-plane/internal/observationbatch/testdata/sealed_rust_v2.bin"
     );
 
     /// Writes a sealed file the Go reader must parse back byte for byte:
