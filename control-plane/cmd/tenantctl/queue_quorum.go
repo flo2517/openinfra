@@ -135,7 +135,6 @@ func retryOwed(rec *consumerRecord, replicas []replicaRef,
 // a crash after the handover cannot lose it (Amendment 5).
 func finishOwed(recPath string, rec *consumerRecord, replicas []replicaRef,
 	ack func(replicaRef, uint64, [32]byte, bool) error) error {
-	rec.Quorum = true
 	if err := retryOwed(rec, replicas, ack); err != nil {
 		return err
 	}
@@ -149,7 +148,6 @@ func finishOwed(recPath string, rec *consumerRecord, replicas []replicaRef,
 // it. Every change is saved before the function returns.
 func finishAck(recPath string, rec *consumerRecord, replicas []replicaRef, quorum int, timeout time.Duration,
 	ack func(replicaRef, uint64, [32]byte, bool) error, dead bool) error {
-	rec.Quorum = true
 	if err := retryOwed(rec, replicas, ack); err != nil {
 		return err
 	}
@@ -198,6 +196,9 @@ func finishAck(recPath string, rec *consumerRecord, replicas []replicaRef, quoru
 	if moved != nil {
 		return moved
 	}
+	// Only a settle that reached a write quorum moves the consumer to quorum
+	// mode, and nothing moves it back (ADR-060 Amendment 5).
+	rec.Quorum = true
 	for _, r := range replicas {
 		if !accepted[r.providerHex] {
 			rec.Owed = append(rec.Owed, owedAck{Sequence: seq, Replica: r.providerHex,
@@ -260,7 +261,10 @@ func receiveQuorum(out io.Writer, f *queueFlags, queueBytes []byte, req *queuev1
 		return fmt.Errorf("refused: %w", err)
 	}
 	if rec.Delivered != nil {
-		return handleOpened(out, f, queueBytes, producer, recPath, &rec, replicas, pol, src, sk, pinned)
+		if err := handleOpened(out, f, queueBytes, producer, recPath, &rec, replicas, pol, src, sk, pinned); err != nil {
+			return err
+		}
+		return markQuorum(recPath, queueBytes, producer)
 	}
 	expected := rec.AckedSequence + 1
 	// A read takes no lease and counts no receive (Amendment 5, QA1): visibility
@@ -280,7 +284,10 @@ func receiveQuorum(out io.Writer, f *queueFlags, queueBytes []byte, req *queuev1
 		if i < 0 {
 			return errors.New("refused: no agreeing replica returns an entry that opens")
 		}
-		return recordAndOpen(out, recPath, queueBytes, producer, responses[i], pinned, sk)
+		if err := recordAndOpen(out, recPath, queueBytes, producer, responses[i], pinned, sk); err != nil {
+			return err
+		}
+		return markQuorum(recPath, queueBytes, producer)
 	case queueconsume.NotDelivered:
 		return fmt.Errorf("not delivered: %s; replicas that disagree: %v; nothing is recorded or acknowledged", d.Detail, d.Disagree)
 	default:
@@ -358,4 +365,19 @@ func ackQuorum(out io.Writer, f *queueFlags, queueBytes []byte, producer [32]byt
 	}
 	fmt.Fprintf(out, "acknowledged sequence %d; owed acks: %d\n", sequence, len(rec.Owed))
 	return nil
+}
+
+// markQuorum records that this consumer read through its policy. It is called
+// only after a quorum read succeeded. A refused read never sets the flag, and
+// nothing clears it (ADR-060 Amendment 5).
+func markQuorum(recPath string, queueBytes []byte, producer [32]byte) error {
+	rec, err := loadConsumerRecord(recPath, queueBytes, producer)
+	if err != nil {
+		return err
+	}
+	if rec.Quorum {
+		return nil
+	}
+	rec.Quorum = true
+	return saveConsumerRecord(recPath, rec)
 }

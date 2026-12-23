@@ -531,10 +531,9 @@ mod tests {
         assert!(tls_key_pin("not a certificate").is_err());
     }
 
-    /// PB1: the publisher runs with no Control Plane and sends its PUT. A fake
-    /// mailbox receives it at the right path and body size, and answers 204.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_publisher_sends_its_record_to_a_mailbox_without_a_control_plane() {
+    /// A fake mailbox: it takes one request, answers 204 and sends the raw
+    /// request bytes back through the channel.
+    fn fake_mailbox() -> (u16, std::sync::mpsc::Receiver<Vec<u8>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (seen_tx, seen_rx) = std::sync::mpsc::channel();
@@ -563,7 +562,65 @@ mod tests {
             let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
             let _ = seen_tx.send(request);
         });
+        (port, seen_rx)
+    }
 
+    /// ADR-049 Amendment 6: after a rotation the identity seed holds the new
+    /// key, and the account stays the same. The publisher is given only the
+    /// seed and never reads the account, so it signs and PUTs under the new
+    /// key. Nothing compares the account with the key, so nothing can skip.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rotated_key_publishes_its_record_under_the_new_key() {
+        let (port, seen_rx) = fake_mailbox();
+        let state_dir = tempfile::tempdir().unwrap();
+        let state_path = state_dir.path().join("endpoint-signed-at");
+        let settings = Settings {
+            targets: own_targets(&format!("http://127.0.0.1:{port}"), "", true).unwrap(),
+            off_the_published_list: false,
+            ingress_kbps: 1000,
+            egress_kbps: 500,
+        };
+        let rotated_seed = [10u8; 32];
+        spawn(
+            settings,
+            rotated_seed,
+            [7u8; 32],
+            "203.0.113.7:7443".to_string(),
+            state_path.clone(),
+            || async { Ok([0x47u8; 32]) },
+        );
+
+        let request =
+            tokio::task::spawn_blocking(move || seen_rx.recv_timeout(Duration::from_secs(15)))
+                .await
+                .unwrap()
+                .expect("the mailbox must receive the PUT for the rotated key");
+        let provider = SigningKey::from_bytes(&rotated_seed)
+            .verifying_key()
+            .to_bytes();
+        let hex: String = provider.iter().map(|b| format!("{b:02x}")).collect();
+        let text = String::from_utf8_lossy(&request);
+        assert!(
+            text.starts_with(&format!("PUT /endpoint-records/{hex} ")),
+            "the PUT must go under the new key, got: {}",
+            &text[..text.len().min(80)]
+        );
+        let body = request
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|end| &request[end + 4..])
+            .unwrap();
+        let record =
+            agent_core::endpoint_record::EndpointRecord::verify(body, [0x47u8; 32], unix_now())
+                .expect("the rotated key's record must verify");
+        assert_eq!(record.provider_public_key, provider);
+    }
+
+    /// PB1: the publisher runs with no Control Plane and sends its PUT. A fake
+    /// mailbox receives it at the right path and body size, and answers 204.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_publisher_sends_its_record_to_a_mailbox_without_a_control_plane() {
+        let (port, seen_rx) = fake_mailbox();
         let state_dir = tempfile::tempdir().unwrap();
         let state_path = state_dir.path().join("endpoint-signed-at");
         let settings = Settings {
