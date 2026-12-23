@@ -25,7 +25,6 @@ import (
 
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/gateway"
-	"github.com/openinfra/network/internal/gatewaychain"
 )
 
 type multi []string
@@ -49,6 +48,8 @@ func hex32(name, s string) ([32]byte, error) {
 	copy(out[:], b)
 	return out, nil
 }
+
+func randFloat() float64 { return rand.Float64() }
 
 func run() error {
 	flags := flag.NewFlagSet("gateway", flag.ContinueOnError)
@@ -99,8 +100,6 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	signKey := ed25519.NewKeyFromSeed(seed[:])
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
@@ -124,102 +123,24 @@ func run() error {
 	if err != nil {
 		return err
 	}
-
-	// The route: one group, read from the chain; each lease's address from its signed record.
-	gw, err := gateway.New(gateway.Config{
-		Enabled:                *enable,
-		ListenAddr:             *routeAddr,
-		AllowLoopbackEndpoints: *dev,
-		AllowedObservers:       []string{gateway.SelfObserver},
-		NoOwnAddresses:         true,
-		Quorum:                 1,
-		Now:                    now,
-	})
+	a, err := wire(settings{
+		account:       acct,
+		consumer:      cons,
+		commitment:    comm,
+		genesis:       genesis,
+		transportKey:  ed25519.NewKeyFromSeed(seed[:]),
+		mailboxes:     mailboxes,
+		dev:           *dev,
+		intakeAddr:    *intakeAddr,
+		routeAddr:     *routeAddr,
+		sniAddr:       *sniAddr,
+		sniName:       *sniName,
+		revisionsFile: *revisionsFile,
+	}, reg, func(gw *gateway.Gateway) (gateway.EndpointProber, error) {
+		return gateway.NewProberFor(gw, now, *dev)
+	}, now)
 	if err != nil {
 		return err
 	}
-	prober, err := gateway.NewProberFor(gw, now, *dev)
-	if err != nil {
-		return err
-	}
-	records := gateway.LeaseRecordClient{
-		HTTP:      &http.Client{Timeout: 5 * time.Second},
-		Dev:       *dev,
-		Key:       signKey,
-		Account:   acct,
-		Genesis:   genesis,
-		Mailboxes: mailboxes,
-	}
-	source := gatewaychain.RouteSource{
-		Chain:         reg,
-		Records:       records,
-		Genesis:       genesis,
-		Now:           now,
-		AllowLoopback: *dev,
-	}
-	joined, err := gateway.NewJoined(source, gateway.NewDeclared())
-	if err != nil {
-		return err
-	}
-	builder, err := gateway.NewRouteBuilder(gw, joined, prober, gateway.Group{Consumer: cons, Commitment: comm}, gateway.DefaultRouteTTL, now)
-	if err != nil {
-		return err
-	}
-
-	revisions, err := gateway.OpenRevisionStore(*revisionsFile, now)
-	if err != nil {
-		return err
-	}
-	defer revisions.Close()
-	caller, err := gateway.NewIngressCaller(acct, genesis, gatewaychain.Leases{Chain: reg}, revisions)
-	if err != nil {
-		return err
-	}
-	intake, err := gateway.NewIntake(caller, gateway.NewDeclared(), headReader(reg, rpc))
-	if err != nil {
-		return err
-	}
-	intakeLn, err := intake.Listen(*intakeAddr)
-	if err != nil {
-		return err
-	}
-
-	errs := make(chan error, 4)
-	go func() { errs <- intake.Serve(ctx, intakeLn) }()
-	go func() { errs <- gw.Serve(ctx) }()
-	go func() { errs <- builder.Run(ctx, gateway.DefaultRefreshInterval, rand.Float64) }()
-	if *sniAddr != "" {
-		sni, err := gateway.NewSNIListener(gateway.SNIConfig{Enabled: true, ListenAddr: *sniAddr})
-		if err != nil {
-			return err
-		}
-		if *sniName != "" {
-			if err := sni.SetRoute(*sniName, gw); err != nil {
-				return err
-			}
-		}
-		go func() { errs <- sni.Serve(ctx) }()
-	}
-	logger.Info("gateway: started", "intake", *intakeAddr, "route", *routeAddr, "sni", *sniAddr)
-	select {
-	case <-ctx.Done():
-		return nil
-	case err := <-errs:
-		return err
-	}
-}
-
-// headReader pins one finalized head and its number for a decision.
-func headReader(reg *blockchainbridge.Registrar, _ *blockchainbridge.RPCClient) gateway.HeadReader {
-	return func(ctx context.Context) (string, uint64, error) {
-		hash, err := reg.ReadHead(ctx)
-		if err != nil {
-			return "", 0, err
-		}
-		number, err := reg.HeaderNumberAt(ctx, hash)
-		if err != nil {
-			return "", 0, err
-		}
-		return hash, number, nil
-	}
+	return a.serve(ctx, logger)
 }

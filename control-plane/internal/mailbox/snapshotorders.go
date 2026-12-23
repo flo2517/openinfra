@@ -355,8 +355,14 @@ func (s *Server) putSnapshotOrder(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "mailbox: the finalized head is unavailable; refusing")
 		return
 	}
-	if _, err := s.orders.Put(leaseID, sequence, body, head); err != nil {
+	err = s.admit(len(body), func() error {
+		_, err := s.orders.Put(leaseID, sequence, body, head)
+		return err
+	})
+	if err != nil {
 		switch err {
+		case ErrByteBudget:
+			writeError(w, http.StatusServiceUnavailable, err.Error())
 		case ErrOrderConflict:
 			writeError(w, http.StatusConflict, err.Error())
 		case ErrOrderSequenceTooFar, ErrOrderSequenceZero:
@@ -413,19 +419,19 @@ func (s *Server) EnableSnapshotOrders(maxLeases int) {
 // sweepSnapshotOrders drops expired entries at the finalized head, and the
 // orders of every lease that is no longer Active (ended, or gone). A chain
 // read failure keeps them until the next sweep. Does nothing while the route is off.
-func (s *Server) sweepSnapshotOrders(ctx context.Context) int {
+func (s *Server) sweepSnapshotOrders(ctx context.Context, chain ChainValidator) int {
 	if s.orders == nil {
 		return 0
 	}
 	before := len(s.orders.LeaseIDs())
-	if head, err := s.validator.FinalizedBlock(ctx); err == nil {
+	if head, err := chain.FinalizedBlock(ctx); err == nil {
 		s.orders.PruneAll(head)
 	} else {
 		s.log.Warn("sweep: finalized head unavailable; expired orders kept until the next sweep", "err", err)
 	}
 	dropped := 0
 	for _, leaseID := range s.orders.LeaseIDs() {
-		facts, exists, err := s.validator.Lease(ctx, leaseID)
+		facts, exists, err := chain.Lease(ctx, leaseID)
 		if err != nil {
 			s.log.Warn("sweep: snapshot order check failed; retrying on the next sweep", "lease_id", leaseID, "err", err)
 			continue

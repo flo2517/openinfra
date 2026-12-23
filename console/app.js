@@ -13,7 +13,7 @@ import { visibleText } from './src/visible-text.js';
 import { pinFinalized } from './src/finalized-rpc.js';
 import { readNetwork } from './src/mesh.js';
 import { readBucket } from './src/bucket.js';
-import { readQueue } from './src/queue.js';
+import { readQueue, queueIdHashOf } from './src/queue.js';
 import { gpuLabel } from './src/gpu-label.js';
 import { createReadGuard } from './src/read-guard.js';
 import { meshRowCells } from './src/mesh-row.js';
@@ -72,17 +72,18 @@ function clearFigures() {
   document.getElementById('deploy-errors').hidden = true;
   // CR16: the private network view is a chain figure too; it is cleared with the rest.
   document.getElementById('mesh-body').replaceChildren();
-  document.getElementById('mesh-status').textContent = '';
+  // A read still in flight when the gate closes must not leave its view blank without a reason.
+  document.getElementById('mesh-status').textContent = 'Runtime non vérifié : aucun réseau lu.';
   // CR16: the bucket pointer view, the same rule.
   const bucketDetail = document.getElementById('bucket-detail');
   bucketDetail.hidden = true;
   for (const dd of bucketDetail.querySelectorAll('dd')) dd.textContent = '';
-  document.getElementById('bucket-status').textContent = '';
+  document.getElementById('bucket-status').textContent = 'Runtime non vérifié : aucun pointeur lu.';
   // CR16: the queue record view, the same rule.
   const queueDetail = document.getElementById('queue-detail');
   queueDetail.hidden = true;
   for (const dd of queueDetail.querySelectorAll('dd')) dd.textContent = '';
-  document.getElementById('queue-status').textContent = '';
+  document.getElementById('queue-status').textContent = 'Runtime non vérifié : aucune file lue.';
 }
 
 async function main() {
@@ -447,7 +448,8 @@ function wireQueueView(connection, gate) {
         status.textContent = 'Runtime non vérifié : aucune file lue.';
         return;
       }
-      const record = await readQueue(rpc, owner, queue);
+      // The field is the raw queue id given to tenantctl; the page derives the hash the chain keys on.
+      const record = await readQueue(rpc, owner, queueIdHashOf(owner, queue));
       if (!guard.isLatest(mine)) return;
       if (!gate.allowed()) {
         status.textContent = 'Runtime non vérifié : aucune file lue.';

@@ -7,6 +7,7 @@ mod endpoint_publish;
 #[allow(dead_code)] // wired by the deploy/stop emission change, see event_emit.rs
 mod event_emit;
 mod float;
+mod lease_records;
 mod mesh;
 mod mtls;
 mod network_mailboxes;
@@ -114,7 +115,12 @@ enum Commands {
     },
     Join,
     Heartbeat,
-    Start,
+    Start {
+        /// ADR-069 Amendment 3: publish the signed lease endpoint records. Needs
+        /// agent.lease_records in config.yaml too; off otherwise.
+        #[arg(long)]
+        lease_records: bool,
+    },
     /// ADR-053 Amendment 4: prints (or writes) the provider's key statement, the
     /// composite key bound to the chain's genesis and signed by it. It reads only
     /// the local identity, so it needs no chain.
@@ -475,6 +481,54 @@ async fn handle_activate() -> Result<()> {
 /// form `controlplane-admin fund-account` and the dev funding script take).
 /// Purely local -- the identity key is read, its public half printed; no
 /// chain access, any mode.
+/// ADR-068 Amendment 3: with `storage.advertised_address` set, signs the
+/// address and keeps it in the mailboxes. Nothing is published without it.
+async fn publish_storage_address(
+    config: &AgentConfig,
+    identity_manager: &Ed25519IdentityManager,
+    chain: Option<Arc<dyn agent_chain::ChainVerifier>>,
+    published_mailboxes: Option<&serde_json::Value>,
+) -> anyhow::Result<()> {
+    let Some(advertised) = config.storage.advertised_address.as_deref() else {
+        return Ok(());
+    };
+    let address = agent_core::endpoint_publisher::record_endpoint(advertised)
+        .map_err(|error| anyhow::anyhow!("storage.advertised_address: {error}"))?;
+    let settings = endpoint_publish::Settings::load(published_mailboxes)?;
+    let (Some(settings), Some(verifier)) = (settings, chain) else {
+        tracing::error!(
+            "storage.advertised_address is set, but publishing it needs a chain (chain_mode) and mailboxes: it is NOT published"
+        );
+        return Ok(());
+    };
+    let account = identity_manager.account().await?;
+    info!(
+        %address,
+        "storage node: this address is published; it is public for good"
+    );
+    let state_path = PathBuf::from(format!(
+        "{}-storage-signed-at",
+        config.executor.state_path.display()
+    ));
+    endpoint_publish::spawn_storage(
+        settings,
+        identity_manager.ed25519_seed(),
+        account,
+        address,
+        state_path,
+        move || {
+            let verifier = Arc::clone(&verifier);
+            async move {
+                verifier
+                    .signing_genesis_hash()
+                    .await
+                    .map_err(|error| anyhow::anyhow!("{error}"))
+            }
+        },
+    );
+    Ok(())
+}
+
 async fn handle_account() -> Result<()> {
     let config = load_config()?;
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
@@ -967,7 +1021,7 @@ async fn start_image_layers_mirror(
     Ok(Some((task, records)))
 }
 
-async fn handle_start(dev: bool) -> Result<()> {
+async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // The mTLS Agent takes its Portal keys from config.yaml, so it starts only
     // on one that no other account can write.
     let config = if dev {
@@ -1822,6 +1876,13 @@ async fn handle_start(dev: bool) -> Result<()> {
     // in dev mode too. A node that cannot start stops the Agent's start.
     if config.storage.enabled {
         storage::start(&config, &identity_manager, chain_verifier.clone()).await?;
+        publish_storage_address(
+            &config,
+            &identity_manager,
+            chain_verifier.clone(),
+            published_mailboxes.as_ref(),
+        )
+        .await?;
     }
 
     let addr: SocketAddr = config.agent.listen_address.parse()?;
@@ -1832,6 +1893,11 @@ async fn handle_start(dev: bool) -> Result<()> {
     let function_sweep_chain = chain_verifier.clone();
     // The endpoint-record publisher's inputs, taken before the server state moves them.
     let publisher_chain = chain_verifier.clone();
+    let lease_chain = chain_verifier.clone();
+    let lease_records_on = config.agent.lease_records;
+    let lease_endpoint = config.agent.advertised_endpoint.clone();
+    let lease_key_path = config.security.key_path.clone();
+    let lease_state_path = config.executor.state_path.clone();
     let publisher_endpoint = config.agent.advertised_endpoint.clone();
     let publisher_key_path = config.security.key_path.clone();
     let publisher_state_path = config.executor.state_path.clone();
@@ -1873,6 +1939,9 @@ async fn handle_start(dev: bool) -> Result<()> {
             ),
             Ok(None) => {}
             Err(error) => warn!(error = %format!("{error:#}"), "the endpoint mailboxes are malformed; the endpoint publisher is off in dev mode"),
+        }
+        if lease_records_flag || lease_records_on {
+            warn!("lease records are NOT published on the --dev plaintext listener: they need TLS");
         }
         tonic::transport::Server::builder()
             .add_service(service)
@@ -1944,6 +2013,50 @@ async fn handle_start(dev: bool) -> Result<()> {
                     "endpoint mailboxes are configured, but the endpoint publisher needs a chain (chain_mode) and an advertised_endpoint: it is NOT publishing"
                 ),
             }
+        }
+        // ADR-069 Amendment 3: the signed lease endpoint records. Off unless the config key
+        // and --lease-records are both set. They need a chain, and an advertised endpoint.
+        match (lease_records_on, lease_records_flag) {
+            (false, false) => {}
+            (true, false) | (false, true) => error!(
+                "lease records are NOT published: both agent.lease_records in config.yaml and --lease-records are needed"
+            ),
+            (true, true) => match (lease_chain, lease_records::Settings::load(published_mailboxes.as_ref())) {
+                (Some(_), Ok(Some(_))) if chain_account.is_none() => error!("lease records are NOT published: the provider account is not known"),
+                (_, Err(error)) => error!(error = %format!("{error:#}"), "lease records are NOT published: the mailbox list is malformed"),
+                (_, Ok(None)) => error!("lease records are NOT published: the chain spec publishes no mailbox"),
+                (None, Ok(Some(_))) => error!("lease records are NOT published: they need a chain (chain_mode)"),
+                (Some(chain), Ok(Some(settings))) => {
+                    match agent_core::endpoint_publisher::record_endpoint(&lease_endpoint) {
+                        Err(error) => error!(%error, "lease records are NOT published: the advertised endpoint is refused"),
+                        Ok(host_port) => {
+                            let seed = Ed25519IdentityManager::new(lease_key_path.clone())?.ed25519_seed();
+                            let pin = endpoint_publish::tls_key_pin(
+                                std::str::from_utf8(&certificate)
+                                    .map_err(|_| anyhow::anyhow!("the serving certificate is not PEM"))?,
+                            )?;
+                            let store_path = PathBuf::from(format!(
+                                "{}-lease-signed-at",
+                                lease_state_path.display()
+                            ));
+                            let inputs = lease_records::Inputs {
+                                account: chain_account.unwrap_or_default(),
+                                seed,
+                                key_fingerprint: pin,
+                                host_port,
+                                store_path,
+                            };
+                            let local = Arc::clone(&local_state);
+                            lease_records::spawn(
+                                settings,
+                                inputs,
+                                chain,
+                                Box::new(move || lease_records::local_lease_ids(&local)),
+                            )?;
+                        }
+                    }
+                }
+            },
         }
         // A removed or added key applies without a restart.
         authz::spawn_reload(portals.clone(), || {
@@ -4062,7 +4175,7 @@ async fn main() -> Result<()> {
         Commands::ProviderKeyStatement { genesis_hex, out } => {
             handle_provider_key_statement(&genesis_hex, out.as_deref())?
         }
-        Commands::Start => handle_start(cli.dev).await?,
+        Commands::Start { lease_records } => handle_start(cli.dev, lease_records).await?,
         Commands::Join => handle_join(cli.dev).await?,
         Commands::Heartbeat => handle_heartbeat(cli.dev).await?,
         Commands::Bond { amount } => handle_bond(amount).await?,
