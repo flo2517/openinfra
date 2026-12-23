@@ -13,6 +13,7 @@ import { visibleText } from './src/visible-text.js';
 import { pinFinalized } from './src/finalized-rpc.js';
 import { readNetwork } from './src/mesh.js';
 import { readBucket } from './src/bucket.js';
+import { gpuLabel } from './src/gpu-label.js';
 import { checkRuntime } from './src/verified-runtime.js';
 import { createRuntimeGate } from './src/runtime-gate.js';
 
@@ -39,6 +40,7 @@ function renderCatalogue(result) {
       entry.offer.storage.toString(),
       entry.available ? `${entry.available.cpu} CPU / ${entry.available.ram} RAM / ${entry.available.storage} stockage` : 'incohérent',
       visibleText(new TextDecoder().decode(entry.offer.zone)) || '(non déclaré)',
+      gpuLabel(entry.offer),
     ];
     for (const value of cells) {
       const cell = document.createElement('td');
@@ -65,6 +67,14 @@ function clearFigures() {
   summary.textContent = '';
   document.getElementById('deploy-call').textContent = '';
   document.getElementById('deploy-errors').hidden = true;
+  // CR16: the private network view is a chain figure too; it is cleared with the rest.
+  document.getElementById('mesh-body').replaceChildren();
+  document.getElementById('mesh-status').textContent = '';
+  // CR16: the bucket pointer view, the same rule.
+  const bucketDetail = document.getElementById('bucket-detail');
+  bucketDetail.hidden = true;
+  for (const dd of bucketDetail.querySelectorAll('dd')) dd.textContent = '';
+  document.getElementById('bucket-status').textContent = '';
 }
 
 async function main() {

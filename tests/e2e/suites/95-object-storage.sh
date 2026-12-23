@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Suite 95: decentralized object storage (ADR-068 slices 1 to 3, issue #58).
+# Suite 95: decentralized object storage (ADR-068 slices 1 to 3 and ADR-074,
+# issue #58).
 #
 # Three disposable Provider Agents join the real chain with their storage node
 # on. A tenant drives `tenantctl object` against them: the client learns each
@@ -9,7 +10,8 @@
 # Asserted: three copies and identical bytes back; an audit that names a lost
 # copy and a repair that restores it; a damaged copy that repair detects and
 # replaces; put, get, list, delete, multipart upload and byte range through
-# `tenantctl s3 serve`; a read and a
+# `tenantctl s3 serve`; a bucket published on chain, then recovered into an
+# empty index and read back with the Control Plane stopped; a read and a
 # 2-of-3 write with one node's Agent stopped; a storage
 # key the operators did not list is refused; a key that is not listed reads an
 # object under the tenant's read grant (ADR-068 Amendment 1), and is refused
@@ -131,7 +133,9 @@ e2e_reader() {
   E2E_CHAIN="$chain" go test -C "$repo_root/control-plane" -tags e2e -count=1 -run "^$1\$" \
     ./pkg/tenantobjects/ >"$work/grant.log" 2>&1 || fail "$2: $(cat "$work/grant.log")"
 }
-lease=$((9000000000 + RANDOM))
+# Below the lease pallet's RESERVED_ID_BASE (2^32): `create_lease` refuses the
+# ids above it, which belong to on-chain scheduling.
+lease=$((4000000000 + RANDOM))
 E2E_BRIDGE_KEY="$repo_root/deployments/local/certs/bridge-key.pem" E2E_PROVIDER="${accounts[2]}" \
   E2E_LEASE="$lease" E2E_CONSUMER_OUT="$work/consumer" e2e_reader TestE2ECreateLease "no lease for node 3"
 consumer="$(cat "$work/consumer")"
@@ -226,6 +230,51 @@ start_upload
 [[ "$(s3_status -X DELETE "$s3/e2e-bucket/mp?uploadId=$upload")" == 204 ]] || fail "S3 abort multipart upload"
 [[ "$(s3_status "$s3/e2e-bucket/mp")" == 404 ]] || fail "an aborted upload left an object"
 log "the S3 gateway stores, returns, lists and deletes, in one piece and in parts"
+
+# A published bucket (ADR-074): the list of objects goes to the nodes, sealed,
+# and its pointer to the chain. A wallet pays the fee and the deposit.
+(umask 077 && head -c 32 /dev/urandom >"$work/wallet.key")
+wallet_account="$("$tenantctl" account --wallet "$work/wallet.key" 2>/dev/null)"
+[[ "$wallet_account" =~ ^[0-9a-f]{64}$ ]] || fail "no wallet account"
+SUBSTRATE_RPC_URL="$chain" "$repo_root/deployments/scripts/fund-dev-providers.sh" \
+  "$wallet_account:storage-tenant" >"$work/fund.log" 2>&1 || fail "funding the tenant: $(cat "$work/fund.log")"
+
+bucket() {
+  # bucket <command> <index> [flags...]
+  local command="$1" index="$2"
+  shift 2
+  "$tenantctl" object "$command" --index "$index" --root "$work/root.seed" --key "$work/storage.key" \
+    --chain "$chain" --wallet "$work/wallet.key" "$@"
+}
+
+register_cleanup "\"\${compose[@]}\" start control-plane >/dev/null 2>&1 || true"
+"${compose[@]}" stop control-plane >/dev/null || fail "stopping the control plane"
+output="$(bucket publish "$work/index.json" --bucket e2e-published --nodes "$node_list")" || fail "publish"
+grep -q "sequence 1, 3 objects" <<<"$output" || fail "publish: $output"
+output="$(bucket pull "$work/recovered.json" --bucket e2e-published --nodes "$node_list")" || fail "pull"
+grep -q "sequence 1, 3 objects" <<<"$output" || fail "pull: $output"
+"$tenantctl" object get --index "$work/recovered.json" --key "$work/storage.key" --chain "$chain" \
+  --root "$work/root.seed" --name big --out "$work/recovered.out" || fail "get through the recovered index"
+cmp "$work/big" "$work/recovered.out" || fail "the recovered object is different"
+output="$("$tenantctl" object buckets --root "$work/root.seed" --key "$work/storage.key" --chain "$chain" \
+  --wallet "$work/wallet.key" --nodes "$node_list")" || fail "buckets"
+grep -q '"e2e-published"' <<<"$output" || fail "buckets: $output"
+# A second publication from the recovered index moves the sequence on, and the
+# first index is then behind.
+output="$(bucket publish "$work/recovered.json" --bucket e2e-published --nodes "$node_list")" || fail "publish again"
+grep -q "sequence 2" <<<"$output" || fail "publish again: $output"
+if output="$(bucket publish "$work/index.json" --bucket e2e-published --nodes "$node_list" 2>&1)"; then
+  fail "a stale index published over a newer one"
+fi
+grep -q "published from elsewhere since" <<<"$output" || fail "the stale publication was refused for another reason: $output"
+bucket pull "$work/index.json" --bucket e2e-published --nodes "$node_list" >/dev/null || fail "pull after publish"
+# Removing the record also removes the manifests, so that rm can leave the
+# nodes empty below.
+"$tenantctl" object unpublish --index "$work/index.json" --root "$work/root.seed" --key "$work/storage.key" \
+  --chain "$chain" --wallet "$work/wallet.key" || fail "unpublish"
+"${compose[@]}" start control-plane >/dev/null || fail "restarting the control plane"
+wait_service_healthy control-plane 60 || fail "control-plane did not become healthy again"
+log "a bucket was published, recovered without its index and unpublished"
 
 kill "$(cat "$work/node-1/agent.pid")"
 round_trip big
