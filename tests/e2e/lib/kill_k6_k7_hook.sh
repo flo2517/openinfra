@@ -140,11 +140,13 @@ elif settle_reward_out="$("$kc" settle-reward -rpc "$E2E_HOOK_CHAIN_RPC" -key "$
     k6_status="fail"; k6_note="the provider's points could not be read before or after the settle (before=${points_before:-unreadable}, after=${points_after:-unreadable})"
   elif (( points_after - points_before != processed )); then
     k6_status="fail"; k6_note="the provider's points moved by $((points_after - points_before)) but the pallet credited $processed for lease $lease"
-  elif "$kc" reputation -rpc "$E2E_HOOK_CHAIN_RPC" -provider "$E2E_HOOK_PROVIDER" >/dev/null 2>&1; then
-    k6_status="pass"
-    k6_note="lease $lease was credited exactly once: ProcessedLeases holds $processed and the provider's points moved $points_before -> $points_after by the same amount, with a reputation vector present. This proves exactly-once crediting, not that the reward formula is right (the formula's own unit tests cover that). Not asserted: validator challenges and round closure (#361)."
   else
-    k6_status="fail"; k6_note="the points match the pallet's record but no reputation vector exists for the provider"
+    # No reputation-vector check here: a vector comes from validator rounds, which suite
+    # 90 does not run (suite 94), and the pallet does not need one (it uses the neutral
+    # default for an unscored provider). The early look (51240671081) showed the settle
+    # itself worked (points 0 -> 943) and only that check failed.
+    k6_status="pass"
+    k6_note="lease $lease was credited exactly once: ProcessedLeases holds $processed and the provider's points moved $points_before -> $points_after by the same amount. This proves exactly-once crediting, not that the reward formula is right (the formula's own unit tests cover that). Not asserted: validator challenges, reputation vectors and round closure (suite 94, #361)."
   fi
 else
   k6_status="fail"; k6_note="settle_provider_reward was refused: $settle_reward_out"
