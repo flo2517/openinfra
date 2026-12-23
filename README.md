@@ -22,7 +22,7 @@ OpenInfra Network is an MVP of a decentralized provider cloud. Independent provi
 3. **Run.** The Agent runs the container through Docker. A workload is reported `RUNNING` only once its lease is `Active` at a **finalized** block and the Agent has confirmed the container is up.
 4. **Account.** Availability evidence from Network Validators feeds reputation, and escrowed payments and Reward Points settle on chain.
 
-**Agent chain access** ([ADR-044](docs/adr/044-agent-chain-access-and-pull-dispatch.md)) is opt-in through `chain_mode`, which is `off` by default.
+**Agent chain access** ([ADR-044](docs/adr/044-agent-chain-access-and-pull-dispatch.md)) is opt-in through `chain_mode`, which is `off` by default. A provider is paid from an escrow only in `verify` or `pull` mode, where its Agent submits its own signed statements.
 - In `verify` mode, the Agent checks every pushed deploy against finalized chain state with an embedded smoldot light client, and signs its own deploy confirmation.
 - In `pull` mode, it also discovers its leases from the chain, and abandons leases that never receive a spec.
 
