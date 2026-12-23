@@ -1307,7 +1307,7 @@ impl crate::specdelivery::RunningAttestor for ProviderEventEmitter {
 }
 
 impl agent_chain::abandon::AbandonedSink for ProviderEventEmitter {
-    /// ADR-039 Amendment 6: the lease's spec never arrived, so its subject is
+    /// ADR-039 Amendment 6: the lease did not start in time, so its subject is
     /// the scheduling record's commitment, written as `0x` and lowercase hex.
     /// The observer finds it from the tenant's spec (attestobserve.AbandonedSubject).
     fn abandoned(&self, lease_id: u64, workload_id_hash: [u8; 32]) {
