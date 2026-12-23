@@ -264,3 +264,29 @@ func TestHeadNameIsTheWholeNameWithItsSegment(t *testing.T) {
 		t.Fatalf("a copy under another segment was read as the head: %d kept, %d refused", len(heads), refused)
 	}
 }
+
+// SG17: the deletion refuses when a head in the folder cannot be verified, before it asks anything,
+// and never deletes the newest verified head of a segment.
+func TestDeleteRefusesAnUnverifiedHeadAndTheNewest(t *testing.T) {
+	blob, pub := headRustVector(t)
+	own := headFileName(t, blob)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, own), blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "junk.head"), []byte("not a head"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errs strings.Builder
+	err := deleteListedHeads(dir, 42, observationbatch.StreamStdout, pub, filled(0xaa), []string{own}, "k", "n", "c", false, true, &out, &errs)
+	if err == nil || !strings.Contains(err.Error(), "cannot be read or verified") {
+		t.Fatalf("an unverified head in the folder did not refuse: %v", err)
+	}
+	if err := os.Remove(filepath.Join(dir, "junk.head")); err != nil {
+		t.Fatal(err)
+	}
+	err = deleteListedHeads(dir, 42, observationbatch.StreamStdout, pub, filled(0xaa), []string{own}, "k", "n", "c", false, true, &out, &errs)
+	if err == nil || !strings.Contains(err.Error(), "newest verified head") {
+		t.Fatalf("the newest verified head was not refused: %v", err)
+	}
+}

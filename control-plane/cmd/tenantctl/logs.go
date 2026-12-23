@@ -51,6 +51,9 @@ func runLogs(args []string) error {
 	key := flags.String("key", "", "the wallet seed file, for the storage client key (with --from-storage)")
 	acceptLaterStart := flags.Bool("accept-later-start", false, "accept that the stream now starts later, e.g. after retention removed its old batches (shorter or re-sealed streams still alert). For a single read by a person, not for scripts: it moves the remembered start")
 	oldHeads := flags.Bool("old-heads", false, "list the head objects the tenant could remove: all but the newest three verified per segment, never the head the saved progress relies on. Read-only: nothing is deleted (deletion waits for the storage listing)")
+	deleteOldHeads := flags.Bool("delete-old-heads", false, "delete the old heads --old-heads lists, from the storage nodes in --nodes (SG17); needs --yes")
+	yes := flags.Bool("yes", false, "confirm the deletion (with --delete-old-heads)")
+	nodesFlag := flags.String("nodes", "", "the storage nodes, <account>@<host>:<port>,... (with --delete-old-heads)")
 	acceptFork := flags.String("accept-fork", "", "accept named forks, comma-separated, each <sequence>:<segment>:<segment> (SG6). A named fork is reported with both branches; its records are not printed yet")
 	raw := flags.Bool("raw", false, "print payload control bytes as they are (default: escaped, so a payload cannot forge or hide a report line)")
 	strict := flags.Bool("strict", false, "exit 3 when a gap is declared, 4 when the stream has no closing record (for scripts)")
@@ -174,7 +177,7 @@ func runLogs(args []string) error {
 	}
 	reportHeads(os.Stderr, heads, refusedHeads+offChain, report, finalized)
 	report.HeadHeight = newestHeight(heads)
-	if *oldHeads {
+	if *oldHeads || *deleteOldHeads {
 		file, err := readProgress(progressPath(*pinPath))
 		if err != nil {
 			return fmt.Errorf("--old-heads: the progress file cannot be read, so nothing is listed: %w", err)
@@ -187,10 +190,13 @@ func runLogs(args []string) error {
 		if err != nil {
 			return err
 		}
+		if *deleteOldHeads {
+			return deleteListedHeads(dir, *leaseID, stream, composite, genesis, names, *key, *nodesFlag, *chainRPC, *trustRPC, *yes, os.Stdout, os.Stderr)
+		}
 		for _, name := range names {
 			fmt.Fprintf(os.Stdout, "old head (not deleted): %s\n", name)
 		}
-		fmt.Fprintf(os.Stderr, "%d old head(s) listed; deleting them needs the storage listing (ADR-068 slice 4)\n", len(names))
+		fmt.Fprintf(os.Stderr, "%d old head(s) listed; add --delete-old-heads --yes with --nodes and --key to delete them\n", len(names))
 	}
 	if err := applyProgress(progressPath(*pinPath), genesis, *leaseID, *streamName, report, *acceptLaterStart, os.Stderr); err != nil {
 		return err
@@ -893,4 +899,107 @@ func fetchObservationObjects(ctx context.Context, endpoint, index, rootPath, key
 		return "", fmt.Errorf("fetch the lease's batches: %w", err)
 	}
 	return dir, nil
+}
+
+// deleteListedHeads deletes the old heads --old-heads listed, on the storage nodes, and nothing
+// else (SG17). It refuses when any head in the folder cannot be read or verified, when a listed
+// name is the newest verified head of its segment, or when --yes is missing. The local name of a
+// head is its object name with "_" for "/", and no part of an object name has "_" in it.
+func deleteListedHeads(dir string, leaseID uint64, stream observationbatch.Stream, signer []byte, genesis [32]byte, names []string, keyPath, nodesValue, chainValue string, trustRPC, yes bool, stdout, stderr io.Writer) error {
+	if len(names) == 0 {
+		fmt.Fprintln(stderr, "no old heads to delete")
+		return nil
+	}
+	if keyPath == "" || nodesValue == "" || chainValue == "" {
+		return errors.New("--delete-old-heads needs --key, --nodes and --chain")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("read the batches directory: %w", err)
+	}
+	newest := map[[16]byte]uint64{}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), observationbatch.HeadSuffix) {
+			continue
+		}
+		head, ok, err := readVerifiedHead(dir, entry.Name(), signer, genesis, leaseID, stream)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("%s cannot be read or verified: nothing is deleted", entry.Name())
+		}
+		if head.Height >= newest[head.Segment] {
+			newest[head.Segment] = head.Height
+		}
+	}
+	listed := map[string]bool{}
+	for _, name := range names {
+		listed[name] = true
+	}
+	for _, entry := range entries {
+		if !listed[entry.Name()] {
+			continue
+		}
+		head, _, err := readVerifiedHead(dir, entry.Name(), signer, genesis, leaseID, stream)
+		if err != nil {
+			return err
+		}
+		if head.Height >= newest[head.Segment] {
+			return fmt.Errorf("%s is the newest verified head of its segment: nothing is deleted", entry.Name())
+		}
+	}
+	objects := make([]string, 0, len(names))
+	for _, name := range names {
+		objects = append(objects, strings.ReplaceAll(name, "_", "/"))
+	}
+	if !yes {
+		for _, object := range objects {
+			fmt.Fprintf(stdout, "would delete: %s\n", object)
+		}
+		return fmt.Errorf("%d old head(s) would be deleted: pass --yes to delete them", len(objects))
+	}
+	// The wallet is read only after the genesis it signs for is pinned (the genesis pin rule).
+	if err := checkStoredGenesis(keyPath, genesis, false); err != nil {
+		return err
+	}
+	seed, err := loadWalletSeed(keyPath)
+	if err != nil {
+		return err
+	}
+	key := ed25519.NewKeyFromSeed(seed)
+	zeroBytes(seed)
+	endpoints, err := tenantclient.ParseEndpoints(chainValue)
+	if err != nil {
+		return fmt.Errorf("--chain: %w", err)
+	}
+	if len(endpoints) != 1 {
+		return errors.New("--chain: delete takes one endpoint")
+	}
+	if err := checkChainTrust(endpoints, trustRPC, stderr); err != nil {
+		return err
+	}
+	bridge, err := blockchainbridge.NewRPCClient(endpoints[0], &http.Client{Timeout: 15 * time.Second})
+	if err != nil {
+		return err
+	}
+	store, err := tenantobjects.Open(tenantobjects.Config{Key: key, Keys: tenantobjects.Registry{RPC: bridge}})
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for _, value := range splitLocators(nodesValue) {
+		node, err := tenantobjects.ParseNodeAddress(value)
+		if err != nil {
+			return err
+		}
+		deleted, err := store.DeleteNamed(context.Background(), node, objects)
+		for _, name := range deleted {
+			fmt.Fprintf(stdout, "%s: deleted %q\n", node, name)
+		}
+		if err != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", node, err))
+		}
+	}
+	return errors.Join(failures...)
 }
