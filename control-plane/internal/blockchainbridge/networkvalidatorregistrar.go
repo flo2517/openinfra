@@ -22,6 +22,7 @@ const (
 	closeRoundCallIndex         = 6
 	disputeRoundCallIndex       = 7
 	resolveDisputeCallIndex     = 8
+	expireDisputeCallIndex      = 9
 )
 
 // ScoreDimension mirrors pallet-network-validator::ScoreDimension
@@ -197,22 +198,33 @@ func encodeDisputeRoundCall(provider [32]byte, round uint64, dimension ScoreDime
 	return call
 }
 
-// ResolveDispute submits resolve_dispute (call_index 8), settling a
-// dispute by upholding (keep the rollback to the round's previous score)
-// or rejecting (re-apply the round's aggregate) it. Unlike every other
-// method on this type, this call is SuspensionOrigin-gated in the runtime
-// (blockchain/runtime/src/lib.rs: SuspensionOrigin = EnsureRoot) -- full
-// on-chain adjudication is deferred per ADR-011 §5, so for the MVP a
-// governance/root origin decides (the Control Plane's sudo key, which
-// ADR-049 Amendment 3 keeps only for non-provider origins such as this
-// one -- provider registration's EnsureActive is read-only). This Registrar must
-// therefore be the Control Plane's own bridge/sudo account to call this
-// successfully, never an ordinary validator's account -- sudo-wrapped,
-// unlike DisputeRound/SubmitEvidence/CloseRound/RegisterValidator, which
-// are all deliberately direct-signed to keep validators independent of
-// the bridge.
-func (r *Registrar) ResolveDispute(ctx context.Context, provider [32]byte, round uint64, dimension ScoreDimension, uphold bool) error {
-	return r.SubmitSudo(ctx, encodeResolveDisputeCall(provider, round, dimension, uphold))
+// ExpireDispute submits expire_dispute (call_index 9), signed by this
+// Registrar's own account. The pallet admits it from anyone once
+// governance has had ValidatorDisputeResolutionPeriod blocks without
+// ruling: the dispute is rejected, its bond burned, and the validators
+// counted in the round are no longer held by it.
+func (r *Registrar) ExpireDispute(ctx context.Context, provider [32]byte, round uint64, dimension ScoreDimension) error {
+	return r.SubmitDirect(ctx, encodeExpireDisputeCall(provider, round, dimension))
+}
+
+func encodeExpireDisputeCall(provider [32]byte, round uint64, dimension ScoreDimension) []byte {
+	call := []byte{networkValidatorPalletIndex, expireDisputeCallIndex}
+	call = append(call, provider[:]...)
+	call = binary.LittleEndian.AppendUint64(call, round)
+	return append(call, byte(dimension))
+}
+
+// ResolveDispute takes resolve_dispute (call_index 8) through governance,
+// settling a dispute by upholding it (keep the rollback to the round's
+// previous score) or rejecting it (re-apply the round's aggregate). run carries
+// the dev validators' keys; its Call and What are set here. It returns the
+// executed proposal's id: whether the call itself succeeded is in the
+// Governance.Executed event.
+func ResolveDispute(ctx context.Context, rpc *RPCClient, run GovernanceRun, provider [32]byte, round uint64, dimension ScoreDimension, uphold bool) (uint32, error) {
+	run.Call = encodeResolveDisputeCall(provider, round, dimension, uphold)
+	run.What = fmt.Sprintf("NetworkValidator.resolve_dispute(%x, %d, %d, %t)", provider, round, dimension, uphold)
+	run.Landed = nil
+	return RunGovernanceCall(ctx, rpc, run)
 }
 
 func encodeResolveDisputeCall(provider [32]byte, round uint64, dimension ScoreDimension, uphold bool) []byte {
@@ -227,38 +239,6 @@ func encodeResolveDisputeCall(provider [32]byte, round uint64, dimension ScoreDi
 		call = append(call, 0)
 	}
 	return call
-}
-
-// SubmitSudo signs and submits call wrapped in Sudo::sudo, using this
-// Registrar's own account as the sudo key -- SubmitDirect's sibling for
-// the SuspensionOrigin/EnsureRoot-gated calls this package needs
-// (ResolveDispute today). EnsureActive no longer sudo-wraps anything
-// (ADR-049 Amendment 3: it is read-only); no provider-join path uses this.
-func (r *Registrar) SubmitSudo(ctx context.Context, call []byte) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	version, err := r.rpc.RuntimeVersion(ctx)
-	if err != nil {
-		return err
-	}
-	if version.SpecVersion != supportedSpecVersion || version.TransactionVersion != supportedTransactionVersion {
-		return fmt.Errorf("unsupported runtime version spec=%d transaction=%d", version.SpecVersion, version.TransactionVersion)
-	}
-	genesisHex, err := r.rpc.BlockHash(ctx, 0)
-	if err != nil {
-		return err
-	}
-	genesis, err := fixedHash(genesisHex)
-	if err != nil {
-		return err
-	}
-	nonce, err := r.finalizedAccountNonce(ctx)
-	if err != nil {
-		return err
-	}
-	_, err = r.submitSigned(ctx, append([]byte{sudoPalletIndex, sudoCallIndex}, call...), nonce, version, genesis)
-	return err
 }
 
 // SubmitDirect signs and submits an arbitrary call with this Registrar's

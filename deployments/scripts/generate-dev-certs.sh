@@ -138,6 +138,14 @@ export_portal_key() {
   chmod 644 "$cert_dir/portal-public.hex"
 }
 
+# ADR-049 Amendment 4: the three keys above are admitted to governance at
+# genesis (OPENINFRA_DEV_GOVERNANCE_MEMBERS_FILE in docker-compose.yml). A
+# chain volume created before a key was regenerated keeps its old genesis:
+# `make dev-clean` starts over.
+cat "$validator_dir/validator-public.hex" "$validator_dir/validator-2-public.hex" \
+  "$validator_dir/validator-3-public.hex" > "$chain_dir/governance-members.hex"
+chmod 644 "$chain_dir/governance-members.hex"
+
 # generate_agent_server_cert (re)issues agent-server.crt/key from the
 # existing dev CA using the current $agent_server_san. Split out so it
 # can run both in the fresh-generation path below and, on its own, to

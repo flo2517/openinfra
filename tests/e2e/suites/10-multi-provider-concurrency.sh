@@ -229,7 +229,10 @@ if [[ -n "$multi_node_active" ]] \
   # internal/networkvalidator/run.go) reach quorum on at least one
   # dimension well under a minute from a cold registration -- generous
   # room on top of that without hanging forever on a genuine regression.
-  wait_until 180 5 "a round for provider $quorum_provider_id reaches quorum (3 independent validator submissions)" \
+  # A validator takes seats from the next round boundary (ADR-047
+  # Amendment 3), up to one round of 100 blocks (~5 min at 3 s) away, so
+  # the wait covers that boundary as well.
+  wait_until 480 5 "a round for provider $quorum_provider_id reaches quorum (3 independent validator submissions)" \
     bash -c "curl -fsS '$rounds_url' | grep -q '\"quorum_reached\":true'" \
     || fail "no dimension for provider $quorum_provider_id reached quorum within the timeout -- MinQuorum=3 with $active_count active validators should eventually close a round ($rounds_url)"
 

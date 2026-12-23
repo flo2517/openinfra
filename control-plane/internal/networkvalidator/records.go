@@ -188,6 +188,11 @@ type RecordReader struct {
 
 	mu    sync.Mutex
 	cache map[[32]byte]cachedRecord
+	// readAt is the time of the last read that returned a valid record for the
+	// account (RR5b). The recent-record shortcut keys on it, not on the record's
+	// signed_at: a record signed hours ago is still a fresh read when it arrived
+	// a moment ago, and a stale one is read again.
+	readAt map[[32]byte]time.Time
 }
 
 // NewRecordReader returns a reader for one chain. With no mailbox it resolves
@@ -203,8 +208,9 @@ func NewRecordReader(mailboxes []Mailbox, genesis [32]byte, allowPrivate bool) *
 			// answered as the 3xx it is, which is not a record.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-		now:   time.Now,
-		cache: map[[32]byte]cachedRecord{},
+		now:    time.Now,
+		cache:  map[[32]byte]cachedRecord{},
+		readAt: map[[32]byte]time.Time{},
 	}
 }
 
@@ -229,8 +235,9 @@ func (r *RecordReader) lookup(ctx context.Context, account [32]byte, registered 
 	now := uint64(r.now().Unix())
 	r.mu.Lock()
 	held, have := r.cache[account]
+	lastRead, read := r.readAt[account]
 	r.mu.Unlock()
-	if have && !force && now < held.record.SignedAt+uint64(recentRecordWindow/time.Second) {
+	if have && read && !force && r.now().Before(lastRead.Add(recentRecordWindow)) {
 		return r.answer(account, held, now)
 	}
 
@@ -299,10 +306,12 @@ func mbps(kbps uint64) int32 {
 	return int32(v)
 }
 
-// keep stores rec if it is newer than the one held for the account.
+// keep stores rec if it is newer than the one held for the account, and marks the
+// account's last successful read (RR5b).
 func (r *RecordReader) keep(account [32]byte, rec endpointrecord.Record, wire []byte) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.readAt[account] = r.now()
 	if held, ok := r.cache[account]; ok && rec.SignedAt <= held.record.SignedAt {
 		return
 	}

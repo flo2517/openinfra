@@ -62,6 +62,7 @@ var manifestCalls = []callSpec{
 		{"constraints", kindConstraints}, {"duration", kindU32}, {"spec_version", kindU8}, {"delivery", kindLocators},
 	}},
 	{Name: "abandon_unstarted_lease", Pallet: SchedulingPalletIndex, Index: 1, Args: []argSpec{{"lease_id", kindU64}}},
+	{Name: "cancel_unstarted_lease", Pallet: SchedulingPalletIndex, Index: CancelUnstartedLeaseCallIndex, Args: []argSpec{{"lease_id", kindU64}}},
 	{Name: "confirm_deployed", Pallet: SchedulingPalletIndex, Index: 2, Args: []argSpec{{"lease_id", kindU64}}},
 	{Name: "set_on_chain_scheduling", Pallet: SchedulingPalletIndex, Index: 3, Args: []argSpec{{"enabled", kindBool}}},
 	{Name: "confirm_deployed_by_provider", Pallet: SchedulingPalletIndex, Index: 4, Args: []argSpec{{"lease_id", kindU64}}},

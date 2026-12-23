@@ -36,6 +36,7 @@ frame-system = { version = "48.0.0", default-features = false }
 # method (no pallet-network-validator dependency here).
 pallet-escrow = { path = "../escrow", default-features = false }
 pallet-governance = { path = "../governance", default-features = false }
+pallet-network-validator = { path = "../network-validator", default-features = false }
 pallet-openinfra-lease = { path = "../lease", default-features = false }
 pallet-provider-registry = { path = "../provider-registry", default-features = false }
 pallet-reputation = { path = "../reputation", default-features = false }
@@ -74,6 +75,7 @@ std = [
     "frame-system/std",
     "pallet-escrow/std",
     "pallet-governance/std",
+    "pallet-network-validator/std",
     "pallet-openinfra-lease/std",
     "pallet-provider-registry/std",
     "pallet-reputation/std",
