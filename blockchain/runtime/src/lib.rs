@@ -16,6 +16,12 @@ use polkadot_sdk::{
 };
 
 mod migrations;
+#[cfg(any(test, feature = "finality-recovery"))]
+mod recovery;
+#[cfg(feature = "finality-recovery")]
+type RecoveryStep = recovery::ReplaceAuthorities;
+#[cfg(not(feature = "finality-recovery"))]
+type RecoveryStep = ();
 // Golden-byte fixtures (issue #276 item 1): the cross-workspace encoding
 // contract with `provider-agent/crates/agent-chain` -- test-only, no
 // production code path.
@@ -1041,6 +1047,8 @@ impl frame_system::Config for Runtime {
         migrations::MigrateEscrowStorageVersion,
         migrations::MigrateValidatorChallenges,
         migrations::MigrateEscrowPeriodBlock,
+        // Replaces the voters in the emergency runtime only (recovery.rs).
+        RecoveryStep,
     );
 }
 
