@@ -27,9 +27,10 @@ use frame_benchmarking::v2::*;
 mod scheduling {
     use crate::{
         constraints, delivery, no_delivery, requirements, setup_candidates, workload_id_hash,
-        Config, SchedulingBench as Pallet, BENCH_ENDOWMENT, MAX_CANDIDATES, REQ_CPU, REQ_RAM,
-        REQ_STORAGE,
+        Config, SchedulingBench as Pallet, BENCH_ENDOWMENT, MAX_CANDIDATES, MAX_REPLICAS, REQ_CPU,
+        REQ_RAM, REQ_STORAGE,
     };
+    use alloc::vec::Vec;
     use frame_benchmarking::v2::*;
     use frame_support::{assert_ok, traits::Get};
     use frame_system::RawOrigin;
@@ -269,6 +270,57 @@ mod scheduling {
             pallet_scheduling::OnChainSchedulingEnabled::<T>::get(),
             "the flag was written"
         );
+    }
+
+    /// ADR-038 Amendments 1 and 2: the replica-group extrinsic, measured at N
+    /// replicas (`Linear<1, MAX_REPLICAS>`) over the FULL candidate mirror,
+    /// which every replica scans, each carrying the max-shape delivery (two
+    /// locators). The group's own writes (N leases, N reverse-index entries,
+    /// N delivery entries, the group record) are inside the measured
+    /// dispatch. Tenant-signed (v2): the heavier read set and the delivery
+    /// writes.
+    #[benchmark]
+    fn schedule_replica_group(n: Linear<1, MAX_REPLICAS>) {
+        setup_candidates::<T>(MAX_CANDIDATES);
+        let caller = whitelisted_caller::<T::AccountId>();
+        T::endow_account(&caller, BENCH_ENDOWMENT);
+        let hashes: Vec<[u8; 32]> = (1..=n).map(|seed| workload_id_hash(seed as u8)).collect();
+        let bounded: frame_support::BoundedVec<
+            [u8; 32],
+            <T as pallet_scheduling::Config>::MaxReplicasPerGroup,
+        > = hashes.clone().try_into().expect("n <= MaxReplicasPerGroup");
+        let deliveries: frame_support::BoundedVec<
+            pallet_scheduling::BoundedDelivery,
+            <T as pallet_scheduling::Config>::MaxReplicasPerGroup,
+        > = (0..n)
+            .map(|_| delivery())
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("n <= MaxReplicasPerGroup");
+        let commitment = [0xC0u8; 32];
+
+        #[extrinsic_call]
+        _(
+            RawOrigin::Signed(caller.clone()),
+            commitment,
+            bounded,
+            deliveries,
+            pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+            requirements(),
+            constraints::<T>(),
+            <T as pallet_openinfra_lease::Config>::MaxDuration::get(),
+            pallet_scheduling::SPEC_VERSION_V2,
+        );
+
+        let group = pallet_scheduling::ScheduledGroups::<T>::get(&caller, commitment)
+            .expect("group committed");
+        assert_eq!(group.lease_ids.len() as u32, n, "one lease per replica");
+        for lease_id in group.lease_ids.iter() {
+            assert!(
+                pallet_scheduling::DeliveryLocators::<T>::get(lease_id).is_some(),
+                "each replica's delivery is stored under its own lease"
+            );
+        }
     }
 
     /// Shared setup for the confirmation benchmarks: one candidate + a

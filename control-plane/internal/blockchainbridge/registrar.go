@@ -509,8 +509,9 @@ const (
 	// spec_version 32 -> 33, transaction_version stays 21: finality-recovery build feature.
 	// spec_version 33 -> 34, transaction_version 21 -> 22: pallet-keys (ADR-049 Amendment 6).
 	// spec_version 34 -> 35, transaction_version stays 22: measured call weights.
-	supportedSpecVersion        = 35
-	supportedTransactionVersion = 22
+	// spec_version 35 -> 36, transaction_version 22 -> 23: schedule_replica_group (ADR-038 Amendments 1 and 2).
+	supportedSpecVersion        = 36
+	supportedTransactionVersion = 23
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0
@@ -634,6 +635,10 @@ type Registrar struct {
 	actsFor      *[ed25519.PublicKeySize]byte
 	pollInterval time.Duration
 	mu           sync.Mutex
+	// replicaGroupsEnabled gates NEW replica-group submissions (ADR-038
+	// Amendment 1/2). Off by default: the zero value refuses, and an existing
+	// group is still returned on replay.
+	replicaGroupsEnabled bool
 	// composite is the optional ADR-050 composite identity used only for
 	// event-log signing (eventsigning.go); extrinsics stay Ed25519.
 	composite *compositesig.PrivateKey

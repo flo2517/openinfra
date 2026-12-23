@@ -57,6 +57,11 @@ use frame_support::traits::Get;
 /// runtime's `MaxSchedulableProviders` (see the crate docs' coupling note).
 pub const MAX_CANDIDATES: u32 = 1024;
 
+/// The replica-count ceiling the group extrinsic is measured up to. Must
+/// equal the runtime's `MaxReplicasPerGroup` (ADR-038 Amendment 1; the
+/// runtime's value is a placeholder of 8 pending the owner's decision).
+pub const MAX_REPLICAS: u32 = 8;
+
 /// The superset config the suite is generic over. The runtime implements
 /// it for `Runtime` (the body endows benchmark accounts -- see
 /// `endow_account`); at `T = Runtime` the extrinsics dispatch through the
