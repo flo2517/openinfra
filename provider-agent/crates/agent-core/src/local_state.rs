@@ -113,6 +113,10 @@ pub enum WorkloadPhase {
     /// volume is kept until the retention deadline (ADR-075 Amendment 1). It holds only its disk,
     /// not a workload slot; the disk is bounded by the per-tenant cap on retained volumes.
     Retained,
+    /// DP26: a database the write gate paused because its write fence refused writes. It is not a
+    /// final stop: it is live for the stop path, the lease's end, the capacity and the closing. Only
+    /// the gate starts it again, and only while its lease has not ended and the fence allows writes.
+    Fenced,
 }
 
 impl WorkloadPhase {

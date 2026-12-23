@@ -1350,7 +1350,7 @@ mod caller_tests {
                 .find(|r| r.workload_id == id)
                 .unwrap()
                 .phase,
-            agent_core::local_state::WorkloadPhase::Stopped
+            agent_core::local_state::WorkloadPhase::Fenced
         );
         // Reads still failing: it stays stopped and nothing starts.
         assert_eq!(
@@ -1520,6 +1520,112 @@ mod caller_tests {
         )
         .await
         .expect("the group id is free after withdraw");
+    }
+
+    /// DP26: a gate pause does not restart a database whose lease has ended, even when the reads allow it.
+    #[tokio::test]
+    async fn a_paused_database_is_not_restarted_after_its_lease_ended() {
+        let engine = FakeEngine::default();
+        let st = store("caller-dp26-lease-end");
+        let mine = live_epoch();
+        let a = policy_on();
+        let state = fresh_state();
+        let p = DatabasePath {
+            state,
+            ..path(true, &mine, &a)
+        };
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed");
+        let mut memory = HashMap::new();
+        recheck_write_gate(&engine, &p, 2, &mut memory)
+            .await
+            .expect("ok");
+        let down = Epoch(Err(()));
+        let q = DatabasePath {
+            epochs: &down,
+            state,
+            ..path(true, &down, &a)
+        };
+        let stopped = recheck_write_gate(&engine, &q, 10_003, &mut memory)
+            .await
+            .expect("pause");
+        assert_eq!(stopped.stopped.len(), 1);
+        let back = Epoch(Ok(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 11,
+        }));
+        let r = DatabasePath {
+            epochs: &back,
+            state,
+            ..path(true, &back, &a)
+        };
+        let after_end = (LEASE_END as u64 + 1) * 1000;
+        let pass = recheck_write_gate(&engine, &r, after_end, &mut memory)
+            .await
+            .expect("pass after the lease end");
+        assert!(
+            pass.restarted.is_empty(),
+            "a lease that ended must not restart the database"
+        );
+        assert!(!engine.calls.lock().unwrap().contains(&"start".to_string()));
+    }
+
+    /// DP30: a read from a node one block behind is not another writer and does not pause a database.
+    #[tokio::test]
+    async fn a_read_one_block_behind_does_not_pause_the_database() {
+        let engine = FakeEngine::default();
+        let st = store("caller-dp30-behind");
+        let mine = live_epoch();
+        let a = policy_on();
+        let state = fresh_state();
+        let p = DatabasePath {
+            state,
+            ..path(true, &mine, &a)
+        };
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed");
+        let mut memory = HashMap::new();
+        recheck_write_gate(&engine, &p, 2, &mut memory)
+            .await
+            .expect("ok");
+        let behind = Epoch(Ok(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 9,
+        }));
+        let q = DatabasePath {
+            epochs: &behind,
+            state,
+            ..path(true, &behind, &a)
+        };
+        let pass = recheck_write_gate(&engine, &q, 3, &mut memory)
+            .await
+            .expect("pass");
+        assert!(pass.stopped.is_empty());
+        assert!(!engine.calls.lock().unwrap().contains(&"stop".to_string()));
     }
 
     /// DP15: a database whose epoch cannot be read is stopped too; no reader means refused.

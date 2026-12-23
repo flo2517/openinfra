@@ -403,15 +403,30 @@ pub async fn recheck_write_gate(
         let still_writer = match &read {
             // A finalized read that verifies moves the fence on; a read that says another writer or
             // an epoch that went back refuses it.
-            Ok(observed) => {
-                state.fence.observe(observed.clone(), now_ms).is_ok()
-                    && state.fence.check_write(now_ms).is_ok()
-            }
+            // DP30: a read from a node one block behind is an old answer, not another writer: it counts as
+            // no new observation. Another writer or a regressed epoch still refuses.
+            Ok(observed) => match state.fence.observe(observed.clone(), now_ms) {
+                Ok(()) => state.fence.check_write(now_ms).is_ok(),
+                Err(agent_core::epoch_fence::Refusal::FinalityRegressed { .. }) => {
+                    state.fence.check_write(now_ms).is_ok()
+                }
+                Err(_) => false,
+            },
             // No new observation: the fence keeps its last one and only the staleness bound can stop it.
             Err(_) => state.fence.check_write(now_ms).is_ok(),
         };
+        let now_s = (now_ms / 1000) as i64;
         match (record.phase, still_writer) {
             (WorkloadPhase::Starting | WorkloadPhase::Running, false) => {
+                // DP31: the mark is written first, so a crash in between leaves a gate stop that is
+                // known to be the gate's, never a tenant's stop that the gate would later undo.
+                if let Err(error) = path.state.mark_gate_stop(&record.workload_id) {
+                    failures.push(format!(
+                        "{}: stop not recorded: {error}",
+                        record.workload_id
+                    ));
+                    continue;
+                }
                 if let Some(container) = record.container_id.clone() {
                     if let Err(error) = engine.stop(&container).await {
                         failures.push(format!(
@@ -421,21 +436,19 @@ pub async fn recheck_write_gate(
                         continue;
                     }
                 }
-                record.phase = WorkloadPhase::Stopped;
+                // DP26: a pause, not a final stop. The phase says so; the lease's end and the
+                // tenant's stop override it.
+                record.phase = WorkloadPhase::Fenced;
                 if let Err(error) = path.state.store_workload(&record) {
                     failures.push(format!("{}: not recorded: {error}", record.workload_id));
                     continue;
                 }
-                if let Err(error) = path.state.mark_gate_stop(&record.workload_id) {
-                    failures.push(format!(
-                        "{}: stop not recorded: {error}",
-                        record.workload_id
-                    ));
-                    continue;
-                }
                 pass.stopped.push(record.workload_id.clone());
             }
-            (WorkloadPhase::Stopped, true) if stopped_by_gate.contains(&record.workload_id) => {
+            (WorkloadPhase::Fenced, true)
+                if stopped_by_gate.contains(&record.workload_id)
+                    && record.lease_end.is_none_or(|end| end > now_s) =>
+            {
                 let Some(container) = record.container_id.clone() else {
                     continue;
                 };

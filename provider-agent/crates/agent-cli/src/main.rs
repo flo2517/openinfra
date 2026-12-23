@@ -3295,6 +3295,8 @@ fn map_workload_phase(
         WorkloadPhase::Lost => Wire::Lost,
         // A retained database volume is an ended database: the Control Plane sees it as stopped.
         WorkloadPhase::Retained => Wire::Stopped,
+        // DP26: a database the write gate paused is not running; the Control Plane sees it as stopped.
+        WorkloadPhase::Fenced => Wire::Stopped,
     }
 }
 
