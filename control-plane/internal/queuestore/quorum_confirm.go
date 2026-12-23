@@ -35,17 +35,21 @@ type ReplicaReply struct {
 	Sequence  uint64
 	// Status is what the replica signed: StatusDurable and StatusCaught bits.
 	Status byte
-	// Signature is by Key over ConfirmMessage(genesis, EntryHash, Sequence, Status).
+	// Signature is by Key over ConfirmMessage(genesis, provider, EntryHash, Sequence, Status),
+	// for the provider it confirms for (QG47).
 	Signature []byte
 	Err       error
 }
 
-// ConfirmMessage is the exact bytes a replica signs to confirm an entry. The genesis
-// hash binds the reply to one chain, so it cannot be replayed into another queue.
-func ConfirmMessage(genesis, entryHash [32]byte, sequence uint64, status byte) []byte {
-	msg := make([]byte, 0, len(confirmDomain)+32+32+8+1)
+// ConfirmMessage is the exact bytes a replica signs to confirm an entry for one provider.
+// The genesis hash binds the reply to one chain, so it cannot be replayed into another
+// queue. The provider account is signed too (QG47): a node key that two providers claim
+// signs for one of them, and only that one counts.
+func ConfirmMessage(genesis, provider, entryHash [32]byte, sequence uint64, status byte) []byte {
+	msg := make([]byte, 0, len(confirmDomain)+32+32+32+8+1)
 	msg = append(msg, confirmDomain...)
 	msg = append(msg, genesis[:]...)
+	msg = append(msg, provider[:]...)
 	msg = append(msg, entryHash[:]...)
 	msg = binary.BigEndian.AppendUint64(msg, sequence)
 	msg = append(msg, status)
@@ -59,45 +63,54 @@ type ReplicaRef struct {
 	Provider [32]byte
 }
 
-// ErrKeyClaimed is returned when one node key is listed for two providers. Such a set
-// cannot be counted: a key that two providers claim would count twice (QG26).
-var ErrKeyClaimed = errors.New("queuestore: a node key is claimed by two providers")
-
 // ConfirmAppend decides whether an append is confirmed. A vote is counted once per
-// provider account (QG26): one provider with three node keys is one vote. A reply
-// counts only if it is from a key of the queue's set, signed StatusConfirmed over this
-// genesis, entry hash and sequence, and has no error. Fewer than W providers is
-// ErrNoQuorum.
+// provider account (QG26): one provider with three node keys is one vote. A node key that
+// two providers list does not block anything (QG47): each reply is checked against every
+// provider that lists its key, and it counts only for the provider whose message its
+// signature verifies under. A reply counts only if it is from a key of the queue's set,
+// signed StatusConfirmed over this genesis, provider, entry hash and sequence, and has no
+// error. Fewer than W providers is ErrNoQuorum.
 func ConfirmAppend(w int, genesis [32]byte, replicaSet []ReplicaRef, entryHash [32]byte, sequence uint64, replies []ReplicaReply) error {
 	if w <= 0 {
 		return errors.New("queuestore: W must be at least 1")
 	}
-	provider := make(map[[32]byte][32]byte, len(replicaSet))
+	claims := make(map[[32]byte][][32]byte, len(replicaSet)) // node key -> providers listing it
 	for _, r := range replicaSet {
-		if p, ok := provider[r.Key]; ok && p != r.Provider {
-			return ErrKeyClaimed
+		listed := false
+		for _, p := range claims[r.Key] {
+			if p == r.Provider {
+				listed = true
+				break
+			}
 		}
-		provider[r.Key] = r.Provider
+		if !listed {
+			claims[r.Key] = append(claims[r.Key], r.Provider)
+		}
 	}
 	voted := make(map[[32]byte]bool) // providers that voted
-	seenKey := make(map[[32]byte]bool)
+	answered := make(map[[32]byte]bool)
 	for _, r := range replies {
 		if r.Err != nil || r.Status != StatusConfirmed {
 			continue
 		}
-		p, inSet := provider[r.Key]
-		if !inSet || seenKey[r.Key] || voted[p] {
+		providers, inSet := claims[r.Key]
+		if !inSet || answered[r.Key] {
 			continue
 		}
 		if r.EntryHash != entryHash || r.Sequence != sequence {
 			continue
 		}
-		msg := ConfirmMessage(genesis, entryHash, sequence, r.Status)
-		if !ed25519.Verify(ed25519.PublicKey(r.Key[:]), msg, r.Signature) {
-			continue
+		answered[r.Key] = true
+		for _, p := range providers {
+			if voted[p] {
+				continue
+			}
+			msg := ConfirmMessage(genesis, p, entryHash, sequence, r.Status)
+			if ed25519.Verify(ed25519.PublicKey(r.Key[:]), msg, r.Signature) {
+				voted[p] = true
+				break
+			}
 		}
-		seenKey[r.Key] = true
-		voted[p] = true
 	}
 	if len(voted) < w {
 		return fmt.Errorf("%w: %d of %d provider votes", ErrNoQuorum, len(voted), w)

@@ -80,7 +80,9 @@ A replica's confirmation (ADR-084 rules 6 and 7) is a signature by the replica's
 
 **Rotated identity.** The certificate names the provider's account, not its key, so the account is the same before and after a rotation. After a rotation the certificate is issued again, signed by the new present key, and the producer verifies it under that key. A certificate signed by the old key is refused at once against the new key, so a rotation never leaves an old vote standing. The registry value read is `Keys.CurrentKey[account]` (or the account when there is none), read at the finalized head.
 
-**Confirmation.** A replica answers an append with its signed status, `replica_key` (the node key), `status` and a signature over `openinfra-queue-confirm-v1 || genesis || entry hash || sequence (u64 BE) || status (u8)`. Status `0x03` (durable and caught up) is the only one that votes. A reply that is unsigned, unsigned for this chain, or for another status does not vote.
+**Confirmation.** A replica answers an append with its signed status, `replica_key` (the node key), `status` and a signature over `openinfra-queue-confirm-v1 || genesis || provider account (32) || entry hash || sequence (u64 BE) || status (u8)`. Status `0x03` (durable and caught up) is the only one that votes. A reply that is unsigned, unsigned for this chain, or for another status does not vote.
+
+QG47: the node signs its provider account into the confirmation, so a node key that two providers list signs for one of them, and only that provider counts. A shared key does not block the append (the producer's check refuses nothing for it). This changes the signed message: the shared vector and the message formula above are the contract.
 
 **Producer check.** The producer reads the provider's current key from the finalized registry for the provider account, verifies the certificate (genesis, provider, purpose, validity window, signature), caches it, and then verifies each reply with the node key. A rotated provider key invalidates the old certificate at once. An expired or missing certificate means no vote.
 
