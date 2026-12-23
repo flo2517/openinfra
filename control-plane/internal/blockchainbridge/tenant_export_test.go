@@ -49,3 +49,36 @@ func TestExportOfAnotherCompletionIsCompletedByOther(t *testing.T) {
 		t.Fatalf("a terminal block without the consumer's completion must read completed-by-other, got %q", got.Answer)
 	}
 }
+
+// An anchor that is not the canonical block at its height is refused: no file
+// is written from empty values.
+func TestExportRefusesANonCanonicalAnchor(t *testing.T) {
+	fk, _, _ := capturedFake(t, 301)
+	fork := "0x" + strings.Repeat("ee", 32)
+	fk.headers[fork] = fk.headers[fk.finalized]
+	_, err := fakeClient(t, fk).ExportTenantRequested(context.Background(), 4294967296, fork, fakeBridge, true)
+	if err == nil || !strings.Contains(err.Error(), "not the canonical block") {
+		t.Fatalf("a fork anchor must be refused, got %v", err)
+	}
+}
+
+// An anchor above the finalized head is refused.
+func TestExportRefusesAnAnchorAboveTheFinalizedHead(t *testing.T) {
+	fk, anchor, _ := capturedFake(t, 301)
+	fk.finalized = "0x" + strings.Repeat("dd", 32)
+	fk.headers[fk.finalized] = fk.headers[anchor]
+	fk.headers[fk.finalized] = map[string]any{"number": "0x1"}
+	_, err := fakeClient(t, fk).ExportTenantRequested(context.Background(), 4294967296, anchor, fakeBridge, true)
+	if err == nil || !strings.Contains(err.Error(), "above the finalized head") {
+		t.Fatalf("an anchor above the finalized head must be refused, got %v", err)
+	}
+}
+
+// The zero account is not a bridge: it must be passed as none.
+func TestExportRefusesAnAllZeroBridge(t *testing.T) {
+	fk, anchor, _ := capturedFake(t, 301)
+	_, err := fakeClient(t, fk).ExportTenantRequested(context.Background(), 4294967296, anchor, fakeBridge, false)
+	if err == nil || !strings.Contains(err.Error(), "all-zero bridge") {
+		t.Fatalf("an all-zero bridge must be refused, got %v", err)
+	}
+}

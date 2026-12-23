@@ -1,5 +1,5 @@
-// Command k9export writes one lease's TENANT_REQUESTED reading, read from a
-// chain node at its finalized head, as JSON for observe -tenant-export.
+// Command k9export writes one lease's TENANT_REQUESTED reading, read at the
+// anchor the caller names (the STOPPED entry's own anchor), as JSON for observe.
 //
 // Usage:
 //

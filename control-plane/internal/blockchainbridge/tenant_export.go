@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
+	"strings"
 
 	"github.com/openinfra/network/internal/tenantcall"
 )
@@ -37,59 +39,119 @@ type TenantExport struct {
 	ScheduledAt        string `json:"scheduled_at"`
 	Scope              string `json:"scope"`
 	Answer             string `json:"answer"`
+	AnswerReason       string `json:"answer_reason,omitempty"`
 }
 
-// ExportTenantRequested reads leaseID at anchorHash, which must be finalized
-// and held by the node. bridge is the configured custodial account; the zero
-// account means none was configured.
+// ExportTenantRequested reads leaseID at anchorHash. The anchor must be a
+// block the node holds, at or below its finalized head, and the canonical block
+// at its height; anything else is refused with an error, and no file is
+// written from empty values. bridge is the configured custodial account; the
+// zero account is refused: pass bridgeNone when no bridge is configured.
 func (c *RPCClient) ExportTenantRequested(ctx context.Context, leaseID uint64, anchorHash string, bridge tenantcall.Account, bridgeNone bool) (TenantExport, error) {
-	header, err := c.HeaderAt(ctx, anchorHash)
+	anchor, err := normalizeHash(anchorHash)
 	if err != nil {
-		return TenantExport{}, fmt.Errorf("the node does not hold anchor %s (use an archive node or one within its pruning window): %w", anchorHash, err)
+		return TenantExport{}, fmt.Errorf("-anchor: %w", err)
+	}
+	if !bridgeNone && bridge == (tenantcall.Account{}) {
+		return TenantExport{}, errors.New("an all-zero bridge is not an account: pass none when no bridge is configured")
+	}
+	finalized, err := c.FinalizedHead(ctx)
+	if err != nil {
+		return TenantExport{}, err
+	}
+	finalizedHeader, err := c.HeaderAt(ctx, finalized)
+	if err != nil {
+		return TenantExport{}, fmt.Errorf("read the finalized head: %w", err)
+	}
+	finalizedNumber, err := finalizedHeader.BlockNumber()
+	if err != nil {
+		return TenantExport{}, err
+	}
+	header, err := c.HeaderAt(ctx, anchor)
+	if err != nil {
+		return TenantExport{}, fmt.Errorf("the node does not hold anchor %s (use an archive node or one within its pruning window): %w", anchor, err)
 	}
 	anchorNumber, err := header.BlockNumber()
 	if err != nil {
 		return TenantExport{}, err
 	}
-	reading, err := c.ReadTenantRequested(ctx, leaseID, anchorHash, bridge)
+	if anchorNumber > finalizedNumber {
+		return TenantExport{}, fmt.Errorf("anchor %s is at height %d, above the finalized head at %d", anchor, anchorNumber, finalizedNumber)
+	}
+	canonical, found, err := c.BlockHashAt(ctx, anchorNumber)
 	if err != nil {
-		return TenantExport{}, fmt.Errorf("the node does not hold the state at anchor %s: %w", anchorHash, err)
+		return TenantExport{}, err
+	}
+	if !found || strings.ToLower(canonical) != anchor {
+		return TenantExport{}, fmt.Errorf("anchor %s is not the canonical block at height %d", anchor, anchorNumber)
+	}
+	reading, err := c.ReadTenantRequested(ctx, leaseID, anchor, bridge)
+	if err != nil {
+		return TenantExport{}, fmt.Errorf("read lease %d at anchor %s: %w", leaseID, anchor, err)
 	}
 	genesis, err := c.BlockHash(ctx, 0)
 	if err != nil {
 		return TenantExport{}, err
 	}
-	terminal, err := c.terminalBlockAt(ctx, leaseID, anchorHash)
+	terminal, err := c.terminalBlockAt(ctx, leaseID, anchor)
 	if err != nil {
 		return TenantExport{}, err
 	}
-	rotations, err := c.rotationsAt(ctx, reading.Lease.Provider, anchorHash)
+	rotations, err := c.rotationsAt(ctx, reading.Lease.Provider, anchor)
 	if err != nil {
 		return TenantExport{}, err
 	}
 	bridgeText := "none"
 	if !bridgeNone {
-		bridgeText = hex.EncodeToString(bridge[:])
+		bridgeText = "0x" + hex.EncodeToString(bridge[:])
+	}
+	answer := answerName(reading.Answer)
+	reason := ""
+	if answer == "not-verified" {
+		reason = notVerifiedReason(reading.Lease.State, terminal)
 	}
 	return TenantExport{
 		Format:             TenantExportFormat,
 		Host:               hostOnly(c.endpoint),
-		Genesis:            genesis,
-		Anchor:             anchorHash,
+		Genesis:            strings.ToLower(genesis),
+		Anchor:             anchor,
 		AnchorNumber:       strconv.FormatUint(anchorNumber, 10),
 		Lease:              strconv.FormatUint(leaseID, 10),
-		Provider:           hex.EncodeToString(reading.Lease.Provider[:]),
+		Provider:           "0x" + hex.EncodeToString(reading.Lease.Provider[:]),
 		ProviderKeyHistory: rotations > 0,
-		Consumer:           hex.EncodeToString(reading.Lease.Consumer[:]),
+		Consumer:           "0x" + hex.EncodeToString(reading.Lease.Consumer[:]),
 		Bridge:             bridgeText,
-		ResourceHash:       hex.EncodeToString(reading.Lease.ResourceHash[:]),
+		ResourceHash:       "0x" + hex.EncodeToString(reading.Lease.ResourceHash[:]),
 		State:              stateName(reading.Lease.State),
 		End:                strconv.FormatUint(uint64(reading.Lease.End), 10),
 		TerminalBlock:      terminal,
 		ScheduledAt:        strconv.FormatUint(uint64(reading.ScheduledAt), 10),
 		Scope:              scopeName(reading.Scope),
-		Answer:             answerName(reading.Answer),
+		Answer:             answer,
+		AnswerReason:       reason,
 	}, nil
+}
+
+// normalizeHash returns a 0x-prefixed lower-case 32-byte hash.
+func normalizeHash(h string) (string, error) {
+	raw := strings.TrimPrefix(strings.TrimPrefix(h, "0x"), "0X")
+	b, err := hex.DecodeString(raw)
+	if err != nil || len(b) != 32 {
+		return "", errors.New("must be 32 bytes of hex")
+	}
+	return "0x" + hex.EncodeToString(b), nil
+}
+
+// notVerifiedReason names why the reader could not settle the answer.
+func notVerifiedReason(state tenantcall.LeaseState, terminal string) string {
+	switch {
+	case state != tenantcall.LeaseCompleted:
+		return "the lease is not Completed at the anchor"
+	case terminal == "none":
+		return "the lease is Completed but has no terminal block at the anchor"
+	default:
+		return "the terminal block does not settle the answer"
+	}
 }
 
 // hostOnly keeps the host of a node URL: hosted nodes put access keys in the
@@ -109,8 +171,11 @@ func (c *RPCClient) terminalBlockAt(ctx context.Context, leaseID uint64, anchorH
 	if err != nil {
 		return "", err
 	}
-	if !found || len(raw) != 4 {
+	if !found {
 		return "none", nil
+	}
+	if len(raw) != 4 {
+		return "", fmt.Errorf("TerminalLeaseBlocks[%d] is %d bytes, expected 4", leaseID, len(raw))
 	}
 	return strconv.FormatUint(uint64(binary.LittleEndian.Uint32(raw)), 10), nil
 }
@@ -123,8 +188,11 @@ func (c *RPCClient) rotationsAt(ctx context.Context, provider tenantcall.Account
 	if err != nil {
 		return 0, err
 	}
-	if !found || len(raw) != 4 {
+	if !found {
 		return 0, nil
+	}
+	if len(raw) != 4 {
+		return 0, fmt.Errorf("Rotations is %d bytes, expected 4", len(raw))
 	}
 	return binary.LittleEndian.Uint32(raw), nil
 }
