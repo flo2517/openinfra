@@ -14,7 +14,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
+	"math"
 )
 
 const (
@@ -32,6 +34,10 @@ const (
 	// construct_runtime index; TransactionFeePaid is its only event.
 	transactionPaymentPalletIndex = 20
 	transactionFeePaidEventIndex  = 0
+	// defaultEscrowFeeBasisPoints is pallet-escrow's DefaultFeeBasisPoints: the
+	// protocol fee while FeeBasisPoints was never written.
+	defaultEscrowFeeBasisPoints = 100
+	basisPointsPerUnit          = 10_000
 )
 
 // EncodeSettleProviderRewardCall encodes rewards::settle_provider_reward(lease_id).
@@ -105,6 +111,9 @@ type Payout struct {
 	Block uint64
 	// Amount is the charge the PayoutReleased event names, protocol fee included.
 	Amount uint64
+	// Fee is the treasury's share of Amount, computed as the pallet's split_fee
+	// does; the provider receives the rest.
+	Fee uint64
 	// Credited is what the provider's free balance gained in that block, plus the
 	// transaction fees the provider paid in it.
 	Credited uint64
@@ -138,6 +147,14 @@ func FinalizedPayout(ctx context.Context, rpc *RPCClient, leaseID uint64, provid
 		if err != nil {
 			return Payout{}, false, err
 		}
+		// The rate the block started with, which its payouts were split with.
+		feeBasisPoints, err := escrowFeeBasisPointsAt(ctx, rpc, parent)
+		if err != nil {
+			return Payout{}, false, err
+		}
+		if amount > math.MaxUint64/basisPointsPerUnit {
+			return Payout{}, false, fmt.Errorf("the payout of %d in block %d is too large to compute its fee", amount, number)
+		}
 		before, err := freeBalanceAt(ctx, rpc, provider, parent)
 		if err != nil {
 			return Payout{}, false, err
@@ -150,9 +167,32 @@ func FinalizedPayout(ctx context.Context, rpc *RPCClient, leaseID uint64, provid
 		if after < before {
 			return Payout{}, false, fmt.Errorf("the provider's free balance fell from %d to %d in block %d, fees added back", before, after, number)
 		}
-		return Payout{Block: number, Amount: amount, Credited: after - before}, true, nil
+		return Payout{
+			Block:    number,
+			Amount:   amount,
+			Fee:      amount * uint64(feeBasisPoints) / basisPointsPerUnit,
+			Credited: after - before,
+		}, true, nil
 	}
 	return Payout{}, false, nil
+}
+
+func escrowFeeBasisPointsStorageKey() string {
+	return "0x" + hex.EncodeToString(append(twox128([]byte("Escrow")), twox128([]byte("FeeBasisPoints"))...))
+}
+
+func escrowFeeBasisPointsAt(ctx context.Context, rpc *RPCClient, blockHash string) (uint16, error) {
+	raw, held, err := rpc.Storage(ctx, escrowFeeBasisPointsStorageKey(), blockHash)
+	if err != nil {
+		return 0, err
+	}
+	if !held {
+		return defaultEscrowFeeBasisPoints, nil
+	}
+	if len(raw) != 2 {
+		return 0, fmt.Errorf("Escrow.FeeBasisPoints holds %d bytes, want 2", len(raw))
+	}
+	return binary.LittleEndian.Uint16(raw), nil
 }
 
 // payoutReleasedIn finds Escrow.PayoutReleased { lease_id, provider, amount } in

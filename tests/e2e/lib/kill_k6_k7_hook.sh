@@ -18,7 +18,8 @@
 #   - the escrow reads Completed with a charge above zero, equal to the usage
 #     times the prices suite 70 funded it with;
 #   - after the dispute window, PayoutReleased names that lease, provider and
-#     amount, and the provider's free balance gained that amount in that block.
+#     amount, and the provider's free balance gained exactly that amount, less the
+#     protocol fee computed as the pallet does, in that block.
 #
 # K6 (rewards): needs K7. The provider's reward points are read before and after
 # settle_provider_reward; pass when they rise by the non-zero amount the pallet
@@ -85,7 +86,7 @@ EscrowDisputeWindowBlocks=600
 # --- K7 -------------------------------------------------------------------
 # Sets k7_status and k7_note.
 prove_payment() {
-  local state_before rc settle_out settle_block expected charged="" payout="" release_out="" paid_block paid credited
+  local state_before rc settle_out settle_block expected charged="" payout="" release_out="" paid_block paid fee credited
   k7_status="fail"
   state_before="$("$kc" escrow-state -rpc "$E2E_HOOK_CHAIN_RPC" -key "$key_file" -lease "$lease" 2>"$work/state.err")"
   rc=$?
@@ -144,13 +145,13 @@ prove_payment() {
     k7_note="the charge of $expected was never paid out: no PayoutReleased for lease $lease after block $((settle_block + EscrowDisputeWindowBlocks)) (release-payout: $(tr '\n' ' ' <<<"$release_out"); payout: $(tr '\n' ' ' <"$work/payout.err"))"
     return
   fi
-  read -r paid_block paid credited <<<"$payout"
-  if [[ "$paid" != "$expected" || "$credited" != "$expected" ]]; then
-    k7_note="lease $lease was charged $expected, but block $paid_block released $paid and the provider's balance gained $credited"
+  read -r paid_block paid fee credited <<<"$payout"
+  if [[ "$paid" != "$expected" || "$credited" != "$((paid - fee))" ]]; then
+    k7_note="lease $lease was charged $expected, but block $paid_block released $paid with a protocol fee of $fee and the provider's balance gained $credited"
     return
   fi
   k7_status="pass"
-  k7_note="the Agent's signed usage (fetched with no Control Plane) charged $expected on lease $lease ($state_before -> Completed, block $settle_block); block $paid_block released $paid and the provider's free balance gained $credited"
+  k7_note="the Agent's signed usage (fetched with no Control Plane) charged $expected on lease $lease ($state_before -> Completed, block $settle_block); block $paid_block released $paid, protocol fee $fee, and the provider's free balance gained $credited"
 }
 prove_payment
 record K7_STATUS "$k7_status"; record K7_NOTE "$k7_note"

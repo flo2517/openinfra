@@ -13,8 +13,8 @@
 //	escrow-charged print a lease's finalized escrow state and charged total
 //	settle-escrow  K7: submit complete_and_payout(lease, summary) from a JSON summary
 //	release-payout K7: submit release_payout(lease) once the dispute window is over
-//	payout         K7: print the finalized payout of a lease's charge, and what the
-//	               provider's balance gained in that block
+//	payout         K7: print a lease's finalized payout: block, amount, protocol fee in
+//	               it, and what the provider's balance gained in that block
 //	fetch-usage    K7: fetch the provider-signed summary from its Agent over mTLS
 //	               (no Control Plane in the path) and write it as settle-escrow JSON
 //
@@ -186,7 +186,7 @@ func run(ctx context.Context, args []string, out *os.File) (int, error) {
 		if !found {
 			return exitNotYet, nil
 		}
-		fmt.Fprintln(out, payout.Block, payout.Amount, payout.Credited)
+		fmt.Fprintln(out, payout.Block, payout.Amount, payout.Fee, payout.Credited)
 		return 0, nil
 
 	case "release-payout":

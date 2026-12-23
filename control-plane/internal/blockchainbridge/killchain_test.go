@@ -57,8 +57,9 @@ func TestPayoutReleasedFollowsThePallet(t *testing.T) {
 }
 
 // payoutChain serves finalized blocks 1 to 5. Block 3 holds events, and the
-// provider's free balance goes from before to after in it.
-func payoutChain(t *testing.T, events []byte, before, after uint64) *RPCClient {
+// provider's free balance goes from before to after in it. feeRate is the raw
+// Escrow.FeeBasisPoints before the payout, or nil when it was never written.
+func payoutChain(t *testing.T, events []byte, before, after uint64, feeRate any) *RPCClient {
 	t.Helper()
 	hashAt := func(n uint64) string { return fmt.Sprintf("0x%064x", n) }
 	account := func(free uint64) string {
@@ -86,6 +87,8 @@ func payoutChain(t *testing.T, events []byte, before, after uint64) *RPCClient {
 				result = "0x" + hex.EncodeToString(events)
 			case req.Params[0] == systemEventsStorageKey():
 				result = "0x00"
+			case req.Params[0] == escrowFeeBasisPointsStorageKey() && req.Params[1] == hashAt(2):
+				result = feeRate
 			case atPayout:
 				result = account(after)
 			case req.Params[1] == hashAt(2):
@@ -122,22 +125,37 @@ func TestFinalizedPayoutReadsTheAmountAndTheCredit(t *testing.T) {
 		events        []byte
 		from          uint64
 		before, after uint64
+		feeRate       any
 		want          Payout
 		found         bool
 	}{
-		{"sent by someone else", slices.Concat(payout, fee(other, 5)), 1, 100, 148, Payout{3, 48, 48}, true},
-		{"sent by the provider, which paid a fee", slices.Concat(payout, fee(provider, 5)), 1, 100, 143, Payout{3, 48, 48}, true},
-		{"an event without the money", payout, 1, 100, 100, Payout{3, 48, 0}, true},
-		{"another lease", released(8, provider, 48), 1, 100, 148, Payout{}, false},
-		{"another provider", released(7, other, 48), 1, 100, 148, Payout{}, false},
-		{"before the first block looked at", payout, 4, 100, 148, Payout{}, false},
+		{"sent by someone else", slices.Concat(payout, fee(other, 5)), 1, 100, 148, nil, Payout{3, 48, 0, 48}, true},
+		{"sent by the provider, which paid a fee", slices.Concat(payout, fee(provider, 5)), 1, 100, 143, nil, Payout{3, 48, 0, 48}, true},
+		{"an event without the money", payout, 1, 100, 100, nil, Payout{3, 48, 0, 0}, true},
+		{"the default rate, rounded down", released(7, provider, 199), 1, 100, 298, nil, Payout{3, 199, 1, 198}, true},
+		{"a rate set on chain", released(7, provider, 48), 1, 100, 139, "0xd007", Payout{3, 48, 9, 39}, true},
+		{"a rate set to zero", released(7, provider, 199), 1, 100, 299, "0x0000", Payout{3, 199, 0, 199}, true},
+		{"another lease", released(8, provider, 48), 1, 100, 148, nil, Payout{}, false},
+		{"another provider", released(7, other, 48), 1, 100, 148, nil, Payout{}, false},
+		{"before the first block looked at", payout, 4, 100, 148, nil, Payout{}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, found, err := FinalizedPayout(context.Background(), payoutChain(t, tc.events, tc.before, tc.after), 7, provider, tc.from)
+			got, found, err := FinalizedPayout(context.Background(), payoutChain(t, tc.events, tc.before, tc.after, tc.feeRate), 7, provider, tc.from)
 			if err != nil || found != tc.found || got != tc.want {
 				t.Fatalf("payout = %+v, found = %v, err = %v; want %+v, %v", got, found, err, tc.want, tc.found)
 			}
 		})
+	}
+}
+
+func TestDefaultEscrowFeeFollowsThePallet(t *testing.T) {
+	source, err := os.ReadFile("../../../blockchain/pallets/escrow/src/lib.rs")
+	if err != nil {
+		t.Skipf("pallet source not available: %v", err)
+	}
+	match := regexp.MustCompile(`fn DefaultFeeBasisPoints<T: Config>\(\) -> u16 \{\s*([\d_]+)`).FindSubmatch(source)
+	if match == nil || string(match[1]) != fmt.Sprint(defaultEscrowFeeBasisPoints) {
+		t.Fatalf("pallet-escrow's DefaultFeeBasisPoints is %q, want %d", match, defaultEscrowFeeBasisPoints)
 	}
 }
