@@ -1301,7 +1301,8 @@ must read the present key, and `KeyHistory` for older entries.
 - A tenant's rotation changes who signs chain calls only. Keys derived from the old seed (the
   secret-update key in a delivered spec, delivery salts) stay valid for existing leases, so after a
   theft the tenant also ends and schedules them again.
-- A rotation leaves the provider's published encryption key as it was. After a theft of the server's
-  secrets, the provider also publishes a new one, or deliveries made to the old one stay readable.
+- The rotation call leaves the provider's published encryption key as it was. `agent-cli rotate-key`
+  replaces that key too, and the Agent publishes the new one at its next start. Until then, new
+  deliveries are still sealed to the old one.
 - Consensus keys (Aura, GRANDPA) are not rotated here. With no session pallet, only a runtime upgrade
   changes them.

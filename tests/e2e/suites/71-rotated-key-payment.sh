@@ -8,6 +8,7 @@
 # waited for: the 30 minutes after which a charge is moved to the provider's
 # balance; that step reads no key.
 #
+# The provider's published encryption key changes with it (checked on chain).
 # Suite 88 covers the rotation commands and a rotated validator's score.
 #
 # Precondition: the full Compose stack is up (`make dev-up`).

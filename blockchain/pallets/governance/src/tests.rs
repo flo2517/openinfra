@@ -776,6 +776,13 @@ fn only_governance_admits_an_active_validator_once() {
             Error::<Test>::AlreadyAdmitted
         );
         assert_ok!(Governance::admit_validator(governance(), 4));
+        assert_eq!(
+            events().last(),
+            Some(&Event::ValidatorAdmitted {
+                validator: 4,
+                first_proposal_id: 0
+            })
+        );
     });
 }
 
