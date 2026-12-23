@@ -184,7 +184,7 @@ jobs:
       - name: Run the requested suites, one after another
         env:
           NAMES: ${{ steps.plan.outputs.names }}
-          # Suite 99 waits for block 540 (about 27 min of chain time) before its
+          # Suite 84 waits for block 540 (about 27 min of chain time) before its
           # rows, so it needs more than the default 1800 s per suite.
           E2E_SUITE_TIMEOUT_SECONDS: "3600"
         run: |
