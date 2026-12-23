@@ -22,8 +22,9 @@ type Payload struct {
 	ContainerID      string // RUNNING
 	SpecCommitment   string // RUNNING, when verified: 64 lowercase hex
 	StopReason       string // STOPPED
-	Cause            string // NOTICE: ESCROW_EXHAUSTED
-	PlannedStopUnix  uint64 // NOTICE: the planned stop, Unix seconds on the Agent's clock
+	Cause            string // NOTICE: ESCROW_EXHAUSTED or LEASE_END
+	PlannedStopUnix  uint64 // NOTICE ESCROW_EXHAUSTED: the planned stop, Unix seconds on the Agent's clock
+	PlannedStopBlock uint64 // NOTICE LEASE_END: the block at which the lease's term ends
 }
 
 // ErrPayload is returned for any payload that is not exactly one layout 2 value.
@@ -82,19 +83,30 @@ func DecodePayload(raw []byte) (Payload, error) {
 		// state; the observer reports it beside the lifecycle.
 		p.State = state
 		p.Cause = unquote(fields["cause"])
-		if p.Cause != "ESCROW_EXHAUSTED" {
+		// Each cause has one planned-stop key, and no other.
+		var key string
+		switch p.Cause {
+		case "ESCROW_EXHAUSTED":
+			key = "planned_stop_unix"
+		case "LEASE_END":
+			key = "planned_stop_block"
+		default:
 			return Payload{}, fmt.Errorf("%w: notice cause %q is not known", ErrPayload, p.Cause)
 		}
-		planned := fields["planned_stop_unix"]
-		if len(planned) == 0 {
-			return Payload{}, fmt.Errorf("%w: a notice needs its planned stop", ErrPayload)
+		planned, ok := fields[key]
+		if !ok || len(fields) != 4 {
+			return Payload{}, fmt.Errorf("%w: a %s notice carries %s and nothing else", ErrPayload, p.Cause, key)
 		}
 		value, err := strconv.ParseUint(string(planned), 10, 64)
 		if err != nil {
 			return Payload{}, fmt.Errorf("%w: planned stop: %v", ErrPayload, err)
 		}
-		p.PlannedStopUnix = value
-		canonical = fmt.Sprintf(`{"cause":"%s","layout":2,"planned_stop_unix":%d,"state":"NOTICE"}`, p.Cause, p.PlannedStopUnix)
+		if key == "planned_stop_unix" {
+			p.PlannedStopUnix = value
+		} else {
+			p.PlannedStopBlock = value
+		}
+		canonical = fmt.Sprintf(`{"cause":"%s","layout":2,"%s":%d,"state":"NOTICE"}`, p.Cause, key, value)
 	default:
 		return Payload{}, fmt.Errorf("%w: state %q", ErrPayload, state)
 	}

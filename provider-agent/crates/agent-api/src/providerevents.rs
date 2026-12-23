@@ -1300,6 +1300,10 @@ impl crate::specdelivery::RunningAttestor for ProviderEventEmitter {
     fn record_running(&self, workload_id: &str, lease_id: u64, payload: Vec<u8>) {
         self.record(workload_id, lease_id, "RUNNING", payload);
     }
+
+    fn record_notice(&self, workload_id: &str, lease_id: u64, payload: Vec<u8>) {
+        self.record(workload_id, lease_id, "NOTICE", payload);
+    }
 }
 
 #[cfg(test)]

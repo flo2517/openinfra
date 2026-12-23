@@ -122,6 +122,9 @@ pub struct SpecDeliveryHandler {
 /// emitter implements it; tests use a recorder.
 pub trait RunningAttestor: Send + Sync {
     fn record_running(&self, workload_id: &str, lease_id: u64, payload: Vec<u8>);
+
+    /// A NOTICE entry (ADR-039 Amendment 5). Default: nothing recorded.
+    fn record_notice(&self, _workload_id: &str, _lease_id: u64, _payload: Vec<u8>) {}
 }
 
 /// The caps on delivered functions (ADR-061 Stage 1, config `functions`).
@@ -657,7 +660,16 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                     &container_id,
                     crate::attestation_payload::Commitment::Verified(lease.resource_hash),
                 ) {
-                    Ok(payload) => attestor.record_running(&request.workload_id, lease_id, payload),
+                    Ok(payload) => {
+                        attestor.record_running(&request.workload_id, lease_id, payload);
+                        // ADR-039 Amendment 5: the term's end is known now, so the
+                        // tenant can read the planned stop before it happens.
+                        attestor.record_notice(
+                            &request.workload_id,
+                            lease_id,
+                            crate::attestation_payload::lease_end_notice(u64::from(lease.end)),
+                        );
+                    }
                     Err(reason) => warn!(
                         lease_id,
                         "deploy succeeded but the attestation was refused ({reason}): not attested"
@@ -1350,13 +1362,24 @@ mod tests {
         );
     }
 
-    /// Records each RUNNING state the handler asks to write (ADR-039 Amendment 1).
+    /// Records each RUNNING state (`.0`) and each NOTICE (`.1`) the handler asks
+    /// to write (ADR-039 Amendments 1 and 5).
     #[derive(Default)]
-    struct RecordingAttestor(std::sync::Mutex<Vec<(String, u64, Vec<u8>)>>);
+    struct RecordingAttestor(
+        std::sync::Mutex<Vec<(String, u64, Vec<u8>)>>,
+        std::sync::Mutex<Vec<(String, u64, Vec<u8>)>>,
+    );
 
     impl super::RunningAttestor for RecordingAttestor {
         fn record_running(&self, workload_id: &str, lease_id: u64, payload: Vec<u8>) {
             self.0
+                .lock()
+                .unwrap()
+                .push((workload_id.to_string(), lease_id, payload));
+        }
+
+        fn record_notice(&self, workload_id: &str, lease_id: u64, payload: Vec<u8>) {
+            self.1
                 .lock()
                 .unwrap()
                 .push((workload_id.to_string(), lease_id, payload));
@@ -1416,6 +1439,16 @@ mod tests {
             payload.contains("\"state\":\"RUNNING\"")
                 && payload.contains("\"commitment_status\":\"verified\""),
             "{payload}"
+        );
+        // ADR-039 Amendment 5: the same deploy also names its planned stop, the
+        // lease's own end block, once.
+        let notices = attestor.1.lock().unwrap();
+        assert_eq!(notices.len(), 1, "one LEASE_END notice for one deploy");
+        assert_eq!(notices[0].0, "tenant-wl-1");
+        assert_eq!(notices[0].1, 4294967303);
+        assert_eq!(
+            String::from_utf8(notices[0].2.clone()).unwrap(),
+            r#"{"cause":"LEASE_END","layout":2,"planned_stop_block":5000,"state":"NOTICE"}"#
         );
     }
 
