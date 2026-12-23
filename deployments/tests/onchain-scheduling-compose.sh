@@ -18,8 +18,8 @@ if values != {"control-plane": expected}:
 ' "$flag" "$1"
 }
 
-check_value true
-for value in false true; do
+check_value false
+for value in true false; do
   export "$flag=$value"
   check_value "$value"
 done
