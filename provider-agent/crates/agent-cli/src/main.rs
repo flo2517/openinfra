@@ -3195,7 +3195,7 @@ fn spawn_secret_sync(
         anyhow::bail!("secret-sync: the pass was already started in this process");
     }
     use agent_chain::secret_round::{
-        backoff_ms, mailbox_sources, sync_pass, LeaseFailures, LeaseSources, SyncPolicy,
+        backoff_ms, mailbox_sources, sync_pass, LeaseFailures, SyncPolicy,
     };
     use std::collections::HashMap;
 
@@ -3224,16 +3224,16 @@ fn spawn_secret_sync(
         let mut ticker = tokio::time::interval(interval);
         loop {
             ticker.tick().await;
-            // The post-sync binding, not the synchronous genesis_hash(): the light source
-            // answers None there, so reading it skipped every pass.
-            let configured_genesis =
-                match agent_chain::verifier::bound_genesis_for_sync(&*verifier).await {
-                    Some(genesis) => genesis,
-                    None => {
-                        warn!("secret-sync: the chain reports no genesis: pass skipped");
-                        continue;
-                    }
-                };
+            // The pass waits until the chain has bound its genesis (the light source binds
+            // it after its sync). The update's signature covers the genesis, so no value
+            // is compared here.
+            if agent_chain::verifier::bound_genesis_for_sync(&*verifier)
+                .await
+                .is_none()
+            {
+                warn!("secret-sync: the chain reports no genesis: pass skipped");
+                continue;
+            }
             let bindings = match local_state.rotation_bindings() {
                 Ok(bindings) => bindings,
                 Err(_) => {
@@ -3250,40 +3250,50 @@ fn spawn_secret_sync(
                 .into_iter()
                 .filter(|(lease, _)| !next_attempt.get(lease).is_some_and(|at| *at > now))
                 .collect();
-            let mut sources: LeaseSources = HashMap::new();
-            for (lease, _) in &due {
-                let onchain = match delivery.onchain_locators(*lease).await {
-                    Ok(onchain) => onchain,
-                    Err(_) => {
-                        warn!(
-                            lease_id = *lease,
-                            "secret-sync: the on-chain locators could not be read; the operator mailboxes are asked"
-                        );
-                        Vec::new()
+            // Each lease's locators are resolved on their own task, at most SYNC_THREADS at
+            // once and each under a deadline, so one slow lookup does not hold up the others.
+            let gather_delivery = Arc::clone(&delivery);
+            let gather_mailboxes = mailboxes.clone();
+            let sources = agent_chain::secret_round::gather_sources(
+                due.iter().map(|(lease, _)| *lease).collect(),
+                move |lease| {
+                    let delivery = Arc::clone(&gather_delivery);
+                    let mailboxes = gather_mailboxes.clone();
+                    async move {
+                        let onchain = match delivery.onchain_locators(lease).await {
+                            Ok(onchain) => onchain,
+                            Err(_) => {
+                                warn!(
+                                    lease_id = lease,
+                                    "secret-sync: the on-chain locators could not be read; the operator mailboxes are asked"
+                                );
+                                Vec::new()
+                            }
+                        };
+                        let list = mailbox_sources(
+                            &agent_chain::delivery::SystemHostResolver,
+                            allow_dev,
+                            &onchain,
+                            &mailboxes,
+                            std::time::Duration::from_secs(10),
+                            256 * 1024,
+                        )
+                        .await;
+                        if list.is_empty() {
+                            warn!(
+                                lease_id = lease,
+                                "secret-sync: no mailbox to ask for this lease (no usable on-chain locator, no operator mailbox)"
+                            );
+                        }
+                        list
                     }
-                };
-                let list = mailbox_sources(
-                    &agent_chain::delivery::SystemHostResolver,
-                    allow_dev,
-                    &onchain,
-                    &mailboxes,
-                    std::time::Duration::from_secs(10),
-                    256 * 1024,
-                )
-                .await;
-                if list.is_empty() {
-                    warn!(
-                        lease_id = *lease,
-                        "secret-sync: no mailbox to ask for this lease (no usable on-chain locator, no operator mailbox)"
-                    );
-                }
-                sources.insert(*lease, list);
-            }
+                },
+            )
+            .await;
             let mount_base = secrets_dir.clone();
             let state_for_mount = Arc::clone(&local_state);
             let results = sync_pass(
                 verifier.as_ref(),
-                configured_genesis,
                 &due,
                 sources,
                 &versions,
