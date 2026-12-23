@@ -346,6 +346,8 @@ type fakeChain struct {
 	specVersion uint32
 	txVersion   uint32
 	genesis     [32]byte
+	// onSubmit, when set, applies a submitted extrinsic's effect to storage.
+	onSubmit func(*fakeChain)
 }
 
 func newFakeChain() *fakeChain {
@@ -428,6 +430,9 @@ func (f *fakeChain) handler() http.HandlerFunc {
 			_ = json.Unmarshal(request.Params[0], &extrinsic)
 			f.mu.Lock()
 			f.submitted = append(f.submitted, extrinsic)
+			if f.onSubmit != nil {
+				f.onSubmit(f)
+			}
 			f.mu.Unlock()
 			result = "0x" + strings.Repeat("11", 32)
 		default:

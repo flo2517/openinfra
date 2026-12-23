@@ -200,8 +200,12 @@ impl FinalityTracker {
 /// origin. No call is re-encoded.
 /// ADR-029 Amendment 1: 28/17 -> 29/18 -- pallet-escrow's calls change shape.
 /// This Agent signs none of them; its pins move with the runtime.
-pub const EXPECTED_SPEC_VERSION: u32 = 29;
-pub const EXPECTED_TRANSACTION_VERSION: u32 = 18;
+/// spec_version 30 -> 31, transaction_version 19 -> 20: ADR-049 Amendment 4
+/// (new calls Governance::admit_validator and remove_member).
+/// ADR-045 Amendment 7: 31/20 -> 32/21 -- the tenant cancels an unstarted
+/// lease (new call). This Agent does not sign it.
+pub const EXPECTED_SPEC_VERSION: u32 = 32;
+pub const EXPECTED_TRANSACTION_VERSION: u32 = 21;
 
 /// The runtime version pair an Agent build was compiled for (see
 /// [`EXPECTED_SPEC_VERSION`]/[`EXPECTED_TRANSACTION_VERSION`]): what a source
