@@ -218,11 +218,28 @@ func recordAndOpen(out io.Writer, recPath string, queueBytes []byte, producer [3
 	return writeOpened(out, resp.Sequence, plaintext)
 }
 
+// checkDeadLetterAckFlags refuses a dead-letter settle with a quorum flag. The
+// quorum path has no dead-letter settle, so it would acknowledge the message
+// instead, and that cannot be undone (QG15, QG18).
+func checkDeadLetterAckFlags(deadLetter bool, bundlePath string, replicas int) error {
+	if !deadLetter {
+		return nil
+	}
+	if bundlePath != "" {
+		return errors.New("--dead-letter cannot be used with --bundle: the quorum ack would acknowledge the message, which cannot be undone; settle a dead letter on one node without --bundle")
+	}
+	if replicas > 0 {
+		return errors.New("--dead-letter cannot be used with --replica: the replica ack would acknowledge the message, which cannot be undone; settle a dead letter on one node without --replica")
+	}
+	return nil
+}
+
 func runQueueAck(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("queue ack", flag.ContinueOnError)
 	var f queueFlags
 	registerQueueFlags(fs, &f)
 	sequence := fs.Uint64("sequence", 0, "sequence to acknowledge (required)")
+	deadLetter := fs.Bool("dead-letter", false, "settle the opened sequence as a dead letter instead of acknowledging it (ADR-060 Amendment 7); single-node only")
 	queueIDHex := fs.String("queue-id-hex", "", "the queue id as hex (use this for queues made by `queue create` and `queue send`)")
 	src := quorumSource{timeout: defaultReplicaTimeout}
 	fs.StringVar(&src.bundlePath, "bundle", "", "the owner's setup bundle: acknowledges at every replica and counts a write quorum (Amendment 5)")
@@ -247,6 +264,9 @@ func runQueueAck(args []string, out io.Writer) error {
 	}
 	if *sequence == 0 {
 		return errors.New("--sequence is required")
+	}
+	if err := checkDeadLetterAckFlags(*deadLetter, src.bundlePath, len(src.addresses)); err != nil {
+		return err
 	}
 	producer, err := queueHex32("--producer-hex", f.producerHex)
 	if err != nil {
@@ -277,6 +297,21 @@ func runQueueAck(args []string, out io.Writer) error {
 	}
 	req := &queuev1.AckRequest{QueueId: queueBytes, ProducerKey: producer[:], Sequence: *sequence, EntryHash: eh}
 	var resp queuev1.AckResponse
+	if *deadLetter {
+		// ADR-060 Amendment 7: the consumer settles a dead letter explicitly. The node
+		// keeps it for this consumer only; the consumer's record moves past it.
+		req.DeadLetter = true
+		if err := callQueue(&f, "Ack", req, &resp); err != nil {
+			return err
+		}
+		if err := rec.deadLetter(*sequence); err != nil {
+			return err
+		}
+		if err := saveConsumerRecord(recPath, rec); err != nil {
+			return fmt.Errorf("the node dead-lettered sequence %d but the consumer record is not saved: %w", *sequence, err)
+		}
+		return json.NewEncoder(out).Encode(map[string]any{"result": resp.Result})
+	}
 	if err := callQueue(&f, "Ack", req, &resp); err != nil {
 		return err
 	}

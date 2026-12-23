@@ -33,15 +33,20 @@ without a new declaration to every gateway.
   nothing is charged until the metering epoch is set (ADR-078).
 - Gateways must read one more storage item per name at each refresh. The read is bounded per tenant.
 
-## Open questions (for the accepting reviewer, not decided here)
+## Open questions
 
-1. Whether the record lives on chain (above) or in the declaration channel of ADR-069 §2 (decided with G1's
-   intake). Recommendation: on chain, because a change must be visible to every gateway at one finalized
-   block, which the declaration channel cannot give.
-2. Who may change a record: only the tenant's composite key. Recommendation: yes; the Control Plane never
-   signs a tenant record (ADR-063).
-3. A record for a custodial lease: the consumer is the Control Plane's account (ADR-069 §1). Recommendation:
-   the Control Plane may not write a tenant's name record at all; custodial names are out of scope for #55.
+Decided by the coordinator under Florian's delegation of technical choices, 2026-12-23 (the ADR stays Proposed):
+
+1. The record lives on chain (decided). A change must be visible to every gateway at one finalized block, which the declaration channel cannot give.
+2. Only the tenant's composite key may change a record (decided). The Control Plane never signs a tenant record (ADR-063).
+3. The Control Plane may not write a tenant's name record, so custodial names are out of scope for #55 (decided).
+
+Still open, for Florian (not decided here):
+
+- The fee and rate limit of a name write (money). Nothing is charged until the metering epoch is set (ADR-078).
+- The scope of #55: names routed by gateways only (as this ADR states), or real public DNS too. Public DNS for the name stays out of this ADR (ADR-069 §5, `docs/gateway-public-names.md`).
+
+Runtime: the pallet follows version 39, with the fee as a parameter (coordinator, 2026-12-23).
 
 ## Tests required (for the implementing PRs)
 

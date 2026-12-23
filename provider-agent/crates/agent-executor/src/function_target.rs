@@ -373,6 +373,13 @@ impl agent_api::functionsweep::FunctionImagePull for DockerFunctionPull {
         }
     }
 
+    fn held(&self) -> Vec<u64> {
+        self.pulled
+            .lock()
+            .map(|pulled| pulled.keys().copied().collect())
+            .unwrap_or_default()
+    }
+
     /// FN11b: removes the reference this lease pulled. Docker refuses while a container still uses it,
     /// and that error is left alone: the image goes once nothing uses it.
     async fn forget(&self, lease_id: u64) {

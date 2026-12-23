@@ -33,7 +33,7 @@ func newTestFixture(t *testing.T) *testFixture {
 	providerID := "provider-1"
 	workloadID := "11111111-1111-1111-1111-111111111111"
 	repository.publicKeys[providerID] = publicKey
-	repository.workloads[workloadID] = WorkloadRef{ProviderID: providerID, LeaseID: 42}
+	repository.workloads[workloadID] = WorkloadRef{ProviderID: providerID, LeaseID: 42, CreatedAt: time.Unix(1_700_000_000, 0).UTC().Add(-30 * time.Minute)}
 
 	service := NewService(repository)
 	now := time.Unix(1_700_000_000, 0).UTC()
@@ -221,7 +221,11 @@ func TestRecordUsageQuarantinesConflictingEvidenceUnderTheSameSequence(t *testin
 func TestRecordUsageQuarantinesARegressedSequenceAfterAnAgentRestart(t *testing.T) {
 	f := newTestFixture(t)
 	for _, sequence := range []uint64{1, 2, 3, 4, 5} {
-		result, err := f.service.RecordUsage(context.Background(), f.providerID, f.signedResponse(sequence, uint64(f.now.Unix())))
+		// Each statement moves a total, so none is the unchanged repeat of MU4.
+		response := f.signedResponse(sequence, uint64(f.now.Unix()))
+		response.Summary.CpuCoreSeconds += sequence * 10
+		response.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, response.Summary))
+		result, err := f.service.RecordUsage(context.Background(), f.providerID, response)
 		if err != nil || result.Outcome != OutcomeAccepted {
 			t.Fatalf("priming sequence %d: outcome=%s err=%v", sequence, result.Outcome, err)
 		}
@@ -251,7 +255,10 @@ func TestRecordUsageQuarantinesARegressedSequenceAfterAnAgentRestart(t *testing.
 	// A correctly-continuing sequence (6, after the primed 1..5) must
 	// still be accepted normally -- the restart only refused the
 	// regressed value, it did not wedge the cursor.
-	result, err = f.service.RecordUsage(context.Background(), f.providerID, f.signedResponse(6, uint64(f.now.Unix())))
+	next := f.signedResponse(6, uint64(f.now.Unix()))
+	next.Summary.CpuCoreSeconds += 1000
+	next.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, next.Summary))
+	result, err = f.service.RecordUsage(context.Background(), f.providerID, next)
 	if err != nil || result.Outcome != OutcomeAccepted {
 		t.Fatalf("sequence 6 after the regressed attempt: outcome=%s err=%v", result.Outcome, err)
 	}
@@ -378,6 +385,8 @@ func TestRecordUsageRejectsAWorkloadOwnedByAnotherProvider(t *testing.T) {
 // resolved either way)" acceptance criterion.
 func TestRaiseDisputeIsInspectableNotSilentlyResolved(t *testing.T) {
 	f := newTestFixture(t)
+	// A dispute needs an invoice line, which a priced statement writes.
+	f.service.WithEpoch(Epoch{Set: true, Start: f.now.Add(-time.Hour)})
 	accepted, err := f.service.RecordUsage(context.Background(), f.providerID, f.signedResponse(1, uint64(f.now.Unix())))
 	if err != nil || accepted.Outcome != OutcomeAccepted {
 		t.Fatalf("priming acceptance: outcome=%s err=%v", accepted.Outcome, err)
@@ -422,5 +431,72 @@ func TestRaiseDisputeRejectsAnInvalidParty(t *testing.T) {
 	_, err = f.service.RaiseDispute(context.Background(), accepted.InvoiceLineID, DisputeParty("someone-else"), "reason")
 	if err != ErrInvalidDisputeParty {
 		t.Fatalf("err = %v, want ErrInvalidDisputeParty", err)
+	}
+}
+
+// MU5: usage from before the epoch is never billed. A workload created before
+// the epoch has its first accepted statement's counters starting at its
+// creation, so that statement is not priced; the next one starts at a period
+// end inside the epoch and is priced.
+func TestRecordUsageDoesNotBillPreEpochCountersOfAnOlderWorkload(t *testing.T) {
+	f := newTestFixture(t)
+	f.repository.workloads[f.workloadID] = WorkloadRef{ProviderID: f.providerID, LeaseID: 42, CreatedAt: f.now.Add(-2 * time.Hour)}
+	f.service.WithEpoch(Epoch{Set: true, Start: f.now.Add(-time.Hour)})
+
+	first, err := f.service.RecordUsage(context.Background(), f.providerID, f.signedResponse(1, uint64(f.now.Unix())))
+	if err != nil || first.Outcome != OutcomeAccepted {
+		t.Fatalf("first statement: outcome=%v err=%v", first.Outcome, err)
+	}
+	if first.TotalAmount != 0 {
+		t.Fatalf("first statement of an older workload billed %d, want 0 (its counters include pre-epoch usage)", first.TotalAmount)
+	}
+
+	second := f.signedResponse(2, uint64(f.now.Unix())+10)
+	second.Summary.CpuCoreSeconds += 100
+	second.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, second.Summary))
+	next, err := f.service.RecordUsage(context.Background(), f.providerID, second)
+	if err != nil || next.Outcome != OutcomeAccepted {
+		t.Fatalf("second statement: outcome=%v err=%v", next.Outcome, err)
+	}
+	if next.TotalAmount != 100 {
+		t.Fatalf("second statement billed %d, want 100 (only the counters added since an in-epoch period end)", next.TotalAmount)
+	}
+}
+
+// MU4: a statement whose totals did not move is answered "unchanged": nothing
+// is stored, the sequence cursor does not move, and it is not a rejection. A
+// later statement that moves a total is accepted. The first statement and a
+// final statement are always stored, even with the same totals.
+func TestRecordUsageAnswersUnchangedTotalsWithoutStoringThem(t *testing.T) {
+	f := newTestFixture(t)
+	first, err := f.service.RecordUsage(context.Background(), f.providerID, f.signedResponse(1, uint64(f.now.Unix())))
+	if err != nil || first.Outcome != OutcomeAccepted || first.EvidenceID == "" {
+		t.Fatalf("first statement must be stored: outcome=%s err=%v", first.Outcome, err)
+	}
+	rejectionsBefore := len(f.repository.rejections)
+
+	repeat, err := f.service.RecordUsage(context.Background(), f.providerID, f.signedResponse(2, uint64(f.now.Unix())+60))
+	if err != nil || repeat.Outcome != OutcomeUnchanged || repeat.EvidenceID != "" {
+		t.Fatalf("repeat with equal totals: outcome=%s evidence=%q err=%v, want unchanged and nothing stored", repeat.Outcome, repeat.EvidenceID, err)
+	}
+	if len(f.repository.rejections) != rejectionsBefore {
+		t.Fatalf("an unchanged statement must not be recorded as a rejection")
+	}
+
+	moved := f.signedResponse(2, uint64(f.now.Unix())+120)
+	moved.Summary.CpuCoreSeconds += 5
+	moved.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, moved.Summary))
+	next, err := f.service.RecordUsage(context.Background(), f.providerID, moved)
+	if err != nil || next.Outcome != OutcomeAccepted {
+		t.Fatalf("the sequence cursor must not have moved: outcome=%s err=%v", next.Outcome, err)
+	}
+
+	final := f.signedResponse(3, uint64(f.now.Unix())+180)
+	final.Summary.CpuCoreSeconds += 5 // equal to the last accepted totals
+	final.Summary.FinalStatement = true
+	final.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, final.Summary))
+	stopped, err := f.service.RecordUsage(context.Background(), f.providerID, final)
+	if err != nil || stopped.Outcome != OutcomeAccepted || stopped.EvidenceID == "" {
+		t.Fatalf("a final statement with equal totals must be stored: outcome=%s err=%v", stopped.Outcome, err)
 	}
 }
