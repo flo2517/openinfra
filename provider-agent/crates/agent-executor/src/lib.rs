@@ -437,6 +437,63 @@ fn pinned_image_parts(image: &str) -> Option<(&str, &str)> {
     (well_formed && valid_image_name(name)).then_some((name, digest))
 }
 
+/// IL1: the longest one Docker call for a removal may take before the Agent gives up on it for now.
+const IMAGE_REMOVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// IL1: the most removals one pass asks Docker for. The rest wait for the next pass.
+const MAX_IMAGE_REMOVALS_PER_PASS: usize = 16;
+
+/// One removal, bounded by `IMAGE_REMOVE_TIMEOUT`. A timeout keeps the reference for a later pass.
+async fn bounded_removal(engine: &dyn ContainerEngine, reference: &str) -> Result<(), String> {
+    match tokio::time::timeout(
+        IMAGE_REMOVE_TIMEOUT,
+        engine.remove_image_reference(reference),
+    )
+    .await
+    {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err("the daemon did not answer in time".to_string()),
+    }
+}
+
+/// IL4: a loopback `host:port` mirror name, a strict path, and an optional sha256 digest. Only
+/// names of this shape reach the removal call, so no part of the string can add a request path.
+fn removable_mirror_reference(reference: &str) -> bool {
+    let name = match reference.rsplit_once("@sha256:") {
+        Some((name, digest)) => {
+            let well_formed = digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+            if !well_formed {
+                return false;
+            }
+            name
+        }
+        None => reference,
+    };
+    let Some((host, path)) = name.split_once('/') else {
+        return false;
+    };
+    let loopback = host
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|address| address.ip().is_loopback());
+    loopback && path.split('/').all(valid_name_component)
+}
+
+/// One path component of an image name: lowercase letters and digits, with `.`, `_` and `-`
+/// between them.
+fn valid_name_component(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let alnum = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    !bytes.is_empty()
+        && bytes.first().is_some_and(|byte| alnum(*byte))
+        && bytes.last().is_some_and(|byte| alnum(*byte))
+        && bytes
+            .iter()
+            .all(|byte| alnum(*byte) || matches!(byte, b'.' | b'_' | b'-'))
+}
+
 /// IP1: the image name is validated strictly before it reaches the engine.
 fn valid_image_name(name: &str) -> bool {
     fn component(text: &str) -> bool {
@@ -1571,6 +1628,12 @@ impl ContainerEngine for BollardEngine {
     }
 
     async fn remove_image_reference(&self, reference: &str) -> Result<(), ExecutorError> {
+        // IL4: a reference handed to Docker must be a loopback mirror name, strictly formed.
+        if !removable_mirror_reference(reference) {
+            return Err(ExecutorError::InvalidRequest(
+                "refusing to remove an image that is not a loopback mirror reference".to_string(),
+            ));
+        }
         match self.docker.remove_image(reference, None, None).await {
             Ok(_) => Ok(()),
             // Already gone: the removal is done.
@@ -2322,8 +2385,10 @@ impl DockerExecutor {
         self.delete_unused_blobs(&ended.blobs);
     }
 
-    /// Asks Docker again for every reference still pending. A reference leaves the list
-    /// only when Docker confirms the removal. Returns how many were confirmed.
+    /// Asks Docker again for the pending references, at most `MAX_IMAGE_REMOVALS_PER_PASS` of them,
+    /// each call bounded by `IMAGE_REMOVE_TIMEOUT` (IL1: a slow daemon never holds the operation
+    /// lock for long). A reference leaves the list only when Docker confirms the removal. Returns
+    /// how many were confirmed.
     async fn retry_image_removals(&self) -> usize {
         let Some(layers) = &self.image_layers else {
             return 0;
@@ -2333,8 +2398,8 @@ impl DockerExecutor {
             Err(_) => return 0,
         };
         let mut confirmed = 0;
-        for reference in pending {
-            match self.engine.remove_image_reference(&reference).await {
+        for reference in pending.into_iter().take(MAX_IMAGE_REMOVALS_PER_PASS) {
+            match bounded_removal(self.engine.as_ref(), &reference).await {
                 Ok(()) => {
                     if let Ok(mut guard) = layers.records.write() {
                         guard.finish_removal(&reference);
@@ -2375,7 +2440,18 @@ impl DockerExecutor {
             warn!(%error, "image layers: workload records unreadable, removing nothing");
             return Ok(0);
         }
-        let references = self.engine.image_references().await?;
+        let references = match tokio::time::timeout(
+            IMAGE_REMOVE_TIMEOUT,
+            self.engine.image_references(),
+        )
+        .await
+        {
+            Ok(references) => references?,
+            Err(_) => {
+                warn!("image layers: the daemon did not list its images in time; nothing removed");
+                return Ok(0);
+            }
+        };
         let mut stale = match layers.records.read() {
             Ok(guard) => guard.references_to_remove(&layers.mirror, &references),
             Err(_) => return Ok(0),
@@ -2396,8 +2472,8 @@ impl DockerExecutor {
             }
         }
         let mut removed = 0;
-        for reference in stale {
-            match self.engine.remove_image_reference(&reference).await {
+        for reference in stale.into_iter().take(MAX_IMAGE_REMOVALS_PER_PASS) {
+            match bounded_removal(self.engine.as_ref(), &reference).await {
                 Ok(()) => removed += 1,
                 Err(error) => {
                     warn!(%reference, %error, "image layers: stale reference not removed")
@@ -3841,11 +3917,16 @@ impl Executor for DockerExecutor {
     async fn stop(&self, workload_id: &str) -> Result<()> {
         let _guard = self.operation_lock.lock().await;
         let result = self.stop_locked(workload_id).await;
-        if let Some(account) = self.tenant_of_workload(workload_id) {
-            self.release_tenant_network(account).await;
+        // KC16: the network and the image layers are released only once the stop has finished. A
+        // failed stop may leave the container running, so its network and its layers stay until a
+        // later pass finishes the stop.
+        if result.is_ok() {
+            if let Some(account) = self.tenant_of_workload(workload_id) {
+                self.release_tenant_network(account).await;
+            }
+            // ADR-077: stop is the lease end, from the Stop RPC and from lease expiry alike.
+            self.release_image_layers(workload_id).await;
         }
-        // ADR-077: stop is the lease end, from the Stop RPC and from lease expiry alike.
-        self.release_image_layers(workload_id).await;
         result
     }
 
@@ -10805,5 +10886,36 @@ mod start_gate_tests {
             !elsewhere.to_string().contains("snapshot pass"),
             "{elsewhere}"
         );
+    }
+}
+
+#[cfg(test)]
+mod il4_reference_tests {
+    use super::removable_mirror_reference;
+
+    const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn a_loopback_mirror_name_with_a_digest_is_removable() {
+        assert!(removable_mirror_reference(&format!(
+            "127.0.0.1:5055/lease/app@{DIGEST}"
+        )));
+        assert!(removable_mirror_reference("127.0.0.1:5055/lease/app"));
+    }
+
+    #[test]
+    fn anything_else_never_reaches_docker() {
+        for bad in [
+            "evil.example:80/app",
+            "127.0.0.1:5055/../etc",
+            "127.0.0.1:5055/a b",
+            "127.0.0.1:5055/a/../b",
+            "127.0.0.1:5055/app@sha256:XYZ",
+            "127.0.0.1:5055/app?x=1",
+            "app",
+            "",
+        ] {
+            assert!(!removable_mirror_reference(bad), "{bad}");
+        }
     }
 }

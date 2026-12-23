@@ -1045,7 +1045,7 @@ async fn start_image_layers_mirror(
     let leases = Arc::new(std::sync::RwLock::new(
         agent_core::lease_layers::LeaseLayers::new(),
     ));
-    std::fs::create_dir_all(&blob_dir)
+    agent_core::layer_blob_store::create_private_dir(&blob_dir)
         .map_err(|error| anyhow::anyhow!("image layers folder: {error}"))?;
     // FN7 piece 1: the mirror serves the verified blobs of the folder, and only the blobs that a
     // lease's manifest names are served (the lease decision is in the mirror).
