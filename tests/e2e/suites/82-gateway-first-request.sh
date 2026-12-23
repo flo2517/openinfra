@@ -116,4 +116,16 @@ wait_until 120 3 "the mailbox stores the record of lease $lease_id" \
   || { tail -n 40 "$mailbox_log" >&2; fail "check 2: the mailbox did not store the record of lease $lease_id"; }
 log "check 2 (publish): the Agent signed the record of lease $lease_id for its present key, and the mailbox stored it"
 
-log "suite 82: checks 3 to 9 are not written yet"
+# Check 3: a registered gateway reads the record through the mailbox with a signed GET.
+# The gateway key and account come from the environment (they are not in the repo); the
+# reader is a small client built from control-plane/cmd/gwread.
+gw_key="${GW_TRANSPORT_KEY:?check 3 needs GW_TRANSPORT_KEY, a PKCS8 ed25519 key registered as a gateway transport key}"
+gw_account="${GW_ACCOUNT:?check 3 needs GW_ACCOUNT, the registered gateway account (64 hex)}"
+gw_read="${GW_READ_BIN:?check 3 needs GW_READ_BIN, the built gwread client}"
+wait_until 120 3 "the registered gateway reads lease $lease_id through the mailbox" \
+  bash -c '"$0" "$1" "$2" "$3" "$4" "$5" "$6" >/dev/null 2>&1' \
+  "$gw_read" "$chain_rpc" "https://127.0.0.1:${mailbox_tls_port}" "$stack_dir/mb/ca.crt" "$gw_key" "$gw_account" "$lease_id" \
+  || fail "check 3: the registered gateway's signed read of lease $lease_id was refused"
+log "check 3 (signed read): the registered gateway read the record of lease $lease_id through the mailbox"
+
+log "suite 82: checks 4 to 9 are not written yet"
