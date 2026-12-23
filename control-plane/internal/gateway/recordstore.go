@@ -1,13 +1,22 @@
 package gateway
 
 // The highest signed_at the gateway has accepted for each lease, kept on disk
-// (ADR-069 Amendment 3, reader rule 1). A record with a signed_at not above the kept
-// one is refused, also after a restart. The kept value belongs to the key that signed
-// it: when the provider's present key changes, the kept value starts again.
+// (ADR-069 Amendment 3, reader rule 1). The kept value records the key that signed
+// it, the finalized block at which that key was read, and the SHA-256 of the signed
+// bytes. Rules:
 //
-// The file is rewritten whole, through a temporary file and a rename, so a crash
-// leaves the old or the new file, never a part. A file that does not read back is an
-// error: the gateway then opens nothing for the leases it covers (fail closed).
+//   - A record with a signed_at below the kept one is refused.
+//   - An equal signed_at is accepted only for the same bytes (the Agent sends the same
+//     record again, and a restarted gateway holds nothing); other bytes are refused.
+//   - A record under the same key as the kept one: a higher signed_at replaces it.
+//   - A record under another key replaces the kept value only when the key was read at
+//     a higher finalized block than the kept key. A lower or equal block is refused, so
+//     a record signed by an older key cannot reset the value.
+//
+// The file is rewritten whole, through a temporary file, a sync and a rename, so a
+// crash leaves the old or the new file, never a part. A file that does not read back
+// (or holds values out of range) is an error, and the gateway opens nothing for the
+// leases it covers.
 
 import (
 	"bytes"
@@ -15,17 +24,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 )
 
-// ErrStaleRecord is returned for a record not above the kept signed_at.
-var ErrStaleRecord = errors.New("record is not newer than the kept one")
+// ErrStaleRecord is returned for a record the rules above refuse.
+var ErrStaleRecord = errors.New("record is older than the kept one")
 
 type keptRecord struct {
-	SignedAt uint64 `json:"signed_at"`
-	KeyHex   string `json:"key_hex"`
+	SignedAt  uint64 `json:"signed_at"`
+	KeyHex    string `json:"key_hex"`
+	KeyBlock  uint64 `json:"key_block"`
+	DigestHex string `json:"digest_hex"`
 }
 
 // RecordStore is the per-lease highest signed_at, on disk.
@@ -35,38 +48,70 @@ type RecordStore struct {
 	kept map[uint64]keptRecord
 }
 
-// OpenRecordStore loads the file at path. A missing file is an empty store; a file
-// that does not parse is an error.
+// OpenRecordStore loads the file at path. A missing file is an empty store, and it is
+// logged: a deleted file loses the protection. A file that does not parse, or holds a
+// null or an out-of-range value, is an error.
 func OpenRecordStore(path string) (*RecordStore, error) {
 	s := &RecordStore{path: path, kept: map[uint64]keptRecord{}}
 	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
+		log.Printf("gateway: record store %s does not exist yet; starting empty", path)
 		return s, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if err := json.Unmarshal(raw, &s.kept); err != nil {
-		return nil, fmt.Errorf("record store %s does not read back: %w", path, err)
+	var entries map[string]*keptRecord
+	if err := json.Unmarshal(raw, &entries); err != nil || entries == nil {
+		return nil, fmt.Errorf("record store %s does not read back", path)
+	}
+	for name, v := range entries {
+		lease, err := strconv.ParseUint(name, 10, 64)
+		if err != nil || v == nil {
+			return nil, fmt.Errorf("record store %s: bad entry %q", path, name)
+		}
+		key, err := hex.DecodeString(v.KeyHex)
+		if err != nil || len(key) != 32 {
+			return nil, fmt.Errorf("record store %s: bad key for lease %d", path, lease)
+		}
+		digest, err := hex.DecodeString(v.DigestHex)
+		if err != nil || len(digest) != 32 {
+			return nil, fmt.Errorf("record store %s: bad digest for lease %d", path, lease)
+		}
+		s.kept[lease] = *v
 	}
 	return s, nil
 }
 
-// Accept stores signedAt for lease, signed by key, if it is newer than the kept value
-// for that key, or if the key is new for the lease. It persists before it returns.
-// A stale record returns ErrStaleRecord and changes nothing.
-func (s *RecordStore) Accept(lease, signedAt uint64, key []byte) error {
+// Accept applies the rules above to a record for lease: its signed_at, the key that
+// signed it, the finalized block at which that key was read, and the SHA-256 of the
+// signed bytes. It persists before it returns when the kept value changes.
+func (s *RecordStore) Accept(lease, signedAt uint64, key []byte, keyBlock uint64, digest [32]byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	keyHex := hex.EncodeToString(key)
-	if cur, ok := s.kept[lease]; ok && cur.KeyHex == keyHex && signedAt <= cur.SignedAt {
-		return ErrStaleRecord
+	cur, had := s.kept[lease]
+	next := keptRecord{SignedAt: signedAt, KeyHex: hex.EncodeToString(key), KeyBlock: keyBlock, DigestHex: hex.EncodeToString(digest[:])}
+	switch {
+	case !had:
+	case cur.KeyHex == next.KeyHex:
+		switch {
+		case signedAt < cur.SignedAt:
+			return ErrStaleRecord
+		case signedAt == cur.SignedAt:
+			if cur.DigestHex == next.DigestHex {
+				return nil // the same record again: nothing changes
+			}
+			return ErrStaleRecord
+		}
+	default:
+		if keyBlock <= cur.KeyBlock {
+			return ErrStaleRecord // a key read at an older or equal block cannot reset the value
+		}
 	}
-	prev, had := s.kept[lease]
-	s.kept[lease] = keptRecord{SignedAt: signedAt, KeyHex: keyHex}
+	s.kept[lease] = next
 	if err := s.persist(); err != nil {
 		if had {
-			s.kept[lease] = prev
+			s.kept[lease] = cur
 		} else {
 			delete(s.kept, lease)
 		}
@@ -75,29 +120,26 @@ func (s *RecordStore) Accept(lease, signedAt uint64, key []byte) error {
 	return nil
 }
 
-// Kept returns the kept signed_at and key for lease, if any.
-func (s *RecordStore) Kept(lease uint64) (signedAt uint64, key []byte, ok bool) {
+// Kept returns the kept signed_at, key and key block for lease, if any.
+func (s *RecordStore) Kept(lease uint64) (signedAt uint64, key []byte, keyBlock uint64, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cur, ok := s.kept[lease]
 	if !ok {
-		return 0, nil, false
+		return 0, nil, 0, false
 	}
-	key, err := hex.DecodeString(cur.KeyHex)
-	if err != nil {
-		return 0, nil, false
-	}
-	return cur.SignedAt, key, true
+	key, _ = hex.DecodeString(cur.KeyHex)
+	return cur.SignedAt, key, cur.KeyBlock, true
 }
 
 // Forget drops a lease's kept value, when the lease ends.
 func (s *RecordStore) Forget(lease uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.kept[lease]; !ok {
+	prev, ok := s.kept[lease]
+	if !ok {
 		return nil
 	}
-	prev := s.kept[lease]
 	delete(s.kept, lease)
 	if err := s.persist(); err != nil {
 		s.kept[lease] = prev
@@ -107,7 +149,11 @@ func (s *RecordStore) Forget(lease uint64) error {
 }
 
 func (s *RecordStore) persist() error {
-	raw, err := json.Marshal(s.kept)
+	out := make(map[string]keptRecord, len(s.kept))
+	for lease, v := range s.kept {
+		out[strconv.FormatUint(lease, 10)] = v
+	}
+	raw, err := json.Marshal(out)
 	if err != nil {
 		return err
 	}
