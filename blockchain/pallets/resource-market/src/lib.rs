@@ -104,8 +104,8 @@ pub mod pallet {
         /// capability can never satisfy a requires-VM workload.
         pub virtualization_capable: bool,
         /// ADR-054 §3.4: how many GPUs the offer declares. A capacity fact
-        /// only; 0 (the default) means none, fail closed. Nothing reads it
-        /// for placement yet (ADR-054 §11 slice 2).
+        /// only; 0 (the default) means none, fail closed. Placement reserves
+        /// against it in [`CommittedGpus`].
         pub gpu_count: u8,
         /// ADR-054 §3.4: short class identifier. Empty exactly when
         /// `gpu_count` is 0. No device identifiers, VRAM or utilization go

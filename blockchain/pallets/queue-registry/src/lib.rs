@@ -2,8 +2,8 @@
 //!
 //! Stores, per `queue_id_hash`, the owner account, a 32-byte commitment and a
 //! version. It never stores a queue name, message, endpoint or tenant data
-//! (ADR-060 §5, R-Q3). `register` is free in this gate; economics are open
-//! (ADR-059, ADR-060 Q11).
+//! (ADR-060 §5, R-Q3). `register` takes no deposit, so a record stays
+//! for good; economics are open (ADR-059, ADR-060 Q11).
 #![cfg_attr(not(feature = "std"), no_std)]
 
 pub use pallet::*;
@@ -13,8 +13,7 @@ use frame_system::pallet_prelude::*;
 
 pub type Commitment = [u8; 32];
 
-/// The pallet's index in construct_runtime!. Fixed for the runtime PR by the
-/// coordinator (2026-12-21): mesh 22, storage 23, queue registry 24, epoch 25.
+/// The pallet's index in construct_runtime!, checked by a runtime test.
 /// Off-chain encoders use this constant (tenantctl queue create does).
 pub const RUNTIME_PALLET_INDEX: u8 = 24;
 
