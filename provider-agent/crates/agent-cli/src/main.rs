@@ -190,10 +190,11 @@ enum AttestationCommand {
     },
 }
 
-/// The config `init` writes (ADR-044 Amendment 2). `pull` is the default
-/// whenever the operator names a chain spec; the spec is loaded and validated
-/// here so a bad file fails at init. With no spec, `off` stays: a `pull`
-/// config with an empty `chain_spec_path` could never start its light client.
+/// The config `init` writes (ADR-044 Amendment 2). `pull` is the default and
+/// needs a chain spec, which is loaded and validated here so a bad file fails
+/// at init. With no spec, `init` refuses: a `pull` config with an empty
+/// `chain_spec_path` could never start its light client. `--chain-mode off`
+/// is the explicit, unpaid rollback and `--chain-mode verify` picks verify.
 fn initial_config(
     chain_spec: Option<&std::path::Path>,
     chain_mode: Option<agent_core::ChainMode>,

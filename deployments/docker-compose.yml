@@ -373,7 +373,7 @@ services:
       # ADR-044 Amendment 2: the image default is pull and needs a chain spec; the dev stack
       # has no chain spec at its first start, so it asks for the explicit rollback and
       # make dev-up moves the config to AGENT_CHAIN_MODE (default pull) after activation.
-      OPENINFRA_AGENT_CHAIN_MODE: off
+      OPENINFRA_AGENT_CHAIN_MODE: "off"
       OPENINFRA_CONTROL_PLANE_ENDPOINT: https://control-plane:50051
       OPENINFRA_AGENT_MAX_WORKLOADS: ${PROVIDER_AGENT_MAX_WORKLOADS:-8}
       OPENINFRA_AGENT_MAX_CPU_CORES: ${PROVIDER_AGENT_MAX_CPU_CORES:-8.0}
@@ -485,7 +485,7 @@ services:
       # ADR-044 Amendment 2: the image default is pull and needs a chain spec; the dev stack
       # has no chain spec at its first start, so it asks for the explicit rollback and
       # make dev-up moves the config to AGENT_CHAIN_MODE (default pull) after activation.
-      OPENINFRA_AGENT_CHAIN_MODE: off
+      OPENINFRA_AGENT_CHAIN_MODE: "off"
       OPENINFRA_CONTROL_PLANE_ENDPOINT: https://control-plane:50051
       OPENINFRA_AGENT_MAX_WORKLOADS: ${PROVIDER_AGENT_MAX_WORKLOADS:-8}
       OPENINFRA_AGENT_MAX_CPU_CORES: ${PROVIDER_AGENT_MAX_CPU_CORES:-8.0}
@@ -554,7 +554,7 @@ services:
       # ADR-044 Amendment 2: the image default is pull and needs a chain spec; the dev stack
       # has no chain spec at its first start, so it asks for the explicit rollback and
       # make dev-up moves the config to AGENT_CHAIN_MODE (default pull) after activation.
-      OPENINFRA_AGENT_CHAIN_MODE: off
+      OPENINFRA_AGENT_CHAIN_MODE: "off"
       OPENINFRA_CONTROL_PLANE_ENDPOINT: https://control-plane:50051
       OPENINFRA_AGENT_MAX_WORKLOADS: ${PROVIDER_AGENT_MAX_WORKLOADS:-8}
       OPENINFRA_AGENT_MAX_CPU_CORES: ${PROVIDER_AGENT_MAX_CPU_CORES:-8.0}
