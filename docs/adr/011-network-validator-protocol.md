@@ -192,13 +192,13 @@ Agents, the `dispute_round` resolution path, and slashing economics.
   around that reality, not the aspirational doc — worth reconciling
   `architecture.md` separately.
 
-## Amendment 1: payload hashes need not be unique (Proposed, 2026-12-23)
+## Amendment 1: payload hashes need not be unique (Accepted 2026-12-23, decided by the coordinator under Florian's delegation for technical ADRs)
 
 `payload_hash` addresses a validator's off-chain evidence. It carries no weight
 in the aggregate, and `submit_evidence` does not require it to be unique within
 a round. A round takes one submission per assigned validator.
 
-## Amendment 2: the score is the median (Proposed, 2026-12-23)
+## Amendment 2: the score is the median (Accepted 2026-12-23, decided by the coordinator under Florian's delegation for technical ADRs)
 
 - **Score.** A round's score is the median of its submissions; with an even
   number of them, the mean of the two middle ones, rounded down.
