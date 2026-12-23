@@ -567,7 +567,7 @@ mod live_tests {
             Arc::new(FolderBlobStore::new(work.path()).expect("the blob folder"));
         let listener = agent_core::lease_mirror::listener_config(true, "127.0.0.1:0")
             .expect("a loopback listener");
-        let (address, _serving) = agent_core::lease_mirror::serve(layers.clone(), blobs, listener)
+        let (address, _serving) = agent_core::lease_mirror::serve(layers.clone(), blobs, listener, Some(Arc::new(|_, _| agent_core::layer_fetch::LiveRead::Live)))
             .await
             .expect("the mirror serves");
         let docker = Docker::connect_with_local_defaults().expect("a Docker client");
