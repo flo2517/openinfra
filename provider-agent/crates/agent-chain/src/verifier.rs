@@ -198,8 +198,10 @@ impl FinalityTracker {
 /// pallet-provider-registry loses `StatusOrigin`; provider verification is a
 /// governance act and `set_status(Verified -> Active)` is refused for every
 /// origin. No call is re-encoded.
-pub const EXPECTED_SPEC_VERSION: u32 = 27;
-pub const EXPECTED_TRANSACTION_VERSION: u32 = 16;
+/// ADR-029 Amendment 1: 28/17 -> 29/18 -- pallet-escrow's calls change shape.
+/// This Agent signs none of them; its pins move with the runtime.
+pub const EXPECTED_SPEC_VERSION: u32 = 29;
+pub const EXPECTED_TRANSACTION_VERSION: u32 = 18;
 
 /// The runtime version pair an Agent build was compiled for (see
 /// [`EXPECTED_SPEC_VERSION`]/[`EXPECTED_TRANSACTION_VERSION`]): what a source
@@ -364,6 +366,23 @@ pub trait ChainVerifier: Send + Sync {
     /// finalized-only rule). `None` = the key has no value at that head
     /// (OptionQuery/ValueQuery absence), never an error.
     async fn read_storage_finalized(&self, key: &[u8]) -> Result<Option<Vec<u8>>, ChainError>;
+
+    /// The active Network Validator set at the verified finalized head
+    /// (`pallet_network_validator::ActiveValidatorSet`). The chain is the only
+    /// authority for who may challenge an Agent when the source is a chain
+    /// client (ADR-013 amendment, validator allowlist). An absent value is an
+    /// empty set, never an error.
+    async fn read_active_validator_set(&self) -> Result<Vec<[u8; 32]>, ChainError> {
+        let value = self
+            .read_storage_finalized(&crate::codec::active_validator_set_storage_key())
+            .await?;
+        match value {
+            None => Ok(Vec::new()),
+            Some(bytes) => {
+                crate::codec::decode_active_validator_set(&bytes).map_err(ChainError::Decode)
+            }
+        }
+    }
 
     /// Enumerate storage keys under a prefix at the verified finalized head
     /// (`state_getKeysPaged`), at most `count` per call, optionally resuming

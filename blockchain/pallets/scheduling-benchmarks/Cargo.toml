@@ -34,12 +34,16 @@ frame-system = { version = "48.0.0", default-features = false }
 # ADR-049 stage A (issue #333): pallet-governance's suite. The bonded
 # validator set it reads is seeded through a runtime-implemented Config
 # method (no pallet-network-validator dependency here).
+pallet-escrow = { path = "../escrow", default-features = false }
 pallet-governance = { path = "../governance", default-features = false }
 pallet-openinfra-lease = { path = "../lease", default-features = false }
 pallet-provider-registry = { path = "../provider-registry", default-features = false }
 pallet-reputation = { path = "../reputation", default-features = false }
 pallet-resource-market = { path = "../resource-market", default-features = false }
 pallet-scheduling = { path = "../scheduling", default-features = false }
+pallet-timestamp = { version = "48.0.0", default-features = false }
+sp-core = { version = "43.0.0", default-features = false }
+sp-io = { version = "48.0.0", default-features = false }
 sp-runtime = { version = "48.0.0", default-features = false }
 
 [features]
@@ -68,11 +72,15 @@ std = [
     "frame-benchmarking/std",
     "frame-support/std",
     "frame-system/std",
+    "pallet-escrow/std",
     "pallet-governance/std",
     "pallet-openinfra-lease/std",
     "pallet-provider-registry/std",
     "pallet-reputation/std",
     "pallet-resource-market/std",
     "pallet-scheduling/std",
+    "pallet-timestamp/std",
+    "sp-core/std",
+    "sp-io/std",
     "sp-runtime/std",
 ]

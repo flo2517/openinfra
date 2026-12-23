@@ -15,6 +15,7 @@ pub mod composite;
 pub mod disconnect;
 pub mod endpoint_pool;
 pub mod endpoint_proof;
+pub mod endpoint_record;
 pub mod epoch_fence;
 pub mod errors;
 pub mod eventlog;
@@ -699,6 +700,91 @@ pub struct ChainSettings {
     /// unifying the reporting after #298 merges is the named follow-up.
     #[serde(default = "default_bond_fee_float")]
     pub bond_fee_float: u64,
+    /// ADR-029 Amendment 1: the fee budget of the Agent's `release_payout`
+    /// calls, which pay this provider's held escrow charges once their hold
+    /// ends: at most this many calls per 28 800 finalized blocks (one day),
+    /// each costing a few base units. `0` disables the calls; anyone may
+    /// still submit them. Active in `chain_mode = verify|pull` only, like the
+    /// Agent's other provider-signed writes.
+    #[serde(default = "default_payout_release_daily_limit")]
+    pub payout_release_daily_limit: u32,
+    /// What this provider asks before it starts a tenant's workload. Absent
+    /// (the default) starts any lease, funded or not. Present, the Agent
+    /// reads the lease's escrow and starts only on terms at least these.
+    /// Needs `chain_mode = verify|pull`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment: Option<PaymentSettings>,
+    /// The owner's rule for a tenant whose money ran out (ADR-029 Amendment
+    /// 2): a workload whose escrow can pay nothing more is warned about, then
+    /// stopped this long after, and is not started again. A lease with no
+    /// escrow is not concerned. `0` never stops one. `chain_mode =
+    /// verify|pull` only.
+    #[serde(default = "default_exhausted_stop_secs")]
+    pub exhausted_stop_secs: u64,
+    /// ADR-029 Amendment 1: how long the Agent leaves the escrow of a stopped,
+    /// failed or lost workload open before it closes it itself. A failed or
+    /// lost workload is removed for good at that point, so this is also how
+    /// long it can still be retried.
+    #[serde(default = "default_close_escrow_wait_secs")]
+    pub close_escrow_wait_secs: u64,
+    /// ADR-029 Amendment 2: how often the Agent sends a partial statement
+    /// (`stream_settle`) for each running lease, one hour by default. It pays
+    /// one fee each time and collects what was measured so far. `0` sends none.
+    #[serde(default = "default_partial_statement_secs")]
+    pub partial_statement_secs: u64,
+    /// A partial statement that would collect less than this is not sent. Keep
+    /// it above the fee of the call.
+    #[serde(default = "default_partial_statement_min_charge")]
+    pub partial_statement_min_charge: u64,
+}
+
+fn default_exhausted_stop_secs() -> u64 {
+    3_600
+}
+
+/// The provider's minimum terms (`[chain.payment]`). Prices are in the unit of
+/// the escrow's price schedule; a minimum left out is zero.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PaymentSettings {
+    #[serde(default)]
+    pub min_price_cpu_core_second: u64,
+    #[serde(default)]
+    pub min_price_ram_mb_second: u64,
+    #[serde(default)]
+    pub min_price_storage_gb_second: u64,
+    #[serde(default)]
+    pub min_price_network_mb: u64,
+    /// The escrow must still cover this long at the lease's full limits.
+    #[serde(default = "default_min_funded_secs")]
+    pub min_funded_secs: u64,
+    /// The metering schema the escrow must name.
+    #[serde(default = "default_accepted_schema_version")]
+    pub metering_schema_version: u16,
+}
+
+fn default_min_funded_secs() -> u64 {
+    3_600
+}
+
+fn default_accepted_schema_version() -> u16 {
+    1
+}
+
+fn default_payout_release_daily_limit() -> u32 {
+    20
+}
+
+fn default_close_escrow_wait_secs() -> u64 {
+    3600
+}
+
+fn default_partial_statement_secs() -> u64 {
+    3600
+}
+
+fn default_partial_statement_min_charge() -> u64 {
+    10
 }
 
 fn default_encryption_key_path() -> PathBuf {
@@ -766,6 +852,12 @@ impl Default for ChainSettings {
             encryption_key_path: default_encryption_key_path(),
             bond_amount: None,
             bond_fee_float: default_bond_fee_float(),
+            payout_release_daily_limit: default_payout_release_daily_limit(),
+            payment: None,
+            exhausted_stop_secs: default_exhausted_stop_secs(),
+            close_escrow_wait_secs: default_close_escrow_wait_secs(),
+            partial_statement_secs: default_partial_statement_secs(),
+            partial_statement_min_charge: default_partial_statement_min_charge(),
         }
     }
 }

@@ -616,10 +616,11 @@ pub mod pallet {
             Ok(())
         }
 
-        /// Begin unbonding. The stake stays reserved (and the provider
-        /// keeps its existing `ProviderStatus` -- this call does not force
-        /// a status transition) until `UnbondingPeriod` has elapsed. Fails
-        /// if a live pending slash exists (ADR-036 §6).
+        /// Begin unbonding. The stake stays reserved until
+        /// `UnbondingPeriod` has elapsed. An `Active` provider returns to
+        /// `Verified` at once, so it takes no new lease while its bond is
+        /// leaving (ADR-036 §1); it activates again after bonding. Fails if
+        /// a live pending slash exists (ADR-036 §6).
         #[pallet::call_index(4)]
         #[pallet::weight(T::WeightInfo::request_unbond())]
         pub fn request_unbond(origin: OriginFor<T>) -> DispatchResult {
@@ -645,9 +646,12 @@ pub mod pallet {
                 },
             )?;
             Self::deposit_event(Event::UnbondRequested {
-                provider: who,
+                provider: who.clone(),
                 available_at,
             });
+            if Providers::<T>::get(&who).is_some_and(|p| p.status == ProviderStatus::Active) {
+                Self::apply_status(&who, ProviderStatus::Verified)?;
+            }
             Ok(())
         }
 
@@ -808,6 +812,7 @@ pub mod pallet {
         fn apply_status(provider: &T::AccountId, status: ProviderStatus) -> DispatchResult {
             if status == ProviderStatus::Active {
                 let bonded = ProviderBonds::<T>::get(provider)
+                    .filter(|bond| matches!(bond.status, BondStatus::Active))
                     .map(|bond| bond.stake)
                     .unwrap_or_default();
                 ensure!(
@@ -868,6 +873,9 @@ pub mod pallet {
             let Some(mut record) = ProviderBonds::<T>::get(provider) else {
                 return (Zero::zero(), false);
             };
+            // Capped to the bond: the account's reserved balance also holds
+            // unrelated deposits, which a slash must not reach.
+            let requested = requested.min(record.stake);
             let (imbalance, shortfall) = T::Currency::slash_reserved(provider, requested);
             drop(imbalance); // burned: no `resolve` call, matching ADR-036 §3
             let slashed = requested.saturating_sub(shortfall);

@@ -45,28 +45,38 @@ const mapStorageKeySuffixLen = 16 + 32
 // finalizedProvider-style single-key reads (or FinalizedValidatorRecord's
 // sibling for providers, if one is ever added) per account.
 func (c *RPCClient) FinalizedProviderAccounts(ctx context.Context) ([][32]byte, error) {
+	accounts, _, err := c.FinalizedProviderAccountsCounted(ctx)
+	return accounts, err
+}
+
+// FinalizedProviderAccountsCounted is FinalizedProviderAccounts that also
+// returns how many keys it skipped because they did not decode (KS5). A
+// non-empty page that yields no account at all is an error, not an empty
+// list: a key format the code does not know would otherwise leave every
+// caller with no providers and no signal.
+func (c *RPCClient) FinalizedProviderAccountsCounted(ctx context.Context) ([][32]byte, int, error) {
 	head, err := c.FinalizedHead(ctx)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	prefix := providerRegistryKeysPrefix()
 	var accounts [][32]byte
+	skipped := 0
 	startKey := ""
 	for {
 		keys, err := c.stateGetKeysPaged(ctx, prefix, maxProviderKeysPerPage, startKey, head)
 		if err != nil {
-			return nil, err
+			return nil, skipped, err
 		}
 		if len(keys) == 0 {
 			break
 		}
-		for _, key := range keys {
-			account, err := decodeProviderAccountFromKey(key)
-			if err != nil {
-				return nil, err
-			}
-			accounts = append(accounts, account)
+		pageAccounts, pageSkipped, err := accountsFromKeys(keys)
+		if err != nil {
+			return nil, skipped, err
 		}
+		accounts = append(accounts, pageAccounts...)
+		skipped += pageSkipped
 		if len(keys) < maxProviderKeysPerPage {
 			break
 		}
@@ -76,7 +86,28 @@ func (c *RPCClient) FinalizedProviderAccounts(ctx context.Context) ([][32]byte, 
 		// pagination idiom.
 		startKey = keys[len(keys)-1]
 	}
-	return accounts, nil
+	return accounts, skipped, nil
+}
+
+// accountsFromKeys decodes the account of each key that decodes. A key that
+// does not decode names no account and is skipped (KS5), and the count of
+// skipped keys is returned. A non-empty page that gives no account at all is an
+// error: that means the key format is one this code does not read.
+func accountsFromKeys(keys []string) ([][32]byte, int, error) {
+	var accounts [][32]byte
+	skipped := 0
+	for _, key := range keys {
+		account, err := decodeProviderAccountFromKey(key)
+		if err != nil {
+			skipped++
+			continue
+		}
+		accounts = append(accounts, account)
+	}
+	if len(keys) > 0 && len(accounts) == 0 {
+		return nil, skipped, errors.New("provider registry page gave no decodable account")
+	}
+	return accounts, skipped, nil
 }
 
 // stateGetKeysPaged calls state_getKeysPaged(prefix, count, startKey, at)
