@@ -116,10 +116,14 @@ validator_step() {
 
 # Waits until `status`, signed with the key in $1, shows the line $2.
 wait_validator_status() {
-  local deadline=$((SECONDS + 90))
-  until SUBSTRATE_RPC_URL="$rpc_url" VALIDATOR_SIGNER_KEY_FILE="$1" \
-      "$validator_bin" status 2>/dev/null | grep -qx "$2"; do
-    ((SECONDS < deadline)) || fail "the validator status never showed '$2'"
+  local deadline=$((SECONDS + 90)) status
+  while true; do
+    # Read whole before matching: `status` prints more lines after further
+    # reads, and a pipe closed by grep would fail it under pipefail.
+    status="$(SUBSTRATE_RPC_URL="$rpc_url" VALIDATOR_SIGNER_KEY_FILE="$1" \
+      "$validator_bin" status 2>&1)" || true
+    grep -qx "$2" <<<"$status" && return 0
+    ((SECONDS < deadline)) || fail "the validator status never showed '$2': $status"
     sleep 3
   done
 }
