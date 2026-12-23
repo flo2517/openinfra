@@ -1,85 +1,56 @@
 package blockchainbridge
 
 import (
+	"context"
 	"encoding/binary"
-	"errors"
 	"testing"
 )
 
-// groupRecord builds a ScheduledGroup value: consumer, workload hashes, lease ids.
-func groupRecord(hashes int, leases []uint64) []byte {
-	b := make([]byte, 32) // consumer
-	b = append(b, byte(hashes<<2))
-	b = append(b, make([]byte, 32*hashes)...)
-	b = append(b, byte(len(leases)<<2))
-	for _, l := range leases {
-		var v [8]byte
-		binary.LittleEndian.PutUint64(v[:], l)
-		b = append(b, v[:]...)
-	}
-	return append(b, 0) // deliveries: an empty list, not read here
-}
+// The group is written by the chain's own encoder (installGroup) under the chain's
+// own key, so a reader that builds a different key or decodes another layout finds
+// nothing and fails the test.
 
-func TestAReplicaGroupDecodesItsLeases(t *testing.T) {
-	got, err := decodeScheduledGroupLeases(groupRecord(2, []uint64{7, 9}))
-	if err != nil || len(got) != 2 || got[0] != 7 || got[1] != 9 {
-		t.Fatalf("leases = %v, %v; want [7 9]", got, err)
-	}
-}
+func TestTheGroupIsReadUnderItsConsumerAndCommitment(t *testing.T) {
+	chain := &fakeScheduleChain{storage: map[string][]byte{}}
+	registrar := newScheduleTestRegistrar(t, chain)
+	var consumer, other [32]byte
+	consumer[0], other[0] = 0xC1, 0xC2
+	req := sampleGroupRequest()
+	installGroup(t, chain, consumer, req, []uint64{3, 4})
 
-func TestCompactIntegersDecodeInEveryMode(t *testing.T) {
-	cases := []struct {
-		in   []byte
-		want uint64
-		used int
-	}{
-		{[]byte{0x00}, 0, 1},
-		{[]byte{0xfc}, 63, 1},
-		{[]byte{0x01, 0x01}, 64, 2},
-		{[]byte{0xfd, 0xff}, 16383, 2},
-		{[]byte{0x02, 0x00, 0x01, 0x00}, 16384, 4},
-		{[]byte{0x03, 0x00, 0x00, 0x00, 0x40}, 1 << 30, 5},
+	got, found, err := registrar.ReplicaLeasesAt(context.Background(), fakeScheduleHead, consumer, req.GroupCommitment)
+	if err != nil || !found || len(got) != 2 || got[0] != 3 || got[1] != 4 {
+		t.Fatalf("group = %v, %v, %v; want leases 3 and 4", got, found, err)
 	}
-	for _, c := range cases {
-		v, used, err := decodeCompactUint(c.in)
-		if err != nil || v != c.want || used != c.used {
-			t.Fatalf("decodeCompact(% x) = %d, %d, %v; want %d, %d", c.in, v, used, err, c.want, c.used)
-		}
+	// The same commitment under another consumer is a different group: not found.
+	if _, found, _ := registrar.ReplicaLeasesAt(context.Background(), fakeScheduleHead, other, req.GroupCommitment); found {
+		t.Fatal("a commitment alone named a group; the consumer must be part of the key")
 	}
 }
 
-// A count above the bound is refused before anything is sliced or allocated.
-func TestAnOversizedListIsRefused(t *testing.T) {
-	b := make([]byte, 32)
-	// compact 1000 in four-byte mode: 1000<<2 | 2, little endian
-	n := uint32(1000)<<2 | 2
-	var c [4]byte
-	binary.LittleEndian.PutUint32(c[:], n)
-	b = append(b, c[:]...)
-	if _, err := decodeScheduledGroupLeases(b); !errors.Is(err, ErrBadGroupRecord) {
-		t.Fatalf("err = %v; want ErrBadGroupRecord", err)
+func TestAnUnknownGroupIsNotFound(t *testing.T) {
+	chain := &fakeScheduleChain{storage: map[string][]byte{}}
+	registrar := newScheduleTestRegistrar(t, chain)
+	if _, found, err := registrar.ReplicaLeasesAt(context.Background(), fakeScheduleHead, [32]byte{1}, [32]byte{2}); found || err != nil {
+		t.Fatalf("found = %v, err = %v; want not found and no error", found, err)
 	}
 }
 
-func TestATruncatedRecordIsAnErrorNotAGuess(t *testing.T) {
-	full := groupRecord(1, []uint64{5, 6, 7})
-	for cut := 1; cut < len(full)-1; cut++ {
-		got, err := decodeScheduledGroupLeases(full[:cut])
-		if err == nil && len(got) == 3 {
-			t.Fatalf("a record cut at %d decoded all three leases", cut)
-		}
-	}
-	if _, err := decodeScheduledGroupLeases(nil); err == nil {
-		t.Fatal("an empty value must be an error")
-	}
-	if _, _, err := decodeCompactUint([]byte{0x03, 0x00}); err == nil {
-		t.Fatal("a truncated big-integer compact must be an error")
-	}
-}
+func TestALeaseIsReadWithItsEndAndTheBlockItWasReadAt(t *testing.T) {
+	chain := &fakeScheduleChain{storage: map[string][]byte{}, head: 100}
+	registrar := newScheduleTestRegistrar(t, chain)
+	value := make([]byte, 105)
+	copy(value[32:64], []byte{0xAA}) // consumer
+	binary.LittleEndian.PutUint32(value[96:100], 1)
+	binary.LittleEndian.PutUint32(value[100:104], 50) // end
+	value[104] = leaseStateActive
+	chain.put(leaseStorageKey(7), value)
 
-func TestAScheduledGroupKeyHasTheRightPrefixes(t *testing.T) {
-	key := scheduledGroupKey([32]byte{1})
-	if len(key) != 2+2*(16+16+16+32) || key[:2] != "0x" {
-		t.Fatalf("key %q has the wrong shape", key)
+	got, found, err := registrar.FinalizedLeaseFactsAt(context.Background(), fakeScheduleHead, 7)
+	if err != nil || !found {
+		t.Fatalf("found = %v, err = %v", found, err)
+	}
+	if !got.Active || got.End != 50 || got.BlockNumber != 100 || got.Consumer[0] != 0xAA {
+		t.Fatalf("facts = %+v; want Active, end 50, block 100, consumer 0xAA", got)
 	}
 }

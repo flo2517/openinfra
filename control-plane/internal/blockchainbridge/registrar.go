@@ -901,6 +901,12 @@ func (r *Registrar) finalizedLease(ctx context.Context, leaseID uint64) (Finaliz
 	if err != nil {
 		return FinalizedLease{}, false, err
 	}
+	return r.finalizedLeaseAt(ctx, head, leaseID)
+}
+
+// finalizedLeaseAt reads a lease at the given finalized head, so one caller can
+// read several records at the same block.
+func (r *Registrar) finalizedLeaseAt(ctx context.Context, head string, leaseID uint64) (FinalizedLease, bool, error) {
 	value, found, err := r.rpc.Storage(ctx, leaseStorageKey(leaseID), head)
 	if err != nil || !found {
 		return FinalizedLease{}, found, err

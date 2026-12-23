@@ -1,114 +1,60 @@
 package blockchainbridge
 
-// Finalized reads for the ADR-069 gateway (ADR-038 Amendment 1, ADR-044 scope).
-// Every read is at the finalized head, and every decode checks its lengths before
-// it allocates. An unreadable or undecodable value is an error, never a guess: the
-// gateway then fails closed (routes end within their bound).
+// Finalized reads for the ADR-069 gateway. Each read takes the finalized head as an
+// argument, so a caller reads its records at one block. The group and lease decoders
+// are the ones the chain's own records use (onchainreplicagroup.go, registrar.go);
+// an undecodable value is an error, never a guess, and the gateway then fails closed.
 
 import (
 	"context"
-	"encoding/binary"
-	"encoding/hex"
-	"errors"
 	"fmt"
-
-	"golang.org/x/crypto/blake2b"
 )
 
-// maxReplicaCount bounds a group's stored lists before they are read, so a
-// malformed value cannot make the reader allocate more than the chain allows.
-// The chain's MaxReplicasPerGroup is far below this.
-const maxReplicaCount = 256
-
-// ErrBadGroupRecord is returned for a stored replica group that does not decode.
-var ErrBadGroupRecord = errors.New("stored replica group does not decode")
-
-// scheduledGroupKey is the storage key of Scheduling.ScheduledGroups[commitment]
-// (Blake2_128Concat over the 32-byte commitment).
-func scheduledGroupKey(commitment [32]byte) string {
-	digest, _ := blake2b.New(16, nil)
-	_, _ = digest.Write(commitment[:])
-	key := append(twox128([]byte("Scheduling")), twox128([]byte("ScheduledGroups"))...)
-	key = append(key, digest.Sum(nil)...)
-	key = append(key, commitment[:]...)
-	return "0x" + hex.EncodeToString(key)
+// ReadHead returns the finalized head as the RPC layer names it.
+func (r *Registrar) ReadHead(ctx context.Context) (string, error) {
+	return r.rpc.FinalizedHead(ctx)
 }
 
-// FinalizedReplicaLeases returns the lease ids of a replica group at the finalized
-// head. found is false for a group the chain does not know.
-func (r *Registrar) FinalizedReplicaLeases(ctx context.Context, commitment [32]byte) ([]uint64, bool, error) {
-	head, err := r.rpc.FinalizedHead(ctx)
-	if err != nil {
-		return nil, false, err
-	}
-	value, found, err := r.rpc.Storage(ctx, scheduledGroupKey(commitment), head)
+// ReplicaLeasesAt returns the lease ids of the replica group that consumer placed
+// under commitment, at the given finalized head. A commitment alone does not name a
+// group: any account may use the same commitment, so the consumer is part of the key.
+// found is false for a group the chain does not know.
+func (r *Registrar) ReplicaLeasesAt(ctx context.Context, head string, consumer, commitment [32]byte) ([]uint64, bool, error) {
+	value, found, err := r.rpc.Storage(ctx, ScheduledGroupStorageKey(consumer, commitment), head)
 	if err != nil || !found {
 		return nil, found, err
 	}
-	leases, err := decodeScheduledGroupLeases(value)
+	_, _, leases, err := decodeScheduledGroup(value)
 	if err != nil {
-		return nil, true, err
+		return nil, true, fmt.Errorf("ScheduledGroups[%x][%x]: %w", consumer, commitment, err)
 	}
 	return leases, true, nil
 }
 
-// decodeScheduledGroupLeases reads the lease_ids of a ScheduledGroup record. The
-// record is consumer (32 bytes), workload_id_hashes (a list of 32-byte hashes), and
-// lease_ids (a list of u64). The deliveries after it are not needed and not read.
-func decodeScheduledGroupLeases(b []byte) ([]uint64, error) {
-	if len(b) < 32 {
-		return nil, ErrBadGroupRecord
-	}
-	rest := b[32:]
-	hashes, rest, err := scaleList(rest, 32)
-	if err != nil {
-		return nil, err
-	}
-	_ = hashes
-	ids, _, err := scaleList(rest, 8)
-	if err != nil {
-		return nil, err
-	}
-	leases := make([]uint64, 0, len(ids)/8)
-	for i := 0; i < len(ids); i += 8 {
-		leases = append(leases, binary.LittleEndian.Uint64(ids[i:i+8]))
-	}
-	return leases, nil
-}
-
-// scaleList reads a compact-length list of fixed-size items. It returns the items'
-// bytes and the bytes after them. The count is checked against the bound and the
-// remaining bytes before anything is sliced.
-func scaleList(b []byte, itemSize int) ([]byte, []byte, error) {
-	n, used, err := decodeCompactUint(b)
-	if err != nil {
-		return nil, nil, err
-	}
-	if n > maxReplicaCount {
-		return nil, nil, fmt.Errorf("%w: list of %d items exceeds the bound", ErrBadGroupRecord, n)
-	}
-	body := b[used:]
-	need := int(n) * itemSize
-	if need > len(body) {
-		return nil, nil, fmt.Errorf("%w: list runs past the record", ErrBadGroupRecord)
-	}
-	return body[:need], body[need:], nil
-}
-
-// LeaseFacts is what the chain says about one lease at the finalized head: its
-// provider, its consumer (the tenant), and whether it is Active.
+// LeaseFacts is what the chain says about one lease at one finalized block: its
+// provider, its consumer (the tenant), its state, its end block, and the block the
+// read was taken at. Active is the state alone; a lease is live only when it is
+// Active and the block is before End (ADR-069 Amendment 3, reader rule 3).
 type LeaseFacts struct {
-	Provider [32]byte
-	Consumer [32]byte
-	Active   bool
+	Provider    [32]byte
+	Consumer    [32]byte
+	Active      bool
+	End         uint32
+	BlockNumber uint64
 }
 
-// FinalizedLeaseFacts reads one lease at the finalized head. found is false for a
-// lease the chain does not know.
-func (r *Registrar) FinalizedLeaseFacts(ctx context.Context, lease uint64) (LeaseFacts, bool, error) {
-	l, found, err := r.finalizedLease(ctx, lease)
+// FinalizedLeaseFactsAt reads one lease at the given finalized head. found is false
+// for a lease the chain does not know.
+func (r *Registrar) FinalizedLeaseFactsAt(ctx context.Context, head string, lease uint64) (LeaseFacts, bool, error) {
+	l, found, err := r.finalizedLeaseAt(ctx, head, lease)
 	if err != nil || !found {
 		return LeaseFacts{}, found, err
 	}
-	return LeaseFacts{Provider: l.Provider, Consumer: l.Consumer, Active: l.State == leaseStateActive}, true, nil
+	return LeaseFacts{
+		Provider:    l.Provider,
+		Consumer:    l.Consumer,
+		Active:      l.State == leaseStateActive,
+		End:         l.End,
+		BlockNumber: l.FinalizedBlockNumber,
+	}, true, nil
 }

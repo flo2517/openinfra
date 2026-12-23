@@ -10,28 +10,52 @@ import (
 	"github.com/openinfra/network/internal/gateway"
 )
 
-// LeaseChain is the finalized read of one lease. *blockchainbridge.Registrar
-// satisfies it.
+// LeaseChain is the finalized read the gateway needs. Each read takes the head as
+// an argument, and ReadHead names it. *blockchainbridge.Registrar satisfies it.
 type LeaseChain interface {
-	FinalizedLeaseFacts(ctx context.Context, lease uint64) (blockchainbridge.LeaseFacts, bool, error)
+	ReadHead(ctx context.Context) (string, error)
+	FinalizedLeaseFactsAt(ctx context.Context, head string, lease uint64) (blockchainbridge.LeaseFacts, bool, error)
+	ReplicaLeasesAt(ctx context.Context, head string, consumer, commitment [32]byte) ([]uint64, bool, error)
 }
 
 // Leases is a gateway.LeaseReader over the chain.
 //
-// Published is always empty here. The endpoint a provider publishes for a lease is
-// in the gateway pallet's per-lease record, which reaches the chain with the
-// gateway pallet's endpoint slice and not before. An empty Published makes the
-// caller refuse every declaration (GR1), so until then the gateway routes nothing.
-// That is the fail-closed answer, not a gap in the check.
+// Published is always empty here. The endpoint of a lease is not on chain: it is
+// the signed off-chain record of ADR-069 Amendment 3, which has its own reader and
+// is not built yet. An empty Published makes the caller refuse every declaration
+// (GR1), so until then the gateway routes nothing. That is the fail-closed answer.
 type Leases struct {
 	Chain LeaseChain
 }
 
-// LeaseFacts implements gateway.LeaseReader.
+// LeaseFacts implements gateway.LeaseReader. One finalized head is read for the
+// lease. Active is true only when the state is Active and the head is before the
+// lease's end (reader rule 3 of Amendment 3): an Active lease past its end is not
+// live.
 func (l Leases) LeaseFacts(ctx context.Context, lease uint64) (gateway.LeaseFacts, bool, error) {
-	f, found, err := l.Chain.FinalizedLeaseFacts(ctx, lease)
+	head, err := l.Chain.ReadHead(ctx)
+	if err != nil {
+		return gateway.LeaseFacts{}, false, err
+	}
+	f, found, err := l.Chain.FinalizedLeaseFactsAt(ctx, head, lease)
 	if err != nil || !found {
 		return gateway.LeaseFacts{}, found, err
 	}
-	return gateway.LeaseFacts{Active: f.Active, Consumer: f.Consumer}, true, nil
+	live := f.Active && f.BlockNumber < uint64(f.End)
+	return gateway.LeaseFacts{Active: live, Consumer: f.Consumer}, true, nil
+}
+
+// Replicas is a gateway.ReplicaSource over the chain. One finalized head is read per
+// call.
+type Replicas struct {
+	Chain LeaseChain
+}
+
+// ReplicaLeases implements gateway.ReplicaSource.
+func (r Replicas) ReplicaLeases(ctx context.Context, consumer, commitment [32]byte) ([]uint64, bool, error) {
+	head, err := r.Chain.ReadHead(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	return r.Chain.ReplicaLeasesAt(ctx, head, consumer, commitment)
 }
