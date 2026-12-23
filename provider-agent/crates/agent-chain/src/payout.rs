@@ -1280,7 +1280,7 @@ mod tests {
         }
 
         // The process restarts while the call can still be included.
-        let state = LocalState::open(dir.path()).expect("reopen");
+        let state = LocalState::open_bounded(dir.path()).expect("reopen");
         assert_eq!(
             release(&chain, &*identity, &account, &state, 20).await,
             ReleaseOutcome::Waiting(ReleasePlan::InFlight)
@@ -1318,7 +1318,7 @@ mod tests {
                 .record_payout_submission(&GENESIS, LEASE, 10, 100, DAY_BLOCKS, 20)
                 .unwrap());
         }
-        let state = LocalState::open(dir.path()).expect("reopen");
+        let state = LocalState::open_bounded(dir.path()).expect("reopen");
         assert_eq!(
             release(&chain, &*identity, &account, &state, 20).await,
             ReleaseOutcome::Waiting(ReleasePlan::InFlight)
