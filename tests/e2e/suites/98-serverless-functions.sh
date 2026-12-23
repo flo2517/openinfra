@@ -128,6 +128,7 @@ agent_pid_file="$test_dir/agent.pid"
 # take the lease, and step 1 checks the lease's provider is this Agent.
 run_zone="e2e98-$(date +%s)-$RANDOM"
 export E2E_AGENT_ZONE="$run_zone"
+export E2E_AGENT_ALLOW_LOOPBACK_LOCATORS=1
 provider_id="$(start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_pid_file" "pull" "http://127.0.0.1:${mailbox_port}" "$section")" \
   || { grep -hE "ERROR|WARN" "$agent_dir/start.log" 2>/dev/null | sed "s/\x1b\[[0-9;]*m//g" | grep -v "GPU discovery" | tail -20 >&2 || true; fail "the functions Agent did not join and report a heartbeat (last errors above; full log /start.log)"; }
 [[ "$provider_id" =~ ^[0-9a-f]{64}$ ]] || fail "the Agent reported no provider id"
@@ -156,7 +157,7 @@ genesis_hex="$(curl -s -H 'content-type: application/json' \
 # output on success; returns non-zero when the Agent refuses the call.
 invoke_as() {
   "$E2E_BIN_DIR/tenantctl" functions invoke \
-    --wallet "$1" --agent "127.0.0.1:${tenant_port}" --agent-key-hex "$provider_id" \
+    --wallet "$1" --agent "127.0.0.1:${tenant_port}" --agent-key-hex "$agent_account" \
     --genesis-hex "$genesis_hex" --provider-hex "$provider_id" \
     --lease-id "$2" --input "$3" 2>"$test_dir/invoke.err"
 }
@@ -194,8 +195,12 @@ set -e
 lease="$(sed -n 's/^lease: *//p' "$submit_out" | tr -d '[:space:]')"
 [[ "$lease" =~ ^[0-9]+$ ]] || { dump_placement; fail "step 1: tenantctl did not report a lease id (see $submit_out)"; }
 provider_out="$(sed -n 's/^provider: *//p' "$submit_out" | tr -d '[:space:]')"
-[[ "$provider_out" == "$provider_id" ]] \
-  || { dump_placement; fail "step 1: lease $lease went to provider '$provider_out', not this suite's Agent $provider_id (zone $run_zone)"; }
+# The lease names the Agent's chain account (the pull watcher serves leases for that account), which
+# is not the join id the Control Plane reports: suite 70 compares the same way.
+agent_account="$(cd "$agent_dir" && "$E2E_BIN_DIR/agent-cli" account 2>/dev/null | tr -d '[:space:]')"
+[[ "$agent_account" =~ ^[0-9a-f]{64}$ ]] || fail "step 1: the Agent reported no chain account"
+[[ "$provider_out" == "$agent_account" ]] \
+  || { dump_placement; fail "step 1: lease $lease went to provider '$provider_out', not this suite's Agent account $agent_account (join id $provider_id, zone $run_zone)"; }
 grep -q '^delivered:' "$submit_out" || { dump_placement; fail "step 1: the spec envelope was not delivered (see $submit_out)"; }
 wait_until 180 3 "step 1: the owner's call returns ok:hi|" owner_call_ok \
   || { dump_placement; fail "step 1: the owner's call never returned ok:hi| (last error: $(cat "$test_dir/invoke.err" 2>/dev/null))"; }
