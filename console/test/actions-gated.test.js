@@ -1,0 +1,36 @@
+// CR1: every action that decodes chain data starts disabled, and its handler refuses
+// while the gate is closed. Checked on the markup and on the handler source, since the
+// page itself needs a browser.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const html = readFileSync(join(here, '..', 'index.html'), 'utf8');
+const app = readFileSync(join(here, '..', 'app.js'), 'utf8');
+
+test('the lease and deploy buttons start disabled in the markup', () => {
+  for (const form of ['lease-form', 'deploy-form']) {
+    const start = html.indexOf(`<form id="${form}"`);
+    const end = html.indexOf('</form>', start);
+    const button = html.slice(start, end).match(/<button[^>]*>/)[0];
+    assert.match(button, /\sdisabled[\s>]/, `${form} button starts enabled`);
+  }
+});
+
+test('the lease handler refuses while the gate is closed', () => {
+  const handler = app.slice(app.indexOf('function wireLeaseDetail'), app.indexOf('function wireDeployPreview'));
+  assert.match(handler, /if \(!gate\.allowed\(\)\)/);
+});
+
+test('the deploy handler refuses while the gate is closed', () => {
+  const handler = app.slice(app.indexOf('function wireDeployPreview'));
+  assert.match(handler, /if \(!gate\.allowed\(\)\)/);
+});
+
+test('the catalogue refresh refuses while the gate is closed', () => {
+  const refresh = app.slice(app.indexOf('const refreshCatalogue'), app.indexOf('const checkGate'));
+  assert.match(refresh, /if \(!gate\.allowed\(\)\) return;/);
+});
