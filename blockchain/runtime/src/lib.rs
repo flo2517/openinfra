@@ -5652,6 +5652,7 @@ mod tests {
                 round: 1,
                 dimension,
                 uphold: true,
+                corrected_score_bps: Some(0),
             }
             .into(),
         ];
