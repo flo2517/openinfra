@@ -88,6 +88,22 @@
       <dt>Version</dt><dd id="queue-version"></dd>
       <dt>Retirée</dt><dd id="queue-retired"></dd>
     </dl>
+    <h2>Gouvernance (historique, spec 41)</h2>
+    <form id="governance-form">
+      <button type="submit" disabled>Lire la gouvernance</button>
+    </form>
+    <p id="governance-status" role="status"></p>
+    <h3>Propositions vivantes</h3>
+    <table>
+      <thead><tr><th>Identifiant</th><th>État</th><th>Votes</th><th>Proposeur</th><th>Appel</th><th>Créée au bloc</th><th>Exécutable au bloc</th><th>Expire au bloc</th></tr></thead>
+      <tbody id="governance-live"></tbody>
+    </table>
+    <h3>Propositions closes</h3>
+    <p id="governance-ended-total" role="status"></p>
+    <table>
+      <thead><tr><th>Identifiant</th><th>Issue</th><th>Erreur</th><th>Root</th><th>Approbations</th><th>Rejets</th><th>Fin au bloc</th></tr></thead>
+      <tbody id="governance-ended"></tbody>
+    </table>
     <h2>Fournisseurs (offres finalisées)</h2>
     <p id="catalogue-status" role="status"></p>
     <table>
