@@ -174,10 +174,7 @@ func (c *RPCClient) HeaderAt(ctx context.Context, hash string) (Header, error) {
 	return header, nil
 }
 
-// Block fetches a full block by hash via chain_getBlock. The issue #51
-// settlement relay uses it to find the block that included one of its
-// submitted extrinsics (comparing blake2_256 of each encoded extrinsic
-// against the hash author_submitExtrinsic returned).
+// Block fetches a full block by hash via chain_getBlock.
 func (c *RPCClient) Block(ctx context.Context, hash string) (Block, error) {
 	// A node answers with a signed block: the block is nested under "block",
 	// next to its justifications.

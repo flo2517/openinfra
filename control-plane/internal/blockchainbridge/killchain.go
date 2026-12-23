@@ -52,7 +52,7 @@ func EncodeSettleProviderRewardCall(leaseID uint64) []byte {
 }
 
 // SubmitCall signs and submits an already-encoded call from the registrar's
-// account, after the same version and genesis guard the settlement relay uses.
+// account, after the same version and genesis guard registrar.go uses.
 // It returns the extrinsic hash. Inclusion is not awaited here; callers poll
 // the chain state they expect the call to change.
 func (r *Registrar) SubmitCall(ctx context.Context, call []byte) ([32]byte, error) {

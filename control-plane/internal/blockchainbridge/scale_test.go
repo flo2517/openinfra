@@ -146,27 +146,6 @@ func TestCanonicalSigningBytesMatchTheOffChainFixture(t *testing.T) {
 	}
 }
 
-func TestEncodeStreamSettleCallGoldenVector(t *testing.T) {
-	call, err := EncodeStreamSettleCall(goldenSummary.LeaseID, goldenSummary)
-	if err != nil {
-		t.Fatalf("EncodeStreamSettleCall: %v", err)
-	}
-	// The call envelope is [pallet 17, call 8] ++ lease_id u64 ++ the
-	// full tuple; rebuild the expected bytes explicitly rather than
-	// trusting the encoder's own composition.
-	want := append([]byte{0x11, 0x08},
-		0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01,
-	)
-	want = append(want, goldenSummaryEncoding...)
-	if !bytes.Equal(call, want) {
-		t.Fatalf("stream_settle call mismatch:\ngot  %x\nwant %x", call, want)
-	}
-	if len(call) != 2+8+meteringSummaryEncodedLength(goldenSummary.WorkloadID) {
-		t.Fatalf("call length = %d, want %d", len(call),
-			2+8+meteringSummaryEncodedLength(goldenSummary.WorkloadID))
-	}
-}
-
 func TestEncodeCompleteAndPayoutCallGoldenVector(t *testing.T) {
 	call, err := EncodeCompleteAndPayoutCall(goldenSummary.LeaseID, goldenSummary)
 	if err != nil {
@@ -184,9 +163,6 @@ func TestEncodeCompleteAndPayoutCallGoldenVector(t *testing.T) {
 func TestEncodeEvidenceLeaseMismatchFailsClosed(t *testing.T) {
 	mismatched := goldenSummary
 	mismatched.LeaseID = 999
-	if _, err := EncodeStreamSettleCall(goldenSummary.LeaseID, mismatched); err == nil {
-		t.Fatal("stream_settle accepted an evidence lease_id mismatch")
-	}
 	if _, err := EncodeCompleteAndPayoutCall(goldenSummary.LeaseID, mismatched); err == nil {
 		t.Fatal("complete_and_payout accepted an evidence lease_id mismatch")
 	}
@@ -225,13 +201,9 @@ func TestEncodeFundEscrowCallGoldenVector(t *testing.T) {
 	}
 }
 
-// TestRuntimeBlockNumberIsU32 is the issue #51 slice 1 block-number
-// width guard (design §3.3: "the encoder re-verifies this at
-// implementation time and fails closed on mismatch"). The runtime's
-// Block type must keep a u32-numbered header. If the runtime ever
-// rebinds Block to a u64-numbered header, this test fails and the
-// converter's u32 range checks in escrow.go must be re-audited against
-// the new width.
+// TestRuntimeBlockNumberIsU32 fails if the runtime rebinds Block to a header
+// with another number width: this package decodes block numbers in storage
+// records as u32.
 func TestRuntimeBlockNumberIsU32(t *testing.T) {
 	_, thisFile, _, ok := runtime.Caller(0)
 	if !ok {
@@ -245,17 +217,16 @@ func TestRuntimeBlockNumberIsU32(t *testing.T) {
 	pattern := regexp.MustCompile(`type Block = sp_runtime::generic::Block<\s+sp_runtime::generic::Header<u32,`)
 	if !pattern.Match(contents) {
 		t.Fatalf("%s no longer defines `type Block` with a `Header<u32, ...>`; "+
-			"the runtime's block-number width may have changed from u32 -- re-audit the u32 "+
-			"range checks in unixSecondsToBlockNumber (control-plane/internal/blockchainbridge/escrow.go)", path)
+			"the runtime's block-number width may have changed from u32 -- re-audit every u32 "+
+			"block number this package decodes, decodeEscrowRecord first", path)
 	}
 }
 
 // TestAuraSlotDurationMatchesRuntime is the drift guard for
 // auraSlotSeconds: the runtime must still wire pallet-aura's
 // SlotDuration to MinimumPeriodTimesTwo over a MinimumPeriod of half
-// BLOCK_TIME_MS, and BLOCK_TIME_MS must equal the converter's slot
-// constant. Changing either side without the other fails here instead
-// of silently skewing every unix -> block conversion.
+// BLOCK_TIME_MS, and BLOCK_TIME_MS must equal the constant.
+// Changing either side without the other fails here.
 func TestAuraSlotDurationMatchesRuntime(t *testing.T) {
 	_, thisFile, _, ok := runtime.Caller(0)
 	if !ok {
@@ -356,9 +327,6 @@ func TestEncodeSettlementCallWorkloadIDBounds(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			mismatched := goldenSummary
 			mismatched.WorkloadID = workloadID
-			if _, err := EncodeStreamSettleCall(goldenSummary.LeaseID, mismatched); err == nil {
-				t.Fatal("stream_settle accepted an out-of-bound workload_id")
-			}
 			if _, err := EncodeCompleteAndPayoutCall(goldenSummary.LeaseID, mismatched); err == nil {
 				t.Fatal("complete_and_payout accepted an out-of-bound workload_id")
 			}
@@ -367,7 +335,7 @@ func TestEncodeSettlementCallWorkloadIDBounds(t *testing.T) {
 	// The bound itself (exactly 64 bytes) is accepted.
 	atBound := goldenSummary
 	atBound.WorkloadID = strings.Repeat("a", maxOnchainWorkloadIDLen)
-	if _, err := EncodeStreamSettleCall(goldenSummary.LeaseID, atBound); err != nil {
+	if _, err := EncodeCompleteAndPayoutCall(goldenSummary.LeaseID, atBound); err != nil {
 		t.Fatalf("a workload_id at the bound was rejected: %v", err)
 	}
 }
