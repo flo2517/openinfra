@@ -1478,84 +1478,37 @@ impl pallet_provider_registry::ProviderSlashInspector<interface::AccountId>
     }
 }
 
-/// `pallet-provider-registry`'s WeightInfo -- issue #229 slice 1
-/// (ADR-045 §3): the pallet's pre-existing wiring was the flat `()` stub
-/// for all six of its extrinsics (ADR-038 §3 names the sibling pallets'
-/// stubbed weights as pre-existing follow-up work, and this change does
-/// not silently re-weight them). The NEW permissionless extrinsic
-/// `set_encryption_key` gets its own method per the #253/ADR-038 §3
-/// discipline ("weights are benchmarked, not stubbed" for new
-/// permissionless surfaces): DERIVED for now (the pre-#253 interim
-/// pattern, #250's shape) -- the ref_time component is an order-of-
-/// magnitude estimate anchored to the measured O(1) sibling
-/// set_on_chain_scheduling (8_369_000 ps, CI run 48224883320), and the
-/// DbWeight terms price the actual read/write set (the Providers
-/// registration read + the EncryptionKeys write + the event). The
-/// benchmark suite exists -- `pallet-scheduling-benchmarks`'s
-/// `ProviderRegistryBench`, registered under `pallet_provider_registry`
-/// in define_benchmarks! -- but the Benchmarks CI job's `--pallet` list
-/// names only pallet_scheduling and pallet_openinfra_lease, so the
-/// measurement needs that one-line list extension (a .github follow-up,
-/// out of this slice's authorized surface; named in the PR). Replace
-/// with the measured figures when that run lands.
+/// Measured (`ProviderRegistryBench`): each call that moves a provider in or
+/// out of the scheduling mirror runs against the full list.
 pub struct ProviderRegistryWeightInfo;
 
 impl pallet_provider_registry::WeightInfo for ProviderRegistryWeightInfo {
     fn register_provider() -> Weight {
-        // Pre-existing flat stub, unchanged by issue #229 (see the
-        // struct comment).
-        Weight::from_parts(10_000, 0)
+        measured(19_145_000, 3_576, 7, 4)
     }
 
     fn set_status() -> Weight {
-        Weight::from_parts(10_000, 0)
+        measured(55_965_000, 36_789, 9, 4)
     }
 
     fn bond_stake() -> Weight {
-        Weight::from_parts(10_000, 0)
+        measured(36_894_000, 3_796, 9, 4)
     }
 
     fn request_unbond() -> Weight {
-        Weight::from_parts(10_000, 0)
+        measured(65_838_000, 46_496, 12, 5)
     }
 
     fn withdraw_unbonded() -> Weight {
-        Weight::from_parts(10_000, 0)
+        measured(47_245_000, 13_668, 11, 4)
     }
 
     fn set_encryption_key() -> Weight {
-        // DERIVED -- see the struct comment for the provenance and the
-        // replacement path.
-        //
-        // Issue #230 (ADR-046 §3): reads 2 -> 10, writes 2 -> 6 --
-        // DERIVED: the first call holds the encryption-key deposit
-        // (pallet-balances 50's MutateHold path, counted from its
-        // implementation: ensure_can_hold's reducible-balance +
-        // providers + Holds reads, decrease_balance's Account R+W,
-        // increase_balance_on_hold's Holds read + set_balance_on_hold's
-        // Account R+W + Holds R+W -- 7R + 3W), the idempotency check's
-        // balance_on_hold read (1R), and the Held event (~1W). The
-        // weight covers the FIRST-set worst case; a rotation skips the
-        // hold (the balance check) and is strictly cheaper -- the
-        // declared weight stays the upper bound, the repo's convention.
-        // RE-FIT from the first Benchmarks CI run including this change
-        // (named in the PR; the ProviderRegistryBench suite seeds a
-        // fresh provider, so the measured path carries the hold).
-        let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(8_000_000, 0)
-            .saturating_add(db.reads(10))
-            .saturating_add(db.writes(6))
+        measured(59_046_000, 3_751, 7, 5)
     }
 
     fn activate() -> Weight {
-        // DERIVED until the Benchmarks CI run measures `ProviderRegistryBench`'s
-        // `activate` (issue #335): Providers read + write, ProviderBonds read,
-        // the scheduling-mirror notification (provider-registry, resource-market
-        // and reputation reads, a bounded mirror write) and the event.
-        let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(20_000_000, 0)
-            .saturating_add(db.reads(8))
-            .saturating_add(db.writes(3))
+        measured(27_285_000, 3_802, 8, 4)
     }
 }
 
@@ -1585,10 +1538,6 @@ impl pallet_provider_registry::Config for Runtime {
     type SlashInspector = ProviderSlashInspectorBridge;
     type MinStake = MinProviderStake;
     type UnbondingPeriod = ProviderUnbondingPeriod;
-    // Issue #229 slice 1: the NEW set_encryption_key extrinsic carries a
-    // derived weight (ProviderRegistryWeightInfo's doc names the
-    // provenance and the measured replacement path); the six pre-existing
-    // methods keep their former flat () values verbatim.
     type WeightInfo = ProviderRegistryWeightInfo;
 }
 
