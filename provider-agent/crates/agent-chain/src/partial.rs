@@ -221,7 +221,9 @@ impl PartialSettler {
             return Ok(PartialOutcome::BelowMinimum { charge });
         }
 
+        let genesis = verifier.signing_genesis_hash().await?;
         let statement = Statement {
+            genesis_hash: &genesis,
             workload_id,
             lease_id: &lease,
             sequence: sample.sequence,
@@ -386,6 +388,7 @@ mod tests {
         let extrinsic = setup.chain.submitted_extrinsics().remove(0);
         let signature: [u8; 64] = extrinsic[extrinsic.len() - 64..].try_into().unwrap();
         let statement = Statement {
+            genesis_hash: &[0xaa; 32],
             workload_id: "workload-7",
             lease_id: "7",
             sequence: 4,

@@ -120,7 +120,7 @@ func (f *postgresFixture) signedResponse(sequence, periodEnd uint64) *agentv1.Ge
 		CpuCoreSeconds: 10, RamMbSeconds: 20, StorageGbSeconds: 30,
 		NetworkEgressMb: 5, NetworkIngressMb: 5, GpuSeconds: 0,
 	}
-	signature := ed25519.Sign(f.privateKey, signedBytes(summary))
+	signature := ed25519.Sign(f.privateKey, signedBytes([32]byte{}, summary))
 	return &agentv1.GetUsageSummaryResponse{Summary: summary, Signature: signature}
 }
 
@@ -300,7 +300,7 @@ func TestPostgresStoresTheSignedFinalFlag(t *testing.T) {
 	for sequence, final := range []bool{false, true} {
 		response := f.signedResponse(uint64(sequence+1), uint64(f.now.Unix()))
 		response.Summary.FinalStatement = final
-		response.Signature = ed25519.Sign(f.privateKey, signedBytes(response.Summary))
+		response.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, response.Summary))
 		result, err := f.service.RecordUsage(ctx, f.providerID, response)
 		if err != nil || result.Outcome != OutcomeAccepted {
 			t.Fatalf("acceptance: outcome=%s err=%v", result.Outcome, err)
@@ -337,7 +337,7 @@ func TestPostgresAcceptsEvidenceOfAnUnleasedWorkload(t *testing.T) {
 		CpuCoreSeconds:        10, RamMbSeconds: 20, StorageGbSeconds: 30,
 		NetworkEgressMb: 5, NetworkIngressMb: 5, GpuSeconds: 0,
 	}
-	signature := ed25519.Sign(f.privateKey, signedBytes(summary))
+	signature := ed25519.Sign(f.privateKey, signedBytes([32]byte{}, summary))
 	result, err := f.service.RecordUsage(ctx, f.providerID, &agentv1.GetUsageSummaryResponse{Summary: summary, Signature: signature})
 	if err != nil {
 		t.Fatalf("RecordUsage: %v", err)
@@ -368,7 +368,7 @@ func TestPostgresStoresTheVerifiedCompositeSignature(t *testing.T) {
 	}
 
 	response := f.signedResponse(1, uint64(f.now.Unix()))
-	response.CompositeSignature, err = composite.Sign(CompositeContext, signedBytes(response.Summary))
+	response.CompositeSignature, err = composite.Sign(CompositeContext, signedBytes([32]byte{}, response.Summary))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -414,7 +414,7 @@ func TestPostgresBillsWhatTotalsAdd(t *testing.T) {
 		t.Helper()
 		response := f.signedResponse(sequence, uint64(f.now.Unix()))
 		response.Summary.CpuCoreSeconds = cpu
-		response.Signature = ed25519.Sign(f.privateKey, signedBytes(response.Summary))
+		response.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, response.Summary))
 		result, err := f.service.RecordUsage(ctx, f.providerID, response)
 		if err != nil {
 			t.Fatalf("RecordUsage: %v", err)
@@ -466,7 +466,7 @@ func TestPostgresRowsFromBeforeTotalsCountAsZero(t *testing.T) {
 		t.Helper()
 		response := f.signedResponse(sequence, uint64(f.now.Unix()))
 		response.Summary.CpuCoreSeconds = cpu
-		response.Signature = ed25519.Sign(f.privateKey, signedBytes(response.Summary))
+		response.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, response.Summary))
 		result, err := f.service.RecordUsage(ctx, f.providerID, response)
 		if err != nil {
 			t.Fatalf("RecordUsage: %v", err)
@@ -500,7 +500,7 @@ func TestPostgresTotalsOfAnotherWorkloadUnderTheSameLeaseDoNotCount(t *testing.T
 		t.Helper()
 		response := f.signedResponse(sequence, uint64(f.now.Unix()))
 		response.Summary.CpuCoreSeconds = cpu
-		response.Signature = ed25519.Sign(f.privateKey, signedBytes(response.Summary))
+		response.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, response.Summary))
 		result, err := f.service.RecordUsage(ctx, f.providerID, response)
 		if err != nil {
 			t.Fatalf("RecordUsage: %v", err)

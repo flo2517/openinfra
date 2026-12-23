@@ -2958,12 +2958,12 @@ impl pallet_escrow::WeightInfo for EscrowWeightInfo {
     }
 
     fn stream_settle() -> Weight {
-        measured(325_700_000, 10_454, 24, 11)
+        measured(325_700_000, 10_454, 25, 11)
     }
 
     fn complete_and_payout() -> Weight {
         // Also completes the lease, which leaves a full mesh network.
-        measured(605_293_000, 14_311, 35, 23)
+        measured(605_293_000, 14_311, 36, 23)
     }
 
     fn refund_escrow() -> Weight {
