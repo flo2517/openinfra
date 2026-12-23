@@ -1,9 +1,10 @@
-# ADR-083: Storage gate for the replicated queue log (Stage Q2)
+# ADR-084: Storage gate for the replicated queue log (Stage Q2)
 
 ## Status
 
-Proposed (2026-12-23). Technical; the coordinator may accept it under Florian's delegation. It authorizes no code by itself.
-Refs #351. Needed before Stage Q2 (ADR-070) can store an append on more than one node.
+Accepted (2026-12-23, technical; decided by the coordinator under Florian's delegation). Acceptance authorizes the storage
+gate only, not the code: Stage Q2 ships off by default. Refs #351. Needed before Stage Q2 (ADR-070) can store an append on
+more than one node. Numbered 084: 083 is taken by #933.
 
 ## Context
 
@@ -29,6 +30,13 @@ that Q2 needs and Q1 did not:
    durable like an entry, so the proof survives a restart (ADR-070 §2).
 4. **Quota and retention** come from ADR-068 (transport and quota) and ADR-060 Q3/Q4, unchanged.
 5. **Repair** copies verified entries from another replica (ADR-070 §3). Repair writes go through the same durable path.
+6. **A confirmed append is durable on W replicas.** The producer is told an append succeeded only after W=3 replicas (ADR-070,
+   R=5, W=3) have it durably on disk. An acknowledgement held in memory, or sent before the fsync of rule 1, does not count
+   toward W.
+7. **A replica that lost its disk does not vote until it has caught up.** A replica whose disk was lost, or whose segments fail
+   to verify past the tip it had made durable, starts with a shorter chain. It is not counted toward W, and its acknowledgements
+   are not counted, until repair has brought it to the tip the quorum confirmed. Without this, an entry confirmed by W replicas
+   could be lost when the replicas that still hold it are fewer than W after the rebuilt one votes.
 
 ## Options
 
@@ -38,13 +46,17 @@ that Q2 needs and Q1 did not:
    append-only log for a chain that only grows.
 3. **PostgreSQL.** Rejected: ADR-043 removes it from the authority role, and ADR-060 requires a new gate ADR for it.
 
-## Tests required before Q2 code is merged
+## Tests required before Q2 code is merged (S1 to S7)
 
 - S1: an acknowledged append survives a kill -9 immediately after the ack (fsync before ack).
 - S2: a torn tail written during a crash is dropped on restart, and the chain before it still verifies.
 - S3: a fork is recorded as a signed rejection and survives a restart.
 - S4: a repaired entry is verified before it is written; a wrong entry is refused and nothing is written.
 - S5: the store ships off by default, behind the same flag as Q1.
+- S6: the producer is not told an append succeeded while fewer than W replicas have fsynced it: a replica that has written but
+  not synced does not count, and the append returns `degraded-quorum`.
+- S7: a replica that lost its disk is not counted toward W until repair brings it to the confirmed tip. With R - W replicas
+  killed after a confirmed append, the confirmed entry is still readable from the survivors (ADR-070 R3).
 
 ## Consequences
 
