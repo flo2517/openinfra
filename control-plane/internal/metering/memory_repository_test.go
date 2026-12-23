@@ -169,6 +169,15 @@ func (r *memoryRepository) InvoiceLineExists(_ context.Context, invoiceLineID st
 func (r *memoryRepository) InsertDispute(_ context.Context, dispute Dispute) (Dispute, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// Same rule as the database (migration 000034): one open payer dispute per line.
+	if dispute.RaisedBy == DisputePartyPayer {
+		for _, existing := range r.disputes {
+			if existing.InvoiceLineID == dispute.InvoiceLineID && existing.RaisedBy == DisputePartyPayer && existing.Status == DisputeStatusOpen {
+				existing.Reused = true
+				return existing, nil
+			}
+		}
+	}
 	dispute.DisputeID = uuid.NewString()
 	dispute.RaisedAt = time.Now().UTC()
 	r.disputes[dispute.DisputeID] = dispute

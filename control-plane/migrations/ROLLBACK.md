@@ -66,6 +66,16 @@ such a row was written by hand or by a test. List them with the query in the
 migration, export the table if the rows matter
 (`pg_dump -t escrow_settlements`), delete those rows and start again.
 
+## 000034_metering_dispute_limits.sql
+```sql
+DROP TRIGGER IF EXISTS metering_disputes_limits ON metering_disputes;
+DROP FUNCTION IF EXISTS metering_disputes_enforce_limits();
+DROP INDEX IF EXISTS metering_disputes_one_open_payer_idx;
+```
+Rolling back removes the limits only. Every dispute row stays. After the
+rollback a tenant can again hold more than five open disputes, and a line can
+again hold more than one open payer dispute.
+
 ## 000032_metering_final_statement.sql
 ```sql
 DROP INDEX IF EXISTS metering_evidence_lease_totals_idx;

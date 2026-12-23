@@ -10,28 +10,33 @@ import (
 	"github.com/google/uuid"
 )
 
-// consumerFixtureWithTwoLines accepts two statements for the fixture's workload
-// (both billable, under an epoch that started before them) and returns their
-// invoice line ids in acceptance order.
-func consumerFixtureWithTwoLines(t *testing.T) (*postgresFixture, []string) {
+// consumerFixtureWithLines accepts n statements for the fixture's workload
+// (each a new charge, under an epoch that started before them) and returns
+// their invoice line ids in acceptance order.
+func consumerFixtureWithLines(t *testing.T, n int) (*postgresFixture, []string) {
 	t.Helper()
 	ctx, f := newPostgresFixture(t)
 	f.service.WithEpoch(Epoch{Set: true, Start: f.now.Add(-time.Hour)})
 	var lines []string
-	for sequence, periodEnd := range []uint64{uint64(f.now.Unix()), uint64(f.now.Unix()) + 60} {
-		// A changed counter makes the second statement a new charge; an
-		// identical one would be stored as unchanged (see
-		// TestPostgresUnchangedStatementsAreNotStored).
-		response := f.signedResponse(uint64(sequence+1), periodEnd)
-		response.Summary.CpuCoreSeconds += uint64(sequence) * 100
+	for i := 0; i < n; i++ {
+		// A changed counter makes each statement a new charge; an identical one
+		// would be stored as unchanged (see TestPostgresUnchangedStatementsAreNotStored).
+		// Periods end in the past and move forward, so none is ahead of the clock.
+		response := f.signedResponse(uint64(i+1), uint64(f.now.Unix())-uint64(10*(n-i)))
+		response.Summary.CpuCoreSeconds += uint64(i) * 100
 		response.Signature = ed25519.Sign(f.privateKey, signedBytes(response.Summary))
 		accepted, err := f.service.RecordUsage(ctx, f.providerID, response)
 		if err != nil || accepted.Outcome != OutcomeAccepted {
-			t.Fatalf("statement %d: outcome=%s err=%v", sequence+1, accepted.Outcome, err)
+			t.Fatalf("statement %d: outcome=%s err=%v", i+1, accepted.Outcome, err)
 		}
 		lines = append(lines, accepted.InvoiceLineID)
 	}
 	return f, lines
+}
+
+func consumerFixtureWithTwoLines(t *testing.T) (*postgresFixture, []string) {
+	t.Helper()
+	return consumerFixtureWithLines(t, 2)
 }
 
 func TestConsumerSeesOnlyItsOwnInvoiceLines(t *testing.T) {
@@ -77,8 +82,8 @@ func TestConsumerInvoiceLineCarriesItsEvidenceFields(t *testing.T) {
 	if line.Sequence != 1 || line.FinalStatement {
 		t.Fatalf("evidence fields: sequence=%d final=%v, want 1 and false", line.Sequence, line.FinalStatement)
 	}
-	if !line.PeriodEnd.Equal(f.now) {
-		t.Fatalf("period_end = %s, want %s", line.PeriodEnd, f.now)
+	if want := f.now.Add(-2 * 10 * time.Second); !line.PeriodEnd.Equal(want) {
+		t.Fatalf("period_end = %s, want %s", line.PeriodEnd, want)
 	}
 	if !strings.HasPrefix(line.EvidenceHash, "0x") || len(line.EvidenceHash) != 2+64 {
 		t.Fatalf("evidence_hash = %q, want 0x and 32 bytes of hex", line.EvidenceHash)
@@ -124,5 +129,117 @@ func TestConsumerCanRaiseAndReadDisputesOnItsOwnLine(t *testing.T) {
 	disputes, err := f.service.ListDisputes(ctx, lines[0])
 	if err != nil || len(disputes) != 1 {
 		t.Fatalf("list: %d disputes, err=%v", len(disputes), err)
+	}
+}
+
+func TestAPayerRepeatReturnsTheOpenDispute(t *testing.T) {
+	f, lines := consumerFixtureWithTwoLines(t)
+	ctx := t.Context()
+
+	first, err := f.service.RaiseDispute(ctx, lines[0], DisputePartyPayer, "first reason")
+	if err != nil || first.Reused {
+		t.Fatalf("first: %+v, err=%v", first, err)
+	}
+	again, err := f.service.RaiseDispute(ctx, lines[0], DisputePartyPayer, "a repeat with another reason")
+	if err != nil {
+		t.Fatalf("repeat: %v", err)
+	}
+	if !again.Reused || again.DisputeID != first.DisputeID {
+		t.Fatalf("repeat = %+v, want the open dispute %s back", again, first.DisputeID)
+	}
+	disputes, err := f.service.ListDisputes(ctx, lines[0])
+	if err != nil || len(disputes) != 1 {
+		t.Fatalf("disputes on the line = %d, err=%v, want 1", len(disputes), err)
+	}
+}
+
+func TestParallelPayerDisputesOnOneLineOpenExactlyOne(t *testing.T) {
+	f, lines := consumerFixtureWithTwoLines(t)
+	ctx := t.Context()
+
+	const parallel = 8
+	ids := make(chan string, parallel)
+	errs := make(chan error, parallel)
+	for i := 0; i < parallel; i++ {
+		go func() {
+			dispute, err := f.service.RaiseDispute(ctx, lines[0], DisputePartyPayer, "parallel")
+			if err != nil {
+				errs <- err
+				return
+			}
+			ids <- dispute.DisputeID
+		}()
+	}
+	seen := map[string]bool{}
+	for i := 0; i < parallel; i++ {
+		select {
+		case id := <-ids:
+			seen[id] = true
+		case err := <-errs:
+			t.Fatalf("parallel raise failed: %v", err)
+		}
+	}
+	if len(seen) != 1 {
+		t.Fatalf("parallel raises returned %d distinct disputes, want 1", len(seen))
+	}
+	var rows int
+	if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM metering_disputes WHERE invoice_line_id=$1 AND status='open' AND raised_by='payer'`, lines[0]).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 1 {
+		t.Fatalf("open payer disputes in the database = %d, want 1", rows)
+	}
+}
+
+func TestATenantCannotHoldMoreThanFiveOpenDisputes(t *testing.T) {
+	f, lines := consumerFixtureWithLines(t, 6)
+	ctx := t.Context()
+
+	for i := 0; i < 5; i++ {
+		if _, err := f.service.RaiseDispute(ctx, lines[i], DisputePartyPayer, "open"); err != nil {
+			t.Fatalf("dispute %d: %v", i+1, err)
+		}
+	}
+	if _, err := f.service.RaiseDispute(ctx, lines[5], DisputePartyPayer, "sixth"); !errors.Is(err, ErrDisputeLimitReached) {
+		t.Fatalf("sixth open dispute: err = %v, want ErrDisputeLimitReached", err)
+	}
+	// The limit counts the tenant's disputes on all lines, whatever the party.
+	if _, err := f.service.RaiseDispute(ctx, lines[5], DisputePartyProvider, "provider's sixth"); !errors.Is(err, ErrDisputeLimitReached) {
+		t.Fatalf("provider's dispute past the limit: err = %v, want ErrDisputeLimitReached", err)
+	}
+}
+
+func TestParallelDisputesCannotPassTheTenantLimit(t *testing.T) {
+	f, lines := consumerFixtureWithLines(t, 8)
+	ctx := t.Context()
+
+	results := make(chan error, len(lines))
+	for _, line := range lines {
+		go func(line string) {
+			_, err := f.service.RaiseDispute(ctx, line, DisputePartyPayer, "parallel")
+			results <- err
+		}(line)
+	}
+	accepted, refused := 0, 0
+	for range lines {
+		err := <-results
+		switch {
+		case err == nil:
+			accepted++
+		case errors.Is(err, ErrDisputeLimitReached):
+			refused++
+		default:
+			t.Fatalf("unexpected error: %v", err)
+		}
+	}
+	if accepted != 5 || refused != 3 {
+		t.Fatalf("accepted %d, refused %d; want exactly 5 and 3", accepted, refused)
+	}
+	var open int
+	if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM metering_disputes d JOIN invoice_lines i ON i.invoice_line_id=d.invoice_line_id WHERE i.consumer_id=$1 AND d.status='open'`, f.ownerID).Scan(&open); err != nil {
+		t.Fatal(err)
+	}
+	if open != 5 {
+		t.Fatalf("open disputes in the database = %d, want 5", open)
 	}
 }

@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -301,6 +303,10 @@ func (r *PostgresRepository) InvoiceLineExists(ctx context.Context, invoiceLineI
 	return exists, err
 }
 
+// InsertDispute stores a dispute. For a payer's repeat on a line that already
+// has an open payer dispute, the database writes nothing (migration 000034) and
+// the open dispute is returned with Reused set. A tenant at the open-dispute
+// limit gets ErrDisputeLimitReached.
 func (r *PostgresRepository) InsertDispute(ctx context.Context, dispute Dispute) (Dispute, error) {
 	dispute.DisputeID = uuid.NewString()
 	err := r.pool.QueryRow(ctx, `
@@ -309,9 +315,36 @@ func (r *PostgresRepository) InsertDispute(ctx context.Context, dispute Dispute)
 		RETURNING raised_at`,
 		dispute.DisputeID, dispute.InvoiceLineID, string(dispute.RaisedBy), dispute.Reason, string(dispute.Status),
 	).Scan(&dispute.RaisedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// The trigger skipped the insert: an open payer dispute is already there.
+		return r.openPayerDispute(ctx, dispute.InvoiceLineID)
+	}
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "P0001" && strings.Contains(pgErr.Message, "open dispute limit reached") {
+			return Dispute{}, ErrDisputeLimitReached
+		}
+		return Dispute{}, err
+	}
+	return dispute, nil
+}
+
+// openPayerDispute returns the open payer dispute on a line, marked Reused.
+func (r *PostgresRepository) openPayerDispute(ctx context.Context, invoiceLineID string) (Dispute, error) {
+	var dispute Dispute
+	var raisedBy, status string
+	err := r.pool.QueryRow(ctx, `
+		SELECT dispute_id, invoice_line_id, raised_by, reason, status, raised_at
+		FROM metering_disputes
+		WHERE invoice_line_id = $1 AND status = 'open' AND raised_by = 'payer'`,
+		invoiceLineID,
+	).Scan(&dispute.DisputeID, &dispute.InvoiceLineID, &raisedBy, &dispute.Reason, &status, &dispute.RaisedAt)
 	if err != nil {
 		return Dispute{}, err
 	}
+	dispute.RaisedBy = DisputeParty(raisedBy)
+	dispute.Status = DisputeStatus(status)
+	dispute.Reused = true
 	return dispute, nil
 }
 

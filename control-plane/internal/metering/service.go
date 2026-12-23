@@ -454,7 +454,15 @@ type Dispute struct {
 	Reason        string
 	Status        DisputeStatus
 	RaisedAt      time.Time
+	// Reused is true when a payer's repeat was answered with the dispute that
+	// was already open on the line, rather than a new one (MU11). It is not
+	// stored.
+	Reused bool `json:"-"`
 }
+
+// ErrDisputeLimitReached is returned when the tenant already holds the maximum
+// number of open disputes. The database enforces the limit (migration 000034).
+var ErrDisputeLimitReached = errors.New("metering: the tenant has too many open disputes")
 
 var ErrInvoiceLineNotFound = errors.New("metering: invoice line not found")
 var ErrInvalidDisputeParty = errors.New("metering: raised_by must be payer, provider, or operator")
