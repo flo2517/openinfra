@@ -50,6 +50,17 @@
     <p id="deploy-errors" role="alert" hidden></p>
     <pre id="deploy-summary" hidden></pre>
     <p>Appel encodé (à comparer avec le décodage du signataire) : <code id="deploy-call"></code></p>
+    <h2>Réseau privé du locataire (lecture)</h2>
+    <form id="mesh-form">
+      <label>Compte du locataire (hex, 32 octets) <input name="tenant" required autocomplete="off"></label>
+      <label>Étiquette du réseau (hex, 32 octets) <input name="tag" required autocomplete="off"></label>
+      <button type="submit" disabled>Lire le réseau</button>
+    </form>
+    <p id="mesh-status" role="status"></p>
+    <table>
+      <thead><tr><th>Créneau</th><th>Bail</th><th>État</th><th>Consommateur</th><th>Clé WireGuard</th><th>Dépôt</th></tr></thead>
+      <tbody id="mesh-body"></tbody>
+    </table>
     <h2>Stockage : pointeur de bucket (lecture)</h2>
     <form id="bucket-form">
       <label>Compte du propriétaire (hex, 32 octets) <input name="owner" required autocomplete="off"></label>
