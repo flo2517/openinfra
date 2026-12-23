@@ -1992,20 +1992,44 @@ async fn handle_start(dev: bool) -> Result<()> {
                     let slots = Arc::new(tokio::sync::Semaphore::new(
                         agent_api::functionsweep::FUNCTION_PREPARE_AT_ONCE,
                     ));
+                    // FN9b: the declarations being prepared right now, so a repeated delivery is
+                    // compared with them as well as with the waiting entries.
+                    let preparing: Arc<
+                        std::sync::Mutex<
+                            std::collections::BTreeMap<
+                                u64,
+                                agent_core::invocation_service::FunctionDeclaration,
+                            >,
+                        >,
+                    > = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+                    // FN20: the chain is read for housekeeping at most once per 15 s, bounded.
+                    let mut last_housekeeping: u64 = 0;
                     loop {
+                        let incoming = tie_queue.take();
+                        let preparing_now = preparing.lock().map(|p| p.clone()).unwrap_or_default();
                         if let Ok(mut queued) = waiting.lock() {
-                            queued.extend(tie_queue.take());
+                            agent_api::functionsweep::merge_delivery(
+                                &mut queued,
+                                &preparing_now,
+                                incoming,
+                            );
+                        }
+                        let now_tick = agent_api::specdelivery::now_unix();
+                        let housekeeping = now_tick >= last_housekeeping + 15;
+                        if housekeeping {
+                            last_housekeeping = now_tick;
                         }
                         // FN14: a restored function has no tenant yet. Its tenant is read from the
                         // finalized chain before it can take a place, and a lease that has ended is
                         // dropped here, with its layers released.
                         let unknown: Vec<u64> = match waiting.lock() {
-                            Ok(queued) => queued
+                            Ok(queued) if housekeeping => queued
                                 .iter()
                                 .filter(|(_, entry)| entry.declaration.tenant.is_none())
                                 .map(|(lease, _)| *lease)
+                                .take(16)
                                 .collect(),
-                            Err(_) => Vec::new(),
+                            _ => Vec::new(),
                         };
                         for lease in unknown {
                             match chain.read_lease(lease).await {
@@ -2040,7 +2064,17 @@ async fn handle_start(dev: bool) -> Result<()> {
                         }
                         // FN15: a refusal is kept until its lease ends; then it is cleared and the
                         // layers released (a refused function must not hold the disk).
-                        for lease in tie_state.refused_function_leases().unwrap_or_default() {
+                        let refused_leases = if housekeeping {
+                            tie_state
+                                .refused_function_leases()
+                                .unwrap_or_default()
+                                .into_iter()
+                                .take(16)
+                                .collect::<Vec<u64>>()
+                        } else {
+                            Vec::new()
+                        };
+                        for lease in refused_leases {
                             let ended = match chain.read_lease(lease).await {
                                 Ok(Some(found)) => !matches!(
                                     found.state,
@@ -2079,6 +2113,10 @@ async fn handle_start(dev: bool) -> Result<()> {
                                 }
                                 break;
                             };
+                            if let Ok(mut in_progress) = preparing.lock() {
+                                in_progress.insert(lease, entry.declaration.clone());
+                            }
+                            let task_preparing = Arc::clone(&preparing);
                             let tenant = entry.declaration.tenant;
                             if let (Some(t), Ok(mut in_flight)) = (tenant, busy.lock()) {
                                 in_flight.insert(t);
@@ -2127,6 +2165,9 @@ async fn handle_start(dev: bool) -> Result<()> {
                                 .await;
                                 if let (Some(t), Ok(mut in_flight)) = (tenant, task_busy.lock()) {
                                     in_flight.remove(&t);
+                                }
+                                if let Ok(mut in_progress) = task_preparing.lock() {
+                                    in_progress.remove(&lease);
                                 }
                                 match outcome {
                                     Ok((one, report)) => {
