@@ -6,8 +6,9 @@
 
 use std::sync::Arc;
 
+use agent_chain::delivery::LayersLookup;
 use agent_chain::delivery::SpecDelivery;
-use agent_core::layer_fetch::{LayerSourceFactory, SourceRef};
+use agent_core::layer_fetch::{LayerSourceFactory, SourceError, SourceRef};
 use agent_core::TenantAccount;
 use agent_storage::client::NodeTarget;
 use agent_storage::reader::{
@@ -44,39 +45,54 @@ impl StorageLayerFactory {
         }
     }
 
-    /// One deployment's sources. Every refusal names its own reason.
-    async fn sources(&self, lease: u64) -> Result<Vec<SourceRef>, String> {
-        let delivery = self
-            .delivery
-            .as_ref()
-            .ok_or("this Agent has no delivery component, so no image-layers part can be read")?;
-        let verifier = self
-            .verifier
-            .as_ref()
-            .ok_or("this Agent has no chain, so no image-layers part can be read")?;
-        // A part that is absent, expired, or not for this Agent's live lease is refused here.
-        // No other source is tried for it.
-        let provider = self
-            .provider
-            .ok_or("this Agent has no chain account, so no image-layers part can be read")?;
-        let part = delivery
-            .fetch_layers_part(lease, provider)
-            .await
-            .map_err(|error| format!("the lease's image-layers part could not be read: {error}"))?
-            .ok_or("no image-layers part for this lease, or it has expired")?;
+    /// One deployment's sources. A mailbox that does not answer, or a part not published yet, is
+    /// `Retry` (LY11). An invalid or refused part is `Refuse`, and the reason names the rule.
+    async fn sources(&self, lease: u64) -> Result<Vec<SourceRef>, SourceError> {
+        let retry = |reason: &str| SourceError::Retry(reason.to_string());
+        let refuse = |reason: &str| SourceError::Refuse(reason.to_string());
+        let delivery = self.delivery.as_ref().ok_or_else(|| {
+            refuse("this Agent has no delivery component, so no image-layers part can be read")
+        })?;
+        let verifier = self.verifier.as_ref().ok_or_else(|| {
+            refuse("this Agent has no chain, so no image-layers part can be read")
+        })?;
+        let provider = self.provider.ok_or_else(|| {
+            refuse("this Agent has no chain account, so no image-layers part can be read")
+        })?;
+        let part = match delivery.fetch_layers_part(lease, provider).await {
+            Ok(LayersLookup::Found(part)) => part,
+            Ok(LayersLookup::Absent) => {
+                return Err(retry("no image-layers part for this lease yet"))
+            }
+            Ok(LayersLookup::Invalid(reason)) => return Err(SourceError::Refuse(reason)),
+            Err(_) => return Err(retry("the image-layers part could not be read yet")),
+        };
         if part.nodes.is_empty() {
-            return Err("the lease's image-layers part names no storage node".to_string());
+            return Err(refuse(
+                "the lease's image-layers part names no storage node",
+            ));
         }
-        let grant = decode_read_grant(&part.grant)?;
+        let grant = decode_read_grant(&part.grant).map_err(SourceError::Refuse)?;
         let mut nodes = Vec::with_capacity(part.nodes.len());
         for node in &part.nodes {
-            let address = agent_chain::storage_node_key::check_node_address(&node.address)?;
-            let public_key =
-                agent_chain::storage_node_key::storage_node_key(verifier.as_ref(), &node.account)
-                    .await
-                    .map_err(|_| {
-                        "a storage node in the part is not in the finalized registry".to_string()
-                    })?;
+            let address = agent_chain::storage_node_key::check_node_address(&node.address)
+                .map_err(SourceError::Refuse)?;
+            let public_key = match agent_chain::storage_node_key::storage_node_key(
+                verifier.as_ref(),
+                &node.account,
+            )
+            .await
+            {
+                Ok(key) => key,
+                Err(agent_chain::storage_node_key::NodeKeyError::Chain) => {
+                    return Err(retry("the storage node's key could not be read yet"))
+                }
+                Err(_) => {
+                    return Err(refuse(
+                        "a storage node in the part is not in the finalized registry",
+                    ))
+                }
+            };
             nodes.push(NodeTarget {
                 address: address.to_string(),
                 public_key,
@@ -97,7 +113,7 @@ impl StorageLayerFactory {
                 )
             })
             .collect();
-        let identity = ed25519_client_identity(&self.seed)?;
+        let identity = ed25519_client_identity(&self.seed).map_err(SourceError::Refuse)?;
         Ok(lease_image_sources(
             nodes,
             &identity,
@@ -111,14 +127,20 @@ impl StorageLayerFactory {
 }
 
 impl LayerSourceFactory for StorageLayerFactory {
-    fn sources_for(&self, _tenant: TenantAccount, lease: u64) -> Result<Vec<SourceRef>, String> {
+    fn sources_for(
+        &self,
+        _tenant: TenantAccount,
+        lease: u64,
+    ) -> Result<Vec<SourceRef>, SourceError> {
         // The fetch runs on a blocking thread, and the part is read on the runtime. The scoped
         // thread is outside the runtime, so block_on there cannot nest.
         std::thread::scope(|scope| {
             scope
                 .spawn(|| self.runtime.block_on(self.sources(lease)))
                 .join()
-                .map_err(|_| "the image-layers part lookup stopped".to_string())?
+                .map_err(|_| {
+                    SourceError::Retry("the image-layers part lookup stopped".to_string())
+                })?
         })
     }
 }

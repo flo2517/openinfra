@@ -71,8 +71,8 @@ pub struct PendingTie {
     pub failed_pulls: u32,
     /// The earliest unix second of the next attempt.
     pub next_attempt_unix: u64,
-    /// Fetches that answered NotYet so far. Each one waits longer, and after
-    /// `MAX_NOT_YET_TRIES` the function is refused (FN14).
+    /// Fetches that answered NotYet so far. Each one waits longer, and the function is refused
+    /// only once the deployment's own deadline (its lease's end) has passed (LY11).
     pub not_yet: u32,
     /// Passes deferred for a reason that is not about the image (FN19): each one waits longer.
     pub deferred: u32,
@@ -90,9 +90,6 @@ impl PendingTie {
         }
     }
 }
-
-/// A fetch that answers NotYet this many times refuses its function: the image never arrived (FN14).
-pub const MAX_NOT_YET_TRIES: u32 = 72;
 
 /// How many functions are prepared (fetched and pulled) at once. At most one per tenant runs at a
 /// time, so a slow image holds one slot and never the other tenants (FN10).
@@ -494,13 +491,14 @@ pub async fn recover_ties(
                     }
                 }
             },
-            Err(FunctionFetchError::NotYet(_)) => {
-                // FN14: a missing image waits longer each time, and after the bound it is refused.
+            Err(FunctionFetchError::NotYet(reason)) => {
+                // LY11: a missing image (a mailbox down, a part not published yet) waits longer each
+                // time, and is retried until the deployment's own deadline. Only then is it refused.
                 let Some(waiting) = pending.get_mut(&lease_id) else {
                     continue;
                 };
                 waiting.not_yet += 1;
-                if waiting.not_yet >= MAX_NOT_YET_TRIES {
+                if now >= waiting.lease_end_unix {
                     let tries = waiting.not_yet;
                     refuse_for_good(
                         pending,
@@ -509,7 +507,9 @@ pub async fn recover_ties(
                         pull,
                         &mut report,
                         lease_id,
-                        format!("the image did not arrive ({tries} tries)"),
+                        format!(
+                            "the image did not arrive before the deployment's end ({tries} tries): {reason}"
+                        ),
                     )
                     .await;
                 } else if let Some(waiting) = pending.get_mut(&lease_id) {
@@ -1308,8 +1308,9 @@ mod recovery_tests {
     }
 
     #[tokio::test]
-    async fn a_missing_image_waits_longer_each_time_and_is_refused_at_the_bound() {
+    async fn a_missing_image_waits_longer_each_time_and_is_refused_only_at_the_deployment_end() {
         let (service, store, mut pending, _dir) = restarted(7);
+        pending.get_mut(&7).unwrap().lease_end_unix = 1_000_000;
         let chain = chain_with(7, lease(5, LeaseState::Active));
         let fetch = fetch_with(Err(FunctionFetchError::NotYet("no source".into())));
         let registry = Registry::default();
@@ -1328,9 +1329,9 @@ mod recovery_tests {
         assert_eq!(report.waiting, vec![7]);
         assert_eq!(pending[&7].not_yet, 1);
         assert_eq!(pending[&7].next_attempt_unix, 10 + pull_wait_secs(1));
-        // At the bound, the function is refused and its record is kept.
+        // Past the deployment's end, the function is refused and its record is kept (LY11).
         let entry = pending.get_mut(&7).unwrap();
-        entry.not_yet = MAX_NOT_YET_TRIES - 1;
+        entry.lease_end_unix = 10;
         entry.next_attempt_unix = 0;
         let report = recover_ties(
             &mut pending,

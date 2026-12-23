@@ -2796,15 +2796,24 @@ pub struct LayerFunctionFetch {
     pub live: Arc<dyn Fn(crate::TenantAccount, u64) -> LiveRead + Send + Sync>,
 }
 
+/// Why a deployment's sources cannot be built yet, or ever (ADR-077 LY11).
+#[derive(Debug, PartialEq, Eq)]
+pub enum SourceError {
+    /// Not yet: the mailbox did not answer, or the part is not published yet. The function waits.
+    Retry(String),
+    /// Final: the part is invalid or refused. The function is refused with this reason.
+    Refuse(String),
+}
+
 /// The sources of one deployment, built for its lease and tenant.
 pub trait LayerSourceFactory: Send + Sync {
-    /// The sources for this lease, or the reason none can be built. A reason is a refusal of the
-    /// deployment: it is never replaced by another source.
+    /// The sources for this lease, or why none can be built yet or at all. A failure is never
+    /// replaced by another source.
     fn sources_for(
         &self,
         tenant: crate::TenantAccount,
         lease: u64,
-    ) -> Result<Vec<SourceRef>, String>;
+    ) -> Result<Vec<SourceRef>, SourceError>;
 }
 
 /// A fixed list of sources, the same for every deployment (the dev folder source).
@@ -2815,7 +2824,7 @@ impl LayerSourceFactory for FixedSources {
         &self,
         _tenant: crate::TenantAccount,
         _lease: u64,
-    ) -> Result<Vec<SourceRef>, String> {
+    ) -> Result<Vec<SourceRef>, SourceError> {
         Ok(self.0.clone())
     }
 }
@@ -2844,7 +2853,10 @@ impl LayerFunctionFetch {
         let sources = self
             .sources
             .sources_for(tenant, lease)
-            .map_err(E::Refused)?;
+            .map_err(|error| match error {
+                SourceError::Retry(reason) => E::NotYet(reason),
+                SourceError::Refuse(reason) => E::Refused(reason),
+            })?;
         let live = || (self.live)(tenant, lease);
         fetch_for_function_cancellable(
             key,
@@ -2898,15 +2910,47 @@ mod function_adapter_tests {
             &self,
             _tenant: crate::TenantAccount,
             _lease: u64,
-        ) -> Result<Vec<SourceRef>, String> {
+        ) -> Result<Vec<SourceRef>, SourceError> {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Err("no layer part for this lease yet".to_string())
+            Err(SourceError::Refuse("the layer part is invalid".to_string()))
+        }
+    }
+
+    /// A factory that asks to be tried again (LY11).
+    struct RetryingFactory;
+
+    impl LayerSourceFactory for RetryingFactory {
+        fn sources_for(
+            &self,
+            _tenant: crate::TenantAccount,
+            _lease: u64,
+        ) -> Result<Vec<SourceRef>, SourceError> {
+            Err(SourceError::Retry("the mailbox did not answer".to_string()))
         }
     }
 
     #[test]
-    fn a_deployment_whose_part_is_missing_is_refused_with_its_own_reason_and_nothing_else_is_used()
-    {
+    fn a_part_not_yet_published_or_a_mailbox_down_is_not_yet_not_a_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = LayerFunctionFetch {
+            sources: Arc::new(RetryingFactory),
+            dest_dir: dir.path().to_path_buf(),
+            limits: ImageLimits::default(),
+            registry: Arc::new(RwLock::new(LeaseLayers::new())),
+            live: Arc::new(|_, _| LiveRead::Live),
+        };
+        let tenant = crate::TenantAccount::from_committed_lease([7u8; 32]);
+        let digest = format!("sha256:{}", "c".repeat(64));
+        match adapter.fetch_for_function(tenant, 3, &digest) {
+            Err(FunctionFetchError::NotYet(reason)) => {
+                assert!(reason.contains("mailbox"), "{reason}")
+            }
+            other => panic!("expected not yet, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_invalid_part_is_a_final_refusal_with_its_reason_and_nothing_else_is_used() {
         // The factory runs once per fetch and its refusal is the deployment's answer: the adapter
         // reports it as a refusal with that reason, and no other source is tried.
         let dir = tempfile::tempdir().unwrap();
@@ -2922,7 +2966,7 @@ mod function_adapter_tests {
         let digest = format!("sha256:{}", "c".repeat(64));
         match adapter.fetch_for_function(tenant, 3, &digest) {
             Err(FunctionFetchError::Refused(reason)) => {
-                assert!(reason.contains("no layer part"), "{reason}")
+                assert!(reason.contains("invalid"), "{reason}")
             }
             other => panic!("expected a refusal with its reason, got {other:?}"),
         }

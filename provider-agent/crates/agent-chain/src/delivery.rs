@@ -201,6 +201,16 @@ pub enum DeliveryOutcome {
 /// Issue #300's locator-policy options for [`SpecDelivery`]. The defaults
 /// are the production posture: strict (non-public on-chain locators
 /// refused) + the OS resolver.
+/// What the layer part lookup found for one lease (ADR-077 LY11).
+pub enum LayersLookup {
+    /// The newest valid, unexpired part.
+    Found(crate::image_layers_part::LayersPart),
+    /// No part yet: retry.
+    Absent,
+    /// A held part is invalid for this lease: final.
+    Invalid(String),
+}
+
 #[derive(Default)]
 pub struct DeliveryOptions {
     /// `chain.allow_non_public_locators_dev` (agent-core): the explicit
@@ -486,15 +496,16 @@ impl SpecDelivery {
         }
     }
 
-    /// The image-layers part of `lease_id` (ADR-077 Amendment 1), from the first candidate mailbox
-    /// whose part opens with this Agent's key or a previous one. A candidate that answers nothing,
-    /// a part that does not open, or a part that does not parse is skipped, as the spec's loop
-    /// skips it. `None` means no candidate holds a part that opens yet.
+    /// The image-layers part of `lease_id` (ADR-077 Amendment 1, LY11). `Found` is the newest valid,
+    /// unexpired part. `Absent` means no part is published yet (or the ones held have expired): a
+    /// later try may find one. `Invalid` means a held part does not open for this lease or does not
+    /// parse, and no valid part was found: that is final. A mailbox that fails to answer is an
+    /// `Err`, which is retried.
     pub async fn fetch_layers_part(
         &self,
         lease_id: u64,
         this_provider: [u8; 32],
-    ) -> Result<Option<crate::image_layers_part::LayersPart>, ChainError> {
+    ) -> Result<LayersLookup, ChainError> {
         let genesis = self.verifier.signing_genesis_hash().await?;
         // LY1: the part is signed by the lease's recorded consumer, so that key is read first.
         // Without a finalized lease there is no key to check against, and no part is used.
@@ -510,7 +521,7 @@ impl SpecDelivery {
                         lease_id,
                         "no finalized lease to check the layer part against"
                     );
-                    return Ok(None);
+                    return Ok(LayersLookup::Absent);
                 }
             };
         if view.provider != this_provider
@@ -520,7 +531,7 @@ impl SpecDelivery {
                 lease_id,
                 "the lease is ended or not this Agent's; no layer part"
             );
-            return Ok(None);
+            return Ok(LayersLookup::Absent);
         }
         let consumer = view.consumer;
         let candidates = self.channel.named_for(lease_id).await?;
@@ -535,6 +546,7 @@ impl SpecDelivery {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let mut newest: Option<crate::image_layers_part::LayersPart> = None;
+        let mut invalid: Option<String> = None;
         for candidate in &candidates {
             let base = &candidate.base;
             let request = match self
@@ -570,20 +582,30 @@ impl SpecDelivery {
                         Some(_) => {
                             warn!(lease_id, locator = %base, "layer part has expired; skipped")
                         }
-                        None => warn!(
-                            lease_id,
-                            locator = %base,
-                            "layer part does not open for this lease; trying the next candidate"
-                        ),
+                        None => {
+                            warn!(
+                                lease_id,
+                                locator = %base,
+                                "layer part does not open for this lease; trying the next candidate"
+                            );
+                            invalid.get_or_insert_with(|| {
+                                "the layer part does not open for this lease".to_string()
+                            });
+                        }
                     }
                 }
                 Fetch::None | Fetch::Gone => {}
                 Fetch::Unusable(reason) => {
-                    warn!(lease_id, locator = %base, %reason, "layer part unusable; skipped")
+                    warn!(lease_id, locator = %base, %reason, "layer part unusable; skipped");
+                    invalid.get_or_insert_with(|| format!("the layer part is unusable: {reason}"));
                 }
             }
         }
-        Ok(newest)
+        Ok(match (newest, invalid) {
+            (Some(part), _) => LayersLookup::Found(part),
+            (None, Some(reason)) => LayersLookup::Invalid(reason),
+            (None, None) => LayersLookup::Absent,
+        })
     }
 
     async fn fetch_verified_spec(&self, lease_id: u64) -> Result<Fetched, ChainError> {
