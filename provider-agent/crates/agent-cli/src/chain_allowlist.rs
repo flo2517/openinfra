@@ -83,11 +83,13 @@ pub fn persist(path: &Path, binding: [u8; 32], keys: &[[u8; 32]]) -> std::io::Re
 /// The binding the on-disk copy is tied to: the chain genesis once the source
 /// knows it, otherwise the SHA-256 of the chain-spec file. `None` when neither
 /// is available: the copy is then neither loaded nor written.
-pub fn binding_for(
+pub async fn binding_for(
     verifier: &dyn ChainVerifier,
     spec_file_sha256: Option<[u8; 32]>,
 ) -> Option<[u8; 32]> {
-    verifier.genesis_hash().or(spec_file_sha256)
+    agent_chain::verifier::bound_genesis_for_sync(verifier)
+        .await
+        .or(spec_file_sha256)
 }
 
 /// Loads the persisted list (when it has a binding), then reads the finalized
@@ -102,22 +104,24 @@ pub fn spawn(
     path: PathBuf,
     spec_file_sha256: Option<[u8; 32]>,
 ) {
-    match binding_for(verifier.as_ref(), spec_file_sha256) {
-        None => info!(
-            "validator allowlist: the chain's genesis is not known and no chain spec file binds it; \
-             the on-disk copy is neither loaded nor saved"
-        ),
-        Some(binding) => match load_persisted(&path, binding) {
-            Ok(Some(keys)) => {
-                info!(count = keys.len(), "validator allowlist: loaded the last finalized list from disk");
-                allowlist.set_from_chain(keys);
-            }
-            Ok(None) => {}
-            Err(err) => warn!(error = %err, "validator allowlist: the on-disk copy is unusable; starting empty, refilled from the chain"),
-        },
-    }
     let state = Arc::new(Mutex::new(ReadState::default()));
     tokio::spawn(async move {
+        // The binding is read once the chain answers: a light source binds its genesis
+        // only after its sync, so reading it at spawn time would skip the on-disk copy.
+        match binding_for(verifier.as_ref(), spec_file_sha256).await {
+            None => info!(
+                "validator allowlist: the chain's genesis is not known and no chain spec file binds it; \
+                 the on-disk copy is neither loaded nor saved"
+            ),
+            Some(binding) => match load_persisted(&path, binding) {
+                Ok(Some(keys)) => {
+                    info!(count = keys.len(), "validator allowlist: loaded the last finalized list from disk");
+                    allowlist.set_from_chain(keys);
+                }
+                Ok(None) => {}
+                Err(err) => warn!(error = %err, "validator allowlist: the on-disk copy is unusable; starting empty, refilled from the chain"),
+            },
+        }
         let mut ticker = tokio::time::interval(CHAIN_ALLOWLIST_INTERVAL);
         loop {
             ticker.tick().await;
@@ -158,7 +162,7 @@ pub fn spawn(
             if !changed {
                 continue;
             }
-            if let Some(binding) = binding_for(verifier.as_ref(), spec_file_sha256) {
+            if let Some(binding) = binding_for(verifier.as_ref(), spec_file_sha256).await {
                 let (path, keys) = (path.clone(), keys);
                 let result =
                     tokio::task::spawn_blocking(move || persist(&path, binding, &keys)).await;

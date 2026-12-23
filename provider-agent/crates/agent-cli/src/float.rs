@@ -350,9 +350,6 @@ mod tests {
         ) -> Result<Vec<Vec<u8>>, ChainError> {
             unimplemented!("the float monitor reads storage only")
         }
-        fn genesis_hash(&self) -> Option<[u8; 32]> {
-            None
-        }
         async fn signing_genesis_hash(&self) -> Result<[u8; 32], ChainError> {
             unimplemented!("the float monitor reads storage only")
         }

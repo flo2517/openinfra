@@ -3211,7 +3211,7 @@ fn spawn_secret_sync(
         let mut ticker = tokio::time::interval(interval);
         loop {
             ticker.tick().await;
-            // The post-sync binding, not the synchronous genesis_hash(): the light source
+            // The post-sync binding (signing_genesis_hash): the light source
             // answers None there, so reading it skipped every pass.
             let configured_genesis =
                 match agent_chain::verifier::bound_genesis_for_sync(&*verifier).await {

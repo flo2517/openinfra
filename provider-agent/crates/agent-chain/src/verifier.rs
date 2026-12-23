@@ -445,15 +445,6 @@ pub trait ChainVerifier: Send + Sync {
         }
     }
 
-    /// The genesis hash this source's chain is bound to (ADR-044 §7's
-    /// domain-binding value for extrinsic signatures; slice 2 uses it).
-    /// `None` = not bound yet / not available from the source's inputs (a
-    /// raw chain-spec export carries no precomputed hash; the light-client
-    /// source binds it post-sync in slice 2 via `chain_getBlockHash(0)`, the
-    /// operator-node source binds it at construction and always answers
-    /// `Some`).
-    fn genesis_hash(&self) -> Option<[u8; 32]>;
-
     /// The genesis BLOCK hash extrinsic signatures are bound to (ADR-044
     /// §7's domain-binding value, design §4.2). The async companion of
     /// [`ChainVerifier::genesis_hash`]: the operator-node source answers its
@@ -905,9 +896,6 @@ mod tests {
         ) -> Result<Vec<Vec<u8>>, ChainError> {
             unimplemented!()
         }
-        fn genesis_hash(&self) -> Option<[u8; 32]> {
-            None
-        }
         async fn signing_genesis_hash(&self) -> Result<[u8; 32], ChainError> {
             self.bound
                 .ok_or_else(|| ChainError::NotSynced("not synced".into()))
@@ -936,11 +924,6 @@ mod tests {
         let synced = AfterSyncGenesis {
             bound: Some([7u8; 32]),
         };
-        assert_eq!(
-            synced.genesis_hash(),
-            None,
-            "the synchronous view is None here"
-        );
         assert_eq!(bound_genesis_for_sync(&synced).await, Some([7u8; 32]));
         // Before the chain answers, the pass has no genesis and must skip, not guess.
         let unsynced = AfterSyncGenesis { bound: None };
