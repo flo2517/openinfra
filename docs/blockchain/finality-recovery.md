@@ -66,8 +66,9 @@ make runtime-recovery SPEC_VERSION=<n> FINALIZED=<F> GRANDPA_KEYS=<key>,<key>,<k
 Add `AURA_KEYS=<key>,<key>,<key>` if the authors are replaced too. Keys are lower-case hex without `0x`.
 
 The build refuses a `SPEC_VERSION` that is not higher than the one the commit declares, and prints the one it
-built on the first line of `openinfra_runtime.hashes`. Check that it is above what the stuck chain reports: the
-build cannot ask the chain.
+built on the first line of `openinfra_runtime.hashes`. **Check that it is exactly the running version plus
+one:** the build cannot ask the chain and accepts any higher number, which would use up the versions of later
+releases.
 
 The file is `out/runtime-recovery/openinfra_runtime.compact.compressed.wasm`, and the command prints its
 hashes. The same commit and values give the same hash on any machine; the order of the keys counts.
@@ -93,6 +94,9 @@ networkvalidator approve-upgrade <id> runtime.wasm --finality-stalled   # two th
 networkvalidator execute-upgrade <id> runtime.wasm --finality-stalled   # after the timelock
 networkvalidator apply-upgrade runtime.wasm --finality-stalled
 ```
+
+`apply-upgrade` cannot be sent with a rotated validator key, because `Keys.act_as` carries no Operational call.
+It needs no validator key: run it with any other funded key.
 
 A proposal can be named once 8 blocks follow it. With the release windows the vote takes 3 hours, the timelock
 24 hours, and execution is open for 24 more: plan on at least 27 hours of unfinalized blocks.

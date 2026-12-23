@@ -80,11 +80,14 @@ func (d ScoreDimension) String() string {
 	}
 }
 
-// Account returns this Registrar's own public key -- the account every
-// extrinsic it signs is attributed to. Exported so callers that need to
+// Account returns the account every call of this Registrar is made as: its
+// own public key, or the identity that key was rotated in for. Exported so callers that need to
 // look up their own on-chain record (e.g. cmd/networkvalidator's status
 // command) don't need a second, separately-loaded copy of the same key.
 func (r *Registrar) Account() [ed25519.PublicKeySize]byte {
+	if r.actsFor != nil {
+		return *r.actsFor
+	}
 	return r.account
 }
 
