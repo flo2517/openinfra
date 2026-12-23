@@ -56,6 +56,16 @@ func blobSize(size uint64) uint64 {
 	return padded + chunkCount(padded)*tagSize
 }
 
+// isBlobSize reports whether size is that of a blob this format can produce.
+func isBlobSize(size uint64) bool {
+	for padded := uint64(minPadded); padded <= MaxObjectSize; padded <<= 1 {
+		if size == blobSize(padded) {
+			return true
+		}
+	}
+	return false
+}
+
 // chunkNonce is the chunk counter on 11 bytes, big endian, then a byte that
 // marks the last chunk. A data key seals one object, so no nonce repeats under
 // a key, and a truncated blob does not open.

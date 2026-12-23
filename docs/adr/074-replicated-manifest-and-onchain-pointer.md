@@ -54,7 +54,7 @@ sequence and root hash on chain, subject to the cost under ADR-046.
 ```
 Buckets: (tenant account, bucket_id) -> {
     sequence: u64, manifest_id: [u8; 16], blob_id: [u8; 32],
-    holders: BoundedVec<AccountId, 3>, updated_at: BlockNumber }
+    holders: BoundedVec<AccountId, 3>, updated_at: BlockNumber, deposit: Balance }
 ```
 
 - `set_manifest(bucket_id, sequence, manifest_id, blob_id, holders)`, signed by the tenant. The sequence
