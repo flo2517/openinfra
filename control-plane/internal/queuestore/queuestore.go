@@ -122,6 +122,8 @@ type Store struct {
 	closed bool
 	// freedSegments counts segments Sweep has freed since the store opened.
 	freedSegments int64
+	// forkSuppressed counts conflicts refused without a rejection record (fork_record.go).
+	forkSuppressed int
 }
 
 // Truncations returns every tail cut during Open, in the order they happened.
