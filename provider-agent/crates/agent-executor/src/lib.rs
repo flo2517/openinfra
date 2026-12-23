@@ -2004,6 +2004,9 @@ pub struct ImageLayerRecords {
     pub blob_dir: std::path::PathBuf,
     /// ID2: the disk limit for stored layers, from the switch (`OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES`).
     pub disk_limit_bytes: u64,
+    /// ADR-077 LS3/LS8: the finalized-lease liveness answer the function fetch and the sweep
+    /// read. `None` when the Agent has no chain source.
+    pub liveness: Option<agent_core::layer_liveness::LeaseLiveness>,
 }
 
 pub struct DockerExecutor {
@@ -9954,6 +9957,7 @@ mod tests {
                 mirror: MIRROR.to_string(),
                 blob_dir,
                 disk_limit_bytes: u64::MAX,
+                liveness: None,
             })
         }
 

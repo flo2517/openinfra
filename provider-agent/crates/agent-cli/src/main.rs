@@ -784,6 +784,7 @@ impl agent_chain::partial::Sampler for SampleWithExecutor {
 async fn start_image_layers_mirror(
     blob_dir: PathBuf,
     pull_mode: bool,
+    liveness: Option<agent_core::layer_liveness::LeaseLiveness>,
 ) -> Result<
     Option<(
         tokio::task::JoinHandle<()>,
@@ -830,6 +831,7 @@ async fn start_image_layers_mirror(
         mirror: address.to_string(),
         blob_dir,
         disk_limit_bytes: settings.disk_limit_bytes,
+        liveness,
     };
     Ok(Some((task, records)))
 }
@@ -898,7 +900,6 @@ async fn handle_start(dev: bool) -> Result<()> {
         .unwrap_or_else(|| std::path::Path::new("."))
         .join("image-layers");
     let pull_mode = matches!(config.chain.chain_mode, agent_core::ChainMode::Pull);
-    let image_layers = start_image_layers_mirror(image_layers_dir, pull_mode).await?;
     let identity_manager = Arc::new(Ed25519IdentityManager::new(
         config.security.key_path.clone(),
     )?);
@@ -919,6 +920,20 @@ async fn handle_start(dev: bool) -> Result<()> {
     } else {
         None
     };
+    // ADR-077 LS3/LS8: the liveness answer is read from the finalized chain, for this provider.
+    let image_layers_liveness = match (chain_verifier.clone(), chain_account) {
+        (Some(chain), Some(provider)) => Some(agent_core::layer_liveness::liveness_closure(
+            Arc::new(agent_chain::callerauth_leases::ChainLeaseWindows::new(
+                chain,
+            )),
+            tokio::runtime::Handle::current(),
+            provider,
+            agent_core::layer_liveness::LIVENESS_READ_TIMEOUT,
+        )),
+        _ => None,
+    };
+    let image_layers =
+        start_image_layers_mirror(image_layers_dir, pull_mode, image_layers_liveness).await?;
 
     // ADR-067: tenant-signed RPCs are off unless the operator enables them.
     // Enabling them needs the chain source the lease reads come from.
