@@ -8,20 +8,23 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use agent_chain::delivery::non_public_address_reason;
+use agent_chain::delivery::DeliveryOptions;
+use agent_chain::hybridkem::PrivateKey;
 use agent_chain::mesh_chain::ChainMesh;
+use agent_chain::mesh_exchange::{address_rule, MeshExchange};
+use agent_chain::peer_mailbox::HttpPeerMailbox;
 use agent_chain::verifier::ChainVerifier;
+use agent_core::errors::IdentityError;
 use agent_core::identity::IdentityManager;
 use agent_core::local_state::{LocalState, WorkloadPhase, WorkloadRecord, WorkloadRuntime};
 use agent_core::AgentConfig;
 use agent_mesh::addressing::port_range;
 use agent_mesh::controller::{
-    AccountId, BlockHash, Controller, Head, LeaseState, Link, LocalLease, Membership, MeshChain,
-    NetworkTag, Now, PeerRecords, Report, Turn,
+    AccountId, Arrived, BlockHash, Controller, Head, LeaseState, Link, LocalLease, Membership,
+    MeshChain, NetworkTag, Now, PeerRecords, Report, Turn,
 };
-use agent_mesh::helper::usable_address;
 use agent_mesh::protocol::HelperClient;
-use agent_mesh::reconcile::{PeerRecord, PeerState};
+use agent_mesh::reconcile::PeerState;
 use agent_mesh::secret::Key;
 use anyhow::Context;
 use tokio::time::MissedTickBehavior;
@@ -32,14 +35,15 @@ const PERIOD: Duration = Duration::from_secs(10);
 /// The controller's own state, and what `agent-cli status` prints.
 const STATE_FILE: &str = "state.json";
 const STATUS_FILE: &str = "status.txt";
+/// What was last sent to each peer (sequences and pre-shared keys).
+const EXCHANGE_FILE: &str = "exchange.json";
 
-/// Peer records come with ADR-065 slice 2. Until then no peer has one, so
-/// none is configured and each shows as unreachable after 3 minutes.
+/// Taking the mesh down exchanges nothing.
 struct NoRecords;
 
 impl PeerRecords for NoRecords {
-    async fn exchange(&self, _turn: Turn<'_>) -> Vec<PeerRecord> {
-        Vec::new()
+    async fn exchange(&self, _turn: Turn<'_>) -> Arrived {
+        Arrived::default()
     }
 
     async fn forget(&self, _lease_id: u64) {}
@@ -77,15 +81,30 @@ impl MeshChain for NoChain {
     }
 }
 
-/// ADR-065 §3's rule for addresses the Agent will not dial.
-fn address_rule(allow_non_public_dev: bool) -> fn(IpAddr) -> Option<&'static str> {
-    if allow_non_public_dev {
-        |ip| (!usable_address(ip)).then_some("not another host's address")
-    } else {
-        |ip| {
-            non_public_address_reason(ip)
-                .or_else(|| (!usable_address(ip)).then_some("not another host's address"))
-        }
+/// The process's identity, as the exchange takes it.
+struct Signer(Arc<dyn IdentityManager>);
+
+#[async_trait::async_trait]
+impl IdentityManager for Signer {
+    async fn get_public_key(&self) -> Result<String, IdentityError> {
+        self.0.get_public_key().await
+    }
+
+    async fn sign(&self, message: &[u8]) -> Result<Vec<u8>, IdentityError> {
+        self.0.sign(message).await
+    }
+
+    async fn verify(
+        &self,
+        message: &[u8],
+        signature: &[u8],
+        public_key: &[u8],
+    ) -> Result<bool, IdentityError> {
+        self.0.verify(message, signature, public_key).await
+    }
+
+    async fn acts_for(&self) -> Result<Option<[u8; 32]>, IdentityError> {
+        self.0.acts_for().await
     }
 }
 
@@ -124,7 +143,20 @@ pub struct Mesh {
     pub helper_socket: PathBuf,
     pub directory: PathBuf,
     pub ports: RangeInclusive<u16>,
+    pub endpoint: Option<IpAddr>,
     pub allow_non_public_dev: bool,
+    pub exchange: ExchangeParts,
+}
+
+/// What sending and reading peer records takes (ADR-065 §3).
+pub struct ExchangeParts {
+    pub verifier: Arc<dyn ChainVerifier>,
+    pub identity: Arc<dyn IdentityManager>,
+    /// The X-Wing key records to this provider are sealed to.
+    pub decryption_key: PrivateKey,
+    /// The operator's mailboxes and address policy, as for spec delivery.
+    pub mailboxes: Vec<String>,
+    pub allow_non_public_locators_dev: bool,
 }
 
 /// The mesh of `config`, or `None` when it is off. Fails on a configuration
@@ -135,6 +167,7 @@ pub fn configured(
     identity: Arc<dyn IdentityManager>,
     account: Option<AccountId>,
     local_state: Arc<LocalState>,
+    decryption_key: Option<PrivateKey>,
 ) -> anyhow::Result<Option<Mesh>> {
     if !config.mesh.enabled {
         return Ok(None);
@@ -143,18 +176,32 @@ pub fn configured(
     if config.chain.chain_mode != agent_core::ChainMode::Pull {
         anyhow::bail!("mesh.enabled requires chain.chain_mode: pull");
     }
-    let (Some(verifier), Some(account)) = (verifier, account) else {
+    let (Some(verifier), Some(account), Some(decryption_key)) = (verifier, account, decryption_key)
+    else {
         anyhow::bail!("mesh.enabled needs a chain source");
     };
     let ports =
         port_range(&config.mesh.ports).map_err(|error| anyhow::anyhow!("mesh.ports: {error}"))?;
+    if let Some(address) = config.mesh.endpoint {
+        if let Some(reason) = address_rule(config.mesh.allow_non_public_dev)(address) {
+            anyhow::bail!("mesh.endpoint is refused: {reason}");
+        }
+    }
     Ok(Some(Mesh {
-        chain: ChainMesh::new(Arc::clone(verifier), identity, account),
+        chain: ChainMesh::new(Arc::clone(verifier), Arc::clone(&identity), account),
         local_state,
         helper_socket: config.mesh.helper_socket.clone(),
         directory: directory(config),
         ports,
+        endpoint: config.mesh.endpoint,
         allow_non_public_dev: config.mesh.allow_non_public_dev,
+        exchange: ExchangeParts {
+            verifier: Arc::clone(verifier),
+            identity,
+            decryption_key,
+            mailboxes: config.chain.mailboxes.clone(),
+            allow_non_public_locators_dev: config.chain.allow_non_public_locators_dev,
+        },
     }))
 }
 
@@ -164,11 +211,32 @@ impl Mesh {
             warn!("mesh.allow_non_public_dev is SET: development networks only");
         }
         let status = self.directory.join(STATUS_FILE);
+        let parts = self.exchange;
+        let mailbox = HttpPeerMailbox::new(
+            Arc::clone(&parts.verifier),
+            Arc::clone(&parts.identity),
+            &parts.mailboxes,
+            DeliveryOptions {
+                allow_non_public_locators_dev: parts.allow_non_public_locators_dev,
+                resolver: None,
+            },
+        )
+        .map_err(|error| anyhow::anyhow!("mesh mailboxes: {error}"))?;
+        let exchange = MeshExchange::open(
+            Signer(parts.identity),
+            parts.decryption_key,
+            self.chain.clone(),
+            mailbox,
+            self.endpoint,
+            address_rule(self.allow_non_public_dev),
+            self.directory.join(EXCHANGE_FILE),
+        )
+        .with_context(|| format!("mesh state in {}", self.directory.display()))?;
         // Refusing to start is the loud answer to a state that cannot be read;
         // the helper then removes the interfaces nobody looks after.
         let mut controller = Controller::open(
             self.chain,
-            NoRecords,
+            exchange,
             HelperClient::new(&self.helper_socket),
             &self.directory,
             self.ports,
@@ -213,6 +281,8 @@ pub fn take_down(config: &AgentConfig) {
         return;
     }
     let _ = std::fs::remove_file(directory.join(STATUS_FILE));
+    // Pre-shared keys made for peers: of no use once the mesh is off.
+    let _ = std::fs::remove_file(directory.join(EXCHANGE_FILE));
     let helper = HelperClient::new(&config.mesh.helper_socket);
     let ports = port_range(&config.mesh.ports).unwrap_or(51820..=51999);
     let opened = Controller::open(
@@ -301,7 +371,7 @@ fn describe(lease_id: u64, report: &Report) -> String {
                     PeerState::NoRecord => "no peer record",
                     PeerState::KeyRepeated => "key shown by two members",
                     PeerState::KeyMismatch => "record under another key",
-                    PeerState::RecordExpired => "record expired",
+                    PeerState::OldRecord => "on an old record",
                     PeerState::LeaseEnded => "lease ended",
                 };
                 text.push_str(&format!(
