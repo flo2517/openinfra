@@ -39,6 +39,7 @@ pub mod providerevents;
 pub mod secrets;
 pub mod specdelivery;
 pub mod tenant_call;
+pub mod tenant_envelope;
 
 pub use openinfra::agent::v1 as proto;
 
