@@ -21,6 +21,9 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/hybridkem"
 	"github.com/openinfra/network/internal/observationbatch"
@@ -1057,6 +1060,10 @@ const deletePace = time.Minute
 // maxDeleteRuns bounds the runs of one segment, so a node that never ends the segment stops the command.
 const maxDeleteRuns = 100_000
 
+// maxOtherStops bounds the stops that are not the pace (the node is down or refuses): those end the
+// segment after this many, with no wait for a minute each (SG26c).
+const maxOtherStops = 3
+
 // maxIdleRuns bounds the runs in a row that delete nothing, so a node that never progresses ends
 // the command, after about this many paces.
 const maxIdleRuns = 60
@@ -1085,7 +1092,7 @@ func deleteAllSegments(ctx context.Context, del namedDelete, segments []string, 
 func deleteSegmentUntilDone(ctx context.Context, del namedDelete, names []string, wait func(time.Duration) error, node string, stdout, stderr io.Writer) error {
 	remaining := slices.Clone(names)
 	sort.Strings(remaining)
-	idle := 0
+	idle, otherStops := 0, 0
 	for runs := 1; len(remaining) > 0; runs++ {
 		if runs > maxDeleteRuns {
 			return fmt.Errorf("%d name(s) still listed after %d runs: stopping", len(remaining), runs)
@@ -1118,9 +1125,18 @@ func deleteSegmentUntilDone(ctx context.Context, del namedDelete, names []string
 				next = append(next, name)
 			}
 		}
+		// Only the pace is waited out. Any other stop (the node is down, or refuses) ends the segment
+		// after maxOtherStops tries (SG26c).
+		pace := status.Code(stopped.Err) == codes.ResourceExhausted
+		if !pace {
+			otherStops++
+			if otherStops >= maxOtherStops {
+				return fmt.Errorf("%d name(s) left after %d stops that are not the pace: %w", len(next), otherStops, stopped)
+			}
+		}
 		fmt.Fprintf(stderr, "%s: paused after %q with %d name(s) left; continuing\n", node, stopped.After, len(next))
 		remaining = next
-		if len(remaining) > 0 {
+		if len(remaining) > 0 && pace {
 			if err := wait(deletePace); err != nil {
 				return err
 			}

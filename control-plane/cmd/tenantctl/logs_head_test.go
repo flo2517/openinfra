@@ -5,9 +5,10 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"github.com/openinfra/network/pkg/tenantobjects"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"os"
 	"path/filepath"
 	"strings"
@@ -346,7 +347,7 @@ func (f *fakeFolder) delete(_ context.Context, names []string) ([]string, error)
 		}
 		if len(deleted) == f.page {
 			// Stopped with this name still to do: every name before it is handled.
-			return deleted, &tenantobjects.StoppedError{After: after, Err: errors.New("the node serves ten pages a minute")}
+			return deleted, &tenantobjects.StoppedError{After: after, Err: status.Error(codes.ResourceExhausted, "the node serves ten pages a minute")}
 		}
 		delete(f.held, name)
 		deleted = append(deleted, name)
@@ -383,7 +384,7 @@ func TestLargeCleanupEmptiesTheFolderAcrossStops(t *testing.T) {
 // A stop that makes no progress ends the segment instead of looping.
 func TestNoProgressStopsInsteadOfLooping(t *testing.T) {
 	stuck := func(context.Context, []string) ([]string, error) {
-		return nil, &tenantobjects.StoppedError{Err: errors.New("the node is busy")}
+		return nil, &tenantobjects.StoppedError{Err: status.Error(codes.ResourceExhausted, "the node is busy")}
 	}
 	var out, errs strings.Builder
 	err := deleteSegmentUntilDone(context.Background(), stuck, []string{"observation/42/stdout/x/head-1.head"}, noWait, "node", &out, &errs)
@@ -414,7 +415,7 @@ func (n *sharedNode) delete(_ context.Context, names []string) ([]string, error)
 			continue
 		}
 		if n.budget == 0 {
-			return deleted, &tenantobjects.StoppedError{After: after, Err: errors.New("the node serves ten pages a minute")}
+			return deleted, &tenantobjects.StoppedError{After: after, Err: status.Error(codes.ResourceExhausted, "the node serves ten pages a minute")}
 		}
 		n.budget--
 		delete(n.held, name)
@@ -460,5 +461,23 @@ func TestCleanupOfThirtySegmentsEmptiesThemAll(t *testing.T) {
 	}
 	if node.minute < 4 {
 		t.Fatalf("12,000 names at 2,500 a minute need several paces; the test paced %d times", node.minute)
+	}
+}
+
+// SG26c: a node that is down or refuses ends the segment after a few stops; it is not waited out a
+// minute each time, as the pace is.
+func TestAnotherStopEndsTheSegmentAfterFewTries(t *testing.T) {
+	down := func(context.Context, []string) ([]string, error) {
+		return nil, &tenantobjects.StoppedError{Err: status.Error(codes.Unavailable, "the node is down")}
+	}
+	waits := 0
+	wait := func(time.Duration) error { waits++; return nil }
+	var out, errs strings.Builder
+	err := deleteSegmentUntilDone(context.Background(), down, []string{"observation/42/stdout/x/head-1.head"}, wait, "node", &out, &errs)
+	if err == nil || !strings.Contains(err.Error(), "not the pace") {
+		t.Fatalf("a down node did not end the segment: %v", err)
+	}
+	if waits != 0 {
+		t.Fatalf("a down node was waited out %d times", waits)
 	}
 }
