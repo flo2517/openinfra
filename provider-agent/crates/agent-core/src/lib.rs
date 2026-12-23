@@ -81,6 +81,40 @@ pub struct AgentConfig {
     /// written before this field existed changes nothing.
     #[serde(default)]
     pub secret_sync: SecretSyncSettings,
+    /// ADR-065: the WireGuard mesh between a tenant's leases. Off by default,
+    /// so a config written before this field existed changes nothing.
+    #[serde(default)]
+    pub mesh: MeshSettings,
+}
+
+/// ADR-065 §5 and §9. It needs `chain.chain_mode: pull` and
+/// `openinfra-mesh-helper` running on the host.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct MeshSettings {
+    pub enabled: bool,
+    /// The socket of `openinfra-mesh-helper`.
+    pub helper_socket: PathBuf,
+    /// Keys and state of the meshed leases. Empty: `mesh` beside the identity
+    /// key.
+    pub directory: PathBuf,
+    /// The UDP ports the operator opened, `FIRST-LAST`.
+    pub ports: String,
+    /// A declared development network: private addresses are accepted. Never
+    /// in production.
+    pub allow_non_public_dev: bool,
+}
+
+impl Default for MeshSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            helper_socket: PathBuf::from("/run/openinfra/mesh.sock"),
+            directory: PathBuf::new(),
+            ports: "51820-51999".to_string(),
+            allow_non_public_dev: false,
+        }
+    }
 }
 
 /// ADR-051 §4: the pass that pulls signed SecretUpdates from the mailboxes and
@@ -1123,6 +1157,7 @@ impl Default for AgentConfig {
             functions: FunctionsSettings::default(),
             tenant_listener: TenantListenerSettings::default(),
             secret_sync: SecretSyncSettings::default(),
+            mesh: MeshSettings::default(),
         }
     }
 }
