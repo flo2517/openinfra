@@ -11,6 +11,7 @@ import { preview } from './src/deploy-preview.js';
 import { readLease, remainingBlocks } from './src/lease.js';
 import { visibleText } from './src/visible-text.js';
 import { pinFinalized } from './src/finalized-rpc.js';
+import { gpuLabel } from './src/gpu-label.js';
 import { checkRuntime } from './src/verified-runtime.js';
 import { createRuntimeGate } from './src/runtime-gate.js';
 
@@ -37,6 +38,7 @@ function renderCatalogue(result) {
       entry.offer.storage.toString(),
       entry.available ? `${entry.available.cpu} CPU / ${entry.available.ram} RAM / ${entry.available.storage} stockage` : 'incohérent',
       visibleText(new TextDecoder().decode(entry.offer.zone)) || '(non déclaré)',
+      gpuLabel(entry.offer),
     ];
     for (const value of cells) {
       const cell = document.createElement('td');
