@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Suite 99: the ADR-069 gateway, first request. Scope of this file as written:
+# Suite 82: the ADR-069 gateway, first request. Scope of this file as written:
 #   check 1 (off by default) runs here: the gateway binary without --enable listens on
 #   nothing and exits 0, and --enable without its required flags is refused before any
 #   listener starts.
