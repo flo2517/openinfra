@@ -83,9 +83,13 @@ func (d *Declared) record(decl IngressDeclaration, dec Decision) error {
 			return errJoinFull
 		}
 		d.routes[decl.Lease] = declaredRoute{revision: decl.Revision, open: true, port: dec.Port, expiry: decl.Expiry}
-	case dec.Recorded && seen:
-		// A closed decision is stored only for a lease that already has an entry (GC16):
-		// a refusal for a new lease does not take a place in the bounded join.
+	case dec.Recorded:
+		// GC18: a closed decision is stored for a new lease too, so a withdrawal reaches the
+		// join before an earlier opening can be applied (GJ1). Under the bound: a full join
+		// answers 503 (GC16), it does not drop the withdrawal.
+		if !seen && len(d.routes) >= maxDeclaredLeases {
+			return errJoinFull
+		}
 		d.routes[decl.Lease] = declaredRoute{revision: decl.Revision}
 	}
 	return nil

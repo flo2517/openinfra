@@ -54,28 +54,45 @@ func (c LeaseRecordClient) Fetch(ctx context.Context, lease, block uint64, accep
 	if accept == nil {
 		accept = func([]byte) bool { return true }
 	}
-	var last error
+	// GC14c: every mailbox is asked at once; the first answer that verifies wins. A silent
+	// mailbox cannot delay a healthy one, and the others are cancelled when a winner is found.
+	type answer struct {
+		wire []byte
+		err  error
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	ch := make(chan answer, len(c.Mailboxes))
+	n := 0
 	for _, raw := range c.Mailboxes {
 		m := NormalMailbox(raw)
 		u, err := url.Parse(m)
 		if err != nil || u.Host == "" {
-			last = fmt.Errorf("mailbox %q is not a URL", raw)
+			ch <- answer{err: fmt.Errorf("mailbox %q is not a URL", raw)}
+			n++
 			continue
 		}
 		if u.Scheme != "https" && !(c.Dev && u.Scheme == "http" && isLoopbackName(u.Hostname())) {
-			last = fmt.Errorf("mailbox %q is not https", raw)
+			ch <- answer{err: fmt.Errorf("mailbox %q is not https", raw)}
+			n++
 			continue
 		}
-		wire, err := c.fetchFrom(ctx, m, lease, block)
-		if err != nil {
-			last = err
-			continue
+		n++
+		go func(m string) {
+			wire, err := c.fetchFrom(ctx, m, lease, block)
+			if err == nil && !accept(wire) {
+				err = fmt.Errorf("mailbox %s served a record that does not verify", m)
+			}
+			ch <- answer{wire: wire, err: err}
+		}(m)
+	}
+	var last error
+	for i := 0; i < n; i++ {
+		a := <-ch
+		if a.err == nil {
+			return a.wire, nil
 		}
-		if !accept(wire) {
-			last = fmt.Errorf("mailbox %s served a record that does not verify", m)
-			continue
-		}
-		return wire, nil
+		last = a.err
 	}
 	if last == nil {
 		last = ErrNoRecord

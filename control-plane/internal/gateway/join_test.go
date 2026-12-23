@@ -440,11 +440,12 @@ func TestAFullJoinAnswersARetryableErrorNotAccepted(t *testing.T) {
 	}
 }
 
-// GC16: a closed decision for a lease the join does not hold is not stored.
-func TestAClosedDecisionForAnUnknownLeaseIsNotStored(t *testing.T) {
+// GC18: a closed decision for a lease the join does not hold is stored, so a withdrawal
+// is not overtaken by an earlier opening (GJ1). A full join answers an error instead.
+func TestAClosedDecisionForANewLeaseIsStored(t *testing.T) {
 	joined := NewDeclared()
 	joined.record(IngressDeclaration{Lease: 9, Revision: 2}, Decision{Recorded: true})
-	if _, ok := joined.routes[9]; ok {
-		t.Fatal("a closed decision for an unknown lease took a place in the join")
+	if r, ok := joined.routes[9]; !ok || r.revision != 2 || r.open {
+		t.Fatalf("a closed decision for a new lease was not stored: %+v, %v", r, ok)
 	}
 }
