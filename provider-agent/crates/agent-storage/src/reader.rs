@@ -958,6 +958,107 @@ mod tests {
     }
 
     #[test]
+    fn bytes_past_the_header_size_end_the_read() {
+        // The header says 2 bytes; the node sends 3. The read ends with an error and the bytes
+        // past the header are never handed on as part of the layer.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let source = one_holder(
+            &runtime,
+            plan(
+                vec![Call::Reply(vec![
+                    Msg::Header(2),
+                    Msg::Leaf(vec![1, 2, 3]),
+                    Msg::End,
+                ])],
+                &digest(),
+                locator(2),
+            ),
+            IMAGE_READ_BUDGET,
+        );
+        let (_, result) = read_all(source.as_ref(), &digest());
+        assert!(result.is_err());
+    }
+
+    /// The digest of `plain` as the layer fetch names it (sha256 of the bytes).
+    fn sha_digest(plain: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        format!("sha256:{}", hex::encode(Sha256::digest(plain)))
+    }
+
+    #[test]
+    fn a_fetch_skips_a_silent_holder_and_the_image_arrives_from_the_next() {
+        // RH4, through agent-core's fetch: a holder that stays silent is tried first, a good one
+        // second. The layer arrives, the bytes match the digest, and the fetch reports no error.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let plain = b"layer through the fetch".to_vec();
+        let (loc, sealed) = small_object(&plain);
+        let name = sha_digest(&plain);
+        let silent = one_holder(
+            &runtime,
+            plan(vec![Call::Hang], &name, loc.clone()),
+            IMAGE_READ_BUDGET,
+        );
+        let good = one_holder(
+            &runtime,
+            plan(
+                vec![Call::Reply(vec![
+                    Msg::Header(sealed.len() as u64),
+                    Msg::Leaf(sealed),
+                    Msg::End,
+                ])],
+                &name,
+                loc,
+            ),
+            IMAGE_READ_BUDGET,
+        );
+        let dir = std::env::temp_dir().join(format!("reader-fetch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fetched = agent_core::layer_fetch::fetch_layer(&name, &[silent, good], &dir, 1 << 20);
+        let path = fetched.expect("the good holder must serve the layer");
+        assert_eq!(std::fs::read(&path).unwrap(), plain);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fetch_skips_a_refusing_holder_and_the_image_arrives_from_the_next() {
+        // RH4: a holder that refuses the grant is skipped by the fetch; the next holder serves.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let plain = b"refused then served".to_vec();
+        let (loc, sealed) = small_object(&plain);
+        let name = sha_digest(&plain);
+        let refusing = one_holder(
+            &runtime,
+            plan(
+                vec![Call::Refuse(Status::permission_denied(
+                    "the grant is not for this key",
+                ))],
+                &name,
+                loc.clone(),
+            ),
+            IMAGE_READ_BUDGET,
+        );
+        let good = one_holder(
+            &runtime,
+            plan(
+                vec![Call::Reply(vec![
+                    Msg::Header(sealed.len() as u64),
+                    Msg::Leaf(sealed),
+                    Msg::End,
+                ])],
+                &name,
+                loc,
+            ),
+            IMAGE_READ_BUDGET,
+        );
+        let dir = std::env::temp_dir().join(format!("reader-refuse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fetched = agent_core::layer_fetch::fetch_layer(&name, &[refusing, good], &dir, 1 << 20);
+        let path = fetched.expect("the good holder must serve the layer");
+        assert_eq!(std::fs::read(&path).unwrap(), plain);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_silent_holder_fails_and_the_next_holder_serves_the_same_digest() {
         // The fetch tries sources in order and moves on after a failed read (an I/O error). This
         // checks that contract on two holders: the silent one fails, the next one serves.
