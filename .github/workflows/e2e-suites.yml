@@ -44,7 +44,7 @@ on:
         description: >-
           Set E2E_K9_ATTESTATION=1 for every group of this run: suite 70 turns on the
           pull Agent's attestation switch (this stack only) and runs the attested-log
-          check. Suite 90 runs suite 70 inside, so it gets the flag through the environment.
+          check. Request suite 70 itself: inside suites 90 and 91 that check is skipped.
         required: false
         default: false
         type: boolean
