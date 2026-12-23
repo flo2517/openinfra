@@ -26,8 +26,11 @@ const (
 	// WriteGrantExpiryBlocks is how long after the lease's end a write grant lasts, in
 	// finalized blocks: one hour at the 3-second slot (decision 4).
 	WriteGrantExpiryBlocks = 1_200
-	// WriteMinObjectBytes is the disk each object costs at least: the day and total limits count
-	// disk, not the blob's length (storage's write grant, after security's read).
+	// WriteDiskBlock is the unit the node counts disk in (ADR-068 Amendment 2: bytes and the leaf
+	// cache, in whole 4 KiB blocks, as the quota does).
+	WriteDiskBlock = 4 * 1024
+	// WriteMinObjectBytes is the disk each object costs at least (two blocks: the bytes and the
+	// leaf cache). The day and total limits count disk, not the blob's length.
 	WriteMinObjectBytes = 8 * 1024
 	// MaxWriteGrantNodes is the most storage nodes a grant names: the replication factor r = 3.
 	MaxWriteGrantNodes = 3
@@ -218,7 +221,7 @@ func CheckWritePut(t WriteTerms, name string, blobLen uint64, finalizedHeight, d
 	if t.Streams&stream == 0 {
 		return fmt.Errorf("%w: stream %s is not in the grant", ErrWriteGrant, streamNames[stream])
 	}
-	cost := blobLen
+	cost := (blobLen + WriteDiskBlock - 1) / WriteDiskBlock * WriteDiskBlock
 	if cost < WriteMinObjectBytes {
 		cost = WriteMinObjectBytes
 	}

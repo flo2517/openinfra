@@ -160,3 +160,16 @@ func TestCheckWritePutCountsAtLeastAnObjectOfDisk(t *testing.T) {
 		t.Fatal("a small object past the day limit in disk was accepted")
 	}
 }
+
+// Disk is counted in whole 4 KiB blocks: 9,000 bytes cost three blocks.
+func TestCheckWritePutRoundsDiskUpToBlocks(t *testing.T) {
+	terms := writeTerms()
+	terms.MaxDayBytes = 3 * WriteDiskBlock
+	ok := "observation/42/stdout/" + strings.Repeat("0", 32) + "/00000000000000000000.sealed"
+	if err := CheckWritePut(terms, ok, 9_000, 4_000, 0, 0); err != nil {
+		t.Fatalf("9,000 bytes fit in three blocks: %v", err)
+	}
+	if err := CheckWritePut(terms, ok, 9_000, 4_000, 1, 0); err == nil {
+		t.Fatal("9,000 bytes plus one byte of day use passed a three-block limit")
+	}
+}
