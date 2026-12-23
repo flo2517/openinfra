@@ -263,6 +263,90 @@ fn rand_suffix() -> [u8; 8] {
     hasher.finish().to_be_bytes()
 }
 
+/// One pull attempt for a function image is bounded like a workload's (ADR-052 Stage 0).
+pub const FUNCTION_PULL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Pulls a fetched function's serving reference into the Docker daemon and checks it (FN7).
+/// A pull that fails or times out is `Failed`, and the pass retries it. A daemon image that is
+/// not the declared digest is `Mismatch`, which is final.
+pub struct DockerFunctionPull {
+    docker: Docker,
+    layers: Arc<RwLock<LeaseLayers>>,
+    mirror: String,
+}
+
+impl DockerFunctionPull {
+    pub fn new(docker: Docker, layers: Arc<RwLock<LeaseLayers>>, mirror: String) -> Self {
+        Self {
+            docker,
+            layers,
+            mirror,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl agent_api::functionsweep::FunctionImagePull for DockerFunctionPull {
+    async fn pull(
+        &self,
+        tenant: agent_core::TenantAccount,
+        lease_id: u64,
+        digest: &str,
+    ) -> Result<(), agent_api::functionsweep::PullError> {
+        use agent_api::functionsweep::PullError;
+        let parsed = Digest::parse(digest).map_err(|error| {
+            PullError::Mismatch(format!("the declared digest is not valid: {error:?}"))
+        })?;
+        let key = LeaseKey {
+            tenant,
+            lease: lease_id,
+        };
+        let reference = self
+            .layers
+            .read()
+            .ok()
+            .and_then(|layers| layers.serving_reference(key, &parsed, &self.mirror))
+            .ok_or_else(|| {
+                PullError::Failed("this lease's copy does not serve the digest".to_string())
+            })?;
+        let options = bollard::image::CreateImageOptions {
+            from_image: reference.clone(),
+            ..Default::default()
+        };
+        let mut stream = self.docker.create_image(Some(options), None, None);
+        let pulled = tokio::time::timeout(FUNCTION_PULL_TIMEOUT, async {
+            while let Some(event) = stream.next().await {
+                event.map_err(|error| format!("pulling {reference}: {error}"))?;
+            }
+            Ok::<(), String>(())
+        })
+        .await;
+        match pulled {
+            Err(_) => {
+                return Err(PullError::Failed(format!(
+                    "timed out after {FUNCTION_PULL_TIMEOUT:?} pulling the function image"
+                )))
+            }
+            Ok(Err(reason)) => return Err(PullError::Failed(reason)),
+            Ok(Ok(())) => {}
+        }
+        let inspected = self
+            .docker
+            .inspect_image(&reference)
+            .await
+            .map_err(|error| PullError::Failed(format!("inspecting the pulled image: {error}")))?;
+        let digests = inspected.repo_digests.unwrap_or_default();
+        let wanted = format!("@{digest}");
+        if digests.iter().any(|entry| entry.ends_with(&wanted)) {
+            Ok(())
+        } else {
+            Err(PullError::Mismatch(format!(
+                "the daemon holds {digests:?}, not {digest}"
+            )))
+        }
+    }
+}
+
 /// Live checks against a Docker daemon. They need the local test image
 /// `openinfra-function-test:local` (a static binary that echoes, or sleeps
 /// when its input starts with "sleep"). Run with `cargo test -- --ignored`.
