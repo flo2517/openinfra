@@ -210,9 +210,14 @@ pub fn parse(plain: &[u8]) -> Result<LayersPart, PartError> {
 
 /// The domain of the consumer's signature over a layer part (LY1).
 pub const SIGNATURE_DOMAIN: &[u8] = b"openinfra-image-layers-part-sig-v1\0";
-/// The outer frame: the signature (64 bytes), then `not_after` (u64 LE, in clear, so the mailbox
-/// can apply its replacement rule without opening the part), then the sealed part.
-pub const OUTER_HEADER_BYTES: usize = 64 + 8;
+/// The Sr25519 signing context (the same one the wallet login and the caller check use).
+const SR25519_CONTEXT: &[u8] = b"substrate";
+/// The outer frame's clear header (LY5): the scheme byte (0 = Ed25519, 1 = Sr25519), the
+/// 64-byte signature, then `not_after` (u64 LE, in clear, so the mailbox can apply its
+/// replacement rule without opening the part).
+pub const OUTER_HEADER_BYTES: usize = 1 + 64 + 8;
+const SCHEME_ED25519: u8 = 0;
+const SCHEME_SR25519: u8 = 1;
 
 /// What the consumer signs: the domain, the genesis, the lease id, `not_after` and the sha256 of
 /// the sealed part. The sealed part is bound by its hash, so the signature covers its bytes.
@@ -231,9 +236,52 @@ pub fn signed_message(
     message
 }
 
-/// Opens an outer frame (LY1): checks the consumer's signature over it, then opens and parses
-/// the sealed part. The part's own `not_after` must equal the frame's, so the mailbox's clear
-/// value is the one the Agent uses. `consumer` is the lease's recorded consumer key.
+/// Checks an outer frame's consumer signature (LY1, LY5) and returns its `not_after` and the
+/// sealed part. Ed25519 and Sr25519 only (ADR-048); any other scheme byte is refused.
+pub fn verify_frame(
+    genesis_hash: &[u8; 32],
+    lease_id: u64,
+    consumer: &[u8; 32],
+    outer: &[u8],
+) -> Result<(u64, Vec<u8>), PartError> {
+    if outer.len() <= OUTER_HEADER_BYTES {
+        return Err(PartError::Signature);
+    }
+    let scheme = outer[0];
+    let signature = &outer[1..65];
+    let not_after = u64::from_le_bytes(
+        outer[65..OUTER_HEADER_BYTES]
+            .try_into()
+            .map_err(|_| PartError::Signature)?,
+    );
+    let sealed = &outer[OUTER_HEADER_BYTES..];
+    let message = signed_message(genesis_hash, lease_id, not_after, sealed);
+    let valid = match scheme {
+        SCHEME_ED25519 => {
+            use ed25519_dalek::{Signature, VerifyingKey};
+            let key = VerifyingKey::from_bytes(consumer).map_err(|_| PartError::Signature)?;
+            let signature = Signature::from_slice(signature).map_err(|_| PartError::Signature)?;
+            key.verify_strict(&message, &signature).is_ok()
+        }
+        SCHEME_SR25519 => {
+            let key =
+                schnorrkel::PublicKey::from_bytes(consumer).map_err(|_| PartError::Signature)?;
+            let signature =
+                schnorrkel::Signature::from_bytes(signature).map_err(|_| PartError::Signature)?;
+            key.verify_simple(SR25519_CONTEXT, &message, &signature)
+                .is_ok()
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err(PartError::Signature);
+    }
+    Ok((not_after, sealed.to_vec()))
+}
+
+/// Opens an outer frame (LY1, LY5): checks the consumer's signature, then opens and parses the
+/// sealed part. The part's own `not_after` must equal the frame's, so the mailbox's clear value is
+/// the one the Agent uses. `consumer` is the lease's recorded consumer key.
 pub fn open_signed(
     private_key: &PrivateKey,
     genesis_hash: &[u8; 32],
@@ -241,23 +289,8 @@ pub fn open_signed(
     consumer: &[u8; 32],
     outer: &[u8],
 ) -> Result<LayersPart, PartError> {
-    use ed25519_dalek::{Signature, VerifyingKey};
-    if outer.len() <= OUTER_HEADER_BYTES {
-        return Err(PartError::Signature);
-    }
-    let (signature, rest) = outer.split_at(64);
-    let (not_after_bytes, sealed) = rest.split_at(8);
-    let not_after = u64::from_le_bytes(
-        not_after_bytes
-            .try_into()
-            .map_err(|_| PartError::Signature)?,
-    );
-    let signature = Signature::from_slice(signature).map_err(|_| PartError::Signature)?;
-    let key = VerifyingKey::from_bytes(consumer).map_err(|_| PartError::Signature)?;
-    let message = signed_message(genesis_hash, lease_id, not_after, sealed);
-    key.verify_strict(&message, &signature)
-        .map_err(|_| PartError::Signature)?;
-    let part = open(private_key, genesis_hash, lease_id, sealed)?;
+    let (not_after, sealed) = verify_frame(genesis_hash, lease_id, consumer, outer)?;
+    let part = open(private_key, genesis_hash, lease_id, &sealed)?;
     if part.not_after_unix != not_after {
         return Err(PartError::Signature);
     }
@@ -351,7 +384,8 @@ mod tests {
     ) -> Vec<u8> {
         use ed25519_dalek::Signer;
         let message = signed_message(&GENESIS, lease_id, not_after, sealed);
-        let mut outer = signing.sign(&message).to_bytes().to_vec();
+        let mut outer = vec![SCHEME_ED25519];
+        outer.extend_from_slice(&signing.sign(&message).to_bytes());
         outer.extend_from_slice(&not_after.to_le_bytes());
         outer.extend_from_slice(sealed);
         outer
@@ -389,6 +423,61 @@ mod tests {
             open_signed(&private, &GENESIS, 7, &consumer, &wrong_clear).err(),
             Some(PartError::Signature)
         );
+    }
+
+    /// The shared frame vector: the Go mailbox writes it and checks it (ADR-077 Amendment 1, LY1).
+    const SHARED_FRAME: &str = include_str!("../testdata/image-layers-frame.json");
+
+    fn shared_field(name: &str) -> serde_json::Value {
+        let value: serde_json::Value = serde_json::from_str(SHARED_FRAME).unwrap();
+        value[name].clone()
+    }
+
+    fn shared_hex(name: &str) -> Vec<u8> {
+        hex::decode(shared_field(name).as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn the_shared_frame_vector_checks_the_same_bytes_as_go() {
+        let genesis: [u8; 32] = shared_hex("genesis").try_into().unwrap();
+        let consumer: [u8; 32] = shared_hex("consumer").try_into().unwrap();
+        let lease_id = shared_field("lease_id").as_u64().unwrap();
+        let not_after = shared_field("not_after").as_u64().unwrap();
+        let frame = shared_hex("frame");
+        let sealed = shared_hex("sealed");
+        assert_eq!(shared_field("scheme").as_u64(), Some(0));
+        assert_eq!(
+            signed_message(&genesis, lease_id, not_after, &sealed),
+            shared_hex("message")
+        );
+        let (checked_not_after, checked_sealed) =
+            verify_frame(&genesis, lease_id, &consumer, &frame).unwrap();
+        assert_eq!(checked_not_after, not_after);
+        assert_eq!(checked_sealed, sealed);
+        let mut other_lease = frame.clone();
+        assert!(verify_frame(&genesis, lease_id + 1, &consumer, &other_lease).is_err());
+        other_lease[OUTER_HEADER_BYTES] ^= 1;
+        assert!(verify_frame(&genesis, lease_id, &consumer, &other_lease).is_err());
+    }
+
+    #[test]
+    fn an_sr25519_consumer_delivers_a_part_and_an_unknown_scheme_does_not() {
+        let genesis = [0xaa; 32];
+        let keypair = schnorrkel::MiniSecretKey::from_bytes(&[7u8; 32])
+            .unwrap()
+            .expand_to_keypair(schnorrkel::ExpansionMode::Ed25519);
+        let consumer = keypair.public.to_bytes();
+        let sealed = vec![0x42u8; 80];
+        let not_after = 1_900_000_000u64;
+        let message = signed_message(&genesis, 9, not_after, &sealed);
+        let signature = keypair.sign_simple(SR25519_CONTEXT, &message).to_bytes();
+        let mut frame = vec![SCHEME_SR25519];
+        frame.extend_from_slice(&signature);
+        frame.extend_from_slice(&not_after.to_le_bytes());
+        frame.extend_from_slice(&sealed);
+        assert!(verify_frame(&genesis, 9, &consumer, &frame).is_ok());
+        frame[0] = 2;
+        assert!(verify_frame(&genesis, 9, &consumer, &frame).is_err());
     }
 
     #[test]
