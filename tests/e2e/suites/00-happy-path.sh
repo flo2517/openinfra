@@ -122,12 +122,11 @@ for _ in $(seq 1 90); do
   [[ "$deploy_state" == "WORKLOAD_STATE_RUNNING" || "$deploy_state" == "WORKLOAD_STATE_FAILED" ]] && break
   sleep 3
 done
-if [[ -n "$deploy_container_id" ]]; then
-  # BollardEngine's containers are independent dockerd-managed processes,
-  # so this is registered as soon as we ever observe one -- if the loop
-  # below fails after this point, cleanup still removes the real container.
-  register_cleanup "docker rm -f \"$deploy_container_id\" >/dev/null 2>&1 || true"
-fi
+# Registered after the workload's row DELETE, so it runs before the row goes:
+# release_workload stops the workload through the Control Plane and waits for
+# the Agent to release its capacity, and only then removes the container (#152).
+# If the loop below fails, cleanup still releases the workload.
+register_cleanup "release_workload \"$deploy_api_key\" \"$deploy_workload_id\""
 [[ "$deploy_state" == "WORKLOAD_STATE_RUNNING" ]] || fail "workload $deploy_workload_id never reached RUNNING (last state: $deploy_state; $get_output)"
 [[ -n "$deploy_container_id" ]] || fail "RUNNING workload has no container_id"
 [[ -n "$deploy_provider_id" ]] || fail "RUNNING workload has no provider_id"
