@@ -182,3 +182,15 @@ must pass, and the golden tests from ADR-052 (fields 13 to 15) are extended to p
 - The tenant must upload layers before it deploys. That is a real onboarding cost.
 - The Agent gains one loopback HTTP listener. It is the first HTTP surface in the Agent, so it needs its
   own review under ADR-067 before L2.
+
+## Amendment 1: the layer part of the delivery, and the reader (Proposed, 2026-12-23)
+
+Decided by the coordinator under the owner's delegation for technical ADRs. Not accepted until the security read of the wiring PR.
+
+1. **The grant and the layer map do not go through the Control Plane.** They travel as a separate sealed part of a lease's delivery, next to the spec, to the provider the tenant chose (ADR-045 §4). A push deploy may carry the same bytes in a new optional `DeployRequest` field, second in line.
+2. **A new envelope kind, `image-layers`, on the mailbox.** It is fetched from `GET {locator}/envelopes/{lease_id}/image-layers` with the same locators, bounds and candidate rules as the spec. The existing kinds are not changed, and an unknown kind is ignored. The part is HPKE-sealed to the Agent's own key under its own `info` (`openinfra-image-layers-part-v1`, the chain's genesis, the lease id), so it cannot be opened for another lease or read as a spec. It is bounded to 64 KiB, 512 layers, and 16 KiB of grant. Layers named twice are refused.
+3. **What the part holds.** The encoded read grant for this lease and this Agent's key (ADR-068 Amendment 1), its `not_after`, and per layer digest: the blob id, the object id, the object's data key, and the plaintext size. Nothing here is committed by `spec_hash`. Every byte read is checked against its layer digest, so a wrong entry can only make a read fail.
+4. **Renewal.** The same lease may get a later part with a later `not_after`. The Agent keeps the latest part that has not expired. A part never widens the blobs the grant it carries names.
+5. **The reader.** Each holder is one source, tried in order by the layer fetch. Each holder has one share of the image's time for the whole image (budget divided by holders). A holder whose share is spent, or that fails three reads, is not asked again. A holder that failed goes last while another healthy holder holds the digest. Each leaf is opened as it arrives (ADR-068 §4 sealed chunks, Go-written vectors). A chunk that does not open is a failed read, so the next holder is tried, as for a bad digest.
+6. **Where decryption happens.** In the reader, per leaf, before the fetch hashes the bytes. The key comes from the layer part, is wiped after use, is never logged, and is never in an error. The padding must be zero and the total must match the plaintext size before the padding is cut.
+7. **Not in this amendment:** the node's address and pinned key come from the finalized storage registry, never from the tenant's index (the wiring PR enforces it).
