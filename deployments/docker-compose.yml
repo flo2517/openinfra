@@ -636,6 +636,8 @@ services:
     entrypoint: ["/usr/local/bin/networkvalidator"]
     command: ["run"]
     environment:
+      VALIDATOR_ENDPOINT_MAILBOXES: ${VALIDATOR_ENDPOINT_MAILBOXES:-}
+      VALIDATOR_DASHBOARD_FALLBACK: ${VALIDATOR_DASHBOARD_FALLBACK:-on}
       SUBSTRATE_RPC_URL: http://blockchain-node:9944
       VALIDATOR_SIGNER_KEY_FILE: /run/openinfra-validator/validator-key.pem
       DASHBOARD_BASE_URL: http://control-plane:8080
@@ -688,6 +690,8 @@ services:
     entrypoint: ["/usr/local/bin/networkvalidator"]
     command: ["run"]
     environment:
+      VALIDATOR_ENDPOINT_MAILBOXES: ${VALIDATOR_ENDPOINT_MAILBOXES:-}
+      VALIDATOR_DASHBOARD_FALLBACK: ${VALIDATOR_DASHBOARD_FALLBACK:-on}
       SUBSTRATE_RPC_URL: http://blockchain-node:9944
       VALIDATOR_SIGNER_KEY_FILE: /run/openinfra-validator/validator-2-key.pem
       DASHBOARD_BASE_URL: http://control-plane:8080
@@ -730,6 +734,8 @@ services:
     entrypoint: ["/usr/local/bin/networkvalidator"]
     command: ["run"]
     environment:
+      VALIDATOR_ENDPOINT_MAILBOXES: ${VALIDATOR_ENDPOINT_MAILBOXES:-}
+      VALIDATOR_DASHBOARD_FALLBACK: ${VALIDATOR_DASHBOARD_FALLBACK:-on}
       SUBSTRATE_RPC_URL: http://blockchain-node:9944
       VALIDATOR_SIGNER_KEY_FILE: /run/openinfra-validator/validator-3-key.pem
       DASHBOARD_BASE_URL: http://control-plane:8080
