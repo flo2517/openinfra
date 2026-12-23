@@ -139,3 +139,23 @@ func createNodeSeed(path string, seed []byte) error {
 	defer d.Close()
 	return d.Sync()
 }
+
+// ErrKeyExists is returned by InitNodeKey when the node already has a key. A lost
+// key is not restored by init: the provider issues a new certificate for a new key.
+var ErrKeyExists = errors.New("queuereplica: the node already has a key; a lost key needs a new certificate")
+
+// InitNodeKey is the one-time init of a node's key (QG31): it creates the key and
+// refuses when one exists, so a restart never quietly makes a new identity.
+func InitNodeKey(path string) (*NodeSigner, error) {
+	if _, err := os.Lstat(path); err == nil {
+		return nil, ErrKeyExists
+	}
+	fresh := make([]byte, ed25519.SeedSize)
+	if _, err := rand.Read(fresh); err != nil {
+		return nil, fmt.Errorf("generate node key: %w", err)
+	}
+	if err := createNodeSeed(path, fresh); err != nil {
+		return nil, err
+	}
+	return LoadOrCreateNodeKey(path)
+}

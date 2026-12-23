@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/openinfra/network/internal/queueregistry"
+	"log"
 	"net"
 	"strconv"
 	"sync"
@@ -235,6 +236,18 @@ func New(cfg Config) (*Node, error) {
 		// The certificate must name the key the node signs with, for this chain.
 		if cfg.Certificate.NodeKey != cfg.Signer.PublicKey() || cfg.Certificate.Genesis != cfg.Genesis {
 			return nil, errors.New("queuenode: the replica certificate does not match the node's key or chain")
+		}
+		// QG32: the provider account must be this node's, and an end date near at hand is
+		// logged, since a certificate that ends stops the node from voting.
+		if cfg.Certificate.Provider != cfg.Provider {
+			return nil, errors.New("queuenode: the replica certificate names another provider")
+		}
+		now := time.Now()
+		if cfg.Now != nil {
+			now = cfg.Now()
+		}
+		if left := time.Unix(int64(cfg.Certificate.NotAfter), 0).Sub(now); left < 48*time.Hour {
+			log.Printf("queuenode: the replica certificate ends in %s; renew it or the node stops voting", left.Round(time.Minute))
 		}
 	}
 	host, _, err := net.SplitHostPort(cfg.ListenAddr)

@@ -50,11 +50,14 @@ func TestAppendReplyIsSignedOnlyWhenCaughtUp(t *testing.T) {
 
 	// A new replica's store is caught up from the store's own marker.
 	st, err := queuestore.Open(queuestore.Config{
-		Enabled: true, Dir: t.TempDir(), NewReplica: true,
+		Enabled: true, Dir: t.TempDir(),
 		Now:         func() time.Time { return f.now },
 		BlockHeight: func() uint64 { return 100 },
 	})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InitCaughtUp(); err != nil { // the one-time init of a new replica (QG31)
 		t.Fatal(err)
 	}
 	t.Cleanup(st.Close)
@@ -112,5 +115,21 @@ func TestCertificateMustMatchTheNodeKeyAndChain(t *testing.T) {
 		Genesis: f.genesis, Provider: f.provider, ReplayDir: f.replay, Admissions: f.admissions,
 		Registry: f.registry, Signer: signer, Certificate: &bad}); err == nil {
 		t.Fatal("a certificate for another key must be refused at construction")
+	}
+}
+
+// QG32: a certificate naming another provider is refused at construction.
+func TestCertificateMustNameThisProvider(t *testing.T) {
+	f := newFixture(t)
+	signer, err := queuereplica.LoadOrCreateNodeKey(queuereplica.NodeKeyPath(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := certFor(t, f, signer)
+	cert.Provider = [32]byte{0xee}
+	if _, err := New(Config{Enabled: true, ListenAddr: "127.0.0.1:0", Store: f.store, Leases: f.leases,
+		Genesis: f.genesis, Provider: f.provider, ReplayDir: f.replay, Admissions: f.admissions,
+		Registry: f.registry, Signer: signer, Certificate: cert}); err == nil {
+		t.Fatal("a certificate for another provider must be refused")
 	}
 }

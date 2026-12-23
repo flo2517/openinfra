@@ -8,24 +8,31 @@ import (
 )
 
 // caughtUpName is the durable marker that a replica holds every entry it should.
-// Only the store writes it: at the first open of a directory made for a new
-// replica, while the directory is still empty (QG30). A directory without the
-// marker is not caught up, so a replica that lost its disk cannot vote until its
-// repair path (not yet built) writes it through the store.
+// It is written only by InitCaughtUp, the one-time init of a new replica, and it is
+// removed at open when the tips show that the directory is not what was confirmed
+// (QG31). Nothing else sets it.
 const caughtUpName = "caught-up"
+
+// ErrNotNew is returned by InitCaughtUp when the directory is not a new replica: it
+// holds entries, a tip record, or the marker already.
+var ErrNotNew = errors.New("queuestore: not a new replica: the directory already holds entries, a tip record or the caught-up marker")
 
 func (s *Store) caughtUpPath() string { return filepath.Join(s.cfg.Dir, caughtUpName) }
 
-// initCaughtUp writes the marker for a new replica's empty directory, durably.
-func (s *Store) initCaughtUp() error {
-	if !s.cfg.NewReplica {
-		return nil
+// InitCaughtUp is the one-time init of a new replica (QG31). It writes the caught-up
+// marker durably, and only into a directory that holds nothing: no chain, no tip
+// record and no marker. A replica that lost its disk is not new and is refused.
+func (s *Store) InitCaughtUp() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.chains) > 0 || len(s.tips) > 0 || !s.emptyForNewReplica() {
+		return ErrNotNew
 	}
 	if _, err := fsys.Stat(s.caughtUpPath()); err == nil {
-		return nil
+		return ErrNotNew
 	}
-	if !s.emptyForNewReplica() {
-		return nil
+	if _, err := fsys.Stat(s.tipsPath()); err == nil {
+		return ErrNotNew
 	}
 	if err := mkdirDurable(s.cfg.Dir); err != nil {
 		return err
@@ -54,9 +61,6 @@ func (s *Store) initCaughtUp() error {
 
 // emptyForNewReplica reports whether the directory holds no chains and no records.
 func (s *Store) emptyForNewReplica() bool {
-	if len(s.chains) > 0 {
-		return false
-	}
 	entries, err := fsys.ReadDir(filepath.Join(s.cfg.Dir, "queue"))
 	if errors.Is(err, fs.ErrNotExist) {
 		return true
@@ -64,10 +68,14 @@ func (s *Store) emptyForNewReplica() bool {
 	return err == nil && len(entries) == 0
 }
 
-// CaughtUp reports whether the store's own marker says this replica is caught up.
+// CaughtUp reports whether the store's marker is present and the tips agree with
+// the directory. It is the only answer the node signs with (QG30, QG31).
 func (s *Store) CaughtUp() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.lost {
+		return false
+	}
 	_, err := fsys.Stat(s.caughtUpPath())
 	return err == nil
 }

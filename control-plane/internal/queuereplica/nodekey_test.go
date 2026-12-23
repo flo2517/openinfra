@@ -98,3 +98,19 @@ func TestNodeKeyRefusesWideModeAndLinks(t *testing.T) {
 		t.Fatal("a link to a key must be refused")
 	}
 }
+
+// QG31: the one-time init creates the key and refuses to replace it.
+func TestInitNodeKeyRefusesAnExistingKey(t *testing.T) {
+	path := NodeKeyPath(t.TempDir())
+	first, err := InitNodeKey(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InitNodeKey(path); !errors.Is(err, ErrKeyExists) {
+		t.Fatalf("a second init must be refused: %v", err)
+	}
+	again, err := LoadOrCreateNodeKey(path)
+	if err != nil || again.PublicKey() != first.PublicKey() {
+		t.Fatal("the refused init must leave the key as it was")
+	}
+}

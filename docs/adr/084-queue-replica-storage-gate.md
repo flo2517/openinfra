@@ -86,6 +86,13 @@ A replica's confirmation (ADR-084 rules 6 and 7) is a signature by the replica's
 
 **Shared vector.** `control-plane/internal/queuereplica/testdata/replica-cert-vectors.json` is the same file as `provider-agent/crates/agent-core/testdata/replica-cert-vectors.json`. The Go and Rust tests both check the message bytes and the signatures against it.
 
-**Built here.** The node's key file (`LoadOrCreateNodeKey`, 0600, never overwritten; a link or a file open to others is refused, QG29) and its signer, which signs a confirmation only when the entry is durable and the node is caught up. The store owns the caught-up state: a directory made for a new replica (`NewReplica`) gets a durable `caught-up` marker while it is still empty; any other directory without the marker is not caught up (QG30). `AppendResponse` carries `replica_key`, `status` and `signature` (fields 2 to 4, empty when unsigned), and `ReplicaCertificate` serves the certificate.
+**Built here.** The node's key file is created by `InitNodeKey`, the one-time init, which refuses a key that exists (a lost key needs a new certificate, QG31). It is 0600 and a link or a file open to others is refused (QG29). The node signs a confirmation only when the entry is durable and the store says the replica is caught up.
 
-**Not yet built.** The `agent-cli` command that writes a certificate, the repair path that writes the caught-up marker for a replica that lost its disk, and the producer's fan-out (one vote per provider, QG26; the certificate checked again at each append, QG27).
+The store owns the caught-up state (QG30, QG31):
+- `InitCaughtUp` is the one-time init of a new replica. It writes the durable `caught-up` marker into a directory that holds no chain, no tip record and no marker.
+- A tip record is written durably before an append returns, in `tips.bin` beside the node's key (the state directory), with each chain's highest durable sequence and its entry hash.
+- At open, a chain below its recorded tip, a chain that is missing, or an entry whose hash differs from the recorded one removes the marker. This covers a lost queue directory, a lost store directory, a tail cut at open, and a restored older copy.
+
+`AppendResponse` carries `replica_key`, `status` and `signature` (fields 2 to 4, empty when unsigned), and `ReplicaCertificate` serves the certificate. The node refuses at construction a certificate for another key, chain or provider, and logs a certificate that ends within 48 hours (QG32).
+
+**Not yet built.** The `agent-cli` command that writes a certificate, the repair path that brings a replica that lost its state back to caught up, and the producer's fan-out (one vote per provider, QG26; the certificate checked again at each append, QG27).
