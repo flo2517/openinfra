@@ -297,6 +297,24 @@ func checkCoverage(h observationbatch.Header, records []observationbatch.Record,
 // limits plus the fixed layout's header.
 const maxSealedFileBytes = observationbatch.MaxEnvelopeBytes + observationbatch.MaxSignatureBytes + 1024
 
+// checkNoFork refuses a listing in which two different batches start at one sequence (SG13):
+// the reader would print one of them at random. Naming the fork lets the reader stop before it
+// prints either branch. Identical batches (the same link) are not a fork.
+func checkNoFork(sorted []observationbatch.Sealed) error {
+	for i := 1; i < len(sorted); i++ {
+		a, b := sorted[i-1], sorted[i]
+		if a.Header.FirstSequence != b.Header.FirstSequence {
+			continue
+		}
+		if observationbatch.Link(a) == observationbatch.Link(b) {
+			continue
+		}
+		return fmt.Errorf("fork at sequence %d: two batches start there, in segments %x and %x; nothing is printed",
+			a.Header.FirstSequence, a.Header.Segment.ID, b.Header.Segment.ID)
+	}
+	return nil
+}
+
 func readSealedBatches(dir string, leaseID uint64, stream observationbatch.Stream) ([]observationbatch.Sealed, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -326,7 +344,12 @@ func readSealedBatches(dir string, leaseID uint64, stream observationbatch.Strea
 			out = append(out, sealed)
 		}
 	}
+	// Batches are ordered by their first sequence only, which is not a chain order when two
+	// segments both start at one sequence: checkNoFork refuses that before anything is printed.
 	sort.Slice(out, func(i, j int) bool { return out[i].Header.FirstSequence < out[j].Header.FirstSequence })
+	if err := checkNoFork(out); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 

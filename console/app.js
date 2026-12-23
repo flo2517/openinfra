@@ -9,6 +9,8 @@ import { NETWORK_CONFIGURED } from './src/network-config.js';
 import { encodeScheduleWorkload } from '@openinfra/tenant-sdk/browser';
 import { preview } from './src/deploy-preview.js';
 import { readLease, remainingBlocks } from './src/lease.js';
+import { visibleText } from './src/visible-text.js';
+import { pinFinalized } from './src/finalized-rpc.js';
 import { checkRuntime } from './src/verified-runtime.js';
 import { createRuntimeGate } from './src/runtime-gate.js';
 
@@ -34,7 +36,7 @@ function renderCatalogue(result) {
       entry.offer.ram.toString(),
       entry.offer.storage.toString(),
       entry.available ? `${entry.available.cpu} CPU / ${entry.available.ram} RAM / ${entry.available.storage} stockage` : 'incohérent',
-      new TextDecoder().decode(entry.offer.zone) || '(non déclaré)',
+      visibleText(new TextDecoder().decode(entry.offer.zone)) || '(non déclaré)',
     ];
     for (const value of cells) {
       const cell = document.createElement('td');
@@ -78,7 +80,7 @@ async function main() {
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     chainSpec = await response.text();
   } catch (error) {
-    renderStatus({ state: 'error', text: 'Spécification de chaîne introuvable (' + error.message + '). La console ne peut pas lire le réseau.' });
+    renderStatus({ state: 'error', text: 'Spécification de chaîne introuvable (' + visibleText(error.message) + '). La console ne peut pas lire le réseau.' });
     return;
   }
 
@@ -107,17 +109,24 @@ async function main() {
       if (!head) return;
       last = { number: head.number, seenAtMs: Date.now() };
       tick();
+      checkGate();
     },
   });
 
   const refreshCatalogue = async () => {
     if (!gate.allowed()) return;
     try {
-      const result = await listProviders((method, params) => connection.request(method, params), RESOURCE_MARKET_BOUNDS);
+      const rpc = await pinFinalized((method, params) => connection.request(method, params));
+      // CR14: the version is read at the same pinned block as the figures.
+      const runtime = await checkRuntime(rpc);
+      if (!runtime.verified || !gate.allowed()) return;
+      const result = await listProviders(rpc, RESOURCE_MARKET_BOUNDS);
+      // CR10: the gate may have closed while the reads were in flight.
+      if (!gate.allowed()) return;
       renderCatalogue(result);
     } catch (error) {
-      note('catalogue: ' + error.message);
-      catalogueStatus.textContent = 'Lecture du catalogue impossible : ' + error.message;
+      note('catalogue: ' + visibleText(error.message));
+      catalogueStatus.textContent = 'Lecture du catalogue impossible : ' + visibleText(error.message);
     }
   };
 
@@ -134,9 +143,16 @@ async function main() {
   wireLeaseDetail(connection, () => last, gate);
   wireDeployPreview(gate);
 
+  // CR13: each check gets a number; an answer older than the last one applied is dropped,
+  // so a slow "verified" for an old head cannot reopen the gate after "not verified".
+  let checkSeq = 0;
+  let appliedSeq = 0;
   const checkGate = async () => {
+    const seq = ++checkSeq;
     try {
-      const runtime = await checkRuntime(gateRpc);
+      const runtime = await checkRuntime(await pinFinalized(gateRpc));
+      if (seq < appliedSeq) return;
+      appliedSeq = seq;
       gate.update(runtime);
       if (!runtime.verified) {
         catalogueStatus.textContent = `Runtime non vérifié (spec_version ${runtime.specVersion}) : aucun chiffre affiché.`;
@@ -145,8 +161,10 @@ async function main() {
         refreshCatalogue();
       }
     } catch (error) {
+      if (seq < appliedSeq) return;
+      appliedSeq = seq;
       gate.update(null);
-      catalogueStatus.textContent = 'Version du runtime inconnue : ' + error.message;
+      catalogueStatus.textContent = 'Version du runtime inconnue : ' + visibleText(error.message);
     }
   };
   checkGate().then(() => {
@@ -157,7 +175,7 @@ async function main() {
   connection
     .request('chain_subscribeFinalizedHeads', [])
     .then(() => undefined)
-    .catch((error) => renderStatus({ state: 'error', text: 'Abonnement aux têtes refusé : ' + error.message }));
+    .catch((error) => renderStatus({ state: 'error', text: 'Abonnement aux têtes refusé : ' + visibleText(error.message) }));
 
   refreshTimer = setInterval(() => {
     if (gate.allowed()) refreshCatalogue();
@@ -194,15 +212,22 @@ function wireLeaseDetail(connection, lastHead, gate) {
     }
     status.textContent = 'Lecture en cours…';
     try {
-      const lease = await readLease((method, params) => connection.request(method, params), leaseId);
+      const rpc = await pinFinalized((method, params) => connection.request(method, params));
+      const lease = await readLease(rpc, leaseId);
+      // CR10: a read that returns after the gate closed is not shown.
+      if (!gate.allowed()) {
+        status.textContent = 'Runtime non vérifié : aucun bail lu.';
+        detail.hidden = true;
+        return;
+      }
       if (!lease) {
         status.textContent = 'Aucun bail avec cet identifiant.';
         detail.hidden = true;
         return;
       }
       const head = lastHead();
-      document.getElementById('lease-provider').textContent = lease.provider;
-      document.getElementById('lease-consumer').textContent = lease.consumer;
+      document.getElementById('lease-provider').textContent = visibleText(lease.provider);
+      document.getElementById('lease-consumer').textContent = visibleText(lease.consumer);
       document.getElementById('lease-start').textContent = String(lease.start);
       document.getElementById('lease-end').textContent = String(lease.end);
       document.getElementById('lease-state').textContent = lease.state;
@@ -213,7 +238,7 @@ function wireLeaseDetail(connection, lastHead, gate) {
       detail.hidden = false;
       status.textContent = 'Bail lu depuis le client léger.';
     } catch (error) {
-      status.textContent = 'Lecture du bail impossible : ' + error.message;
+      status.textContent = 'Lecture du bail impossible : ' + visibleText(error.message);
       detail.hidden = true;
     }
   });
