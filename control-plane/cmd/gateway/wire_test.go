@@ -98,7 +98,7 @@ func newFixture(t *testing.T) *fixture {
 	chain := &fakeChain{head: "0x" + strings.Repeat("01", 32), number: 1000, provider: provider, pub: pub, consumer: consumer}
 	a, err := wire(settings{
 		account:       gwAccount,
-		consumer:      [32]byte{0x06},
+		consumer:      consumer, // the tenant that placed the group
 		commitment:    [32]byte{0x05},
 		genesis:       genesis,
 		transportKey:  priv,

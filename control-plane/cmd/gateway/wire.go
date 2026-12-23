@@ -111,6 +111,8 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 		_ = revisions.Close()
 		return nil, err
 	}
+	// GC16: only the leases of the served group's consumer can be declared.
+	caller.SetServedConsumer(s.consumer)
 	intake, err := gateway.NewIntake(caller, declared, head.Read)
 	if err != nil {
 		_ = revisions.Close()
