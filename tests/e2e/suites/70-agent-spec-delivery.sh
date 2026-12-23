@@ -465,24 +465,11 @@ if [[ "$container_count" != "1" ]]; then
   fail "row 1: expected exactly 1 container for $row1_workload, got $container_count"
 fi
 log "row 1: exactly one container for $row1_workload (Docker)"
-# K6/K7 (ADR-029): the tenant funds its own lease's escrow, signed with its key
-# and with the Control Plane still down. The payer is the signer, so no
-# Control Plane call is involved. The hook below settles this escrow.
-escrow_out="$test_dir/tenant-row1-escrow.out"
-# The cap is 200, not 10000: the dev tenant holds about 1120 units after its
-# funding float, and fund_escrow reserves the max charge. A cap above the
-# balance is included and fails inside its block, which a finalized-state
-# wait reports only as a timeout.
-set +e
-"$E2E_BIN_DIR/tenantctl" escrow fund --wallet "$tenant_seed" --chain "$chain_rpc" \
-  --lease "$row1_lease" --provider "$row1_provider" --max-charge 200 \
-  --price-cpu 1 --price-ram 1 --price-storage 1 --price-network 1 --schema 1 \
-  --yes --wait-secs 120 >"$escrow_out" 2>&1
-escrow_rc=$?
-set -e
-cat "$escrow_out" >&2
-[[ "$escrow_rc" == "0" ]] || { log "K6/K7 hook not run: row 1 failed at the escrow step before the hook"; fail "row 1: the tenant could not fund the escrow of lease $row1_lease (rc=$escrow_rc, see $escrow_out)"; }
-log "row 1: the tenant funded the escrow of lease $row1_lease (escrow in finalized state)"
+# K6/K7 (ADR-029): the escrow the hook settles is the one funded above, at
+# the delivery step (its limits and prices are the ones signed there). A lease
+# has one escrow: tenantctl refuses a second fund_escrow for it ("it cannot be
+# funded twice"), so this step does not fund again.
+log "row 1: the escrow of lease $row1_lease, funded above, is the one the K6/K7 hook settles"
 
 echo "row 1  submission with no Control Plane: PASS (tenant-signed schedule_workload -> mailbox -> Agent pull-deploy -> on-chain confirmation; CP stopped for the whole row)"
 
