@@ -200,7 +200,7 @@ jobs:
             case " $name " in *" 98-"*) fn=1 ;; esac
             # Suite 96 (K6) waits for two validator rounds: its own limit, 3000 s; the others keep the default.
             suite_timeout=""
-            case " $name " in *" 96-"*) suite_timeout=3000 ;; esac
+            case " $name " in *" 96-"*) suite_timeout=5400 ;; esac
             rc=0
             E2E_SUITE_TIMEOUT_SECONDS="${suite_timeout:-${E2E_SUITE_TIMEOUT_SECONDS:-}}" \
             E2E_FUNCTIONS="$fn" E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" \

@@ -296,7 +296,8 @@ done
 
 # Step 2: each validator challenges the Agent, scored, at the record's address.
 challenged_ok=0
-for _ in $(seq 1 120); do
+# The first challenge comes at a round's end (about 5 min per round): up to 25 min here.
+for _ in $(seq 1 300); do
   challenged_ok=0
   for svc in networkvalidator networkvalidator-2 networkvalidator-3; do
     logs_out="$("${compose[@]}" logs --no-color "$svc" 2>/dev/null || true)"
@@ -317,7 +318,8 @@ log "step 2 pass: all three validators challenged the Agent at the record's addr
 round_closed=0
 after_snap="$work_dir/k6-after.json"
 end_round=$(( $(head_number) / round_length + 2 ))
-for _ in $(seq 1 60); do
+# The Agent's rounds close a round or two after its first challenge: up to 60 min.
+for _ in $(seq 1 120); do
   if snapshot "$after_snap" "$start_round" "$end_round" >"$work_dir/k6-after.log" 2>&1 \
      && ( cd "$repo_root/control-plane" && E2E_K6_BEFORE="$before_snap" E2E_K6_AFTER="$after_snap" \
           go test ./internal/networkvalidator/ -run TestK6Assert -count=1 -v ) >"$work_dir/k6-assert.log" 2>&1; then
