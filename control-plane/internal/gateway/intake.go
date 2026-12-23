@@ -18,6 +18,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 )
 
@@ -62,6 +63,11 @@ type Intake struct {
 	head     HeadReader
 	slots    chan struct{}
 	handler  http.Handler
+
+	// highest is the highest finalized block number the intake has decided at. A head
+	// below it is refused, so the intake never goes back (GC3c).
+	headMu  sync.Mutex
+	highest uint64
 }
 
 // NewIntake returns an intake for one caller.
@@ -141,8 +147,8 @@ func (in *Intake) serve(w http.ResponseWriter, r *http.Request) {
 	// One finalized head for the whole decision: the lease read and the join
 	// both see this block (GI3).
 	hash, number, err := in.head(ctx)
-	if err != nil {
-		// A head that cannot be read decides nothing: fail closed, and say so.
+	if err != nil || !in.advance(number) {
+		// A head that cannot be read, or one below a head already used, decides nothing.
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
@@ -157,6 +163,17 @@ func (in *Intake) serve(w http.ResponseWriter, r *http.Request) {
 		// Accepted and recorded, but not open (withdrawal, expiry, or a closed lease).
 		w.WriteHeader(http.StatusAccepted)
 	}
+}
+
+// advance records number as the head in use if it is not below the highest one seen.
+func (in *Intake) advance(number uint64) bool {
+	in.headMu.Lock()
+	defer in.headMu.Unlock()
+	if number < in.highest {
+		return false
+	}
+	in.highest = number
+	return true
 }
 
 // decodeDeclaration reads the wire form and checks the byte lengths of the fixed
