@@ -1,5 +1,9 @@
 # Recovering a chain that stopped finalizing
 
+**After a recovery that replaces the voters, no light client works on that chain until a new release.** This
+covers the Agents already running, any new Agent and the web console. Every Agent operator has to run their own
+node (step 9).
+
 Blocks are still produced when GRANDPA stops, but nothing is finalized, so the Agent, the Control Plane,
 `tenantctl` and the validator daemon all see a frozen chain. From 64 blocks into the stall (about 3 minutes),
 whatever these tools sign from the finalized head arrives expired. The commands below take
@@ -50,7 +54,8 @@ sign, they can finalize one block while the new voters finalize a different one.
 
 The proposer publishes: the commit of the running runtime, `SPEC_VERSION`, `FINALIZED`, the key lists in
 order, and the `blake2b-256` hash of the file they built. **Every voter then builds the file themselves**, from
-a clean checkout of that commit, with Docker (BuildKit):
+a clean checkout of that commit, with Docker (BuildKit). The commit must already hold this procedure: a chain
+running an older runtime cannot use it as written.
 
 ```sh
 git checkout <commit>
@@ -89,6 +94,9 @@ A proposal can be named once 8 blocks follow it. With the release windows the vo
 
 **Before `apply-upgrade`**, every operator checks that their finalized head is still `F`, and that
 `chain_getBlockHash` for a recent block gives the same hash as the others: all nodes are on one fork.
+
+**One block after the apply**, the scheduled change is in storage: `state_getStorage` of
+`0x5f9cc45b7a00c5899361e1c6099678dc2ff65991b1c915dd6cc8d4825eacfcb4` (`Grandpa.PendingChange`) is not `null`.
 
 **About a minute after `apply-upgrade`**, check that the upgrade replaced the voters:
 
@@ -133,6 +141,9 @@ change. Every Agent operator then:
      source: operator_node
      operator_node_endpoint: http://127.0.0.1:9944
    ```
+
+Until then an Agent takes no new work and cannot claim its payments, and its workloads run to the end of the
+lease it last saw, so move it without delay.
 
 The Agent then trusts its own node about what is final instead of checking it itself (ADR-044 §1 allows this
 for the operator's own node only). The software has no new starting point for light clients yet.
