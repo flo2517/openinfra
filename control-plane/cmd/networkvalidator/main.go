@@ -392,10 +392,10 @@ func runLoop(chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Regi
 	if raw := os.Getenv("VALIDATOR_ENDPOINT_MAILBOXES"); raw != "" {
 		var mailboxes []networkvalidator.Mailbox
 		needsCA := false
-		for _, item := range strings.Split(raw, ",") {
+		for index, item := range strings.Split(raw, ",") {
 			mailbox, err := networkvalidator.ParseMailbox(strings.TrimSpace(item), allowHTTPMailboxes)
 			if err != nil {
-				return fmt.Errorf("VALIDATOR_ENDPOINT_MAILBOXES: %w", err)
+				return fmt.Errorf("VALIDATOR_ENDPOINT_MAILBOXES entry %d: %w", index+1, err)
 			}
 			needsCA = needsCA || mailbox.TLS()
 			mailboxes = append(mailboxes, mailbox)

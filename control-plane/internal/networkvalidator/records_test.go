@@ -234,7 +234,9 @@ func TestAMailboxIsHTTPSUnlessTheDevSwitchIsSet(t *testing.T) {
 
 func TestAMailboxWithCredentialsIsRefusedWithoutPrintingThem(t *testing.T) {
 	for _, raw := range []string{"https://user:secret@mail.example", "http://user:secret@mail.example",
-		"ftp://user:secret@mail.example", "https://user:secret@mail.example:port", "https://user:sec ret@mail.example"} {
+		"ftp://user:secret@mail.example", "https://user:secret@mail.example:port", "https://user:sec ret@mail.example",
+		"user:secret@mail.example", "https:user:secret@mail.example", "https:/user:secret@mail.example",
+		"https://secret@mail.example", "https://mail.example/?token=secret", "https://mail.example/#secret"} {
 		_, err := ParseMailbox(raw, true)
 		if err == nil {
 			t.Fatalf("%s must be refused", raw)

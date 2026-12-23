@@ -211,24 +211,23 @@ type Mailbox struct {
 func (m Mailbox) String() string { return m.base.Redacted() }
 
 // ParseMailbox checks a mailbox base URL once, at construction. http:// is accepted
-// only when allowHTTP is set, a dev setting. No error shows a password (RR9g).
+// only when allowHTTP is set, a dev setting. No error quotes the URL, since a
+// malformed one can hold a password anywhere (RR9g): the caller names the entry.
 func ParseMailbox(raw string, allowHTTP bool) (Mailbox, error) {
 	parsed, err := url.Parse(raw)
-	if err != nil {
-		// url.Error quotes the URL, credentials included.
-		return Mailbox{}, errors.New("a mailbox URL does not parse")
-	}
-	if parsed.User != nil {
-		// RR10: credentials in a mailbox URL would reach logs and proxies; refuse them.
-		return Mailbox{}, fmt.Errorf("mailbox URL %q must not contain userinfo", parsed.Redacted())
-	}
 	switch {
-	case parsed.Scheme == "https" && parsed.Host != "":
-	case parsed.Scheme == "http" && parsed.Host != "" && allowHTTP:
-	case parsed.Scheme == "http" && parsed.Host != "":
-		return Mailbox{}, fmt.Errorf("mailbox URL %q is http://: set VALIDATOR_ALLOW_HTTP_MAILBOXES=true for a dev run, or use https://", parsed.Redacted())
-	default:
-		return Mailbox{}, fmt.Errorf("mailbox URL %q must be an absolute https:// URL", parsed.Redacted())
+	case err != nil:
+		// url.Error quotes the URL.
+		return Mailbox{}, errors.New("the mailbox URL does not parse")
+	case parsed.User != nil:
+		// RR10: credentials in a mailbox URL would reach logs and proxies; refuse them.
+		return Mailbox{}, errors.New("the mailbox URL must not contain credentials")
+	case parsed.RawQuery != "" || parsed.Fragment != "":
+		return Mailbox{}, errors.New("the mailbox URL must not contain a query or a fragment")
+	case parsed.Host == "" || (parsed.Scheme != "https" && parsed.Scheme != "http"):
+		return Mailbox{}, errors.New("the mailbox URL must be an absolute https:// URL")
+	case parsed.Scheme == "http" && !allowHTTP:
+		return Mailbox{}, errors.New("the mailbox URL is http://: use https://, or set VALIDATOR_ALLOW_HTTP_MAILBOXES=true for a dev run")
 	}
 	return Mailbox{base: parsed}, nil
 }
