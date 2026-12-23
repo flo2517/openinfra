@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,16 +30,30 @@ func headRustVector(t *testing.T) ([]byte, []byte) {
 	return blob, pub
 }
 
+// headFileName is the local name the writer gives a head: its object name with "/" as "_" (SG24).
+func headFileName(t *testing.T, blob []byte) string {
+	t.Helper()
+	h, err := observationbatch.DecodeHead(blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cover := "none"
+	if h.Covered != nil {
+		cover = fmt.Sprintf("%020d", h.Covered.LastSequence)
+	}
+	return fmt.Sprintf("observation_%d_stdout_%x_head-%020d-%s.head", h.LeaseID, h.Segment, h.Height, cover)
+}
+
 // A head the Agent wrote is read from the folder, verified, and kept; a bad one is counted.
 func TestReadHeadsKeepsVerifiedAndCountsRefused(t *testing.T) {
 	blob, pub := headRustVector(t)
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "good.head"), blob, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, headFileName(t, blob)), blob, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	bad := append([]byte(nil), blob...)
 	bad[len(bad)-1] ^= 1
-	if err := os.WriteFile(filepath.Join(dir, "bad.head"), bad, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "observation_42_stdout_"+strings.Repeat("0", 32)+"_head-"+strings.Repeat("0", 20)+"-none.head"), bad, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	heads, refused, err := readHeads(dir, 42, observationbatch.StreamStdout, pub, filled(0xaa))
@@ -134,9 +149,13 @@ func TestReadHeadsGoesDownTheNamesPastJunk(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for i := 0; i < 3; i++ {
-		name := "head-" + strings.Repeat("0", 19) + string(rune('0'+i)) + "-none.head"
-		if err := os.WriteFile(filepath.Join(dir, name), blob, 0o600); err != nil {
+	// The head under its own name, and two copies under other names: one head, one per height (SG24).
+	if err := os.WriteFile(filepath.Join(dir, headFileName(t, blob)), blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		copyName := strings.Replace(headFileName(t, blob), "stdout", fmt.Sprintf("stdout%d", i), 1)
+		if err := os.WriteFile(filepath.Join(dir, copyName), blob, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -144,8 +163,8 @@ func TestReadHeadsGoesDownTheNamesPastJunk(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(heads) != 3 {
-		t.Fatalf("the good heads were pushed out by junk names: %d kept", len(heads))
+	if len(heads) != 1 {
+		t.Fatalf("the good head was pushed out by junk names, or counted twice: %d kept", len(heads))
 	}
 }
 
@@ -188,7 +207,7 @@ func TestOldHeadNamesOnlyListsCheckedHeadsWithMatchingNames(t *testing.T) {
 	blob, pub := headRustVector(t)
 	rpc := fakeRPC{hash: filled(0xbb)}
 	dir := t.TempDir()
-	good := "head-00000000000000001234-00000000000000000007.head"
+	good := headFileName(t, blob)
 	if err := os.WriteFile(filepath.Join(dir, good), blob, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -208,11 +227,40 @@ func TestOldHeadNamesOnlyListsCheckedHeadsWithMatchingNames(t *testing.T) {
 	if names, _ := oldHeadNames(dir, 42, observationbatch.StreamStdout, pub, filled(0xaa), fakeRPC{hash: filled(0xcc)}, 1_300, 0, 0); len(names) != 0 {
 		t.Fatalf("a head with a hash that is not the finalized block was listed: %v", names)
 	}
-	copyName := "head-00000000000000009999-00000000000000000007.head"
+	copyName := "observation_42_stdout_" + strings.Repeat("0", 32) + "_head-00000000000000009999-00000000000000000007.head"
 	if err := os.WriteFile(filepath.Join(dir, copyName), blob, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if names, _ := oldHeadNames(dir, 42, observationbatch.StreamStdout, pub, filled(0xaa), rpc, 10_000, 0, 0); len(names) != 1 {
 		t.Fatalf("a copy under a name that does not match its signed height was listed: %v", names)
+	}
+}
+
+// SG24: a copy of a head under another segment's prefix is not that head's name, and a second
+// head at one height is not a second "newest" head.
+func TestHeadNameIsTheWholeNameWithItsSegment(t *testing.T) {
+	blob, pub := headRustVector(t)
+	h, err := observationbatch.DecodeHead(blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	own := headFileName(t, blob)
+	if !headNameMatches(own, h, observationbatch.StreamStdout) {
+		t.Fatalf("the head's own name does not match: %s", own)
+	}
+	other := strings.Replace(own, fmt.Sprintf("%x", h.Segment), strings.Repeat("0", 32), 1)
+	if headNameMatches(other, h, observationbatch.StreamStdout) {
+		t.Fatalf("a copy under another segment's prefix matched: %s", other)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, other), blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	heads, refused, err := readHeads(dir, 42, observationbatch.StreamStdout, pub, filled(0xaa))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(heads) != 0 || refused != 1 {
+		t.Fatalf("a copy under another segment was read as the head: %d kept, %d refused", len(heads), refused)
 	}
 }
