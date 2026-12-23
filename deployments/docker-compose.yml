@@ -178,6 +178,10 @@ services:
       # generate-dev-certs.sh generates the pair and copies the public
       # half into ./local/chain, which this read-only mount sees.
       OPENINFRA_DEV_FUNDER_PUBLIC_KEY_FILE: /run/openinfra-chain/funder-public.hex
+      # ADR-049 Amendment 4: the dev validator keys, admitted to governance at
+      # genesis (generate-dev-certs.sh writes the list). They still register
+      # through bootstrap-network-validators.sh like any validator.
+      OPENINFRA_DEV_GOVERNANCE_MEMBERS_FILE: /run/openinfra-chain/governance-members.hex
       # Consumed by docker/authority-entrypoint.sh (this image's
       # ENTRYPOINT), not by openinfra-node directly. //Alice is the
       # well-known dev SURI matching openinfra-dev's genesis authority

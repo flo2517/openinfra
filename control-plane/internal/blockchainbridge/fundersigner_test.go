@@ -34,6 +34,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -206,6 +207,31 @@ func TestFundAccountFromDedicatedFunderKeyKeepsNoncesIndependent(t *testing.T) {
 }
 
 // --- the dev-stack wiring facts #312 rests on (drift tests) ------------------
+
+// Every file the compose node builds its genesis from must reach the Agent's
+// spec export too: a spec missing one has another genesis hash, and the Agent's
+// light client then finds no peer.
+func TestAgentChainSpecExportTakesTheComposeGenesisFiles(t *testing.T) {
+	repoRoot := filepath.Join("..", "..", "..")
+	compose, err := os.ReadFile(filepath.Join(repoRoot, "deployments", "docker-compose.yml"))
+	if err != nil {
+		t.Fatalf("read docker-compose.yml: %v", err)
+	}
+	export, err := os.ReadFile(filepath.Join(repoRoot, "deployments", "scripts", "export-agent-chain-spec.sh"))
+	if err != nil {
+		t.Fatalf("read export-agent-chain-spec.sh: %v", err)
+	}
+	names := regexp.MustCompile(`(?m)^\s+(OPENINFRA_DEV_[A-Z_]+_FILE):`).FindAllStringSubmatch(string(compose), -1)
+	if len(names) < 3 {
+		t.Fatalf("found %d genesis files in docker-compose.yml, expected the sudo, funder and governance ones", len(names))
+	}
+	for _, name := range names {
+		if !strings.Contains(string(export), "docker_env+=(-e "+name[1]+"=") &&
+			!strings.Contains(string(export), "docker_env=(-e "+name[1]+"=") {
+			t.Errorf("docker-compose.yml gives the node %s, the spec export does not pass it on", name[1])
+		}
+	}
+}
 
 func TestFunderSignerWiringMatchesTheDevStack(t *testing.T) {
 	repoRoot := filepath.Join("..", "..", "..")

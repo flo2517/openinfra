@@ -708,6 +708,98 @@ Decision.
 Consequence. An Agent that predates this amendment cannot verify any spec with fields 17, 18 or 19.
 That is the intended refusal. Such a spec is never run without its block.
 
+## Amendment 7: the tenant may cancel a lease that has not started (Accepted)
+
+Status: Accepted 2026-12-22 by Florian (cancel allowed; the 10-token deposit is lost within the first 200 blocks, everything is returned after). Refs #337.
+
+### The gap
+
+A `Created` lease cannot be ended by its tenant. `request_completion` needs `Active`, and
+`abandon_unstarted_lease` needs `DeploymentTimeout` (4096 blocks, about 3.4 h) without a deploy confirmation.
+If the deploy never starts, `tenantctl stop` or `terraform destroy` is stuck for that long, with the provider's
+capacity, the scheduling deposit, a pending slot and any escrow held.
+
+### The rule
+
+A new signed call, `Scheduling::cancel_unstarted_lease(lease_id)`, accepted when all of these hold:
+
+1. The lease has a scheduling record and the caller is its consumer (the tenant who signed
+   `schedule_workload` or `schedule_replica_group`).
+2. The lease is `Created`.
+3. It has no deploy confirmation.
+
+It then does what abandonment does, at once: it releases the capacity and GPUs, removes the scheduling record
+and the delivery locators, frees the pending slot, removes mesh membership, and closes the term
+(`end = now`), so `activate_lease` refuses it. The lease keeps the state `Created` with a past `end`, so no
+storage encoding changes. A new event, `LeaseCancelled`, tells it apart from abandonment. A replica is
+cancelled one lease at a time.
+
+**Escrow.** A `Funded` escrow on the lease is closed in the same dispatch, without waiting for
+`RefundWindow`: the reservation not yet charged returns to the payer, and charges already held stay with the
+provider. A `Disputed` escrow is not touched; the ruling decides it. `fund_escrow` additionally refuses a
+lease whose term has ended, so a funding sent just before the cancel cannot lock money on a closed lease.
+
+**Cost of cancelling.**
+
+- Within `CancelFeeWindow` blocks of scheduling (200 blocks, about 10 minutes at 3 s per block): the base
+  scheduling deposit (`SchedulingDeposit`, 10 base units) is burned from the held deposit. The per-byte part
+  is returned.
+- From then on: the provider is late. The whole deposit is returned.
+
+The normal transaction fee applies in both cases and is not refunded.
+
+### The race with activation
+
+Both calls are ordinary transactions, so their order in the block decides.
+
+- `activate_lease` first: the lease is `Active`, and the cancel fails (`LeaseNotCancellable`). The client then
+  uses `request_completion`. `tenantctl stop` and the Terraform provider try that path by themselves.
+- Cancel first: `activate_lease` fails (`LeaseEnded`). The provider's Agent may already run the container. It
+  stops it when it reads a `Created` lease whose `end` has passed (PR #634, needed for abandoned leases too).
+
+### Abuse
+
+The risk is a tenant who reserves capacity to keep others out, or to make a provider's Agent pull images for
+nothing.
+
+- **Holding capacity is not made easier.** At most `MaxPendingPerConsumer` (16) unconfirmed leases, as today.
+  Today each one can be held for 4096 blocks for one transaction fee, and abandonment returns the whole
+  deposit and refunds its own fee. Holding for `CancelFeeWindow` blocks, cancelling for free and scheduling
+  again is allowed, but it holds the same capacity and costs about forty times more in fees (two fees every
+  200 blocks against one every 4096) than leaving the lease alone.
+- **Fast loops are not free.** Inside the window each turn costs two fees and 10 burned units per lease.
+- **Churn is not new.** A tenant can already deploy, stop and deploy again for fees only.
+- The burn does not stop capacity blocking, and nothing did before. If blocking has to be prevented, that is
+  a separate change to the deposit or to `DeploymentTimeout`.
+
+Nothing goes to the provider or the treasury. Paying the provider would reward one that stalls until the
+tenant cancels. No rate limit on chain: more accounts reset it. The provider pays nothing on chain and loses
+no reputation.
+
+### What this does not change
+
+`abandon_unstarted_lease` stays, for anyone, after the timeout. Leases created by `create_lease` (no
+scheduling record) are not cancellable by this call. A lease that is `Active` is unchanged.
+
+### Alternatives considered
+
+- **Always burn the base deposit:** simpler, and a tenant whose provider never started pays 10 units.
+- **A rate limit instead of a burn:** N cancels per account per day. Another account resets it.
+- **Do nothing on chain and shorten `DeploymentTimeout`:** simpler, but anyone can then abandon a slow,
+  honest deploy.
+
+### Cost of the change
+
+One new call (spec and transaction version bump, as the new last step of the runtime stack), the escrow hook,
+the `fund_escrow` check, `tenantctl stop`, the Terraform provider and the SDK exports. No
+migration.
+
+### Tests
+
+Cancel by the tenant releases capacity, GPUs, deposit (less the burn inside the window, whole after it), pending slot and escrow. Refused for
+another account, an `Active` lease, a confirmed lease, a lease without a record, and a second cancel. Both
+orders of activate and cancel. `fund_escrow` refused after cancel. A disputed escrow is untouched.
+
 ## Amendment 8 — the push path carries no v2 envelope (Accepted by the coordinator, under Florian's delegation for technical choices, 2026-12-22)
 
 ### The gap

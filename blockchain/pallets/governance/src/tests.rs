@@ -70,6 +70,7 @@ impl probe::Config for Test {}
 
 thread_local! {
     static ACTIVE: RefCell<BTreeSet<u64>> = const { RefCell::new(BTreeSet::new()) };
+    static SUSPENDED: RefCell<BTreeSet<u64>> = const { RefCell::new(BTreeSet::new()) };
 }
 
 /// Only `root_only` is a named root call in the mock (ADR-049 §7 shape).
@@ -88,8 +89,11 @@ impl ValidatorSet<u64> for MockValidators {
     fn is_active(who: &u64) -> bool {
         ACTIVE.with(|set| set.borrow().contains(who))
     }
-    fn active_count() -> u32 {
-        ACTIVE.with(|set| set.borrow().len() as u32)
+    fn active() -> Vec<u64> {
+        ACTIVE.with(|set| set.borrow().iter().copied().collect())
+    }
+    fn is_suspended(who: &u64) -> bool {
+        SUSPENDED.with(|set| set.borrow().contains(who))
     }
 }
 
@@ -106,6 +110,7 @@ impl pallet_governance::Config for Test {
     type CallOrigin = RuntimeOrigin;
     type RootCalls = RootCalls;
     type Validators = MockValidators;
+    type AdmissionOrigin = EnsureGovernance;
     type VotingPeriod = VotingPeriod;
     type ExecutionDelay = ExecutionDelay;
     type ExecutionWindow = ExecutionWindow;
@@ -116,7 +121,15 @@ impl pallet_governance::Config for Test {
     type WeightInfo = ();
 }
 
+fn suspend(id: u64) {
+    remove_validator(id);
+    SUSPENDED.with(|set| {
+        set.borrow_mut().insert(id);
+    });
+}
+
 fn set_validators(ids: &[u64]) {
+    SUSPENDED.with(|set| set.borrow_mut().clear());
     ACTIVE.with(|set| *set.borrow_mut() = ids.iter().copied().collect());
 }
 
@@ -124,6 +137,11 @@ fn remove_validator(id: u64) {
     ACTIVE.with(|set| {
         set.borrow_mut().remove(&id);
     });
+}
+
+/// Admit `id` for every proposal, as the sitting validators once did.
+fn admit(id: u64) {
+    pallet_governance::Members::<Test>::insert(id, 0);
 }
 
 fn add_validator(id: u64) {
@@ -138,7 +156,10 @@ fn new_test_ext(validators: &[u64]) -> sp_io::TestExternalities {
         .build_storage()
         .unwrap()
         .into();
-    ext.execute_with(|| System::set_block_number(1));
+    ext.execute_with(|| {
+        System::set_block_number(1);
+        validators.iter().copied().for_each(admit);
+    });
     ext
 }
 
@@ -511,8 +532,10 @@ fn threshold_is_rechecked_at_execution() {
         vote_all(id, &[1, 2]);
         System::set_block_number(executable_at(id));
 
-        // The validator set grows during the timelock: 2 approvals of 4 is
-        // below 2/3, so the stale approval no longer carries.
+        // A member admitted before the proposal comes back during the
+        // timelock: 2 approvals of 4 is below 2/3, so the stale approval no
+        // longer carries.
+        admit(4);
         add_validator(4);
         assert_noop!(
             Governance::execute(RuntimeOrigin::signed(9), id, bound()),
@@ -522,8 +545,10 @@ fn threshold_is_rechecked_at_execution() {
         // An approving validator leaves: the remaining approvals fall short.
         remove_validator(4);
         remove_validator(2);
-        add_validator(5);
-        add_validator(6);
+        for id in [5, 6] {
+            admit(id);
+            add_validator(id);
+        }
         assert_noop!(
             Governance::execute(RuntimeOrigin::signed(9), id, bound()),
             Error::<Test>::ThresholdNoLongerMet
@@ -542,6 +567,7 @@ fn governance_is_inert_below_the_bootstrap_floor() {
         // A proposal created above the floor cannot be voted or run once the
         // set drops below it.
         set_validators(&[1, 2, 3]);
+        admit(3);
         let id = propose(1, ping(1));
         vote_all(id, &[1, 2]);
         System::set_block_number(executable_at(id));
@@ -656,5 +682,280 @@ fn a_named_root_call_runs_as_root_and_only_that_exact_call() {
                 ..
             } if *proposal_id == other
         )));
+    });
+}
+
+// ---------------------------------------------------------------------
+// ADR-049 Amendment 4: admission.
+// ---------------------------------------------------------------------
+
+use crate::Members;
+
+fn admit_call(validator: u64) -> Box<RuntimeCall> {
+    Box::new(RuntimeCall::Governance(crate::Call::admit_validator {
+        validator,
+    }))
+}
+
+/// Propose `call` as validator 1, pass it with 1 and 2, and execute it.
+fn pass(call: Box<RuntimeCall>) {
+    let id = propose(1, call);
+    vote_all(id, &[1, 2]);
+    System::set_block_number(executable_at(id));
+    assert_ok!(Governance::execute(
+        RuntimeOrigin::signed(9),
+        id,
+        Weight::from_parts(1_000_000_000, 100_000)
+    ));
+}
+
+#[test]
+fn bonding_alone_gives_no_say_in_governance() {
+    new_test_ext(&[1, 2, 3]).execute_with(|| {
+        for newcomer in 4..=9 {
+            add_validator(newcomer);
+        }
+        assert_noop!(
+            Governance::propose(RuntimeOrigin::signed(4), ping(1)),
+            Error::<Test>::NotAdmitted
+        );
+        let id = propose(1, ping(1));
+        assert_noop!(
+            Governance::vote(RuntimeOrigin::signed(4), id, true),
+            Error::<Test>::NotAdmitted
+        );
+        // Nor do they dilute the threshold: 2 of the 3 members pass it.
+        vote_all(id, &[1, 2]);
+        assert!(matches!(
+            Proposals::<Test>::get(id).unwrap().status,
+            ProposalStatus::Approved { .. }
+        ));
+    });
+}
+
+#[test]
+fn an_admitted_validator_votes_only_on_later_proposals() {
+    new_test_ext(&[1, 2, 3]).execute_with(|| {
+        add_validator(4);
+        let older = propose(2, ping(7));
+        pass(admit_call(4));
+        assert!(Members::<Test>::contains_key(4));
+
+        System::set_block_number(2);
+        assert_noop!(
+            Governance::vote(RuntimeOrigin::signed(4), older, true),
+            Error::<Test>::NotAdmitted
+        );
+        assert_eq!(Governance::electorate(older), vec![1, 2, 3]);
+
+        let later = propose(1, ping(8));
+        assert_eq!(Governance::electorate(later), vec![1, 2, 3, 4]);
+        assert_ok!(Governance::vote(RuntimeOrigin::signed(4), later, true));
+    });
+}
+
+#[test]
+fn only_governance_admits_an_active_validator_once() {
+    new_test_ext(&[1, 2, 3]).execute_with(|| {
+        add_validator(4);
+        assert_noop!(
+            Governance::admit_validator(RuntimeOrigin::root(), 4),
+            BadOrigin
+        );
+        assert_noop!(
+            Governance::admit_validator(RuntimeOrigin::signed(1), 4),
+            BadOrigin
+        );
+        let governance = || RuntimeOrigin::from(GovernanceOrigin::Governance);
+        assert_noop!(
+            Governance::admit_validator(governance(), 99),
+            Error::<Test>::NotActiveValidator
+        );
+        assert_noop!(
+            Governance::admit_validator(governance(), 1),
+            Error::<Test>::AlreadyAdmitted
+        );
+        assert_ok!(Governance::admit_validator(governance(), 4));
+    });
+}
+
+#[test]
+fn an_ended_membership_needs_a_new_admission() {
+    new_test_ext(&[1, 2, 3, 4]).execute_with(|| {
+        Governance::end_membership(&4);
+        assert_noop!(
+            Governance::propose(RuntimeOrigin::signed(4), ping(1)),
+            Error::<Test>::NotAdmitted
+        );
+        assert!(events().contains(&Event::MembershipEnded { validator: 4 }));
+    });
+}
+
+#[test]
+fn genesis_names_the_first_members() {
+    let mut storage = frame_system::GenesisConfig::<Test>::default()
+        .build_storage()
+        .unwrap();
+    pallet_governance::GenesisConfig::<Test> {
+        members: vec![1, 2, 3],
+    }
+    .assimilate_storage(&mut storage)
+    .unwrap();
+    sp_io::TestExternalities::from(storage).execute_with(|| {
+        set_validators(&[1, 2, 3, 4]);
+        assert_eq!(Governance::electorate(0), vec![1, 2, 3]);
+    });
+}
+
+#[test]
+fn the_third_admitted_validator_cannot_leave() {
+    new_test_ext(&[1, 2, 3]).execute_with(|| {
+        add_validator(4);
+        // 4 is active but not admitted: it does not count, and may leave.
+        assert!(Governance::may_leave(&4));
+        assert!(!Governance::may_leave(&1));
+        admit(4);
+        assert!(Governance::may_leave(&1));
+    });
+    // Before the third admitted validator is active, none may leave either.
+    new_test_ext(&[1, 2]).execute_with(|| {
+        assert!(!Governance::may_leave(&1));
+        assert!(Governance::may_leave(&3));
+    });
+}
+
+fn execute(id: u32) -> frame_support::dispatch::DispatchResultWithPostInfo {
+    Governance::execute(
+        RuntimeOrigin::signed(9),
+        id,
+        Weight::from_parts(1_000_000_000, 100_000),
+    )
+}
+
+fn is_approved(id: u32) -> bool {
+    matches!(
+        Proposals::<Test>::get(id).unwrap().status,
+        ProposalStatus::Approved { .. }
+    )
+}
+
+#[test]
+fn a_suspended_member_can_neither_propose_nor_vote() {
+    new_test_ext(&[1, 2, 3]).execute_with(|| {
+        let id = propose(1, ping(1));
+        suspend(3);
+        assert_noop!(
+            Governance::propose(RuntimeOrigin::signed(3), ping(2)),
+            Error::<Test>::NotActiveValidator
+        );
+        assert_noop!(
+            Governance::vote(RuntimeOrigin::signed(3), id, true),
+            Error::<Test>::NotActiveValidator
+        );
+    });
+}
+
+#[test]
+fn earlier_votes_of_a_suspended_member_stop_counting() {
+    new_test_ext(&[1, 2, 3]).execute_with(|| {
+        // An open proposal: the suspended member's vote no longer counts.
+        let open = propose(1, ping(1));
+        vote_all(open, &[3]);
+        // An approved one, still in its timelock.
+        let approved = propose(1, ping(2));
+        vote_all(approved, &[1, 3]);
+        assert!(is_approved(approved));
+
+        suspend(3);
+        vote_all(open, &[1]);
+        assert!(!is_approved(open), "one active approval of three counted");
+        vote_all(open, &[2]);
+        assert!(is_approved(open));
+
+        System::set_block_number(executable_at(approved));
+        assert_noop!(execute(approved), Error::<Test>::ThresholdNoLongerMet);
+    });
+}
+
+#[test]
+fn the_other_two_admit_a_replacement_then_remove_the_suspended_one() {
+    new_test_ext(&[1, 2, 3]).execute_with(|| {
+        let governance = || RuntimeOrigin::from(GovernanceOrigin::Governance);
+        suspend(3);
+        add_validator(4);
+        assert_eq!(Governance::electorate_size(0, 2), 3);
+        // Not while it still counts, and it may not leave by itself.
+        assert_noop!(
+            Governance::remove_member(governance(), 3),
+            Error::<Test>::BelowBootstrapFloor
+        );
+        assert!(!Governance::may_leave(&3));
+
+        pass(admit_call(4));
+        assert!(Members::<Test>::contains_key(4));
+        assert!(Governance::may_leave(&3));
+        let remove = Box::new(RuntimeCall::Governance(crate::Call::remove_member {
+            validator: 3,
+        }));
+        pass(remove);
+        assert!(!Members::<Test>::contains_key(3));
+        assert_eq!(Members::<Test>::count(), 3);
+    });
+}
+
+#[test]
+fn only_governance_removes_an_inactive_member() {
+    new_test_ext(&[1, 2, 3, 4]).execute_with(|| {
+        let governance = || RuntimeOrigin::from(GovernanceOrigin::Governance);
+        assert_noop!(
+            Governance::remove_member(governance(), 4),
+            Error::<Test>::StillActive
+        );
+        suspend(4);
+        assert_noop!(
+            Governance::remove_member(RuntimeOrigin::root(), 4),
+            BadOrigin
+        );
+        assert_noop!(
+            Governance::remove_member(governance(), 9),
+            Error::<Test>::NotAdmitted
+        );
+        assert_ok!(Governance::remove_member(governance(), 4));
+    });
+}
+
+#[test]
+fn two_suspended_of_three_halt_governance() {
+    new_test_ext(&[1, 2, 3]).execute_with(|| {
+        let id = propose(1, ping(1));
+        let approved = propose(1, ping(2));
+        vote_all(approved, &[1, 2]);
+        suspend(2);
+        suspend(3);
+        // The count stays three: one validator is not a quorum of one.
+        assert_eq!(Governance::electorate_size(id, 1), 3);
+        assert_noop!(
+            Governance::propose(RuntimeOrigin::signed(1), ping(3)),
+            Error::<Test>::Halted
+        );
+        assert_noop!(
+            Governance::vote(RuntimeOrigin::signed(1), id, true),
+            Error::<Test>::Halted
+        );
+        System::set_block_number(executable_at(approved));
+        assert_noop!(execute(approved), Error::<Test>::Halted);
+    });
+}
+
+#[test]
+fn suspensions_do_not_lower_the_approvals_needed() {
+    // Four members need three approvals; two suspended leave two, which halts.
+    new_test_ext(&[1, 2, 3, 4]).execute_with(|| {
+        suspend(3);
+        suspend(4);
+        assert_noop!(
+            Governance::propose(RuntimeOrigin::signed(1), ping(1)),
+            Error::<Test>::Halted
+        );
     });
 }

@@ -505,8 +505,9 @@ const (
 	// spec_version 28 -> 29, transaction_version 17 -> 18 (ADR-029 Amendment
 	// 1): pallet-escrow's fund_escrow takes usage limits, MeteringSummary
 	// gains final_statement and release_payout is added.
-	supportedSpecVersion        = 29
-	supportedTransactionVersion = 18
+	// spec_version 31 -> 32, transaction_version 20 -> 21: cancel_unstarted_lease (ADR-045 Amendment 7).
+	supportedSpecVersion        = 32
+	supportedTransactionVersion = 21
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0
