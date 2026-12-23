@@ -374,10 +374,11 @@ func startValidatorLoop(t *testing.T, fake *fakeAgentServer, configure ...func(*
 		t.Fatalf("client identity: %v", err)
 	}
 	challenger := NewChallengeClient(ChallengeClientConfig{
-		Resolver:          resolver,
-		ClientCertificate: clientCert,
-		DialTimeout:       2 * time.Second,
-		ChallengeTimeout:  2 * time.Second,
+		AllowPrivateEndpoints: true, // the test agent listens on loopback
+		Resolver:              resolver,
+		ClientCertificate:     clientCert,
+		DialTimeout:           2 * time.Second,
+		ChallengeTimeout:      2 * time.Second,
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())

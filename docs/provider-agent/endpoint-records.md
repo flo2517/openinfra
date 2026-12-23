@@ -19,10 +19,27 @@ endpoint. Optional: `AGENT_ENDPOINT_INGRESS_KBPS` and `AGENT_ENDPOINT_EGRESS_KBP
 - A mailbox whose name does not resolve is retried on each publication tick; it
   does not stop the Agent from starting.
 
+## The endpoint form
+
+`advertised_endpoint` is written as `https://host:port` in every configuration.
+The record carries the same address without the scheme, as `host:port` (or
+`[ipv6]:port`), with no path. The Agent converts that form when it starts. A
+value it cannot convert (`http://`, a path, a user part, a port of 0 or above
+65535, a short numeric host such as `127.1`) stops the Agent at start, when
+mailboxes are set, instead of signing an address the validator cannot dial.
+
+The validator dials only public addresses. A name is resolved once and every
+address it resolves to must be public; the dev option
+`VALIDATOR_ALLOW_PRIVATE_ENDPOINTS` exists for local stacks only.
+
 ## What the record guarantees
 
-The record is public and signed by the provider's identity key. A mailbox, or
-anyone on the path, can read it, delay it or drop it, but cannot change it.
+The record is public and signed by the provider's identity key. It is a link,
+kept by anyone who reads it, between that key and the address the provider
+serves. A mailbox, or anyone on the path, can read it, delay it or drop it, but
+cannot change it. A mailbox can keep serving an older record that is still valid
+for up to a day, so a validator should read at least two mailboxes run by
+different parties.
 Because of that, the transport does not need to be secret. A private network or
 a tunnel between sites is still the recommended route, since it limits who can
 see and delay the records.
@@ -53,4 +70,4 @@ it only when **both** hold:
 2. The endpoint, the TLS key and the declared bandwidth are the same as when that
    record was signed, or the future `signed_at` plus one day has passed.
 
-Deleting the file while either condition fails does not restore publication.
+Do not delete the file unless both hold.

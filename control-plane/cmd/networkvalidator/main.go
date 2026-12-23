@@ -281,10 +281,18 @@ func runLoop(chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Regi
 		pollInterval = time.Duration(parsed) * time.Second
 	}
 
+	// RR3: an endpoint in a private or other non-public range is refused unless
+	// this dev option is set. Local compose stacks set it, since their Agents sit on
+	// the Docker network's private addresses. Never set it in production.
+	allowPrivateEndpoints := os.Getenv("VALIDATOR_ALLOW_PRIVATE_ENDPOINTS") == "true"
+	if allowPrivateEndpoints {
+		fmt.Println("networkvalidator: VALIDATOR_ALLOW_PRIVATE_ENDPOINTS=true: private and other non-public agent addresses are dialed (dev only)")
+	}
 	challenger := networkvalidator.NewChallengeClient(networkvalidator.ChallengeClientConfig{
-		Resolver:          resolver,
-		ClientCertificate: clientCert,
-		AgentServerCAPool: agentCAPool,
+		Resolver:              resolver,
+		ClientCertificate:     clientCert,
+		AgentServerCAPool:     agentCAPool,
+		AllowPrivateEndpoints: allowPrivateEndpoints,
 	})
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
