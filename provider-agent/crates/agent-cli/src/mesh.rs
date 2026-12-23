@@ -32,6 +32,8 @@ use tracing::{error, info, warn};
 
 /// Below ADR-065 §8's bound of 15 seconds, leaving room for a slow pass.
 const PERIOD: Duration = Duration::from_secs(10);
+// ADR-065 Amendment 1: its dialling figures hold only at this cadence.
+const _: () = assert!(PERIOD.as_secs() <= 15);
 /// The controller's own state, and what `agent-cli status` prints.
 const STATE_FILE: &str = "state.json";
 const STATUS_FILE: &str = "status.txt";
