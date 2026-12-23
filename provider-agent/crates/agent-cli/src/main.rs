@@ -912,9 +912,10 @@ async fn start_image_layers_mirror(
     ));
     let blobs: Arc<dyn agent_core::lease_mirror::BlobStore> =
         Arc::new(agent_core::lease_mirror::NoBlobs);
-    let (address, task) = agent_core::lease_mirror::serve(leases.clone(), blobs, listener)
-        .await
-        .map_err(|error| anyhow::anyhow!("image layers mirror: {error:?}"))?;
+    let (address, task) =
+        agent_core::lease_mirror::serve(leases.clone(), blobs, listener, liveness.clone())
+            .await
+            .map_err(|error| anyhow::anyhow!("image layers mirror: {error:?}"))?;
     info!("image layers mirror listening on {address} (loopback only)");
     std::fs::create_dir_all(&blob_dir)
         .map_err(|error| anyhow::anyhow!("image layers folder: {error}"))?;

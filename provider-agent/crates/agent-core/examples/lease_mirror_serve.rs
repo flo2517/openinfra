@@ -72,6 +72,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         leases.clone(),
         Arc::new(Dir(dir)) as Arc<dyn BlobStore>,
         config,
+        Some(Arc::new(|_, _| agent_core::layer_fetch::LiveRead::Live)),
     )
     .await
     .map_err(|e| format!("serve: {e:?}"))?;
