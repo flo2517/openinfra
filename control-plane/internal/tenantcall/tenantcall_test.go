@@ -10,15 +10,24 @@ var key = Account{0x4B}
 
 func TestPlainCallCountsForItsSigner(t *testing.T) {
 	a, err := Of(Extrinsic{Signer: consumer, Outer: &Call{Name: "lease.request_completion", Succeeded: true}, Succeeded: true})
-	if err != nil || a.Account != consumer || !a.Succeeded {
+	if err != nil || a.Account != consumer {
 		t.Fatalf("got %+v, %v", a, err)
 	}
 }
 
-func TestFailedPlainCallDoesNotCount(t *testing.T) {
-	found, err := FindCompletion([]Extrinsic{{Signer: consumer, Outer: &Call{Name: "lease.request_completion", Succeeded: false}, Succeeded: false}}, consumer)
-	if err != nil || found {
-		t.Fatalf("found=%v err=%v", found, err)
+// C8: a direct call counts even when its outcome is not recorded as success.
+func TestDirectCallIsFoundWithoutASuccessCheck(t *testing.T) {
+	r, err := FindCompletion([]Extrinsic{{Signer: consumer, Outer: &Call{Name: "lease.request_completion", Succeeded: false}, Succeeded: false}}, consumer)
+	if err != nil || r != Found {
+		t.Fatalf("result=%v err=%v", r, err)
+	}
+}
+
+func TestOtherAccountsCallIsNotFound(t *testing.T) {
+	other := Account{0x01}
+	r, err := FindCompletion([]Extrinsic{{Signer: other, Outer: &Call{Name: "lease.request_completion", Succeeded: true}, Succeeded: true}}, consumer)
+	if err != nil || r != NotFound {
+		t.Fatalf("result=%v err=%v", r, err)
 	}
 }
 
@@ -30,11 +39,25 @@ func TestActAsCountsForTheIdentityNotTheKey(t *testing.T) {
 	}
 }
 
-func TestActAsWithFailingInnerDoesNotCount(t *testing.T) {
-	found, err := FindCompletion([]Extrinsic{{Signer: key, Wrapper: WrapperActAs, Identity: consumer,
-		Inner: &Call{Name: "lease.request_completion", Succeeded: false}, Succeeded: false}}, consumer)
-	if err != nil || found {
-		t.Fatalf("found=%v err=%v", found, err)
+// C11: a wrapped call is looked at only when no direct call gives a result.
+func TestAWrappedCallAloneIsNotVerified(t *testing.T) {
+	r, err := FindCompletion([]Extrinsic{{Signer: key, Wrapper: WrapperActAs, Identity: consumer,
+		Inner: &Call{Name: "lease.request_completion", Succeeded: true}, Succeeded: true}}, consumer)
+	if err != nil || r != WrappedOnly {
+		t.Fatalf("result=%v err=%v", r, err)
+	}
+}
+
+// C11: a failing wrapped call next to a direct call must not change the result.
+func TestAFailingWrappedCallDoesNotBeatADirectCall(t *testing.T) {
+	block := []Extrinsic{
+		{Signer: key, Wrapper: WrapperActAs, Identity: consumer,
+			Inner: &Call{Name: "lease.request_completion", Succeeded: false}, Succeeded: false},
+		{Signer: consumer, Outer: &Call{Name: "lease.request_completion", Succeeded: true}, Succeeded: true},
+	}
+	r, err := FindCompletion(block, consumer)
+	if err != nil || r != Found {
+		t.Fatalf("result=%v err=%v", r, err)
 	}
 }
 
@@ -43,9 +66,9 @@ func TestUnknownWrapperIsRefusedNotSkipped(t *testing.T) {
 		{Signer: key, Wrapper: "unknown.wrap", Inner: &Call{Name: "lease.request_completion", Succeeded: true}, Succeeded: true},
 		{Signer: consumer, Outer: &Call{Name: "lease.request_completion", Succeeded: true}, Succeeded: true},
 	}
-	found, err := FindCompletion(block, consumer)
-	if !errors.Is(err, ErrUnknownWrapper) || found {
-		t.Fatalf("an unknown wrapper must be refused, found=%v err=%v", found, err)
+	r, err := FindCompletion(block, consumer)
+	if !errors.Is(err, ErrUnknownWrapper) || r != NotFound {
+		t.Fatalf("an unknown wrapper must be refused, result=%v err=%v", r, err)
 	}
 }
 
@@ -55,10 +78,18 @@ func TestNoCallIsAnError(t *testing.T) {
 	}
 }
 
-func TestOtherAccountsCallDoesNotCount(t *testing.T) {
-	other := Account{0x01}
-	found, err := FindCompletion([]Extrinsic{{Signer: other, Outer: &Call{Name: "lease.request_completion", Succeeded: true}, Succeeded: true}}, consumer)
-	if err != nil || found {
-		t.Fatalf("found=%v err=%v", found, err)
+// C9: a provider with key history and a different signer is not verified,
+// never failed; without history the same signer fails.
+func TestAProviderWithKeyHistoryIsNeverShownAsFailed(t *testing.T) {
+	provider := Account{0x77}
+	signer := Account{0x88}
+	if got := CheckSigner(signer, provider, true); got != SignerNotVerified {
+		t.Fatalf("with history: %v", got)
+	}
+	if got := CheckSigner(signer, provider, false); got != SignerFails {
+		t.Fatalf("without history: %v", got)
+	}
+	if got := CheckSigner(provider, provider, true); got != SignerMatches {
+		t.Fatalf("matching signer: %v", got)
 	}
 }

@@ -85,19 +85,68 @@ func Of(e Extrinsic) (Acting, error) {
 	}
 }
 
-// FindCompletion looks in one block for a finalized request_completion by
-// the given consumer for the given lease. It returns found=false only when
-// every extrinsic was read and none matches. An unknown wrapper stops the
-// scan with an error.
-func FindCompletion(block []Extrinsic, consumer Account) (found bool, err error) {
+// Result is what one block says about a lease's completion.
+type Result int
+
+const (
+	// NotFound: no call of the consumer completes the lease in this block.
+	NotFound Result = iota
+	// Found: a direct request_completion signed by the consumer. Success is
+	// not checked for a direct call: the extrinsic is in a finalized block, so
+	// the consumer's signature is valid, and the state already says the lease
+	// is Completed with its terminal block.
+	Found
+	// WrappedOnly: only a wrapped call (act_as) matches. It is not verified,
+	// never failed: anyone can place a failing wrapped call in a block.
+	WrappedOnly
+)
+
+// FindCompletion reads one block. A direct call wins over a wrapped one. An
+// unknown wrapper anywhere in the block is an error, and the scan stops there.
+func FindCompletion(block []Extrinsic, consumer Account) (Result, error) {
+	wrapped := false
 	for _, e := range block {
 		a, err := Of(e)
 		if err != nil {
-			return false, err
+			return NotFound, err
 		}
-		if a.Call == "lease.request_completion" && a.Account == consumer && a.Succeeded {
-			return true, nil
+		if a.Call != "lease.request_completion" || a.Account != consumer {
+			continue
 		}
+		if e.Wrapper == WrapperNone {
+			return Found, nil
+		}
+		wrapped = true
 	}
-	return false, nil
+	if wrapped {
+		return WrappedOnly, nil
+	}
+	return NotFound, nil
+}
+
+// SignerResult is what an entry's signer means for the provider of its lease
+// (ADR-039 Amendment 3, rule 5 and C9).
+type SignerResult int
+
+const (
+	// SignerMatches: the signer is the provider of the lease.
+	SignerMatches SignerResult = iota
+	// SignerNotVerified: it does not match, and the provider has key history.
+	// The key valid at the anchor block is not yet read, so this is never
+	// a failure.
+	SignerNotVerified
+	// SignerFails: it does not match, and the provider has no key history.
+	SignerFails
+)
+
+// CheckSigner reports the signer result. A provider that has changed its key
+// is never shown as failed.
+func CheckSigner(signer, provider Account, hasKeyHistory bool) SignerResult {
+	if signer == provider {
+		return SignerMatches
+	}
+	if hasKeyHistory {
+		return SignerNotVerified
+	}
+	return SignerFails
 }
