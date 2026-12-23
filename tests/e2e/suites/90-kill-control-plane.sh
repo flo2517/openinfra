@@ -192,8 +192,16 @@ k9_observe_without_cp() {
     sleep 3
   done
   [[ -n "$container_id" ]] && register_cleanup "docker rm -f \"$container_id\" >/dev/null 2>&1 || true"
-  [[ "$state" == "WORKLOAD_STATE_RUNNING" ]] \
-    || { k9_note="workload $workload_id never reached RUNNING (last state: ${state:-none})"; return 1; }
+  if [[ "$state" != "WORKLOAD_STATE_RUNNING" ]]; then
+    k9_note="workload $workload_id never reached RUNNING (last state: ${state:-none})"
+    if [[ "$onchain_scheduling" == "true" ]]; then
+      local chosen
+      chosen="$("${compose[@]}" logs --no-color control-plane 2>/dev/null \
+        | grep "on-chain scheduling decision workload_id=$workload_id " | grep -oE 'provider_id=[0-9a-f]{64}' | tail -1 | cut -d= -f2)" || chosen=""
+      k9_note+="; provider chosen by the chain: ${chosen:-none}. If it is not the Compose Agent, a provider stopped by an earlier suite still has its offer on chain: start from a fresh stack (make dev-clean)"
+    fi
+    return 1
+  fi
   [[ -n "$provider_id" && -n "$container_id" ]] || { k9_note="RUNNING workload lacks provider_id or container_id"; return 1; }
 
   # On-chain scheduling: only a lease the chain scheduled can carry a deployment
