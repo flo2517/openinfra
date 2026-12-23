@@ -514,8 +514,9 @@ const (
 	// spec_version 37 -> 38, transaction_version 24 -> 25: pallet-gateway (ADR-069); the bridge signs none of its calls.
 	// spec_version 38 -> 39, transaction_version 25 -> 26 (ADR-054): offers declare GPUs, and both
 	// schedule calls carry gpu_count.
-	supportedSpecVersion        = 39
-	supportedTransactionVersion = 26
+	// spec_version 39 -> 40, transaction_version 26 -> 27: pallet-storage (ADR-074); the bridge signs none of its calls.
+	supportedSpecVersion        = 40
+	supportedTransactionVersion = 27
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0

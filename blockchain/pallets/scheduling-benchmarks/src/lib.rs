@@ -82,6 +82,7 @@ pub trait Config:
     + pallet_scheduling::Config
     + pallet_timestamp::Config
     + pallet_gateway::Config
+    + pallet_storage::Config
 {
     /// ADR-046 §3 (issue #230): endows `who` with `amount` of the
     /// runtime's balance. The deposit holds are Exact -- a benchmark
@@ -144,6 +145,10 @@ pub struct ProviderRegistryBench<T: Config>(pallet_provider_registry::Pallet<T>)
 /// `pallet-governance` extrinsics. Registered by the runtime under the
 /// pallet's own name (`pallet_governance`).
 pub struct GovernanceBench<T: Config>(pallet_governance::Pallet<T>);
+
+/// The `#[benchmarks]`-generated `Benchmarking` impl target for the storage
+/// suite (ADR-074): `set_manifest` and `remove_bucket`.
+pub struct StorageBench<T: Config>(pallet_storage::Pallet<T>);
 
 /// The workload requirements every benchmark asks for (1 core / 100 MB /
 /// 10 GB -- the same figures `pallet-lease`'s hook tests seed), against an

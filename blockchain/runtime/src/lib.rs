@@ -475,7 +475,9 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // declare_offer_gpu is added, ResourceOffer gains the GPU fields
     // (MigrateResourceOfferGpu) and BoundedRequirements gains gpu_count,
     // which re-encodes schedule_workload and schedule_replica_group.
-    spec_version: 39,
+    // ADR-074: 39 -> 40, transaction_version 26 -> 27. pallet-storage at
+    // index 23, two new calls. No storage migration.
+    spec_version: 40,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -641,7 +643,8 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 23 -> 24: pallet-mesh's three calls (index 22).
     // 24 -> 25: pallet-gateway's three calls (index 26).
     // 25 -> 26: declare_offer_gpu, and gpu_count in both schedule calls.
-    transaction_version: 26,
+    // 26 -> 27: pallet-storage's two calls (index 23).
+    transaction_version: 27,
     system_version: 1,
 };
 
@@ -978,6 +981,9 @@ mod runtime {
     // ADR-065: membership of the tenant's WireGuard mesh.
     #[runtime::pallet_index(22)]
     pub type Mesh = pallet_mesh::Pallet<Runtime>;
+    // ADR-074: the pointer to a tenant's sealed bucket manifest.
+    #[runtime::pallet_index(23)]
+    pub type BucketStorage = pallet_storage::Pallet<Runtime>;
 
     // ADR-069: the registry of bonded gateways. It knows no lease and no route.
     #[runtime::pallet_index(26)]
@@ -1180,6 +1186,10 @@ parameter_types! {
     pub const GatewayDefaultBond: u64 = 100;
     /// Endpoint bound in bytes (a `host:port` fits well inside this).
     pub const MaxGatewayEndpointLen: u32 = 128;
+    /// ADR-074 §3: held from the tenant per published bucket, the same
+    /// per-state floor as the other ADR-046 §3 deposits. The record's size
+    /// is bounded by type.
+    pub const BucketDeposit: u64 = 10;
     /// ADR-046 §4: the per-account bound on unconfirmed scheduled
     /// leases -- the ADR's proposed 16, accepted verbatim ("MaxPending-
     /// PerConsumer starts at 16"). A lease leaves the bound at
@@ -2703,6 +2713,43 @@ impl pallet_governance::Config for Runtime {
     type WeightInfo = GovernanceWeightInfo;
 }
 
+/// Who `pallet-storage` accepts as a manifest holder: a registered provider
+/// that is not suspended or removed -- the rule the storage client applies to
+/// the nodes it connects to (ADR-068 §3).
+pub struct StorageHolderBridge;
+impl pallet_storage::HolderSource<interface::AccountId> for StorageHolderBridge {
+    fn may_hold(who: &interface::AccountId) -> bool {
+        use pallet_provider_registry::pallet::ProviderStatus;
+        pallet_provider_registry::Providers::<Runtime>::get(who).is_some_and(|provider| {
+            !matches!(
+                provider.status,
+                ProviderStatus::Suspended | ProviderStatus::Removed
+            )
+        })
+    }
+}
+
+/// Measured (`StorageBench`), on a first publication naming three holders and
+/// on the removal of its record.
+pub struct StorageWeightInfo;
+impl pallet_storage::WeightInfo for StorageWeightInfo {
+    fn set_manifest() -> Weight {
+        measured(97_302_000, 568, 9, 4)
+    }
+
+    fn remove_bucket() -> Weight {
+        measured(72_196_000, 546, 6, 4)
+    }
+}
+
+impl pallet_storage::Config for Runtime {
+    type Currency = Balances;
+    type RuntimeHoldReason = RuntimeHoldReason;
+    type BucketDeposit = BucketDeposit;
+    type Holders = StorageHolderBridge;
+    type WeightInfo = StorageWeightInfo;
+}
+
 /// Bridges `pallet-provider-registry`'s already-on-chain
 /// `Provider.public_key` into escrow's narrow `ProviderKeyLookup` trait
 /// (ADR-029 §3), so `pallet-escrow` carries no hard compile dependency on
@@ -3137,6 +3184,8 @@ mod benches {
         [pallet_network_validator, RatingsBench::<Runtime>]
         [pallet_mesh, MeshBench::<Runtime>]
         [pallet_gateway, GatewayBench::<Runtime>]
+        // ADR-074: pallet-storage's two extrinsics.
+        [pallet_storage, StorageBench::<Runtime>]
     );
 }
 
@@ -3237,7 +3286,7 @@ impl_runtime_apis! {
                 ratings::RatingsBench,
                 rewards::RewardsBench,
                 slashing::SlashingBench,
-                GovernanceBench, LeaseBench, ProviderRegistryBench, SchedulingBench,
+                GovernanceBench, LeaseBench, ProviderRegistryBench, SchedulingBench, StorageBench,
             };
 
             let mut list = Vec::<BenchmarkList>::new();
@@ -3264,7 +3313,7 @@ impl_runtime_apis! {
                 ratings::RatingsBench,
                 rewards::RewardsBench,
                 slashing::SlashingBench,
-                GovernanceBench, LeaseBench, ProviderRegistryBench, SchedulingBench,
+                GovernanceBench, LeaseBench, ProviderRegistryBench, SchedulingBench, StorageBench,
             };
             use sp_storage::TrackedStorageKey;
 
@@ -5007,6 +5056,17 @@ mod tests {
             .into(),
             pallet_gateway::Call::deregister {}.into(),
             pallet_gateway::Call::set_bond_amount { amount: u64::MAX }.into(),
+            pallet_storage::Call::set_manifest {
+                bucket_id: hash,
+                sequence: 1,
+                manifest_id: [1; 16],
+                blob_id: hash,
+                holders: vec![who.clone(); pallet_storage::MAX_HOLDERS as usize]
+                    .try_into()
+                    .expect("at the bound"),
+            }
+            .into(),
+            pallet_storage::Call::remove_bucket { bucket_id: hash }.into(),
             pallet_escrow::Call::release_payout { lease_id: 1 }.into(),
             pallet_escrow::Call::fund_escrow {
                 lease_id: 1,
@@ -8935,6 +8995,7 @@ mod tests {
                 "TransactionPayment",
                 "Governance",
                 "Mesh",
+                "BucketStorage",
                 "Gateway",
                 "Keys",
             ]
@@ -8953,6 +9014,7 @@ mod tests {
             ("lease", include_str!("../../pallets/lease/src/lib.rs")),
             ("mesh", include_str!("../../pallets/mesh/src/lib.rs")),
             ("gateway", include_str!("../../pallets/gateway/src/lib.rs")),
+            ("storage", include_str!("../../pallets/storage/src/lib.rs")),
             (
                 "network-validator",
                 include_str!("../../pallets/network-validator/src/lib.rs"),
@@ -8986,5 +9048,64 @@ mod tests {
             let verifies = source.contains("_verify(") || source.contains(".verify(");
             assert_eq!(verifies, name == "escrow" || name == "keys", "{name}");
         }
+    }
+
+    /// ADR-074: the call encodings a client builds, and the holder rule read
+    /// from the real provider registry.
+    #[test]
+    fn bucket_storage_call_encodings_and_holder_rule() {
+        use pallet_provider_registry::pallet::{Provider, ProviderStatus};
+        use pallet_storage::HolderSource;
+        use polkadot_sdk::sp_runtime::BuildStorage;
+
+        let account = |byte: u8| interface::AccountId::from([byte; 32]);
+        let set = RuntimeCall::BucketStorage(pallet_storage::Call::set_manifest {
+            bucket_id: [1; 32],
+            sequence: 2,
+            manifest_id: [3; 16],
+            blob_id: [4; 32],
+            holders: vec![account(5), account(6)]
+                .try_into()
+                .expect("two of three"),
+        });
+        let mut expected = vec![23_u8, 0];
+        expected.extend([1; 32]);
+        expected.extend(2_u64.to_le_bytes());
+        expected.extend([3; 16]);
+        expected.extend([4; 32]);
+        expected.push(2 << 2);
+        expected.extend([5; 32]);
+        expected.extend([6; 32]);
+        assert_eq!(set.encode(), expected);
+        let remove =
+            RuntimeCall::BucketStorage(pallet_storage::Call::remove_bucket { bucket_id: [1; 32] });
+        let mut expected = vec![23_u8, 1];
+        expected.extend([1; 32]);
+        assert_eq!(remove.encode(), expected);
+
+        let storage = frame_system::GenesisConfig::<Runtime>::default()
+            .build_storage()
+            .unwrap();
+        let mut ext: sp_io::TestExternalities = storage.into();
+        ext.execute_with(|| {
+            assert!(!StorageHolderBridge::may_hold(&account(5)));
+            for (status, allowed) in [
+                (ProviderStatus::Registered, true),
+                (ProviderStatus::Verified, true),
+                (ProviderStatus::Active, true),
+                (ProviderStatus::Suspended, false),
+                (ProviderStatus::Removed, false),
+            ] {
+                pallet_provider_registry::Providers::<Runtime>::insert(
+                    account(5),
+                    Provider {
+                        owner: account(5),
+                        public_key: [5; 32],
+                        status,
+                    },
+                );
+                assert_eq!(StorageHolderBridge::may_hold(&account(5)), allowed);
+            }
+        });
     }
 }

@@ -16,6 +16,7 @@ members = [
     "pallets/rewards",
     "pallets/scheduling",
     "pallets/scheduling-benchmarks",
+    "pallets/storage",
     "runtime",
     "tools/tenant-codegen",
 ]

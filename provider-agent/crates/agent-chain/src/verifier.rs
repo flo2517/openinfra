@@ -214,8 +214,9 @@ impl FinalityTracker {
 /// ADR-069: 37/24 -> 38/25 -- pallet-gateway. No call this Agent signs changes.
 /// ADR-054: 38/25 -> 39/26 -- the Agent signs declare_offer_gpu and reads the
 /// GPUs reserved for a lease.
-pub const EXPECTED_SPEC_VERSION: u32 = 39;
-pub const EXPECTED_TRANSACTION_VERSION: u32 = 26;
+/// ADR-074: 39/26 -> 40/27 -- pallet-storage. No call this Agent signs changes.
+pub const EXPECTED_SPEC_VERSION: u32 = 40;
+pub const EXPECTED_TRANSACTION_VERSION: u32 = 27;
 
 /// The runtime version pair an Agent build was compiled for (see
 /// [`EXPECTED_SPEC_VERSION`]/[`EXPECTED_TRANSACTION_VERSION`]): what a source

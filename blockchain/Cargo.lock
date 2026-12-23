@@ -8652,6 +8652,7 @@ dependencies = [
  "pallet-resource-market",
  "pallet-scheduling",
  "pallet-scheduling-benchmarks",
+ "pallet-storage",
  "pallet-transaction-payment",
  "parity-scale-codec",
  "polkadot-sdk",
@@ -10662,6 +10663,7 @@ dependencies = [
  "pallet-reputation",
  "pallet-resource-market",
  "pallet-scheduling",
+ "pallet-storage",
  "pallet-timestamp",
  "sp-core",
  "sp-io",
@@ -10909,6 +10911,19 @@ dependencies = [
  "sp-io",
  "sp-runtime",
  "sp-statement-store",
+]
+
+[[package]]
+name = "pallet-storage"
+version = "0.1.0"
+dependencies = [
+ "frame-support",
+ "frame-system",
+ "pallet-balances",
+ "parity-scale-codec",
+ "scale-info",
+ "sp-io",
+ "sp-runtime",
 ]
 
 [[package]]
