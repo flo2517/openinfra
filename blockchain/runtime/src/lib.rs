@@ -1511,7 +1511,7 @@ impl pallet_provider_registry::WeightInfo for ProviderRegistryWeightInfo {
     }
 
     fn activate() -> Weight {
-        measured(27_285_000, 3_802, 8, 4)
+        measured(62_844_000, 36_789, 9, 4)
     }
 }
 
