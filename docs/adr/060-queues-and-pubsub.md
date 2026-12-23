@@ -587,7 +587,7 @@ Status: **Proposed**. Built on `claude/queue-create` after the text is in, in it
 ## Amendment 6: a separate dead-letter queue through the registry (Proposed, 2026-12-23)
 
 Proposed after the queue registry landed on `main` (ADR-073, runtime 38, owner-keyed records per its Amendment 2). Amendment 1
-deferred a separate dead-letter queue to this gate. Refs #351. Rewritten after the security review of #870 (QG1 to QG7): the first
+deferred a separate dead-letter queue to this gate. Refs #351. Rewritten after the security review of #870 (QG1 to QG13): the first
 text could not be built on the store and node as they are, so it is replaced by the way below.
 
 ### What it changes
@@ -612,33 +612,34 @@ reader. The node never trusts the forwarder about what the original said.
 - No new append path and no exemption in the node: the store takes the outer entry like any other, with its own sequence and
   deadline. The original's sequence and deadline stay inside the sealed body.
 - **The signing key.** The consumer needs a composite signing key, which it does not have today (its key is the KEM key of
-  `consumer-key`). It is generated at setup with the composite scheme (ADR-050), its Ed25519 part is the consumer's account, and it
-  is stored like a producer key (mode 0600, the ML-DSA seed beside it). Its public key is the producer key of the dead-letter queue's
-  policy. This is a new `tenantctl` step and no on-chain fact.
+  `consumer-key`). It is generated at setup with the composite scheme (ADR-050), and it is stored like a producer key (mode 0600, the
+  ML-DSA seed beside it). Its public key is the producer key of the dead-letter queue's policy. This is a new `tenantctl` step and no
+  on-chain fact. The composite key's Ed25519 half is the consumer's account, so this applies to Ed25519 accounts only.
 
 ### Id, size, retention
 
-- Id: `blake2b-256("openinfra/queue-dead/v1" || source_owner || len(source_queue_id) || source_queue_id)`, 32 bytes. Ids belong to an
-  owner, and two owners may use the same raw id, so the owner is in the hash. The consumer is the owner of the dead-letter queue, so
-  one consumer gets one dead-letter queue per source. The hash is also the registry key form, so no raw id is used as a key (QG8).
+- Id: `blake2b-256("openinfra/queue-dead/v1" || consumer || source_owner || len(source_queue_id) || source_queue_id)`, 32 bytes. The
+  consumer is in the hash, so two consumers of one source get different ids (QG10). The source owner is in it too, because ids belong to
+  an owner. The next queue-id change (the id proves its owner, with a random nonce) replaces this form; until then no queue id is
+  used as a key without its owner in the id.
 - Size: an entry holds up to 256 KiB of signature and ciphertext, and the outer entry adds the composite key, its signature and the
   seal. A dead letter near the limit therefore cannot be forwarded. The limit for a forwarded entry is lowered so the outer entry
   fits, or the entry stays a marker only (QG6). The exact number is set in the first code PR, with a test at the limit.
 - Retention: at most 14 days, the maximum of Q3 (QG5). The default is the source's retention (Q4), which is 14 days at most as well.
-  A forward made later than the source's retention ends is refused, so a copy never outlives its source's erasure date (QG5).
+  A message forwarded late in the source's retention lives up to the dead-letter queue's full retention after that: a forward on day 13
+  of a 14-day source copy lives up to 14 more days (QG12). The node cannot refuse a late forward, because it does not see the source;
+  only the client can. A consumer that wants the copy gone early must delete it itself, which nothing does today.
   Erasure follows §10: the ciphertext is deleted when the dead-letter queue's retention ends.
 
 ### Marker, forward, and the state in between
 
-- Today a dead-letter marker is final, and it counts like an ack for freeing space. A dead letter not yet forwarded would disappear
-  with its segment, so this changes: the source keeps the message until the forward is confirmed.
-- The source marker is removed only after W replicas of the dead-letter queue hold the same outer entry hash. Until then the message
-  is in the state `forwarding`: it is not redelivered and not freed. A forward must be done before the source's retention ends; after
-  that the source frees the message and the dead letter is lost, so the consumer sees the message as expired, not as forwarded.
-- A message is never in neither place without the consumer being told (QG4): "never in both" across two queues cannot be had,
-  "never in neither" can.
-- A forward that times out is retried with the same outer entry: the dead-letter queue returns the existing entry for the same
-  (source owner, source queue id, producer, sequence, entry hash), so a retry is idempotent.
+- The source marker stays as it is: final, counted like an ack for freeing space, never removed (QG13). A segment is freed only after the
+  source's retention, so the entry stays on the source until then in any case. Nothing new holds the source's space.
+- The forwarding state (pending, done at W replicas) lives in the consumer's own record, not on the source node.
+- **Saved before the first send.** The consumer saves the outer entry before its first send, as for a pending send (Amendment 4).
+- **A retry resends the same bytes.** A retry after a timeout sends the saved outer entry again, and the dead-letter queue answers
+  `already_stored`. Sealing again would give another hash and a fork refusal (QG11). After a lost local record a double is possible,
+  and the reader drops it by the inner entry hash.
 
 ### Open for review (not decided here)
 
@@ -651,12 +652,11 @@ reader. The node never trusts the forwarder about what the original said.
 
 ### Tests required before code
 
-- A forward whose sealed original has a wrong producer signature, a wrong entry hash, or a wrong source owner is refused by the
-  reader, not by the node.
+- A forward whose sealed original has a wrong producer signature or a wrong entry hash is refused by the reader.
+- The reader refuses an inner entry whose source owner or source queue id differs from the consumer's pinned source policy.
 - A forward whose outer entry is not the consumer's next sequence in its own chain is refused by the node.
-- A forward after the source's retention ends is refused.
-- A forward retried after a timeout returns the same entry.
-- A message is never freed from the source before W dead-letter replicas hold its outer entry hash.
+- A retry after a timeout resends the saved bytes and gets `already_stored`; a re-sealed copy is refused as a fork.
+- Two consumers of one source get different dead-letter queue ids.
 - The dead-letter queue refuses an append or a read by anyone but its consumer.
 - A dead letter at the size limit either forwards or is refused with its reason, and the test covers the limit.
 - Break each check on purpose and see the test fail (the same rule as QA3b).
