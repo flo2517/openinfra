@@ -11,7 +11,7 @@ on:
       suites:
         description: >-
           Suite numbers to run, in order, separated by spaces. Allowed:
-          60 70 75 80 86 88 90 92 95 97 98. Suite 90 needs no extra setup; 60 and 70 need the
+          60 70 75 80 86 90 92 93 95 97 98. Suite 90 needs no extra setup; 60 and 70 need the
           on-chain scheduling flag, which this workflow sets for the whole run.
         required: true
         default: "60 70"
@@ -60,7 +60,7 @@ jobs:
           REQUESTED: ${{ inputs.suites }}
         run: |
           set -euo pipefail
-          allowed="40 60 70 75 76 80 86 88 90 92 94 95 97 98"
+          allowed="40 60 70 75 76 80 86 90 92 93 94 95 97 98"
           names=()
           for token in $REQUESTED; do
             case " $allowed " in

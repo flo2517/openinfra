@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Suite 88: ADR-049 Amendment 6 -- a provider and a validator each change their
+# Suite 93: ADR-049 Amendment 6 -- a provider and a validator each change their
 # signing key on a live chain and keep their account.
 #
 # Provider, with the Control Plane stopped (rotate-key refuses to run behind one):
