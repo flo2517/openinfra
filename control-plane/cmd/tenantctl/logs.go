@@ -1019,11 +1019,12 @@ func deleteListedHeads(dir string, leaseID uint64, stream observationbatch.Strea
 		del := func(ctx context.Context, names []string) ([]string, error) {
 			return store.DeleteNamed(ctx, node, names)
 		}
-		for _, segment := range segments {
-			if err := deleteSegmentUntilDone(context.Background(), del, bySegment[segment], deletePace, node.String(), stdout, stderr); err != nil {
-				failures = append(failures, fmt.Errorf("%s: %w", node, err))
-				break
-			}
+		wait := func(d time.Duration) error {
+			time.Sleep(d)
+			return nil
+		}
+		if err := deleteAllSegments(context.Background(), del, segments, bySegment, wait, node.String(), stdout, stderr); err != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", node, err))
 		}
 	}
 	return errors.Join(failures...)
@@ -1049,23 +1050,42 @@ func groupBySegment(names []string) (objects, segments []string, bySegment map[s
 	return objects, segments, bySegment
 }
 
-// deletePace is the wait between two runs of one segment's deletion when the node stops it (the
-// node serves ten pages a minute).
+// deletePace is the wait between two runs when the node stops the deletion (the node serves ten
+// pages a minute, shared by every segment of the node).
 const deletePace = time.Minute
 
-// maxDeleteRuns bounds the runs of one segment, so a node that never progresses ends the command.
+// maxDeleteRuns bounds the runs of one segment, so a node that never ends the segment stops the command.
 const maxDeleteRuns = 100_000
+
+// maxIdleRuns bounds the runs in a row that delete nothing, so a node that never progresses ends
+// the command, after about this many paces.
+const maxIdleRuns = 60
 
 // namedDelete is DeleteNamed on one node.
 type namedDelete func(ctx context.Context, names []string) ([]string, error)
 
+// deleteAllSegments deletes every segment's names on one node. A segment that fails does not stop
+// the others (SG26b): the pace is shared by the node's segments, so a segment that finds the pace
+// used up waits, and the rest still run. The failures are joined.
+func deleteAllSegments(ctx context.Context, del namedDelete, segments []string, bySegment map[string][]string, wait func(time.Duration) error, node string, stdout, stderr io.Writer) error {
+	var failures []error
+	for _, segment := range segments {
+		if err := deleteSegmentUntilDone(ctx, del, bySegment[segment], wait, node, stdout, stderr); err != nil {
+			failures = append(failures, fmt.Errorf("segment %s: %w", segment, err))
+		}
+	}
+	return errors.Join(failures...)
+}
+
 // deleteSegmentUntilDone deletes the names of one segment, and keeps going after the node stops it.
 // A stop says every name up to After is handled (storage's StoppedError), so the next run starts
-// with the names after it, in the same command, after the pace. A stop with no progress, or
-// anything but a stop, ends it. A name the node does not list is reported and finishes the segment.
-func deleteSegmentUntilDone(ctx context.Context, del namedDelete, names []string, pause time.Duration, node string, stdout, stderr io.Writer) error {
+// with the names after it, after the pace. A run that deletes nothing is waited out too, and only
+// maxIdleRuns of them in a row end the segment. A name the node does not list is reported and
+// finishes the segment. Anything else that fails ends it.
+func deleteSegmentUntilDone(ctx context.Context, del namedDelete, names []string, wait func(time.Duration) error, node string, stdout, stderr io.Writer) error {
 	remaining := slices.Clone(names)
 	sort.Strings(remaining)
+	idle := 0
 	for runs := 1; len(remaining) > 0; runs++ {
 		if runs > maxDeleteRuns {
 			return fmt.Errorf("%d name(s) still listed after %d runs: stopping", len(remaining), runs)
@@ -1084,8 +1104,13 @@ func deleteSegmentUntilDone(ctx context.Context, del namedDelete, names []string
 			}
 			return nil
 		}
-		if stopped.After == "" && len(deleted) == 0 {
-			return fmt.Errorf("no progress before the stop: %w", stopped)
+		if len(deleted) == 0 && stopped.After == "" {
+			idle++
+			if idle >= maxIdleRuns {
+				return fmt.Errorf("no progress in %d runs: %w", idle, stopped)
+			}
+		} else {
+			idle = 0
 		}
 		var next []string
 		for _, name := range remaining {
@@ -1095,11 +1120,9 @@ func deleteSegmentUntilDone(ctx context.Context, del namedDelete, names []string
 		}
 		fmt.Fprintf(stderr, "%s: paused after %q with %d name(s) left; continuing\n", node, stopped.After, len(next))
 		remaining = next
-		if len(remaining) > 0 && pause > 0 {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(pause):
+		if len(remaining) > 0 {
+			if err := wait(deletePace); err != nil {
+				return err
 			}
 		}
 	}
