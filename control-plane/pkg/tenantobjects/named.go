@@ -108,9 +108,38 @@ func (s *Store) ListNamed(ctx context.Context, address NodeAddress, prefix, star
 	return n.listNamed(ctx, prefix, startAfter)
 }
 
+// StoppedError means DeleteNamed did not reach the end of its names, for
+// instance because the node serves ten pages a minute. Every name up to After
+// was handled: run again, later, with the names that follow it.
+type StoppedError struct {
+	// After is the last name handled, empty if none was.
+	After string
+	Err   error
+}
+
+func (e *StoppedError) Error() string {
+	if e.After == "" {
+		return fmt.Sprintf("stopped before the first name: %v", e.Err)
+	}
+	return fmt.Sprintf("stopped after %q: %v", e.After, e.Err)
+}
+
+func (e *StoppedError) Unwrap() error { return e.Err }
+
+// justBefore is a string that sorts before name and after every name of
+// printable ASCII that sorts before it, but for name's own beginnings. A
+// listing that starts after it starts at name.
+func justBefore(name string) string {
+	last := len(name) - 1
+	return name[:last] + string(rune(name[last]-1)) + "\x7f"
+}
+
 // DeleteNamed deletes, on the node at address, the bytes of the given names of
-// one lease. The node keeps each name, marked as no longer held. A name the
-// node does not list is reported with ErrNotNamed after the others are done.
+// one lease, and of no other name. The node keeps each name, marked as no
+// longer held. It lists from the first wanted name on and deletes page by page,
+// in byte order: a failure returns the names already deleted with a
+// *StoppedError. A name the node does not list is reported with ErrNotNamed.
+// Names that share a longer prefix make shorter listings.
 func (s *Store) DeleteNamed(ctx context.Context, address NodeAddress, names []string) (deleted []string, err error) {
 	if len(names) == 0 {
 		return nil, nil
@@ -130,50 +159,62 @@ func (s *Store) DeleteNamed(ctx context.Context, address NodeAddress, names []st
 	if !strings.HasPrefix(prefix, lease) {
 		return nil, errors.New("tenantobjects: delete the names of one lease at a time")
 	}
-	ctx, cancel := context.WithTimeout(ctx, namedCallBound)
+	dialing, cancel := context.WithTimeout(ctx, namedCallBound)
 	defer cancel()
-	n, err := s.namedNode(ctx, address)
+	n, err := s.namedNode(dialing, address)
 	if err != nil {
 		return nil, err
 	}
 	defer n.close()
 
-	found := map[string]NamedObject{}
-	startAfter := ""
-	for {
-		page, err := n.listNamed(ctx, prefix, startAfter)
-		if err != nil {
-			return nil, err
-		}
-		for _, object := range page.Objects {
-			if _, ok := slices.BinarySearch(wanted, object.Name); ok {
-				found[object.Name] = object
-			}
-		}
-		if !page.More || len(found) == len(wanted) {
-			break
-		}
-		startAfter = page.Objects[len(page.Objects)-1].Name
-		if startAfter >= wanted[len(wanted)-1] {
-			break
-		}
-	}
 	var missing []string
-	for _, name := range wanted {
-		object, ok := found[name]
-		if !ok {
-			missing = append(missing, name)
-			continue
+	handled, next := "", 0
+	// report adds the names not listed to why the deletion stopped, if it did.
+	report := func(stopped error) error {
+		if len(missing) == 0 {
+			return stopped
 		}
-		if object.Held {
-			if err := n.delete(ctx, Hash(object.BlobID)); err != nil {
-				return deleted, fmt.Errorf("delete %q: %w", name, err)
+		return errors.Join(stopped, fmt.Errorf("%w: %s", ErrNotNamed, strings.Join(missing, ", ")))
+	}
+	stop := func(cause error) ([]string, error) {
+		return deleted, report(&StoppedError{After: handled, Err: cause})
+	}
+	startAfter := justBefore(wanted[0])
+	for next < len(wanted) {
+		bounded, cancel := context.WithTimeout(ctx, namedCallBound)
+		page, err := n.listNamed(bounded, prefix, startAfter)
+		cancel()
+		if err != nil {
+			return stop(err)
+		}
+		listed := page.Objects
+		// Every wanted name up to the end of the page is settled by it.
+		for next < len(wanted) && (!page.More || wanted[next] <= listed[len(listed)-1].Name) {
+			name := wanted[next]
+			at, found := slices.BinarySearchFunc(listed, name,
+				func(object NamedObject, name string) int { return strings.Compare(object.Name, name) })
+			switch {
+			case !found:
+				missing = append(missing, name)
+			case listed[at].Held:
+				bounded, cancel := context.WithTimeout(ctx, namedCallBound)
+				err := n.delete(bounded, Hash(listed[at].BlobID))
+				cancel()
+				if err != nil {
+					return stop(fmt.Errorf("delete %q: %w", name, err))
+				}
+				deleted = append(deleted, name)
+			default:
+				deleted = append(deleted, name)
 			}
+			handled = name
+			next++
 		}
-		deleted = append(deleted, name)
+		if next == len(wanted) || !page.More {
+			break
+		}
+		// Skip the names between this page and the next wanted one.
+		startAfter = max(listed[len(listed)-1].Name, justBefore(wanted[next]))
 	}
-	if len(missing) > 0 {
-		return deleted, fmt.Errorf("%w: %s", ErrNotNamed, strings.Join(missing, ", "))
-	}
-	return deleted, nil
+	return deleted, report(nil)
 }

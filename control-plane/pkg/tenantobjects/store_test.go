@@ -51,6 +51,10 @@ type fakeNode struct {
 	// ignore the cursor.
 	names    map[string]Hash
 	disorder bool
+	// pages, when set, is how many listings the node serves; asked is where
+	// each one it served started.
+	pages int
+	asked []string
 
 	address NodeAddress
 	key     [32]byte

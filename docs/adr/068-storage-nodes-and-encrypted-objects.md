@@ -261,7 +261,9 @@ read that image's layers. Giving it the storage key or the index would give it e
      `pallet-lease::Leases`). The grant's chain must be that chain, the lease must be Created or Active on
      the finalized head, the newest block the source knows must be before its end, and its provider must be
      the reader's key. That compares the lease's provider account with the key: an Agent's account is its
-     identity key (ADR-044 §1.2), and where the registry names another key the node refuses. The provider's
+     identity key (ADR-044 §1.2), and where the registry names another key the node refuses. Once an
+     Agent has rotated its key (ADR-049 Amendment 6), the node compares the reader with the account's
+     present key on the finalized chain: a rotation ends the grants that name the old key. The provider's
      status is not looked at. An answer is reused for 6 seconds, a failed read for 1. The node refuses
      when it has no chain source (`chain_mode = off`), when the read fails and when the source is not
      ready (another runtime version, finality too far behind). A node's operator who wants to serve grants

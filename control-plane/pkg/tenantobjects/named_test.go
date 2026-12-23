@@ -5,12 +5,15 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
 	"testing"
 
 	storagev1 "github.com/openinfra/network/protocol/generated/go/storage/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // namedNodeKeys answers the key of one fake node.
@@ -22,6 +25,10 @@ func (k namedNodeKeys) NodeKey(context.Context, [32]byte) ([32]byte, error) { re
 func (n *fakeNode) ListNamedBlobs(_ context.Context, request *storagev1.ListNamedBlobsRequest) (*storagev1.ListNamedBlobsResponse, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.pages > 0 && len(n.asked) == n.pages {
+		return nil, status.Error(codes.ResourceExhausted, "too many listings")
+	}
+	n.asked = append(n.asked, request.StartAfter)
 	answer := &storagev1.ListNamedBlobsResponse{FinalizedHeight: 9}
 	for _, name := range slices.Sorted(maps.Keys(n.names)) {
 		if !strings.HasPrefix(name, request.Prefix) || name <= request.StartAfter && !n.disorder {
@@ -84,5 +91,51 @@ func TestNamedObjectsAreListedAndDeletedByName(t *testing.T) {
 	node.disorder = true
 	if _, err := store.ListNamed(ctx, node.address, "observation/7/", "observation/7/stdout/a/2"); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("a listing out of order: %v", err)
+	}
+}
+
+func TestADeletionStartsAtTheFirstNameAndSaysWhereItStopped(t *testing.T) {
+	node := startNode(t, 1)
+	node.names = map[string]Hash{}
+	const prefix = "observation/7/stdout/a/head-"
+	name := func(i int) string { return fmt.Sprintf("%s%02d", prefix, i) }
+	for i := range 20 {
+		node.names[name(i)] = Hash{byte(i + 1)}
+		node.blobs[Hash{byte(i + 1)}] = []byte("x")
+	}
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := Open(Config{Key: key, Keys: namedNodeKeys{node}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	wanted := []string{name(10), name(11), name(13), name(18)}
+
+	// The node serves one page, then paces: what that page settled is deleted.
+	node.pages = 1
+	deleted, err := store.DeleteNamed(ctx, node.address, wanted)
+	var stopped *StoppedError
+	if !errors.As(err, &stopped) || stopped.After != name(11) || status.Code(stopped.Err) != codes.ResourceExhausted {
+		t.Fatalf("deleted %v, %v", deleted, err)
+	}
+	if !slices.Equal(deleted, wanted[:2]) || len(node.blobs) != 18 {
+		t.Fatalf("deleted %v, %d blobs left", deleted, len(node.blobs))
+	}
+	// Nothing before the first wanted name was listed.
+	if len(node.asked) != 1 || node.asked[0] >= name(10) || node.asked[0] < name(9) {
+		t.Fatalf("listed from %q", node.asked)
+	}
+
+	// Run again with what follows: the names between are skipped, not deleted.
+	node.pages, node.asked = 0, nil
+	deleted, err = store.DeleteNamed(ctx, node.address, wanted[2:])
+	if err != nil || !slices.Equal(deleted, wanted[2:]) || len(node.blobs) != 16 {
+		t.Fatalf("deleted %v, %v, %d blobs left", deleted, err, len(node.blobs))
+	}
+	if len(node.asked) != 2 || node.asked[1] < name(17) {
+		t.Fatalf("listed from %q", node.asked)
 	}
 }

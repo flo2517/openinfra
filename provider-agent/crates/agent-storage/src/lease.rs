@@ -19,10 +19,12 @@ const KEPT: usize = 512;
 /// The chain, as far as the node needs it.
 #[tonic::async_trait]
 pub trait Leases: Send + Sync {
-    /// The provider of lease `id` of the chain `genesis` while the lease runs:
-    /// it is Created or Active on the finalized chain and its end block has not
-    /// come. `None` if this is another chain, there is no such lease or it is
-    /// over. An error is why it cannot be told.
+    /// The key that acts for the provider of lease `id` of the chain `genesis`
+    /// while the lease runs: it is Created or Active on the finalized chain and
+    /// its end block has not come. The key is the provider's account, or the
+    /// one it has rotated to (ADR-049 Amendment 6). `None` if this is another
+    /// chain, there is no such lease or it is over. An error is why it cannot
+    /// be told.
     async fn running_provider(
         &self,
         genesis: &[u8; 32],
