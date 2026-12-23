@@ -43,6 +43,8 @@ type fakeNode struct {
 	refuseDeletes bool
 	// silent answers no challenge, as a node that is stopped.
 	silent bool
+	// onGet runs once, as the next download starts.
+	onGet func()
 	// cutAfter ends a download as the node's time bound does, after that many
 	// leaves. Zero: never.
 	cutAfter int
@@ -172,6 +174,13 @@ func (n *fakeNode) held(ctx context.Context, id []byte, request proto.Message) (
 }
 
 func (n *fakeNode) GetBlob(request *storagev1.GetBlobRequest, stream storagev1.StorageNodeService_GetBlobServer) error {
+	n.mu.Lock()
+	hook := n.onGet
+	n.onGet = nil
+	n.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	leaves, hashes, err := n.held(stream.Context(), request.BlobId, request)
 	if err != nil {
 		return err

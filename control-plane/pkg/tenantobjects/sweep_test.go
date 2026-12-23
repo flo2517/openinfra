@@ -9,6 +9,24 @@ import (
 	"time"
 )
 
+// holderNodes are the nodes an entry lists, in its order.
+func holderNodes(t *testing.T, f *fixture, name string) []*fakeNode {
+	t.Helper()
+	e, _, err := f.store.entry(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []*fakeNode
+	for _, holder := range e.Holders {
+		for _, node := range f.nodes {
+			if node.address.String() == holder {
+				out = append(out, node)
+			}
+		}
+	}
+	return out
+}
+
 // lose empties a node and returns a func that gives it back what it held.
 func lose(node *fakeNode) func() {
 	var held map[Hash][]byte
@@ -128,5 +146,122 @@ func TestASweepRepairsBelowTheQuorumAtOnceAndSaysWhenItCannot(t *testing.T) {
 	short = sweep(t, w, 1)
 	if len(short) != 1 || short[0].Action != SweepFailed || !errors.Is(short[0].Err, ErrUnavailable) {
 		t.Fatalf("no copy left: %+v", short)
+	}
+}
+
+func TestARepairReadsWithoutTheIndexLockAndLeavesWhatWasRemovedForPrune(t *testing.T) {
+	f := newFixture(t, 4)
+	ctx := context.Background()
+	if _, err := f.store.Put(ctx, "a", bytes.NewReader(pattern(3000)), f.addresses()[:3], false); err != nil {
+		t.Fatal(err)
+	}
+	holders := holderNodes(t, f, "a")
+	gone := holders[2]
+	lose(gone)
+	gone.set(func() { gone.refusePuts = true })
+	var during error
+	// As the second copy is asked for, the first being read already.
+	holders[1].set(func() {
+		holders[1].onGet = func() {
+			// Both need the lock.
+			if _, err := f.store.Put(ctx, "b", bytes.NewReader(pattern(10)), f.addresses()[1:], false); err != nil {
+				during = err
+				return
+			}
+			_, during = f.store.Remove(ctx, "a")
+		}
+	})
+	result, err := f.store.Repair(ctx, "a", f.addresses())
+	if during != nil || !errors.Is(err, ErrNoSuchObject) || len(result.Written) == 0 || result.After != nil {
+		t.Fatalf("during %v: %v, %+v", during, err, result)
+	}
+	if _, err := f.store.Prune(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Only "b" is left anywhere.
+	for i, node := range f.nodes {
+		if held := holds(node); held > 1 || (node == gone && held != 0) {
+			t.Fatalf("node %d holds %d blobs", i, held)
+		}
+	}
+}
+
+func TestANodeThatLosesWhatItWasSentIsLeftAside(t *testing.T) {
+	f := newFixture(t, 4)
+	if _, err := f.store.Put(context.Background(), "a", bytes.NewReader(pattern(3000)), f.addresses()[:3], false); err != nil {
+		t.Fatal(err)
+	}
+	w := &Sweeper{Store: f.store, Nodes: f.addresses(), Grace: time.Hour}
+	for pass := range AsideAfter {
+		lose(f.nodes[0])
+		if short := sweep(t, w, 1); len(short) != 1 || short[0].Action != SweepRepaired || holds(f.nodes[0]) != 1 {
+			t.Fatalf("pass %d: %+v", pass, short)
+		}
+	}
+	lose(f.nodes[0])
+	report, err := w.Pass(context.Background())
+	if err != nil || len(report.Aside) != 1 || report.Aside[0] != f.nodes[0].address.Account {
+		t.Fatalf("got %+v, %v", report, err)
+	}
+	if len(report.Short) != 1 || report.Short[0].Action != SweepRepaired || holds(f.nodes[0]) != 0 || holds(f.nodes[3]) != 1 {
+		t.Fatalf("the copy went elsewhere: %+v", report.Short)
+	}
+}
+
+func TestARepublicationPublishesRepairsAloneAndNotTooOften(t *testing.T) {
+	f := newFixture(t, 4)
+	ctx := context.Background()
+	chain := newFakeChain()
+	f.put(t, f.store, "a", "alpha", false)
+	f.publish(t, f.store, chain)
+	now := time.Unix(100_000, 0)
+	w := &Sweeper{Store: f.store, Nodes: f.addresses()}
+	r := &Republication{Store: f.store, Chain: chain, Name: "photos", Nodes: f.addresses(),
+		Spacing: time.Hour, now: func() time.Time { return now }}
+	// pass loses what a holder of "a" has, sweeps, and runs meanwhile before
+	// the publication.
+	pass := func(losing bool, meanwhile func()) (*PublishResult, time.Duration, error) {
+		t.Helper()
+		if losing {
+			lose(holderNodes(t, f, "a")[0])
+		}
+		if err := r.Begin(); err != nil {
+			t.Fatal(err)
+		}
+		report, err := w.Pass(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if meanwhile != nil {
+			meanwhile()
+		}
+		return r.End(ctx, report)
+	}
+
+	if result, _, err := pass(true, nil); err != nil || result == nil || result.Sequence != 2 {
+		t.Fatalf("after a repair: %+v, %v", result, err)
+	}
+	now = now.Add(20 * time.Minute)
+	if result, wait, err := pass(true, nil); err != nil || result != nil || wait != 40*time.Minute || !r.Owed() {
+		t.Fatalf("too soon: %+v, %v, %v", result, wait, err)
+	}
+	now = now.Add(40 * time.Minute)
+	if result, _, err := pass(false, nil); err != nil || result == nil || result.Sequence != 3 || r.Owed() {
+		t.Fatalf("what was owed: %+v, %v", result, err)
+	}
+
+	// A change the tenant makes between the repair and the publication is
+	// theirs to publish, and so is one made before the pass.
+	now = now.Add(2 * time.Hour)
+	result, _, err := pass(true, func() { f.put(t, f.store, "b", "beta", false) })
+	if result != nil || !errors.Is(err, ErrUnpublishedChanges) || r.Owed() {
+		t.Fatalf("changed during the pass: %+v, %v", result, err)
+	}
+	result, _, err = pass(true, nil)
+	if result != nil || !errors.Is(err, ErrUnpublishedChanges) {
+		t.Fatalf("changed before the pass: %+v, %v", result, err)
+	}
+	if status, err := f.store.Status(); err != nil || status.Sequence != 3 || !status.Unpublished {
+		t.Fatalf("got %+v, %v", status, err)
 	}
 }

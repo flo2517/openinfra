@@ -30,7 +30,21 @@ type Sweeper struct {
 	// short is what is remembered of each object under Replicas, by name and
 	// blob.
 	short map[string]shortObject
+	// wrote is what a repair sent and to whom; strikes counts the passes in
+	// which an account no longer had some of it.
+	wrote   map[sentCopy]bool
+	strikes map[[32]byte]int
 }
+
+type sentCopy struct {
+	object  string
+	account [32]byte
+}
+
+// AsideAfter is after how many such passes a node is sent nothing more, so
+// that one which takes copies and loses them is not fed for ever, each time at
+// the price of an upload and, for a published bucket, of a fee.
+const AsideAfter = 3
 
 type shortObject struct {
 	// due is when an object with a quorum may next be repaired.
@@ -61,6 +75,8 @@ type SweepResult struct {
 	Err       error
 	// Failures are the nodes a repair could not use.
 	Failures []NodeFailure
+	// IndexBefore and IndexAfter are RepairResult's Before and After.
+	IndexBefore, IndexAfter []byte
 }
 
 // SweepReport is what one pass found. Short lists only the objects that did not
@@ -68,6 +84,8 @@ type SweepResult struct {
 type SweepReport struct {
 	Checked int
 	Short   []SweepResult
+	// Aside are the accounts this pass stopped sending copies to.
+	Aside [][32]byte
 }
 
 // Pass audits each object once, one random leaf per holder, and repairs those
@@ -91,6 +109,25 @@ func (w *Sweeper) Pass(ctx context.Context) (SweepReport, error) {
 	// A node that could not be reached is not dialled again for the audits of
 	// this pass: each attempt may take a minute.
 	unreachable := map[string]error{}
+	if w.wrote == nil {
+		w.wrote, w.strikes = map[sentCopy]bool{}, map[[32]byte]int{}
+	}
+	aside := map[[32]byte]bool{}
+	for account, strikes := range w.strikes {
+		aside[account] = strikes >= AsideAfter
+	}
+	// One strike a pass, however many copies a wiped disk lost.
+	struck := map[[32]byte]bool{}
+	strike := func(account [32]byte) {
+		if !struck[account] {
+			struck[account] = true
+			w.strikes[account]++
+			if w.strikes[account] == AsideAfter {
+				aside[account] = true
+				report.Aside = append(report.Aside, account)
+			}
+		}
+	}
 	for _, object := range objects {
 		if err := ctx.Err(); err != nil {
 			return report, err
@@ -104,6 +141,7 @@ func (w *Sweeper) Pass(ctx context.Context) (SweepReport, error) {
 			continue
 		}
 		report.Checked++
+		key := object.Name + "\x00" + string(id[:])
 		accounts := map[[32]byte]bool{}
 		// lost: a holder answered, and its copy is gone or wrong.
 		lost := false
@@ -117,8 +155,14 @@ func (w *Sweeper) Pass(ctx context.Context) (SweepReport, error) {
 				accounts[address.Account] = true
 				continue
 			}
-			switch code := status.Code(err); {
-			case code == codes.Unavailable || code == codes.DeadlineExceeded:
+			code := status.Code(err)
+			silent := code == codes.Unavailable || code == codes.DeadlineExceeded
+			if sent := (sentCopy{key, address.Account}); !silent && w.wrote[sent] {
+				delete(w.wrote, sent)
+				strike(address.Account)
+			}
+			switch {
+			case silent:
 				unreachable[holder] = err
 			case code == codes.NotFound || code == codes.DataLoss || errors.Is(err, ErrCorrupt):
 				lost = true
@@ -131,7 +175,6 @@ func (w *Sweeper) Pass(ctx context.Context) (SweepReport, error) {
 			continue
 		}
 
-		key := object.Name + "\x00" + string(id[:])
 		result := SweepResult{Name: object.Name, Answering: len(accounts)}
 		state, known := w.short[key]
 		if !known {
@@ -147,8 +190,14 @@ func (w *Sweeper) Pass(ctx context.Context) (SweepReport, error) {
 			report.Short = append(report.Short, result)
 			continue
 		}
-		repaired, err := w.Store.Repair(ctx, object.Name, w.Nodes)
+		repaired, err := w.Store.repair(ctx, object.Name, w.Nodes, aside)
 		result.Failures = repaired.Failures
+		result.IndexBefore, result.IndexAfter = repaired.Before, repaired.After
+		for _, holder := range repaired.Written {
+			if address, err := ParseNodeAddress(holder); err == nil {
+				w.wrote[sentCopy{key, address.Account}] = true
+			}
+		}
 		switch {
 		case errors.Is(err, ErrNoSuchObject):
 			continue

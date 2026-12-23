@@ -19,6 +19,8 @@ const (
 	defaultRepairGrace = 24 * time.Hour
 	// minRepairEvery keeps a mistyped duration from hammering the nodes.
 	minRepairEvery = time.Minute
+	// republishSpacing bounds the fees a command left running can pay.
+	republishSpacing = 6 * time.Hour
 )
 
 // checkRepairFlags holds `repair` to one object, or to --all and its flags.
@@ -50,32 +52,31 @@ func checkRepairFlags(flags *flag.FlagSet, f objectFlags) error {
 }
 
 // repairAll makes one pass over the index, or one every --every until ctx ends.
-// With --bucket, a pass that moved copies publishes the list again, unless it
-// already held changes the tenant had not published.
+// With --bucket, passes that moved copies publish the list again, unless it
+// holds changes the tenant has not published.
 func repairAll(ctx context.Context, store *tenantobjects.Store, chain tenantobjects.Chain,
 	nodes []tenantobjects.NodeAddress, f objectFlags, stdout, stderr io.Writer) error {
 	sweeper := &tenantobjects.Sweeper{Store: store, Nodes: nodes}
 	if f.every > 0 {
 		sweeper.Grace = f.grace
 	}
-	// publishDue is a publication a failed attempt still owes.
-	publishDue := false
+	var republication *tenantobjects.Republication
+	if f.bucket != "" {
+		republication = &tenantobjects.Republication{Store: store, Chain: chain, Name: f.bucket, Nodes: nodes}
+		if f.every > 0 {
+			republication.Spacing = republishSpacing
+		}
+	}
 	for {
-		publishable := false
-		if f.bucket != "" {
-			state, err := store.Status()
-			if err != nil {
+		if republication != nil {
+			if err := republication.Begin(); err != nil {
 				return err
 			}
-			if !state.Published || state.Name != f.bucket {
-				return fmt.Errorf("this index is not the published bucket %q: `object publish` it first", f.bucket)
-			}
-			publishable = publishDue || !state.Unpublished
 		}
 		report, err := sweeper.Pass(ctx)
 		repaired, waiting, failed := printSweep(report, stdout, stderr)
 		if ctx.Err() != nil {
-			return nil // Stopped by the tenant.
+			break // Stopped by the tenant.
 		}
 		if err != nil {
 			fmt.Fprintf(stderr, "tenantctl: the pass did not finish: %v\n", err)
@@ -85,18 +86,18 @@ func repairAll(ctx context.Context, store *tenantobjects.Store, chain tenantobje
 		}
 
 		var publishErr error
-		if f.bucket != "" && (repaired > 0 || publishDue) {
+		if republication != nil {
+			result, wait, err := republication.End(ctx, report)
 			switch {
-			case !publishable:
-				fmt.Fprintf(stderr, "tenantctl: bucket %q had unpublished changes before this pass: `object publish` records them and the repair\n", f.bucket)
-			default:
-				result, err := store.Publish(ctx, chain, f.bucket, nodes)
-				publishDue, publishErr = err != nil, err
-				if err != nil {
-					fmt.Fprintf(stderr, "tenantctl: publishing %q: %v\n", f.bucket, err)
-				} else {
-					fmt.Fprintf(stdout, "published %q again: sequence %d\n", f.bucket, result.Sequence)
-				}
+			case errors.Is(err, tenantobjects.ErrUnpublishedChanges):
+				fmt.Fprintf(stderr, "tenantctl: bucket %q has unpublished changes: `object publish` records them and the repair\n", f.bucket)
+			case err != nil:
+				publishErr = err
+				fmt.Fprintf(stderr, "tenantctl: publishing %q: %v\n", f.bucket, err)
+			case result != nil:
+				fmt.Fprintf(stdout, "published %q again: sequence %d\n", f.bucket, result.Sequence)
+			case wait > 0:
+				fmt.Fprintf(stdout, "%q is published again in %s\n", f.bucket, wait.Round(time.Minute))
 			}
 		}
 
@@ -108,14 +109,23 @@ func repairAll(ctx context.Context, store *tenantobjects.Store, chain tenantobje
 		}
 		select {
 		case <-ctx.Done():
-			return nil
 		case <-time.After(f.every):
+			continue
 		}
+		break
 	}
+	if republication != nil && republication.Owed() {
+		fmt.Fprintf(stderr, "tenantctl: repairs are not published yet: `object publish` %q\n", f.bucket)
+	}
+	return nil
 }
 
 // printSweep says what a pass did, and counts it.
 func printSweep(report tenantobjects.SweepReport, stdout, stderr io.Writer) (repaired, waiting, failed int) {
+	for _, account := range report.Aside {
+		fmt.Fprintf(stderr, "tenantctl: warning: node %x lost copies written to it in %d passes: nothing more is sent to it until the command starts again\n",
+			account, tenantobjects.AsideAfter)
+	}
 	for _, result := range report.Short {
 		for _, failure := range result.Failures {
 			fmt.Fprintf(stderr, "tenantctl: warning: %q: node: %v\n", result.Name, failure)
