@@ -248,30 +248,39 @@ func sameParty(a, b Mailbox) bool {
 	return false
 }
 
-// DistinctParties counts the mailboxes that no single party can answer for
-// together. Mailboxes linked through a third one are one party.
-func DistinctParties(mailboxes []Mailbox) int {
-	group := make([]int, len(mailboxes))
-	for i := range group {
-		group[i] = i
-	}
-	parties := len(mailboxes)
+// partiesOf gives each mailbox the number of its party. Mailboxes linked through a
+// third one are one party.
+func partiesOf(mailboxes []Mailbox) []int {
+	party := make([]int, len(mailboxes))
 	for i := range mailboxes {
+		party[i] = i
 		for j := range i {
-			if group[i] == group[j] || !sameParty(mailboxes[i], mailboxes[j]) {
+			if party[i] == party[j] || !sameParty(mailboxes[i], mailboxes[j]) {
 				continue
 			}
-			from, to := group[i], group[j]
-			for k := range group {
-				if group[k] == from {
-					group[k] = to
+			from, to := party[i], party[j]
+			for k := range i + 1 {
+				if party[k] == from {
+					party[k] = to
 				}
 			}
-			parties--
 		}
 	}
-	return parties
+	return party
 }
+
+// countParties counts the different numbers partiesOf gave.
+func countParties(parties []int) int {
+	seen := map[int]bool{}
+	for _, party := range parties {
+		seen[party] = true
+	}
+	return len(seen)
+}
+
+// DistinctParties counts the mailboxes that no single party can answer for
+// together.
+func DistinctParties(mailboxes []Mailbox) int { return countParties(partiesOf(mailboxes)) }
 
 // ConfiguredMailboxes reads an operator's own list: comma-separated URLs, and the CA
 // file of each in the same order. One CA file for several mailboxes is accepted, and

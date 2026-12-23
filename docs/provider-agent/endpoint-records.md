@@ -45,12 +45,19 @@ must use common mailboxes: a provider the validators find no record of is scored
   network. The list is never asked of the node.
 - Both log the list's hash at start. Compare it with the one the network published.
   `networkvalidator mailboxes <chain-spec.json>` checks a file and prints its hash.
-- A malformed list stops both at start.
+- A malformed list stops both at start. So does a spec file that cannot be read or
+  does not match `chain_spec_sha256`.
+- The Agent publishes its `advertised_endpoint` without any other setting, and says at
+  start that the address is public: anyone who knows the provider's key can read it from
+  a mailbox. To opt out, leave `advertised_endpoint` empty. The Agent then publishes
+  nothing and logs an error, and validators score it zero.
 - `AGENT_ENDPOINT_MAILBOXES` and `VALIDATOR_ENDPOINT_MAILBOXES` replace the list, with a
   warning. If none of your mailboxes is on the list, the Agent logs an error every hour:
   add one of the list, or unset the variable.
 - A new list is a new spec file and a restart. Update the Agents first, then the
   validators, and update `chain_spec_sha256` where it is set.
+- **Upgrade note:** an Agent whose chain spec file was replaced without updating
+  `chain_spec_sha256` no longer starts. Before the list existed it could start.
 
 To publish or change the list, write the entries in a JSON file (`url`, `operator`,
 `ca`), put them in the spec, and check the result before you publish it:
