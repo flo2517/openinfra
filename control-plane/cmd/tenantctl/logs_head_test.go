@@ -274,7 +274,7 @@ func TestDeleteRefusesAnUnverifiedHeadAndTheNewest(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, own), blob, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "junk.head"), []byte("not a head"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "observation_42_stdout_"+strings.Repeat("1", 32)+"_head-junk.head"), []byte("not a head"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	var out, errs strings.Builder
@@ -282,11 +282,43 @@ func TestDeleteRefusesAnUnverifiedHeadAndTheNewest(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "cannot be read or verified") {
 		t.Fatalf("an unverified head in the folder did not refuse: %v", err)
 	}
-	if err := os.Remove(filepath.Join(dir, "junk.head")); err != nil {
+	if err := os.Remove(filepath.Join(dir, "observation_42_stdout_"+strings.Repeat("1", 32)+"_head-junk.head")); err != nil {
 		t.Fatal(err)
 	}
 	err = deleteListedHeads(dir, 42, observationbatch.StreamStdout, pub, filled(0xaa), []string{own}, "k", "n", "c", false, true, &out, &errs)
 	if err == nil || !strings.Contains(err.Error(), "newest verified head") {
 		t.Fatalf("the newest verified head was not refused: %v", err)
+	}
+}
+
+// SG26: a large folder becomes one call per segment, each with only that segment's names, and
+// nothing is dropped or repeated.
+func TestGroupBySegmentOnALargeFolder(t *testing.T) {
+	var local []string
+	for seg := 0; seg < 2; seg++ {
+		segHex := strings.Repeat(string(rune('a'+seg)), 32)
+		for i := 0; i < 6_000; i++ {
+			local = append(local, fmt.Sprintf("observation_42_stdout_%s_head-%020d-none.head", segHex, i))
+		}
+	}
+	objects, segments, bySegment := groupBySegment(local)
+	if len(objects) != 12_000 || len(segments) != 2 {
+		t.Fatalf("%d objects in %d segments", len(objects), len(segments))
+	}
+	total := 0
+	for _, segment := range segments {
+		group := bySegment[segment]
+		total += len(group)
+		for _, object := range group {
+			if !strings.HasPrefix(object, segment+"/head-") {
+				t.Fatalf("a name in another segment's call: %s", object)
+			}
+		}
+	}
+	if total != 12_000 {
+		t.Fatalf("the calls carry %d names, want 12000", total)
+	}
+	if !strings.HasPrefix(objects[0], "observation/42/stdout/") {
+		t.Fatalf("the object name is not the writer's: %s", objects[0])
 	}
 }
