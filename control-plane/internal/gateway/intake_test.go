@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -33,7 +34,7 @@ func post(t *testing.T, in *Intake, body []byte) *httptest.ResponseRecorder {
 
 func intakeFor(t *testing.T, c *IngressCaller, d *Declared, head uint64, err error) *Intake {
 	t.Helper()
-	in, e := NewIntake("127.0.0.1:0", c, d, func(context.Context) (uint64, error) { return head, err })
+	in, e := NewIntake(c, d, func(context.Context) (string, uint64, error) { return "0xabc", head, err })
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -101,10 +102,88 @@ func TestAnOversizedBodyIsRefused(t *testing.T) {
 
 func TestTheIntakeListensOnLoopbackOnly(t *testing.T) {
 	c, _, _, _, _ := callerFixture(t, activeFacts())
-	for _, addr := range []string{"0.0.0.0:8080", "192.0.2.10:8080", ":8080"} {
-		_, err := NewIntake(addr, c, NewDeclared(), func(context.Context) (uint64, error) { return 1, nil })
-		if err != ErrIntakeNotLoopback {
+	in, err := NewIntake(c, NewDeclared(), func(context.Context) (string, uint64, error) { return "0x1", 1, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, addr := range []string{"0.0.0.0:0", "192.0.2.10:0", ":0", "[2001:db8::1]:0"} {
+		if _, err := in.Listen(addr); err != ErrIntakeNotLoopback {
 			t.Fatalf("%s: err = %v; want ErrIntakeNotLoopback", addr, err)
 		}
+	}
+	ln, err := in.Listen("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = ln.Close()
+}
+
+// A listener whose own address is not loopback is refused even when the text it
+// was given looked fine: Serve checks the address the listener has.
+type fakeListener struct{ addr net.Addr }
+
+func (f fakeListener) Accept() (net.Conn, error) { return nil, errors.New("unused") }
+func (f fakeListener) Close() error              { return nil }
+func (f fakeListener) Addr() net.Addr            { return f.addr }
+
+func TestServeRefusesAListenerThatIsNotLoopback(t *testing.T) {
+	c, _, _, _, _ := callerFixture(t, activeFacts())
+	in, _ := NewIntake(c, NewDeclared(), func(context.Context) (string, uint64, error) { return "0x1", 1, nil })
+	err := in.Serve(context.Background(), fakeListener{addr: &net.TCPAddr{IP: net.ParseIP("192.0.2.10"), Port: 8080}})
+	if err != ErrIntakeNotLoopback {
+		t.Fatalf("err = %v; want ErrIntakeNotLoopback", err)
+	}
+}
+
+// The chain is read once per request, and the lease read sees the same head.
+func TestTheLeaseReadUsesTheRequestsHead(t *testing.T) {
+	c, leases, decl, _, _ := callerFixture(t, activeFacts())
+	in, _ := NewIntake(c, NewDeclared(), func(context.Context) (string, uint64, error) { return "0xfeed", 100, nil })
+	_ = post(t, in, wireOf(decl))
+	if got := leases.lastHead(); got != "0xfeed" {
+		t.Fatalf("lease read at %q; want the request's head 0xfeed", got)
+	}
+}
+
+// A full intake answers 503 at once instead of reading the chain more.
+func TestAFullIntakeAnswers503AtOnce(t *testing.T) {
+	c, _, decl, _, _ := callerFixture(t, activeFacts())
+	release := make(chan struct{})
+	entered := make(chan struct{}, maxIntakeInFlight)
+	in, _ := NewIntake(c, NewDeclared(), func(context.Context) (string, uint64, error) {
+		entered <- struct{}{}
+		<-release
+		return "0x1", 100, nil
+	})
+	done := make(chan struct{}, maxIntakeInFlight)
+	for i := 0; i < maxIntakeInFlight; i++ {
+		go func() {
+			_ = post(t, in, wireOf(decl))
+			done <- struct{}{}
+		}()
+	}
+	for i := 0; i < maxIntakeInFlight; i++ {
+		<-entered
+	}
+	if rec := post(t, in, wireOf(decl)); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d with the intake full; want 503", rec.Code)
+	}
+	close(release)
+	for i := 0; i < maxIntakeInFlight; i++ {
+		<-done
+	}
+}
+
+func TestTheServerHasTimeouts(t *testing.T) {
+	if intakeReadTimeout <= 0 || intakeReqTimeout <= 0 || intakeIdleTimeout <= 0 {
+		t.Fatal("the intake has no timeouts")
+	}
+}
+
+func TestDataAfterTheDeclarationIsRefused(t *testing.T) {
+	c, _, decl, _, _ := callerFixture(t, activeFacts())
+	in := intakeFor(t, c, NewDeclared(), 100, nil)
+	if rec := post(t, in, append(wireOf(decl), []byte(" {}")...)); rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d; want 400", rec.Code)
 	}
 }
