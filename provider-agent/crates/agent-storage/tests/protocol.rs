@@ -1495,3 +1495,35 @@ async fn a_name_that_cannot_be_written_down_leaves_no_blob() {
         Code::NotFound
     );
 }
+
+#[tokio::test]
+async fn a_busy_node_tells_a_writer_to_try_again_not_that_it_hit_a_limit() {
+    let (tenant, composite) = granting_tenant(53);
+    let agent = Tenant::new();
+    let node = writing_node(&tenant, &composite, writable(&agent)).await;
+    let grant = write_grant(
+        &composite,
+        node.public_key,
+        agent.public_key(),
+        (100 * C, 100 * C, 9_000),
+    );
+    let writer = connect(&node, Some(identity(&agent.key))).await.unwrap();
+    // Two calls that send nothing hold the writer's places.
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let (sender, receiver) = tokio::sync::mpsc::channel::<PutGrantedBlobRequest>(1);
+        let mut client = writer.clone();
+        let call = tokio::spawn(async move {
+            client
+                .put_granted_blob(tokio_stream::wrappers::ReceiverStream::new(receiver))
+                .await
+        });
+        held.push((sender, call));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut client = writer.clone();
+    let status = put_granted(&mut client, &grant, &batch(1), b"x")
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::Unavailable, "{status}");
+}

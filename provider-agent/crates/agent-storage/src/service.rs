@@ -679,8 +679,10 @@ impl StorageNodeService for Service {
         if peer.reader.as_ref().is_some_and(|state| state.is_refused()) {
             return Err(Status::permission_denied("the connection is closing"));
         }
-        // Taken before anything is read or verified.
-        let busy = || Status::resource_exhausted("the node is serving too many calls");
+        // Taken before anything is read or verified. A busy node is
+        // `UNAVAILABLE` here, so that for a writer `RESOURCE_EXHAUSTED` always
+        // means a limit or a quota, which trying again at once cannot pass.
+        let busy = || Status::unavailable("the node is serving too many calls");
         let _permit = Permit {
             _caller: self.calls_of_reader.take(peer.key).ok_or_else(busy)?,
             _readers: Some(
