@@ -52,24 +52,41 @@ func ConfirmMessage(genesis, entryHash [32]byte, sequence uint64, status byte) [
 	return msg
 }
 
-// ConfirmAppend decides whether an append is confirmed. A reply counts once per
-// distinct replica of the queue's own set, only if it signed StatusConfirmed over
-// this genesis, entry hash and sequence, and has no error. Fewer than W votes is
+// ReplicaRef is one replica of the queue's set: its node key and the provider account
+// whose certificate names that key (the certificate is checked by the caller).
+type ReplicaRef struct {
+	Key      [32]byte
+	Provider [32]byte
+}
+
+// ErrKeyClaimed is returned when one node key is listed for two providers. Such a set
+// cannot be counted: a key that two providers claim would count twice (QG26).
+var ErrKeyClaimed = errors.New("queuestore: a node key is claimed by two providers")
+
+// ConfirmAppend decides whether an append is confirmed. A vote is counted once per
+// provider account (QG26): one provider with three node keys is one vote. A reply
+// counts only if it is from a key of the queue's set, signed StatusConfirmed over this
+// genesis, entry hash and sequence, and has no error. Fewer than W providers is
 // ErrNoQuorum.
-func ConfirmAppend(w int, genesis [32]byte, replicaSet [][32]byte, entryHash [32]byte, sequence uint64, replies []ReplicaReply) error {
+func ConfirmAppend(w int, genesis [32]byte, replicaSet []ReplicaRef, entryHash [32]byte, sequence uint64, replies []ReplicaReply) error {
 	if w <= 0 {
 		return errors.New("queuestore: W must be at least 1")
 	}
-	inSet := make(map[[32]byte]bool, len(replicaSet))
-	for _, k := range replicaSet {
-		inSet[k] = true
+	provider := make(map[[32]byte][32]byte, len(replicaSet))
+	for _, r := range replicaSet {
+		if p, ok := provider[r.Key]; ok && p != r.Provider {
+			return ErrKeyClaimed
+		}
+		provider[r.Key] = r.Provider
 	}
-	voted := make(map[[32]byte]bool)
+	voted := make(map[[32]byte]bool) // providers that voted
+	seenKey := make(map[[32]byte]bool)
 	for _, r := range replies {
 		if r.Err != nil || r.Status != StatusConfirmed {
 			continue
 		}
-		if !inSet[r.Key] || voted[r.Key] {
+		p, inSet := provider[r.Key]
+		if !inSet || seenKey[r.Key] || voted[p] {
 			continue
 		}
 		if r.EntryHash != entryHash || r.Sequence != sequence {
@@ -79,10 +96,11 @@ func ConfirmAppend(w int, genesis [32]byte, replicaSet [][32]byte, entryHash [32
 		if !ed25519.Verify(ed25519.PublicKey(r.Key[:]), msg, r.Signature) {
 			continue
 		}
-		voted[r.Key] = true
+		seenKey[r.Key] = true
+		voted[p] = true
 	}
 	if len(voted) < w {
-		return fmt.Errorf("%w: %d of %d durable votes", ErrNoQuorum, len(voted), w)
+		return fmt.Errorf("%w: %d of %d provider votes", ErrNoQuorum, len(voted), w)
 	}
 	return nil
 }

@@ -59,7 +59,7 @@ func TestSignConfirmationOnlyWhenDurableAndCaught(t *testing.T) {
 		t.Fatalf("a durable, caught-up entry must be signed: %v", err)
 	}
 	pub := s.PublicKey()
-	if err := queuestore.ConfirmAppend(1, genesis, [][32]byte{pub}, hash, 7, []queuestore.ReplicaReply{{Key: pub, EntryHash: hash, Sequence: 7, Status: status, Signature: sig}}); err != nil {
+	if err := queuestore.ConfirmAppend(1, genesis, []queuestore.ReplicaRef{{Key: pub, Provider: pub}}, hash, 7, []queuestore.ReplicaReply{{Key: pub, EntryHash: hash, Sequence: 7, Status: status, Signature: sig}}); err != nil {
 		t.Fatalf("the signed confirmation must count: %v", err)
 	}
 	for name, c := range map[string][2]bool{"in memory": {false, true}, "recovering": {true, false}} {

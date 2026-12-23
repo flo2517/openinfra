@@ -40,10 +40,11 @@ func (r replica) ok(seq uint64) ReplicaReply {
 	return r.reply(testGenesis, testHash, seq, StatusConfirmed)
 }
 
-func keysOf(rs ...replica) [][32]byte {
-	out := make([][32]byte, 0, len(rs))
+// keysOf lists each replica as its own provider: distinct providers, so one vote each.
+func keysOf(rs ...replica) []ReplicaRef {
+	out := make([]ReplicaRef, 0, len(rs))
 	for _, r := range rs {
-		out = append(out, r.pub)
+		out = append(out, ReplicaRef{Key: r.pub, Provider: r.pub})
 	}
 	return out
 }
@@ -132,10 +133,10 @@ func TestOutsiderBadSignatureAndErrorDoNotVote(t *testing.T) {
 // Five distinct votes confirm W=3; W=0 is refused.
 func TestExtraVotesAndW(t *testing.T) {
 	rs := []replica{newReplica(1), newReplica(2), newReplica(3), newReplica(4), newReplica(5)}
-	var set [][32]byte
+	var set []ReplicaRef
 	var replies []ReplicaReply
 	for _, r := range rs {
-		set = append(set, r.pub)
+		set = append(set, ReplicaRef{Key: r.pub, Provider: r.pub})
 		replies = append(replies, r.ok(7))
 	}
 	if err := ConfirmAppend(3, testGenesis, set, testHash, 7, replies); err != nil {
@@ -177,5 +178,31 @@ func TestConfirmMessageVector(t *testing.T) {
 		if got := hex.EncodeToString(ConfirmMessage(gg, hh, c.Sequence, c.Status)); got != c.MessageHex {
 			t.Fatalf("case %d: message %s, want %s", i, got, c.MessageHex)
 		}
+	}
+}
+
+// QG26: one provider with three node keys is one vote, so W=3 is not reached.
+func TestOneProviderWithManyKeysIsOneVote(t *testing.T) {
+	a, b, c := newReplica(1), newReplica(2), newReplica(3)
+	prov := [32]byte{0x90}
+	set := []ReplicaRef{{Key: a.pub, Provider: prov}, {Key: b.pub, Provider: prov}, {Key: c.pub, Provider: prov}}
+	replies := []ReplicaReply{a.ok(7), b.ok(7), c.ok(7)}
+	if err := ConfirmAppend(3, testGenesis, set, testHash, 7, replies); !errors.Is(err, ErrNoQuorum) {
+		t.Fatalf("three keys of one provider must count once: %v", err)
+	}
+	other := newReplica(4)
+	set = append(set, ReplicaRef{Key: other.pub, Provider: [32]byte{0x91}})
+	replies = append(replies, other.ok(7))
+	if err := ConfirmAppend(2, testGenesis, set, testHash, 7, replies); err != nil {
+		t.Fatalf("two providers must confirm W=2: %v", err)
+	}
+}
+
+// QG26: a node key listed for two providers is refused, not counted twice.
+func TestKeyClaimedByTwoProvidersIsRefused(t *testing.T) {
+	a := newReplica(1)
+	set := []ReplicaRef{{Key: a.pub, Provider: [32]byte{1}}, {Key: a.pub, Provider: [32]byte{2}}}
+	if err := ConfirmAppend(1, testGenesis, set, testHash, 7, []ReplicaReply{a.ok(7)}); !errors.Is(err, ErrKeyClaimed) {
+		t.Fatalf("a key claimed by two providers must be refused: %v", err)
 	}
 }

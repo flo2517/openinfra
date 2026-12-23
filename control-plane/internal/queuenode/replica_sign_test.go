@@ -87,7 +87,7 @@ func TestAppendReplyIsSignedOnlyWhenCaughtUp(t *testing.T) {
 	}
 	pub := signerB.PublicKey()
 	reply := queuestore.ReplicaReply{Key: pub, EntryHash: hash, Sequence: 1, Status: byte(resp.Status), Signature: resp.Signature}
-	if err := queuestore.ConfirmAppend(1, f.genesis, [][32]byte{pub}, hash, 1, []queuestore.ReplicaReply{reply}); err != nil {
+	if err := queuestore.ConfirmAppend(1, f.genesis, []queuestore.ReplicaRef{{Key: pub, Provider: f.provider}}, hash, 1, []queuestore.ReplicaReply{reply}); err != nil {
 		t.Fatalf("the signed reply must count toward W=1: %v", err)
 	}
 	if string(resp.ReplicaKey) != string(pub[:]) {
