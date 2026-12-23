@@ -18,3 +18,4 @@ https://user@provider.example.net:443 | REFUSED
 https://provider.example.net:443/agent | REFUSED
 https://-bad.example.net:443 | REFUSED
 https:// | REFUSED
+https://[2001:DB8::1]:7443 | [2001:db8::1]:7443
