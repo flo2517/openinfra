@@ -508,7 +508,8 @@ const (
 	// spec_version 31 -> 32, transaction_version 20 -> 21: cancel_unstarted_lease (ADR-045 Amendment 7).
 	// spec_version 32 -> 33, transaction_version stays 21: finality-recovery build feature.
 	// spec_version 33 -> 34, transaction_version 21 -> 22: pallet-keys (ADR-049 Amendment 6).
-	supportedSpecVersion        = 34
+	// spec_version 34 -> 35, transaction_version stays 22: measured call weights.
+	supportedSpecVersion        = 35
 	supportedTransactionVersion = 22
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2

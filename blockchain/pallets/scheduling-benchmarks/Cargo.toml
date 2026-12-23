@@ -34,12 +34,15 @@ frame-system = { version = "48.0.0", default-features = false }
 # ADR-049 stage A (issue #333): pallet-governance's suite. The bonded
 # validator set it reads is seeded through a runtime-implemented Config
 # method (no pallet-network-validator dependency here).
+pallet-availability = { path = "../availability", default-features = false }
 pallet-escrow = { path = "../escrow", default-features = false }
 pallet-governance = { path = "../governance", default-features = false }
 pallet-keys = { path = "../keys", default-features = false }
 pallet-network-validator = { path = "../network-validator", default-features = false }
 pallet-openinfra-lease = { path = "../lease", default-features = false }
+pallet-openinfra-rewards = { path = "../rewards", default-features = false }
 pallet-provider-registry = { path = "../provider-registry", default-features = false }
+pallet-provider-slashing = { path = "../provider-slashing", default-features = false }
 pallet-reputation = { path = "../reputation", default-features = false }
 pallet-resource-market = { path = "../resource-market", default-features = false }
 pallet-scheduling = { path = "../scheduling", default-features = false }
@@ -74,12 +77,15 @@ std = [
     "frame-benchmarking/std",
     "frame-support/std",
     "frame-system/std",
+    "pallet-availability/std",
     "pallet-escrow/std",
     "pallet-governance/std",
     "pallet-keys/std",
     "pallet-network-validator/std",
     "pallet-openinfra-lease/std",
+    "pallet-openinfra-rewards/std",
     "pallet-provider-registry/std",
+    "pallet-provider-slashing/std",
     "pallet-reputation/std",
     "pallet-resource-market/std",
     "pallet-scheduling/std",
