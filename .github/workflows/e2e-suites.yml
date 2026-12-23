@@ -329,6 +329,31 @@ jobs:
           fi
           exit "$failed"
 
+      # Artifacts can't always be downloaded, so a failure is printed here: the
+      # tail of every suite log, and of the Control Plane, Agent, network
+      # validator and chain containers. Hex keys and secret-looking values are
+      # masked before they reach the job log.
+      - name: Show the failure details (tails only, masked)
+        if: failure()
+        run: |
+          set -uo pipefail
+          mask() {
+            sed -E \
+              -e 's/0x[0-9a-fA-F]{64}/0x<redacted>/g' \
+              -e 's/[0-9a-fA-F]{64}/<hex-redacted>/g' \
+              -e 's/((secret|token|password|passwd|mnemonic|seed|private[_-]?key|api[_-]?key)[^[:space:]]*[=:][[:space:]]*)[^[:space:]]+/\1<redacted>/Ig'
+          }
+          while IFS= read -r f; do
+            echo "::group::log tail: $f"
+            tail -n 200 "$f" | mask
+            echo "::endgroup::"
+          done < <(find "$RUNNER_TEMP/e2e-logs" -type f -name '*.log' 2>/dev/null | sort)
+          for svc in control-plane provider-agent provider-agent-2 provider-agent-3 networkvalidator blockchain-node; do
+            echo "::group::container tail: $svc"
+            docker compose --env-file .env -f deployments/docker-compose.yml logs --no-color --tail 150 "$svc" 2>&1 | mask || true
+            echo "::endgroup::"
+          done
+
       - name: Collect the logs and reports (no secrets, no config)
         id: collect
         if: always()
@@ -557,6 +582,31 @@ jobs:
             { echo "## E2E group results"; printf '%s' "$summary" | sed 's/^/- /'; } >> "$GITHUB_STEP_SUMMARY"
           fi
           exit "$failed"
+
+      # Artifacts can't always be downloaded, so a failure is printed here: the
+      # tail of every suite log, and of the Control Plane, Agent, network
+      # validator and chain containers. Hex keys and secret-looking values are
+      # masked before they reach the job log.
+      - name: Show the failure details (tails only, masked)
+        if: failure()
+        run: |
+          set -uo pipefail
+          mask() {
+            sed -E \
+              -e 's/0x[0-9a-fA-F]{64}/0x<redacted>/g' \
+              -e 's/[0-9a-fA-F]{64}/<hex-redacted>/g' \
+              -e 's/((secret|token|password|passwd|mnemonic|seed|private[_-]?key|api[_-]?key)[^[:space:]]*[=:][[:space:]]*)[^[:space:]]+/\1<redacted>/Ig'
+          }
+          while IFS= read -r f; do
+            echo "::group::log tail: $f"
+            tail -n 200 "$f" | mask
+            echo "::endgroup::"
+          done < <(find "$RUNNER_TEMP/e2e-logs" -type f -name '*.log' 2>/dev/null | sort)
+          for svc in control-plane provider-agent provider-agent-2 provider-agent-3 networkvalidator blockchain-node; do
+            echo "::group::container tail: $svc"
+            docker compose --env-file .env -f deployments/docker-compose.yml logs --no-color --tail 150 "$svc" 2>&1 | mask || true
+            echo "::endgroup::"
+          done
 
       - name: Collect the logs and reports (no secrets, no config)
         id: collect
