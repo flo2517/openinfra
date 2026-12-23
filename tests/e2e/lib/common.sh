@@ -175,6 +175,46 @@ wait_until() {
   return 1
 }
 
+# wait_until_reporting <timeout_s> <interval_s> <description> [--fatal <code>] -- <command...>
+# wait_until for a chain-side read whose failure has a cause waiting does not
+# fix (chainverify offer). On timeout it logs the last exit code and the last
+# 20 lines of the command's output. With --fatal <code>, an exit with that code
+# ends the wait at once (chainverify's exit 3: a value that does not decode).
+# Use it only for commands that print no secret. Key-handling calls stay on
+# wait_until, which stays silent.
+wait_until_reporting() {
+  local timeout_s="$1" interval_s="$2" description="$3"
+  shift 3
+  local fatal=""
+  if [[ "${1:-}" == "--fatal" ]]; then
+    fatal="$2"
+    shift 2
+  fi
+  [[ "${1:-}" == "--" ]] && shift
+  local waited=0 rc=0 out
+  out="$(mktemp)"
+  while (( waited < timeout_s )); do
+    rc=0
+    "$@" >"$out" 2>&1 || rc=$?
+    if (( rc == 0 )); then
+      rm -f "$out"
+      return 0
+    fi
+    if [[ -n "$fatal" && "$rc" == "$fatal" ]]; then
+      log "stopped at once, not retried: $description (exit $rc: waiting does not fix it)"
+      tail -n 20 "$out" | sed 's/^/  | /' >&2
+      rm -f "$out"
+      return 1
+    fi
+    sleep "$interval_s"
+    waited=$((waited + interval_s))
+  done
+  log "timed out after ${timeout_s}s waiting for: $description (last exit $rc)"
+  tail -n 20 "$out" | sed 's/^/  | /' >&2
+  rm -f "$out"
+  return 1
+}
+
 unique_suffix() {
   # Short, filesystem/SQL-identifier-safe, unique within one run_id.
   printf '%s-%s' "$run_id" "$RANDOM"

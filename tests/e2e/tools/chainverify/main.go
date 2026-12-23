@@ -349,36 +349,48 @@ func runOffer(args []string) error {
 // decodeResourceOfferShape decodes the runtime's ResourceOffer storage shape
 // -- cpu(u32 LE) + ram(u64 LE) + storage(u64 LE) + capabilities(compact
 // length + bytes) + zone(compact length + bytes) + virtualization_capable
-// (one byte) -- with a bounds check on every field and an exact-length tail
-// check. NOTE: the stored shape carries zone + virtualization_capable even
-// when announce_offer's call arguments (which the provider's Agent
-// encodes) do not: the pallet's do_announce stores the full struct with
-// those fields defaulted. Any deviation from this shape is a malformed value
-// (the runtime's layout drifted), never a guessed decode.
+// (one byte) + gpu_count(one byte) + gpu_class(compact length + bytes) -- with
+// a bounds check on every field and an exact-length tail check. The stored shape
+// carries zone, virtualization_capable and the GPU fields even when
+// announce_offer's call arguments do not. Any deviation from this shape is a
+// malformed value (the runtime's layout drifted), never a guessed decode; the
+// test reads the bytes the runtime itself wrote.
 func decodeResourceOfferShape(data []byte) (cpu uint32, ram uint64, storageGB uint64, err error) {
-	if len(data) < 21 {
-		return 0, 0, 0, fmt.Errorf("ResourceOffer is %d bytes, shorter than its 20-byte fixed prefix + the virtualization flag", len(data))
+	if len(data) < 20 {
+		return 0, 0, 0, fmt.Errorf("ResourceOffer is %d bytes, shorter than its 20-byte fixed prefix", len(data))
 	}
 	cpu = binary.LittleEndian.Uint32(data[0:4])
 	ram = binary.LittleEndian.Uint64(data[4:12])
 	storageGB = binary.LittleEndian.Uint64(data[12:20])
 	pos := 20
-	for _, field := range [2]string{"capabilities", "zone"} {
+	skipBytes := func(field string) error {
 		size, length, ok := decodeCompactBounded(data[pos:])
 		if !ok {
-			return 0, 0, 0, fmt.Errorf("ResourceOffer %s length is not a valid compact encoding", field)
+			return fmt.Errorf("ResourceOffer %s length is not a valid compact encoding", field)
 		}
-		pos += size
-		if pos+length > len(data)-1 {
-			return 0, 0, 0, fmt.Errorf("ResourceOffer %s length %d exceeds the encoded value", field, length)
+		if length > len(data)-pos-size {
+			return fmt.Errorf("ResourceOffer %s length %d exceeds the encoded value", field, length)
 		}
-		pos += length
+		pos += size + length
+		return nil
 	}
-	if pos != len(data)-1 {
-		return 0, 0, 0, fmt.Errorf("ResourceOffer has %d bytes past zone that are not the virtualization flag", len(data)-1-pos)
+	for _, field := range [2]string{"capabilities", "zone"} {
+		if err := skipBytes(field); err != nil {
+			return 0, 0, 0, err
+		}
+	}
+	if len(data)-pos < 2 {
+		return 0, 0, 0, fmt.Errorf("ResourceOffer has %d bytes past zone, too few for virtualization_capable and gpu_count", len(data)-pos)
 	}
 	if data[pos] > 1 {
 		return 0, 0, 0, fmt.Errorf("ResourceOffer virtualization_capable is 0x%02x, not a SCALE bool", data[pos])
+	}
+	pos += 2
+	if err := skipBytes("gpu_class"); err != nil {
+		return 0, 0, 0, err
+	}
+	if pos != len(data) {
+		return 0, 0, 0, fmt.Errorf("ResourceOffer has %d bytes past gpu_class", len(data)-pos)
 	}
 	return cpu, ram, storageGB, nil
 }
