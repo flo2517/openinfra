@@ -27,8 +27,8 @@ func writeTerms() WriteTerms {
 		Lease:         42,
 		Agent:         [32]byte{0xbb},
 		Streams:       WriteStreamStdout | WriteStreamMetrics,
-		MaxDayBytes:   1_000,
-		MaxTotalBytes: 10_000,
+		MaxDayBytes:   64 * 1024,
+		MaxTotalBytes: 1 << 20,
 		ExpiryHeight:  ExpiryForLeaseEnd(5_000),
 		Nodes:         [][32]byte{{0x01}, {0x02}},
 	}
@@ -118,10 +118,10 @@ func TestCheckWritePutScopeQuotaAndExpiry(t *testing.T) {
 			return CheckWritePut(terms, "tenant/42/x.sealed", 1, 4_000, 0, 0)
 		},
 		"over the day limit": func() error {
-			return CheckWritePut(terms, ok, 100, 4_000, 950, 0)
+			return CheckWritePut(terms, ok, 100, 4_000, terms.MaxDayBytes-WriteMinObjectBytes+1, 0)
 		},
 		"over the total limit": func() error {
-			return CheckWritePut(terms, ok, 100, 4_000, 0, 9_950)
+			return CheckWritePut(terms, ok, 100, 4_000, 0, terms.MaxTotalBytes-WriteMinObjectBytes+1)
 		},
 		"after expiry": func() error {
 			return CheckWritePut(terms, ok, 1, terms.ExpiryHeight, 0, 0)
@@ -145,5 +145,18 @@ func TestPutDecisionIsIdempotentAndRefusesDifferentBytes(t *testing.T) {
 	}
 	if _, err := PutDecision(true, []byte("a"), []byte("b")); err == nil {
 		t.Fatal("different bytes under a name were accepted")
+	}
+}
+
+// Limits count disk: a tiny object still costs WriteMinObjectBytes.
+func TestCheckWritePutCountsAtLeastAnObjectOfDisk(t *testing.T) {
+	terms := writeTerms()
+	terms.MaxDayBytes = WriteMinObjectBytes * 2
+	ok := "observation/42/stdout/" + strings.Repeat("0", 32) + "/00000000000000000000.sealed"
+	if err := CheckWritePut(terms, ok, 1, 4_000, 0, 0); err != nil {
+		t.Fatalf("one small object fits: %v", err)
+	}
+	if err := CheckWritePut(terms, ok, 1, 4_000, WriteMinObjectBytes+1, 0); err == nil {
+		t.Fatal("a small object past the day limit in disk was accepted")
 	}
 }

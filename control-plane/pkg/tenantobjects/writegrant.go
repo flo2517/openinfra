@@ -26,6 +26,9 @@ const (
 	// WriteGrantExpiryBlocks is how long after the lease's end a write grant lasts, in
 	// finalized blocks: one hour at the 3-second slot (decision 4).
 	WriteGrantExpiryBlocks = 1_200
+	// WriteMinObjectBytes is the disk each object costs at least: the day and total limits count
+	// disk, not the blob's length (storage's write grant, after security's read).
+	WriteMinObjectBytes = 8 * 1024
 	// MaxWriteGrantNodes is the most storage nodes a grant names: the replication factor r = 3.
 	MaxWriteGrantNodes = 3
 
@@ -215,10 +218,14 @@ func CheckWritePut(t WriteTerms, name string, blobLen uint64, finalizedHeight, d
 	if t.Streams&stream == 0 {
 		return fmt.Errorf("%w: stream %s is not in the grant", ErrWriteGrant, streamNames[stream])
 	}
-	if dayBytes+blobLen > t.MaxDayBytes {
+	cost := blobLen
+	if cost < WriteMinObjectBytes {
+		cost = WriteMinObjectBytes
+	}
+	if dayBytes+cost > t.MaxDayBytes {
 		return fmt.Errorf("%w: the day limit is %d bytes", ErrWriteGrant, t.MaxDayBytes)
 	}
-	if totalBytes+blobLen > t.MaxTotalBytes {
+	if totalBytes+cost > t.MaxTotalBytes {
 		return fmt.Errorf("%w: the total limit is %d bytes", ErrWriteGrant, t.MaxTotalBytes)
 	}
 	return nil
