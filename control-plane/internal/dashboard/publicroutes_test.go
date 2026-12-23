@@ -5,6 +5,10 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -179,4 +183,126 @@ func TestAnOverviewLimiterOutageStillBuildsThePage(t *testing.T) {
 	if recorder.Code != http.StatusOK && recorder.Code != 0 {
 		t.Fatalf("status = %d, want no answer written", recorder.Code)
 	}
+}
+
+// waitUntil polls cond for up to five seconds.
+func waitUntil(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// A visitor who has already hung up does not break the build: the build runs
+// on a context that outlives the visitor, and its page is cached for the next
+// visitor, who gets it without another build.
+func TestAnOverviewBuildOutlivesItsVisitor(t *testing.T) {
+	var builds atomic.Int32
+	server := &Server{now: time.Now, buildOverview: func(ctx context.Context, _ overviewPagination) (Overview, error) {
+		builds.Add(1)
+		if err := ctx.Err(); err != nil {
+			return Overview{}, err
+		}
+		return Overview{ProvidersTotal: 7}, nil
+	}}
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	first := httptest.NewRecorder()
+	server.overview(first, httptest.NewRequest(http.MethodGet, "/api/v1/overview", nil).WithContext(gone))
+	if first.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 although the visitor had hung up", first.Code)
+	}
+	second := httptest.NewRecorder()
+	server.overview(second, httptest.NewRequest(http.MethodGet, "/api/v1/overview", nil))
+	if second.Code != http.StatusOK || builds.Load() != 1 {
+		t.Fatalf("second visitor: status %d, builds %d; want 200 from the cache after one build", second.Code, builds.Load())
+	}
+}
+
+// Many visitors at once share one build of a page. None of them starts its
+// own, and each gets the same answer.
+func TestManyVisitorsAtOnceShareOneBuild(t *testing.T) {
+	gate := make(chan struct{})
+	var builds atomic.Int32
+	server := &Server{now: time.Now, buildOverview: func(_ context.Context, _ overviewPagination) (Overview, error) {
+		builds.Add(1)
+		<-gate
+		return Overview{ProvidersTotal: 3}, nil
+	}}
+	const visitors = 200
+	codes := make(chan int, visitors)
+	var wg sync.WaitGroup
+	for i := 0; i < visitors; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			recorder := httptest.NewRecorder()
+			server.overview(recorder, httptest.NewRequest(http.MethodGet, "/api/v1/overview", nil))
+			codes <- recorder.Code
+		}()
+	}
+	waitUntil(t, "the one build to start", func() bool { return builds.Load() >= 1 })
+	close(gate)
+	wg.Wait()
+	close(codes)
+	for code := range codes {
+		if code != http.StatusOK {
+			t.Fatalf("a visitor got %d, want 200", code)
+		}
+	}
+	if got := builds.Load(); got != 1 {
+		t.Fatalf("builds = %d, want 1 shared by all visitors", got)
+	}
+}
+
+// When the builds are full, a new page gets a slightly older cached page if
+// one exists, and otherwise a 503 with a retry delay. A cached page older than
+// the stale limit is not served.
+func TestAFullBuildSetAnswersWithAStalePageOrRetryLater(t *testing.T) {
+	gate := make(chan struct{})
+	var running atomic.Int32
+	server := &Server{now: time.Now, buildOverview: func(_ context.Context, _ overviewPagination) (Overview, error) {
+		running.Add(1)
+		<-gate
+		return Overview{}, nil
+	}}
+	var wg sync.WaitGroup
+	for i := 1; i <= overviewMaxBuilds; i++ {
+		wg.Add(1)
+		go func(limit int) {
+			defer wg.Done()
+			request := httptest.NewRequest(http.MethodGet, "/api/v1/overview?providers_limit="+strconv.Itoa(limit), nil)
+			server.overview(httptest.NewRecorder(), request)
+		}(i)
+	}
+	waitUntil(t, "every build slot to be taken", func() bool { return running.Load() == overviewMaxBuilds })
+
+	fresh := httptest.NewRecorder()
+	server.overview(fresh, httptest.NewRequest(http.MethodGet, "/api/v1/overview?providers_limit=50", nil))
+	if fresh.Code != http.StatusServiceUnavailable || fresh.Header().Get("Retry-After") == "" {
+		t.Fatalf("full builds: status %d, Retry-After %q; want 503 with a retry delay", fresh.Code, fresh.Header().Get("Retry-After"))
+	}
+
+	stalePage := overviewPagination{ProvidersLimit: 60}
+	server.overviews.put(server.now().Add(-10*time.Second), stalePage, Overview{ProvidersTotal: 9})
+	slightly := httptest.NewRecorder()
+	server.overview(slightly, httptest.NewRequest(http.MethodGet, "/api/v1/overview?providers_limit=60", nil))
+	if slightly.Code != http.StatusOK || !strings.Contains(slightly.Body.String(), `"providers_total":9`) {
+		t.Fatalf("full builds with a slightly older page: status %d, body %s; want that page", slightly.Code, slightly.Body.String())
+	}
+
+	tooOld := overviewPagination{ProvidersLimit: 70}
+	server.overviews.put(server.now().Add(-overviewStaleTime-time.Second), tooOld, Overview{ProvidersTotal: 4})
+	refused := httptest.NewRecorder()
+	server.overview(refused, httptest.NewRequest(http.MethodGet, "/api/v1/overview?providers_limit=70", nil))
+	if refused.Code != http.StatusServiceUnavailable {
+		t.Fatalf("a page older than the stale limit: status %d, want 503", refused.Code)
+	}
+
+	close(gate)
+	wg.Wait()
 }
