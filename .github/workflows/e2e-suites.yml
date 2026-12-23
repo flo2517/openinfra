@@ -46,7 +46,7 @@ on:
       groups:
         description: >-
           Parallel mode: groups separated by commas; suites inside a group separated by
-          spaces, run in that order on the group's stack. Same allowlist as single mode.
+          spaces, run in that order on the group's stack. Same allowlist as single mode. Put "pull:" in front of a group (for example "pull:90") to run that group's stack with the Compose Agent in pull mode; other groups use agent_chain_mode.
           A suite that is missing from tests/e2e/suites makes the run red.
         required: false
         default: "90,84,94,60,70,71,40 75 87,88,89,85,76,80,86,91,92,95,97,10,20,50"
@@ -87,6 +87,7 @@ jobs:
         id: groups
         env:
           GROUPS: ${{ inputs.groups }}
+          DEFAULT_MODE: ${{ inputs.agent_chain_mode }}
         run: |
           set -euo pipefail
           allowed="10 20 40 50 60 70 71 75 76 80 84 85 86 87 88 89 90 91 92 94 95 97 98"
@@ -94,6 +95,11 @@ jobs:
           IFS=',' read -r -a groups <<< "$GROUPS"
           [[ ${#groups[@]} -gt 0 ]] || { echo "e2e-suites: no groups given" >&2; exit 1; }
           for group in "${groups[@]}"; do
+            # "pull:" in front of a group runs that group's stack in pull mode;
+            # any other group uses the workflow's agent_chain_mode input.
+            mode="$DEFAULT_MODE"
+            group="${group#"${group%%[![:space:]]*}"}"
+            if [[ "$group" == pull:* ]]; then mode=pull; group="${group#pull:}"; fi
             names=()
             for token in $group; do
               case " $allowed " in
@@ -105,9 +111,9 @@ jobs:
               names+=("$token")
             done
             [[ ${#names[@]} -gt 0 ]] || { echo "e2e-suites: an empty group in '$GROUPS'" >&2; exit 1; }
-            lines+=("${names[*]}")
+            lines+=("$mode"$'\t'"${names[*]}")
           done
-          matrix=$(printf '%s\n' "${lines[@]}" | jq -R -s -c 'split("\n") | map(select(length > 0)) | map({suites: .}) | {include: .}')
+          matrix=$(printf '%s\n' "${lines[@]}" | jq -R -s -c 'split("\n") | map(select(length > 0)) | map(split("\t") | {mode: .[0], suites: .[1]}) | {include: .}')
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           echo "Parallel groups: $matrix"
 
@@ -557,7 +563,7 @@ jobs:
           buildx-cache-dir: ${{ runner.temp }}/buildx-cache
           node-cache-dir: ${{ runner.temp }}/buildx-node-cache
           onchain-scheduling: ${{ steps.plan.outputs.onchain }}
-          agent-chain-mode: ${{ inputs.agent_chain_mode }}
+          agent-chain-mode: ${{ matrix.mode }}
 
       - name: Check the runtime version served by the node
         run: |
