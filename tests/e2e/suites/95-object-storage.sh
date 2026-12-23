@@ -16,7 +16,8 @@
 # key the operators did not list is refused; a key that is not listed reads an
 # object under the tenant's read grant (ADR-068 Amendment 1), and is refused
 # with an expired grant, with another key's, for an object outside it and once
-# the lease has ended; `rm` leaves no blob on any node.
+# the lease has ended; `repair --all` restores a node's lost copies and
+# publishes the bucket again; `rm` leaves no blob on any node.
 #
 # Needs the Compose stack (`make dev-up`). Not in CI, like the other suites
 # that need it.
@@ -268,6 +269,14 @@ if output="$(bucket publish "$work/index.json" --bucket e2e-published --nodes "$
 fi
 grep -q "published from elsewhere since" <<<"$output" || fail "the stale publication was refused for another reason: $output"
 bucket pull "$work/index.json" --bucket e2e-published --nodes "$node_list" >/dev/null || fail "pull after publish"
+# `repair --all`: node 1 loses what it holds, the list included. One pass copies
+# every object back and publishes the list again.
+while IFS= read -r blob; do rm "$blob"; done < <(blob_files 1)
+output="$(bucket repair "$work/index.json" --all --bucket e2e-published --nodes "$node_list")" || fail "repair --all: $output"
+grep -q "3 object(s) checked: 3 repaired, 0 waiting, 0 not repaired" <<<"$output" || fail "repair --all: $output"
+grep -q "published \"e2e-published\" again: sequence 3" <<<"$output" || fail "repair --all did not publish again: $output"
+output="$(bucket repair "$work/index.json" --all --bucket e2e-published --nodes "$node_list")" || fail "repair --all again: $output"
+grep -q "3 object(s) checked: 0 repaired" <<<"$output" || fail "repair --all again: $output"
 # Removing the record also removes the manifests, so that rm can leave the
 # nodes empty below.
 "$tenantctl" object unpublish --index "$work/index.json" --root "$work/root.seed" --key "$work/storage.key" \
