@@ -1,5 +1,6 @@
 mod authz;
 mod chain_allowlist;
+mod chain_reachability;
 mod channel_binding;
 mod disk_waiver;
 mod endpoint_publish;
@@ -91,12 +92,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Generate the Agent's identity and write `config.yaml`. With
-    /// `--chain-spec` the config is written in `chain_mode: pull` (ADR-044
-    /// Amendment 2: the Agent finds its work on the finalized chain, the
-    /// Control Plane's push is optional). Without it the config stays in
-    /// `off`, because `pull` cannot start without a chain spec to anchor
-    /// its light client.
+    /// Generate the Agent's identity and write `config.yaml` in `chain_mode:
+    /// pull` (ADR-044 Amendment 2: the Agent finds its work on the finalized
+    /// chain and is paid through its own signed statements). `pull` cannot
+    /// start without a chain spec to anchor its light client, so `--chain-spec`
+    /// is required, unless the operator asks for the documented rollback with
+    /// `--chain-mode off` (a provider in `off` is not paid).
     Init {
         /// Path to the chain spec JSON (see
         /// deployments/scripts/export-agent-chain-spec.sh). Validated now,
@@ -104,6 +105,10 @@ enum Commands {
         /// init and not at the first start.
         #[arg(long)]
         chain_spec: Option<PathBuf>,
+        /// `pull` (the default, needs `--chain-spec`), `verify` (needs
+        /// `--chain-spec`) or `off` (the rollback, no chain spec, not paid).
+        #[arg(long, value_parser = parse_chain_mode)]
+        chain_mode: Option<agent_core::ChainMode>,
     },
     Join,
     Heartbeat,
@@ -177,28 +182,51 @@ enum AttestationCommand {
 /// whenever the operator names a chain spec; the spec is loaded and validated
 /// here so a bad file fails at init. With no spec, `off` stays: a `pull`
 /// config with an empty `chain_spec_path` could never start its light client.
-fn initial_config(chain_spec: Option<&std::path::Path>) -> Result<AgentConfig> {
+fn initial_config(
+    chain_spec: Option<&std::path::Path>,
+    chain_mode: Option<agent_core::ChainMode>,
+) -> Result<AgentConfig> {
+    use agent_core::ChainMode;
     let mut config = AgentConfig::default();
-    match chain_spec {
-        Some(path) => {
+    match (chain_spec, chain_mode) {
+        (Some(_), Some(ChainMode::Off)) => {
+            anyhow::bail!(
+                "--chain-mode off cannot be combined with --chain-spec: drop one of them"
+            );
+        }
+        (Some(path), mode) => {
             agent_chain::ChainSpecDocument::load(path)
                 .map_err(|error| anyhow::anyhow!("--chain-spec {}: {error}", path.display()))?;
             let path = std::fs::canonicalize(path)?;
-            config.chain.chain_mode = agent_core::ChainMode::Pull;
+            config.chain.chain_mode = mode.unwrap_or(ChainMode::Pull);
             config.chain.chain_spec_path = path;
         }
-        None => {
+        (None, Some(ChainMode::Off)) => {
             warn!(
-                "no --chain-spec given, so config.yaml is written with chain_mode: off. {} \
-                 What is missing is a chain spec file (see deployments/scripts/\
-                 export-agent-chain-spec.sh): re-run init with --chain-spec <path>, or set \
-                 chain.chain_mode: pull and chain.chain_spec_path in config.yaml \
-                 (ADR-044 Amendment 2).",
-                UNPAID_NOTICE
+                "config.yaml is written with chain_mode: off, as asked. {UNPAID_NOTICE} \
+                 Re-run init with --chain-spec <path>, or set chain.chain_mode: pull and \
+                 chain.chain_spec_path in config.yaml, to be paid (ADR-044 Amendment 2)."
+            );
+        }
+        (None, _) => {
+            anyhow::bail!(
+                "init writes chain_mode pull (ADR-044 Amendment 2) and that needs a chain spec \
+                 file, which is missing: pass --chain-spec <path> (see deployments/scripts/\
+                 export-agent-chain-spec.sh). To start without one, pass --chain-mode off \
+                 explicitly. {UNPAID_NOTICE}"
             );
         }
     }
     Ok(config)
+}
+
+fn parse_chain_mode(value: &str) -> std::result::Result<agent_core::ChainMode, String> {
+    match value {
+        "off" => Ok(agent_core::ChainMode::Off),
+        "verify" => Ok(agent_core::ChainMode::Verify),
+        "pull" => Ok(agent_core::ChainMode::Pull),
+        other => Err(format!("must be off, verify or pull, got '{other}'")),
+    }
 }
 
 /// What a provider running with `chain_mode: off` must be told. In `off` the
@@ -231,8 +259,11 @@ fn warn_if_unpaid(mode: agent_core::ChainMode, context: &str) {
     }
 }
 
-async fn handle_init(chain_spec: Option<PathBuf>) -> Result<()> {
-    let config = initial_config(chain_spec.as_deref())?;
+async fn handle_init(
+    chain_spec: Option<PathBuf>,
+    chain_mode: Option<agent_core::ChainMode>,
+) -> Result<()> {
+    let config = initial_config(chain_spec.as_deref(), chain_mode)?;
     let key_path = config.security.key_path.clone();
     info!(?key_path, "generating agent identity");
     let _identity = Ed25519IdentityManager::generate(key_path)?;
@@ -1095,6 +1126,11 @@ async fn handle_start(dev: bool) -> Result<()> {
         }
         _ => None,
     };
+    // ADR-044 Amendment 2: an Agent in verify or pull whose chain stays unreachable says so,
+    // with the reason and what to check, instead of sitting idle.
+    if let Some(verifier) = chain_verifier.as_ref() {
+        chain_reachability::spawn_watchdog(Arc::clone(verifier), config.chain.chain_mode);
+    }
     // ADR-044 Amendment 1 rules 2-3: the AUTO-BOND loop -- in `verify` and
     // `pull` modes the Agent places its own bond (pallet-provider-registry's
     // `bond_stake`, signed with its own key) through the same agent-chain
@@ -3516,7 +3552,10 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Init { chain_spec } => handle_init(chain_spec).await?,
+        Commands::Init {
+            chain_spec,
+            chain_mode,
+        } => handle_init(chain_spec, chain_mode).await?,
         Commands::Doctor => handle_doctor().await?,
         Commands::Start => handle_start(cli.dev).await?,
         Commands::Join => handle_join(cli.dev).await?,
@@ -3618,7 +3657,7 @@ mod tests {
     fn init_with_a_chain_spec_writes_pull_mode() {
         let dir = tempfile::tempdir().unwrap();
         let spec = write_spec(dir.path());
-        let config = initial_config(Some(&spec)).unwrap();
+        let config = initial_config(Some(&spec), None).unwrap();
         assert_eq!(config.chain.chain_mode, agent_core::ChainMode::Pull);
         assert!(config.chain.chain_spec_path.is_absolute());
         let yaml = serde_yaml::to_string(&config).unwrap();
@@ -3627,15 +3666,33 @@ mod tests {
         assert_eq!(reloaded.chain.chain_mode, agent_core::ChainMode::Pull);
     }
 
-    /// Without a chain spec `pull` cannot start, so `init` keeps `off` (and
-    /// the suites' `sed s/chain_mode: off/...` helpers keep working).
+    /// Without a chain spec `pull` cannot start, so `init` refuses to write a
+    /// config that would not be paid, unless `off` is asked for by name.
     #[test]
-    fn init_without_a_chain_spec_keeps_off_mode() {
-        let config = initial_config(None).unwrap();
-        assert_eq!(config.chain.chain_mode, agent_core::ChainMode::Off);
+    fn init_without_a_chain_spec_needs_off_to_be_asked_for() {
+        use agent_core::ChainMode;
+        let error = initial_config(None, None).unwrap_err().to_string();
+        assert!(error.contains("--chain-spec") && error.contains("--chain-mode off"));
+        assert!(initial_config(None, Some(ChainMode::Pull)).is_err());
+        assert!(initial_config(None, Some(ChainMode::Verify)).is_err());
+        let config = initial_config(None, Some(ChainMode::Off)).unwrap();
+        assert_eq!(config.chain.chain_mode, ChainMode::Off);
         assert!(serde_yaml::to_string(&config)
             .unwrap()
             .contains("chain_mode: off"));
+    }
+
+    /// A chain spec with `verify` keeps verify; `off` with a spec is a contradiction.
+    #[test]
+    fn init_chain_mode_combines_with_a_chain_spec() {
+        use agent_core::ChainMode;
+        let dir = tempfile::tempdir().unwrap();
+        let spec = write_spec(dir.path());
+        let verify = initial_config(Some(&spec), Some(ChainMode::Verify)).unwrap();
+        assert_eq!(verify.chain.chain_mode, ChainMode::Verify);
+        assert!(initial_config(Some(&spec), Some(ChainMode::Off)).is_err());
+        assert_eq!(parse_chain_mode("pull"), Ok(ChainMode::Pull));
+        assert!(parse_chain_mode("banana").is_err());
     }
 
     /// A missing or invalid chain spec fails at init, never at first start,
@@ -3643,10 +3700,10 @@ mod tests {
     #[test]
     fn init_refuses_a_missing_or_invalid_chain_spec() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(initial_config(Some(&dir.path().join("absent.json"))).is_err());
+        assert!(initial_config(Some(&dir.path().join("absent.json")), None).is_err());
         let bad = dir.path().join("bad.json");
         std::fs::write(&bad, "not json").unwrap();
-        assert!(initial_config(Some(&bad)).is_err());
+        assert!(initial_config(Some(&bad), None).is_err());
     }
 
     /// ADR-050 stage 1: the join challenge is signed under the literal context

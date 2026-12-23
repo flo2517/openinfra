@@ -378,6 +378,20 @@ end of Stage 1.
 - A `pull` Agent run against `chain_mode: off` neighbours on one chain does not change their behavior
   (§8's rollback stays a configuration change).
 
+### Rollout record (2026-12-23)
+
+The default moved on 2026-12-23, before the exit criteria were all proven in one run: Florian decided
+to merge the v4.0 work as a whole and test it in one big run, correcting afterwards. Suites 60, 70
+and 80 had passed in `pull` (run 51130793802); suite 90 in `pull` was still running (run
+51397609657). What changed: the Makefile's `AGENT_CHAIN_MODE` defaults to `pull`; `agent-cli init`
+writes `pull` and, because `pull` cannot start without a chain spec, refuses to run without
+`--chain-spec` unless `--chain-mode off` is given by name (a provider in `off` is not paid, and it is
+told so); the container entrypoint follows the same rule (`OPENINFRA_AGENT_CHAIN_SPEC_PATH`, or
+`OPENINFRA_AGENT_CHAIN_MODE=off` by name), and the Compose Agent asks for `off` for its first start
+only, because the chain does not exist yet. The serde default of a config with no `chain` section stays
+`off`, so an existing install is never moved by an upgrade. The exit criteria stay the proof to read
+when the run is over; a failure there is corrected, not hidden.
+
 ### Not decided here
 
 Pull dispatch on a public network also depends on the multi-operator testnet (#340) and its boot-node

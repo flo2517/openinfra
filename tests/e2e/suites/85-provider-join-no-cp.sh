@@ -55,7 +55,7 @@ log "control-plane STOPPED for the K1 body (cleanup restores it)"
 work_dir="$(mktemp -d)"
 register_cleanup "rm -rf \"$work_dir\""
 
-(cd "$work_dir" && "$E2E_BIN_DIR/agent-cli" init >/dev/null) \
+(cd "$work_dir" && "$E2E_BIN_DIR/agent-cli" init --chain-mode off >/dev/null) \
   || fail "agent-cli init failed for the K1 provider"
 prepare_agent_for_bonded_join "$work_dir" "k1-agent" \
   || fail "could not fund and point the K1 provider at the dev node"

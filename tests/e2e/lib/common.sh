@@ -480,7 +480,7 @@ start_provider_agent() {
   register_cleanup "rm -rf \"$work_dir\""
   (
     cd "$work_dir"
-    "$E2E_BIN_DIR/agent-cli" init >/dev/null
+    "$E2E_BIN_DIR/agent-cli" init --chain-mode off >/dev/null
     sed -i "s/^  listen_address: .*/  listen_address: 0.0.0.0:${listen_port}/" config.yaml
     sed -i "s#^  advertised_endpoint: ''#  advertised_endpoint: https://host.docker.internal:${listen_port}#" config.yaml
   )
@@ -833,7 +833,7 @@ start_chain_mode_agent() {
   register_cleanup "rm -rf \"$work_dir\""
   (
     cd "$work_dir"
-    "$E2E_BIN_DIR/agent-cli" init >/dev/null
+    "$E2E_BIN_DIR/agent-cli" init --chain-mode off >/dev/null
     sed -i "s/^  listen_address: .*/  listen_address: 0.0.0.0:${listen_port}/" config.yaml
     sed -i "s#^  advertised_endpoint: ''#  advertised_endpoint: https://host.docker.internal:${listen_port}#" config.yaml
     # executor.state_path as an ABSOLUTE path -- the compose Agent's
