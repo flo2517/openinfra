@@ -3,6 +3,7 @@ package tenantobjects
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -41,9 +42,11 @@ type sentCopy struct {
 	account [32]byte
 }
 
-// AsideAfter is after how many such passes a node is sent nothing more, so
-// that one which takes copies and loses them is not fed for ever, each time at
-// the price of an upload and, for a published bucket, of a fee.
+// AsideAfter is after how many passes in which it no longer had a copy written
+// to it, or said a copy was gone and then served it whole, a node is sent
+// nothing more and its copies are no longer counted. A node that takes copies
+// and loses them is then not fed for ever, and one that lies about them does
+// not have the tenant read every copy for ever.
 const AsideAfter = 3
 
 type shortObject struct {
@@ -62,6 +65,9 @@ const (
 	SweepWaiting
 	// SweepFailed: it is still short; Err says why.
 	SweepFailed
+	// SweepIntact: every copy it needs read whole, so nothing was written and
+	// nothing is owed to a publication.
+	SweepIntact
 )
 
 // SweepResult is one object a pass found short of copies.
@@ -75,6 +81,9 @@ type SweepResult struct {
 	Err       error
 	// Failures are the nodes a repair could not use.
 	Failures []NodeFailure
+	// Doubted are the holders that said their copy was gone or damaged and
+	// then served it whole.
+	Doubted []string
 	// IndexBefore and IndexAfter are RepairResult's Before and After.
 	IndexBefore, IndexAfter []byte
 }
@@ -143,8 +152,8 @@ func (w *Sweeper) Pass(ctx context.Context) (SweepReport, error) {
 		report.Checked++
 		key := object.Name + "\x00" + string(id[:])
 		accounts := map[[32]byte]bool{}
-		// lost: a holder answered, and its copy is gone or wrong.
-		lost := false
+		// gone: the holders that answered that their copy is gone or wrong.
+		var gone []string
 		for _, holder := range entry.Holders {
 			address, err := ParseNodeAddress(holder)
 			if err != nil || unreachable[holder] != nil {
@@ -165,7 +174,7 @@ func (w *Sweeper) Pass(ctx context.Context) (SweepReport, error) {
 			case silent:
 				unreachable[holder] = err
 			case code == codes.NotFound || code == codes.DataLoss || errors.Is(err, ErrCorrupt):
-				lost = true
+				gone = append(gone, holder)
 			}
 		}
 		if err := ctx.Err(); err != nil {
@@ -181,7 +190,7 @@ func (w *Sweeper) Pass(ctx context.Context) (SweepReport, error) {
 			state.due = clock().Add(w.Grace)
 		}
 		// What is gone does not come back: only silence is worth waiting for.
-		if lost && !state.failed {
+		if len(gone) > 0 && !state.failed {
 			state.due = clock()
 		}
 		if left := state.due.Sub(clock()); len(accounts) >= WriteQuorum && left > 0 {
@@ -206,6 +215,19 @@ func (w *Sweeper) Pass(ctx context.Context) (SweepReport, error) {
 			// tried again at every pass.
 			seen[key] = shortObject{due: clock().Add(w.Grace), failed: true}
 			result.Action, result.Err = SweepFailed, err
+		case len(repaired.Written) == 0:
+			result.Action = SweepIntact
+			for _, holder := range gone {
+				address, err := ParseNodeAddress(holder)
+				if err == nil && slices.Contains(repaired.Good, holder) {
+					result.Doubted = append(result.Doubted, holder)
+					strike(address.Account)
+				}
+			}
+			// Said once more, it waits the grace before the next full read.
+			if len(result.Doubted) > 0 {
+				seen[key] = shortObject{due: clock().Add(w.Grace), failed: true}
+			}
 		default:
 			result.Action = SweepRepaired
 		}

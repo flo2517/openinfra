@@ -810,7 +810,10 @@ func (s *Store) repair(ctx context.Context, name string, candidates []NodeAddres
 			continue
 		}
 		have = true
-		good[address.Account] = true
+		// A node set aside may be read from, but is not one of the copies.
+		if !aside[address.Account] {
+			good[address.Account] = true
+		}
 		result.Good = append(result.Good, holder)
 	}
 	if !have {

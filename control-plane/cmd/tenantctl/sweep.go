@@ -123,7 +123,7 @@ func repairAll(ctx context.Context, store *tenantobjects.Store, chain tenantobje
 // printSweep says what a pass did, and counts it.
 func printSweep(report tenantobjects.SweepReport, stdout, stderr io.Writer) (repaired, waiting, failed int) {
 	for _, account := range report.Aside {
-		fmt.Fprintf(stderr, "tenantctl: warning: node %x lost copies written to it in %d passes: nothing more is sent to it until the command starts again\n",
+		fmt.Fprintf(stderr, "tenantctl: warning: node %x, in %d passes, no longer had copies written to it or said it had lost copies it then served whole: until the command starts again, nothing more is sent to it and its copies are not counted\n",
 			account, tenantobjects.AsideAfter)
 	}
 	for _, result := range report.Short {
@@ -138,6 +138,11 @@ func printSweep(report tenantobjects.SweepReport, stdout, stderr io.Writer) (rep
 			waiting++
 			fmt.Fprintf(stdout, "waiting\t%q\t%d copies answer; repair in %s if it stays so\n",
 				result.Name, result.Answering, result.Remaining.Round(time.Second))
+		case tenantobjects.SweepIntact:
+			fmt.Fprintf(stdout, "intact\t%q\tevery copy read whole, nothing written\n", result.Name)
+			for _, holder := range result.Doubted {
+				fmt.Fprintf(stderr, "tenantctl: warning: %q: %s said its copy was gone or damaged and then served it whole\n", result.Name, holder)
+			}
 		case tenantobjects.SweepFailed:
 			failed++
 			fmt.Fprintf(stdout, "NOT REPAIRED\t%q\t%v\n", result.Name, result.Err)
