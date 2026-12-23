@@ -273,6 +273,8 @@ pub struct DockerFunctionPull {
     docker: Docker,
     layers: Arc<RwLock<LeaseLayers>>,
     mirror: String,
+    /// The reference pulled for each lease, so it can be removed once the lease is gone (FN11b).
+    pulled: std::sync::Mutex<std::collections::BTreeMap<u64, String>>,
 }
 
 impl DockerFunctionPull {
@@ -281,18 +283,18 @@ impl DockerFunctionPull {
             docker,
             layers,
             mirror,
+            pulled: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         }
     }
-}
 
-#[async_trait::async_trait]
-impl agent_api::functionsweep::FunctionImagePull for DockerFunctionPull {
-    async fn pull(
+    /// Pulls and checks the lease's serving reference, and returns it. Its errors are not yet
+    /// classified: `pull` does that.
+    async fn pull_reference(
         &self,
         tenant: agent_core::TenantAccount,
         lease_id: u64,
         digest: &str,
-    ) -> Result<(), agent_api::functionsweep::PullError> {
+    ) -> Result<String, agent_api::functionsweep::PullError> {
         use agent_api::functionsweep::PullError;
         let parsed = Digest::parse(digest).map_err(|error| {
             PullError::Mismatch(format!("the declared digest is not valid: {error:?}"))
@@ -338,11 +340,49 @@ impl agent_api::functionsweep::FunctionImagePull for DockerFunctionPull {
         let digests = inspected.repo_digests.unwrap_or_default();
         let wanted = format!("@{digest}");
         if digests.iter().any(|entry| entry.ends_with(&wanted)) {
-            Ok(())
+            Ok(reference)
         } else {
             Err(PullError::Mismatch(format!(
                 "the daemon holds {digests:?}, not {digest}"
             )))
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl agent_api::functionsweep::FunctionImagePull for DockerFunctionPull {
+    async fn pull(
+        &self,
+        tenant: agent_core::TenantAccount,
+        lease_id: u64,
+        digest: &str,
+    ) -> Result<(), agent_api::functionsweep::PullError> {
+        use agent_api::functionsweep::PullError;
+        match self.pull_reference(tenant, lease_id, digest).await {
+            Ok(reference) => {
+                if let Ok(mut pulled) = self.pulled.lock() {
+                    pulled.insert(lease_id, reference);
+                }
+                Ok(())
+            }
+            // FN16: a daemon that cannot be reached is an outage, not an answer about the image.
+            Err(PullError::Failed(reason)) if self.docker.ping().await.is_err() => {
+                Err(PullError::Unavailable(reason))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// FN11b: removes the reference this lease pulled. Docker refuses while a container still uses it,
+    /// and that error is left alone: the image goes once nothing uses it.
+    async fn forget(&self, lease_id: u64) {
+        let reference = self
+            .pulled
+            .lock()
+            .ok()
+            .and_then(|mut pulled| pulled.remove(&lease_id));
+        if let Some(reference) = reference {
+            let _ = self.docker.remove_image(&reference, None, None).await;
         }
     }
 }
