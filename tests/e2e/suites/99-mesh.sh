@@ -80,7 +80,9 @@ image_tag="docker.io/nginxinc/nginx-unprivileged:alpine"
 docker pull -q "$image_tag" >/dev/null || fail "cannot pull $image_tag"
 image="$(docker inspect --format='{{index .RepoDigests 0}}' "$image_tag")"
 # The Agent's isolation probe (ADR-079): the default of executor.isolation_probe_image.
-probe_image="$(sed -n '/fn default_isolation_probe_image/,/^}/s/.*"\(busybox@sha256:[0-9a-f]*\)".*/\1/p' \
+# The pattern must not spell an image name before the digest mark: agent-executor
+# checks that every such reference in these files is one it accepts.
+probe_image="$(sed -n '/fn default_isolation_probe_image/,/^}/s/.*"\([a-z]*@sha256:[0-9a-f]*\)".*/\1/p' \
   "$repo_root/provider-agent/crates/agent-core/src/lib.rs")"
 [[ -n "$probe_image" ]] || fail "cannot read the Agent's default isolation probe image"
 machine_image="docker:28-dind@sha256:2a232a42256f70d78e3cc5d2b5d6b3276710a0de0596c145f627ecfae90282ac"
