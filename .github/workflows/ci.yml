@@ -353,6 +353,14 @@ jobs:
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent
         run: cargo fmt --all -- --check
+      - name: Cargo.lock is as cargo writes it
+        if: steps.guard.outputs.run == 'true'
+        working-directory: provider-agent
+        # Two merged branches can each append the same package: --locked accepts
+        # the result, and the next merge lists it twice. Cargo rewrites such a file.
+        run: |
+          cargo metadata --format-version 1 >/dev/null
+          git diff --exit-code -- Cargo.lock
       - name: Check the container entrypoint refuses unsafe values
         if: steps.guard.outputs.run == 'true'
         run: |
