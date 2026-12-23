@@ -47,6 +47,15 @@ type fakeNode struct {
 	// damage flips a byte of every blob served.
 	damage bool
 
+	// names is what a listing of named objects serves; disorder makes it
+	// ignore the cursor.
+	names    map[string]Hash
+	disorder bool
+	// pages, when set, is how many listings the node serves; asked is where
+	// each one it served started.
+	pages int
+	asked []string
+
 	address NodeAddress
 	key     [32]byte
 	server  *grpc.Server

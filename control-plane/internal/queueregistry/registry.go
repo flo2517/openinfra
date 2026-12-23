@@ -67,6 +67,7 @@ var (
 	ErrLapsed          = errors.New("the admission has lapsed; the owner must re-admit")
 	ErrPolicyVersion   = errors.New("the policy's version is not the chain's current version")
 	ErrOlderPolicy     = errors.New("a newer policy is already installed for this queue; refusing the older one")
+	ErrOtherOwner      = errors.New("this node already serves the queue id for another owner; refusing the second owner")
 )
 
 // Admit checks a policy the owner handed over. The owner must be the policy's

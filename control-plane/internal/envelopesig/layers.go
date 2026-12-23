@@ -2,7 +2,6 @@ package envelopesig
 
 import (
 	"crypto/ed25519"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 
@@ -46,20 +45,13 @@ var ErrLayersFrame = errors.New("envelopesig: the layer part frame is shorter th
 //
 // The sealed part is bound by its hash, and the genesis and lease id by value.
 func LayersFrameMessage(genesis [32]byte, leaseID, notAfter uint64, sealed []byte) []byte {
-	inner := sha256.Sum256(sealed)
-	message := make([]byte, 0, len(LayersFrameDomain)+32+8+8+32)
-	message = append(message, LayersFrameDomain...)
-	message = append(message, genesis[:]...)
-	message = binary.LittleEndian.AppendUint64(message, leaseID)
-	message = binary.LittleEndian.AppendUint64(message, notAfter)
-	return append(message, inner[:]...)
+	return ImageLayers.FrameMessage(genesis, leaseID, notAfter, sealed)
 }
 
 // SignLayersFrame builds an Ed25519 frame for the lease: the consumer's signature,
 // the clear not_after, and the sealed part. The tenant side signs with this.
 func SignLayersFrame(key ed25519.PrivateKey, genesis [32]byte, leaseID, notAfter uint64, sealed []byte) []byte {
-	signature := ed25519.Sign(key, LayersFrameMessage(genesis, leaseID, notAfter, sealed))
-	return FrameWithSignature(walletlogin.SchemeEd25519, signature, notAfter, sealed)
+	return ImageLayers.SignFrame(key, genesis, leaseID, notAfter, sealed)
 }
 
 // FrameWithSignature assembles a frame from a signature made over LayersFrameMessage
@@ -89,57 +81,21 @@ func SplitLayersFrame(frame []byte) (scheme walletlogin.Scheme, signature []byte
 // other scheme byte is refused. It returns false for anything malformed or
 // unverifiable, and never panics.
 func VerifyLayersFrame(genesis [32]byte, leaseID uint64, frame []byte, consumer [32]byte) (uint64, []byte, bool) {
-	scheme, signature, notAfter, sealed, err := SplitLayersFrame(frame)
-	if err != nil {
-		return 0, nil, false
-	}
-	if scheme != walletlogin.SchemeEd25519 && scheme != walletlogin.SchemeSr25519 {
-		return 0, nil, false
-	}
-	message := LayersFrameMessage(genesis, leaseID, notAfter, sealed)
-	if !walletlogin.VerifySignature(scheme, consumer, message, signature) {
-		return 0, nil, false
-	}
-	return notAfter, sealed, true
+	return ImageLayers.VerifyFrame(genesis, leaseID, frame, consumer)
 }
 
-// layersPutDigest builds the PUT's signed digest:
-//
-//	sha256(LayersPutDomain || genesis || lease_id (LE u64) || sha256(frame))
 func layersPutDigest(genesis [32]byte, leaseID uint64, frame []byte) [32]byte {
-	inner := sha256.Sum256(frame)
-	h := sha256.New()
-	h.Write([]byte(LayersPutDomain))
-	h.Write(genesis[:])
-	var leaseIDBytes [8]byte
-	binary.LittleEndian.PutUint64(leaseIDBytes[:], leaseID)
-	h.Write(leaseIDBytes[:])
-	h.Write(inner[:])
-	var digest [sha256.Size]byte
-	copy(digest[:], h.Sum(nil))
-	return digest
+	return ImageLayers.PutDigest(genesis, leaseID, frame)
 }
 
 // SignLayersPut signs a layers PUT with the consumer's key and returns the wire
 // shape (scheme tag 0 ++ 64-byte signature).
 func SignLayersPut(key ed25519.PrivateKey, genesis [32]byte, leaseID uint64, frame []byte) []byte {
-	digest := layersPutDigest(genesis, leaseID, frame)
-	signature := ed25519.Sign(key, digest[:])
-	wire := make([]byte, 0, SignatureLen)
-	wire = append(wire, byte(walletlogin.SchemeEd25519))
-	return append(wire, signature...)
+	return ImageLayers.SignPut(key, genesis, leaseID, frame)
 }
 
 // VerifyLayersPut checks a layers PUT's header signature against the lease's
 // consumer. Same shape rules as Verify; a spec PUT's signature never verifies here.
 func VerifyLayersPut(genesis [32]byte, leaseID uint64, frame []byte, consumer [32]byte, signature []byte) bool {
-	if len(signature) != SignatureLen {
-		return false
-	}
-	scheme := walletlogin.Scheme(signature[0])
-	if scheme != walletlogin.SchemeEd25519 && scheme != walletlogin.SchemeSr25519 {
-		return false
-	}
-	digest := layersPutDigest(genesis, leaseID, frame)
-	return walletlogin.VerifySignature(scheme, consumer, digest[:], signature[1:])
+	return ImageLayers.VerifyPut(genesis, leaseID, frame, consumer, signature)
 }

@@ -36,6 +36,7 @@ x509-parser = "0.16"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 tempfile = "3"
 serde_json = "1.0"
+tracing-subscriber = "0.3"
 # Reads the shared signing vectors (sdk/vectors).
 # Builds a real self-signed Ed25519 certificate to exercise the
 # raw-public-key extraction helper against actual DER, the same fixture
