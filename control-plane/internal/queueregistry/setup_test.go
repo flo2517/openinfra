@@ -176,3 +176,27 @@ func TestBundleFileRoundTrip(t *testing.T) {
 		t.Fatal("parsed bundle differs from the signed one")
 	}
 }
+
+// Queue ids belong to an owner. A second owner registering the same raw id on
+// chain must not replace the installed admission, even at a higher version.
+func TestStoreRefusesAnotherOwnerWithTheSameQueueID(t *testing.T) {
+	f := newSetupFixture(t, 1)
+	s := NewStore()
+	if _, err := s.Install(f.chain, f.bundle); err != nil {
+		t.Fatal(err)
+	}
+	other := newSetupFixture(t, 2) // another owner, same raw queue id "orders"
+	for id, rec := range other.chain.records {
+		f.chain.records[id] = rec
+	}
+	second, err := NewBundle(other.owner, other.queueID, 2, other.policy, other.replicas)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Install(f.chain, second); !errors.Is(err, ErrOtherOwner) {
+		t.Fatalf("want an other-owner refusal, got %v", err)
+	}
+	if got, _ := s.Admitted(f.queueID); got.Policy.Owner != f.policy.Owner || got.Version != 1 {
+		t.Fatalf("the first owner's admission must stay, got owner %x version %d", got.Policy.Owner, got.Version)
+	}
+}

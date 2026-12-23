@@ -189,7 +189,7 @@ func (c *Client) submitAndWait(ctx context.Context, call []byte, wait time.Durat
 	if err != nil {
 		return err
 	}
-	genesis, err := c.GenesisHash(ctx)
+	genesis, err := c.signingGenesis(ctx)
 	if err != nil {
 		return err
 	}
