@@ -1,0 +1,211 @@
+//! ADR-084 amendment 1: the replica certificate. The provider's identity signs,
+//! once and offline, a certificate binding a queue node's Ed25519 key to one chain
+//! and one provider. The Go reader (`control-plane/internal/queuereplica`) verifies
+//! it against the provider's current key from the finalized registry.
+//!
+//! The signed message is fixed, and the shared vector
+//! `testdata/replica-cert-vectors.json` (same file as the Go side) keeps the two in
+//! step: domain || genesis (32) || provider (32) || node key (32) || u8 length ||
+//! purpose || issued_at (u64 BE) || not_after (u64 BE).
+
+use crate::identity::Ed25519IdentityManager;
+use ed25519_dalek::{SigningKey, Verifier, VerifyingKey};
+
+/// The domain tag the certificate message starts with.
+pub const DOMAIN: &str = "openinfra-queue-replica-cert-v1";
+/// The only purpose a replica certificate may carry.
+pub const PURPOSE: &str = "queue replica";
+/// The longest a certificate may be valid from its issue time, in seconds.
+pub const MAX_VALIDITY_SECS: u64 = 30 * 24 * 60 * 60;
+
+#[derive(Debug, thiserror::Error)]
+pub enum CertError {
+    #[error("certificate refused: {0}")]
+    Refused(String),
+}
+
+/// A certificate binding a node key to one chain and one provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Certificate {
+    pub genesis: [u8; 32],
+    pub provider: [u8; 32],
+    pub node_key: [u8; 32],
+    pub purpose: String,
+    pub issued_at: u64,
+    pub not_after: u64,
+    pub signature: [u8; 64],
+}
+
+/// The exact bytes the provider signs.
+pub fn message(
+    genesis: &[u8; 32],
+    provider: &[u8; 32],
+    node_key: &[u8; 32],
+    purpose: &str,
+    issued_at: u64,
+    not_after: u64,
+) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(DOMAIN.len() + 96 + 1 + purpose.len() + 16);
+    msg.extend_from_slice(DOMAIN.as_bytes());
+    msg.extend_from_slice(genesis);
+    msg.extend_from_slice(provider);
+    msg.extend_from_slice(node_key);
+    msg.push(purpose.len() as u8);
+    msg.extend_from_slice(purpose.as_bytes());
+    msg.extend_from_slice(&issued_at.to_be_bytes());
+    msg.extend_from_slice(&not_after.to_be_bytes());
+    msg
+}
+
+/// Issues a certificate for `node_key`, signed by the provider's identity. It is
+/// run offline on the provider's side; the provider key never leaves the Agent.
+pub fn issue(
+    identity: &Ed25519IdentityManager,
+    genesis: [u8; 32],
+    node_key: [u8; 32],
+    issued_at: u64,
+    not_after: u64,
+) -> Result<Certificate, CertError> {
+    if not_after <= issued_at {
+        return Err(CertError::Refused("not_after is not after issued_at".into()));
+    }
+    if not_after - issued_at > MAX_VALIDITY_SECS {
+        return Err(CertError::Refused("valid for more than 30 days".into()));
+    }
+    // The provider is the identity's own Ed25519 public key: the one the chain knows.
+    let provider = SigningKey::from_bytes(&identity.ed25519_seed())
+        .verifying_key()
+        .to_bytes();
+    let msg = message(&genesis, &provider, &node_key, PURPOSE, issued_at, not_after);
+    Ok(Certificate {
+        genesis,
+        provider,
+        node_key,
+        purpose: PURPOSE.to_string(),
+        issued_at,
+        not_after,
+        signature: identity.sign_tls(&msg),
+    })
+}
+
+/// Checks a certificate against the chain, the expected provider, the provider's
+/// current key, and the clock. Mirrors `queuereplica.Verify` in Go.
+pub fn verify(
+    cert: &Certificate,
+    genesis: &[u8; 32],
+    provider: &[u8; 32],
+    provider_key: &[u8; 32],
+    now: u64,
+) -> Result<(), CertError> {
+    let refuse = |why: &str| Err(CertError::Refused(why.to_string()));
+    if &cert.genesis != genesis {
+        return refuse("another chain");
+    }
+    if &cert.provider != provider {
+        return refuse("another provider");
+    }
+    if cert.purpose != PURPOSE {
+        return refuse("purpose");
+    }
+    if cert.not_after <= cert.issued_at {
+        return refuse("not_after is not after issued_at");
+    }
+    if cert.not_after - cert.issued_at > MAX_VALIDITY_SECS {
+        return refuse("valid for more than 30 days");
+    }
+    if now < cert.issued_at {
+        return refuse("not yet issued");
+    }
+    if now >= cert.not_after {
+        return refuse("expired");
+    }
+    let key = VerifyingKey::from_bytes(provider_key)
+        .map_err(|_| CertError::Refused("provider key is not a valid Ed25519 key".into()))?;
+    let sig = ed25519_dalek::Signature::from_bytes(&cert.signature);
+    let msg = message(
+        &cert.genesis,
+        &cert.provider,
+        &cert.node_key,
+        &cert.purpose,
+        cert.issued_at,
+        cert.not_after,
+    );
+    key.verify(&msg, &sig)
+        .map_err(|_| CertError::Refused("signature does not verify under the provider's current key".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIXTURE: &str = include_str!("../testdata/replica-cert-vectors.json");
+
+    fn hex32(s: &str) -> [u8; 32] {
+        let b = hex::decode(s).expect("hex");
+        b.try_into().expect("32 bytes")
+    }
+
+    /// The shared vector: the Rust message must match the Go one byte for byte, and
+    /// the Go-signed signature must verify under the provider's public key.
+    #[test]
+    fn message_and_signature_match_the_shared_vector() {
+        let file: serde_json::Value = serde_json::from_str(FIXTURE).expect("json");
+        let cases = file["cases"].as_array().expect("cases");
+        assert!(!cases.is_empty());
+        for (i, v) in cases.iter().enumerate() {
+            let genesis = hex32(v["Genesis"].as_str().unwrap());
+            let provider = hex32(v["Provider"].as_str().unwrap());
+            let node = hex32(v["NodeKey"].as_str().unwrap());
+            let provider_pub = hex32(v["ProviderPub"].as_str().unwrap());
+            let issued = v["IssuedAt"].as_u64().unwrap();
+            let not_after = v["NotAfter"].as_u64().unwrap();
+            let msg = message(&genesis, &provider, &node, PURPOSE, issued, not_after);
+            assert_eq!(hex::encode(&msg), v["MessageHex"].as_str().unwrap(), "case {i}");
+            let sig: [u8; 64] = hex::decode(v["SignatureHex"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let cert = Certificate {
+                genesis,
+                provider,
+                node_key: node,
+                purpose: PURPOSE.into(),
+                issued_at: issued,
+                not_after,
+                signature: sig,
+            };
+            verify(&cert, &genesis, &provider, &provider_pub, issued + 3600)
+                .unwrap_or_else(|e| panic!("case {i}: {e}"));
+        }
+    }
+
+    #[test]
+    fn refuses_a_rotated_key_an_expired_or_a_long_certificate() {
+        let file: serde_json::Value = serde_json::from_str(FIXTURE).expect("json");
+        let v = &file["cases"][0];
+        let genesis = hex32(v["Genesis"].as_str().unwrap());
+        let provider = hex32(v["Provider"].as_str().unwrap());
+        let node = hex32(v["NodeKey"].as_str().unwrap());
+        let provider_pub = hex32(v["ProviderPub"].as_str().unwrap());
+        let issued = v["IssuedAt"].as_u64().unwrap();
+        let not_after = v["NotAfter"].as_u64().unwrap();
+        let sig: [u8; 64] = hex::decode(v["SignatureHex"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let cert = Certificate {
+            genesis,
+            provider,
+            node_key: node,
+            purpose: PURPOSE.into(),
+            issued_at: issued,
+            not_after,
+            signature: sig,
+        };
+        assert!(verify(&cert, &genesis, &provider, &provider_pub, not_after).is_err(), "expired");
+        let rotated = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]).verifying_key().to_bytes();
+        assert!(verify(&cert, &genesis, &provider, &rotated, issued + 1).is_err(), "rotated key");
+        let long = Certificate { not_after: issued + MAX_VALIDITY_SECS + 1, ..cert.clone() };
+        assert!(verify(&long, &genesis, &provider, &provider_pub, issued + 1).is_err(), "too long");
+    }
+}

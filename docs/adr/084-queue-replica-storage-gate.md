@@ -1,0 +1,87 @@
+# ADR-084: Storage gate for the replicated queue log (Stage Q2)
+
+## Status
+
+Accepted (2026-12-23, technical; decided by the coordinator under Florian's delegation). Acceptance authorizes the storage
+gate only, not the code: Stage Q2 ships off by default. Refs #351. Needed before Stage Q2 (ADR-070) can store an append on
+more than one node. Numbered 084: 083 is taken by #933.
+
+## Context
+
+ADR-070 accepted the single-writer quorum protocol (R=5, W=3) and its append, repair and read rules. It says the queue
+store still needs its own storage gate: ADR-068 defines blob storage (immutable, `blob_id`, repair by copy), not appends,
+ordering or a log that grows. ADR-071 accepted a local append-only log for Stage Q1 only (one node, one replica, labelled
+non-durable). ADR-060 says a new storage mechanism must not use PostgreSQL unless it is a new gate ADR, and ADR-043 takes
+PostgreSQL out of the authority role.
+
+Today a message lives on one queue node. A quorum read of it is refused with "held by 1 of 3", and a quorum append does not
+exist.
+
+## Decision (proposed)
+
+Each replica stores its entries in the ADR-071 local log, one chain per `(queue_id, producer_key)`, with these additions
+that Q2 needs and Q1 did not:
+
+1. **Durable before acknowledgement.** A replica acknowledges an append only after the entry is written and synced to disk
+   (fsync of the segment file, and of its directory when a segment is created). An ack before sync is a bug.
+2. **Crash recovery.** On start, a replica reads its segments, checks each entry against `VerifyProducerChain`, and drops a
+   torn tail (a partial last record) rather than serving it. A replica then holds a verified prefix of each chain.
+3. **Fork record.** A fork (same sequence, different content) is written to the segment as a signed rejection record,
+   durable like an entry, so the proof survives a restart (ADR-070 §2).
+4. **Quota and retention** come from ADR-068 (transport and quota) and ADR-060 Q3/Q4, unchanged.
+5. **Repair** copies verified entries from another replica (ADR-070 §3). Repair writes go through the same durable path.
+6. **A confirmed append is durable on W replicas.** The producer is told an append succeeded only after W=3 replicas (ADR-070,
+   R=5, W=3) have it durably on disk. An acknowledgement held in memory, or sent before the fsync of rule 1, does not count
+   toward W.
+7. **A replica that lost its disk does not vote until it has caught up.** A replica whose disk was lost, or whose segments fail
+   to verify past the tip it had made durable, starts with a shorter chain. It is not counted toward W, and its acknowledgements
+   are not counted, until repair has brought it to the tip the quorum confirmed. Without this, an entry confirmed by W replicas
+   could be lost when the replicas that still hold it are fewer than W after the rebuilt one votes.
+
+## Options
+
+1. **Segment files on the queue node (recommended).** Reuses the accepted Q1 store, so the code and its tests exist.
+   Adds the durability rules above, each with a test.
+2. **An embedded key-value store.** Rejected: a new dependency and a second on-disk format, with no benefit over an
+   append-only log for a chain that only grows.
+3. **PostgreSQL.** Rejected: ADR-043 removes it from the authority role, and ADR-060 requires a new gate ADR for it.
+
+## Tests required before Q2 code is merged (S1 to S7)
+
+- S1: an acknowledged append survives a kill -9 immediately after the ack (fsync before ack).
+- S2: a torn tail written during a crash is dropped on restart, and the chain before it still verifies.
+- S3: a fork is recorded as a signed rejection and survives a restart.
+- S4: a repaired entry is verified before it is written; a wrong entry is refused and nothing is written.
+- S5: the store ships off by default, behind the same flag as Q1.
+- S6: the producer is not told an append succeeded while fewer than W replicas have fsynced it: a replica that has written but
+  not synced does not count, and the append returns `degraded-quorum`.
+- S7: a replica that lost its disk is not counted toward W until repair brings it to the confirmed tip. With R - W replicas
+  killed after a confirmed append, the confirmed entry is still readable from the survivors (ADR-070 R3).
+
+## Consequences
+
+- Stage Q2 (ADR-070 R1 to R4) can start on this store once this gate is accepted.
+- The quorum protocol needs three independent operators (ADR-060 Q6). The testnet has one, so a queue refuses to start with
+  fewer. That floor is a real-network decision and stays Florian's (it is not part of this gate).
+
+## Open for review
+
+- Whether a replica's segment directory needs its own quota, separate from ADR-068's. Proposed: no, reuse ADR-068.
+
+## Amendment 1: replica certificate and signed confirmation (technical)
+
+Status: Accepted 2026-12-23, decided by the coordinator under Florian's delegation. Technical: it adds no money, no change of who may use a queue, and no new trust in a machine Florian has not already trusted.
+
+A replica's confirmation (ADR-084 rules 6 and 7) is a signature by the replica's own key, so a producer needs to know that key belongs to a provider the chain knows. The provider's identity cannot sign every append, so it signs once, offline, a certificate for the node's key.
+
+**Certificate.** The provider's Ed25519 identity signs, offline (`agent-cli`, the provider key never leaves the Agent), a message of the form `openinfra-queue-replica-cert-v1 || genesis (32) || provider account (32) || node key (32) || u8 length || purpose || issued_at (u64 BE) || not_after (u64 BE)`. The purpose is `queue replica`. The validity is at most 30 days from `issued_at`.
+
+**Node key.** The queue node holds its own Ed25519 key in a 0600 file it creates itself. Nothing else signs for the node.
+
+**Confirmation.** A replica answers an append with its signed status, `replica_key` (the node key), `status` and a signature over `openinfra-queue-confirm-v1 || genesis || entry hash || sequence (u64 BE) || status (u8)`. Status `0x03` (durable and caught up) is the only one that votes. A reply that is unsigned, unsigned for this chain, or for another status does not vote.
+
+**Producer check.** The producer reads the provider's current key from the finalized registry for the provider account, verifies the certificate (genesis, provider, purpose, validity window, signature), caches it, and then verifies each reply with the node key. A rotated provider key invalidates the old certificate at once. An expired or missing certificate means no vote.
+
+**Shared vector.** `control-plane/internal/queuereplica/testdata/replica-cert-vectors.json` is the same file as `provider-agent/crates/agent-core/testdata/replica-cert-vectors.json`. The Go and Rust tests both check the message bytes and the signatures against it.
+
+**Not yet built.** The node's key file and its signing, and the producer's fan-out. The fan-out is the next step after the certificate is cleared by security.
