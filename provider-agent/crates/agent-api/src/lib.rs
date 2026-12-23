@@ -4687,7 +4687,7 @@ mod tests {
             recorded[0].2
         );
 
-        // The stop, signed: one STOPPED entry with the provider's own reason,
+        // The stop, signed: one STOPPED entry with the reason for an exhausted escrow,
         // written once the stop has happened (ADR-039 Amendment 6).
         let stopped = notices.1.lock().unwrap().clone();
         assert_eq!(stopped.len(), 1, "stopped entries: {stopped:?}");

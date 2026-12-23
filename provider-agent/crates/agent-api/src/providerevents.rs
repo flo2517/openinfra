@@ -1306,6 +1306,21 @@ impl crate::specdelivery::RunningAttestor for ProviderEventEmitter {
     }
 }
 
+impl agent_chain::abandon::AbandonedSink for ProviderEventEmitter {
+    /// ADR-039 Amendment 6: the lease's spec never arrived, so its subject is
+    /// the scheduling record's commitment, written as `0x` and lowercase hex.
+    /// The observer finds it from the tenant's spec (attestobserve.AbandonedSubject).
+    fn abandoned(&self, lease_id: u64, workload_id_hash: [u8; 32]) {
+        let subject = format!("0x{}", hex::encode(workload_id_hash));
+        self.record(
+            &subject,
+            lease_id,
+            "STOPPED",
+            crate::attestation_payload::stopped(crate::attestation_payload::StopReason::Abandoned),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

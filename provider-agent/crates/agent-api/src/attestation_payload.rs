@@ -221,6 +221,7 @@ mod vector_tests {
             String::from_utf8(stopped(StopReason::ControlPlaneRequested)).unwrap(),
             String::from_utf8(stopped(StopReason::LeaseCompleted)).unwrap(),
             String::from_utf8(stopped(StopReason::ProviderStatement)).unwrap(),
+            String::from_utf8(stopped(StopReason::Abandoned)).unwrap(),
             String::from_utf8(notice(NoticeCause::EscrowExhausted, 1_700_000_000)).unwrap(),
             String::from_utf8(lease_end_notice(123_456)).unwrap(),
         ];
