@@ -21,6 +21,7 @@ pallet-escrow = { path = "../pallets/escrow", default-features = false }
 # ADR-049 §1 / §8 stage A (issue #333): validator-quorum governance, inert.
 pallet-governance = { path = "../pallets/governance", default-features = false }
 pallet-keys = { path = "../pallets/keys", default-features = false }
+pallet-mesh = { path = "../pallets/mesh", default-features = false }
 pallet-network-validator = { path = "../pallets/network-validator", default-features = false }
 pallet-openinfra-lease = { path = "../pallets/lease", default-features = false }
 pallet-openinfra-rewards = { path = "../pallets/rewards", default-features = false }
@@ -122,6 +123,7 @@ std = [
     "pallet-escrow/std",
     "pallet-governance/std",
     "pallet-keys/std",
+    "pallet-mesh/std",
     "pallet-network-validator/std",
     "pallet-openinfra-lease/std",
     "pallet-openinfra-rewards/std",

@@ -6,6 +6,7 @@ members = [
     "pallets/governance",
     "pallets/keys",
     "pallets/lease",
+    "pallets/mesh",
     "pallets/network-validator",
     "pallets/provider-registry",
     "pallets/provider-slashing",

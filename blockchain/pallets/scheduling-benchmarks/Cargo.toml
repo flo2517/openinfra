@@ -38,6 +38,7 @@ pallet-availability = { path = "../availability", default-features = false }
 pallet-escrow = { path = "../escrow", default-features = false }
 pallet-governance = { path = "../governance", default-features = false }
 pallet-keys = { path = "../keys", default-features = false }
+pallet-mesh = { path = "../mesh", default-features = false }
 pallet-network-validator = { path = "../network-validator", default-features = false }
 pallet-openinfra-lease = { path = "../lease", default-features = false }
 pallet-openinfra-rewards = { path = "../rewards", default-features = false }
@@ -81,6 +82,7 @@ std = [
     "pallet-escrow/std",
     "pallet-governance/std",
     "pallet-keys/std",
+    "pallet-mesh/std",
     "pallet-network-validator/std",
     "pallet-openinfra-lease/std",
     "pallet-openinfra-rewards/std",

@@ -44,7 +44,7 @@ A new pallet, `pallet-mesh`, holds membership. A network is identified by `(cons
 |---|---|---|
 | `join_network(lease_id, network_tag)` | tenant | caller is the lease's `consumer`; the lease is live and has at least one delivery locator; it is in no other network; the network has fewer than `MaxNetworkMembers` (16) |
 | `leave_network(lease_id)` | tenant | caller is the lease's `consumer` |
-| `publish_mesh_key(lease_id, wg_public_key)` | provider | caller is the lease's `provider`; the lease is a member |
+| `publish_mesh_key(lease_id, wg_public_key)` | provider | caller is the lease's `provider`; the lease is live and a member; no other member of the network shows this key |
 
 - **Default deny.** A lease in no network has no tunnel. Sharing a consumer is not enough.
 - A lease gets a **slot** (0 to 15) when it joins.
@@ -57,6 +57,8 @@ K8 becomes: **two workloads of one tenant network reach each other**.
 ### 2. One fresh key per lease, the public half on-chain
 
 The Agent generates a new X25519 WireGuard key pair for each lease it joins to the mesh. The private key stays on the provider host in a mode-0600 file, survives an Agent restart, and is destroyed when the lease leaves. The public key is published with `publish_mesh_key`. Rotation is the same call again; the chain keeps only the latest key.
+
+WireGuard names a peer by its key, so within one network the chain refuses a key that another member shows (`KeyAlreadyInNetwork`). The first to publish wins. An Agent whose key was taken makes a new pair and publishes again. A key is free again once its member has replaced it or left.
 
 No central introducer is needed: a peer is authentic if its key is the one the lease's provider signed on-chain, and it is authorized if both leases are in the same network in finalized state.
 
@@ -90,6 +92,7 @@ The Agent recomputes the wanted peer set from **finalized** state on every new f
 
 - **Revocation** (leave, terminal lease, key rotation): the peer is removed within one reconciliation of finality, at most 10 seconds after the Agent sees the finalized block.
 - **Expiry**: the Agent removes the peer at the lease's `end` block even if no terminal transition has been written.
+- **Dispute**: a Disputed lease counts as ended. Its Agent removes the interface and key, and its peers drop it. A dispute never leads back to an active lease.
 - **Stale chain view**: if finality is older than ADR-044's `MaxFinalityLag` (20 blocks), the Agent removes all mesh peers and reports `mesh: stale`. Workloads keep running. This bounds how long a revoked peer can stay connected through a cut-off Agent.
 - **Unreachable peer**: no handshake within 3 minutes is reported per peer in the Agent's status and logs as unreachable. It is never reported as connected.
 - **Stopped Agent**: the helper removes an interface whose peers nobody has set for 2 minutes, so a revocation does not wait for an Agent that is gone.
