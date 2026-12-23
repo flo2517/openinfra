@@ -6,10 +6,15 @@
 //! Layout, all integers little-endian, no trailing bytes:
 //!
 //! ```text
-//! "OILG" | version (1) | not_after (u64)
+//! "OILG" | version (2) | not_after (u64)
 //! body_len (u32) | body | public_key_len (u32) | public_key | signature_len (u32) | signature
 //! node_count (u8, 1..=3) | per node: account (32) | address_len (u16, 1..=128) | address (UTF-8, no whitespace)
+//! recipient_len (u32) | recipient (the tenant's observation public key, sealed to the logs)
 //! ```
+
+//! The recipient is inside the sealed part, so the tenant's frame signature covers it, and the frame
+//! binds it to the genesis, the lease and the `not_after` (SG37, the recipient key rule): a swapped
+//! key or a key from another lease fails the frame check before the part is opened.
 //!
 //! Every length is checked against its cap before anything is read or allocated, and the grant's
 //! nodes must be exactly the accounts the part names (one locator per node, no extras).
@@ -20,7 +25,7 @@ use agent_storage::write;
 use crate::image_layers_part::NodeEntry;
 
 const MAGIC: &[u8; 4] = b"OILG";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 /// The largest plaintext a log-grant part may be.
 pub const MAX_LOG_GRANT_PART_BYTES: usize = 64 * 1024;
@@ -37,6 +42,9 @@ pub struct LogGrantPart {
     pub not_after_unix: u64,
     pub grant: WriteGrant,
     pub nodes: Vec<NodeEntry>,
+    /// The tenant's observation public key, as bytes: the logs are sealed to it. Checked by the
+    /// session when it starts (a bad key switches that lease's logs off with a reason).
+    pub recipient: Vec<u8>,
 }
 
 impl std::fmt::Debug for LogGrantPart {
@@ -45,6 +53,7 @@ impl std::fmt::Debug for LogGrantPart {
         f.debug_struct("LogGrantPart")
             .field("not_after_unix", &self.not_after_unix)
             .field("nodes", &self.nodes.len())
+            .field("recipient_bytes", &self.recipient.len())
             .finish()
     }
 }
@@ -131,6 +140,8 @@ pub fn encode(part: &LogGrantPart) -> Vec<u8> {
         out.extend_from_slice(&(node.address.len() as u16).to_le_bytes());
         out.extend_from_slice(node.address.as_bytes());
     }
+    out.extend_from_slice(&(part.recipient.len() as u32).to_le_bytes());
+    out.extend_from_slice(&part.recipient);
     out
 }
 
@@ -175,6 +186,7 @@ pub fn parse(plain: &[u8]) -> Result<LogGrantPart, LogGrantPartError> {
             address: address.to_string(),
         });
     }
+    let recipient = reader.field()?;
     if !reader.0.is_empty() {
         return Err(LogGrantPartError::Length);
     }
@@ -190,6 +202,7 @@ pub fn parse(plain: &[u8]) -> Result<LogGrantPart, LogGrantPartError> {
         not_after_unix,
         grant,
         nodes,
+        recipient,
     })
 }
 
@@ -283,6 +296,10 @@ mod tests {
         let (grant, nodes) = shared_grant();
         LogGrantPart {
             not_after_unix: 1_900_000_000,
+            recipient: crate::hybridkem::PrivateKey::from_seed(&[0x11; 32])
+                .unwrap()
+                .public_key()
+                .to_bytes(),
             grant,
             nodes: nodes
                 .into_iter()
@@ -312,7 +329,7 @@ mod tests {
         bad[0] ^= 1;
         assert_eq!(parse(&bad).unwrap_err(), LogGrantPartError::Format);
         let mut bad = good.clone();
-        bad[4] = 2;
+        bad[4] = 3;
         assert_eq!(parse(&bad).unwrap_err(), LogGrantPartError::Format);
         // A byte after the last node.
         let mut bad = good.clone();
@@ -419,8 +436,14 @@ mod tests {
         bad_magic[0] ^= 1;
         refuse("a bad magic", bad_magic, "Format");
         let mut bad_version = good.clone();
-        bad_version[4] = 2;
+        bad_version[4] = 3;
         refuse("another version", bad_version, "Format");
+        let mut no_recipient = part();
+        no_recipient.recipient.clear();
+        refuse("no recipient key", encode(&no_recipient), "GrantField");
+        let mut big_recipient = part();
+        big_recipient.recipient = vec![0x5a; MAX_GRANT_FIELD_BYTES + 1];
+        refuse("a recipient over its cap", encode(&big_recipient), "GrantField");
         let mut trailing = good.clone();
         trailing.push(0);
         refuse("a trailing byte", trailing, "Length");

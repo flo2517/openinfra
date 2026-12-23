@@ -707,6 +707,29 @@ mod tests {
         assert_eq!(checked_sealed, sealed);
     }
 
+    /// The recipient key rides inside the sealed part, so the tenant's frame signature covers it: a
+    /// changed byte (a swapped key), another lease or another tenant's key all fail the frame check
+    /// before the part is opened.
+    #[test]
+    fn a_tampered_or_rebound_log_grant_frame_is_refused() {
+        let genesis: [u8; 32] = log_grant_hex("genesis").try_into().unwrap();
+        let consumer: [u8; 32] = log_grant_hex("consumer").try_into().unwrap();
+        let lease_id = log_grant_field("lease_id").as_u64().unwrap();
+        let frame = log_grant_hex("frame");
+        assert!(verify_frame_for(LOG_GRANT, &genesis, lease_id, &consumer, &frame).is_ok());
+        let mut swapped = frame.clone();
+        let last = swapped.len() - 1;
+        swapped[last] ^= 1;
+        assert!(verify_frame_for(LOG_GRANT, &genesis, lease_id, &consumer, &swapped).is_err());
+        assert!(
+            verify_frame_for(LOG_GRANT, &genesis, lease_id + 1, &consumer, &frame).is_err(),
+            "a frame of one lease must not verify for another"
+        );
+        let mut other_tenant = consumer;
+        other_tenant[0] ^= 1;
+        assert!(verify_frame_for(LOG_GRANT, &genesis, lease_id, &other_tenant, &frame).is_err());
+    }
+
     /// A log-grant frame never verifies as image layers, and an image-layers frame never verifies
     /// as a log grant: the kinds have their own domains.
     #[test]
