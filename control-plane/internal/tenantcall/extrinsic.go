@@ -88,8 +88,9 @@ func DecodeSignedExtrinsic(ext []byte) (SignedExtrinsic, error) {
 	}
 	var out SignedExtrinsic
 	copy(out.Signer[:], body[2:34])
-	if body[34] != 0x00 {
-		return SignedExtrinsic{}, fmt.Errorf("%w: signature is not Ed25519", ErrUnknownEnvelope)
+	// 0x00 is Ed25519, 0x01 is Sr25519 (same 64 bytes); 0x02 (ECDSA) is refused.
+	if body[34] != 0x00 && body[34] != 0x01 {
+		return SignedExtrinsic{}, fmt.Errorf("%w: signature type %#x", ErrUnknownEnvelope, body[34])
 	}
 	rest := body[99:]
 	if rest[0] == 0x00 {
@@ -140,26 +141,89 @@ func ScheduledResourceHash(call []byte) (hash [32]byte, ok bool, err error) {
 	return hash, true, nil
 }
 
-// WrapperUndecodable marks an extrinsic the reader could not decode. It is
-// handled as an unknown wrapper (ADR-039 Amendment 3, D6): it never passes a
-// lease, and it never fails one.
-const WrapperUndecodable = "undecodable"
+// WrapperUndecodable marks a signed extrinsic that does not decode.
+// WrapperUnknownCall marks a signed call that is not the direct completion
+// for this lease, from a pallet that carries calls. Both are handled as unknown
+// wrappers (ADR-039 Amendment 3, rule 4 and D6): they never pass a lease and
+// never fail one.
+const (
+	WrapperUndecodable = "undecodable"
+	WrapperUnknownCall = "unknown-call"
+)
 
-// ReadBlock turns a block's raw extrinsics into the reader's input. A signed
-// extrinsic that is a request_completion becomes a direct call; any other
-// decodable extrinsic is not a completion and is left out; an extrinsic that
-// does not decode becomes an unknown wrapper.
-func ReadBlock(raw [][]byte) []Extrinsic {
+// neverCarriesCall32_21 lists the pallet indexes of the spec 32 / tx 21 row
+// that have no dispatchable call a signer can send: Timestamp (1, inherent
+// only), Aura (4) and TransactionPayment (20). Every other pallet is checked,
+// so a signed call from it is an unknown wrapper. Only this row has a list;
+// other rows are refused by the block reader.
+var neverCarriesCall32_21 = map[uint8]bool{1: true, 4: true, 20: true}
+
+// isBare reports whether a raw extrinsic is unsigned (version byte without the
+// signed bit, such as the timestamp inherent 0x05). It has no signer.
+func isBare(raw []byte) bool {
+	_, used, err := readCompact(raw)
+	if err != nil || used >= len(raw) {
+		return false
+	}
+	return raw[used]&0x80 == 0
+}
+
+// ReadBlockFor turns a block's raw extrinsics into the reader's input for one
+// lease and one consumer, on the spec 32 / tx 21 row. Bare (unsigned) extrinsics
+// are skipped. A signed extrinsic is either the direct completion of this lease
+// by the consumer, or an unknown wrapper if it is from a pallet that carries
+// calls; signed calls from pallets that never carry one are skipped.
+func ReadBlockFor(spec, tx uint32, consumer Account, lease uint64, raw [][]byte) ([]Extrinsic, error) {
+	if err := CheckRuntime(spec, tx); err != nil {
+		return nil, err
+	}
+	if spec != 32 || tx != 21 {
+		return nil, fmt.Errorf("%w: no block reader for spec %d tx %d", ErrUnknownRuntime, spec, tx)
+	}
 	var out []Extrinsic
 	for _, ext := range raw {
+		if isBare(ext) {
+			continue
+		}
 		d, err := DecodeSignedExtrinsic(ext)
 		if err != nil {
 			out = append(out, Extrinsic{Wrapper: WrapperUndecodable})
 			continue
 		}
-		if lease, ok, err := LeaseCompletion(d.Call); err == nil && ok {
-			out = append(out, Extrinsic{Signer: d.Signer, Wrapper: WrapperNone, Outer: &Call{Name: CompletionCall, Lease: lease}})
+		if neverCarriesCall32_21[d.Call[0]] {
+			continue
 		}
+		if completed, ok, err := LeaseCompletion(d.Call); err == nil && ok && completed == lease && d.Signer == consumer {
+			out = append(out, Extrinsic{Signer: d.Signer, Wrapper: WrapperNone, Outer: &Call{Name: CompletionCall, Lease: lease}})
+			continue
+		}
+		out = append(out, Extrinsic{Signer: d.Signer, Wrapper: WrapperUnknownCall})
+	}
+	return out, nil
+}
+
+// ReadSchedules returns the signed schedule_workload calls in a block's raw
+// extrinsics. A call whose version cannot be read is still returned, with
+// Version 0, so it counts as a match and the scope is not verified (never skipped).
+func ReadSchedules(raw [][]byte) []ScheduleCall {
+	var out []ScheduleCall
+	for _, ext := range raw {
+		if isBare(ext) {
+			continue
+		}
+		d, err := DecodeSignedExtrinsic(ext)
+		if err != nil {
+			continue
+		}
+		hash, ok, err := ScheduledResourceHash(d.Call)
+		if err != nil || !ok {
+			continue
+		}
+		version, err := ScheduleVersion(d.Call)
+		if err != nil {
+			version = 0
+		}
+		out = append(out, ScheduleCall{Signer: d.Signer, Hash: hash, Version: version})
 	}
 	return out
 }

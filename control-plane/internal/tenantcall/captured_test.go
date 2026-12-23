@@ -36,33 +36,17 @@ func readCaptured(t *testing.T, name string, v any) {
 	}
 }
 
-func capturedExtrinsics(t *testing.T, raw []string) (exts []Extrinsic, schedules []ScheduleCall) {
+func capturedRaw(t *testing.T, raw []string) [][]byte {
 	t.Helper()
+	var out [][]byte
 	for _, h := range raw {
 		b, err := hex.DecodeString(strings.TrimPrefix(h, "0x"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		d, err := DecodeSignedExtrinsic(b)
-		if err != nil {
-			continue // unsigned inherents
-		}
-		if lease, ok, err := LeaseCompletion(d.Call); err != nil {
-			t.Fatal(err)
-		} else if ok {
-			exts = append(exts, Extrinsic{Signer: d.Signer, Wrapper: WrapperNone, Outer: &Call{Name: CompletionCall, Lease: lease}})
-		}
-		if hash, ok, err := ScheduledResourceHash(d.Call); err != nil {
-			t.Fatal(err)
-		} else if ok {
-			v, err := ScheduleVersion(d.Call)
-			if err != nil {
-				t.Fatal(err)
-			}
-			schedules = append(schedules, ScheduleCall{Signer: d.Signer, Hash: hash, Version: v})
-		}
+		out = append(out, b)
 	}
-	return exts, schedules
+	return out
 }
 
 func TestTheCapturedBlocksGiveTheTenantCompletionAndScope(t *testing.T) {
@@ -90,7 +74,10 @@ func TestTheCapturedBlocksGiveTheTenantCompletionAndScope(t *testing.T) {
 
 	var completion capturedBlock
 	readCaptured(t, "completion-block.json", &completion)
-	cExts, _ := capturedExtrinsics(t, completion.Extrinsics)
+	cExts, err := ReadBlockFor(32, 21, consumer, capturedLease, capturedRaw(t, completion.Extrinsics))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got := FindCompletion(cExts, consumer, capturedLease); got != Found {
 		t.Fatalf("the completion block must give Found for the consumer, got %v", got)
 	}
@@ -100,7 +87,7 @@ func TestTheCapturedBlocksGiveTheTenantCompletionAndScope(t *testing.T) {
 
 	var scheduled capturedBlock
 	readCaptured(t, "schedule-block.json", &scheduled)
-	_, sched := capturedExtrinsics(t, scheduled.Extrinsics)
+	sched := ReadSchedules(capturedRaw(t, scheduled.Extrinsics))
 	if got := ScheduleScope(sched, lease.ResourceHash, consumer, Account{}); got != ScopeTenantSigned {
 		t.Fatalf("the captured schedule (version 2, signed by the consumer) must give tenant-signed, got %v", got)
 	}

@@ -98,8 +98,9 @@ pub fn decode_signed_extrinsic(ext: &[u8]) -> Result<SignedExtrinsic, EnvelopeEr
     }
     let mut signer = [0u8; 32];
     signer.copy_from_slice(&body[2..34]);
-    if body[34] != 0x00 {
-        return Err(EnvelopeError::Unknown("signature is not Ed25519"));
+    // 0x00 is Ed25519, 0x01 is Sr25519 (same 64 bytes); 0x02 (ECDSA) is refused.
+    if body[34] != 0x00 && body[34] != 0x01 {
+        return Err(EnvelopeError::Unknown("signature type"));
     }
     let rest = &body[99..];
     if rest[0] == 0x00 {
@@ -238,15 +239,16 @@ pub fn schedule_scope(
     consumer: &Account,
     bridge: Option<&Account>,
 ) -> Scope {
+    // Decided before any call is counted: a consumer that is the bridge is custodial.
+    if bridge == Some(consumer) {
+        return Scope::Custodial;
+    }
     let matched: Vec<&ScheduleCall> = calls
         .iter()
         .filter(|c| &c.hash == hash && &c.signer == consumer)
         .collect();
     if matched.len() != 1 {
         return Scope::NotVerified;
-    }
-    if bridge.is_some_and(|b| &matched[0].signer == b) {
-        return Scope::Custodial;
     }
     match matched[0].version {
         2 => Scope::TenantSigned,
@@ -255,39 +257,104 @@ pub fn schedule_scope(
     }
 }
 
-/// The wrapper of an extrinsic that does not decode (ADR-039 Amendment 3, D6).
+/// Wrapper names used by the block reader (ADR-039 Amendment 3, rule 4 and D6).
 pub const WRAPPER_UNDECODABLE: &str = "undecodable";
+pub const WRAPPER_UNKNOWN_CALL: &str = "unknown-call";
 
-/// Turns a block's raw extrinsics into the reader's input, as the Go side's
-/// `ReadBlock` does: a signed request_completion is a direct call; any other
-/// decodable extrinsic is not a completion; an extrinsic that does not decode
-/// becomes an unknown wrapper, which never passes a lease and never fails one.
-pub fn read_block(raw: &[Vec<u8>]) -> Vec<crate::tenant_call::Extrinsic> {
+/// Pallet indexes of the spec 32 / tx 21 row that have no dispatchable call a
+/// signer can send: Timestamp (1, inherent only), Aura (4) and TransactionPayment
+/// (20). Other pallets are checked. Mirrors the Go list.
+pub const NEVER_CARRIES_CALL_32_21: &[u8] = &[1, 4, 20];
+
+/// True for a raw extrinsic without a signer (version byte without the signed bit).
+pub fn is_bare(raw: &[u8]) -> bool {
+    match read_compact(raw) {
+        Ok((_, used)) if used < raw.len() => raw[used] & 0x80 == 0,
+        _ => false,
+    }
+}
+
+/// Turns a block's raw extrinsics into the reader's input for one lease and one
+/// consumer, on the spec 32 / tx 21 row (the Go `ReadBlockFor`). Bare extrinsics
+/// are skipped. A signed extrinsic is the direct completion of this lease by the
+/// consumer, or an unknown wrapper when its pallet carries calls.
+pub fn read_block_for(
+    spec: u32,
+    tx: u32,
+    consumer: &Account,
+    lease: u64,
+    raw: &[Vec<u8>],
+) -> Result<Vec<crate::tenant_call::Extrinsic>, EnvelopeError> {
+    check_runtime(spec, tx)?;
+    if (spec, tx) != (32, 21) {
+        return Err(EnvelopeError::Unknown("no block reader for this row"));
+    }
     let mut out = Vec::new();
     for ext in raw {
+        if is_bare(ext) {
+            continue;
+        }
+        let zero = Account([0u8; 32]);
         match decode_signed_extrinsic(ext) {
             Err(_) => out.push(crate::tenant_call::Extrinsic {
-                signer: Account([0u8; 32]),
+                signer: zero.clone(),
                 wrapper: WRAPPER_UNDECODABLE.into(),
-                identity: Account([0u8; 32]),
+                identity: zero,
                 inner: None,
                 outer: None,
             }),
             Ok(d) => {
-                if let Ok(Some(lease)) = lease_completion(&d.call) {
-                    out.push(crate::tenant_call::Extrinsic {
+                if NEVER_CARRIES_CALL_32_21.contains(&d.call[0]) {
+                    continue;
+                }
+                match lease_completion(&d.call) {
+                    Ok(Some(l)) if l == lease && &d.signer == consumer => {
+                        out.push(crate::tenant_call::Extrinsic {
+                            signer: d.signer,
+                            wrapper: String::new(),
+                            identity: zero,
+                            inner: None,
+                            outer: Some(crate::tenant_call::Call {
+                                name: crate::tenant_call::COMPLETION_CALL.into(),
+                                lease: l,
+                            }),
+                        })
+                    }
+                    _ => out.push(crate::tenant_call::Extrinsic {
                         signer: d.signer,
-                        wrapper: String::new(),
-                        identity: Account([0u8; 32]),
+                        wrapper: WRAPPER_UNKNOWN_CALL.into(),
+                        identity: zero,
                         inner: None,
-                        outer: Some(crate::tenant_call::Call {
-                            name: crate::tenant_call::COMPLETION_CALL.into(),
-                            lease,
-                        }),
-                    });
+                        outer: None,
+                    }),
                 }
             }
         }
+    }
+    Ok(out)
+}
+
+/// The signed schedule_workload calls in a block's raw extrinsics. A call whose
+/// version cannot be read is still returned, with version 0, so it counts as a
+/// match and the scope is not verified (never skipped).
+pub fn read_schedules(raw: &[Vec<u8>]) -> Vec<ScheduleCall> {
+    let mut out = Vec::new();
+    for ext in raw {
+        if is_bare(ext) {
+            continue;
+        }
+        let Ok(d) = decode_signed_extrinsic(ext) else {
+            continue;
+        };
+        let Ok(Some(hash)) = scheduled_resource_hash(&d.call) else {
+            continue;
+        };
+        let version = schedule_version(&d.call).unwrap_or(0);
+        out.push(ScheduleCall {
+            signer: d.signer,
+            hash,
+            version,
+        });
     }
     out
 }
@@ -295,7 +362,7 @@ pub fn read_block(raw: &[Vec<u8>]) -> Vec<crate::tenant_call::Extrinsic> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tenant_call::{find_completion, Call, Extrinsic, Result as TcResult};
+    use crate::tenant_call::{find_completion, Result as TcResult};
 
     const LEASES_VALUE: &str =
         include_str!("../../../../control-plane/internal/tenantcall/testdata/k9/leases-value.json");
@@ -424,24 +491,14 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(LEASES_VALUE).unwrap();
         let lease = decode_lease(&unhex(v["value"].as_str().unwrap())).unwrap();
         let lease_id = v["lease_id"].as_u64().unwrap();
-        let mut block = Vec::new();
-        for raw in block_extrinsics(COMPLETION_BLOCK) {
-            let Ok(d) = decode_signed_extrinsic(&raw) else {
-                continue;
-            };
-            if let Some(l) = lease_completion(&d.call).unwrap() {
-                block.push(Extrinsic {
-                    signer: d.signer,
-                    wrapper: String::new(),
-                    identity: Account([0u8; 32]),
-                    inner: None,
-                    outer: Some(Call {
-                        name: crate::tenant_call::COMPLETION_CALL.into(),
-                        lease: l,
-                    }),
-                });
-            }
-        }
+        let block = read_block_for(
+            32,
+            21,
+            &lease.consumer,
+            lease_id,
+            &block_extrinsics(COMPLETION_BLOCK),
+        )
+        .unwrap();
         assert_eq!(
             find_completion(&block, &lease.consumer, lease_id),
             TcResult::Found
@@ -456,31 +513,10 @@ mod tests {
     fn the_captured_schedule_block_gives_tenant_signed_scope() {
         let v: serde_json::Value = serde_json::from_str(LEASES_VALUE).unwrap();
         let lease = decode_lease(&unhex(v["value"].as_str().unwrap())).unwrap();
-        let mut calls = Vec::new();
-        for raw in block_extrinsics(SCHEDULE_BLOCK) {
-            let Ok(d) = decode_signed_extrinsic(&raw) else {
-                continue;
-            };
-            if let Some(h) = scheduled_resource_hash(&d.call).unwrap() {
-                calls.push(ScheduleCall {
-                    signer: d.signer,
-                    hash: h,
-                    version: schedule_version(&d.call).unwrap(),
-                });
-            }
-        }
+        let calls = read_schedules(&block_extrinsics(SCHEDULE_BLOCK));
         assert_eq!(
             schedule_scope(&calls, &lease.resource_hash, &lease.consumer, None),
             Scope::TenantSigned
-        );
-        assert_eq!(
-            schedule_scope(
-                &calls,
-                &lease.resource_hash,
-                &lease.consumer,
-                Some(&lease.consumer)
-            ),
-            Scope::Custodial
         );
     }
 
@@ -570,6 +606,7 @@ mod shared_cases {
                 Ok(l) => format!("ok {} {} {}", l.state, l.start, l.end),
             },
             "scope" => {
+                let consumer = account(f[2]);
                 let calls: Vec<ScheduleCall> = if f[0] == "-" {
                     Vec::new()
                 } else {
@@ -589,7 +626,7 @@ mod shared_cases {
                 } else {
                     Some(account(f[1]))
                 };
-                match schedule_scope(&calls, &hash("H1"), &account("C"), bridge.as_ref()) {
+                match schedule_scope(&calls, &hash("H1"), &consumer, bridge.as_ref()) {
                     Scope::TenantSigned => "tenant".into(),
                     Scope::Custodial => "custodial".into(),
                     Scope::NotVerified => "not_verified".into(),
@@ -620,7 +657,8 @@ mod shared_cases {
                 } else {
                     Vec::new()
                 };
-                match find_completion(&read_block(&raw), &account("C"), lease) {
+                let exts = read_block_for(32, 21, &account("C"), lease, &raw).unwrap();
+                match find_completion(&exts, &account("C"), lease) {
                     TcResult::Found => "found".into(),
                     TcResult::NotVerified => "not_verified".into(),
                     TcResult::NotFound => "not_found".into(),
@@ -644,6 +682,6 @@ mod shared_cases {
             assert_eq!(got, f[3], "{} {}", f[0], f[1]);
             n += 1;
         }
-        assert_eq!(n, 36);
+        assert_eq!(n, 45);
     }
 }

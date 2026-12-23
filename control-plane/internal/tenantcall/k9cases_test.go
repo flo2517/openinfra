@@ -32,8 +32,8 @@ func TestTheSharedK9CasesGiveTheSameAnswers(t *testing.T) {
 		}
 		n++
 	}
-	if n != 36 {
-		t.Fatalf("read %d cases, the file has 36", n)
+	if n != 45 {
+		t.Fatalf("read %d cases, the file has 45", n)
 	}
 }
 
@@ -83,7 +83,7 @@ func runK9Case(t *testing.T, kind, in string) string {
 		if f[1] != "-" {
 			bridge = k9Account(f[1])
 		}
-		switch ScheduleScope(calls, k9Hash("H1"), k9Account("C"), bridge) {
+		switch ScheduleScope(calls, k9Hash("H1"), k9Account(f[2]), bridge) {
 		case ScopeTenantSigned:
 			return "tenant"
 		case ScopeCustodial:
@@ -110,7 +110,11 @@ func runK9Case(t *testing.T, kind, in string) string {
 				raw = append(raw, unhexOrDie(t, item))
 			}
 		}
-		switch FindCompletion(ReadBlock(raw), k9Account("C"), lease) {
+		exts, err := ReadBlockFor(32, 21, k9Account("C"), lease, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch FindCompletion(exts, k9Account("C"), lease) {
 		case Found:
 			return "found"
 		case NotVerified:

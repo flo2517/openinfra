@@ -28,6 +28,12 @@ type ScheduleCall struct {
 // result does not depend on order. A bridge account forces custodial, because
 // the bridge can also sign version 2 calls.
 func ScheduleScope(calls []ScheduleCall, resourceHash [32]byte, consumer, bridge Account) Scope {
+	// Decided before any call is counted: a lease whose consumer is the
+	// configured bridge account is custodial, with or without a schedule call
+	// (create_lease leases have none).
+	if bridge != (Account{}) && consumer == bridge {
+		return ScopeCustodial
+	}
 	var match []ScheduleCall
 	for _, c := range calls {
 		if c.Hash == resourceHash && c.Signer == consumer {
@@ -36,9 +42,6 @@ func ScheduleScope(calls []ScheduleCall, resourceHash [32]byte, consumer, bridge
 	}
 	if len(match) != 1 {
 		return ScopeNotVerified
-	}
-	if bridge != (Account{}) && match[0].Signer == bridge {
-		return ScopeCustodial
 	}
 	switch match[0].Version {
 	case 2:
