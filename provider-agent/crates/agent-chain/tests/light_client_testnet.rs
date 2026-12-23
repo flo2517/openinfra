@@ -249,7 +249,7 @@ async fn light_client_warps_syncs_and_reads_finalized_state() {
             tracing::info!("spec stateRootHash present -- smoldot verified the sync against it");
         }
         assert!(
-            operator.genesis_hash().is_some(),
+            operator.signing_genesis_hash().await.is_ok(),
             "the operator source must bind the genesis block hash from the chain"
         );
         let rpc_head = operator

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"time"
 )
 
@@ -21,7 +22,17 @@ const endpointLookupTimeout = 5 * time.Second
 // GET /api/v1/agent-endpoint/{provider_id} response, decoded.
 type AgentEndpoint struct {
 	AgentEndpoint string
-	PublicKey     ed25519.PublicKey
+	// Host and Port are the address the dial uses (RR1, RR3): a DNS name or an IP
+	// literal, and the port. The dial resolves Host once and checks every address.
+	Host string
+	Port uint16
+	// KeyPin is the SHA-256 of the Agent's TLS key from its signed record (RR4).
+	// All zero means unpinned: the dial logs it and checks no pin.
+	KeyPin    [32]byte
+	PublicKey ed25519.PublicKey
+	// refresh, set for an endpoint read from a record, asks the reader once for a
+	// fresh record. The dial uses it after the Agent's key does not match the pin.
+	refresh func(ctx context.Context) (AgentEndpoint, bool)
 	// DeclaredIngressMbps/DeclaredEgressMbps are ADR-015 §5's "the
 	// provider's own declared ResourceCapability.Bandwidth" -- the figure
 	// MeasureBandwidth's measured throughput is scored against. Both are
@@ -115,8 +126,18 @@ func (resolver *EndpointResolver) Resolve(ctx context.Context, providerID string
 	if decoded.AgentEndpoint == "" {
 		return AgentEndpoint{}, fmt.Errorf("agent-endpoint discovery for provider %s returned an empty endpoint", providerID)
 	}
+	dialed, err := url.Parse(decoded.AgentEndpoint)
+	if err != nil || dialed.Scheme != "https" || dialed.Hostname() == "" || dialed.Port() == "" {
+		return AgentEndpoint{}, fmt.Errorf("agent-endpoint discovery for provider %s returned an endpoint that is not https://host:port", providerID)
+	}
+	port, err := strconv.ParseUint(dialed.Port(), 10, 16)
+	if err != nil || port == 0 {
+		return AgentEndpoint{}, fmt.Errorf("agent-endpoint discovery for provider %s returned an invalid port", providerID)
+	}
 	return AgentEndpoint{
 		AgentEndpoint:       decoded.AgentEndpoint,
+		Host:                dialed.Hostname(),
+		Port:                uint16(port),
 		PublicKey:           publicKey,
 		DeclaredIngressMbps: decoded.BandwidthIngressMbps,
 		DeclaredEgressMbps:  decoded.BandwidthEgressMbps,

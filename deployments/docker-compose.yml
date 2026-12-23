@@ -637,6 +637,8 @@ services:
       SUBSTRATE_RPC_URL: http://blockchain-node:9944
       VALIDATOR_SIGNER_KEY_FILE: /run/openinfra-validator/validator-key.pem
       DASHBOARD_BASE_URL: http://control-plane:8080
+      # RR3, dev only: the local Agents sit on private Docker addresses.
+      VALIDATOR_ALLOW_PRIVATE_ENDPOINTS: "true"
       AGENT_SERVER_CA_FILE: /run/openinfra-tls/ca.crt
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     volumes:
@@ -685,6 +687,8 @@ services:
       SUBSTRATE_RPC_URL: http://blockchain-node:9944
       VALIDATOR_SIGNER_KEY_FILE: /run/openinfra-validator/validator-2-key.pem
       DASHBOARD_BASE_URL: http://control-plane:8080
+      # RR3, dev only: the local Agents sit on private Docker addresses.
+      VALIDATOR_ALLOW_PRIVATE_ENDPOINTS: "true"
       AGENT_SERVER_CA_FILE: /run/openinfra-tls/ca.crt
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     volumes:
@@ -723,6 +727,8 @@ services:
       SUBSTRATE_RPC_URL: http://blockchain-node:9944
       VALIDATOR_SIGNER_KEY_FILE: /run/openinfra-validator/validator-3-key.pem
       DASHBOARD_BASE_URL: http://control-plane:8080
+      # RR3, dev only: the local Agents sit on private Docker addresses.
+      VALIDATOR_ALLOW_PRIVATE_ENDPOINTS: "true"
       AGENT_SERVER_CA_FILE: /run/openinfra-tls/ca.crt
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     volumes:

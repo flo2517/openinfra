@@ -18,11 +18,61 @@ endpoint. Optional: `AGENT_ENDPOINT_INGRESS_KBPS` and `AGENT_ENDPOINT_EGRESS_KBP
   error and does not publish.
 - A mailbox whose name does not resolve is retried on each publication tick; it
   does not stop the Agent from starting.
+- Each mailbox has its own schedule: the record is PUT to a mailbox at most once
+  per five minutes, counted from the last attempt, whether the mailbox accepted it
+  or not. One mailbox that is down does not hold back the others. The name is
+  resolved inside the attempt, every address it resolves to is tried in turn, and
+  an attempt that runs past 10 seconds is given up and retried at the next
+  interval.
+- A mailbox limits PUTs to 30 per minute per source address. The source is the
+  remote address the mailbox sees: behind a reverse proxy, every Agent shares the
+  proxy's address and so one budget. Expose the mailbox directly, or set the limit
+  at the proxy. Reads and idle connections on the mailbox time out (30 s and 60 s).
+
+## The endpoint form
+
+`advertised_endpoint` is written as `https://host:port` in every configuration.
+The record carries the same address without the scheme, as `host:port` (or
+`[ipv6]:port`), with no path. The Agent converts that form when it starts. A
+value it cannot convert (`http://`, a path, a user part, a port of 0 or above
+65535, a short numeric host such as `127.1`) stops the Agent at start, when
+mailboxes are set, instead of signing an address the validator cannot dial.
+
+The validator dials only public addresses. A name is resolved once and every
+address it resolves to must be public; the dev option
+`VALIDATOR_ALLOW_PRIVATE_ENDPOINTS` exists for local stacks only.
+
+An IPv6 literal is written in its canonical text (RFC 5952: lower case,
+compressed), `[2001:db8::1]:7443`, whatever the configuration wrote. The
+validator reads only that form.
+
+The validator reads a provider's record again at most once in five minutes,
+counted from the last read that returned a valid record. Between those reads it
+uses the record it holds.
+
+## The dashboard fallback (validators)
+
+Today the validator takes a provider's address from the Control Plane dashboard
+(`GET /api/v1/agent-endpoint/{provider_id}`). That is the fallback, and it is used
+only for a provider whose signed record the validator has never held. Its
+connection is not pinned to a signed key, and it does not count for K6.
+`VALIDATOR_DASHBOARD_FALLBACK=off` turns it off: a provider with no signed record
+is then not dialed, and it is scored as a failed challenge (it has no address that
+could answer), not left to be retried every tick. Off needs
+`VALIDATOR_ENDPOINT_MAILBOXES`, and the K6 suite runs with it off.
+
+A provider the chain does not list as Verified or Active is not attempted at all.
+If the validator cannot read the live list, it keeps the last list it read
+successfully, and before any successful read it attempts no provider.
 
 ## What the record guarantees
 
-The record is public and signed by the provider's identity key. A mailbox, or
-anyone on the path, can read it, delay it or drop it, but cannot change it.
+The record is public and signed by the provider's identity key. It is a link,
+kept by anyone who reads it, between that key and the address the provider
+serves. A mailbox, or anyone on the path, can read it, delay it or drop it, but
+cannot change it. A mailbox can keep serving an older record that is still valid
+for up to a day, so a validator should read at least two mailboxes run by
+different parties.
 Because of that, the transport does not need to be secret. A private network or
 a tunnel between sites is still the recommended route, since it limits who can
 see and delay the records.
@@ -53,4 +103,4 @@ it only when **both** hold:
 2. The endpoint, the TLS key and the declared bandwidth are the same as when that
    record was signed, or the future `signed_at` plus one day has passed.
 
-Deleting the file while either condition fails does not restore publication.
+Do not delete the file unless both hold.

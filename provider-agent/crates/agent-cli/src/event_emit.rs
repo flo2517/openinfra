@@ -94,10 +94,15 @@ impl ProviderHeadSource for ControlPlaneHeadSource {
         if !response.found {
             return Ok(None);
         }
-        response
-            .envelope
-            .map(Some)
-            .context("GetProviderSubjectHead found an entry but returned no envelope")
+        // EA10b: a head answer without its envelope parks the subject.
+        match response.envelope {
+            Some(envelope) => Ok(Some(envelope)),
+            None => Err(anyhow::Error::new(
+                agent_api::providerevents::HealableRefusal(
+                    "GetProviderSubjectHead found an entry but returned no envelope".to_string(),
+                ),
+            )),
+        }
     }
 }
 

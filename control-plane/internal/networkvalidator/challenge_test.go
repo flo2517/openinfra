@@ -179,6 +179,7 @@ type testAgentHarness struct {
 	dashboard  *httptest.Server
 	agentPub   ed25519.PublicKey
 	providerID string
+	serverCert tls.Certificate
 }
 
 func startTestAgentHarness(t *testing.T, fake *fakeAgentServer) *testAgentHarness {
@@ -225,7 +226,7 @@ func startTestAgentHarness(t *testing.T, fake *fakeAgentServer) *testAgentHarnes
 		})
 	}))
 
-	return &testAgentHarness{grpcServer: grpcServer, listener: listener, dashboard: dashboard, agentPub: publicKey, providerID: providerID}
+	return &testAgentHarness{grpcServer: grpcServer, listener: listener, dashboard: dashboard, agentPub: publicKey, providerID: providerID, serverCert: serverTLSCert}
 }
 
 func (h *testAgentHarness) close() {
@@ -300,11 +301,12 @@ func newChallengeClient(t *testing.T, harness *testAgentHarness) *ChallengeClien
 		t.Fatalf("new endpoint resolver: %v", err)
 	}
 	return NewChallengeClient(ChallengeClientConfig{
-		Resolver:          resolver,
-		ClientCertificate: testValidatorClientCert(t),
-		AgentServerCAPool: nil, // InsecureSkipVerify path; harness uses an ad hoc self-signed cert
-		DialTimeout:       2 * time.Second,
-		ChallengeTimeout:  2 * time.Second,
+		AllowPrivateEndpoints: true, // the test agent listens on loopback
+		Resolver:              resolver,
+		ClientCertificate:     testValidatorClientCert(t),
+		AgentServerCAPool:     nil, // InsecureSkipVerify path; harness uses an ad hoc self-signed cert
+		DialTimeout:           2 * time.Second,
+		ChallengeTimeout:      2 * time.Second,
 	})
 }
 
@@ -382,10 +384,11 @@ func TestChallengeReportsFailureForUnreachableAgent(t *testing.T) {
 		t.Fatalf("new endpoint resolver: %v", err)
 	}
 	client := NewChallengeClient(ChallengeClientConfig{
-		Resolver:          resolver,
-		ClientCertificate: testValidatorClientCert(t),
-		DialTimeout:       1 * time.Second,
-		ChallengeTimeout:  1 * time.Second,
+		AllowPrivateEndpoints: true, // the test agent listens on loopback
+		Resolver:              resolver,
+		ClientCertificate:     testValidatorClientCert(t),
+		DialTimeout:           1 * time.Second,
+		ChallengeTimeout:      1 * time.Second,
 	})
 	result, err := client.Challenge(context.Background(), "irrelevant", blockchainbridge.DimensionReliability)
 	if err != nil {
