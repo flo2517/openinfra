@@ -1620,6 +1620,10 @@ async fn handle_start(dev: bool) -> Result<()> {
             )?;
             match (publisher_chain, publisher_endpoint.is_empty()) {
                 (Some(verifier), false) => {
+                    // RR1: the record carries host:port. A configured https://host:port is
+                    // converted; anything else is refused here, at start, not signed.
+                    let record_endpoint = agent_core::endpoint_publisher::record_endpoint(&publisher_endpoint)
+                        .map_err(|error| anyhow::anyhow!("endpoint publisher: {error}; the Agent does not start"))?;
                     let seed = Ed25519IdentityManager::new(publisher_key_path)?.ed25519_seed();
                     let state_path = PathBuf::from(format!(
                         "{}-endpoint-signed-at",
@@ -1629,7 +1633,7 @@ async fn handle_start(dev: bool) -> Result<()> {
                         settings,
                         seed,
                         pin,
-                        publisher_endpoint,
+                        record_endpoint,
                         state_path,
                         move || {
                             let verifier = Arc::clone(&verifier);

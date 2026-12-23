@@ -476,3 +476,146 @@ mod target_tests {
         assert_eq!(target.addr.port(), 7000);
     }
 }
+
+/// Why an `advertised_endpoint` cannot be published as the record's endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointFormError(pub String);
+
+impl std::fmt::Display for EndpointFormError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// The endpoint the signed record carries: `host:port` (or `[v6]:port`), with no
+/// scheme and no path. A configured `https://host:port` (the form every deployed
+/// configuration writes) is converted by dropping the scheme and one trailing
+/// slash. Anything else that cannot be converted to that form is refused here, at
+/// start, so the Agent never signs an address the validator cannot dial (RR1).
+pub fn record_endpoint(advertised: &str) -> Result<String, EndpointFormError> {
+    let refuse = |why: &str| EndpointFormError(format!("advertised_endpoint {advertised:?} {why}"));
+    let rest = match advertised.find("://") {
+        Some(_) => advertised
+            .strip_prefix("https://")
+            .ok_or_else(|| refuse("must be https:// or a bare host:port"))?,
+        None => advertised,
+    };
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    if rest.is_empty()
+        || rest
+            .bytes()
+            .any(|b| matches!(b, b'/' | b'?' | b'#' | b'@') || b <= b' ' || b >= 0x7f)
+    {
+        return Err(refuse("has a path, a user, a query or a space"));
+    }
+    let (host, port) = if let Some(bracketed) = rest.strip_prefix('[') {
+        let (inner, port) = bracketed
+            .split_once("]:")
+            .ok_or_else(|| refuse("is not [ipv6]:port"))?;
+        if inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(refuse("has no valid IPv6 address"));
+        }
+        (format!("[{inner}]"), port)
+    } else {
+        let (host, port) = rest.rsplit_once(':').ok_or_else(|| refuse("has no port"))?;
+        if let Ok(addr) = host.parse::<std::net::Ipv4Addr>() {
+            (addr.to_string(), port)
+        } else {
+            if !is_dns_name(host) {
+                return Err(refuse("has a host that is not a DNS name or an IP address"));
+            }
+            (host.to_ascii_lowercase(), port)
+        }
+    };
+    match port.parse::<u16>() {
+        Ok(p) if p > 0 => {}
+        _ => return Err(refuse("has no valid port")),
+    }
+    let endpoint = format!("{host}:{port}");
+    if endpoint.len() > crate::endpoint_record::MAX_ENDPOINT_BYTES {
+        return Err(refuse("is too long for a record"));
+    }
+    Ok(endpoint)
+}
+
+/// letter-digit-hyphen labels, no leading or trailing hyphen, and not made only of
+/// digits and dots (so `127.1` or `2130706433` are not taken for a name).
+fn is_dns_name(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+#[cfg(test)]
+mod record_endpoint_tests {
+    use super::record_endpoint;
+
+    // The shared vector file; the Go reader reads the same file (RR1).
+    #[test]
+    fn the_shared_vectors_hold() {
+        let text = include_str!("../testdata/advertised_endpoint_vectors.txt");
+        let mut checked = 0;
+        for line in text
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        {
+            let (input, want) = line.split_once(" | ").expect("input | expected");
+            match (record_endpoint(input), want) {
+                (Ok(got), "REFUSED") => panic!("{input} must be refused, got {got}"),
+                (Err(_), "REFUSED") => {}
+                (Ok(got), want) => assert_eq!(got, want, "for {input}"),
+                (Err(error), want) => panic!("{input} must give {want}, refused: {error}"),
+            }
+            checked += 1;
+        }
+        assert!(
+            checked >= 15,
+            "the vector file must cover the forms, checked {checked}"
+        );
+    }
+
+    // The record a real configuration produces: the value every deployed
+    // configuration writes, converted and signed as the Agent signs it. The Go
+    // reader verifies the committed bytes and dials the address they carry (RR1).
+    // Regenerate with OPENINFRA_REGENERATE_ENDPOINT_VECTOR=1 after a deliberate change.
+    #[test]
+    fn a_record_from_a_configured_address_matches_the_committed_bytes() {
+        use crate::endpoint_record::EndpointRecord;
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let endpoint = record_endpoint("https://provider-agent:50052").unwrap();
+        let record = EndpointRecord {
+            chain_genesis: [0x47; 32],
+            provider_public_key: key.verifying_key().to_bytes(),
+            signed_at: 1_800_000_000 - 10,
+            endpoint,
+            ingress_kbps: 1_000_000,
+            egress_kbps: 500_000,
+            key_pin: [0x9c; 32],
+        };
+        let wire = record.sign(&key).unwrap();
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/endpoint_record_from_config_v1.hex"
+        );
+        let hex: String = wire.iter().map(|b| format!("{b:02x}")).collect();
+        if std::env::var_os("OPENINFRA_REGENERATE_ENDPOINT_VECTOR").is_some() {
+            std::fs::write(path, format!("{hex}\n")).unwrap();
+        }
+        let committed = std::fs::read_to_string(path).expect("the committed vector");
+        assert_eq!(
+            committed.trim(),
+            hex,
+            "the record from a configured address changed"
+        );
+    }
+}
