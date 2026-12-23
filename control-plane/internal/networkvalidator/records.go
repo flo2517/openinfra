@@ -3,9 +3,11 @@ package networkvalidator
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -83,10 +85,10 @@ const MailboxSilentAfter = 10 * time.Minute
 // every live provider failing.
 func (r *RecordReader) AllowSingleMailboxVerdicts() { r.singleMailboxVerdicts = true }
 
-// minRecordMailboxes (RR9d, RR9e): a "no record" or refused verdict needs at least
-// min(this, configured) counted mailboxes, every counted one answering 404 for "no
-// record", and no counted mailbox failing in the same read. With one mailbox
-// configured it decides alone, a test setting.
+// minRecordMailboxes (RR9d, RR9e, HT2): a "no record" or refused verdict needs
+// counted mailboxes of at least this many parties, every counted one answering 404
+// for "no record", and no counted mailbox failing in the same read. Only
+// AllowSingleMailboxVerdicts, a test setting, lets one party decide.
 const minRecordMailboxes = 2
 
 // mailboxOutcome is what one mailbox said in one read.
@@ -205,6 +207,12 @@ func AddressAllowed(addr netip.Addr, allowPrivate bool) bool {
 // provider's score: the transport is what authenticates it (RR9f).
 type Mailbox struct {
 	base *url.URL
+	// http reaches this mailbox alone, and verifies it with its own authorities (HT2).
+	http *http.Client
+	// authorities are the SHA-256 of the public keys of those authorities.
+	authorities [][32]byte
+	// operator is who runs it, from the network's published list.
+	operator string
 }
 
 // String is the mailbox's base URL, for logs. It never shows userinfo (RR10).
@@ -229,7 +237,9 @@ func ParseMailbox(raw string, allowHTTP bool) (Mailbox, error) {
 	case parsed.Scheme == "http" && !allowHTTP:
 		return Mailbox{}, errors.New("the mailbox URL is http://: use https://, or set VALIDATOR_ALLOW_HTTP_MAILBOXES=true for a dev run")
 	}
-	return Mailbox{base: parsed}, nil
+	mailbox := Mailbox{base: parsed}
+	mailbox.trust(nil)
+	return mailbox, nil
 }
 
 // cachedRecord is the newest valid record held for one account.
@@ -244,7 +254,6 @@ type RecordReader struct {
 	mailboxes    []Mailbox
 	genesis      [32]byte
 	allowPrivate bool
-	http         *http.Client
 	now          func() time.Time
 
 	mu    sync.Mutex
@@ -269,21 +278,13 @@ type RecordReader struct {
 // TLS reports whether the mailbox is reached over https.
 func (m Mailbox) TLS() bool { return m.base.Scheme == "https" }
 
-// NewRecordReader returns a reader for one chain. An https mailbox is refused at
-// the handshake until TrustMailboxCAs names the authorities to verify it with. With no mailbox it resolves
+// NewRecordReader returns a reader for one chain. With no mailbox it resolves
 // nothing, and the caller falls back to the dashboard only for SourceNone.
 func NewRecordReader(mailboxes []Mailbox, genesis [32]byte, allowPrivate bool) *RecordReader {
 	return &RecordReader{
-		mailboxes:    mailboxes,
-		genesis:      genesis,
-		allowPrivate: allowPrivate,
-		http: &http.Client{
-			Timeout:   recordReadTimeout,
-			Transport: mailboxTransport(x509.NewCertPool()),
-			// RR5: a mailbox cannot send the GET somewhere else. A redirect is
-			// answered as the 3xx it is, which is not a record.
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
+		mailboxes:      mailboxes,
+		genesis:        genesis,
+		allowPrivate:   allowPrivate,
 		now:            time.Now,
 		cache:          map[[32]byte]cachedRecord{},
 		readAt:         map[[32]byte]time.Time{},
@@ -307,15 +308,41 @@ func mailboxTransport(roots *x509.CertPool) *http.Transport {
 	return transport
 }
 
-// TrustMailboxCAs sets the PEM certificates https mailboxes are verified with.
-// Call it before the first read.
-func (r *RecordReader) TrustMailboxCAs(pemBundle []byte) error {
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(pemBundle) {
-		return errors.New("the mailbox CA bundle holds no PEM certificate")
+// TrustCAs sets the PEM certificates this mailbox, and no other, is verified with.
+// Until then an https mailbox is refused at the handshake.
+func (m *Mailbox) TrustCAs(pemBundle []byte) error {
+	var certificates []*x509.Certificate
+	for block, rest := pem.Decode(pemBundle); block != nil; block, rest = pem.Decode(rest) {
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		certificate, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return errors.New("the mailbox CA file holds a certificate that does not parse")
+		}
+		certificates = append(certificates, certificate)
 	}
-	r.http.Transport = mailboxTransport(roots)
+	if len(certificates) == 0 {
+		return errors.New("the mailbox CA file holds no PEM certificate")
+	}
+	m.trust(certificates)
 	return nil
+}
+
+func (m *Mailbox) trust(certificates []*x509.Certificate) {
+	roots := x509.NewCertPool()
+	m.authorities = nil
+	for _, certificate := range certificates {
+		roots.AddCert(certificate)
+		m.authorities = append(m.authorities, sha256.Sum256(certificate.RawSubjectPublicKeyInfo))
+	}
+	m.http = &http.Client{
+		Timeout:   recordReadTimeout,
+		Transport: mailboxTransport(roots),
+		// RR5: a mailbox cannot send the GET somewhere else. A redirect is
+		// answered as the 3xx it is, which is not a record.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 }
 
 // SetSigningKeys takes the key each live provider signs with, from one
@@ -463,12 +490,12 @@ func (r *RecordReader) noteOutcomes(outcomes []mailboxOutcome, now time.Time) {
 //   - any failure in this read: SourceUnanswered (nothing is scored);
 //   - otherwise a refused record of the provider's own: SourceRefused;
 //   - otherwise SourceNone, which is "no record", only when every counted mailbox
-//     answered 404 and at least min(minRecordMailboxes, configured) are counted.
-//   - Fewer than that many counted mailboxes is SourceUnanswered, for "none" and
+//     answered 404 and they belong to at least minRecordMailboxes parties (HT2).
+//   - Fewer than that many parties is SourceUnanswered, for "none" and
 //     "refused" alike.
 func (r *RecordReader) verdict(outcomes []mailboxOutcome, now time.Time) (AgentEndpoint, EndpointSource) {
 	r.mu.Lock()
-	counted := 0
+	var counted []Mailbox
 	missing := 0
 	failed := false
 	refused := false
@@ -485,7 +512,7 @@ func (r *RecordReader) verdict(outcomes []mailboxOutcome, now time.Time) (AgentE
 			}
 			continue
 		}
-		counted++
+		counted = append(counted, r.mailboxes[i])
 		switch outcome {
 		case outcomeMissing:
 			missing++
@@ -497,19 +524,20 @@ func (r *RecordReader) verdict(outcomes []mailboxOutcome, now time.Time) (AgentE
 	}
 	r.mu.Unlock()
 	// RR9d: need = min(2, configured). Leaving a silent mailbox out may shrink the
-	// count, never below need. One configured mailbox decides alone (a test setting).
-	need := min(minRecordMailboxes, len(r.mailboxes))
+	// count, never below need.
+	// HT2: what counts is parties, not URLs. See sameParty.
+	need := min(minRecordMailboxes, DistinctParties(r.mailboxes))
 	if need < minRecordMailboxes && !r.singleMailboxVerdicts {
 		// RR10b: one configured mailbox gives no "none" or refused verdict unless the
 		// operator set VALIDATOR_SINGLE_MAILBOX_VERDICTS=true.
 		need = minRecordMailboxes
 	}
 	switch {
-	case counted == 0 || failed || counted < need:
+	case len(counted) == 0 || failed || DistinctParties(counted) < need:
 		return AgentEndpoint{}, SourceUnanswered
 	case refused:
 		return AgentEndpoint{}, SourceRefused
-	case missing == counted:
+	case missing == len(counted):
 		return AgentEndpoint{}, SourceNone
 	default:
 		return AgentEndpoint{}, SourceUnanswered
@@ -569,7 +597,7 @@ func (r *RecordReader) fetch(ctx context.Context, mailbox Mailbox, key [32]byte)
 	if err != nil {
 		return nil, err
 	}
-	response, err := r.http.Do(request)
+	response, err := mailbox.http.Do(request)
 	if err != nil {
 		return nil, err
 	}

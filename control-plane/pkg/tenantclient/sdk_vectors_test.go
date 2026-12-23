@@ -43,6 +43,7 @@ type scheduleVector struct {
 	CPUMillicores    uint32   `json:"cpu_millicores"`
 	RAMMB            uint64   `json:"ram_mb"`
 	StorageGB        uint64   `json:"storage_gb"`
+	GPUCount         uint8    `json:"gpu_count,omitempty"`
 	Zone             string   `json:"zone"`
 	MinReputationBps uint16   `json:"min_reputation_bps"`
 	RequiresVM       bool     `json:"requires_vm"`
@@ -66,6 +67,14 @@ type specSaltVector struct {
 	Genesis    string `json:"genesis"`
 	WorkloadID string `json:"workload_id"`
 	Salt       string `json:"salt"`
+}
+
+// meshTagVector pins DeriveMeshNetworkTag: the name is hashed as its UTF-8
+// bytes, as given (no normalisation).
+type meshTagVector struct {
+	Seed string `json:"seed"`
+	Name string `json:"name"`
+	Tag  string `json:"tag"`
 }
 
 type blake2bVector struct {
@@ -119,6 +128,7 @@ type sdkVectors struct {
 	ScheduleWorkload  []scheduleVector          `json:"schedule_workload"`
 	Envelope          []envelopeVector          `json:"envelope"`
 	SpecSalt          []specSaltVector          `json:"spec_salt"`
+	MeshNetworkTag    []meshTagVector           `json:"mesh_network_tag"`
 }
 
 func sdkVectorsPath(t *testing.T) string {
@@ -153,7 +163,7 @@ func buildSDKVectors(t *testing.T) sdkVectors {
 	schedules := []scheduleVector{
 		{
 			Name: "single-locator", SpecHash: hex.EncodeToString(specHash[:]), Profile: 1,
-			CPUMillicores: 1500, RAMMB: 2048, StorageGB: 10, Zone: "eu-west-1",
+			CPUMillicores: 1500, RAMMB: 2048, StorageGB: 10, GPUCount: 2, Zone: "eu-west-1",
 			MinReputationBps: 5000, RequiresVM: false, DurationBlocks: 1000,
 			Locators: []string{"http://127.0.0.1:8081"},
 		},
@@ -171,7 +181,7 @@ func buildSDKVectors(t *testing.T) sdkVectors {
 		copy(hash[:], raw)
 		call, err := EncodeScheduleWorkloadCall(ScheduleParams{
 			SpecHash: hash, Profile: s.Profile, CPUMillicores: s.CPUMillicores, RAMMB: s.RAMMB,
-			StorageGB: s.StorageGB, Zone: s.Zone, MinReputationBps: s.MinReputationBps,
+			StorageGB: s.StorageGB, GPUCount: s.GPUCount, Zone: s.Zone, MinReputationBps: s.MinReputationBps,
 			RequiresVM: s.RequiresVM, DurationBlocks: s.DurationBlocks, DeliveryLocators: s.Locators,
 		})
 		if err != nil {
@@ -284,6 +294,23 @@ func buildSDKVectors(t *testing.T) sdkVectors {
 		})
 	}
 
+	otherSeed := make([]byte, ed25519.SeedSize)
+	for i := range otherSeed {
+		otherSeed[i] = 0x42
+	}
+	for _, c := range []struct {
+		seed []byte
+		name string
+	}{{seed, "prod"}, {seed, "r\u00e9seau priv\u00e9"}, {otherSeed, "prod"}} {
+		tag, err := DeriveMeshNetworkTag(c.seed, c.name)
+		if err != nil {
+			t.Fatalf("mesh network tag %q: %v", c.name, err)
+		}
+		out.MeshNetworkTag = append(out.MeshNetworkTag, meshTagVector{
+			Seed: hex.EncodeToString(c.seed), Name: c.name, Tag: hex.EncodeToString(tag[:]),
+		})
+	}
+
 	longImage := "registry.example/" + strings.Repeat("a", 200) + ":1.0"
 	payloadCases := []specPayloadVector{
 		{Name: "defaults-only", WorkloadID: "11111111-1111-4111-8111-111111111111",
@@ -322,7 +349,7 @@ func mustScheduleCall(t *testing.T, s scheduleVector) []byte {
 	copy(hash[:], raw)
 	call, err := EncodeScheduleWorkloadCall(ScheduleParams{
 		SpecHash: hash, Profile: s.Profile, CPUMillicores: s.CPUMillicores, RAMMB: s.RAMMB,
-		StorageGB: s.StorageGB, Zone: s.Zone, MinReputationBps: s.MinReputationBps,
+		StorageGB: s.StorageGB, GPUCount: s.GPUCount, Zone: s.Zone, MinReputationBps: s.MinReputationBps,
 		RequiresVM: s.RequiresVM, DurationBlocks: s.DurationBlocks, DeliveryLocators: s.Locators,
 	})
 	if err != nil {

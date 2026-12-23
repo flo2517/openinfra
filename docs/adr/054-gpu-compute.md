@@ -408,8 +408,8 @@ skipping them (`AGENTS.md`):
 ## Implementation status
 
 - Slice 1 (inventory and announcement): done. `driver_version` (§3.2) is not sent.
-- Slice 2 (on-chain capacity): not merged; it is a runtime change.
-- Slice 3: when `executor.gpu_passthrough` is on (off by default), the Agent assigns GPUs, passes them to the container and refuses a lease it cannot satisfy; `tenantctl submit --gpu-count` asks for them. Nothing places by GPU yet, and the `workloadapi` rejection stays. Not exercised on GPU hardware.
+- Slice 2 (on-chain capacity): offers carry `gpu_count` and `gpu_class`; an Agent declares them only with passthrough on.
+- Slice 3: the chain places a `gpu_count` request on a provider with that many free GPUs, the Agent refuses a spec asking for more than the chain reserved, and assigns and passes the devices. The `workloadapi` accepts GPU requests when on-chain scheduling is on. The tenant asks for a count, not a class. The weights are measured, the six calls that end a lease included. Not exercised on GPU hardware.
 - Slice 4 (measurement): waits for #146; `gpu_seconds` is still 0.
 - Slice 5 (proof): waits for #57.
 

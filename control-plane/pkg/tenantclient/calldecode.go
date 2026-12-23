@@ -273,7 +273,7 @@ func readArg(r *scaleReader, kind argKind) (string, error) {
 	case kindDeliveries:
 		return readList(r, kindLocators)
 	case kindRequirements:
-		return readStruct(r, []argSpec{{"cpu_millicores", kindU32}, {"ram_mb", kindU64}, {"storage_gb", kindU64}})
+		return readStruct(r, []argSpec{{"cpu_millicores", kindU32}, {"ram_mb", kindU64}, {"storage_gb", kindU64}, {"gpu_count", kindU8}})
 	case kindConstraints:
 		return readStruct(r, []argSpec{{"required_zone", kindZoneBytes}, {"min_reputation_bps", kindU16}, {"requires_vm", kindBool}})
 	}

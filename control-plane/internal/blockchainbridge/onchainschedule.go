@@ -94,6 +94,8 @@ type ScheduleRequest struct {
 	CPUMillicores uint32
 	RAMMB         uint64
 	StorageGB     uint64
+	// GPUCount is ADR-054's whole-GPU request (0 = none).
+	GPUCount uint8
 	// RequiredZone constrains the candidate set ("" = none); at most
 	// MaxZoneLen (64) bytes on-chain.
 	RequiredZone string
@@ -120,7 +122,7 @@ type ScheduledDecision struct {
 // spec_version with an EMPTY delivery argument (the custodial shape):
 //
 //	[19, 0] ++ workload_id_hash(32) ++ profile(1)
-//	  ++ cpu_millicores(u32 LE) ram_mb(u64 LE) storage_gb(u64 LE)
+//	  ++ cpu_millicores(u32 LE) ram_mb(u64 LE) storage_gb(u64 LE) gpu_count(u8)
 //	  ++ compact(len(zone)) zone ++ min_reputation_bps(u16 LE) ++ requires_vm(1)
 //	  ++ duration(u32 LE) ++ spec_version(1) ++ delivery: compact(0)
 //
@@ -143,6 +145,7 @@ func EncodeScheduleWorkloadCall(req ScheduleRequest, specVersion uint8) ([]byte,
 	call = binary.LittleEndian.AppendUint32(call, req.CPUMillicores)
 	call = binary.LittleEndian.AppendUint64(call, req.RAMMB)
 	call = binary.LittleEndian.AppendUint64(call, req.StorageGB)
+	call = append(call, req.GPUCount)
 	call = append(call, CompactUint(uint64(len(req.RequiredZone)))...)
 	call = append(call, req.RequiredZone...)
 	call = binary.LittleEndian.AppendUint16(call, req.MinReputationBps)

@@ -68,14 +68,21 @@ executor:
   max_egress_mbps: $max_egress_mbps
 EOF
   # ADR-044 Amendment 2: a provider is paid only through the Agent's own statements,
-  # which run in chain_mode verify or pull and need a chain spec file. Giving the
-  # path (OPENINFRA_AGENT_CHAIN_SPEC_PATH) writes a pull config; the mode can be
-  # set with OPENINFRA_AGENT_CHAIN_MODE. Without a spec the config has no chain
-  # section (chain_mode off), the dev stack's shape: make dev-up moves it later.
+  # which run in chain_mode verify or pull and need a chain spec file, so the default
+  # is pull and it needs OPENINFRA_AGENT_CHAIN_SPEC_PATH (a mounted chain spec file).
+  # OPENINFRA_AGENT_CHAIN_MODE=verify picks verify; OPENINFRA_AGENT_CHAIN_MODE=off is the
+  # explicit rollback (no chain section, the provider is not paid): the dev stack sets it
+  # for its first start, and make dev-up moves the config to pull once the chain exists.
   chain_spec_path=${OPENINFRA_AGENT_CHAIN_SPEC_PATH:-}
   chain_mode=${OPENINFRA_AGENT_CHAIN_MODE:-}
   case "$chain_mode" in ""|off|verify|pull) ;; *) echo "entrypoint: OPENINFRA_AGENT_CHAIN_MODE must be off, verify or pull, got '$chain_mode'" >&2; exit 1 ;; esac
-  if [[ -n "$chain_spec_path" ]]; then
+  if [[ "$chain_mode" == "off" ]]; then
+    if [[ -n "$chain_spec_path" ]]; then
+      echo "entrypoint: OPENINFRA_AGENT_CHAIN_MODE=off cannot be combined with OPENINFRA_AGENT_CHAIN_SPEC_PATH: drop one of them" >&2
+      exit 1
+    fi
+    echo "entrypoint: WARNING: chain_mode off was asked for, so this provider will not be paid: the Agent signs no usage statement, collects no held charge and closes no escrow. Set OPENINFRA_AGENT_CHAIN_SPEC_PATH to get a pull config (ADR-044 Amendment 2)." >&2
+  elif [[ -n "$chain_spec_path" ]]; then
     require_match OPENINFRA_AGENT_CHAIN_SPEC_PATH "$chain_spec_path" "$path_re"
     [[ "$chain_spec_path" != *..* ]] || { echo "entrypoint: OPENINFRA_AGENT_CHAIN_SPEC_PATH must not contain .." >&2; exit 1; }
     [[ -f "$chain_spec_path" ]] || { echo "entrypoint: OPENINFRA_AGENT_CHAIN_SPEC_PATH $chain_spec_path does not exist" >&2; exit 1; }
@@ -85,8 +92,12 @@ chain:
   source: light_client
   chain_spec_path: "$chain_spec_path"
 EOF
-  elif [[ -n "$chain_mode" && "$chain_mode" != "off" ]]; then
+  elif [[ -n "$chain_mode" ]]; then
     echo "entrypoint: OPENINFRA_AGENT_CHAIN_MODE=$chain_mode needs OPENINFRA_AGENT_CHAIN_SPEC_PATH (the chain spec file)" >&2
+    exit 1
+  else
+    echo "entrypoint: the default chain mode is pull and it needs OPENINFRA_AGENT_CHAIN_SPEC_PATH (a mounted chain spec file, see deployments/scripts/export-agent-chain-spec.sh). To start without one, set OPENINFRA_AGENT_CHAIN_MODE=off explicitly: a provider in off is not paid." >&2
+    rm -f "$temporary_config"
     exit 1
   fi
   chmod 600 "$temporary_config"

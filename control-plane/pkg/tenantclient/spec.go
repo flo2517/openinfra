@@ -72,8 +72,8 @@ type SpecInputs struct {
 	MemoryMB   int64
 	EgressMbps int32
 	// GPUCount asks the Agent for whole GPUs (ADR-054 §4); 0 means none and
-	// leaves the encoded spec unchanged. Scheduling does not place by GPU
-	// yet, so a provider without enough free GPUs refuses the lease.
+	// leaves the encoded spec unchanged. The same count must be in the
+	// schedule_workload call: the Agent refuses a spec asking for more.
 	GPUCount int32
 	// Runtime selects the execution backend (v1: container; the VM/volumes/
 	// security_context fields ride the same serialization whenever a

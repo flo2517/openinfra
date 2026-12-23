@@ -16,7 +16,7 @@ type fakeChain struct {
 	failQueue bool // only the queue read fails
 }
 
-func (c *fakeChain) Queue(id [32]byte) (Record, error) {
+func (c *fakeChain) Queue(_, id [32]byte) (Record, error) {
 	if c.fail || c.failQueue {
 		return Record{}, errors.New("rpc down")
 	}
@@ -64,7 +64,7 @@ func newFixture(t *testing.T) *fixture {
 	}
 	commitment := tenantclient.QueueCommitment(f.queueID, f.owner, rs, ph)
 	f.chain = &fakeChain{height: 1000, records: map[[32]byte]Record{
-		tenantclient.QueueIDHash(f.owner, f.queueID): {Found: true, Owner: f.owner, Commitment: commitment},
+		tenantclient.QueueIDHash(f.owner, f.queueID): {Found: true, Commitment: commitment},
 	}}
 	return f
 }

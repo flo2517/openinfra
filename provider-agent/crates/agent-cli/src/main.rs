@@ -1,5 +1,6 @@
 mod authz;
 mod chain_allowlist;
+mod chain_reachability;
 mod channel_binding;
 mod disk_waiver;
 mod endpoint_publish;
@@ -8,6 +9,7 @@ mod event_emit;
 mod float;
 mod mesh;
 mod mtls;
+mod network_mailboxes;
 mod network_policy;
 mod pki;
 mod storage;
@@ -92,12 +94,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Generate the Agent's identity and write `config.yaml`. With
-    /// `--chain-spec` the config is written in `chain_mode: pull` (ADR-044
-    /// Amendment 2: the Agent finds its work on the finalized chain, the
-    /// Control Plane's push is optional). Without it the config stays in
-    /// `off`, because `pull` cannot start without a chain spec to anchor
-    /// its light client.
+    /// Generate the Agent's identity and write `config.yaml` in `chain_mode:
+    /// pull` (ADR-044 Amendment 2: the Agent finds its work on the finalized
+    /// chain and is paid through its own signed statements). `pull` cannot
+    /// start without a chain spec to anchor its light client, so `--chain-spec`
+    /// is required, unless the operator asks for the documented rollback with
+    /// `--chain-mode off` (a provider in `off` is not paid).
     Init {
         /// Path to the chain spec JSON (see
         /// deployments/scripts/export-agent-chain-spec.sh). Validated now,
@@ -105,6 +107,10 @@ enum Commands {
         /// init and not at the first start.
         #[arg(long)]
         chain_spec: Option<PathBuf>,
+        /// `pull` (the default, needs `--chain-spec`), `verify` (needs
+        /// `--chain-spec`) or `off` (the rollback, no chain spec, not paid).
+        #[arg(long, value_parser = parse_chain_mode)]
+        chain_mode: Option<agent_core::ChainMode>,
     },
     Join,
     Heartbeat,
@@ -185,32 +191,56 @@ enum AttestationCommand {
     },
 }
 
-/// The config `init` writes (ADR-044 Amendment 2). `pull` is the default
-/// whenever the operator names a chain spec; the spec is loaded and validated
-/// here so a bad file fails at init. With no spec, `off` stays: a `pull`
-/// config with an empty `chain_spec_path` could never start its light client.
-fn initial_config(chain_spec: Option<&std::path::Path>) -> Result<AgentConfig> {
+/// The config `init` writes (ADR-044 Amendment 2). `pull` is the default and
+/// needs a chain spec, which is loaded and validated here so a bad file fails
+/// at init. With no spec, `init` refuses: a `pull` config with an empty
+/// `chain_spec_path` could never start its light client. `--chain-mode off`
+/// is the explicit, unpaid rollback and `--chain-mode verify` picks verify.
+fn initial_config(
+    chain_spec: Option<&std::path::Path>,
+    chain_mode: Option<agent_core::ChainMode>,
+) -> Result<AgentConfig> {
+    use agent_core::ChainMode;
     let mut config = AgentConfig::default();
-    match chain_spec {
-        Some(path) => {
+    match (chain_spec, chain_mode) {
+        (Some(_), Some(ChainMode::Off)) => {
+            anyhow::bail!(
+                "--chain-mode off cannot be combined with --chain-spec: drop one of them"
+            );
+        }
+        (Some(path), mode) => {
             agent_chain::ChainSpecDocument::load(path)
                 .map_err(|error| anyhow::anyhow!("--chain-spec {}: {error}", path.display()))?;
             let path = std::fs::canonicalize(path)?;
-            config.chain.chain_mode = agent_core::ChainMode::Pull;
+            config.chain.chain_mode = mode.unwrap_or(ChainMode::Pull);
             config.chain.chain_spec_path = path;
         }
-        None => {
+        (None, Some(ChainMode::Off)) => {
             warn!(
-                "no --chain-spec given, so config.yaml is written with chain_mode: off. {} \
-                 What is missing is a chain spec file (see deployments/scripts/\
-                 export-agent-chain-spec.sh): re-run init with --chain-spec <path>, or set \
-                 chain.chain_mode: pull and chain.chain_spec_path in config.yaml \
-                 (ADR-044 Amendment 2).",
-                UNPAID_NOTICE
+                "config.yaml is written with chain_mode: off, as asked. {UNPAID_NOTICE} \
+                 Re-run init with --chain-spec <path>, or set chain.chain_mode: pull and \
+                 chain.chain_spec_path in config.yaml, to be paid (ADR-044 Amendment 2)."
+            );
+        }
+        (None, _) => {
+            anyhow::bail!(
+                "init writes chain_mode pull (ADR-044 Amendment 2) and that needs a chain spec \
+                 file, which is missing: pass --chain-spec <path> (see deployments/scripts/\
+                 export-agent-chain-spec.sh). To start without one, pass --chain-mode off \
+                 explicitly. {UNPAID_NOTICE}"
             );
         }
     }
     Ok(config)
+}
+
+fn parse_chain_mode(value: &str) -> std::result::Result<agent_core::ChainMode, String> {
+    match value {
+        "off" => Ok(agent_core::ChainMode::Off),
+        "verify" => Ok(agent_core::ChainMode::Verify),
+        "pull" => Ok(agent_core::ChainMode::Pull),
+        other => Err(format!("must be off, verify or pull, got '{other}'")),
+    }
 }
 
 /// What a provider running with `chain_mode: off` must be told. In `off` the
@@ -243,8 +273,11 @@ fn warn_if_unpaid(mode: agent_core::ChainMode, context: &str) {
     }
 }
 
-async fn handle_init(chain_spec: Option<PathBuf>) -> Result<()> {
-    let config = initial_config(chain_spec.as_deref())?;
+async fn handle_init(
+    chain_spec: Option<PathBuf>,
+    chain_mode: Option<agent_core::ChainMode>,
+) -> Result<()> {
+    let config = initial_config(chain_spec.as_deref(), chain_mode)?;
     let key_path = config.security.key_path.clone();
     info!(?key_path, "generating agent identity");
     let _identity = Ed25519IdentityManager::generate(key_path)?;
@@ -1165,6 +1198,11 @@ async fn handle_start(dev: bool) -> Result<()> {
         }
         _ => None,
     };
+    // ADR-044 Amendment 2: an Agent in verify or pull whose chain stays unreachable says so,
+    // with the reason and what to check, instead of sitting idle.
+    if let Some(verifier) = chain_verifier.as_ref() {
+        chain_reachability::spawn_watchdog(Arc::clone(verifier), config.chain.chain_mode);
+    }
 
     // ADR-065: the mesh between a tenant's leases, off unless the operator
     // enables it. Off, it takes down what an earlier run left.
@@ -1263,17 +1301,27 @@ async fn handle_start(dev: bool) -> Result<()> {
     let validator_allowlist = ValidatorAllowlist::new();
     // ADR-013 amendment §1: with a chain client the finalized validator set is
     // the only authority; the Control Plane's push is ignored from here on.
+    let mut published_mailboxes = None;
     if let Some(verifier) = chain_verifier.clone() {
+        let chain_spec = agent_chain::configured_chain_spec(&config.chain).unwrap_or_else(|error| {
+            tracing::error!(%error, "the chain spec file could not be read; the network's published mailbox list is NOT used");
+            None
+        });
+        published_mailboxes = chain_spec
+            .as_ref()
+            .and_then(|spec| spec.endpoint_mailboxes().cloned());
         validator_allowlist.enable_chain_authority();
         let list_path = config.security.key_path.with_file_name("validator-set.txt");
-        let spec_file_sha256 = std::fs::read(&config.chain.chain_spec_path)
-            .ok()
-            .map(|bytes| <[u8; 32]>::from(<sha2::Sha256 as sha2::Digest>::digest(&bytes)));
+        // The light client's chain is the one its spec file describes. An operator node
+        // knows its genesis from the start, and its spec file, if any, is not checked.
+        let spec_genesis = chain_spec
+            .filter(|_| config.chain.source == agent_core::ChainSource::LightClient)
+            .map(|spec| spec.genesis_sha256());
         chain_allowlist::spawn(
             verifier,
             validator_allowlist.clone(),
             list_path,
-            spec_file_sha256,
+            spec_genesis,
         );
     }
     // ADR-028 §1/§2: one DisconnectState per process, shared between the
@@ -1797,12 +1845,12 @@ async fn handle_start(dev: bool) -> Result<()> {
         info!(%addr, "gRPC server listening in loopback plaintext development mode");
         // PB9: the endpoint publisher runs only with TLS, so a configured mailbox is
         // not used in dev mode. Say so, rather than ignoring it silently.
-        match endpoint_publish::Settings::from_env() {
+        match endpoint_publish::Settings::load(published_mailboxes.as_ref()) {
             Ok(Some(_)) => warn!(
-                "AGENT_ENDPOINT_MAILBOXES is set, but this is the --dev plaintext listener: the endpoint publisher is off"
+                "endpoint mailboxes are configured, but this is the --dev plaintext listener: the endpoint publisher is off"
             ),
             Ok(None) => {}
-            Err(error) => warn!(%error, "AGENT_ENDPOINT_MAILBOXES is malformed; the endpoint publisher is off in dev mode"),
+            Err(error) => warn!(error = %format!("{error:#}"), "the endpoint mailboxes are malformed; the endpoint publisher is off in dev mode"),
         }
         tonic::transport::Server::builder()
             .add_service(service)
@@ -1832,7 +1880,7 @@ async fn handle_start(dev: bool) -> Result<()> {
         // certificate this listener was started with (PB2) and runs with or without
         // a Control Plane (PB1); its genesis comes from the chain, retried until it
         // answers. Off unless mailboxes are configured.
-        if let Some(settings) = endpoint_publish::Settings::from_env()? {
+        if let Some(settings) = endpoint_publish::Settings::load(published_mailboxes.as_ref())? {
             let pin = endpoint_publish::tls_key_pin(
                 std::str::from_utf8(&certificate)
                     .map_err(|_| anyhow::anyhow!("the serving certificate is not PEM"))?,
@@ -1866,7 +1914,7 @@ async fn handle_start(dev: bool) -> Result<()> {
                     );
                 }
                 _ => tracing::error!(
-                    "AGENT_ENDPOINT_MAILBOXES is set, but the endpoint publisher needs a chain (chain_mode) and an advertised_endpoint: it is NOT publishing"
+                    "endpoint mailboxes are configured, but the endpoint publisher needs a chain (chain_mode) and an advertised_endpoint: it is NOT publishing"
                 ),
             }
         }
@@ -1992,26 +2040,116 @@ async fn handle_start(dev: bool) -> Result<()> {
                     let slots = Arc::new(tokio::sync::Semaphore::new(
                         agent_api::functionsweep::FUNCTION_PREPARE_AT_ONCE,
                     ));
+                    // FN9b: the declarations being prepared right now, so a repeated delivery is
+                    // compared with them as well as with the waiting entries.
+                    let preparing: Arc<
+                        std::sync::Mutex<
+                            std::collections::BTreeMap<
+                                u64,
+                                agent_core::invocation_service::FunctionDeclaration,
+                            >,
+                        >,
+                    > = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+                    // FN20: the chain is read for housekeeping at most once per 15 s, bounded.
+                    let mut last_housekeeping: u64 = 0;
                     loop {
+                        let incoming = tie_queue.take();
+                        let preparing_now = preparing.lock().map(|p| p.clone()).unwrap_or_default();
                         if let Ok(mut queued) = waiting.lock() {
-                            queued.extend(tie_queue.take());
+                            agent_api::functionsweep::merge_delivery(
+                                &mut queued,
+                                &preparing_now,
+                                incoming,
+                            );
+                        }
+                        let now_tick = agent_api::specdelivery::now_unix();
+                        let housekeeping = now_tick >= last_housekeeping + 15;
+                        if housekeeping {
+                            last_housekeeping = now_tick;
+                        }
+                        // FN14: a restored function has no tenant yet. Its tenant is read from the
+                        // finalized chain before it can take a place, and a lease that has ended is
+                        // dropped here, with its layers released.
+                        let unknown: Vec<u64> = match waiting.lock() {
+                            Ok(queued) if housekeeping => queued
+                                .iter()
+                                .filter(|(_, entry)| entry.declaration.tenant.is_none())
+                                .map(|(lease, _)| *lease)
+                                .take(16)
+                                .collect(),
+                            _ => Vec::new(),
+                        };
+                        for lease in unknown {
+                            match chain.read_lease(lease).await {
+                                Ok(Some(found))
+                                    if matches!(
+                                        found.state,
+                                        agent_chain::codec::LeaseState::Created
+                                            | agent_chain::codec::LeaseState::Active
+                                    ) =>
+                                {
+                                    if let Ok(mut queued) = waiting.lock() {
+                                        if let Some(entry) = queued.get_mut(&lease) {
+                                            entry.declaration.tenant = Some(
+                                                agent_core::TenantAccount::from_committed_lease(
+                                                    found.consumer,
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                                Ok(_) => {
+                                    if let Ok(mut queued) = waiting.lock() {
+                                        queued.remove(&lease);
+                                    }
+                                    tie_service.remove(lease);
+                                    let _ = tie_state.remove_function(lease);
+                                    let _ = tie_state.clear_function_refusal(lease);
+                                    tie_release.release_lease_layers(lease).await;
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        // FN15: a refusal is kept until its lease ends; then it is cleared and the
+                        // layers released (a refused function must not hold the disk).
+                        let refused_leases = if housekeeping {
+                            tie_state
+                                .refused_function_leases()
+                                .unwrap_or_default()
+                                .into_iter()
+                                .take(16)
+                                .collect::<Vec<u64>>()
+                        } else {
+                            Vec::new()
+                        };
+                        for lease in refused_leases {
+                            let ended = match chain.read_lease(lease).await {
+                                Ok(Some(found)) => !matches!(
+                                    found.state,
+                                    agent_chain::codec::LeaseState::Created
+                                        | agent_chain::codec::LeaseState::Active
+                                ),
+                                Ok(None) => true,
+                                Err(_) => false,
+                            };
+                            if ended {
+                                let _ = tie_state.clear_function_refusal(lease);
+                                tie_release.release_lease_layers(lease).await;
+                            }
                         }
                         loop {
-                            // The next lease whose tenant is not already being prepared.
+                            // The function due first whose tenant is not already being prepared. A
+                            // function that is not due yet takes no place (FN14).
                             let next = {
                                 let Ok(mut queued) = waiting.lock() else {
                                     break;
                                 };
                                 let Ok(in_flight) = busy.lock() else { break };
-                                let candidate = queued
-                                    .iter()
-                                    .find(|(_, entry)| {
-                                        !entry
-                                            .declaration
-                                            .tenant
-                                            .is_some_and(|t| in_flight.contains(&t))
-                                    })
-                                    .map(|(lease, _)| *lease);
+                                let candidate = agent_api::functionsweep::next_due(
+                                    &queued,
+                                    &in_flight,
+                                    agent_api::specdelivery::now_unix(),
+                                );
                                 candidate.and_then(|lease| {
                                     queued.remove(&lease).map(|entry| (lease, entry))
                                 })
@@ -2023,6 +2161,10 @@ async fn handle_start(dev: bool) -> Result<()> {
                                 }
                                 break;
                             };
+                            if let Ok(mut in_progress) = preparing.lock() {
+                                in_progress.insert(lease, entry.declaration.clone());
+                            }
+                            let task_preparing = Arc::clone(&preparing);
                             let tenant = entry.declaration.tenant;
                             if let (Some(t), Ok(mut in_flight)) = (tenant, busy.lock()) {
                                 in_flight.insert(t);
@@ -2072,6 +2214,9 @@ async fn handle_start(dev: bool) -> Result<()> {
                                 if let (Some(t), Ok(mut in_flight)) = (tenant, task_busy.lock()) {
                                     in_flight.remove(&t);
                                 }
+                                if let Ok(mut in_progress) = task_preparing.lock() {
+                                    in_progress.remove(&lease);
+                                }
                                 match outcome {
                                     Ok((one, report)) => {
                                         if let Ok(mut queued) = task_waiting.lock() {
@@ -2088,6 +2233,8 @@ async fn handle_start(dev: bool) -> Result<()> {
                                         }
                                         for (refused_lease, reason) in &report.refused {
                                             error!(refused_lease, %reason, "a function is refused for good");
+                                            // FN15: a refused function holds no layers.
+                                            release.release_lease_layers(*refused_lease).await;
                                         }
                                         for ended in &report.ended {
                                             release.release_lease_layers(*ended).await;
@@ -2678,6 +2825,14 @@ fn inventory_offer(
         inventory.total_storage_gb,
         &config.agent.zone,
         inventory.virtualization_capable,
+    )
+    // Offer GPUs only if this Agent would actually pass them through.
+    .with_gpus(
+        config
+            .executor
+            .gpu_passthrough
+            .then(|| agent_inventory::offered_gpus(&inventory.gpu.devices))
+            .flatten(),
     )
 }
 
@@ -3831,7 +3986,10 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Init { chain_spec } => handle_init(chain_spec).await?,
+        Commands::Init {
+            chain_spec,
+            chain_mode,
+        } => handle_init(chain_spec, chain_mode).await?,
         Commands::Doctor => handle_doctor().await?,
         Commands::ProviderKeyStatement { genesis_hex, out } => {
             handle_provider_key_statement(&genesis_hex, out.as_deref())?
@@ -3920,6 +4078,20 @@ mod tests {
         assert!(unpaid_notice(agent_core::ChainMode::Pull).is_none());
     }
 
+    /// An existing `config.yaml` with no `chain` section is still read as `off`
+    /// (an upgrade never moves an install), so `start` and `join` still tell it
+    /// that it will not be paid.
+    #[test]
+    fn a_config_without_a_chain_section_is_still_told_it_will_not_be_paid() {
+        let mut value = serde_yaml::to_value(AgentConfig::default()).unwrap();
+        let removed = value.as_mapping_mut().unwrap().remove("chain");
+        assert!(removed.is_some(), "the default config has a chain section");
+        let config: AgentConfig = serde_yaml::from_value(value).unwrap();
+        assert_eq!(config.chain.chain_mode, agent_core::ChainMode::Off);
+        assert!(unpaid_notice(config.chain.chain_mode).is_some());
+        assert!(payment_status(Some(&config)).starts_with("NOT PAID"));
+    }
+
     /// `doctor` states it, from the config; an unreadable config is UNKNOWN.
     #[test]
     fn doctor_payment_line_follows_the_chain_mode() {
@@ -3936,7 +4108,7 @@ mod tests {
     fn init_with_a_chain_spec_writes_pull_mode() {
         let dir = tempfile::tempdir().unwrap();
         let spec = write_spec(dir.path());
-        let config = initial_config(Some(&spec)).unwrap();
+        let config = initial_config(Some(&spec), None).unwrap();
         assert_eq!(config.chain.chain_mode, agent_core::ChainMode::Pull);
         assert!(config.chain.chain_spec_path.is_absolute());
         let yaml = serde_yaml::to_string(&config).unwrap();
@@ -3945,15 +4117,33 @@ mod tests {
         assert_eq!(reloaded.chain.chain_mode, agent_core::ChainMode::Pull);
     }
 
-    /// Without a chain spec `pull` cannot start, so `init` keeps `off` (and
-    /// the suites' `sed s/chain_mode: off/...` helpers keep working).
+    /// Without a chain spec `pull` cannot start, so `init` refuses to write a
+    /// config that would not be paid, unless `off` is asked for by name.
     #[test]
-    fn init_without_a_chain_spec_keeps_off_mode() {
-        let config = initial_config(None).unwrap();
-        assert_eq!(config.chain.chain_mode, agent_core::ChainMode::Off);
+    fn init_without_a_chain_spec_needs_off_to_be_asked_for() {
+        use agent_core::ChainMode;
+        let error = initial_config(None, None).unwrap_err().to_string();
+        assert!(error.contains("--chain-spec") && error.contains("--chain-mode off"));
+        assert!(initial_config(None, Some(ChainMode::Pull)).is_err());
+        assert!(initial_config(None, Some(ChainMode::Verify)).is_err());
+        let config = initial_config(None, Some(ChainMode::Off)).unwrap();
+        assert_eq!(config.chain.chain_mode, ChainMode::Off);
         assert!(serde_yaml::to_string(&config)
             .unwrap()
             .contains("chain_mode: off"));
+    }
+
+    /// A chain spec with `verify` keeps verify; `off` with a spec is a contradiction.
+    #[test]
+    fn init_chain_mode_combines_with_a_chain_spec() {
+        use agent_core::ChainMode;
+        let dir = tempfile::tempdir().unwrap();
+        let spec = write_spec(dir.path());
+        let verify = initial_config(Some(&spec), Some(ChainMode::Verify)).unwrap();
+        assert_eq!(verify.chain.chain_mode, ChainMode::Verify);
+        assert!(initial_config(Some(&spec), Some(ChainMode::Off)).is_err());
+        assert_eq!(parse_chain_mode("pull"), Ok(ChainMode::Pull));
+        assert!(parse_chain_mode("banana").is_err());
     }
 
     /// A missing or invalid chain spec fails at init, never at first start,
@@ -3961,10 +4151,10 @@ mod tests {
     #[test]
     fn init_refuses_a_missing_or_invalid_chain_spec() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(initial_config(Some(&dir.path().join("absent.json"))).is_err());
+        assert!(initial_config(Some(&dir.path().join("absent.json")), None).is_err());
         let bad = dir.path().join("bad.json");
         std::fs::write(&bad, "not json").unwrap();
-        assert!(initial_config(Some(&bad)).is_err());
+        assert!(initial_config(Some(&bad), None).is_err());
     }
 
     /// ADR-050 stage 1: the join challenge is signed under the literal context

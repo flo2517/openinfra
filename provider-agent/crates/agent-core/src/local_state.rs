@@ -1523,6 +1523,18 @@ impl LocalState {
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
     }
 
+    /// The leases whose function refusal is kept on disk (FN15 walks them).
+    pub fn refused_function_leases(&self) -> Result<Vec<u64>, LocalStateError> {
+        let mut out = Vec::new();
+        for item in self.refused_functions.iter() {
+            let (key, _) = item?;
+            if let Ok(bytes) = <[u8; 8]>::try_from(key.as_ref()) {
+                out.push(u64::from_be_bytes(bytes));
+            }
+        }
+        Ok(out)
+    }
+
     /// Forgets a function refusal once its lease has ended.
     pub fn clear_function_refusal(&self, lease_id: u64) -> Result<(), LocalStateError> {
         self.refused_functions.remove(lease_id.to_be_bytes())?;
