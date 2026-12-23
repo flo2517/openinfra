@@ -2,16 +2,20 @@ package queuestore
 
 import (
 	"crypto/ed25519"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"os"
 	"testing"
 )
 
 var (
-	testHash  = [32]byte{0xaa, 0x01}
-	otherHash = [32]byte{0xbb, 0x02}
+	testGenesis  = [32]byte{0x67, 0x01}
+	otherGenesis = [32]byte{0x67, 0x02}
+	testHash     = [32]byte{0xaa, 0x01}
+	otherHash    = [32]byte{0xbb, 0x02}
 )
 
-// A replica key from a seed, and its signed, durable, caught-up reply.
 type replica struct {
 	priv ed25519.PrivateKey
 	pub  [32]byte
@@ -26,9 +30,14 @@ func newReplica(seed byte) replica {
 	return replica{priv: priv, pub: pub}
 }
 
-func (r replica) reply(hash [32]byte, seq uint64) ReplicaReply {
-	return ReplicaReply{Key: r.pub, EntryHash: hash, Sequence: seq,
-		Signature: ed25519.Sign(r.priv, ConfirmMessage(hash, seq)), Durable: true, Caught: true}
+// reply is a signed answer to the given genesis, entry and status.
+func (r replica) reply(genesis, hash [32]byte, seq uint64, status byte) ReplicaReply {
+	return ReplicaReply{Key: r.pub, EntryHash: hash, Sequence: seq, Status: status,
+		Signature: ed25519.Sign(r.priv, ConfirmMessage(genesis, hash, seq, status))}
+}
+
+func (r replica) ok(seq uint64) ReplicaReply {
+	return r.reply(testGenesis, testHash, seq, StatusConfirmed)
 }
 
 func keysOf(rs ...replica) [][32]byte {
@@ -39,84 +48,134 @@ func keysOf(rs ...replica) [][32]byte {
 	return out
 }
 
-// S6: W=3 distinct durable signed replies confirm; an in-memory reply does not count.
+// S6: W=3 distinct durable, caught-up, signed replies confirm.
 func TestConfirmNeedsWDistinctDurableReplies(t *testing.T) {
 	a, b, c := newReplica(1), newReplica(2), newReplica(3)
 	set := keysOf(a, b, c)
-	ok := []ReplicaReply{a.reply(testHash, 7), b.reply(testHash, 7), c.reply(testHash, 7)}
-	if err := ConfirmAppend(3, set, testHash, 7, ok); err != nil {
-		t.Fatalf("three durable replies must confirm W=3: %v", err)
+	ok := []ReplicaReply{a.ok(7), b.ok(7), c.ok(7)}
+	if err := ConfirmAppend(3, testGenesis, set, testHash, 7, ok); err != nil {
+		t.Fatalf("three confirmed replies must confirm W=3: %v", err)
 	}
-	mem := c.reply(testHash, 7)
-	mem.Durable = false
-	if err := ConfirmAppend(3, set, testHash, 7, []ReplicaReply{a.reply(testHash, 7), b.reply(testHash, 7), mem}); !errors.Is(err, ErrNoQuorum) {
+	mem := c.reply(testGenesis, testHash, 7, StatusCaught) // in memory only
+	if err := ConfirmAppend(3, testGenesis, set, testHash, 7, []ReplicaReply{a.ok(7), b.ok(7), mem}); !errors.Is(err, ErrNoQuorum) {
 		t.Fatalf("an in-memory reply must not confirm: %v", err)
 	}
 }
 
-// S7: a replica that lost its disk and is not caught up does not vote.
+// S7: a recovering replica (not caught up) does not vote.
 func TestRecoveringReplicaDoesNotVote(t *testing.T) {
 	a, b, c := newReplica(1), newReplica(2), newReplica(3)
-	rec := c.reply(testHash, 7)
-	rec.Caught = false
-	if err := ConfirmAppend(3, keysOf(a, b, c), testHash, 7, []ReplicaReply{a.reply(testHash, 7), b.reply(testHash, 7), rec}); !errors.Is(err, ErrNoQuorum) {
+	rec := c.reply(testGenesis, testHash, 7, StatusDurable)
+	if err := ConfirmAppend(3, testGenesis, keysOf(a, b, c), testHash, 7, []ReplicaReply{a.ok(7), b.ok(7), rec}); !errors.Is(err, ErrNoQuorum) {
 		t.Fatalf("a recovering replica must not count toward W: %v", err)
 	}
 }
 
-// One replica answering three times is one vote, so it cannot reach W=3 alone.
-func TestOneReplicaRepeatedIsOneVote(t *testing.T) {
+// QG22: the status is signed. Flipping the bits of a signed reply, or relabelling a
+// durable-only reply as confirmed, does not vote.
+func TestStatusIsSigned(t *testing.T) {
 	a, b, c := newReplica(1), newReplica(2), newReplica(3)
 	set := keysOf(a, b, c)
-	replies := []ReplicaReply{a.reply(testHash, 7), a.reply(testHash, 7), a.reply(testHash, 7)}
-	if err := ConfirmAppend(3, set, testHash, 7, replies); !errors.Is(err, ErrNoQuorum) {
+	relabelled := c.reply(testGenesis, testHash, 7, StatusDurable)
+	relabelled.Status = StatusConfirmed // the signature was made over StatusDurable
+	if err := ConfirmAppend(3, testGenesis, set, testHash, 7, []ReplicaReply{a.ok(7), b.ok(7), relabelled}); !errors.Is(err, ErrNoQuorum) {
+		t.Fatalf("a relabelled status must not vote: %v", err)
+	}
+}
+
+// QG22: a reply signed for another genesis (another queue's chain) does not vote.
+func TestReplyFromAnotherChainDoesNotVote(t *testing.T) {
+	a, b, c := newReplica(1), newReplica(2), newReplica(3)
+	foreign := c.reply(otherGenesis, testHash, 7, StatusConfirmed)
+	if err := ConfirmAppend(3, testGenesis, keysOf(a, b, c), testHash, 7, []ReplicaReply{a.ok(7), b.ok(7), foreign}); !errors.Is(err, ErrNoQuorum) {
+		t.Fatalf("a reply for another chain must not vote: %v", err)
+	}
+}
+
+// One replica answering three times is one vote.
+func TestOneReplicaRepeatedIsOneVote(t *testing.T) {
+	a, b, c := newReplica(1), newReplica(2), newReplica(3)
+	replies := []ReplicaReply{a.ok(7), a.ok(7), a.ok(7)}
+	if err := ConfirmAppend(3, testGenesis, keysOf(a, b, c), testHash, 7, replies); !errors.Is(err, ErrNoQuorum) {
 		t.Fatalf("one replica three times must not reach W=3: %v", err)
 	}
 }
 
-// Replies for other entries do not count: a signature over another hash or sequence
-// is not a vote for this one, even from a replica in the set.
+// Replies for other entries do not count.
 func TestRepliesForOtherEntriesDoNotCount(t *testing.T) {
 	a, b, c := newReplica(1), newReplica(2), newReplica(3)
-	set := keysOf(a, b, c)
-	replies := []ReplicaReply{a.reply(testHash, 7), b.reply(otherHash, 7), c.reply(testHash, 8)}
-	if err := ConfirmAppend(3, set, testHash, 7, replies); !errors.Is(err, ErrNoQuorum) {
+	replies := []ReplicaReply{a.ok(7), b.reply(testGenesis, otherHash, 7, StatusConfirmed), c.ok(8)}
+	if err := ConfirmAppend(3, testGenesis, keysOf(a, b, c), testHash, 7, replies); !errors.Is(err, ErrNoQuorum) {
 		t.Fatalf("replies for other entries must not count: %v", err)
 	}
 }
 
-// A key outside the queue's replica set, a bad signature, and an error do not vote.
+// An outsider key, a bad signature and an error do not vote.
 func TestOutsiderBadSignatureAndErrorDoNotVote(t *testing.T) {
 	a, b, c, outsider := newReplica(1), newReplica(2), newReplica(3), newReplica(9)
 	set := keysOf(a, b, c)
-	bad := c.reply(testHash, 7)
+	bad := c.ok(7)
 	bad.Signature[0] ^= 1
-	failed := c.reply(testHash, 7)
+	failed := c.ok(7)
 	failed.Err = errors.New("disk full")
 	for name, r := range map[string]ReplicaReply{
-		"outsider": outsider.reply(testHash, 7),
+		"outsider": outsider.ok(7),
 		"bad sig":  bad,
 		"error":    failed,
 	} {
-		if err := ConfirmAppend(3, set, testHash, 7, []ReplicaReply{a.reply(testHash, 7), b.reply(testHash, 7), r}); !errors.Is(err, ErrNoQuorum) {
+		if err := ConfirmAppend(3, testGenesis, set, testHash, 7, []ReplicaReply{a.ok(7), b.ok(7), r}); !errors.Is(err, ErrNoQuorum) {
 			t.Fatalf("%s must not vote: %v", name, err)
 		}
 	}
 }
 
-// W=0 is refused, and more than W distinct votes still confirm.
+// Five distinct votes confirm W=3; W=0 is refused.
 func TestExtraVotesAndW(t *testing.T) {
 	rs := []replica{newReplica(1), newReplica(2), newReplica(3), newReplica(4), newReplica(5)}
 	var set [][32]byte
 	var replies []ReplicaReply
 	for _, r := range rs {
 		set = append(set, r.pub)
-		replies = append(replies, r.reply(testHash, 7))
+		replies = append(replies, r.ok(7))
 	}
-	if err := ConfirmAppend(3, set, testHash, 7, replies); err != nil {
+	if err := ConfirmAppend(3, testGenesis, set, testHash, 7, replies); err != nil {
 		t.Fatalf("five distinct votes must confirm W=3: %v", err)
 	}
-	if err := ConfirmAppend(0, set, testHash, 7, replies); err == nil {
+	if err := ConfirmAppend(0, testGenesis, set, testHash, 7, replies); err == nil {
 		t.Fatal("W=0 must be refused")
+	}
+}
+
+// The shared vector fixes the bytes a replica signs. Any implementation in another
+// language must produce the same message_hex for the same inputs.
+func TestConfirmMessageVector(t *testing.T) {
+	raw, err := os.ReadFile("testdata/queue-confirm-vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vec struct {
+		Cases []struct {
+			Genesis    string `json:"genesis"`
+			EntryHash  string `json:"entry_hash"`
+			Sequence   uint64 `json:"sequence"`
+			Status     byte   `json:"status"`
+			MessageHex string `json:"message_hex"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &vec); err != nil {
+		t.Fatal(err)
+	}
+	for i, c := range vec.Cases {
+		g, _ := hex.DecodeString(c.Genesis)
+		h, _ := hex.DecodeString(c.EntryHash)
+		if len(g) != 32 || len(h) != 32 {
+			t.Fatalf("case %d: genesis and entry_hash must be 32 bytes", i)
+		}
+		var gg, hh [32]byte
+		copy(gg[:], g)
+		copy(hh[:], h)
+		if got := hex.EncodeToString(ConfirmMessage(gg, hh, c.Sequence, c.Status)); got != c.MessageHex {
+			t.Fatalf("case %d: message %s, want %s", i, got, c.MessageHex)
+		}
 	}
 }

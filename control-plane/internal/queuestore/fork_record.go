@@ -30,12 +30,20 @@ func (s *Store) forkRecordPath(qh string, producer [32]byte) string {
 	return filepath.Join(s.chainDir(qh, producer), forkRecordName)
 }
 
-// recordFork appends one rejected entry to the chain's rejection record and fsyncs
-// it before returning. The caller holds the store lock and refuses the entry with
-// ErrFork either way. The record keeps the core and the signature only, not the
-// ciphertext: the signature covers ciphertext_hash, which is all the proof needs
-// (QG21).
-func (s *Store) recordFork(e queueentry.Entry, signature []byte) error {
+// ForkProof is the durable proof of a fork (QG23): the entry the chain holds at the
+// sequence, and the conflicting entry a producer sent for it. Both are signed by the
+// same producer key, so the proof stands on its own, without the chain.
+type ForkProof struct {
+	Original Stored
+	Conflict Stored
+}
+
+// recordFork appends one fork proof to the chain's rejection record and fsyncs it
+// before returning. The caller holds the store lock and refuses the entry with
+// ErrFork either way. The proof keeps the core and the signature of each entry, not
+// the ciphertext: each signature covers ciphertext_hash, which is all the proof
+// needs (QG21).
+func (s *Store) recordFork(original Stored, e queueentry.Entry, signature []byte) error {
 	qh, _ := chainKey(e.QueueID, e.ProducerKey)
 	// Keep the first conflict per sequence: it already proves the fork.
 	have, _, err := s.rejectionsOf(qh, e.ProducerKey)
@@ -43,7 +51,7 @@ func (s *Store) recordFork(e queueentry.Entry, signature []byte) error {
 		return err
 	}
 	for _, r := range have {
-		if r.Entry.Sequence == e.Sequence {
+		if r.Conflict.Entry.Sequence == e.Sequence {
 			s.forkSuppressed++
 			return nil
 		}
@@ -89,9 +97,10 @@ func (s *Store) recordFork(e queueentry.Entry, signature []byte) error {
 			}
 		}
 	}
-	frame := encodeFrame(e, signature, nil, s.cfg.Now().Unix())
-	rec := binary.BigEndian.AppendUint32(nil, uint32(len(frame)))
-	rec = append(rec, frame...)
+	now := s.cfg.Now().Unix()
+	body := append(encodeFrame(original.Entry, original.Signature, nil, now), encodeFrame(e, signature, nil, now)...)
+	rec := binary.BigEndian.AppendUint32(nil, uint32(len(body)))
+	rec = append(rec, body...)
 	if _, err := f.WriteAt(rec, info.Size()); err != nil {
 		_ = f.Truncate(info.Size())
 		return fmt.Errorf("write fork record: %w", err)
@@ -110,7 +119,7 @@ func (s *Store) recordFork(e queueentry.Entry, signature []byte) error {
 
 // Rejections returns the conflicting entries recorded for a chain, oldest first.
 // It reads the file each time, so a restart sees the same records.
-func (s *Store) Rejections(queueID []byte, producer [32]byte) ([]Stored, error) {
+func (s *Store) Rejections(queueID []byte, producer [32]byte) ([]ForkProof, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	qh, _ := chainKey(queueID, producer)
@@ -155,7 +164,7 @@ func (s *Store) queueRejectionCount(qh string) (int, error) {
 
 // rejectionsOf reads one chain's record file; the caller holds the lock. A torn
 // tail (a crash mid-write) is not an error: the frames before it are returned.
-func (s *Store) rejectionsOf(qh string, producer [32]byte) ([]Stored, int, error) {
+func (s *Store) rejectionsOf(qh string, producer [32]byte) ([]ForkProof, int, error) {
 	raw, err := fsys.ReadFile(s.forkRecordPath(qh, producer))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, 0, nil
@@ -167,10 +176,10 @@ func (s *Store) rejectionsOf(qh string, producer [32]byte) ([]Stored, int, error
 	return recs, len(raw), nil
 }
 
-// parseForkRecords returns the frames up to the first one that is torn or fails its
+// parseForkRecords returns the proofs up to the first one that is torn or fails its
 // checksum, and the byte length of that good prefix.
-func parseForkRecords(raw []byte) ([]Stored, int, error) {
-	var out []Stored
+func parseForkRecords(raw []byte) ([]ForkProof, int, error) {
+	var out []ForkProof
 	off := 0
 	for off < len(raw) {
 		if len(raw)-off < 4 {
@@ -180,11 +189,16 @@ func parseForkRecords(raw []byte) ([]Stored, int, error) {
 		if n <= 0 || len(raw)-off-4 < n {
 			break
 		}
-		rec, err := decodeFrame(raw[off+4 : off+4+n])
+		body := raw[off+4 : off+4+n]
+		orig, used, err := parseFrame(body)
 		if err != nil {
 			break
 		}
-		out = append(out, rec)
+		conf, used2, err := parseFrame(body[used:])
+		if err != nil || used+used2 != n {
+			break
+		}
+		out = append(out, ForkProof{Original: orig, Conflict: conf})
 		off += 4 + n
 	}
 	return out, off, nil
@@ -216,7 +230,7 @@ func (s *Store) sweepForkRecords(cutoff int64) int {
 		recs, _, _ := parseForkRecords(raw)
 		expired := true
 		for _, r := range recs {
-			if r.RecordedAt.Unix() >= cutoff {
+			if r.Conflict.RecordedAt.Unix() >= cutoff || r.Original.RecordedAt.Unix() >= cutoff {
 				expired = false
 				break
 			}

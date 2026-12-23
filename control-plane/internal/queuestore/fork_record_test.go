@@ -41,11 +41,15 @@ func TestForkRecordSurvivesRestart(t *testing.T) {
 	if len(recs) != 1 {
 		t.Fatalf("want 1 rejection after restart, got %d", len(recs))
 	}
-	if !bytes.Equal(recs[0].Signature, sigs[0]) || recs[0].Entry.CiphertextHash != forkEntry.CiphertextHash {
-		t.Fatal("the rejection must keep the conflicting entry's signature and ciphertext_hash")
+	if !bytes.Equal(recs[0].Conflict.Signature, sigs[0]) || recs[0].Conflict.Entry.CiphertextHash != forkEntry.CiphertextHash {
+		t.Fatal("the proof must keep the conflicting entry's signature and ciphertext_hash")
 	}
-	if len(recs[0].Ciphertext) != 0 {
-		t.Fatal("QG21: the record must not keep the ciphertext")
+	if len(recs[0].Conflict.Ciphertext) != 0 || len(recs[0].Original.Ciphertext) != 0 {
+		t.Fatal("QG21: the proof must not keep a ciphertext")
+	}
+	// QG23: the original entry the chain holds at that sequence is in the proof too.
+	if recs[0].Original.Entry.PayloadHash != es[0].PayloadHash || !bytes.Equal(recs[0].Original.Signature, sigs[0]) {
+		t.Fatal("QG23: the proof must keep the original entry and its signature")
 	}
 	if got, err := s.Get(queueID, producer(), 1); err != nil || got.Entry.PayloadHash == forkEntry.PayloadHash {
 		t.Fatalf("the original entry must stay the stored one: %v", err)
