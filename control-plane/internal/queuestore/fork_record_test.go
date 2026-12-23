@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
+	"os"
 	"testing"
 	"time"
 )
@@ -40,8 +41,11 @@ func TestForkRecordSurvivesRestart(t *testing.T) {
 	if len(recs) != 1 {
 		t.Fatalf("want 1 rejection after restart, got %d", len(recs))
 	}
-	if !bytes.Equal(recs[0].Ciphertext, forkCT) || !bytes.Equal(recs[0].Signature, sigs[0]) {
-		t.Fatal("the rejection must keep the conflicting entry's ciphertext and signature")
+	if !bytes.Equal(recs[0].Signature, sigs[0]) || recs[0].Entry.CiphertextHash != forkEntry.CiphertextHash {
+		t.Fatal("the rejection must keep the conflicting entry's signature and ciphertext_hash")
+	}
+	if len(recs[0].Ciphertext) != 0 {
+		t.Fatal("QG21: the record must not keep the ciphertext")
 	}
 	if got, err := s.Get(queueID, producer(), 1); err != nil || got.Entry.PayloadHash == forkEntry.PayloadHash {
 		t.Fatalf("the original entry must stay the stored one: %v", err)
@@ -111,5 +115,100 @@ func TestRejectionRecordsAreCappedPerQueue(t *testing.T) {
 	}
 	if s.ForkSuppressed() != 5 {
 		t.Fatalf("the five past the cap must be counted, got %d", s.ForkSuppressed())
+	}
+}
+
+// QG19: the same entry signed again is not a conflict. It is refused as already
+// stored, records nothing, and leaves the slot free for a real conflict.
+func TestResignedSameEntryIsNotAFork(t *testing.T) {
+	dir, c := t.TempDir(), &clock{time.Unix(1_000_000, 0)}
+	s, _ := Open(cfg(dir, c))
+	defer s.Close()
+	es, cts, sigs := seq(t, 1, 1, [32]byte{})
+	appendAll(t, s, es, cts, sigs)
+	resigned := append([]byte(nil), sigs[0]...)
+	resigned[0] ^= 1
+	if err := s.Append(es[0], resigned, cts[0]); !errors.Is(err, ErrAlreadyStored) {
+		t.Fatalf("the same entry signed again must be already stored, got %v", err)
+	}
+	if recs, _ := s.Rejections(queueID, producer()); len(recs) != 0 {
+		t.Fatalf("a non-conflict must record nothing, got %d", len(recs))
+	}
+	fork := es[0]
+	fork.PayloadHash[0] ^= 1
+	ct := []byte("real conflict")
+	fork.CiphertextHash = sha256Of(ct)
+	if err := s.Append(fork, sigs[0], ct); !errors.Is(err, ErrFork) {
+		t.Fatalf("a real conflict after a re-signed copy must still be recorded: %v", err)
+	}
+	if recs, _ := s.Rejections(queueID, producer()); len(recs) != 1 {
+		t.Fatalf("the real conflict must be the one record, got %d", len(recs))
+	}
+}
+
+// QG20: a torn tail from a crash mid-write is cut before the next record, and the
+// proofs before it stay readable.
+func TestTornForkRecordTailKeepsProofs(t *testing.T) {
+	dir, c := t.TempDir(), &clock{time.Unix(1_000_000, 0)}
+	s, _ := Open(cfg(dir, c))
+	es, cts, sigs := seq(t, 1, 2, [32]byte{})
+	appendAll(t, s, es, cts, sigs)
+	fork := func(i int) error {
+		f := es[i]
+		f.PayloadHash[0] ^= 1
+		ct := []byte{byte(i), 'x'}
+		f.CiphertextHash = sha256Of(ct)
+		return s.Append(f, sigs[i], ct)
+	}
+	if err := fork(0); !errors.Is(err, ErrFork) {
+		t.Fatal(err)
+	}
+	qh, _ := chainKey(queueID, producer())
+	path := s.forkRecordPath(qh, producer())
+	s.Close()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Write([]byte{0, 0, 1, 0, 9, 9}) // a frame cut short by a crash
+	f.Close()
+
+	s, err = Open(cfg(dir, c))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if recs, err := s.Rejections(queueID, producer()); err != nil || len(recs) != 1 {
+		t.Fatalf("the proof before a torn tail must stay readable: %d %v", len(recs), err)
+	}
+	if err := fork(1); !errors.Is(err, ErrFork) {
+		t.Fatalf("a conflict after the torn tail must still refuse: %v", err)
+	}
+	recs, err := s.Rejections(queueID, producer())
+	if err != nil || len(recs) != 2 {
+		t.Fatalf("the new proof must be written after the cut tail: %d %v", len(recs), err)
+	}
+}
+
+// QG21: a record outlives nothing: once every entry in it is past retention, Sweep
+// removes it.
+func TestForkRecordIsSweptAfterRetention(t *testing.T) {
+	dir, c := t.TempDir(), &clock{time.Unix(1_000_000, 0)}
+	s, _ := Open(cfg(dir, c))
+	defer s.Close()
+	es, cts, sigs := seq(t, 1, 1, [32]byte{})
+	appendAll(t, s, es, cts, sigs)
+	fork := es[0]
+	fork.PayloadHash[0] ^= 1
+	fork.CiphertextHash = sha256Of([]byte("x"))
+	if err := s.Append(fork, sigs[0], []byte("x")); !errors.Is(err, ErrFork) {
+		t.Fatal(err)
+	}
+	c.t = c.t.Add(DefaultRetention + time.Hour)
+	if _, err := s.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	if recs, _ := s.Rejections(queueID, producer()); len(recs) != 0 {
+		t.Fatalf("an expired record must be swept, %d remain", len(recs))
 	}
 }
