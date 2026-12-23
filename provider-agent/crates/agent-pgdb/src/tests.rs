@@ -940,6 +940,7 @@ mod caller_tests {
             max_staleness_ms: 10_000,
             epochs,
             board: None,
+            operations: None,
             policy,
             state: fresh_state(),
             max_workloads: 8,
@@ -1627,6 +1628,83 @@ mod caller_tests {
             .expect("pass");
         assert!(pass.stopped.is_empty());
         assert!(!engine.calls.lock().unwrap().contains(&"stop".to_string()));
+    }
+
+    /// DP27: a tenant's stop that holds the operation lock first is final: the gate waits for it, reads
+    /// the record again, and does not start the database.
+    #[tokio::test]
+    async fn a_tenant_stop_that_wins_the_lock_is_not_undone_by_the_gate() {
+        let engine = FakeEngine::default();
+        let st = store("caller-dp27-race");
+        let mine = live_epoch();
+        let a = policy_on();
+        let state = fresh_state();
+        let p = DatabasePath {
+            state,
+            ..path(true, &mine, &a)
+        };
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed");
+        let mut memory = HashMap::new();
+        recheck_write_gate(&engine, &p, 2, &mut memory)
+            .await
+            .expect("ok");
+        let down = Epoch(Err(()));
+        let q = DatabasePath {
+            epochs: &down,
+            state,
+            ..path(true, &down, &a)
+        };
+        let paused = recheck_write_gate(&engine, &q, 10_003, &mut memory)
+            .await
+            .expect("pause");
+        let id = paused.stopped[0].clone();
+        let lock = tokio::sync::Mutex::new(());
+        let back = Epoch(Ok(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 11,
+        }));
+        let r = DatabasePath {
+            epochs: &back,
+            state,
+            operations: Some(&lock),
+            ..path(true, &back, &a)
+        };
+        // The tenant's stop takes the lock first and makes the stop final; the gate then runs.
+        let tenant_stop = async {
+            let _guard = lock.lock().await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let mut record = state.workload(&id).expect("record");
+            record.phase = agent_core::local_state::WorkloadPhase::Retained;
+            state.store_workload(&record).expect("stored");
+        };
+        let gate = async {
+            recheck_write_gate(&engine, &r, 10_600, &mut memory)
+                .await
+                .expect("gate pass")
+        };
+        let ((), pass) = tokio::join!(tenant_stop, gate);
+        assert!(
+            pass.restarted.is_empty(),
+            "the gate must not start a database the tenant ended"
+        );
+        assert!(!engine.calls.lock().unwrap().contains(&"start".to_string()));
+        assert_eq!(
+            state.workload(&id).expect("record").phase,
+            agent_core::local_state::WorkloadPhase::Retained
+        );
     }
 
     /// DP15: a database whose epoch cannot be read is stopped too; no reader means refused.

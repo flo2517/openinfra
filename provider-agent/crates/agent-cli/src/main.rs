@@ -1036,6 +1036,34 @@ async fn handle_start(dev: bool) -> Result<()> {
     )?);
     let inventory_manager = Arc::new(InventoryManager::new());
     let local_state = Arc::new(LocalState::open(&config.executor.state_path)?);
+    // ADR-075 Amendment 2: the epoch timer reads the finalized epoch of every managed database this
+    // Agent holds. Behind OPENINFRA_AGENT_MANAGED_DATABASES, off by default: with the switch off nothing
+    // is read.
+    if let Some(verifier) = chain_verifier.clone() {
+        let switch = agent_pgdb::epoch_source::managed_databases_switch(
+            std::env::var(agent_pgdb::epoch_source::MANAGED_DATABASES_ENV)
+                .ok()
+                .as_deref(),
+        );
+        if switch {
+            match verifier.signing_genesis_hash().await {
+                Ok(genesis) => {
+                    let _timer = agent_pgdb::epoch_source::start_epoch_timer(
+                        true,
+                        verifier,
+                        genesis,
+                        Arc::new(agent_pgdb::epoch_source::EpochBoard::new()),
+                        local_state.clone(),
+                        std::time::Duration::from_secs(5),
+                    );
+                    info!("the managed database epoch timer is on");
+                }
+                Err(error) => {
+                    warn!(%error, "the managed database epoch timer could not read the genesis hash")
+                }
+            }
+        }
+    }
     // Every provider-signed write is for this account, the one the provider
     // was registered under; the identity key signs for it (ADR-044 §1.2,
     // and through `act_as` once rotated). Derived once, whenever a verifier

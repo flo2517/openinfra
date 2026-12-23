@@ -185,6 +185,8 @@ pub struct PgDatabaseAdmission {
     pub epochs: std::sync::Arc<EpochSnapshot>,
     /// DP28: the per-database epochs the gate pass reads.
     pub board: std::sync::Arc<EpochBoard>,
+    /// DP27: the executor's operation lock, from `DockerExecutor::operation_lock`.
+    pub operations: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub me: String,
     pub enabled: bool,
     pub container_bytes: i64,
@@ -204,6 +206,7 @@ impl PgDatabaseAdmission {
             max_staleness_ms: self.max_staleness_ms,
             epochs: self.epochs.as_ref(),
             board: Some(self.board.as_ref()),
+            operations: Some(self.operations.as_ref()),
             policy: self.policy.as_ref(),
             state: self.state.as_ref(),
             max_workloads: self.max_workloads,
@@ -401,5 +404,112 @@ mod tests {
         assert!(require_epoch_source(None).is_err());
         let s = EpochSnapshot::new();
         assert!(require_epoch_source(Some(&s)).is_ok());
+    }
+}
+
+/// The switch of the managed database path (ADR-058): off unless the Agent is started with
+/// `OPENINFRA_AGENT_MANAGED_DATABASES=1`. Off, nothing is read, placed or gated.
+pub const MANAGED_DATABASES_ENV: &str = "OPENINFRA_AGENT_MANAGED_DATABASES";
+
+/// Reads the switch from its value; anything but `1` or `true` is off.
+pub fn managed_databases_switch(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1") | Some("true"))
+}
+
+/// The epoch timer (ADR-075 Amendment 2, DP28, DP29). Behind the switch: with the switch off it is never
+/// started, and the function returns `None` without reading anything. With it on, it reads every held
+/// database's epoch once per `period`; a failed pass is logged and the next pass retries.
+pub fn start_epoch_timer<S>(
+    switch: bool,
+    storage: std::sync::Arc<S>,
+    genesis: [u8; 32],
+    board: std::sync::Arc<EpochBoard>,
+    state: std::sync::Arc<agent_core::local_state::LocalState>,
+    period: std::time::Duration,
+) -> Option<tokio::task::JoinHandle<()>>
+where
+    S: agent_chain::epoch_reader::FinalizedStorage
+        + FinalizedHeight
+        + Send
+        + Sync
+        + 'static
+        + ?Sized,
+{
+    if !switch {
+        return None;
+    }
+    Some(tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(period);
+        loop {
+            ticker.tick().await;
+            if let Err(error) = read_epochs_once(storage.as_ref(), &genesis, &board, &state).await {
+                tracing::warn!(%error, "the epoch read pass failed; the next pass retries");
+            }
+        }
+    }))
+}
+
+#[cfg(test)]
+mod timer_switch_tests {
+    use super::*;
+    use agent_chain::epoch_reader::FinalizedStorage;
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Counting {
+        reads: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl FinalizedStorage for Counting {
+        async fn read_storage_finalized(&self, _key: &[u8]) -> Result<Option<Vec<u8>>, String> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+    }
+
+    #[async_trait]
+    impl FinalizedHeight for Counting {
+        async fn finalized_number(&self) -> Result<u64, String> {
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn the_switch_is_off_unless_it_says_one_or_true() {
+        assert!(!managed_databases_switch(None));
+        assert!(!managed_databases_switch(Some("")));
+        assert!(!managed_databases_switch(Some("0")));
+        assert!(!managed_databases_switch(Some("yes")));
+        assert!(managed_databases_switch(Some("1")));
+        assert!(managed_databases_switch(Some(" true ")));
+    }
+
+    /// With the switch off the timer never starts: no task, and no read of the chain.
+    #[tokio::test]
+    async fn the_timer_does_not_start_when_the_switch_is_off() {
+        let dir = std::env::temp_dir().join(format!("pgdb-timer-{}", uuid::Uuid::new_v4()));
+        let state =
+            std::sync::Arc::new(agent_core::local_state::LocalState::open(&dir).expect("state"));
+        let storage = std::sync::Arc::new(Counting {
+            reads: AtomicUsize::new(0),
+        });
+        let board = std::sync::Arc::new(EpochBoard::new());
+        let handle = start_epoch_timer(
+            false,
+            storage.clone(),
+            [0u8; 32],
+            board,
+            state,
+            std::time::Duration::from_millis(5),
+        );
+        assert!(handle.is_none());
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(
+            storage.reads.load(Ordering::SeqCst),
+            0,
+            "nothing is read while off"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

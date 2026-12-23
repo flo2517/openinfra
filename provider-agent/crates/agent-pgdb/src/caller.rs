@@ -34,6 +34,9 @@ pub struct DatabasePath<'a> {
     pub epochs: &'a dyn EpochReader,
     /// DP28: when set, the gate reads each database's own epoch from the board, not `epochs`.
     pub board: Option<&'a crate::epoch_source::EpochBoard>,
+    /// DP27: the executor's operation lock. A gate step holds it, so a tenant's stop or a lease end cannot
+    /// interleave with the gate's read and write of the same record. `None` in tests with no executor.
+    pub operations: Option<&'a tokio::sync::Mutex<()>>,
     /// The executor's tenant network policy: the only source of a placement (ADR-079 §6).
     pub policy: &'a TenantNetworkPolicy,
     /// The Agent's local state: a database is recorded under its lease here, so the lease-end
@@ -401,6 +404,11 @@ pub async fn recheck_write_gate(
     let mut pass = GatePass::default();
     let mut failures = Vec::new();
     for mut record in records {
+        // DP27: one lock for this record's read, engine call and write.
+        let _operation = match path.operations {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
         let state = memory
             .entry(record.workload_id.clone())
             .or_insert_with(|| GateState {
@@ -429,6 +437,13 @@ pub async fn recheck_write_gate(
         let now_s = (now_ms / 1000) as i64;
         match (record.phase, still_writer) {
             (WorkloadPhase::Starting | WorkloadPhase::Running, false) => {
+                // DP27: decide on the record as it is now, under the lock.
+                if !matches!(
+                    phase_now(path.state, &record.workload_id),
+                    Some(WorkloadPhase::Starting | WorkloadPhase::Running)
+                ) {
+                    continue;
+                }
                 // DP31: the mark is written first, so a crash in between leaves a gate stop that is
                 // known to be the gate's, never a tenant's stop that the gate would later undo.
                 if let Err(error) = path.state.mark_gate_stop(&record.workload_id) {
@@ -466,6 +481,10 @@ pub async fn recheck_write_gate(
                 if stopped_by_gate.contains(&record.workload_id)
                     && record.lease_end.is_none_or(|end| end > now_s) =>
             {
+                // DP27: a lease end or a tenant's stop since the listing is final; nothing is started.
+                if phase_now(path.state, &record.workload_id) != Some(WorkloadPhase::Fenced) {
+                    continue;
+                }
                 let Some(container) = record.container_id.clone() else {
                     continue;
                 };
