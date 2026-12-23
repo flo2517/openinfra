@@ -2819,21 +2819,25 @@ fn inventory_offer(
     config: &AgentConfig,
     inventory: &agent_inventory::SystemResources,
 ) -> agent_chain::offer::DesiredOffer {
-    agent_chain::offer::DesiredOffer::from_inventory(
+    let offer = agent_chain::offer::DesiredOffer::from_inventory(
         inventory.cpu_cores,
         inventory.total_memory_mb,
         inventory.total_storage_gb,
         &config.agent.zone,
         inventory.virtualization_capable,
-    )
+    );
     // Offer GPUs only if this Agent would actually pass them through.
-    .with_gpus(
-        config
-            .executor
-            .gpu_passthrough
-            .then(|| agent_inventory::offered_gpus(&inventory.gpu.devices))
-            .flatten(),
-    )
+    if !config.executor.gpu_passthrough {
+        return offer;
+    }
+    if let Some(error) = &inventory.gpu.error {
+        warn!(
+            %error,
+            "could not read this host's GPUs: the GPU part of the on-chain offer stays as it is"
+        );
+        return offer.with_unknown_gpus();
+    }
+    offer.with_gpus(agent_inventory::offered_gpus(&inventory.gpu.devices))
 }
 
 /// Whether a failed CompleteJoin is ADR-049 stage C's self-activation
