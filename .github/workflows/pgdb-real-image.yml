@@ -19,15 +19,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Show the openssl version (needs 3.x for Ed25519)
         run: openssl version
       - name: Resolve the PostgreSQL 18 digest
         id: digest
+        env:
+          PGDB_IMAGE_INPUT: ${{ inputs.image }}
         run: |
           set -euo pipefail
-          if [ -n "${{ inputs.image }}" ]; then
-            echo "image=${{ inputs.image }}" >> "$GITHUB_OUTPUT"
+          if [ -n "$PGDB_IMAGE_INPUT" ]; then
+            echo "image=$PGDB_IMAGE_INPUT" >> "$GITHUB_OUTPUT"
           else
             D=$(docker buildx imagetools inspect postgres:18-trixie --format '{{ .Manifest.Digest }}')
             echo "Resolved postgres:18-trixie to $D" >&2
