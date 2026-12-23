@@ -1,5 +1,10 @@
 # Extra compose files for CI only (e.g. -f deployments/docker-compose.ci-cache.yml).
 COMPOSE_EXTRA ?=
+# The Compose Provider Agent's chain mode (ADR-044 Amendment 2): off, verify or
+# pull. `off` stays the default until suites 60, 70, 80 and 90 pass in `pull`
+# on a fresh stack (the amendment's exit criteria); the default then becomes one
+# word here. `make dev-up AGENT_CHAIN_MODE=pull` runs it today.
+AGENT_CHAIN_MODE ?= off
 # Resolve the Go toolchain from PATH first: hosted runners (and some dev
 # machines) do not install Go under /usr/local/go, which made dev-up's
 # bootstrap fail with "go: No such file" (nightly kill test, #338).
@@ -9,11 +14,12 @@ BUF_VERSION ?= v1.72.0
 PROTO_TOOL_BIN := $(CURDIR)/protocol/.tools/bin
 
 RUNTIME_REFERENCE_OUT ?= out/runtime-reference
+RUNTIME_RECOVERY_OUT ?= out/runtime-recovery
 
-.PHONY: help runtime-reference fmt lint test test-agent test-control-plane test-blockchain proto proto-tools sdk-sync sdk-dump dev-up dev-down dev-clean e2e e2e-happy-path e2e-multi-provider e2e-chaos e2e-migrations
+.PHONY: help runtime-reference runtime-recovery fmt lint test test-agent test-control-plane test-blockchain proto proto-tools sdk-sync sdk-dump dev-up dev-down dev-clean e2e e2e-happy-path e2e-multi-provider e2e-chaos e2e-migrations
 
 help:
-	@echo "fmt lint test test-agent test-control-plane test-blockchain proto sdk-sync sdk-dump dev-up dev-down dev-clean e2e e2e-happy-path e2e-multi-provider e2e-chaos e2e-migrations runtime-reference"
+	@echo "fmt lint test test-agent test-control-plane test-blockchain proto sdk-sync sdk-dump dev-up dev-down dev-clean e2e e2e-happy-path e2e-multi-provider e2e-chaos e2e-migrations runtime-reference runtime-recovery"
 
 fmt:
 	cd provider-agent && cargo fmt --all -- --check
@@ -50,6 +56,22 @@ runtime-reference:
 	docker build -f deployments/runtime-reference/Dockerfile --target export --output type=local,dest=$(RUNTIME_REFERENCE_OUT) blockchain
 	cat $(RUNTIME_REFERENCE_OUT)/openinfra_runtime.hashes
 
+# The emergency runtime of a finality recovery
+# (docs/blockchain/finality-recovery.md). The same commit and values give the
+# same file. AURA_KEYS also replaces the block authors.
+runtime-recovery:
+	@test -n "$(SPEC_VERSION)" && test -n "$(GRANDPA_KEYS)" && test -n "$(FINALIZED)" || \
+	  { echo "usage: make runtime-recovery SPEC_VERSION=<running+1> GRANDPA_KEYS=<hex,...> FINALIZED=<block> [AURA_KEYS=<hex,...>]"; exit 1; }
+	docker build -f deployments/runtime-reference/Dockerfile --target export \
+	  --output type=local,dest=$(RUNTIME_RECOVERY_OUT) \
+	  --build-arg RUNTIME_FEATURES=finality-recovery \
+	  --build-arg SPEC_VERSION="$(SPEC_VERSION)" \
+	  --build-arg OPENINFRA_RECOVERY_GRANDPA_KEYS="$(GRANDPA_KEYS)" \
+	  --build-arg OPENINFRA_RECOVERY_AURA_KEYS="$(AURA_KEYS)" \
+	  --build-arg OPENINFRA_RECOVERY_FINALIZED="$(FINALIZED)" \
+	  blockchain
+	cat $(RUNTIME_RECOVERY_OUT)/openinfra_runtime.hashes
+
 proto-tools:
 	mkdir -p $(PROTO_TOOL_BIN)
 	GOBIN=$(PROTO_TOOL_BIN) $(GO) install github.com/bufbuild/buf/cmd/buf@$(BUF_VERSION)
@@ -60,6 +82,7 @@ proto: proto-tools
 
 dev-up:
 	test -f .env
+	@case "$(AGENT_CHAIN_MODE)" in off|verify|pull) ;; *) echo "dev-up: AGENT_CHAIN_MODE must be off, verify or pull, got $(AGENT_CHAIN_MODE)" >&2; exit 1 ;; esac
 	test -x deployments/scripts/generate-dev-certs.sh
 	deployments/scripts/generate-dev-certs.sh
 	docker compose --env-file .env -f deployments/docker-compose.yml $(COMPOSE_EXTRA) config --quiet
@@ -129,24 +152,21 @@ dev-up:
 		exit 1; \
 	}
 	# On-chain scheduling flag (issue #281, owner decision 2026-12-10):
-	# enable OnChainSchedulingEnabled AFTER the funding step -- the flip is
-	# ADR-038 §8's root act (sudo-wrapped set_on_chain_scheduling) and signs
-	# with the SAME bridge key the funding script just used, so it runs
-	# after that script's own finalized-nonce reads and landing verification
-	# (the #311 review's nonce-contention note). The tool itself makes the
-	# step idempotent and contention-safe: it re-reads the flag from
-	# finalized storage before submitting (already ON => no-op, nothing
-	# submitted), retries the submission on transient failures, waits for
-	# finalization, and reports the READ-BACK value -- never an assumed
-	# success. The tool refuses any chain that is not a dev spec; this
-	# stack's chain is openinfra-dev. A failure here does NOT mean the
-	# stack is down -- same framing as the funding step: rerun `make
-	# dev-up` to retry just the flag.
+	# enable OnChainSchedulingEnabled AFTER the dev validators are registered --
+	# the flip is a governance act (ADR-049 §8): the three dev validators
+	# propose set_on_chain_scheduling(true), vote it, wait out the node image's
+	# `fast-governance` timelock and execute it. The tool is idempotent (the
+	# flag already ON in finalized storage => nothing submitted), waits for
+	# finalization and reports the READ-BACK value. It refuses any chain that is
+	# not a dev spec; this stack's chain is openinfra-dev. A failure here does
+	# NOT mean the stack is down: rerun `make dev-up` to retry just the flag.
 	@echo "dev-up: enabling the on-chain scheduling flag (issue #281, idempotent)..." && \
 	cd control-plane && \
 	SUBSTRATE_RPC_URL="$${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}" \
-	SUBSTRATE_SIGNER_KEY_FILE="$(CURDIR)/deployments/local/certs/bridge-key.pem" \
-	$(GO) run ./cmd/controlplane-admin set-on-chain-scheduling --enable || { \
+	$(GO) run ./cmd/controlplane-admin set-on-chain-scheduling --enable \
+		--validator-key "$(CURDIR)/deployments/local/validators/validator-key.pem" \
+		--validator-key "$(CURDIR)/deployments/local/validators/validator-2-key.pem" \
+		--validator-key "$(CURDIR)/deployments/local/validators/validator-3-key.pem" || { \
 		echo "dev-up: the core stack is up and healthy -- this failure is only in the on-chain scheduling flag (issue #281)." >&2; \
 		echo "dev-up: rerun \`make dev-up\` to retry the flag; no need to \`make dev-clean\` first." >&2; \
 		exit 1; \
@@ -245,10 +265,20 @@ dev-up:
 		exit 1; \
 	}; \
 	run_agent_step activate; \
+	chain_mode_changed=0; \
+	if [ "$(AGENT_CHAIN_MODE)" != "off" ]; then \
+		echo "dev-up: moving the compose Provider Agent to chain_mode $(AGENT_CHAIN_MODE) (ADR-044 Amendment 2; its bond and activation are already on chain)..."; \
+		deployments/scripts/enable-agent-chain-verify.sh --mode $(AGENT_CHAIN_MODE) || { \
+			echo "dev-up: the core stack is up and healthy -- this failure is only in the Agent's chain mode switch." >&2; \
+			echo "dev-up: rerun make dev-up AGENT_CHAIN_MODE=$(AGENT_CHAIN_MODE) once the cause is addressed." >&2; \
+			exit 1; \
+		}; \
+		chain_mode_changed=1; \
+	fi; \
 	container_id=$$(docker compose --env-file .env -f deployments/docker-compose.yml $(COMPOSE_EXTRA) ps -q provider-agent); \
 	health=$$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$$container_id" 2>/dev/null || true); \
-	if [ "$$health" != "healthy" ]; then \
-		echo "dev-up: restarting provider-agent so its join completes against the placed bond..."; \
+	if [ "$$health" != "healthy" ] || [ "$$chain_mode_changed" = "1" ]; then \
+		echo "dev-up: restarting provider-agent so its join completes against the placed bond (and its chain mode applies)..."; \
 		docker compose --env-file .env -f deployments/docker-compose.yml $(COMPOSE_EXTRA) restart provider-agent || { \
 			echo "dev-up: could not restart provider-agent (see above)." >&2; \
 			exit 1; \

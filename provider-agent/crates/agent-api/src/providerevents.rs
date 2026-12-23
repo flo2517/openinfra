@@ -21,7 +21,7 @@ use agent_core::local_state::LocalState;
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use prost::Message as _;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -32,6 +32,35 @@ use crate::openinfra::shared::v1 as sharedv1;
 
 /// The subject class for Agent attestations (ADR-039 Amendment 1).
 pub const PROVIDER_ATTESTED: &str = "PROVIDER_ATTESTED";
+
+/// A refusal that may clear: a lease not finalized yet, a Control Plane still
+/// catching up, a key being reloaded. The subject is parked and retried slowly,
+/// and the other workloads of the Agent are not held back (EA7).
+#[derive(Debug)]
+pub struct HealableRefusal(pub String);
+
+impl std::fmt::Display for HealableRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "refused for now: {}", self.0)
+    }
+}
+
+impl std::error::Error for HealableRefusal {}
+
+/// A refusal that retrying cannot change: the Control Plane has the sequence
+/// taken by another entry, or the entry or its lease is not acceptable. The
+/// Agent stops that subject, persists the stop, and signs nothing more for it
+/// (EA7). Anything else is treated as a failure that may clear, and retried.
+#[derive(Debug)]
+pub struct PermanentRefusal(pub String);
+
+impl std::fmt::Display for PermanentRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "refused for good: {}", self.0)
+    }
+}
+
+impl std::error::Error for PermanentRefusal {}
 
 /// Sends one envelope to the Control Plane. agent-cli implements this over
 /// its mTLS client, the same way the heartbeat path does.
@@ -52,8 +81,40 @@ const DEFAULT_RETRY_DELAYS: &[Duration] = &[
     Duration::from_secs(30),
 ];
 
+/// Delays between slow retries of a parked subject. The last delay repeats.
+const DEFAULT_PARK_DELAYS: &[Duration] = &[
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+    Duration::from_secs(300),
+];
+
+fn park_delay(delays: &[Duration], attempt: usize) -> Duration {
+    delays
+        .get(attempt)
+        .or(delays.last())
+        .copied()
+        .unwrap_or(Duration::from_secs(300))
+}
+
+/// One subject parked for a healable refusal: its requests, in order.
+struct Parked {
+    due: tokio::time::Instant,
+    attempt: u32,
+    jobs: VecDeque<Job>,
+}
+
+/// What one run of a job came to.
+enum Step {
+    Done(std::result::Result<SignedEntry, anyhow::Error>),
+    Park(anyhow::Error),
+}
+
 /// Most requests that may be pending at once in one Agent.
 pub const DEFAULT_QUEUE_LIMIT: usize = 10_000;
+
+/// EA9: at most this many waiting requests for one parked subject.
+pub const PER_SUBJECT_CAP: usize = 64;
 
 /// The Control Plane's stored head of one subject, read at start
 /// (`GetProviderSubjectHead`). `Ok(None)` means it holds no entry for the
@@ -100,6 +161,10 @@ pub trait EventHeadStore: Send + Sync {
     fn outbox(&self, subject_type: &str, subject_id: &[u8]) -> Result<Option<Vec<u8>>>;
     /// Clears the unacknowledged entry of a subject.
     fn clear_outbox(&self, subject_type: &str, subject_id: &[u8]) -> Result<()>;
+    /// Records that a subject is stopped for good, with the reason. Durable.
+    fn mark_refused(&self, subject_type: &str, subject_id: &[u8], reason: &str) -> Result<()>;
+    /// The recorded stop of a subject, if any.
+    fn refused(&self, subject_type: &str, subject_id: &[u8]) -> Result<Option<String>>;
 }
 
 impl EventHeadStore for LocalState {
@@ -150,6 +215,14 @@ impl EventHeadStore for LocalState {
     fn clear_outbox(&self, subject_type: &str, subject_id: &[u8]) -> Result<()> {
         Ok(self.clear_event_outbox(subject_type, subject_id)?)
     }
+
+    fn mark_refused(&self, subject_type: &str, subject_id: &[u8], reason: &str) -> Result<()> {
+        Ok(self.mark_event_refused(subject_type, subject_id, reason)?)
+    }
+
+    fn refused(&self, subject_type: &str, subject_id: &[u8]) -> Result<Option<String>> {
+        Ok(self.event_refused(subject_type, subject_id)?)
+    }
 }
 
 /// Produces the chain anchor for a lease (ADR-039 §5).
@@ -179,9 +252,10 @@ impl LeaseAnchorSource for ChainLeaseAnchors {
         // at any later finalized head F2 >= F1, so reading the head after the
         // lease gives an anchor at which the lease exists.
         if self.verifier.read_lease(lease_id).await?.is_none() {
-            return Err(anyhow!(
+            return Err(HealableRefusal(format!(
                 "lease {lease_id} is not on chain at the finalized head"
-            ));
+            ))
+            .into());
         }
         let head = self.verifier.finalized_head().await?;
         Ok(ChainAnchor {
@@ -208,6 +282,8 @@ struct Job {
 /// does not verify), so the subject waits for the next start.
 enum Failure {
     Transient(anyhow::Error),
+    /// The subject waits, and is retried slowly; others continue.
+    Parked(anyhow::Error),
     Refused(anyhow::Error),
 }
 
@@ -218,6 +294,13 @@ impl Failure {
 
     fn refused(message: &str) -> Self {
         Failure::Refused(anyhow!("{message}"))
+    }
+
+    /// EA8: an answer that carries no evidence signed by this Agent parks the
+    /// subject. One wrong answer (a lagging replica, a restored Control Plane,
+    /// a bug) must not stop it for good.
+    fn parked(message: &str) -> Self {
+        Failure::Parked(anyhow!("{message}"))
     }
 }
 
@@ -349,6 +432,7 @@ impl Signer {
             .map_err(Failure::transient)?
         {
             let (outbox_job, envelope) = decode_outbox(&record).map_err(Failure::refused_from)?;
+            self.fork_check(&subject, &envelope).await?;
             let signed = self.send_outbox(&subject, &envelope).await?;
             if outbox_job == job.id {
                 self.finish(job, &subject)?;
@@ -380,11 +464,16 @@ impl Signer {
             ),
             None => (1, [0u8; 32]),
         };
-        let anchor = self
-            .anchors
-            .anchor_for_lease(job.lease_id)
-            .await
-            .map_err(Failure::transient)?;
+        let anchor = match self.anchors.anchor_for_lease(job.lease_id).await {
+            Ok(anchor) => anchor,
+            Err(e) if e.downcast_ref::<PermanentRefusal>().is_some() => {
+                return Err(Failure::Refused(e))
+            }
+            Err(e) if e.downcast_ref::<HealableRefusal>().is_some() => {
+                return Err(Failure::Parked(e))
+            }
+            Err(e) => return Err(Failure::Transient(e)),
+        };
         let fields = EntryFields {
             subject_type: PROVIDER_ATTESTED,
             subject_id: &subject,
@@ -420,10 +509,20 @@ impl Signer {
         subject: &[u8],
         envelope: &sharedv1::EventEnvelope,
     ) -> std::result::Result<SignedEntry, Failure> {
-        self.submitter
-            .submit(envelope.clone())
-            .await
-            .map_err(Failure::transient)?;
+        if let Err(e) = self.submitter.submit(envelope.clone()).await {
+            // EA14: one reply does not stop a subject for good. A rejected
+            // submit parks it; a durable stop needs the head read to show a
+            // different entry at this sequence (checked when it is retried).
+            return Err(
+                if e.downcast_ref::<PermanentRefusal>().is_some()
+                    || e.downcast_ref::<HealableRefusal>().is_some()
+                {
+                    Failure::Parked(e)
+                } else {
+                    Failure::Transient(e)
+                },
+            );
+        }
         let (sequence, event_id) = envelope_position(envelope).map_err(Failure::refused_from)?;
         match self
             .heads
@@ -457,6 +556,85 @@ impl Signer {
         Ok(())
     }
 
+    /// EA14b: before a stored entry is resent, the Control Plane's head is
+    /// read. A different entry at the stored entry's sequence, signed by this
+    /// Agent and verifying, is a fork: the subject stops for good. Anything
+    /// else the head shows lets the resend go on; a refused resend parks.
+    async fn fork_check(
+        &self,
+        subject: &[u8],
+        ours: &sharedv1::EventEnvelope,
+    ) -> std::result::Result<(), Failure> {
+        let stored = match self.checker.stored_head(subject).await {
+            Ok(stored) => stored,
+            Err(e)
+                if e.downcast_ref::<HealableRefusal>().is_some()
+                    || e.downcast_ref::<PermanentRefusal>().is_some() =>
+            {
+                return Err(Failure::Parked(e));
+            }
+            Err(e) => {
+                return Err(Failure::Transient(e.context(
+                    "control plane head not answered; the stored entry waits",
+                )));
+            }
+        };
+        let Some(theirs) = stored else {
+            return Ok(());
+        };
+        if theirs.subject_type != PROVIDER_ATTESTED || theirs.subject_id != subject {
+            return Err(Failure::parked("control plane head names another subject"));
+        }
+        let (sequence, event_id) = envelope_position(ours).map_err(Failure::refused_from)?;
+        let (their_sequence, their_id) = envelope_position(&theirs).map_err(Failure::Parked)?;
+        if their_sequence != sequence || their_id == event_id {
+            return Ok(());
+        }
+        let signed = signed_from_envelope(&theirs).map_err(Failure::Parked)?;
+        let own_key = decode_own_key(&self.identity)
+            .await
+            .map_err(Failure::transient)?;
+        if signed.signer_public_key != own_key {
+            return Err(Failure::parked(
+                "control plane holds another entry at this sequence, not signed by this Agent",
+            ));
+        }
+        let prev_event_hash: [u8; 32] =
+            theirs.prev_event_hash.as_slice().try_into().map_err(|_| {
+                Failure::parked("control plane head prev_event_hash is not 32 bytes")
+            })?;
+        let chain_anchor =
+            match &theirs.chain_anchor {
+                Some(anchor) => Some(ChainAnchor {
+                    lease_id: anchor.lease_id,
+                    block_hash: anchor.block_hash.as_slice().try_into().map_err(|_| {
+                        Failure::parked("control plane head anchor is not 32 bytes")
+                    })?,
+                }),
+                None => None,
+            };
+        let fields = EntryFields {
+            subject_type: PROVIDER_ATTESTED,
+            subject_id: subject,
+            sequence: their_sequence,
+            prev_event_hash,
+            event_type: &theirs.event_type,
+            payload: &theirs.payload,
+            chain_anchor,
+        };
+        let verified = verify_entry(&*self.identity, &fields, &signed)
+            .await
+            .map_err(Failure::transient)?;
+        if !verified {
+            return Err(Failure::parked(
+                "control plane head signature does not verify",
+            ));
+        }
+        Err(Failure::refused(
+            "control plane holds a different entry at the stored sequence",
+        ))
+    }
+
     fn is_checked(&self, subject: &[u8]) -> bool {
         self.checked.lock().unwrap().contains(subject)
     }
@@ -464,8 +642,8 @@ impl Signer {
     /// Reads the Control Plane's head for the subject and returns the head
     /// to sign after.
     ///
-    /// - The Control Plane cannot answer: with a local head, go on with it;
-    ///   without one, nothing is signed until it answers.
+    /// - The Control Plane cannot answer: nothing is signed for the subject
+    ///   until it does (EA4b). The read is retried.
     /// - It has no entry: fine when there is no local head; otherwise refused.
     /// - It has an entry: the Agent must have signed it itself, and the
     ///   signature must verify. A head ahead of the local one is adopted
@@ -475,21 +653,27 @@ impl Signer {
         subject: &[u8],
         local: Option<(u64, [u8; 32])>,
     ) -> std::result::Result<Option<(u64, [u8; 32])>, Failure> {
+        // EA4b: nothing is signed for the subject until the Control Plane has
+        // answered the head read. A failed read waits and is retried.
         let stored = match self.checker.stored_head(subject).await {
             Ok(stored) => stored,
+            // EA10: a refused head read parks this subject only.
+            Err(e)
+                if e.downcast_ref::<HealableRefusal>().is_some()
+                    || e.downcast_ref::<PermanentRefusal>().is_some() =>
+            {
+                return Err(Failure::Parked(e));
+            }
             Err(e) => {
-                if local.is_some() {
-                    warn!(error = %e, "control plane head unavailable; going on with the local head");
-                    return Ok(local);
-                }
                 return Err(Failure::Transient(e.context(
-                    "control plane head unavailable and no local head; the entry stays unsigned until it answers",
+                    "control plane head not answered; the entry stays unsigned until it answers",
                 )));
             }
         };
         let Some(envelope) = stored else {
             if local.is_some() {
-                return Err(Failure::refused(
+                // EA8: parks. A wrong "no entry" never stops the subject for good.
+                return Err(Failure::parked(
                     "control plane has no entry for a subject this Agent already signed",
                 ));
             }
@@ -498,15 +682,16 @@ impl Signer {
         };
 
         if envelope.subject_type != PROVIDER_ATTESTED || envelope.subject_id != subject {
-            return Err(Failure::refused("control plane head names another subject"));
+            return Err(Failure::parked("control plane head names another subject"));
         }
-        let (sequence, event_id) = envelope_position(&envelope).map_err(Failure::refused_from)?;
-        let signed = signed_from_envelope(&envelope).map_err(Failure::refused_from)?;
+        let (sequence, event_id) = envelope_position(&envelope).map_err(Failure::Parked)?;
+        let signed = signed_from_envelope(&envelope).map_err(Failure::Parked)?;
+        // EA13: a failure to read this Agent's own key is local, so it retries.
         let own_key = decode_own_key(&self.identity)
             .await
-            .map_err(Failure::refused_from)?;
+            .map_err(Failure::transient)?;
         if signed.signer_public_key != own_key {
-            return Err(Failure::refused(
+            return Err(Failure::parked(
                 "control plane head is not signed by this Agent",
             ));
         }
@@ -514,13 +699,13 @@ impl Signer {
             .prev_event_hash
             .as_slice()
             .try_into()
-            .map_err(|_| Failure::refused("control plane head prev_event_hash is not 32 bytes"))?;
+            .map_err(|_| Failure::parked("control plane head prev_event_hash is not 32 bytes"))?;
         let chain_anchor =
             match &envelope.chain_anchor {
                 Some(anchor) => Some(ChainAnchor {
                     lease_id: anchor.lease_id,
                     block_hash: anchor.block_hash.as_slice().try_into().map_err(|_| {
-                        Failure::refused("control plane head anchor is not 32 bytes")
+                        Failure::parked("control plane head anchor is not 32 bytes")
                     })?,
                 }),
                 None => None,
@@ -538,7 +723,7 @@ impl Signer {
             .await
             .map_err(Failure::transient)?;
         if !verified {
-            return Err(Failure::refused(
+            return Err(Failure::parked(
                 "control plane head signature does not verify",
             ));
         }
@@ -559,9 +744,17 @@ impl Signer {
                     .map_err(Failure::transient)?;
                 Some((sequence, event_id))
             }
-            Some(_) => {
+            // EA8: an Agent-signed entry at the local sequence that is not the
+            // local entry is a fork, and stops the subject for good.
+            Some((local_sequence, _)) if local_sequence == sequence => {
                 return Err(Failure::refused(
-                    "control plane head is behind or diverges from the local head",
+                    "control plane holds a different entry at the local sequence",
+                ))
+            }
+            // Behind the local head: parks, since a lagging replica answers so.
+            Some(_) => {
+                return Err(Failure::parked(
+                    "control plane head is behind the local head",
                 ))
             }
             None => {
@@ -596,6 +789,8 @@ pub struct EmitterSettings {
     /// Delays between retries of one entry. The last delay repeats until the
     /// entry is accepted; an empty list means a 30 second cap.
     pub retry_delays: Vec<Duration>,
+    /// Delays between slow retries of a parked subject (healable refusal).
+    pub park_delays: Vec<Duration>,
     /// Most requests that may be pending at once. Past it, new requests are
     /// refused and logged; nothing already pending is dropped.
     pub queue_limit: usize,
@@ -605,6 +800,7 @@ impl Default for EmitterSettings {
     fn default() -> Self {
         Self {
             retry_delays: DEFAULT_RETRY_DELAYS.to_vec(),
+            park_delays: DEFAULT_PARK_DELAYS.to_vec(),
             queue_limit: DEFAULT_QUEUE_LIMIT,
         }
     }
@@ -698,62 +894,164 @@ impl ProviderEventEmitter {
         let stopped = Arc::new(AtomicBool::new(false));
         let worker_stopped = Arc::clone(&stopped);
         let retry_delays = settings.retry_delays;
+        let park_delays = settings.park_delays;
         tokio::spawn(async move {
-            // Subjects stopped by a refusal in this run. Their later requests
-            // wait, unsigned, for the next start. Outages never land here.
-            let mut blocked: HashSet<Vec<u8>> = HashSet::new();
-            while let Some(job) = queue.recv().await {
-                let subject = worker.subject_id(&job.workload_id);
-                if blocked.contains(&subject) {
-                    if let Some(reply) = job.reply {
-                        let _ = reply.send(Err(
-                            "an earlier entry for this workload is not acknowledged; it waits for the next start".to_string(),
-                        ));
-                    }
-                    continue;
-                }
-                let mut attempt = 0usize;
-                let outcome = loop {
-                    match worker.process(&job).await {
-                        Ok(signed) => break Ok(signed),
-                        Err(Failure::Refused(e)) => break Err(e),
-                        Err(Failure::Transient(e)) => {
-                            let delay = retry_delays
-                                .get(attempt)
-                                .or(retry_delays.last())
-                                .copied()
-                                .unwrap_or(Duration::from_secs(30));
-                            if worker_stopped.load(Ordering::SeqCst) {
-                                return;
+            let mut parked: HashMap<Vec<u8>, Parked> = HashMap::new();
+            loop {
+                let next_due = parked.values().map(|p| p.due).min();
+                tokio::select! {
+                    next = queue.recv() => {
+                        let Some(job) = next else { break };
+                        let subject = worker.subject_id(&job.workload_id);
+                        // A subject parked for a healable refusal keeps its
+                        // order: later requests queue behind the parked one.
+                        if let Some(entry) = parked.get_mut(&subject) {
+                            // EA9: a per-subject cap keeps one subject from
+                            // filling the shared queue.
+                            if entry.jobs.len() >= PER_SUBJECT_CAP {
+                                error!(
+                                    workload_id = %job.workload_id,
+                                    cap = PER_SUBJECT_CAP,
+                                    "attestation dropped: this workload already has the maximum number of waiting requests"
+                                );
+                                worker_queued.fetch_sub(1, Ordering::SeqCst);
+                                if let Some(reply) = job.reply {
+                                    let _ = reply.send(Err("this workload has too many attestations waiting".into()));
+                                }
+                            } else {
+                                entry.jobs.push_back(job);
                             }
-                            attempt = attempt.saturating_add(1);
-                            warn!(
-                                workload_id = %job.workload_id,
-                                attempt,
-                                error = %e,
-                                "attestation not accepted yet; retrying the same entry"
-                            );
-                            tokio::time::sleep(delay).await;
+                            continue;
+                        }
+                        let stop = match worker.heads.refused(PROVIDER_ATTESTED, &subject) {
+                            Ok(Some(reason)) => Some(format!("this workload is stopped: {reason}")),
+                            Ok(None) => None,
+                            Err(e) => Some(format!("stop record unreadable: {e}")),
+                        };
+                        if let Some(message) = stop {
+                            // EA9: a stopped subject's request does not keep its
+                            // place in the shared queue.
+                            worker_queued.fetch_sub(1, Ordering::SeqCst);
+                            if let Some(reply) = job.reply {
+                                let _ = reply.send(Err(message));
+                            }
+                            continue;
+                        }
+                        // One entry, retried in place on the clock. Only a
+                        // permanent refusal stops; a healable one parks.
+                        let mut attempt = 0usize;
+                        let outcome = loop {
+                            match worker.process(&job).await {
+                                Ok(signed) => break Step::Done(Ok(signed)),
+                                Err(Failure::Refused(e)) => break Step::Done(Err(e)),
+                                Err(Failure::Parked(e)) => break Step::Park(e),
+                                Err(Failure::Transient(e)) => {
+                                    let delay = retry_delays
+                                        .get(attempt)
+                                        .or(retry_delays.last())
+                                        .copied()
+                                        .unwrap_or(Duration::from_secs(30));
+                                    attempt = attempt.saturating_add(1);
+                                    warn!(
+                                        workload_id = %job.workload_id,
+                                        attempt,
+                                        error = %e,
+                                        "attestation not accepted yet; retrying the same entry"
+                                    );
+                                    if worker_stopped.load(Ordering::SeqCst) {
+                                        return;
+                                    }
+                                    tokio::time::sleep(delay).await;
+                                }
+                            }
+                        };
+                        match outcome {
+                            Step::Done(Ok(signed)) => {
+                                worker_queued.fetch_sub(1, Ordering::SeqCst);
+                                if let Some(reply) = job.reply {
+                                    let _ = reply.send(Ok(signed));
+                                }
+                            }
+                            Step::Done(Err(e)) => {
+                                error!(
+                                    workload_id = %job.workload_id,
+                                    event_type = %job.event_type,
+                                    error = %e,
+                                    "attestation refused; this workload is stopped until an operator clears it"
+                                );
+                                if let Err(record) = worker.heads.mark_refused(
+                                    PROVIDER_ATTESTED,
+                                    &subject,
+                                    &e.to_string(),
+                                ) {
+                                    error!(error = %record, "the stop could not be recorded; it holds for this run only");
+                                }
+                                worker_queued.fetch_sub(1, Ordering::SeqCst);
+                                if let Some(reply) = job.reply {
+                                    let _ = reply.send(Err(e.to_string()));
+                                }
+                            }
+                            Step::Park(e) => {
+                                warn!(
+                                    workload_id = %job.workload_id,
+                                    error = %e,
+                                    "attestation parked; this workload is retried slowly, other workloads continue"
+                                );
+                                parked.insert(
+                                    subject,
+                                    Parked {
+                                        due: tokio::time::Instant::now() + park_delay(&park_delays, 0),
+                                        attempt: 0,
+                                        jobs: VecDeque::from([job]),
+                                    },
+                                );
+                            }
                         }
                     }
-                };
-                match outcome {
-                    Ok(signed) => {
-                        worker_queued.fetch_sub(1, Ordering::SeqCst);
-                        if let Some(reply) = job.reply {
-                            let _ = reply.send(Ok(signed));
-                        }
-                    }
-                    Err(e) => {
-                        error!(
-                            workload_id = %job.workload_id,
-                            event_type = %job.event_type,
-                            error = %e,
-                            "attestation refused; this workload stops until the next start"
-                        );
-                        blocked.insert(subject);
-                        if let Some(reply) = job.reply {
-                            let _ = reply.send(Err(e.to_string()));
+                    _ = tokio::time::sleep_until(next_due.unwrap_or_else(tokio::time::Instant::now)), if next_due.is_some() => {
+                        let now = tokio::time::Instant::now();
+                        let due: Vec<Vec<u8>> = parked
+                            .iter()
+                            .filter(|(_, p)| p.due <= now)
+                            .map(|(subject, _)| subject.clone())
+                            .collect();
+                        for subject in due {
+                            let Some(mut entry) = parked.remove(&subject) else { continue };
+                            let mut still_parked = false;
+                            while let Some(job) = entry.jobs.front() {
+                                match worker.process(job).await {
+                                    Ok(signed) => {
+                                        let job = entry.jobs.pop_front().expect("front exists");
+                                        worker_queued.fetch_sub(1, Ordering::SeqCst);
+                                        if let Some(reply) = job.reply {
+                                            let _ = reply.send(Ok(signed));
+                                        }
+                                    }
+                                    Err(Failure::Refused(e)) => {
+                                        error!(error = %e, "parked attestation refused; this workload is stopped until an operator clears it");
+                                        if let Err(record) = worker.heads.mark_refused(PROVIDER_ATTESTED, &subject, &e.to_string()) {
+                                            error!(error = %record, "the stop could not be recorded; it holds for this run only");
+                                        }
+                                        for job in entry.jobs.drain(..) {
+                                            worker_queued.fetch_sub(1, Ordering::SeqCst);
+                                            if let Some(reply) = job.reply {
+                                                let _ = reply.send(Err(e.to_string()));
+                                            }
+                                        }
+                                        break;
+                                    }
+                                    Err(Failure::Parked(e)) | Err(Failure::Transient(e)) => {
+                                        entry.attempt = entry.attempt.saturating_add(1);
+                                        warn!(attempt = entry.attempt, error = %e, "parked attestation not accepted yet; retried later");
+                                        entry.due = tokio::time::Instant::now() + park_delay(&park_delays, entry.attempt as usize);
+                                        still_parked = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if still_parked {
+                                parked.insert(subject, entry);
+                            }
                         }
                     }
                 }
@@ -902,6 +1200,12 @@ fn now_timestamp() -> prost_types::Timestamp {
     }
 }
 
+impl crate::specdelivery::RunningAttestor for ProviderEventEmitter {
+    fn record_running(&self, workload_id: &str, lease_id: u64, payload: Vec<u8>) {
+        self.record(workload_id, lease_id, "RUNNING", payload);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -947,6 +1251,12 @@ mod tests {
         /// The next N submissions are stored by the Control Plane, but their
         /// answers are lost, so the Agent sees a failure.
         lose_answers: Mutex<usize>,
+        /// Refuses permanently every entry of this subject, as the Control Plane would.
+        refuse_subject: Mutex<Option<Vec<u8>>>,
+        /// Refuses this subject for now (healable), as a lease not finalized yet would.
+        park_subject: Mutex<Option<Vec<u8>>>,
+        /// Refuses the next N submissions as healable, then accepts.
+        park_next: Mutex<usize>,
         head_fail: Mutex<bool>,
         attempts: Mutex<usize>,
     }
@@ -975,6 +1285,22 @@ mod tests {
             if *self.fail.lock().unwrap() {
                 anyhow::bail!("control plane unreachable");
             }
+            if self.refuse_subject.lock().unwrap().as_deref()
+                == Some(envelope.subject_id.as_slice())
+            {
+                return Err(PermanentRefusal("sequence taken by another entry".into()).into());
+            }
+            if self.park_subject.lock().unwrap().as_deref() == Some(envelope.subject_id.as_slice())
+            {
+                return Err(HealableRefusal("lease not finalized yet".into()).into());
+            }
+            {
+                let mut next = self.park_next.lock().unwrap();
+                if *next > 0 {
+                    *next -= 1;
+                    return Err(HealableRefusal("refused once".into()).into());
+                }
+            }
             self.sent.lock().unwrap().push(envelope);
             let mut lose = self.lose_answers.lock().unwrap();
             if *lose > 0 {
@@ -995,6 +1321,7 @@ mod tests {
         unreadable: Mutex<bool>,
         pending: Mutex<Vec<(u64, Vec<u8>)>>,
         outbox: Mutex<OutboxMap>,
+        refused: Mutex<HashMap<(String, Vec<u8>), String>>,
         /// The next N head advances fail, as a crash or a full disk would.
         fail_advances: Mutex<usize>,
     }
@@ -1082,6 +1409,21 @@ mod tests {
                 .remove(&(subject_type.to_string(), subject_id.to_vec()));
             Ok(())
         }
+        fn mark_refused(&self, subject_type: &str, subject_id: &[u8], reason: &str) -> Result<()> {
+            self.refused.lock().unwrap().insert(
+                (subject_type.to_string(), subject_id.to_vec()),
+                reason.to_string(),
+            );
+            Ok(())
+        }
+        fn refused(&self, subject_type: &str, subject_id: &[u8]) -> Result<Option<String>> {
+            Ok(self
+                .refused
+                .lock()
+                .unwrap()
+                .get(&(subject_type.to_string(), subject_id.to_vec()))
+                .cloned())
+        }
     }
 
     /// Anchors every lease at one fixed block, or refuses when told to.
@@ -1089,11 +1431,27 @@ mod tests {
         refuse: bool,
     }
 
+    /// Anchors every lease except one, which is not on chain.
+    struct OneLeaseMissing(u64);
+
+    #[async_trait]
+    impl LeaseAnchorSource for OneLeaseMissing {
+        async fn anchor_for_lease(&self, lease_id: u64) -> Result<ChainAnchor> {
+            if lease_id == self.0 {
+                return Err(HealableRefusal("lease is not on chain yet".into()).into());
+            }
+            Ok(ChainAnchor {
+                lease_id,
+                block_hash: [7u8; 32],
+            })
+        }
+    }
+
     #[async_trait]
     impl LeaseAnchorSource for FixedAnchors {
         async fn anchor_for_lease(&self, lease_id: u64) -> Result<ChainAnchor> {
             if self.refuse {
-                anyhow::bail!("lease not on chain");
+                return Err(HealableRefusal("lease not on chain".into()).into());
             }
             Ok(ChainAnchor {
                 lease_id,
@@ -1116,8 +1474,16 @@ mod tests {
         emitter: &Arc<ProviderEventEmitter>,
         event_type: &'static str,
     ) -> tokio::task::JoinHandle<Result<SignedEntry>> {
+        spawn_attest_for(emitter, "w1", event_type)
+    }
+
+    fn spawn_attest_for(
+        emitter: &Arc<ProviderEventEmitter>,
+        workload: &'static str,
+        event_type: &'static str,
+    ) -> tokio::task::JoinHandle<Result<SignedEntry>> {
         let emitter = Arc::clone(emitter);
-        tokio::spawn(async move { emitter.attest("w1", 9, event_type, b"{}").await })
+        tokio::spawn(async move { emitter.attest(workload, 9, event_type, b"{}").await })
     }
 
     fn emitter_signed_by(
@@ -1140,6 +1506,7 @@ mod tests {
     /// Retries fast, so a test that exhausts its retries finishes at once.
     fn fast_settings() -> EmitterSettings {
         EmitterSettings {
+            park_delays: vec![Duration::from_millis(5)],
             retry_delays: vec![Duration::from_millis(1); 3],
             queue_limit: DEFAULT_QUEUE_LIMIT,
         }
@@ -1151,6 +1518,80 @@ mod tests {
             Arc::new(MemoryHeads::default()),
             Arc::new(FixedAnchors { refuse: false }),
         )
+    }
+
+    /// EA8: one refusal from the Control Plane parks the subject and retries it
+    /// by itself, after a delay. It never stops the subject for good.
+    #[tokio::test]
+    async fn a_parked_subject_retries_by_itself_and_lands() {
+        let submitter = Arc::new(RecordingSubmitter::default());
+        *submitter.park_next.lock().unwrap() = 1;
+        let emitter = Arc::new(emitter(submitter.clone()));
+        let entry = tokio::time::timeout(
+            Duration::from_secs(5),
+            emitter.attest("w1", 9, "RUNNING", b"{}"),
+        )
+        .await
+        .expect("the parked subject retried in time")
+        .expect("the retry is accepted");
+        assert_eq!(submitter.sent.lock().unwrap().len(), 1);
+        let _ = entry;
+    }
+
+    /// EA9b: past the per-subject cap a request is refused at once, and the
+    /// others of that subject keep their place. 70 requests for a parked
+    /// subject: 64 wait, 6 are refused.
+    #[tokio::test]
+    async fn a_parked_subject_refuses_requests_past_its_cap() {
+        let submitter = Arc::new(RecordingSubmitter::default());
+        *submitter.park_subject.lock().unwrap() = Some(b"provider-a:w1".to_vec());
+        let emitter = Arc::new(emitter(submitter.clone()));
+        let handles: Vec<_> = (0..70)
+            .map(|_| {
+                let emitter = Arc::clone(&emitter);
+                tokio::spawn(async move { emitter.attest("w1", 9, "RUNNING", b"{}").await })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let refused = handles.iter().filter(|h| h.is_finished()).count();
+        assert_eq!(
+            refused,
+            70 - PER_SUBJECT_CAP,
+            "requests past the cap are refused at once"
+        );
+        for h in handles.iter().filter(|h| h.is_finished()) {
+            assert!(h.is_finished());
+        }
+        for h in handles {
+            h.abort();
+        }
+    }
+
+    /// EA14: one rejected submit parks the subject. It is not a durable stop.
+    #[tokio::test]
+    async fn one_rejected_submit_parks_the_subject_and_does_not_stop_it() {
+        let submitter = Arc::new(RecordingSubmitter::default());
+        *submitter.refuse_subject.lock().unwrap() = Some(b"provider-a:w1".to_vec());
+        let heads = Arc::new(MemoryHeads::default());
+        let emitter = Arc::new(emitter_with(
+            submitter.clone(),
+            heads.clone(),
+            Arc::new(FixedAnchors { refuse: false }),
+        ));
+        let job = spawn_attest(&emitter, "RUNNING");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !job.is_finished(),
+            "the subject waits; it is not answered as stopped"
+        );
+        assert!(
+            heads
+                .refused(PROVIDER_ATTESTED, b"provider-a:w1")
+                .unwrap()
+                .is_none(),
+            "no durable stop from one submit answer"
+        );
+        job.abort();
     }
 
     #[tokio::test]
@@ -1355,8 +1796,11 @@ mod tests {
         let sent_before = submitter.sent.lock().unwrap().len();
 
         let heads = Arc::new(MemoryHeads::default());
-        let emitter = emitter_with(submitter.clone(), heads.clone(), anchors);
-        assert!(emitter.attest("w1", 9, "RUNNING", b"{}").await.is_err());
+        let emitter = Arc::new(emitter_with(submitter.clone(), heads.clone(), anchors));
+        // EA8: a head this Agent did not sign parks the subject. It is not a
+        // durable stop, and it is not answered until it is continued properly.
+        let job = spawn_attest(&emitter, "RUNNING");
+        tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(
             submitter.sent.lock().unwrap().len(),
             sent_before,
@@ -1366,6 +1810,14 @@ mod tests {
             heads.head(PROVIDER_ATTESTED, b"provider-a:w1").unwrap(),
             None
         );
+        assert!(
+            heads
+                .refused(PROVIDER_ATTESTED, b"provider-a:w1")
+                .unwrap()
+                .is_none(),
+            "a parked subject is not stopped for good"
+        );
+        job.abort();
     }
 
     #[tokio::test]
@@ -1391,12 +1843,33 @@ mod tests {
         assert_eq!(submitter.sent.lock().unwrap()[0].sequence, 1);
     }
     #[tokio::test]
-    async fn with_a_local_head_an_unreachable_control_plane_does_not_stop_the_chain() {
+    async fn with_a_local_head_an_unreachable_control_plane_waits_before_signing() {
         let submitter = Arc::new(RecordingSubmitter::default());
-        let emitter = emitter(submitter.clone());
-        emitter.attest("w1", 9, "RUNNING", b"{}").await.unwrap();
+        let heads = Arc::new(MemoryHeads::default());
+        let first = emitter_with(
+            submitter.clone(),
+            heads.clone(),
+            Arc::new(FixedAnchors { refuse: false }),
+        );
+        first.attest("w1", 9, "RUNNING", b"{}").await.unwrap();
+        drop(first);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // A restart has a local head but has not read the Control Plane's head
+        // in this run. Until that read answers, nothing new is signed.
         *submitter.head_fail.lock().unwrap() = true;
-        emitter.attest("w1", 9, "STOPPED", b"{}").await.unwrap();
+        let restarted = Arc::new(emitter_with(
+            submitter.clone(),
+            heads.clone(),
+            Arc::new(FixedAnchors { refuse: false }),
+        ));
+        let next = spawn_attest(&restarted, "STOPPED");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!next.is_finished());
+        assert_eq!(submitter.sent.lock().unwrap().len(), 1);
+
+        *submitter.head_fail.lock().unwrap() = false;
+        next.await.unwrap().unwrap();
         assert_eq!(submitter.sent.lock().unwrap()[1].sequence, 2);
     }
 
@@ -1413,6 +1886,7 @@ mod tests {
             Arc::new(FixedAnchors { refuse: false }),
             submitter.clone(),
             EmitterSettings {
+                park_delays: vec![],
                 retry_delays: vec![],
                 queue_limit: 2,
             },
@@ -1454,15 +1928,182 @@ mod tests {
             heads.clone(),
             Arc::new(FixedAnchors { refuse: true }),
         ));
-        // The anchor cannot be justified, so the entry waits unsigned and is
-        // retried; nothing is signed or sent while it stays refused.
+        // A lease not on chain yet is a healable refusal (EA7): nothing is
+        // signed or sent, the subject parks, and no stop is recorded.
         let attempt = spawn_attest(&emitter, "RUNNING");
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!attempt.is_finished());
         assert!(submitter.sent.lock().unwrap().is_empty());
         assert!(heads.heads.lock().unwrap().is_empty());
         assert!(heads.outbox.lock().unwrap().is_empty());
+        assert!(heads
+            .refused(PROVIDER_ATTESTED, b"provider-a:w1")
+            .unwrap()
+            .is_none());
         attempt.abort();
+    }
+
+    #[tokio::test]
+    async fn a_rejected_submit_parks_its_subject_and_not_the_others() {
+        let submitter = Arc::new(RecordingSubmitter::default());
+        *submitter.refuse_subject.lock().unwrap() = Some(b"provider-a:w1".to_vec());
+        let heads = Arc::new(MemoryHeads::default());
+        let emitter = Arc::new(emitter_with(
+            submitter.clone(),
+            heads.clone(),
+            Arc::new(FixedAnchors { refuse: false }),
+        ));
+        // EA14: one rejected answer parks w1. It is not answered as a stop.
+        let parked = spawn_attest(&emitter, "RUNNING");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !parked.is_finished(),
+            "w1 waits; one answer does not stop it"
+        );
+        assert!(heads
+            .refused(PROVIDER_ATTESTED, b"provider-a:w1")
+            .unwrap()
+            .is_none());
+        // Another workload of the same Agent is not held back.
+        emitter.attest("w2", 9, "RUNNING", b"{}").await.unwrap();
+        assert_eq!(
+            submitter.sent.lock().unwrap().last().unwrap().subject_id,
+            b"provider-a:w2".to_vec()
+        );
+        parked.abort();
+    }
+
+    /// EA14: a rejected submit survives a restart as a parked, retried entry,
+    /// not as a stop. Once the Control Plane accepts, the next request lands.
+    #[tokio::test]
+    async fn a_rejected_submit_survives_a_restart_and_is_retried() {
+        let submitter = Arc::new(RecordingSubmitter::default());
+        *submitter.refuse_subject.lock().unwrap() = Some(b"provider-a:w1".to_vec());
+        let heads = Arc::new(MemoryHeads::default());
+        let first = Arc::new(emitter_with(
+            submitter.clone(),
+            heads.clone(),
+            Arc::new(FixedAnchors { refuse: false }),
+        ));
+        let job = spawn_attest(&first, "RUNNING");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        job.abort();
+        drop(first);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        *submitter.refuse_subject.lock().unwrap() = None;
+        let restarted = emitter_with(
+            submitter.clone(),
+            heads.clone(),
+            Arc::new(FixedAnchors { refuse: false }),
+        );
+        restarted
+            .attest("w1", 9, "STOPPED", b"{}")
+            .await
+            .expect("the Control Plane accepts after the restart: the subject is not stopped");
+    }
+
+    /// EA14b: a stored entry whose send was lost meets, on the resend, a
+    /// different entry this Agent signed at the same sequence. The resend
+    /// must not go out; the subject stops for good.
+    #[tokio::test]
+    async fn a_resend_that_meets_a_fork_stops_the_subject() {
+        let subject = b"provider-a:w1".to_vec();
+        let heads = Arc::new(MemoryHeads::default());
+        let lost = Arc::new(RecordingSubmitter::default());
+        *lost.fail.lock().unwrap() = true;
+        let first = Arc::new(emitter_with(
+            lost.clone(),
+            heads.clone(),
+            Arc::new(FixedAnchors { refuse: false }),
+        ));
+        let job = spawn_attest(&first, "RUNNING");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        job.abort();
+        drop(first);
+
+        let cp = Arc::new(RecordingSubmitter::default());
+        let other = emitter_with(
+            cp.clone(),
+            Arc::new(MemoryHeads::default()),
+            Arc::new(FixedAnchors { refuse: false }),
+        );
+        other.attest("w1", 9, "STOPPED", b"{}").await.unwrap();
+
+        let restarted = emitter_with(
+            cp.clone(),
+            heads.clone(),
+            Arc::new(FixedAnchors { refuse: false }),
+        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            restarted.attest("w1", 9, "RUNNING", b"{}"),
+        )
+        .await
+        .expect("the resend meets the fork in time");
+        assert!(result.is_err(), "a fork at the stored sequence must refuse");
+        assert!(
+            heads
+                .refused(PROVIDER_ATTESTED, &subject)
+                .unwrap()
+                .is_some(),
+            "the fork stops the subject for good"
+        );
+        let sent = cp.sent.lock().unwrap();
+        assert!(
+            sent.iter().all(|e| e.event_type != "RUNNING"),
+            "the stored resend must not reach the Control Plane"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_healable_refusal_parks_its_subject_and_heals_in_order() {
+        let submitter = Arc::new(RecordingSubmitter::default());
+        *submitter.park_subject.lock().unwrap() = Some(b"provider-a:w1".to_vec());
+        let heads = Arc::new(MemoryHeads::default());
+        let emitter = Arc::new(emitter_with(
+            submitter.clone(),
+            heads.clone(),
+            Arc::new(FixedAnchors { refuse: false }),
+        ));
+        let first = spawn_attest_for(&emitter, "w1", "RUNNING");
+        let second = spawn_attest_for(&emitter, "w1", "STOPPED");
+        emitter.attest("w2", 9, "RUNNING", b"{}").await.unwrap();
+        assert!(
+            heads
+                .refused(PROVIDER_ATTESTED, b"provider-a:w1")
+                .unwrap()
+                .is_none(),
+            "parked, not stopped"
+        );
+
+        *submitter.park_subject.lock().unwrap() = None;
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+        let sent = submitter.sent.lock().unwrap();
+        let w1: Vec<_> = sent
+            .iter()
+            .filter(|e| e.subject_id == b"provider-a:w1".to_vec())
+            .collect();
+        assert_eq!((w1[0].sequence, w1[0].event_type.as_str()), (1, "RUNNING"));
+        assert_eq!((w1[1].sequence, w1[1].event_type.as_str()), (2, "STOPPED"));
+    }
+
+    #[tokio::test]
+    async fn one_lease_without_an_anchor_parks_only_its_own_subject() {
+        let submitter = Arc::new(RecordingSubmitter::default());
+        let heads = Arc::new(MemoryHeads::default());
+        let emitter = Arc::new(emitter_with(
+            submitter.clone(),
+            heads.clone(),
+            Arc::new(OneLeaseMissing(9)),
+        ));
+        let parked = spawn_attest(&emitter, "RUNNING");
+        emitter.attest("w2", 10, "RUNNING", b"{}").await.unwrap();
+        parked.abort();
+        let sent = submitter.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].subject_id, b"provider-a:w2".to_vec());
     }
 
     #[tokio::test]
@@ -1666,9 +2307,6 @@ mod tests {
                 return Err(agent_chain::ChainError::ChainSpec("rpc unreachable".into()));
             }
             Ok(self.lease.clone())
-        }
-        fn genesis_hash(&self) -> Option<[u8; 32]> {
-            None
         }
         async fn signing_genesis_hash(
             &self,

@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"math"
 	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/google/uuid"
@@ -142,7 +143,7 @@ type WorkloadReconciler interface {
 // degrade to an empty allowlist rather than fail the heartbeat -- liveness
 // must never depend on the chain being reachable.
 type ValidatorSource interface {
-	LatestActiveNetworkValidators(ctx context.Context) ([][32]byte, error)
+	LatestActiveValidatorKeys(ctx context.Context) ([][32]byte, error)
 }
 
 // EventExporter is SubscribeEvents' (ADR-039 §10, issue #33) read
@@ -543,7 +544,7 @@ func (s *Service) activeValidators(ctx context.Context) [][]byte {
 	if s.validators == nil {
 		return nil
 	}
-	accounts, err := s.validators.LatestActiveNetworkValidators(ctx)
+	accounts, err := s.validators.LatestActiveValidatorKeys(ctx)
 	if err != nil {
 		slog.Warn("active validator set unavailable; pushing empty allowlist", "error", err)
 		return nil
@@ -668,6 +669,9 @@ func validateBeginJoin(request *controlplanev1.BeginJoinRequest) error {
 		endpoint, err := url.Parse(request.AgentEndpoint)
 		if err != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" || endpoint.Port() == "" || endpoint.User != nil || endpoint.Path != "" || endpoint.RawQuery != "" || endpoint.Fragment != "" || len(request.AgentEndpoint) > 256 {
 			return errors.New("agent_endpoint must be an HTTPS host and explicit port without credentials or path")
+		}
+		if port, err := strconv.ParseUint(endpoint.Port(), 10, 16); err != nil || port == 0 {
+			return errors.New("agent_endpoint must have a port from 1 to 65535")
 		}
 	}
 	return nil

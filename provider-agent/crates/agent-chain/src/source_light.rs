@@ -787,16 +787,6 @@ impl ChainVerifier for LightClientSource {
         parse_keys_response("state_getKeysPaged", &value)
     }
 
-    fn genesis_hash(&self) -> Option<[u8; 32]> {
-        // The signing genesis hash is the genesis BLOCK hash
-        // (`chain_getBlockHash(0)`), a value this source can only read once
-        // synced -- [`ChainVerifier::signing_genesis_hash`] binds it
-        // post-sync and caches it. Slice 1 honestly answers None rather than
-        // substituting the spec's state root (a different value) or
-        // fabricating a zero hash.
-        None
-    }
-
     async fn signing_genesis_hash(&self) -> Result<[u8; 32], ChainError> {
         // Bound once, post-sync, and cached (design §4.2): the genesis block
         // hash never changes for a synced chain, so the first successful read

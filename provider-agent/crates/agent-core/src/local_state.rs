@@ -36,11 +36,24 @@ const WORKLOAD_TREE: &str = "workloads-v1";
 const EVENT_HEAD_TREE: &str = "event_heads";
 const PENDING_ATTESTATION_TREE: &str = "pending_attestations";
 const EVENT_OUTBOX_TREE: &str = "event_outbox";
+const EVENT_REFUSED_TREE: &str = "event_refused";
 const METERING_TREE: &str = "metering-cursors-v1";
 const FUNCTION_TREE: &str = "functions-v1";
 /// ADR-051 §4: per-lease rotation binding (TSI public key and secret names),
 /// written at deploy so a restarted Agent can still verify SecretUpdates.
 const ROTATION_TREE: &str = "secret-rotation-bindings-v1";
+// ADR-029 Amendment 1: the usage totals each lease has reached, which every
+// statement carries.
+const METERING_TOTALS_TREE: &str = "metering-totals-v1";
+// ADR-029 Amendment 1: how often the Agent tried to close an escrow itself,
+// per chain genesis and lease.
+const CLOSING_TREE: &str = "closing-statements-v1";
+/// Workloads that must never run again: their lease is being closed.
+const RETIRED_TREE: &str = "retired-workloads-v1";
+// ADR-029 Amendment 1: the Agent's own record of the release_payout calls it
+// sent, so a restart neither re-sends one that may still land nor resets the
+// fee budget. Keys are scoped to the chain's genesis.
+const PAYOUT_TREE: &str = "payout-release-v1";
 
 #[derive(Debug, Error)]
 pub enum LocalStateError {
@@ -62,10 +75,14 @@ pub enum LocalStateError {
     MeteringSequenceOverflow(String),
     #[error("stored metering cursor for workload {0} is corrupt")]
     CorruptMeteringCursor(String),
+    #[error("stored metering totals for lease {0} are corrupt")]
+    CorruptMeteringTotals(String),
     #[error("workload state serialization failed: {0}")]
     Serialization(#[from] serde_json::Error),
     #[error("workload {0} was not found")]
     WorkloadNotFound(String),
+    #[error("workload {0} is closed and cannot run again")]
+    WorkloadRetired(String),
     #[error("workload {0} already exists with another specification")]
     WorkloadConflict(String),
     #[error("maximum active workload count ({0}) reached")]
@@ -286,6 +303,23 @@ pub struct WorkloadRecord {
     /// backward-compat reason as `rate_limited`.
     #[serde(default)]
     pub security_groups_applied: bool,
+    /// What the verified deploy that started this workload left. While it is
+    /// set, the Agent may restart the kept container on its own (ADR-079); a
+    /// stop clears it.
+    #[serde(default)]
+    pub verified_deploy: Option<VerifiedDeploy>,
+}
+
+/// What a restart of a kept container is checked against: the lease's spec
+/// commitment, and the limits the workload asked for, which the lease's escrow
+/// must still pay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VerifiedDeploy {
+    pub commitment: [u8; 32],
+    pub cpu_millicores: u32,
+    pub ram_mb: u64,
+    pub storage_gb: u64,
+    pub network_mb_per_second: u64,
 }
 
 impl WorkloadRecord {
@@ -333,6 +367,108 @@ pub enum Reservation {
     Existing,
 }
 
+/// The usage a lease has reached since it began (ADR-029 Amendment 1). Each
+/// statement signs these totals, and each counter only goes up.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UsageTotals {
+    pub cpu_core_seconds: u64,
+    pub ram_mb_seconds: u64,
+    pub storage_gb_seconds: u64,
+    pub network_egress_mb: u64,
+    pub network_ingress_mb: u64,
+    pub gpu_seconds: u64,
+}
+
+impl UsageTotals {
+    fn saturating_add(self, other: Self) -> Self {
+        Self {
+            cpu_core_seconds: self.cpu_core_seconds.saturating_add(other.cpu_core_seconds),
+            ram_mb_seconds: self.ram_mb_seconds.saturating_add(other.ram_mb_seconds),
+            storage_gb_seconds: self
+                .storage_gb_seconds
+                .saturating_add(other.storage_gb_seconds),
+            network_egress_mb: self
+                .network_egress_mb
+                .saturating_add(other.network_egress_mb),
+            network_ingress_mb: self
+                .network_ingress_mb
+                .saturating_add(other.network_ingress_mb),
+            gpu_seconds: self.gpu_seconds.saturating_add(other.gpu_seconds),
+        }
+    }
+
+    /// Raises each counter to the settled one. The chain keeps one network
+    /// figure for both directions, so a shortfall there goes to egress.
+    fn at_least(self, floor: &MeteringFloor) -> Self {
+        Self {
+            cpu_core_seconds: self.cpu_core_seconds.max(floor.cpu_core_seconds),
+            ram_mb_seconds: self.ram_mb_seconds.max(floor.ram_mb_seconds),
+            storage_gb_seconds: self.storage_gb_seconds.max(floor.storage_gb_seconds),
+            network_egress_mb: self
+                .network_egress_mb
+                .max(floor.network_mb.saturating_sub(self.network_ingress_mb)),
+            network_ingress_mb: self.network_ingress_mb,
+            gpu_seconds: self.gpu_seconds.max(floor.gpu_seconds),
+        }
+    }
+
+    fn encode(&self) -> [u8; 48] {
+        let mut bytes = [0u8; 48];
+        let (slots, _) = bytes.as_chunks_mut::<8>();
+        for (slot, value) in slots.iter_mut().zip([
+            self.cpu_core_seconds,
+            self.ram_mb_seconds,
+            self.storage_gb_seconds,
+            self.network_egress_mb,
+            self.network_ingress_mb,
+            self.gpu_seconds,
+        ]) {
+            *slot = value.to_be_bytes();
+        }
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let bytes: &[u8; 48] = bytes.try_into().ok()?;
+        let mut values = [0u64; 6];
+        let (slots, _) = bytes.as_chunks::<8>();
+        for (value, slot) in values.iter_mut().zip(slots) {
+            *value = u64::from_be_bytes(*slot);
+        }
+        let [cpu_core_seconds, ram_mb_seconds, storage_gb_seconds, network_egress_mb, network_ingress_mb, gpu_seconds] =
+            values;
+        Some(Self {
+            cpu_core_seconds,
+            ram_mb_seconds,
+            storage_gb_seconds,
+            network_egress_mb,
+            network_ingress_mb,
+            gpu_seconds,
+        })
+    }
+}
+
+/// The Agent's own tries to close the escrow of one lease.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClosingAttempt {
+    /// The block the current wait started at.
+    pub since_block: u64,
+    pub attempts: u32,
+}
+
+/// What the chain has settled for a lease.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MeteringFloor {
+    pub last_sequence: u64,
+    /// Unix seconds.
+    pub last_period_end: u64,
+    pub cpu_core_seconds: u64,
+    pub ram_mb_seconds: u64,
+    pub storage_gb_seconds: u64,
+    pub network_mb: u64,
+    pub gpu_seconds: u64,
+}
+
 /// One workload's next signed usage-evidence window, returned by
 /// `next_metering_period`. `sequence` is the value the caller must place
 /// on the `MeteringSummary` it signs and sends; `period_start`/
@@ -343,6 +479,16 @@ pub struct MeteringPeriod {
     pub sequence: u64,
     pub period_start: u64,
     pub period_end: u64,
+}
+
+impl MeteringPeriod {
+    /// Whether this is the closing statement of its workload (ADR-029
+    /// Amendment 1): the workload is stopped and the period has caught up
+    /// with `now`. A stopped workload with a long backlog stays periodic
+    /// until its last period.
+    pub fn is_final(&self, phase: WorkloadPhase, now: u64) -> bool {
+        phase == WorkloadPhase::Stopped && self.period_end >= now
+    }
 }
 
 fn encode_metering_cursor(next_sequence: u64, period_start: u64) -> [u8; 16] {
@@ -372,6 +518,32 @@ pub struct RotationBinding {
     pub secret_names: Vec<String>,
 }
 
+/// The last `release_payout` this Agent sent for one lease's held charge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PayoutAttempt {
+    /// The hold's date (block) the call was sent for.
+    pub release_at: u32,
+    /// Calls sent for that date so far.
+    pub attempts: u32,
+    /// Finalized block the latest call was built on.
+    pub submitted_at_block: u64,
+}
+
+/// Calls sent inside the current budget window.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct PayoutBudget {
+    window_start: u64,
+    sent: u32,
+}
+
+fn payout_key(genesis_hash: &[u8; 32], lease_id: Option<u64>) -> Vec<u8> {
+    let mut key = genesis_hash.to_vec();
+    if let Some(lease_id) = lease_id {
+        key.extend_from_slice(&lease_id.to_be_bytes());
+    }
+    key
+}
+
 pub struct LocalState {
     database: sled::Db,
     workloads: sled::Tree,
@@ -380,7 +552,12 @@ pub struct LocalState {
     rotations: sled::Tree,
     event_heads: sled::Tree,
     event_outbox: sled::Tree,
+    event_refused: sled::Tree,
     pending_attestations: sled::Tree,
+    metering_totals: sled::Tree,
+    closing: sled::Tree,
+    retired: sled::Tree,
+    payouts: sled::Tree,
     workload_lock: Mutex<()>,
 }
 
@@ -393,7 +570,12 @@ impl LocalState {
         let rotations = database.open_tree(ROTATION_TREE)?;
         let event_heads = database.open_tree(EVENT_HEAD_TREE)?;
         let event_outbox = database.open_tree(EVENT_OUTBOX_TREE)?;
+        let event_refused = database.open_tree(EVENT_REFUSED_TREE)?;
         let pending_attestations = database.open_tree(PENDING_ATTESTATION_TREE)?;
+        let metering_totals = database.open_tree(METERING_TOTALS_TREE)?;
+        let closing = database.open_tree(CLOSING_TREE)?;
+        let retired = database.open_tree(RETIRED_TREE)?;
+        let payouts = database.open_tree(PAYOUT_TREE)?;
         Ok(Self {
             database,
             workloads,
@@ -402,7 +584,12 @@ impl LocalState {
             rotations,
             event_heads,
             event_outbox,
+            event_refused,
             pending_attestations,
+            metering_totals,
+            closing,
+            retired,
+            payouts,
             workload_lock: Mutex::new(()),
         })
     }
@@ -468,6 +655,58 @@ impl LocalState {
             .remove(event_head_key(subject_type, subject_id))?;
         self.database.flush()?;
         Ok(())
+    }
+
+    /// Records that a subject is stopped for good. Durable when it returns.
+    pub fn mark_event_refused(
+        &self,
+        subject_type: &str,
+        subject_id: &[u8],
+        reason: &str,
+    ) -> Result<(), LocalStateError> {
+        self.event_refused
+            .insert(event_head_key(subject_type, subject_id), reason.as_bytes())?;
+        self.database.flush()?;
+        Ok(())
+    }
+
+    /// Clears a recorded stop, so the subject is signed for again. Nothing
+    /// else changes: the stored unaccepted entry is sent again first, never a
+    /// new entry at a used sequence. Durable when it returns.
+    pub fn clear_event_refused(
+        &self,
+        subject_type: &str,
+        subject_id: &[u8],
+    ) -> Result<(), LocalStateError> {
+        self.event_refused
+            .remove(event_head_key(subject_type, subject_id))?;
+        self.database.flush()?;
+        Ok(())
+    }
+
+    /// Every recorded stop: (subject key, reason).
+    pub fn list_event_refused(&self) -> Result<Vec<(String, String)>, LocalStateError> {
+        let mut out = Vec::new();
+        for item in self.event_refused.iter() {
+            let (key, value) = item?;
+            out.push((
+                describe_key(&key),
+                String::from_utf8_lossy(&value).into_owned(),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// The recorded stop of a subject, if any.
+    pub fn event_refused(
+        &self,
+        subject_type: &str,
+        subject_id: &[u8],
+    ) -> Result<Option<String>, LocalStateError> {
+        Ok(self
+            .event_refused
+            .get(event_head_key(subject_type, subject_id))?
+            .map(|value| String::from_utf8_lossy(&value).into_owned()))
     }
 
     /// Sets the head to an entry the Control Plane holds and that the Agent
@@ -611,6 +850,246 @@ impl LocalState {
         }
     }
 
+    /// Adds one period's usage to the lease's running totals and returns
+    /// them. They are kept per lease and workload, so that lease numbers
+    /// starting again on a new chain do not pick up old totals. Persists first: a statement is never signed with totals that a
+    /// restart could lose.
+    pub fn add_metering_usage(
+        &self,
+        workload_id: &str,
+        lease_id: &str,
+        usage: UsageTotals,
+    ) -> Result<UsageTotals, LocalStateError> {
+        self.update_metering_totals(workload_id, lease_id, |totals| totals.saturating_add(usage))
+    }
+
+    /// The running totals measured for this lease and workload so far.
+    pub fn metering_totals(
+        &self,
+        workload_id: &str,
+        lease_id: &str,
+    ) -> Result<UsageTotals, LocalStateError> {
+        match self
+            .metering_totals
+            .get(format!("{lease_id}/{workload_id}").as_bytes())?
+        {
+            Some(bytes) => UsageTotals::decode(&bytes)
+                .ok_or_else(|| LocalStateError::CorruptMeteringTotals(lease_id.to_string())),
+            None => Ok(UsageTotals::default()),
+        }
+    }
+
+    /// Starts the lease's totals, and the workload's cursor, no lower than
+    /// what the chain has already settled. Changes nothing on an Agent that
+    /// kept its state, since the chain only settles what it signed.
+    pub fn raise_metering_floor(
+        &self,
+        workload_id: &str,
+        lease_id: &str,
+        floor: MeteringFloor,
+    ) -> Result<(), LocalStateError> {
+        if floor.last_sequence == 0 {
+            return Ok(());
+        }
+        self.update_metering_totals(workload_id, lease_id, |totals| totals.at_least(&floor))?;
+        loop {
+            let current = self.metering.get(workload_id.as_bytes())?;
+            let (sequence, period_start) = match current.as_deref() {
+                Some(bytes) => decode_metering_cursor(workload_id, bytes)?,
+                None => (0, 0),
+            };
+            let next = encode_metering_cursor(
+                sequence.max(floor.last_sequence),
+                period_start.max(floor.last_period_end),
+            );
+            if current.as_deref() == Some(next.as_slice()) {
+                return Ok(());
+            }
+            if self
+                .metering
+                .compare_and_swap(
+                    workload_id.as_bytes(),
+                    current.as_deref(),
+                    Some(next.as_slice()),
+                )?
+                .is_ok()
+            {
+                self.metering.flush()?;
+                return Ok(());
+            }
+        }
+    }
+
+    fn update_metering_totals(
+        &self,
+        workload_id: &str,
+        lease_id: &str,
+        update: impl Fn(UsageTotals) -> UsageTotals,
+    ) -> Result<UsageTotals, LocalStateError> {
+        let key = format!("{lease_id}/{workload_id}");
+        loop {
+            let current = self.metering_totals.get(key.as_bytes())?;
+            let totals = match current.as_deref() {
+                Some(bytes) => UsageTotals::decode(bytes)
+                    .ok_or_else(|| LocalStateError::CorruptMeteringTotals(lease_id.to_string()))?,
+                None => UsageTotals::default(),
+            };
+            let next = update(totals);
+            if self
+                .metering_totals
+                .compare_and_swap(
+                    key.as_bytes(),
+                    current.as_deref(),
+                    Some(next.encode().as_slice()),
+                )?
+                .is_ok()
+            {
+                self.metering_totals.flush()?;
+                return Ok(next);
+            }
+        }
+    }
+
+    /// Makes the workload final: it is refused from now on by
+    /// [`Self::reserve_workload`], whatever its phase. Persisted before the
+    /// caller removes anything or sends the lease's closing call.
+    pub fn retire_workload(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        self.retired.insert(workload_id.as_bytes(), &[1u8])?;
+        self.retired.flush()?;
+        Ok(())
+    }
+
+    pub fn is_retired(&self, workload_id: &str) -> Result<bool, LocalStateError> {
+        Ok(self.retired.contains_key(workload_id.as_bytes())?)
+    }
+
+    /// Forgets a wait that has not sent anything yet: the workload runs again.
+    pub fn clear_pending_close(
+        &self,
+        genesis: &[u8; 32],
+        lease_id: u64,
+    ) -> Result<(), LocalStateError> {
+        if self
+            .closing_attempt(genesis, lease_id)?
+            .is_some_and(|attempt| attempt.attempts == 0)
+        {
+            self.closing.remove(payout_key(genesis, Some(lease_id)))?;
+            self.closing.flush()?;
+        }
+        Ok(())
+    }
+
+    pub fn closing_attempt(
+        &self,
+        genesis_hash: &[u8; 32],
+        lease_id: u64,
+    ) -> Result<Option<ClosingAttempt>, LocalStateError> {
+        self.closing
+            .get(payout_key(genesis_hash, Some(lease_id)))?
+            .map(|bytes| serde_json::from_slice(&bytes).map_err(LocalStateError::from))
+            .transpose()
+    }
+
+    pub fn put_closing_attempt(
+        &self,
+        genesis_hash: &[u8; 32],
+        lease_id: u64,
+        attempt: &ClosingAttempt,
+    ) -> Result<(), LocalStateError> {
+        self.closing.insert(
+            payout_key(genesis_hash, Some(lease_id)),
+            serde_json::to_vec(attempt)?,
+        )?;
+        self.closing.flush()?;
+        Ok(())
+    }
+
+    pub fn payout_attempt(
+        &self,
+        genesis_hash: &[u8; 32],
+        lease_id: u64,
+    ) -> Result<Option<PayoutAttempt>, LocalStateError> {
+        self.payouts
+            .get(payout_key(genesis_hash, Some(lease_id)))?
+            .map(|bytes| serde_json::from_slice(&bytes).map_err(LocalStateError::from))
+            .transpose()
+    }
+
+    /// Counts one fee-paying call of the payout loop, a release or a closing,
+    /// durably and BEFORE it is sent. Returns `false`, and counts nothing,
+    /// once `limit` calls were counted in the current window of
+    /// `window_blocks`. The payout loop is the only writer.
+    pub fn spend_fee_budget(
+        &self,
+        genesis_hash: &[u8; 32],
+        block: u64,
+        window_blocks: u64,
+        limit: u32,
+    ) -> Result<bool, LocalStateError> {
+        let budget_key = payout_key(genesis_hash, None);
+        let mut budget = match self.payouts.get(&budget_key)? {
+            Some(bytes) => serde_json::from_slice::<PayoutBudget>(&bytes)?,
+            None => PayoutBudget {
+                window_start: block,
+                sent: 0,
+            },
+        };
+        if block.saturating_sub(budget.window_start) >= window_blocks {
+            budget = PayoutBudget {
+                window_start: block,
+                sent: 0,
+            };
+        }
+        if budget.sent >= limit {
+            return Ok(false);
+        }
+        budget.sent += 1;
+        self.payouts
+            .insert(budget_key, serde_json::to_vec(&budget)?)?;
+        self.payouts.flush()?;
+        Ok(true)
+    }
+
+    /// Records a `release_payout` call durably, BEFORE it is sent: a crash
+    /// in between costs one attempt, never a second fee. Returns `false`, and
+    /// records nothing, once `limit` calls were recorded in the current
+    /// window of `window_blocks`. The payout loop is the only writer.
+    pub fn record_payout_submission(
+        &self,
+        genesis_hash: &[u8; 32],
+        lease_id: u64,
+        release_at: u32,
+        block: u64,
+        window_blocks: u64,
+        limit: u32,
+    ) -> Result<bool, LocalStateError> {
+        if !self.spend_fee_budget(genesis_hash, block, window_blocks, limit)? {
+            return Ok(false);
+        }
+        let previous = self.payout_attempt(genesis_hash, lease_id)?;
+        let attempts = match previous {
+            Some(previous) if previous.release_at == release_at => {
+                previous.attempts.saturating_add(1)
+            }
+            _ => 1,
+        };
+        let attempt = PayoutAttempt {
+            release_at,
+            attempts,
+            submitted_at_block: block,
+        };
+        self.payouts.insert(
+            payout_key(genesis_hash, Some(lease_id)),
+            serde_json::to_vec(&attempt)?,
+        )?;
+        self.payouts.flush()?;
+        Ok(true)
+    }
+
     pub fn next_heartbeat_sequence(&self) -> Result<u64, LocalStateError> {
         loop {
             let current = self.database.get(HEARTBEAT_SEQUENCE_KEY)?;
@@ -718,6 +1197,11 @@ impl LocalState {
             .workload_lock
             .lock()
             .map_err(|_| LocalStateError::LockPoisoned)?;
+        if self.is_retired(&candidate.workload_id)? {
+            return Err(LocalStateError::WorkloadRetired(
+                candidate.workload_id.clone(),
+            ));
+        }
         if let Some(encoded) = self.workloads.get(candidate.workload_id.as_bytes())? {
             let existing: WorkloadRecord = serde_json::from_slice(&encoded)?;
             if existing.spec_hash != candidate.spec_hash {
@@ -815,6 +1299,13 @@ impl LocalState {
         Ok(bindings)
     }
 
+    /// Drop a lease's rotation binding once the lease has ended (SU6). Removing
+    /// an absent binding is a no-op.
+    pub fn remove_rotation_binding(&self, lease_id: &str) -> Result<(), LocalStateError> {
+        self.rotations.remove(lease_id.as_bytes())?;
+        Ok(())
+    }
+
     /// The lease's rotation binding, or `None` for a lease deployed without
     /// one (such a lease cannot rotate).
     pub fn rotation_binding(
@@ -847,6 +1338,35 @@ impl LocalState {
         }
         self.workloads
             .insert(record.workload_id.as_bytes(), serde_json::to_vec(record)?)?;
+        self.workloads.flush()?;
+        Ok(())
+    }
+
+    /// Records what a verified deploy left on the workload it just started.
+    /// Nothing is written unless it still runs that container, so a stop that
+    /// came in between wins.
+    pub fn set_verified_deploy(
+        &self,
+        workload_id: &str,
+        container_id: &str,
+        deploy: VerifiedDeploy,
+    ) -> Result<(), LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let Some(encoded) = self.workloads.get(workload_id.as_bytes())? else {
+            return Err(LocalStateError::WorkloadNotFound(workload_id.to_string()));
+        };
+        let mut record: WorkloadRecord = serde_json::from_slice(&encoded)?;
+        if record.phase != WorkloadPhase::Running
+            || record.container_id.as_deref() != Some(container_id)
+        {
+            return Ok(());
+        }
+        record.verified_deploy = Some(deploy);
+        self.workloads
+            .insert(workload_id.as_bytes(), serde_json::to_vec(&record)?)?;
         self.workloads.flush()?;
         Ok(())
     }
@@ -1069,6 +1589,26 @@ mod tests {
     /// open to succeed. If the retry loop, the deadline, or the contention
     /// match ever breaks -- including sled rewording its error -- this
     /// test fails immediately instead of the reopen tests flaking.
+    #[test]
+    fn only_a_caught_up_period_of_a_stopped_workload_is_final() {
+        let period = MeteringPeriod {
+            sequence: 3,
+            period_start: 100,
+            period_end: 200,
+        };
+        assert!(period.is_final(WorkloadPhase::Stopped, 200));
+        // A backlog remains: still a periodic statement.
+        assert!(!period.is_final(WorkloadPhase::Stopped, 201));
+        for phase in [
+            WorkloadPhase::Running,
+            WorkloadPhase::Stopping,
+            WorkloadPhase::Failed,
+            WorkloadPhase::Lost,
+        ] {
+            assert!(!period.is_final(phase, 200));
+        }
+    }
+
     #[test]
     fn open_local_state_waits_out_a_briefly_held_db_lock() {
         let directory = tempfile::tempdir().expect("temporary directory");
@@ -1302,6 +1842,7 @@ mod tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
+            verified_deploy: None,
         };
         {
             let state = LocalState::open(directory.path()).expect("open state");
@@ -1351,6 +1892,7 @@ mod tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
+            verified_deploy: None,
         };
         state
             .reserve_workload(&record("w1", "42"), 8)
@@ -1398,6 +1940,7 @@ mod tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
+            verified_deploy: None,
         };
         let first = record("w1", WorkloadPhase::Provisioning);
         state.reserve_workload(&first, 1).expect("reserve");
@@ -1458,6 +2001,7 @@ mod tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
+            verified_deploy: None,
         };
         let vm_record = |id: &str| WorkloadRecord {
             tenant: None,
@@ -1479,6 +2023,7 @@ mod tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
+            verified_deploy: None,
         };
 
         // A container workload at max_active=1 fills the Container
@@ -1566,6 +2111,69 @@ mod tests {
         assert_eq!(second.period_end, first.period_end + 3600);
     }
 
+    fn cpu(cpu_core_seconds: u64) -> UsageTotals {
+        UsageTotals {
+            cpu_core_seconds,
+            ..UsageTotals::default()
+        }
+    }
+
+    #[test]
+    fn metering_totals_survive_a_restart() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        {
+            let state = LocalState::open(directory.path()).expect("open");
+            state.add_metering_usage("w", "7", cpu(30)).expect("first");
+            state
+                .add_metering_usage("x", "8", cpu(1))
+                .expect("other lease");
+        }
+        let state = LocalState::open(directory.path()).expect("reopen");
+        assert_eq!(
+            state.add_metering_usage("w", "7", cpu(5)).expect("second"),
+            cpu(35)
+        );
+        // The same lease number under another workload starts from zero.
+        assert_eq!(
+            state.add_metering_usage("y", "7", cpu(2)).expect("new"),
+            cpu(2)
+        );
+    }
+
+    #[test]
+    fn a_lost_state_starts_again_from_what_the_chain_settled() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let state = LocalState::open(directory.path()).expect("open");
+        let floor = MeteringFloor {
+            last_sequence: 40,
+            last_period_end: 1_700_000_000,
+            cpu_core_seconds: 900,
+            network_mb: 12,
+            ..MeteringFloor::default()
+        };
+        state.raise_metering_floor("w", "7", floor).expect("raise");
+        let period = state
+            .next_metering_period("w", 1_700_000_060, 3600)
+            .expect("period");
+        assert_eq!(period.sequence, 41);
+        assert_eq!(period.period_start, 1_700_000_000);
+        let totals = state.add_metering_usage("w", "7", cpu(5)).expect("add");
+        assert_eq!(totals.cpu_core_seconds, 905);
+        assert_eq!(totals.network_egress_mb + totals.network_ingress_mb, 12);
+
+        // The same floor again, and an older one, change nothing.
+        state.raise_metering_floor("w", "7", floor).expect("again");
+        assert_eq!(
+            state.add_metering_usage("w", "7", cpu(0)).expect("read"),
+            totals
+        );
+        let period = state
+            .next_metering_period("w", 1_700_000_120, 3600)
+            .expect("period");
+        assert_eq!(period.sequence, 42);
+        assert_eq!(period.period_start, 1_700_000_060);
+    }
+
     #[test]
     fn metering_sequence_is_independent_per_workload() {
         let directory = tempfile::tempdir().expect("temporary directory");
@@ -1612,6 +2220,24 @@ mod tests {
 #[cfg(test)]
 mod rotation_binding_tests {
     use super::*;
+
+    #[test]
+    fn an_ended_lease_binding_is_removed_and_survives_no_restart() {
+        // SU6: once the lease has ended its binding is dropped, and a second removal is a no-op.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state");
+        {
+            let state = LocalState::open(&path).expect("open");
+            state
+                .store_rotation_binding("lease-9", &binding(3))
+                .unwrap();
+            state.remove_rotation_binding("lease-9").unwrap();
+            state.remove_rotation_binding("lease-9").unwrap();
+            assert_eq!(state.rotation_binding("lease-9").unwrap(), None);
+        }
+        let reopened = LocalState::open(&path).expect("reopen");
+        assert_eq!(reopened.rotation_binding("lease-9").unwrap(), None);
+    }
 
     fn binding(key: u8) -> RotationBinding {
         RotationBinding {
@@ -1758,5 +2384,30 @@ mod event_head_tests {
         assert!(state
             .advance_event_head("PROVIDER_ATTESTED", b"p:w1", 1, [1u8; 32])
             .is_err());
+    }
+
+    #[test]
+    fn a_stop_is_listed_until_it_is_cleared_and_clearing_changes_no_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = LocalState::open(dir.path()).unwrap();
+        state
+            .advance_event_head("PROVIDER_ATTESTED", b"p:w1", 1, [1u8; 32])
+            .unwrap();
+        state
+            .mark_event_refused("PROVIDER_ATTESTED", b"p:w1", "sequence taken")
+            .unwrap();
+        let stops = state.list_event_refused().unwrap();
+        assert_eq!(stops.len(), 1);
+        assert_eq!(stops[0].1, "sequence taken");
+
+        state
+            .clear_event_refused("PROVIDER_ATTESTED", b"p:w1")
+            .unwrap();
+        assert!(state.list_event_refused().unwrap().is_empty());
+        assert_eq!(
+            state.event_head("PROVIDER_ATTESTED", b"p:w1").unwrap(),
+            Some((1, [1u8; 32])),
+            "clearing a stop never moves or rewinds the head"
+        );
     }
 }

@@ -406,7 +406,9 @@ type Server struct {
 	secrets *SecretUpdateStore
 	// orders is nil unless EnableSnapshotOrders was called: with the route off the
 	// snapshot order mailbox holds nothing and answers 404 like any unknown path.
-	orders    *SnapshotOrderStore
+	orders *SnapshotOrderStore
+	// endpoints is nil unless EnableEndpointRecords was called (ADR-013 §2).
+	endpoints *EndpointRecordStore
 	validator ChainValidator
 	log       Logger
 }
@@ -439,6 +441,9 @@ func (s *Server) Handler() http.Handler {
 	})
 	if s.orders != nil {
 		mux.HandleFunc(snapshotOrdersPathBase, s.snapshotOrdersHandler)
+	}
+	if s.endpoints != nil {
+		mux.HandleFunc(endpointRecordsPathBase, s.endpointRecordsHandler)
 	}
 	mux.HandleFunc("/envelopes/", func(w http.ResponseWriter, r *http.Request) {
 		leaseID, err := leaseIDFromPath(r.URL.Path)

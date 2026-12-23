@@ -169,6 +169,17 @@ func TestCloseIsNotCalledWhenItWouldOnlyFail(t *testing.T) {
 	}
 }
 
+func TestCloseFollowsTheChainsQuorum(t *testing.T) {
+	chain, _, validators := newCloseFixture(t, 3)
+	for _, validator := range validators {
+		validator.cfg.MinQuorum = 4
+		validator.attempt(4350)
+	}
+	if got := countCloseCalls(chain); got != 0 {
+		t.Errorf("close_round called %d times with 3 submissions and a quorum of 4, want 0", got)
+	}
+}
+
 // A call that does not close the round (rejected at dispatch, which RPC does
 // not show) is retried only after every other submitter's turn, and a bounded
 // number of times.

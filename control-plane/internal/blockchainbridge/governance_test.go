@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -259,14 +260,18 @@ type govProposal struct {
 // blocks on every chain_getFinalizedHead read, so time passes as the client
 // polls; extrinsics take effect (and are "finalized") at once.
 type govTestChain struct {
-	t *testing.T
+	onChainScheduling bool
+	t                 *testing.T
 
-	mu       sync.Mutex
-	chain    string
-	height   uint64
-	tick     uint64
-	active   [][32]byte
-	provider map[[32]byte]byte
+	mu      sync.Mutex
+	chain   string
+	height  uint64
+	tick    uint64
+	active  [][32]byte
+	members map[[32]byte]uint32 // Governance::Members
+	// suspended holds the accounts whose validator record reads Suspended.
+	suspended map[[32]byte]bool
+	provider  map[[32]byte]byte
 
 	nextID    uint32
 	proposals map[uint32]*govProposal
@@ -288,7 +293,12 @@ type govTestChain struct {
 }
 
 func newGovTestChain(t *testing.T, validators [][32]byte) *govTestChain {
+	members := make(map[[32]byte]uint32, len(validators))
+	for _, validator := range validators {
+		members[validator] = 0
+	}
 	return &govTestChain{
+		members: members, suspended: map[[32]byte]bool{},
 		t: t, chain: "OpenInfra Development", height: 100, tick: 1,
 		active: validators, provider: map[[32]byte]byte{},
 		proposals:    map[uint32]*govProposal{},
@@ -328,6 +338,39 @@ func (c *govTestChain) isActive(a [32]byte) bool {
 		}
 	}
 	return false
+}
+
+// electorateSize is the threshold's denominator on proposal id.
+func (c *govTestChain) electorateSize(id uint32) int {
+	size := len(c.electorate(id))
+	if size >= governanceMinActiveValidators {
+		return size
+	}
+	for account, first := range c.members {
+		if c.suspended[account] && first <= id {
+			size++
+		}
+	}
+	return size
+}
+
+// suspend takes account out of the active set, as the pallet does.
+func (c *govTestChain) suspend(account [32]byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.active = slices.DeleteFunc(slices.Clone(c.active), func(a [32]byte) bool { return a == account })
+	c.suspended[account] = true
+}
+
+// electorate is the active validators admitted before proposal id.
+func (c *govTestChain) electorate(id uint32) map[[32]byte]bool {
+	out := map[[32]byte]bool{}
+	for _, v := range c.active {
+		if first, ok := c.members[v]; ok && first <= id {
+			out[v] = true
+		}
+	}
+	return out
 }
 
 func (c *govTestChain) hashAt(height uint64) string {
@@ -391,6 +434,12 @@ func (c *govTestChain) dispatch(method string, params []json.RawMessage) (any, e
 			"stateRoot":      c.hashAt(0),
 			"extrinsicsRoot": c.hashAt(0),
 		}, nil
+	case "state_getKeysPaged":
+		var keys []string
+		for account := range c.members {
+			keys = append(keys, governanceMemberStorageKey(account))
+		}
+		return keys, nil
 	case "state_getStorage":
 		var key string
 		if err := json.Unmarshal(params[0], &key); err != nil {
@@ -427,6 +476,11 @@ func (c *govTestChain) storage(key string) (any, error) {
 		return append(twox128([]byte(pallet)), twox128([]byte(item))...)
 	}
 	switch {
+	case bytes.Equal(raw, pfx("Scheduling", "OnChainSchedulingEnabled")):
+		if c.onChainScheduling {
+			return "0x01", nil
+		}
+		return nil, nil
 	case bytes.Equal(raw, pfx("Governance", "NextProposalId")):
 		return "0x" + hex.EncodeToString(binary.LittleEndian.AppendUint32(nil, c.nextID)), nil
 	case bytes.Equal(raw, pfx("NetworkValidator", "ActiveValidatorSet")):
@@ -435,6 +489,21 @@ func (c *govTestChain) storage(key string) (any, error) {
 			out = append(out, v[:]...)
 		}
 		return "0x" + hex.EncodeToString(out), nil
+	case len(raw) == 80 && bytes.Equal(raw[:32], pfx("NetworkValidator", "Validators")):
+		var account [32]byte
+		copy(account[:], raw[48:])
+		if !c.suspended[account] {
+			return nil, nil
+		}
+		return "0x" + hex.EncodeToString(encodeValidatorRecordForTest(1, 0, 1000, 42)), nil
+	case len(raw) == 80 && bytes.Equal(raw[:32], pfx("Governance", "Members")):
+		var account [32]byte
+		copy(account[:], raw[48:])
+		first, ok := c.members[account]
+		if !ok {
+			return nil, nil
+		}
+		return "0x" + hex.EncodeToString(binary.LittleEndian.AppendUint32(nil, first)), nil
 	case len(raw) == 52 && bytes.Equal(raw[:32], pfx("Governance", "Proposals")):
 		p, ok := c.proposals[binary.LittleEndian.Uint32(raw[48:])]
 		if !ok {
@@ -493,6 +562,9 @@ func (c *govTestChain) applyGovernance(record *govSubmission, signer [32]byte, c
 		if !c.isActive(signer) {
 			return "NotActiveValidator"
 		}
+		if !c.electorate(c.nextID)[signer] {
+			return "NotAdmitted"
+		}
 		id := c.nextID
 		c.nextID++
 		c.proposals[id] = &govProposal{proposer: signer, call: bytes.Clone(call[2:]), createdAt: uint32(c.height)}
@@ -501,6 +573,8 @@ func (c *govTestChain) applyGovernance(record *govSubmission, signer [32]byte, c
 			var fresh [32]byte
 			rand.Read(fresh[:])
 			c.active = append(c.active, fresh)
+			// Admitted in time to count against this proposal.
+			c.members[fresh] = id
 		}
 		return ""
 	case governanceVoteCallIndex:
@@ -516,6 +590,8 @@ func (c *govTestChain) applyGovernance(record *govSubmission, signer [32]byte, c
 			return "UnknownProposal"
 		case !c.isActive(signer):
 			return "NotActiveValidator"
+		case !c.electorate(id)[signer]:
+			return "NotAdmitted"
 		case p.approved:
 			return "NotVoting"
 		case uint32(c.height) >= p.createdAt+c.votingPeriod:
@@ -527,13 +603,14 @@ func (c *govTestChain) applyGovernance(record *govSubmission, signer [32]byte, c
 			}
 		}
 		p.votes = append(p.votes, GovernanceVote{Voter: signer, Approve: approve})
+		electorate := c.electorate(id)
 		approvals := 0
 		for _, v := range p.votes {
-			if v.Approve && c.isActive(v.Voter) {
+			if v.Approve && electorate[v.Voter] {
 				approvals++
 			}
 		}
-		if approve && approvals > 0 && approvals*3 >= 2*len(c.active) {
+		if approve && approvals > 0 && approvals*3 >= 2*c.electorateSize(id) {
 			p.approved = true
 			p.executableAt = uint32(c.height) + c.execDelay
 			p.expiresAt = p.executableAt + c.execWindow
@@ -556,6 +633,9 @@ func (c *govTestChain) applyGovernance(record *govSubmission, signer [32]byte, c
 		}
 		delete(c.proposals, id)
 		inner := p.call
+		if len(inner) == 3 && inner[0] == schedulingPalletIndex && inner[1] == setOnChainSchedulingCallIndex && !c.failExecuteCall {
+			c.onChainScheduling = inner[2] == 1
+		}
 		if len(inner) == 2+32+1 && inner[0] == providerRegistryPalletIndex && inner[1] == setStatusCallIndex && !c.failExecuteCall {
 			var target [32]byte
 			copy(target[:], inner[2:34])
@@ -803,6 +883,27 @@ func TestVerifyProviderFailsEarlyOnABadValidatorSet(t *testing.T) {
 			t.Fatalf("nothing may be submitted, got %+v", got)
 		}
 	})
+	t.Run("a signer that is not admitted to governance", func(t *testing.T) {
+		f := newGovFixture(t, 4)
+		delete(f.chain.members, f.keys[0].account)
+		if _, err := f.run(t); err == nil || !strings.Contains(err.Error(), "not admitted to governance") {
+			t.Fatalf("want a not-admitted error, got %v", err)
+		}
+		if got := f.chain.submissions(""); len(got) != 0 {
+			t.Fatalf("nothing may be submitted, got %+v", got)
+		}
+	})
+	t.Run("too few admitted validators: governance is inert", func(t *testing.T) {
+		f := newGovFixture(t, 3)
+		delete(f.chain.members, f.keys[2].account)
+		f.opts.Validators = f.signers[:2]
+		if _, err := f.run(t); err == nil || !strings.Contains(err.Error(), "inert") {
+			t.Fatalf("want an inert-governance error, got %v", err)
+		}
+		if got := f.chain.submissions(""); len(got) != 0 {
+			t.Fatalf("nothing may be submitted, got %+v", got)
+		}
+	})
 	t.Run("too few keys to reach two thirds", func(t *testing.T) {
 		f := newGovFixture(t, 3)
 		f.opts.Validators = f.signers[:1]
@@ -853,6 +954,70 @@ func TestVerifyProviderIsIdempotentAndResumesALiveProposal(t *testing.T) {
 	}
 }
 
+func TestVerifyProviderWorksWithOneOfThreeSuspended(t *testing.T) {
+	f := newGovFixture(t, 3)
+	f.chain.suspend(f.keys[2].account)
+	f.opts.Validators = f.signers[:2]
+	result, err := f.run(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Outcome != VerifyOutcomeVerified {
+		t.Fatalf("unexpected result: %+v", result)
+	}
+	if votes := f.chain.submissions("vote"); len(votes) != 2 {
+		t.Fatalf("both active validators must vote, got %+v", votes)
+	}
+}
+
+func TestVerifyProviderReportsAHaltWithTwoOfThreeSuspended(t *testing.T) {
+	f := newGovFixture(t, 3)
+	f.chain.suspend(f.keys[1].account)
+	f.chain.suspend(f.keys[2].account)
+	f.opts.Validators = f.signers[:1]
+	if _, err := f.run(t); err == nil || !strings.Contains(err.Error(), "halted") {
+		t.Fatalf("want a halted-governance error, got %v", err)
+	}
+	if got := f.chain.submissions(""); len(got) != 0 {
+		t.Fatalf("nothing may be submitted, got %+v", got)
+	}
+}
+
+func TestVerifyProviderCountsAdmittedValidatorsOnly(t *testing.T) {
+	// Six active validators of which three are admitted: two approvals carry.
+	f := newGovFixture(t, 6)
+	for _, key := range f.keys[3:] {
+		delete(f.chain.members, key.account)
+	}
+	f.opts.Validators = f.signers[:2]
+	result, err := f.run(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Outcome != VerifyOutcomeVerified {
+		t.Fatalf("unexpected result: %+v", result)
+	}
+}
+
+func TestVerifyProviderSkipsAVoterAdmittedAfterAResumedProposal(t *testing.T) {
+	f := newGovFixture(t, 4)
+	call := EncodeVerifyProviderCall(f.opts.Provider)
+	f.chain.proposals[0] = &govProposal{proposer: f.keys[1].account, call: call, createdAt: uint32(f.chain.height)}
+	f.chain.nextID = 1
+	f.chain.members[f.keys[0].account] = 1
+	result, err := f.run(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.ProposalID != 0 {
+		t.Fatalf("expected proposal 0 to be resumed, got %d", result.ProposalID)
+	}
+	votes := f.chain.submissions("vote")
+	if len(votes) != 2 || votes[0].Signer != f.keys[1].account || votes[1].Signer != f.keys[2].account {
+		t.Fatalf("only the validators admitted before the proposal vote, got %+v", votes)
+	}
+}
+
 func TestVerifyProviderSkipsAProposalForAnotherCall(t *testing.T) {
 	f := newGovFixture(t, 3)
 	other := EncodeVerifyProviderCall(govTestProvider(0x09))
@@ -887,9 +1052,9 @@ func TestVerifyProviderWaitsOutTheTimelockBeforeExecuting(t *testing.T) {
 
 func TestVerifyProviderFailsFastOnAProductionLengthTimelock(t *testing.T) {
 	f := newGovFixture(t, 3)
-	f.chain.execDelay = 14_400 // the default runtime: ~1 day
-	f.chain.execWindow = 14_400
-	f.chain.votingPeriod = 1_800
+	f.chain.execDelay = 28_800 // the default runtime: ~1 day
+	f.chain.execWindow = 28_800
+	f.chain.votingPeriod = 3_600
 	f.opts.MaxTimelockWait = time.Minute
 	_, err := f.run(t)
 	if err == nil || !strings.Contains(err.Error(), "fast-governance") {
@@ -958,5 +1123,32 @@ func TestVerifyProviderHonoursAContextDeadline(t *testing.T) {
 	_, err := VerifyProvider(ctx, f.rpc, f.opts)
 	if err == nil || time.Since(start) > 5*time.Second {
 		t.Fatalf("the context deadline must bound the run: err=%v after %s", err, time.Since(start))
+	}
+}
+
+func TestOnChainSchedulingIsFlippedThroughGovernance(t *testing.T) {
+	f := newGovFixture(t, 3)
+	run := GovernanceRun{Validators: f.signers, MaxTimelockWait: 5 * time.Minute}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	already, state, err := EnsureOnChainScheduling(ctx, f.rpc, true, run)
+	if err != nil || already || !state.Enabled {
+		t.Fatalf("enable = (already %t, %+v, %v), want the flag flipped", already, state, err)
+	}
+	if n := len(f.chain.submissions("sudo")); n != 0 {
+		t.Fatalf("%d sudo submissions, want none", n)
+	}
+	for kind, want := range map[string]int{"propose": 1, "vote": 2, "execute": 1} {
+		if got := len(f.chain.submissions(kind)); got != want {
+			t.Fatalf("%d %s submissions, want %d", got, kind, want)
+		}
+	}
+
+	// A rerun submits nothing.
+	before := len(f.chain.submissions(""))
+	already, _, err = EnsureOnChainScheduling(ctx, f.rpc, true, run)
+	if err != nil || !already || len(f.chain.submissions("")) != before {
+		t.Fatalf("rerun = (already %t, %v), want a no-op", already, err)
 	}
 }

@@ -144,13 +144,18 @@ func (r *Registrar) findFinalized(ctx context.Context, next *uint64, hash [32]by
 	if err != nil {
 		return nil, err
 	}
-	for ; *next <= finalized.Number; *next++ {
+	return r.findIncluded(ctx, next, finalized.Number, hash)
+}
+
+// findIncluded is findFinalized up to block upTo of the node's best chain.
+func (r *Registrar) findIncluded(ctx context.Context, next *uint64, upTo uint64, hash [32]byte) (*inclusionBlock, error) {
+	for ; *next <= upTo; *next++ {
 		blockHash, found, err := r.rpc.BlockHashAt(ctx, *next)
 		if err != nil {
 			return nil, err
 		}
 		if !found {
-			return nil, fmt.Errorf("finalized block %d has no hash", *next)
+			return nil, fmt.Errorf("block %d has no hash", *next)
 		}
 		block, err := r.rpc.Block(ctx, blockHash)
 		if err != nil {
@@ -173,11 +178,11 @@ func (r *Registrar) findFinalized(ctx context.Context, next *uint64, hash [32]by
 // included extrinsic can still fail to dispatch, so inclusion alone does not
 // show that the funds moved.
 func (r *Registrar) creditedIn(ctx context.Context, dest [32]byte, amount uint64, parentHash, blockHash string) (bool, error) {
-	before, err := r.freeBalanceAt(ctx, dest, parentHash)
+	before, err := freeBalanceAt(ctx, r.rpc, dest, parentHash)
 	if err != nil {
 		return false, err
 	}
-	after, err := r.freeBalanceAt(ctx, dest, blockHash)
+	after, err := freeBalanceAt(ctx, r.rpc, dest, blockHash)
 	if err != nil {
 		return false, err
 	}
@@ -187,8 +192,8 @@ func (r *Registrar) creditedIn(ctx context.Context, dest [32]byte, amount uint64
 // freeBalanceAt reads System.Account's data.free: it follows the four u32
 // fields nonce, consumers, providers and sufficients. A missing account holds
 // nothing.
-func (r *Registrar) freeBalanceAt(ctx context.Context, account [32]byte, blockHash string) (uint64, error) {
-	value, found, err := r.rpc.Storage(ctx, accountStorageKey(account), blockHash)
+func freeBalanceAt(ctx context.Context, rpc *RPCClient, account [32]byte, blockHash string) (uint64, error) {
+	value, found, err := rpc.Storage(ctx, accountStorageKey(account), blockHash)
 	if err != nil || !found {
 		return 0, err
 	}

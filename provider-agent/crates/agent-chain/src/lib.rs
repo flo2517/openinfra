@@ -38,24 +38,30 @@ pub mod abandon;
 pub mod activate;
 pub mod bond;
 pub mod callerauth_leases;
+pub mod closing;
 pub mod codec;
 pub mod delivery;
 pub mod eclipse;
 pub mod encryption;
 pub mod gateway_registry;
 pub mod hybridkem;
+pub mod metering;
 pub mod observation_chain;
 pub mod observation_pipeline;
 pub mod observation_seal;
 pub mod offer;
+pub mod partial;
+pub mod payout;
 pub mod pull;
 pub mod register;
+pub mod rotation;
 pub mod secret_opener;
 pub mod secret_round;
 pub mod source_light;
 pub mod source_operator;
 pub mod ss58;
 pub mod submit;
+pub mod terms;
 #[cfg(test)]
 pub(crate) mod testutil;
 pub mod verifier;
@@ -588,7 +594,7 @@ mod tests {
             .expect("chain_mode=pull builds a verifier");
         assert_eq!(verifier.source_name(), "operator_node");
         assert_eq!(
-            verifier.genesis_hash(),
+            verifier.signing_genesis_hash().await.ok(),
             Some([0xcdu8; 32]),
             "the genesis binding must come from the chain, not the config"
         );
@@ -743,7 +749,7 @@ mod tests {
             "the configured wall-clock bound must reach the source"
         );
         assert_eq!(
-            verifier.genesis_hash(),
+            verifier.signing_genesis_hash().await.ok(),
             Some([0xcdu8; 32]),
             "the genesis binding must come from the chain, not the config"
         );

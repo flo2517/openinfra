@@ -115,21 +115,29 @@ func TestFindDispatchFailureIgnoresOtherExtrinsics(t *testing.T) {
 	}
 }
 
-func TestGovernanceErrorNamesFollowThePallet(t *testing.T) {
-	source, err := os.ReadFile("../../../blockchain/pallets/governance/src/lib.rs")
-	if err != nil {
-		t.Skipf("pallet source not available: %v", err)
-	}
-	_, body, found := strings.Cut(string(source), "pub enum Error<T> {")
-	if !found {
-		t.Fatal("pallet-governance has no Error enum")
-	}
-	body, _, _ = strings.Cut(body, "\n    }")
-	var names []string
-	for _, match := range regexp.MustCompile(`(?m)^\s+([A-Z]\w+),`).FindAllStringSubmatch(body, -1) {
-		names = append(names, match[1])
-	}
-	if !slices.Equal(names, governanceErrorNames) {
-		t.Fatalf("pallet errors %v\ndiffer from governanceErrorNames %v", names, governanceErrorNames)
+func TestErrorNamesFollowThePallets(t *testing.T) {
+	for pallet, want := range map[string][]string{
+		"governance": governanceErrorNames,
+		"escrow":     escrowErrorNames,
+		"rewards":    rewardsErrorNames,
+	} {
+		t.Run(pallet, func(t *testing.T) {
+			source, err := os.ReadFile("../../../blockchain/pallets/" + pallet + "/src/lib.rs")
+			if err != nil {
+				t.Skipf("pallet source not available: %v", err)
+			}
+			_, body, found := strings.Cut(string(source), "pub enum Error<T> {")
+			if !found {
+				t.Fatal("the pallet has no Error enum")
+			}
+			body, _, _ = strings.Cut(body, "\n    }")
+			var names []string
+			for _, match := range regexp.MustCompile(`(?m)^\s+([A-Z]\w+),`).FindAllStringSubmatch(body, -1) {
+				names = append(names, match[1])
+			}
+			if !slices.Equal(names, want) {
+				t.Fatalf("pallet errors %v\ndiffer from the names here %v", names, want)
+			}
+		})
 	}
 }

@@ -28,6 +28,60 @@ Run manually (against a real database, never against `$POSTGRES_DB` in the
 Compose dev stack unless you mean it) with `psql -f`, applying each block in
 the order below, top to bottom.
 
+## 000033_drop_escrow_settlements.sql
+```sql
+CREATE TABLE IF NOT EXISTS escrow_settlements (
+    settlement_id uuid PRIMARY KEY,
+    lease_id bigint NOT NULL CHECK (lease_id > 0),
+    sequence bigint NOT NULL CHECK (sequence > 0),
+    evidence_id uuid NOT NULL REFERENCES metering_evidence (evidence_id),
+    kind text NOT NULL CHECK (kind IN ('stream', 'terminal')),
+    period_start timestamptz NOT NULL,
+    period_end timestamptz NOT NULL,
+    charge_total bigint NOT NULL CHECK (charge_total >= 0),
+    onchain_start bigint,
+    onchain_end bigint,
+    status text NOT NULL DEFAULT 'queued' CHECK (status IN
+        ('queued', 'submitting', 'finalized', 'superseded', 'failed_terminal')),
+    tx_hash bytea,
+    block_number bigint,
+    block_hash bytea,
+    attempts integer NOT NULL DEFAULT 0,
+    last_error text,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (lease_id, sequence)
+);
+
+CREATE INDEX IF NOT EXISTS escrow_settlements_pending_idx
+    ON escrow_settlements (status, created_at) WHERE status IN ('queued', 'submitting');
+```
+The table comes back empty. Nothing is lost: the migration drops it only when
+every row is an unsubmitted copy of its `metering_evidence` and `invoice_lines`
+rows.
+
+If it finds any other row, it fails and drops nothing, and the Control Plane
+does not start on this version. No released program submitted settlements, so
+such a row was written by hand or by a test. List them with the query in the
+migration, export the table if the rows matter
+(`pg_dump -t escrow_settlements`), delete those rows and start again.
+
+## 000032_metering_final_statement.sql
+```sql
+DROP INDEX IF EXISTS metering_evidence_lease_totals_idx;
+ALTER TABLE metering_evidence
+    DROP COLUMN IF EXISTS final_statement,
+    DROP COLUMN IF EXISTS total_cpu_core_seconds,
+    DROP COLUMN IF EXISTS total_ram_mb_seconds,
+    DROP COLUMN IF EXISTS total_storage_gb_seconds,
+    DROP COLUMN IF EXISTS total_network_egress_mb,
+    DROP COLUMN IF EXISTS total_network_ingress_mb,
+    DROP COLUMN IF EXISTS total_gpu_seconds;
+```
+Rolling back loses the signed totals and which evidence rows were signed as
+final. Signatures cover both, so those rows can no longer be re-verified or
+settled.
+
 ## 000029_workload_lease_release.sql
 ```sql
 DROP INDEX IF EXISTS workloads_failed_onchain_lease_idx;
@@ -71,9 +125,7 @@ Rollback here is lossy in the same way every outbox/ledger migration in
 this directory is: `escrow_settlements` is the durable record of which
 accepted evidence was settled on-chain (and which is still pending), so
 dropping it destroys that settlement history, not merely a cache of it.
-Nothing else references the table (the relay in
-`internal/blockchainbridge` is the only writer/reader beyond the
-outbox enqueue inside `metering`'s acceptance transaction), and
+Nothing else references the table, which 000033 drops, and
 `metering_evidence`/`invoice_lines` are untouched -- rolling this back
 never breaks off-chain billing; it only means pending settlements are
 forgotten and already-finalized ones lose their off-chain tracking rows

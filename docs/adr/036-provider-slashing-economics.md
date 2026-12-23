@@ -441,3 +441,17 @@ ADR that gate names, arriving as `036` rather than `018` per the numbering note 
 provider and a bonded validator are now slashable by structurally parallel, independently governed
 mechanisms), ADR-029 (the escrow pallet whose own module doc named this exact seam and whose
 dispute discipline this ADR's appeal/execution sequencing follows).
+
+## Amendment 1 (2026-12-22): a penalty touches the bond only
+
+### Status
+
+Accepted by the repository owner on 2026-12-22. It records the behaviour chosen for issue #51
+(option A); no code changes.
+
+### Decision
+
+A provider slash is taken from the bond (`bond_stake`) and from nothing else. The provider's escrow
+payouts, running or held, are paid as usual. A provider that ends a healthy lease early is not
+slashed for it: it loses only the income it did not earn (ADR-029 Amendment 2).
+

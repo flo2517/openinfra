@@ -5,26 +5,42 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
+
+	"github.com/openinfra/network/internal/blockchainbridge"
 )
 
-// The tenant's own stop (ADR-045 §5, ADR-043 K5): pallet-lease's
-// request_completion, signed by the lease's consumer. The runtime pin
+// The tenant's own stop, signed by the lease's consumer: pallet-lease's
+// request_completion for a started lease (ADR-045 §5, ADR-043 K5), and
+// pallet-scheduling's cancel_unstarted_lease for one that never started
+// (ADR-045 Amendment 7). The runtime pin
 // (EnsureVersion) guards the indices below, exactly as for schedule_workload.
 const (
 	// LeasePalletIndex is pallet-lease's runtime pallet index (runtime 26).
 	LeasePalletIndex = 12
 	// RequestCompletionCallIndex is request_completion's call_index (2).
 	RequestCompletionCallIndex = 2
+	// CancelUnstartedLeaseCallIndex is pallet-scheduling's cancel_unstarted_lease.
+	CancelUnstartedLeaseCallIndex = 6
 	// LeaseStateCreated, LeaseStateActive and LeaseStateCompleted are LeaseState's
 	// SCALE discriminants (Created, Active, Completed, Expired, Disputed).
 	LeaseStateCreated   = 0
 	LeaseStateActive    = 1
 	LeaseStateCompleted = 2
-	// DeploymentTimeoutBlocks is the runtime's DeploymentTimeout (blockchain/runtime):
-	// a Created lease can only be abandoned this many blocks after it was scheduled.
-	DeploymentTimeoutBlocks = 4096
+	// CancelFeeWindowBlocks is the runtime's CancelFeeWindow: a cancel this soon
+	// after scheduling burns the base scheduling deposit.
+	CancelFeeWindowBlocks = 200
+	// CancelFeeUnits is what such a cancel burns: the runtime's SchedulingDeposit.
+	CancelFeeUnits = 10
 )
+
+// EncodeCancelUnstartedLeaseCall encodes cancel_unstarted_lease(lease_id).
+func EncodeCancelUnstartedLeaseCall(leaseID uint64) []byte {
+	call := make([]byte, 0, 2+8)
+	call = append(call, SchedulingPalletIndex, CancelUnstartedLeaseCallIndex)
+	return binary.LittleEndian.AppendUint64(call, leaseID)
+}
 
 // EncodeRequestCompletionCall encodes request_completion(lease_id):
 // pallet index, call index, then the lease id as a little-endian u64.
@@ -35,10 +51,21 @@ func EncodeRequestCompletionCall(leaseID uint64) []byte {
 }
 
 // notStartedWait bounds how long a stop waits for a Created lease to become Active: its
-// Agent may be a few seconds from starting it (image pull, restart) before any stop is refused.
-const (
+// Agent may be a few seconds from starting it (image pull, restart), and a cancel costs
+// part of the deposit inside CancelFeeWindowBlocks.
+var (
 	notStartedWait = 60 * time.Second
 	notStartedPoll = 2 * time.Second
+)
+
+// StopOutcome says how a stop ended the lease.
+type StopOutcome int
+
+const (
+	// StopCompleted: the lease had started and the chain reads Completed.
+	StopCompleted StopOutcome = iota
+	// StopCancelled: the lease never started and was cancelled.
+	StopCancelled
 )
 
 // waitWhileNotStarted polls the finalized lease while it reads Created, for at most
@@ -64,29 +91,62 @@ func (c *Client) waitWhileNotStarted(ctx context.Context, leaseID uint64) (byte,
 	}
 }
 
-// notStartedError says why a stop was refused: the lease is not started yet, the chain
-// accepts a stop only on an Active lease, and only the permissionless abandon ends a
-// lease that never started, after the deployment timeout since it was scheduled.
-func notStartedError(leaseID uint64) error {
-	return fmt.Errorf("lease %d has not started yet (still Created after %s): the tenant cannot stop it until it is Active (request_completion needs an Active lease). A lease that never starts can only be abandoned after the deployment timeout of %d blocks since it was scheduled (about %.1f hours at 3-second blocks). Keep the resource in state and destroy again then",
-		leaseID, notStartedWait, DeploymentTimeoutBlocks, float64(DeploymentTimeoutBlocks)*3/3600)
+// CancelledUnstarted reports a lease that never started and is over: it still reads
+// Created, its term has ended on the finalized head, and pallet-scheduling no longer
+// holds a record for it (cancelled or abandoned).
+func (c *Client) CancelledUnstarted(ctx context.Context, leaseID uint64) (bool, error) {
+	lease, found, err := c.Lease(ctx, leaseID)
+	if err != nil || !found || lease.State != LeaseStateCreated {
+		return false, err
+	}
+	head, err := c.rpc.FinalizedHead(ctx)
+	if err != nil {
+		return false, err
+	}
+	_, scheduled, err := c.rpc.Storage(ctx, blockchainbridge.ScheduledLeasesStorageKey(leaseID), head)
+	if err != nil || scheduled {
+		return false, err
+	}
+	header, err := c.rpc.HeaderAt(ctx, head)
+	if err != nil {
+		return false, err
+	}
+	number, err := strconv.ParseUint(trimHexPrefix(header.Number), 16, 64)
+	if err != nil {
+		return false, fmt.Errorf("tenantclient: the finalized header's number %q: %w", header.Number, err)
+	}
+	return uint64(lease.End) <= number, nil
 }
 
-// RequestCompletion signs and submits the tenant's stop for leaseID, then
-// waits until the FINALIZED lease reads Completed. The chain is the evidence,
-// never the relay's acknowledgement. A lease that is not Active is refused by
-// the pallet (NotActive), which surfaces here as a submission or a timeout.
-func (c *Client) RequestCompletion(ctx context.Context, leaseID uint64, wait time.Duration) error {
+// Stop ends leaseID with the tenant's own signed call and waits until the FINALIZED
+// chain shows it: request_completion for an Active lease, cancel_unstarted_lease for
+// one that is still Created after notStartedWait. A lease that starts while the
+// cancel is in flight is then completed.
+func (c *Client) Stop(ctx context.Context, leaseID uint64, wait time.Duration) (StopOutcome, error) {
 	if err := c.EnsureVersion(ctx); err != nil {
-		return err
+		return 0, err
+	}
+	if wait <= 0 {
+		wait = 120 * time.Second
 	}
 	state, err := c.waitWhileNotStarted(ctx, leaseID)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if state == LeaseStateCreated {
-		return notStartedError(leaseID)
+		started, err := c.cancelUnstarted(ctx, leaseID, wait)
+		if err != nil {
+			return 0, err
+		}
+		if !started {
+			return StopCancelled, nil
+		}
 	}
+	return StopCompleted, c.requestCompletion(ctx, leaseID, wait)
+}
+
+// submitTenantCall signs and submits one encoded call with the tenant's key.
+func (c *Client) submitTenantCall(ctx context.Context, call []byte) error {
 	version, err := c.RuntimeVersion(ctx)
 	if err != nil {
 		return err
@@ -99,11 +159,50 @@ func (c *Client) RequestCompletion(ctx context.Context, leaseID uint64, wait tim
 	if err != nil {
 		return err
 	}
-	if _, err := c.SignAndSubmit(ctx, EncodeRequestCompletionCall(leaseID), nonce, version, genesis); err != nil {
-		return fmt.Errorf("submit request_completion: %w", err)
+	_, err = c.SignAndSubmit(ctx, call, nonce, version, genesis)
+	return err
+}
+
+// cancelUnstarted cancels a Created lease. started is true when the lease became
+// Active first, so the caller completes it instead.
+func (c *Client) cancelUnstarted(ctx context.Context, leaseID uint64, wait time.Duration) (started bool, err error) {
+	if err := c.submitTenantCall(ctx, EncodeCancelUnstartedLeaseCall(leaseID)); err != nil {
+		return false, fmt.Errorf("submit cancel_unstarted_lease: %w", err)
 	}
-	if wait <= 0 {
-		wait = 120 * time.Second
+	deadline := time.Now().Add(wait)
+	for {
+		lease, found, err := c.Lease(ctx, leaseID)
+		if err != nil {
+			return false, err
+		}
+		if found && lease.State == LeaseStateActive {
+			return true, nil
+		}
+		cancelled, err := c.CancelledUnstarted(ctx, leaseID)
+		if err != nil {
+			return false, err
+		}
+		if cancelled {
+			return false, nil
+		}
+		if time.Now().After(deadline) {
+			return false, fmt.Errorf("lease %d was not cancelled on the finalized head in time: the chain refuses the cancel if this key is not the lease's consumer or the provider has already confirmed the deployment, in which case stop again once the lease is Active", leaseID)
+		}
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+// requestCompletion signs the tenant's stop for an Active lease, then waits until
+// the FINALIZED lease reads Completed. The chain is the evidence, never the
+// relay's acknowledgement. A lease that is not Active is refused by the pallet
+// (NotActive), which surfaces here as a submission or a timeout.
+func (c *Client) requestCompletion(ctx context.Context, leaseID uint64, wait time.Duration) error {
+	if err := c.submitTenantCall(ctx, EncodeRequestCompletionCall(leaseID)); err != nil {
+		return fmt.Errorf("submit request_completion: %w", err)
 	}
 	deadline := time.Now().Add(wait)
 	for {

@@ -794,6 +794,33 @@ start_chain_verify_agent() {
   start_chain_mode_agent "$1" "$2" "$3" "$4" "verify"
 }
 
+# launch_agent <work_dir> <pid_file> -- starts `agent-cli start` in work_dir,
+# logging to work_dir/start.log, and passes the genesis gate.
+launch_agent() {
+  local work_dir="$1" pid_file="$2"
+  # On a restart, the gate below must not read the previous process's log.
+  rm -f "$work_dir/start.log"
+  # `exec` for the same reason start_provider_agent's does: $! must be
+  # agent-cli's real pid so the suite's kill and the cleanup trap reach it.
+  # The server TLS environment stays inside the subshell.
+  ( cd "$work_dir" || exit 1
+    eval "$(agent_server_tls_env)"
+    exec "$E2E_BIN_DIR/agent-cli" start >"$work_dir/start.log" 2>&1
+  ) &
+  local agent_pid=$!
+  echo "$agent_pid" >"$pid_file"
+  register_cleanup "kill $agent_pid >/dev/null 2>&1 || true; wait $agent_pid 2>/dev/null || true"
+  # The genesis gate runs once the Agent has logged its spec's genesis, before
+  # its join can time out for 15 minutes with no peer.
+  # Both a mismatch (1) and an unreadable hash (2) stop the start, each with
+  # its own GENESIS GATE message.
+  if ! wait_until 60 2 "the Agent's genesis hash line" grep -q "Genesis hash:" "$work_dir/start.log"; then
+    log "GENESIS GATE: UNREADABLE -- the Agent logged no genesis hash within 60s. This is the gate, not the join."
+    return 1
+  fi
+  genesis_matches_agent "$work_dir/start.log"
+}
+
 # start_chain_mode_agent <work_dir> <listen_port> <chain_spec_path> <pid_file> <mode> [mailboxes_url]
 # start_chain_verify_agent's shape, parameterized by chain mode (Phase B,
 # issue #228 / ADR-044 §4): <mode> is `verify` (Phase A) or `pull` (Phase B
@@ -846,8 +873,28 @@ start_chain_mode_agent() {
     sed -i "s/^  chain_mode: off$/  chain_mode: ${mode}/" config.yaml
     sed -i "s|^  chain_spec_path: ''$|  chain_spec_path: '${chain_spec_path}'|" config.yaml
     grep -q "^  chain_mode: ${mode}$" config.yaml || { echo "config.yaml: chain_mode was not flipped to ${mode}" >&2; exit 1; }
+    if [[ -n "${E2E_AGENT_PAYMENT:-}" ]]; then
+      # [chain.payment] (ADR-029 Amendment 2): the Agent starts a lease only
+      # once its escrow is funded on these terms. Opt-in: a suite that sets it
+      # must fund every lease it expects to see deployed. The escrow must cover
+      # E2E_AGENT_MIN_FUNDED_SECS (default 60) at the workload's limits.
+      local funded_secs="${E2E_AGENT_MIN_FUNDED_SECS:-60}"
+      sed -i "s/^  chain_mode: ${mode}$/&\n  payment:\n    min_price_cpu_core_second: 1\n    min_funded_secs: ${funded_secs}/" config.yaml
+      grep -q "^    min_funded_secs: ${funded_secs}\$" config.yaml || { echo "config.yaml: chain.payment was not added" >&2; exit 1; }
+    fi
     grep -q "^  chain_spec_path: '${chain_spec_path}'\$" config.yaml || { echo "config.yaml: chain_spec_path was not set" >&2; exit 1; }
     grep -q '^  source: light_client$' config.yaml || { echo "config.yaml: unexpected chain source (expected the light_client default)" >&2; exit 1; }
+    if [[ -n "${E2E_AGENT_QUICK_STATEMENTS:-}" ]]; then
+      # Statements and the closing within a test's time (hourly by default).
+      sed -i -e "s/^  partial_statement_secs: .*/  partial_statement_secs: 20/" \
+        -e "s/^  partial_statement_min_charge: .*/  partial_statement_min_charge: 1/" \
+        -e "s/^  close_escrow_wait_secs: .*/  close_escrow_wait_secs: 30/" config.yaml
+      sed -i "s/^    min_funded_secs: 60$/    min_funded_secs: 1/" config.yaml
+      for setting in '  partial_statement_secs: 20' '  partial_statement_min_charge: 1' \
+        '  close_escrow_wait_secs: 30' '    min_funded_secs: 1'; do
+        grep -qx "$setting" config.yaml || { echo "config.yaml: '$setting' was not set" >&2; exit 1; }
+      done
+    fi
     if [[ -n "${E2E_AGENT_ZONE:-}" ]]; then
       # Optional placement zone (ADR-026): the Agent declares it in its join
       # capabilities and in its on-chain offer (declare_offer_attributes), and a
@@ -910,8 +957,24 @@ start_chain_mode_agent() {
   # verification, before the join (the Control Plane verifies nothing).
   register_and_verify_agent_provider "$work_dir" "$agent_account" || return 1
 
+  # No Control Plane (suite 70's key rotation run): the Agent is started as it
+  # is and bonds, activates and publishes its offer by itself. Echoes the chain
+  # account, since there is no Control Plane provider id.
+  if [[ -n "${E2E_AGENT_NO_JOIN:-}" ]]; then
+    launch_agent "$work_dir" "$pid_file" || return 1
+    echo "$agent_account"
+    return 0
+  fi
+
   local join_output provider_id
   eval "$(agent_client_tls_env)"
+  if [[ -n "${E2E_AGENT_ENROLL:-}" ]]; then
+    # ADR-027: with no static client certificate the join enrolls the Agent, as
+    # on a real provider and in the Compose stack, and the Control Plane issues it
+    # a certificate in its own name. The calls the Control Plane binds to the
+    # certificate (the attestation entries) are refused under the shared dev one.
+    unset TLS_CERT_FILE TLS_KEY_FILE
+  fi
   if ! join_output="$(agent_join_with_retry "$work_dir")"; then
     log "${mode} agent join in $work_dir did not succeed after 5 attempts"
     return 1
@@ -921,27 +984,15 @@ start_chain_mode_agent() {
     log "${mode} agent in $work_dir did not report a valid provider_id"
     return 1
   fi
+  if [[ -n "${E2E_AGENT_ENROLL:-}" ]] && ! grep -q "certificate issued and persisted" <<<"$join_output"; then
+    log "the ${mode} agent joined without a certificate of its own (E2E_AGENT_ENROLL is set): $join_output"
+    return 1
+  fi
   register_cleanup "redis_exec DEL \"openinfra:heartbeat:$provider_id\" >/dev/null 2>&1 || true"
   register_cleanup "psql_exec \"DELETE FROM provider_chain_registrations WHERE provider_id='$provider_id'; DELETE FROM provider_join_completions WHERE provider_id='$provider_id'; DELETE FROM provider_join_challenges WHERE provider_id='$provider_id'; DELETE FROM providers WHERE provider_id='$provider_id';\" >/dev/null 2>&1 || true"
 
   eval "$(agent_server_tls_env)"
-  # `exec` for the same reason start_provider_agent's does: $! must be
-  # agent-cli's real pid so the suite's kill and the cleanup trap reach it.
-  ( cd "$work_dir" || exit 1
-    exec "$E2E_BIN_DIR/agent-cli" start >"$work_dir/start.log" 2>&1
-  ) &
-  local agent_pid=$!
-  echo "$agent_pid" >"$pid_file"
-  register_cleanup "kill $agent_pid >/dev/null 2>&1 || true; wait $agent_pid 2>/dev/null || true"
-  # The genesis gate runs once the Agent has logged its spec's genesis, before
-  # its join can time out for 15 minutes with no peer.
-  # Both a mismatch (1) and an unreadable hash (2) stop the start, each with
-  # its own GENESIS GATE message.
-  if ! wait_until 60 2 "the Agent's genesis hash line" grep -q "Genesis hash:" "$work_dir/start.log"; then
-    log "GENESIS GATE: UNREADABLE -- the Agent logged no genesis hash within 60s. This is the gate, not the join."
-    return 1
-  fi
-  genesis_matches_agent "$work_dir/start.log" || return 1
+  launch_agent "$work_dir" "$pid_file" || return 1
 
   if ! wait_until 15 1 "heartbeat TTL for $provider_id" heartbeat_ttl_positive "$provider_id"; then
     log "${mode} agent in $work_dir never reported a live heartbeat; last lines of its log:"

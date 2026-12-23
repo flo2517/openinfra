@@ -3,6 +3,8 @@ package eventlog_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"testing"
 
@@ -312,5 +314,127 @@ func TestSubmitProviderSignedFailsClosedWhenAnchorCheckErrors(t *testing.T) {
 	err := repository.SubmitProviderSigned(ctx, "provider-a", entry, [32]byte{})
 	if !errors.Is(err, eventlog.ErrAnchorCheckUnavailable) {
 		t.Fatalf("SubmitProviderSigned() = %v, want ErrAnchorCheckUnavailable", err)
+	}
+}
+
+// leaseProviderStub answers who holds a lease on chain with a fixed result.
+type leaseProviderStub struct {
+	account [32]byte
+	found   bool
+	err     error
+	calls   *int
+}
+
+func (l leaseProviderStub) LeaseProviderAtBlock(uint64, [32]byte) ([32]byte, bool, error) {
+	if l.calls != nil {
+		*l.calls++
+	}
+	return l.account, l.found, l.err
+}
+
+func accountID(key [32]byte) string {
+	digest := sha256.Sum256(key[:])
+	return hex.EncodeToString(digest[:])
+}
+
+// A tenant that schedules on chain directly leaves no workloads row here, so
+// the lease the entry anchors to decides which provider holds it (ADR-039
+// Amendment 4). RUNNING and STOPPED are both stored, in order.
+func TestSubmitProviderSignedAcceptsATenantScheduledLease(t *testing.T) {
+	ctx, pool := newEventLogTestPool(t)
+	signer := newTestSigner(t)
+	providerID := accountID(signer.PublicKey())
+	subject := providerID + ":" + uuid.NewString()
+	repository := eventlog.NewPostgresRepository(pool)
+	repository.SetChainAnchorChecker(anchorStub{anchored: true})
+	repository.SetLeaseProviderReader(leaseProviderStub{account: signer.PublicKey(), found: true})
+
+	running := attestedEntry(t, signer, subject, &eventlog.ChainAnchor{LeaseID: 7})
+	stopped := eventlog.Sign(signer, eventlog.SubjectProviderAttested, []byte(subject), 2, running.EventID, "STOPPED", []byte(`{"state":"STOPPED"}`), &eventlog.ChainAnchor{LeaseID: 7})
+	for _, entry := range []eventlog.Entry{running, stopped} {
+		if err := repository.SubmitProviderSigned(ctx, providerID, entry, signer.PublicKey()); err != nil {
+			t.Fatalf("SubmitProviderSigned(%s) = %v, want nil", entry.EventType, err)
+		}
+	}
+	entries, err := repository.ExportSubject(ctx, eventlog.SubjectProviderAttested, []byte(subject), 0, 0)
+	if err != nil || len(entries) != 2 || entries[0].EventType != "RUNNING" || entries[1].EventType != "STOPPED" {
+		t.Fatalf("ExportSubject() = %d entries, %v; want RUNNING then STOPPED", len(entries), err)
+	}
+}
+
+func TestSubmitProviderSignedRefusesAnUnrecordedWorkloadWithoutTheLease(t *testing.T) {
+	ctx, pool := newEventLogTestPool(t)
+	signer := newTestSigner(t)
+	other := newTestSigner(t)
+	providerID := accountID(signer.PublicKey())
+	holds := leaseProviderStub{account: signer.PublicKey(), found: true}
+	anchor := &eventlog.ChainAnchor{LeaseID: 7}
+	attested := func(workload string, anchor *eventlog.ChainAnchor) eventlog.Entry {
+		return attestedEntry(t, signer, providerID+":"+workload, anchor)
+	}
+	id := uuid.NewString()
+	for name, test := range map[string]struct {
+		reader eventlog.LeaseProviderReader
+		entry  eventlog.Entry
+	}{
+		"no reader configured":         {nil, attested(id, anchor)},
+		"lease held by another":        {leaseProviderStub{account: other.PublicKey(), found: true}, attested(id, anchor)},
+		"lease absent at the anchor":   {leaseProviderStub{account: signer.PublicKey()}, attested(id, anchor)},
+		"no anchor":                    {holds, attested(id, nil)},
+		"workload id is not a UUID":    {holds, attested("not-a-uuid", anchor)},
+		"workload id is not canonical": {holds, attested("{"+id+"}", anchor)},
+		"the workload lifecycle class": {holds, providerEntry(t, signer, id, anchor)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			repository := eventlog.NewPostgresRepository(pool)
+			repository.SetChainAnchorChecker(anchorStub{anchored: true})
+			if test.reader != nil {
+				repository.SetLeaseProviderReader(test.reader)
+			}
+			err := repository.SubmitProviderSigned(ctx, providerID, test.entry, signer.PublicKey())
+			if !errors.Is(err, eventlog.ErrNotSubjectOwner) {
+				t.Fatalf("SubmitProviderSigned() = %v, want ErrNotSubjectOwner", err)
+			}
+		})
+	}
+	if n := countRows(t, ctx, pool, `SELECT count(*) FROM event_log`); n != 0 {
+		t.Fatalf("event_log rows = %d, want 0", n)
+	}
+}
+
+// The chain never overrides this Control Plane's own record of the workload.
+func TestSubmitProviderSignedKeepsTheRecordedHolder(t *testing.T) {
+	ctx, pool := newEventLogTestPool(t)
+	owner := newTestSigner(t)
+	workloadID := seedProviderWorkload(t, ctx, pool, "provider-a", owner)
+	signer := newTestSigner(t)
+	providerID := accountID(signer.PublicKey())
+	calls := 0
+	repository := eventlog.NewPostgresRepository(pool)
+	repository.SetChainAnchorChecker(anchorStub{anchored: true})
+	repository.SetLeaseProviderReader(leaseProviderStub{account: signer.PublicKey(), found: true, calls: &calls})
+	entry := attestedEntry(t, signer, providerID+":"+workloadID, &eventlog.ChainAnchor{LeaseID: 7})
+	if err := repository.SubmitProviderSigned(ctx, providerID, entry, signer.PublicKey()); !errors.Is(err, eventlog.ErrNotSubjectOwner) {
+		t.Fatalf("SubmitProviderSigned() = %v, want ErrNotSubjectOwner", err)
+	}
+	if calls != 0 {
+		t.Fatalf("the chain was read %d times for a recorded workload, want 0", calls)
+	}
+}
+
+// A chain that cannot answer is an outage, not a refusal: nothing is recorded.
+func TestSubmitProviderSignedLeaseHolderUnreadableIsNotARefusal(t *testing.T) {
+	ctx, pool := newEventLogTestPool(t)
+	signer := newTestSigner(t)
+	providerID := accountID(signer.PublicKey())
+	repository := eventlog.NewPostgresRepository(pool)
+	repository.SetChainAnchorChecker(anchorStub{anchored: true})
+	repository.SetLeaseProviderReader(leaseProviderStub{err: errors.New("node unreachable")})
+	entry := attestedEntry(t, signer, providerID+":"+uuid.NewString(), &eventlog.ChainAnchor{LeaseID: 7})
+	if err := repository.SubmitProviderSigned(ctx, providerID, entry, signer.PublicKey()); !errors.Is(err, eventlog.ErrAnchorCheckUnavailable) {
+		t.Fatalf("SubmitProviderSigned() = %v, want ErrAnchorCheckUnavailable", err)
+	}
+	if n := countRows(t, ctx, pool, `SELECT count(*) FROM event_log_rejections`); n != 0 {
+		t.Fatalf("event_log_rejections = %d, want 0", n)
 	}
 }

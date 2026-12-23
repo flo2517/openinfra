@@ -1,12 +1,10 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 
 use frame_support::{
-    dispatch::{DispatchResultWithPostInfo, Pays, PostDispatchInfo},
     pallet_prelude::*,
     traits::{EnsureOrigin, Get, OriginTrait},
-    weights::Weight,
 };
-use frame_system::{pallet_prelude::*, RawOrigin};
+use frame_system::RawOrigin;
 pub use pallet::*;
 
 pub trait ProviderInspector<AccountId> {
@@ -59,30 +57,15 @@ where
     }
 }
 
-pub trait WeightInfo {
-    fn submit_score() -> Weight;
-    fn update_vector() -> Weight;
-    fn record_availability() -> Weight;
-}
-impl WeightInfo for () {
-    fn submit_score() -> Weight {
-        Weight::zero()
-    }
-    fn update_vector() -> Weight {
-        Weight::zero()
-    }
-    fn record_availability() -> Weight {
-        Weight::zero()
-    }
-}
-
+/// The pallet has no extrinsic: reputation is written only through
+/// [`pallet::Pallet::set_dimension_score`], by the scoring pallet's round
+/// aggregation (ADR-011 §5).
 #[frame_support::pallet]
 pub mod pallet {
     use super::*;
 
     #[pallet::config]
     pub trait Config: frame_system::Config<RuntimeEvent: From<Event<Self>>> {
-        type UpdateOrigin: EnsureOrigin<Self::RuntimeOrigin>;
         type ProviderInspector: ProviderInspector<Self::AccountId>;
         /// Backs [`EnsureActiveValidator`]; the runtime wires this to
         /// `pallet-network-validator`'s registry (ADR-011).
@@ -91,9 +74,6 @@ pub mod pallet {
         type DefaultScore: Get<u32>;
         #[pallet::constant]
         type MaxScore: Get<u32>;
-        #[pallet::constant]
-        type MaxDelta: Get<u32>;
-        type WeightInfo: WeightInfo;
     }
 
     #[pallet::pallet]
@@ -132,11 +112,6 @@ pub mod pallet {
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
     pub enum Event<T: Config> {
-        ReputationUpdated {
-            provider: T::AccountId,
-            old_score: u32,
-            new_score: u32,
-        },
         VectorUpdated {
             provider: T::AccountId,
             vector: ReputationVector,
@@ -146,138 +121,8 @@ pub mod pallet {
     #[pallet::error]
     pub enum Error<T> {
         ProviderNotRegistered,
-        InvalidConfiguration,
-        DeltaOutOfBounds,
         VectorValueOutOfBounds,
         AvailabilityOutOfBounds,
-        InvalidAvailabilitySamples,
-    }
-
-    #[pallet::call]
-    impl<T: Config> Pallet<T> {
-        #[pallet::call_index(0)]
-        #[pallet::weight(T::WeightInfo::submit_score())]
-        pub fn submit_score(
-            origin: OriginFor<T>,
-            provider: T::AccountId,
-            delta: i32,
-        ) -> DispatchResultWithPostInfo {
-            T::UpdateOrigin::ensure_origin(origin)?;
-            ensure!(
-                T::ProviderInspector::is_registered(&provider),
-                Error::<T>::ProviderNotRegistered
-            );
-            ensure!(
-                T::DefaultScore::get() <= T::MaxScore::get(),
-                Error::<T>::InvalidConfiguration
-            );
-            let magnitude = delta.unsigned_abs();
-            ensure!(
-                magnitude <= T::MaxDelta::get(),
-                Error::<T>::DeltaOutOfBounds
-            );
-            let old_score =
-                ReputationScores::<T>::get(&provider).unwrap_or_else(T::DefaultScore::get);
-            let new_score = if delta >= 0 {
-                old_score.saturating_add(magnitude).min(T::MaxScore::get())
-            } else {
-                old_score.saturating_sub(magnitude)
-            };
-            ReputationScores::<T>::insert(&provider, new_score);
-            let mut vector =
-                ReputationVectors::<T>::get(&provider).unwrap_or_else(|| Self::default_vector());
-            vector.availability = new_score;
-            vector.global = Self::global(&vector);
-            ReputationVectors::<T>::insert(&provider, vector);
-            Self::deposit_event(Event::ReputationUpdated {
-                provider,
-                old_score,
-                new_score,
-            });
-            // ADR-046 §2 (issue #230): submit_score is a duty -- "the
-            // submission is accepted" by an active Network Validator
-            // (UpdateOrigin is the validator-gated origin). Every refusal
-            // above keeps its fee; the accepted score write is free. The
-            // ADR row's "for a round it is assigned to" phrasing has no
-            // round concept in THIS pallet (rounds live in
-            // pallet-network-validator, whose calls ADR-046 §2 does not
-            // name); the pallet's own acceptance conditions are the
-            // acceptance this duty row can mean here.
-            Ok(PostDispatchInfo {
-                actual_weight: None,
-                pays_fee: Pays::No,
-            })
-        }
-
-        #[pallet::call_index(1)]
-        #[pallet::weight(T::WeightInfo::update_vector())]
-        pub fn update_vector(
-            origin: OriginFor<T>,
-            provider: T::AccountId,
-            compute: u32,
-            storage: u32,
-            network: u32,
-            availability: u32,
-            reliability: u32,
-        ) -> DispatchResult {
-            T::UpdateOrigin::ensure_origin(origin)?;
-            ensure!(
-                T::ProviderInspector::is_registered(&provider),
-                Error::<T>::ProviderNotRegistered
-            );
-            for value in [compute, storage, network, availability, reliability] {
-                ensure!(
-                    value <= T::MaxScore::get(),
-                    Error::<T>::VectorValueOutOfBounds
-                );
-            }
-            let vector = ReputationVector {
-                compute,
-                storage,
-                network,
-                availability,
-                reliability,
-                global: Self::global_values(compute, storage, network, availability, reliability),
-            };
-            ReputationVectors::<T>::insert(&provider, vector);
-            ReputationScores::<T>::insert(&provider, availability);
-            Self::deposit_event(Event::VectorUpdated { provider, vector });
-            Ok(())
-        }
-
-        /// Convert a validator's integer availability observation into the
-        /// availability component.  Basis points avoid floats in consensus.
-        #[pallet::call_index(2)]
-        #[pallet::weight(T::WeightInfo::record_availability())]
-        pub fn record_availability(
-            origin: OriginFor<T>,
-            provider: T::AccountId,
-            availability_bps: u32,
-            sample_count: u32,
-        ) -> DispatchResult {
-            T::UpdateOrigin::ensure_origin(origin)?;
-            ensure!(
-                T::ProviderInspector::is_registered(&provider),
-                Error::<T>::ProviderNotRegistered
-            );
-            ensure!(
-                availability_bps <= 10_000,
-                Error::<T>::AvailabilityOutOfBounds
-            );
-            ensure!(sample_count > 0, Error::<T>::InvalidAvailabilitySamples);
-            let score = availability_bps
-                .checked_mul(T::MaxScore::get())
-                .ok_or(Error::<T>::VectorValueOutOfBounds)?
-                / 10_000;
-            let mut vector =
-                ReputationVectors::<T>::get(&provider).unwrap_or_else(|| Self::default_vector());
-            vector.availability = score;
-            vector.global = Self::global(&vector);
-            ReputationVectors::<T>::insert(&provider, vector);
-            ReputationScores::<T>::insert(&provider, score);
-            Self::deposit_event(Event::VectorUpdated { provider, vector });
-            Ok(())
-        }
     }
 
     /// One component of the reputation vector. Declared here (rather than
@@ -341,8 +186,7 @@ pub mod pallet {
             ReputationVectors::<T>::insert(provider, vector);
             if matches!(dimension, VectorDimension::Availability) {
                 // Keep the legacy scalar score in step with the
-                // availability component, as submit_score/record_availability
-                // already do.
+                // availability component.
                 ReputationScores::<T>::insert(provider, score);
             }
             Self::deposit_event(Event::VectorUpdated {

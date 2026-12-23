@@ -19,6 +19,12 @@ inputs:
     description: Value for OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED in .env (true or false)
     required: false
     default: "false"
+  agent-chain-mode:
+    description: >-
+      Chain mode of the Compose Provider Agent (off, verify or pull), passed to
+      make dev-up as AGENT_CHAIN_MODE (ADR-044 Amendment 2).
+    required: false
+    default: "off"
 runs:
   using: composite
   steps:
@@ -55,6 +61,7 @@ runs:
       env:
         BUILDX_CACHE_DIR: ${{ inputs.buildx-cache-dir }}
         BUILDX_NODE_CACHE_DIR: ${{ inputs.node-cache-dir }}
+        AGENT_CHAIN_MODE: ${{ inputs.agent-chain-mode }}
         # Compose 5 builds through bake by default, and bake refuses the local
         # cache directory without an fs entitlement (run 50854086793). Classic
         # `docker buildx build` takes the same cache flags without it.
@@ -63,4 +70,5 @@ runs:
         set -euo pipefail
         mkdir -p "$BUILDX_CACHE_DIR"
         if [[ -n "$BUILDX_NODE_CACHE_DIR" ]]; then mkdir -p "$BUILDX_NODE_CACHE_DIR"; fi
-        make dev-up COMPOSE_EXTRA="-f deployments/docker-compose.ci-cache.yml"
+        case "$AGENT_CHAIN_MODE" in off|verify|pull) ;; *) echo "dev-stack: agent-chain-mode must be off, verify or pull" >&2; exit 1 ;; esac
+        make dev-up COMPOSE_EXTRA="-f deployments/docker-compose.ci-cache.yml" AGENT_CHAIN_MODE="$AGENT_CHAIN_MODE"
