@@ -4916,6 +4916,8 @@ mod tests {
             // ADR-077 I2: the finalized lease's consumer, for a function's tenant.
             ("agent-api/src/specdelivery.rs", 1),
             ("agent-chain/src/delivery.rs", 1),
+            // FN14: a restored function's tenant, read from the finalized lease.
+            ("agent-cli/src/main.rs", 1),
             // The definition.
             ("agent-core/src/tenant.rs", 1),
             ("agent-executor/src/lib.rs", 4),
@@ -10760,8 +10762,10 @@ mod image_pinning_tests {
                     .map_or(0, |at| at + 1);
                 let name = &head[start..];
                 let digest = &text[index + "@sha256:".len()..];
+                // A shell variable is not a reference yet: its value is made by the suite.
+                let is_variable = digest.starts_with('$');
                 let digest = digest.get(..64).unwrap_or("");
-                if digest.len() != 64 || name.is_empty() {
+                if is_variable || digest.len() != 64 || name.is_empty() {
                     continue;
                 }
                 assert!(

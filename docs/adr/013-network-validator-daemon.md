@@ -3,7 +3,8 @@
 ## Status
 
 Accepted. Amendment 1 (end of this file, 2026-12-23) moves the Agent's address to a record the
-provider signs, kept off chain, and the validator allowlist to finalized chain state.
+provider signs, kept off chain, and the validator allowlist to finalized chain state. Amendment 2
+(2026-12-23) publishes the network's mailbox list in the chain spec.
 
 **Implementation status (post-acceptance):** all five slices from §3 are
 now implemented. Slice 5 (round closing/disputes) split across two
@@ -243,14 +244,16 @@ state, and must check that the provider is Verified or Active.
 - A PUT whose `signed_at` is not newer than the held one gets 409. The same bytes again get 204, so an
   Agent can refill a mailbox that restarted.
 - A GET returns the held record until it expires, then 404. A missing record gives 404 only once the
-  mailbox could accept records for six minutes (`--endpoint-warmup`), and 503 before. That time counts from
-  the first good provider-list read after a start or after the list went stale.
+  mailbox could accept that key's record for six minutes (`--endpoint-warmup`), and 503 before. That time
+  counts from the first good provider-list read that has the key as Verified or Active, and starts again
+  after the list went stale. A new provider, a key just rotated to, a key that is not live and a full store
+  therefore give 503.
 - 30 PUTs per minute per source address (per /64 for IPv6).
 - The store does not check the `host:port` form or the address range. Every reader applies §5 itself.
 
 ### §3. What the validator does with it
 
-With `VALIDATOR_ENDPOINT_MAILBOXES` set, every mailbox is asked in parallel under one deadline of 5 s, and
+With mailboxes (Amendment 2 says which), every mailbox is asked in parallel under one deadline of 5 s, and
 the validator verifies each answer itself. It keeps the newest valid record per provider account and uses
 it for 5 minutes before it reads again.
 
@@ -263,9 +266,9 @@ it for 5 minutes before it reads again.
 | No record is held, and a counted mailbox failed or answered anything else | with the fallback off: no score, tried again later. With it on: the dashboard is asked |
 | The provider is not Verified or Active on chain | no dial, no score |
 
-- "No record" and "refused" need at least two counted mailboxes and no failure among them in that read. A
+- "No record" and "refused" need counted mailboxes of at least two parties (Amendment 2, §B) and no failure among them in that read. A
   mailbox that gave no usable answer for 10 minutes is left out of the count, which never goes below two.
-  With one mailbox configured there is no such verdict, unless the test switch
+  With one party there is no such verdict, unless the test switch
   `VALIDATOR_SINGLE_MAILBOX_VERDICTS=true` is set.
 - A missing record is not scored in the first 10 minutes after the provider became live for this
   validator, or after its key changed (at most once an hour for key changes).
@@ -293,7 +296,7 @@ the dashboard's `agent-endpoint` route stay for deployments without them.
   cannot, when mailboxes are configured. It checks the form, not the range: an Agent with a private address
   starts, publishes it, and is refused by validators.
 
-**§5b. Publisher rules (the Agent).** Off unless `AGENT_ENDPOINT_MAILBOXES` is set.
+**§5b. Publisher rules (the Agent).** Off unless there are mailboxes (Amendment 2, §A).
 
 - It signs with its identity key, which is the provider's present key on chain.
 - `signed_at` strictly increases, across restarts and clock changes. The last value is saved before a
@@ -356,8 +359,8 @@ reached over `http://` only, is closed: see "Transport" in §8.
    input for it, but the Agent always passes "unchanged", because the served certificate is fixed until a
    restart. The module comment "republished on any change of its endpoint or bandwidth" is true only
    through a restart.
-3. **One configured mailbox.** Comments in `records.go` and one line of the operator's page say that a
-   single mailbox decides alone. It does not, unless the test switch is set.
+3. **One configured mailbox.** Closed with Amendment 2: the comments and the operator's page now say that
+   a single mailbox does not decide alone, unless the test switch is set.
 4. **"Refused" does not cover a held record.** If the provider publishes a newer record that fails §5, the
    validator keeps using the older one it holds.
 5. **Wrong-key error.** The Rust side reports a key that is not a curve point as `BadKey`, the Go side as
@@ -377,3 +380,82 @@ needs its own domain string and its own ADR.
 - **The address on chain:** needs no mailbox, and publishes home addresses for ever.
 - **A counter for the order:** a single record at the maximum value blocks the key for good.
 - **Pinning the certificate:** each renewal would fail challenges until the record is sent again.
+
+## Amendment 2: the network's mailbox list (Accepted 2026-12-23, decided by the coordinator under Florian's delegation for technical ADRs)
+
+The decision: each network publishes **one list of mailboxes in its chain spec file**, and the Agents and
+the validators both use it by default. Each entry names the one certificate authority (CA) that may vouch
+for that mailbox. The code comes with this text. The operator's page is
+`docs/provider-agent/endpoint-records.md`.
+
+### Why
+
+Since #762 a provider with no record is scored zero. Until now each side chose its mailboxes alone:
+
+- An honest provider that published to other mailboxes than those the validators read was scored zero, and
+  nothing told it so (RR11).
+- One CA file served every mailbox, so the authority of one operator could vouch for the mailbox of
+  another, and one party could then give both "no record" answers (HT2).
+
+### §A. The list
+
+It is the `endpointMailboxes` property of the chain spec:
+
+```json
+"properties": {
+  "endpointMailboxes": [
+    { "url": "https://mailbox.example:8443", "operator": "Example", "ca": "-----BEGIN CERTIFICATE-----\n..." }
+  ]
+}
+```
+
+- 1 to 8 entries, each with exactly these three fields. `url` is `https://host[:port][/prefix]` in one
+  spelling. `ca` is one certificate of an authority with an Ed25519 key (ADR-048).
+- One bad entry refuses the whole list. The Agent and the validator then do not start, also when the operator
+  set their own list, since it could not be compared. Both programs run the same accepted and
+  refused cases (`control-plane/internal/networkvalidator/testdata/network-mailboxes.json`).
+- **Both sides read it from the spec file they were given, never from a node.** The genesis hash does not
+  cover the properties, so a node run by someone else could name its own mailboxes. The Agent reads
+  `chain_spec_path` and obeys its `chain_spec_sha256` pin. The validator trusts only a file its operator
+  installed, `VALIDATOR_CHAIN_SPEC_FILE`, and does not ask even its own node (`system_properties`): it
+  cannot tell its own node from a remote one behind the same address.
+- Both print the SHA-256 of the list at start, the same value for the same list. `networkvalidator mailboxes
+  <file>` checks a file and prints it.
+- An Agent that has a chain and an advertised endpoint publishes to **every** entry. This is new: with a
+  published list, publication is on without a setting.
+- An operator's own list (`AGENT_ENDPOINT_MAILBOXES`, `VALIDATOR_ENDPOINT_MAILBOXES`) replaces the published
+  one, with a warning on both sides. If it has no mailbox in common with the published list, the validator
+  logs an error at start and the Agent logs one at start and every hour.
+
+### §B. Which mailboxes count as two
+
+- Each mailbox is verified with its own CA only. There is no common pool.
+- "No record" and "refused" need mailboxes of two parties. Two mailboxes are one party if they have the same
+  host, a CA key in common, or the same `operator`. The key is compared, not the certificate: a renewed
+  certificate for the same key is the same authority.
+- The same rule applies to an operator's own list. It takes one CA file per mailbox, in the same order. A
+  single file for all is accepted, and those mailboxes then count as one and give no such verdict.
+- Two names and two keys do not prove two operators. Whoever publishes the list vouches for that.
+
+### §C. Changing the list
+
+- **A change means a new spec file and a restart** of the Agent and the validator. Nothing is updated
+  while they run. The genesis and the chain do not change, but the file's hash does: an Agent with
+  `chain_spec_sha256` needs the new value.
+- Order: Agents first, validators after. The old and the new list share entries of at least two parties
+  until everyone has moved. Otherwise a healthy provider is "no record" for a validator that moved before it.
+- The Agent's saved copy of the validator list is bound to the `id` and `genesis` of the spec file, not to
+  the file's hash, so it stays valid when only the properties or the boot nodes change. This also fixes
+  Amendment 1 §1 for the light client: the copy was compared with the file's hash before the sync and
+  saved under the genesis hash after it, so it was refused at the next start. A copy written by an earlier version is
+  refused once and replaced at the next read of the chain.
+
+### Alternatives considered
+
+- **The list on chain, changed by governance:** a change would reach everyone without a new file or a
+  restart, and finalized state would protect the list. It needs a runtime change, a pallet and rules for
+  admission. It stays a later option, for when mailboxes change often or have many operators. §B would not
+  change.
+- **`system_properties` of the validator's own node:** see §A.
+- **Public certificate authorities:** they do not issue Ed25519 certificates (ADR-048), and any of them
+  could vouch for any mailbox.

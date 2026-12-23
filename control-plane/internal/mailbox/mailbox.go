@@ -136,6 +136,9 @@ const LeaseEncodedLen = 105
 const (
 	leaseConsumerStart = 32
 	leaseConsumerEnd   = 64
+	// leaseEndStart..leaseEndEnd is the end block (u32 LE), after start.
+	leaseEndStart = 100
+	leaseEndEnd   = 104
 )
 
 // SignatureHeader is the PUT header carrying the consumer's signature
@@ -273,6 +276,9 @@ type LeaseFacts struct {
 	Consumer [32]byte
 	// Provider is bytes 0..32: its present key signs the lease's peer records.
 	Provider [32]byte
+	// End is the lease's end block (bytes 100..104, u32 LE). ADR-069
+	// Amendment 3 accepts a lease record only while the lease is before it.
+	End uint32
 }
 
 // ChainValidator is the finalized-chain fact surface the mailbox validates
@@ -338,6 +344,7 @@ func leaseAt(ctx context.Context, rpc *blockchainbridge.RPCClient, head string, 
 	var facts LeaseFacts
 	copy(facts.Provider[:], value[:leaseConsumerStart])
 	copy(facts.Consumer[:], value[leaseConsumerStart:leaseConsumerEnd])
+	facts.End = binary.LittleEndian.Uint32(value[leaseEndStart:leaseEndEnd])
 	facts.State = value[LeaseEncodedLen-1]
 	return facts, true, nil
 }
@@ -415,13 +422,19 @@ type Logger interface {
 
 // Server is the mailbox's HTTP surface: the two ADR-045 §4 operations.
 type Server struct {
-	store   *Store
+	store *Store
+	// layers holds the image-layers parts (ADR-077 Amendment 1), one per lease.
+	layers  *LayersStore
 	secrets *SecretUpdateStore
 	// orders is nil unless EnableSnapshotOrders was called: with the route off the
 	// snapshot order mailbox holds nothing and answers 404 like any unknown path.
 	orders *SnapshotOrderStore
 	// endpoints is nil unless EnableEndpointRecords was called (ADR-013 §2).
 	endpoints *EndpointRecordStore
+	// leaseRecords and leaseMesh are nil unless EnableLeaseEndpointRecords was
+	// called (ADR-069 Amendment 3).
+	leaseRecords *LeaseEndpointStore
+	leaseMesh    MeshValidator
 	// peers and mesh are nil unless EnablePeerRecords was called (ADR-065 §3).
 	peers *PeerRecordStore
 	// refused bounds the false signatures a source can make the node read for.
@@ -435,6 +448,7 @@ type Server struct {
 func NewServer(store *Store, validator ChainValidator, log Logger) *Server {
 	return &Server{
 		store:     store,
+		layers:    NewLayersStore(maxLayersLeases),
 		secrets:   NewSecretUpdateStore(),
 		validator: validator,
 		log:       log,
@@ -463,10 +477,17 @@ func (s *Server) Handler() http.Handler {
 	if s.endpoints != nil {
 		mux.HandleFunc(endpointRecordsPathBase, s.endpointRecordsHandler)
 	}
+	if s.leaseRecords != nil {
+		mux.HandleFunc(leaseEndpointRecordsPathBase, s.leaseEndpointRecordsHandler)
+	}
 	if s.peers != nil {
 		mux.HandleFunc(peerRecordsPathBase, s.peerRecords)
 	}
 	mux.HandleFunc("/envelopes/", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, LayersPathSuffix) {
+			s.layersRoute(w, r)
+			return
+		}
 		leaseID, err := leaseIDFromPath(r.URL.Path)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
@@ -676,6 +697,7 @@ func (s *Server) deleteIfDone(ctx context.Context, leaseID uint64) (bool, error)
 func (s *Server) SweepOnce(ctx context.Context) int {
 	deleted := s.sweepSnapshotOrders(ctx)
 	deleted += s.sweepPeerRecords(ctx)
+	deleted += s.sweepLayers(ctx)
 	for _, leaseID := range s.store.LeaseIDs() {
 		didDelete, err := s.deleteIfDone(ctx, leaseID)
 		if err != nil {

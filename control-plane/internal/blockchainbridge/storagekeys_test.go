@@ -114,3 +114,19 @@ func TestCompactUintMatchesTheRustCodecVectors(t *testing.T) {
 		}
 	}
 }
+
+// The Agent derives the same key (agent-chain mesh_chain.rs pins it).
+func TestMeshNetworkStorageKeyVector(t *testing.T) {
+	var consumer, tag [32]byte
+	for i := range consumer {
+		consumer[i], tag[i] = 1, 2
+	}
+	want := "0x" +
+		"a16e0a1f66c55f8fe22f81e05ba3bbeb720645a519371eb29e7e2d4480ebb9ef" +
+		"c035f853fcd0f0589e30c9e2dc1a0f5701010101010101010101010101010101" +
+		"01010101010101010101010101010101fdf644cee9f9ba3d82d46809b692ab07" +
+		"0202020202020202020202020202020202020202020202020202020202020202"
+	if got := MeshNetworkStorageKey(consumer, tag); got != want {
+		t.Fatalf("MeshNetworkStorageKey = %s, want %s", got, want)
+	}
+}

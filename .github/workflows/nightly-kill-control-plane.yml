@@ -39,6 +39,11 @@ jobs:
             control-plane/go.sum
             protocol/generated/go/go.sum
 
+      # K8 (suite 99, run by suite 90) uses kernel WireGuard: fail before the
+      # build if the runner's kernel lost the module.
+      - name: Load WireGuard
+        run: sudo modprobe wireguard
+
       - name: Restore the BuildKit build cache
         id: restore-buildx
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0

@@ -1,0 +1,1 @@
+{"created":"1970-01-01T00:00:00Z","architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":["sha256:575f22c929fc1f10e6e7fcc70c7107370f3cce20a8c071c6368232ec8319e430"]},"history":[{"created":"1970-01-01T00:00:00Z","comment":"Imported from -"}],"config":{"Entrypoint":["/fn"]}}

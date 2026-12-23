@@ -21,9 +21,8 @@ const CHAIN_ALLOWLIST_INTERVAL: Duration = Duration::from_secs(30);
 /// The largest copy read back: 256 validators of 65 bytes, with room.
 const MAX_LIST_FILE_BYTES: u64 = 64 * 1024;
 
-/// Reads the persisted list. The first line is `binding <hex>`, the chain
-/// genesis (or the SHA-256 of the chain spec when the genesis is not known):
-/// a list with another binding is refused. Then one 64-character hex key per
+/// Reads the persisted list. The first line is `binding <hex>` (see
+/// `binding_for`): a list with another binding is refused. Then one 64-character hex key per
 /// line. `Ok(None)` when there is no file. The file must be a trusted one
 /// (agent-core's trusted-file rule); anything else is an error.
 pub fn load_persisted(path: &Path, binding: [u8; 32]) -> Result<Option<Vec<[u8; 32]>>, String> {
@@ -43,10 +42,7 @@ pub fn load_persisted(path: &Path, binding: [u8; 32]) -> Result<Option<Vec<[u8; 
         .and_then(decode_hex_key)
         .ok_or_else(|| format!("{}: no binding header", path.display()))?;
     if header != binding {
-        return Err(format!(
-            "{}: written for another chain or chain spec",
-            path.display()
-        ));
+        return Err(format!("{}: written for another chain", path.display()));
     }
     let mut keys = Vec::new();
     for line in lines {
@@ -80,19 +76,20 @@ pub fn persist(path: &Path, binding: [u8; 32], keys: &[[u8; 32]]) -> std::io::Re
     std::fs::rename(&tmp, path)
 }
 
-/// The binding the on-disk copy is tied to: the chain genesis once the source
-/// knows it, otherwise the SHA-256 of the chain-spec file. `None` when neither
-/// is available: the copy is then neither loaded nor written.
+/// The chain the on-disk copy is tied to. With the light client it is the genesis
+/// part of its spec file, known before any sync, so a restart with no chain access
+/// still loads the copy (EP3), and a spec whose properties or boot nodes changed
+/// does too. Otherwise it is the chain's genesis hash. One process uses one of the
+/// two, never both: a copy written under one would be refused under the other.
+/// `None` when it is not known: the copy is then neither loaded nor written.
 pub async fn binding_for(
     verifier: &dyn ChainVerifier,
-    spec_file_sha256: Option<[u8; 32]>,
+    spec_genesis: Option<[u8; 32]>,
 ) -> Option<[u8; 32]> {
-    // The post-sync binding: a light source binds its genesis only after its sync.
-    verifier
-        .signing_genesis_hash()
-        .await
-        .ok()
-        .or(spec_file_sha256)
+    match spec_genesis {
+        Some(binding) => Some(binding),
+        None => verifier.signing_genesis_hash().await.ok(),
+    }
 }
 
 /// Loads the persisted list (when it has a binding), then reads the finalized
@@ -105,19 +102,18 @@ pub fn spawn(
     verifier: Arc<dyn ChainVerifier>,
     allowlist: ValidatorAllowlist,
     path: PathBuf,
-    spec_file_sha256: Option<[u8; 32]>,
+    spec_genesis: Option<[u8; 32]>,
 ) {
     let state = Arc::new(Mutex::new(ReadState::default()));
     tokio::spawn(async move {
-        // The on-disk copy is loaded once, on the first tick at which the chain has bound
-        // its genesis (a light source binds it only after its sync). Until then each tick
-        // logs that it is waiting, so the Agent's log shows the wait. Nothing blocks the start.
+        // The on-disk copy is loaded once, on the first tick at which its binding is
+        // known. Until then each tick logs that it is waiting. Nothing blocks the start.
         let mut loaded = false;
         let mut ticker = tokio::time::interval(CHAIN_ALLOWLIST_INTERVAL);
         loop {
             ticker.tick().await;
             if !loaded {
-                match binding_for(verifier.as_ref(), spec_file_sha256).await {
+                match binding_for(verifier.as_ref(), spec_genesis).await {
                     Some(binding) => {
                         loaded = true;
                         match load_persisted(&path, binding) {
@@ -174,7 +170,7 @@ pub fn spawn(
             if !changed {
                 continue;
             }
-            if let Some(binding) = binding_for(verifier.as_ref(), spec_file_sha256).await {
+            if let Some(binding) = binding_for(verifier.as_ref(), spec_genesis).await {
                 let (path, keys) = (path.clone(), keys);
                 let result =
                     tokio::task::spawn_blocking(move || persist(&path, binding, &keys)).await;
@@ -261,11 +257,15 @@ mod tests {
         assert!(load_persisted(&path, [0x77u8; 32]).is_err());
     }
 
-    #[test]
-    fn a_list_bound_to_a_chain_spec_is_refused_for_the_genesis() {
-        let path = temp_path("spec-binding");
-        persist(&path, [0x09u8; 32], &[[0x0au8; 32]]).unwrap();
-        assert!(load_persisted(&path, [0x0bu8; 32]).is_err());
+    /// EP3 with the light client: the binding comes from the spec file alone, so the
+    /// copy loads before any sync. The fake panics if the chain is asked.
+    #[tokio::test]
+    async fn the_light_clients_binding_needs_no_answer_from_the_chain() {
+        let chain = crate::float::tests::FakeVerifier { storage: None };
+        assert_eq!(
+            binding_for(&chain, Some([0x09; 32])).await,
+            Some([0x09; 32])
+        );
     }
 
     #[test]
