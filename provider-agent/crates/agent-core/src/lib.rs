@@ -437,6 +437,10 @@ pub struct AgentSettings {
     pub listen_address: String,
     #[serde(default)]
     pub advertised_endpoint: String,
+    /// ADR-069 Amendment 3: publish a signed lease endpoint record for each lease this Agent
+    /// serves. Off by default. `agent-cli start --lease-records` also needs it.
+    #[serde(default)]
+    pub lease_records: bool,
     // Operator-declared sustained network capacity, megabits per second
     // (see protocol/proto Bandwidth for the exact unit convention). Unlike
     // CPU/RAM/storage, real link speed generally isn't auto-detectable in
@@ -1166,6 +1170,7 @@ impl Default for AgentConfig {
                 agent_version: "0.1.0".to_string(),
                 listen_address: default_listen_address(),
                 advertised_endpoint: String::new(),
+                lease_records: false,
                 bandwidth_ingress_mbps: 0,
                 bandwidth_egress_mbps: 0,
                 zone: String::new(),

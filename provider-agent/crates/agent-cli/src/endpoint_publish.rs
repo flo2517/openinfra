@@ -168,7 +168,7 @@ fn own_targets(urls: &str, ca_files: &str, allow_http: bool) -> Result<Vec<Targe
 /// The TLS side of an `https://` mailbox: the certificates in `ca_bundle` are the
 /// only authorities, with the Agent's one TLS policy (ADR-048: TLS 1.3, X25519,
 /// Ed25519 certificates).
-fn tls_connector(ca_bundle: &[u8]) -> Result<Arc<TlsConnect>> {
+pub(crate) fn tls_connector(ca_bundle: &[u8]) -> Result<Arc<TlsConnect>> {
     let roots = crate::mtls::load_root_store(ca_bundle)?;
     anyhow::ensure!(!roots.is_empty(), "the bundle holds no PEM certificate");
     let config = Arc::new(
