@@ -9,8 +9,8 @@ import (
 const abandonedJSON = `{"layout":2,"state":"STOPPED","stop_reason":"ABANDONED"}`
 
 // ADR-039 Amendment 6: an abandoned lease's entry is found from the workload's
-// spec. The Agent filed it under the spec's commitment, because the spec never
-// reached it, so the tenant names the same subject from its own spec.
+// spec. The Agent filed it under the spec's commitment, because the lease did not
+// start in time, so the tenant names the same subject from its own spec.
 func TestAnAbandonedLeaseIsFoundFromTheWorkloadsSpec(t *testing.T) {
 	p := newSigner(t)
 	spec := []byte(`{"workload":"w1","image":"nginx:1"}`)
