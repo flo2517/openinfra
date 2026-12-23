@@ -125,7 +125,7 @@ func capturedFake(t *testing.T, terminal uint32) (*fakeNode, string, string) {
 			completionHash: headerOf(completion),
 			scheduleHash:   headerOf(schedule),
 		},
-		hashes:   map[uint64]string{301: completionHash, 284: scheduleHash},
+		hashes:   map[uint64]string{0: "0x" + strings.Repeat("11", 32), 301: completionHash, 284: scheduleHash},
 		storage:  map[string]string{},
 		blocks:   map[string][]string{completionHash: exts(completion), scheduleHash: exts(schedule)},
 		versions: map[string][2]uint32{},

@@ -3,7 +3,7 @@
 //
 // Usage:
 //
-//	k9export -rpc http://node:9944 -lease <id> [-bridge <hex>] > tenant-export.json
+//	k9export -rpc http://node:9944 -lease <id> -anchor <hash> -bridge <hex|none> > tenant-export.json
 //
 // Run it against a node the observer trusts, never against a Control Plane.
 // The export says which node and which finalized block it read from, and
@@ -38,7 +38,8 @@ func run(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("k9export", flag.ContinueOnError)
 	rpc := flags.String("rpc", "", "chain node JSON-RPC URL to read from (required)")
 	lease := flags.String("lease", "", "lease id (required)")
-	bridge := flags.String("bridge", "", "configured custodial bridge account, 32 bytes of hex (optional)")
+	anchor := flags.String("anchor", "", "the STOPPED entry's anchor block hash, 32 bytes of hex (required)")
+	bridge := flags.String("bridge", "", "the configured custodial bridge account, 32 bytes of hex, or \"none\" (required)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -49,11 +50,18 @@ func run(args []string, stdout io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("-lease: %w", err)
 	}
+	if *anchor == "" {
+		return errors.New("-anchor is required: the export is read at the STOPPED entry's own anchor")
+	}
+	if *bridge == "" {
+		return errors.New("-bridge is required: a hex account, or \"none\" when no custodial bridge is configured")
+	}
 	var bridgeAccount tenantcall.Account
-	if *bridge != "" {
+	bridgeNone := *bridge == "none"
+	if !bridgeNone {
 		b, err := hex.DecodeString(strings.TrimPrefix(*bridge, "0x"))
 		if err != nil || len(b) != 32 {
-			return errors.New("-bridge must be 32 bytes of hex")
+			return errors.New("-bridge must be 32 bytes of hex, or \"none\"")
 		}
 		copy(bridgeAccount[:], b)
 	}
@@ -63,7 +71,7 @@ func run(args []string, stdout io.Writer) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	export, err := client.ExportTenantRequested(ctx, leaseID, bridgeAccount)
+	export, err := client.ExportTenantRequested(ctx, leaseID, *anchor, bridgeAccount, bridgeNone)
 	if err != nil {
 		return err
 	}
