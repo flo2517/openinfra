@@ -123,6 +123,13 @@
 # follow-up; until it lands, a teardown step here would be a withdrawal that
 # silently cannot run -- this documented requirement is the honest fix.
 #
+# KEY ROTATION RUN (E2E_SUITE70_ROTATE_KEY=1, run by suite 88): the Agent
+# never joins the Control Plane, changes its signing key with `agent-cli
+# rotate-key` before the tenant submits, and the run ends after row 1 with two
+# payment rows: a partial statement and the closing statement, both signed by
+# the new key and sent by the Agent itself, accepted on chain. Rows 2 and 3
+# do not run.
+#
 # Infra gating: this suite needs the FULL stack; CI's e2e-migrations job
 # runs only suite 30 -- the full matrix, suite 70 included, runs locally
 # against a live stack, the same posture as suites 00/60.
@@ -232,9 +239,12 @@ agent_port=50130
 # tenant's lease can land on another provider, and this pull Agent only discovers
 # leases naming its own account. A per-run zone limits the candidate set to it.
 zone_70="e2e-70-$(date +%s)-$RANDOM"
-provider_id="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_ZONE="$zone_70" start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "http://127.0.0.1:${mailbox_port}")" \
+rotate_key="${E2E_SUITE70_ROTATE_KEY:-}"
+provider_id="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_ZONE="$zone_70" E2E_AGENT_NO_JOIN="$rotate_key" \
+  E2E_AGENT_QUICK_STATEMENTS="$rotate_key" \
+  start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "http://127.0.0.1:${mailbox_port}")" \
   || fail "pull agent failed to join/start"
-log "pull agent joined as $provider_id (chain_mode: pull, mailbox http://127.0.0.1:${mailbox_port}, port $agent_port)"
+log "pull agent started as $provider_id (chain_mode: pull, mailbox http://127.0.0.1:${mailbox_port}, port $agent_port)"
 
 # The Agent's encryption key must be on chain before any v2 workload can be
 # scheduled to it (eligibility, ADR-045 §3): the startup publication loop
@@ -269,6 +279,34 @@ wait_until 180 5 "the pull agent's on-chain resource offer (the Control Plane's 
   "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$agent_chain_account" \
   || fail "the pull agent's on-chain resource offer never landed within 180s (account $agent_chain_account) -- check the Control Plane's resourcemarket reconciler (docker compose logs control-plane); row 1's submission would revert NoEligibleProvider without it"
 log "the pull agent's on-chain resource offer is present (the candidate fact row 1's submission needs)"
+
+if [[ -n "$rotate_key" ]]; then
+  # The offer is two calls (the second declares the zone): wait for both.
+  wait_until 120 2 "the Agent's whole offer (start.log)" \
+    grep -q "the finalized offer matches this Agent's inventory" "$agent_dir/start.log" \
+    || fail "rotation: the Agent never finished publishing its offer (see $agent_dir/start.log)"
+  # The operator's procedure: stop the Agent, rotate, start it again.
+  old_pid="$(cat "$agent_dir/agent.pid")"
+  kill "$old_pid" || fail "rotation: could not stop the Agent"
+  wait_until 60 1 "the Agent to exit" bash -c "! kill -0 $old_pid 2>/dev/null" \
+    || fail "rotation: the Agent did not exit"
+  cp "$agent_dir/start.log" "$agent_dir/start-before-rotation.log"
+  # The rotation burns a fee and moves a float to the new key; the bond has
+  # taken most of what the account was funded with, so top it up first.
+  SUBSTRATE_RPC_URL="$chain_rpc" "$repo_root/deployments/scripts/fund-dev-providers.sh" \
+    "$agent_chain_account:suite70-rotation" >/dev/null \
+    || fail "rotation: could not top up the provider's account"
+  rotate_out="$(cd "$agent_dir" && env -u OPENINFRA_AGENT_PORTAL_KEYS_FILE "$E2E_BIN_DIR/agent-cli" rotate-key 2>&1)" \
+    || fail "rotation: agent-cli rotate-key failed: $rotate_out"
+  grep -q "^Rotated: the provider account $agent_chain_account is now signed for by the key " <<<"$rotate_out" \
+    || fail "rotation: rotate-key did not report a new key for $agent_chain_account: $rotate_out"
+  log "$rotate_out"
+  launch_agent "$agent_dir" "$agent_dir/agent.pid" || fail "rotation: the Agent did not start with its new key"
+  wait_until 180 2 "the new encryption key's publication (start.log)" \
+    grep -qE "encryption key published on chain|already carries this Agent's encryption key" "$agent_dir/start.log" \
+    || fail "rotation: the Agent never published its new encryption key (see $agent_dir/start.log)"
+  log "rotation: the Agent runs with its new key"
+fi
 
 # --- THE AC: stop the Control Plane ------------------------------------------
 # From here on, NOTHING in the flow touches the Control Plane: the tenant
@@ -401,6 +439,14 @@ fi
 grep -q "delivery:.*HTTP 200" "$tenant_out" || fail "row 1: the envelope was not delivered (HTTP 200 expected; see $tenant_out)"
 log "row 1: tenant submitted + delivered (lease $row1_lease, provider $row1_provider) with NO Control Plane running"
 
+# The idle test image uses memory and no measurable CPU, so the rotation run
+# prices memory: its statements then charge something.
+max_charge=100
+price_ram=0
+if [[ -n "$rotate_key" ]]; then
+  max_charge=500
+  price_ram=1
+fi
 # The Agent asks for payment terms, so it refuses this lease until the tenant
 # funds its escrow, then takes the delivery on a later scan. The limits are the
 # ones submitted above.
@@ -409,8 +455,8 @@ log "row 1: tenant submitted + delivered (lease $row1_lease, provider $row1_prov
   --chain "$chain_rpc" \
   --lease "$row1_lease" \
   --provider "$row1_provider" \
-  --max-charge 100 \
-  --price-cpu 1 --price-ram 0 --price-storage 0 --price-network 0 \
+  --max-charge "$max_charge" \
+  --price-cpu 1 --price-ram "$price_ram" --price-storage 0 --price-network 0 \
   --schema 1 \
   --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --network-mb-per-second 0 \
   --yes >"$test_dir/tenant-row1-escrow.out" 2>&1 \
@@ -473,6 +519,24 @@ log "row 1: the escrow of lease $row1_lease, funded above, is the one the K6/K7 
 
 echo "row 1  submission with no Control Plane: PASS (tenant-signed schedule_workload -> mailbox -> Agent pull-deploy -> on-chain confirmation; CP stopped for the whole row)"
 
+if [[ -n "$rotate_key" ]]; then
+  [[ -x "$E2E_BIN_DIR/killchain" ]] \
+    || ( cd "$repo_root/control-plane" && go build -o "$E2E_BIN_DIR/killchain" ./cmd/killchain ) \
+    || fail "rotation: could not build cmd/killchain"
+  # "<state> <charged>" of the lease's escrow on the finalized head.
+  escrow_charged() { "$E2E_BIN_DIR/killchain" escrow-charged -rpc "$chain_rpc" -lease "$row1_lease"; }
+  partially_paid() {
+    local state charged
+    read -r state charged < <(escrow_charged 2>/dev/null) || return 1
+    [[ "$state" == "Funded" && "$charged" -gt 0 ]]
+  }
+  # The Agent looks once a minute, and its first look only sets the baseline.
+  wait_until 420 5 "a partial statement signed by the new key to be accepted" partially_paid \
+    || { tail -30 "$agent_dir/start.log" >&2 || true; fail "rotation: no partial statement was accepted (escrow: $(escrow_charged 2>&1 || true))"; }
+  partial_escrow="$(escrow_charged)"
+  echo "row R1  partial statement with the new key: PASS (stream_settle accepted, escrow: $partial_escrow)"
+fi
+
 # --- row 1, K5: the tenant stops its own running workload (ADR-043 K5, ADR-045
 # §5) with the Control Plane STILL stopped. The stop is the tenant's own signed
 # request_completion (`tenantctl stop`); the Agent, watching the finalized
@@ -502,6 +566,21 @@ wait_until 120 3 "the Agent to remove the container of the stopped workload" \
   bash -c "[[ -z \"\$(docker ps -a --filter name=openinfra-${row1_workload} --format '{{.ID}}')\" ]]" \
   || { tail -30 "$agent_dir/start.log" >&2 || true; fail "row 1 K5: the Agent did not remove the container for $row1_workload after the tenant's stop (see $agent_dir/start.log)"; }
 echo "row 1 K5  tenant-signed stop with no Control Plane: PASS (request_completion signed by the consumer -> finalized Completed -> Agent removed the container)"
+
+if [[ -n "$rotate_key" ]]; then
+  # The Agent closes the stopped lease's escrow itself after the configured wait.
+  closed() {
+    local state charged
+    read -r state charged < <(escrow_charged 2>/dev/null) || return 1
+    # Degraded is the same closing, cut at the escrow's maximum.
+    [[ ( "$state" == "Completed" || "$state" == "Degraded" ) && "$charged" -gt 0 ]]
+  }
+  wait_until 300 5 "the Agent's closing statement signed by the new key to be accepted" closed \
+    || { tail -30 "$agent_dir/start.log" >&2 || true; fail "rotation: the escrow was not closed by the Agent (escrow: $(escrow_charged 2>&1 || true))"; }
+  echo "row R2  closing statement with the new key: PASS (complete_and_payout sent by the Agent, escrow: $(escrow_charged))"
+  log "rotation run done: rows 2 and 3 are not run"
+  exit 0
+fi
 
 # --- optional hook for suite 91 (ADR-043 K6/K7, issue #338) ------------------
 # Off by default: suite 70's behavior is unchanged unless E2E_SUITE70_HOOK
