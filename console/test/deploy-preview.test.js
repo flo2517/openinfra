@@ -140,3 +140,18 @@ test('a profile above one byte is refused', () => {
   assert.equal(validateDeployForm({ ...GOOD, profile: 256 }).ok, false);
   assert.equal(validateDeployForm({ ...GOOD, profile: 255 }).ok, true);
 });
+
+// CR12: the decoder refuses a spec version other than 2 and a boolean other than 0 or 1.
+test('the decoder refuses a wrong spec version and a non-boolean VM byte', () => {
+  const bytes = encodeScheduleWorkload(validateDeployForm(GOOD).params);
+  // pallet(1) call(1) hash(32) profile(1) cpu(4) ram(8) storage(8), then the zone:
+  // compact length (1 byte for a short zone) and its bytes, then minRep(2), VM(1), duration(4), spec(1).
+  const zoneLen = new TextEncoder().encode(GOOD.zone).length;
+  const vmIndex = 1 + 1 + 32 + 1 + 4 + 8 + 8 + 1 + zoneLen + 2;
+  const specIndex = vmIndex + 1 + 4;
+  const badVm = new Uint8Array(bytes); badVm[vmIndex] = 2;
+  assert.throws(() => decodeScheduleWorkload(badVm), /booléen/);
+  const badSpec = new Uint8Array(bytes); badSpec[specIndex] = 3;
+  assert.throws(() => decodeScheduleWorkload(badSpec), /version/);
+  assert.equal(decodeScheduleWorkload(bytes).requiresVM, false);
+});

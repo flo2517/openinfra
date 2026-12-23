@@ -1111,7 +1111,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           if [ -z "$BASE_SHA" ] || git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
-            if git diff --quiet "$BASE_SHA" HEAD -- console sdk/typescript .github/workflows/ci.yml; then
+            if git diff --quiet "$BASE_SHA" HEAD -- console sdk/typescript sdk/metadata .github/workflows/ci.yml; then
               echo "run=false" >> "$GITHUB_OUTPUT"
             else
               echo "run=true" >> "$GITHUB_OUTPUT"

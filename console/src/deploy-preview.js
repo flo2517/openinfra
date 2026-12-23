@@ -118,9 +118,11 @@ export function decodeScheduleWorkload(bytes) {
   const storageGB = reader.u64();
   const zoneBytes = reader.take(reader.compact());
   const minReputationBps = reader.u16();
-  const requiresVM = reader.u8() === 1;
+  const vmByte = reader.u8();
+  if (vmByte > 1) throw new Error('booléen invalide');
+  const requiresVM = vmByte === 1;
   const durationBlocks = reader.u32();
-  reader.u8(); // spec version: fixed by the SDK (2), not a form field
+  if (reader.u8() !== 2) throw new Error('version de spécification inattendue'); // SPEC_VERSION_V2, fixed by the SDK
   const count = reader.compact();
   const locators = [];
   for (let i = 0; i < count; i += 1) {
