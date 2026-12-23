@@ -16,6 +16,14 @@ use polkadot_sdk::{
 };
 
 mod migrations;
+#[cfg(any(test, feature = "finality-recovery"))]
+mod recovery;
+#[cfg(feature = "finality-recovery")]
+type RecoveryStep = recovery::ReplaceAuthorities;
+#[cfg(not(feature = "finality-recovery"))]
+type RecoveryStep = ();
+mod signature;
+pub use signature::AccountSignature;
 // Golden-byte fixtures (issue #276 item 1): the cross-workspace encoding
 // contract with `provider-agent/crates/agent-chain` -- test-only, no
 // production code path.
@@ -23,6 +31,9 @@ mod migrations;
 mod golden_fixtures;
 #[cfg(test)]
 mod metadata_export;
+
+/// The most block authors (Aura) and finality voters (GRANDPA) the chain takes.
+pub const MAX_AUTHORITIES: u32 = 16;
 
 /// The block time every block-counted duration below derives from: Aura's
 /// slot, twice pallet-timestamp's `MinimumPeriod`. Audit #341: the windows
@@ -420,7 +431,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // were added, so the transaction encoding changes.
     // Issue #337 (ADR-049 Amendment 3): bumped 26 -> 27. pallet-provider-registry
     // loses `Config::StatusOrigin`: `Registered -> Verified` moves to
-    // `VerificationOrigin` (governance or root, rollback release) and
+    // `VerificationOrigin` (governance or root until 31) and
     // `set_status(Verified -> Active)` is refused for every origin (the
     // provider's own `activate()` is the only way). No call is added,
     // removed or re-encoded, so transaction_version stays 16. Also adds the
@@ -436,7 +447,22 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // ADR-029 Amendment 1: bumped 28 -> 29, transaction_version 17 -> 18.
     // fund_escrow takes usage limits, MeteringSummary gains final_statement
     // and release_payout is added.
-    spec_version: 29,
+    // spec_version 30 -> 31, transaction_version 19 -> 20: ADR-049 Amendment 4
+    // (new calls Governance::admit_validator and remove_member). Same step:
+    // the migrated gates lose Root (ADR-049 §8), the sudo key dispatches the
+    // emergency set only (§7) and secp256k1 signatures are refused (§4).
+    // ADR-045 Amendment 7: bumped 31 -> 32, transaction_version 20 -> 21.
+    // pallet-scheduling gains cancel_unstarted_lease; no migration.
+    // 32 -> 33, transaction_version stays 21: the runtime gains the
+    // `finality-recovery` build feature. No call, event or storage changes.
+    // ADR-049 Amendment 6 (issue #341): 33 -> 34, transaction_version
+    // 21 -> 22. New pallet-keys (index 27), the CheckRetiredKey extension
+    // (no bytes on the wire) and register_provider refusing any key but
+    // the one the signer acts with. No storage migration.
+    // 34 -> 35, transaction_version stays 22: measured weights for
+    // resource-market, rewards, availability, provider-slashing and
+    // provider-registry. No call, event or storage changes.
+    spec_version: 35,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -598,7 +624,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // vocabulary the bridge does not speak. No EXISTING call is
     // re-encoded. The agent-chain build constants are synced to 20/12 in
     // this same PR.
-    transaction_version: 18,
+    transaction_version: 22,
     system_version: 1,
 };
 
@@ -732,6 +758,121 @@ impl<T: frame_system::Config + Send + Sync> TransactionExtension<T::RuntimeCall>
     sp_runtime::impl_tx_ext_default!(T::RuntimeCall; prepare);
 }
 
+/// ADR-049 Amendment 6: the key an identity acts with is the statement key it
+/// may register: its own account until it rotates, its present key after.
+pub struct ActingKeyOnly;
+impl pallet_provider_registry::KeyOwnership<interface::AccountId> for ActingKeyOnly {
+    fn is_own_key(owner: &interface::AccountId, public_key: &[u8; 32]) -> bool {
+        AsRef::<[u8; 32]>::as_ref(&pallet_keys::Pallet::<Runtime>::acting_key(owner)) == public_key
+    }
+}
+
+parameter_types! {
+    /// ADR-049 Amendment 6: burned at each rotation. Provisional until the
+    /// owner confirms the amount.
+    pub const RotationFee: u64 = 10;
+    /// Moved to a new key for the fees of the calls it will sign.
+    pub const RotationFloat: u64 = 100;
+    /// How far ahead a signed rotation's deadline may be: one hour.
+    pub const MaxRotationDeadline: u32 = 60 * MINUTES;
+}
+
+pub struct KeyRules;
+impl pallet_keys::IdentityRules for KeyRules {
+    // `act_as` refuses `sudo`, so a rotated sudo account could not pause.
+    fn may_rotate(identity: &interface::AccountId) -> bool {
+        pallet_sudo::Key::<Runtime>::get().as_ref() != Some(identity)
+    }
+
+    // The list of records only keeps a new key from orphaning its own roles
+    // (a present key signs nothing but `act_as` and transfers). A pallet that
+    // gives accounts a role extends it.
+    fn is_fresh(new_key: &interface::AccountId) -> bool {
+        let bytes: [u8; 32] = new_key.clone().into();
+        frame_system::Pallet::<Runtime>::account_nonce(new_key) == 0
+            && pallet_sudo::Key::<Runtime>::get().as_ref() != Some(new_key)
+            && !pallet_provider_registry::Providers::<Runtime>::contains_key(new_key)
+            && !pallet_provider_registry::ProviderByKey::<Runtime>::contains_key(bytes)
+            && !pallet_network_validator::Validators::<Runtime>::contains_key(new_key)
+            && !pallet_governance::Members::<Runtime>::contains_key(new_key)
+    }
+
+    fn rotate_statement_key(
+        identity: &interface::AccountId,
+        outgoing: &interface::AccountId,
+        new_key: &interface::AccountId,
+        ed25519: bool,
+    ) -> frame::deps::sp_runtime::DispatchResult {
+        if !pallet_provider_registry::Providers::<Runtime>::contains_key(identity) {
+            return Ok(());
+        }
+        // Statements are verified as Ed25519: another key could never be paid.
+        if !ed25519 {
+            return Err(pallet_keys::Error::<Runtime>::BadNewKeySignature.into());
+        }
+        pallet_provider_registry::Pallet::<Runtime>::rotate_public_key(
+            identity,
+            outgoing.clone().into(),
+            new_key.clone().into(),
+        )
+    }
+}
+
+/// What a present key may have `act_as` dispatch: anything but the sudo calls.
+/// `act_as` itself is refused by the pallet.
+pub struct ActAsCalls;
+impl frame_support::traits::Contains<RuntimeCall> for ActAsCalls {
+    fn contains(call: &RuntimeCall) -> bool {
+        !matches!(call, RuntimeCall::Sudo(_))
+    }
+}
+
+/// What a present key may sign itself.
+pub struct PresentKeyCalls;
+impl frame_support::traits::Contains<RuntimeCall> for PresentKeyCalls {
+    fn contains(call: &RuntimeCall) -> bool {
+        matches!(
+            call,
+            RuntimeCall::Keys(pallet_keys::Call::act_as { .. })
+                | RuntimeCall::Balances(
+                    pallet_balances::Call::transfer_allow_death { .. }
+                        | pallet_balances::Call::transfer_keep_alive { .. }
+                        | pallet_balances::Call::transfer_all { .. }
+                )
+        )
+    }
+}
+
+/// Measured by `pallet-scheduling-benchmarks::keys` (steps 10, repeat 20); the
+/// worst case of a rotation is a provider's second one. `act_as` adds the
+/// weight of the call it carries.
+pub struct KeysWeightInfo;
+impl pallet_keys::WeightInfo for KeysWeightInfo {
+    fn act_as() -> Weight {
+        measured(23_827_000, 3_722, 5, 2)
+    }
+
+    fn rotate() -> Weight {
+        measured(306_439_000, 9_586, 23, 15)
+    }
+
+    fn rotate_by_signature() -> Weight {
+        measured(337_658_000, 9_586, 23, 15)
+    }
+}
+
+impl pallet_keys::Config for Runtime {
+    type RuntimeCall = RuntimeCall;
+    type Currency = Balances;
+    type Rules = KeyRules;
+    type ActAsCalls = ActAsCalls;
+    type PresentKeyCalls = PresentKeyCalls;
+    type RotationFee = RotationFee;
+    type RotationFloat = RotationFloat;
+    type MaxDeadline = MaxRotationDeadline;
+    type WeightInfo = KeysWeightInfo;
+}
+
 type TxExtension = (
     frame_system::AuthorizeCall<Runtime>,
     frame_system::CheckNonZeroSender<Runtime>,
@@ -741,6 +882,9 @@ type TxExtension = (
     // ADR-046/#230: CheckEra's mortal-only replacement -- same tuple
     // position, same wire format, Immortal refused (see CheckMortalEra).
     CheckMortalEra<Runtime>,
+    // ADR-049 Amendment 6: refuses what a key rotation retired, before the
+    // nonce and the fee. No bytes on the wire.
+    pallet_keys::CheckRetiredKey<Runtime>,
     frame_system::CheckNonce<Runtime>,
     frame_system::CheckWeight<Runtime>,
     frame_system::WeightReclaim<Runtime>,
@@ -753,18 +897,6 @@ type TxExtension = (
     // from tip AND fee (ADR-032 §2's resubmission behaviour preserved).
     pallet_transaction_payment::ChargeTransactionPayment<Runtime>,
 );
-
-/// ADR-049 §8 stage B (issue #334): the origin the five migrated adjudication
-/// gates accept -- the validator-quorum governance origin (two thirds + the
-/// `ExecutionDelay` timelock, `pallet-governance`) OR `Root`. `Root` stays
-/// for ONE release as the rollback path (ADR-049 §8: "the sudo key is not
-/// deleted at any stage"), after which the `EnsureRoot` arm is removed and
-/// only governance remains. `PauseOrigin` is deliberately NOT migrated: it is
-/// the bounded emergency circuit breaker (ADR-049 §2/§7).
-pub type GovernanceOrRoot = frame_support::traits::EitherOfDiverse<
-    frame_system::EnsureRoot<interface::AccountId>,
-    pallet_governance::EnsureGovernance,
->;
 
 #[frame_construct_runtime]
 mod runtime {
@@ -826,6 +958,9 @@ mod runtime {
     // runtime accepts its `Governance` origin yet (stage B wires it).
     #[runtime::pallet_index(21)]
     pub type Governance = pallet_governance::Pallet<Runtime>;
+
+    #[runtime::pallet_index(27)]
+    pub type Keys = pallet_keys::Pallet<Runtime>;
 }
 
 parameter_types! {
@@ -849,6 +984,11 @@ parameter_types! {
     // retry path, and abandoned capacity is released within hours instead
     // of persisting forever.
     pub const DeploymentTimeout: u32 = 4096;
+    // ADR-045 Amendment 7 (owner decision, 2026-12-22): a tenant who cancels
+    // an unstarted lease within about ten minutes of scheduling it loses the
+    // base scheduling deposit; later the provider is late and all of it is
+    // returned.
+    pub const CancelFeeWindow: u32 = 10 * MINUTES;
     pub const MaxLeaseDuration: u32 = 1_000_000;
     pub const DefaultReputation: u32 = 500;
     pub const MaxReputation: u32 = 1_000;
@@ -873,6 +1013,16 @@ parameter_types! {
     pub const ValidatorRoundLength: u64 = 100;
     // ~30 minutes to contest a closed round.
     pub const ValidatorDisputeWindow: u32 = 30 * MINUTES;
+    // ADR-047 Amendment 3: the bond a dispute reserves, the same order as
+    // one upheld dispute's slash.
+    pub const ValidatorDisputeBond: u64 = 100;
+    pub const ValidatorMaxOpenDisputes: u32 = 3;
+    // ADR-047 Amendment 3: how long governance has to rule before the
+    // dispute can be rejected by anyone. A full proposal (voting,
+    // timelock, execution window) with one voting period to put it forward.
+    pub const ValidatorDisputeResolutionPeriod: u32 = 2 * GOVERNANCE_VOTING_PERIOD
+        + GOVERNANCE_EXECUTION_DELAY
+        + GOVERNANCE_EXECUTION_WINDOW;
     pub const ValidatorPointsPerAcceptedSubmission: u64 = 10;
     // ADR-018 §3: bounded per-incident slash, deliberately a fraction of
     // MinValidatorStake (10%) rather than the whole bond -- repeated
@@ -1043,11 +1193,19 @@ impl frame_system::Config for Runtime {
     // `MigrateEscrowStorageVersion` in this tuple: a chain still at
     // version 0 (quarantine incomplete) is correctly read as "not yet"
     // by the 1 -> 2 gate, and the next upgrade runs both in order.
+    // ADR-047 Amendment 3 adds `MigrateValidatorRoundSets`
+    // (pallet-network-validator 0 -> 1), independent of the others.
+    // ADR-049 Amendment 4 adds `MigrateGovernanceMembers`
+    // (pallet-governance 0 -> 1).
     type SingleBlockMigrations = (
         migrations::MigrateResourceOfferAttributes,
         migrations::MigrateEscrowStorageVersion,
         migrations::MigrateValidatorChallenges,
         migrations::MigrateEscrowPeriodBlock,
+        migrations::MigrateValidatorRoundSets,
+        migrations::MigrateGovernanceMembers,
+        // Replaces the voters in the emergency runtime only (recovery.rs).
+        RecoveryStep,
     );
 }
 
@@ -1060,7 +1218,7 @@ impl pallet_timestamp::Config for Runtime {
 impl pallet_aura::Config for Runtime {
     type AuthorityId = sp_consensus_aura::sr25519::AuthorityId;
     type DisabledValidators = ();
-    type MaxAuthorities = frame::traits::ConstU32<16>;
+    type MaxAuthorities = frame::traits::ConstU32<MAX_AUTHORITIES>;
     type AllowMultipleBlocksPerSlot = frame::traits::ConstBool<false>;
     type SlotDuration = pallet_aura::MinimumPeriodTimesTwo<Runtime>;
 }
@@ -1068,51 +1226,30 @@ impl pallet_aura::Config for Runtime {
 impl pallet_grandpa::Config for Runtime {
     type RuntimeEvent = RuntimeEvent;
     type WeightInfo = ();
-    type MaxAuthorities = frame::traits::ConstU32<16>;
+    type MaxAuthorities = frame::traits::ConstU32<MAX_AUTHORITIES>;
     type MaxNominators = frame::traits::ConstU32<0>;
     type MaxSetIdSessionEntries = frame::traits::ConstU64<0>;
     type KeyOwnerProof = sp_core::Void;
     type EquivocationReportSystem = ();
 }
 
-/// ADR-049 §7 (issue #336, stage D): calls only a GOVERNANCE proposal may
-/// perform from now on. `Root` is reachable by the sudo key (through
-/// `Sudo::sudo*`) and by governance (through `GovernanceRootCalls`), so
-/// "governance only" cannot be expressed in the call's own origin check:
-/// it is enforced here, on the sudo side.
-///
-/// - `System::authorize_upgrade` / `authorize_upgrade_without_checks`: the
-///   runtime upgrade. A new runtime is authorised by a governance proposal
-///   carrying only the code HASH (a few bytes, so it fits a proposal);
-///   `System::apply_authorized_upgrade(code)` is then permissionless and
-///   checks the hash -- the SDK's preimage-free upgrade pattern.
-/// - `System::set_code` / `set_code_without_checks`: the direct, unhashed
-///   upgrade the sudo key used to have.
-/// - `Sudo::set_key`: rotating the sudo key itself.
-/// - raw storage writes, which reach the same things.
-/// - every `Balances` call.
-fn is_governance_only_call(call: &RuntimeCall) -> bool {
+/// ADR-049 §7: the bounded emergency set, the only calls the sudo key may
+/// dispatch with `Root`. Today that is the escrow circuit breaker
+/// (`PauseOrigin`). It is an allow-list: a call added to any pallet is
+/// refused until it is listed here, which takes an ADR that classifies it as
+/// an emergency action.
+fn is_emergency_call(call: &RuntimeCall) -> bool {
     matches!(
         call,
-        RuntimeCall::System(
-            frame_system::Call::set_code { .. }
-                | frame_system::Call::set_code_without_checks { .. }
-                | frame_system::Call::authorize_upgrade { .. }
-                | frame_system::Call::authorize_upgrade_without_checks { .. }
-                // Raw storage writes reach the same things as an upgrade.
-                | frame_system::Call::set_storage { .. }
-                | frame_system::Call::kill_storage { .. }
-                | frame_system::Call::kill_prefix { .. }
-        ) | RuntimeCall::Sudo(pallet_sudo::Call::set_key { .. })
-            // Moving or changing funds is not part of ADR-049 §7's emergency
-            // set. The whole pallet, so that a new call is refused by default.
-            | RuntimeCall::Balances(_)
+        RuntimeCall::Escrow(pallet_escrow::Call::set_paused { .. })
     )
 }
 
 /// The calls an executed governance proposal dispatches with `Root`
-/// (`pallet_governance::Config::RootCalls`): exactly the governance-only
-/// calls that need `Root` and are small enough to be proposed. `set_code`
+/// (`pallet_governance::Config::RootCalls`): the runtime upgrade, the sudo key
+/// rotation and the escrow circuit breaker (so that a chain without a sudo key
+/// can still pause and lift it), which need `Root` and are small enough to be
+/// proposed. `set_code`
 /// itself is NOT listed -- a runtime blob exceeds `MaxCallSize`; the hash
 /// authorisation is the path.
 pub struct GovernanceRootCalls;
@@ -1124,16 +1261,16 @@ impl frame_support::traits::Contains<RuntimeCall> for GovernanceRootCalls {
                 frame_system::Call::authorize_upgrade { .. }
                     | frame_system::Call::authorize_upgrade_without_checks { .. }
             ) | RuntimeCall::Sudo(pallet_sudo::Call::set_key { .. })
+                | RuntimeCall::Escrow(pallet_escrow::Call::set_paused { .. })
         )
     }
 }
 
 /// The call type `pallet-sudo` dispatches as `Root`. SCALE-identical to
-/// [`RuntimeCall`] (a single-field newtype), so the Control Plane bridge's
-/// `Sudo::sudo(call)` encoding is unchanged -- but a governance-only call
-/// (see [`is_governance_only_call`]) is refused at dispatch: the sudo key no
-/// longer upgrades the runtime or rotates itself outside governance
-/// (ADR-049 §7). Every other `Root` call the bridge makes keeps working.
+/// [`RuntimeCall`] (a single-field newtype), so the `Sudo::sudo(call)`
+/// encoding is unchanged -- but every call outside the emergency set (see
+/// [`is_emergency_call`]) is refused at dispatch with `CallFiltered`
+/// (ADR-049 §7).
 #[derive(
     Clone,
     PartialEq,
@@ -1159,7 +1296,7 @@ impl frame_support::traits::UnfilteredDispatchable for SudoCall {
         self,
         origin: RuntimeOrigin,
     ) -> frame_support::dispatch::DispatchResultWithPostInfo {
-        if is_governance_only_call(&self.0) {
+        if !is_emergency_call(&self.0) {
             return Err(frame_system::Error::<Runtime>::CallFiltered.into());
         }
         self.0.dispatch_bypass_filter(origin)
@@ -1344,98 +1481,51 @@ impl pallet_provider_registry::ProviderSlashInspector<interface::AccountId>
     }
 }
 
-/// `pallet-provider-registry`'s WeightInfo -- issue #229 slice 1
-/// (ADR-045 §3): the pallet's pre-existing wiring was the flat `()` stub
-/// for all six of its extrinsics (ADR-038 §3 names the sibling pallets'
-/// stubbed weights as pre-existing follow-up work, and this change does
-/// not silently re-weight them). The NEW permissionless extrinsic
-/// `set_encryption_key` gets its own method per the #253/ADR-038 §3
-/// discipline ("weights are benchmarked, not stubbed" for new
-/// permissionless surfaces): DERIVED for now (the pre-#253 interim
-/// pattern, #250's shape) -- the ref_time component is an order-of-
-/// magnitude estimate anchored to the measured O(1) sibling
-/// set_on_chain_scheduling (8_369_000 ps, CI run 48224883320), and the
-/// DbWeight terms price the actual read/write set (the Providers
-/// registration read + the EncryptionKeys write + the event). The
-/// benchmark suite exists -- `pallet-scheduling-benchmarks`'s
-/// `ProviderRegistryBench`, registered under `pallet_provider_registry`
-/// in define_benchmarks! -- but the Benchmarks CI job's `--pallet` list
-/// names only pallet_scheduling and pallet_openinfra_lease, so the
-/// measurement needs that one-line list extension (a .github follow-up,
-/// out of this slice's authorized surface; named in the PR). Replace
-/// with the measured figures when that run lands.
+/// Measured (`ProviderRegistryBench`): each call that moves a provider in or
+/// out of the scheduling mirror runs against the full list.
 pub struct ProviderRegistryWeightInfo;
 
 impl pallet_provider_registry::WeightInfo for ProviderRegistryWeightInfo {
     fn register_provider() -> Weight {
-        // Pre-existing flat stub, unchanged by issue #229 (see the
-        // struct comment).
-        Weight::from_parts(10_000, 0)
+        measured(27_040_000, 3_576, 7, 4)
     }
 
     fn set_status() -> Weight {
-        Weight::from_parts(10_000, 0)
+        measured(77_460_000, 36_789, 9, 4)
     }
 
     fn bond_stake() -> Weight {
-        Weight::from_parts(10_000, 0)
+        measured(52_660_000, 3_796, 9, 4)
     }
 
     fn request_unbond() -> Weight {
-        Weight::from_parts(10_000, 0)
+        measured(89_550_000, 46_496, 12, 5)
     }
 
     fn withdraw_unbonded() -> Weight {
-        Weight::from_parts(10_000, 0)
+        measured(64_960_000, 13_668, 11, 4)
     }
 
     fn set_encryption_key() -> Weight {
-        // DERIVED -- see the struct comment for the provenance and the
-        // replacement path.
-        //
-        // Issue #230 (ADR-046 §3): reads 2 -> 10, writes 2 -> 6 --
-        // DERIVED: the first call holds the encryption-key deposit
-        // (pallet-balances 50's MutateHold path, counted from its
-        // implementation: ensure_can_hold's reducible-balance +
-        // providers + Holds reads, decrease_balance's Account R+W,
-        // increase_balance_on_hold's Holds read + set_balance_on_hold's
-        // Account R+W + Holds R+W -- 7R + 3W), the idempotency check's
-        // balance_on_hold read (1R), and the Held event (~1W). The
-        // weight covers the FIRST-set worst case; a rotation skips the
-        // hold (the balance check) and is strictly cheaper -- the
-        // declared weight stays the upper bound, the repo's convention.
-        // RE-FIT from the first Benchmarks CI run including this change
-        // (named in the PR; the ProviderRegistryBench suite seeds a
-        // fresh provider, so the measured path carries the hold).
-        let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(8_000_000, 0)
-            .saturating_add(db.reads(10))
-            .saturating_add(db.writes(6))
+        measured(79_560_000, 3_751, 7, 5)
     }
 
     fn activate() -> Weight {
-        // DERIVED until the Benchmarks CI run measures `ProviderRegistryBench`'s
-        // `activate` (issue #335): Providers read + write, ProviderBonds read,
-        // the scheduling-mirror notification (provider-registry, resource-market
-        // and reputation reads, a bounded mirror write) and the event.
-        let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(20_000_000, 0)
-            .saturating_add(db.reads(8))
-            .saturating_add(db.writes(3))
+        measured(76_340_000, 36_789, 9, 4)
     }
 }
 
 impl pallet_provider_registry::Config for Runtime {
+    type KeyOwnership = ActingKeyOnly;
     // ADR-049 Amendment 3 (issue #337): Registered -> Verified is a
-    // governance act (two thirds of the active validators + the timelock);
-    // root stays for one release as the rollback arm (ADR-049 §8).
+    // governance act (two thirds of the active validators + the timelock).
     // `StatusOrigin` is gone, and with it the Control Plane's root arm on
     // Verified -> Active: the provider activates itself through `activate`
     // and `set_status` refuses that edge for every origin.
-    type VerificationOrigin = GovernanceOrRoot;
+    type VerificationOrigin = pallet_governance::EnsureGovernance;
     // ADR-049 stage C: Active -> Suspended, Suspended -> Active, -> Removed
     // go to governance (root stays one release, the rollback arm).
-    type AdjudicationOrigin = GovernanceOrRoot;
+    type AdjudicationOrigin = pallet_governance::EnsureGovernance;
     // ADR-038 §3: status changes that can toggle Active notify the
     // scheduling mirror (the pallet answers its own seam's notifications).
     type SchedulableMirror = Scheduling;
@@ -1451,11 +1541,24 @@ impl pallet_provider_registry::Config for Runtime {
     type SlashInspector = ProviderSlashInspectorBridge;
     type MinStake = MinProviderStake;
     type UnbondingPeriod = ProviderUnbondingPeriod;
-    // Issue #229 slice 1: the NEW set_encryption_key extrinsic carries a
-    // derived weight (ProviderRegistryWeightInfo's doc names the
-    // provenance and the measured replacement path); the six pre-existing
-    // methods keep their former flat () values verbatim.
     type WeightInfo = ProviderRegistryWeightInfo;
+}
+
+/// Measured (`MarketBench`): an offer change that joins or leaves a full
+/// scheduling mirror.
+pub struct ResourceMarketWeightInfo;
+impl pallet_resource_market::WeightInfo for ResourceMarketWeightInfo {
+    fn announce_offer() -> Weight {
+        measured(74_100_000, 36_710, 8, 4)
+    }
+
+    fn remove_offer() -> Weight {
+        measured(72_230_000, 36_742, 8, 5)
+    }
+
+    fn declare_offer_attributes() -> Weight {
+        measured(22_210_000, 3_701, 5, 3)
+    }
 }
 
 impl pallet_resource_market::Config for Runtime {
@@ -1466,7 +1569,7 @@ impl pallet_resource_market::Config for Runtime {
     type MaxZoneLen = MaxZoneLen;
     // ADR-038 §3: every announce/remove notifies the scheduling mirror.
     type SchedulableMirror = Scheduling;
-    type WeightInfo = ();
+    type WeightInfo = ResourceMarketWeightInfo;
 }
 
 // --- ADR-038: pallet-scheduling's bridges -------------------------------
@@ -1605,6 +1708,13 @@ impl pallet_scheduling::LeaseCreator<interface::AccountId, BlockNumberFor<Runtim
     }
     fn close_unstarted_lease(lease_id: u64) {
         pallet_openinfra_lease::Pallet::<Runtime>::close_unstarted(lease_id);
+    }
+    fn lease_cancelled(lease_id: u64) {
+        // Closing fails only if the payer's reservation is already short.
+        // The escrow then stays funded and refundable after RefundWindow.
+        let _ = frame_support::storage::with_storage_layer(|| {
+            pallet_escrow::Pallet::<Runtime>::close_for_cancelled_lease(lease_id)
+        });
     }
 }
 
@@ -1807,6 +1917,12 @@ impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
             .saturating_add(db.writes(11))
     }
 
+    /// Measured (`SchedulingBench`): a funded escrow, cancelled inside the
+    /// fee window.
+    fn cancel_unstarted_lease() -> Weight {
+        measured(301_500_000, 5_361, 21, 16)
+    }
+
     fn confirm_deployed() -> Weight {
         // Measured (same run; median): ref_time 23_899_000 ps, reads 7,
         // writes 3, proof_size 427.
@@ -1913,11 +2029,12 @@ impl pallet_scheduling::Config for Runtime {
     // this origin: the same root trust class pallet-lease's former root origin
     // already carries for lease transitions. schedule_workload itself is
     // permissionless inside the pallet.
-    // ADR-049 stage B (issue #334): governance OR root (rollback release).
-    type SchedulingModeOrigin = GovernanceOrRoot;
+    // ADR-049 §8: governance alone.
+    type SchedulingModeOrigin = pallet_governance::EnsureGovernance;
     type MaxSchedulableProviders = MaxSchedulableProviders;
     type MaxZoneLen = MaxZoneLen;
     type DeploymentTimeout = DeploymentTimeout;
+    type CancelFeeWindow = CancelFeeWindow;
     // ADR-046 §3/§4 (issue #230): the deposit's tagged holds and the
     // per-consumer pending bound. Currency = the same pallet-balances
     // instance every other economic path uses; the MutateHold half is
@@ -1984,9 +2101,8 @@ impl pallet_openinfra_lease::Config for Runtime {
     // signature of the party each transition concerns (provider activates,
     // consumer stops or disputes, anyone expires after the deadline); only
     // the exit from `Disputed` is an adjudication, and it uses the same
-    // governance origin as escrow's `DisputeOrigin` (root arm kept for the
-    // one-release rollback window, ADR-049 §8).
-    type DisputeResolutionOrigin = GovernanceOrRoot;
+    // governance origin as escrow's `DisputeOrigin` (ADR-049 §8).
+    type DisputeResolutionOrigin = pallet_governance::EnsureGovernance;
     type ProviderLookup = ActiveProviderLookup;
     // ADR-038 §4's terminal-transition hook (issue #252): release the
     // lease's committed capacity + record its terminal block on every
@@ -2136,6 +2252,18 @@ impl pallet_openinfra_rewards::ReputationInspector<interface::AccountId>
     }
 }
 
+/// Measured (`RewardsBench`): a settlement of a streamed escrow.
+pub struct RewardsWeightInfo;
+impl pallet_openinfra_rewards::WeightInfo for RewardsWeightInfo {
+    fn claim_reward() -> Weight {
+        measured(20_780_000, 3_681, 5, 3)
+    }
+
+    fn settle_provider_reward() -> Weight {
+        measured(73_150_000, 4_783, 13, 4)
+    }
+}
+
 impl pallet_openinfra_rewards::Config for Runtime {
     type MaxResourceUnits = MaxRewardResourceUnits;
     type MaxDuration = MaxRewardDuration;
@@ -2149,7 +2277,20 @@ impl pallet_openinfra_rewards::Config for Runtime {
     type SchedulingInspector = RewardsSchedulingBridge;
     type EscrowInspector = RewardsEscrowBridge;
     type ReputationInspector = RewardsReputationBridge;
-    type WeightInfo = ();
+    type WeightInfo = RewardsWeightInfo;
+}
+
+/// Measured (`AvailabilityBench`): a refunded heartbeat, and a proof with the
+/// longest signature.
+pub struct AvailabilityWeightInfo;
+impl pallet_availability::WeightInfo for AvailabilityWeightInfo {
+    fn submit_heartbeat() -> Weight {
+        measured(30_790_000, 3_788, 6, 4)
+    }
+
+    fn submit_proof() -> Weight {
+        measured(41_550_000, 3_899, 7, 5)
+    }
 }
 
 impl pallet_availability::Config for Runtime {
@@ -2166,7 +2307,7 @@ impl pallet_availability::Config for Runtime {
     // ADR-046 §2 (issue #230): the heartbeat duty-refund window.
     type HeartbeatRefundInterval = HeartbeatRefundInterval;
     type MaxProofSamples = frame::traits::ConstU32<10_000>;
-    type WeightInfo = ();
+    type WeightInfo = AvailabilityWeightInfo;
 }
 
 /// Applies closed-round aggregates to the reputation vector, mapping the
@@ -2242,6 +2383,52 @@ impl pallet_network_validator::EscrowPayerInspector<interface::AccountId>
     }
 }
 
+/// Measured (`RatingsBench`): the largest active set and the most submissions
+/// or counted validators.
+pub struct NetworkValidatorWeightInfo;
+impl pallet_network_validator::WeightInfo for NetworkValidatorWeightInfo {
+    fn register_validator() -> Weight {
+        measured(91_820_000, 9_321, 9, 5)
+    }
+
+    // Walks the governance electorate (`may_leave`, ADR-049 Amendment 4).
+    fn request_exit() -> Weight {
+        measured(1_407_000_000, 24_237, 264, 6)
+    }
+
+    fn withdraw_unbonded() -> Weight {
+        measured(70_100_000, 9_429, 8, 6)
+    }
+
+    fn suspend() -> Weight {
+        measured(80_440_000, 9_319, 6, 4)
+    }
+
+    fn reinstate() -> Weight {
+        measured(62_830_000, 9_287, 6, 4)
+    }
+
+    fn submit_evidence() -> Weight {
+        measured(81_520_000, 11_716, 9, 3)
+    }
+
+    fn close_round() -> Weight {
+        measured(446_100_000, 13_978, 72, 68)
+    }
+
+    fn dispute_round() -> Weight {
+        measured(316_700_000, 18_842, 47, 39)
+    }
+
+    fn resolve_dispute() -> Weight {
+        measured(1_373_000_000, 27_598, 109, 104)
+    }
+
+    fn expire_dispute() -> Weight {
+        measured(288_900_000, 9_819, 44, 39)
+    }
+}
+
 impl pallet_network_validator::Config for Runtime {
     type Currency = Balances;
     type ReputationUpdater = ScoringReputationUpdater;
@@ -2249,9 +2436,9 @@ impl pallet_network_validator::Config for Runtime {
     // Suspend/reinstate is root-gated for the MVP; a validator
     // committee/governance origin is ADR-011 §5 follow-up work, not decided
     // by this pallet yet.
-    // ADR-049 stage B (issue #334): governance OR root (rollback release);
+    // ADR-049 §8: governance alone;
     // gates suspend, reinstate AND resolve_dispute.
-    type SuspensionOrigin = GovernanceOrRoot;
+    type SuspensionOrigin = pallet_governance::EnsureGovernance;
     // Reserve-contamination fix: register_validator must not bond stake for
     // an account with funds locked in an open escrow as payer.
     type EscrowInspector = EscrowPayerInspectorBridge;
@@ -2272,7 +2459,11 @@ impl pallet_network_validator::Config for Runtime {
     type DisputeWindow = ValidatorDisputeWindow;
     type PointsPerAcceptedSubmission = ValidatorPointsPerAcceptedSubmission;
     type SlashAmount = ValidatorSlashAmount;
-    type WeightInfo = ();
+    type DisputeBond = ValidatorDisputeBond;
+    type MaxOpenDisputesPerAccount = ValidatorMaxOpenDisputes;
+    type DisputeResolutionPeriod = ValidatorDisputeResolutionPeriod;
+    type Departure = GovernanceMembershipBridge;
+    type WeightInfo = NetworkValidatorWeightInfo;
 }
 
 /// Bridges `pallet-network-validator`'s bonded set into
@@ -2285,11 +2476,42 @@ impl pallet_governance::ValidatorSet<interface::AccountId> for GovernanceValidat
         pallet_network_validator::Pallet::<Runtime>::is_active(who)
     }
 
-    fn active_count() -> u32 {
-        // `decode_len` reads the vector's length prefix without decoding
-        // up to 256 account ids.
-        pallet_network_validator::ActiveValidatorSet::<Runtime>::decode_len()
-            .map_or(0, |len| len as u32)
+    fn active() -> alloc::vec::Vec<interface::AccountId> {
+        pallet_network_validator::ActiveValidatorSet::<Runtime>::get().into_inner()
+    }
+
+    fn is_suspended(who: &interface::AccountId) -> bool {
+        pallet_network_validator::Validators::<Runtime>::get(who).is_some_and(|record| {
+            matches!(
+                record.status,
+                pallet_network_validator::ValidatorStatus::Suspended
+            )
+        })
+    }
+}
+
+/// Governance's hold on the validator set (ADR-049 Amendment 4): an admitted
+/// validator it cannot spare may not exit, and an exiting one loses its
+/// admission.
+pub struct GovernanceMembershipBridge;
+impl pallet_network_validator::ValidatorDeparture<interface::AccountId>
+    for GovernanceMembershipBridge
+{
+    fn may_leave(validator: &interface::AccountId) -> bool {
+        pallet_governance::Pallet::<Runtime>::may_leave(validator)
+    }
+
+    fn on_exit(validator: &interface::AccountId) {
+        pallet_governance::Pallet::<Runtime>::end_membership(validator);
+    }
+
+    fn weight() -> Weight {
+        let db = <Runtime as frame_system::Config>::DbWeight::get();
+        // The set, one admission read per validator and the proposal counter.
+        // Derived, not measured.
+        Weight::from_parts(289_000_000, 25_600)
+            .saturating_add(db.reads(258))
+            .saturating_add(db.writes(1))
     }
 }
 
@@ -2313,6 +2535,8 @@ const GOVERNANCE_VOTING_PERIOD: u32 = GOVERNANCE_VOTING_PERIOD_BLOCKS;
 const GOVERNANCE_EXECUTION_DELAY: u32 = 5;
 #[cfg(not(feature = "fast-governance"))]
 const GOVERNANCE_EXECUTION_DELAY: u32 = GOVERNANCE_EXECUTION_DELAY_BLOCKS;
+/// Blocks an approved proposal stays executable after its timelock.
+const GOVERNANCE_EXECUTION_WINDOW: u32 = DAYS;
 
 parameter_types! {
     pub const GovernanceVotingPeriod: u32 = GOVERNANCE_VOTING_PERIOD;
@@ -2320,7 +2544,7 @@ parameter_types! {
     // An implementation bound ADR-049 does not set (see the PR notes): an
     // approval is executable for one more day after the timelock, then the
     // proposal can only expire.
-    pub const GovernanceExecutionWindow: u32 = DAYS;
+    pub const GovernanceExecutionWindow: u32 = GOVERNANCE_EXECUTION_WINDOW;
     // ADR-049 §1 (owner decision 2026-12-08): the anti-spam bound, no deposit.
     pub const GovernanceMaxActiveProposalsPerValidator: u32 = 4;
     // ADR-049 §1 bootstrap floor: the validator MinQuorum.
@@ -2332,52 +2556,58 @@ parameter_types! {
     pub const GovernanceMaxCallSize: u32 = 4_096;
 }
 
-/// `pallet-governance`'s weights: MEASURED (issue #333; the Benchmarks CI
-/// job on PR #393's head, `GovernanceBench` registered as
-/// `pallet_governance`, 256 bonded validators and a max-size stored call):
+/// `pallet-governance`'s weights: measured (`GovernanceBench`, 256 bonded
+/// validators, all admitted, and a max-size stored call), re-measured with
+/// the membership rules of ADR-049 Amendment 4.
 ///
-/// | extrinsic | time | reads | writes | proof size |
-/// |---|---|---|---|---|
-/// | `propose` | 35.6 us | 8 | 5 | 9 153 |
-/// | `vote` | 611.7 us | 177 | 3 | 35 098 |
-/// | `execute` | 610.3 us | 178 | 4 | 32 413 |
-/// | `expire` | 20.98 us | 6 | 4 | 4 414 |
-///
-/// `vote` and `execute` measure the tally at the exact two-thirds crossing
-/// (171 approvals of 256 -> 171 `is_active` reads). The vote list can hold
-/// up to `MaxNetworkValidators` (256) approvals (validators leaving the set
-/// shrinks the denominator), so both add the 85 extra reads of a full list
-/// -- 85 x (measured ~3.4 us and ~200 proof bytes per read) -- on top of the
-/// measured figures: the declared weight stays an upper bound. The
-/// dispatched call's own weight is added by `execute`'s `call_weight_bound`.
+/// `propose`, `vote` and `execute` also pay for the path the benchmark does not
+/// take: with fewer voters than the floor, `electorate_size` walks the member
+/// map and reads each member's validator record (`SUSPENDED_READS`,
+/// `SUSPENDED_PROOF`, derived). The dispatched call's own weight is added by
+/// `execute`'s `call_weight_bound`.
 pub struct GovernanceWeightInfo;
+impl GovernanceWeightInfo {
+    const SUSPENDED_READS: u64 = 256;
+    const SUSPENDED_PROOF: u64 = 30_000;
+}
 impl pallet_governance::WeightInfo for GovernanceWeightInfo {
     fn propose() -> Weight {
-        let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(35_600_000, 9_153)
-            .saturating_add(db.reads(8))
-            .saturating_add(db.writes(5))
+        measured(
+            1_112_000_000,
+            24_063 + Self::SUSPENDED_PROOF,
+            264 + Self::SUSPENDED_READS,
+            5,
+        )
     }
 
     fn vote() -> Weight {
-        let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(611_700_000 + 289_000_000, 35_098 + 17_000)
-            .saturating_add(db.reads(177 + 85))
-            .saturating_add(db.writes(3))
+        measured(
+            1_505_000_000,
+            36_852 + Self::SUSPENDED_PROOF,
+            263 + Self::SUSPENDED_READS,
+            3,
+        )
     }
 
     fn execute() -> Weight {
-        let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(610_300_000 + 289_000_000, 32_413 + 17_000)
-            .saturating_add(db.reads(178 + 85))
-            .saturating_add(db.writes(4))
+        measured(
+            1_436_000_000,
+            33_239 + Self::SUSPENDED_PROOF,
+            263 + Self::SUSPENDED_READS,
+            4,
+        )
     }
 
     fn expire() -> Weight {
-        let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(20_980_000, 4_414)
-            .saturating_add(db.reads(6))
-            .saturating_add(db.writes(4))
+        measured(47_800_000, 4_508, 6, 4)
+    }
+
+    fn admit_validator() -> Weight {
+        measured(63_080_000, 2_023, 8, 4)
+    }
+
+    fn remove_member() -> Weight {
+        measured(1_078_000_000, 24_033, 264, 4)
     }
 }
 
@@ -2387,6 +2617,7 @@ impl pallet_governance::Config for Runtime {
     // ADR-049 §7 (issue #336, stage D): the named calls governance runs as Root.
     type RootCalls = GovernanceRootCalls;
     type Validators = GovernanceValidatorSetBridge;
+    type AdmissionOrigin = pallet_governance::EnsureGovernance;
     type VotingPeriod = GovernanceVotingPeriod;
     type ExecutionDelay = GovernanceExecutionDelay;
     type ExecutionWindow = GovernanceExecutionWindow;
@@ -2404,8 +2635,15 @@ impl pallet_governance::Config for Runtime {
 pub struct ProviderKeyLookupBridge;
 impl pallet_escrow::ProviderKeyLookup<interface::AccountId> for ProviderKeyLookupBridge {
     fn public_key(provider: &interface::AccountId) -> Option<[u8; 32]> {
+        // A retired key pays no statement, nor does the own account of an
+        // identity that has rotated (ADR-049 Amendment 6).
         pallet_provider_registry::Providers::<Runtime>::get(provider)
             .map(|record| record.public_key)
+            .filter(|key| {
+                let account = interface::AccountId::new(*key);
+                !pallet_keys::RetiredKeys::<Runtime>::contains_key(&account)
+                    && !pallet_keys::CurrentKey::<Runtime>::contains_key(&account)
+            })
     }
 }
 
@@ -2510,11 +2748,11 @@ impl pallet_escrow::WeightInfo for EscrowWeightInfo {
     }
 
     fn stream_settle() -> Weight {
-        measured(279_273_000, 10_342, 22, 11)
+        measured(279_273_000, 10_384, 24, 11)
     }
 
     fn complete_and_payout() -> Weight {
-        measured(420_961_000, 13_263, 29, 19)
+        measured(420_961_000, 13_305, 31, 19)
     }
 
     fn refund_escrow() -> Weight {
@@ -2568,17 +2806,15 @@ impl pallet_escrow::Config for Runtime {
     // type is needed here.
     type ProviderBondInspector = ProviderRegistry;
     // Sec4.5/Sec9: the sole remaining sudo-key surface in this pallet.
-    // ADR-049 stage B (issue #334): governance OR root (rollback release).
+    // ADR-049 §8: governance alone.
     // Closes ADR-047 Amendment 1's named residual: a disputed lease's
     // reward no longer hangs on one root key's adjudication.
-    type DisputeOrigin = GovernanceOrRoot;
+    type DisputeOrigin = pallet_governance::EnsureGovernance;
     // Sec10: emergency circuit breaker.
     type PauseOrigin = frame_system::EnsureRoot<Self::AccountId>;
     // ADR-030 Sec3: governs set_fee_basis_points/set_treasury_account,
-    // the same EnsureRoot surface as DisputeOrigin/PauseOrigin above.
-    // ADR-049 stage B (issue #334): governance OR root (rollback release);
-    // the timelock is governance's ExecutionDelay.
-    type FeeGovernanceOrigin = GovernanceOrRoot;
+    // ADR-049 §8: governance alone; the timelock is its ExecutionDelay.
+    type FeeGovernanceOrigin = pallet_governance::EnsureGovernance;
     type RefundWindow = EscrowRefundWindow;
     type DisputeWindow = EscrowDisputeWindow;
     type MaxMeteringPeriodSeconds = EscrowMaxMeteringPeriod;
@@ -2673,6 +2909,27 @@ impl pallet_provider_slashing::ProviderStakeSlasher<interface::AccountId, u64>
     }
 }
 
+/// Measured (`SlashingBench`): a slash that suspends the provider and takes it
+/// out of a full scheduling mirror.
+pub struct ProviderSlashingWeightInfo;
+impl pallet_provider_slashing::WeightInfo for ProviderSlashingWeightInfo {
+    fn record_breach() -> Weight {
+        measured(56_390_000, 8_828, 9, 3)
+    }
+
+    fn appeal_slash() -> Weight {
+        measured(22_590_000, 3_662, 5, 3)
+    }
+
+    fn resolve_slash_appeal() -> Weight {
+        measured(114_900_000, 36_892, 11, 9)
+    }
+
+    fn execute_slash() -> Weight {
+        measured(112_700_000, 36_892, 11, 9)
+    }
+}
+
 impl pallet_provider_slashing::Config for Runtime {
     type Balance = u64;
     type AvailabilityRoundOracle = AvailabilityRoundOracleBridge;
@@ -2680,17 +2937,27 @@ impl pallet_provider_slashing::Config for Runtime {
     // Bounded window resolution origin (ADR-036 §6): EnsureRoot for the
     // MVP, the same reused-origin choice every dispute/suspension path in
     // this runtime already makes.
-    // ADR-049 stage B (issue #334): governance OR root (rollback release).
-    type SlashAppealOrigin = GovernanceOrRoot;
+    // ADR-049 §8: governance alone.
+    type SlashAppealOrigin = pallet_governance::EnsureGovernance;
     type AvailabilityBreachThresholdBps = AvailabilityBreachThresholdBps;
     type SlashConfidenceThresholdBps = SlashConfidenceThresholdBps;
     type BreachRounds = ProviderBreachRounds;
     type ProviderSlashAmount = ProviderSlashAmount;
     type SlashAppealWindow = SlashAppealWindow;
-    type WeightInfo = ();
+    type WeightInfo = ProviderSlashingWeightInfo;
 }
 
-type Block = frame::runtime::types_common::BlockOf<Runtime, TxExtension>;
+/// FRAME's `types_common::BlockOf` with [`AccountSignature`] in place of
+/// `MultiSignature`.
+type Block = sp_runtime::generic::Block<
+    sp_runtime::generic::Header<u32, sp_runtime::traits::BlakeTwo256>,
+    sp_runtime::generic::UncheckedExtrinsic<
+        sp_runtime::MultiAddress<sp_runtime::AccountId32, ()>,
+        RuntimeCall,
+        AccountSignature,
+        TxExtension,
+    >,
+>;
 type RuntimeExecutive =
     Executive<Runtime, Block, frame_system::ChainContext<Runtime>, Runtime, AllPalletsWithSystem>;
 
@@ -2744,11 +3011,25 @@ impl pallet_scheduling_benchmarks::Config for Runtime {
             frame_support::BoundedVec::try_from(validators.to_vec())
                 .expect("the benchmark set fits MaxNetworkValidators"),
         );
+        for who in validators {
+            pallet_governance::Members::<Runtime>::insert(who, 0);
+        }
+    }
+
+    fn governance_origin() -> RuntimeOrigin {
+        pallet_governance::GovernanceOrigin::Governance.into()
     }
 
     fn remark_proposal(len: u32) -> RuntimeCall {
         frame_system::Call::<Runtime>::remark {
             remark: alloc::vec![0u8; len as usize],
+        }
+        .into()
+    }
+
+    fn keys_remark() -> RuntimeCall {
+        frame_system::Call::<Runtime>::remark {
+            remark: alloc::vec::Vec::new(),
         }
         .into()
     }
@@ -2772,6 +3053,12 @@ mod benches {
         // ADR-049 stage A (issue #333): pallet-governance's four extrinsics.
         [pallet_governance, GovernanceBench::<Runtime>]
         [pallet_escrow, EscrowBench::<Runtime>]
+        [pallet_keys, KeysBench::<Runtime>]
+        [pallet_resource_market, MarketBench::<Runtime>]
+        [pallet_openinfra_rewards, RewardsBench::<Runtime>]
+        [pallet_availability, AvailabilityBench::<Runtime>]
+        [pallet_provider_slashing, SlashingBench::<Runtime>]
+        [pallet_network_validator, RatingsBench::<Runtime>]
     );
 }
 
@@ -2863,7 +3150,13 @@ impl_runtime_apis! {
         ) {
             use frame_benchmarking::BenchmarkList;
             use pallet_scheduling_benchmarks::{
+                availability::AvailabilityBench,
                 escrow::EscrowBench,
+                keys::KeysBench,
+                market::MarketBench,
+                ratings::RatingsBench,
+                rewards::RewardsBench,
+                slashing::SlashingBench,
                 GovernanceBench, LeaseBench, ProviderRegistryBench, SchedulingBench,
             };
 
@@ -2882,7 +3175,13 @@ impl_runtime_apis! {
         ) -> Result<Vec<frame_benchmarking::BenchmarkBatch>, alloc::string::String> {
             use frame_benchmarking::BenchmarkBatch;
             use pallet_scheduling_benchmarks::{
+                availability::AvailabilityBench,
                 escrow::EscrowBench,
+                keys::KeysBench,
+                market::MarketBench,
+                ratings::RatingsBench,
+                rewards::RewardsBench,
+                slashing::SlashingBench,
                 GovernanceBench, LeaseBench, ProviderRegistryBench, SchedulingBench,
             };
             use sp_storage::TrackedStorageKey;
@@ -3023,6 +3322,92 @@ mod tests {
         assert_eq!(lasts_ms(EscrowDisputeWindow::get()), 30 * MINUTE_MS);
     }
 
+    /// ADR-049 Amendment 4, through the real pallets: the sudo key cannot
+    /// admit a validator, an exit ends the admission, three admitted
+    /// validators cannot exit, and one of them can still be suspended without
+    /// stopping governance.
+    #[test]
+    fn admission_is_governance_only_and_a_suspension_still_counts() {
+        use frame_support::{assert_noop, assert_ok, traits::Currency as _};
+        let mut ext = sp_io::TestExternalities::default();
+        ext.execute_with(|| {
+            System::set_block_number(1);
+            let accounts: Vec<interface::AccountId> = (5_u8..=9)
+                .map(|n| interface::AccountId::from([n; 32]))
+                .collect();
+            for who in &accounts {
+                let _ = pallet_balances::Pallet::<Runtime>::deposit_creating(who, 10_000);
+                assert_ok!(NetworkValidator::register_validator(
+                    RuntimeOrigin::signed(who.clone()),
+                    MinValidatorStake::get()
+                ));
+            }
+            let governance =
+                || RuntimeOrigin::from(pallet_governance::GovernanceOrigin::Governance);
+            let signed = |index: usize| RuntimeOrigin::signed(accounts[index].clone());
+
+            assert_noop!(
+                Governance::admit_validator(RuntimeOrigin::root(), accounts[0].clone()),
+                frame::deps::sp_runtime::traits::BadOrigin
+            );
+            for who in &accounts[..4] {
+                assert_ok!(Governance::admit_validator(governance(), who.clone()));
+            }
+
+            // Four admitted: one may go.
+            assert_ok!(NetworkValidator::request_exit(signed(0)));
+            assert!(!pallet_governance::Members::<Runtime>::contains_key(
+                &accounts[0]
+            ));
+
+            // Three admitted: none may exit.
+            assert_noop!(
+                NetworkValidator::request_exit(signed(1)),
+                pallet_network_validator::Error::<Runtime>::ValidatorRequired
+            );
+
+            // One can be suspended. It loses its voice and still counts, so
+            // the other two go on governing and it cannot exit meanwhile.
+            assert_ok!(NetworkValidator::suspend(governance(), accounts[1].clone()));
+            let remark = || {
+                Box::new(RuntimeCall::System(frame_system::Call::remark {
+                    remark: Vec::new(),
+                }))
+            };
+            assert_noop!(
+                Governance::propose(signed(1), remark()),
+                pallet_governance::Error::<Runtime>::NotActiveValidator
+            );
+            let id = pallet_governance::NextProposalId::<Runtime>::get();
+            assert_eq!(Governance::electorate(id).len(), 2);
+            assert_eq!(Governance::electorate_size(id, 2), 3);
+            assert_ok!(Governance::propose(signed(2), remark()));
+            assert_noop!(
+                NetworkValidator::request_exit(signed(1)),
+                pallet_network_validator::Error::<Runtime>::ValidatorRequired
+            );
+
+            // A validator that was never admitted is free to go.
+            assert_ok!(NetworkValidator::request_exit(signed(4)));
+        });
+    }
+
+    /// ADR-047 Amendment 3: governance must be able to rule before anyone
+    /// can expire a dispute, and a validator's stake must stay bonded
+    /// longer than a round can still be closed.
+    #[test]
+    fn dispute_and_unbonding_periods_leave_room_for_a_ruling() {
+        assert!(
+            ValidatorDisputeResolutionPeriod::get()
+                > GovernanceVotingPeriod::get() + GovernanceExecutionDelay::get()
+        );
+        assert!(
+            u64::from(ValidatorUnbondingPeriod::get())
+                > (pallet_network_validator::ROUND_CLOSE_WINDOW_ROUNDS + 2)
+                    * ValidatorRoundLength::get()
+        );
+    }
+
     /// The local testnet build verifies a provider in a few blocks.
     #[cfg(feature = "fast-governance")]
     #[test]
@@ -3089,7 +3474,7 @@ mod tests {
     /// Drives a lease to `to` through the SIGNED calls of ADR-045
     /// Amendment 2, each from the account the ADR names (the provider
     /// activates, the consumer stops or disputes, anyone expires,
-    /// governance resolves -- here as the root arm of `GovernanceOrRoot`).
+    /// governance resolves).
     /// The pre-amendment tests moved every lease with one root call; this
     /// keeps their intent while every move goes through its real
     /// authorization.
@@ -3114,7 +3499,7 @@ mod tests {
                 [0xD1; 32],
             ),
             (LeaseState::Disputed, LeaseState::Completed) => {
-                Lease::<Runtime>::resolve_lease_dispute(RuntimeOrigin::root(), lease_id)
+                Lease::<Runtime>::resolve_lease_dispute(governance_origin(), lease_id)
             }
             (_, LeaseState::Completed) => Lease::<Runtime>::request_completion(
                 RuntimeOrigin::signed(lease.consumer),
@@ -3166,7 +3551,7 @@ mod tests {
                 1_000
             ));
             assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-                RuntimeOrigin::root(),
+                governance_origin(),
                 provider.clone(),
                 pallet_provider_registry::ProviderStatus::Verified
             ));
@@ -3187,7 +3572,7 @@ mod tests {
             // ADR-038 §8's rollback flag, flipped by the governed origin.
             assert_ok!(
                 pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
-                    RuntimeOrigin::root(),
+                    governance_origin(),
                     true
                 )
             );
@@ -3415,7 +3800,7 @@ mod tests {
                 )
             );
             assert_ok!(pallet_scheduling::Pallet::<Runtime>::confirm_deployed(
-                RuntimeOrigin::root(),
+                governance_origin(),
                 lease_id
             ));
             assert_eq!(
@@ -3481,7 +3866,7 @@ mod tests {
             );
             assert_noop!(
                 pallet_scheduling::Pallet::<Runtime>::confirm_deployed(
-                    RuntimeOrigin::root(),
+                    governance_origin(),
                     lease_id2
                 ),
                 pallet_scheduling::Error::<Runtime>::LeaseTerminalOrExpired
@@ -3538,7 +3923,7 @@ mod tests {
                 1_000
             ));
             assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-                RuntimeOrigin::root(),
+                governance_origin(),
                 provider.clone(),
                 pallet_provider_registry::ProviderStatus::Verified
             ));
@@ -3554,7 +3939,7 @@ mod tests {
             ));
             assert_ok!(
                 pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
-                    RuntimeOrigin::root(),
+                    governance_origin(),
                     true
                 )
             );
@@ -3744,12 +4129,12 @@ mod tests {
         use polkadot_sdk::sp_runtime::BuildStorage;
         use sp_core::crypto::Pair as _;
 
-        let provider = interface::AccountId::from([3_u8; 32]);
         let tenant = interface::AccountId::from([1_u8; 32]);
         let third_party = interface::AccountId::from([4_u8; 32]);
         let treasury = interface::AccountId::from([5_u8; 32]);
         let provider_pair = sp_core::ed25519::Pair::from_seed(&[0x47_u8; 32]);
         let provider_key: [u8; 32] = provider_pair.public().into();
+        let provider = interface::AccountId::from(provider_key);
 
         let mut storage = frame_system::GenesisConfig::<Runtime>::default()
             .build_storage()
@@ -3779,7 +4164,7 @@ mod tests {
                 1_000
             ));
             assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-                RuntimeOrigin::root(),
+                governance_origin(),
                 provider.clone(),
                 pallet_provider_registry::ProviderStatus::Verified
             ));
@@ -3796,12 +4181,12 @@ mod tests {
             // ADR-030: the fee split fails closed without a treasury --
             // configure it the way governance would.
             assert_ok!(pallet_escrow::Pallet::<Runtime>::set_treasury_account(
-                RuntimeOrigin::root(),
+                governance_origin(),
                 treasury.clone()
             ));
             assert_ok!(
                 pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
-                    RuntimeOrigin::root(),
+                    governance_origin(),
                     true
                 )
             );
@@ -3913,6 +4298,156 @@ mod tests {
         (ext, fixture)
     }
 
+    /// ADR-029 Amendment 2 §4 (issue #51): a provider that ends a healthy
+    /// lease early loses only the rest of that lease. It is paid for what it
+    /// measured, the tenant takes the remainder back, the penalty for a breach
+    /// comes from the bond, and its other lease goes on being billed and paid.
+    #[test]
+    fn a_provider_that_stops_early_loses_only_future_income() {
+        use frame_support::{assert_ok, traits::Currency};
+        use sp_core::crypto::Pair as _;
+
+        const START_MS: u64 = 1_700_000_000_000;
+        let (mut ext, fixture) = settle_eligible_lease();
+        ext.execute_with(|| {
+            let tenant = interface::AccountId::from([1_u8; 32]);
+            let provider = fixture.provider.clone();
+            let submitter = RuntimeOrigin::signed(fixture.third_party.clone());
+            let window = EscrowDisputeWindow::get();
+            // The charge of the fixture's own lease is paid first.
+            let at = |block: u32| {
+                System::set_block_number(block);
+                pallet_timestamp::Now::<Runtime>::put(START_MS + u64::from(block) * 3_000);
+            };
+            at(11 + window);
+            assert_ok!(Escrow::release_payout(submitter.clone(), fixture.lease_id));
+
+            let open_lease = |workload: [u8; 32]| {
+                assert_ok!(Scheduling::schedule_workload(
+                    RuntimeOrigin::signed(tenant.clone()),
+                    workload,
+                    pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+                    pallet_scheduling::BoundedRequirements {
+                        cpu_millicores: 1_000,
+                        ram_mb: 100,
+                        storage_gb: 10,
+                    },
+                    pallet_scheduling::BoundedConstraints {
+                        required_zone: BoundedVec::default(),
+                        min_reputation_bps: 0,
+                        requires_vm: false,
+                    },
+                    10_000,
+                    pallet_scheduling::SPEC_VERSION_V1,
+                    pallet_scheduling::BoundedDelivery::default(),
+                ));
+                let lease_id = pallet_scheduling::ScheduledWorkloads::<Runtime>::get(workload)
+                    .expect("scheduled")
+                    .lease_id;
+                assert_ok!(drive_lease(
+                    lease_id,
+                    pallet_openinfra_lease::LeaseState::Active
+                ));
+                assert_ok!(Escrow::fund_escrow(
+                    RuntimeOrigin::signed(tenant.clone()),
+                    lease_id,
+                    provider.clone(),
+                    1_000,
+                    pallet_escrow::PriceSchedule {
+                        cpu_core_second: 2,
+                        ram_mb_second: 0,
+                        storage_gb_second: 0,
+                        network_mb: 0,
+                    },
+                    1,
+                    pallet_escrow::UsageLimits {
+                        cpu_millicores: 1_000,
+                        ram_mb: 100,
+                        storage_gb: 10,
+                        network_mb_per_second: 0,
+                    },
+                ));
+                lease_id
+            };
+            let statement = |lease_id, sequence, cpu_core_seconds, final_statement| {
+                let now = pallet_timestamp::Now::<Runtime>::get() / 1_000;
+                let mut evidence = pallet_escrow::MeteringSummary {
+                    workload_id: BoundedVec::try_from(b"early-stop".to_vec()).unwrap(),
+                    lease_id,
+                    sequence,
+                    period_start: now - 10,
+                    period_end: now,
+                    metering_schema_version: 1,
+                    cpu_core_seconds,
+                    ram_mb_seconds: 0,
+                    storage_gb_seconds: 0,
+                    network_egress_mb: 0,
+                    network_ingress_mb: 0,
+                    gpu_seconds: 0,
+                    final_statement,
+                    signature: [0u8; 64],
+                };
+                let payload = Escrow::metering_signing_payload(&evidence);
+                evidence.signature = sp_core::ed25519::Pair::from_seed(&[0x47_u8; 32])
+                    .sign(&payload)
+                    .0;
+                evidence
+            };
+
+            let stopped = open_lease([0x51; 32]);
+            let kept = open_lease([0x52; 32]);
+            let tenant_before = Balances::free_balance(&tenant);
+            let provider_before = Balances::free_balance(&provider);
+
+            // Far from its end, the provider closes the first lease: 50 is
+            // owed, 950 goes back at once, with the tenant's scheduling deposit.
+            let stop_block = 100 + window;
+            at(stop_block);
+            assert_ok!(Escrow::complete_and_payout(
+                submitter.clone(),
+                stopped,
+                statement(stopped, 1, 25, true)
+            ));
+            assert_eq!(
+                pallet_openinfra_lease::Leases::<Runtime>::get(stopped).map(|lease| lease.state),
+                Some(pallet_openinfra_lease::LeaseState::Completed)
+            );
+            assert_eq!(
+                Balances::free_balance(&tenant),
+                tenant_before + 950 + SchedulingDeposit::get()
+            );
+
+            // The breach penalty takes the whole bond, and suspends.
+            let issuance = <Balances as Currency<_>>::total_issuance();
+            let (slashed, suspended) =
+                ProviderRegistry::slash_bond(&provider, MinProviderStake::get());
+            assert_eq!((slashed, suspended), (MinProviderStake::get(), true));
+            assert_eq!(
+                <Balances as Currency<_>>::total_issuance(),
+                issuance - slashed
+            );
+            assert_eq!(Balances::free_balance(&provider), provider_before);
+
+            // The other lease is billed after that, and both charges are paid
+            // when their window closes. The network's 1 percent is 1 on the second
+            // charge and rounds to nothing on the first.
+            at(stop_block + 1);
+            assert_ok!(Escrow::stream_settle(
+                submitter.clone(),
+                kept,
+                statement(kept, 1, 50, false)
+            ));
+            assert_eq!(
+                pallet_openinfra_lease::Leases::<Runtime>::get(kept).map(|lease| lease.state),
+                Some(pallet_openinfra_lease::LeaseState::Active)
+            );
+            at(stop_block + 2 + window);
+            assert_ok!(Escrow::release_payout(submitter.clone(), stopped));
+            assert_ok!(Escrow::release_payout(submitter, kept));
+            assert_eq!(Balances::free_balance(&provider), provider_before + 50 + 99);
+        });
+    }
+
     /// ADR-047 §4 + Amendment 2 test 8, end to end on the REAL ledger: a
     /// NON-Agent third party settles the eligible lease, and the points
     /// go to the lease's provider -- not to the caller. This is also the
@@ -4013,7 +4548,7 @@ mod tests {
     ///
     /// 3. The validator challenge path runs with no operator. Six fresh
     ///    accounts register as Network Validators with the minimum stake.
-    ///    For the ended round 3 (inside the closing window), the committee
+    ///    For the ended round 5 (inside the closing window), the committee
     ///    of five draws from them, and the sixth is the outsider. Evidence
     ///    is admitted only from assigned members, once per validator, and
     ///    never with a copied payload hash. `close_round` is refused
@@ -4095,9 +4630,14 @@ mod tests {
                 ));
             }
             let provider = fixture.provider.clone();
-            // Round 3 ended at block 300 and is inside the closing
-            // window at block 450 (current round 4).
-            let round = 3_u64;
+            // They take seats from the next round's first block: run into
+            // round 5 (seats fixed at block 500), then into round 6, where
+            // round 5 has ended and is inside the closing window.
+            for block in 451..=650_u32 {
+                System::set_block_number(block);
+                NetworkValidator::on_initialize(block);
+            }
+            let round = 5_u64;
             let dimension = pallet_network_validator::ScoreDimension::Reliability;
             let committee = NetworkValidator::committee(&provider, round);
             assert_eq!(committee.len(), 5, "target committee of five");
@@ -4163,7 +4703,7 @@ mod tests {
                 NetworkValidator::close_round(
                     RuntimeOrigin::signed(outsider.clone()),
                     provider.clone(),
-                    4,
+                    6,
                     dimension
                 ),
                 pallet_network_validator::Error::<Runtime>::RoundNotEnded
@@ -4256,6 +4796,7 @@ mod tests {
             frame_system::CheckTxVersion::new(),
             frame_system::CheckGenesis::new(),
             CheckMortalEra(Era::mortal(64, 0), core::marker::PhantomData),
+            pallet_keys::CheckRetiredKey::new(),
             frame_system::CheckNonce::from(0),
             frame_system::CheckWeight::new(),
             frame_system::WeightReclaim::new(),
@@ -4293,6 +4834,7 @@ mod tests {
             signature: [0; 64],
         };
 
+        let dimension = pallet_network_validator::ScoreDimension::Compute;
         let calls: Vec<RuntimeCall> = vec![
             pallet_escrow::Call::release_payout { lease_id: 1 }.into(),
             pallet_escrow::Call::fund_escrow {
@@ -4327,13 +4869,43 @@ mod tests {
             .into(),
             pallet_escrow::Call::release_quarantined_escrow { lease_id: 1 }.into(),
             pallet_escrow::Call::set_paused { paused: true }.into(),
+            pallet_network_validator::Call::register_validator { stake: u64::MAX }.into(),
+            pallet_network_validator::Call::request_exit {}.into(),
+            pallet_network_validator::Call::withdraw_unbonded {}.into(),
+            pallet_network_validator::Call::submit_evidence {
+                provider: who.clone(),
+                round: 1,
+                dimension,
+                score_bps: 10_000,
+                sample_count: u32::MAX,
+                payload_hash: hash,
+            }
+            .into(),
+            pallet_network_validator::Call::close_round {
+                provider: who.clone(),
+                round: 1,
+                dimension,
+            }
+            .into(),
+            pallet_network_validator::Call::dispute_round {
+                provider: who.clone(),
+                round: 1,
+                dimension,
+            }
+            .into(),
+            pallet_network_validator::Call::expire_dispute {
+                provider: who.clone(),
+                round: 1,
+                dimension,
+            }
+            .into(),
         ];
         for call in &calls {
             assert!(weight(call).all_lte(max), "{call:?}: {:?}", weight(call));
         }
 
         // Calls governance runs carry its own weight on top.
-        let rulings: [RuntimeCall; 3] = [
+        let rulings: [RuntimeCall; 6] = [
             pallet_escrow::Call::resolve_dispute {
                 lease_id: 1,
                 outcome: pallet_escrow::DisputeOutcome::PayProvider(u64::MAX),
@@ -4342,6 +4914,21 @@ mod tests {
             pallet_escrow::Call::set_fee_basis_points { new_bps: 500 }.into(),
             pallet_escrow::Call::set_treasury_account {
                 new_account: who.clone(),
+            }
+            .into(),
+            pallet_network_validator::Call::suspend {
+                validator: who.clone(),
+            }
+            .into(),
+            pallet_network_validator::Call::reinstate {
+                validator: who.clone(),
+            }
+            .into(),
+            pallet_network_validator::Call::resolve_dispute {
+                provider: who,
+                round: 1,
+                dimension,
+                uphold: true,
             }
             .into(),
         ];
@@ -4534,7 +5121,7 @@ mod tests {
                 1_000
             ));
             assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-                RuntimeOrigin::root(),
+                governance_origin(),
                 provider.clone(),
                 pallet_provider_registry::ProviderStatus::Verified
             ));
@@ -4550,7 +5137,7 @@ mod tests {
             ));
             assert_ok!(
                 pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
-                    RuntimeOrigin::root(),
+                    governance_origin(),
                     true
                 )
             );
@@ -4732,6 +5319,74 @@ mod tests {
                 None,
                 "the empty-delivery lease is inert through terminalization"
             );
+
+            // ADR-045 Amendment 7: a cancel closes the funded escrow and ends
+            // the term at once.
+            let cancelled = sched(0xF3);
+            let fund = |lease_id| {
+                pallet_escrow::Pallet::<Runtime>::fund_escrow(
+                    RuntimeOrigin::signed(caller.clone()),
+                    lease_id,
+                    provider.clone(),
+                    MinEscrowAmount::get(),
+                    pallet_escrow::PriceSchedule {
+                        cpu_core_second: 1,
+                        ram_mb_second: 0,
+                        storage_gb_second: 0,
+                        network_mb: 0,
+                    },
+                    1,
+                    pallet_escrow::UsageLimits {
+                        cpu_millicores: 1_000,
+                        ram_mb: 100,
+                        storage_gb: 10,
+                        network_mb_per_second: 1,
+                    },
+                )
+            };
+            let funds = || {
+                (
+                    Balances::free_balance(&caller),
+                    Balances::reserved_balance(&caller),
+                )
+            };
+            assert_ok!(fund(cancelled));
+            let (free, reserved) = funds();
+            assert_ok!(
+                pallet_scheduling::Pallet::<Runtime>::cancel_unstarted_lease(
+                    RuntimeOrigin::signed(caller.clone()),
+                    cancelled
+                )
+            );
+            // Nothing of this lease stays locked: the escrow is released, and
+            // an early cancel costs the base deposit.
+            let (free_after, reserved_after) = funds();
+            assert!(reserved_after < reserved - MinEscrowAmount::get());
+            assert_eq!(
+                free_after + reserved_after,
+                free + reserved - SchedulingDeposit::get()
+            );
+            assert_eq!(
+                pallet_escrow::Escrows::<Runtime>::get(cancelled)
+                    .expect("the escrow stays on record")
+                    .state,
+                pallet_escrow::EscrowState::Refunded
+            );
+            frame_support::assert_noop!(
+                pallet_openinfra_lease::Pallet::<Runtime>::activate_lease(
+                    RuntimeOrigin::signed(provider.clone()),
+                    cancelled
+                ),
+                pallet_openinfra_lease::Error::<Runtime>::LeaseEnded
+            );
+            let unfunded = sched(0xF4);
+            assert_ok!(
+                pallet_scheduling::Pallet::<Runtime>::cancel_unstarted_lease(
+                    RuntimeOrigin::signed(caller.clone()),
+                    unfunded
+                )
+            );
+            frame_support::assert_noop!(fund(unfunded), pallet_escrow::Error::<Runtime>::LeaseOver);
         });
     }
 
@@ -4765,7 +5420,7 @@ mod tests {
             // commits nothing: no locator, no record, no reservation.
             assert_ok!(
                 pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
-                    RuntimeOrigin::root(),
+                    governance_origin(),
                     true
                 )
             );
@@ -4810,7 +5465,7 @@ mod tests {
                 1_000
             ));
             assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-                RuntimeOrigin::root(),
+                governance_origin(),
                 provider.clone(),
                 pallet_provider_registry::ProviderStatus::Verified
             ));
@@ -4933,7 +5588,7 @@ mod tests {
     fn assemble_extrinsic(
         account: &[u8; 32],
         sig_type: u8,
-        signature: &[u8; 64],
+        signature: &[u8],
         call: &RuntimeCall,
         anchor: u64,
     ) -> Vec<u8> {
@@ -4990,7 +5645,7 @@ mod tests {
             1_000
         ));
         assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-            RuntimeOrigin::root(),
+            governance_origin(),
             provider.clone(),
             pallet_provider_registry::ProviderStatus::Verified
         ));
@@ -5087,7 +5742,7 @@ mod tests {
             let provider = setup_provider(true);
             assert_ok!(
                 pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
-                    RuntimeOrigin::root(),
+                    governance_origin(),
                     true
                 )
             );
@@ -5145,6 +5800,25 @@ mod tests {
                 format!("{err:?}").contains("BadProof"),
                 "the refusal must name the signature check, got {err:?}"
             );
+
+            // ADR-049 test 10: a secp256k1 account cannot sign, although
+            // its signature is a correct one over this very payload.
+            let ec_pair = sp_core::ecdsa::Pair::from_seed(&[0xEC_u8; 32]);
+            let ec_public: [u8; 32] = sp_io::hashing::blake2_256(ec_pair.public().as_ref());
+            let ec_payload = signing_payload_for(&ed_call, &genesis, anchor, &anchor_hash);
+            let ec_sig = ec_pair.sign(&ec_payload);
+            assert!(sp_runtime::traits::Verify::verify(
+                &sp_runtime::MultiSignature::from(ec_sig),
+                &ec_payload[..],
+                &interface::AccountId::from(ec_public),
+            ));
+            let ec_bytes = assemble_extrinsic(&ec_public, 0x02, ec_sig.as_ref(), &ed_call, anchor);
+            let ec_xt =
+                <Block as frame::traits::Block>::Extrinsic::decode(&mut ec_bytes.as_slice())
+                    .expect("the wire format is unchanged");
+            let err = RuntimeExecutive::apply_extrinsic(ec_xt)
+                .expect_err("a secp256k1 signature must be refused");
+            assert!(format!("{err:?}").contains("BadProof"), "got {err:?}");
         });
     }
 
@@ -5177,7 +5851,7 @@ mod tests {
             let provider = setup_provider(false);
             assert_ok!(
                 pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
-                    RuntimeOrigin::root(),
+                    governance_origin(),
                     true
                 )
             );
@@ -5300,7 +5974,7 @@ mod tests {
             let provider = setup_provider(false);
             assert_ok!(
                 pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
-                    RuntimeOrigin::root(),
+                    governance_origin(),
                     true
                 )
             );
@@ -6523,7 +7197,7 @@ mod tests {
                 1_000
             ));
             assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-                RuntimeOrigin::root(),
+                governance_origin(),
                 provider.clone(),
                 pallet_provider_registry::ProviderStatus::Verified
             ));
@@ -6536,7 +7210,7 @@ mod tests {
                 BoundedVec::try_from(vec![1_u8]).unwrap()
             ));
             assert_ok!(pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
-                RuntimeOrigin::root(),
+                governance_origin(),
                 true
             ));
 
@@ -6726,7 +7400,7 @@ mod tests {
                 1_000
             ));
             assert_ok!(pallet_provider_registry::Pallet::<Runtime>::set_status(
-                RuntimeOrigin::root(),
+                governance_origin(),
                 provider.clone(),
                 pallet_provider_registry::ProviderStatus::Verified
             ));
@@ -6742,7 +7416,7 @@ mod tests {
             ));
             assert_ok!(
                 pallet_scheduling::Pallet::<Runtime>::set_on_chain_scheduling(
-                    RuntimeOrigin::root(),
+                    governance_origin(),
                     true
                 )
             );
@@ -6858,6 +7532,9 @@ mod tests {
             pallet_network_validator::ActiveValidatorSet::<Runtime>::put(
                 BoundedVec::try_from(validators.clone()).unwrap(),
             );
+            for who in &validators {
+                pallet_governance::Members::<Runtime>::insert(who, 0);
+            }
 
             // A registered provider whose status only `EnsureRoot` may move.
             let provider = interface::AccountId::from([9u8; 32]);
@@ -6984,48 +7661,129 @@ mod tests {
         pallet_network_validator::ActiveValidatorSet::<Runtime>::put(
             BoundedVec::try_from(validators.clone()).unwrap(),
         );
+        for who in &validators {
+            pallet_governance::Members::<Runtime>::insert(who, 0);
+        }
         validators
     }
 
-    /// Stage B, per origin: each of the five migrated gates accepts the
-    /// governance origin and (rollback release) root, and refuses a plain
-    /// signed account -- while `PauseOrigin` stays root-only: governance does
-    /// NOT satisfy the emergency circuit breaker.
+    /// ADR-049 test 3, per origin: every migrated gate accepts the governance
+    /// origin and refuses Root (what the sudo key dispatches with) and a plain
+    /// signed account. `PauseOrigin` is the reverse and the one exception: the
+    /// bounded emergency set that ADR-049 §8 leaves to Root. An origin wired in
+    /// this runtime and missing here fails the test.
     #[test]
-    fn stage_b_origins_accept_governance_and_root_and_refuse_signed() {
+    fn every_wired_origin_refuses_root_except_the_emergency_pause() {
+        use alloc::collections::BTreeSet;
         use frame_support::traits::EnsureOrigin;
 
-        fn check<O: EnsureOrigin<RuntimeOrigin>>(name: &str) {
-            assert!(
-                O::try_origin(governance_origin()).is_ok(),
-                "{name}: governance must satisfy it"
-            );
-            assert!(
-                O::try_origin(RuntimeOrigin::root()).is_ok(),
-                "{name}: root stays for the rollback release"
-            );
-            assert!(
-                O::try_origin(RuntimeOrigin::signed(interface::AccountId::from([1u8; 32])))
-                    .is_err(),
-                "{name}: a signed account must be refused"
-            );
+        fn accepted<O: EnsureOrigin<RuntimeOrigin>>() -> [bool; 3] {
+            [
+                governance_origin(),
+                RuntimeOrigin::root(),
+                RuntimeOrigin::signed(interface::AccountId::from([1u8; 32])),
+            ]
+            .map(|origin| O::try_origin(origin).is_ok())
         }
-        check::<<Runtime as pallet_network_validator::Config>::SuspensionOrigin>(
-            "SuspensionOrigin",
-        );
-        check::<<Runtime as pallet_escrow::Config>::DisputeOrigin>("DisputeOrigin");
-        check::<<Runtime as pallet_escrow::Config>::FeeGovernanceOrigin>("FeeGovernanceOrigin");
-        check::<<Runtime as pallet_provider_slashing::Config>::SlashAppealOrigin>(
-            "SlashAppealOrigin",
-        );
-        check::<<Runtime as pallet_scheduling::Config>::SchedulingModeOrigin>(
-            "SchedulingModeOrigin",
-        );
+        const GOVERNANCE: [bool; 3] = [true, false, false];
+        const EMERGENCY: [bool; 3] = [false, true, false];
+        const NONE_OF_THEM: [bool; 3] = [false, false, false];
 
-        // The bounded emergency set is NOT migrated.
-        type Pause = <Runtime as pallet_escrow::Config>::PauseOrigin;
-        assert!(Pause::try_origin(governance_origin()).is_err());
-        assert!(Pause::try_origin(RuntimeOrigin::root()).is_ok());
+        macro_rules! matrix {
+            ($($pallet:ident :: $origin:ident => $expected:expr,)*) => {{
+                let mut listed = BTreeSet::new();
+                $(
+                    let name = concat!(stringify!($pallet), "::", stringify!($origin));
+                    assert_eq!(
+                        accepted::<<Runtime as $pallet::Config>::$origin>(),
+                        $expected,
+                        "{name}: accepts [governance, Root, signed]"
+                    );
+                    listed.insert(name.to_string());
+                )*
+                listed
+            }};
+        }
+        let listed = sp_io::TestExternalities::default().execute_with(|| {
+            matrix! {
+                pallet_provider_registry::VerificationOrigin => GOVERNANCE,
+                pallet_provider_registry::AdjudicationOrigin => GOVERNANCE,
+                pallet_scheduling::SchedulingModeOrigin => GOVERNANCE,
+                pallet_openinfra_lease::DisputeResolutionOrigin => GOVERNANCE,
+                pallet_network_validator::SuspensionOrigin => GOVERNANCE,
+                pallet_governance::AdmissionOrigin => GOVERNANCE,
+                pallet_escrow::DisputeOrigin => GOVERNANCE,
+                pallet_escrow::FeeGovernanceOrigin => GOVERNANCE,
+                pallet_provider_slashing::SlashAppealOrigin => GOVERNANCE,
+                pallet_escrow::PauseOrigin => EMERGENCY,
+                // An active validator's own signature.
+                pallet_availability::ProofOrigin => NONE_OF_THEM,
+            }
+        });
+
+        // What is wired, read from this file: the `type …Origin` lines of each
+        // `impl <pallet>::Config for Runtime`.
+        let source = include_str!("lib.rs");
+        let (runtime, _) = source.split_once("\nmod tests {").expect("the tests");
+        let mut pallet = "";
+        let mut wired = BTreeSet::new();
+        for line in runtime.lines() {
+            if let Some(config) = line
+                .strip_prefix("impl ")
+                .and_then(|rest| rest.split_once("::Config for Runtime"))
+            {
+                pallet = config.0;
+            }
+            let Some((name, _)) = line
+                .trim_start()
+                .strip_prefix("type ")
+                .and_then(|rest| rest.split_once(" ="))
+            else {
+                continue;
+            };
+            // The origin type itself, not a gate.
+            if name.ends_with("Origin") && !["RuntimeOrigin", "CallOrigin"].contains(&name) {
+                wired.insert(alloc::format!("{pallet}::{name}"));
+            }
+        }
+        assert_eq!(
+            wired, listed,
+            "left: wired in the runtime, right: checked here"
+        );
+    }
+
+    /// The other way to leave a call to the sudo key: a Root check written in a
+    /// pallet, where no `…Origin` of the runtime shows it.
+    #[test]
+    fn no_pallet_of_ours_checks_for_root_itself() {
+        let pallets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../pallets");
+        let mut read = 0;
+        for pallet in std::fs::read_dir(pallets).expect("the pallets") {
+            let sources = pallet.expect("a pallet").path().join("src");
+            for file in std::fs::read_dir(sources).expect("its sources") {
+                let path = file.expect("a source file").path();
+                // Mocks and benchmarks wire Root on purpose.
+                if ["tests.rs", "mock.rs", "benchmarking.rs"]
+                    .iter()
+                    .any(|name| path.ends_with(name))
+                {
+                    continue;
+                }
+                let source = std::fs::read_to_string(&path).expect("read");
+                read += 1;
+                for line in source.lines().map(str::trim_start) {
+                    assert!(
+                        line.starts_with("//")
+                            || !["ensure_root", "EnsureRoot"]
+                                .iter()
+                                .any(|check| line.contains(check)),
+                        "{}: {line}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        assert!(read >= 12, "only {read} pallet sources read");
     }
 
     /// Stage B's end-to-end criterion on the REAL ledger: a disputed
@@ -7161,9 +7919,9 @@ mod tests {
                 RuntimeOrigin::signed(provider.clone()),
                 [3u8; 32]
             ));
-            // Registered -> Verified: root is the rollback arm of VerificationOrigin.
+            // Registered -> Verified is a governance act.
             assert_ok!(ProviderRegistry::set_status(
-                RuntimeOrigin::root(),
+                governance_origin(),
                 provider.clone(),
                 pallet_provider_registry::ProviderStatus::Verified
             ));
@@ -7247,9 +8005,8 @@ mod tests {
 
     // --- ADR-049 stage D (issue #336): upgrades and the sudo key ------------
 
-    /// The sudo key (the Control Plane bridge's account) is refused every
-    /// governance-only call -- wrapped (`Sudo::sudo`) or direct
-    /// (`Sudo::set_key`) -- while its ordinary root calls keep working.
+    /// The sudo key dispatches the emergency set and nothing else -- wrapped
+    /// (`Sudo::sudo`) or direct (`Sudo::set_key`).
     /// A governance proposal then authorises a runtime upgrade by HASH and
     /// rotates the sudo key, both as Root, after quorum and timelock; the
     /// upgrade is applied permissionlessly against the authorised hash.
@@ -7297,23 +8054,18 @@ mod tests {
                     .expect("Sudid was emitted")
             };
 
-            // 1. The sudo key keeps its ordinary root calls (the bridge's job):
-            // the provider registers itself, the bridge attests it Verified.
-            assert_ok!(ProviderRegistry::register_provider(
-                RuntimeOrigin::signed(provider.clone()),
-                [3u8; 32],
-            ));
-            assert_eq!(
-                sudo_result(RuntimeCall::ProviderRegistry(
-                    pallet_provider_registry::Call::set_status {
-                        provider: provider.clone(),
-                        status: pallet_provider_registry::ProviderStatus::Verified,
-                    }
-                )),
-                Ok(())
-            );
+            // 1. The sudo key can stop the escrows in an emergency, and resume.
+            for paused in [true, false] {
+                assert_eq!(
+                    sudo_result(RuntimeCall::Escrow(pallet_escrow::Call::set_paused {
+                        paused
+                    })),
+                    Ok(())
+                );
+                assert_eq!(pallet_escrow::EscrowPaused::<Runtime>::get(), paused);
+            }
 
-            // 2. ... and is refused every governance-only call, wrapped:
+            // 2. ... and is refused everything else. Upgrades and its own key:
             for call in [
                 RuntimeCall::System(frame_system::Call::set_code { code: code.clone() }),
                 RuntimeCall::System(frame_system::Call::set_code_without_checks {
@@ -7335,6 +8087,20 @@ mod tests {
                 RuntimeCall::System(frame_system::Call::kill_prefix {
                     prefix: b":".to_vec(),
                     subkeys: 1,
+                }),
+                // ... and the ordinary root calls, wrapped once or twice.
+                RuntimeCall::System(frame_system::Call::remark { remark: vec![] }),
+                RuntimeCall::ProviderRegistry(pallet_provider_registry::Call::set_status {
+                    provider: provider.clone(),
+                    status: pallet_provider_registry::ProviderStatus::Verified,
+                }),
+                RuntimeCall::Escrow(pallet_escrow::Call::set_treasury_account {
+                    new_account: new_sudo_key.clone(),
+                }),
+                RuntimeCall::Sudo(pallet_sudo::Call::sudo {
+                    call: alloc::boxed::Box::new(SudoCall(RuntimeCall::Escrow(
+                        pallet_escrow::Call::set_paused { paused: true },
+                    ))),
                 }),
             ] {
                 assert_eq!(
@@ -7443,13 +8209,14 @@ mod tests {
             let rotate = RuntimeCall::Sudo(pallet_sudo::Call::set_key {
                 new: new_sudo_key.clone().into(),
             });
-            for call in [authorize, rotate] {
+            let pause = RuntimeCall::Escrow(pallet_escrow::Call::set_paused { paused: true });
+            for call in [authorize, rotate, pause] {
                 assert_ok!(Governance::propose(
                     RuntimeOrigin::signed(validators[0].clone()),
                     alloc::boxed::Box::new(call),
                 ));
             }
-            for id in [0u32, 1] {
+            for id in [0u32, 1, 2] {
                 assert_ok!(Governance::vote(
                     RuntimeOrigin::signed(validators[0].clone()),
                     id,
@@ -7470,6 +8237,9 @@ mod tests {
             System::set_block_number(1 + GovernanceExecutionDelay::get());
             assert_ok!(Governance::execute(executor.clone(), 0, Weight::MAX));
             assert_ok!(Governance::execute(executor.clone(), 1, Weight::MAX));
+            assert!(!pallet_escrow::EscrowPaused::<Runtime>::get());
+            assert_ok!(Governance::execute(executor.clone(), 2, Weight::MAX));
+            assert!(pallet_escrow::EscrowPaused::<Runtime>::get());
             let root_runs = System::events()
                 .into_iter()
                 .filter(|record| {
@@ -7483,7 +8253,7 @@ mod tests {
                     )
                 })
                 .count();
-            assert_eq!(root_runs, 2, "both ran as Root and succeeded");
+            assert_eq!(root_runs, 3, "all ran as Root and succeeded");
 
             // The sudo key rotated; the old one is no longer sudo.
             assert_eq!(
@@ -7517,5 +8287,334 @@ mod tests {
                 code,
             ));
         });
+    }
+
+    // --- ADR-049 Amendment 6: key rotation --------------------------------
+
+    /// Signs `call` with an Ed25519 pair (nonce 0, anchored at block 1) and
+    /// applies it through the runtime's own extrinsic machinery.
+    fn apply_signed(
+        pair: &sp_core::ed25519::Pair,
+        call: RuntimeCall,
+    ) -> polkadot_sdk::sp_runtime::ApplyExtrinsicResult {
+        use codec::Decode;
+        use sp_core::crypto::Pair as _;
+
+        let public: [u8; 32] = pair.public().into();
+        let payload = signing_payload_for(&call, &[0xAA; 32], 1, &[0xDD; 32]);
+        let signature: [u8; 64] = pair.sign(&payload).into();
+        let bytes = assemble_extrinsic(&public, 0x00, &signature, &call, 1);
+        let extrinsic = <Block as frame::traits::Block>::Extrinsic::decode(&mut bytes.as_slice())
+            .expect("the assembled extrinsic decodes");
+        RuntimeExecutive::apply_extrinsic(extrinsic)
+    }
+
+    fn key_pair(seed: u8) -> (sp_core::ed25519::Pair, interface::AccountId) {
+        use sp_core::crypto::Pair as _;
+        let pair = sp_core::ed25519::Pair::from_seed(&[seed; 32]);
+        let account = interface::AccountId::from(<[u8; 32]>::from(pair.public()));
+        (pair, account)
+    }
+
+    fn rotation_ext(funded: &[&interface::AccountId]) -> sp_io::TestExternalities {
+        use polkadot_sdk::sp_runtime::BuildStorage;
+        let mut storage = frame_system::GenesisConfig::<Runtime>::default()
+            .build_storage()
+            .unwrap();
+        pallet_balances::GenesisConfig::<Runtime> {
+            balances: funded
+                .iter()
+                .map(|who| ((*who).clone(), 1_000_000))
+                .collect(),
+            ..Default::default()
+        }
+        .assimilate_storage(&mut storage)
+        .unwrap();
+        let mut ext: sp_io::TestExternalities = storage.into();
+        ext.execute_with(|| {
+            System::set_block_number(1);
+            let genesis: <Runtime as frame_system::Config>::Hash = [0xAA; 32].into();
+            frame_system::BlockHash::<Runtime>::insert(0, genesis);
+            let anchor: <Runtime as frame_system::Config>::Hash = [0xDD; 32].into();
+            frame_system::BlockHash::<Runtime>::insert(1u32, anchor);
+        });
+        ext
+    }
+
+    fn rotate_call(
+        identity: &interface::AccountId,
+        new: &sp_core::ed25519::Pair,
+        new_key: &interface::AccountId,
+    ) -> RuntimeCall {
+        use sp_core::crypto::Pair as _;
+        let deadline = System::block_number() + 10;
+        let message = pallet_keys::Pallet::<Runtime>::rotation_message(identity, new_key, deadline);
+        RuntimeCall::Keys(pallet_keys::Call::rotate {
+            new_key: new_key.clone(),
+            deadline,
+            new_key_signature: pallet_keys::KeySignature::Ed25519(new.sign(&message).into()),
+        })
+    }
+
+    fn act_as_call(identity: &interface::AccountId, call: RuntimeCall) -> RuntimeCall {
+        RuntimeCall::Keys(pallet_keys::Call::act_as {
+            identity: identity.clone(),
+            call: alloc::boxed::Box::new(call),
+        })
+    }
+
+    fn statement_key(of: &interface::AccountId) -> Option<[u8; 32]> {
+        <ProviderKeyLookupBridge as pallet_escrow::ProviderKeyLookup<
+            interface::AccountId,
+        >>::public_key(of)
+    }
+
+    fn custom(
+        code: u8,
+    ) -> polkadot_sdk::sp_runtime::transaction_validity::TransactionValidityError {
+        polkadot_sdk::sp_runtime::transaction_validity::InvalidTransaction::Custom(code).into()
+    }
+
+    /// A rotation takes effect for the very next extrinsic of the same block.
+    #[test]
+    fn after_a_rotation_only_the_new_key_acts_for_the_provider() {
+        use frame_support::assert_ok;
+        let (first, identity) = key_pair(0x61);
+        let (second, second_key) = key_pair(0x62);
+        let (third, third_key) = key_pair(0x63);
+        rotation_ext(&[&identity]).execute_with(|| {
+            let bytes = |who: &interface::AccountId| <[u8; 32]>::from(who.clone());
+            assert_ok!(
+                pallet_provider_registry::Pallet::<Runtime>::register_provider(
+                    RuntimeOrigin::signed(identity.clone()),
+                    bytes(&identity)
+                )
+            );
+            let rotate = rotate_call(&identity, &second, &second_key);
+            assert_ok!(apply_signed(&first, rotate).expect("valid"));
+
+            assert_eq!(statement_key(&identity), Some(bytes(&second_key)));
+            assert_eq!(
+                pallet_provider_registry::ProviderByKey::<Runtime>::get(bytes(&second_key)),
+                Some(identity.clone())
+            );
+            assert!(
+                !pallet_provider_registry::ProviderByKey::<Runtime>::contains_key(bytes(&identity))
+            );
+
+            let remark = RuntimeCall::System(frame_system::Call::remark { remark: vec![] });
+            assert_eq!(
+                apply_signed(&first, remark.clone()),
+                Err(custom(pallet_keys::ROTATED_IDENTITY))
+            );
+            assert_eq!(
+                apply_signed(&second, remark),
+                Err(custom(pallet_keys::PRESENT_KEY_CALL))
+            );
+
+            // A second rotation, through `act_as`, then the middle key is dead.
+            let rotate = rotate_call(&identity, &third, &third_key);
+            assert_ok!(apply_signed(&second, act_as_call(&identity, rotate)).expect("valid"));
+            assert_eq!(statement_key(&identity), Some(bytes(&third_key)));
+            assert_eq!(
+                apply_signed(
+                    &second,
+                    act_as_call(&identity, rotate_call(&identity, &first, &identity))
+                ),
+                Err(custom(pallet_keys::RETIRED_KEY))
+            );
+
+            // The provider's own calls go through the present key.
+            let bond = RuntimeCall::ProviderRegistry(pallet_provider_registry::Call::bond_stake {
+                amount: 1_000,
+            });
+            assert_ok!(apply_signed(&third, act_as_call(&identity, bond)).expect("valid"));
+        });
+    }
+
+    #[test]
+    fn a_provider_that_registers_after_rotating_declares_its_present_key() {
+        use frame_support::{assert_err, assert_ok};
+        let (first, identity) = key_pair(0x61);
+        let (second, second_key) = key_pair(0x62);
+        let (third, third_key) = key_pair(0x63);
+        rotation_ext(&[&identity]).execute_with(|| {
+            let bytes = |who: &interface::AccountId| <[u8; 32]>::from(who.clone());
+            let rotate = rotate_call(&identity, &second, &second_key);
+            assert_ok!(apply_signed(&first, rotate).expect("valid"));
+
+            // What the present key sends through `act_as`.
+            let act = |call: RuntimeCall| {
+                pallet_keys::Pallet::<Runtime>::act_as(
+                    RuntimeOrigin::signed(second_key.clone()),
+                    identity.clone(),
+                    alloc::boxed::Box::new(call),
+                )
+                .map(|_| ())
+                .map_err(|error| error.error)
+            };
+            let register = |key: &interface::AccountId| {
+                RuntimeCall::ProviderRegistry(pallet_provider_registry::Call::register_provider {
+                    public_key: bytes(key),
+                })
+            };
+            assert_err!(
+                act(register(&identity)),
+                pallet_provider_registry::Error::<Runtime>::PublicKeyNotOwnAccount
+            );
+            assert_ok!(act(register(&second_key)));
+            assert_eq!(statement_key(&identity), Some(bytes(&second_key)));
+
+            // The next rotation replaces it.
+            assert_ok!(act(rotate_call(&identity, &third, &third_key)));
+            assert_eq!(statement_key(&identity), Some(bytes(&third_key)));
+            assert!(
+                !pallet_provider_registry::ProviderByKey::<Runtime>::contains_key(bytes(
+                    &second_key
+                ))
+            );
+        });
+    }
+
+    /// A provider registered before this step could declare another account's
+    /// key. Once that account rotates, the key pays no statement.
+    #[test]
+    fn the_own_account_of_an_identity_that_rotated_is_no_statement_key() {
+        use frame_support::assert_ok;
+        let (_, provider) = key_pair(0x61);
+        let (other_pair, other) = key_pair(0x62);
+        let (next, next_key) = key_pair(0x63);
+        rotation_ext(&[&provider, &other]).execute_with(|| {
+            let bytes = |who: &interface::AccountId| <[u8; 32]>::from(who.clone());
+            assert_ok!(
+                pallet_provider_registry::Pallet::<Runtime>::register_provider(
+                    RuntimeOrigin::signed(provider.clone()),
+                    bytes(&provider)
+                )
+            );
+            pallet_provider_registry::Providers::<Runtime>::mutate(&provider, |record| {
+                record.as_mut().expect("registered").public_key = bytes(&other);
+            });
+            assert_eq!(statement_key(&provider), Some(bytes(&other)));
+
+            let rotate = rotate_call(&other, &next, &next_key);
+            assert_ok!(apply_signed(&other_pair, rotate).expect("valid"));
+            assert_eq!(statement_key(&provider), None);
+        });
+    }
+
+    #[test]
+    fn nobody_registers_another_accounts_key() {
+        let (_, account) = key_pair(0x61);
+        let (_, other) = key_pair(0x62);
+        rotation_ext(&[&account]).execute_with(|| {
+            frame_support::assert_noop!(
+                pallet_provider_registry::Pallet::<Runtime>::register_provider(
+                    RuntimeOrigin::signed(account.clone()),
+                    other.clone().into()
+                ),
+                pallet_provider_registry::Error::<Runtime>::PublicKeyNotOwnAccount
+            );
+        });
+    }
+
+    #[test]
+    fn a_new_key_holds_nothing_and_the_sudo_key_is_neither_identity_nor_key() {
+        use pallet_keys::IdentityRules;
+        let (_, sudo) = key_pair(0x70);
+        let (_, validator) = key_pair(0x71);
+        let (_, fresh) = key_pair(0x72);
+        rotation_ext(&[&sudo]).execute_with(|| {
+            pallet_sudo::Key::<Runtime>::put(&sudo);
+            pallet_governance::Members::<Runtime>::insert(&validator, 0);
+
+            assert!(KeyRules::is_fresh(&fresh));
+            assert!(!KeyRules::is_fresh(&validator));
+            assert!(!KeyRules::is_fresh(&sudo));
+            assert!(KeyRules::may_rotate(&validator));
+            assert!(!KeyRules::may_rotate(&sudo));
+        });
+    }
+
+    /// The extension is the only place that refuses a retired key. That holds
+    /// while no call runs unsigned, only `act_as` and `sudo` dispatch for
+    /// their signer, and the only signature checked inside a call reads the
+    /// present key. A new pallet is classified here.
+    #[test]
+    fn nothing_but_the_extension_has_to_refuse_a_retired_key() {
+        use polkadot_sdk::frame_support::traits::PalletsInfoAccess;
+        let pallets: Vec<&str> = AllPalletsWithSystem::infos()
+            .iter()
+            .map(|info| info.name)
+            .collect();
+        assert_eq!(
+            pallets,
+            [
+                "System",
+                "Timestamp",
+                "Sudo",
+                "Balances",
+                "Aura",
+                "Grandpa",
+                "ProviderRegistry",
+                "ResourceMarket",
+                "Lease",
+                "Reputation",
+                "Rewards",
+                "Availability",
+                "NetworkValidator",
+                "Escrow",
+                "ProviderSlashing",
+                "Scheduling",
+                "TransactionPayment",
+                "Governance",
+                "Keys",
+            ]
+        );
+        let sources = [
+            (
+                "availability",
+                include_str!("../../pallets/availability/src/lib.rs"),
+            ),
+            ("escrow", include_str!("../../pallets/escrow/src/lib.rs")),
+            (
+                "governance",
+                include_str!("../../pallets/governance/src/lib.rs"),
+            ),
+            ("keys", include_str!("../../pallets/keys/src/lib.rs")),
+            ("lease", include_str!("../../pallets/lease/src/lib.rs")),
+            (
+                "network-validator",
+                include_str!("../../pallets/network-validator/src/lib.rs"),
+            ),
+            (
+                "provider-registry",
+                include_str!("../../pallets/provider-registry/src/lib.rs"),
+            ),
+            (
+                "provider-slashing",
+                include_str!("../../pallets/provider-slashing/src/lib.rs"),
+            ),
+            (
+                "reputation",
+                include_str!("../../pallets/reputation/src/lib.rs"),
+            ),
+            (
+                "resource-market",
+                include_str!("../../pallets/resource-market/src/lib.rs"),
+            ),
+            ("rewards", include_str!("../../pallets/rewards/src/lib.rs")),
+            (
+                "scheduling",
+                include_str!("../../pallets/scheduling/src/lib.rs"),
+            ),
+        ];
+        for (name, source) in sources {
+            for marker in ["validate_unsigned", "#[pallet::authorize", "ensure_none"] {
+                assert!(!source.contains(marker), "{name} has {marker}");
+            }
+            let verifies = source.contains("_verify(") || source.contains(".verify(");
+            assert_eq!(verifies, name == "escrow" || name == "keys", "{name}");
+        }
     }
 }

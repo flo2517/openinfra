@@ -42,6 +42,7 @@ func TestSetOnChainSchedulingArgumentValidation(t *testing.T) {
 		{"no mode flag", []string{"set-on-chain-scheduling"}, "--enable|--disable"},
 		{"both mode flags", []string{"set-on-chain-scheduling", "--enable", "--disable"}, "exactly one"},
 		{"unknown argument", []string{"set-on-chain-scheduling", "--enable", "--bogus"}, "unknown argument"},
+		{"no validator key", []string{"set-on-chain-scheduling", "--enable"}, "--validator-key"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -55,8 +56,7 @@ func TestSetOnChainSchedulingArgumentValidation(t *testing.T) {
 
 func TestSetOnChainSchedulingRequiresEnv(t *testing.T) {
 	t.Setenv("SUBSTRATE_RPC_URL", "")
-	t.Setenv("SUBSTRATE_SIGNER_KEY_FILE", "")
-	err := run([]string{"set-on-chain-scheduling", "--enable"})
+	err := run([]string{"set-on-chain-scheduling", "--enable", "--validator-key", "/nonexistent/validator-key.pem"})
 	if err == nil || !strings.Contains(err.Error(), "SUBSTRATE_RPC_URL is required") {
 		t.Fatalf("run(--enable) with no RPC URL = %v, want the required-env error", err)
 	}
@@ -65,16 +65,15 @@ func TestSetOnChainSchedulingRequiresEnv(t *testing.T) {
 func TestSetOnChainSchedulingRefusesNonDevChain(t *testing.T) {
 	server := systemChainServer(t, "Polkadot")
 	t.Setenv("SUBSTRATE_RPC_URL", server.URL)
-	t.Setenv("SUBSTRATE_SIGNER_KEY_FILE", "/nonexistent/bridge-key.pem")
-	err := run([]string{"set-on-chain-scheduling", "--enable"})
+	err := run([]string{"set-on-chain-scheduling", "--enable", "--validator-key", "/nonexistent/validator-key.pem"})
 	if err == nil || !strings.Contains(err.Error(), "REFUSING") || !strings.Contains(err.Error(), "Polkadot") {
 		t.Fatalf("run(--enable) against a non-dev chain = %v, want a refusal naming the chain", err)
 	}
 	// With the acknowledgment the guard passes -- the next failure is the
-	// signer key, proving the refusal above was the guard and nothing else.
-	err = run([]string{"set-on-chain-scheduling", "--enable", "--i-know-this-is-not-dev"})
-	if err == nil || !strings.Contains(err.Error(), "signer key") {
-		t.Fatalf("run(--enable --i-know-this-is-not-dev) = %v, want the signer-key failure past the guard", err)
+	// validator key, proving the refusal above was the guard and nothing else.
+	err = run([]string{"set-on-chain-scheduling", "--enable", "--validator-key", "/nonexistent/validator-key.pem", "--i-know-this-is-not-dev"})
+	if err == nil || !strings.Contains(err.Error(), "validator key") {
+		t.Fatalf("run(--enable --i-know-this-is-not-dev) = %v, want the validator-key failure past the guard", err)
 	}
 }
 
@@ -82,12 +81,11 @@ func TestSetOnChainSchedulingDevChainPassesTheGuard(t *testing.T) {
 	for _, name := range []string{"OpenInfra Development", "OpenInfra Local Testnet"} {
 		server := systemChainServer(t, name)
 		t.Setenv("SUBSTRATE_RPC_URL", server.URL)
-		t.Setenv("SUBSTRATE_SIGNER_KEY_FILE", "/nonexistent/bridge-key.pem")
-		err := run([]string{"set-on-chain-scheduling", "--enable"})
-		// Past the guard: the signer-key setup failure (no key file at the
+		err := run([]string{"set-on-chain-scheduling", "--enable", "--validator-key", "/nonexistent/validator-key.pem"})
+		// Past the guard: the validator-key setup failure (no key file at the
 		// configured path) -- the guard itself let both dev specs through.
-		if err == nil || !strings.Contains(err.Error(), "signer key") {
-			t.Fatalf("run(--enable) against dev spec %q = %v, want the signer-key failure past the guard", name, err)
+		if err == nil || !strings.Contains(err.Error(), "validator key") {
+			t.Fatalf("run(--enable) against dev spec %q = %v, want the validator-key failure past the guard", name, err)
 		}
 	}
 }

@@ -505,8 +505,12 @@ const (
 	// spec_version 28 -> 29, transaction_version 17 -> 18 (ADR-029 Amendment
 	// 1): pallet-escrow's fund_escrow takes usage limits, MeteringSummary
 	// gains final_statement and release_payout is added.
-	supportedSpecVersion        = 29
-	supportedTransactionVersion = 18
+	// spec_version 31 -> 32, transaction_version 20 -> 21: cancel_unstarted_lease (ADR-045 Amendment 7).
+	// spec_version 32 -> 33, transaction_version stays 21: finality-recovery build feature.
+	// spec_version 33 -> 34, transaction_version 21 -> 22: pallet-keys (ADR-049 Amendment 6).
+	// spec_version 34 -> 35, transaction_version stays 22: measured call weights.
+	supportedSpecVersion        = 35
+	supportedTransactionVersion = 22
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0
@@ -622,9 +626,12 @@ var ErrVerificationGoverned = errors.New("provider verification requires a valid
 var ErrLeaseTerminalState = errors.New("lease reached a terminal or disputed state")
 
 type Registrar struct {
-	rpc          *RPCClient
-	privateKey   ed25519.PrivateKey
-	account      [ed25519.PublicKeySize]byte
+	rpc        *RPCClient
+	privateKey ed25519.PrivateKey
+	account    [ed25519.PublicKeySize]byte
+	// actsFor is the identity this key was rotated in for, set by
+	// ResolveIdentity (keyrotation.go).
+	actsFor      *[ed25519.PublicKeySize]byte
 	pollInterval time.Duration
 	mu           sync.Mutex
 	// composite is the optional ADR-050 composite identity used only for
@@ -691,7 +698,7 @@ func (r *Registrar) EnsureLeaseCompleted(ctx context.Context, leaseID uint64) (F
 	if !found {
 		return FinalizedLease{}, fmt.Errorf("lease %d does not exist in finalized storage", leaseID)
 	}
-	if lease.Consumer != r.account {
+	if lease.Consumer != r.Account() {
 		return FinalizedLease{}, fmt.Errorf("lease %d is not owned by the bridge account", leaseID)
 	}
 	if lease.State == leaseStateCompleted {
@@ -878,7 +885,7 @@ func (r *Registrar) WaitLeaseActive(ctx context.Context, leaseID uint64, provide
 }
 
 func (r *Registrar) validateLease(lease FinalizedLease, provider, resourceHash [32]byte, duration uint32) error {
-	if lease.Provider != provider || lease.Consumer != r.account || lease.ResourceHash != resourceHash || lease.End < lease.Start || lease.End-lease.Start != duration {
+	if lease.Provider != provider || lease.Consumer != r.Account() || lease.ResourceHash != resourceHash || lease.End < lease.Start || lease.End-lease.Start != duration {
 		return fmt.Errorf("lease %d finalized data does not match request", lease.LeaseID)
 	}
 	return nil
@@ -1196,6 +1203,7 @@ func EncodeMortalEra(anchor uint64) []byte {
 // Immortal eras (CheckMortalEra), so this is the only shape the bridge
 // produces.
 func (r *Registrar) signCall(call []byte, nonce uint64, tip uint64, version RuntimeVersion, genesis [32]byte, anchor EraAnchor) ([]byte, [32]byte, error) {
+	call = r.signedCall(call)
 	extra := EncodeMortalEra(anchor.Number)
 	extra = append(extra, compactUint(nonce)...)
 	extra = append(extra, compactUint(tip)...)
@@ -1261,11 +1269,15 @@ func (r *Registrar) finalizedProvider(ctx context.Context, provider [32]byte) (b
 	if !found {
 		return 0, false, headBytes, number, nil
 	}
-	status, err := decodeProviderRecord(provider, value)
+	current, err := currentKeyFor(ctx, r.rpc, provider, value, head)
 	if err != nil {
 		return 0, false, nil, 0, err
 	}
-	return status, true, headBytes, number, nil
+	record, err := decodeProviderRecord(provider, current, value)
+	if err != nil {
+		return 0, false, nil, 0, err
+	}
+	return record.Status, true, headBytes, number, nil
 }
 
 func providerStorageKey(provider [32]byte) string {

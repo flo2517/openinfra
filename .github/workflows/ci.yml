@@ -317,9 +317,17 @@ jobs:
             || { echo "::error::smoldot v0.19.4 is not in agent-chain's dependency graph (the ADR-044 licence amendment pins this exact version)"; exit 1; }
           printf '%s\n' "$tree_light" | grep -qx 'smoldot-light v0.17.2' \
             || { echo "::error::smoldot-light v0.17.2 is not in agent-chain's dependency graph (the ADR-044 licence amendment pins this exact version)"; exit 1; }
-          # 2. The manifest: smoldot-light stays an EXACT requirement.
-          grep -qx 'smoldot-light = "=0.17.2"' crates/agent-chain/Cargo.toml \
-            || { echo "::error::crates/agent-chain/Cargo.toml no longer pins smoldot-light = \"=0.17.2\" exactly"; exit 1; }
+          # 2. The manifest: smoldot-light stays an EXACT requirement, with the
+          #    feature set the licence review read (default features off, std
+          #    only; wasmtime is not enabled). Any change to the version, the
+          #    features or the line's form fails here, on purpose.
+          grep -qxF 'smoldot-light = { version = "=0.17.2", default-features = false, features = ["std"] }' crates/agent-chain/Cargo.toml \
+            || { echo "::error::crates/agent-chain/Cargo.toml no longer has the pinned smoldot-light line (=0.17.2, default-features = false, features = [\"std\"]) -- a licence-relevant change needing an owner decision"; exit 1; }
+          #    wasmtime must stay out of agent-chain's graph (its alerts are the
+          #    reason for the change). Its presence fails loudly.
+          if cargo tree -p agent-chain -i wasmtime --locked >/dev/null 2>&1; then
+            echo "::error::wasmtime is back in agent-chain's dependency graph (the smoldot-light feature change was reverted)"; exit 1
+          fi
           # 3. The lockfile: both crates resolve from the crates.io registry
           #    at the exact versions. A git source, a path override, or a
           #    [patch] section would show a different (or absent) source
@@ -351,6 +359,18 @@ jobs:
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent
         run: cargo test --workspace --locked
+      - name: Measure a running container with the runner's Docker
+        if: steps.guard.outputs.run == 'true'
+        working-directory: provider-agent
+        # What a provider is paid for is read from Docker, whose answers differ
+        # between versions: the unit tests alone never see a real one.
+        run: |
+          set -euo pipefail
+          docker version --format 'Docker Engine {{.Server.Version}}'
+          docker pull -q alpine:3.20
+          OPENINFRA_TEST_DOCKER_IMAGE=alpine:3.20 cargo test --locked -p agent-executor --lib \
+            docker_integration_measures_a_running_workload -- --nocapture | tee measured.log
+          grep -q '^measured: ' measured.log
       - name: Test the mesh tunnel on kernel WireGuard (ADR-065)
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent
@@ -718,6 +738,17 @@ jobs:
             echo "pull_request: skipping openinfra-runtime's WASM blob (built on push to main)."
           fi
           cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The emergency runtime of a finality recovery is compiled by no other
+      # step: its code needs the feature and its keys at build time. The values
+      # are placeholders (//Alice's Ed25519 key).
+      - name: Lint the finality recovery build
+        if: steps.guard.outputs.run == 'true'
+        working-directory: blockchain
+        env:
+          OPENINFRA_RECOVERY_GRANDPA_KEYS: 88dc3417d5058ec4b4503e0c12ea1a0a89be200fe98922423d4334014fa6b0ee
+          OPENINFRA_RECOVERY_FINALIZED: "1"
+          SKIP_OPENINFRA_RUNTIME_WASM_BUILD: "1"
+        run: cargo clippy -p openinfra-runtime --all-targets --locked --features finality-recovery -- -D warnings
       - name: Test pallets and runtime
         if: steps.guard.outputs.run == 'true'
         working-directory: blockchain
@@ -995,7 +1026,7 @@ jobs:
           echo "benchmarking blob: $BLOB"
           ./target/release/openinfra-node benchmark pallet \
             --runtime "$BLOB" \
-            --pallet=pallet_scheduling,pallet_openinfra_lease,pallet_governance,pallet_provider_registry,pallet_escrow \
+            --pallet=pallet_scheduling,pallet_openinfra_lease,pallet_governance,pallet_provider_registry,pallet_escrow,pallet_network_validator,pallet_keys,pallet_resource_market,pallet_openinfra_rewards,pallet_availability,pallet_provider_slashing \
             --extrinsic='*' \
             --steps=10 \
             --repeat=20 \
@@ -1037,6 +1068,30 @@ jobs:
         run: deployments/scripts/check-no-nist-curves.sh --self-test
       - name: Scan the repository for prohibited NIST curve usage
         run: deployments/scripts/check-no-nist-curves.sh
+
+  # Keeps only the newest benchmark cache. It runs after the benchmarks job,
+  # because Swatinem/rust-cache saves in its post step, which runs after the
+  # job's last step; a prune inside that job would run before the save and
+  # leave two entries.
+  prune-benchmark-cache:
+    name: Keep the newest benchmark cache
+    needs: [benchmarks]
+    if: github.ref == 'refs/heads/main' && needs.benchmarks.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Delete the older benchmark caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/prune-caches.sh v1-bench-rust ci.yml e2e-suites.yml
 
   tenant-sdk:
     # ADR-062 Stages D and E: the TypeScript SDK and the Terraform provider

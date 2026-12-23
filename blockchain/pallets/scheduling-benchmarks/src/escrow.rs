@@ -348,9 +348,11 @@ mod suite {
         // Ruled against: the deposit is burned.
         open_dispute::<T>(LEASE, &who.payer, EscrowState::Funded);
 
+        let origin = <T as crate::Config>::governance_origin();
+
         #[extrinsic_call]
         _(
-            RawOrigin::Root,
+            origin as <T as frame_system::Config>::RuntimeOrigin,
             LEASE,
             DisputeOutcome::PayProvider(15_000u32.into()),
         );
@@ -368,8 +370,14 @@ mod suite {
         matured_holds::<T>(LEASE);
         open_dispute::<T>(LEASE, &who.provider, EscrowState::Funded);
 
+        let origin = <T as crate::Config>::governance_origin();
+
         #[extrinsic_call]
-        resolve_dispute(RawOrigin::Root, LEASE, DisputeOutcome::RefundPayer);
+        resolve_dispute(
+            origin as <T as frame_system::Config>::RuntimeOrigin,
+            LEASE,
+            DisputeOutcome::RefundPayer,
+        );
 
         assert_eq!(state::<T>(), Some(EscrowState::Refunded));
     }
@@ -397,8 +405,10 @@ mod suite {
             },
         );
 
+        let origin = <T as crate::Config>::governance_origin();
+
         #[extrinsic_call]
-        _(RawOrigin::Root, LEASE);
+        _(origin as <T as frame_system::Config>::RuntimeOrigin, LEASE);
 
         assert!(!pallet_escrow::LegacyQuarantine::<T>::contains_key(LEASE));
     }
@@ -416,8 +426,10 @@ mod suite {
 
     #[benchmark]
     fn set_fee_basis_points() {
+        let origin = <T as crate::Config>::governance_origin();
+
         #[extrinsic_call]
-        _(RawOrigin::Root, 500);
+        _(origin as <T as frame_system::Config>::RuntimeOrigin, 500);
 
         assert_eq!(pallet_escrow::FeeBasisPoints::<T>::get(), 500);
     }
@@ -427,8 +439,13 @@ mod suite {
         pallet_escrow::TreasuryAccount::<T>::put(account::<T::AccountId>("old", 0, 0));
         let new: T::AccountId = account("new", 0, 0);
 
+        let origin = <T as crate::Config>::governance_origin();
+
         #[extrinsic_call]
-        _(RawOrigin::Root, new.clone());
+        _(
+            origin as <T as frame_system::Config>::RuntimeOrigin,
+            new.clone(),
+        );
 
         assert_eq!(pallet_escrow::TreasuryAccount::<T>::get(), Some(new));
     }

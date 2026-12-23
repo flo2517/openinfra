@@ -178,11 +178,11 @@ func (r *Registrar) findIncluded(ctx context.Context, next *uint64, upTo uint64,
 // included extrinsic can still fail to dispatch, so inclusion alone does not
 // show that the funds moved.
 func (r *Registrar) creditedIn(ctx context.Context, dest [32]byte, amount uint64, parentHash, blockHash string) (bool, error) {
-	before, err := r.freeBalanceAt(ctx, dest, parentHash)
+	before, err := freeBalanceAt(ctx, r.rpc, dest, parentHash)
 	if err != nil {
 		return false, err
 	}
-	after, err := r.freeBalanceAt(ctx, dest, blockHash)
+	after, err := freeBalanceAt(ctx, r.rpc, dest, blockHash)
 	if err != nil {
 		return false, err
 	}
@@ -192,8 +192,8 @@ func (r *Registrar) creditedIn(ctx context.Context, dest [32]byte, amount uint64
 // freeBalanceAt reads System.Account's data.free: it follows the four u32
 // fields nonce, consumers, providers and sufficients. A missing account holds
 // nothing.
-func (r *Registrar) freeBalanceAt(ctx context.Context, account [32]byte, blockHash string) (uint64, error) {
-	value, found, err := r.rpc.Storage(ctx, accountStorageKey(account), blockHash)
+func freeBalanceAt(ctx context.Context, rpc *RPCClient, account [32]byte, blockHash string) (uint64, error) {
+	value, found, err := rpc.Storage(ctx, accountStorageKey(account), blockHash)
 	if err != nil || !found {
 		return 0, err
 	}

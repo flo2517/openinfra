@@ -132,6 +132,7 @@ impl crate::Config for Test {
     type Currency = Balances;
     // ADR-046 §3 (issue #230): the deposit's tagged hold + amount.
     type RuntimeHoldReason = RuntimeHoldReason;
+    type KeyOwnership = ();
     type EncryptionKeyDeposit = EncryptionKeyDeposit;
     type EscrowInspector = TestEscrowInspector;
     type ValidatorInspector = TestValidatorInspector;

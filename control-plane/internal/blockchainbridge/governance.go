@@ -15,6 +15,9 @@ package blockchainbridge
 // Encodings (pinned byte-for-byte by governance_test.go and cross-checked
 // against blockchain/runtime/src/lib.rs and blockchain/pallets/governance):
 //
+// Only admitted validators propose and vote (ADR-049 Amendment 4, see
+// governancemembers.go), and the two-thirds threshold counts them alone.
+//
 //	propose(call: Box<RuntimeCall>)        [21, 0] ++ <inner call bytes>
 //	vote(proposal_id: u32, approve: bool)  [21, 1] ++ u32 LE ++ 0x00|0x01
 //	execute(proposal_id: u32, call_weight_bound: Weight)
@@ -44,8 +47,8 @@ const (
 	governanceExpireCallIndex  = 3
 
 	// governanceMinActiveValidators mirrors the runtime's
-	// GovernanceMinActiveValidators (= ValidatorMinQuorum = 3): below it the
-	// pallet is inert (BelowBootstrapFloor). A mirror used only to fail early
+	// GovernanceMinActiveValidators (= ValidatorMinQuorum = 3): with fewer
+	// admitted, active validators than this the pallet is inert (BelowBootstrapFloor). A mirror used only to fail early
 	// with a readable message; the runtime stays authoritative.
 	governanceMinActiveValidators = 3
 
@@ -282,7 +285,7 @@ func ReadGovernanceProposal(ctx context.Context, rpc *RPCClient, blockHash strin
 var ErrNotDevChain = errors.New("governance verification tooling refuses a chain that is not a dev chain spec")
 
 // ErrProposalNotApproved reports that every supplied validator voted (or could
-// vote) and the proposal still has not reached two thirds of the active set.
+// vote) and the proposal still has not reached two thirds of its electorate.
 var ErrProposalNotApproved = errors.New("the verification proposal was not approved")
 
 // ErrProviderNotVerifiable reports a provider whose finalized status is neither
@@ -318,7 +321,7 @@ type VerifyProviderOptions struct {
 	Provider [32]byte
 	// Validators are the validator signers, in order: the first proposes and
 	// every one votes (in order, until the proposal is approved). Each must be
-	// an active validator. Each is a Registrar built from the validator's own key
+	// an active validator admitted to governance. Each is a Registrar built from the validator's own key
 	// (NewRegistrarFromPKCS8File): extrinsics are signed by it directly, never
 	// sudo-wrapped.
 	Validators []*Registrar
@@ -400,11 +403,15 @@ func (v finalizedView) providerStatus(ctx context.Context, provider [32]byte) (b
 	if err != nil || !found {
 		return 0, false, err
 	}
-	status, err := decodeProviderRecord(provider, value)
+	current, err := currentKeyFor(ctx, v.rpc, provider, value, v.head)
 	if err != nil {
 		return 0, false, err
 	}
-	return status, true, nil
+	record, err := decodeProviderRecord(provider, current, value)
+	if err != nil {
+		return 0, false, err
+	}
+	return record.Status, true, nil
 }
 
 func (v finalizedView) proposal(ctx context.Context, id uint32) (GovernanceProposal, bool, error) {
@@ -415,11 +422,20 @@ func (v finalizedView) nextProposalID(ctx context.Context) (uint32, error) {
 	return ReadNextProposalID(ctx, v.rpc, v.head)
 }
 
-// verifier carries one VerifyProvider run.
+// errEffectMissing: the proposal was executed and its call changed nothing.
+var errEffectMissing = errors.New("executed call had no effect")
+
+// verifier carries one governance run.
 type verifier struct {
 	rpc  *RPCClient
 	opts VerifyProviderOptions
-	call []byte // the proposed set_status(provider, Verified) call
+	call []byte // the proposed call
+	what string // names the call in progress lines and errors
+	// landed reports whether the executed call's effect is in the view.
+	landed func(context.Context, finalizedView) (bool, error)
+	// admitted maps each supplied validator to the first proposal id it may
+	// vote on.
+	admitted map[[32]byte]uint32
 }
 
 // VerifyProvider drives the verification of a Registered provider through
@@ -429,8 +445,8 @@ type verifier struct {
 //  1. refuses any chain that is not a dev chain spec (before signing anything);
 //  2. reads the provider's finalized status: Registered proceeds, Verified or
 //     Active is a no-op, anything else is an error;
-//  3. checks the active validator set (>= 3, every signer active, enough
-//     signers to reach two thirds) before submitting anything;
+//  3. checks the governance electorate (>= 3 counted, every signer able to
+//     vote, enough signers to reach two thirds) before submitting anything;
 //  4. resumes an identical live proposal if one exists, else the first validator
 //     submits Governance.propose(ProviderRegistry.set_status(provider, Verified))
 //     and the new proposal id is read from finalized storage;
@@ -470,7 +486,18 @@ func VerifyProvider(ctx context.Context, rpc *RPCClient, opts VerifyProviderOpti
 		return VerifyProviderResult{}, fmt.Errorf("%w: the chain reports spec name %q (dev specs: openinfra-dev / openinfra-local); on a real network the validators propose and vote with their own tooling (ADR-049)", ErrNotDevChain, chainName)
 	}
 
-	v := &verifier{rpc: rpc, opts: opts, call: EncodeVerifyProviderCall(opts.Provider)}
+	var observed string
+	v := &verifier{
+		rpc:  rpc,
+		opts: opts,
+		call: EncodeVerifyProviderCall(opts.Provider),
+		what: fmt.Sprintf("ProviderRegistry.set_status(%x, Verified)", opts.Provider),
+		landed: func(ctx context.Context, view finalizedView) (bool, error) {
+			status, found, err := view.providerStatus(ctx, opts.Provider)
+			observed = fmt.Sprintf("provider %x still reads status %d (found=%t)", opts.Provider, status, found)
+			return found && (status == statusVerified || status == statusActive), err
+		},
+	}
 
 	view, err := newFinalizedView(ctx, rpc)
 	if err != nil {
@@ -493,51 +520,99 @@ func VerifyProvider(ctx context.Context, rpc *RPCClient, opts VerifyProviderOpti
 		return VerifyProviderResult{}, fmt.Errorf("%w: provider %x has on-chain status %d (only Registered can be verified)", ErrProviderNotVerifiable, opts.Provider, status)
 	}
 
-	required, err := v.checkValidators(ctx, view)
+	proposalID, evidence, err := v.run(ctx, view)
+	if errors.Is(err, errEffectMissing) {
+		return VerifyProviderResult{}, fmt.Errorf("%w: %s", err, observed)
+	}
 	if err != nil {
 		return VerifyProviderResult{}, err
 	}
-
-	proposalID, err := v.ensureProposal(ctx, view)
+	after, _, err := evidence.providerStatus(ctx, opts.Provider)
 	if err != nil {
 		return VerifyProviderResult{}, err
+	}
+	opts.logf("provider %x reads back status %d from finalized head %d", opts.Provider, after, evidence.number)
+	return VerifyProviderResult{Outcome: VerifyOutcomeVerified, ProposalID: proposalID, Status: after, Head: evidence.head, HeadNumber: evidence.number}, nil
+}
+
+// run takes v.call through governance and returns the proposal's id and the
+// finalized view in which its effect was read.
+func (v *verifier) run(ctx context.Context, view finalizedView) (uint32, finalizedView, error) {
+	required, err := v.checkValidators(ctx, view)
+	if err != nil {
+		return 0, finalizedView{}, err
+	}
+	proposalID, err := v.ensureProposal(ctx, view)
+	if err != nil {
+		return 0, finalizedView{}, err
 	}
 	executableAt, expiresAt, err := v.ensureApproved(ctx, proposalID, required)
 	if err != nil {
-		return VerifyProviderResult{}, err
+		return 0, finalizedView{}, err
 	}
 	if err := v.waitTimelock(ctx, proposalID, executableAt, expiresAt); err != nil {
-		return VerifyProviderResult{}, err
+		return 0, finalizedView{}, err
 	}
-	return v.execute(ctx, proposalID)
+	evidence, err := v.execute(ctx, proposalID)
+	return proposalID, evidence, err
 }
 
-// checkValidators reads the finalized ActiveValidatorSet and returns the number
-// of approvals two thirds of it requires, failing before anything is signed when
-// governance could not possibly approve with the supplied keys.
+// checkValidators reads the finalized ActiveValidatorSet and who in it was
+// admitted to governance, and returns the number of approvals two thirds of
+// those requires, failing before anything is signed when governance could not
+// possibly approve with the supplied keys.
 func (v *verifier) checkValidators(ctx context.Context, view finalizedView) (int, error) {
 	active, err := v.rpc.ActiveNetworkValidators(ctx, view.head)
 	if err != nil {
 		return 0, fmt.Errorf("read NetworkValidator.ActiveValidatorSet: %w", err)
 	}
-	if len(active) < governanceMinActiveValidators {
-		return 0, fmt.Errorf("the ActiveValidatorSet has %d validators; governance is inert below %d (register the dev validators first: deployments/scripts/bootstrap-network-validators.sh)", len(active), governanceMinActiveValidators)
+	next, err := view.nextProposalID(ctx)
+	if err != nil {
+		return 0, err
 	}
 	isActive := make(map[[32]byte]bool, len(active))
+	admitted := make(map[[32]byte]uint32, len(active))
+	voters := 0
 	for _, account := range active {
 		isActive[account] = true
+		first, found, err := v.rpc.GovernanceMembership(ctx, account, view.head)
+		if err != nil {
+			return 0, fmt.Errorf("read Governance.Members: %w", err)
+		}
+		if found && first <= next {
+			admitted[account] = first
+			voters++
+		}
 	}
 	for _, validator := range v.opts.Validators {
 		if !isActive[validator.Account()] {
 			return 0, fmt.Errorf("validator key %x is not in the ActiveValidatorSet (register it first); an inactive validator can neither propose nor vote", validator.Account())
 		}
+		if _, ok := admitted[validator.Account()]; !ok {
+			return 0, fmt.Errorf("validator key %x is not admitted to governance (ADR-049 Amendment 4): the sitting validators admit it with Governance.admit_validator, or it is listed at genesis", validator.Account())
+		}
 	}
-	// approvals * 3 >= 2 * active  <=>  approvals >= ceil(2 * active / 3).
-	required := (2*len(active) + 2) / 3
+	electorate := voters
+	if voters < governanceMinActiveValidators {
+		suspended, err := v.rpc.suspendedGovernanceMembers(ctx, next, view.head)
+		if err != nil {
+			return 0, err
+		}
+		electorate += suspended
+	}
+	if electorate < governanceMinActiveValidators {
+		return 0, fmt.Errorf("%d of the %d active validators are admitted to governance; it is inert below %d (register the dev validators first: deployments/scripts/bootstrap-network-validators.sh)", voters, len(active), governanceMinActiveValidators)
+	}
+	if voters*3 < electorate*2 {
+		return 0, fmt.Errorf("governance is halted: %d of the %d admitted validators can vote, fewer than two thirds", voters, electorate)
+	}
+	// approvals * 3 >= 2 * electorate  <=>  approvals >= ceil(2 * electorate / 3).
+	required := (2*electorate + 2) / 3
 	if len(v.opts.Validators) < required {
-		return 0, fmt.Errorf("%d validator key(s) supplied but two thirds of the %d active validators is %d approvals: supply at least %d keys", len(v.opts.Validators), len(active), required, required)
+		return 0, fmt.Errorf("%d validator key(s) supplied but two thirds of the %d admitted validators is %d approvals: supply at least %d keys", len(v.opts.Validators), electorate, required, required)
 	}
-	v.opts.logf("%d active validators; %d approvals required; %d validator keys supplied", len(active), required, len(v.opts.Validators))
+	v.admitted = admitted
+	v.opts.logf("%d active validators, %d of an electorate of %d can vote; %d approvals required; %d validator keys supplied", len(active), voters, electorate, required, len(v.opts.Validators))
 	return required, nil
 }
 
@@ -553,13 +628,13 @@ func (v *verifier) ensureProposal(ctx context.Context, view finalizedView) (uint
 	if id, ok, err := v.findProposal(ctx, view, 0, next, nil); err != nil {
 		return 0, err
 	} else if ok {
-		v.opts.logf("resuming live proposal %d for this provider (already proposed)", id)
+		v.opts.logf("resuming live proposal %d (%s is already proposed)", id, v.what)
 		return id, nil
 	}
 
 	proposeCall := encodeGovernanceProposeCall(v.call)
 	var proposalID uint32
-	v.opts.logf("proposing Governance.propose(ProviderRegistry.set_status(%x, Verified)) as validator %x", v.opts.Provider, proposer.Account())
+	v.opts.logf("proposing Governance.propose(%s) as validator %x", v.what, proposer.Account())
 	err = v.submitUntil(ctx, "propose", proposer, proposeCall, func(ctx context.Context) (bool, error) {
 		now, err := newFinalizedView(ctx, v.rpc)
 		if err != nil {
@@ -635,7 +710,9 @@ func (v *verifier) ensureApproved(ctx context.Context, id uint32, required int) 
 			return proposal.ExecutableAt, proposal.ExpiresAt, nil
 		}
 		account := voter.Account()
-		if proposal.HasVoted(account) {
+		// A validator admitted after a resumed proposal was created has no
+		// vote on it.
+		if proposal.HasVoted(account) || v.admitted[account] > id {
 			continue
 		}
 		v.opts.logf("validator %x votes to approve proposal %d (%d of the %d required approvals so far)", account, id, countApprovals(proposal), required)
@@ -671,7 +748,7 @@ func (v *verifier) ensureApproved(ctx context.Context, id uint32, required int) 
 		return 0, 0, fmt.Errorf("proposal %d disappeared before it was approved (executed by someone else, or expired)", id)
 	}
 	if !proposal.Approved {
-		return 0, 0, fmt.Errorf("%w: proposal %d has %d approvals after all %d supplied validators voted, %d are required (two thirds of the active set)", ErrProposalNotApproved, id, countApprovals(proposal), len(v.opts.Validators), required)
+		return 0, 0, fmt.Errorf("%w: proposal %d has %d approvals after all %d supplied validators voted, %d are required (two thirds of its electorate)", ErrProposalNotApproved, id, countApprovals(proposal), len(v.opts.Validators), required)
 	}
 	v.opts.logf("proposal %d is Approved (executable at block %d)", id, proposal.ExecutableAt)
 	return proposal.ExecutableAt, proposal.ExpiresAt, nil
@@ -739,8 +816,9 @@ func (v *verifier) waitTimelock(ctx context.Context, id, executableAt, expiresAt
 	}
 }
 
-// execute submits execute(id, bound) and reports the read-back status.
-func (v *verifier) execute(ctx context.Context, id uint32) (VerifyProviderResult, error) {
+// execute submits execute(id, bound) and returns the finalized view in which
+// the call's effect was read.
+func (v *verifier) execute(ctx context.Context, id uint32) (finalizedView, error) {
 	executor := v.opts.Validators[0]
 	v.opts.logf("executing proposal %d (permissionless; signed by validator %x)", id, executor.Account())
 	err := v.submitUntil(ctx, fmt.Sprintf("execute proposal %d", id), executor, encodeGovernanceExecuteCall(id, v.opts.ExecuteWeightBound), func(ctx context.Context) (bool, error) {
@@ -752,36 +830,83 @@ func (v *verifier) execute(ctx context.Context, id uint32) (VerifyProviderResult
 		return !found, err
 	})
 	if err != nil {
-		return VerifyProviderResult{}, err
+		return finalizedView{}, err
 	}
-	// The proposal is consumed whatever the call's own result was: the provider's
-	// status, read at ONE finalized head, is the evidence.
+	// The proposal is consumed whatever the call's own result was: the state the
+	// call changes, read at ONE finalized head, is the evidence.
 	deadline := time.Now().Add(v.opts.StepTimeout)
 	for {
 		view, err := newFinalizedView(ctx, v.rpc)
 		if err != nil {
-			return VerifyProviderResult{}, err
+			return finalizedView{}, err
 		}
-		status, found, err := view.providerStatus(ctx, v.opts.Provider)
+		ok, err := v.landed(ctx, view)
 		if err != nil {
-			return VerifyProviderResult{}, err
+			return finalizedView{}, err
 		}
-		if found && (status == statusVerified || status == statusActive) {
-			v.opts.logf("provider %x reads back status %d from finalized head %d", v.opts.Provider, status, view.number)
-			return VerifyProviderResult{Outcome: VerifyOutcomeVerified, ProposalID: id, Status: status, Head: view.head, HeadNumber: view.number}, nil
+		if ok {
+			return view, nil
 		}
-		// The proposal is already gone at this or an earlier head, so a status
-		// that is still Registered means the dispatched call failed (see the
+		// The proposal is already gone at this or an earlier head, so an effect
+		// that is still missing means the dispatched call failed (see the
 		// Governance.Executed event's result) or the view lags by a block.
 		if time.Now().After(deadline) {
-			return VerifyProviderResult{}, fmt.Errorf("proposal %d was executed but provider %x still reads status %d (found=%t) at finalized head %d: the dispatched set_status failed (see the Governance.Executed event's result)", id, v.opts.Provider, status, found, view.number)
+			return finalizedView{}, fmt.Errorf("%w: proposal %d was executed but the effect of %s is not in finalized storage at head %d: the dispatched call failed (see the Governance.Executed event's result)", errEffectMissing, id, v.what, view.number)
 		}
 		select {
 		case <-ctx.Done():
-			return VerifyProviderResult{}, ctx.Err()
+			return finalizedView{}, ctx.Err()
 		case <-time.After(v.opts.PollInterval):
 		}
 	}
+}
+
+// GovernanceRun is one call to take through governance with the dev
+// validators' keys.
+type GovernanceRun struct {
+	Validators []*Registrar
+	Call       []byte
+	// What names the call in progress lines and errors.
+	What string
+	// Landed reports whether the call's effect is in finalized storage at head.
+	// Nil when the call's effect is not read back: the proposal being executed
+	// is then all that is reported.
+	Landed          func(ctx context.Context, head string) (bool, error)
+	MaxTimelockWait time.Duration
+	Progress        func(format string, args ...any)
+}
+
+// RunGovernanceCall proposes run.Call, votes it with the supplied validator
+// keys, waits out the timelock and executes it (ADR-049 §1). Only for a dev
+// chain: on a real network the validators use their own tooling. The caller
+// checks the chain.
+func RunGovernanceCall(ctx context.Context, rpc *RPCClient, run GovernanceRun) (uint32, error) {
+	if rpc == nil {
+		return 0, errors.New("a Substrate RPC client is required")
+	}
+	if len(run.Validators) == 0 {
+		return 0, errors.New("at least one validator signing key is required")
+	}
+	opts := VerifyProviderOptions{Validators: run.Validators, MaxTimelockWait: run.MaxTimelockWait, Progress: run.Progress}
+	opts.applyDefaults()
+	v := &verifier{
+		rpc:  rpc,
+		opts: opts,
+		call: run.Call,
+		what: run.What,
+		landed: func(ctx context.Context, view finalizedView) (bool, error) {
+			if run.Landed == nil {
+				return true, nil
+			}
+			return run.Landed(ctx, view.head)
+		},
+	}
+	view, err := newFinalizedView(ctx, rpc)
+	if err != nil {
+		return 0, err
+	}
+	id, _, err := v.run(ctx, view)
+	return id, err
 }
 
 // submitUntil submits call signed by signer and waits for done() to hold in

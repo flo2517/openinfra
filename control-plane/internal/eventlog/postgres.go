@@ -2,6 +2,8 @@ package eventlog
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -43,6 +45,9 @@ func (e *ErrRejected) Unwrap() error { return e.Reason }
 type PostgresRepository struct {
 	pool    *pgxpool.Pool
 	anchors ChainAnchorChecker
+	// leaseProviders answers who holds a lease on chain. See
+	// SetLeaseProviderReader.
+	leaseProviders LeaseProviderReader
 	// controlPlaneKey is the Control Plane's own event-signing key. ADR-039 §8
 	// requires a witness beyond the Control Plane itself before pruning, so acks
 	// from this key never count. Until it is set, acks and pruning fail closed.
@@ -76,6 +81,21 @@ func (r *PostgresRepository) SetControlPlaneKey(key [32]byte) {
 // stored unverified.
 func (r *PostgresRepository) SetChainAnchorChecker(checker ChainAnchorChecker) {
 	r.anchors = checker
+}
+
+// LeaseProviderReader reads the provider account of a lease at a finalized
+// block. found is false when the block is not finalized and canonical, or when
+// the lease is absent there. An error means the chain could not answer.
+type LeaseProviderReader interface {
+	LeaseProviderAtBlock(leaseID uint64, blockHash [32]byte) (provider [32]byte, found bool, err error)
+}
+
+// SetLeaseProviderReader lets SubmitProviderSigned accept PROVIDER_ATTESTED
+// entries for a workload this Control Plane never recorded: a tenant scheduled
+// it on chain directly (ADR-039 Amendment 4). Until it is set, such an entry is
+// refused with ErrNotSubjectOwner.
+func (r *PostgresRepository) SetLeaseProviderReader(reader LeaseProviderReader) {
+	r.leaseProviders = reader
 }
 
 // ErrAnchorCheckUnavailable means an anchored entry arrived but no anchor
@@ -300,9 +320,19 @@ func recordRejection(ctx context.Context, exec execer, rejection Rejection) erro
 	if rejection.SubjectID != nil {
 		subjectID = rejection.SubjectID
 	}
+	// An identical refusal sent again (a parked Agent retries on a slow clock)
+	// is recorded once: the row is skipped when one with the same subject,
+	// sequence, event and reason already exists.
 	_, err := exec.Exec(ctx, `
 		INSERT INTO event_log_rejections (rejection_id, subject_type, subject_id, sequence, event_id, reason, detail)
-		VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+		SELECT $1,$2,$3,$4,$5,$6,$7
+		WHERE NOT EXISTS (
+			SELECT 1 FROM event_log_rejections
+			WHERE subject_type IS NOT DISTINCT FROM $2
+			  AND subject_id IS NOT DISTINCT FROM $3
+			  AND sequence IS NOT DISTINCT FROM $4
+			  AND event_id IS NOT DISTINCT FROM $5
+			  AND reason = $6)`,
 		uuid.NewString(), string(rejection.SubjectType), subjectID, sequence, eventID, rejection.Reason, nullIfEmpty(rejection.Detail),
 	)
 	return err
@@ -632,16 +662,32 @@ func (r *PostgresRepository) SubmitProviderSigned(ctx context.Context, providerI
 			return reject(ErrAnchorNotFinalized)
 		}
 	}
+	// The chain is read before the transaction opens, so a slow node never
+	// holds a database connection inside one.
+	recorded, owned, err := workloadHolder(ctx, r.pool, workloadID, providerID)
+	if err != nil {
+		return err
+	}
+	heldOnChain := false
+	if !recorded {
+		if heldOnChain, err = r.holdsLeaseOnChain(providerID, workloadID, entry); err != nil {
+			return err
+		}
+	}
+	if !owned && !heldOnChain {
+		return reject(ErrNotSubjectOwner)
+	}
 	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return fmt.Errorf("eventlog: begin provider-signed append: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	var owned bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workloads WHERE workload_id::text = $1 AND provider_id = $2)`, workloadID, providerID).Scan(&owned); err != nil {
-		return fmt.Errorf("eventlog: check subject ownership: %w", err)
+	// Read again inside the transaction: this Control Plane's own record, when
+	// there is one, always decides over the chain reading above.
+	if recorded, owned, err = workloadHolder(ctx, tx, workloadID, providerID); err != nil {
+		return err
 	}
-	if !owned {
+	if !owned && (recorded || !heldOnChain) {
 		return reject(ErrNotSubjectOwner)
 	}
 	if err := r.AppendProviderSigned(ctx, tx, entry, expectedSigner); err != nil {
@@ -653,6 +699,45 @@ func (r *PostgresRepository) SubmitProviderSigned(ctx context.Context, providerI
 		return fmt.Errorf("eventlog: commit provider-signed append: %w", err)
 	}
 	return nil
+}
+
+type rowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// workloadHolder reports whether this Control Plane has a record of the
+// workload, and whether that record names providerID as its holder.
+func workloadHolder(ctx context.Context, q rowQuerier, workloadID, providerID string) (recorded, owned bool, err error) {
+	err = q.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM workloads WHERE workload_id::text = $1),
+		       EXISTS (SELECT 1 FROM workloads WHERE workload_id::text = $1 AND provider_id = $2)`,
+		workloadID, providerID).Scan(&recorded, &owned)
+	if err != nil {
+		return false, false, fmt.Errorf("eventlog: check subject ownership: %w", err)
+	}
+	return recorded, owned, nil
+}
+
+// holdsLeaseOnChain is the ownership rule for a workload with no record here
+// (ADR-039 Amendment 4): the entry is PROVIDER_ATTESTED, its workload id is a
+// canonical UUID, and the lease it anchors to names, at the anchor block, the
+// provider account that the submitting provider id is the SHA-256 of. The
+// chain holds no workload id, so this proves that the provider holds the
+// lease, not that the lease is for this workload: a reader compares the
+// RUNNING entry's commitment with the lease's resource_hash for that.
+func (r *PostgresRepository) holdsLeaseOnChain(providerID, workloadID string, entry Entry) (bool, error) {
+	if entry.SubjectType != SubjectProviderAttested || entry.ChainAnchor == nil || r.leaseProviders == nil {
+		return false, nil
+	}
+	if id, err := uuid.Parse(workloadID); err != nil || id.String() != workloadID {
+		return false, nil
+	}
+	account, found, err := r.leaseProviders.LeaseProviderAtBlock(entry.ChainAnchor.LeaseID, entry.ChainAnchor.BlockHash)
+	if err != nil {
+		return false, fmt.Errorf("%w: %v", ErrAnchorCheckUnavailable, err)
+	}
+	digest := sha256.Sum256(account[:])
+	return found && hex.EncodeToString(digest[:]) == providerID, nil
 }
 
 // entryAtSequence loads the entry at one sequence of a subject, if it exists.

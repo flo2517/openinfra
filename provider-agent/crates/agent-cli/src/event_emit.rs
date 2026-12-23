@@ -15,6 +15,18 @@ use agent_core::{local_state::LocalState, AgentConfig};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use std::sync::Arc;
+use std::time::Duration;
+
+/// How long one call waits for the Control Plane's answer. Without it, a
+/// Control Plane that keeps the connection open and never answers would hold
+/// the single event worker, and with it every workload's entries.
+const EVENT_CALL_DEADLINE: Duration = Duration::from_secs(15);
+
+fn with_deadline<T>(message: T, deadline: Duration) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    request.set_timeout(deadline);
+    request
+}
 
 /// Submits envelopes over the Control Plane connection, as this Agent's
 /// configured provider. Built only after the Agent has joined.
@@ -44,7 +56,8 @@ impl EventSubmitter for ControlPlaneSubmitter {
         .await?;
         let mut client =
             controlplanev1::control_plane_service_client::ControlPlaneServiceClient::new(channel);
-        let event_id = submit_envelope(&mut client, &provider_id, envelope).await?;
+        let event_id =
+            submit_envelope(&mut client, &provider_id, envelope, EVENT_CALL_DEADLINE).await?;
         tracing::debug!(event_id = %event_id, "provider event accepted");
         Ok(())
     }
@@ -77,11 +90,14 @@ impl ProviderHeadSource for ControlPlaneHeadSource {
         let mut client =
             controlplanev1::control_plane_service_client::ControlPlaneServiceClient::new(channel);
         let response = match client
-            .get_provider_subject_head(controlplanev1::GetProviderSubjectHeadRequest {
-                provider_id,
-                subject_type: agent_api::providerevents::PROVIDER_ATTESTED.to_string(),
-                subject_id: subject_id.to_vec(),
-            })
+            .get_provider_subject_head(with_deadline(
+                controlplanev1::GetProviderSubjectHeadRequest {
+                    provider_id,
+                    subject_type: agent_api::providerevents::PROVIDER_ATTESTED.to_string(),
+                    subject_id: subject_id.to_vec(),
+                },
+                EVENT_CALL_DEADLINE,
+            ))
             .await
         {
             Ok(response) => response.into_inner(),
@@ -113,12 +129,16 @@ pub async fn submit_envelope(
     >,
     provider_id: &str,
     envelope: sharedv1::EventEnvelope,
+    deadline: Duration,
 ) -> Result<String> {
     let response = client
-        .submit_provider_event(controlplanev1::SubmitProviderEventRequest {
-            provider_id: provider_id.to_string(),
-            envelope: Some(envelope),
-        })
+        .submit_provider_event(with_deadline(
+            controlplanev1::SubmitProviderEventRequest {
+                provider_id: provider_id.to_string(),
+                envelope: Some(envelope),
+            },
+            deadline,
+        ))
         .await;
     match response {
         Ok(response) => Ok(response.into_inner().event_id),
@@ -139,10 +159,11 @@ pub async fn submit_envelope(
 /// `None` is a transport failure (no answer came): retried in place, with the
 /// same bytes. A permanent refusal stops the subject for good. Every other
 /// status parks the subject, so one answer cannot hold all the others.
+/// `Cancelled` is what tonic reports when this side's own deadline passes.
 pub fn refusal_for(code: tonic::Code, message: &str) -> Option<anyhow::Error> {
     use agent_api::providerevents::{HealableRefusal, PermanentRefusal};
     match code {
-        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded => None,
+        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Cancelled => None,
         tonic::Code::AlreadyExists | tonic::Code::InvalidArgument => {
             Some(anyhow::Error::new(PermanentRefusal(message.to_string())))
         }
@@ -168,6 +189,41 @@ mod refusal_tests {
     fn only_transport_codes_are_retried_in_place() {
         assert_eq!(kind(tonic::Code::Unavailable), "transport");
         assert_eq!(kind(tonic::Code::DeadlineExceeded), "transport");
+        assert_eq!(kind(tonic::Code::Cancelled), "transport");
+    }
+
+    /// A Control Plane that accepts the connection and never answers: the call
+    /// ends at its deadline and is retried as a transport failure.
+    #[tokio::test]
+    async fn a_silent_control_plane_ends_the_call_at_its_deadline() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let silent = tokio::spawn(async move {
+            let _open = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut client =
+            super::controlplanev1::control_plane_service_client::ControlPlaneServiceClient::new(
+                channel,
+            );
+        let call = super::submit_envelope(
+            &mut client,
+            "provider",
+            Default::default(),
+            std::time::Duration::from_millis(200),
+        );
+        let error = tokio::time::timeout(std::time::Duration::from_secs(10), call)
+            .await
+            .expect("the call must end at its own deadline")
+            .unwrap_err();
+        assert!(error.downcast_ref::<PermanentRefusal>().is_none());
+        assert!(error.downcast_ref::<HealableRefusal>().is_none());
+        silent.abort();
     }
 
     #[test]

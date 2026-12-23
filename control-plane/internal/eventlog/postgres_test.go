@@ -400,3 +400,30 @@ func mustAppendProviderSigned(t *testing.T, ctx context.Context, pool *pgxpool.P
 		t.Fatal(err)
 	}
 }
+
+// An identical refusal sent again is recorded once; a different reason, or a
+// different entry, is a row of its own.
+func TestAnIdenticalRejectionIsRecordedOnce(t *testing.T) {
+	ctx, pool := newEventLogTestPool(t)
+	repo := eventlog.NewPostgresRepository(pool)
+	seq := uint64(3)
+	id := [32]byte{7}
+	base := eventlog.Rejection{SubjectType: eventlog.SubjectProviderAttested, SubjectID: []byte("provider-a:w1"), Sequence: &seq, EventID: &id, Reason: "lease not finalized yet"}
+	for i := 0; i < 3; i++ {
+		if err := repo.RecordRejection(ctx, base); err != nil {
+			t.Fatalf("record %d: %v", i, err)
+		}
+	}
+	other := base
+	other.Reason = "sequence taken by another entry"
+	if err := repo.RecordRejection(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM event_log_rejections`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Fatalf("rows = %d, want 2 (one per distinct refusal)", n)
+	}
+}

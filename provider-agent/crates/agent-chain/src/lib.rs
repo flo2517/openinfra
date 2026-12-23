@@ -54,6 +54,7 @@ pub mod partial;
 pub mod payout;
 pub mod pull;
 pub mod register;
+pub mod rotation;
 pub mod secret_opener;
 pub mod secret_round;
 pub mod source_light;

@@ -871,6 +871,7 @@ Decision.
    - `TENANT_REQUESTED`. The Agent writes it only when the same test K9 applies has passed for the lease: the lease is Completed, `TerminalLeaseBlocks[lease]` = N, the body of block N holds `request_completion(lease)` signed by the lease's consumer, and N is at or before the anchor block's number. Success is not checked for a direct call: the extrinsic is in a finalized block, so the consumer's signature on "complete this lease" is valid, and the state already says the lease is Completed with terminal block N. If another call completed the lease first in the same block, the tenant still asked. Success of a call is in the block's events, which a pruned node does not keep, so requiring it would need an archive node. "The lease is Completed" alone is not reading the tenant's call.
    - `CONTROL_PLANE_REQUESTED`. Written by the Stop RPC. A Stop RPC that finds the workload already stopped by another path still writes this reason; that is truthful and never a pass. The lease has no requester field, so this cannot be checked on chain. On a tenant-signed lease it gets its own result and is never passed as a tenant stop. On a custodial lease the result is `custodial, no tenant signature`.
    - `LEASE_ENDED`. K9 passes the entry when the lease record's `end` is at or before the anchor block's number AND the lease's state is not Created. Nothing else of the state is read. A lease past its end that is still Active passes; a lease still Created whose `end` an abandon or a tenant cancel pulled to now does not.
+   - `LEASE_COMPLETED` (accepted 2026-12-23, decided by the coordinator under Florian's delegation). The Agent writes it when its watcher stops a container of a lease that is Completed at the finalized head, and the lease's `TerminalLeaseBlocks` value N is at or before that head. K9 passes `LEASE_COMPLETED` when the lease is Completed at the anchor and its terminal block is at or before the anchor's number, and nothing else. Who asked is a separate result: `consumer-signed`, `custodial`, `completed by another` or `not verified`, read from the consumer's call. A lease ended by the end date is `LEASE_ENDED`, not this.
    - `GOVERNANCE`, `PROVIDER_STATEMENT`, `PROVIDER_FAULT`, `ABANDONED`. v3.0 implements no check for these. K9 reports them as `not verified`.
    A tenant cancel of a lease that never started (`cancel_unstarted_lease`) has no reason of its own in v3.0. K9 reports the stop as `not verified`. A later amendment may give it a form of `TENANT_REQUESTED`.
    A reason check compares with the anchor, which the provider picks when it signs. K9 proves that the label agrees with the chain, not when the container stopped. A pass is never a proof of uptime.
@@ -900,7 +901,16 @@ Consequences.
 - The tenant signs nothing new. The tenant's workflow is unchanged.
 - A custodial lease passes only as `custodial, no tenant signature`. That is not a pass for tenant intent.
 - The deploy and stop payloads change once, with their layout, before the switch goes on in any environment.
-- Today the entries are written only on the Control Plane's Deploy and Stop RPCs. Nothing is written on the pull path, for a stop by the watcher, the lease-expiry sweep or the closing. So no entry carries a verified commitment, `TENANT_REQUESTED` or `LEASE_ENDED` until those paths are wired; the layout has room for them.
+- Accepting this amendment replaces the sentence of issue #339 that asks tenants to sign the events they emit. The log would hold no tenant entry. A lease scheduled by the Control Plane's account would never pass as the tenant's. A tenant action that never becomes a finalized call (a secret update, for example) would have no proof here.
+
+What is built (2026-12-23). This list describes the code on main and does not change the status above.
+
+- Scheduling call (point 1): the tenant-call export reads it in the scheduling block, and `observe` prints it as `who_scheduled`: `consumer-signed`, `custodial` or `not verified`. A lease whose value is not `consumer-signed` never gets the verdict `verified`. The export is a node's reading; `observe` does not check it again.
+- RUNNING is written on the push path (Deploy RPC) and on the pull path. The commitment is `verified` on the pull path, and on the push path when the Agent checked the spec against the chain.
+- STOPPED is written with `CONTROL_PLANE_REQUESTED` (Stop RPC) and `LEASE_COMPLETED` (the pull watcher). No path writes `TENANT_REQUESTED`, `LEASE_ENDED` or the other reasons. The lease-expiry sweep and the closing write nothing.
+- `observe` passes one stop reason, `LEASE_COMPLETED`. It reports every other reason as `not verified`, `LEASE_ENDED` and `TENANT_REQUESTED` included, although point 3 defines a check for them. The tenant's stop call is reported separately, as `who_asked`.
+- Reading the runtime version at the scheduling block needs that block's state. A node that prunes state after 256 blocks can no longer answer, so an export taken later than that needs a node that keeps old state. Point 4's "no archive node is needed" does not hold for this read.
+- The Agent's switch is off by default.
 
 Tests required (in the code PR).
 
@@ -914,3 +924,26 @@ Tests required (in the code PR).
 - An entry signed by a key that is not the lease's provider fails.
 - Each reader rule in point 6 is tested, in Rust and in Go, on the same vector file.
 - Lease records and `TerminalLeaseBlocks` are never removed; a lease that never started has no end block.
+
+## Amendment 4 — ingest for a lease its tenant scheduled directly (Accepted 2026-12-23, decided by the coordinator under Florian's delegation)
+
+Status: Accepted, decided by the coordinator under Florian's delegation. This changes point 2 of Amendment 1, for `PROVIDER_ATTESTED` only. Nothing else changes.
+
+Context. Amendment 1 lets a provider write its chain for a workload only when `workloads.provider_id` names that provider. That table is filled only by a submission through this Control Plane. A tenant that signs `schedule_workload` itself (ADR-045) leaves no row there. So the Control Plane refused every entry the Agent signed for such a lease, and the Agent retried for ever. These are the leases K9 is about.
+
+Decision.
+
+1. **The Control Plane's own record decides when there is one.** A recorded workload is accepted only from the provider the record names, as before. The chain is not read to decide who holds it; the anchor check still reads it.
+2. **With no record, the lease on chain decides.** The entry is accepted when all of these hold:
+   - its class is `PROVIDER_ATTESTED`, and its `subject_id` prefix is the submitting provider's id;
+   - it carries an anchor, and the anchor's block is finalized and canonical;
+   - the lease at that block names a provider account whose SHA-256 is the submitting provider's id;
+   - the workload id is a UUID in its canonical form.
+3. **A chain that cannot answer is an outage, not a refusal.** Nothing is stored, no rejection is recorded, and the Agent keeps the same entry and sends it again.
+4. `WORKLOAD_LIFECYCLE` still needs the record. Signature, signer, hash-chain and anchor checks are unchanged.
+
+Limit. The chain holds no workload id. This rule proves that the provider holds the lease, not that the lease is for the workload the subject names. A provider can therefore open a chain of its own under a workload id nobody recorded here. It can never write another provider's chain, nor one for a workload recorded under another provider. The RUNNING entry's `spec_commitment`, which must equal the lease's `resource_hash` (Amendment 3, point 2), ties the entry to the lease. It does not tie the workload id to the lease: that hash is public, so a provider could copy it into a chain under another workload id. **A reader therefore starts from the lease number the tenant noted when it scheduled**, reads that lease on chain, and accepts only entries anchored to it. It never starts from a workload id found in a log. Suite 70 does this: the lease number comes from the tenant's own submission.
+
+Before a real network: one workload per lease at ingest, and a maximum size per entry. Neither exists yet.
+
+Tests required. RUNNING then STOPPED stored for an unrecorded workload; a lease held by another provider, an absent lease, no anchor, a workload id that is not a canonical UUID, and `WORKLOAD_LIFECYCLE` are each refused; a recorded workload never reads the chain; an unreachable chain records no rejection; a fork block, a block above the finalized head and a record of the wrong length give no provider.

@@ -1,6 +1,7 @@
 package networkvalidator
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/hex"
@@ -14,9 +15,11 @@ import (
 	"net/netip"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/endpointrecord"
 	"github.com/openinfra/network/internal/pki"
 )
@@ -237,6 +240,7 @@ type cachedRecord struct {
 
 // RecordReader resolves an account to its endpoint from the mailboxes.
 type RecordReader struct {
+	keys         map[[32]byte][32]byte
 	mailboxes    []Mailbox
 	genesis      [32]byte
 	allowPrivate bool
@@ -291,6 +295,28 @@ func NewRecordReader(mailboxes []Mailbox, genesis [32]byte, allowPrivate bool) *
 	}
 }
 
+// SetSigningKeys takes the key each live provider signs with, from one
+// finalized read. A record is fetched under that key and must be signed by it:
+// after a rotation the old key's record is no longer used (ADR-049 Amendment 6).
+func (r *RecordReader) SetSigningKeys(live map[[32]byte]blockchainbridge.LiveProvider) {
+	keys := make(map[[32]byte][32]byte, len(live))
+	for account, provider := range live {
+		keys[account] = provider.Key
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.keys = keys
+}
+
+// signingKey is the key account signs with: the account when none was read.
+// The caller holds r.mu.
+func (r *RecordReader) signingKey(account [32]byte) [32]byte {
+	if key, ok := r.keys[account]; ok {
+		return key
+	}
+	return account
+}
+
 // Endpoint returns the provider's endpoint. registered reports whether the chain
 // lists account as Verified or Active. A recent held record is returned without a
 // read; otherwise every mailbox is asked in parallel under one deadline, and the
@@ -316,7 +342,13 @@ func (r *RecordReader) lookup(ctx context.Context, account [32]byte, registered 
 	}
 	r.mu.Unlock()
 	r.mu.Lock()
+	key := r.signingKey(account)
 	held, have := r.cache[account]
+	if have && held.record.ProviderPublicKey != key {
+		delete(r.cache, account)
+		delete(r.readAt, account)
+		have = false
+	}
 	lastRead, read := r.readAt[account]
 	r.mu.Unlock()
 	if have && read && !force && r.now().Before(lastRead.Add(recentRecordWindow)) {
@@ -334,7 +366,7 @@ func (r *RecordReader) lookup(ctx context.Context, account [32]byte, registered 
 		wg.Add(1)
 		go func(i int, mailbox Mailbox) {
 			defer wg.Done()
-			wire, err := r.fetch(readCtx, mailbox, account)
+			wire, err := r.fetch(readCtx, mailbox, key)
 			if err != nil {
 				if errors.Is(err, errNoRecord) {
 					outcomes[i] = outcomeMissing
@@ -342,7 +374,7 @@ func (r *RecordReader) lookup(ctx context.Context, account [32]byte, registered 
 				return
 			}
 			rec, err := endpointrecord.Verify(wire, r.genesis, now)
-			if err != nil || rec.ProviderPublicKey != account {
+			if err != nil || rec.ProviderPublicKey != key {
 				return
 			}
 			if ValidEndpoint(rec.Endpoint, r.allowPrivate) != nil {
@@ -365,7 +397,29 @@ func (r *RecordReader) lookup(ctx context.Context, account [32]byte, registered 
 	if have {
 		return r.answer(account, held, now)
 	}
-	return r.verdict(outcomes, r.now())
+	decidedAt := r.now()
+	endpoint, source := r.verdict(outcomes, decidedAt)
+	endpoint.answers = r.describe(outcomes, decidedAt)
+	return endpoint, source
+}
+
+// describe says what each mailbox answered in one read, and when (RR12). It goes
+// into the reason of a failed score, which the evidence hash covers.
+func (r *RecordReader) describe(outcomes []mailboxOutcome, now time.Time) string {
+	parts := make([]string, 0, len(outcomes))
+	for i, outcome := range outcomes {
+		answer := "no usable answer"
+		switch outcome {
+		case outcomeMissing:
+			answer = "404"
+		case outcomeRefused:
+			answer = "refused record"
+		case outcomeRecord:
+			answer = "record"
+		}
+		parts = append(parts, r.mailboxes[i].String()+": "+answer)
+	}
+	return "at " + now.UTC().Format(time.RFC3339) + " " + strings.Join(parts, ", ")
 }
 
 // noteOutcomes records, per mailbox, the time of its last usable answer (RR9d, RR9e).
@@ -455,7 +509,7 @@ func (r *RecordReader) answer(account [32]byte, held cachedRecord, now uint64) (
 		AgentEndpoint:       "https://" + held.record.Endpoint,
 		Host:                host,
 		Port:                uint16(portNumber),
-		PublicKey:           account[:],
+		PublicKey:           bytes.Clone(held.record.ProviderPublicKey[:]),
 		DeclaredIngressMbps: mbps(held.record.IngressKbps),
 		DeclaredEgressMbps:  mbps(held.record.EgressKbps),
 		KeyPin:              held.record.KeyPin,
@@ -485,9 +539,9 @@ func (r *RecordReader) keep(account [32]byte, rec endpointrecord.Record, wire []
 }
 
 // fetch GETs one record. A mailbox that has none, or fails, is an error here.
-func (r *RecordReader) fetch(ctx context.Context, mailbox Mailbox, account [32]byte) ([]byte, error) {
+func (r *RecordReader) fetch(ctx context.Context, mailbox Mailbox, key [32]byte) ([]byte, error) {
 	target := *mailbox.base
-	target.Path = fmt.Sprintf("%s/endpoint-records/%s", trimSlash(target.Path), hex.EncodeToString(account[:]))
+	target.Path = fmt.Sprintf("%s/endpoint-records/%s", trimSlash(target.Path), hex.EncodeToString(key[:]))
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
 		return nil, err

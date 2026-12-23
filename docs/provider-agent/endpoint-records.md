@@ -12,12 +12,8 @@ together with `AGENT_TLS_CERT_FILE` (the serving certificate) and an advertised
 endpoint. Optional: `AGENT_ENDPOINT_INGRESS_KBPS` and `AGENT_ENDPOINT_EGRESS_KBPS`
 (declared bandwidth, kilobits per second).
 
-- A validator's mailbox URL is `https://host[:port][/prefix]`, verified with the
-  system roots, TLS 1.3 only, and the ADR-048 key-exchange groups (X25519MLKEM768,
-  X25519). `http://` is refused unless the validator sets
-  `VALIDATOR_ALLOW_HTTP_MAILBOXES=true`, a dev setting. Credentials in the URL are
-  refused, and the error never prints them. IPv6 literals go in brackets.
-  The Agent's publisher still takes `http://` only; its https follow-up is separate.
+- A mailbox URL is `http://host[:port][/prefix]`. IPv6 literals go in brackets.
+  `https://` is refused: the transport is not part of the record's security.
 - Publication needs a chain (`chain_mode` on). Without one the Agent logs an
   error and does not publish.
 - A mailbox whose name does not resolve is retried on each publication tick; it

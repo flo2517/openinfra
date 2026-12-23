@@ -39,6 +39,7 @@ pub mod providerevents;
 pub mod secrets;
 pub mod specdelivery;
 pub mod tenant_call;
+pub mod tenant_envelope;
 
 pub use openinfra::agent::v1 as proto;
 
@@ -601,19 +602,10 @@ impl AgentGrpcServer {
     }
 
     async fn chain_account(&self) -> Result<[u8; 32], Status> {
-        let public_key = self
-            .identity_manager
-            .get_public_key()
+        self.identity_manager
+            .account()
             .await
-            .map_err(|e| Status::internal(format!("Identity error: {:?}", e)))?;
-        let bytes = hex::decode(&public_key)
-            .map_err(|e| Status::internal(format!("identity public key is not hex: {e}")))?;
-        bytes.as_slice().try_into().map_err(|_| {
-            Status::internal(format!(
-                "identity public key is {} bytes, expected 32",
-                bytes.len()
-            ))
-        })
+            .map_err(|e| Status::internal(format!("Identity error: {:?}", e)))
     }
 }
 

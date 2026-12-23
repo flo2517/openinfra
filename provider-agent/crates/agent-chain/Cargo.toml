@@ -92,9 +92,9 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # smoldot-light 0.17.x / smoldot 0.19.x are the versions the Phase A design
 # (§2.1a, §Verification) verified against: pure Rust, embeddable, verifies
 # GRANDPA justifications against the authority set. smoldot's default features
-# pull wasmtime (its only runtime-execution backend -- without a wasm engine
-# it cannot verify state roots); the build-weight measurement of that
-# dependency is recorded in the PR. Bumping smoldot to a newer major (the
+# pull wasmtime. The light client's execution hints run on smoldot's wasmi
+# interpreter with or without it (executor/vm.rs), so this crate builds
+# smoldot-light with `std` only and the wasmtime JIT is never used here. Bumping smoldot to a newer major (the
 # crates.io line has moved past 0.x) needs the same owner decision as the
 # original acceptance: it changes the dependency graph and the wasmtime
 # weight the amendment's obligations were stated against.
@@ -111,7 +111,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # a semver-compatible upstream release that broke this dependent (4.0.3 has
 # the module ungated and stays inside smoldot's `^4.0.1` requirement). This
 # is a lockfile-only pin: smoldot itself is unmodified, per the amendment.
-smoldot-light = "=0.17.2"
+smoldot-light = { version = "=0.17.2", default-features = false, features = ["std"] }
 
 # ADR-048 §2 (operator-node source TLS): an EXPLICIT rustls CryptoProvider --
 # key exchange limited to X25519MLKEM768/X25519, ED25519-only verify schemes,

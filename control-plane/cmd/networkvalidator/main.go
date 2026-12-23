@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -84,6 +85,10 @@ func run(args []string) error {
 		return fmt.Errorf("configure validator signer: %w", err)
 	}
 	ctx := context.Background()
+	// After a rotation the key file holds another key than the identity's own.
+	if err := registrar.ResolveIdentity(ctx); err != nil {
+		return fmt.Errorf("resolve the validator identity: %w", err)
+	}
 
 	switch args[0] {
 	case "register":
@@ -106,7 +111,7 @@ func run(args []string) error {
 		if err := registrar.RequestExit(ctx); err != nil {
 			return fmt.Errorf("request_exit: %w", err)
 		}
-		fmt.Println("request_exit submitted; stake unlocks after the unbonding period")
+		fmt.Println("request_exit submitted; run `status` to confirm it (governance keeps three admitted validators). The stake unlocks after the unbonding period")
 		return nil
 	case "withdraw":
 		if len(args) != 1 {
@@ -127,6 +132,11 @@ func run(args []string) error {
 			return errors.New("usage: networkvalidator run")
 		}
 		return runLoop(chain, registrar)
+	case "rotate-key":
+		if len(args) != 2 {
+			return errors.New("usage: networkvalidator rotate-key <new-key.pem>")
+		}
+		return rotateKey(ctx, chain, registrar, args[1])
 	case "dispute":
 		if len(args) != 4 {
 			return errors.New("usage: networkvalidator dispute <provider-hex> <round> <dimension>")
@@ -138,9 +148,61 @@ func run(args []string) error {
 			return err
 		}
 		return runUpgradeCommand(ctx, registrar, command)
+	case "expire-dispute":
+		if len(args) != 4 {
+			return errors.New("usage: networkvalidator expire-dispute <provider-hex> <round> <dimension>")
+		}
+		return expireDispute(ctx, registrar, args[1], args[2], args[3])
 	default:
 		return usageError()
 	}
+}
+
+// rotateKey moves the validator to the key in newKeyFile (ADR-049 Amendment 6).
+// The account, stake and record stay; the old key signs nothing any more.
+func rotateKey(ctx context.Context, chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Registrar, newKeyFile string) error {
+	next, err := blockchainbridge.NewRegistrarFromPKCS8File(chain, newKeyFile)
+	if err != nil {
+		return fmt.Errorf("read the new key: %w", err)
+	}
+	// The chain is about to make this file the only way to act for the
+	// account: it has to be on disk first.
+	if err := syncFile(newKeyFile); err != nil {
+		return fmt.Errorf("flush the new key to disk: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	if err := registrar.RotateKey(ctx, next); err != nil {
+		return fmt.Errorf("rotate the key: %w", err)
+	}
+	// Agents refresh the validator list every 30 s and score a refused
+	// challenge as zero: a daemon started now would be refused.
+	fmt.Println("rotated; waiting two minutes for the Agents to learn the new key")
+	time.Sleep(agentsLearnKey)
+	fmt.Printf("set VALIDATOR_SIGNER_KEY_FILE to %s and restart the daemon\n", newKeyFile)
+	return nil
+}
+
+// agentsLearnKey is how long rotate-key waits before telling the operator to
+// restart the daemon.
+const agentsLearnKey = 2 * time.Minute
+
+// syncFile flushes a file and its directory entry.
+func syncFile(path string) error {
+	for _, name := range []string{path, filepath.Dir(path)} {
+		file, err := os.Open(name)
+		if err != nil {
+			return err
+		}
+		err = file.Sync()
+		if closeErr := file.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // dispute is ADR-013 slice 5's manual, explicit CLI action (deliberately
@@ -149,23 +211,42 @@ func run(args []string) error {
 // dispute_round's authorization is reachable from this binary: a
 // provider has no independent chain-signing path in this MVP.
 func dispute(ctx context.Context, registrar *blockchainbridge.Registrar, providerHex, roundArg, dimensionArg string) error {
-	provider, err := parseAccountHex(providerHex)
-	if err != nil {
-		return fmt.Errorf("parse provider: %w", err)
-	}
-	round, err := strconv.ParseUint(roundArg, 10, 64)
-	if err != nil {
-		return fmt.Errorf("parse round: %w", err)
-	}
-	dimension, err := blockchainbridge.ParseScoreDimension(dimensionArg)
+	provider, round, dimension, err := parseRoundArgs(providerHex, roundArg, dimensionArg)
 	if err != nil {
 		return err
 	}
 	if err := registrar.DisputeRound(ctx, provider, round, dimension); err != nil {
 		return fmt.Errorf("dispute_round: %w", err)
 	}
-	fmt.Printf("dispute_round submitted for provider=%s round=%d dimension=%s; the score rolled back to its pre-round value pending resolve_dispute\n", providerHex, round, dimension)
+	fmt.Printf("dispute_round submitted for provider=%s round=%d dimension=%s; it reserves a dispute bond, burned if governance rejects the dispute and returned otherwise\n", providerHex, round, dimension)
 	return nil
+}
+
+// expireDispute rejects a dispute governance has not ruled on in time, so
+// the validators counted in the round are no longer held by it.
+func expireDispute(ctx context.Context, registrar *blockchainbridge.Registrar, providerHex, roundArg, dimensionArg string) error {
+	provider, round, dimension, err := parseRoundArgs(providerHex, roundArg, dimensionArg)
+	if err != nil {
+		return err
+	}
+	if err := registrar.ExpireDispute(ctx, provider, round, dimension); err != nil {
+		return fmt.Errorf("expire_dispute: %w", err)
+	}
+	fmt.Printf("expire_dispute submitted for provider=%s round=%d dimension=%s\n", providerHex, round, dimension)
+	return nil
+}
+
+func parseRoundArgs(providerHex, roundArg, dimensionArg string) (provider [32]byte, round uint64, dimension blockchainbridge.ScoreDimension, err error) {
+	provider, err = parseAccountHex(providerHex)
+	if err != nil {
+		return provider, 0, 0, fmt.Errorf("parse provider: %w", err)
+	}
+	round, err = strconv.ParseUint(roundArg, 10, 64)
+	if err != nil {
+		return provider, 0, 0, fmt.Errorf("parse round: %w", err)
+	}
+	dimension, err = blockchainbridge.ParseScoreDimension(dimensionArg)
+	return provider, round, dimension, err
 }
 
 func parseAccountHex(value string) ([32]byte, error) {
@@ -198,6 +279,15 @@ func printStatus(ctx context.Context, chain *blockchainbridge.RPCClient, registr
 		fmt.Printf("withdrawable_at: block %d\n", record.AvailableAt)
 	}
 	if record.Status == blockchainbridge.ValidatorActive {
+		first, admitted, err := chain.FinalizedGovernanceMembership(ctx, account)
+		if err != nil {
+			return fmt.Errorf("read governance membership: %w", err)
+		}
+		if admitted {
+			fmt.Printf("governance: admitted, votes on proposals from %d\n", first)
+		} else {
+			fmt.Println("governance: not admitted (the sitting validators admit a new one)")
+		}
 		fmt.Println("note: run `networkvalidator run` to start challenging assigned providers and submitting evidence")
 	}
 	return nil
@@ -379,5 +469,5 @@ func runLoop(chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Regi
 }
 
 func usageError() error {
-	return errors.New("usage: networkvalidator <register <stake> | status | request-exit | withdraw | run | dispute <provider-hex> <round> <dimension> | propose-upgrade | approve-upgrade | reject-proposal | execute-upgrade | apply-upgrade>")
+	return errors.New("usage: networkvalidator <register <stake> | status | request-exit | withdraw | run | dispute <provider-hex> <round> <dimension> | expire-dispute <provider-hex> <round> <dimension> | rotate-key <new-key.pem> | propose-upgrade | approve-upgrade | reject-proposal | execute-upgrade | apply-upgrade>")
 }
