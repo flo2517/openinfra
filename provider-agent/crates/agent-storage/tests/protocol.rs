@@ -1136,13 +1136,15 @@ async fn a_failed_put_never_removes_a_copy_already_stored() {
     assert_eq!(get(&mut on_b, id).await.unwrap().1, bytes);
 }
 
-/// RH4 against the real node service: the Agent's holder source reads a granted blob over TLS,
-/// and a grant for another reader key is refused, so that read fails and the next holder is tried.
+/// RH4 against the real node service: the Agent's holder source reads a granted, sealed layer
+/// over TLS and opens it. A grant for another reader key is refused, so that read fails.
 #[tokio::test]
-async fn a_holder_source_reads_a_granted_blob_and_refuses_another_reader() {
-    use agent_core::layer_fetch::LayerSource;
+async fn a_holder_source_reads_a_granted_layer_and_refuses_another_reader() {
+    use agent_core::object_seal::{seal_object, ObjectKey};
     use agent_storage::client::{ClientIdentity as ReaderIdentity, NodeTarget};
-    use agent_storage::reader::{HolderSource, ReadTimeouts};
+    use agent_storage::reader::{
+        holder_sources, node_transport, HolderPlan, Locator, ReadTimeouts, IMAGE_READ_BUDGET,
+    };
     use std::io::Read;
 
     let (tenant, key) = granting_tenant(4);
@@ -1156,28 +1158,46 @@ async fn a_holder_source_reads_a_granted_blob_and_refuses_another_reader() {
     )
     .await;
     let mut owner = connect(&node, Some(identity(&tenant.key))).await.unwrap();
-    let (granted_bytes, granted, _) = blob(LEAF_BYTES + 5, 7);
-    put(&mut owner, &granted_bytes, granted).await.unwrap();
-    let size = granted_bytes.len();
+
+    // A layer: sealed as the tenant's writer seals it, stored as one blob.
+    let plain: Vec<u8> = b"a granted layer, sealed by the tenant".to_vec();
+    let object_key = ObjectKey::from_bytes([0x42; 32]);
+    let object_id = [0x17u8; 16];
+    let sealed = seal_object(&object_key, &object_id, &plain);
+    let leaves: Vec<Hash> = sealed.chunks(LEAF_BYTES).map(merkle::leaf_hash).collect();
+    let granted = merkle::root(&leaves).unwrap();
+    put(&mut owner, &sealed, granted).await.unwrap();
+    let size = sealed.len();
     let digest = format!("sha256:{}", "cd".repeat(32));
-    let reader_identity = |who: &Tenant| {
-        let (certificate, key) = identity(&who.key);
-        ReaderIdentity { certificate, key }
+    let locator = Locator {
+        blob: granted,
+        key: object_key,
+        object_id,
+        size: plain.len() as u64,
     };
-    let holder = |grant: ReadGrant| {
-        HolderSource::new(
-            NodeTarget {
-                address: node.address.clone(),
-                public_key: node.public_key,
-            },
-            reader_identity(&reader),
-            grant,
-            HashMap::from([(digest.clone(), granted)]),
+    let holder_for = |grant: ReadGrant| {
+        let (certificate, key) = identity(&reader.key);
+        holder_sources(
+            vec![HolderPlan {
+                transport: node_transport(
+                    NodeTarget {
+                        address: node.address.clone(),
+                        public_key: node.public_key,
+                    },
+                    ReaderIdentity { certificate, key },
+                    grant,
+                    Duration::from_secs(10),
+                ),
+                locators: HashMap::from([(digest.clone(), locator.clone())]),
+            }],
+            IMAGE_READ_BUDGET,
             ReadTimeouts::default(),
             tokio::runtime::Handle::current(),
         )
+        .pop()
+        .unwrap()
     };
-    let read = |source: HolderSource| {
+    let read = |source: agent_core::layer_fetch::SourceRef| {
         let digest = digest.clone();
         tokio::task::spawn_blocking(move || {
             let mut read = source.open(&digest).unwrap().unwrap();
@@ -1188,14 +1208,14 @@ async fn a_holder_source_reads_a_granted_blob_and_refuses_another_reader() {
     };
 
     let good = sign_grant(&key, &reader, unix_now() + 600, &[(granted, size)]);
-    let (bytes, result) = read(holder(good)).await.unwrap();
+    let (bytes, result) = read(holder_for(good)).await.unwrap();
     assert!(result.is_ok(), "{result:?}");
-    assert_eq!(bytes, granted_bytes);
+    assert_eq!(bytes, plain);
 
     // The grant names another reader: the node refuses it, and the read fails.
     let other = Tenant::new();
     let for_other = sign_grant(&key, &other, unix_now() + 600, &[(granted, size)]);
-    let (bytes, result) = read(holder(for_other)).await.unwrap();
+    let (bytes, result) = read(holder_for(for_other)).await.unwrap();
     assert!(result.is_err());
     assert!(bytes.is_empty());
 }
