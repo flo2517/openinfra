@@ -3187,7 +3187,7 @@ fn spawn_secret_sync(
         let mut ticker = tokio::time::interval(interval);
         loop {
             ticker.tick().await;
-            let configured_genesis = match verifier.genesis_hash() {
+            let configured_genesis = match verifier.signing_genesis_hash().await.ok() {
                 Some(genesis) => genesis,
                 None => {
                     warn!("secret-sync: the chain reports no genesis: pass skipped");
