@@ -79,6 +79,7 @@ dependencies = [
  "tonic-build",
  "tracing",
  "twox-hash",
+ "zeroize",
 ]
 
 [[package]]

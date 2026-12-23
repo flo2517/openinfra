@@ -364,6 +364,7 @@ impl Inner {
         let mut blob_size: Option<u64> = None;
         let mut short_leaf_seen = false;
         let mut last_leaf: Option<Instant> = None;
+        let mut emitted: u64 = 0;
         loop {
             let limit = match last_leaf {
                 None => before,
@@ -417,8 +418,16 @@ impl Inner {
                         .open_next(&bytes)
                         .map_err(|_| "a sealed chunk does not open".to_string())?;
                     last_leaf = Some(Instant::now());
+                    emitted += plain.len() as u64;
+                    let all_out = emitted == locator.size;
                     if !plain.is_empty() && tx.send(ReadPart::Leaf(plain)).await.is_err() {
                         return Err("the reader stopped".to_string());
+                    }
+                    // RH8: once every plaintext byte is out, the rest is padding. The layer's
+                    // digest covers the content, so the read ends here and the padding is not
+                    // waited for: a holder cannot stall a layer by slowing the padding.
+                    if all_out {
+                        return Ok(());
                     }
                 }
                 None => return Err("a message with no part".to_string()),
@@ -979,6 +988,48 @@ mod tests {
         let (bytes, second) = read_all(good.as_ref(), &digest());
         assert!(second.is_ok(), "{second:?}");
         assert_eq!(bytes, plain);
+    }
+
+    #[test]
+    fn padding_that_never_comes_does_not_hold_a_layer() {
+        // RH8: all plaintext is three full chunks; the object's fourth leaf is padding that the
+        // holder sends only after 3 s. The read ends with the plaintext, well before that.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let plain: Vec<u8> = vec![9u8; 3 * PLAIN_CHUNK_BYTES as usize];
+        let sealed = seal_object(&key(), &object_id(), &plain);
+        let loc = locator(plain.len() as u64);
+        let chunks: Vec<Vec<u8>> = sealed
+            .chunks(LEAF_SIZE as usize)
+            .map(|c| c.to_vec())
+            .collect();
+        assert!(chunks.len() >= 4, "the test needs a padding leaf");
+        let mut msgs = vec![Msg::Header(sealed.len() as u64)];
+        for chunk in chunks.iter().take(3) {
+            msgs.push(Msg::Leaf(chunk.clone()));
+        }
+        msgs.push(Msg::Slow(Duration::from_secs(3), chunks[3].clone()));
+        msgs.push(Msg::End);
+        let holder = holder_sources(
+            vec![plan(vec![Call::Reply(msgs)], &digest(), loc)],
+            IMAGE_READ_BUDGET,
+            ReadTimeouts {
+                before_leaf: Duration::from_secs(5),
+                idle: Duration::from_secs(5),
+                ..short_timeouts()
+            },
+            runtime.handle().clone(),
+        )
+        .pop()
+        .unwrap();
+        let started = Instant::now();
+        let (bytes, result) = read_all(holder.as_ref(), &digest());
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(bytes, plain);
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "the read waited for padding: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

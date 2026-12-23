@@ -15,7 +15,9 @@
 //! the latest part whose `not_after_unix` has not passed; a part never widens the blobs of the
 //! one it replaces beyond what the grant it carries names.
 
+use agent_core::object_seal::ObjectKey;
 use std::collections::HashSet;
+use zeroize::{Zeroize, Zeroizing};
 
 use serde::Deserialize;
 
@@ -51,7 +53,7 @@ pub struct LayerEntry {
     pub digest: String,
     pub blob: [u8; 32],
     pub object_id: [u8; 16],
-    pub key: [u8; 32],
+    pub key: ObjectKey,
     pub size: u64,
 }
 
@@ -129,8 +131,10 @@ fn is_layer_digest(text: &str) -> bool {
 }
 
 fn fixed<const N: usize>(text: &str) -> Result<[u8; N], PartError> {
-    let bytes = hex::decode(text).map_err(|_| PartError::Field)?;
-    bytes.try_into().map_err(|_| PartError::Field)
+    let mut bytes = hex::decode(text).map_err(|_| PartError::Field)?;
+    let out: Result<[u8; N], _> = bytes.as_slice().try_into();
+    bytes.zeroize();
+    out.map_err(|_| PartError::Field)
 }
 
 /// Parses the opened plaintext of a layer part. Duplicate digests, oversized fields and malformed
@@ -170,7 +174,7 @@ pub fn parse(plain: &[u8]) -> Result<LayersPart, PartError> {
     }
     let mut seen = HashSet::new();
     let mut layers = Vec::with_capacity(wire.layers.len());
-    for layer in wire.layers {
+    for mut layer in wire.layers {
         if !is_layer_digest(&layer.digest) {
             return Err(PartError::Field);
         }
@@ -180,11 +184,17 @@ pub fn parse(plain: &[u8]) -> Result<LayersPart, PartError> {
         if layer.size == 0 || layer.size > MAX_OBJECT_SIZE {
             return Err(PartError::Field);
         }
+        let mut key_text = std::mem::take(&mut layer.key);
+        let raw_key: Result<[u8; 32], PartError> = fixed(&key_text);
+        key_text.zeroize();
+        let mut raw_key = raw_key?;
+        let key = ObjectKey::from_bytes(raw_key);
+        raw_key.zeroize();
         layers.push(LayerEntry {
             digest: layer.digest,
             blob: fixed(&layer.blob)?,
             object_id: fixed(&layer.object_id)?,
-            key: fixed(&layer.key)?,
+            key,
             size: layer.size,
         });
     }
@@ -204,7 +214,8 @@ pub fn open(
     envelope: &[u8],
 ) -> Result<LayersPart, PartError> {
     let info = layers_info(genesis_hash, lease_id);
-    let plain = hybridkem::open(private_key, &info, envelope).map_err(|_| PartError::Open)?;
+    let plain =
+        Zeroizing::new(hybridkem::open(private_key, &info, envelope).map_err(|_| PartError::Open)?);
     parse(&plain)
 }
 

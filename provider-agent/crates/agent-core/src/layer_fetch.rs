@@ -184,60 +184,76 @@ fn fetch_layer_bounded(
         rand::random::<u64>()
     ));
     let mut last_error = LayerFetchError::NotFound;
-
-    for source in sources {
-        let helper = spawn_reader(Arc::clone(source), digest.to_string());
-        let outcome = stream_from_helper(&helper, &partial_path, cap, deadline, cancel, stall);
-        // RD3d: a helper still inside its read when the fetch leaves, whatever the reason
-        // (stall, timeout, cancel, size, write error), is counted against the lease's account.
-        if !helper.finished.load(Ordering::SeqCst) {
-            if let Some((registry, key)) = owner {
-                if let Ok(mut records) = registry.write() {
-                    records
-                        .fetches()
-                        .note_stuck(key, Arc::clone(&helper.finished));
-                }
-            }
-        }
-        match outcome {
-            Ok(actual) if actual == digest => {
-                // IW3: the link fails if a final file is already there, so a file in use
-                // is never replaced. An existing file is kept only if its bytes hash to
-                // the digest.
-                let linked = fs::hard_link(&partial_path, &final_path);
-                let _ = fs::remove_file(&partial_path);
-                match linked {
-                    Ok(()) => return Ok(final_path),
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                        return match hash_file(&final_path) {
-                            Ok(existing) if existing == digest => Ok(final_path),
-                            _ => Err(LayerFetchError::Io(
-                                "a different file already holds this digest".to_string(),
-                            )),
-                        };
+    // RH9: a source that answers "not here" in the first pass (a holder that failed once, while
+    // another holds the digest) is asked again in a second pass, after the others have had
+    // their turn. Without it, a later failure leaves the layer failed although that source
+    // would have served it.
+    let mut skipped: Vec<usize> = Vec::new();
+    let first_pass: Vec<usize> = (0..sources.len()).collect();
+    for (pass, indexes) in [first_pass, Vec::new()].into_iter().enumerate() {
+        let indexes = if pass == 0 {
+            indexes
+        } else {
+            std::mem::take(&mut skipped)
+        };
+        for index in indexes {
+            let source = &sources[index];
+            let helper = spawn_reader(Arc::clone(source), digest.to_string());
+            let outcome = stream_from_helper(&helper, &partial_path, cap, deadline, cancel, stall);
+            // RD3d: a helper still inside its read when the fetch leaves, whatever the reason
+            // (stall, timeout, cancel, size, write error), is counted against the lease's account.
+            if !helper.finished.load(Ordering::SeqCst) {
+                if let Some((registry, key)) = owner {
+                    if let Ok(mut records) = registry.write() {
+                        records
+                            .fetches()
+                            .note_stuck(key, Arc::clone(&helper.finished));
                     }
-                    Err(error) => return Err(LayerFetchError::Io(error.to_string())),
                 }
             }
-            Ok(_) => {
-                let _ = fs::remove_file(&partial_path);
-                last_error = LayerFetchError::Mismatch;
-            }
-            Err(LayerFetchError::NotFound) => {
-                // This source does not hold the digest: the next one is asked.
-                let _ = fs::remove_file(&partial_path);
-            }
-            Err(LayerFetchError::Stalled) => {
-                let _ = fs::remove_file(&partial_path);
-                return Err(LayerFetchError::Stalled);
-            }
-            Err(error @ (LayerFetchError::TimedOut | LayerFetchError::Cancelled)) => {
-                let _ = fs::remove_file(&partial_path);
-                return Err(error);
-            }
-            Err(error) => {
-                let _ = fs::remove_file(&partial_path);
-                last_error = error;
+            match outcome {
+                Ok(actual) if actual == digest => {
+                    // IW3: the link fails if a final file is already there, so a file in use
+                    // is never replaced. An existing file is kept only if its bytes hash to
+                    // the digest.
+                    let linked = fs::hard_link(&partial_path, &final_path);
+                    let _ = fs::remove_file(&partial_path);
+                    match linked {
+                        Ok(()) => return Ok(final_path),
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                            return match hash_file(&final_path) {
+                                Ok(existing) if existing == digest => Ok(final_path),
+                                _ => Err(LayerFetchError::Io(
+                                    "a different file already holds this digest".to_string(),
+                                )),
+                            };
+                        }
+                        Err(error) => return Err(LayerFetchError::Io(error.to_string())),
+                    }
+                }
+                Ok(_) => {
+                    let _ = fs::remove_file(&partial_path);
+                    last_error = LayerFetchError::Mismatch;
+                }
+                Err(LayerFetchError::NotFound) => {
+                    // This source does not hold the digest: the next one is asked.
+                    let _ = fs::remove_file(&partial_path);
+                    if pass == 0 {
+                        skipped.push(index);
+                    }
+                }
+                Err(LayerFetchError::Stalled) => {
+                    let _ = fs::remove_file(&partial_path);
+                    return Err(LayerFetchError::Stalled);
+                }
+                Err(error @ (LayerFetchError::TimedOut | LayerFetchError::Cancelled)) => {
+                    let _ = fs::remove_file(&partial_path);
+                    return Err(error);
+                }
+                Err(error) => {
+                    let _ = fs::remove_file(&partial_path);
+                    last_error = error;
+                }
             }
         }
     }
@@ -910,6 +926,50 @@ mod tests {
         .expect("fetch");
         assert_eq!(std::fs::read(&path).expect("read"), bytes);
         assert_eq!(partial_files(tmp.path()), 0);
+    }
+
+    /// Answers "not here" on its first call and serves the bytes after (a holder that failed once).
+    struct FlakyThenGood {
+        bytes: Vec<u8>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl LayerSource for FlakyThenGood {
+        fn open(&self, _digest: &str) -> std::io::Result<Option<Box<dyn Read + Send>>> {
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                return Ok(None);
+            }
+            Ok(Some(Box::new(Cursor::new(self.bytes.clone()))))
+        }
+    }
+
+    struct Broken;
+
+    impl LayerSource for Broken {
+        fn open(&self, _digest: &str) -> std::io::Result<Option<Box<dyn Read + Send>>> {
+            Err(std::io::Error::other("the holder is gone"))
+        }
+    }
+
+    #[test]
+    fn a_skipped_holder_is_asked_again_whatever_the_order() {
+        // RH9: the flaky holder says "not here" first; the broken one fails after it. The flaky
+        // holder must be asked again and serve the layer, in either order.
+        let bytes = b"layer bytes".to_vec();
+        let digest = sha256_digest(&bytes);
+        let flaky: SourceRef = Arc::new(FlakyThenGood {
+            bytes: bytes.clone(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let broken: SourceRef = Arc::new(Broken);
+        for order in [
+            vec![Arc::clone(&flaky), Arc::clone(&broken)],
+            vec![Arc::clone(&broken), Arc::clone(&flaky)],
+        ] {
+            let tmp = dir();
+            let fetched = fetch_layer(&digest, &order, tmp.path(), DEFAULT_LAYER_CAP_BYTES);
+            assert!(fetched.is_ok(), "{fetched:?}");
+        }
     }
 
     #[test]
