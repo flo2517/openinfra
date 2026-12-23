@@ -528,9 +528,9 @@ What the answers are (the coordinator's three questions).
 
 Rejected alternative. Keep the admin's login window open for the job, so the job creates its own role. This reopens the admin login that init closed, for every backup, and a crash in that window leaves a login-capable admin. Rejected.
 
-Tested (PostgreSQL 16.x, local server, this amendment's access line; script tests/e2e/checks/backup-role-cert-check.sh):
+Tested with tests/e2e/checks/backup-role-cert-check.sh, which starts its own server with this amendment's access line, makes its own authorities, runs every case and removes everything. Run whole on PostgreSQL 16.x (host) and 18.7 (the pinned image digest): all nine cases pass on both.
 - A valid certificate from the database's CA takes a base backup with `-X fetch` to stdout (48 MB tar).
 - Refused: no client certificate; an expired certificate; a certificate from another database's authority; a valid certificate with `PGREQUIREAUTH=scram-sha-256`; a normal connection to the tenant database with a valid certificate (`pg_hba` has no line for it); a server checked against another database's CA.
 - `-X stream` with a tar on stdout: "cannot stream write-ahead logs in tar mode to stdout" (confirms DP24).
 
-Not yet tested: PostgreSQL 18 (no image pulled: Docker is not running in this container); the ten-minute validity (the test certificates are valid for days, so only "expired" is tested); and the job's own run with the code's configuration. These are the first tests of the code that follows.
+Not yet tested: the ten-minute validity (the test certificates last days, so only "expired" is tested), and the job's own run with the code's configuration. These are the first tests of the code that follows.
