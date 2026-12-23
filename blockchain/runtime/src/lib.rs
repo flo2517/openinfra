@@ -459,7 +459,10 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 21 -> 22. New pallet-keys (index 27), the CheckRetiredKey extension
     // (no bytes on the wire) and register_provider refusing any key but
     // the one the signer acts with. No storage migration.
-    spec_version: 34,
+    // 34 -> 35, transaction_version stays 22: measured weights for
+    // resource-market, rewards, availability, provider-slashing and
+    // provider-registry. No call, event or storage changes.
+    spec_version: 35,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
