@@ -363,4 +363,25 @@ mod tests {
         no_cover[MAGIC.len() + 1 + 8 + 1 + 16 + 1] = 5;
         assert!(decode_head(&no_cover).is_err());
     }
+
+    const GO_HEAD_PATH: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../control-plane/internal/observationbatch/testdata/head_rust_v2.bin"
+    );
+    const GO_HEAD_KEY_PATH: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../control-plane/internal/observationbatch/testdata/head_rust_v2.pub"
+    );
+
+    /// Writes a head the Go reader must verify: `cargo test -p agent-chain write_go_head_vector
+    /// -- --ignored`. Test keys only.
+    #[test]
+    #[ignore = "regenerates control-plane/internal/observationbatch/testdata"]
+    fn write_go_head_vector() {
+        let s = signer();
+        let head = seal_head(&s, 42, Stream::Stdout, [0x11; 16], covered(), 1_234).unwrap();
+        std::fs::write(GO_HEAD_PATH, encode_head(&head)).unwrap();
+        let hex: String = s.public_key().iter().map(|b| format!("{b:02x}")).collect();
+        std::fs::write(GO_HEAD_KEY_PATH, hex).unwrap();
+    }
 }

@@ -20,6 +20,7 @@ import (
 	"github.com/openinfra/network/internal/hybridkem"
 	"github.com/openinfra/network/internal/observationbatch"
 	"github.com/openinfra/network/internal/providerkey"
+	"github.com/openinfra/network/internal/queueregistry"
 	"github.com/openinfra/network/internal/tenantkeystore"
 	"github.com/openinfra/network/internal/tenantsecrets"
 	"github.com/openinfra/network/pkg/tenantclient"
@@ -134,6 +135,15 @@ func runLogs(args []string) error {
 	if err != nil {
 		return err
 	}
+	heads, refusedHeads, err := readHeads(dir, *leaseID, stream, composite)
+	if err != nil {
+		return err
+	}
+	finalized, err := queueregistry.NewChainReader(queueregistry.NewHTTPRPC(endpoints[0]), "").FinalizedHeight()
+	if err != nil {
+		return fmt.Errorf("read the finalized height: %w", err)
+	}
+	reportHeads(os.Stderr, heads, refusedHeads, report, finalized)
 	if err := applyProgress(progressPath(*pinPath), genesis, *leaseID, *streamName, report, *acceptLaterStart, os.Stderr); err != nil {
 		return err
 	}
@@ -296,6 +306,86 @@ func checkCoverage(h observationbatch.Header, records []observationbatch.Record,
 // maxSealedFileBytes bounds one sealed file before it is read: the envelope and signature
 // limits plus the fixed layout's header.
 const maxSealedFileBytes = observationbatch.MaxEnvelopeBytes + observationbatch.MaxSignatureBytes + 1024
+
+// readHeads reads the stream's signed heads from dir and verifies each under the head domain
+// with the provider's key. A head that fails is counted, never used, and the reader says so.
+func readHeads(dir string, leaseID uint64, stream observationbatch.Stream, signer []byte) ([]observationbatch.Head, int, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, 0, fmt.Errorf("read the batches directory: %w", err)
+	}
+	var heads []observationbatch.Head
+	refused := 0
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), observationbatch.HeadSuffix) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return nil, 0, fmt.Errorf("stat %s: %w", entry.Name(), err)
+		}
+		if info.Size() > maxSealedFileBytes {
+			return nil, 0, fmt.Errorf("%s: %d bytes is over the sealed-file limit", entry.Name(), info.Size())
+		}
+		blob, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			return nil, 0, fmt.Errorf("read %s: %w", entry.Name(), err)
+		}
+		head, err := observationbatch.DecodeHead(blob)
+		if err != nil || observationbatch.VerifyHead(signer, head) != nil {
+			refused++
+			continue
+		}
+		if head.LeaseID == leaseID && head.Stream == stream {
+			heads = append(heads, head)
+		}
+	}
+	return heads, refused, nil
+}
+
+// reportHeads says what the newest verified head shows (SG4). It never says the stream is
+// complete: a head shows the Agent was alive and what it had recorded, and nothing more.
+func reportHeads(report io.Writer, heads []observationbatch.Head, refused int, found logReport, finalized uint64) {
+	if refused > 0 {
+		fmt.Fprintf(report, "%d signed head(s) did not verify and are not used\n", refused)
+	}
+	if len(heads) == 0 {
+		fmt.Fprintln(report, "no signed head is readable: a silent provider cannot be told from a stopped one, so nothing is shown as current")
+		return
+	}
+	newest := heads[0]
+	for _, h := range heads[1:] {
+		if h.Height > newest.Height {
+			newest = h
+		}
+	}
+	if newest.Height > finalized {
+		fmt.Fprintf(report, "the newest head is at finalized height %d, ahead of the reader's %d: its age is unknown\n", newest.Height, finalized)
+	} else if age := finalized - newest.Height; age > observationbatch.HeadMaxAgeBlocks {
+		fmt.Fprintf(report, "the newest head is %d finalized blocks old (limit %d): the Agent may have stopped or the head is withheld\n", age, observationbatch.HeadMaxAgeBlocks)
+	} else {
+		fmt.Fprintf(report, "the newest head is %d finalized blocks old\n", age)
+	}
+	if newest.Covered == nil {
+		fmt.Fprintln(report, "the newest head covers no batch yet")
+		return
+	}
+	if len(found.Spans) == 0 {
+		fmt.Fprintf(report, "a signed head covers sequence %d, but no batch verified: records are missing from the reader's view\n", newest.Covered.LastSequence)
+		return
+	}
+	last := found.Spans[len(found.Spans)-1]
+	switch {
+	case newest.Covered.LastSequence > found.Last:
+		fmt.Fprintf(report, "a signed head covers sequence %d, the reader verified only through %d: the tail is not verified\n", newest.Covered.LastSequence, found.Last)
+	case newest.Covered.LastSequence == found.Last && newest.Covered.Link != last.Link:
+		fmt.Fprintf(report, "a signed head covers sequence %d with a different link than the verified batch: the batches and the head disagree\n", found.Last)
+	case newest.Covered.LastSequence == found.Last:
+		fmt.Fprintf(report, "the newest head covers the newest verified batch (sequence %d)\n", found.Last)
+	default:
+		fmt.Fprintf(report, "the newest head covers sequence %d, older than the newest verified batch (%d)\n", newest.Covered.LastSequence, found.Last)
+	}
+}
 
 func readSealedBatches(dir string, leaseID uint64, stream observationbatch.Stream) ([]observationbatch.Sealed, error) {
 	entries, err := os.ReadDir(dir)
