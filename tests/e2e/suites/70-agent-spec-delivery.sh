@@ -232,6 +232,13 @@ agent_port=50130
 # tenant's lease can land on another provider, and this pull Agent only discovers
 # leases naming its own account. A per-run zone limits the candidate set to it.
 zone_70="e2e-70-$(date +%s)-$RANDOM"
+# K9 attested log (issue #339): the pull Agent writes signed entries only when
+# its attestation switch is on. The switch is set here, for this test stack
+# only; the default stays off everywhere else.
+if [[ "${E2E_K9_ATTESTATION:-}" == "1" ]]; then
+  export OPENINFRA_AGENT_ATTESTATION_ENABLED=true
+  log "K9 attestation: the pull Agent runs with OPENINFRA_AGENT_ATTESTATION_ENABLED=true (this test stack only)"
+fi
 provider_id="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_ZONE="$zone_70" start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "http://127.0.0.1:${mailbox_port}")" \
   || fail "pull agent failed to join/start"
 log "pull agent joined as $provider_id (chain_mode: pull, mailbox http://127.0.0.1:${mailbox_port}, port $agent_port)"
@@ -534,6 +541,22 @@ if [[ -n "${E2E_SUITE70_HOOK:-}" ]]; then
 fi
 
 
+# --- row 1, K9 attested (issue #339): the Agent's own signed log, read with the
+# Control Plane back up, exported, and joined by observe with it stopped again.
+# Runs only with E2E_K9_ATTESTATION=1 (the switch above is on only then).
+if [[ "${E2E_K9_ATTESTATION:-}" == "1" ]]; then
+  E2E_HOOK_LEASE="$row1_lease" \
+  E2E_HOOK_PROVIDER="$row1_provider" \
+  E2E_HOOK_WORKLOAD="$row1_workload" \
+  E2E_HOOK_CHAIN_RPC="$chain_rpc" \
+  E2E_HOOK_REPO_ROOT="$repo_root" \
+  E2E_HOOK_TEST_DIR="$test_dir" \
+    bash "$repo_root/tests/e2e/lib/k9_attested_hook.sh" >"$test_dir/k9-attested.out" 2>&1 \
+    || { cat "$test_dir/k9-attested.out" >&2; fail "row 1 K9 attested: the Agent's signed log did not join the chain's state (see $test_dir/k9-attested.out)"; }
+  log "$(grep -v '^K9_ATTESTED_STATUS' "$test_dir/k9-attested.out" | tail -n 1)"
+  echo "row 1 K9 attested  signed log + tenant-call export joined by observe: PASS (LEASE_COMPLETED, consumer-signed; the export is read by the exporter, not checked here)"
+fi
+
 # --- row 2: mismatched spec refused ------------------------------------------
 # Schedule a lease committing spec A (tenantctl --no-deliver: sealed, not
 # PUT), then PUT spec B's envelope (specseal -- a DIFFERENT image => a
@@ -563,6 +586,15 @@ if [[ "$row2_rc" != "0" ]]; then
 fi
 row2_lease="$(sed -n 's/^lease: *//p' "$row2_out" | head -1)"
 [[ "$row2_lease" =~ ^[0-9]+$ ]] || fail "row 2: tenantctl did not report a lease id (see $row2_out)"
+# KL1: row 2's lease is never completed (its spec is refused, and nothing stops
+# it), so the live tenant-request check on it must NOT hold: it reads not verified.
+row2_k9_log="$test_dir/k9-wiring-row2.log"
+if ! ( cd "$repo_root/control-plane" && OPENINFRA_K9_WIRING_RPC="$chain_rpc" OPENINFRA_K9_WIRING_LEASE="$row2_lease" OPENINFRA_K9_WIRING_EXPECT=not-verified go test ./internal/blockchainbridge/ -run '^TestK9WiringAgainstALiveNode$' -count=1 -v ) >"$row2_k9_log" 2>&1; then
+  tail -40 "$row2_k9_log" >&2
+  fail "row 2 K9 (KL1): the live check on the never-completed lease $row2_lease held or did not run (see $row2_k9_log)"
+fi
+grep -q "K9WIRING lease=$row2_lease " "$row2_k9_log" || fail "row 2 K9 (KL1): the wiring check did not run for lease $row2_lease (see $row2_k9_log)"
+log "$(grep 'K9WIRING' "$row2_k9_log" | head -1)"
 
 # Spec B: a DIFFERENT image (=> a different v2 commitment) sealed to the
 # same provider key under the same (genesis, lease) info.
