@@ -44,9 +44,15 @@ func NormalMailbox(raw string) string {
 
 // Fetch returns the wire record of lease, read at block, from the first mailbox that
 // serves one. A refusal or a failed mailbox moves on to the next.
-func (c LeaseRecordClient) Fetch(ctx context.Context, lease, block uint64) ([]byte, error) {
+//
+// accept decides whether one mailbox's answer is the record (GC13): an answer that fails
+// it is not the record, and the next mailbox is asked. A nil accept accepts any answer.
+func (c LeaseRecordClient) Fetch(ctx context.Context, lease, block uint64, accept func([]byte) bool) ([]byte, error) {
 	if c.HTTP == nil {
 		return nil, errors.New("lease record client has no http client")
+	}
+	if accept == nil {
+		accept = func([]byte) bool { return true }
 	}
 	var last error
 	for _, raw := range c.Mailboxes {
@@ -63,6 +69,10 @@ func (c LeaseRecordClient) Fetch(ctx context.Context, lease, block uint64) ([]by
 		wire, err := c.fetchFrom(ctx, m, lease, block)
 		if err != nil {
 			last = err
+			continue
+		}
+		if !accept(wire) {
+			last = fmt.Errorf("mailbox %s served a record that does not verify", m)
 			continue
 		}
 		return wire, nil
@@ -82,7 +92,11 @@ func (c LeaseRecordClient) fetchFrom(ctx context.Context, m string, lease, block
 	req.Header.Set("X-Openinfra-Gateway", hex.EncodeToString(c.Account[:]))
 	req.Header.Set("X-Openinfra-Block", strconv.FormatUint(block, 10))
 	req.Header.Set("X-Openinfra-Signature", hex.EncodeToString(sig))
-	resp, err := c.HTTP.Do(req)
+	// GC11: a redirect is not followed. An https mailbox must not send the signed request to
+	// a plain address, so a 3xx answer is refused here, not left to the caller's client.
+	client := *c.HTTP
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("mailbox %s: %w", m, err)
 	}

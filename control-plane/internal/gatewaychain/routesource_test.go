@@ -45,8 +45,8 @@ type fakeRecords struct {
 	wire map[uint64][]byte
 }
 
-func (f fakeRecords) Fetch(_ context.Context, lease, _ uint64) ([]byte, error) {
-	if w, ok := f.wire[lease]; ok {
+func (f fakeRecords) Fetch(_ context.Context, lease, _ uint64, accept func([]byte) bool) ([]byte, error) {
+	if w, ok := f.wire[lease]; ok && (accept == nil || accept(w)) {
 		return w, nil
 	}
 	return nil, errors.New("no record")
