@@ -243,3 +243,26 @@ func TestSharedKeyVotesOnlyForTheProviderItSignsFor(t *testing.T) {
 		t.Fatalf("provider 2 must not vote on the key the node signed for provider 1: %v", err)
 	}
 }
+
+// QG51: a reply with a bad signature, sent first under a replica's key, must not use up
+// that key's answer. Anyone can send a reply under a public key, so a forged reply that
+// arrives first would otherwise cancel the honest replica's vote, and the write would be
+// refused for no fault of the replica.
+func TestForgedReplyFirstDoesNotCancelTheHonestVote(t *testing.T) {
+	genesis := [32]byte{1}
+	entry := [32]byte{2}
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var key, provider [32]byte
+	copy(key[:], pub)
+	provider[0] = 9
+	set := []ReplicaRef{{Key: key, Provider: provider}}
+	forged := ReplicaReply{Key: key, EntryHash: entry, Sequence: 1, Status: StatusConfirmed, Signature: make([]byte, ed25519.SignatureSize)}
+	honest := ReplicaReply{Key: key, EntryHash: entry, Sequence: 1, Status: StatusConfirmed,
+		Signature: ed25519.Sign(priv, ConfirmMessage(genesis, provider, entry, 1, StatusConfirmed))}
+	if err := ConfirmAppend(1, genesis, set, entry, 1, []ReplicaReply{forged, honest}); err != nil {
+		t.Fatalf("the honest reply after a forged one must still vote: %v", err)
+	}
+}

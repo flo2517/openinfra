@@ -12,7 +12,7 @@ import (
 var ErrNoQuorum = errors.New("queuestore: fewer than W replicas confirmed the entry durably")
 
 // confirmDomain separates a replica's confirmation from every other signature.
-const confirmDomain = "openinfra-queue-confirm-v1"
+const confirmDomain = "openinfra-queue-confirm-v2"
 
 // Status bits a replica signs with its confirmation (QG22). A vote needs both.
 const (
@@ -100,7 +100,6 @@ func ConfirmAppend(w int, genesis [32]byte, replicaSet []ReplicaRef, entryHash [
 		if r.EntryHash != entryHash || r.Sequence != sequence {
 			continue
 		}
-		answered[r.Key] = true
 		for _, p := range providers {
 			if voted[p] {
 				continue
@@ -108,6 +107,7 @@ func ConfirmAppend(w int, genesis [32]byte, replicaSet []ReplicaRef, entryHash [
 			msg := ConfirmMessage(genesis, p, entryHash, sequence, r.Status)
 			if ed25519.Verify(ed25519.PublicKey(r.Key[:]), msg, r.Signature) {
 				voted[p] = true
+				answered[r.Key] = true
 				break
 			}
 		}
