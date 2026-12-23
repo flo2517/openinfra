@@ -5,13 +5,13 @@
   <title>OpenInfra : console (lecture seule)</title>
   <!-- ADR-063 §7: strict CSP. The release tier sends the same policy as a header. -->
   <!-- sync-network:begin -->
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-XaC6PYx/+ZLcRcQAO+sVDLmm7IPBE01ibyuV0terMns='; style-src 'self'; img-src 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-vyrKMlN5DG4Xtxw50Aee2Dh31+iz8+PG0yNqCbiVUBw='; style-src 'self'; img-src 'self'">
   <!-- sync-network:end -->
   <!-- connect-src lists only the configured bootnodes (scripts/sync-network.mjs writes it; no wss: wildcard). -->
   <!-- frame-ancestors is enforced only as a response header on the canonical tier (ADR-063 §7). -->
   <meta name="referrer" content="no-referrer">
   <!-- The smoldot package must be vendored into the release tree (ADR-063 §7); see README. -->
-  <script type="importmap">{ "imports": { "smoldot": "./vendor/smoldot/index-browser.js" } }</script>
+  <script type="importmap">{ "imports": { "smoldot": "./vendor/smoldot/index-browser.js", "@openinfra/tenant-sdk/browser": "./vendor/tenant-sdk/browser.js" } }</script>
   <script type="module" src="./app.js"></script>
 </head>
 <body>
@@ -20,6 +20,36 @@
     <p>Cette page ne signe rien et ne stocke aucune clé. Les données viennent d’un client léger dans votre navigateur.</p>
     <p id="status" role="status">Chargement…</p>
     <p id="network-notice" role="status" hidden>Aucun réseau n’est configuré pour cette console : la liste des bootnodes est vide.</p>
+    <h2>Détail d’un bail (lecture seule)</h2>
+    <form id="lease-form">
+      <label>Identifiant du bail <input name="leaseId" inputmode="numeric" required></label>
+      <button type="submit" disabled>Lire le bail</button>
+    </form>
+    <p id="lease-status" role="status"></p>
+    <dl id="lease-detail" hidden>
+      <dt>Fournisseur</dt><dd id="lease-provider"></dd>
+      <dt>Client</dt><dd id="lease-consumer"></dd>
+      <dt>Début (bloc)</dt><dd id="lease-start"></dd>
+      <dt>Échéance (bloc)</dt><dd id="lease-end"></dd>
+      <dt>État</dt><dd id="lease-state"></dd>
+      <dt>Blocs restants</dt><dd id="lease-remaining"></dd>
+    </dl>
+    <h2>Préparer un déploiement (aperçu, sans signature)</h2>
+    <p>Cette page ne signe rien. Elle affiche l’appel exact ; un portefeuille ou l’outil local le signe après l’avoir décodé lui-même.</p>
+    <form id="deploy-form">
+      <label>Hash de spécification (64 hex) <input name="specHashHex" required></label>
+      <label>CPU (millicores) <input name="cpuMillicores" inputmode="numeric" required></label>
+      <label>RAM (Mo) <input name="ramMB" inputmode="numeric" required></label>
+      <label>Stockage (Go) <input name="storageGB" inputmode="numeric" required></label>
+      <label>Durée (blocs) <input name="durationBlocks" inputmode="numeric" required></label>
+      <label>Zone <input name="zone"></label>
+      <label>Réputation minimale (points de base) <input name="minReputationBps" inputmode="numeric" value="0"></label>
+      <label><input name="requiresVM" type="checkbox"> Machine virtuelle requise</label>
+      <button type="submit" disabled>Préparer l’aperçu</button>
+    </form>
+    <p id="deploy-errors" role="alert" hidden></p>
+    <pre id="deploy-summary" hidden></pre>
+    <p>Appel encodé (à comparer avec le décodage du signataire) : <code id="deploy-call"></code></p>
     <h2>Fournisseurs (offres finalisées)</h2>
     <p id="catalogue-status" role="status"></p>
     <table>

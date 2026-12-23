@@ -30,7 +30,7 @@ export function validateOrigins(origins) {
 // The meta-tag CSP line for a given origin list. Pure: no file access.
 export function cspLine(origins) {
   const connect = ["'self'", ...origins].join(' ');
-  return `  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src ${connect}; script-src 'self' 'wasm-unsafe-eval' 'sha256-XaC6PYx/+ZLcRcQAO+sVDLmm7IPBE01ibyuV0terMns='; style-src 'self'; img-src 'self'">`;
+  return `  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src ${connect}; script-src 'self' 'wasm-unsafe-eval' 'sha256-vyrKMlN5DG4Xtxw50Aee2Dh31+iz8+PG0yNqCbiVUBw='; style-src 'self'; img-src 'self'">`;
 }
 
 export function networkConfigModule(origins) {
