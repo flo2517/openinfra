@@ -32,10 +32,14 @@
 //
 //	mailbox --chain http://127.0.0.1:9944 [--listen 127.0.0.1:8081]
 //	        [--max-leases 1024] [--sweep-secs 30]
+//	        [--tls-listen 0.0.0.0:8443 --tls-cert <pem> --tls-key <pem>]
 package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"flag"
@@ -50,6 +54,7 @@ import (
 
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/mailbox"
+	"github.com/openinfra/network/internal/pki"
 )
 
 func main() {
@@ -63,13 +68,16 @@ func run(args []string) error {
 	flags := flag.NewFlagSet("mailbox", flag.ExitOnError)
 	chainEndpoint := flags.String("chain", "", "the chain's JSON-RPC endpoint (required): the mailbox validates PutEnvelope against finalized Leases + DeployConfirmations and sweeps deletions through it")
 	listen := flags.String("listen", "127.0.0.1:8081", "the listen address (the safe default is loopback; a public mailbox binds externally at the operator's choice)")
+	tlsListen := flags.String("tls-listen", "", "a second listen address, served over TLS 1.3 with --tls-cert and --tls-key: validators and Agents reach the endpoint-record route through it. The same routes stay on --listen")
+	tlsCert := flags.String("tls-cert", "", "with --tls-listen: the PEM certificate chain, with Ed25519 keys only (ADR-048)")
+	tlsKey := flags.String("tls-key", "", "with --tls-listen: the certificate's PEM private key")
 	maxLeases := flags.Int("max-leases", 1024, "the held-lease bound: Puts beyond it are refused (503), bounding the mailbox's resource use")
 	snapshotOrders := flags.Bool("snapshot-orders", false, "serve the snapshot order route (/snapshot-orders/). Off by default: the route answers 404 and nothing is stored until the snapshot caller exists (ADR-057)")
 	endpointWarmup := flags.Duration("endpoint-warmup", 6*time.Minute, "with --endpoint-records: for this long after a start, a GET for an unknown provider answers 503, not 404, since Agents resend every 300 s (RR10a). 0 disables it, for dev only")
 	endpointRecords := flags.Bool("endpoint-records", false, "serve the endpoint-record route (/endpoint-records/, ADR-013 amendment §2): providers PUT their signed endpoint records and validators GET them. Off by default: the route answers 404 and nothing is stored")
 	sweepSeconds := flags.Int("sweep-secs", 30, "the deletion sweep's cadence in seconds (0 disables the background sweep; the lazy per-Get deletion still runs)")
 	flags.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: mailbox --chain <json-rpc-endpoint> [--listen addr] [--max-leases n] [--sweep-secs n]")
+		fmt.Fprintln(os.Stderr, "usage: mailbox --chain <json-rpc-endpoint> [--listen addr] [--max-leases n] [--sweep-secs n] [--tls-listen addr --tls-cert file --tls-key file]")
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(args); err != nil {
@@ -80,6 +88,16 @@ func run(args []string) error {
 	}
 	if *maxLeases < 1 {
 		return errors.New("--max-leases must be at least 1")
+	}
+
+	var tlsConfig *tls.Config
+	if *tlsListen != "" {
+		var err error
+		if tlsConfig, err = loadTLSConfig(*tlsCert, *tlsKey); err != nil {
+			return err
+		}
+	} else if *tlsCert != "" || *tlsKey != "" {
+		return errors.New("--tls-cert and --tls-key need --tls-listen: nothing would be served over TLS")
 	}
 
 	logger := slog.Default()
@@ -146,13 +164,30 @@ func run(args []string) error {
 		IdleTimeout:    60 * time.Second,
 		MaxHeaderBytes: 16 << 10,
 	}
-	errCh := make(chan error, 1)
+	errCh := make(chan error, 2)
+	tlsServer := &http.Server{
+		Addr:              *tlsListen,
+		Handler:           httpServer.Handler,
+		TLSConfig:         tlsConfig,
+		ReadHeaderTimeout: httpServer.ReadHeaderTimeout,
+		ReadTimeout:       httpServer.ReadTimeout,
+		WriteTimeout:      httpServer.WriteTimeout,
+		IdleTimeout:       httpServer.IdleTimeout,
+		MaxHeaderBytes:    httpServer.MaxHeaderBytes,
+	}
+	if tlsConfig != nil {
+		go func() {
+			logger.Info("mailbox listening over TLS", "addr", *tlsListen)
+			if err := tlsServer.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("--tls-listen: %w", err)
+			}
+		}()
+	}
 	go func() {
 		logger.Info("mailbox listening", "addr", *listen, "max_leases", *maxLeases, "sweep_secs", *sweepSeconds)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
-		close(errCh)
 	}()
 	if *sweepSeconds > 0 {
 		go server.RunSweeper(ctx, time.Duration(*sweepSeconds)*time.Second)
@@ -163,14 +198,37 @@ func run(args []string) error {
 	}
 	select {
 	case err := <-errCh:
-		if err != nil {
-			return err
-		}
-		return nil
+		return err
 	case <-ctx.Done():
 		logger.Info("shutting down")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		return httpServer.Shutdown(shutdownCtx)
+		return errors.Join(tlsServer.Shutdown(shutdownCtx), httpServer.Shutdown(shutdownCtx))
 	}
+}
+
+// loadTLSConfig reads the mailbox's certificate. A key ADR-048 does not allow is
+// refused here, since every OpenInfra client would refuse it at the handshake.
+func loadTLSConfig(certFile, keyFile string) (*tls.Config, error) {
+	if certFile == "" || keyFile == "" {
+		return nil, errors.New("--tls-listen needs --tls-cert and --tls-key")
+	}
+	certificate, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("load the mailbox's TLS certificate: %w", err)
+	}
+	for _, der := range certificate.Certificate {
+		parsed, err := x509.ParseCertificate(der)
+		if err != nil {
+			return nil, fmt.Errorf("parse the mailbox's TLS certificate: %w", err)
+		}
+		if _, ok := parsed.PublicKey.(ed25519.PublicKey); !ok {
+			return nil, fmt.Errorf("the certificate %q in --tls-cert has a %T key, not Ed25519 (ADR-048)", parsed.Subject, parsed.PublicKey)
+		}
+	}
+	return &tls.Config{
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: pki.CurvePreferences(),
+		Certificates:     []tls.Certificate{certificate},
+	}, nil
 }
