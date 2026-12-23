@@ -24,7 +24,8 @@ var governanceErrorNames = []string{
 	"CallTooLarge", "UnknownProposal", "NotVoting", "VotingClosed",
 	"AlreadyVoted", "TooManyVotes", "NotApproved", "TimelockActive",
 	"ExecutionWindowClosed", "ThresholdNoLongerMet", "CallUndecodable",
-	"WrongCallWeight", "NotExpired", "ProposalIdOverflow",
+	"WrongCallWeight", "NotExpired", "ProposalIdOverflow", "NotAdmitted",
+	"AlreadyAdmitted", "Halted", "TooManyMembers", "StillActive",
 }
 
 // dispatchErrorNames are sp_runtime::DispatchError's variants in order.

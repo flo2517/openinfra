@@ -1457,6 +1457,8 @@ async fn handle_start(dev: bool) -> Result<()> {
                          delivery component: the secret-sync pass is not running"
                     ),
                 }
+            } else {
+                info!("secret-sync: off (secret_sync.enabled is not set): no pass runs");
             }
             // ADR-043 K5: the terminal-lease sweep stops containers through the
             // same executor the gRPC Stop uses.
@@ -3164,6 +3166,22 @@ impl agent_chain::pull::LeaseActions for ExecutorLeaseActions {
 /// ADR-051 §4: start the secret-sync pass. Runs one lease at a time on the
 /// configured interval, with per-lease backoff after a failure. The task ends
 /// with the Agent process, like the other pull-mode loops.
+/// Set once the sync pass has started in this process.
+static SECRET_SYNC_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// True for the first caller in this process only.
+fn claim_secret_sync_start() -> bool {
+    SECRET_SYNC_STARTED
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_ok()
+}
+
 fn spawn_secret_sync(
     verifier: Arc<dyn agent_chain::verifier::ChainVerifier>,
     delivery: Arc<agent_chain::delivery::SpecDelivery>,
@@ -3171,10 +3189,14 @@ fn spawn_secret_sync(
     local_state: Arc<agent_core::local_state::LocalState>,
     config: &agent_core::AgentConfig,
 ) -> Result<()> {
+    // The version store is opened once per process: a second start would open the
+    // same sled database again, which fails and stops the Agent at startup.
+    if !claim_secret_sync_start() {
+        anyhow::bail!("secret-sync: the pass was already started in this process");
+    }
     use agent_chain::secret_round::{
-        backoff_ms, mailbox_sources, sync_pass, LeaseFailures, LeasePass, LeaseSources, SyncPolicy,
+        backoff_ms, mailbox_sources, sync_pass, LeaseFailures, SyncPolicy,
     };
-    use agent_core::secret_rotation::SyncOutcome;
     use std::collections::HashMap;
 
     let versions_path = PathBuf::from(format!(
@@ -3189,6 +3211,12 @@ fn spawn_secret_sync(
     let allow_dev = config.chain.allow_non_public_locators_dev;
     let interval = std::time::Duration::from_secs(config.secret_sync.effective_interval_secs());
     let policy = SyncPolicy::default();
+    info!(
+        interval_secs = interval.as_secs(),
+        operator_mailboxes = mailboxes.len(),
+        dev_locator_opt_in = allow_dev,
+        "secret-sync: pass started"
+    );
 
     tokio::spawn(async move {
         let mut failures = LeaseFailures::default();
@@ -3196,13 +3224,16 @@ fn spawn_secret_sync(
         let mut ticker = tokio::time::interval(interval);
         loop {
             ticker.tick().await;
-            let configured_genesis = match verifier.signing_genesis_hash().await.ok() {
-                Some(genesis) => genesis,
-                None => {
-                    warn!("secret-sync: the chain reports no genesis: pass skipped");
-                    continue;
-                }
-            };
+            // The pass waits until the chain has bound its genesis (the light source binds
+            // it after its sync). The update's signature covers the genesis, so no value
+            // is compared here.
+            if agent_chain::verifier::bound_genesis_for_sync(&*verifier)
+                .await
+                .is_none()
+            {
+                warn!("secret-sync: the chain reports no genesis: pass skipped");
+                continue;
+            }
             let bindings = match local_state.rotation_bindings() {
                 Ok(bindings) => bindings,
                 Err(_) => {
@@ -3210,31 +3241,59 @@ fn spawn_secret_sync(
                     continue;
                 }
             };
+            if bindings.is_empty() {
+                info!("secret-sync: pass: no lease on this Agent has a rotation binding");
+            }
             let now = std::time::Instant::now();
             // A lease still in backoff is left out of this pass.
             let due: Vec<_> = bindings
                 .into_iter()
                 .filter(|(lease, _)| !next_attempt.get(lease).is_some_and(|at| *at > now))
                 .collect();
-            let mut sources: LeaseSources = HashMap::new();
-            for (lease, _) in &due {
-                let onchain = delivery.onchain_locators(*lease).await.unwrap_or_default();
-                let list = mailbox_sources(
-                    &agent_chain::delivery::SystemHostResolver,
-                    allow_dev,
-                    &onchain,
-                    &mailboxes,
-                    std::time::Duration::from_secs(10),
-                    256 * 1024,
-                )
-                .await;
-                sources.insert(*lease, list);
-            }
+            // Each lease's locators are resolved on their own task, at most SYNC_THREADS at
+            // once and each under a deadline, so one slow lookup does not hold up the others.
+            let gather_delivery = Arc::clone(&delivery);
+            let gather_mailboxes = mailboxes.clone();
+            let sources = agent_chain::secret_round::gather_sources(
+                due.iter().map(|(lease, _)| *lease).collect(),
+                move |lease| {
+                    let delivery = Arc::clone(&gather_delivery);
+                    let mailboxes = gather_mailboxes.clone();
+                    async move {
+                        let onchain = match delivery.onchain_locators(lease).await {
+                            Ok(onchain) => onchain,
+                            Err(_) => {
+                                warn!(
+                                    lease_id = lease,
+                                    "secret-sync: the on-chain locators could not be read; the operator mailboxes are asked"
+                                );
+                                Vec::new()
+                            }
+                        };
+                        let list = mailbox_sources(
+                            &agent_chain::delivery::SystemHostResolver,
+                            allow_dev,
+                            &onchain,
+                            &mailboxes,
+                            std::time::Duration::from_secs(10),
+                            256 * 1024,
+                        )
+                        .await;
+                        if list.is_empty() {
+                            warn!(
+                                lease_id = lease,
+                                "secret-sync: no mailbox to ask for this lease (no usable on-chain locator, no operator mailbox)"
+                            );
+                        }
+                        list
+                    }
+                },
+            )
+            .await;
             let mount_base = secrets_dir.clone();
             let state_for_mount = Arc::clone(&local_state);
             let results = sync_pass(
                 verifier.as_ref(),
-                configured_genesis,
                 &due,
                 sources,
                 &versions,
@@ -3257,16 +3316,43 @@ fn spawn_secret_sync(
                 },
             )
             .await;
+            for (lease, pass) in &results {
+                match pass {
+                    agent_chain::secret_round::LeasePass::Skipped(error) => {
+                        warn!(lease_id = *lease, "secret-sync: lease skipped: {error}");
+                    }
+                    agent_chain::secret_round::LeasePass::Synced(entries) => {
+                        for entry in entries {
+                            info!(
+                                lease_id = *lease,
+                                secret = entry.secret_name.as_str(),
+                                outcome = ?entry.outcome,
+                                "secret-sync: secret checked"
+                            );
+                        }
+                    }
+                }
+            }
             for (lease, pass) in results {
-                let failed = match pass {
-                    LeasePass::Skipped(_) => true,
-                    LeasePass::Synced(entries) => entries.iter().any(|entry| {
-                        matches!(
-                            entry.outcome,
-                            SyncOutcome::SourceUnavailable | SyncOutcome::Refused(_)
-                        )
-                    }),
-                };
+                if let agent_chain::secret_round::LeasePass::Skipped(
+                    agent_chain::secret_round::RoundError::LeaseEnded { .. },
+                ) = &pass
+                {
+                    // SU6: an ended lease keeps no binding or version entries. A failed
+                    // removal is retried on the next pass, which finds the lease ended again.
+                    let removed = local_state
+                        .remove_rotation_binding(&lease.to_string())
+                        .is_ok()
+                        && versions.remove_lease(lease).is_ok();
+                    if !removed {
+                        warn!(
+                            "secret-sync: an ended lease's entries could not be removed; retrying"
+                        );
+                    }
+                    next_attempt.remove(&lease);
+                    continue;
+                }
+                let failed = agent_chain::secret_round::pass_failed(&pass);
                 if failed {
                     let count = failures.record_failure(lease);
                     let delay = backoff_ms(&policy, count, u64::from(count).wrapping_mul(7919));
@@ -4121,6 +4207,18 @@ mod tests {
             !is_activation_bond_precondition(&internal),
             "code must match too"
         );
+    }
+}
+
+#[cfg(test)]
+mod secret_sync_start_tests {
+    use super::claim_secret_sync_start;
+
+    #[test]
+    fn the_sync_pass_starts_at_most_once_per_process() {
+        // Only this test claims the start, so the first claim succeeds and the second is refused.
+        assert!(claim_secret_sync_start());
+        assert!(!claim_secret_sync_start());
     }
 }
 

@@ -161,16 +161,69 @@ mod scheduling {
         );
     }
 
+    /// ADR-045 Amendment 7: the tenant cancels inside the fee window -- the
+    /// abandon setup plus a funded escrow, so the deposit burn, the escrow
+    /// refund and the mesh removal are all on the measured path.
+    #[benchmark]
+    fn cancel_unstarted_lease() {
+        setup_candidates::<T>(1);
+        let caller = whitelisted_caller::<T::AccountId>();
+        T::endow_account(&caller, BENCH_ENDOWMENT);
+        let hash = workload_id_hash(2);
+        assert_ok!(pallet_scheduling::Pallet::<T>::schedule_workload(
+            RawOrigin::Signed(caller.clone()).into(),
+            hash,
+            pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+            requirements(),
+            constraints::<T>(),
+            T::MaxDuration::get(),
+            pallet_scheduling::SPEC_VERSION_V1,
+            delivery(),
+        ));
+        let lease_id = pallet_scheduling::ScheduledWorkloads::<T>::get(hash)
+            .expect("setup scheduled")
+            .lease_id;
+        let provider = pallet_scheduling::ScheduledLeases::<T>::get(lease_id)
+            .expect("setup recorded")
+            .provider;
+        crate::fund_scheduled_escrow::<T>(&caller, lease_id);
+
+        #[extrinsic_call]
+        _(RawOrigin::Signed(caller), lease_id);
+
+        assert!(
+            pallet_scheduling::ScheduledLeases::<T>::get(lease_id).is_none(),
+            "the reverse index entry was removed"
+        );
+        assert_eq!(
+            pallet_resource_market::Committed::<T>::get(&provider),
+            pallet_resource_market::CapacityCommitment::default(),
+            "the reservation was released"
+        );
+        assert_eq!(
+            pallet_escrow::Escrows::<T>::get(lease_id)
+                .expect("the escrow stays on record")
+                .state,
+            pallet_escrow::EscrowState::Refunded,
+            "the escrow was refunded"
+        );
+    }
+
     /// The trusted-relayer confirmation writer: a real scheduled and
-    /// activated lease (OQ6's gate passes), then the measured root-gated
-    /// confirmation.
+    /// activated lease (OQ6's gate passes), then the measured
+    /// governance-gated confirmation.
     #[benchmark]
     fn confirm_deployed() {
         setup_candidates::<T>(1);
         let lease_id = scheduled_lease::<T>(workload_id_hash(3));
 
+        let origin = <T as crate::Config>::governance_origin();
+
         #[extrinsic_call]
-        _(RawOrigin::Root, lease_id);
+        _(
+            origin as <T as frame_system::Config>::RuntimeOrigin,
+            lease_id,
+        );
 
         // The marker records THIS dispatch's block (the benchmark does not
         // advance blocks inside a dispatch).
@@ -207,8 +260,10 @@ mod scheduling {
     fn set_on_chain_scheduling() {
         pallet_scheduling::OnChainSchedulingEnabled::<T>::put(false);
 
+        let origin = <T as crate::Config>::governance_origin();
+
         #[extrinsic_call]
-        _(RawOrigin::Root, true);
+        _(origin as <T as frame_system::Config>::RuntimeOrigin, true);
 
         assert!(
             pallet_scheduling::OnChainSchedulingEnabled::<T>::get(),
@@ -568,7 +623,7 @@ mod provider_registry {
     }
 }
 
-/// `pallet-governance`'s four extrinsics (ADR-049 §1 / §8 stage A, issue
+/// `pallet-governance`'s extrinsics (ADR-049 §1 / §8 stage A, issue
 /// #333). Registered by the runtime under the pallet's own name
 /// (`define_benchmarks!` entry `[pallet_governance, GovernanceBench::<Runtime>]`),
 /// so the CLI surface is `benchmark pallet --pallet=pallet_governance`.
@@ -665,6 +720,43 @@ mod governance {
             .enumerate()
             .map(|(i, who)| (who.clone(), (i as u32) < approvals))
             .collect()
+    }
+
+    #[benchmark]
+    fn admit_validator() {
+        // The full active set, all admitted but the one being admitted.
+        let set = seed_validators::<T>();
+        let joining = set[set.len() - 1].clone();
+        pallet_governance::Members::<T>::remove(&joining);
+        let origin = T::governance_origin();
+
+        #[extrinsic_call]
+        _(
+            origin as <T as frame_system::Config>::RuntimeOrigin,
+            joining.clone(),
+        );
+
+        assert!(pallet_governance::Members::<T>::contains_key(&joining));
+    }
+
+    #[benchmark]
+    fn remove_member() {
+        // A full membership: all but one active, plus the suspended member
+        // being removed. The floor check walks the whole set.
+        let mut set = validators::<T>();
+        set.pop();
+        T::seed_active_validators(&set);
+        let leaving: T::AccountId = account("suspended", 0, 0);
+        pallet_governance::Members::<T>::insert(&leaving, 0);
+        let origin = T::governance_origin();
+
+        #[extrinsic_call]
+        _(
+            origin as <T as frame_system::Config>::RuntimeOrigin,
+            leaving.clone(),
+        );
+
+        assert!(!pallet_governance::Members::<T>::contains_key(&leaving));
     }
 
     #[benchmark]

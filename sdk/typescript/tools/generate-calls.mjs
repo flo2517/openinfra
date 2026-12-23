@@ -17,6 +17,7 @@ const types = graph.types;
 const WANTED = [
   ["Scheduling", "schedule_workload"],
   ["Scheduling", "abandon_unstarted_lease"],
+  ["Scheduling", "cancel_unstarted_lease"],
   ["Scheduling", "confirm_deployed"],
   ["Scheduling", "set_on_chain_scheduling"],
   ["Scheduling", "confirm_deployed_by_provider"],
