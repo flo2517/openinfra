@@ -908,6 +908,7 @@ mod caller_tests {
             database: "app".into(),
             server_key: vec![9u8; 32],
             reuse_lease_id: String::new(),
+            group_id: vec![7u8; 32],
         }
     }
 
@@ -1448,6 +1449,18 @@ mod caller_tests {
             .expect("restart");
         assert_eq!(restarted.restarted, stopped.stopped);
         assert!(state.gate_stopped_ids().expect("read").is_empty());
+    }
+
+    /// ADR-075 Amendment 2: a block without a valid group id is refused before anything is created.
+    #[test]
+    fn a_block_without_a_valid_group_id_is_refused() {
+        let mut b = block();
+        b.group_id = vec![];
+        assert!(spec_from_block(&b, Uuid::new_v4(), 1 << 30).is_err());
+        b.group_id = vec![0u8; 32];
+        assert!(spec_from_block(&b, Uuid::new_v4(), 1 << 30).is_err());
+        b.group_id = vec![3u8; 32];
+        assert!(spec_from_block(&b, Uuid::new_v4(), 1 << 30).is_ok());
     }
 
     /// DP15: a database whose epoch cannot be read is stopped too; no reader means refused.

@@ -72,6 +72,10 @@ pub fn spec_from_block(
     if block.version != 18 {
         return Err(PgError::Refused("only PostgreSQL 18 is accepted".into()));
     }
+    // ADR-075 Amendment 2: the group id names the database's epoch record; without a valid one
+    // the record cannot be found, so the block is refused.
+    agent_chain::epoch_reader::check_group_id(&block.group_id)
+        .map_err(|reason| PgError::Refused(format!("the database group id: {reason}")))?;
     if block.members != 1 {
         return Err(PgError::Refused("Stage 1 accepts one member only".into()));
     }
