@@ -483,3 +483,159 @@ exhausts its own gateway's join; other tenants are not affected.
 
 This is accepted as a limit. Freeing an entry needs the caller to refuse ended leases before
 storage, which changes GR6's order (a withdrawal is recorded first) and is a separate decision.
+
+## Amendment 5 (Proposed): the last hop, from the gateway to the tenant's container
+
+Status: Proposed, 2026-12-23. Not accepted. Numbered 5 because Amendment 4 is taken by #895. No code may follow until a second security read clears it and the
+coordinator accepts it. It changes §2 (transport), GR1 and reader rule 5 (ports) and the record format, and it adds
+a relay process. Opening any port on a real host is a separate decision for Florian and is not made here.
+
+### Why
+
+§2 says the gateway forwards the TCP stream to the lease's endpoint. Nothing yet carries the bytes from that endpoint
+to the tenant's container: the Agent publishes no port for a workload. This amendment defines that path. The public
+client reaches the workload through any gateway without authentication, so the preamble does not protect the content
+(the tenant's own TLS ends in the workload). It decides who may use the published port, the limits, and when the route closes.
+
+### 1. Who may connect (LH1)
+
+Being registered is not enough: anyone can register a gateway, and the bond returns on deregistration (GT2).
+A connection is admitted only when all of these hold:
+
+- the gateway is the one the TENANT named in the ingress declaration (Amendment 2, §2), and the declaration is checked
+  by the Agent with the same rules as the gateway: genesis, the lease's consumer, the composite signature, expiry,
+  and the highest revision kept on disk;
+- the gateway is registered at the Agent's finalized head, and its transport key in the registry is the key that signed the opening (§3);
+- the lease is Active and before its end, and the declaration has not expired.
+
+The declaration reaches the Agent once, inside the opening message, and afterwards only its digest is sent. A
+withdrawal the Agent has not yet seen stays effective until the declaration's expiry, which is at most one day. This
+bound is stated, not hidden.
+
+### 2. Transport (LH4): plain TCP, with the signed opening
+
+Choice: (b), plain TCP. §2 is amended: the gateway authenticates the connection to the Agent with the signed opening
+below, not with TLS. A party on the path can take over an opened connection and sees its metadata (lease, ports,
+timing). It gets no more than a public client, because the tenant's own TLS still ends in the workload. The stronger
+option (a), TLS 1.3 with the pinned key and the opening also covering the TLS exporter, stays open for the reviewer.
+
+### 3. The opening and the signature (LH2, LH3, LH5)
+
+P carries two message kinds, told apart by the first byte. Each has its own domain and its own limits. Neither is
+ever forwarded to the container.
+
+- `0x01`: the endpoint proof of Amendment 1, unchanged, now answered on P (LH5).
+- `0x02`: the gateway's opening, 73 bytes, all integers little-endian. The proxy then sends a 32-byte nonce, and the
+  gateway answers with its 64-byte signature. Three steps on one connection:
+
+  | step | sender | bytes | content |
+  |---|---|---|---|
+  | opening | gateway | 1 | `0x02` |
+  | opening | gateway | 8 | lease, u64 |
+  | opening | gateway | 32 | gateway account, Ed25519 public key |
+  | opening | gateway | 32 | declaration digest, SHA-256 of the declaration bytes the gateway holds |
+  | nonce | proxy | 32 | fresh random bytes |
+  | signature | gateway | 64 | Ed25519 by the gateway's transport key over the message below |
+
+  The message the gateway signs is the concatenation, with no separators:
+
+  | field | bytes |
+  |---|---|
+  | domain | `openinfra/ingress-preamble/v1` followed by one zero byte (30 bytes) |
+  | genesis hash | 32 |
+  | gateway account | 32 |
+  | provider account | 32 |
+  | lease | 8 (u64 LE) |
+  | host_port (the address the gateway dialled, which is P) | 2 (u16 LE length) then ASCII bytes, at most 64 |
+  | container port C | 2 (u16 LE) |
+  | declaration digest | 32 |
+  | nonce | 32 |
+
+- Nonce (LH2): the proxy chooses the nonce. After the opening it sends 32 fresh random bytes; the gateway signs them.
+  A copied opening is useless on any other connection, and the design needs no stored nonces and no block window, so a restart
+  changes nothing. The opening itself is accepted only within 5 s.
+- The transport key is read from the registry at the Agent's finalized head, never taken from the message.
+
+The proxy checks the signature after the cheap checks (format, length, declaration digest, lease, C = declared port)
+and before any chain read beyond the cached view.
+
+### 4. Two ports, two fields (LH6)
+
+The tenant declares the container port C. The Agent chooses the published port P per lease from a configured range.
+Record format version 2 (Amendment 3's record is version 1 and an old reader must refuse a version 2 record):
+`port` is P, and the signed bytes also carry `container_port` = C. GR1 becomes: the Agent answers a challenge for
+(lease, host:port) only when host:port is the one it published for that lease, P. Reader rule 5 becomes: the record's
+`port` equals the port in `host_port` and equals P, and `container_port` equals the declaration's port. The gateway
+compares C with the declaration before it opens a route.
+
+### 5. The right container, every time (LH7)
+
+The container id comes from the Agent's own record of the lease, never from a fresh lookup by name. The address must lie
+on a workload bridge. After connecting, and before any byte is forwarded, the proxy checks that the same container id is
+still running with the same address. A stop, restart or replacement of the container closes all of the lease's connections.
+
+### 6. Closing (LH8)
+
+The proxy closes the lease's connections at once, and stops accepting, when any of these happens: the lease leaves Active
+or passes its end; the tenant stops the workload; the declaration expires or is replaced; the gateway leaves the registry
+or changes its key; the Agent's chain view is 20 finalized blocks behind or has made no progress for 60 s. Order: stop
+accepting, close connections, then stop the container. Bound: two finalized blocks plus one refresh.
+
+### 7. Limits (LH9)
+
+Limits are counted at P, where the source is the gateway and not the visitor. Per-visitor limits stay in the gateway.
+
+- Per lease: at most 64 connections in total, and at most 16 for any one gateway.
+- Per Agent: at most 256 connections in total.
+- Before the signature is checked: at most 32 pending openings in total and 4 per IPv6 /64 (or per IPv4 address).
+- An opening must finish within 5 s and must not exceed 256 bytes.
+- Idle close after 60 s; maximum connection age 15 minutes (the gateway's own limit).
+- The registry is read from a cache. There is never one chain read per connection.
+
+### 8. The port (LH10)
+
+The configured range must not overlap the Agent's other ports, WireGuard's range or the system's ephemeral range. The
+proxy binds one configured address, never all addresses. The record is published only once P listens and the container runs;
+if P cannot be bound, nothing is published. P is kept on disk across restarts. A P is not given to another lease for one record
+lifetime (1 hour).
+
+### 9. A separate process (security's answer)
+
+The Agent holds the provider's key and reaches the Docker API, which is root-equivalent, and it has CAP_NET_ADMIN. A flood on a
+public port must not slow its heartbeats, stops or lease confirmations. So the relay is its own small binary, started
+from the start with none of those: no provider key, no Docker access, no capability. The Agent gives it the admitted
+table over a local socket: lease, P, container address, C, admitted gateway, declaration digest, lease end. The Agent can
+close one lease or everything. The relay closes everything if it loses the Agent. The challenge proof (`0x01`) is passed to
+the Agent, which signs the answer.
+
+### 10. Network isolation (LH11)
+
+The relay reaches the workload bridge from the host side only. The isolation rules of ADR-079 are not loosened. The
+workloads must not reach the relay or the host through it. Before any real host, one live test is required in each direction.
+
+### 11. Off by default
+
+The relay runs only when the Agent is started with the relay flag and a lease declares ingress. No port is opened by default.
+
+### Declared port and cost (LH12)
+
+- The declared container port C is in the tenant's ingress declaration (Amendment 2, §2). The signed spec revision has no such
+  field, and this amendment does not add one.
+- The workload sees the proxy's address, not the visitor's. Nothing is added to the stream: after the opening and the
+  nonce and signature, the bytes pass unchanged in both directions.
+- Who pays for public traffic is a money question for Florian. Anyone who can reach P can make the tenant's traffic
+  counters rise, within the limits of §7. This amendment defines no charge. Until Florian decides, the metering epoch
+  stays empty (ADR-078), so nothing is billed.
+
+### Tests to name before code
+
+A replayed opening; an opening for another lease, port, provider or chain; a registered gateway the tenant did not name; a
+deregistered gateway with a connection open; a lease that ends mid-connection; a container stopped whose address was given to
+another tenant; an Agent restart; the chain stopping; one gateway trying to take every place; bytes sent straight after the
+opening (forwarded once, none lost); no connection to the container before the checks pass.
+
+### Test vectors
+
+File: `docs/adr/069-amendment-5-vectors.json`. Produced by a script that builds the bytes from the layout above
+and signs them with OpenSSL, independently of the Go and Rust code. Inputs are test keys only. Go and Rust must
+reproduce every vector byte for byte before any code merges.
