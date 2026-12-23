@@ -812,11 +812,11 @@ pub fn schedule_replica_group(
 ) -> DispatchResult
 ```
 
-- **Anti-affinity rule:** the N replicas land on N distinct providers. The placement is the same deterministic function as §1 (eligible set, `rank.go` scoring, `AccountId` total order), applied greedily: take the best eligible provider not yet chosen, N times. A provider that is already chosen for this group is excluded.
+- **Anti-affinity rule:** the N replicas land on N distinct providers. A provider is an on-chain account: an operator that runs several provider accounts can hold several replicas, or all of them. The chain cannot tell, so distinct providers do not guarantee distinct operators. The placement is the same deterministic function as §1 (eligible set, `rank.go` scoring, `AccountId` total order), applied greedily: take the best eligible provider not yet chosen, N times. A provider that is already chosen for this group is excluded.
 - **All or nothing:** if fewer than N distinct eligible providers exist, the dispatch fails with `Error::InsufficientDistinctProviders` and writes nothing. No smaller group is ever created silently (ADR-056 Decisions Q2).
 - **Atomicity:** the N `create_lease` calls and the `ScheduledWorkloads` entries commit in one dispatch (§2 atomicity rule).
-- **Idempotency:** `group_commitment` keys a `ScheduledGroups: StorageMap<[u8; 32], BoundedVec<LeaseId, MaxReplicasPerGroup>>`. A repeated call with the same commitment returns the existing leases (`Ok`), as §2 does for one workload. A repeated call with a different replica set for the same commitment is refused.
-- **Bounds:** `MaxReplicasPerGroup` is a runtime constant. Its value is ADR-056 open question 5 (product choice). Until it is decided, this amendment proposes **8** as a placeholder, to be confirmed by the owner. The scan is bounded by the existing bounded-selection rule (§3) times N.
+- **Idempotency:** the consumer and `group_commitment` together key `ScheduledGroups: StorageDoubleMap<AccountId, [u8; 32], ScheduledGroup>`, so another account cannot use up a commitment. The record holds the replica hashes, the lease ids and `request_hash`, the Blake2-256 of every argument after the commitment, SCALE-encoded in call order. A repeated call with the same arguments changes nothing and returns `Ok`, as §2 does for one workload. A repeated call with any other argument (replica set, deliveries, size, constraints, duration, spec version) is refused with `GroupCommitmentTaken`.
+- **Bounds:** `MaxReplicasPerGroup` is a runtime constant. Its value is **8** (ADR-056 open question 5; see the open questions below). The scan is bounded by the existing bounded-selection rule (§3) times N.
 - **Weights:** measured benchmark required (`scheduling-benchmarks`), not derived.
 - **Zones:** not in this amendment. ADR-056 open question 2 (distinct zones as well as providers) stays open.
 
@@ -831,12 +831,44 @@ pub fn schedule_replica_group(
 1. Two replicas with identical templates but different `replica_index` produce two leases.
 2. N replicas land on N distinct providers when the finalized offers allow it.
 3. Fewer than N eligible providers: the call fails, and no lease or `ScheduledGroups` entry is written.
-4. Repeating the same `group_commitment` returns the same leases; a different replica set under the same commitment is refused.
+4. Repeating the same call keeps the same leases; a call by the same consumer with any other argument under the same commitment is refused. Another consumer can use the same commitment.
 5. Placement is identical across two runs from the same finalized state (determinism).
 6. Replica count above `MaxReplicasPerGroup` is refused.
 7. Benchmarks: weight is measured and bounded for the maximum N.
 
 ### Open questions for the accepting reviewer
 
-1. Confirm `MaxReplicasPerGroup` (placeholder 8).
+1. ~~Confirm `MaxReplicasPerGroup` (placeholder 8).~~ Kept at 8, decided by the coordinator on 2026-12-23.
+   A later runtime step can raise it, with its weight measured again.
 2. Confirm the group entry point is a new extrinsic, not a loop of `schedule_workload` calls by the tenant (the recommendation here).
+
+## Amendment 2 (Accepted 2026-12-21, option A): tenant-signed (v2) replica groups with per-replica delivery
+
+**Status: Accepted 2026-12-21, decided by the coordinator under the repository owner's answer of the same day (22:14) that purely technical ADRs may be accepted by the coordinator.** Amendment 1 accepted custodial (v1) replica groups only. This amendment adds the tenant-signed (v2) group. The runtime change waits for the same queue as Amendment 1 (after #433, #441, the audit batch, the mesh, escrow, and ratings and governance).
+
+### Why an amendment is needed
+
+ADR-056 §1 says the group's spec is tenant-signed, and ADR-045 §3–§4 makes v2 delivery per workload: the tenant posts an encrypted spec that only the scheduled provider can read, and the delivery locators are stored per lease. Each replica is an ordinary workload with its own lease, so its delivery must be its own. `schedule_replica_group` has no argument for that, so it cannot take a v2 group without changing its call shape. A change to the call shape is an amendment.
+
+### Decision
+
+1. **New argument.** `schedule_replica_group` gains `deliveries: BoundedVec<BoundedDelivery, MaxReplicasPerGroup>`, placed after `workload_id_hashes`. A custodial (v1) group carries none (Amendment 1's shape) and is refused with `CustodialGroupTakesNoDelivery` if it does. A tenant-signed (v2) group carries exactly N, one per replica in index order, each with at least one locator: any other length is refused with `DeliveriesLengthMismatch`, and an empty delivery with `EmptyReplicaDelivery`. These checks run before any scan, so a refusal writes nothing. The weight counts the locators in the delivery vector.
+2. **Spec version.** `spec_version` may be v2. The v2 eligibility gate (ADR-045 §3, a provider that published an encryption key) applies to each candidate, as it does in `schedule_workload`. Anti-affinity is unchanged.
+3. **What the chain stores.** Locators only, never a key or a plaintext spec. Each replica's locators are stored per lease through the existing `DeliveryLocators` path (ADR-045 §4). No new storage map.
+4. **Why the provider is not named at call time.** The chain picks the provider inside the same dispatch, after the tenant signs. So the tenant cannot encrypt to a provider key at call time. The spec is delivered after scheduling, as ADR-045 steps 3 and 4 already require. This is the existing v2 flow applied N times.
+5. **Replay.** A replay must match the deliveries too: they are part of `request_hash` (Amendment 1). The group record is permanent, so it keeps the hash and not the deliveries. The deliveries themselves are stored once, per lease, and removed with the lease. A changed delivery is refused with `GroupCommitmentTaken`, because the first submission is the record.
+6. **Deposit and pending bound.** Per replica, as in Amendment 1 (ADR-046 §3–§4). The group counts N against the consumer's pending bound.
+
+### Tests required (for the implementing PR)
+
+1. A v2 group places N replicas on N distinct providers that all have encryption keys; a provider without a key is never chosen.
+2. Each replica's locators are stored under its own lease and match its entry in `deliveries`.
+3. A v2 group with an empty delivery is refused, and so is one whose `deliveries` length is not N, 0 included.
+4. A replay with the same commitment and the same deliveries is a no-op; a changed delivery is refused.
+5. With fewer keyed providers than replicas, the call refuses whole and writes nothing.
+6. Weight measured for the v2 path (the heavier read set), at N replicas.
+
+### Open questions for the accepting reviewer
+
+1. Accept the amendment as the route to v2 groups (recommended), or keep groups custodial until a separate ADR?
+2. Should a v2 group allow one shared spec envelope for all replicas, or one per replica? Recommendation: one per replica, because each replica's definition differs by `replica_index` (ADR-056 §1), and each has its own commitment.

@@ -23,7 +23,7 @@ jobs:
   kill-control-plane:
     name: K1-K9 kill-Control-Plane report
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 180
     steps:
       - name: Check out repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -67,7 +67,11 @@ jobs:
           path: ${{ runner.temp }}/buildx-cache
           key: ${{ steps.buildx-key.outputs.key }}
 
+      # About 40 minutes, 30 of them the escrow dispute window: the same limit as in
+      # e2e-suites.yml, since run.sh's default is 30 minutes.
       - name: Run suite 90 (K1-K9, row by row)
+        env:
+          E2E_SUITE_TIMEOUT_SECONDS: "5400"
         run: |
           set -o pipefail
           E2E_REPORT_DIR="$RUNNER_TEMP/kill-cp-reports" tests/e2e/run.sh 90-kill-control-plane

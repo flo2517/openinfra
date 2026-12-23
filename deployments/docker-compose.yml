@@ -178,6 +178,10 @@ services:
       # generate-dev-certs.sh generates the pair and copies the public
       # half into ./local/chain, which this read-only mount sees.
       OPENINFRA_DEV_FUNDER_PUBLIC_KEY_FILE: /run/openinfra-chain/funder-public.hex
+      # ADR-049 Amendment 4: the dev validator keys, admitted to governance at
+      # genesis (generate-dev-certs.sh writes the list). They still register
+      # through bootstrap-network-validators.sh like any validator.
+      OPENINFRA_DEV_GOVERNANCE_MEMBERS_FILE: /run/openinfra-chain/governance-members.hex
       # Consumed by docker/authority-entrypoint.sh (this image's
       # ENTRYPOINT), not by openinfra-node directly. //Alice is the
       # well-known dev SURI matching openinfra-dev's genesis authority
@@ -226,6 +230,12 @@ services:
       OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED: "${OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED:-false}"
       CONTROL_PLANE_GRPC_ADDR: 0.0.0.0:50051
       CONTROL_PLANE_HTTP_ADDR: 0.0.0.0:8080
+      # ADR-037 §2/§5: the release-signing trust anchor for GET
+      # /.well-known/openinfra-frontend and the frontend CORS allowlist. Empty
+      # (the default) keeps both closed: the well-known route answers 503 and
+      # no release is trusted. Set the public keys to serve a signed release.
+      FRONTEND_RELEASE_PUBLIC_KEY: "${FRONTEND_RELEASE_PUBLIC_KEY:-}"
+      FRONTEND_RELEASE_COMPOSITE_PUBLIC_KEY: "${FRONTEND_RELEASE_COMPOSITE_PUBLIC_KEY:-}"
       OPENINFRA_DEV_DASHBOARD_INSECURE: "true"
       # ADR-031 §2: the OpenStack-compatible surface (Keystone/Nova/
       # Neutron/Glance/Cinder) is a separate listener from the dashboard
@@ -622,15 +632,21 @@ services:
   # one crash-looping on a bad key file -- `make dev-up` would report
   # success either way.
   networkvalidator:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     build:
       context: ..
       dockerfile: control-plane/Dockerfile
     entrypoint: ["/usr/local/bin/networkvalidator"]
     command: ["run"]
     environment:
+      VALIDATOR_ENDPOINT_MAILBOXES: ${VALIDATOR_ENDPOINT_MAILBOXES:-}
+      VALIDATOR_DASHBOARD_FALLBACK: ${VALIDATOR_DASHBOARD_FALLBACK:-on}
       SUBSTRATE_RPC_URL: http://blockchain-node:9944
       VALIDATOR_SIGNER_KEY_FILE: /run/openinfra-validator/validator-key.pem
       DASHBOARD_BASE_URL: http://control-plane:8080
+      # RR3, dev only: the local Agents sit on private Docker addresses.
+      VALIDATOR_ALLOW_PRIVATE_ENDPOINTS: "true"
       AGENT_SERVER_CA_FILE: /run/openinfra-tls/ca.crt
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     volumes:
@@ -669,6 +685,8 @@ services:
   # generates all three keys unconditionally, so they exist whether or
   # not this profile is enabled).
   networkvalidator-2:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     profiles: ["multi-node"]
     build:
       context: ..
@@ -676,9 +694,13 @@ services:
     entrypoint: ["/usr/local/bin/networkvalidator"]
     command: ["run"]
     environment:
+      VALIDATOR_ENDPOINT_MAILBOXES: ${VALIDATOR_ENDPOINT_MAILBOXES:-}
+      VALIDATOR_DASHBOARD_FALLBACK: ${VALIDATOR_DASHBOARD_FALLBACK:-on}
       SUBSTRATE_RPC_URL: http://blockchain-node:9944
       VALIDATOR_SIGNER_KEY_FILE: /run/openinfra-validator/validator-2-key.pem
       DASHBOARD_BASE_URL: http://control-plane:8080
+      # RR3, dev only: the local Agents sit on private Docker addresses.
+      VALIDATOR_ALLOW_PRIVATE_ENDPOINTS: "true"
       AGENT_SERVER_CA_FILE: /run/openinfra-tls/ca.crt
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     volumes:
@@ -707,6 +729,8 @@ services:
       - no-new-privileges:true
 
   networkvalidator-3:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     profiles: ["multi-node"]
     build:
       context: ..
@@ -714,9 +738,13 @@ services:
     entrypoint: ["/usr/local/bin/networkvalidator"]
     command: ["run"]
     environment:
+      VALIDATOR_ENDPOINT_MAILBOXES: ${VALIDATOR_ENDPOINT_MAILBOXES:-}
+      VALIDATOR_DASHBOARD_FALLBACK: ${VALIDATOR_DASHBOARD_FALLBACK:-on}
       SUBSTRATE_RPC_URL: http://blockchain-node:9944
       VALIDATOR_SIGNER_KEY_FILE: /run/openinfra-validator/validator-3-key.pem
       DASHBOARD_BASE_URL: http://control-plane:8080
+      # RR3, dev only: the local Agents sit on private Docker addresses.
+      VALIDATOR_ALLOW_PRIVATE_ENDPOINTS: "true"
       AGENT_SERVER_CA_FILE: /run/openinfra-tls/ca.crt
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     volumes:

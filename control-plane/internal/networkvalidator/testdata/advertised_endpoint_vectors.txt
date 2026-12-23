@@ -1,0 +1,21 @@
+# input advertised_endpoint | record endpoint, or REFUSED
+# One shared list: the Rust publisher (record_endpoint) and the Go reader read it.
+# The first line is the value every deployed configuration writes (docker entrypoint, E2E helpers).
+https://provider-agent:50052 | provider-agent:50052
+https://provider-agent:50052/ | provider-agent:50052
+https://203.0.113.7:7443 | 203.0.113.7:7443
+https://[2001:db8::1]:7443 | [2001:db8::1]:7443
+https://Provider.Example.net:443 | provider.example.net:443
+provider.example.net:443 | provider.example.net:443
+http://provider.example.net:80 | REFUSED
+https://provider.example.net | REFUSED
+https://provider.example.net:0 | REFUSED
+https://provider.example.net:65536 | REFUSED
+https://127.1:7443 | REFUSED
+https://2130706433:7443 | REFUSED
+https://a/c:7443 | REFUSED
+https://user@provider.example.net:443 | REFUSED
+https://provider.example.net:443/agent | REFUSED
+https://-bad.example.net:443 | REFUSED
+https:// | REFUSED
+https://[2001:DB8::1]:7443 | [2001:db8::1]:7443

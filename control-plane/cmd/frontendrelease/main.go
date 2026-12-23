@@ -46,7 +46,7 @@
 //	frontendrelease revoke   -release-id <id> -reason <text>
 //	    Marks a release revoked (ADR-037 §7) -- the load-bearing cutoff:
 //	    its allowed_login_origins stop being trusted by the CORS
-//	    allowlist the instant this commits, independent of whether any
+//	    allowlist within the dashboard's 10 s origin cache (cors.go), independent of whether any
 //	    external IPFS gateway or pinning service ever removes the bytes.
 package main
 
@@ -503,6 +503,6 @@ func runRevoke(ctx context.Context, args []string) error {
 	if err := repository.Revoke(ctx, *releaseID, *reason); err != nil {
 		return err
 	}
-	fmt.Printf("revoked release %s -- its allowed_login_origins stop being trusted immediately; unpin its CID from kubo/any external pinning service separately (ADR-037 §7 step 1)\n", *releaseID)
+	fmt.Printf("revoked release %s -- its allowed_login_origins stop being trusted within 10 s; unpin its CID from kubo/any external pinning service separately (ADR-037 §7 step 1)\n", *releaseID)
 	return nil
 }

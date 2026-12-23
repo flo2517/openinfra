@@ -88,6 +88,8 @@ Progressively remove centralized frontend, database, scheduler, and operational 
 | #230 — transaction fees and anti-spam for a multi-signer chain | ADR-043 §5 gate — accepted as ADR-046 |
 | #231 — validator-driven challenges and derived rewards | ADR-043 §5 gate — accepted as ADR-047 (a separate document, since #36's ADR-041 is still Proposed) |
 
+**Status: done (2026-12-23), with the limits below.** Proof: final E2E run 51367321685 on 5cfdc0ac, nine groups green (K1 via suite 85, K2 to K7 via suites 90 and 91, K6 via suite 89, K7 with a real payment of 22, K9 attested row PASS in suite 70); suite 71 run 51381926293; tests/e2e/finality-recovery.sh (#777). Limits: the Agent's KEM key does not rotate (only the signing key does); PauseOrigin stays EnsureRoot as the named emergency exception (ADR-049 §8); K9 reports the GOVERNANCE, PROVIDER_STATEMENT, PROVIDER_FAULT and ABANDONED stop reasons as not verified; custodial leases pass only as "custodial, no tenant signature"; tenants sign no log entry of their own, their on-chain calls are the signature (ADR-039 Amendment 3); #33's mixed-version witness, bounded catch-up, erasure and SLOs are not built; #230's duty refunds are partial; zero-payment leases still earn reward points; light clients need a new release after an emergency finality recovery; an Agent's detailed history can't be read elsewhere while its Control Plane is down.
+
 ## v4.0 — P2P Mesh & Global Fabric
 
 Full P2P WireGuard mesh, DHT discovery, Virtual VPC and decentralized ingress/DNS. Stage 2 of ADR-012 §5: remove the Control Plane from the packet path. Depends on #36, because peer authentication cannot rest on a Control-Plane-issued allowlist once the Control Plane is no longer in the path.
@@ -104,6 +106,8 @@ Geo-discovery, Proof of Resource (PoR), and decentralized S3/block storage. Stag
 | #57 — Proof of Resource | none; extends ADR-007 and ADR-011 §3 |
 | #58 — S3-compatible object storage | ADR-021 |
 | #59 — replicated block volumes | ADR-021 |
+
+Also in this version: each provider's detailed event log (container start and stop, restarts) is copied, encrypted, to several providers over the decentralized storage, so it stays readable when one server fails. Only a fingerprint of each log's head goes on chain, so that tampering can be shown. This extends ADR-039 §10 (export) and §7 (encryption). Committing the fingerprint on chain is the checkpoint question ADR-039 leaves open, so it needs its own ADR before it is built.
 
 ## v6.0 — Confidential Cloud & Auto-Healing
 

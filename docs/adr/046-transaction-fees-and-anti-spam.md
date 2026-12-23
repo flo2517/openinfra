@@ -229,3 +229,20 @@ and §3. Checked against source: `blockchain/runtime/src/lib.rs:82,130-141,204,2
 `blockchain/pallets/escrow/src/lib.rs:29,97,297,980`;
 `blockchain/pallets/availability/src/lib.rs:237-238,251-257,298-303,334`;
 `blockchain/pallets/reputation/src/lib.rs:159-164`.
+
+## Amendment 1 (2026-12-22): validator evidence and round closing
+
+**Status:** Accepted by Florian, 2026-12-22.
+
+§2 lists `submit_proof` and `submit_score` as the validator duties. A validator also pays for
+`submit_evidence` and `close_round`, which are the bulk of its work: on a local chain with three
+validator daemons and one scored provider, each validator spent about 65 fee units per round before
+duplicate closes were stopped, and about 18 after.
+
+Both calls are now free when they succeed **and the scored account holds a provider bond**. A call
+that fails or repeats a record keeps its fee. The bond condition is needed because both calls accept
+any account as `provider`: without it, a validator could write evidence about invented accounts at no
+cost. With it, the free work per round is bounded by the bonded providers, the five score dimensions
+and the assigned committee, since each validator submits once per dimension and a round closes once.
+
+No call encoding changes. Rollback is a runtime upgrade that returns the two calls to `Pays::Yes`.

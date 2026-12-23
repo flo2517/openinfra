@@ -241,14 +241,9 @@ func run() error {
 	// an operator who set "1" or "TRUE" -- the dangerous direction for a
 	// fail-safe to err in. An unparseable value keeps the dual-write
 	// enabled (the default) and logs loudly rather than guessing.
-	eventLogEnabled := true
-	if raw := os.Getenv("EVENT_LOG_ENABLED"); raw != "" {
-		parsed, err := strconv.ParseBool(raw)
-		if err != nil {
-			slog.Warn("EVENT_LOG_ENABLED is not a parsable boolean; keeping the event-log dual-write enabled", "value", raw, "error", err)
-		} else {
-			eventLogEnabled = parsed
-		}
+	eventLogEnabled, eventLogErr := parseEventLogEnabled(os.Getenv("EVENT_LOG_ENABLED"))
+	if eventLogErr != nil {
+		slog.Warn("EVENT_LOG_ENABLED is not a parsable boolean; keeping the event-log dual-write enabled", "value", os.Getenv("EVENT_LOG_ENABLED"), "error", eventLogErr)
 	}
 	if eventLogEnabled {
 		workloadRepository.SetEventLog(eventLogRepository, registrar)
@@ -299,10 +294,14 @@ func run() error {
 	service.SetProviderHeadSource(eventLogRepository)
 	// ADR-039 §5: verify each provider-signed entry's chain anchor against the
 	// finalized canonical chain before storing it.
-	eventLogRepository.SetChainAnchorChecker(blockchainbridge.NewChainAnchorVerifier(chainClient))
+	anchorVerifier := blockchainbridge.NewChainAnchorVerifier(chainClient)
+	eventLogRepository.SetChainAnchorChecker(anchorVerifier)
+	// ADR-039 Amendment 4: a workload scheduled on chain by its tenant has no
+	// record here, so the lease itself says which provider holds it.
+	eventLogRepository.SetLeaseProviderReader(anchorVerifier)
 	// ADR-013 §3: push the current active-validator allowlist to Agents on
 	// every heartbeat. chainClient already implements ValidatorSource via
-	// RPCClient.LatestActiveNetworkValidators; a read failure degrades to
+	// RPCClient.LatestActiveValidatorKeys; a read failure degrades to
 	// an empty list inside Service, it never fails ReportHeartbeat itself.
 	service.SetValidatorSource(chainClient)
 	// ADR-025 §2: persist each heartbeat's signed WorkloadBandwidthUsage
@@ -797,4 +796,20 @@ func logPortalKey(certificateFile string) {
 		return
 	}
 	slog.Info("Agents accept this Portal once they list its key in control_plane.portal_keys", "portal_key", key)
+}
+
+// parseEventLogEnabled reads the EVENT_LOG_ENABLED toggle. An unset value
+// keeps the dual-write on. strconv.ParseBool accepts 1/t/TRUE/true and their
+// negatives; an unparseable value keeps the dual-write on and returns the
+// parse error so the caller logs it. The toggle is fail-safe toward the
+// audit log: a typo never silently turns it off.
+func parseEventLogEnabled(raw string) (bool, error) {
+	if raw == "" {
+		return true, nil
+	}
+	parsed, err := strconv.ParseBool(raw)
+	if err != nil {
+		return true, err
+	}
+	return parsed, nil
 }

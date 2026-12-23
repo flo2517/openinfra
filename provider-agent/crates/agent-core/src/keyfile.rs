@@ -55,13 +55,33 @@ pub fn read_private_key(path: &Path) -> Result<Vec<u8>, KeyFileError> {
 }
 
 /// Creates a private key file with mode 0600. An existing file is never
-/// overwritten.
+/// overwritten. The file and its directory are on disk when this returns: a
+/// key that the chain is about to take must survive a power cut.
 pub fn write_private_key(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)?.write_all(bytes)
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    sync_directory_of(path)
+}
+
+/// Flushes the directory entry of `path`, after a file was created or renamed
+/// there.
+#[cfg(unix)]
+pub fn sync_directory_of(path: &Path) -> io::Result<()> {
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    File::open(directory)?.sync_all()
+}
+
+#[cfg(not(unix))]
+pub fn sync_directory_of(_path: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
