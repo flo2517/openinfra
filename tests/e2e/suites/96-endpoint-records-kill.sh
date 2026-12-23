@@ -254,16 +254,32 @@ export VALIDATOR_DASHBOARD_FALLBACK=off
   || fail_with_logs "could not start the three validators"
 register_cleanup "${compose[*]} stop networkvalidator networkvalidator-2 networkvalidator-3 >/dev/null 2>&1 || true"
 
+# Each check polls for up to 60 s: a validator logs its start lines a moment after
+# `up -d` returns, and a single read right after it races that (run 51256365518).
+wait_for_log() {
+  local svc="$1" pattern="$2" i
+  for i in $(seq 1 60); do
+    logs_out="$("${compose[@]}" logs --no-color "$svc" 2>/dev/null || true)"
+    if grep -q "$pattern" <<<"$logs_out"; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
 for svc in networkvalidator networkvalidator-2 networkvalidator-3; do
-  if ! "${compose[@]}" ps --status running --services 2>/dev/null | grep -qx "$svc"; then
-    fail_with_logs "step 1 FAIL: $svc is not running"
-  fi
-  if ! "${compose[@]}" logs --no-color "$svc" 2>/dev/null | grep -q "VALIDATOR_DASHBOARD_FALLBACK=off"; then
-    fail_with_logs "step 1 FAIL: $svc did not start with the fallback off"
-  fi
-  if ! "${compose[@]}" logs --no-color "$svc" 2>/dev/null | grep -q "endpoints from signed records"; then
-    fail_with_logs "step 1 FAIL: $svc did not start the signed-record reader"
-  fi
+  svc_running=0
+  for _ in $(seq 1 60); do
+    if "${compose[@]}" ps --status running --services 2>/dev/null | grep -qx "$svc"; then
+      svc_running=1; break
+    fi
+    sleep 1
+  done
+  (( svc_running == 1 )) || fail_with_logs "step 1 FAIL: $svc is not running"
+  wait_for_log "$svc" "VALIDATOR_DASHBOARD_FALLBACK=off" \
+    || fail_with_logs "step 1 FAIL: $svc did not start with the fallback off"
+  wait_for_log "$svc" "endpoints from signed records" \
+    || fail_with_logs "step 1 FAIL: $svc did not start the signed-record reader"
   log "step 1 pass: $svc is running with the fallback off and the signed-record reader"
 done
 
@@ -272,8 +288,8 @@ challenged_ok=0
 for _ in $(seq 1 120); do
   challenged_ok=0
   for svc in networkvalidator networkvalidator-2 networkvalidator-3; do
-    if "${compose[@]}" logs --no-color "$svc" 2>/dev/null \
-        | grep "provider_id=${provider_id}" | grep -q "challenge scored" ; then
+    logs_out="$("${compose[@]}" logs --no-color "$svc" 2>/dev/null || true)"
+    if grep "provider_id=${provider_id}" <<<"$logs_out" | grep -q "challenge scored"; then
       challenged_ok=$((challenged_ok + 1))
     fi
   done
