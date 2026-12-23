@@ -1057,6 +1057,30 @@ jobs:
       - name: Scan the repository for prohibited NIST curve usage
         run: deployments/scripts/check-no-nist-curves.sh
 
+  # Keeps only the newest benchmark cache. It runs after the benchmarks job,
+  # because Swatinem/rust-cache saves in its post step, which runs after the
+  # job's last step; a prune inside that job would run before the save and
+  # leave two entries.
+  prune-benchmark-cache:
+    name: Keep the newest benchmark cache
+    needs: [benchmarks]
+    if: github.ref == 'refs/heads/main' && needs.benchmarks.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Delete the older benchmark caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/prune-caches.sh v1-bench-rust ci.yml e2e-suites.yml
+
   tenant-sdk:
     # ADR-062 Stages D and E: the TypeScript SDK and the Terraform provider
     # are client-side modules outside control-plane/, so the Control Plane

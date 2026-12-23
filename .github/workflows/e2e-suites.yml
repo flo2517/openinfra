@@ -29,6 +29,9 @@ jobs:
   e2e:
     name: E2E suites on one stack
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     env:
       # Build argument of the node image (blockchain/Dockerfile). It is part of
       # the node cache key, and it must equal the value deployments/docker-compose.yml
@@ -284,3 +287,27 @@ jobs:
       - name: Tear the stack down
         if: always()
         run: docker compose --env-file .env -f deployments/docker-compose.yml down -v || true
+
+  # The other images' cache is saved under a new key on each main change and
+  # was never pruned, so each entry stayed (about 1.6 GB). This job runs on
+  # main only, after the save in the e2e job, and keeps the newest entry. It is
+  # separate from the e2e job so that branch runs never get actions: write.
+  prune-other-cache:
+    name: Keep the newest other-images build cache
+    needs: [e2e]
+    if: github.ref == 'refs/heads/main' && needs.e2e.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Delete the older other-images build caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/prune-caches.sh buildx-cache-v2 e2e-suites.yml nightly-kill-control-plane.yml
