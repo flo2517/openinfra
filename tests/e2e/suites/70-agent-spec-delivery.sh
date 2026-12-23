@@ -235,7 +235,15 @@ zone_70="e2e-70-$(date +%s)-$RANDOM"
 # K9 attested log (issue #339): the pull Agent writes signed entries only when
 # its attestation switch is on. The switch is set here, for this test stack
 # only; the default stays off everywhere else.
-if [[ "${E2E_K9_ATTESTATION:-}" == "1" ]]; then
+# Not when a suite 70 hook is set (suite 91, which suite 90 calls): that hook waits
+# out the escrow dispute window, 601 blocks, and the attested check then needs the
+# runtime version at the lease's schedule block, whose state the dev node has
+# pruned by then (it keeps 256 blocks). Suite 70 on its own is what proves it.
+k9_attested=0
+if [[ "${E2E_K9_ATTESTATION:-}" == "1" && -z "${E2E_SUITE70_HOOK:-}" ]]; then
+  k9_attested=1
+fi
+if [[ "$k9_attested" == "1" ]]; then
   export OPENINFRA_AGENT_ATTESTATION_ENABLED=true
   # Its entries are accepted only over a connection in its own name, so it must
   # enroll at join, as a real provider does.
@@ -554,8 +562,8 @@ fi
 
 # --- row 1, K9 attested (issue #339): the Agent's own signed log, read with the
 # Control Plane back up, exported, and joined by observe with it stopped again.
-# Runs only with E2E_K9_ATTESTATION=1 (the switch above is on only then).
-if [[ "${E2E_K9_ATTESTATION:-}" == "1" ]]; then
+# Runs only when k9_attested is 1 (the switch above is on only then).
+if [[ "$k9_attested" == "1" ]]; then
   E2E_HOOK_LEASE="$row1_lease" \
   E2E_HOOK_PROVIDER="$row1_provider" \
   E2E_HOOK_WORKLOAD="$row1_workload" \
@@ -568,6 +576,8 @@ if [[ "${E2E_K9_ATTESTATION:-}" == "1" ]]; then
     || { cat "$test_dir/k9-attested.out" >&2; fail "row 1 K9 attested: the Agent's signed log did not join the chain's state (see $test_dir/k9-attested.out)"; }
   log "$(grep -v '^K9_ATTESTED_STATUS' "$test_dir/k9-attested.out" | tail -n 1)"
   echo "row 1 K9 attested  signed log + tenant-call export joined by observe: PASS (LEASE_COMPLETED, consumer-signed; the export is read by the exporter, not checked here)"
+elif [[ "${E2E_K9_ATTESTATION:-}" == "1" ]]; then
+  echo "row 1 K9 attested  SKIPPED: this run carries another suite's hook; only suite 70 run on its own proves the attested log"
 else
   echo "row 1 K9 attested  SKIPPED: E2E_K9_ATTESTATION is not 1, so the attested-log check did not run (its switch is off in this stack)"
 fi
