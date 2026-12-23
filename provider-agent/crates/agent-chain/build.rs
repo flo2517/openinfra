@@ -1,5 +1,6 @@
 //! Compiles the observation batch contract (protocol/proto/openinfra/observation/v1)
-//! into prost types at build time, as agent-api does for its own protos.
+//! and the mesh peer record (protocol/proto/openinfra/mesh/v1, ADR-065) into
+//! prost types at build time, as agent-api does for its own protos.
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let proto_dir = "../../../protocol/proto";
@@ -11,5 +12,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build_server(false)
         .build_client(false)
         .compile_protos(&[proto], &[proto_dir])?;
+    let mesh = "../../../protocol/proto/openinfra/mesh/v1/mesh.proto";
+    println!("cargo:rerun-if-changed={mesh}");
+    tonic_build::configure()
+        .build_server(false)
+        .build_client(false)
+        .compile_protos(&[mesh], &[proto_dir])?;
     Ok(())
 }

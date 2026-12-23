@@ -50,7 +50,10 @@ func TestAnUnknownRuntimeIsRefused(t *testing.T) {
 	if err := CheckRuntime(36, 23); err != nil {
 		t.Fatalf("spec 36 / tx 23 adds schedule_replica_group and must pass: %v", err)
 	}
-	if err := CheckRuntime(37, 23); !errors.Is(err, ErrUnknownRuntime) {
+	if err := CheckRuntime(37, 24); err != nil {
+		t.Fatalf("spec 37 / tx 24 adds the mesh and must pass: %v", err)
+	}
+	if err := CheckRuntime(38, 24); !errors.Is(err, ErrUnknownRuntime) {
 		t.Fatalf("an unknown runtime must be refused: %v", err)
 	}
 }

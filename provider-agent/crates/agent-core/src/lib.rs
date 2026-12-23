@@ -1,8 +1,10 @@
 pub mod function_tie;
+pub mod function_wiring;
 pub mod image_layers_switch;
 pub mod layer_dir_source;
 pub mod layer_fetch;
 pub mod layer_liveness;
+pub mod lease_endpoint_record;
 pub mod lease_layers;
 pub mod lease_mirror;
 pub mod oci_mirror;
@@ -101,6 +103,9 @@ pub struct MeshSettings {
     pub directory: PathBuf,
     /// The UDP ports the operator opened, `FIRST-LAST`.
     pub ports: String,
+    /// The public address peers are told to reach this host at. Unset: none
+    /// is advertised, and this Agent only dials.
+    pub endpoint: Option<std::net::IpAddr>,
     /// A declared development network: private addresses are accepted. Never
     /// in production.
     pub allow_non_public_dev: bool,
@@ -113,6 +118,7 @@ impl Default for MeshSettings {
             helper_socket: PathBuf::from("/run/openinfra/mesh.sock"),
             directory: PathBuf::new(),
             ports: "51820-51999".to_string(),
+            endpoint: None,
             allow_non_public_dev: false,
         }
     }
@@ -346,11 +352,12 @@ pub struct ReservedFunctionSettings {
 pub fn validate_functions_on_listener(
     settings: &FunctionsSettings,
     tenant_listener_enabled: bool,
+    tie_active: bool,
 ) -> Result<(), String> {
-    if settings.enabled && tenant_listener_enabled {
+    if settings.enabled && tenant_listener_enabled && !tie_active {
         return Err(
-            "functions on the tenant listener are blocked until each function image is tied to \
-             its tenant (FI1, ADR-077): turn off functions.enabled or tenant_listener.enabled"
+            "functions on the tenant listener need the image-to-tenant tie (FI1, ADR-077): \
+             turn on the image layers mirror, or turn off functions.enabled or tenant_listener.enabled"
                 .into(),
         );
     }
@@ -1182,8 +1189,16 @@ mod function_listener_tests {
 
     #[test]
     fn functions_are_refused_on_the_tenant_listener_until_the_image_is_tied() {
-        assert!(validate_functions_on_listener(&on(4, 512), true).is_err());
-        assert!(validate_functions_on_listener(&on(4, 512), false).is_ok());
+        assert!(validate_functions_on_listener(&on(4, 512), true, false).is_err());
+        assert!(validate_functions_on_listener(&on(4, 512), false, false).is_ok());
+    }
+
+    #[test]
+    fn the_tenant_listener_block_is_lifted_only_when_the_tie_is_active() {
+        assert!(validate_functions_on_listener(&on(4, 512), true, true).is_ok());
+        let mut disabled = on(4, 512);
+        disabled.enabled = false;
+        assert!(validate_functions_on_listener(&disabled, true, false).is_ok());
     }
 
     #[test]

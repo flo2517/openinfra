@@ -1,7 +1,7 @@
 //! The Agent's endpoint-record publisher (ADR-013 amendment §2, §5b, §6): on a
 //! timer it signs this Agent's record and PUTs it to each configured mailbox.
 //!
-//! Off unless `AGENT_ENDPOINT_MAILBOXES` names at least one `http://` mailbox.
+//! Off unless `AGENT_ENDPOINT_MAILBOXES` names at least one mailbox.
 //! It runs whenever the chain is reachable, with or without a Control Plane (PB1).
 //! The record pins the SHA-256 of the SubjectPublicKeyInfo of the certificate
 //! the gRPC server was started with (PB2, EP7), so it is the key the server
@@ -13,9 +13,12 @@
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use agent_core::endpoint_publisher::{self as publisher, MailboxUrl, PublishAction};
+use agent_core::endpoint_publisher::{
+    self as publisher, Connection, DeadlineStream, MailboxUrl, PublishAction, TlsConnect,
+};
 use anyhow::{anyhow, Context, Result};
 use ed25519_dalek::SigningKey;
 use sha2::{Digest, Sha256};
@@ -33,6 +36,8 @@ const MAX_FUTURE_SKEW_SECS: u64 = 60;
 /// What the operator configured, read from the environment.
 pub struct Settings {
     pub targets: Vec<MailboxUrl>,
+    /// Set when a mailbox is `https://` (RR9f).
+    pub tls: Option<Arc<TlsConnect>>,
     pub ingress_kbps: u64,
     pub egress_kbps: u64,
 }
@@ -51,19 +56,65 @@ impl Settings {
         if urls.is_empty() {
             return Ok(None);
         }
+        let allow_http = std::env::var("AGENT_ALLOW_HTTP_MAILBOXES").is_ok_and(|on| on == "true");
+        if allow_http {
+            warn!(
+                "AGENT_ALLOW_HTTP_MAILBOXES=true: mailboxes may be plain http, for a dev run only"
+            );
+        }
+        // The entry is named by its place: the text could hold a password (RR9g).
         let targets = urls
             .iter()
-            .map(|url| {
-                publisher::parse_mailbox_url(url)
-                    .map_err(|error| anyhow!("AGENT_ENDPOINT_MAILBOXES entry {url}: {error}"))
+            .enumerate()
+            .map(|(index, url)| {
+                publisher::parse_mailbox_url(url, allow_http).map_err(|error| {
+                    anyhow!("AGENT_ENDPOINT_MAILBOXES entry {}: {error}", index + 1)
+                })
             })
             .collect::<Result<Vec<_>>>()?;
+        let tls = if targets.iter().any(|target| target.tls) {
+            let path = std::env::var("AGENT_ENDPOINT_MAILBOX_CA_FILE").context(
+                "AGENT_ENDPOINT_MAILBOX_CA_FILE is required with https:// mailboxes: the PEM certificates that sign theirs",
+            )?;
+            let bundle = fs::read(&path)
+                .with_context(|| format!("read AGENT_ENDPOINT_MAILBOX_CA_FILE {path}"))?;
+            Some(tls_connector(&bundle).context("AGENT_ENDPOINT_MAILBOX_CA_FILE")?)
+        } else {
+            None
+        };
         Ok(Some(Self {
             targets,
+            tls,
             ingress_kbps: parse_kbps("AGENT_ENDPOINT_INGRESS_KBPS")?,
             egress_kbps: parse_kbps("AGENT_ENDPOINT_EGRESS_KBPS")?,
         }))
     }
+}
+
+/// The TLS side of an `https://` mailbox: the certificates in `ca_bundle` are the
+/// only authorities, with the Agent's one TLS policy (ADR-048: TLS 1.3, X25519,
+/// Ed25519 certificates).
+fn tls_connector(ca_bundle: &[u8]) -> Result<Arc<TlsConnect>> {
+    let roots = crate::mtls::load_root_store(ca_bundle)?;
+    anyhow::ensure!(!roots.is_empty(), "the bundle holds no PEM certificate");
+    let config = Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            agent_tls::openinfra_crypto_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
+    );
+    Ok(Arc::new(move |mut stream: DeadlineStream, name: &str| {
+        let name = rustls::pki_types::ServerName::try_from(name.to_string())
+            .map_err(std::io::Error::other)?;
+        let mut connection = rustls::ClientConnection::new(Arc::clone(&config), name)
+            .map_err(std::io::Error::other)?;
+        while connection.is_handshaking() {
+            connection.complete_io(&mut stream)?;
+        }
+        Ok(Box::new(rustls::StreamOwned::new(connection, stream)) as Box<dyn Connection>)
+    }))
 }
 
 fn parse_kbps(name: &str) -> Result<u64> {
@@ -284,11 +335,18 @@ pub fn spawn<G, Fut>(
                 let provider = record.provider;
                 let wire = record.wire.clone();
                 let host = mailbox.host_header.clone();
+                let tls = settings.tls.clone();
                 puts.push((
                     index,
                     host,
                     tokio::task::spawn_blocking(move || {
-                        publisher::publish_to_mailbox(&mailbox, &provider, &wire, PUT_TIMEOUT)
+                        publisher::publish_to_mailbox(
+                            &mailbox,
+                            &provider,
+                            &wire,
+                            PUT_TIMEOUT,
+                            tls.as_deref(),
+                        )
                     }),
                 ));
             }
@@ -378,8 +436,9 @@ mod tests {
         let state_path = state_dir.path().join("endpoint-signed-at");
         let settings = Settings {
             targets: vec![
-                publisher::parse_mailbox_url(&format!("http://127.0.0.1:{port}")).unwrap(),
+                publisher::parse_mailbox_url(&format!("http://127.0.0.1:{port}"), true).unwrap(),
             ],
+            tls: None,
             ingress_kbps: 1000,
             egress_kbps: 500,
         };
@@ -430,6 +489,92 @@ mod tests {
         assert_eq!(record.endpoint, "203.0.113.7:7443");
         assert_eq!(record.key_pin, [7u8; 32]);
         assert_eq!((record.ingress_kbps, record.egress_kbps), (1000, 500));
+    }
+
+    fn mailbox_authority() -> (rcgen::Certificate, rcgen::KeyPair) {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        (params.self_signed(&key).unwrap(), key)
+    }
+
+    /// Serves one TLS connection with a certificate for `name` and answers 204.
+    /// Returns the port and what the client sent, if the handshake completed.
+    fn tls_mailbox(
+        authority: &(rcgen::Certificate, rcgen::KeyPair),
+        name: &str,
+    ) -> (u16, std::thread::JoinHandle<std::io::Result<Vec<u8>>>) {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let certificate = rcgen::CertificateParams::new(vec![name.to_string()])
+            .unwrap()
+            .signed_by(&key, &authority.0, &authority.1)
+            .unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            agent_tls::openinfra_crypto_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certificate.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept()?;
+            let connection = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+            let mut stream = rustls::StreamOwned::new(connection, stream);
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !seen.ends_with(b"the record") {
+                match stream.read(&mut buf)? {
+                    0 => break,
+                    n => seen.extend_from_slice(&buf[..n]),
+                }
+            }
+            stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n")?;
+            stream.flush()?;
+            Ok(seen)
+        });
+        (port, server)
+    }
+
+    /// RR9f: the record goes to an https mailbox only when the configured
+    /// authority signed its certificate, for the configured address.
+    #[test]
+    fn an_https_mailbox_is_verified_before_the_record_is_sent() {
+        let trusted = mailbox_authority();
+        let tls = tls_connector(trusted.0.pem().as_bytes()).unwrap();
+        let put = |port: u16| {
+            let url = format!("https://127.0.0.1:{port}");
+            publisher::publish_to_mailbox(
+                &publisher::parse_mailbox_url(&url, false).unwrap(),
+                &[1; 32],
+                b"the record",
+                Duration::from_secs(5),
+                Some(tls.as_ref()),
+            )
+        };
+
+        let (port, server) = tls_mailbox(&trusted, "127.0.0.1");
+        assert_eq!(put(port), Ok(()));
+        assert!(server.join().unwrap().unwrap().ends_with(b"the record"));
+
+        for (authority, name) in [(&mailbox_authority(), "127.0.0.1"), (&trusted, "127.0.0.2")] {
+            let (port, server) = tls_mailbox(authority, name);
+            assert!(matches!(put(port), Err(publisher::PublishError::Tls(_))));
+            assert!(
+                server.join().unwrap().is_err(),
+                "the record must not be sent"
+            );
+        }
+    }
+
+    #[test]
+    fn a_ca_bundle_with_no_certificate_is_refused() {
+        assert!(tls_connector(b"not PEM").is_err());
     }
 
     /// PB7b: only an accepted PUT gives the full resend interval; a refused one is

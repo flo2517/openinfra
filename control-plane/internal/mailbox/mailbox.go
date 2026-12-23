@@ -271,6 +271,8 @@ func (s *Store) Len() int {
 type LeaseFacts struct {
 	State    byte
 	Consumer [32]byte
+	// Provider is bytes 0..32: its present key signs the lease's peer records.
+	Provider [32]byte
 }
 
 // ChainValidator is the finalized-chain fact surface the mailbox validates
@@ -316,7 +318,11 @@ func (v *RPCValidator) Lease(ctx context.Context, leaseID uint64) (LeaseFacts, b
 	if err != nil {
 		return LeaseFacts{}, false, fmt.Errorf("%w: finalized head: %v", ErrChainUnavailable, err)
 	}
-	value, found, err := v.rpc.Storage(ctx, blockchainbridge.LeaseStorageKey(leaseID), head)
+	return leaseAt(ctx, v.rpc, head, leaseID)
+}
+
+func leaseAt(ctx context.Context, rpc *blockchainbridge.RPCClient, head string, leaseID uint64) (LeaseFacts, bool, error) {
+	value, found, err := rpc.Storage(ctx, blockchainbridge.LeaseStorageKey(leaseID), head)
 	if err != nil {
 		return LeaseFacts{}, false, fmt.Errorf("%w: Leases read: %v", ErrChainUnavailable, err)
 	}
@@ -330,6 +336,7 @@ func (v *RPCValidator) Lease(ctx context.Context, leaseID uint64) (LeaseFacts, b
 	// provider 32 + consumer 32 + resource_hash 32 + start 4 + end 4 + state 1:
 	// the consumer is the value's second field; the state its fixed tail.
 	var facts LeaseFacts
+	copy(facts.Provider[:], value[:leaseConsumerStart])
 	copy(facts.Consumer[:], value[leaseConsumerStart:leaseConsumerEnd])
 	facts.State = value[LeaseEncodedLen-1]
 	return facts, true, nil
@@ -364,19 +371,25 @@ func (v *RPCValidator) Confirmed(ctx context.Context, leaseID uint64) (bool, err
 // failure on the acceptance path).
 // FinalizedBlock reads the finalized head's block number.
 func (v *RPCValidator) FinalizedBlock(ctx context.Context) (uint64, error) {
+	_, number, err := v.finalized(ctx)
+	return number, err
+}
+
+// finalized is the finalized head's hash and number.
+func (v *RPCValidator) finalized(ctx context.Context) (string, uint64, error) {
 	hash, err := v.rpc.FinalizedHead(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("%w: finalized head: %v", ErrChainUnavailable, err)
+		return "", 0, fmt.Errorf("%w: finalized head: %v", ErrChainUnavailable, err)
 	}
 	header, err := v.rpc.HeaderAt(ctx, hash)
 	if err != nil {
-		return 0, fmt.Errorf("%w: finalized header: %v", ErrChainUnavailable, err)
+		return "", 0, fmt.Errorf("%w: finalized header: %v", ErrChainUnavailable, err)
 	}
 	number, err := header.BlockNumber()
 	if err != nil {
-		return 0, fmt.Errorf("%w: %v", ErrChainUnavailable, err)
+		return "", 0, fmt.Errorf("%w: %v", ErrChainUnavailable, err)
 	}
-	return number, nil
+	return hash, number, nil
 }
 
 func (v *RPCValidator) Genesis(ctx context.Context) ([32]byte, error) {
@@ -409,6 +422,11 @@ type Server struct {
 	orders *SnapshotOrderStore
 	// endpoints is nil unless EnableEndpointRecords was called (ADR-013 §2).
 	endpoints *EndpointRecordStore
+	// peers and mesh are nil unless EnablePeerRecords was called (ADR-065 §3).
+	peers *PeerRecordStore
+	// refused bounds the false signatures a source can make the node read for.
+	refused   badSignatures
+	mesh      MeshValidator
 	validator ChainValidator
 	log       Logger
 }
@@ -444,6 +462,9 @@ func (s *Server) Handler() http.Handler {
 	}
 	if s.endpoints != nil {
 		mux.HandleFunc(endpointRecordsPathBase, s.endpointRecordsHandler)
+	}
+	if s.peers != nil {
+		mux.HandleFunc(peerRecordsPathBase, s.peerRecords)
 	}
 	mux.HandleFunc("/envelopes/", func(w http.ResponseWriter, r *http.Request) {
 		leaseID, err := leaseIDFromPath(r.URL.Path)
@@ -654,6 +675,7 @@ func (s *Server) deleteIfDone(ctx context.Context, leaseID uint64) (bool, error)
 // number deleted.
 func (s *Server) SweepOnce(ctx context.Context) int {
 	deleted := s.sweepSnapshotOrders(ctx)
+	deleted += s.sweepPeerRecords(ctx)
 	for _, leaseID := range s.store.LeaseIDs() {
 		didDelete, err := s.deleteIfDone(ctx, leaseID)
 		if err != nil {

@@ -8641,6 +8641,7 @@ dependencies = [
  "pallet-escrow",
  "pallet-governance",
  "pallet-keys",
+ "pallet-mesh",
  "pallet-network-validator",
  "pallet-openinfra-lease",
  "pallet-openinfra-rewards",
@@ -9828,6 +9829,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "pallet-mesh"
+version = "0.1.0"
+dependencies = [
+ "frame-support",
+ "frame-system",
+ "pallet-balances",
+ "parity-scale-codec",
+ "scale-info",
+ "sp-io",
+ "sp-runtime",
+]
+
+[[package]]
 name = "pallet-message-queue"
 version = "52.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10623,6 +10637,7 @@ dependencies = [
  "pallet-escrow",
  "pallet-governance",
  "pallet-keys",
+ "pallet-mesh",
  "pallet-network-validator",
  "pallet-openinfra-lease",
  "pallet-openinfra-rewards",

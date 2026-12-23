@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,13 +12,24 @@ import (
 )
 
 type fakeLeases struct {
-	facts LeaseFacts
-	found bool
-	err   error
+	facts    LeaseFacts
+	found    bool
+	err      error
+	mu       sync.Mutex
+	seenHead string // the head pinned to the context of the last read
 }
 
-func (f *fakeLeases) LeaseFacts(context.Context, uint64) (LeaseFacts, bool, error) {
+func (f *fakeLeases) LeaseFacts(ctx context.Context, _ uint64) (LeaseFacts, bool, error) {
+	f.mu.Lock()
+	f.seenHead, _ = PinnedHead(ctx)
+	f.mu.Unlock()
 	return f.facts, f.found, f.err
+}
+
+func (f *fakeLeases) lastHead() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.seenHead
 }
 
 var callerGateway = [32]byte{9}

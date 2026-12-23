@@ -212,15 +212,20 @@ dependencies = [
  "agent-api",
  "agent-core",
  "agent-executor",
+ "agent-tls",
  "async-trait",
  "base64 0.22.1",
  "hex",
  "hmac 0.12.1",
  "rand 0.8.7",
+ "rcgen",
+ "rustls",
+ "rustls-pemfile",
  "sha2 0.10.9",
  "thiserror 1.0.69",
  "tokio",
  "uuid",
+ "x509-parser",
 ]
 
 [[package]]

@@ -7,7 +7,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 /// Neither the group nor anyone else may have access to secrets.
-pub(crate) fn require_private(metadata: &fs::Metadata, what: &str) -> io::Result<()> {
+pub fn require_private(metadata: &fs::Metadata, what: &str) -> io::Result<()> {
     if metadata.permissions().mode() & 0o077 == 0 {
         Ok(())
     } else {
