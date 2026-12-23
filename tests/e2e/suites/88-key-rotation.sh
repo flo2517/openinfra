@@ -154,7 +154,7 @@ while ((SECONDS < deadline)); do
   noted="$(note_scores)" || true
   [[ -z "$noted" ]] || log "rotated validator, $noted"
   closed="$(closed_with_score)" && break
-  sleep 5
+  sleep 7 # the dashboard allows 10 reads of each kind per minute
 done
 [[ -n "$closed" ]] || {
   docker logs --tail 60 "$daemon_name" >&2 || true
