@@ -1934,7 +1934,7 @@ mod tests {
             .on_verified_spec(verified(layers_spec(&image, &digest)))
             .await
             .expect("the layers are there");
-        assert_eq!(prepare.asked.lock().unwrap().as_slice(), [digest.clone()]);
+        assert_eq!(*prepare.asked.lock().unwrap(), vec![digest.clone()]);
         let deploys = executor.deploys.lock().unwrap();
         assert_eq!(deploys.len(), 1);
         assert_eq!(deploys[0].image, mirror);
