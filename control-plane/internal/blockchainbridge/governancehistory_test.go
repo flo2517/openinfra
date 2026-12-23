@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,10 @@ import (
 // governanceNode serves testdata/governance-history.json, the storage the
 // runtime's own types produced, as a node at finalized block 10_000 would,
 // with the metadata committed for the SDKs.
+// governanceFixtureSpec is the runtime spec the fixture chain reports. A test
+// sets it below GovernanceHistorySpec to read an older chain.
+var governanceFixtureSpec uint32 = supportedSpecVersion
+
 func governanceNode(t *testing.T, change func(storage map[string]string)) *RPCClient {
 	t.Helper()
 	raw, err := os.ReadFile("testdata/governance-history.json")
@@ -54,6 +59,8 @@ func governanceNode(t *testing.T, change func(storage map[string]string)) *RPCCl
 		switch req.Method {
 		case "chain_getFinalizedHead":
 			return head
+		case "state_getRuntimeVersion":
+			return map[string]any{"specVersion": governanceFixtureSpec, "transactionVersion": supportedTransactionVersion}
 		case "chain_getHeader":
 			return map[string]string{"number": "0x2710"}
 		case "state_getStorage":
@@ -262,5 +269,15 @@ func TestTheRuntimeNamesAgreeWithTheHandWrittenLists(t *testing.T) {
 	}
 	if got := CallName([2]byte{99, 1}); got != "pallet 99 call 1" {
 		t.Errorf("an unknown call is named %q", got)
+	}
+}
+
+func TestAnOlderRuntimeIsReportedAsNotKeepingHistory(t *testing.T) {
+	governanceFixtureSpec = GovernanceHistorySpec - 1
+	t.Cleanup(func() { governanceFixtureSpec = supportedSpecVersion })
+
+	_, err := governanceNode(t, nil).FinalizedGovernanceHistory(context.Background())
+	if !errors.Is(err, ErrGovernanceHistoryNotKept) {
+		t.Fatalf("err = %v, want ErrGovernanceHistoryNotKept (an empty ended list would be wrong here)", err)
 	}
 }

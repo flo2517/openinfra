@@ -3,6 +3,7 @@ package dashboard
 import (
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -158,6 +159,8 @@ func TestTheGovernanceRouteIsPublicAndCached(t *testing.T) {
 			result = map[string]string{"number": "0x10"}
 		case "state_getKeysPaged":
 			result = []string{}
+		case "state_getRuntimeVersion":
+			result = map[string]any{"specVersion": blockchainbridge.GovernanceHistorySpec, "transactionVersion": 1}
 		case "state_call":
 			if req.Params[0] == "Metadata_metadata_versions" {
 				result = "0x040e000000"
@@ -199,5 +202,22 @@ func TestTheGovernanceRouteIsPublicAndCached(t *testing.T) {
 	now = now.Add(governanceCacheTime)
 	if _, _ = get(); heads != 2 {
 		t.Fatalf("an expired answer was served again (%d reads)", heads)
+	}
+}
+
+func TestAnUnreadableChainAndAnOlderRuntimeGetDifferentReasons(t *testing.T) {
+	status, older := governanceUnavailable(blockchainbridge.ErrGovernanceHistoryNotKept)
+	if status != http.StatusServiceUnavailable || older["reason"] != "runtime_without_history" {
+		t.Fatalf("older runtime: status %d body %v", status, older)
+	}
+	status, unreadable := governanceUnavailable(errors.New("dial tcp 10.0.0.5:9944: connection refused"))
+	if status != http.StatusServiceUnavailable || unreadable["reason"] != "chain_unreadable" {
+		t.Fatalf("unreadable chain: status %d body %v", status, unreadable)
+	}
+	// The body carries the reason and a generic message only, never the error text.
+	for _, body := range []map[string]string{older, unreadable} {
+		if strings.Contains(body["error"], "10.0.0.5") || strings.Contains(body["reason"], "connection") {
+			t.Fatalf("internal detail leaked: %v", body)
+		}
 	}
 }

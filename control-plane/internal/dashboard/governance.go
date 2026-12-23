@@ -3,6 +3,7 @@ package dashboard
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"sync"
 	"time"
@@ -199,7 +200,8 @@ func (s *Server) governance(w http.ResponseWriter, r *http.Request) {
 	}
 	view, err := s.governanceView(ctx)
 	if err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "governance history unavailable"})
+		status, body := governanceUnavailable(err)
+		writeJSON(w, status, body)
 		return
 	}
 	writeJSON(w, http.StatusOK, view)
@@ -265,4 +267,20 @@ func newGovernanceView(history blockchainbridge.GovernanceHistory, now time.Time
 		})
 	}
 	return view
+}
+
+// governanceUnavailable maps a failed history read to a stable reason code. The
+// reason says what the page can tell the reader; no internal detail leaves the
+// server.
+func governanceUnavailable(err error) (int, map[string]string) {
+	if errors.Is(err, blockchainbridge.ErrGovernanceHistoryNotKept) {
+		return http.StatusServiceUnavailable, map[string]string{
+			"error":  "governance history unavailable",
+			"reason": "runtime_without_history",
+		}
+	}
+	return http.StatusServiceUnavailable, map[string]string{
+		"error":  "governance history unavailable",
+		"reason": "chain_unreadable",
+	}
 }

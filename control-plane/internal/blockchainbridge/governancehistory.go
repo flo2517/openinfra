@@ -90,6 +90,14 @@ type GovernanceHistory struct {
 // one holds up to 4 KiB of call and 256 votes.
 const governanceReadBatch = 16
 
+// GovernanceHistorySpec is the first runtime spec that keeps the results of
+// ended proposals (ADR-049 Amendment 7).
+const GovernanceHistorySpec = 41
+
+// ErrGovernanceHistoryNotKept is returned when the chain runs a runtime from
+// before the result archive. The caller must not show an empty ended list then.
+var ErrGovernanceHistoryNotKept = errors.New("governance history is not kept by this runtime version")
+
 // FinalizedGovernanceHistory reads the live and the ended proposals at one
 // finalized head. A record that does not decode is an error: a history with a
 // silent gap would not be one.
@@ -98,6 +106,16 @@ func (c *RPCClient) FinalizedGovernanceHistory(ctx context.Context) (GovernanceH
 	head, err := c.FinalizedHead(ctx)
 	if err != nil {
 		return history, err
+	}
+	// The result archive (ADR-049 Amendment 7) is part of runtime
+	// GovernanceHistorySpec and later. An older runtime has no archive, so
+	// an empty list there would read as "nothing ended", which is false.
+	version, err := c.RuntimeVersionAt(ctx, head)
+	if err != nil {
+		return history, err
+	}
+	if version.SpecVersion < GovernanceHistorySpec {
+		return history, ErrGovernanceHistoryNotKept
 	}
 	header, err := c.HeaderAt(ctx, head)
 	if err != nil {

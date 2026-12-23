@@ -237,29 +237,39 @@ function governanceLiveBlocks(p){
   if(p.expires_at_block)parts.push(`expire au bloc #${p.expires_at_block}`);
   return parts.join(', ');
 }
+// Each cell carries its column name, so a narrow screen can show the name
+// beside the value instead of a sideways-scrolling table.
+const governanceLiveLabels=['Proposition','Étape','Appel','Votes','Blocs'];
+const governanceEndedLabels=['Proposition','Résultat','Appel','Votes','Blocs'];
+function governanceRow(values,labels){const tr=row(values);[...tr.children].forEach((td,i)=>{td.dataset.label=labels[i]});return tr}
 async function loadGovernance(){
   const warning=$('governance-warning');const liveRows=$('governance-rows');const endedRows=$('governance-ended-rows');const scan=$('governance-scan');
-  warning.hidden=true;warning.textContent='';scan.textContent='';liveRows.replaceChildren();endedRows.replaceChildren();
+  warning.hidden=true;warning.textContent='';scan.textContent='';liveRows.replaceChildren();endedRows.replaceChildren();text('governance-note','');
   try{
     const response=await fetch(window.openinfraApiUrl('/api/v1/governance'));
-    if(!response.ok)throw new Error(`HTTP ${response.status}`);
+    if(!response.ok){
+      const body=await response.json().catch(()=>({}));
+      const error=new Error(`HTTP ${response.status}`);error.reason=body.reason||'';throw error;
+    }
     const data=await response.json();
     scan.textContent=`Lu au bloc #${data.finalized_block} (${data.generated_at}).`;
     text('governance-note',data.ended_total>data.ended.length
       ?`Les résultats les plus anciens ont été retirés de la chaîne : ${data.ended.length} affichés sur ${data.ended_total}.`
       :'Les propositions terminées gardent leur résultat sur la chaîne.');
-    if(!data.live.length)liveRows.append(row(['Aucune proposition vivante','—','—','—','—']));
+    if(!data.live.length)liveRows.append(governanceRow(['Aucune proposition vivante','—','—','—','—'],governanceLiveLabels));
     for(const p of data.live){
-      liveRows.append(row([`#${p.proposal_id}`,governanceStageLabels[p.stage]||p.stage,governanceCallCell(p),`${p.votes.filter(v=>v.approve).length} pour / ${p.votes.length} vote(s) : ${governanceVotesCell(p.votes)}`,governanceLiveBlocks(p)]));
+      liveRows.append(governanceRow([`#${p.proposal_id}`,governanceStageLabels[p.stage]||p.stage,governanceCallCell(p),`${p.votes.filter(v=>v.approve).length} pour / ${p.votes.length} vote(s) : ${governanceVotesCell(p.votes)}`,governanceLiveBlocks(p)],governanceLiveLabels));
     }
-    if(!data.ended.length)endedRows.append(row(['Aucune proposition terminée','—','—','—','—']));
+    if(!data.ended.length)endedRows.append(governanceRow(['Aucune proposition terminée','—','—','—','—'],governanceEndedLabels));
     for(const p of data.ended){
       const outcome=(governanceOutcomeLabels[p.outcome]||p.outcome)+(p.error?` : ${p.error}`:'');
-      endedRows.append(row([`#${p.proposal_id}`,outcome,p.call?`${p.call} (${shortAccount(p.call_hash)})`:shortAccount(p.call_hash),`${p.approvals} pour / ${p.rejections} contre`,`créée au bloc #${p.created_at_block}, terminée au bloc #${p.ended_at_block}`]));
+      endedRows.append(governanceRow([`#${p.proposal_id}`,outcome,p.call?`${p.call} (${shortAccount(p.call_hash)})`:shortAccount(p.call_hash),`${p.approvals} pour / ${p.rejections} contre`,`créée au bloc #${p.created_at_block}, terminée au bloc #${p.ended_at_block}`],governanceEndedLabels));
     }
   }catch(error){
     warning.hidden=false;
-    warning.textContent='Historique de gouvernance indisponible : la chaîne ne répond pas, ou elle tourne une version antérieure qui ne garde pas l\'historique des propositions. Ce n\'est pas zéro proposition.';
+    warning.textContent=error.reason==='runtime_without_history'
+      ?'Ce réseau tourne une version qui ne garde pas encore l\'historique des propositions terminées. Les propositions terminées ne sont donc pas affichées. Ce n\'est pas zéro proposition.'
+      :'La chaîne ne répond pas pour le moment : l\'historique de gouvernance ne peut pas être lu. Ce n\'est pas zéro proposition.';
   }
 }
 $('governance-refresh').addEventListener('click',loadGovernance);
