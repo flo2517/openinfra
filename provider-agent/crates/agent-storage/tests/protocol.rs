@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -14,16 +14,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use agent_core::composite::{CompositeKeyPair, ParamSet};
 use agent_core::identity::{Ed25519IdentityManager, IdentityManager};
 use agent_storage::grant;
-use agent_storage::lease::Leases;
+use agent_storage::lease::{Leases, Seen};
 use agent_storage::merkle::{self, Hash, LEAF_BYTES};
 use agent_storage::server::{serve, tls_config, MAX_CONNECTIONS_PER_TENANT};
-use agent_storage::service::{Service, Timeouts};
+use agent_storage::service::{Service, Timeouts, LISTS_PER_WINDOW};
 use agent_storage::storagev1::storage_node_service_client::StorageNodeServiceClient;
 use agent_storage::storagev1::{
-    get_blob_response, put_blob_request, ChallengeBlobRequest, DeleteBlobRequest, GetBlobRequest,
-    GrantedBlob, PutBlobHeader, PutBlobRequest, ReadGrant, ReadGrantBody,
+    get_blob_response, put_blob_request, put_granted_blob_request, ChallengeBlobRequest,
+    DeleteBlobRequest, GetBlobRequest, GrantedBlob, ListNamedBlobsRequest, PutBlobHeader,
+    PutBlobRequest, PutGrantedBlobHeader, PutGrantedBlobRequest, ReadGrant, ReadGrantBody,
+    WriteGrant,
 };
 use agent_storage::store::{Limits, Store};
+use agent_storage::write;
 use agent_storage::MAX_BLOB_BYTES;
 use hyper_util::rt::TokioIo;
 use prost::Message;
@@ -161,6 +164,9 @@ async fn node(tenants: &[&Tenant], streams: usize, timeouts: Timeouts) -> Node {
 struct Chain {
     running: Mutex<HashMap<u64, [u8; 32]>>,
     down: AtomicBool,
+    /// The recorded end of every lease, and the finalized height.
+    end: AtomicU64,
+    finalized: AtomicU64,
 }
 
 #[tonic::async_trait]
@@ -178,6 +184,24 @@ impl Leases for Chain {
             return Ok(None);
         }
         Ok(self.running.lock().unwrap().get(&id).copied())
+    }
+
+    async fn observed_lease(&self, genesis: &[u8; 32], id: u64) -> Result<Option<Seen>, String> {
+        if self.down.load(Ordering::Relaxed) {
+            return Err("down".to_string());
+        }
+        if genesis != &[9; 32] {
+            return Ok(None);
+        }
+        let end = self.end.load(Ordering::Relaxed);
+        Ok(Some(Seen {
+            lease: self.running.lock().unwrap().get(&id).map(|p| (*p, end)),
+            finalized: self.finalized.load(Ordering::Relaxed),
+        }))
+    }
+
+    async fn finalized_height(&self) -> Result<u64, String> {
+        Ok(self.finalized.load(Ordering::Relaxed))
     }
 }
 
@@ -225,7 +249,7 @@ async fn node_with_grant_keys(
     let config = tls_config(Arc::new(identity), public_key, keys, readers).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
-    let mut service = Service::new(store, streams, timeouts);
+    let mut service = Service::new(store, streams, timeouts).writing_as(public_key);
     if let Some(chain) = chain {
         service = service.with_leases(chain);
     }
@@ -1134,4 +1158,254 @@ async fn a_failed_put_never_removes_a_copy_already_stored() {
     assert_eq!(get(&mut on_a, id).await.unwrap().1, bytes);
     let mut on_b = connect(&node_b, Some(identity(&tenant.key))).await.unwrap();
     assert_eq!(get(&mut on_b, id).await.unwrap().1, bytes);
+}
+
+// ADR-068 Amendment 2: writes under a grant.
+
+fn write_grant(
+    composite: &CompositeKeyPair,
+    node: [u8; 32],
+    agent: [u8; 32],
+    (day, total, expiry): (u64, u64, u64),
+) -> WriteGrant {
+    let mut body = b"OIWG\x01".to_vec();
+    body.extend([9; 32]);
+    body.extend(1u64.to_le_bytes());
+    body.extend(agent);
+    body.push(1); // stdout only
+    for number in [day, total, expiry] {
+        body.extend(number.to_le_bytes());
+    }
+    body.push(1);
+    body.extend(node);
+    WriteGrant {
+        signature: composite.sign(write::CONTEXT, &body).unwrap(),
+        public_key: composite.public_key(),
+        body,
+    }
+}
+
+fn batch(sequence: u64) -> String {
+    format!(
+        "observation/1/stdout/{}/{sequence:020}.sealed",
+        "01".repeat(16)
+    )
+}
+
+async fn put_granted(
+    client: &mut StorageNodeServiceClient<Channel>,
+    grant: &WriteGrant,
+    name: &str,
+    bytes: &[u8],
+) -> Result<u64, Status> {
+    let id = merkle::root(&[merkle::leaf_hash(bytes)]).unwrap();
+    let header = put_granted_blob_request::Part::Header(PutGrantedBlobHeader {
+        grant: Some(grant.clone()),
+        name: name.to_string(),
+        blob_id: id.to_vec(),
+        size_bytes: bytes.len() as u64,
+    });
+    let parts = [header, put_granted_blob_request::Part::Data(bytes.to_vec())];
+    let messages = parts.map(|part| PutGrantedBlobRequest { part: Some(part) });
+    let answer = client
+        .put_granted_blob(tokio_stream::iter(messages))
+        .await?;
+    Ok(answer.into_inner().accepted_height)
+}
+
+async fn writing_node(tenant: &Tenant, composite: &CompositeKeyPair, chain: Arc<Chain>) -> Node {
+    let keys = HashMap::from([(tenant.public_key(), composite.short_id())]);
+    node_with_grant_keys(&[tenant], keys, 8, reader_timeouts(), Some(chain)).await
+}
+
+fn writable(agent: &Tenant) -> Arc<Chain> {
+    let chain = running(agent);
+    chain.end.store(5_000, Ordering::Relaxed);
+    chain.finalized.store(100, Ordering::Relaxed);
+    chain
+}
+
+#[tokio::test]
+async fn an_agent_writes_under_a_grant_and_the_tenant_lists_and_reads_it() {
+    let (tenant, composite) = granting_tenant(41);
+    let agent = Tenant::new();
+    let chain = writable(&agent);
+    let node = writing_node(&tenant, &composite, chain.clone()).await;
+    let grant = write_grant(
+        &composite,
+        node.public_key,
+        agent.public_key(),
+        (1000, 1000, 9_000),
+    );
+    let mut writer = connect(&node, Some(identity(&agent.key))).await.unwrap();
+
+    // Far below the minimum of a tenant's own blob.
+    assert_eq!(
+        put_granted(&mut writer, &grant, &batch(1), b"first")
+            .await
+            .unwrap(),
+        100
+    );
+    chain.finalized.store(101, Ordering::Relaxed);
+    // The same bytes again succeed with the first height; other bytes do not.
+    assert_eq!(
+        put_granted(&mut writer, &grant, &batch(1), b"first")
+            .await
+            .unwrap(),
+        100
+    );
+    let status = put_granted(&mut writer, &grant, &batch(1), b"other")
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::AlreadyExists, "{status}");
+    put_granted(&mut writer, &grant, &batch(2), b"second")
+        .await
+        .unwrap();
+
+    let mut owner = connect(&node, Some(identity(&tenant.key))).await.unwrap();
+    let request = |start_after: &str, limit| ListNamedBlobsRequest {
+        prefix: "observation/1/stdout/".to_string(),
+        start_after: start_after.to_string(),
+        limit,
+    };
+    let page = owner
+        .list_named_blobs(request("", 1))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(page.more);
+    assert_eq!(page.finalized_height, 101);
+    let first = &page.entries[0];
+    assert_eq!(
+        (
+            first.name.as_str(),
+            first.size_bytes,
+            first.accepted_height,
+            first.held
+        ),
+        (batch(1).as_str(), 5, 100, true)
+    );
+    // The tenant reads it as any of its blobs, and may delete it: the name stays.
+    let id: Hash = first.blob_id.clone().try_into().unwrap();
+    assert_eq!(get(&mut owner, id).await.unwrap().1, b"first");
+    owner
+        .delete_blob(DeleteBlobRequest {
+            blob_id: id.to_vec(),
+        })
+        .await
+        .unwrap();
+    let page = owner
+        .list_named_blobs(request("", 0))
+        .await
+        .unwrap()
+        .into_inner();
+    let held: Vec<bool> = page.entries.iter().map(|entry| entry.held).collect();
+    assert_eq!((held, page.more), (vec![false, true], false));
+    // The writer is no tenant: it lists and reads nothing.
+    let status = writer.list_named_blobs(request("", 0)).await.unwrap_err();
+    assert_eq!(status.code(), Code::PermissionDenied, "{status}");
+    assert!(get(&mut writer, id).await.is_err());
+
+    for _ in 0..LISTS_PER_WINDOW - 2 {
+        owner.list_named_blobs(request("", 0)).await.unwrap();
+    }
+    let status = owner.list_named_blobs(request("", 0)).await.unwrap_err();
+    assert_eq!(status.code(), Code::ResourceExhausted, "{status}");
+}
+
+#[tokio::test]
+async fn a_write_grant_holds_only_within_its_terms() {
+    let (tenant, composite) = granting_tenant(43);
+    let agent = Tenant::new();
+    let other = Tenant::new();
+    let chain = writable(&agent);
+    let node = writing_node(&tenant, &composite, chain.clone()).await;
+    let terms = |day, total, expiry| {
+        write_grant(
+            &composite,
+            node.public_key,
+            agent.public_key(),
+            (day, total, expiry),
+        )
+    };
+    let grant = terms(10, 15, 9_000);
+    let mut writer = connect(&node, Some(identity(&agent.key))).await.unwrap();
+    let code = |result: Result<u64, Status>| result.unwrap_err().code();
+
+    // Another lease, another stream, or no name of the writer's forms.
+    for name in [
+        batch(1).replace("observation/1/", "observation/2/"),
+        batch(1).replace("/stdout/", "/stderr/"),
+        "report".to_string(),
+    ] {
+        let result = put_granted(&mut writer, &grant, &name, b"x").await;
+        assert_eq!(code(result), Code::PermissionDenied, "{name}");
+    }
+    // Over the day, then over the total on a later day.
+    put_granted(&mut writer, &grant, &batch(1), b"12345678")
+        .await
+        .unwrap();
+    let result = put_granted(&mut writer, &grant, &batch(2), b"123").await;
+    assert_eq!(code(result), Code::ResourceExhausted);
+    chain.end.store(100_000, Ordering::Relaxed);
+    chain.finalized.store(write::DAY_BLOCKS, Ordering::Relaxed);
+    // The node reuses a view of the chain for a short time.
+    let later = terms(10, 15, 90_000);
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    put_granted(&mut writer, &later, &batch(2), b"1234567")
+        .await
+        .unwrap();
+    let result = put_granted(&mut writer, &later, &batch(3), b"1").await;
+    assert_eq!(code(result), Code::ResourceExhausted);
+
+    // Past the grant's expiry, or past the margin after the lease's end.
+    let roomy = |expiry| terms(1_000, 1_000, expiry);
+    let result = put_granted(&mut writer, &roomy(write::DAY_BLOCKS), &batch(4), b"x").await;
+    assert_eq!(code(result), Code::PermissionDenied);
+    chain.end.store(
+        write::DAY_BLOCKS - write::END_MARGIN_BLOCKS,
+        Ordering::Relaxed,
+    );
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    let result = put_granted(&mut writer, &roomy(90_000), &batch(4), b"x").await;
+    assert_eq!(code(result), Code::PermissionDenied);
+    // A chain that cannot be read: retry later.
+    chain.down.store(true, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    let result = put_granted(&mut writer, &roomy(90_000), &batch(4), b"x").await;
+    assert_eq!(code(result), Code::Unavailable);
+
+    // The grant is public: another key that holds it writes nothing.
+    let mut stranger = connect(&node, Some(identity(&other.key))).await.unwrap();
+    let result = put_granted(&mut stranger, &roomy(90_000), &batch(5), b"x").await;
+    assert_eq!(code(result), Code::PermissionDenied);
+}
+
+#[tokio::test]
+async fn a_grant_no_listed_tenant_signed_for_this_node_is_refused() {
+    let (tenant, composite) = granting_tenant(45);
+    let (_, unlisted) = granting_tenant(47);
+    let agent = Tenant::new();
+    let node = writing_node(&tenant, &composite, writable(&agent)).await;
+    let terms = (1_000, 1_000, 9_000);
+    let good = write_grant(&composite, node.public_key, agent.public_key(), terms);
+    let mut altered = good.clone();
+    let last = altered.body.len() - 40;
+    altered.body[last] ^= 1;
+    for grant in [
+        write_grant(&composite, [3; 32], agent.public_key(), terms),
+        write_grant(&unlisted, node.public_key, agent.public_key(), terms),
+        altered,
+    ] {
+        // A fresh connection each time: a forgery closes the one that sent it.
+        let mut writer = connect(&node, Some(identity(&agent.key))).await.unwrap();
+        let status = put_granted(&mut writer, &grant, &batch(1), b"x")
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::PermissionDenied, "{status}");
+    }
+    let mut writer = connect(&node, Some(identity(&agent.key))).await.unwrap();
+    put_granted(&mut writer, &good, &batch(1), b"x")
+        .await
+        .unwrap();
 }

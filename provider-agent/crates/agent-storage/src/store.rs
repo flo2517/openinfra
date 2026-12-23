@@ -98,6 +98,7 @@ impl Usage {
 
 #[derive(Debug)]
 pub struct Store {
+    root: PathBuf,
     blobs: PathBuf,
     limits: Limits,
     usage: Mutex<Usage>,
@@ -211,11 +212,17 @@ impl Store {
             fs::remove_file(path)?;
         }
         Ok(Arc::new(Self {
+            root: root.to_path_buf(),
             blobs,
             limits,
             usage: Mutex::new(usage),
             temporary: AtomicU64::new(0),
         }))
+    }
+
+    /// The directory the store was opened at.
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
     }
 
     pub fn allows(&self, tenant: &TenantKey) -> bool {
@@ -283,6 +290,29 @@ impl Store {
         id: Hash,
         size: u64,
     ) -> Result<Upload, StoreError> {
+        self.begin(tenant, id, size, self.limits.min_blob_bytes)
+            .await
+    }
+
+    /// As [`Store::begin_put`], without the minimum size: an observation batch
+    /// or head written under a grant (ADR-068 Amendment 2) is small, and the
+    /// grant's limits bound how many there are.
+    pub(crate) async fn begin_granted_put(
+        self: &Arc<Self>,
+        tenant: TenantKey,
+        id: Hash,
+        size: u64,
+    ) -> Result<Upload, StoreError> {
+        self.begin(tenant, id, size, 1).await
+    }
+
+    async fn begin(
+        self: &Arc<Self>,
+        tenant: TenantKey,
+        id: Hash,
+        size: u64,
+        min: u64,
+    ) -> Result<Upload, StoreError> {
         if !self.allows(&tenant) {
             return Err(StoreError::UnknownTenant);
         }
@@ -295,11 +325,8 @@ impl Store {
                 max: self.limits.max_blob_bytes,
             });
         }
-        if size < self.limits.min_blob_bytes {
-            return Err(StoreError::TooSmall {
-                size,
-                min: self.limits.min_blob_bytes,
-            });
+        if size < min {
+            return Err(StoreError::TooSmall { size, min });
         }
         let (reserved, replacing) = {
             let mut usage = self.usage();

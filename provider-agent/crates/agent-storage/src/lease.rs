@@ -28,6 +28,22 @@ pub trait Leases: Send + Sync {
         genesis: &[u8; 32],
         id: u64,
     ) -> Result<Option<[u8; 32]>, String>;
+
+    /// What the finalized chain `genesis` holds of lease `id`, over or not,
+    /// and at what height, for a write grant. `None` if this is another chain.
+    async fn observed_lease(&self, genesis: &[u8; 32], id: u64) -> Result<Option<Seen>, String>;
+
+    /// The finalized height, as told to a tenant that lists its names.
+    async fn finalized_height(&self) -> Result<u64, String>;
+}
+
+/// A lease as a write grant is checked against it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Seen {
+    /// The lease's provider and recorded end block, if the chain has it.
+    pub lease: Option<([u8; 32], u64)>,
+    /// The finalized height of this view.
+    pub finalized: u64,
 }
 
 /// Why a grant's lease does not let its reader read.
@@ -45,10 +61,14 @@ type Id = ([u8; 32], u64);
 /// the read failed.
 type Answer = (Instant, Result<Option<[u8; 32]>, LeaseError>);
 
+/// The same, for what a write grant reads.
+type View = (Instant, Result<Option<Seen>, LeaseError>);
+
 #[derive(Default)]
 pub(crate) struct Gate {
     source: Option<Arc<dyn Leases>>,
     answers: Mutex<HashMap<Id, Answer>>,
+    views: Mutex<HashMap<Id, View>>,
 }
 
 impl std::fmt::Debug for Gate {
@@ -65,6 +85,7 @@ impl Gate {
         Self {
             source: Some(source),
             answers: Mutex::default(),
+            views: Mutex::default(),
         }
     }
 
@@ -118,6 +139,64 @@ impl Gate {
         answer
     }
 
+    /// The lease a write grant names, as the chain shows it now or a moment
+    /// ago. `None` if the grant is of another chain.
+    pub(crate) async fn observe(
+        &self,
+        genesis: &[u8; 32],
+        id: u64,
+    ) -> Result<Option<Seen>, LeaseError> {
+        let Some(source) = &self.source else {
+            return Err(LeaseError::NoChain);
+        };
+        let lease = (*genesis, id);
+        if let Some((until, view)) = self.views().get(&lease) {
+            if Instant::now() < *until {
+                return *view;
+            }
+        }
+        let asked = Instant::now();
+        let view = tokio::time::timeout(READ, source.observed_lease(genesis, id))
+            .await
+            .unwrap_or_else(|_| Err("the read took too long".to_string()))
+            .map_err(|reason| {
+                tracing::warn!(lease = id, %reason, "the lease of a write grant cannot be read");
+                LeaseError::Unreadable
+            });
+        let until = match view {
+            Ok(_) => asked + FRESH,
+            Err(_) => Instant::now() + FAILED,
+        };
+        let mut views = self.views();
+        if views.len() >= KEPT {
+            let now = Instant::now();
+            views.retain(|_, (until, _)| now < *until);
+            if views.len() >= KEPT {
+                views.clear();
+            }
+        }
+        views.insert(lease, (until, view));
+        view
+    }
+
+    /// The finalized height, or 0 when this node cannot tell.
+    pub(crate) async fn finalized_height(&self) -> u64 {
+        let Some(source) = &self.source else {
+            return 0;
+        };
+        tokio::time::timeout(READ, source.finalized_height())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(0)
+    }
+
+    fn views(&self) -> MutexGuard<'_, HashMap<Id, View>> {
+        self.views
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn answers(&self) -> MutexGuard<'_, HashMap<Id, Answer>> {
         self.answers
             .lock()
@@ -157,6 +236,18 @@ mod tests {
                 // A source that never answers.
                 None => std::future::pending().await,
             }
+        }
+
+        async fn observed_lease(
+            &self,
+            _genesis: &[u8; 32],
+            _id: u64,
+        ) -> Result<Option<Seen>, String> {
+            Err("not asked here".to_string())
+        }
+
+        async fn finalized_height(&self) -> Result<u64, String> {
+            Err("not asked here".to_string())
         }
     }
 

@@ -13,7 +13,7 @@ use agent_core::{
 };
 use agent_inventory::{InventoryManager, SystemResources};
 use agent_storage::{
-    lease::Leases,
+    lease::{Leases, Seen},
     server::{serve, tls_config},
     service::{Service, Timeouts},
     store::{held_bytes, Limits, Store, TenantKey},
@@ -144,6 +144,36 @@ impl Leases for ChainLeases {
             .map_err(|error| error.to_string())?;
         Ok(running_provider(lease.as_ref(), &heads))
     }
+
+    async fn observed_lease(&self, genesis: &[u8; 32], id: u64) -> Result<Option<Seen>, String> {
+        let chain = &self.0;
+        chain.readiness().await.map_err(|error| error.to_string())?;
+        let own = chain
+            .signing_genesis_hash()
+            .await
+            .map_err(|error| error.to_string())?;
+        if own != *genesis {
+            return Ok(None);
+        }
+        let lease = chain
+            .read_lease(id)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(Some(Seen {
+            lease: lease.map(|lease| (lease.provider, u64::from(lease.end))),
+            finalized: self.finalized_height().await?,
+        }))
+    }
+
+    async fn finalized_height(&self) -> Result<u64, String> {
+        let chain = &self.0;
+        chain.readiness().await.map_err(|error| error.to_string())?;
+        let heads = chain
+            .lag_status()
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(heads.finalized.number)
+    }
 }
 
 /// The lease's provider, unless the lease is over. Its end is compared with the
@@ -192,7 +222,9 @@ pub(crate) async fn start(
         Timeouts::default(),
     );
     if let Some(chain) = chain {
-        service = service.with_leases(Arc::new(ChainLeases(chain)));
+        service = service
+            .with_leases(Arc::new(ChainLeases(chain)))
+            .writing_as(public_key);
     }
     let listener = TcpListener::bind(&config.storage.listen_address)
         .await
@@ -207,8 +239,8 @@ pub(crate) async fn start(
         directory = %path.display(),
         quota_bytes = config.storage.quota_bytes,
         tenants = config.storage.tenants.len(),
-        read_grants = readers,
-        "storage node listening (ADR-068: listed tenants and their read grants, no payment, no retention promise)"
+        grants = readers,
+        "storage node listening (ADR-068: listed tenants and their grants, no payment, no retention promise)"
     );
     tokio::spawn(async move {
         if let Err(error) = serve(listener, tls, service).await {
