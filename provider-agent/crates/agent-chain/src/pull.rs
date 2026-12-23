@@ -127,7 +127,7 @@ const SCAN_MAX_PAGES: usize = 16;
 /// so this mirror only decides WHEN the Agent starts trying. A runtime bump
 /// changes it with the exact-match version gate (the Agent refuses the new
 /// runtime until its config moves), never silently.
-const DEPLOYMENT_TIMEOUT_BLOCKS: u32 = 4096;
+pub const DEPLOYMENT_TIMEOUT_BLOCKS: u32 = 4096;
 
 /// Abandon enqueues per lease per process lifetime. The submitter's own
 /// bounded attempts (3 per enqueue) already bound submissions; this bounds

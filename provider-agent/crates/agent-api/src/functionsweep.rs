@@ -91,6 +91,34 @@ impl PendingTie {
     }
 }
 
+/// LY11: the deployment's own deadline has passed when the lease's end has come, or when the
+/// chain would abandon the unstarted lease (the watcher's rule: scheduled_at plus the deployment
+/// timeout, in finalized blocks). A missing record or a failed chain read is not a passed deadline.
+pub async fn start_deadline_passed(
+    chain: &dyn ChainVerifier,
+    lease_id: u64,
+    lease_end_unix: u64,
+    now: u64,
+) -> bool {
+    if now >= lease_end_unix {
+        return true;
+    }
+    let Ok(scheduled) = chain.read_scheduled(lease_id).await else {
+        return false;
+    };
+    // No record: the lease is not scheduled on chain. An ended lease is handled by its own path,
+    // so this does not end the wait by itself.
+    let Some(record) = scheduled else {
+        return false;
+    };
+    let Ok(head) = chain.finalized_head().await else {
+        return false;
+    };
+    let abandon_at =
+        u64::from(record.scheduled_at) + u64::from(agent_chain::pull::DEPLOYMENT_TIMEOUT_BLOCKS);
+    head.number >= abandon_at
+}
+
 /// How many functions are prepared (fetched and pulled) at once. At most one per tenant runs at a
 /// time, so a slow image holds one slot and never the other tenants (FN10).
 pub const FUNCTION_PREPARE_AT_ONCE: usize = 4;
@@ -498,7 +526,7 @@ pub async fn recover_ties(
                     continue;
                 };
                 waiting.not_yet += 1;
-                if now >= waiting.lease_end_unix {
+                if start_deadline_passed(chain, lease_id, waiting.lease_end_unix, now).await {
                     let tries = waiting.not_yet;
                     refuse_for_good(
                         pending,
@@ -554,6 +582,8 @@ mod recovery_tests {
     struct Chain {
         leases: Mutex<BTreeMap<u64, Lease>>,
         reachable: Mutex<bool>,
+        scheduled: Mutex<Option<agent_chain::codec::SchedulingRecord>>,
+        head: Mutex<u64>,
     }
 
     #[async_trait]
@@ -562,7 +592,16 @@ mod recovery_tests {
             "mock"
         }
         async fn finalized_head(&self) -> Result<agent_chain::verifier::FinalizedHead, ChainError> {
-            unimplemented!()
+            Ok(agent_chain::verifier::FinalizedHead {
+                hash: [0; 32],
+                number: *self.head.lock().unwrap(),
+            })
+        }
+        async fn read_scheduled(
+            &self,
+            _lease_id: u64,
+        ) -> Result<Option<agent_chain::codec::SchedulingRecord>, ChainError> {
+            Ok(self.scheduled.lock().unwrap().clone())
         }
         async fn runtime_version(
             &self,
@@ -748,7 +787,35 @@ mod recovery_tests {
         Chain {
             leases: Mutex::new(leases),
             reachable: Mutex::new(true),
+            scheduled: Mutex::new(None),
+            head: Mutex::new(0),
         }
+    }
+
+    /// LY11: the deployment's start limit is the watcher's rule, scheduled_at plus the timeout in
+    /// blocks; the lease's end is the other limit.
+    #[tokio::test]
+    async fn the_start_limit_passes_at_the_abandonment_block_or_the_lease_end() {
+        let chain = chain_with(7, lease(5, LeaseState::Active));
+        let timeout = u64::from(agent_chain::pull::DEPLOYMENT_TIMEOUT_BLOCKS);
+        *chain.scheduled.lock().unwrap() = Some(agent_chain::codec::SchedulingRecord {
+            workload_id_hash: [0; 32],
+            provider: [1; 32],
+            cpu: 1,
+            ram: 1,
+            storage: 1,
+            scheduled_at: 100,
+        });
+        *chain.head.lock().unwrap() = 100 + timeout - 1;
+        assert!(!start_deadline_passed(&chain, 7, u64::MAX, 0).await);
+        *chain.head.lock().unwrap() = 100 + timeout;
+        assert!(start_deadline_passed(&chain, 7, u64::MAX, 0).await);
+        *chain.head.lock().unwrap() = 0;
+        assert!(
+            start_deadline_passed(&chain, 7, 5, 5).await,
+            "the lease's end passes it"
+        );
+        assert!(!start_deadline_passed(&chain, 7, 5, 4).await);
     }
 
     fn fetch_with(outcome: Result<(), FunctionFetchError>) -> Fetch {
