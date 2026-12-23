@@ -493,15 +493,18 @@ impl SpecDelivery {
     pub async fn fetch_layers_part(
         &self,
         lease_id: u64,
+        this_provider: [u8; 32],
     ) -> Result<Option<crate::image_layers_part::LayersPart>, ChainError> {
         let genesis = self.verifier.signing_genesis_hash().await?;
         // LY1: the part is signed by the lease's recorded consumer, so that key is read first.
         // Without a finalized lease there is no key to check against, and no part is used.
-        let consumer =
+        // LY10: the lease must be live (Created or Active) and assigned to this Agent at the same
+        // head as the consumer is read. An ended lease or another provider's has no part for us.
+        let view =
             match crate::callerauth_leases::read_finalized_lease(self.verifier.as_ref(), lease_id)
                 .await
             {
-                Ok(Some(view)) => view.consumer,
+                Ok(Some(view)) => view,
                 Ok(None) | Err(_) => {
                     warn!(
                         lease_id,
@@ -510,11 +513,28 @@ impl SpecDelivery {
                     return Ok(None);
                 }
             };
+        if view.provider != this_provider
+            || view.state == agent_core::callerauth::LeaseViewState::Ended
+        {
+            warn!(
+                lease_id,
+                "the lease is ended or not this Agent's; no layer part"
+            );
+            return Ok(None);
+        }
+        let consumer = view.consumer;
         let candidates = self.channel.named_for(lease_id).await?;
         let path = format!(
             "/envelopes/{lease_id}/{}",
             crate::image_layers_part::LAYERS_PATH_SUFFIX
         );
+        // LY9: every candidate is asked, and the valid part with the latest not_after wins. A part
+        // whose not_after has passed never counts, so an old part cannot hide a renewed one.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut newest: Option<crate::image_layers_part::LayersPart> = None;
         for candidate in &candidates {
             let base = &candidate.base;
             let request = match self
@@ -539,7 +559,17 @@ impl SpecDelivery {
                             .ok()
                         });
                     match opened {
-                        Some(part) => return Ok(Some(part)),
+                        Some(part) if part.not_after_unix > now => {
+                            let later = newest
+                                .as_ref()
+                                .is_none_or(|held| part.not_after_unix > held.not_after_unix);
+                            if later {
+                                newest = Some(part);
+                            }
+                        }
+                        Some(_) => {
+                            warn!(lease_id, locator = %base, "layer part has expired; skipped")
+                        }
                         None => warn!(
                             lease_id,
                             locator = %base,
@@ -553,7 +583,7 @@ impl SpecDelivery {
                 }
             }
         }
-        Ok(None)
+        Ok(newest)
     }
 
     async fn fetch_verified_spec(&self, lease_id: u64) -> Result<Fetched, ChainError> {

@@ -33,8 +33,9 @@ pub const MAX_LAYERS_PART_BYTES: usize = 64 * 1024;
 pub const MAX_LAYERS: usize = 512;
 /// The largest encoded read grant the part may carry.
 pub const MAX_GRANT_BYTES: usize = 16 * 1024;
-/// The most storage nodes one part may name.
-pub const MAX_NODES: usize = 32;
+/// The most storage nodes one part may name: ADR-068 places three copies, so eight is ample and
+/// bounds how many addresses a tenant can make the Agent dial (RH10).
+pub const MAX_NODES: usize = 8;
 /// The largest plaintext of one object (ADR-068: 256 MiB).
 pub const MAX_OBJECT_SIZE: u64 = 256 << 20;
 
@@ -157,10 +158,15 @@ pub fn parse(plain: &[u8]) -> Result<LayersPart, PartError> {
         return Err(PartError::Nodes);
     }
     let mut accounts = HashSet::new();
+    let mut addresses = HashSet::new();
     let mut nodes = Vec::with_capacity(wire.nodes.len());
     for node in wire.nodes {
         let account: [u8; 32] = fixed(&node.account)?;
         if !accounts.insert(account) {
+            return Err(PartError::DuplicateNode);
+        }
+        // The same address at most once per part (RH10).
+        if !addresses.insert(node.address.clone()) {
             return Err(PartError::DuplicateNode);
         }
         if node.address.is_empty()

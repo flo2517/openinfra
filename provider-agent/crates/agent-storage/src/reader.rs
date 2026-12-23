@@ -44,6 +44,16 @@ use crate::storagev1::get_blob_response::Part;
 use crate::storagev1::storage_node_service_client::StorageNodeServiceClient;
 use crate::storagev1::{GetBlobRequest, GetBlobResponse, ReadGrant};
 
+/// Connection attempts one read makes before it gives up on a node (RH10).
+pub const MAX_CONNECT_ATTEMPTS: u32 = 3;
+
+/// The wait after the n-th failed connect of a read: 300 ms, doubling, capped at 5 s (RH10).
+pub fn connect_backoff(failures: u32) -> Duration {
+    let base = Duration::from_millis(300);
+    let shift = failures.saturating_sub(1).min(8);
+    base.saturating_mul(1 << shift).min(Duration::from_secs(5))
+}
+
 /// Most time a node may take to connect and answer the call (the handshake).
 pub const READ_HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
 /// Most time a read may take before its first leaf: connects, call, retries for a node with no
@@ -321,6 +331,7 @@ impl Inner {
     ) -> Result<(), String> {
         // The call, with retries until the pre-leaf deadline (one deadline for all of it, RH2).
         let mut attempt: u32 = 0;
+        let mut connect_failures: u32 = 0;
         let mut reply = loop {
             attempt += 1;
             let now = Instant::now();
@@ -333,8 +344,14 @@ impl Inner {
                 Err(_) => return Err("the node did not answer in time".to_string()),
                 Ok(Ok(reply)) => break reply,
                 Ok(Err(CallError::Connect(_))) => {
-                    // A closed or refused connection: retry at once, with a little jitter.
-                    let wait = jitter(attempt).min(Duration::from_millis(300));
+                    // RH10: a closed or refused connection waits longer each time (300 ms, doubling,
+                    // at most 5 s), and a read gives up after MAX_CONNECT_ATTEMPTS, so a closed
+                    // address is not knocked on endlessly.
+                    connect_failures += 1;
+                    if connect_failures >= MAX_CONNECT_ATTEMPTS {
+                        return Err("the node could not be reached".to_string());
+                    }
+                    let wait = connect_backoff(connect_failures);
                     tokio::time::sleep(wait.min(before.saturating_duration_since(Instant::now())))
                         .await;
                 }
@@ -1089,6 +1106,14 @@ mod tests {
         let (bytes, second) = read_all(good.as_ref(), &digest());
         assert!(second.is_ok(), "{second:?}");
         assert_eq!(bytes, plain);
+    }
+
+    #[test]
+    fn a_closed_address_is_knocked_on_a_bounded_number_of_times_with_a_growing_wait() {
+        assert_eq!(connect_backoff(1), Duration::from_millis(300));
+        assert_eq!(connect_backoff(2), Duration::from_millis(600));
+        assert_eq!(connect_backoff(3), Duration::from_millis(1200));
+        assert_eq!(connect_backoff(20), Duration::from_secs(5));
     }
 
     #[test]
