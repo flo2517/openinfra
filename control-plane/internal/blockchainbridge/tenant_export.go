@@ -15,7 +15,7 @@ import (
 
 // TenantExportFormat names the export file's layout. observe accepts only this
 // value.
-const TenantExportFormat = "openinfra-tenant-export/2"
+const TenantExportFormat = "openinfra-tenant-export/3"
 
 // TenantExport is one lease's tenant-request reading at one finalized anchor,
 // read from one node. Nothing in it is signed: an observer reads it from a node
@@ -40,6 +40,12 @@ type TenantExport struct {
 	Scope              string `json:"scope"`
 	Answer             string `json:"answer"`
 	AnswerReason       string `json:"answer_reason,omitempty"`
+	// The lease at the node's finalized head, at the time of the export: an
+	// observer uses it to refuse a log cut before the lease ended.
+	HeadNumber        string `json:"head"`
+	HeadHash          string `json:"head_hash"`
+	HeadState         string `json:"head_state"`
+	HeadTerminalBlock string `json:"head_terminal_block"`
 }
 
 // ExportTenantRequested reads leaseID at anchorHash. The anchor must be a
@@ -89,6 +95,21 @@ func (c *RPCClient) ExportTenantRequested(ctx context.Context, leaseID uint64, a
 	if err != nil {
 		return TenantExport{}, fmt.Errorf("read lease %d at anchor %s: %w", leaseID, anchor, err)
 	}
+	head := strings.ToLower(finalized)
+	headReading, err := c.ReadTenantRequested(ctx, leaseID, head, bridge)
+	if err != nil {
+		return TenantExport{}, fmt.Errorf("read lease %d at the finalized head %s: %w", leaseID, head, err)
+	}
+	if headReading.Lease.Provider == (tenantcall.Account{}) || headReading.Lease.ResourceHash == [32]byte{} {
+		return TenantExport{}, fmt.Errorf("lease %d has no readable record at the finalized head %s", leaseID, head)
+	}
+	headTerminal, err := c.terminalBlockAt(ctx, leaseID, head)
+	if err != nil {
+		return TenantExport{}, err
+	}
+	if stateName(reading.Lease.State) == "unknown" || stateName(headReading.Lease.State) == "unknown" {
+		return TenantExport{}, fmt.Errorf("lease %d has a state this exporter does not know: refusing to write it", leaseID)
+	}
 	// An empty record (no lease there, or a runtime the reader does not know)
 	// would export empty values that look complete; refuse it.
 	if reading.Lease.Provider == (tenantcall.Account{}) || reading.Lease.ResourceHash == [32]byte{} {
@@ -103,6 +124,12 @@ func (c *RPCClient) ExportTenantRequested(ctx context.Context, leaseID uint64, a
 		return TenantExport{}, err
 	}
 	rotations, err := c.rotationsAt(ctx, reading.Lease.Provider, anchor)
+	if err != nil {
+		return TenantExport{}, err
+	}
+	// A key change after the anchor counts too: the key history is read at the
+	// finalized head as well, so a rotation in between is never missed.
+	headRotations, err := c.rotationsAt(ctx, reading.Lease.Provider, head)
 	if err != nil {
 		return TenantExport{}, err
 	}
@@ -123,7 +150,7 @@ func (c *RPCClient) ExportTenantRequested(ctx context.Context, leaseID uint64, a
 		AnchorNumber:       strconv.FormatUint(anchorNumber, 10),
 		Lease:              strconv.FormatUint(leaseID, 10),
 		Provider:           "0x" + hex.EncodeToString(reading.Lease.Provider[:]),
-		ProviderKeyHistory: rotations > 0,
+		ProviderKeyHistory: rotations > 0 || headRotations > 0,
 		Consumer:           "0x" + hex.EncodeToString(reading.Lease.Consumer[:]),
 		Bridge:             bridgeText,
 		ResourceHash:       "0x" + hex.EncodeToString(reading.Lease.ResourceHash[:]),
@@ -134,6 +161,10 @@ func (c *RPCClient) ExportTenantRequested(ctx context.Context, leaseID uint64, a
 		Scope:              scopeName(reading.Scope),
 		Answer:             answer,
 		AnswerReason:       reason,
+		HeadNumber:         strconv.FormatUint(finalizedNumber, 10),
+		HeadHash:           head,
+		HeadState:          stateName(headReading.Lease.State),
+		HeadTerminalBlock:  headTerminal,
 	}, nil
 }
 
