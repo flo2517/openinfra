@@ -206,6 +206,7 @@ type summaryJSON struct {
 	NetworkEgressMB       uint64 `json:"network_egress_mb"`
 	NetworkIngressMB      uint64 `json:"network_ingress_mb"`
 	GPUSeconds            uint64 `json:"gpu_seconds"`
+	FinalStatement        bool   `json:"final_statement"`
 	MeteringSchemaVersion uint16 `json:"metering_schema_version"`
 	Signature             string `json:"signature"`
 }
@@ -239,6 +240,7 @@ func loadSummary(path string) (blockchainbridge.OnchainMeteringSummary, error) {
 		NetworkEgressMB:       in.NetworkEgressMB,
 		NetworkIngressMB:      in.NetworkIngressMB,
 		GPUSeconds:            in.GPUSeconds,
+		FinalStatement:        in.FinalStatement,
 		MeteringSchemaVersion: in.MeteringSchemaVersion,
 	}
 	copy(summary.Signature[:], sig)
@@ -287,6 +289,7 @@ func fetchUsage(ctx context.Context, out *os.File, endpoint, provider, workload,
 		NetworkEgressMB:       summary.GetNetworkEgressMb(),
 		NetworkIngressMB:      summary.GetNetworkIngressMb(),
 		GPUSeconds:            summary.GetGpuSeconds(),
+		FinalStatement:        summary.GetFinalStatement(),
 		MeteringSchemaVersion: uint16(summary.GetMeteringSchemaVersion()),
 		Signature:             hex.EncodeToString(response.GetSignature()),
 	}, "", "  ")

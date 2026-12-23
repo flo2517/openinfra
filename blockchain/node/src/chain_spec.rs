@@ -49,6 +49,12 @@ pub fn local_testnet_chain_spec() -> Result<ChainSpec, String> {
 /// with `#` are ignored.
 pub const PUBLIC_TESTNET_AUTHORITIES_ENV: &str = "OPENINFRA_PUBLIC_TESTNET_AUTHORITIES_FILE";
 
+/// Environment variable giving the account that receives the protocol fees on
+/// the public testnet, as 32 bytes of hex. Required: with no treasury account
+/// no escrow can be settled (ADR-030), and there is no default because who
+/// receives the fees is the network owner's choice.
+pub const PUBLIC_TESTNET_TREASURY_ENV: &str = "OPENINFRA_PUBLIC_TESTNET_TREASURY";
+
 /// The public testnet preset (issue #340). Unlike the dev and local presets
 /// it carries no keyring keys, no sudo key and no balance endowment: its
 /// authorities come from the operator-supplied file named by
@@ -74,7 +80,8 @@ pub fn public_testnet_chain_spec() -> Result<ChainSpec, String> {
         }
         Err(_) => (String::new(), 0),
     };
-    public_testnet_chain_spec_from(&contents, &allocation, cap)
+    let treasury = std::env::var(PUBLIC_TESTNET_TREASURY_ENV).ok();
+    public_testnet_chain_spec_from(&contents, &allocation, cap, treasury.as_deref())
 }
 
 /// Builds the public testnet spec from the authority file's contents. Split
@@ -84,9 +91,24 @@ pub fn public_testnet_chain_spec_from(
     authority_contents: &str,
     allocation_contents: &str,
     allocation_cap: u64,
+    treasury: Option<&str>,
 ) -> Result<ChainSpec, String> {
+    let treasury = treasury.ok_or_else(|| format!("{PUBLIC_TESTNET_TREASURY_ENV} is required"))?;
+    let treasury = AccountId::from(
+        decode_32_bytes(treasury.trim())
+            .map_err(|error| format!("{PUBLIC_TESTNET_TREASURY_ENV}: {error}"))?,
+    );
     let authorities = parse_public_testnet_authorities(authority_contents)?;
     let balances = parse_public_testnet_allocation(allocation_contents, allocation_cap)?;
+    // The fee cannot be paid to an account that does not exist, so the
+    // treasury must be in the allocation. Nothing is endowed implicitly.
+    let treasury_entry = serde_json::json!(treasury);
+    if !balances.iter().any(|entry| entry[0] == treasury_entry) {
+        return Err(format!(
+            "the {PUBLIC_TESTNET_TREASURY_ENV} account must be in the genesis allocation \
+             ({PUBLIC_TESTNET_ALLOCATION_ENV}), with at least 1 unit"
+        ));
+    }
 
     let aura_authorities: Vec<_> = authorities.iter().map(|(aura, _)| aura.clone()).collect();
     let grandpa_authorities: Vec<_> = authorities
@@ -104,6 +126,7 @@ pub fn public_testnet_chain_spec_from(
     .with_genesis_config_preset_name(sp_genesis_builder::DEV_RUNTIME_PRESET)
     .with_genesis_config_patch(serde_json::json!({
         "sudo": { "key": null },
+        "escrow": { "treasuryAccount": treasury },
         "balances": { "balances": balances },
         "aura": { "authorities": aura_authorities },
         "grandpa": { "authorities": grandpa_authorities }
@@ -271,6 +294,11 @@ fn chain_spec(
     // receive the same 1,000,000-unit float the funding scripts already
     // budget against.
     let mut balance_endowments = vec![serde_json::json!([sudo_account.clone(), 1_000_000])];
+    // The fees go to the funder, or to the sudo account without one: both
+    // exist at genesis, and with no treasury nothing could be settled.
+    let treasury_account = funder_account
+        .clone()
+        .unwrap_or_else(|| sudo_account.clone());
     if let Some(funder_account) = funder_account {
         balance_endowments.push(serde_json::json!([funder_account, 1_000_000]));
     }
@@ -291,6 +319,7 @@ fn chain_spec(
     .with_genesis_config_preset_name(sp_genesis_builder::DEV_RUNTIME_PRESET)
     .with_genesis_config_patch(serde_json::json!({
         "sudo": { "key": sudo_account },
+        "escrow": { "treasuryAccount": treasury_account },
         "balances": { "balances": balance_endowments },
         "aura": { "authorities": aura_authorities },
         "grandpa": { "authorities": grandpa_authorities }
@@ -395,10 +424,12 @@ mod tests {
     }
 
     #[test]
-    fn public_testnet_spec_has_no_sudo_key_no_endowment_and_no_boot_nodes() {
+    fn public_testnet_spec_has_no_sudo_key_no_implicit_endowment_and_no_boot_nodes() {
         let line = format!("{} {}\n", "ab".repeat(32), "cd".repeat(32));
-        let spec = public_testnet_chain_spec_from(&line, "", 0)
-            .expect("one valid authority builds a spec");
+        let treasury = "ef".repeat(32);
+        let spec =
+            public_testnet_chain_spec_from(&line, &format!("{treasury} 1\n"), 1, Some(&treasury))
+                .expect("one valid authority builds a spec");
         let json: serde_json::Value =
             serde_json::from_str(&spec.as_json(false).expect("the spec serializes to JSON"))
                 .expect("the spec JSON parses");
@@ -413,13 +444,26 @@ mod tests {
             patch["sudo"]["key"].is_null(),
             "no sudo key on the public testnet"
         );
-        assert!(
-            patch["balances"]["balances"]
-                .as_array()
-                .expect("balances is an array")
-                .is_empty(),
-            "no genesis endowment until ADR-059 Q11 is decided"
-        );
+        let balances = patch["balances"]["balances"]
+            .as_array()
+            .expect("balances is an array");
+        assert_eq!(balances.len(), 1, "only what the allocation lists");
+        // The fee recipient is the one given, not the dev preset's.
+        assert_eq!(patch["escrow"]["treasuryAccount"], balances[0][0]);
+    }
+
+    #[test]
+    fn public_testnet_spec_refuses_a_missing_or_unfunded_treasury() {
+        let line = format!("{} {}\n", "ab".repeat(32), "cd".repeat(32));
+        let allocation = format!("{} 1\n", "ef".repeat(32));
+        let refused = |treasury: Option<&str>| {
+            public_testnet_chain_spec_from(&line, &allocation, 1, treasury)
+                .err()
+                .expect("the spec is refused")
+        };
+        assert!(refused(None).contains("is required"));
+        assert!(refused(Some("ab")).contains("32 bytes"));
+        assert!(refused(Some(&"12".repeat(32))).contains("genesis allocation"));
     }
 
     #[test]
@@ -455,8 +499,13 @@ mod tests {
     fn public_testnet_spec_carries_the_allocation_it_is_given() {
         let authority = format!("{} {}\n", "ab".repeat(32), "cd".repeat(32));
         let allocation = format!("{} 1000000\n", "ef".repeat(32));
-        let spec = public_testnet_chain_spec_from(&authority, &allocation, 1_000_000)
-            .expect("a spec with an allocation builds");
+        let spec = public_testnet_chain_spec_from(
+            &authority,
+            &allocation,
+            1_000_000,
+            Some(&"ef".repeat(32)),
+        )
+        .expect("a spec with an allocation builds");
         let json: serde_json::Value =
             serde_json::from_str(&spec.as_json(false).expect("the spec serializes"))
                 .expect("the spec JSON parses");

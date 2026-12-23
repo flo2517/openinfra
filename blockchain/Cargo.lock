@@ -10604,12 +10604,16 @@ dependencies = [
  "frame-benchmarking",
  "frame-support",
  "frame-system",
+ "pallet-escrow",
  "pallet-governance",
  "pallet-openinfra-lease",
  "pallet-provider-registry",
  "pallet-reputation",
  "pallet-resource-market",
  "pallet-scheduling",
+ "pallet-timestamp",
+ "sp-core",
+ "sp-io",
  "sp-runtime",
 ]
 
