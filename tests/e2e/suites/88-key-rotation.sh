@@ -168,7 +168,7 @@ log "validator pass: account $validator_account kept, its new key asked to exit 
   || fail "could not stop control-plane"
 register_cleanup "${compose[*]} start control-plane >/dev/null 2>&1 || true"
 
-(cd "$agent_dir" && "$E2E_BIN_DIR/agent-cli" init >/dev/null) \
+(cd "$agent_dir" && "$E2E_BIN_DIR/agent-cli" init --chain-mode off >/dev/null) \
   || fail "agent-cli init failed"
 prepare_agent_for_bonded_join "$agent_dir" "rotation-agent" \
   || fail "could not fund, register and verify the rotating provider"

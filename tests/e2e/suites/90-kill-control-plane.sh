@@ -13,7 +13,7 @@
 #     is coarse on purpose: suite 70 passing means these three rows pass;
 #     suite 70 failing marks all three as failed, with its log path.
 #
-#   - Every row but K8 must read "pass": a row that was not exercised fails the
+#   - Every row must read "pass": a row that was not exercised fails the
 #     suite like a failed one. Rows:
 #       K1  provider join without the Control Plane: suite 85, run as a child.
 #       K5  stop by the tenant with the Control Plane down: suite 70's row 1
@@ -23,9 +23,11 @@
 #       K7  escrow settlement to the provider: suite 91 (its hook), from the Agent's
 #           signed usage with no Control Plane: a charge above zero, then the same
 #           amount on the provider's balance after the dispute window.
-#       K8  private networking between workloads of one lease: expected
-#           "non disponible" for step 1 (ADR-043 §6): the P2P mesh (#53) is a
-#           Stage 2 deliverable, not yet built.
+#       K8  private networking between workloads (ADR-065): suite 99 rows 1 to
+#           3, run as a child after the others. Two workloads of one tenant
+#           network on two providers reach each other with the Control Plane
+#           stopped, never in clear; a workload outside the network does not.
+#           Needs the WireGuard kernel module.
 #       K9  reconstruction of workload state by an authorized party: covered
 #           by the "K9" block below (ADR-043 §2, issue #339). One workload
 #           reaches RUNNING with the CP up; its signed WORKLOAD_LIFECYCLE log
@@ -69,7 +71,7 @@ for r in "${rows[@]}"; do
 done
 row_note[K6]="la suite 91 n'a pas tourné"
 row_note[K7]="la suite 91 n'a pas tourné"
-row_note[K8]="attendu à l'étape 1 : le mesh P2P (#53) est une livraison de l'étape 2 (ADR-043 §6)"
+row_note[K8]="la suite 99 n'a pas tourné"
 row_note[K9]="pas de suite qui reconstruit l'état depuis la chaîne et le journal signé"
 
 # --- K9 (ADR-043 §2, issue #339): observe one workload with the CP stopped ---
@@ -298,6 +300,18 @@ fi
 row_status[K9]="$row_k9"
 row_note[K9]="$k9_note"
 
+# Last: its two Agents leave offers on chain that no later suite should meet.
+sub99_log="$sub_log_dir/suite-99.log"
+log "running suite 99 rows 1 to 3 (evidence for K8); log: $sub99_log"
+if E2E_MESH_ROWS=k8 bash "$repo_root/tests/e2e/suites/99-mesh.sh" >"$sub99_log" 2>&1; then
+  sub99_status="pass"
+  row_status[K8]="pass"; row_note[K8]="suite 99 lignes 1 à 3 : deux workloads d'un réseau, deux fournisseurs, Control Plane arrêté, rien en clair ; hors réseau, rien ne passe"
+else
+  sub99_status="fail"
+  row_status[K8]="fail"; row_note[K8]="suite 99 a échoué ; journal : $sub99_log"
+  tail -n 60 "$sub99_log" >&2 || true
+fi
+
 
 {
   echo "# Kill-Control-Plane report (issue #338, ADR-043 §2)"
@@ -307,6 +321,7 @@ row_note[K9]="$k9_note"
   echo "- Suite 85 (evidence K1): ${sub85_status:-not run}"
   echo "- Suite 70 (evidence K2-K4): $sub70_status"
   echo "- Suite 91 (K6, K7 via the suite 70 hook): $sub91_status"
+  echo "- Suite 99 rows 1-3 (evidence K8): $sub99_status"
   echo
   echo "| Row | Statut | Détail |"
   echo "|---|---|---|"
@@ -318,14 +333,13 @@ row_note[K9]="$k9_note"
 cat "$report_file"
 log "report written to $report_file"
 
-# K8 is step 2's (ADR-043 §6). Every other row must read "pass": one that was not
-# exercised is not a success.
+# Every row must read "pass": one that was not exercised is not a success.
 statuses=()
 for r in "${rows[@]}"; do
-  [[ "$r" == "K8" ]] || statuses+=("$r=${row_status[$r]}")
+  statuses+=("$r=${row_status[$r]}")
 done
 not_passed="$(k67_not_passed "${statuses[@]}" | tr '\n' ' ')"
 if [[ -n "$not_passed" ]]; then
   fail "row(s) not passed: $not_passed-- see $report_file and $sub_log"
 fi
-log "K1 to K7 and K9 passed; K8 is not part of step 1 (see report)"
+log "K1 to K9 passed (see report)"

@@ -158,8 +158,9 @@ invoke_as() {
     --genesis-hex "$genesis_hex" --provider-hex "$provider_id" \
     --lease-id "$2" --input "$3" 2>"$test_dir/invoke.err"
 }
-# The owner's call on a function whose input "hi" is hex 6869: the image echoes "ok:6869".
-owner_call_ok() { [[ "$(invoke_as "$owner_seed" "$lease" hi 2>/dev/null || true)" == "ok:6869" ]]; }
+# The owner's call on a function whose input "hi" is hex 6869. The fixture decodes OI_INVOKE_BODY
+# and replies "ok:hi|net=..|ro=..|tmp=..", so the reply is matched by its "ok:hi|" prefix.
+owner_call_ok() { [[ "$(invoke_as "$owner_seed" "$lease" hi 2>/dev/null || true)" == ok:hi\|* ]]; }
 # Once the lease has ended and the sweep has removed its function, the Agent answers
 # NotFound with this exact text. A refusal with any other text does not count.
 owner_call_not_found() {
@@ -194,9 +195,9 @@ provider_out="$(sed -n 's/^provider: *//p' "$submit_out" | tr -d '[:space:]')"
 [[ "$provider_out" == "$provider_id" ]] \
   || { dump_placement; fail "step 1: lease $lease went to provider '$provider_out', not this suite's Agent $provider_id (zone $run_zone)"; }
 grep -q '^delivered:' "$submit_out" || { dump_placement; fail "step 1: the spec envelope was not delivered (see $submit_out)"; }
-wait_until 180 3 "step 1: the owner's call returns ok:6869" owner_call_ok \
-  || { dump_placement; fail "step 1: the owner's call never returned ok:6869 (last error: $(cat "$test_dir/invoke.err" 2>/dev/null))"; }
-log "step 1 ok: lease $lease, owner call returned ok:6869"
+wait_until 180 3 "step 1: the owner's call returns ok:hi|" owner_call_ok \
+  || { dump_placement; fail "step 1: the owner's call never returned ok:hi| (last error: $(cat "$test_dir/invoke.err" 2>/dev/null))"; }
+log "step 1 ok: lease $lease, owner call returned ok:hi|"
 
 # --- step 2: a second tenant calling the same function and lease is refused --
 if invoke_as "$other_seed" "$lease" hi >/dev/null 2>&1; then
@@ -214,8 +215,8 @@ count_starts() { grep -cE "function container started.*start=\"?$1\"?" "$agent_d
 cold_before="$(count_starts cold)"
 first="$(invoke_as "$owner_seed" "$lease" hi 2>/dev/null || true)"
 second="$(invoke_as "$owner_seed" "$lease" hi 2>/dev/null || true)"
-[[ "$first" == "ok:6869" && "$second" == "ok:6869" ]] \
-  || fail "step 3: repeated calls did not both return ok:6869 (got '$first' then '$second')"
+[[ "$first" == ok:hi\|* && "$second" == ok:hi\|* ]] \
+  || fail "step 3: repeated calls did not both return ok:hi| (got '$first' then '$second')"
 [[ "$(count_starts cold)" -eq $((cold_before + 2)) ]] \
   || fail "step 3: the two calls did not each log a container start (see $agent_dir/start.log)"
 [[ "$(count_starts warm)" -eq 0 ]] || fail "step 3: a warm start was logged, which this build does not produce"
@@ -236,10 +237,10 @@ wait_until 15 1 "the restarted Agent's heartbeat" heartbeat_ttl_positive "$provi
   || fail "step 4: the restarted Agent never reported a heartbeat (see $agent_dir/start.log)"
 cold_before_restart_check="$(count_starts cold)"
 wait_until 120 3 "step 4: the owner's call after restart" owner_call_ok \
-  || fail "step 4: the owner's call after restart never returned ok:6869 (see $agent_dir/start.log)"
+  || fail "step 4: the owner's call after restart never returned ok:hi| (see $agent_dir/start.log)"
 [[ "$(count_starts cold)" -gt "$cold_before_restart_check" ]] \
   || fail "step 4: the first call after the restart was not logged as a cold start"
-log "step 4 ok: after SIGKILL and restart the owner's call returned ok:6869, logged as a cold start"
+log "step 4 ok: after SIGKILL and restart the owner's call returned ok:hi|, logged as a cold start"
 
 # --- step 5: stop the lease; the function is no longer served -----------------
 "$E2E_BIN_DIR/tenantctl" stop --wallet "$owner_seed" --chain "$chain_rpc" --lease-id "$lease" \
