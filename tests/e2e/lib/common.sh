@@ -215,6 +215,35 @@ workload_state_is() {
   [[ "$(workload_state "$1")" == "$2" ]]
 }
 
+# release_workload <api_key> <wid> -- the cleanup for a workload a suite
+# submitted. It asks the Control Plane to stop the workload, the same path a
+# tenant takes (`workloadctl stop`), so the Provider Agent sees the stop and
+# releases the capacity it reserved (agent-core's local state). It waits up to
+# 30 s for STOPPED or FAILED, and only then removes the container, as a
+# fallback for a stop that never landed. Removing the container first, as the
+# bare `docker rm -f` cleanups did, left the Agent's capacity reserved
+# (issue #152). Best-effort and bounded: a cleanup never fails a suite.
+release_workload() {
+  local api_key="$1" wid="$2" waited=0 state="" container_id=""
+  OPENINFRA_API_KEY="$api_key" "$E2E_BIN_DIR/workloadctl" stop "$wid" >/dev/null 2>&1 || true
+  while (( waited < 30 )); do
+    state="$(workload_state "$wid" 2>/dev/null || true)"
+    case "$state" in
+      ""|STOPPED|FAILED) break ;;
+    esac
+    sleep 3
+    waited=$((waited + 3))
+  done
+  if [[ -n "$state" && "$state" != STOPPED && "$state" != FAILED ]]; then
+    log "release_workload: $wid did not reach STOPPED or FAILED within 30s (last state: $state); removing its container as a fallback"
+  fi
+  container_id="$(psql_exec "SELECT container_id FROM workloads WHERE workload_id='$wid';" 2>/dev/null | tr -d '[:space:]' || true)"
+  if [[ -n "$container_id" ]]; then
+    docker rm -f "$container_id" >/dev/null 2>&1 || true
+  fi
+  return 0
+}
+
 workload_state_is_not() {
   [[ "$(workload_state "$1")" != "$2" ]]
 }

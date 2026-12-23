@@ -290,7 +290,7 @@ func TestLayersPartOfAMillisecondNotAfterIsRefused(t *testing.T) {
 }
 
 func TestLayersStoreDeletesOnlyTheReadPart(t *testing.T) {
-	store := NewLayersStore(4)
+	store := NewLayersStore(4, 16)
 	var consumer [32]byte
 	if err := store.Put(5, []byte("old"), 100, consumer); err != nil {
 		t.Fatal(err)
@@ -307,10 +307,10 @@ func TestLayersStoreDeletesOnlyTheReadPart(t *testing.T) {
 }
 
 func TestLayersStorePerConsumerShareAndStoreBound(t *testing.T) {
-	store := NewLayersStore(maxLayersPerConsumer + 4)
+	store := NewLayersStore(defaultLayersPerConsumer+4, defaultLayersPerConsumer)
 	var greedy, other [32]byte
 	greedy[0], other[0] = 1, 2
-	for leaseID := uint64(1); leaseID <= maxLayersPerConsumer; leaseID++ {
+	for leaseID := uint64(1); leaseID <= defaultLayersPerConsumer; leaseID++ {
 		if err := store.Put(leaseID, []byte("p"), 100, greedy); err != nil {
 			t.Fatalf("lease %d refused: %v", leaseID, err)
 		}
@@ -324,5 +324,63 @@ func TestLayersStorePerConsumerShareAndStoreBound(t *testing.T) {
 	store.Delete(1)
 	if err := store.Put(1001, []byte("p"), 100, greedy); err != nil {
 		t.Fatalf("a freed share was not released: %v", err)
+	}
+}
+
+// TestLayersStoreLimitsAreOptions: the bounds come from the mailbox's options (LY6b), and the
+// defaults match the spec store's first bound.
+func TestLayersStoreLimitsAreOptions(t *testing.T) {
+	server, _, _, _ := testServer(t)
+	if server.layers.Bound() != defaultLayersLeases || defaultLayersLeases < 1024 {
+		t.Fatalf("default bound = %d, want at least the spec store's 1024", server.layers.Bound())
+	}
+	if err := server.ConfigureLayers(7, 2); err != nil {
+		t.Fatal(err)
+	}
+	if server.layers.Bound() != 7 {
+		t.Fatalf("configured bound = %d, want 7", server.layers.Bound())
+	}
+	if err := server.ConfigureLayers(0, 2); err == nil {
+		t.Fatal("a bound below 1 is accepted")
+	}
+}
+
+// TestSr25519SharedFrameVectorIsChecked checks the Agent's Sr25519 example with the mailbox's
+// verifier (LY5): the same bytes the Agent's test checks.
+func TestSr25519SharedFrameVectorIsChecked(t *testing.T) {
+	raw, err := os.ReadFile("../../../provider-agent/crates/agent-chain/testdata/image-layers-frame-sr25519.json")
+	if err != nil {
+		t.Fatalf("read the Sr25519 vector: %v", err)
+	}
+	var vector struct {
+		Genesis  string `json:"genesis"`
+		LeaseID  uint64 `json:"lease_id"`
+		Consumer string `json:"consumer"`
+		NotAfter uint64 `json:"not_after"`
+		Scheme   uint8  `json:"scheme"`
+		Sealed   string `json:"sealed"`
+		Message  string `json:"message"`
+		Frame    string `json:"frame"`
+	}
+	if err := json.Unmarshal(raw, &vector); err != nil {
+		t.Fatal(err)
+	}
+	genesis, _ := hex.DecodeString(vector.Genesis)
+	consumer, _ := hex.DecodeString(vector.Consumer)
+	sealed, _ := hex.DecodeString(vector.Sealed)
+	frame, _ := hex.DecodeString(vector.Frame)
+	message, _ := hex.DecodeString(vector.Message)
+	var g, c [32]byte
+	copy(g[:], genesis)
+	copy(c[:], consumer)
+	if vector.Scheme != uint8(walletlogin.SchemeSr25519) {
+		t.Fatalf("scheme = %d, want 1", vector.Scheme)
+	}
+	if !bytes.Equal(envelopesig.LayersFrameMessage(g, vector.LeaseID, vector.NotAfter, sealed), message) {
+		t.Fatal("the Sr25519 vector's message is not the mailbox's message")
+	}
+	notAfter, _, ok := envelopesig.VerifyLayersFrame(g, vector.LeaseID, frame, c)
+	if !ok || notAfter != vector.NotAfter {
+		t.Fatal("the Sr25519 vector does not verify")
 	}
 }
