@@ -76,6 +76,18 @@
       <dt>Mis à jour au bloc</dt><dd id="bucket-updated"></dd>
       <dt>Dépôt</dt><dd id="bucket-deposit"></dd>
     </dl>
+    <h2>Files d’attente (lecture)</h2>
+    <form id="queue-form">
+      <label>Compte du propriétaire (hex, 32 octets) <input name="owner" required autocomplete="off"></label>
+      <label>Identifiant de la file (hex, 32 octets) <input name="queue" required autocomplete="off"></label>
+      <button type="submit" disabled>Lire la file</button>
+    </form>
+    <p id="queue-status" role="status"></p>
+    <dl id="queue-detail" hidden>
+      <dt>Engagement</dt><dd id="queue-commitment"></dd>
+      <dt>Version</dt><dd id="queue-version"></dd>
+      <dt>Retirée</dt><dd id="queue-retired"></dd>
+    </dl>
     <h2>Fournisseurs (offres finalisées)</h2>
     <p id="catalogue-status" role="status"></p>
     <table>
