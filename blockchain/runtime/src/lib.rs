@@ -1635,7 +1635,7 @@ impl pallet_resource_market::WeightInfo for ResourceMarketWeightInfo {
     }
 
     fn remove_offer() -> Weight {
-        measured(73_850_000, 36_784, 8, 6)
+        measured(73_850_000, 33_299, 7, 4)
     }
 
     fn declare_offer_attributes() -> Weight {
@@ -2376,7 +2376,7 @@ impl pallet_availability::WeightInfo for AvailabilityWeightInfo {
     }
 
     fn submit_proof() -> Weight {
-        measured(41_550_000, 3_899, 7, 5)
+        measured(44_000_000, 3_899, 8, 5)
     }
 }
 
@@ -2384,7 +2384,7 @@ impl pallet_availability::WeightInfo for AvailabilityWeightInfo {
 pub struct GatewayWeightInfo;
 impl pallet_gateway::WeightInfo for GatewayWeightInfo {
     fn register() -> Weight {
-        measured(55_213_000, 173, 7, 4)
+        measured(62_000_000, 173, 7, 4)
     }
 
     fn deregister() -> Weight {
@@ -2396,7 +2396,7 @@ impl pallet_gateway::WeightInfo for GatewayWeightInfo {
     }
 
     fn update() -> Weight {
-        measured(30_000_000, 173, 5, 3)
+        measured(30_000_000, 342, 5, 3)
     }
 }
 
@@ -2413,7 +2413,7 @@ impl pallet_gateway::Config for Runtime {
 pub struct EpochWeightInfo;
 impl pallet_epoch::WeightInfo for EpochWeightInfo {
     fn create() -> Weight {
-        measured(54_330_000, 103, 6, 4)
+        measured(65_000_000, 103, 6, 4)
     }
 
     fn advance() -> Weight {
@@ -2421,7 +2421,7 @@ impl pallet_epoch::WeightInfo for EpochWeightInfo {
     }
 
     fn remove() -> Weight {
-        measured(50_370_000, 385, 6, 4)
+        measured(58_000_000, 385, 6, 4)
     }
 }
 
@@ -2527,7 +2527,7 @@ impl pallet_network_validator::EscrowPayerInspector<interface::AccountId>
 pub struct NetworkValidatorWeightInfo;
 impl pallet_network_validator::WeightInfo for NetworkValidatorWeightInfo {
     fn register_validator() -> Weight {
-        measured(91_820_000, 9_321, 9, 5)
+        measured(91_820_000, 9_408, 9, 5)
     }
 
     // Walks the governance electorate (`may_leave`, ADR-049 Amendment 4).
@@ -2536,7 +2536,7 @@ impl pallet_network_validator::WeightInfo for NetworkValidatorWeightInfo {
     }
 
     fn withdraw_unbonded() -> Weight {
-        measured(88_080_000, 9_429, 8, 6)
+        measured(88_080_000, 9_479, 8, 6)
     }
 
     fn suspend() -> Weight {
@@ -2548,19 +2548,19 @@ impl pallet_network_validator::WeightInfo for NetworkValidatorWeightInfo {
     }
 
     fn submit_evidence() -> Weight {
-        measured(97_000_000, 11_758, 11, 3)
+        measured(115_000_000, 11_860, 11, 3)
     }
 
     fn close_round() -> Weight {
-        measured(565_000_000, 14_978, 75, 70)
+        measured(620_000_000, 14_978, 75, 70)
     }
 
     fn dispute_round() -> Weight {
-        measured(363_800_000, 18_842, 47, 39)
+        measured(363_800_000, 19_013, 47, 39)
     }
 
     fn resolve_dispute() -> Weight {
-        measured(1_529_000_000, 27_598, 109, 104)
+        measured(1_529_000_000, 27_631, 109, 104)
     }
 
     fn expire_dispute() -> Weight {
@@ -2568,7 +2568,7 @@ impl pallet_network_validator::WeightInfo for NetworkValidatorWeightInfo {
     }
 
     fn clear_round() -> Weight {
-        measured(80_000_000, 9_819, 6, 4)
+        measured(90_000_000, 5_932, 6, 4)
     }
 }
 
@@ -2728,7 +2728,7 @@ impl pallet_governance::WeightInfo for GovernanceWeightInfo {
         measured(
             1_813_000_000,
             36_852 + Self::SUSPENDED_PROOF,
-            263 + Self::SUSPENDED_READS,
+            264 + Self::SUSPENDED_READS,
             3,
         )
     }
@@ -2737,13 +2737,13 @@ impl pallet_governance::WeightInfo for GovernanceWeightInfo {
         measured(
             1_806_000_000,
             33_239 + Self::SUSPENDED_PROOF,
-            263 + Self::SUSPENDED_READS,
+            264 + Self::SUSPENDED_READS,
             4,
         )
     }
 
     fn expire() -> Weight {
-        measured(47_800_000, 4_508, 6, 4)
+        measured(56_000_000, 4_508, 7, 4)
     }
 
     fn admit_validator() -> Weight {
