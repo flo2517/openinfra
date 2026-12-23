@@ -26,6 +26,13 @@ service StorageNodeService {
   rpc ChallengeBlob(ChallengeBlobRequest) returns (ChallengeBlobResponse);
   // Deletes the caller's blob. Deleting a blob that is not held succeeds.
   rpc DeleteBlob(DeleteBlobRequest) returns (DeleteBlobResponse);
+  // ADR-068 Amendment 2: stores a blob under a name, in the namespace of the
+  // tenant that signed the grant. The caller is the Agent the grant names, not
+  // the tenant. The first message is the header, the others are data.
+  rpc PutGrantedBlob(stream PutGrantedBlobRequest) returns (PutGrantedBlobResponse);
+  // Lists the caller's named blobs under a prefix, in byte order of the names.
+  // It returns no contents, and cannot prove that nothing was left out.
+  rpc ListNamedBlobs(ListNamedBlobsRequest) returns (ListNamedBlobsResponse);
 }
 
 message PutBlobHeader {
@@ -119,4 +126,69 @@ message GrantedBlob {
   bytes blob_id = 1;
   // The size of the stored blob. The node's read allowance is computed from it.
   uint64 size_bytes = 2;
+}
+
+// ADR-068 Amendment 2: a tenant lets one Agent write observation objects under
+// one lease, up to a limit per day and in total.
+message WriteGrant {
+  // The signed bytes, a fixed layout: "OIWG", version 1, genesis [32],
+  // lease u64, agent [32], streams u8, max day bytes u64, max total bytes u64,
+  // expiry finalized height u64, node count u8 (at most 3), node accounts
+  // [32] each. Integers are little-endian. No trailing bytes.
+  bytes body = 1;
+  // The tenant's composite public key: its Ed25519 storage key, then an
+  // ML-DSA-65 key. The node holds its BLAKE2b-256, as for a read grant.
+  bytes public_key = 2;
+  // Composite signature over body, context "openinfra/storage-write-grant/v1".
+  bytes signature = 3;
+}
+
+message PutGrantedBlobHeader {
+  WriteGrant grant = 1;
+  // observation/<lease>/<stdout|stderr|metrics>/<32 hex>/<leaf>, where leaf is
+  // <20 digits>.sealed or head-<20 digits>-<20 digits or "none">.head.
+  string name = 2;
+  // As in PutBlobHeader.
+  bytes blob_id = 3;
+  uint64 size_bytes = 4;
+}
+
+message PutGrantedBlobRequest {
+  oneof part {
+    PutGrantedBlobHeader header = 1;
+    bytes data = 2;
+  }
+}
+
+message PutGrantedBlobResponse {
+  bytes blob_id = 1;
+  uint64 size_bytes = 2;
+  // The finalized height at which the node first accepted this name.
+  uint64 accepted_height = 3;
+}
+
+message ListNamedBlobsRequest {
+  // Starts with "observation/<lease>/".
+  string prefix = 1;
+  // Only names after this one. Empty for the first page.
+  string start_after = 2;
+  // At most 1000.
+  uint32 limit = 3;
+}
+
+message NamedBlob {
+  string name = 1;
+  bytes blob_id = 2;
+  uint64 size_bytes = 3;
+  uint64 accepted_height = 4;
+  // False when the node no longer holds the blob.
+  bool held = 5;
+}
+
+message ListNamedBlobsResponse {
+  repeated NamedBlob entries = 1;
+  // More names follow the last entry.
+  bool more = 2;
+  // The node's finalized height when it answered; 0 if it reads no chain.
+  uint64 finalized_height = 3;
 }
