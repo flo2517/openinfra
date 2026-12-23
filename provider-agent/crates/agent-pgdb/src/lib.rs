@@ -21,8 +21,7 @@ use uuid::Uuid;
 pub const PASSWORD_FILE_ENV: &str = "POSTGRES_PASSWORD_FILE";
 /// The secret name the password is stored under in the secret store.
 pub const PASSWORD_SECRET_NAME: &str = "postgres_password";
-/// Where PostgreSQL keeps its data inside the container.
-/// The volume mounts at the PostgreSQL 18 tree (DR6); PGDATA names the data directory inside it.
+/// The volume's mount point: the whole PostgreSQL 18 tree, so the data is on the quota'd, retained volume (DR6).
 pub const DATA_DIR: &str = "/var/lib/postgresql";
 pub const PGDATA: &str = "/var/lib/postgresql/18/docker";
 

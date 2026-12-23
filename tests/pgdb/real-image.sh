@@ -55,6 +55,8 @@ chmod 0444 pg_hba.conf postgres_password
 
 # 3. Verifier: made by a throwaway server from the tenant's generated password (the tool's job in production).
 TENANT_PASSWORD="$(openssl rand -hex 24)"
+CLIENT=(docker run --rm --network "$NET" -v "$WORK/root.pem:/root.pem:ro" -e "PGPASSWORD=$TENANT_PASSWORD" --entrypoint sh "$IMAGE" -c)
+TENANT_URL="postgresql://$ROLE@$NAME:5432/$DB?sslmode=verify-full&sslrootcert=/root.pem&channel_binding=disable"
 docker network create --internal "$NET" >/dev/null
 docker run -d --rm --name "pgdb-verifier-$$" --network "$NET" -e POSTGRES_PASSWORD="$SUPER_PASSWORD" \
   -e POSTGRES_USER="$SUPER" -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 "$IMAGE" >/dev/null
@@ -123,8 +125,6 @@ GOT="$("${CLIENT[@]}" "psql '$TENANT_URL' -qtAX -c 'select x from persist_check'
 ok "the data survives a recreate of the container on the same volume"
 
 # 6. Clients on the same network, with the tenant's root certificate for verify-full.
-CLIENT=(docker run --rm --network "$NET" -v "$WORK/root.pem:/root.pem:ro" -e "PGPASSWORD=$TENANT_PASSWORD" --entrypoint sh "$IMAGE" -c)
-TENANT_URL="postgresql://$ROLE@$NAME:5432/$DB?sslmode=verify-full&sslrootcert=/root.pem&channel_binding=disable"
 
 if ! OUT="$("${CLIENT[@]}" "psql '$TENANT_URL' -qtAX -c 'select 1'" 2>&1)"; then
   echo "$OUT" >&2

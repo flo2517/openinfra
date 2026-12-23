@@ -11,10 +11,9 @@ use agent_executor::SECRETS_MOUNT_PATH;
 pub const PASSWORD_FILE_ENV: &str = "POSTGRES_PASSWORD_FILE";
 /// The secret name the password is stored under in the secret store.
 pub const PASSWORD_SECRET_NAME: &str = "postgres_password";
-/// Where PostgreSQL keeps its data inside the container.
 /// The volume's mount point: the whole PostgreSQL 18 tree, so the data is on the quota'd, retained volume (DR6).
 pub const DATA_DIR: &str = "/var/lib/postgresql";
-/// The data directory, set explicitly: the PostgreSQL 18 image keeps its data under the mount point (DR6).
+/// The data directory, set explicitly as PGDATA: the PostgreSQL 18 image keeps its data under the mount point (DR6).
 pub const PGDATA: &str = "/var/lib/postgresql/18/docker";
 
 /// The Agent's own access file, in the secret mount (DP16 revision 3): applied at every start with
@@ -115,6 +114,7 @@ pub fn check_server_identity(
     check_server_key_pair(cert_pem, key_pem)
 }
 
+/// The signed `server_key` must be the SHA-256 of the server certificate's SPKI (DP16 section 2, DT3).
 pub fn check_server_pin(cert_pem: &[u8], server_key: &[u8]) -> Result<(), PgError> {
     use sha2::{Digest, Sha256};
     let refused = |why: &str| {
@@ -221,7 +221,7 @@ pub enum StartMode {
 
 /// What the Agent knows about the data directory before a start.
 pub struct DataDirFacts<'a> {
-    /// Whether the data directory exists on the volume.
+    /// Whether PGDATA exists on the volume. The mount point always exists, so this is about PGDATA, not the mount (DT2).
     pub present: bool,
     /// The contents of the data directory's PG_VERSION file, if there is one.
     pub pg_version: Option<&'a str>,
