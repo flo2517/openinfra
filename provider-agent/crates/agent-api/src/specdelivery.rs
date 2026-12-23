@@ -545,9 +545,10 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         let already_running = records
             .iter()
             .any(|record| record.phase.consumes_capacity());
-        // RUNNING is written only for the first deploy of this lease: no local
-        // record yet. The executor writes the record, so a redelivery finds it.
-        let first_deploy = records.is_empty();
+        // RUNNING is written once per container: unless an earlier record
+        // already holds the container the deploy returns. A failed first deploy
+        // leaves a record with no such container, so its retry still records.
+        let records_before = records.clone();
         if !already_running {
             self.check_payment(
                 lease_id,
@@ -593,10 +594,12 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                 warn!(lease_id, %error, "the verified deploy is not recorded: this workload cannot be restarted if it fails");
             }
         }
-        // ADR-039 Amendment 1: RUNNING is written once, for the first deploy of a
-        // lease with no running record. A deploy over a running record (a
-        // restarted Agent that finds the container) writes nothing new.
-        if first_deploy {
+        // ADR-039 Amendment 1: RUNNING for the deploy's container, unless an
+        // earlier record already holds it (a restarted Agent that finds it).
+        let container_recorded = records_before
+            .iter()
+            .any(|record| record.container_id.as_deref() == Some(container_id.as_str()));
+        if !container_recorded {
             if let Some(attestor) = self.attestor.as_ref() {
                 match crate::attestation_payload::running(
                     &container_id,
@@ -1361,7 +1364,7 @@ mod tests {
                     lease_id: "4294967303".to_string(),
                     image: "docker.io/library/nginx:latest".to_string(),
                     spec_hash: [0x42; 32],
-                    container_id: Some("container-1".to_string()),
+                    container_id: Some("container-pull-1".to_string()),
                     vm_handle: None,
                     runtime: agent_core::local_state::WorkloadRuntime::Container,
                     phase: agent_core::local_state::WorkloadPhase::Running,
@@ -1384,6 +1387,55 @@ mod tests {
         assert!(
             attestor.0.lock().unwrap().is_empty(),
             "a deploy over an existing record writes no RUNNING"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retry_after_a_failed_first_deploy_still_records_running() {
+        // The failed first deploy left a record with no container. The retry's
+        // container is new to the record, so its RUNNING is written.
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let attestor = Arc::new(RecordingAttestor::default());
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        handler
+            .local_state
+            .reserve_workload(
+                &agent_core::local_state::WorkloadRecord {
+                    tenant: None,
+                    tenant_network: false,
+                    volume_uuid: None,
+                    tenant_key: None,
+                    gpu_devices: Vec::new(),
+                    workload_id: "tenant-wl-1".to_string(),
+                    lease_id: "4294967303".to_string(),
+                    image: "docker.io/library/nginx:latest".to_string(),
+                    spec_hash: [0x42; 32],
+                    container_id: None,
+                    vm_handle: None,
+                    runtime: agent_core::local_state::WorkloadRuntime::Container,
+                    phase: agent_core::local_state::WorkloadPhase::Failed,
+                    egress_mbps: 0,
+                    rate_limited: false,
+                    lease_end: Some(17_000_003_600),
+                    volume_mounts: Vec::new(),
+                    security_group_rules: None,
+                    security_groups_applied: false,
+                    verified_deploy: None,
+                },
+                8,
+            )
+            .expect("plant the failed record");
+        let handler = handler.with_attestor(attestor.clone());
+        handler
+            .on_verified_spec(verified(spec_bytes("tenant-wl-1", 1.5, 256)))
+            .await
+            .expect("the retry deploys");
+        assert_eq!(
+            attestor.0.lock().unwrap().len(),
+            1,
+            "the deploy that ran writes its RUNNING"
         );
     }
 
