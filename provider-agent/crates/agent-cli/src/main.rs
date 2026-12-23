@@ -991,19 +991,6 @@ async fn handle_start(dev: bool) -> Result<()> {
         None
     };
 
-    // ADR-065: the mesh between a tenant's leases, off unless the operator
-    // enables it. Off, it takes down what an earlier run left.
-    match mesh::configured(
-        &config,
-        chain_verifier.as_ref(),
-        identity_manager.clone(),
-        chain_account,
-        Arc::clone(&local_state),
-    )? {
-        Some(mesh) => mesh.spawn()?,
-        None => mesh::take_down(&config),
-    }
-
     // ADR-067: tenant-signed RPCs are off unless the operator enables them.
     // Enabling them needs the chain source the lease reads come from.
     let tenant_gate = match (
@@ -1131,6 +1118,23 @@ async fn handle_start(dev: bool) -> Result<()> {
         }
         _ => None,
     };
+
+    // ADR-065: the mesh between a tenant's leases, off unless the operator
+    // enables it. Off, it takes down what an earlier run left.
+    match mesh::configured(
+        &config,
+        chain_verifier.as_ref(),
+        identity_manager.clone(),
+        chain_account,
+        Arc::clone(&local_state),
+        encryption_keypair
+            .as_ref()
+            .map(|(private, _)| private.clone()),
+    )? {
+        Some(mesh) => mesh.spawn()?,
+        None => mesh::take_down(&config),
+    }
+
     // ADR-044 Amendment 1 rules 2-3: the AUTO-BOND loop -- in `verify` and
     // `pull` modes the Agent places its own bond (pallet-provider-registry's
     // `bond_stake`, signed with its own key) through the same agent-chain
@@ -3160,6 +3164,9 @@ fn apply_executor_env_overrides(config: &mut AgentConfig) -> Result<()> {
     }
     if let Some(value) = parse_env("OPENINFRA_MESH_PORTS")? {
         config.mesh.ports = value;
+    }
+    if let Some(value) = parse_env("OPENINFRA_MESH_ENDPOINT")? {
+        config.mesh.endpoint = Some(value);
     }
     if let Some(value) = parse_env("OPENINFRA_MESH_ALLOW_NON_PUBLIC_DEV")? {
         config.mesh.allow_non_public_dev = value;
