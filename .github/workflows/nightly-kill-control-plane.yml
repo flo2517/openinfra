@@ -6,10 +6,10 @@ name: Nightly kill-Control-Plane
 # does not fit the PR runners (see tests/e2e/AGENTS.md).
 
 on:
-  # Schedule disabled until the first live run from main is checked (issue
-  # #338 review). Re-enable with: schedule: - cron: "17 2 * * *"
-  # schedule:
-  #   - cron: "17 2 * * *"
+  # Re-enabled once group 90 was green on main (issue #338). Suite 90 runs in
+  # pull mode and with the on-chain scheduling flag off, as its parallel group does.
+  schedule:
+    - cron: "17 2 * * *"
   workflow_dispatch:
 
 permissions:
@@ -63,6 +63,9 @@ jobs:
         uses: ./.github/actions/dev-stack
         with:
           buildx-cache-dir: ${{ runner.temp }}/buildx-cache
+          # Same settings as suite 90's parallel group: pull mode, flag off.
+          onchain-scheduling: "false"
+          agent-chain-mode: pull
 
       # Only main saves: a branch restores and never adds a copy to the cache pool.
       - name: Save the buildx cache (main only)
