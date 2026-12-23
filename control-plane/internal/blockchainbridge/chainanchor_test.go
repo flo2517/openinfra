@@ -6,6 +6,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/openinfra/network/internal/tenantcall"
 )
 
 // fakeAnchorChain is an in-memory node with one finalized chain. Blocks are
@@ -126,5 +128,43 @@ func TestChainAnchorFailsClosedOnRPCError(t *testing.T) {
 	ok, err := NewChainAnchorVerifier(chain).LeaseExistsAtBlock(7, canonical5)
 	if err == nil || ok {
 		t.Fatalf("RPC failure = %v, %v; want false and an error", ok, err)
+	}
+}
+
+// recordChain serves one real lease record for every known lease key.
+type recordChain struct {
+	*fakeAnchorChain
+	record []byte
+}
+
+func (c recordChain) Storage(ctx context.Context, key, blockHash string) ([]byte, bool, error) {
+	_, found, err := c.fakeAnchorChain.Storage(ctx, key, blockHash)
+	if err != nil || !found {
+		return nil, false, err
+	}
+	return c.record, true, nil
+}
+
+func TestLeaseProviderAtBlock(t *testing.T) {
+	chain, canonical5, above, forkAt3, _ := newAnchorFixture()
+	provider := anchorHash(0xaa)
+	record := make([]byte, tenantcall.LeaseRecordLen)
+	copy(record, provider[:])
+	verifier := NewChainAnchorVerifier(recordChain{chain, record})
+
+	got, found, err := verifier.LeaseProviderAtBlock(7, canonical5)
+	if err != nil || !found || got != provider {
+		t.Fatalf("LeaseProviderAtBlock = %x, %v, %v; want the record's provider", got, found, err)
+	}
+	for name, hash := range map[string][32]byte{"above the finalized head": above, "on a fork": forkAt3} {
+		if _, found, err := verifier.LeaseProviderAtBlock(7, hash); err != nil || found {
+			t.Fatalf("%s: found=%v err=%v, want not found", name, found, err)
+		}
+	}
+	if _, found, err := verifier.LeaseProviderAtBlock(99, canonical5); err != nil || found {
+		t.Fatalf("absent lease: found=%v err=%v, want not found", found, err)
+	}
+	if _, found, err := NewChainAnchorVerifier(recordChain{chain, record[:40]}).LeaseProviderAtBlock(7, canonical5); err == nil || found {
+		t.Fatalf("short record: found=%v err=%v, want an error", found, err)
 	}
 }

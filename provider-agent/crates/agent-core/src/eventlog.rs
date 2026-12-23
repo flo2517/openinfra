@@ -137,6 +137,33 @@ pub async fn sign_entry(
     })
 }
 
+/// Checks that `claimed` is the signature of `fields` under the key it names:
+/// the event_id, the payload hash and the signed bytes are recomputed here, so
+/// a stored or received entry is accepted only if its own signature verifies.
+/// It does not decide whether that key is this Agent's; the caller checks that.
+pub async fn verify_entry(
+    identity: &dyn IdentityManager,
+    fields: &EntryFields<'_>,
+    claimed: &SignedEntry,
+) -> Result<bool, IdentityError> {
+    let payload_hash = sha256(fields.payload);
+    let core = core_bytes(
+        fields.subject_type,
+        fields.subject_id,
+        fields.sequence,
+        &fields.prev_event_hash,
+        fields.event_type,
+        &payload_hash,
+    );
+    if sha256(&core) != claimed.event_id || payload_hash != claimed.payload_hash {
+        return Ok(false);
+    }
+    let signed = signed_bytes(&core, fields.chain_anchor, &claimed.signer_public_key);
+    identity
+        .verify(&signed, &claimed.signature, &claimed.signer_public_key)
+        .await
+}
+
 fn decode_public_key(hex_key: &str) -> Result<[u8; 32], IdentityError> {
     let bytes = hex::decode(hex_key).map_err(|_| IdentityError::InvalidKey)?;
     bytes

@@ -6,7 +6,7 @@ Accepted by the repository owner (2026-12-21): a default network policy and a re
 with the quota waivable for development only. Extends [ADR-006](006-docker-runtime.md). The
 mechanisms below are this ADR's.
 
-Implementation: §1 to §3 are one change, §4 and §5 the next.
+Implementation: §1 to §3 are one change, §4 and §5 the next, §6 a third.
 
 ## Context
 
@@ -47,6 +47,9 @@ policy refuses two canaries with "unreachable": `192.0.2.1` beyond the host and 
 host. Any other answer (connected, refused, timed out, no route) fails the deploy. `agent-cli
 doctor` runs the same probe. There is no setting that turns this off.
 
+The engine asks again at each start, on the network the container is on, and starts nothing on any
+other network.
+
 The probe shows the table is loaded in the place that matters. It does not read every rule: an
 operator with root on their own host can change them.
 
@@ -56,8 +59,48 @@ Each workload container gets a size limit on its writable layer (`executor.max_c
 each volume the Agent creates one (`executor.max_volume_disk_mb`), including the anonymous volumes
 an image declares, and container logs are capped in size and number. The three files Docker mounts
 from its own data directory (`/etc/hosts`, `/etc/hostname`, `/etc/resolv.conf`), where no limit
-applies, are read-only in the container. Failed containers and their
-anonymous volumes are removed.
+applies, are read-only in the container.
+
+What a workload wrote is not destroyed while its lease runs. A container that never started and
+fails is removed with its volumes, which are empty. One that ran, or may have, and fails to start
+again is left stopped and kept with them: it keeps the workload's slot and its size limits, a retry
+starts it again where the deploy is accepted, and a stop or the lease's end removes it. A container
+whose security rules cannot be installed is stopped and kept like any other; one that cannot be
+stopped is removed, and its volumes stay. If the removal fails too, the container stays up without
+those rules until a later pass stops it: the Agent keeps the workload failed, across its own
+restarts, and retries on each heartbeat. In doubt it is kept: a container runs under an init
+process, so one whose program is missing counts as started. A container removed by someone else
+leaves its volumes behind: the Agent labels the ones it makes, keeps them while the lease runs, and
+removes them when the workload is stopped or its lease ends. A retry creates a new container and
+does not give it those volumes. A named volume is never removed this way. A workload whose container
+is gone keeps no tenant network, which holds no data, and a failed one gives its slot back. That is
+also how an operator frees the slot of a workload the Agent still keeps: remove the container with
+Docker. Its volumes stay until the stop or the lease's end. A stop that failed is retried by the
+Agent, across its own restarts, until it completes.
+
+On the tenant-signed path a confirmed lease is not deployed again, and a mailbox drops its spec
+(ADR-045 §4). The Agent starts the kept container of a failed workload itself instead, while the
+finalized lease is confirmed and running and matches the workload's own record of the verified
+deploy: the same commitment and the same tenant. It goes through the checks of a first start, passes
+the same escrow check as a first start (ADR-029), sends no second confirmation, and waits longer
+after each attempt, up to an hour. A stop is final: it erases that record of the commitment before
+anything else, so a container whose removal fails is not started again. A workload with secrets has
+no such record, since they cannot be written again without the spec: it stays stopped, with its
+data, until the stop or the lease's end. A workload deployed before commitments were recorded is not
+restarted either. A container that exited with status 0 since the host booted is taken as finished,
+so a job that finished before a reboot runs again after it. Rules that were never installed for a
+start, because the Agent stopped in between, are installed when it returns as on a first start: if
+that fails, the workload is stopped and marked failed (ADR-035 §3 covers the reapplication of rules
+already installed). On a paid lease, the Agent closes the escrow of a workload that stayed failed
+(ADR-029 Amendment 1): it first marks the workload closed, which no restart undoes, and removes its
+container and data only once the closing is final on chain. If the closing fails, the data stays
+until the stop or the lease's end.
+A closing the Agent gave up on is still watched: if the escrow closes by another path, the container
+and data are removed then.
+
+A function container (ADR-061) has a read-only root, and a function image that declares a volume is
+refused. Every container, a probe included, is created through one check in the Agent: a network the
+policy covers, and either a read-only root or a size limit (the development waiver aside).
 
 Docker accepts a size option on setups that do not enforce it, so the Agent checks by writing past a
 limit in a probe container and refuses deploys if the write succeeds.
@@ -90,17 +133,52 @@ Not bounded by this decision: the number of files (the limits count blocks, so o
 still use up the file system's inodes), the number of named volumes a request mounts, and the size
 of pulled images.
 
+### 6. A tenant's own workloads
+
+With `executor.tenant_networks` (`OPENINFRA_AGENT_TENANT_NETWORKS`, default `false`), the workloads
+of one tenant on one provider sit on a network of their own and reach each other on it, by address or
+as `openinfra-<workload_id>`. Nobody else reaches them there, and §1 applies to them unchanged.
+
+**Who the tenant is.** The `consumer` of the lease read at a finalized block, for a spec delivered to
+the Agent ([ADR-045](045-tenant-identity-and-spec-delivery.md)) whose hash is the lease's
+commitment: the account that signed that commitment. No request field names a tenant, and a lease the
+Control Plane pushes never has one, because the account on such a lease is the Control Plane's own.
+A workload without a verified tenant stays on the shared network of §1.
+
+**One tenant is one account, not one person.** The chain does not say who is behind an account: a
+service that commits specs for its customers under its own account would put them all on one network.
+The operator lists such accounts in `executor.tenant_network_denied_accounts`
+(`OPENINFRA_AGENT_TENANT_NETWORK_DENIED_ACCOUNTS`, 32-byte hex, comma-separated); their workloads
+stay on the shared network. The list applies to workloads deployed after it is set; a container
+that would have to be started again on a tenant network its account no longer gets is refused. One
+already running keeps its network until the operator stops it; the Agent names it in its log at
+start. The Agent knows no
+Control Plane account on chain, so it adds none by itself: with tenant networks on, the list must be
+written, or the Agent does not start. It is meant to hold the Control Plane's account. An explicitly
+empty list (`[]`, or `none` in the variable) is accepted with a warning. Nothing may be granted on "same tenant"
+alone: a service on such a network still authenticates its callers.
+
+**The networks.** One Docker bridge per tenant, labelled with the account, IPv6 disabled, on one of
+16 interface names (`oinfra1` to `oinfra16`). The nftables table covers every `oinfra*` interface:
+traffic stays on its own bridge, and nothing crosses from one workload bridge to another, whatever
+ranges the operator opened. The probe of §3 runs on the tenant's network itself. The network is
+created with the tenant's first workload and removed with the last, also after an Agent restart.
+
+**When there is no room.** If all 16 names are taken, or Docker has no address range left, the deploy
+fails. It is not moved to the shared network, where the tenant's application would not work.
+
 ## Consequences
 
 - **Upgrade:** the policy must be loaded and the disk set up before the next deploy. The volume limit applies to volumes
   created from then on.
 - A failed workload's container is removed, and its logs with it.
-- Containers created before the change stay on the old `openinfra-workloads` network until they end.
+- Containers created before the change stay on the old `openinfra-workloads` network until they end,
+  and are not started again.
 - A workload that needs a private address needs the operator to open it.
 - A workload cannot reach a port another workload publishes through the provider's private
-  addresses. Networks between a tenant's own workloads stay the job of the overlay
-  ([ADR-065](065-p2p-wireguard-mesh.md)): its interface lives in the workload's namespace and its
-  encrypted traffic leaves from the host, so this policy does not apply to it.
+  addresses. §6 connects a tenant's workloads on one provider only; between providers it stays the
+  job of the overlay ([ADR-065](065-p2p-wireguard-mesh.md)): its interface lives in the workload's
+  namespace and its encrypted traffic leaves from the host, so this policy does not apply to it.
 - After a firewall flush, running workloads are unfiltered until the next reload.
 - **Scope:** container workloads. The VM backend stays disabled by default and gets the same policy
   on its tap interfaces before that changes: until then the Agent does not start with it enabled
@@ -108,6 +186,7 @@ of pulled images.
 
 ## Alternatives
 
+- **A tenant named in the request.** It would only be a claim by whoever sends it.
 - **Rules installed by the Agent itself.** Needs the host network namespace and `CAP_NET_ADMIN` in
   the process that faces the network.
 - **Docker `internal` networks.** They remove internet access too.

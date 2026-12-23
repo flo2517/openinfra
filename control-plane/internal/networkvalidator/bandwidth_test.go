@@ -137,10 +137,11 @@ func TestMeasureBandwidthReportsFailureForUnreachableAgent(t *testing.T) {
 		t.Fatalf("new endpoint resolver: %v", err)
 	}
 	client := NewChallengeClient(ChallengeClientConfig{
-		Resolver:          resolver,
-		ClientCertificate: testValidatorClientCert(t),
-		DialTimeout:       1 * time.Second,
-		ChallengeTimeout:  1 * time.Second,
+		AllowPrivateEndpoints: true, // the test agent listens on loopback
+		Resolver:              resolver,
+		ClientCertificate:     testValidatorClientCert(t),
+		DialTimeout:           1 * time.Second,
+		ChallengeTimeout:      1 * time.Second,
 	})
 	result, err := client.MeasureBandwidth(context.Background(), "irrelevant")
 	if err != nil {
@@ -196,6 +197,7 @@ func TestMeasureBandwidthFailsOnContextDeadlineDuringProbe(t *testing.T) {
 		t.Fatalf("new endpoint resolver: %v", err)
 	}
 	client := NewChallengeClient(ChallengeClientConfig{
+		AllowPrivateEndpoints:   true, // the test agent listens on loopback
 		Resolver:                resolver,
 		ClientCertificate:       testValidatorClientCert(t),
 		DialTimeout:             1 * time.Second,
@@ -273,6 +275,7 @@ func newChallengeClientWithProbes(t *testing.T, harness *testAgentHarness, probe
 		t.Fatalf("new endpoint resolver: %v", err)
 	}
 	return NewChallengeClient(ChallengeClientConfig{
+		AllowPrivateEndpoints:   true, // the test agent listens on loopback
 		Resolver:                resolver,
 		ClientCertificate:       testValidatorClientCert(t),
 		AgentServerCAPool:       nil,

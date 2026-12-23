@@ -60,6 +60,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"golang.org/x/crypto/blake2b"
@@ -605,4 +606,53 @@ func trimHexPrefix(value string) string {
 		return value[2:]
 	}
 	return value
+}
+
+// FreeBalance reads the tenant account's free balance at the finalized head
+// (System::Account, AccountData.free: the bytes after the four u32 counters).
+// An absent account has no balance.
+func (c *Client) FreeBalance(ctx context.Context) (uint64, error) {
+	head, err := c.rpc.FinalizedHead(ctx)
+	if err != nil {
+		return 0, err
+	}
+	key := blockchainbridge.MapStorageKey("System", "Account", c.account[:])
+	value, found, err := c.rpc.Storage(ctx, key, head)
+	if err != nil {
+		return 0, err
+	}
+	if !found {
+		return 0, nil
+	}
+	if len(value) < 24 {
+		return 0, errors.New("tenantclient: system account storage is shorter than its free balance")
+	}
+	return binary.LittleEndian.Uint64(value[16:24]), nil
+}
+
+// PendingExtrinsicIn reports whether an extrinsic with this hash (blake2_256 of
+// its encoding, as the node reports it) is in the transaction pool now.
+func (c *Client) PendingExtrinsicIn(ctx context.Context, hash string) (bool, error) {
+	pending, err := c.rpc.PendingExtrinsics(ctx)
+	if err != nil {
+		return false, err
+	}
+	return ExtrinsicHashIn(hash, pending), nil
+}
+
+// ExtrinsicHashIn reports whether the hex hash is the blake2_256 of one of the
+// hex-encoded extrinsics.
+func ExtrinsicHashIn(hash string, encoded []string) bool {
+	want := strings.TrimPrefix(strings.ToLower(hash), "0x")
+	for _, ext := range encoded {
+		raw, err := hex.DecodeString(strings.TrimPrefix(ext, "0x"))
+		if err != nil {
+			continue
+		}
+		sum := blake2b.Sum256(raw)
+		if hex.EncodeToString(sum[:]) == want {
+			return true
+		}
+	}
+	return false
 }

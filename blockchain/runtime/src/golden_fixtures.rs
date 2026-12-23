@@ -77,6 +77,7 @@ mod fixture_values {
     pub const LEASE_PROVIDER: [u8; 32] = [0x11; 32];
     pub const LEASE_CONSUMER: [u8; 32] = [0x22; 32];
     pub const LEASE_RESOURCE_HASH: [u8; 32] = [0x33; 32];
+    pub const PAYOUT_RELEASE_AT: u32 = 700;
     pub const LEASE_START: u32 = 100;
     pub const LEASE_END: u32 = 200;
     // Lease state: Active (the pallet's discriminant 1 -- the only state a
@@ -268,6 +269,76 @@ fn regenerate_fixtures() -> Vec<(&'static str, Vec<u8>)> {
         .expect("two locators fit the bound"),
     });
 
+    // 8. ADR-029 Amendment 1: what the Agent reads and signs to collect a
+    //    held payout. Every optional field is set, so each width is pinned,
+    //    and the state is `Disputed`, the one variant the Agent acts on.
+    let escrow_record = pallet_escrow::EscrowRecord::<Runtime> {
+        payer: interface::AccountId::from(LEASE_CONSUMER),
+        provider: interface::AccountId::from(LEASE_PROVIDER),
+        lease_id: FIXTURE_LEASE_ID,
+        max_charge: 1_000,
+        price: pallet_escrow::PriceSchedule {
+            cpu_core_second: 1,
+            ram_mb_second: 2,
+            storage_gb_second: 3,
+            network_mb: 4,
+        },
+        metering_schema_version: 1,
+        last_evidence_sequence: 5,
+        state: pallet_escrow::EscrowState::Disputed,
+        funded_at: LEASE_START,
+        settled_at: Some(LEASE_END),
+        disputed_once: true,
+        cumulative_charged: 300,
+        last_period_end: 1_700_000_000,
+        last_period_end_block: Some(LEASE_END),
+        last_streamed_at: Some(LEASE_END),
+    };
+    let payout_hold = pallet_escrow::PayoutHold {
+        older: pallet_escrow::Tranche {
+            amount: 200u64,
+            release_at: PAYOUT_RELEASE_AT,
+        },
+        newer: Some(pallet_escrow::Tranche {
+            amount: 100u64,
+            release_at: PAYOUT_RELEASE_AT + 10,
+        }),
+    };
+    let release_call = RuntimeCall::Escrow(pallet_escrow::Call::release_payout {
+        lease_id: FIXTURE_LEASE_ID,
+    });
+    // The closing call the Agent signs itself when nobody else sent it.
+    let complete_call = RuntimeCall::Escrow(pallet_escrow::Call::complete_and_payout {
+        lease_id: FIXTURE_LEASE_ID,
+        evidence: pallet_escrow::MeteringSummary {
+            workload_id: b"workload-7"
+                .to_vec()
+                .try_into()
+                .expect("ten bytes fit the bound"),
+            lease_id: FIXTURE_LEASE_ID,
+            sequence: 5,
+            period_start: 1_700_000_000,
+            period_end: 1_700_003_600,
+            metering_schema_version: 1,
+            cpu_core_seconds: 11,
+            ram_mb_seconds: 22,
+            storage_gb_seconds: 33,
+            network_egress_mb: 44,
+            network_ingress_mb: 55,
+            gpu_seconds: 66,
+            final_statement: true,
+            signature: [0x77; 64],
+        },
+    });
+    // What an Agent that lost its state starts its usage totals from.
+    let settled_usage = pallet_escrow::UsageTotals {
+        cpu_core_seconds: 11,
+        ram_mb_seconds: 22,
+        storage_gb_seconds: 33,
+        network_mb: 44,
+        gpu_seconds: 55,
+    };
+
     vec![
         ("lease.bin", lease.encode()),
         ("scheduling_record.bin", record.encode()),
@@ -279,6 +350,27 @@ fn regenerate_fixtures() -> Vec<(&'static str, Vec<u8>)> {
         ("call_abandon_unstarted_lease.bin", abandon_call.encode()),
         ("call_activate_lease.bin", activate_call.encode()),
         ("call_schedule_workload.bin", schedule_call.encode()),
+        ("escrow_record.bin", escrow_record.encode()),
+        ("payout_hold.bin", payout_hold.encode()),
+        ("call_release_payout.bin", release_call.encode()),
+        ("call_complete_and_payout.bin", complete_call.encode()),
+        ("settled_usage.bin", settled_usage.encode()),
+        (
+            "storage_key_settled_usage.bin",
+            pallet_escrow::SettledUsage::<Runtime>::hashed_key_for(FIXTURE_LEASE_ID),
+        ),
+        (
+            "storage_key_escrow.bin",
+            pallet_escrow::Escrows::<Runtime>::hashed_key_for(FIXTURE_LEASE_ID),
+        ),
+        (
+            "storage_key_payout_hold.bin",
+            pallet_escrow::PayoutHolds::<Runtime>::hashed_key_for(FIXTURE_LEASE_ID),
+        ),
+        (
+            "storage_key_escrow_paused.bin",
+            pallet_escrow::EscrowPaused::<Runtime>::hashed_key().to_vec(),
+        ),
         // 6. The `Blake2_128Concat` enumeration prefixes `pull.rs` walks
         //    (the two lease maps) plus the confirmation map's prefix.
         (
@@ -304,6 +396,16 @@ fn regenerate_fixtures() -> Vec<(&'static str, Vec<u8>)> {
             let mut round_encoded = [0u8; 8];
             round_encoded.copy_from_slice(&ROUND_SEED_FIXTURE_ROUND.to_le_bytes());
             let mut key = map_prefix(b"NetworkValidator", b"RoundSeed").to_vec();
+            key.extend_from_slice(&polkadot_sdk::sp_crypto_hashing::twox_64(&round_encoded));
+            key.extend_from_slice(&round_encoded);
+            key
+        }),
+        // 8. The RoundValidators key at the same round (ADR-047 Amendment
+        //    3), built the same way; pinned on the Go side in
+        //    blockchainbridge's roundvalidators_test.go.
+        ("round_validators_storage_key.bin", {
+            let round_encoded = ROUND_SEED_FIXTURE_ROUND.to_le_bytes();
+            let mut key = map_prefix(b"NetworkValidator", b"RoundValidators").to_vec();
             key.extend_from_slice(&polkadot_sdk::sp_crypto_hashing::twox_64(&round_encoded));
             key.extend_from_slice(&round_encoded);
             key

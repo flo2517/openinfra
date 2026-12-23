@@ -219,7 +219,7 @@ condition that matters for new work is whether the Agent has a fresh, finalized 
 
 - **Chain lag gate (new, both phases).** The Agent refuses new work while its finalized head is more
   than `MaxFinalityLag` blocks behind what its peers announce, or older than a wall-clock bound
-  (proposed: 20 blocks, about 2 minutes at 6-second blocks; tuned at implementation). Same posture as
+  (proposed: 20 blocks, about 1 minute at 3-second blocks; tuned at implementation). Same posture as
   ADR-028: explicit refusal, never a silent timeout. `stop` stays exempt, as in ADR-028.
 - **Phase A** keeps ADR-028's Control Plane gate, since the push still comes from the Control Plane.
 - **Phase B** drops the Control Plane gate for the pull path: losing the Control Plane no longer
@@ -462,7 +462,7 @@ These feed ADR-043's kill-test row K4.
 1. **smoldot-light embedded vs. requiring each provider to run a full node.** This ADR makes the light
    client the default and the full node optional. Should a full node be required instead (simpler
    Agent, heavier providers)?
-2. **`MaxFinalityLag`**: is 20 blocks (about 2 minutes) the right bound before refusing new work?
+2. **`MaxFinalityLag`**: is 20 blocks (about 1 minute) the right bound before refusing new work?
 3. **Phase A before #229**: is it acceptable to ship verification that covers image and definition
    but not `runtime`, `vm`, `volumes` and `security_context`, with that residual named, or should Phase A wait for
    #229's full-spec commitment?
@@ -516,6 +516,43 @@ The Agent may read, from finalized state only, one entry of `pallet-gateway::Gat
 The pallet has no suspended or unbonding state. A gateway is either registered with its bond held, or it is not in the map. If a status field is added to the pallet later, this amendment must be revised before the Agent reads it.
 
 The Agent reads no other gateway state and writes nothing to the chain. If the registry cannot be read or does not decode, the Agent refuses every challenge. It keeps no cache of entries and does not fall back to an unsigned answer.
+
+## Amendment 5 — the eclipse rule for the light client source (Accepted, 2026-12-22)
+
+**Status: Accepted, decided by the coordinator under Florian's delegation (2026-12-22).** Security has no objection to the code with `warn` as the default. The limits below were added after that review, as text only.
+
+**Context.** The light source verifies GRANDPA finality and every storage read against the finalized state root (§1, §2). A boot peer therefore cannot forge state or finality. It can still withhold blocks, and if every peer an Agent dials is controlled by one party, that party can keep the Agent on a stale view that is still valid. The wall-clock bound in the readiness gate (§5, `FinalityStalled`) already refuses new work once the finalized head stops moving. This amendment raises the cost of the remaining attack, an eclipse by a few boot peers.
+
+**Rule.**
+
+1. **Census.** At source construction the Agent counts the boot peers in the chain spec's ADR-048-compliant `bootNodes`. An entry counts as distinct only if neither its peer id nor its address (the multiaddr without the `/p2p/` part) was already counted. Duplicates by either key count once.
+2. **Pin.** The config names the chain spec's sha256 (`chain.chain_spec_sha256`, hex). A spec whose bytes do not match the pin is refused at start, as any invalid spec is. An Agent with no pin is *unpinned*.
+3. **Minimum.** `chain.min_boot_peers` defaults to 2. An Agent is below the minimum when its census is smaller, or when it is unpinned.
+4. **Enforcement.** `chain.eclipse_enforcement` is `warn` or `refuse`, and defaults to `warn` in this release.
+   - `warn`: the Agent logs a warning at start, and again each time the readiness gate runs while below the minimum. It takes new work as before.
+   - `refuse`: while below the minimum, the readiness gate fails with the named reason `ECLIPSE_RISK`. The existing gate then refuses new deployments on both paths: the pushed `DeployRequest` verification (agent-api) and the pull watcher's scan. Nothing else changes.
+5. **Staleness.** Unchanged: §5's `FinalityStalled` bound applies in every mode and refuses new work on its own.
+
+**What running workloads see.** Neither mode stops a running workload, and signed stops are never refused by this rule.
+
+**What the rule does not prove.** Two configured peers do not prove two honest ones. Finality proofs protect against forged state. The census only makes keeping an Agent on stale state more expensive.
+
+**Limits.**
+- The pin fixes the bytes of the spec file, not the chain's history. A pinned spec with an old starting point does not stop a branch signed by a former authority set. Whoever holds those keys can keep finalizing fresh blocks, and nothing in the Agent stops that today. The protection is a recent starting point in the spec, with a new pinned hash.
+- The staleness bound covers a finalized head that stops. It does not cover a head that is slowed down: a head that still moves, for example one block per limit, counts as healthy while each new block arrives inside the limit.
+- The census counts the boot peers listed in the spec, not the peers the Agent is really connected to. A spec can list two peers that never answer, and the rule counts both.
+
+**Rollout.**
+- This release ships `warn` as the default, so no Agent stops taking leases on upgrade.
+- `refuse` becomes the default once the public testnet's chain spec lists at least two boot peers. Adding one is an operator change: take a second authority node's multiaddr (`/ip4/…/tcp/30333/p2p/…`), add it to the spec's `bootNodes`, regenerate the spec, and update `chain.chain_spec_sha256` in each Agent's config. Nothing on the public testnet changes in this PR.
+- Local dev (one node) runs in `warn`. There is no separate opt-out.
+
+**Tests required.**
+- Census: a duplicate peer id, a duplicate address, and two distinct entries.
+- Pin: a spec whose bytes differ from the pin is refused at start.
+- `warn` below the minimum: readiness passes and a warning is logged.
+- `refuse` below the minimum: readiness fails with `ECLIPSE_RISK`, and a pushed `DeployRequest` is refused by name.
+- `refuse` with a running workload: the workload is untouched and a signed stop still completes.
 
 ## Amendment 6 — what the "stopped" and "failed" acknowledgements require (Accepted, 2026-12-22)
 

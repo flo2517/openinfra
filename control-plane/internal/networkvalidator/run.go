@@ -3,11 +3,14 @@ package networkvalidator
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"log/slog"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/openinfra/network/internal/blockchainbridge"
@@ -63,7 +66,10 @@ type LoopConfig struct {
 
 	RoundLength         RoundLength
 	TargetCommitteeSize uint32
-	PollInterval        time.Duration
+	// MinQuorum is the number of submissions close_round needs; a round with
+	// fewer is not called.
+	MinQuorum    uint32
+	PollInterval time.Duration
 
 	CloseAttemptDelay     time.Duration
 	MaxCloseAttempts      int
@@ -75,6 +81,9 @@ type LoopConfig struct {
 func (cfg *LoopConfig) applyDefaults() {
 	if cfg.TargetCommitteeSize == 0 {
 		cfg.TargetCommitteeSize = blockchainbridge.NetworkValidatorTargetCommitteeSize
+	}
+	if cfg.MinQuorum == 0 {
+		cfg.MinQuorum = blockchainbridge.NetworkValidatorMinQuorum
 	}
 	if cfg.PollInterval == 0 {
 		cfg.PollInterval = DefaultPollInterval
@@ -137,6 +146,9 @@ func Run(ctx context.Context, cfg LoopConfig) error {
 	// done/pending (see their comment above): a process restart just
 	// means one extra unbacked-off attempt, not a correctness problem.
 	lastUnscored := make(map[roundKey]time.Time)
+	// ls is the validator's live set: the last good read (RR8), and when each provider
+	// entered it (RR9b). See liveState.
+	ls := newLiveState()
 
 	ticker := time.NewTicker(cfg.PollInterval)
 	defer ticker.Stop()
@@ -146,13 +158,13 @@ func Run(ctx context.Context, cfg LoopConfig) error {
 			return ctx.Err()
 		case <-ticker.C:
 		}
-		if err := tick(ctx, cfg, self, done, pending, lastUnscored); err != nil {
+		if err := tick(ctx, cfg, self, done, pending, lastUnscored, ls); err != nil {
 			cfg.Logger.Error("networkvalidator: tick failed", "error", err)
 		}
 	}
 }
 
-func tick(ctx context.Context, cfg LoopConfig, self [32]byte, done map[roundKey]bool, pending map[roundKey]*pendingClose, lastUnscored map[roundKey]time.Time) error {
+func tick(ctx context.Context, cfg LoopConfig, self [32]byte, done map[roundKey]bool, pending map[roundKey]*pendingClose, lastUnscored map[roundKey]time.Time, ls *liveState) error {
 	head, err := cfg.Chain.FinalizedHead(ctx)
 	if err != nil {
 		return err
@@ -167,7 +179,9 @@ func tick(ctx context.Context, cfg LoopConfig, self [32]byte, done map[roundKey]
 	}
 	round := cfg.RoundLength.Round(blockNumber)
 
-	activeValidators, err := cfg.Chain.ActiveNetworkValidators(ctx, head)
+	// ADR-047 Amendment 3: the round's candidates are those of its first
+	// block, not the set as it is now.
+	candidates, err := cfg.Chain.CommitteeCandidatesAt(ctx, head, round)
 	if err != nil {
 		return err
 	}
@@ -181,21 +195,164 @@ func tick(ctx context.Context, cfg LoopConfig, self [32]byte, done map[roundKey]
 	if err != nil {
 		return err
 	}
-	providers, err := cfg.Chain.FinalizedProviderAccounts(ctx)
+	providers, skippedKeys, err := cfg.Chain.FinalizedProviderAccountsCounted(ctx)
 	if err != nil {
 		return err
 	}
+	if skippedKeys > 0 {
+		cfg.Logger.Warn("networkvalidator: skipped provider keys that do not decode", "skipped", skippedKeys)
+	}
 
-	assignments := AssignedWork(self, providers, round, activeValidators, cfg.TargetCommitteeSize, roundSeed, done)
+	// The live set (Verified or Active) says which providers may have their
+	// endpoint read from a signed record and which are attempted at all: a
+	// registered provider that is neither Verified nor Active is not attempted
+	// (SourceNotLive). RR8: a failed read keeps the last good set, so a single
+	// failed RPC does not refuse every provider for a tick. Before any good read
+	// the set is empty, and nothing is attempted.
+	liveRead, _, err := cfg.Chain.FinalizedLiveProviders(ctx)
+	if err != nil {
+		cfg.Logger.Warn("networkvalidator: could not read live providers; keeping the last good set", "error", err, "live_providers", len(ls.set))
+	}
+	statuses := make(map[[32]byte]uint8, len(liveRead))
+	for account, provider := range liveRead {
+		statuses[account] = provider.Status
+	}
+	ls.update(statuses, err, time.Now())
+	if err == nil {
+		ls.noteKeys(liveRead, time.Now())
+	}
+	if err == nil && cfg.Challenger != nil && cfg.Challenger.config.Records != nil {
+		cfg.Challenger.config.Records.SetSigningKeys(liveRead)
+	}
+
+	// A validator that asked to leave, or was removed, is still a candidate of
+	// the rounds in flight. Agents admit the active set only and refuse it, and
+	// a refused challenge is a score of zero: the validator's leaving, not the
+	// provider's failure. So it challenges nobody any more.
+	active, err := cfg.Chain.ActiveNetworkValidators(ctx, head)
+	if err != nil {
+		return err
+	}
+	var assignments []roundKey
+	if slices.Contains(active, self) {
+		assignments = AssignedWork(self, providers, round, candidates, cfg.TargetCommitteeSize, roundSeed, done)
+	}
 	for _, key := range assignments {
-		challengeAndSubmit(ctx, cfg, key, done, pending, lastUnscored)
+		challengeAndSubmit(ctx, cfg, self, key, ls, done, pending, lastUnscored)
 	}
 
 	attemptPendingCloses(ctx, cfg, self, pending, blockNumber)
 	return nil
 }
 
-func challengeAndSubmit(ctx context.Context, cfg LoopConfig, key roundKey, done map[roundKey]bool, pending map[roundKey]*pendingClose, lastUnscored map[roundKey]time.Time) {
+// scoredFailed is the rule for a live provider's challenge that could not be dialed:
+//   - RR9c: a record the provider itself signed that fails the endpoint rule is a
+//     failed challenge at once, as a refused dial address already is;
+//   - RR9b: a live provider with no signed record, whose counted mailboxes answered
+//     404 (errNoSignedRecord), that has not only just become live, is scored failed.
+//
+// Everything else (a mailbox that did not answer, a provider not live) is not
+// scored: it is "could not attempt" and backs off.
+func scoredFailed(err error, registered, recentlyLive bool) bool {
+	if !registered {
+		return false
+	}
+	if errors.Is(err, errBadSignedEndpoint) {
+		return true
+	}
+	return errors.Is(err, errNoSignedRecord) && !recentlyLive
+}
+
+// unattemptedEvidenceHash is the payload_hash of a failed score with no challenge
+// behind it: there is no payload to hash. The pallet refuses a payload_hash that
+// another validator already submitted for the round (CopiedEvidence), so each
+// validator's must be its own. The nonce keeps it unpredictable, as a challenge's
+// random payload does: nobody can submit it first to block this validator.
+func unattemptedEvidenceHash(self [32]byte, key roundKey, reason string) (hash, nonce [32]byte, err error) {
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return hash, nonce, err
+	}
+	return unattemptedEvidenceHashWith(nonce, self, key, reason), nonce, nil
+}
+
+// unattemptedEvidenceHashWith hashes the domain, nonce, validator, provider, round
+// (u64 LE), dimension (one byte) and reason, in that order.
+func unattemptedEvidenceHashWith(nonce, self [32]byte, key roundKey, reason string) [32]byte {
+	input := append([]byte("openinfra-unattempted-challenge-v1\x00"), nonce[:]...)
+	input = append(input, self[:]...)
+	input = append(input, key.provider[:]...)
+	input = binary.LittleEndian.AppendUint64(input, key.round)
+	input = append(input, byte(key.dimension))
+	input = append(input, reason...)
+	return sha256.Sum256(input)
+}
+
+// RecentLiveWindow: a provider that entered the live set this recently is not
+// scored failed for a missing record (RR9b). Its record may simply not have
+// reached a mailbox yet.
+const RecentLiveWindow = 10 * time.Minute
+
+// liveState is the validator's view of the Verified-or-Active set: the last good
+// read (RR8), and when each provider entered it (RR9b).
+type liveState struct {
+	set   map[[32]byte]uint8
+	since map[[32]byte]time.Time
+	keys  map[[32]byte][32]byte
+	// restarted is when a key change last restarted a provider's window.
+	restarted map[[32]byte]time.Time
+}
+
+// keyRestartInterval bounds how often a key change restarts the window: the
+// chain sets no minimum time between two rotations.
+const keyRestartInterval = time.Hour
+
+func newLiveState() *liveState {
+	return &liveState{set: map[[32]byte]uint8{}, since: map[[32]byte]time.Time{}, keys: map[[32]byte][32]byte{}, restarted: map[[32]byte]time.Time{}}
+}
+
+// noteKeys restarts the window of a provider whose signing key changed: the
+// record under its new key may not have reached a mailbox yet (ADR-049
+// Amendment 6). Once an hour at most.
+func (ls *liveState) noteKeys(live map[[32]byte]blockchainbridge.LiveProvider, now time.Time) {
+	for account, provider := range live {
+		if held, ok := ls.keys[account]; ok && held != provider.Key && now.Sub(ls.restarted[account]) >= keyRestartInterval {
+			ls.since[account] = now
+			ls.restarted[account] = now
+		}
+		ls.keys[account] = provider.Key
+	}
+}
+
+// update applies one read. A good read replaces the set and stamps the providers
+// that are new to it; a failed read keeps the last good set (RR8). It returns the
+// set to use this tick.
+func (ls *liveState) update(live map[[32]byte]uint8, readErr error, now time.Time) map[[32]byte]uint8 {
+	if readErr != nil {
+		return ls.set
+	}
+	for k := range ls.set {
+		if _, ok := live[k]; !ok {
+			delete(ls.since, k)
+		}
+	}
+	for k := range live {
+		if _, ok := ls.set[k]; !ok {
+			ls.since[k] = now
+		}
+	}
+	clear(ls.set)
+	maps.Copy(ls.set, live)
+	return ls.set
+}
+
+// recentlyLive reports whether the provider entered the live set within
+// RecentLiveWindow of now.
+func (ls *liveState) recentlyLive(provider [32]byte, now time.Time) bool {
+	since, ok := ls.since[provider]
+	return ok && now.Sub(since) < RecentLiveWindow
+}
+
+func challengeAndSubmit(ctx context.Context, cfg LoopConfig, self [32]byte, key roundKey, ls *liveState, done map[roundKey]bool, pending map[roundKey]*pendingClose, lastUnscored map[roundKey]time.Time) {
 	providerID := providerIDHex(key.provider)
 	logger := cfg.Logger.With("provider_id", providerID, "round", key.round, "dimension", key.dimension.String())
 
@@ -219,17 +376,36 @@ func challengeAndSubmit(ctx context.Context, cfg LoopConfig, key roundKey, done 
 	// unchanged.
 	var result ChallengeResult
 	var err error
+	_, registered := ls.set[key.provider]
 	if key.dimension == blockchainbridge.DimensionNetwork {
-		result, err = cfg.Challenger.MeasureBandwidth(ctx, providerID)
+		result, err = cfg.Challenger.MeasureBandwidthAccount(ctx, key.provider, registered)
 	} else {
-		result, err = cfg.Challenger.Challenge(ctx, providerID, key.dimension)
+		result, err = cfg.Challenger.ChallengeAccount(ctx, key.provider, registered, key.dimension)
 	}
 	if err != nil {
-		// Discovery/setup could not even be attempted (e.g. dashboard
-		// unreachable) -- do not mark done, so a later tick this same
-		// round can retry.
-		logger.Warn("networkvalidator: could not attempt challenge, will retry next tick", "error", err)
-		return
+		// RR9b: a provider that is live and has no signed record, with every
+		// mailbox having answered 404, is a challenge it cannot answer: scored
+		// failed, unless it only just became live. Anything else (a mailbox
+		// down, the dashboard unreachable, a provider not live) is "could not
+		// attempt": nothing is submitted, and the key is not retried before
+		// UnscoredRetryInterval.
+		if scoredFailed(err, registered, ls.recentlyLive(key.provider, time.Now())) {
+			hash, nonce, hashErr := unattemptedEvidenceHash(self, key, err.Error())
+			if hashErr != nil {
+				logger.Error("networkvalidator: could not build the evidence hash, submitting nothing yet", "error", hashErr)
+				return
+			}
+			// RR12: with this line the hash on chain can be recomputed in a dispute,
+			// and it covers what each mailbox answered (in the reason).
+			logger.Warn("networkvalidator: no usable signed record; scored failed without a challenge", "reason", err.Error(),
+				"validator", hex.EncodeToString(self[:]), "provider", hex.EncodeToString(key.provider[:]),
+				"payload_hash", hex.EncodeToString(hash[:]), "nonce", hex.EncodeToString(nonce[:]))
+			result = ChallengeResult{ScoreBps: failingScoreBps, SampleCount: 1, PayloadHash: hash, Reason: err.Error()}
+		} else {
+			lastUnscored[key] = time.Now()
+			logger.Warn("networkvalidator: could not attempt challenge; submitting nothing, retrying after the backoff", "error", err)
+			return
+		}
 	}
 	if result.Unscored {
 		// Judged nothing, so submit nothing. Writing either verdict would
@@ -244,6 +420,18 @@ func challengeAndSubmit(ctx context.Context, cfg LoopConfig, key roundKey, done 
 		return
 	}
 	logger.Info("networkvalidator: challenge scored", "score_bps", result.ScoreBps, "reason", result.Reason)
+
+	// The exit may have taken effect while the challenge ran (see tick). Read
+	// again after it, so a refusal by the Agent is never submitted as a score.
+	active, err := cfg.Chain.LatestActiveNetworkValidators(ctx)
+	if err != nil {
+		logger.Warn("networkvalidator: could not read the active set, submitting nothing yet", "error", err)
+		return
+	}
+	if !slices.Contains(active, self) {
+		logger.Info("networkvalidator: no longer in the active set, submitting nothing")
+		return
+	}
 
 	if err := cfg.Registrar.SubmitEvidence(ctx, key.provider, key.round, key.dimension, result.ScoreBps, result.SampleCount, result.PayloadHash); err != nil {
 		// An RPC-level failure (network, nonce, unsupported runtime
@@ -301,7 +489,7 @@ func attemptPendingCloses(ctx context.Context, cfg LoopConfig, self [32]byte, pe
 			logger.Warn("networkvalidator: could not read the round's evidence, will retry next tick", "error", err)
 			continue
 		}
-		if uint32(len(submissions)) < blockchainbridge.NetworkValidatorMinQuorum {
+		if uint32(len(submissions)) < cfg.MinQuorum {
 			// submit_evidence still admits this round during the one
 			// after it; past that, quorum cannot be reached.
 			if currentRound-key.round > 1 {

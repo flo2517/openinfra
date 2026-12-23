@@ -51,22 +51,35 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
+use frame_support::traits::Get;
 
 /// The candidate-count ceiling the suite measures up to. Must equal the
 /// runtime's `MaxSchedulableProviders` (see the crate docs' coupling note).
 pub const MAX_CANDIDATES: u32 = 1024;
+
+/// The replica-count ceiling the group extrinsic is measured up to. Must
+/// equal the runtime's `MaxReplicasPerGroup` (ADR-038 Amendment 1; the
+/// runtime's value is a placeholder of 8 pending the owner's decision).
+pub const MAX_REPLICAS: u32 = 8;
 
 /// The superset config the suite is generic over. The runtime implements
 /// it for `Runtime` (the body endows benchmark accounts -- see
 /// `endow_account`); at `T = Runtime` the extrinsics dispatch through the
 /// real pallets with the real runtime wiring.
 pub trait Config:
-    pallet_governance::Config
+    pallet_availability::Config
+    + pallet_escrow::Config
+    + pallet_governance::Config
+    + pallet_keys::Config
+    + pallet_network_validator::Config
     + pallet_openinfra_lease::Config
+    + pallet_openinfra_rewards::Config
+    + pallet_provider_slashing::Config
     + pallet_provider_registry::Config
     + pallet_reputation::Config
     + pallet_resource_market::Config
     + pallet_scheduling::Config
+    + pallet_timestamp::Config
 {
     /// ADR-046 §3 (issue #230): endows `who` with `amount` of the
     /// runtime's balance. The deposit holds are Exact -- a benchmark
@@ -87,6 +100,14 @@ pub trait Config:
     /// A governance proposal call of `len` remark bytes, as the runtime's
     /// call type (the SCALE-encoded size is what the suite varies).
     fn remark_proposal(len: u32) -> <Self as pallet_governance::Config>::Proposal;
+
+    /// The origin of an executed governance proposal. Not `try_successful_origin`:
+    /// that needs frame-support's `runtime-benchmarks`, which this crate does
+    /// not enable.
+    fn governance_origin() -> <Self as frame_system::Config>::RuntimeOrigin;
+
+    /// The smallest call `act_as` can dispatch, as the runtime's call type.
+    fn keys_remark() -> <Self as pallet_keys::Config>::RuntimeCall;
 }
 
 /// ADR-046 §3 (issue #230): the benchmark endowment -- far above the
@@ -151,6 +172,56 @@ pub fn delivery() -> pallet_scheduling::BoundedDelivery {
 /// the benchmarks whose measured dispatch does not touch delivery.
 pub fn no_delivery() -> pallet_scheduling::BoundedDelivery {
     pallet_scheduling::BoundedDelivery::default()
+}
+
+/// Funds an escrow on `lease_id`, scheduled by `consumer`.
+pub fn fund_scheduled_escrow<T: Config>(consumer: &T::AccountId, lease_id: u64) {
+    let record = pallet_scheduling::ScheduledLeases::<T>::get(lease_id).expect("setup recorded");
+    frame_support::assert_ok!(pallet_escrow::Pallet::<T>::fund_escrow(
+        frame_system::RawOrigin::Signed(consumer.clone()).into(),
+        lease_id,
+        record.provider,
+        <T as pallet_escrow::Config>::MinEscrowAmount::get(),
+        pallet_escrow::PriceSchedule {
+            cpu_core_second: 1,
+            ram_mb_second: 0,
+            storage_gb_second: 0,
+            network_mb: 0,
+        },
+        1,
+        pallet_escrow::UsageLimits {
+            cpu_millicores: record.cpu,
+            ram_mb: record.ram,
+            storage_gb: record.storage,
+            network_mb_per_second: 1,
+        },
+    ));
+}
+
+/// A real scheduled lease, still `Created`, with the max-shape delivery.
+/// Returns (consumer, provider, lease id).
+pub fn scheduled_lease_with_delivery<T: Config>() -> (T::AccountId, T::AccountId, u64) {
+    setup_candidates::<T>(1);
+    let consumer: T::AccountId = frame_benchmarking::account("tenant", 0, 0);
+    T::endow_account(&consumer, BENCH_ENDOWMENT);
+    let hash = workload_id_hash(9);
+    frame_support::assert_ok!(pallet_scheduling::Pallet::<T>::schedule_workload(
+        frame_system::RawOrigin::Signed(consumer.clone()).into(),
+        hash,
+        pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+        requirements(),
+        constraints::<T>(),
+        <T as pallet_openinfra_lease::Config>::MaxDuration::get(),
+        pallet_scheduling::SPEC_VERSION_V1,
+        delivery(),
+    ));
+    let lease_id = pallet_scheduling::ScheduledWorkloads::<T>::get(hash)
+        .expect("setup scheduled")
+        .lease_id;
+    let provider = pallet_scheduling::ScheduledLeases::<T>::get(lease_id)
+        .expect("setup recorded")
+        .provider;
+    (consumer, provider, lease_id)
 }
 
 /// Seeds `provider` with all candidate facts (registry status, offer,
@@ -257,4 +328,25 @@ pub fn setup_candidates<T: Config>(n: u32) {
     pallet_scheduling::SchedulableProviders::<T>::put(set);
 }
 
+/// The scheduling mirror one short of its bound, plus `member` as its last
+/// entry: with no `member`, the list a provider joins in the last free slot.
+pub fn fill_mirror<T: Config>(member: Option<&T::AccountId>) {
+    let others = MAX_CANDIDATES - 1;
+    let set: Vec<T::AccountId> = (0..others)
+        .map(|i| frame_benchmarking::account("mirror", i, 0))
+        .chain(member.cloned())
+        .collect();
+    let set: frame_support::BoundedVec<T::AccountId, T::MaxSchedulableProviders> = set
+        .try_into()
+        .expect("at most MAX_CANDIDATES, the runtime's MaxSchedulableProviders");
+    pallet_scheduling::SchedulableProviders::<T>::put(set);
+}
+
+pub mod availability;
 pub mod benchmarks;
+pub mod escrow;
+pub mod keys;
+pub mod market;
+pub mod ratings;
+pub mod rewards;
+pub mod slashing;

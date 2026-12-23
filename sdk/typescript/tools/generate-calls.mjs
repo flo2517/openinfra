@@ -17,6 +17,7 @@ const types = graph.types;
 const WANTED = [
   ["Scheduling", "schedule_workload"],
   ["Scheduling", "abandon_unstarted_lease"],
+  ["Scheduling", "cancel_unstarted_lease"],
   ["Scheduling", "confirm_deployed"],
   ["Scheduling", "set_on_chain_scheduling"],
   ["Scheduling", "confirm_deployed_by_provider"],
@@ -86,10 +87,10 @@ function encoderBody(id, value, label) {
       return `leBytes(${value}, ${width}, ${JSON.stringify(label)})`;
     }
     case "compact":
-      return `compact(BigInt(${value}))`;
+      return `compact(checkedCompact(${JSON.stringify(label)}, ${value}))`;
     case "variant":
       if (!isUnitEnum(t)) throw new Error(`enum ${t.path} has data-carrying variants, not supported`);
-      return `Uint8Array.of(${value})`;
+      return `Uint8Array.of(checkedVariant(${JSON.stringify(label)}, ${value}, [${t.variants.map((v) => v.index).join(", ")}]))`;
     case "array":
       if (isU8(t.of)) return `fixedBytes(${value}, ${t.len})`;
       return `concatAll(${value}.map((item: ${typeName(t.of)}) => ${encoderBody(t.of, "item", label + "[]")}))`;
@@ -140,6 +141,22 @@ out.push("}");
 out.push("");
 out.push("function concatAll(parts: Uint8Array[]): Uint8Array {");
 out.push("  return concat(...parts);");
+out.push("}");
+out.push("");
+out.push("// A compact argument is a non-negative integer; anything else is refused before it is encoded.");
+out.push("export function checkedCompact(name: string, value: number | bigint): bigint {");
+out.push("  if (typeof value === \"number\" && !Number.isSafeInteger(value)) {");
+out.push("    throw new RangeError(`${name} must be a safe integer, got ${value}`);");
+out.push("  }");
+out.push("  const big = BigInt(value);");
+out.push("  if (big < 0n) throw new RangeError(`${name} must be at least 0, got ${big}`);");
+out.push("  return big;");
+out.push("}");
+out.push("");
+out.push("// A unit enum argument is one of its variant indices; any other value is refused.");
+out.push("export function checkedVariant(name: string, value: number, members: number[]): number {");
+out.push("  if (!members.includes(value)) throw new RangeError(`${name} must be one of ${members.join(\", \")}, got ${value}`);");
+out.push("  return value;");
 out.push("}");
 out.push("");
 
