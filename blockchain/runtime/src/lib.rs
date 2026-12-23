@@ -488,7 +488,9 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // migration: governance's RuntimeSince is written by its upgrade hook.
     // 39 -> 40: a metering statement names its chain (ADR-029 Amendment 3). No
     // call, storage or transaction version changes, and no migration.
-    spec_version: 40,
+    // 40 -> 41: governance keeps the results of ended proposals (ADR-049
+    // Amendment 7), in new storage. No call changes and no migration.
+    spec_version: 41,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
