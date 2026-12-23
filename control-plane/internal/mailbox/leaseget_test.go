@@ -224,10 +224,17 @@ func TestPlainHTTPIsServedOnlyToLoopbackInDev(t *testing.T) {
 	if rr := serve(rig, req); rr.Code != http.StatusForbidden {
 		t.Fatalf("plain http to a public name: status %d, want 403", rr.Code)
 	}
+	// GT1c: the connection decides, not the Host header.
 	req = g.request(rig, 7, rig.head.finalized, testMailbox, false)
+	req.RemoteAddr = "192.0.2.9:1000"
 	req.Host = "127.0.0.1:8080"
+	if rr := serve(rig, req); rr.Code != http.StatusForbidden {
+		t.Fatalf("plain http from a public address with a loopback Host: status %d, want 403", rr.Code)
+	}
+	req = g.request(rig, 7, rig.head.finalized, testMailbox, false)
+	req.RemoteAddr = "127.0.0.1:1000"
 	if rr := serve(rig, req); rr.Code != http.StatusOK {
-		t.Fatalf("plain http to loopback in dev: status %d, want 200", rr.Code)
+		t.Fatalf("plain http from a loopback connection in dev: status %d, want 200", rr.Code)
 	}
 }
 
@@ -260,5 +267,20 @@ func TestAFullLimiterRefusesNewSourcesAndKeepsTheOthers(t *testing.T) {
 	}
 	if l.allow("a", now) {
 		t.Fatal("source a's count was forgotten")
+	}
+}
+
+// GT5: entries expire, so a full table does not refuse every newcomer for ever.
+func TestExpiredSourcesMakeRoomForNewcomers(t *testing.T) {
+	l := newSourceLimiter(1)
+	past := time.Now().Add(-2 * time.Minute)
+	for i := 0; i < maxLeaseSourcesTracked; i++ {
+		l.stamps[strconv.Itoa(i)] = []time.Time{past}
+	}
+	if !l.allow("new", time.Now()) {
+		t.Fatal("a newcomer is refused although every entry has expired")
+	}
+	if len(l.stamps) != 1 {
+		t.Fatalf("%d entries kept, want 1", len(l.stamps))
 	}
 }
