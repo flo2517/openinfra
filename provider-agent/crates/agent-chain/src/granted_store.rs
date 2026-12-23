@@ -16,7 +16,7 @@
 use std::collections::VecDeque;
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::sync::Notify;
@@ -27,6 +27,21 @@ use agent_storage::client::{
 use agent_storage::storagev1::WriteGrant;
 
 use crate::observation_chain::{BatchStore, ChainError};
+
+/// The finalized block height now, or `None` when the chain cannot be read. The grant's expiry is a
+/// block height: it is compared with this at each use, never with a clock (ADR-068 Amendment 2).
+pub type FinalizedHeight = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+
+/// Whether the grant may be used at this moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// The finalized height is below the grant's expiry height.
+    Live,
+    /// The finalized height has reached the grant's expiry height: nothing more is sent.
+    Expired,
+    /// The finalized height cannot be read: nothing is sent now, and the object waits.
+    Unknown,
+}
 
 /// Default bound on queued bytes. A fixed bound, not a rate: the queue never grows past it.
 pub const DEFAULT_QUEUE_BYTES: usize = 64 * 1024 * 1024;
@@ -243,31 +258,27 @@ impl Putter for QuorumPutter {
     }
 }
 
-fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 /// The queue the observation writer writes into.
 pub struct GrantedStore {
     buffer: Mutex<Buffer>,
     wake: Notify,
     stopped: Mutex<bool>,
-    expires_unix: u64,
+    expiry_height: u64,
+    finalized: FinalizedHeight,
 }
 
 impl GrantedStore {
     /// Starts the drain and returns the store, or `None` when logs are off: the setting is off,
-    /// there is no grant, or there are fewer nodes than a write quorum. `expires_unix` is the
-    /// grant's end: once it passes, nothing more is sent (SG32). Must run inside a tokio runtime.
+    /// there is no grant, or there are fewer nodes than a write quorum. The grant's expiry is
+    /// `expiry_height`, compared with `finalized` at each use: once the finalized height reaches it,
+    /// nothing more is sent (SG32). Must run inside a tokio runtime.
     pub fn start<P: Putter + 'static>(
         enabled: bool,
         has_grant: bool,
         node_count: usize,
         max_bytes: usize,
-        expires_unix: u64,
+        expiry_height: u64,
+        finalized: FinalizedHeight,
         putter: P,
         backoff: Backoff,
     ) -> Option<Arc<Self>> {
@@ -279,7 +290,8 @@ impl GrantedStore {
             buffer: Mutex::new(Buffer::new(max_bytes)),
             wake: Notify::new(),
             stopped: Mutex::new(false),
-            expires_unix,
+            expiry_height,
+            finalized,
         });
         let drain = Arc::clone(&store);
         tokio::spawn(async move { drain.run(&putter, backoff).await });
@@ -301,6 +313,15 @@ impl GrantedStore {
         *self.stopped.lock().unwrap()
     }
 
+    /// The grant's standing now, from the finalized height.
+    fn standing(&self) -> Standing {
+        match (self.finalized)() {
+            Some(height) if height >= self.expiry_height => Standing::Expired,
+            Some(_) => Standing::Live,
+            None => Standing::Unknown,
+        }
+    }
+
     /// Queue state for the Agent's status: queued objects, queued bytes, gaps and the last gap.
     pub fn snapshot(&self) -> (usize, usize, u64, Option<String>) {
         let buffer = self.buffer.lock().unwrap();
@@ -318,14 +339,23 @@ impl GrantedStore {
             if self.is_stopped() {
                 return;
             }
-            if now_unix() >= self.expires_unix {
-                // An expired grant can never pass: nothing more is sent (SG32).
-                *self.stopped.lock().unwrap() = true;
-                self.buffer
-                    .lock()
-                    .unwrap()
-                    .drop_all("the write grant has expired");
-                return;
+            match self.standing() {
+                Standing::Expired => {
+                    // An expired grant can never pass: nothing more is sent (SG32). The mailbox's
+                    // not_after does not decide this; the grant's height does.
+                    *self.stopped.lock().unwrap() = true;
+                    self.buffer
+                        .lock()
+                        .unwrap()
+                        .drop_all("the write grant has expired");
+                    return;
+                }
+                Standing::Unknown => {
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(backoff.max);
+                    continue;
+                }
+                Standing::Live => {}
             }
             let next = self.buffer.lock().unwrap().front();
             let Some((name, bytes, attempts)) = next else {
@@ -372,9 +402,10 @@ impl BatchStore for GrantedStore {
     /// the writer keeps the batch and tries again. `get` answers nothing: the only fork check is the
     /// nodes' `ALREADY_EXISTS`, which `put` reports as `Conflict` (SG33).
     fn put(&self, name: &str, bytes: &[u8]) -> Result<(), ChainError> {
-        if self.is_stopped() || now_unix() >= self.expires_unix {
+        if self.is_stopped() || self.standing() != Standing::Live {
             return Err(ChainError::Store(
-                "the granted writer is stopped or its grant has expired".into(),
+                "the granted writer is stopped, its grant has expired, or the finalized height is unknown"
+                    .into(),
             ));
         }
         let (done, settled) = sync_channel(1);
@@ -405,8 +436,9 @@ mod tests {
         }
     }
 
-    fn far_future() -> u64 {
-        now_unix() + 3600
+    /// A finalized height that stays at `height`, as the chain would report it.
+    fn finalized_at(height: u64) -> FinalizedHeight {
+        Arc::new(move || Some(height))
     }
 
     fn fast() -> Backoff {
@@ -500,14 +532,21 @@ mod tests {
             .unwrap();
         rt.block_on(async {
             let b = Backoff::default();
-            assert!(GrantedStore::start(false, true, 3, 1024, far_future(), Never, b).is_none());
-            assert!(GrantedStore::start(true, false, 3, 1024, far_future(), Never, b).is_none());
+            assert!(
+                GrantedStore::start(false, true, 3, 1024, u64::MAX, finalized_at(1), Never, b)
+                    .is_none()
+            );
+            assert!(
+                GrantedStore::start(true, false, 3, 1024, u64::MAX, finalized_at(1), Never, b)
+                    .is_none()
+            );
             assert!(GrantedStore::start(
                 true,
                 true,
                 WRITE_QUORUM - 1,
                 1024,
-                far_future(),
+                u64::MAX,
+                finalized_at(1),
                 Never,
                 b
             )
@@ -547,7 +586,8 @@ mod tests {
             true,
             3,
             1 << 20,
-            far_future(),
+            u64::MAX,
+            finalized_at(1),
             Arc::clone(&putter),
             fast(),
         )
@@ -570,7 +610,8 @@ mod tests {
             true,
             3,
             1 << 20,
-            far_future(),
+            u64::MAX,
+            finalized_at(1),
             Arc::clone(&putter),
             fast(),
         )
@@ -598,7 +639,8 @@ mod tests {
             true,
             3,
             1 << 20,
-            far_future(),
+            u64::MAX,
+            finalized_at(1),
             Arc::clone(&putter),
             fast(),
         )
@@ -626,7 +668,8 @@ mod tests {
             true,
             3,
             1 << 20,
-            far_future(),
+            u64::MAX,
+            finalized_at(1),
             Arc::clone(&putter),
             fast(),
         )
@@ -655,7 +698,8 @@ mod tests {
             true,
             3,
             1 << 20,
-            far_future(),
+            u64::MAX,
+            finalized_at(1),
             Arc::clone(&putter),
             fast(),
         )
@@ -686,7 +730,8 @@ mod tests {
             true,
             3,
             1 << 20,
-            now_unix(),
+            10,
+            finalized_at(10),
             Arc::clone(&putter),
             fast(),
         )
@@ -714,8 +759,63 @@ mod tests {
             buffer: Mutex::new(Buffer::new(16)),
             wake: Notify::new(),
             stopped: Mutex::new(false),
-            expires_unix: far_future(),
+            expiry_height: u64::MAX,
+            finalized: finalized_at(1),
         };
         assert_eq!(store.get("o/9").unwrap(), None);
+    }
+
+    /// The grant's standing is its expiry height against the finalized height, and nothing else. A
+    /// part's not_after only sets how long the mailbox keeps it: here the part would still be live
+    /// by its clock, yet a grant whose height is reached sends nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_expired_grant_sends_nothing_whatever_the_clock_says() {
+        let putter = Arc::new(Scripted {
+            calls: AtomicUsize::new(0),
+            refuse_first: 0,
+            code: tonic::Code::Unavailable,
+            sent: Mutex::new(Vec::new()),
+        });
+        let store = GrantedStore::start(
+            true,
+            true,
+            3,
+            1 << 20,
+            50,
+            finalized_at(50),
+            Arc::clone(&putter),
+            fast(),
+        )
+        .unwrap();
+        assert!(put_async(&store, "o/1", b"x").await.is_err());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(putter.sent.lock().unwrap().is_empty());
+    }
+
+    /// An unreadable finalized height sends nothing now: the object waits, and nothing is dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unknown_finalized_height_sends_nothing_and_drops_nothing() {
+        let putter = Arc::new(Scripted {
+            calls: AtomicUsize::new(0),
+            refuse_first: 0,
+            code: tonic::Code::Unavailable,
+            sent: Mutex::new(Vec::new()),
+        });
+        let unknown: FinalizedHeight = Arc::new(|| None);
+        let store = GrantedStore::start(
+            true,
+            true,
+            3,
+            1 << 20,
+            u64::MAX,
+            unknown,
+            Arc::clone(&putter),
+            fast(),
+        )
+        .unwrap();
+        assert!(put_async(&store, "o/1", b"x").await.is_err());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(putter.sent.lock().unwrap().is_empty());
+        assert_eq!(store.snapshot().2, 0, "an unknown height is not a gap");
     }
 }
