@@ -271,6 +271,8 @@ func (s *Store) Len() int {
 type LeaseFacts struct {
 	State    byte
 	Consumer [32]byte
+	// Provider is bytes 0..32: its present key signs the lease's peer records.
+	Provider [32]byte
 }
 
 // ChainValidator is the finalized-chain fact surface the mailbox validates
@@ -330,6 +332,7 @@ func (v *RPCValidator) Lease(ctx context.Context, leaseID uint64) (LeaseFacts, b
 	// provider 32 + consumer 32 + resource_hash 32 + start 4 + end 4 + state 1:
 	// the consumer is the value's second field; the state its fixed tail.
 	var facts LeaseFacts
+	copy(facts.Provider[:], value[:leaseConsumerStart])
 	copy(facts.Consumer[:], value[leaseConsumerStart:leaseConsumerEnd])
 	facts.State = value[LeaseEncodedLen-1]
 	return facts, true, nil
@@ -409,6 +412,9 @@ type Server struct {
 	orders *SnapshotOrderStore
 	// endpoints is nil unless EnableEndpointRecords was called (ADR-013 §2).
 	endpoints *EndpointRecordStore
+	// peers and mesh are nil unless EnablePeerRecords was called (ADR-065 §3).
+	peers     *PeerRecordStore
+	mesh      MeshValidator
 	validator ChainValidator
 	log       Logger
 }
@@ -444,6 +450,9 @@ func (s *Server) Handler() http.Handler {
 	}
 	if s.endpoints != nil {
 		mux.HandleFunc(endpointRecordsPathBase, s.endpointRecordsHandler)
+	}
+	if s.peers != nil {
+		mux.HandleFunc(peerRecordsPathBase, s.peerRecords)
 	}
 	mux.HandleFunc("/envelopes/", func(w http.ResponseWriter, r *http.Request) {
 		leaseID, err := leaseIDFromPath(r.URL.Path)
@@ -654,6 +663,7 @@ func (s *Server) deleteIfDone(ctx context.Context, leaseID uint64) (bool, error)
 // number deleted.
 func (s *Server) SweepOnce(ctx context.Context) int {
 	deleted := s.sweepSnapshotOrders(ctx)
+	deleted += s.sweepPeerRecords(ctx)
 	for _, leaseID := range s.store.LeaseIDs() {
 		didDelete, err := s.deleteIfDone(ctx, leaseID)
 		if err != nil {
