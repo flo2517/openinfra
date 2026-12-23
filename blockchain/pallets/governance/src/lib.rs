@@ -376,9 +376,9 @@ pub mod pallet {
     pub type ActiveProposals<T: Config> =
         StorageMap<_, Blake2_128Concat, T::AccountId, u32, ValueQuery>;
 
-    /// First block of the runtime version now running, unset until the first
-    /// upgrade that has this pallet. A proposal made before it was written for
-    /// another runtime.
+    /// Last block of the runtime version before the one now running, unset until
+    /// the first upgrade that has this pallet. A proposal made up to it was
+    /// written for another runtime.
     #[pallet::storage]
     pub type RuntimeSince<T: Config> = StorageValue<_, BlockNumberFor<T>, OptionQuery>;
 
@@ -487,6 +487,8 @@ pub mod pallet {
     #[pallet::hooks]
     impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
         fn on_runtime_upgrade() -> Weight {
+            // Runs before the new block is initialized: the number read here is
+            // still the block before it.
             RuntimeSince::<T>::put(frame_system::Pallet::<T>::block_number());
             T::DbWeight::get().reads_writes(1, 1)
         }
@@ -810,7 +812,7 @@ pub mod pallet {
 
         /// Made before the runtime version now running.
         fn is_stale(proposal: &ProposalOf<T>) -> bool {
-            RuntimeSince::<T>::get().is_some_and(|since| proposal.created_at < since)
+            RuntimeSince::<T>::get().is_some_and(|since| proposal.created_at <= since)
         }
 
         fn admitted_for(who: &T::AccountId, proposal_id: u32) -> bool {

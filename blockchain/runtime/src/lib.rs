@@ -9048,8 +9048,8 @@ mod tests {
                     paused: false
                 })),
             ));
-            System::set_block_number(System::block_number() + 1);
             <Governance as frame_support::traits::Hooks<_>>::on_runtime_upgrade();
+            System::set_block_number(System::block_number() + 1);
             assert_noop!(
                 Governance::vote(RuntimeOrigin::signed(validators[0].clone()), 3, true),
                 pallet_governance::Error::<Runtime>::RuntimeChanged

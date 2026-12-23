@@ -469,7 +469,7 @@ signature costs the gateway nothing.
    mailbox. The gateway's configured mailbox list must carry it.
 4. The 64-block window and the 120 per minute budget are proposals; set them with the runtime slot time.
 
-## Amendment 4 (Proposed, 2026-12-23): a gateway changes its endpoint or key in place
+## Amendment 4 (Accepted 2026-12-23, decided by the coordinator under Florian's delegation): a gateway changes its endpoint or key in place
 
 A gateway that moved to another address or replaced its transport key had to leave the registry and
 register again. In between it did not exist for the readers of the registry.

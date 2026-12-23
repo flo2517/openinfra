@@ -969,8 +969,9 @@ fn suspensions_do_not_lower_the_approvals_needed() {
 
 fn upgrade_runtime() {
     use frame_support::traits::Hooks;
-    System::set_block_number(System::block_number() + 1);
+    // The order of `frame-executive`: the hook runs before the block number moves.
     Governance::on_runtime_upgrade();
+    System::set_block_number(System::block_number() + 1);
 }
 
 #[test]
@@ -979,6 +980,8 @@ fn a_proposal_does_not_outlive_the_runtime_it_was_made_for() {
         let approved = propose(1, ping(1));
         vote_all(approved, &[1, 2]);
         assert!(is_approved(approved));
+        // In the last block of the old runtime.
+        System::set_block_number(System::block_number() + 1);
         let open = propose(1, ping(2));
         assert_noop!(
             Governance::expire(RuntimeOrigin::signed(9), approved),

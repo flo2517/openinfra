@@ -452,7 +452,7 @@ required; the two limits on open disputes; no ruling after the period, and expir
 under newer and older rounds; withdrawal refused while held and accepted afterwards; the
 migration runs once.
 
-## Amendment 4: what a round leaves in storage (Proposed, 2026-12-23)
+## Amendment 4: what a round leaves in storage (Accepted 2026-12-23, decided by the coordinator under Florian's delegation)
 
 ### 1. Only registered providers are scored
 
@@ -479,7 +479,7 @@ window and removable from the next one; a second clearing is refused; a committe
 dispute window and while a dispute is open; closing rounds one after the other keeps the number of
 stored committees constant.
 
-## Amendment 5: availability proofs come one after the other (Proposed, 2026-12-23)
+## Amendment 5: availability proofs come one after the other (Accepted 2026-12-23, decided by the coordinator under Florian's delegation)
 
 - `submit_proof` accepts only the sequence that follows the last accepted one. A lower one is a
   replay (`ProofSequenceReplay`), a higher one a gap (`ProofSequenceGap`). A provider reads the last
