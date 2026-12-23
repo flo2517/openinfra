@@ -90,21 +90,85 @@ func TestRecentlyLiveWindowIsTenMinutesFromEntry(t *testing.T) {
 	}
 }
 
-// RR9b: the scoring rule. Only a live, established provider whose every mailbox
-// answered 404 is scored failed; a provider that just became live, a provider not
-// live, and any other error are not.
+// RR9b: the scoring rule for a live provider with no record. Only an established
+// provider whose counted mailboxes answered 404 is scored failed; a provider that
+// just became live, a provider not live, and any other error are not.
 func TestOnlyAnEstablishedProviderWithNoRecordIsScoredFailed(t *testing.T) {
-	if !scoredFailedForNoRecord(errNoSignedRecord, true, false) {
+	if !scoredFailed(errNoSignedRecord, true, false) {
 		t.Fatal("a live, established provider with no record must be scored failed")
 	}
-	if scoredFailedForNoRecord(errNoSignedRecord, true, true) {
+	if scoredFailed(errNoSignedRecord, true, true) {
 		t.Fatal("a provider that only just became live must not be scored failed")
 	}
-	if scoredFailedForNoRecord(errNoSignedRecord, false, false) {
+	if scoredFailed(errNoSignedRecord, false, false) {
 		t.Fatal("a provider that is not live must not be scored failed")
 	}
-	if scoredFailedForNoRecord(errTestRead, true, false) {
+	if scoredFailed(errTestRead, true, false) {
 		t.Fatal("any other error must not be scored failed")
+	}
+}
+
+// RR9c: a record the provider signed, with an address the endpoint rule refuses,
+// is the provider's answer: it is scored failed at once (no grace), it is not dialed
+// or resolved through the dashboard, and it is not kept.
+func TestAProviderSignedRefusedEndpointIsAFailedChallenge(t *testing.T) {
+	signer := rrKey(25)
+	account := accountOf(signer)
+	var mailboxGets, dashboardHits atomic.Int32
+	box := fakeMailbox(t, account, rrRecord(signer, rrGenesis, rrNow-10, "10.0.0.5:7443"), &mailboxGets)
+	dash := dashboardFor(t, account, "198.51.100.5:7443", &dashboardHits)
+	reader := readerAt(t, rrNow, box.URL)
+	client := clientFor(t, dash.URL, reader)
+
+	_, err := client.ChallengeAccount(context.Background(), account, true, blockchainbridge.DimensionCompute)
+	if !errors.Is(err, errBadSignedEndpoint) {
+		t.Fatalf("err = %v, want errBadSignedEndpoint", err)
+	}
+	if !scoredFailed(err, true, false) {
+		t.Fatal("the provider's own refused record must be scored failed at once")
+	}
+	if dashboardHits.Load() != 0 {
+		t.Fatalf("the dashboard must not be asked for a provider that published a record, asked %d times", dashboardHits.Load())
+	}
+	if _, src := reader.Endpoint(context.Background(), account, true); src != SourceRefused {
+		t.Fatalf("the refused record must not be kept: source=%v, want SourceRefused", src)
+	}
+}
+
+// RR9d: one dead mailbox does not veto a "no record" verdict for ever. Within the
+// silence window it counts and blocks; after MailboxSilentAfter it is left out, and
+// the other mailbox's 404 is enough.
+func TestADeadMailboxIsLeftOutAfterTenMinutes(t *testing.T) {
+	signer := rrKey(26)
+	account := accountOf(signer)
+	var gets atomic.Int32
+	live := fakeMailbox(t, accountOf(rrKey(27)), nil, &gets)
+	down := httptest.NewServer(http.NotFoundHandler())
+	downURL := down.URL
+	down.Close()
+	reader := readerAt(t, rrNow, live.URL, downURL)
+	clock := time.Unix(int64(rrNow), 0)
+	reader.now = func() time.Time { return clock }
+
+	if _, src := reader.Endpoint(context.Background(), account, true); src != SourceUnanswered {
+		t.Fatalf("with the dead mailbox counted, nothing settles: source=%v, want SourceUnanswered", src)
+	}
+	clock = clock.Add(MailboxSilentAfter + time.Minute)
+	if _, src := reader.Endpoint(context.Background(), account, true); src != SourceNone {
+		t.Fatalf("after ten minutes the dead mailbox is left out and the live 404 is the verdict: source=%v, want SourceNone", src)
+	}
+}
+
+// RR9d: with two counted mailboxes, "no record" needs both to answer 404 in the read.
+func TestNoRecordNeedsTheCountedMailboxesToAnswer(t *testing.T) {
+	signer := rrKey(28)
+	account := accountOf(signer)
+	var gets atomic.Int32
+	a := fakeMailbox(t, accountOf(rrKey(29)), nil, &gets)
+	b := fakeMailbox(t, accountOf(rrKey(30)), nil, &gets)
+	reader := readerAt(t, rrNow, a.URL, b.URL)
+	if _, src := reader.Endpoint(context.Background(), account, true); src != SourceNone {
+		t.Fatalf("two counted mailboxes that both answer 404 give no record: source=%v", src)
 	}
 }
 

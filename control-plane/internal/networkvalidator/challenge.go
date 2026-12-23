@@ -153,6 +153,10 @@ func NewChallengeClient(config ChallengeClientConfig) *ChallengeClient {
 	return &ChallengeClient{config: config}
 }
 
+// errBadSignedEndpoint: the provider signed a record that verifies and fails the
+// endpoint rule (RR9c). The provider's own answer: a failed challenge.
+var errBadSignedEndpoint = errors.New("the provider's signed endpoint record fails the endpoint rule")
+
 // errNoSignedRecord: the provider is listed and has no signed record held, and the
 // dashboard fallback is off (VALIDATOR_DASHBOARD_FALLBACK=off). See challenge.
 var errNoSignedRecord = errors.New("no signed endpoint record")
@@ -178,6 +182,10 @@ func (c *ChallengeClient) endpointFor(ctx context.Context, providerID string, ac
 			if c.config.NoDashboardFallback {
 				return AgentEndpoint{}, fmt.Errorf("provider %s has no signed endpoint record and the dashboard fallback is off; not dialed: %w", providerID, errNoSignedRecord)
 			}
+		case SourceRefused:
+			// RR9c: the provider published a record the validator refuses. It is not
+			// dialed, and the dashboard is not asked for it.
+			return AgentEndpoint{}, fmt.Errorf("provider %s: %w", providerID, errBadSignedEndpoint)
 		case SourceUnanswered:
 			// RR9b: a mailbox did not answer, so the lack of a record is not the
 			// provider's fault. Not dialed and not scored; the caller tries again later.

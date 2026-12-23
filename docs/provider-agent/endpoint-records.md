@@ -58,13 +58,28 @@ Today the validator takes a provider's address from the Control Plane dashboard
 only for a provider whose signed record the validator has never held. Its
 connection is not pinned to a signed key, and it does not count for K6.
 `VALIDATOR_DASHBOARD_FALLBACK=off` turns it off. A provider with no signed record
-is then not dialed. It is scored failed only when every configured mailbox
-answered 404 for it, and it has been in the live set for more than ten minutes.
+is then not dialed. It is scored failed only when the counted mailboxes answered 404 for it (see
+below), and it has been in the live set for more than ten minutes.
 In every other case (a mailbox down, timing out, failing, or serving a record that
 does not verify; a provider that only just became live) nothing is submitted and
 the provider is retried after a backoff. A mailbox that is unreachable must never
 turn an honest provider into a failed one. Off needs
 `VALIDATOR_ENDPOINT_MAILBOXES`, and the K6 suite runs with it off.
+
+Two rules settle a read with no record held (RR9c, RR9d):
+
+- A record the provider itself signed that verifies but fails the endpoint rule
+  (for example a private address) is the provider's answer. It is scored failed at
+  once, with no grace period. It is not dialed, and the dashboard is not asked.
+- A "no record" verdict counts against the provider only when every counted
+  mailbox answered 404 in that read, and at least two of them did (or every counted
+  one, when only one is counted). No counted mailbox may fail in the same read.
+- A mailbox that has given no usable answer for ten minutes is left out of the
+  count, with an error log in the validator. Before that, its silence blocks the
+  verdict, so the validator waits up to ten minutes per mailbox outage before it
+  excludes that mailbox. The other mailboxes then decide alone.
+- Run at least two mailboxes, of different operators. With one mailbox, a 404 is
+  the whole verdict, and it can be a mailbox that restarted and lost its records.
 
 A provider the chain does not list as Verified or Active is not attempted at all.
 If the validator cannot read the live list, it keeps the last list it read
