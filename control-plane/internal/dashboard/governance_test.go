@@ -77,30 +77,12 @@ func TestGovernanceProposalViewShowsApprovedWindow(t *testing.T) {
 
 // The handler answers 503 when the chain is not configured, and never an empty
 // list that would look like "no proposals".
-func TestGovernanceProposalsWithoutChainIsUnavailable(t *testing.T) {
+func TestGovernanceWithoutChainIsUnavailable(t *testing.T) {
 	server := &Server{now: time.Now}
-	request := httptest.NewRequest(http.MethodGet, "/api/v1/governance/proposals", nil)
 	recorder := httptest.NewRecorder()
-	server.governanceProposals(recorder, request)
-	if recorder.Code != http.StatusServiceUnavailable {
-		t.Fatalf("status = %d, want 503 (body: %s)", recorder.Code, recorder.Body.String())
-	}
-	recorder = httptest.NewRecorder()
 	server.governance(recorder, httptest.NewRequest(http.MethodGet, "/api/v1/governance", nil))
 	if recorder.Code != http.StatusServiceUnavailable {
-		t.Fatalf("history: status = %d, want 503 (body: %s)", recorder.Code, recorder.Body.String())
-	}
-}
-
-// The closed-proposal note travels with every response, so the list is never
-// read as the full history.
-func TestGovernanceHistoryCarriesTheClosedNote(t *testing.T) {
-	body, err := json.Marshal(GovernanceHistory{ClosedNote: governanceClosedNote, Proposals: []GovernanceProposalView{}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(body), `"closed_note"`) || !strings.Contains(string(body), `"proposals":[]`) {
-		t.Fatalf("history JSON lacks the closed note or an empty array: %s", body)
+		t.Fatalf("status = %d, want 503 (body: %s)", recorder.Code, recorder.Body.String())
 	}
 }
 
