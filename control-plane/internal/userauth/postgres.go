@@ -89,6 +89,19 @@ func (r *PostgresRepository) AuthenticateScoped(ctx context.Context, hash [32]by
 	return user, projectID, nil
 }
 
+// APIKeyExpiry returns when an active key expires, or nil when it never does.
+func (r *PostgresRepository) APIKeyExpiry(ctx context.Context, hash [32]byte) (*time.Time, error) {
+	var expires *time.Time
+	err := r.pool.QueryRow(ctx, `SELECT expires_at FROM api_keys WHERE key_hash = $1 AND revoked_at IS NULL`, hash[:]).Scan(&expires)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrInvalidKey
+	}
+	if err != nil {
+		return nil, err
+	}
+	return expires, nil
+}
+
 // SetAPIKeyScope replaces an active key's subject scope. Setting the wildcard
 // is an explicit operator act; nothing here grants it by default.
 func (r *PostgresRepository) SetAPIKeyScope(ctx context.Context, keyID string, scope []string) error {
