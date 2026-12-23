@@ -403,11 +403,15 @@ func (v finalizedView) providerStatus(ctx context.Context, provider [32]byte) (b
 	if err != nil || !found {
 		return 0, false, err
 	}
-	status, err := decodeProviderRecord(provider, value)
+	current, err := currentKeyFor(ctx, v.rpc, provider, value, v.head)
 	if err != nil {
 		return 0, false, err
 	}
-	return status, true, nil
+	record, err := decodeProviderRecord(provider, current, value)
+	if err != nil {
+		return 0, false, err
+	}
+	return record.Status, true, nil
 }
 
 func (v finalizedView) proposal(ctx context.Context, id uint32) (GovernanceProposal, bool, error) {

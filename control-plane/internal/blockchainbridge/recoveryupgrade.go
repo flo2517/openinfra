@@ -70,7 +70,7 @@ func (r *Registrar) ProposeUpgrade(ctx context.Context, codeHash [32]byte, final
 		if err != nil {
 			return 0, Included{}, err
 		}
-		if found && proposal.Proposer == r.account && bytes.Equal(proposal.Call, inner) {
+		if found && proposal.Proposer == r.Account() && bytes.Equal(proposal.Call, inner) {
 			return id, included, nil
 		}
 	}
@@ -207,6 +207,11 @@ func (r *Registrar) ExecuteUpgradeProposal(ctx context.Context, id uint32, code 
 func (r *Registrar) ApplyUpgrade(ctx context.Context, code []byte, finalityStalled bool) (Included, error) {
 	if len(code) == 0 {
 		return Included{}, errors.New("the runtime code is empty")
+	}
+	// act_as carries Normal calls only, and apply_authorized_upgrade is
+	// Operational. Any signer may send it.
+	if r.actsFor != nil {
+		return Included{}, errors.New("a rotated key cannot send apply-upgrade: send it with any other funded key")
 	}
 	at, err := r.rpc.FinalizedHead(ctx)
 	if err != nil {

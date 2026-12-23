@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
 # Suite 89: ADR-043 §2 K6, first piece -- the endpoint-record route, end to end,
-# with the Control Plane STOPPED. DRAFT: written in a sandbox without Docker. Its
-# first live run (the E2E job) is the evidence; when a step fails, the mailbox,
-# Agent and validator logs are printed.
+# with the Control Plane STOPPED. When a step fails, the mailbox, Agent and
+# validator logs, and the last chain snapshot, are printed.
 #
 #   1. a fresh Agent identity joins without the Control Plane (suite 85's steps:
 #      register, bond, governance verification, activate);
 #   2. the standalone mailbox runs with --endpoint-records (its own process, no
 #      Control Plane, no database, no secret);
 #   3. the Agent daemon runs in verify mode with AGENT_ENDPOINT_MAILBOXES pointing
-#      at that mailbox and advertised_endpoint https://127.0.0.1:<port>; it signs
+#      at that mailbox and advertised_endpoint https://host.docker.internal:<port>; it signs
 #      and publishes its record (PB1: no Control Plane needed);
 #   4. the mailbox holds the record (GET 200);
 #   5. the Go check reads it with the dashboard fallback off, the batched
@@ -20,17 +19,21 @@
 #      line 144, quoted): "Challenges are issued, proofs submitted, reputation
 #      updated and rewards accrued". Three dev validators run with the fallback off
 #      and the Control Plane stopped; each challenges the Agent at the record's
-#      address (step 1 and 2 below); three submissions are on chain and a round
-#      closes (step 3); the reputation vector is read from finalized storage before
-#      and after (step 4). Rewards accrue only per settled lease (pallet-rewards
+#      address and gets a full pass (steps 1 and 2 below); in every dimension a round
+#      closes with three submissions and a full-pass score (step 3); the reputation
+#      vector, read from finalized storage before and after, carries those scores
+#      (step 4). An Agent that fails its challenges fails the suite. Rewards accrue only per settled lease (pallet-rewards
 #      ProcessedLeases, a K2 to K5 workload), so this suite REPORTS the reward points
 #      and does not assert them: the row is not complete until a lease is settled.
 #
 # Layout note: the mailbox and the Agent listen on 0.0.0.0 so the validator containers
 # reach them through host.docker.internal (the mailbox's PUT route is then open on the
-# host network: a dev run only). The run needs E2E_SUITE_TIMEOUT_SECONDS of about 3000
-# (the default 1800 is shorter than two rounds plus start-up).
+# host network: a dev run only). Steps 2 and 3 wait at most 20 and 40 minutes, so set
+# E2E_SUITE_TIMEOUT_SECONDS=5400: a wait that runs out must reach its own failure
+# message and logs, not the runner's timeout.
 set -euo pipefail
+# The checkout's VCS state can make a Go build refuse to run (run 51239128765).
+export GOFLAGS="${GOFLAGS:+$GOFLAGS }-buildvcs=false"
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 export E2E_REPO_ROOT="$repo_root"
 # shellcheck source=tests/e2e/lib/common.sh
@@ -42,9 +45,7 @@ export E2E_REPO_ROOT="$repo_root"
 preflight() {
   local missing=0 t svc
   for t in TestK6Assert TestK6RecordReaderAgainstALiveMailbox TestK6Snapshot; do
-    # -buildvcs=false: the checkout's VCS state can make go test refuse to build, and
-    # that must not read as "test missing" (run 51239128765 did exactly that).
-    listed="$(cd "$repo_root/control-plane" && go test -buildvcs=false -list "^${t}\$" ./internal/networkvalidator/ 2>&1)" || true
+    listed="$(cd "$repo_root/control-plane" && go test -list "^${t}\$" ./internal/networkvalidator/ 2>&1)" || true
     if ! grep -qx "$t" <<<"$listed"; then
       echo "preflight: test $t is not listed in control-plane/internal/networkvalidator. go test said:" >&2
       echo "$listed" | tail -n 5 >&2; missing=1
@@ -84,14 +85,27 @@ dump_logs() {
   for svc in networkvalidator networkvalidator-2 networkvalidator-3; do
     log "--- $svc (tail) ---"; "${compose[@]}" logs --no-color --tail 60 "$svc" >&2 2>/dev/null || true
   done
+  for f in k6-before.log k6-before.json k6-after.log k6-after.json; do
+    [[ -s "${work_dir:-}/$f" ]] && { log "--- $f (tail) ---"; tail -n 120 "$work_dir/$f" >&2; }
+  done
+  return 0
 }
 fail_with_logs() { dump_logs; fail "$@"; }
+
+# Is a compose service running? The list is read into a variable first: with
+# pipefail, `ps | grep -q` can report "not running" for a service that is, when
+# grep leaves before ps has finished writing.
+svc_running() {
+  local running
+  running="$("${compose[@]}" ps --status running --services 2>/dev/null || true)"
+  grep -qx "$1" <<<"$running"
+}
 
 ensure_shared_binaries
 require_stack_up blockchain-node
 
 # The kill: the Control Plane must not run during the body (cleanup restores it).
-if "${compose[@]}" ps --status running --services 2>/dev/null | grep -qx control-plane; then
+if svc_running control-plane; then
   "${compose[@]}" stop control-plane >/dev/null || fail "could not stop control-plane -- K6 needs it down"
   register_cleanup "${compose[*]} start control-plane >/dev/null 2>&1 || true"
 fi
@@ -132,7 +146,7 @@ log "governance verification: $verify_out"
 agent_step activate
 grep -qE '^(Activated|Already active)' <<<"$last_out" || fail "activate did not report Active: $last_out"
 
-if "${compose[@]}" ps --status running --services 2>/dev/null | grep -qx control-plane; then
+if svc_running control-plane; then
   fail "control-plane was running during K6 -- the row would not prove a no-CP publish"
 fi
 
@@ -212,12 +226,20 @@ log "part 1 pass: the Agent published its record with the Control Plane stopped;
 # ============================ PART 2: K6 row ==================================
 # Round length and the head come from the chain (100 blocks per round, ADR-047 §1).
 head_number() {
-  curl -s -H 'content-type: application/json' \
+  curl -s --max-time 10 -H 'content-type: application/json' \
     --data '{"jsonrpc":"2.0","id":1,"method":"chain_getHeader","params":[]}' "$chain_rpc" \
     | python3 -c 'import json,sys; print(int(json.load(sys.stdin)["result"]["number"],16))'
 }
 round_length=100
-start_round=$(( $(head_number) / round_length ))
+# Prints the current round, or fails: one RPC call that does not answer must not
+# reach an arithmetic expression, where bash would stop the whole script.
+current_round() {
+  local head
+  head="$(head_number 2>/dev/null)" || return 1
+  [[ "$head" =~ ^[0-9]+$ ]] || return 1
+  echo $(( head / round_length ))
+}
+start_round="$(current_round)" || fail_with_logs "could not read the chain's head"
 log "round length $round_length blocks; the run starts in round $start_round"
 
 provider_id="$(printf '%s' "$agent_account" | xxd -r -p | sha256sum | cut -d' ' -f1)"
@@ -238,22 +260,34 @@ snapshot "$before_snap" "$start_round" "$((start_round + 3))" >"$work_dir/k6-bef
   || fail_with_logs "step 4 (before): the finalized snapshot failed: see the log above"
 log "step 4 (before) snapshot taken from finalized state"
 
-# Reachability probe (review of the run 51230881597): the validators reach the mailbox
-# and the Agent through host.docker.internal, which the compose file maps to the host
-# gateway for the validator services. Probe the same two addresses from a container
-# with the same mapping, and print the codes, so a step-2 failure says which hop broke.
-# 000 means the connection failed; the mailbox must answer 200 for the Agent's account.
-probe_code() {
+# Reachability probe, for the log only: can a container with the validators' host
+# mapping reach the mailbox and the Agent's port? The mailbox must answer 200. The
+# Agent refuses a TLS client without a certificate, so an HTTP code says nothing
+# about it: curl's exit code does (6, 7 and 28 mean the port was not reached).
+probe() {
   docker run --rm --add-host=host.docker.internal:host-gateway curlimages/curl:8.11.1 \
-    -sk -o /dev/null -w '%{http_code}' --max-time 10 "$1" 2>/dev/null || echo "000"
+    -sk -o /dev/null -w '%{http_code}' --max-time 10 "$1" 2>/dev/null
 }
-mailbox_probe="$(probe_code "http://host.docker.internal:${mailbox_port}/endpoint-records/${agent_account}")"
-agent_probe="$(probe_code "https://host.docker.internal:${agent_port}/")"
-log "reachability from a container: mailbox GET code=${mailbox_probe} (200 expected), Agent https code=${agent_probe} (000 means the connection failed)"
-[[ "$mailbox_probe" == "200" ]] || log "reachability: the mailbox is not reachable at host.docker.internal from a container"
+mailbox_probe="$(probe "http://host.docker.internal:${mailbox_port}/endpoint-records/${agent_account}")" || true
+agent_rc=0; probe "https://host.docker.internal:${agent_port}/" >/dev/null || agent_rc=$?
+case "$agent_rc" in
+  6|7|28) agent_probe="NOT reached (curl exit $agent_rc)" ;;
+  125|126|127) agent_probe="unknown (the probe container did not run)" ;;
+  *) agent_probe="reached (curl exit $agent_rc)" ;;
+esac
+log "reachability from a container: mailbox GET code=${mailbox_probe:-none} (200 expected), Agent port ${agent_probe}"
 
 # Steps 1 and 2: three validators with the fallback off and the mailbox set.
 # networkvalidator-3 is in the multi-node compose profile: enable it, or the third validator never starts.
+# Cleanup puts back the validators that ran before, with their own configuration: a
+# later suite must not inherit "fallback off" and a mailbox that is gone.
+validators_before=()
+for svc in networkvalidator networkvalidator-2 networkvalidator-3; do
+  if svc_running "$svc"; then validators_before+=("$svc"); fi
+done
+if (( ${#validators_before[@]} > 0 )); then
+  register_cleanup "env -u VALIDATOR_ENDPOINT_MAILBOXES -u VALIDATOR_DASHBOARD_FALLBACK ${compose[*]} up -d --no-deps ${validators_before[*]} >/dev/null 2>&1 || true"
+fi
 export COMPOSE_PROFILES=multi-node
 export VALIDATOR_ENDPOINT_MAILBOXES="http://host.docker.internal:${mailbox_port}"
 export VALIDATOR_DASHBOARD_FALLBACK=off
@@ -275,14 +309,12 @@ wait_for_log() {
   return 1
 }
 for svc in networkvalidator networkvalidator-2 networkvalidator-3; do
-  svc_running=0
+  svc_up=0
   for _ in $(seq 1 60); do
-    if "${compose[@]}" ps --status running --services 2>/dev/null | grep -qx "$svc"; then
-      svc_running=1; break
-    fi
+    if svc_running "$svc"; then svc_up=1; break; fi
     sleep 1
   done
-  (( svc_running == 1 )) || fail_with_logs "step 1 FAIL: $svc is not running"
+  (( svc_up == 1 )) || fail_with_logs "step 1 FAIL: $svc is not running"
   wait_for_log "$svc" "VALIDATOR_DASHBOARD_FALLBACK=off" \
     || fail_with_logs "step 1 FAIL: $svc did not start with the fallback off"
   wait_for_log "$svc" "endpoints from signed records" \
@@ -290,41 +322,44 @@ for svc in networkvalidator networkvalidator-2 networkvalidator-3; do
   log "step 1 pass: $svc is running with the fallback off and the signed-record reader"
 done
 
-# Step 2: each validator challenges the Agent, scored, at the record's address.
+# Step 2: each validator challenges the Agent at the record's address, and the Agent
+# passes. A score of 0 (no record, dial failed, bad signature) does not count: only
+# "score_bps=10000" shows that the Agent answered. awk reads all of its input, so a
+# long log cannot break the pipe.
+challenge_wait=1200 # a round is about 5 min
+step_start=$SECONDS
 challenged_ok=0
-# The first challenge comes at a round's end (about 5 min per round): up to 25 min here.
-for _ in $(seq 1 300); do
+while (( SECONDS - step_start < challenge_wait )); do
   challenged_ok=0
   for svc in networkvalidator networkvalidator-2 networkvalidator-3; do
     logs_out="$("${compose[@]}" logs --no-color "$svc" 2>/dev/null || true)"
-    # A challenge that found no record scores 0 and says so: it does not count as
-    # the Agent being challenged at its address (review of run 51259776797).
-    if grep "provider_id=${provider_id}" <<<"$logs_out" | grep "challenge scored" \
-        | grep -vq "no signed endpoint record"; then
-      challenged_ok=$((challenged_ok + 1))
-    fi
+    passes="$(awk -v id="provider_id=${provider_id}" \
+      'index($0, id) && /challenge scored/ && /score_bps=10000 / { n++ } END { print n + 0 }' <<<"$logs_out")"
+    if (( passes > 0 )); then challenged_ok=$((challenged_ok + 1)); fi
   done
   (( challenged_ok == 3 )) && break
   sleep 5
 done
-(( challenged_ok == 3 )) || fail_with_logs "step 2 FAIL: only $challenged_ok of 3 validators scored a challenge against the Agent"
-log "step 2 pass: all three validators challenged the Agent at the record's address and scored it"
+(( challenged_ok == 3 )) || fail_with_logs "step 2 FAIL: only $challenged_ok of 3 validators got a full pass from the Agent"
+log "step 2 pass: all three validators challenged the Agent at the record's address and it passed ($((SECONDS - step_start)) s)"
 
-# Step 3: three submissions on chain and a round closes, read from finalized state.
+# Steps 3 and 4, read from finalized state: every dimension has a round closed with
+# three submissions and a full-pass score, and the reputation vector carries it.
+close_wait=2400 # a round closes within three rounds of its end, about 15 min
+step_start=$SECONDS
 round_closed=0
 after_snap="$work_dir/k6-after.json"
-end_round=$(( $(head_number) / round_length + 2 ))
-# The Agent's rounds close a round or two after its first challenge: up to 60 min.
-for _ in $(seq 1 120); do
-  if snapshot "$after_snap" "$start_round" "$end_round" >"$work_dir/k6-after.log" 2>&1 \
+while (( SECONDS - step_start < close_wait )); do
+  if end_round="$(current_round)" \
+     && snapshot "$after_snap" "$start_round" "$end_round" >"$work_dir/k6-after.log" 2>&1 \
      && ( cd "$repo_root/control-plane" && E2E_K6_BEFORE="$before_snap" E2E_K6_AFTER="$after_snap" \
           go test ./internal/networkvalidator/ -run TestK6Assert -count=1 -v ) >"$work_dir/k6-assert.log" 2>&1; then
     round_closed=1; break
   fi
-  end_round=$(( $(head_number) / round_length + 2 ))
   sleep 30
 done
 cat "$work_dir/k6-assert.log" >&2 2>/dev/null || true
-(( round_closed == 1 )) || fail_with_logs "steps 3 and 4 FAIL: no closed round with 3 submissions and a changed reputation within the window"
-log "steps 3 and 4 pass: a round closed with at least 3 submissions and the reputation vector changed"
-log "K6 row: reward points before and after are reported in the log above; the row is not complete until a lease settles"
+(( round_closed == 1 )) || fail_with_logs "steps 3 and 4 FAIL: see the assertion above and the last snapshot below"
+grep -q -- "--- PASS: TestK6Assert" "$work_dir/k6-assert.log" || fail_with_logs "steps 3 and 4 FAIL: the assertion was skipped"
+log "steps 3 and 4 pass: every dimension closed with 3 submissions and a full pass, and the reputation carries it ($((SECONDS - step_start)) s)"
+log "K6 row: reward points are reported above; rewards need a settled lease, which suite 90's K6 row covers"

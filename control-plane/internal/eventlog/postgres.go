@@ -300,9 +300,19 @@ func recordRejection(ctx context.Context, exec execer, rejection Rejection) erro
 	if rejection.SubjectID != nil {
 		subjectID = rejection.SubjectID
 	}
+	// An identical refusal sent again (a parked Agent retries on a slow clock)
+	// is recorded once: the row is skipped when one with the same subject,
+	// sequence, event and reason already exists.
 	_, err := exec.Exec(ctx, `
 		INSERT INTO event_log_rejections (rejection_id, subject_type, subject_id, sequence, event_id, reason, detail)
-		VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+		SELECT $1,$2,$3,$4,$5,$6,$7
+		WHERE NOT EXISTS (
+			SELECT 1 FROM event_log_rejections
+			WHERE subject_type IS NOT DISTINCT FROM $2
+			  AND subject_id IS NOT DISTINCT FROM $3
+			  AND sequence IS NOT DISTINCT FROM $4
+			  AND event_id IS NOT DISTINCT FROM $5
+			  AND reason = $6)`,
 		uuid.NewString(), string(rejection.SubjectType), subjectID, sequence, eventID, rejection.Reason, nullIfEmpty(rejection.Detail),
 	)
 	return err

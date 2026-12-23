@@ -297,7 +297,7 @@ func run() error {
 	eventLogRepository.SetChainAnchorChecker(blockchainbridge.NewChainAnchorVerifier(chainClient))
 	// ADR-013 §3: push the current active-validator allowlist to Agents on
 	// every heartbeat. chainClient already implements ValidatorSource via
-	// RPCClient.LatestActiveNetworkValidators; a read failure degrades to
+	// RPCClient.LatestActiveValidatorKeys; a read failure degrades to
 	// an empty list inside Service, it never fails ReportHeartbeat itself.
 	service.SetValidatorSource(chainClient)
 	// ADR-025 §2: persist each heartbeat's signed WorkloadBandwidthUsage

@@ -307,7 +307,7 @@ func (r *Registrar) ScheduleWorkload(ctx context.Context, req ScheduleRequest) (
 // ownedDecision refuses a decision recorded for a different consumer: the
 // bridge can only continue (activate, dispatch, complete) leases it owns.
 func (r *Registrar) ownedDecision(decision ScheduledDecision) (ScheduledDecision, error) {
-	if decision.Consumer != r.account {
+	if decision.Consumer != r.Account() {
 		return ScheduledDecision{}, ErrWorkloadIDTaken
 	}
 	return decision, nil
