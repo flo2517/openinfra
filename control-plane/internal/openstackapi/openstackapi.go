@@ -39,13 +39,13 @@ package openstackapi
 import (
 	"context"
 	"log/slog"
-	"net"
 	"net/http"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/openinfra/network/internal/agentmanager"
+	"github.com/openinfra/network/internal/clientaddr"
 	"github.com/openinfra/network/internal/openstackapi/cinder"
 	"github.com/openinfra/network/internal/openstackapi/glance"
 	"github.com/openinfra/network/internal/openstackapi/keystone"
@@ -69,6 +69,9 @@ type RateLimiter interface {
 // once by cmd/controlplane/main.go, the same construction shape
 // internal/dashboard.New/Server.Handler already use.
 type Server struct {
+	// trusted names the proxies whose X-Forwarded-For header the token-issuance
+	// limit believes. Empty by default: the peer address is used.
+	trusted  clientaddr.Trusted
 	pool     *pgxpool.Pool
 	keystone *keystone.Server
 	nova     *nova.Server
@@ -144,6 +147,13 @@ func New(pool *pgxpool.Pool, users userauth.Repository, projectsRepo projects.Re
 // discipline internal/dashboard.Handler already applies to its own
 // mux -- this is a JSON API surface, never an HTML one, so the CSP is
 // tighter (no script-src/style-src exceptions needed at all).
+// WithTrustedProxies sets the proxies whose X-Forwarded-For header the
+// token-issuance limit believes. With none set, the peer address is used.
+func (s *Server) WithTrustedProxies(trusted clientaddr.Trusted) *Server {
+	s.trusted = trusted
+	return s
+}
+
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -153,7 +163,7 @@ func (s *Server) Handler() http.Handler {
 	s.neutron.Register(mux)
 	s.glance.Register(mux)
 	s.cinder.Register(mux)
-	return rateLimitTokenIssuance(s.limiter, securityHeaders(mux))
+	return rateLimitTokenIssuance(s.limiter, s.trusted, securityHeaders(mux))
 }
 
 func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
@@ -187,7 +197,7 @@ func securityHeaders(next http.Handler) http.Handler {
 // redundant with this). Fails closed: a limiter error denies the
 // request, matching internal/dashboard.Server.allowRate's identical
 // choice.
-func rateLimitTokenIssuance(limiter RateLimiter, next http.Handler) http.Handler {
+func rateLimitTokenIssuance(limiter RateLimiter, trusted clientaddr.Trusted, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if limiter == nil || r.Method != http.MethodPost || r.URL.Path != "/v3/auth/tokens" {
 			next.ServeHTTP(w, r)
@@ -195,7 +205,7 @@ func rateLimitTokenIssuance(limiter RateLimiter, next http.Handler) http.Handler
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 		defer cancel()
-		allowed, err := limiter.Allow(ctx, "openstack-token-issue:"+clientIP(r))
+		allowed, err := limiter.Allow(ctx, "openstack-token-issue:"+trusted.IP(r))
 		if err != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -210,14 +220,6 @@ func rateLimitTokenIssuance(limiter RateLimiter, next http.Handler) http.Handler
 		}
 		next.ServeHTTP(w, r)
 	})
-}
-
-func clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
 }
 
 // newAuditRecorder adapts pool into the keystone.AuditRecorder shape,

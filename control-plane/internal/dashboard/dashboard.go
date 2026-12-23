@@ -17,6 +17,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/internal/clientaddr"
 	"github.com/openinfra/network/internal/frontendrelease"
 	"github.com/openinfra/network/internal/userauth"
 	"github.com/openinfra/network/internal/walletlogin"
@@ -38,12 +39,17 @@ type RateLimiter interface {
 }
 
 type Server struct {
-	pool    *pgxpool.Pool
-	redis   redis.UniversalClient
-	chain   *blockchainbridge.RPCClient
-	wallet  *walletlogin.Service
-	users   userauth.Repository
-	limiter RateLimiter
+	// trusted names the proxies whose X-Forwarded-For header the per-client
+	// limits believe. Empty by default: the peer address is used.
+	trusted clientaddr.Trusted
+	// overviews caches the public overview for a few seconds.
+	overviews overviewCache
+	pool      *pgxpool.Pool
+	redis     redis.UniversalClient
+	chain     *blockchainbridge.RPCClient
+	wallet    *walletlogin.Service
+	users     userauth.Repository
+	limiter   RateLimiter
 	// userLimiter is the per-user request budget applied to every
 	// authenticated tenant and operator route (see requireRole). It is keyed
 	// by user ID, so it shares one budget with the gRPC interceptor and the
@@ -259,6 +265,13 @@ func New(pool *pgxpool.Pool, redisClient redis.UniversalClient, chain *blockchai
 // authenticated tenant and operator route. It is a separate method rather
 // than a constructor argument because the auth limiter passed to New is
 // keyed by client IP, a different policy from this one.
+// WithTrustedProxies sets the proxies whose X-Forwarded-For header the per-client
+// rate limits believe. With none set, the peer address is used.
+func (s *Server) WithTrustedProxies(trusted clientaddr.Trusted) *Server {
+	s.trusted = trusted
+	return s
+}
+
 func (s *Server) WithUserLimiter(limiter RateLimiter) *Server {
 	s.userLimiter = limiter
 	return s
@@ -373,14 +386,60 @@ func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
 }
 
+// overviewCacheTime is how long one overview is reused. The page is public, so a
+// burst of requests must not each rebuild it from storage and the chain.
+const overviewCacheTime = 3 * time.Second
+
+// overviewCacheLimit bounds the cache: it is cleared when it grows past this.
+const overviewCacheLimit = 64
+
+type cachedOverview struct {
+	at     time.Time
+	result Overview
+}
+
+// overviewCache holds recent overviews by page. The zero value is ready to use.
+type overviewCache struct {
+	mu      sync.Mutex
+	entries map[overviewPagination]cachedOverview
+}
+
+func (c *overviewCache) get(now time.Time, pagination overviewPagination) (Overview, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[pagination]
+	if !ok || now.Sub(entry.at) >= overviewCacheTime {
+		return Overview{}, false
+	}
+	return entry.result, true
+}
+
+func (c *overviewCache) put(now time.Time, pagination overviewPagination, result Overview) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil || len(c.entries) >= overviewCacheLimit {
+		c.entries = make(map[overviewPagination]cachedOverview)
+	}
+	c.entries[pagination] = cachedOverview{at: now, result: result}
+}
+
 func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
+	if !s.allowRate(r.Context(), w, r, "overview") {
+		return
+	}
+	pagination := parseOverviewPagination(r)
+	if result, ok := s.overviews.get(s.now(), pagination); ok {
+		writeJSON(w, http.StatusOK, result)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
-	result, err := s.loadOverview(ctx, parseOverviewPagination(r))
+	result, err := s.loadOverview(ctx, pagination)
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "authoritative provider data unavailable"})
 		return
 	}
+	s.overviews.put(s.now(), pagination, result)
 	writeJSON(w, http.StatusOK, result)
 }
 
