@@ -1,7 +1,7 @@
 {
   "metadata_version": 14,
   "calls": [
-    {"pallet": "Scheduling", "pallet_index": 19, "name": "schedule_workload", "index": 0, "args": [{"name": "workload_id_hash", "type": 1}, {"name": "profile", "type": 2}, {"name": "requirements", "type": 134}, {"name": "constraints", "type": 135}, {"name": "duration", "type": 4}, {"name": "spec_version", "type": 2}, {"name": "delivery", "type": 64}]},
+    {"pallet": "Scheduling", "pallet_index": 19, "name": "schedule_workload", "index": 0, "args": [{"name": "workload_id_hash", "type": 1}, {"name": "profile", "type": 2}, {"name": "requirements", "type": 135}, {"name": "constraints", "type": 136}, {"name": "duration", "type": 4}, {"name": "spec_version", "type": 2}, {"name": "delivery", "type": 64}]},
     {"pallet": "Scheduling", "pallet_index": 19, "name": "abandon_unstarted_lease", "index": 1, "args": [{"name": "lease_id", "type": 6}]},
     {"pallet": "Scheduling", "pallet_index": 19, "name": "cancel_unstarted_lease", "index": 6, "args": [{"name": "lease_id", "type": 6}]},
     {"pallet": "Scheduling", "pallet_index": 19, "name": "confirm_deployed", "index": 2, "args": [{"name": "lease_id", "type": 6}]},
@@ -26,8 +26,8 @@
     "64": {"kind": "composite", "path": "bounded_collections::bounded_vec::BoundedVec", "fields": [{"name": "", "type": 66}]},
     "65": {"kind": "array", "len": 128, "of": 2},
     "66": {"kind": "sequence", "of": 65},
-    "122": {"kind": "composite", "path": "bounded_collections::bounded_vec::BoundedVec", "fields": [{"name": "", "type": 14}]},
-    "134": {"kind": "composite", "path": "pallet_scheduling::pallet::BoundedRequirements", "fields": [{"name": "cpu_millicores", "type": 4}, {"name": "ram_mb", "type": 6}, {"name": "storage_gb", "type": 6}]},
-    "135": {"kind": "composite", "path": "pallet_scheduling::pallet::BoundedConstraints", "fields": [{"name": "required_zone", "type": 122}, {"name": "min_reputation_bps", "type": 56}, {"name": "requires_vm", "type": 9}]}
+    "123": {"kind": "composite", "path": "bounded_collections::bounded_vec::BoundedVec", "fields": [{"name": "", "type": 14}]},
+    "135": {"kind": "composite", "path": "pallet_scheduling::pallet::BoundedRequirements", "fields": [{"name": "cpu_millicores", "type": 4}, {"name": "ram_mb", "type": 6}, {"name": "storage_gb", "type": 6}]},
+    "136": {"kind": "composite", "path": "pallet_scheduling::pallet::BoundedConstraints", "fields": [{"name": "required_zone", "type": 123}, {"name": "min_reputation_bps", "type": 56}, {"name": "requires_vm", "type": 9}]}
   }
 }
