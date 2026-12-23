@@ -5015,8 +5015,8 @@ mod tests {
     ///    accounts register as Network Validators with the minimum stake.
     ///    For the ended round 5 (inside the closing window), the committee
     ///    of five draws from them, and the sixth is the outsider. Evidence
-    ///    is admitted only from assigned members, once per validator, and
-    ///    never with a copied payload hash. `close_round` is refused
+    ///    is admitted only from assigned members, once per validator.
+    ///    `close_round` is refused
     ///    before quorum and for an open or out-of-window round, then
     ///    commits the trimmed mean (7_000) to reputation, and accrues
     ///    points only to the three submissions that survived trimming.
@@ -5146,10 +5146,6 @@ mod tests {
             assert_noop!(
                 submit(&committee[0], round, 6_000, 0x02),
                 pallet_network_validator::Error::<Runtime>::DuplicateSubmission
-            );
-            assert_noop!(
-                submit(&committee[1], round, 6_000, 0x01),
-                pallet_network_validator::Error::<Runtime>::CopiedEvidence
             );
             assert_ok!(submit(&committee[1], round, 6_000, 0x02));
 

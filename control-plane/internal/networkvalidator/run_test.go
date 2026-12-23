@@ -831,11 +831,9 @@ func TestRunSubmitsNothingWhenTheValidatorLeavesDuringAChallenge(t *testing.T) {
 	}
 }
 
-// Every validator scores a live provider with no signed record as failed, and the
-// pallet refuses a second submission with a payload_hash it already holds for the
-// round (CopiedEvidence). With one hash for all of them only one landed, the round
-// never reached its quorum, and the provider was never marked down (suite 96, run
-// 51289372116: "round ended without quorum" with submissions=1, every round).
+// Every validator scores a live provider with no signed record as failed. Each
+// one's payload_hash is its own, so its evidence can be told apart from the
+// others'.
 func TestValidatorsScoringAProviderWithNoRecordSendDistinctEvidence(t *testing.T) {
 	seen := map[[32]byte]bool{}
 	for range 3 {

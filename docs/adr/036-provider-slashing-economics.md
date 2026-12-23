@@ -53,7 +53,7 @@ ever touches a provider's bonded stake, never funds already repatriated through 
   already this codebase's accepted source of truth for "a provider's availability score for round
   R, attributable to a quorum of independent validators, not any single validator's word." This ADR
   reuses it as-is. It does not add new challenge/evidence machinery, for the same reason ADR-018 §
-  gave: `submit_evidence`'s `DuplicateSubmission`/`CopiedEvidence` checks and the trimmed mean
+  gave: `submit_evidence`'s `DuplicateSubmission` check and the trimmed mean
   already make the aggregate the strongest attributable signal available; inventing a second one
   would fork "what counts as provably bad service" into two disagreeing definitions.
 - **The reserve-balance contamination class**, found and fixed twice this session

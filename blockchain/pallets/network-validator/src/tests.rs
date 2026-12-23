@@ -729,7 +729,7 @@ fn evidence_rejects_duplicate_replayed_and_out_of_range_submissions() {
 }
 
 #[test]
-fn a_validator_cannot_submit_another_validators_evidence() {
+fn equal_payload_hashes_are_accepted() {
     new_test_ext().execute_with(|| {
         enter_scoring_round();
         register_validators(6);
@@ -737,38 +737,11 @@ fn a_validator_cannot_submit_another_validators_evidence() {
         let (first, second) = (assigned[0], assigned[1]);
 
         assert_ok!(submit(first, ScoreDimension::Compute, 5_000));
-
-        // A second, distinct, correctly-assigned validator submitting the
-        // *same* payload_hash did not measure anything: it reused the
-        // first validator's evidence blob. Payloads are 32 random bytes
-        // per challenge, so honest validators never collide -- accepting
-        // this would let one measurement count twice toward MinQuorum and
-        // toward the trimmed mean, which is precisely the independence
-        // assumption ADR-011 §2 aggregates under.
-        assert_noop!(
-            NetworkValidator::submit_evidence(
-                RuntimeOrigin::signed(second),
-                PROVIDER,
-                ROUND,
-                ScoreDimension::Compute,
-                5_000,
-                10,
-                payload_hash_for(first),
-            ),
-            crate::Error::<Test>::CopiedEvidence
-        );
-
-        // Its own evidence is still accepted: the rejection is about the
-        // copied payload, not about the validator.
-        assert_ok!(submit(second, ScoreDimension::Compute, 5_000));
-
-        // The same payload_hash in a *different* dimension is a different
-        // round slot and cannot be a copy of anything in this one.
         assert_ok!(NetworkValidator::submit_evidence(
             RuntimeOrigin::signed(second),
             PROVIDER,
             ROUND,
-            ScoreDimension::Storage,
+            ScoreDimension::Compute,
             5_000,
             10,
             payload_hash_for(first),

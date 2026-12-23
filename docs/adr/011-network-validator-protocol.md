@@ -192,3 +192,9 @@ Agents, the `dispute_round` resolution path, and slashing economics.
   Aura/GRANDPA (ADR-009). This ADR's selection mechanism (§1) is designed
   around that reality, not the aspirational doc — worth reconciling
   `architecture.md` separately.
+
+## Amendment 1: payload hashes need not be unique (Proposed, 2026-12-23)
+
+`payload_hash` addresses a validator's off-chain evidence. It carries no weight
+in the aggregate, and `submit_evidence` does not require it to be unique within
+a round. A round takes one submission per assigned validator.

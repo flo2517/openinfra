@@ -264,10 +264,9 @@ func scoredFailed(err error, registered, recentlyLive bool) bool {
 }
 
 // unattemptedEvidenceHash is the payload_hash of a failed score with no challenge
-// behind it: there is no payload to hash. The pallet refuses a payload_hash that
-// another validator already submitted for the round (CopiedEvidence), so each
-// validator's must be its own. The nonce keeps it unpredictable, as a challenge's
-// random payload does: nobody can submit it first to block this validator.
+// behind it: there is no payload to hash. It is bound to this validator and this
+// round, and the nonce keeps it unpredictable, as a challenge's random payload
+// is.
 func unattemptedEvidenceHash(self [32]byte, key roundKey, reason string) (hash, nonce [32]byte, err error) {
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return hash, nonce, err
