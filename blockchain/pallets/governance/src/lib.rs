@@ -2,15 +2,30 @@
 
 //! Validator-quorum governance (ADR-049 §1, rollout stage A, issue #333).
 //!
-//! A proposal is a runtime call put forward by an active, bonded Network
-//! Validator and approved by **two thirds of the current active validator
-//! set** (`approvals * 3 >= 2 * active_validators`, integer arithmetic only).
+//! A proposal is a runtime call put forward by an admitted, active, bonded
+//! Network Validator and approved by **two thirds of that proposal's
+//! electorate** (`approvals * 3 >= 2 * electorate`, integer arithmetic only).
 //! Approval starts a timelock ([`Config::ExecutionDelay`]); once it has run
 //! out anyone may [`Pallet::execute`] the call, which is dispatched with the
 //! pallet's own [`Origin::Governance`] -- never with `Root`. The membership is
 //! the existing `ActiveValidatorSet` (reached through [`ValidatorSet`]), not a
 //! separate council: ADR-049 §1 rejects `pallet-collective` for four grounded
 //! reasons, the first being that the bonded set already exists.
+//!
+//! # Admission (ADR-049 Amendment 4)
+//!
+//! Bonding makes a validator; it does not make a voter. A validator takes part
+//! in governance once the sitting ones admit it, through a proposal carrying
+//! [`Pallet::admit_validator`], and only on proposals created after that. A
+//! proposal's electorate is therefore the active validators admitted before it
+//! was created. The first ones are named at genesis. Exiting ends the
+//! admission.
+//!
+//! A suspended member has no vote and cannot propose. While fewer than
+//! [`Config::MinActiveValidators`] admitted validators are active, the
+//! suspended ones still count in the electorate, so a suspension never lowers
+//! the approvals needed. When the active ones are fewer than that number,
+//! governance halts ([`Error::Halted`]).
 //!
 //! # Stage A: the pallet is inert
 //!
@@ -33,20 +48,19 @@
 //!
 //! # Bounds
 //!
-//! - Only an active validator may propose or vote (the stake-bonded set is
-//!   the Sybil barrier; no new admission).
+//! - Only an admitted, active validator may propose or vote.
 //! - At most [`Config::MaxActiveProposalsPerValidator`] proposals per
 //!   proposer are active (voting or approved-but-unexecuted) at once; no
 //!   deposit (the owner's 2026-12-08 decision).
 //! - The proposed call is stored SCALE-encoded, bounded by
 //!   [`Config::MaxCallSize`], so voters can read exactly what they approve.
 //! - Votes live inside the proposal, bounded by [`Config::MaxVotes`]. The
-//!   tally counts a vote only while its voter is **still** an active
-//!   validator, and the denominator is the **current** set size: a validator
-//!   removed mid-vote stops counting, and the threshold is re-checked when
-//!   the proposal is executed.
-//! - Below [`Config::MinActiveValidators`] active validators governance is
-//!   inert (ADR-049 §1's bootstrap floor): the bounded emergency root path,
+//!   tally counts a vote only while its voter is **still** in the proposal's
+//!   electorate, and the denominator is that electorate as it is **now**: a
+//!   validator removed mid-vote stops counting, and the threshold is
+//!   re-checked when the proposal is executed.
+//! - Below [`Config::MinActiveValidators`] counted in the electorate
+//!   governance is inert (ADR-049 §1's bootstrap floor): the bounded emergency root path,
 //!   not a 1-of-1 "quorum", operates there.
 
 extern crate alloc;
@@ -71,9 +85,12 @@ pub trait ValidatorSet<AccountId> {
     /// Whether `who` is currently an active, bonded validator.
     fn is_active(who: &AccountId) -> bool;
 
-    /// How many validators are currently active (the quorum denominator).
-    /// Bounded by the runtime's `MaxValidators`.
-    fn active_count() -> u32;
+    /// The validators currently active, bounded by the runtime's
+    /// `MaxValidators`.
+    fn active() -> alloc::vec::Vec<AccountId>;
+
+    /// Whether `who` is a bonded validator that is currently suspended.
+    fn is_suspended(who: &AccountId) -> bool;
 }
 
 /// Inert implementation: nobody is a validator, so nobody can propose or
@@ -82,8 +99,11 @@ impl<AccountId> ValidatorSet<AccountId> for () {
     fn is_active(_: &AccountId) -> bool {
         false
     }
-    fn active_count() -> u32 {
-        0
+    fn active() -> alloc::vec::Vec<AccountId> {
+        alloc::vec::Vec::new()
+    }
+    fn is_suspended(_: &AccountId) -> bool {
+        false
     }
 }
 
@@ -94,6 +114,8 @@ pub trait WeightInfo {
     fn vote() -> Weight;
     fn execute() -> Weight;
     fn expire() -> Weight;
+    fn admit_validator() -> Weight;
+    fn remove_member() -> Weight;
 }
 
 impl WeightInfo for () {
@@ -107,6 +129,12 @@ impl WeightInfo for () {
         Weight::from_parts(10_000, 0)
     }
     fn expire() -> Weight {
+        Weight::from_parts(10_000, 0)
+    }
+    fn admit_validator() -> Weight {
+        Weight::from_parts(10_000, 0)
+    }
+    fn remove_member() -> Weight {
         Weight::from_parts(10_000, 0)
     }
 }
@@ -210,7 +238,9 @@ pub mod pallet {
     use frame_system::pallet_prelude::*;
     use sp_runtime::traits::{Dispatchable, Hash};
 
-    const STORAGE_VERSION: StorageVersion = StorageVersion::new(0);
+    /// 1: [`Members`] added, seeded from the active set by the runtime's
+    /// migration.
+    const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
 
     #[pallet::pallet]
     #[pallet::storage_version(STORAGE_VERSION)]
@@ -243,8 +273,12 @@ pub mod pallet {
         /// `frame_system::Config::RuntimeOrigin` so paths stay unambiguous.
         type CallOrigin: From<GovernanceOrigin> + From<frame_system::RawOrigin<Self::AccountId>>;
 
-        /// The bonded validator set that forms the governance body.
+        /// The bonded validator set the governance body is admitted from.
         type Validators: ValidatorSet<Self::AccountId>;
+
+        /// Who may admit a validator. The runtime wires governance alone:
+        /// neither the sudo key nor bonding stake admits anyone.
+        type AdmissionOrigin: EnsureOrigin<<Self as frame_system::Config>::RuntimeOrigin>;
 
         /// Blocks after a proposal is created during which it can collect
         /// votes (ADR-049 §1: ~3 h, 3 600 blocks of 3 s in the runtime).
@@ -268,8 +302,8 @@ pub mod pallet {
         #[pallet::constant]
         type MaxActiveProposalsPerValidator: Get<u32>;
 
-        /// Governance is inert while fewer validators than this are active
-        /// (ADR-049 §1 bootstrap floor: the runtime's `MinQuorum`, 3).
+        /// Governance is inert while a proposal's electorate is smaller than
+        /// this (ADR-049 §1 bootstrap floor: the runtime's `MinQuorum`, 3).
         #[pallet::constant]
         type MinActiveValidators: Get<u32>;
 
@@ -303,6 +337,37 @@ pub mod pallet {
     #[pallet::storage]
     pub type Proposals<T: Config> =
         StorageMap<_, Blake2_128Concat, u32, ProposalOf<T>, OptionQuery>;
+
+    /// Admitted validators, each with the first proposal id it may vote on
+    /// (ADR-049 Amendment 4), at most [`Config::MaxVotes`] of them. An entry
+    /// gives a vote only while its account is an active validator.
+    #[pallet::storage]
+    pub type Members<T: Config> =
+        CountedStorageMap<_, Blake2_128Concat, T::AccountId, u32, OptionQuery>;
+
+    /// The validators admitted at genesis, who bootstrap governance.
+    #[pallet::genesis_config]
+    #[derive(frame_support::DefaultNoBound)]
+    pub struct GenesisConfig<T: Config> {
+        pub members: alloc::vec::Vec<T::AccountId>,
+    }
+
+    #[pallet::genesis_build]
+    impl<T: Config> BuildGenesisConfig for GenesisConfig<T> {
+        fn build(&self) {
+            assert!(
+                self.members.len() <= T::MaxVotes::get() as usize,
+                "more genesis governance members than MaxVotes"
+            );
+            for member in &self.members {
+                assert!(
+                    !Members::<T>::contains_key(member),
+                    "a genesis governance member is listed twice"
+                );
+                Members::<T>::insert(member, 0);
+            }
+        }
+    }
 
     /// Number of live proposals per proposer
     /// ([`Config::MaxActiveProposalsPerValidator`]). Entries at zero are
@@ -348,6 +413,14 @@ pub mod pallet {
         /// A proposal that missed its voting deadline or its execution
         /// window was removed.
         Expired { proposal_id: u32 },
+        /// The sitting validators admitted `validator`: it may vote on
+        /// proposals from `first_proposal_id` on.
+        ValidatorAdmitted {
+            validator: T::AccountId,
+            first_proposal_id: u32,
+        },
+        /// The validator exited; its admission ended.
+        MembershipEnded { validator: T::AccountId },
     }
 
     #[pallet::error]
@@ -389,6 +462,17 @@ pub mod pallet {
         NotExpired,
         /// The proposal id counter overflowed.
         ProposalIdOverflow,
+        /// The validator was not admitted before this proposal was created.
+        NotAdmitted,
+        /// The validator is already admitted.
+        AlreadyAdmitted,
+        /// The active admitted validators are fewer than the approvals the
+        /// electorate requires: no proposal can pass.
+        Halted,
+        /// Governance already holds `MaxVotes` members.
+        TooManyMembers,
+        /// Only a member that is not an active validator can be removed.
+        StillActive,
     }
 
     #[pallet::hooks]
@@ -413,7 +497,7 @@ pub mod pallet {
 
     #[pallet::call]
     impl<T: Config> Pallet<T> {
-        /// Put `call` forward for a validator vote. Only an active
+        /// Put `call` forward for a validator vote. Only an admitted, active
         /// validator may propose; a proposal consumes one of the proposer's
         /// `MaxActiveProposalsPerValidator` slots until it is executed or
         /// expires. Proposing is not voting: the proposer votes like anyone
@@ -422,7 +506,7 @@ pub mod pallet {
         #[pallet::weight(T::WeightInfo::propose())]
         pub fn propose(origin: OriginFor<T>, call: Box<T::Proposal>) -> DispatchResult {
             let who = ensure_signed(origin)?;
-            Self::ensure_operational_validator(&who)?;
+            Self::ensure_operational_validator(&who, NextProposalId::<T>::get())?;
 
             let active = ActiveProposals::<T>::get(&who);
             ensure!(
@@ -465,14 +549,13 @@ pub mod pallet {
         }
 
         /// Vote on a proposal that is still collecting votes. One vote per
-        /// validator, final. The vote that brings the approvals of
-        /// still-active validators to two thirds of the current set approves
-        /// the proposal and starts the timelock.
+        /// validator, final. The vote that brings the approvals to two thirds
+        /// of the proposal's electorate approves it and starts the timelock.
         #[pallet::call_index(1)]
         #[pallet::weight(T::WeightInfo::vote())]
         pub fn vote(origin: OriginFor<T>, proposal_id: u32, approve: bool) -> DispatchResult {
             let who = ensure_signed(origin)?;
-            Self::ensure_operational_validator(&who)?;
+            Self::ensure_operational_validator(&who, proposal_id)?;
 
             let mut proposal =
                 Proposals::<T>::get(proposal_id).ok_or(Error::<T>::UnknownProposal)?;
@@ -501,7 +584,7 @@ pub mod pallet {
                 approve,
             });
 
-            if approve && Self::meets_threshold(&proposal) {
+            if approve && Self::meets_threshold(proposal_id, &proposal) {
                 let executable_at = now.saturating_add(T::ExecutionDelay::get());
                 let expires_at = executable_at.saturating_add(T::ExecutionWindow::get());
                 proposal.status = ProposalStatus::Approved {
@@ -522,8 +605,8 @@ pub mod pallet {
         /// once its timelock has run out and before its execution window
         /// closes. Permissionless (the approval is the authorisation; the
         /// same shape as `pallet-provider-slashing::execute_slash`). The
-        /// two-thirds threshold is re-checked against the validator set as
-        /// it is now.
+        /// two-thirds threshold is re-checked against the electorate as it
+        /// is now.
         ///
         /// `call_weight_bound` must cover the call's declared weight; the
         /// extrinsic is charged for it, and refunded down to the call's
@@ -551,14 +634,11 @@ pub mod pallet {
             ensure!(now < expires_at, Error::<T>::ExecutionWindowClosed);
 
             // Approvals are re-counted against the set as it is now: a
-            // validator removed during the timelock no longer counts, and
-            // the floor still applies.
+            // validator removed or suspended during the timelock no longer
+            // counts, and the floor still applies.
+            Self::ensure_can_pass(proposal_id)?;
             ensure!(
-                T::Validators::active_count() >= T::MinActiveValidators::get(),
-                Error::<T>::BelowBootstrapFloor
-            );
-            ensure!(
-                Self::meets_threshold(&proposal),
+                Self::meets_threshold(proposal_id, &proposal),
                 Error::<T>::ThresholdNoLongerMet
             );
 
@@ -626,34 +706,154 @@ pub mod pallet {
             Self::deposit_event(Event::Expired { proposal_id });
             Ok(())
         }
+
+        /// Admit an active validator to governance. `AdmissionOrigin`-gated:
+        /// it runs as an executed proposal of the sitting validators. The new
+        /// member votes on proposals created from now on.
+        #[pallet::call_index(4)]
+        #[pallet::weight(T::WeightInfo::admit_validator())]
+        pub fn admit_validator(origin: OriginFor<T>, validator: T::AccountId) -> DispatchResult {
+            T::AdmissionOrigin::ensure_origin(origin)?;
+            ensure!(
+                T::Validators::is_active(&validator),
+                Error::<T>::NotActiveValidator
+            );
+            ensure!(
+                !Members::<T>::contains_key(&validator),
+                Error::<T>::AlreadyAdmitted
+            );
+            ensure!(
+                Members::<T>::count() < T::MaxVotes::get(),
+                Error::<T>::TooManyMembers
+            );
+            let first_proposal_id = NextProposalId::<T>::get();
+            Members::<T>::insert(&validator, first_proposal_id);
+            Self::deposit_event(Event::ValidatorAdmitted {
+                validator,
+                first_proposal_id,
+            });
+            Ok(())
+        }
+
+        /// End the admission of a suspended member. `AdmissionOrigin`-gated.
+        /// Refused while the member still counts toward the floor, so admit
+        /// a replacement first.
+        #[pallet::call_index(5)]
+        #[pallet::weight(T::WeightInfo::remove_member())]
+        pub fn remove_member(origin: OriginFor<T>, validator: T::AccountId) -> DispatchResult {
+            T::AdmissionOrigin::ensure_origin(origin)?;
+            ensure!(
+                Members::<T>::contains_key(&validator),
+                Error::<T>::NotAdmitted
+            );
+            ensure!(
+                !T::Validators::is_active(&validator),
+                Error::<T>::StillActive
+            );
+            ensure!(
+                Self::electorate(NextProposalId::<T>::get()).len()
+                    >= T::MinActiveValidators::get() as usize,
+                Error::<T>::BelowBootstrapFloor
+            );
+            Self::end_membership(&validator);
+            Ok(())
+        }
     }
 
     impl<T: Config> Pallet<T> {
-        /// The caller must be an active validator and the active set must
-        /// be at or above the bootstrap floor.
-        fn ensure_operational_validator(who: &T::AccountId) -> DispatchResult {
+        /// The caller must be an active validator admitted before
+        /// `proposal_id`, on which a proposal can still pass.
+        fn ensure_operational_validator(who: &T::AccountId, proposal_id: u32) -> DispatchResult {
             ensure!(
                 T::Validators::is_active(who),
                 Error::<T>::NotActiveValidator
             );
             ensure!(
-                T::Validators::active_count() >= T::MinActiveValidators::get(),
+                Self::admitted_for(who, proposal_id),
+                Error::<T>::NotAdmitted
+            );
+            Self::ensure_can_pass(proposal_id)
+        }
+
+        /// The electorate is at or above the bootstrap floor and enough of it
+        /// can vote to reach two thirds.
+        fn ensure_can_pass(proposal_id: u32) -> DispatchResult {
+            let voters = Self::electorate(proposal_id).len();
+            let size = Self::electorate_size(proposal_id, voters);
+            ensure!(
+                size >= T::MinActiveValidators::get() as usize,
                 Error::<T>::BelowBootstrapFloor
+            );
+            ensure!(
+                voters.saturating_mul(3) >= size.saturating_mul(2),
+                Error::<T>::Halted
             );
             Ok(())
         }
 
-        /// `approvals * 3 >= 2 * active`, counting only approvals from
-        /// validators that are still active, against the current set size.
-        /// Integer-only; the `u32` products cannot overflow `u64`.
-        pub fn meets_threshold(proposal: &ProposalOf<T>) -> bool {
+        fn admitted_for(who: &T::AccountId, proposal_id: u32) -> bool {
+            Members::<T>::get(who).is_some_and(|first| first <= proposal_id)
+        }
+
+        /// The active validators admitted before `proposal_id`: who may vote
+        /// on it.
+        pub fn electorate(proposal_id: u32) -> alloc::vec::Vec<T::AccountId> {
+            T::Validators::active()
+                .into_iter()
+                .filter(|validator| Self::admitted_for(validator, proposal_id))
+                .collect()
+        }
+
+        /// The denominator of the threshold on `proposal_id`, given how many
+        /// may vote: those voters, plus the suspended members admitted before
+        /// it while the voters are fewer than the floor.
+        pub fn electorate_size(proposal_id: u32, voters: usize) -> usize {
+            if voters >= T::MinActiveValidators::get() as usize {
+                return voters;
+            }
+            let suspended = Members::<T>::iter()
+                .filter(|(who, first)| *first <= proposal_id && T::Validators::is_suspended(who))
+                .count();
+            voters.saturating_add(suspended)
+        }
+
+        /// `approvals * 3 >= 2 * electorate size`, counting only approvals
+        /// from validators that may vote. Integer-only; the products cannot
+        /// overflow `u64`.
+        pub fn meets_threshold(proposal_id: u32, proposal: &ProposalOf<T>) -> bool {
+            let electorate = Self::electorate(proposal_id);
             let approvals = proposal
                 .votes
                 .iter()
-                .filter(|(voter, approve)| *approve && T::Validators::is_active(voter))
+                .filter(|(voter, approve)| *approve && electorate.contains(voter))
                 .count() as u64;
-            let active = T::Validators::active_count() as u64;
-            approvals > 0 && approvals.saturating_mul(3) >= active.saturating_mul(2)
+            let size = Self::electorate_size(proposal_id, electorate.len()) as u64;
+            approvals > 0 && approvals.saturating_mul(3) >= size.saturating_mul(2)
+        }
+
+        /// Whether `who` may exit of its own accord: not an active member if
+        /// that would leave fewer than [`Config::MinActiveValidators`] active
+        /// ones, and not a suspended member that counts toward that number.
+        /// Suspension and slashing do not ask.
+        pub fn may_leave(who: &T::AccountId) -> bool {
+            let floor = T::MinActiveValidators::get() as usize;
+            let voters = Self::electorate(NextProposalId::<T>::get());
+            if voters.contains(who) {
+                voters.len() > floor
+            } else {
+                voters.len() >= floor
+                    || !(Members::<T>::contains_key(who) && T::Validators::is_suspended(who))
+            }
+        }
+
+        /// The runtime calls this when a validator begins to exit: coming
+        /// back means being admitted again.
+        pub fn end_membership(who: &T::AccountId) {
+            if Members::<T>::take(who).is_some() {
+                Self::deposit_event(Event::MembershipEnded {
+                    validator: who.clone(),
+                });
+            }
         }
 
         fn remove_proposal(proposal_id: u32, proposer: &T::AccountId) {
