@@ -10,7 +10,11 @@
 //	reward         K6: print a provider's finalized reward points
 //	settle-reward  K6: submit settle_provider_reward(lease) as the registrar's account
 //	escrow-state   K7: print a lease's finalized escrow state
+//	escrow-charged print a lease's finalized escrow state and charged total
 //	settle-escrow  K7: submit complete_and_payout(lease, summary) from a JSON summary
+//	release-payout K7: submit release_payout(lease) once the dispute window is over
+//	payout         K7: print the finalized payout of a lease's charge, and what the
+//	               provider's balance gained in that block
 //	fetch-usage    K7: fetch the provider-signed summary from its Agent over mTLS
 //	               (no Control Plane in the path) and write it as settle-escrow JSON
 //
@@ -50,7 +54,7 @@ func main() {
 
 func run(ctx context.Context, args []string, out *os.File) (int, error) {
 	if len(args) == 0 {
-		return 1, errors.New("usage: killchain {round|reputation|reward|processed-lease|settle-reward|escrow-state|settle-escrow} [flags]")
+		return 1, errors.New("usage: killchain {round|reputation|reward|processed-lease|settle-reward|escrow-state|escrow-charged|settle-escrow|release-payout|payout} [flags]")
 	}
 	cmd, rest := args[0], args[1:]
 	flags := flag.NewFlagSet(cmd, flag.ContinueOnError)
@@ -59,6 +63,7 @@ func run(ctx context.Context, args []string, out *os.File) (int, error) {
 	round := flags.Uint64("round", 0, "round number")
 	dimension := flags.String("dimension", "compute", "score dimension name")
 	lease := flags.Uint64("lease", 0, "lease id")
+	fromBlock := flags.Uint64("from-block", 0, "payout: first block to look in")
 	keyFile := flags.String("key", "", "PKCS#8 PEM of the account that signs the submitted extrinsic")
 	summaryFile := flags.String("summary", "", "JSON file with the provider-signed metering summary")
 	agentEndpoint := flags.String("agent", "", "fetch-usage: Agent gRPC endpoint, host:port")
@@ -156,6 +161,46 @@ func run(ctx context.Context, args []string, out *os.File) (int, error) {
 			return exitNotYet, nil
 		}
 		fmt.Fprintln(out, state)
+		return 0, nil
+
+	case "escrow-charged":
+		view, found, err := blockchainbridge.FinalizedEscrowView(ctx, rpc, *lease)
+		if err != nil {
+			return 1, err
+		}
+		if !found {
+			return exitNotYet, nil
+		}
+		fmt.Fprintln(out, view.State, view.Charged)
+		return 0, nil
+
+	case "payout":
+		id, err := parseAccount(*provider)
+		if err != nil {
+			return 1, err
+		}
+		payout, found, err := blockchainbridge.FinalizedPayout(ctx, rpc, *lease, id, *fromBlock)
+		if err != nil {
+			return 1, err
+		}
+		if !found {
+			return exitNotYet, nil
+		}
+		fmt.Fprintln(out, payout.Block, payout.Amount, payout.Credited)
+		return 0, nil
+
+	case "release-payout":
+		registrar, err := openRegistrar(rpc, *keyFile)
+		if err != nil {
+			return 1, err
+		}
+		waitCtx, cancel := context.WithTimeout(ctx, submitWaitTimeout)
+		defer cancel()
+		included, err := registrar.SubmitCallAndWait(waitCtx, blockchainbridge.EncodeReleasePayoutCall(*lease))
+		if err != nil {
+			return 1, err
+		}
+		fmt.Fprintf(out, "included in block %d (final=%t)\n", included.Block, included.Final)
 		return 0, nil
 
 	case "settle-reward":

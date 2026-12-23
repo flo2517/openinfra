@@ -1578,6 +1578,8 @@ type EscrowView struct {
 	Price     OnchainPriceSchedule
 	Schema    uint16
 	State     string
+	// Charged is what the accepted statements have charged so far.
+	Charged uint64
 }
 
 // FinalizedEscrowView reads Escrows[lease_id] at the finalized head as an
@@ -1594,5 +1596,6 @@ func FinalizedEscrowView(ctx context.Context, rpc *RPCClient, leaseID uint64) (E
 		Price:     escrow.Price,
 		Schema:    escrow.MeteringSchemaVersion,
 		State:     escrow.stateName(),
+		Charged:   escrow.CumulativeCharged,
 	}, true, nil
 }

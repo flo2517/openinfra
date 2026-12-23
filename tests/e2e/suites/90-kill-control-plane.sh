@@ -13,21 +13,16 @@
 #     is coarse on purpose: suite 70 passing means these three rows pass;
 #     suite 70 failing marks all three as failed, with its log path.
 #
-#   - Rows with no existing E2E coverage are reported "non disponible" with
-#     the reason. A "non disponible" row is never a pass and never a failure
-#     of this suite; the suite exits non-zero only when a row that this
-#     suite actually exercises fails. Rows:
-#       K1  provider join without the Control Plane: not in this suite's
-#           scope; it stays "non disponible" here (its evidence is suite 85,
-#           a separate change).
+#   - Every row but K8 must read "pass": a row that was not exercised fails the
+#     suite like a failed one. Rows:
+#       K1  provider join without the Control Plane: suite 85, run as a child.
 #       K5  stop by the tenant with the Control Plane down: suite 70's row 1
 #           step after K4 (tenantctl stop, then the Agent removes the container).
-#       K6  challenges, proofs, reputation, rewards: the reward step is suite 91
-#           (its hook); the validator round is suite 94, but the endpoint lookup
-#           needs the Control Plane dashboard, so the round cannot reach a provider
-#           with the CP stopped (not proven here).
+#       K6  rewards: suite 91 (its hook). The validator half (challenges, proofs,
+#           reputation) is suite 89's, which runs on its own.
 #       K7  escrow settlement to the provider: suite 91 (its hook), from the Agent's
-#           signed usage summary with no Control Plane.
+#           signed usage with no Control Plane: a charge above zero, then the same
+#           amount on the provider's balance after the dispute window.
 #       K8  private networking between workloads of one lease: expected
 #           "non disponible" for step 1 (ADR-043 §6): the P2P mesh (#53) is a
 #           Stage 2 deliverable, not yet built.
@@ -39,9 +34,6 @@
 #           signer key, which the CP logs at startup. Limits, stated: the log
 #           is signed by the CP's key, not by Agents and tenants (ADR-043 §3,
 #           still #339), and no empty-database Portal rebuild is exercised.
-#
-# When ADR-047's slice 5 suite lands, replace the "non disponible" rows for
-# K5-K7 and K9 by calling it here instead of duplicating it (issue #338).
 #
 # Report: one markdown file per run under tests/e2e/reports/ (override with
 # E2E_REPORT_DIR), with a line per row. Nightly CI uploads that directory.
@@ -75,8 +67,8 @@ for r in "${rows[@]}"; do
   row_status[$r]="non disponible"
   row_note[$r]="pas encore couvert par une suite E2E (voir l'en-tête de cette suite)"
 done
-row_note[K6]="non prouvé : suite 91 prouve la récompense (points de récompense, settle_provider_reward) ; la ronde de validateurs (suite 94) ne tourne pas encore avec le Control Plane arrêté, car le daemon résout l'endpoint de l'Agent via le dashboard du Control Plane (ADR-013 slice 2)"
-row_note[K7]="pas de suite qui vérifie le règlement de l'escrow"
+row_note[K6]="la suite 91 n'a pas tourné"
+row_note[K7]="la suite 91 n'a pas tourné"
 row_note[K8]="attendu à l'étape 1 : le mesh P2P (#53) est une livraison de l'étape 2 (ADR-043 §6)"
 row_note[K9]="pas de suite qui reconstruit l'état depuis la chaîne et le journal signé"
 
@@ -326,11 +318,14 @@ row_note[K9]="$k9_note"
 cat "$report_file"
 log "report written to $report_file"
 
-failed=()
+# K8 is step 2's (ADR-043 §6). Every other row must read "pass": one that was not
+# exercised is not a success.
+statuses=()
 for r in "${rows[@]}"; do
-  [[ "${row_status[$r]}" == "fail" ]] && failed+=("$r")
+  [[ "$r" == "K8" ]] || statuses+=("$r=${row_status[$r]}")
 done
-if (( ${#failed[@]} > 0 )); then
-  fail "row(s) failed: ${failed[*]} -- see $report_file and $sub_log"
+not_passed="$(k67_not_passed "${statuses[@]}" | tr '\n' ' ')"
+if [[ -n "$not_passed" ]]; then
+  fail "row(s) not passed: $not_passed-- see $report_file and $sub_log"
 fi
-log "no exercised row failed; K1 and K8 non disponible, K5-K7 and K9 exercised (see report)"
+log "K1 to K7 and K9 passed; K8 is not part of step 1 (see report)"

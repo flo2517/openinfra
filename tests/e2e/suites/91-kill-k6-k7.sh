@@ -12,8 +12,8 @@
 #
 # Rows are reported separately, never as one pass/fail. A row is "non
 # disponible" when its prerequisite is absent (for example, a lease with no
-# escrow record). The suite exits non-zero only when K6 or K7 fails, or when
-# suite 70 itself fails before the hook has run.
+# escrow record). The suite passes only when K6 and K7 both read "pass": a row
+# that was not exercised is not a success.
 #
 # Precondition: the full Compose stack is up (`make dev-up`), as for suite 70.
 set -euo pipefail
@@ -78,7 +78,7 @@ report_file="$report_dir/k6-k7-$E2E_RUN_ID.md"
 cat "$report_file"
 log "report written to $report_file"
 
-if [[ "$k6_status" == "fail" || "$k7_status" == "fail" ]]; then
-  fail "K6 or K7 failed -- see $report_file and $sub70_log"
+if [[ -n "$(k67_not_passed "K6=$k6_status" "K7=$k7_status")" ]]; then
+  fail "K6 or K7 did not pass -- see $report_file and $sub70_log"
 fi
-log "no exercised row failed (K6: $k6_status, K7: $k7_status)"
+log "K6 and K7 passed"

@@ -11,6 +11,7 @@ package blockchainbridge
 // itself does not use them.
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -23,6 +24,14 @@ const (
 	// settleProviderRewardCallIndex is the pallet's own call_index for
 	// settle_provider_reward (ADR-047 Amendment 2; registrar.go notes it as 2).
 	settleProviderRewardCallIndex = 2
+	// releasePayoutCallIndex is pallet-escrow's call_index for release_payout.
+	releasePayoutCallIndex = 10
+	// payoutReleasedEventIndex is PayoutReleased's place in pallet_escrow::Event.
+	payoutReleasedEventIndex = 3
+	// transactionPaymentPalletIndex is pallet_transaction_payment's
+	// construct_runtime index; TransactionFeePaid is its only event.
+	transactionPaymentPalletIndex = 20
+	transactionFeePaidEventIndex  = 0
 )
 
 // EncodeSettleProviderRewardCall encodes rewards::settle_provider_reward(lease_id).
@@ -83,4 +92,93 @@ func (r *Registrar) FinalizedEscrowState(ctx context.Context, leaseID uint64) (s
 		return "", found, err
 	}
 	return escrow.stateName(), true, nil
+}
+
+// EncodeReleasePayoutCall encodes escrow::release_payout(lease_id), which anyone
+// may send once the dispute window of a charge is over.
+func EncodeReleasePayoutCall(leaseID uint64) []byte {
+	return binary.LittleEndian.AppendUint64([]byte{escrowPalletIndex, releasePayoutCallIndex}, leaseID)
+}
+
+// Payout is a held charge that left the payer's reserve.
+type Payout struct {
+	Block uint64
+	// Amount is the charge the PayoutReleased event names, protocol fee included.
+	Amount uint64
+	// Credited is what the provider's free balance gained in that block, plus the
+	// transaction fees the provider paid in it.
+	Credited uint64
+}
+
+// FinalizedPayout looks for the lease's PayoutReleased event in the finalized
+// blocks from fromBlock on. found=false means there is none yet. The node must
+// still hold the state of these blocks and of the one before the payout.
+func FinalizedPayout(ctx context.Context, rpc *RPCClient, leaseID uint64, provider [32]byte, fromBlock uint64) (payout Payout, found bool, err error) {
+	head, err := FinalizedNumber(ctx, rpc)
+	if err != nil {
+		return Payout{}, false, err
+	}
+	for number := max(fromBlock, 1); number <= head; number++ {
+		hash, err := blockHashAt(ctx, rpc, number)
+		if err != nil {
+			return Payout{}, false, err
+		}
+		events, held, err := rpc.Storage(ctx, systemEventsStorageKey(), hash)
+		if err != nil {
+			return Payout{}, false, err
+		}
+		if !held {
+			continue
+		}
+		amount, released := payoutReleasedIn(events, leaseID, provider)
+		if !released {
+			continue
+		}
+		parent, err := blockHashAt(ctx, rpc, number-1)
+		if err != nil {
+			return Payout{}, false, err
+		}
+		before, err := freeBalanceAt(ctx, rpc, provider, parent)
+		if err != nil {
+			return Payout{}, false, err
+		}
+		after, err := freeBalanceAt(ctx, rpc, provider, hash)
+		if err != nil {
+			return Payout{}, false, err
+		}
+		after += feesPaidIn(events, provider)
+		if after < before {
+			return Payout{}, false, fmt.Errorf("the provider's free balance fell from %d to %d in block %d, fees added back", before, after, number)
+		}
+		return Payout{Block: number, Amount: amount, Credited: after - before}, true, nil
+	}
+	return Payout{}, false, nil
+}
+
+// payoutReleasedIn finds Escrow.PayoutReleased { lease_id, provider, amount } in
+// an encoded System.Events. The lease and account in the pattern make a match
+// by chance out of the question.
+func payoutReleasedIn(events []byte, leaseID uint64, provider [32]byte) (uint64, bool) {
+	pattern := binary.LittleEndian.AppendUint64([]byte{escrowPalletIndex, payoutReleasedEventIndex}, leaseID)
+	pattern = append(pattern, provider[:]...)
+	_, rest, found := bytes.Cut(events, pattern)
+	if !found || len(rest) < 8 {
+		return 0, false
+	}
+	return binary.LittleEndian.Uint64(rest), true
+}
+
+// feesPaidIn sums TransactionPayment.TransactionFeePaid { who, actual_fee, tip }
+// for who; actual_fee includes the tip.
+func feesPaidIn(events []byte, who [32]byte) uint64 {
+	pattern := append([]byte{transactionPaymentPalletIndex, transactionFeePaidEventIndex}, who[:]...)
+	var total uint64
+	for {
+		_, rest, found := bytes.Cut(events, pattern)
+		if !found || len(rest) < 8 {
+			return total
+		}
+		total += binary.LittleEndian.Uint64(rest)
+		events = rest
+	}
 }
