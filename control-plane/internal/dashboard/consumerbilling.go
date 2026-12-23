@@ -107,7 +107,7 @@ func (s *Server) myInvoiceLineDisputes(w http.ResponseWriter, r *http.Request) {
 }
 
 // raiseMyInvoiceLineDispute opens a dispute on one of the caller's own invoice
-// lines. The party is always the payer: the caller cannot raise as the provider
+// lines. A repeat returns the open one (200); at the limit it is 409. The party is always the payer: the caller cannot raise as the provider
 // or the operator through this route.
 func (s *Server) raiseMyInvoiceLineDispute(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
@@ -136,8 +136,17 @@ func (s *Server) raiseMyInvoiceLineDispute(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	dispute, err := s.meteringService.RaiseDispute(ctx, invoiceLineID, metering.DisputePartyPayer, reason)
+	if errors.Is(err, metering.ErrDisputeLimitReached) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "too many open disputes on your invoice lines"})
+		return
+	}
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "dispute could not be raised"})
+		return
+	}
+	// A repeat returns the dispute that is already open on the line, not a new one.
+	if dispute.Reused {
+		writeJSON(w, http.StatusOK, dispute)
 		return
 	}
 	writeJSON(w, http.StatusCreated, dispute)
