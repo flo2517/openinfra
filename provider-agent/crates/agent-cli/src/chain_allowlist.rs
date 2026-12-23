@@ -122,8 +122,11 @@ pub fn spawn(
                         loaded = true;
                         match load_persisted(&path, binding) {
                             Ok(Some(keys)) => {
-                                info!(count = keys.len(), "validator allowlist: loaded the last finalized list from disk");
-                                allowlist.set_from_chain(keys);
+                                if allowlist.set_from_saved(keys.clone()) {
+                                    info!(count = keys.len(), "validator allowlist: loaded the last finalized list from disk");
+                                } else {
+                                    info!("validator allowlist: the chain has already answered; the saved copy is not loaded");
+                                }
                             }
                             Ok(None) => {}
                             Err(err) => warn!(error = %err, "validator allowlist: the on-disk copy is unusable; starting empty, refilled from the chain"),
