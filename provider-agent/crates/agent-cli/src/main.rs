@@ -1348,6 +1348,37 @@ async fn handle_start(dev: bool) -> Result<()> {
     // keeps the push path as the only deploy trigger; the encryption-key
     // publication above still runs in verify mode -- eligibility is the
     // chain's decision, not the mode's).
+    // ADR-039 Amendment 1 (issue #339): attest deploy and stop outcomes on this
+    // Agent's own chain, once it has joined. Before join there is no provider id
+    // to sign for. Each attestation names a lease that is on chain, so without a
+    // chain verifier there is nothing to anchor to and nothing is attested.
+    // Off by default: the Agent sends nothing new until the flag is set.
+    let provider_events = match (
+        provider_events_enabled(),
+        config.agent.id.clone(),
+        chain_verifier.clone(),
+    ) {
+        (true, Some(provider_id), Some(verifier)) => Some(Arc::new(
+            agent_api::providerevents::ProviderEventEmitter::new(
+                identity_manager.clone(),
+                provider_id,
+                Arc::new(event_emit::ControlPlaneSubmitter {
+                    config: config.clone(),
+                    dev,
+                    state: Arc::clone(&local_state),
+                }),
+                local_state.clone(),
+                Arc::new(agent_api::providerevents::ChainLeaseAnchors::new(verifier)),
+                Arc::new(event_emit::ControlPlaneHeadSource {
+                    config: config.clone(),
+                    dev,
+                    state: Arc::clone(&local_state),
+                }),
+            ),
+        )),
+        _ => None,
+    };
+
     if config.chain.chain_mode == agent_core::ChainMode::Pull {
         if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
             let abandon_submitter = Arc::new(agent_chain::abandon::AbandonSubmitter::new(
@@ -1471,6 +1502,7 @@ async fn handle_start(dev: bool) -> Result<()> {
                 Some(Arc::new(ExecutorLeaseActions {
                     executor: Arc::clone(&executor),
                     restarts,
+                    attestor: provider_events.clone(),
                 })),
             );
             info!(
@@ -1522,36 +1554,6 @@ async fn handle_start(dev: bool) -> Result<()> {
     let tenant_seed = identity_manager.ed25519_seed();
     // The function sweep reads finalized lease state through the same verifier.
     let function_sweep_chain = chain_verifier.clone();
-    // ADR-039 Amendment 1 (issue #339): attest deploy and stop outcomes on this
-    // Agent's own chain, once it has joined. Before join there is no provider id
-    // to sign for. Each attestation names a lease that is on chain, so without a
-    // chain verifier there is nothing to anchor to and nothing is attested.
-    // Off by default: the Agent sends nothing new until the flag is set.
-    let provider_events = match (
-        provider_events_enabled(),
-        config.agent.id.clone(),
-        chain_verifier.clone(),
-    ) {
-        (true, Some(provider_id), Some(verifier)) => Some(Arc::new(
-            agent_api::providerevents::ProviderEventEmitter::new(
-                identity_manager.clone(),
-                provider_id,
-                Arc::new(event_emit::ControlPlaneSubmitter {
-                    config: config.clone(),
-                    dev,
-                    state: Arc::clone(&local_state),
-                }),
-                local_state.clone(),
-                Arc::new(agent_api::providerevents::ChainLeaseAnchors::new(verifier)),
-                Arc::new(event_emit::ControlPlaneHeadSource {
-                    config: config.clone(),
-                    dev,
-                    state: Arc::clone(&local_state),
-                }),
-            ),
-        )),
-        _ => None,
-    };
     // The endpoint-record publisher's inputs, taken before the server state moves them.
     let publisher_chain = chain_verifier.clone();
     let publisher_endpoint = config.agent.advertised_endpoint.clone();
@@ -3144,6 +3146,8 @@ struct ExecutorLeaseActions {
     executor: Arc<dyn agent_api::Executor>,
     /// `None` without a delivery component: nothing is restarted.
     restarts: Option<Arc<agent_api::specdelivery::SpecDeliveryHandler>>,
+    /// `None` unless provider-signed attestation is on: nothing is recorded.
+    attestor: Option<Arc<agent_api::providerevents::ProviderEventEmitter>>,
 }
 
 #[async_trait::async_trait]
@@ -3153,6 +3157,18 @@ impl agent_chain::pull::LeaseActions for ExecutorLeaseActions {
             .stop(workload_id)
             .await
             .map_err(|error| error.to_string())
+    }
+
+    /// Layout 2, LEASE_COMPLETED: the lease is Completed at the finalized head
+    /// and its terminal block is at or before it. Who asked is read from the
+    /// tenant's call, not claimed here.
+    fn record_lease_completed(&self, workload_id: &str, lease_id: u64) {
+        if let Some(emitter) = self.attestor.as_ref() {
+            let payload = agent_api::attestation_payload::stopped(
+                agent_api::attestation_payload::StopReason::LeaseCompleted,
+            );
+            emitter.record(workload_id, lease_id, "STOPPED", payload);
+        }
     }
 
     async fn restart_kept(&self, workload_id: &str, consumer: [u8; 32]) -> Result<bool, String> {
