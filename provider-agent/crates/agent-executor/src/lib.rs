@@ -10833,6 +10833,8 @@ mod image_pinning_tests {
             };
             for (index, _) in text.match_indices("@sha256:") {
                 let head = &text[..index];
+                // `${VAR:-repo}@sha256:...` is a default value: the name starts after its `:-`.
+                let head = head.rsplit(":-").next().unwrap_or(head);
                 let start = head
                     .rfind(|c: char| !(c.is_ascii_alphanumeric() || "._/:-".contains(c)))
                     .map_or(0, |at| at + 1);
