@@ -10,6 +10,7 @@
 //	reward         K6: print a provider's finalized reward points
 //	settle-reward  K6: submit settle_provider_reward(lease) as the registrar's account
 //	escrow-state   K7: print a lease's finalized escrow state
+//	escrow-charged print a lease's finalized escrow state and charged total
 //	settle-escrow  K7: submit complete_and_payout(lease, summary) from a JSON summary
 //	fetch-usage    K7: fetch the provider-signed summary from its Agent over mTLS
 //	               (no Control Plane in the path) and write it as settle-escrow JSON
@@ -50,7 +51,7 @@ func main() {
 
 func run(ctx context.Context, args []string, out *os.File) (int, error) {
 	if len(args) == 0 {
-		return 1, errors.New("usage: killchain {round|reputation|reward|processed-lease|settle-reward|escrow-state|settle-escrow} [flags]")
+		return 1, errors.New("usage: killchain {round|reputation|reward|processed-lease|settle-reward|escrow-state|escrow-charged|settle-escrow} [flags]")
 	}
 	cmd, rest := args[0], args[1:]
 	flags := flag.NewFlagSet(cmd, flag.ContinueOnError)
@@ -156,6 +157,17 @@ func run(ctx context.Context, args []string, out *os.File) (int, error) {
 			return exitNotYet, nil
 		}
 		fmt.Fprintln(out, state)
+		return 0, nil
+
+	case "escrow-charged":
+		view, found, err := blockchainbridge.FinalizedEscrowView(ctx, rpc, *lease)
+		if err != nil {
+			return 1, err
+		}
+		if !found {
+			return exitNotYet, nil
+		}
+		fmt.Fprintln(out, view.State, view.Charged)
 		return 0, nil
 
 	case "settle-reward":
