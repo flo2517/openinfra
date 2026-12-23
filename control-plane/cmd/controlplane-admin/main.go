@@ -32,7 +32,7 @@
 //     reservation (or a dev provider's bond) without first receiving a
 //     transfer from one of the accounts endowed at genesis
 //     (blockchain/node/src/chain_spec.rs): the Control Plane's own
-//     bridge/sudo account and, since issue #312, the dedicated funder
+//     bridge account and, since issue #312, the dedicated funder
 //     account. The dev funding scripts
 //     (deployments/scripts/bootstrap-network-validators.sh and
 //     fund-dev-providers.sh) run this with SUBSTRATE_SIGNER_KEY_FILE set
@@ -535,7 +535,7 @@ func splitValidatorKeys(args []string) (rest, keyFiles []string, err error) {
 // runFundAccount submits a plain balances transfer from whichever
 // genesis-endowed account SUBSTRATE_SIGNER_KEY_FILE names -- the dev
 // funding scripts pass the dedicated funder key (issue #312; the
-// Control Plane's bridge/sudo key is never used for this, its
+// Control Plane's bridge key is never used for this, its
 // submissions belong to the Control Plane alone) -- to dest. Local dev
 // bootstrap only (see the package doc comment): gives a freshly
 // generated Network Validator signing key (or a dev provider account)
@@ -710,7 +710,7 @@ func runSetEscrowPause(ctx context.Context, args []string) error {
 	}
 	signerKeyFile := os.Getenv("SUBSTRATE_SIGNER_KEY_FILE")
 	if signerKeyFile == "" {
-		return errors.New("SUBSTRATE_SIGNER_KEY_FILE is required (the sudo key)")
+		return errors.New("SUBSTRATE_SIGNER_KEY_FILE is required (the sudo key; on the dev stack deployments/local/sudo/sudo-key.pem)")
 	}
 	chain, err := blockchainbridge.NewRPCClient(rpcURL, &http.Client{})
 	if err != nil {

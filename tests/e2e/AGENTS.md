@@ -194,7 +194,7 @@ clear -- see the note below on cleaning that up if you hit it locally.
 Every on-chain write the Control Plane makes -- provider registration,
 lease creation/completion, resource-market offer announce/withdraw, and
 (once `COMPOSE_PROFILES=multi-node` is enabled) Network Validator
-registration -- signs with the **same** bridge/sudo account
+registration -- signs with the **same** bridge account
 (`SUBSTRATE_SIGNER_KEY_FILE`), on a strictly sequential nonce. A single
 provider join is normally fast, but a *second* join in the same run (as
 `start_provider_agent` does in `00-happy-path.sh` and

@@ -321,7 +321,7 @@ eval "$(agent_client_tls_env)"
 # (and every lease, offer-announce, and Network Validator evidence
 # submission -- all real, ongoing background traffic once more than one
 # provider/validator exists in the stack, PR #135) signs with the same
-# bridge/sudo account (SUBSTRATE_SIGNER_KEY_FILE), so extrinsics queue
+# bridge account (SUBSTRATE_SIGNER_KEY_FILE), so extrinsics queue
 # behind each other on a strictly sequential nonce; *any* join, including
 # the first in a run, can see its own finality wait pushed past 30s by
 # that queue even though the RPC call itself is healthy -- confirmed live
