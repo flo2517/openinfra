@@ -443,7 +443,11 @@ mod tests {
         refuse("no recipient key", encode(&no_recipient), "GrantField");
         let mut big_recipient = part();
         big_recipient.recipient = vec![0x5a; MAX_GRANT_FIELD_BYTES + 1];
-        refuse("a recipient over its cap", encode(&big_recipient), "GrantField");
+        refuse(
+            "a recipient over its cap",
+            encode(&big_recipient),
+            "GrantField",
+        );
         let mut trailing = good.clone();
         trailing.push(0);
         refuse("a trailing byte", trailing, "Length");

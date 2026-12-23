@@ -777,7 +777,9 @@ mod tests {
     ) -> Result<BatchWriter<MemoryStore>, ChainError> {
         // A second key pair of the same shape stands in for the Agent's signer on reopen:
         // the writer must sign with the same key, so the test reuses the fixture's signer.
-        let signer = std::sync::Arc::new(CompositeKeyPair::from_seed(ParamSet::Composite65, &f.signer.seed()).unwrap());
+        let signer = std::sync::Arc::new(
+            CompositeKeyPair::from_seed(ParamSet::Composite65, &f.signer.seed()).unwrap(),
+        );
         BatchWriter::open(
             store,
             f.dir.path().to_path_buf(),
