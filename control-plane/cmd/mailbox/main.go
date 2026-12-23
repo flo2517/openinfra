@@ -127,7 +127,7 @@ func run(args []string) error {
 
 	httpServer := &http.Server{
 		Addr:              *listen,
-		Handler:           server.Handler(),
+		Handler:           logRequests(server.Handler()),
 		ReadHeaderTimeout: 10 * time.Second,
 		// MR1: a slow client cannot hold a connection open for ever. The bodies
 		// are bounded (256 KiB) and the connections are short-lived by design
@@ -165,4 +165,27 @@ func run(args []string) error {
 		defer cancel()
 		return httpServer.Shutdown(shutdownCtx)
 	}
+}
+
+// logRequests logs each request's method, path, status and source, when
+// MAILBOX_REQUEST_LOG=1. Diagnostic for suite 96 only (suite branch).
+func logRequests(next http.Handler) http.Handler {
+	if os.Getenv("MAILBOX_REQUEST_LOG") != "1" {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		slog.Info("request", "method", r.Method, "path", r.URL.Path, "status", rec.status, "from", r.RemoteAddr)
+	})
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (s *statusRecorder) WriteHeader(code int) {
+	s.status = code
+	s.ResponseWriter.WriteHeader(code)
 }
