@@ -27,9 +27,18 @@ Sled stores a versioned workload record containing the request fingerprint, phas
 
 At startup, the Agent inspects every persisted container. Running containers return to `Running`; unavailable containers become `Lost`; incomplete records without a container become `Failed`. A retry can resume a known created container without creating a duplicate. Label-based orphan adoption after a crash between Docker creation and persistence is not implemented yet.
 
+## Supported Docker Engine versions
+
+The Agent is tested with Docker Engine 27, 28 and 29. It logs the version it finds at start, and
+warns when it is another one. Docker's answers change between versions, and the Agent counts CPU and
+memory from them: when it cannot, the workload keeps running but nothing is charged for it. The Agent
+then logs `NOT PAID` from the third failed reading in a row, and says so again about every half hour.
+Look for that line after a Docker upgrade.
+
 ## Validation
 
 ```bash
+OPENINFRA_TEST_DOCKER_IMAGE=<local-image-with-sh> cargo test -p agent-executor docker_integration_measures_a_running_workload
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 OPENINFRA_TEST_DOCKER_IMAGE=<local-image> cargo test -p agent-executor docker_integration_applies_mandatory_controls

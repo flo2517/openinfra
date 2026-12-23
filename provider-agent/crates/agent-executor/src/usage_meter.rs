@@ -147,7 +147,8 @@ pub fn observe(
 
     (
         UsageMeter {
-            sampled_at: now,
+            // A caller that waited its turn may carry an older time.
+            sampled_at: now.max(prev.sampled_at),
             last_cpu_total_ns: cpu_total_ns,
             cpu_ns_total,
             cpu_floor_billed: cpu_floor,
@@ -232,6 +233,17 @@ mod tests {
         let (_, usage) = observe(Some(m1), 10, 2 * SECOND_NS, None);
         assert_eq!(usage.cpu_core_seconds, 2);
         assert_eq!(usage.ram_mb_seconds, 0);
+    }
+
+    #[test]
+    fn a_sample_dated_before_the_last_one_counts_no_memory_twice() {
+        let (meter, _) = observe(None, 100, 0, Some(1024 * 1024));
+        let (meter, usage) = observe(Some(meter), 160, 0, Some(1024 * 1024));
+        assert_eq!(usage.ram_mb_seconds, 60);
+        let (meter, usage) = observe(Some(meter), 130, 0, Some(1024 * 1024));
+        assert_eq!(usage.ram_mb_seconds, 0);
+        let (_, usage) = observe(Some(meter), 170, 0, Some(1024 * 1024));
+        assert_eq!(usage.ram_mb_seconds, 10);
     }
 
     #[test]

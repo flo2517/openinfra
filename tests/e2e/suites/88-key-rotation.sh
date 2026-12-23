@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Suite 88: ADR-049 Amendment 6 -- a provider and a validator each change their
-# signing key on a live chain, keep their account, and go on being paid and
+# signing key on a live chain and keep their account, and the validator goes on
 # scoring.
 #
 # Validator, with the Control Plane up (its daemon reads Agent endpoints there):
@@ -20,17 +20,12 @@
 #   7. a second `agent-cli rotate-key` -- this one is submitted by the first new
 #      key, through Keys.act_as, so it proves that key acts for the account.
 #
-# Payment:
-#   8. suite 70 with E2E_SUITE70_ROTATE_KEY=1: an Agent changes its key, then
-#      deploys a tenant's workload and is charged for it by a partial statement
-#      and by its closing statement, both signed by the new key. Not waited for:
-#      the 30 minutes after which a charge is moved to the provider's balance;
-#      that step reads no key.
+# Being paid with a rotated key is suite 99.
 #
 # The exit in step 4 takes the fresh validator out of the active set again, so
 # the dev stack keeps its three validators.
 #
-# Precondition: the full Compose stack is up (`make dev-up`). About 30 minutes,
+# Precondition: the full Compose stack is up (`make dev-up`). About 20 minutes,
 # most of it validator rounds.
 set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -214,11 +209,3 @@ agent_step account
 agent_step bond
 grep -q 'Already bonded' <<<"$last_out" || fail "bond did not find the account's bond after the rotations: $last_out"
 log "provider pass: account $account kept, signed for by $new_key after two rotations"
-
-# -- payment -----------------------------------------------------------------
-
-"${compose[@]}" start control-plane >/dev/null || fail "could not start control-plane again"
-wait_service_healthy control-plane 120 || fail "control-plane did not become healthy again"
-E2E_SUITE70_ROTATE_KEY=1 bash "$repo_root/tests/e2e/suites/70-agent-spec-delivery.sh" \
-  || fail "the payment run with a rotated key failed (suite 70, above)"
-log "payment pass: partial and closing statements signed by a rotated key were charged"

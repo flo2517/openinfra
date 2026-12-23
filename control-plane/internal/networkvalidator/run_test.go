@@ -861,7 +861,8 @@ func TestValidatorsScoringAProviderWithNoRecordSendDistinctEvidence(t *testing.T
 		client := clientFor(t, dash.URL, readerAt(t, rrNow, box.URL))
 		client.config.NoDashboardFallback = true
 
-		cfg := LoopConfig{Chain: rpc, Registrar: registrar, Challenger: client, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+		var logs bytes.Buffer
+		cfg := LoopConfig{Chain: rpc, Registrar: registrar, Challenger: client, Logger: slog.New(slog.NewJSONHandler(&logs, nil))}
 		cfg.applyDefaults()
 		ls := newLiveState()
 		ls.update(map[[32]byte]uint8{provider: 2}, nil, time.Now().Add(-2*RecentLiveWindow))
@@ -880,5 +881,26 @@ func TestValidatorsScoringAProviderWithNoRecordSendDistinctEvidence(t *testing.T
 			t.Error("two validators sent the same payload_hash: the chain keeps only the first")
 		}
 		seen[hash] = true
+
+		// RR12: the log alone gives back the hash on chain, and says what the mailbox answered.
+		var line struct{ Reason, Nonce, PayloadHash string }
+		for _, raw := range bytes.Split(logs.Bytes(), []byte("\n")) {
+			var fields map[string]any
+			if json.Unmarshal(raw, &fields) == nil && fields["nonce"] != nil {
+				line.Reason, _ = fields["reason"].(string)
+				line.Nonce, _ = fields["nonce"].(string)
+				line.PayloadHash, _ = fields["payload_hash"].(string)
+			}
+		}
+		if want := box.URL + ": 404"; !strings.Contains(line.Reason, want) {
+			t.Errorf("the logged reason %q does not say %q", line.Reason, want)
+		}
+		nonce, err := hex.DecodeString(line.Nonce)
+		if err != nil || len(nonce) != 32 {
+			t.Fatalf("logged nonce %q", line.Nonce)
+		}
+		if got := unattemptedEvidenceHashWith([32]byte(nonce), self, key, line.Reason); got != hash || line.PayloadHash != hex.EncodeToString(hash[:]) {
+			t.Errorf("the log does not reproduce the submitted hash %x", hash)
+		}
 	}
 }
