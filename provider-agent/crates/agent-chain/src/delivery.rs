@@ -495,6 +495,61 @@ impl SpecDelivery {
         lease_id: u64,
         this_provider: [u8; 32],
     ) -> Result<Option<crate::image_layers_part::LayersPart>, ChainError> {
+        self.fetch_part(
+            lease_id,
+            this_provider,
+            crate::image_layers_part::LAYERS_PATH_SUFFIX,
+            "layer",
+            |key, genesis, lease, consumer, envelope| {
+                let part =
+                    crate::image_layers_part::open_signed(key, genesis, lease, consumer, envelope)
+                        .ok()?;
+                Some((part.not_after_unix, part))
+            },
+        )
+        .await
+    }
+
+    /// The log-grant part of a lease (ADR-068 Amendment 2): the same fetch as the layers part, on
+    /// its own route and with its own kind. The frame's not_after must equal the plaintext's.
+    pub async fn fetch_log_grant_part(
+        &self,
+        lease_id: u64,
+        this_provider: [u8; 32],
+    ) -> Result<Option<crate::log_grant_part::LogGrantPart>, ChainError> {
+        self.fetch_part(
+            lease_id,
+            this_provider,
+            crate::image_layers_part::LOG_GRANT_PATH_SUFFIX,
+            "log grant",
+            |key, genesis, lease, consumer, envelope| {
+                use crate::image_layers_part::{open_plain, verify_frame_for, LOG_GRANT};
+                let (frame_not_after, sealed) =
+                    verify_frame_for(LOG_GRANT, genesis, lease, consumer, envelope).ok()?;
+                let plain = open_plain(LOG_GRANT, key, genesis, lease, &sealed).ok()?;
+                let part = crate::log_grant_part::parse(&plain).ok()?;
+                (part.not_after_unix == frame_not_after).then_some((frame_not_after, part))
+            },
+        )
+        .await
+    }
+
+    /// The candidate loop shared by every kind of sealed part. `open` checks the frame against the
+    /// lease's consumer, opens and parses it, and returns its not_after with the part.
+    async fn fetch_part<T>(
+        &self,
+        lease_id: u64,
+        this_provider: [u8; 32],
+        suffix: &str,
+        what: &str,
+        open: impl Fn(
+            &crate::hybridkem::PrivateKey,
+            &[u8; 32],
+            u64,
+            &[u8; 32],
+            &[u8],
+        ) -> Option<(u64, T)>,
+    ) -> Result<Option<T>, ChainError> {
         let genesis = self.verifier.signing_genesis_hash().await?;
         // LY1: the part is signed by the lease's recorded consumer, so that key is read first.
         // Without a finalized lease there is no key to check against, and no part is used.
@@ -508,7 +563,7 @@ impl SpecDelivery {
                 Ok(None) | Err(_) => {
                     warn!(
                         lease_id,
-                        "no finalized lease to check the layer part against"
+                        "no finalized lease to check the {what} part against"
                     );
                     return Ok(None);
                 }
@@ -518,23 +573,20 @@ impl SpecDelivery {
         {
             warn!(
                 lease_id,
-                "the lease is ended or not this Agent's; no layer part"
+                "the lease is ended or not this Agent's; no {what} part"
             );
             return Ok(None);
         }
         let consumer = view.consumer;
         let candidates = self.channel.named_for(lease_id).await?;
-        let path = format!(
-            "/envelopes/{lease_id}/{}",
-            crate::image_layers_part::LAYERS_PATH_SUFFIX
-        );
+        let path = format!("/envelopes/{lease_id}/{suffix}");
         // LY9: every candidate is asked, and the valid part with the latest not_after wins. A part
         // whose not_after has passed never counts, so an old part cannot hide a renewed one.
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let mut newest: Option<crate::image_layers_part::LayersPart> = None;
+        let mut newest: Option<(u64, T)> = None;
         for candidate in &candidates {
             let base = &candidate.base;
             let request = match self
@@ -544,7 +596,7 @@ impl SpecDelivery {
             {
                 Ok(request) => request,
                 Err(reason) => {
-                    warn!(lease_id, locator = %base, %reason, "layer part locator refused; skipped");
+                    warn!(lease_id, locator = %base, %reason, "{what} part locator refused; skipped");
                     continue;
                 }
             };
@@ -552,38 +604,31 @@ impl SpecDelivery {
                 Fetch::Envelope(envelope) => {
                     let opened = std::iter::once(&*self.private_key)
                         .chain(self.previous_keys.iter())
-                        .find_map(|key| {
-                            crate::image_layers_part::open_signed(
-                                key, &genesis, lease_id, &consumer, &envelope,
-                            )
-                            .ok()
-                        });
+                        .find_map(|key| open(key, &genesis, lease_id, &consumer, &envelope));
                     match opened {
-                        Some(part) if part.not_after_unix > now => {
-                            let later = newest
-                                .as_ref()
-                                .is_none_or(|held| part.not_after_unix > held.not_after_unix);
+                        Some((not_after, part)) if not_after > now => {
+                            let later = newest.as_ref().is_none_or(|(held, _)| not_after > *held);
                             if later {
-                                newest = Some(part);
+                                newest = Some((not_after, part));
                             }
                         }
                         Some(_) => {
-                            warn!(lease_id, locator = %base, "layer part has expired; skipped")
+                            warn!(lease_id, locator = %base, "{what} part has expired; skipped")
                         }
                         None => warn!(
                             lease_id,
                             locator = %base,
-                            "layer part does not open for this lease; trying the next candidate"
+                            "{what} part does not open for this lease; trying the next candidate"
                         ),
                     }
                 }
                 Fetch::None | Fetch::Gone => {}
                 Fetch::Unusable(reason) => {
-                    warn!(lease_id, locator = %base, %reason, "layer part unusable; skipped")
+                    warn!(lease_id, locator = %base, %reason, "{what} part unusable; skipped")
                 }
             }
         }
-        Ok(newest)
+        Ok(newest.map(|(_, part)| part))
     }
 
     async fn fetch_verified_spec(&self, lease_id: u64) -> Result<Fetched, ChainError> {

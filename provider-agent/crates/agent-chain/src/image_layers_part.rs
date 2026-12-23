@@ -54,6 +54,9 @@ pub const IMAGE_LAYERS: PartKind = PartKind {
     info_domain: LAYERS_INFO_DOMAIN,
 };
 
+/// The mailbox path suffix of the log-grant route: `GET {locator}/envelopes/{lease_id}/log-grant`.
+pub const LOG_GRANT_PATH_SUFFIX: &str = "log-grant";
+
 /// The log-grant kind: the tenant's write grant for a lease's logs, sealed to the lease's provider
 /// (ADR-068 Amendment 2). Its domains are its own, shared with the Go mailbox's `envelopesig.LogGrant`.
 pub const LOG_GRANT: PartKind = PartKind {
