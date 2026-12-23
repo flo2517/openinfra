@@ -30,10 +30,15 @@ func newReplica(seed byte) replica {
 	return replica{priv: priv, pub: pub}
 }
 
-// reply is a signed answer to the given genesis, entry and status.
+// reply is a signed answer for the replica's own provider (the provider it lists itself as).
 func (r replica) reply(genesis, hash [32]byte, seq uint64, status byte) ReplicaReply {
+	return r.replyFor(r.pub, genesis, hash, seq, status)
+}
+
+// replyFor is a signed answer that the node signs for the given provider (QG47).
+func (r replica) replyFor(provider, genesis, hash [32]byte, seq uint64, status byte) ReplicaReply {
 	return ReplicaReply{Key: r.pub, EntryHash: hash, Sequence: seq, Status: status,
-		Signature: ed25519.Sign(r.priv, ConfirmMessage(genesis, hash, seq, status))}
+		Signature: ed25519.Sign(r.priv, ConfirmMessage(genesis, provider, hash, seq, status))}
 }
 
 func (r replica) ok(seq uint64) ReplicaReply {
@@ -157,6 +162,7 @@ func TestConfirmMessageVector(t *testing.T) {
 	var vec struct {
 		Cases []struct {
 			Genesis    string `json:"genesis"`
+			Provider   string `json:"provider"`
 			EntryHash  string `json:"entry_hash"`
 			Sequence   uint64 `json:"sequence"`
 			Status     byte   `json:"status"`
@@ -172,10 +178,15 @@ func TestConfirmMessageVector(t *testing.T) {
 		if len(g) != 32 || len(h) != 32 {
 			t.Fatalf("case %d: genesis and entry_hash must be 32 bytes", i)
 		}
-		var gg, hh [32]byte
+		pv, _ := hex.DecodeString(c.Provider)
+		if len(pv) != 32 {
+			t.Fatalf("case %d: provider must be 32 bytes", i)
+		}
+		var gg, pp, hh [32]byte
 		copy(gg[:], g)
+		copy(pp[:], pv)
 		copy(hh[:], h)
-		if got := hex.EncodeToString(ConfirmMessage(gg, hh, c.Sequence, c.Status)); got != c.MessageHex {
+		if got := hex.EncodeToString(ConfirmMessage(gg, pp, hh, c.Sequence, c.Status)); got != c.MessageHex {
 			t.Fatalf("case %d: message %s, want %s", i, got, c.MessageHex)
 		}
 	}
@@ -186,23 +197,49 @@ func TestOneProviderWithManyKeysIsOneVote(t *testing.T) {
 	a, b, c := newReplica(1), newReplica(2), newReplica(3)
 	prov := [32]byte{0x90}
 	set := []ReplicaRef{{Key: a.pub, Provider: prov}, {Key: b.pub, Provider: prov}, {Key: c.pub, Provider: prov}}
-	replies := []ReplicaReply{a.ok(7), b.ok(7), c.ok(7)}
+	replies := []ReplicaReply{
+		a.replyFor(prov, testGenesis, testHash, 7, StatusConfirmed),
+		b.replyFor(prov, testGenesis, testHash, 7, StatusConfirmed),
+		c.replyFor(prov, testGenesis, testHash, 7, StatusConfirmed),
+	}
 	if err := ConfirmAppend(3, testGenesis, set, testHash, 7, replies); !errors.Is(err, ErrNoQuorum) {
 		t.Fatalf("three keys of one provider must count once: %v", err)
 	}
 	other := newReplica(4)
 	set = append(set, ReplicaRef{Key: other.pub, Provider: [32]byte{0x91}})
-	replies = append(replies, other.ok(7))
+	replies = append(replies, other.replyFor([32]byte{0x91}, testGenesis, testHash, 7, StatusConfirmed))
 	if err := ConfirmAppend(2, testGenesis, set, testHash, 7, replies); err != nil {
 		t.Fatalf("two providers must confirm W=2: %v", err)
 	}
 }
 
-// QG26: a node key listed for two providers is refused, not counted twice.
-func TestKeyClaimedByTwoProvidersIsRefused(t *testing.T) {
+// QG47: a node key listed for two providers does not block the append. Its reply counts only
+// for the provider its signature names: the node signs for one provider, and only that one votes.
+func TestSharedKeyIsNotRefused(t *testing.T) {
 	a := newReplica(1)
 	set := []ReplicaRef{{Key: a.pub, Provider: [32]byte{1}}, {Key: a.pub, Provider: [32]byte{2}}}
-	if err := ConfirmAppend(1, testGenesis, set, testHash, 7, []ReplicaReply{a.ok(7)}); !errors.Is(err, ErrKeyClaimed) {
-		t.Fatalf("a key claimed by two providers must be refused: %v", err)
+	reply := a.replyFor([32]byte{1}, testGenesis, testHash, 7, StatusConfirmed)
+	if err := ConfirmAppend(1, testGenesis, set, testHash, 7, []ReplicaReply{reply}); err != nil {
+		t.Fatalf("a shared key must not block the append: %v", err)
+	}
+}
+
+// QG47: the vote goes to the provider the signature names. A reply signed for another
+// provider that lists the same key does not count for it, and it does not count at all
+// unless the signature verifies for a provider in the set.
+func TestSharedKeyVotesOnlyForTheProviderItSignsFor(t *testing.T) {
+	a, b := newReplica(1), newReplica(2)
+	set := []ReplicaRef{{Key: a.pub, Provider: [32]byte{1}}, {Key: a.pub, Provider: [32]byte{2}}, {Key: b.pub, Provider: [32]byte{3}}}
+	signedFor1 := a.replyFor([32]byte{1}, testGenesis, testHash, 7, StatusConfirmed)
+	signedForOutsider := b.replyFor([32]byte{9}, testGenesis, testHash, 7, StatusConfirmed)
+	if err := ConfirmAppend(1, testGenesis, set, testHash, 7, []ReplicaReply{signedForOutsider}); !errors.Is(err, ErrNoQuorum) {
+		t.Fatalf("a signature for a provider outside the set must not vote: %v", err)
+	}
+	if err := ConfirmAppend(1, testGenesis, set, testHash, 7, []ReplicaReply{signedFor1}); err != nil {
+		t.Fatalf("the provider the signature names must vote: %v", err)
+	}
+	// Provider 2 lists the key too, but the node did not sign for it, so it gets no vote.
+	if err := ConfirmAppend(2, testGenesis, set, testHash, 7, []ReplicaReply{signedFor1, signedForOutsider}); !errors.Is(err, ErrNoQuorum) {
+		t.Fatalf("provider 2 must not vote on the key the node signed for provider 1: %v", err)
 	}
 }
