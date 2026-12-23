@@ -1518,6 +1518,11 @@ async fn handle_start(dev: bool) -> Result<()> {
         )),
         _ => None,
     };
+    // The endpoint-record publisher's inputs, taken before the server state moves them.
+    let publisher_chain = chain_verifier.clone();
+    let publisher_endpoint = config.agent.advertised_endpoint.clone();
+    let publisher_key_path = config.security.key_path.clone();
+    let publisher_state_path = config.executor.state_path.clone();
     let server = AgentGrpcServer {
         config,
         event_bus,
@@ -1572,6 +1577,44 @@ async fn handle_start(dev: bool) -> Result<()> {
             validator_allowlist.clone(),
         )
         .await?;
+        // ADR-013 amendment §2: the endpoint-record publisher. It pins the
+        // certificate this listener was started with (PB2) and runs with or without
+        // a Control Plane (PB1); its genesis comes from the chain, retried until it
+        // answers. Off unless mailboxes are configured.
+        if let Some(settings) = endpoint_publish::Settings::from_env()? {
+            let pin = endpoint_publish::tls_key_pin(
+                std::str::from_utf8(&certificate)
+                    .map_err(|_| anyhow::anyhow!("the serving certificate is not PEM"))?,
+            )?;
+            match (publisher_chain, publisher_endpoint.is_empty()) {
+                (Some(verifier), false) => {
+                    let seed = Ed25519IdentityManager::new(publisher_key_path)?.ed25519_seed();
+                    let state_path = PathBuf::from(format!(
+                        "{}-endpoint-signed-at",
+                        publisher_state_path.display()
+                    ));
+                    endpoint_publish::spawn(
+                        settings,
+                        seed,
+                        pin,
+                        publisher_endpoint,
+                        state_path,
+                        move || {
+                            let verifier = Arc::clone(&verifier);
+                            async move {
+                                verifier
+                                    .signing_genesis_hash()
+                                    .await
+                                    .map_err(|error| anyhow::anyhow!("{error}"))
+                            }
+                        },
+                    );
+                }
+                _ => tracing::error!(
+                    "AGENT_ENDPOINT_MAILBOXES is set, but the endpoint publisher needs a chain (chain_mode) and an advertised_endpoint: it is NOT publishing"
+                ),
+            }
+        }
         // A removed or added key applies without a restart.
         authz::spawn_reload(portals.clone(), || {
             Ok(load_trusted_config()?.control_plane.load_portal_keys()?)
@@ -3062,38 +3105,6 @@ fn spawn_secret_sync(
     let allow_dev = config.chain.allow_non_public_locators_dev;
     let interval = std::time::Duration::from_secs(config.secret_sync.effective_interval_secs());
     let policy = SyncPolicy::default();
-
-    // ADR-013 amendment §2: the endpoint-record publisher. Off unless mailboxes
-    // are configured; it needs the chain genesis (the record binds to it), the
-    // serving certificate (its key is pinned), and an advertised endpoint.
-    if let Some(settings) = endpoint_publish::Settings::from_env()? {
-        match (
-            verifier.genesis_hash(),
-            std::env::var("AGENT_TLS_CERT_FILE"),
-            config.agent.advertised_endpoint.is_empty(),
-        ) {
-            (Some(genesis), Ok(certificate), false) => {
-                let seed = Ed25519IdentityManager::new(config.security.key_path.clone())?
-                    .ed25519_seed();
-                let state_path = PathBuf::from(format!(
-                    "{}-endpoint-signed-at",
-                    config.executor.state_path.display()
-                ));
-                endpoint_publish::spawn(
-                    settings,
-                    seed,
-                    genesis,
-                    config.agent.advertised_endpoint.clone(),
-                    PathBuf::from(certificate),
-                    state_path,
-                );
-            }
-            _ => warn!(
-                "AGENT_ENDPOINT_MAILBOXES is set, but the endpoint publisher needs the chain genesis, \
-                 AGENT_TLS_CERT_FILE and advertised_endpoint: not publishing"
-            ),
-        }
-    }
 
     tokio::spawn(async move {
         let mut failures = LeaseFailures::default();
