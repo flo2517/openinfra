@@ -226,8 +226,13 @@ impl<S: BatchStore> Running<S> {
     }
 }
 
-/// Starts one stream's pipeline: the bounded queue and its worker thread. Refused when
-/// the `slots` are all taken.
+/// The chain's finalized block number, as the worker reads it for heads (SG4). `None` when the
+/// chain cannot be read now: no head is written then, and nothing is guessed. The source must be
+/// cheap (it is read on each worker wake); the chain read is the caller's to cache.
+pub type HeightSource = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+
+/// Starts one stream's pipeline without heads: the bounded queue and its worker thread.
+/// Refused when the `slots` are all taken.
 pub fn spawn<S>(
     writer: BatchWriter<S>,
     marker: PathBuf,
@@ -235,6 +240,31 @@ pub fn spawn<S>(
     stream: Stream,
     config: PipelineConfig,
     slots: &PipelineSlots,
+) -> Result<Running<S>, PipelineError>
+where
+    S: BatchStore + Send + 'static,
+{
+    spawn_with_heads(
+        writer,
+        marker,
+        lease_id,
+        stream,
+        config,
+        slots,
+        Arc::new(|| None),
+    )
+}
+
+/// Starts one stream's pipeline and its signed heads (SG4), read at the finalized height
+/// from `height`. Refused when the `slots` are all taken.
+pub fn spawn_with_heads<S>(
+    writer: BatchWriter<S>,
+    marker: PathBuf,
+    lease_id: u64,
+    stream: Stream,
+    config: PipelineConfig,
+    slots: &PipelineSlots,
+    height: HeightSource,
 ) -> Result<Running<S>, PipelineError>
 where
     S: BatchStore + Send + 'static,
@@ -252,6 +282,7 @@ where
         lease_id,
         stream,
         config,
+        height,
     };
     let handle = thread::spawn(move || {
         let _slot = slot;
@@ -293,6 +324,7 @@ struct Worker {
     lease_id: u64,
     stream: Stream,
     config: PipelineConfig,
+    height: HeightSource,
 }
 
 impl Worker {
@@ -330,6 +362,9 @@ impl Worker {
             if self.stop.load(Ordering::SeqCst) {
                 stopping = true;
             }
+            if !stopping {
+                self.heartbeat(&mut writer);
+            }
             if stopping {
                 match rx.try_recv() {
                     Ok(record) => self.accept(&mut writer, &mut pending, &mut expected, record),
@@ -365,6 +400,18 @@ impl Worker {
             warn!(%error, "observation marker not written at shutdown");
         }
         writer
+    }
+
+    /// Writes a head when one is due (SG4): the writer paces heads by finalized blocks, so a
+    /// wake with nothing due writes nothing. A failed head is logged and tried again at the next
+    /// wake; a missing head is what the reader reports, so nothing is hidden.
+    fn heartbeat<S: BatchStore>(&self, writer: &mut BatchWriter<S>) {
+        let Some(height) = (self.height)() else {
+            return;
+        };
+        if let Err(error) = writer.write_head(height) {
+            warn!(%error, "observation head not written");
+        }
     }
 
     fn accept<S: BatchStore>(
@@ -615,6 +662,51 @@ mod tests {
     /// exactly once, and each batch links to the one before it.
     /// The names in sequence order. A name carries a random segment (SG9), so names do not
     /// sort in log order: order by the first sequence each batch decodes to.
+    /// SG4 through the pipeline: a head is written at the finalized height once a batch is
+    /// recorded, it verifies under the head domain, and the batches still form their chain.
+    #[test]
+    fn heads_are_written_at_the_finalized_height_and_the_batches_still_chain() {
+        let f = fixture();
+        let store = Arc::new(MemoryStore::new());
+        let running = spawn_with_heads(
+            writer(&f, Arc::clone(&store)),
+            marker(&f),
+            LEASE,
+            Stream::Stdout,
+            config(2),
+            &slots(),
+            Arc::new(|| Some(1_000)),
+        )
+        .unwrap();
+        for sequence in [0, 1, 2] {
+            assert_eq!(running.sender.offer(record(sequence)), Offer::Queued);
+        }
+        // Observed wait, not a fixed sleep: the worker wakes each flush interval.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let head = loop {
+            let found = store.names().into_iter().find(|n| n.ends_with(".head"));
+            if let Some(name) = found {
+                break name;
+            }
+            assert!(Instant::now() < deadline, "no head was written");
+            thread::sleep(FLUSH);
+        };
+        let writer = running.finish();
+        assert_eq!(writer.recorded().map(|(last, _)| last), Some(2));
+
+        let bytes = store.get(&head).unwrap().unwrap();
+        let decoded = crate::observation_head::decode_head(&bytes).unwrap();
+        crate::observation_head::check_head(&f.signer.public_key(), &decoded).unwrap();
+        assert_eq!(decoded.height, 1_000);
+
+        let names: Vec<String> = store
+            .names()
+            .into_iter()
+            .filter(|n| n.ends_with(".sealed"))
+            .collect();
+        assert_no_silent_gap(&f, &store, &names, 2);
+    }
+
     fn in_sequence_order(f: &Fixture, store: &impl BatchStore, names: &[String]) -> Vec<String> {
         let mut keyed: Vec<(u64, String)> = names
             .iter()

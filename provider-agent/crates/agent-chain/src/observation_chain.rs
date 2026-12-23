@@ -34,6 +34,7 @@ use agent_core::observation::{GapRecord, Record, Stream};
 use thiserror::Error;
 
 use crate::hybridkem::PublicKey;
+use crate::observation_head::{encode_head, head_due, head_object_name, seal_head, Covered};
 use crate::observation_seal::{
     batch_link, check_sealed, seal_batch_linked, BatchHeader, Predecessor, SealError, SealedBatch,
     Segment, NO_PREVIOUS_LINK,
@@ -426,6 +427,9 @@ pub struct BatchWriter<S: BatchStore> {
     /// predecessor is named by that first batch only: cleared once a batch of the segment is
     /// sealed into the pending file.
     run_segment: Option<Segment>,
+    /// The finalized height of the last head written for the run's segment (SG4). Heads are
+    /// paced by it; a run's first head is due at once.
+    last_head_height: Option<u64>,
     #[cfg(test)]
     fail_next_state_save: bool,
     #[cfg(test)]
@@ -458,6 +462,7 @@ impl<S: BatchStore> BatchWriter<S> {
             signer,
             state,
             run_segment: None,
+            last_head_height: None,
             #[cfg(test)]
             fail_next_state_save: false,
             #[cfg(test)]
@@ -637,6 +642,46 @@ impl<S: BatchStore> BatchWriter<S> {
         }
         self.recover()?;
         Ok(true)
+    }
+
+    /// Signs and stores a head for this run's segment (SG4) at the chain's finalized `height`,
+    /// covering what is recorded. Nothing is written before the segment has a recorded batch,
+    /// and nothing less than `HEAD_INTERVAL_BLOCKS` after the last head: `Ok(None)` then. A head
+    /// that is not stored is not counted, so the next call tries again.
+    pub fn write_head(&mut self, height: u64) -> Result<Option<String>, ChainError> {
+        if !self.enabled {
+            return Err(ChainError::Disabled);
+        }
+        let segment = match (self.run_segment, self.state.segment) {
+            (Some(run), Some(recorded)) if run.id == recorded && self.state.started => run.id,
+            _ => return Ok(None),
+        };
+        if !head_due(self.last_head_height, height) {
+            return Ok(None);
+        }
+        let covered = Covered {
+            last_sequence: self.state.last_sequence,
+            link: self.state.last_link,
+        };
+        let head = seal_head(
+            &self.signer,
+            self.state.lease_id,
+            self.state.stream,
+            segment,
+            Some(covered),
+            height,
+        )
+        .map_err(|error| ChainError::Store(error.to_string()))?;
+        let name = head_object_name(
+            self.state.lease_id,
+            self.state.stream,
+            &segment,
+            Some(covered),
+            height,
+        );
+        self.store.put(&name, &encode_head(&head))?;
+        self.last_head_height = Some(height);
+        Ok(Some(name))
     }
 
     /// The last recorded sequence and link, if any batch has been recorded.
@@ -1103,6 +1148,111 @@ mod tests {
         moved.header.segment.id[0] ^= 1;
         assert!(check_sealed(&f.signer.public_key(), &sealed).is_ok());
         assert!(check_sealed(&f.signer.public_key(), &moved).is_err());
+    }
+
+    #[test]
+    fn a_head_is_written_only_once_the_segment_has_a_recorded_batch() {
+        let f = fixture();
+        create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
+        let mut writer = open_writer(&f, MemoryStore::new(), true).unwrap();
+        assert_eq!(
+            writer.write_head(1_000).unwrap(),
+            None,
+            "nothing recorded yet"
+        );
+        writer.write(header(0, 0), &[record(0)], &[]).unwrap();
+        let name = writer
+            .write_head(2_000)
+            .unwrap()
+            .expect("a head once a batch is recorded");
+        assert_eq!(
+            name,
+            crate::observation_head::head_object_name(
+                LEASE,
+                Stream::Stdout,
+                &segment_of(&writer),
+                Some(crate::observation_head::Covered {
+                    last_sequence: 0,
+                    link: batch_link(&stored(&writer.store, &name_at(&writer.store, 0))),
+                }),
+                2_000,
+            )
+        );
+        let bytes = writer.store.get(&name).unwrap().unwrap();
+        let head = crate::observation_head::decode_head(&bytes).unwrap();
+        crate::observation_head::check_head(&f.signer.public_key(), &head).unwrap();
+        assert_eq!(head.height, 2_000, "the head carries the finalized height");
+        assert_eq!(
+            head.covered,
+            Some(crate::observation_head::Covered {
+                last_sequence: 0,
+                link: batch_link(&stored(&writer.store, &name_at(&writer.store, 0))),
+            })
+        );
+    }
+
+    #[test]
+    fn an_idle_stream_writes_a_head_each_interval_of_finalized_blocks_and_each_covers_the_same_batch(
+    ) {
+        let f = fixture();
+        create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
+        let mut writer = open_writer(&f, MemoryStore::new(), true).unwrap();
+        writer.write(header(0, 0), &[record(0)], &[]).unwrap();
+        let first = writer.write_head(100).unwrap().unwrap();
+        let interval = crate::observation_head::HEAD_INTERVAL_BLOCKS;
+        assert_eq!(
+            writer.write_head(100 + interval - 1).unwrap(),
+            None,
+            "not due before the interval of finalized blocks"
+        );
+        let second = writer.write_head(100 + interval).unwrap().unwrap();
+        assert_ne!(
+            first, second,
+            "each head has its own name, so none is overwritten"
+        );
+        let a = crate::observation_head::decode_head(&writer.store.get(&first).unwrap().unwrap())
+            .unwrap();
+        let b = crate::observation_head::decode_head(&writer.store.get(&second).unwrap().unwrap())
+            .unwrap();
+        assert_eq!(a.covered, b.covered, "no new batch, so the same cover");
+        assert_eq!(b.height, 100 + interval);
+    }
+
+    #[test]
+    fn a_head_is_never_a_batch_in_the_listing() {
+        let f = fixture();
+        create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
+        let mut writer = open_writer(&f, MemoryStore::new(), true).unwrap();
+        writer.write(header(0, 0), &[record(0)], &[]).unwrap();
+        writer.write_head(5_000).unwrap();
+        let sealed: Vec<String> = writer
+            .store
+            .names()
+            .into_iter()
+            .filter(|n| n.ends_with(".sealed"))
+            .collect();
+        assert_eq!(
+            sealed.len(),
+            1,
+            "only the batch is a .sealed object: {sealed:?}"
+        );
+    }
+
+    #[test]
+    fn a_disabled_writer_writes_no_head() {
+        let f = fixture();
+        create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
+        let mut writer = open_writer(&f, MemoryStore::new(), false).unwrap();
+        assert!(matches!(writer.write_head(1), Err(ChainError::Disabled)));
+        assert!(writer.store.names().is_empty());
+    }
+
+    /// The segment this writer's run writes in, once a batch has been recorded.
+    fn segment_of(writer: &BatchWriter<MemoryStore>) -> [u8; 16] {
+        writer
+            .run_segment
+            .expect("a batch opened the run's segment")
+            .id
     }
 
     const GO_SEALED_PATH: &str = concat!(
