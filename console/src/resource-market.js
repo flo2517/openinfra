@@ -9,7 +9,7 @@ import { ScaleReader } from './scale.js';
 
 // Bounds come from the runtime config. Callers pass the live values from the
 // runtime metadata; the defaults here are only for tests and must be overridden in release.
-export function decodeResourceOffer(bytes, { maxCapabilitiesLen, maxZoneLen }) {
+export function decodeResourceOffer(bytes, { maxCapabilitiesLen, maxZoneLen, maxGpuClassLen }) {
   const reader = new ScaleReader(bytes);
   const offer = {
     cpu: reader.u32(),
@@ -18,6 +18,8 @@ export function decodeResourceOffer(bytes, { maxCapabilitiesLen, maxZoneLen }) {
     capabilities: reader.bytesVec(maxCapabilitiesLen),
     zone: reader.bytesVec(maxZoneLen),
     virtualizationCapable: reader.bool(),
+    gpuCount: reader.take(1)[0],
+    gpuClass: reader.bytesVec(maxGpuClassLen),
   };
   reader.end();
   return offer;

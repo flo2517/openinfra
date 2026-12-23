@@ -1629,6 +1629,12 @@ async fn run_predeploy_verification(
                 limits.memory_mb, requirements.ram_mb
             )));
         }
+        if limits.gpu_count > requirements.gpu_count {
+            return Err(PreDeployRefusal::LimitsExceedCommitment(format!(
+                "limits.gpu_count {} exceeds the definition's requirements.gpu_count {}",
+                limits.gpu_count, requirements.gpu_count
+            )));
+        }
         // Bandwidth: a declared requirement bounds the egress limit; an
         // UNDECLARED requirement bounds it at 0 (the Control Plane's own
         // workloadEgressMbps convention -- no Bandwidth means 0 -- so a
@@ -1686,6 +1692,22 @@ async fn run_predeploy_verification(
             // The record's storage commitment has no push-side counterpart:
             // ResourceLimits carries cpu/memory/egress only (storage is
             // committed and enforced at scheduling time, not at deploy).
+        }
+    }
+
+    // ADR-054: a GPU is passed only when the chain reserved it for this
+    // lease. A lease with no reservation (including every off-chain one)
+    // gets none.
+    let gpus = req.limits.as_ref().map_or(0, |limits| limits.gpu_count);
+    if gpus > 0 {
+        let reserved = chain
+            .read_scheduled_gpus(lease_id)
+            .await
+            .map_err(verification_error)?;
+        if gpus > i32::from(reserved) {
+            return Err(PreDeployRefusal::LimitsExceedCommitment(format!(
+                "limits.gpu_count {gpus} exceeds the on-chain reservation of {reserved} GPU(s)"
+            )));
         }
     }
 
@@ -3793,6 +3815,55 @@ mod tests {
     }
 
     // --- Check 3: limits_within_commitment (design §3.3) --------------------
+
+    #[tokio::test]
+    async fn a_gpu_is_passed_only_when_the_chain_reserved_it() {
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let mut committed =
+            WorkloadDefinition::decode(definition(2.0, 4096, None).as_slice()).expect("decode");
+        committed
+            .requirements
+            .as_mut()
+            .expect("requirements")
+            .gpu_count = 1;
+        let committed = committed.encode_to_vec();
+        let mut wanted = limits(1.0, 1024, 0);
+        wanted.gpu_count = 1;
+
+        for reserved in [0u8, 1] {
+            let chain = Arc::new(MockChain::new());
+            chain.with_lease(7, &lease_for(account, &committed, "busybox:1.36"));
+            if reserved > 0 {
+                chain
+                    .storage
+                    .lock()
+                    .unwrap()
+                    .insert(codec::scheduled_gpus_storage_key(7), vec![reserved]);
+            }
+            let (server, receiver, _state_dir) = verify_test_server(
+                identity.clone(),
+                Some(chain as Arc<dyn ChainVerifier>),
+                None,
+                AgentConfig::default(),
+            );
+            let request = Request::new(deploy_request(
+                "workload-7",
+                "7",
+                "busybox:1.36",
+                committed.clone(),
+                Some(wanted),
+            ));
+            if reserved == 0 {
+                expect_named_refusal(&server, request, "limits_exceed_commitment").await;
+            } else {
+                let response = drive_deploy(server, receiver, request)
+                    .await
+                    .expect("the reserved GPU passes the checks");
+                assert!(response.success);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn limits_above_the_definition_requirements_are_refused_by_name() {

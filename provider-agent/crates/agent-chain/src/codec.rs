@@ -192,6 +192,15 @@ pub fn scheduled_leases_storage_key(lease_id: u64) -> Vec<u8> {
     )
 }
 
+/// `pallet_scheduling::ScheduledGpus[lease_id]` (ADR-054): one `u8`.
+pub fn scheduled_gpus_storage_key(lease_id: u64) -> Vec<u8> {
+    map_storage_key(
+        SCHEDULING_PALLET_NAME,
+        "ScheduledGpus",
+        &encode_u64_key(lease_id),
+    )
+}
+
 /// `pallet_scheduling::DeployConfirmations[lease_id]`.
 pub fn deploy_confirmations_storage_key(lease_id: u64) -> Vec<u8> {
     map_storage_key(

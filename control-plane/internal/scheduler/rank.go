@@ -148,6 +148,10 @@ type Candidate struct {
 	// existing "unset bandwidth means zero capacity" fail-closed
 	// convention this ADR explicitly follows.
 	VirtualizationCapable bool
+
+	// FreeGPUs is the offered and unreserved GPU count (ADR-054), 0 when
+	// unknown. Only the parity contract sets it: GPU placement is on-chain.
+	FreeGPUs uint32
 }
 
 // Score is one candidate's fully-computed, auditable result.
@@ -273,6 +277,9 @@ const ReasonZoneMismatch = "zone mismatch"
 // drift.
 const ReasonVmIncapable = "provider is not virtualization-capable"
 
+// ReasonNoFreeGPU is the hard exclusion for a GPU request (ADR-054).
+const ReasonNoFreeGPU = "not enough free GPUs"
+
 func (r *Ranker) scoreOne(
 	weights ProfileWeights,
 	requirements *sharedv1.ResourceRequirements,
@@ -284,6 +291,11 @@ func (r *Ranker) scoreOne(
 	}
 	if requirements == nil {
 		return Score{}, true, "workload has no resource requirements"
+	}
+
+	// Like the runtime, a GPU is a hard filter and does not enter the score.
+	if requirements.GpuCount > 0 && int64(candidate.FreeGPUs) < int64(requirements.GpuCount) {
+		return Score{}, true, ReasonNoFreeGPU
 	}
 
 	cpuFitBps, ok := fitBps(cpuMillicores(candidate.CPUAvailableCores), cpuMillicores(requirements.Cpu))

@@ -683,3 +683,29 @@ func TestSetMaxActiveWorkloadsRejectsZeroAndNegativeValues(t *testing.T) {
 		}
 	}
 }
+
+// ADR-054: a GPU request is refused unless on-chain scheduling is wired.
+func TestSubmitGPUWorkloadNeedsOnChainScheduling(t *testing.T) {
+	request := validRequest()
+	request.Definition.Requirements.GpuCount = 1
+	service := NewService(newMemoryRepository())
+	if _, err := service.SubmitWorkload(ownerCtx(), request); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("code=%s", status.Code(err))
+	}
+	service.EnableGPUWorkloads()
+	if _, err := service.SubmitWorkload(ownerCtx(), request); err != nil {
+		t.Fatal(err)
+	}
+	for name, spoil := range map[string]func(*sharedv1.WorkloadDefinition){
+		"negative":  func(d *sharedv1.WorkloadDefinition) { d.Requirements.GpuCount = -1 },
+		"too many":  func(d *sharedv1.WorkloadDefinition) { d.Requirements.GpuCount = MaxGPUsPerWorkload + 1 },
+		"bandwidth": func(d *sharedv1.WorkloadDefinition) { d.Requirements.Bandwidth = &sharedv1.Bandwidth{EgressMbps: 1} },
+	} {
+		bad := validRequest()
+		bad.Definition.Requirements.GpuCount = 1
+		spoil(bad.Definition)
+		if _, err := service.SubmitWorkload(ownerCtx(), bad); status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("%s: code=%s", name, status.Code(err))
+		}
+	}
+}

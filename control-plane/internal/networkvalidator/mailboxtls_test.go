@@ -96,13 +96,13 @@ func TestOnlyAVerifiedMailboxCanAnswerNoRecord(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			reader := NewRecordReader([]Mailbox{mailbox}, rrGenesis, false)
-			reader.AllowSingleMailboxVerdicts()
 			if tc.bundle != nil {
-				if err := reader.TrustMailboxCAs(tc.bundle); err != nil {
+				if err := mailbox.TrustCAs(tc.bundle); err != nil {
 					t.Fatal(err)
 				}
 			}
+			reader := NewRecordReader([]Mailbox{mailbox}, rrGenesis, false)
+			reader.AllowSingleMailboxVerdicts()
 			if _, source := reader.Endpoint(context.Background(), accountOf(rrKey(43)), true); source != tc.want {
 				t.Fatalf("source = %v, want %v", source, tc.want)
 			}
@@ -111,7 +111,7 @@ func TestOnlyAVerifiedMailboxCanAnswerNoRecord(t *testing.T) {
 }
 
 func TestAMailboxCABundleWithNoCertificateIsRefused(t *testing.T) {
-	if err := NewRecordReader(nil, rrGenesis, false).TrustMailboxCAs([]byte("not PEM")); err == nil {
+	if err := new(Mailbox).TrustCAs([]byte("not PEM")); err == nil {
 		t.Fatal("a bundle with no certificate must be refused")
 	}
 }

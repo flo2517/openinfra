@@ -51,7 +51,7 @@ func (a admissions) Admitted(id []byte) (*queueregistry.Admitted, bool) {
 // head is a finalized head at a fixed height; the registry is not read here.
 type head struct{ height uint64 }
 
-func (h head) Queue([32]byte) (queueregistry.Record, error) {
+func (h head) Queue(_, _ [32]byte) (queueregistry.Record, error) {
 	return queueregistry.Record{}, fmt.Errorf("not used by the harness")
 }
 

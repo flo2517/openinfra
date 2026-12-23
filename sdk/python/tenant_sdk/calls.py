@@ -31,6 +31,7 @@ class ScheduleParams:
     requires_vm: bool
     duration_blocks: int
     locators: List[str] = field(default_factory=list)
+    gpu_count: int = 0
 
 
 def encode_request_completion(lease_id: int) -> bytes:
@@ -60,6 +61,7 @@ def encode_schedule_workload(p: ScheduleParams) -> bytes:
     out += checked_uint("cpu_millicores", p.cpu_millicores, 32).to_bytes(4, "little")
     out += checked_uint("ram_mb", p.ram_mb, 64).to_bytes(8, "little")
     out += checked_uint("storage_gb", p.storage_gb, 64).to_bytes(8, "little")
+    out += checked_uint("gpu_count", p.gpu_count, 8).to_bytes(1, "little")
     out += compact(len(zone)) + zone
     out += checked_uint("min_reputation_bps", p.min_reputation_bps, 16).to_bytes(2, "little")
     out += bytes([1 if p.requires_vm else 0])

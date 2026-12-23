@@ -15,7 +15,7 @@ import (
 // failingRegistry is a chain that cannot be read.
 type failingRegistry struct{}
 
-func (failingRegistry) Queue([32]byte) (queueregistry.Record, error) {
+func (failingRegistry) Queue(_, _ [32]byte) (queueregistry.Record, error) {
 	return queueregistry.Record{}, errors.New("rpc down")
 }
 
