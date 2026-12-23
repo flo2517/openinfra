@@ -54,7 +54,8 @@ cd control-plane && go test ./internal/providerjoin/ -run TestJoinCompletesOnlyW
 cp .env.example .env
 make dev-up            # builds + waits on healthchecks: postgres, redis, blockchain-node,
                         # control-plane (mTLS), provider-agent, docker-socket-proxy, docker-executor
-(cd provider-agent && cargo run -p agent-cli -- init)
+(cd provider-agent && cargo run -p agent-cli -- init --chain-spec ../deployments/local/chain/chain-spec-agent.json)
+                        # or `init --chain-mode off` for tests: that provider is not paid
 (set -a; . ./.env; set +a; cd provider-agent && cargo run -p agent-cli -- join)
 ```
 
