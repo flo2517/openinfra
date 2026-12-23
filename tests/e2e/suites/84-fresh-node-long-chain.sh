@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Suite 88: a fresh full node and a light client join a chain that is already
+# Suite 84: a fresh full node and a light client join a chain that is already
 # well past block 512, the case that #736 (node: no periodic GRANDPA
 # justifications) changes. v3.0 test: the chain must be built by this build.
 #
@@ -24,10 +24,16 @@
 
 set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+export E2E_REPO_ROOT="$repo_root"
 # shellcheck source=tests/e2e/lib/common.sh
 . "$repo_root/tests/e2e/lib/common.sh"
 
 require_stack_up postgres redis blockchain-node control-plane
+# Row 3 runs the Provider Agent (agent-cli) from $E2E_BIN_DIR. run.sh pre-builds
+# that directory only when a suite has this exact line (its grep), and the helpers
+# under set -u fail without it: run 51294947851 died at common.sh:809 with
+# "E2E_BIN_DIR: unbound variable".
+ensure_shared_binaries
 
 target="${E2E_CHAIN_TARGET:-540}"
 full_timeout="${E2E_FULL_NODE_TIMEOUT_S:-1500}"
@@ -84,7 +90,7 @@ node_image="$(docker inspect --format '{{.Image}}' "$node_container")"
 node_net="$(docker inspect --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' "$node_container" | awk '{print $1}')"
 [[ -n "$node_net" ]] || fail "row 2: cannot determine the compose network of blockchain-node"
 
-fresh_name="e2e-88-fresh-$RANDOM$RANDOM"
+fresh_name="e2e-84-fresh-$RANDOM$RANDOM"
 register_cleanup "docker rm -f $fresh_name >/dev/null 2>&1 || true"
 register_cleanup "docker logs --tail 300 $fresh_name >&2 2>&1 || true"
 # The genesis of openinfra-dev is built from three dev key files (sudo, funder,
@@ -151,8 +157,8 @@ export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/30333/p2p/$peer_id"
 
 agent_dir="$(mktemp -d)"
 agent_port=50141
-zone_88="e2e-88-$(date +%s)-$RANDOM"
-provider_id="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_ZONE="$zone_88" start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull")" \
+zone_84="e2e-84-$(date +%s)-$RANDOM"
+provider_id="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_ZONE="$zone_84" start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull")" \
   || fail "row 3: the light client (pull Agent) did not join the chain past block $target (see its start.log in the job log)"
 log "row 3: the light client joined as $provider_id (registration needs its sync past block $target)"
 
