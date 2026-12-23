@@ -98,6 +98,15 @@ func MeshMembershipStorageKey(leaseID uint64) string {
 	return MapStorageKey("Mesh", "Memberships", u64KeyBytes(leaseID))
 }
 
+// MeshNetworkStorageKey is `pallet_mesh::Networks[consumer][network_tag]`:
+// both keys are Blake2_128Concat.
+func MeshNetworkStorageKey(consumer, networkTag [32]byte) string {
+	second, _ := blake2b.New(16, nil)
+	_, _ = second.Write(networkTag[:])
+	return MapStorageKey("Mesh", "Networks", consumer[:]) +
+		hex.EncodeToString(append(second.Sum(nil), networkTag[:]...))
+}
+
 // DeliveryLocatorsStorageKey is `pallet_scheduling::DeliveryLocators[lease_id]`
 // -- ADR-045 §4's bounded `delivery` argument's storage (issue #229 slice
 // 2's on-chain half): the value is the SCALE encoding of
