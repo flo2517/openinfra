@@ -97,6 +97,8 @@ type Server struct {
 	releaseOriginsMu    sync.Mutex
 	releaseOriginsAt    time.Time
 	releaseOriginsCache []string
+
+	governed governanceCache
 }
 
 type Provider struct {
@@ -335,6 +337,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/validator/health", s.validatorHealth)
 	mux.HandleFunc("GET /api/v1/validator/rounds/{provider_id}", s.validatorRounds)
 	mux.HandleFunc("GET /api/v1/provider/{provider_id}/onchain", s.providerOnChain)
+	mux.HandleFunc("GET /api/v1/governance", s.governance)
 	mux.HandleFunc("GET /api/v1/my/workloads", s.requireRole(userauth.RoleTenant, s.myWorkloads))
 	mux.HandleFunc("POST /api/v1/my/workloads", s.requireRole(userauth.RoleTenant, s.submitMyWorkload))
 	mux.HandleFunc("GET /api/v1/my/workloads/{workload_id}", s.requireRole(userauth.RoleTenant, s.myWorkload))
