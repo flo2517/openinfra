@@ -203,6 +203,34 @@ pub fn decode_lease(b: &[u8]) -> Result<Lease, EnvelopeError> {
     })
 }
 
+/// The three answers for TENANT_REQUESTED. `NotVerified` is the default, so an
+/// error or an unread answer can never read as holds (security wiring note W6).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Answer {
+    #[default]
+    NotVerified,
+    Holds,
+    Failed,
+}
+
+/// The answer for one lease at one anchor. The caller passes the result
+/// `find_completion` gave for the terminal block.
+pub fn tenant_requested_answer(
+    lease: &Lease,
+    terminal_block: u32,
+    anchor_block: u32,
+    in_terminal_block: crate::tenant_call::Result,
+) -> Answer {
+    if lease.state != LEASE_STATE_COMPLETED || terminal_block > anchor_block {
+        return Answer::NotVerified;
+    }
+    match in_terminal_block {
+        crate::tenant_call::Result::Found => Answer::Holds,
+        crate::tenant_call::Result::NotFound => Answer::Failed,
+        crate::tenant_call::Result::NotVerified => Answer::NotVerified,
+    }
+}
+
 /// TENANT_REQUESTED (B4): the lease is Completed, its terminal block is at or
 /// before the anchor, and that block holds the consumer's direct call.
 pub fn tenant_requested_holds(
@@ -688,6 +716,24 @@ mod shared_cases {
                     TcResult::NotFound => "not_found".into(),
                 }
             }
+            "answer" => {
+                let state: u8 = f[0].parse().unwrap();
+                let lease = Lease {
+                    provider: account("O"),
+                    consumer: account("C"),
+                    resource_hash: hash("H1"),
+                    start: 0,
+                    end: 0,
+                    state,
+                };
+                let term: u32 = f[1].parse().unwrap();
+                let anchor: u32 = f[2].parse().unwrap();
+                match tenant_requested_answer(&lease, term, anchor, result(f[3])) {
+                    Answer::Holds => "holds".into(),
+                    Answer::Failed => "failed".into(),
+                    Answer::NotVerified => "not_verified".into(),
+                }
+            }
             other => panic!("unknown kind {other}"),
         }
     }
@@ -706,6 +752,6 @@ mod shared_cases {
             assert_eq!(got, f[3], "{} {}", f[0], f[1]);
             n += 1;
         }
-        assert_eq!(n, 55);
+        assert_eq!(n, 61);
     }
 }

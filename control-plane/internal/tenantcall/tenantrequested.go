@@ -10,16 +10,18 @@ func TenantRequestedHolds(l Lease, terminalBlock, anchorBlock uint32, inTerminal
 }
 
 // Answer is the three answers for TENANT_REQUESTED (security wiring note).
+// AnswerNotVerified is the zero value, so an error or an unread answer can never
+// read as holds.
 type Answer int
 
 const (
+	// AnswerNotVerified: anything the reader cannot settle: the lease is not
+	// Completed yet, the terminal block is after the anchor, the block holds an
+	// unknown wrapper or an unknown call, or the chain could not be read.
+	AnswerNotVerified Answer = iota
 	// AnswerHolds: the lease is Completed, its terminal block is at or before
 	// the anchor, and that block holds the consumer's direct completion.
-	AnswerHolds Answer = iota
-	// AnswerNotVerified: anything the reader cannot settle: the lease is not
-	// Completed yet, the terminal block is after the anchor, or the block holds
-	// an unknown wrapper or an unknown call.
-	AnswerNotVerified
+	AnswerHolds
 	// AnswerFailed: the lease is Completed at or before the anchor, the terminal
 	// block is readable, and it holds no completion by the consumer. The
 	// completion came from someone else, so TENANT_REQUESTED does not hold.

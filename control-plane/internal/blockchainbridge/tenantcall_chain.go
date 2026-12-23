@@ -42,8 +42,14 @@ type TenantRequestedReading struct {
 // ScheduledLeases[lease].scheduled_at; its runtime row is the version at the
 // block's parent; the terminal block is TerminalLeaseBlocks[lease]. An error
 // means the chain could not be read, so the caller reports not verified.
+//
+// The anchor must be canonical and at or below the finalized head; otherwise
+// the answer is not verified (the lease would be read on one fork and the
+// blocks on another). The verifier needs an archive node: a pruning node keeps
+// state for about 256 finalized blocks only, so an older anchor cannot be read.
 func (c *RPCClient) ReadTenantRequested(ctx context.Context, leaseID uint64, anchorHash string, bridge tenantcall.Account) (TenantRequestedReading, error) {
 	var out TenantRequestedReading
+	out.Answer = tenantcall.AnswerNotVerified
 	anchor, err := c.HeaderAt(ctx, anchorHash)
 	if err != nil {
 		return out, err
@@ -51,6 +57,25 @@ func (c *RPCClient) ReadTenantRequested(ctx context.Context, leaseID uint64, anc
 	anchorNumber, err := anchor.BlockNumber()
 	if err != nil {
 		return out, err
+	}
+	finalizedHash, err := c.FinalizedHead(ctx)
+	if err != nil {
+		return out, err
+	}
+	finalized, err := c.HeaderAt(ctx, finalizedHash)
+	if err != nil {
+		return out, err
+	}
+	finalizedNumber, err := finalized.BlockNumber()
+	if err != nil {
+		return out, err
+	}
+	canonical, ok, err := c.BlockHashAt(ctx, anchorNumber)
+	if err != nil {
+		return out, err
+	}
+	if anchorNumber > finalizedNumber || !ok || !strings.EqualFold(canonical, anchorHash) {
+		return out, nil
 	}
 
 	leaseValue, found, err := c.Storage(ctx, leaseStorageKey(leaseID), anchorHash)
@@ -139,7 +164,13 @@ func (c *RPCClient) ReadTenantRequested(ctx context.Context, leaseID uint64, anc
 	if err != nil {
 		return out, err
 	}
-	termVersion, err := c.RuntimeVersionAt(ctx, termHash)
+	// The terminal block's runtime row is the version at its parent, as for the
+	// scheduling block: in the block that applies an upgrade the two differ.
+	termHeader, err := c.HeaderAt(ctx, termHash)
+	if err != nil {
+		return out, err
+	}
+	termVersion, err := c.RuntimeVersionAt(ctx, termHeader.ParentHash)
 	if err != nil {
 		return out, err
 	}
