@@ -3011,6 +3011,14 @@ impl DockerExecutor {
             if record.phase == WorkloadPhase::Stopping {
                 continue;
             }
+            // DP34: a write-gate pause stays a pause: the gate starts it again on its own, from its
+            // kept mark. A retained volume stays retained: its deadline is not renewed by a restart.
+            if matches!(
+                record.phase,
+                WorkloadPhase::Fenced | WorkloadPhase::Retained
+            ) {
+                continue;
+            }
             let Some(container_id) = record.container_id.as_deref() else {
                 if record.phase.consumes_capacity() {
                     record.phase = WorkloadPhase::Failed;
@@ -6027,6 +6035,33 @@ mod tests {
         Executor::delete_volume(&restarted, &request.volumes[0].volume_id)
             .await
             .expect("delete");
+    }
+
+    /// DP34: a gate pause and a retained volume survive an Agent restart with their phase.
+    #[tokio::test]
+    async fn recovery_keeps_a_gate_pause_and_a_retained_volume() {
+        for paused_as in [WorkloadPhase::Fenced, WorkloadPhase::Retained] {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let request = volume_request("/data");
+            {
+                let executor = executor(engine.clone(), directory.path(), 1);
+                executor.deploy(request.clone()).await.expect("deploy");
+                let mut record = executor
+                    .state
+                    .workload(&request.workload_id)
+                    .expect("record");
+                engine.observations.lock().expect("observations").clear();
+                record.phase = paused_as;
+                executor.state.store_workload(&record).expect("store");
+            }
+            let restarted = executor(engine.clone(), directory.path(), 1);
+            restarted.recover().await.expect("recover");
+            assert_eq!(phase(&restarted, &request.workload_id), paused_as);
+            Executor::delete_volume(&restarted, &request.volumes[0].volume_id)
+                .await
+                .ok();
+        }
     }
 
     #[tokio::test]

@@ -938,6 +938,7 @@ mod caller_tests {
             enabled,
             container_bytes: 1 << 30,
             max_staleness_ms: 10_000,
+            wall_unix: 1_700_000_000,
             epochs,
             board: None,
             operations: None,
@@ -1571,10 +1572,10 @@ mod caller_tests {
         let r = DatabasePath {
             epochs: &back,
             state,
+            wall_unix: LEASE_END + 1,
             ..path(true, &back, &a)
         };
-        let after_end = (LEASE_END as u64 + 1) * 1000;
-        let pass = recheck_write_gate(&engine, &r, after_end, &mut memory)
+        let pass = recheck_write_gate(&engine, &r, 20_000, &mut memory)
             .await
             .expect("pass after the lease end");
         assert!(
@@ -1704,6 +1705,121 @@ mod caller_tests {
         assert_eq!(
             state.workload(&id).expect("record").phase,
             agent_core::local_state::WorkloadPhase::Retained
+        );
+    }
+
+    /// DP27 (reproduction): a placement that finishes while the gate waits for the lock adds its container.
+    /// The gate reads the record again under the lock and stops that container, not the stale view.
+    #[tokio::test]
+    async fn the_gate_stops_the_container_a_placement_added_while_it_waited() {
+        let engine = FakeEngine::default();
+        let st = store("caller-dp27-late");
+        let mine = live_epoch();
+        let a = policy_on();
+        let state = fresh_state();
+        let p = DatabasePath {
+            state,
+            ..path(true, &mine, &a)
+        };
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed");
+        let id = state
+            .workloads()
+            .unwrap()
+            .into_iter()
+            .find(|r| agent_core::local_state::is_database_record_id(&r.workload_id))
+            .expect("record")
+            .workload_id;
+        // The gate lists the record while it has no container yet (the placement is still running).
+        let mut before = state.workload(&id).expect("record");
+        before.container_id = None;
+        before.phase = agent_core::local_state::WorkloadPhase::Starting;
+        state.store_workload(&before).expect("stored");
+        let mut memory = HashMap::new();
+        let mine_ok = DatabasePath {
+            epochs: &mine,
+            ..path(true, &mine, &a)
+        };
+        let good = DatabasePath { state, ..mine_ok };
+        recheck_write_gate(&engine, &good, 2, &mut memory)
+            .await
+            .expect("verified");
+        let down = Epoch(Err(()));
+        let q = DatabasePath {
+            epochs: &down,
+            state,
+            ..path(true, &down, &a)
+        };
+        let lock = tokio::sync::Mutex::new(());
+        let q = DatabasePath {
+            operations: Some(&lock),
+            ..q
+        };
+        let placement_finishes = async {
+            let _guard = lock.lock().await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let mut record = state.workload(&id).expect("record");
+            record.container_id = Some("late-container".into());
+            record.phase = agent_core::local_state::WorkloadPhase::Running;
+            state.store_workload(&record).expect("stored");
+        };
+        let gate = async { recheck_write_gate(&engine, &q, 10_003, &mut memory).await };
+        let ((), pass) = tokio::join!(placement_finishes, gate);
+        let pass = pass.expect("gate pass");
+        assert_eq!(pass.stopped, vec![id.clone()]);
+        assert!(
+            engine.calls.lock().unwrap().contains(&"stop".to_string()),
+            "the container the placement added must be stopped"
+        );
+        let after = state.workload(&id).expect("record");
+        assert_eq!(after.container_id.as_deref(), Some("late-container"));
+    }
+
+    /// DP33: a placement waits while the operation lock is held elsewhere (a gate pass or a stop).
+    #[tokio::test]
+    async fn a_placement_waits_for_the_operation_lock() {
+        let engine = FakeEngine::default();
+        let st = store("caller-dp33-lock");
+        let mine = live_epoch();
+        let a = policy_on();
+        let state = fresh_state();
+        let lock = tokio::sync::Mutex::new(());
+        let p = DatabasePath {
+            state,
+            operations: Some(&lock),
+            ..path(true, &mine, &a)
+        };
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let _held = lock.lock().await;
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_millis(30),
+            place(
+                &engine,
+                &st,
+                &p,
+                Some(&block()),
+                "lease-1",
+                LEASE_END,
+                tenant,
+                1,
+            ),
+        )
+        .await;
+        assert!(waited.is_err(), "the placement must wait for the lock");
+        assert!(
+            engine.calls.lock().unwrap().is_empty(),
+            "nothing is created while it waits"
         );
     }
 
