@@ -17,9 +17,9 @@
 //!    Reward Points through [`ValidatorRewards`]. Closed rounds can be
 //!    contested within a bounded window, which rolls the dimension back
 //!    pending governance resolution. An upheld dispute (ADR-018) also
-//!    slashes the bonded stake of every validator whose submission
-//!    survived trimming into the wrong aggregate -- see
-//!    [`Pallet::resolve_dispute`] and [`RoundSubmitters`].
+//!    slashes the bonded stake of every validator whose submission is far
+//!    from the score the ruling names -- see [`Pallet::resolve_dispute`] and
+//!    [`RoundScores`].
 //!
 //! **Rounds belong to the runtime, not to callers** (ADR-047 §1, issue
 //! #240): `round = block_number / RoundLength`, with `RoundLength` a
@@ -127,6 +127,10 @@ pub use pallet::*;
 /// deployment knob, and a runtime misconfiguring it to 0 would silently
 /// disable closing entirely.
 pub const ROUND_CLOSE_WINDOW_ROUNDS: u64 = 3;
+
+/// How far from the score an upheld dispute names a submission may be without
+/// being slashed (ADR-018 Amendment 2), in basis points.
+pub const SLASH_TOLERANCE_BPS: u16 = 500;
 
 /// A component of a provider's reputation vector that validators score
 /// independently. Mapped by the runtime onto `pallet-reputation`'s own
@@ -550,8 +554,9 @@ pub mod pallet {
         OptionQuery,
     >;
 
-    /// The validators whose submission survived outlier trimming into a
-    /// closed round's aggregate (ADR-018 §2) -- a separate storage item
+    /// The validators whose stake a closed round holds while it can be
+    /// disputed: every submitter. A round closed before [`RoundScores`]
+    /// existed lists only those that survived trimming. A separate storage item
     /// from [`Rounds`], not a field on [`RoundResult`], so `RoundResult`'s
     /// existing fixed-width SCALE layout (already decoded byte-for-byte by
     /// `control-plane/internal/blockchainbridge/roundresult.go`) stays
@@ -568,6 +573,21 @@ pub mod pallet {
         ),
         BoundedVec<T::AccountId, T::MaxSubmissionsPerRound>,
         ValueQuery,
+    >;
+
+    /// What each submitter of a closed round observed, in basis points: what
+    /// an upheld dispute is judged against (ADR-018 Amendment 2). Removed
+    /// with [`RoundSubmitters`].
+    #[pallet::storage]
+    pub type RoundScores<T: Config> = StorageNMap<
+        _,
+        (
+            NMapKey<Blake2_128Concat, T::AccountId>,
+            NMapKey<Twox64Concat, u64>,
+            NMapKey<Twox64Concat, ScoreDimension>,
+        ),
+        BoundedVec<(T::AccountId, u16), T::MaxSubmissionsPerRound>,
+        OptionQuery,
     >;
 
     /// ADR-047 §2 (issue #231): the per-round committee seed.
@@ -951,6 +971,8 @@ pub mod pallet {
         /// The round still accepts evidence and not every seat of its
         /// committee has submitted.
         RoundAwaitingSubmissions,
+        /// Upholding this dispute needs the score the round should have had.
+        CorrectedScoreRequired,
     }
 
     #[pallet::call]
@@ -1296,24 +1318,31 @@ pub mod pallet {
                 (&provider, round, dimension),
                 BoundedVec::truncate_from(committee),
             );
-            // The stake of whoever is counted stays held while the round
-            // can be disputed.
+            // The stake of every submitter stays held while the round can be
+            // disputed.
             let disputable_until = closed_at.saturating_add(T::DisputeWindow::get());
-            for entry in &accepted {
+            for entry in submissions.iter() {
                 ValidatorHolds::<T>::mutate(&entry.validator, |hold| {
                     let hold = hold.get_or_insert_with(Default::default);
                     hold.disputable_until = hold.disputable_until.max(disputable_until);
                 });
             }
-            // ADR-018: record who is responsible for this aggregate,
-            // should governance later uphold a dispute against it.
-            // Bounded by construction (accepted.len() <= submissions.len()
-            // <= MaxSubmissionsPerRound already, via Evidence's own
-            // bound), so truncate_from never actually truncates.
+            // ADR-018: record who submitted what, should governance later
+            // uphold a dispute. Bounded by Evidence's own bound, so
+            // truncate_from never actually truncates.
+            RoundScores::<T>::insert(
+                (&provider, round, dimension),
+                BoundedVec::truncate_from(
+                    submissions
+                        .iter()
+                        .map(|entry| (entry.validator.clone(), entry.score_bps))
+                        .collect::<alloc::vec::Vec<_>>(),
+                ),
+            );
             RoundSubmitters::<T>::insert(
                 (&provider, round, dimension),
                 BoundedVec::truncate_from(
-                    accepted
+                    submissions
                         .iter()
                         .map(|entry| entry.validator.clone())
                         .collect::<alloc::vec::Vec<_>>(),
@@ -1452,8 +1481,9 @@ pub mod pallet {
         /// Settle a dispute. `SuspensionOrigin`-gated: full on-chain
         /// adjudication is deferred (ADR-011 §5), so a governance origin
         /// decides. Upholding keeps the rollback, returns the bond and
-        /// slashes (ADR-018) every validator whose submission survived
-        /// trimming into the round's wrong aggregate; rejecting burns the
+        /// slashes (ADR-018 Amendment 2) every submitter further than
+        /// [`SLASH_TOLERANCE_BPS`] from `corrected_score_bps`, the score the
+        /// round should have had; rejecting ignores it, burns the
         /// bond, re-applies the aggregate if no newer round has closed, and
         /// slashes no one. Refused once the resolution period is over.
         #[pallet::call_index(8)]
@@ -1464,8 +1494,15 @@ pub mod pallet {
             round: u64,
             dimension: ScoreDimension,
             uphold: bool,
+            corrected_score_bps: Option<u16>,
         ) -> DispatchResult {
             T::SuspensionOrigin::ensure_origin(origin)?;
+            // A round closed before scores were kept is slashed by the list
+            // of those it counted, and needs no corrected score.
+            if uphold && RoundScores::<T>::contains_key((&provider, round, dimension)) {
+                let corrected = corrected_score_bps.ok_or(Error::<T>::CorrectedScoreRequired)?;
+                ensure!(corrected <= 10_000, Error::<T>::ScoreOutOfBounds);
+            }
             if let Some(dispute) = OpenDisputes::<T>::get(&provider, (round, dimension)) {
                 ensure!(
                     frame_system::Pallet::<T>::block_number() < dispute.expires_at,
@@ -1477,7 +1514,7 @@ pub mod pallet {
             } else {
                 Ruling::Rejected
             };
-            Self::settle_dispute(provider, round, dimension, ruling)
+            Self::settle_dispute(provider, round, dimension, ruling, corrected_score_bps)
         }
 
         /// Reject a dispute that governance has not ruled on within
@@ -1503,7 +1540,7 @@ pub mod pallet {
                 round,
                 dimension,
             });
-            Self::settle_dispute(provider, round, dimension, Ruling::Unruled)
+            Self::settle_dispute(provider, round, dimension, Ruling::Unruled, None)
         }
 
         /// Remove what a round no longer needs: its submissions once it can
@@ -1577,6 +1614,7 @@ pub mod pallet {
                 }
                 RoundCommittee::<T>::remove(key);
                 RoundSubmitters::<T>::remove(key);
+                RoundScores::<T>::remove(key);
                 return Ok(true);
             }
             let closable =
@@ -1761,6 +1799,7 @@ pub mod pallet {
             round: u64,
             dimension: ScoreDimension,
             ruling: Ruling,
+            corrected_score_bps: Option<u16>,
         ) -> DispatchResult {
             let uphold = matches!(ruling, Ruling::Upheld);
             let mut result =
@@ -1775,7 +1814,7 @@ pub mod pallet {
             if uphold {
                 result.status = RoundStatus::DisputeUpheld;
                 // Already rolled back by dispute_round; nothing to re-apply.
-                Self::slash_round_submitters(&provider, round, dimension);
+                Self::slash_round_submitters(&provider, round, dimension, corrected_score_bps);
             } else {
                 result.status = RoundStatus::DisputeRejected;
                 // Without an open-dispute entry, no recorded latest round
@@ -1827,18 +1866,32 @@ pub mod pallet {
             Ok(())
         }
 
-        /// ADR-018: slash every validator recorded in
-        /// [`RoundSubmitters`] for (provider, round, dimension) --
-        /// called only from `resolve_dispute(uphold: true)`, once the
-        /// dispute window has already confirmed this round's aggregate
-        /// was wrong. Best-effort per validator: a missing `Validators`
+        /// ADR-018 Amendment 2: slash every submitter of (provider, round,
+        /// dimension) further than [`SLASH_TOLERANCE_BPS`] from the corrected
+        /// score -- or, for a round with no [`RoundScores`], everyone in
+        /// [`RoundSubmitters`]. Called only from `resolve_dispute(uphold:
+        /// true)`. Best-effort per validator: a missing `Validators`
         /// record (should not happen -- only ever populated with
         /// then-registered validators -- but this must not panic on a
         /// stale/corrupt entry) is silently skipped rather than failing
         /// the whole dispatch, since `resolve_dispute` must not be
         /// blockable by one bad entry among potentially several.
-        fn slash_round_submitters(provider: &T::AccountId, round: u64, dimension: ScoreDimension) {
-            let submitters = RoundSubmitters::<T>::get((provider, round, dimension));
+        fn slash_round_submitters(
+            provider: &T::AccountId,
+            round: u64,
+            dimension: ScoreDimension,
+            corrected_score_bps: Option<u16>,
+        ) {
+            let key = (provider, round, dimension);
+            let submitters: alloc::vec::Vec<T::AccountId> =
+                match (RoundScores::<T>::get(key), corrected_score_bps) {
+                    (Some(scores), Some(corrected)) => scores
+                        .into_iter()
+                        .filter(|(_, score)| score.abs_diff(corrected) > SLASH_TOLERANCE_BPS)
+                        .map(|(validator, _)| validator)
+                        .collect(),
+                    _ => RoundSubmitters::<T>::get(key).into_inner(),
+                };
             let requested = T::SlashAmount::get();
             for validator in submitters.iter() {
                 let Some(mut record) = Validators::<T>::get(validator) else {

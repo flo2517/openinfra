@@ -117,6 +117,16 @@ mod suite {
             T::AccountId,
             <T as pallet_network_validator::Config>::MaxSubmissionsPerRound,
         > = counted.try_into().expect("at the bound");
+        let scores: BoundedVec<
+            (T::AccountId, u16),
+            <T as pallet_network_validator::Config>::MaxSubmissionsPerRound,
+        > = counted
+            .iter()
+            .map(|validator| (validator.clone(), 9_000))
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("at the bound");
+        pallet_network_validator::RoundScores::<T>::insert((provider, ROUND, DIMENSION), scores);
         pallet_network_validator::RoundSubmitters::<T>::insert(
             (provider, ROUND, DIMENSION),
             counted,
@@ -144,6 +154,16 @@ mod suite {
         > = submitters::<T>(set).try_into().expect("at the bound");
         let key = (provider, round, DIMENSION);
         pallet_network_validator::RoundCommittee::<T>::insert(key, members.clone());
+        let scores: BoundedVec<
+            (T::AccountId, u16),
+            <T as pallet_network_validator::Config>::MaxSubmissionsPerRound,
+        > = members
+            .iter()
+            .map(|validator| (validator.clone(), 9_000))
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("at the bound");
+        pallet_network_validator::RoundScores::<T>::insert(key, scores);
         pallet_network_validator::RoundSubmitters::<T>::insert(key, members);
     }
 
@@ -429,7 +449,7 @@ mod suite {
         ));
     }
 
-    /// Upheld: every counted validator is slashed to zero and leaves the set.
+    /// Upheld: every submitter is slashed to zero and leaves the set.
     #[benchmark]
     fn resolve_dispute() {
         let set = seed_set::<T>();
@@ -447,6 +467,7 @@ mod suite {
             ROUND,
             DIMENSION,
             true,
+            Some(0),
         );
 
         assert!(!pallet_network_validator::OpenDisputes::<T>::contains_key(
