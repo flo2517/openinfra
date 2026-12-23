@@ -160,16 +160,23 @@ jobs:
             control-plane/go.sum
             protocol/generated/go/go.sum
 
-      - name: Restore the node image cache (exact key)
+      - name: Restore the node image cache (exact key, else the latest on main)
         id: restore-node
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ runner.temp }}/buildx-node-cache
-          # Exact key, no restore-keys: the node is compiled from blockchain/
-          # and its build arguments only. Branches restore only: the node cache
-          # is written on main alone (node-image-cache.yml), so a branch never
-          # adds its own ~1 GB copy to the repository's 10 GB cache.
+          # The exact key is the node built from this blockchain/ tree. When a
+          # branch changed blockchain/, the restore falls back to the newest
+          # entry, which node-image-cache.yml writes on main. BuildKit matches
+          # layers by content, so the dependency layer of that entry is reused
+          # and only the workspace crates and the wasm runtime are compiled
+          # again: the final stage copies the current sources in, so a stale
+          # entry can never supply an older build. Branches restore only: the
+          # node cache is written on main alone (node-image-cache.yml), so a
+          # branch never adds its own copy to the repository's 10 GB cache.
           key: buildx-node-v1-${{ hashFiles('blockchain/**') }}-${{ env.NODE_FEATURES }}
+          restore-keys: |
+            buildx-node-v1-
 
       - name: Restore the other images' build cache
         id: restore-other
