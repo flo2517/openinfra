@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,7 +13,10 @@ import (
 	"testing"
 	"time"
 
+	schnorrkel "github.com/ChainSafe/go-schnorrkel"
+
 	"github.com/openinfra/network/internal/envelopesig"
+	"github.com/openinfra/network/internal/walletlogin"
 )
 
 // layersVectorPath is the shared vector for the consumer-signed frame (ADR-077 Amendment 1, LY1).
@@ -25,6 +29,7 @@ type layersVector struct {
 	Consumer  string `json:"consumer"`
 	NotAfter  uint64 `json:"not_after"`
 	Sealed    string `json:"sealed"`
+	Scheme    uint8  `json:"scheme"`
 	Message   string `json:"message"`
 	Signature string `json:"signature"`
 	Frame     string `json:"frame"`
@@ -35,7 +40,7 @@ func buildLayersVector() layersVector {
 	sealed := bytes.Repeat([]byte{0x5a}, 96)
 	const notAfter = uint64(1_900_000_000)
 	frame := envelopesig.SignLayersFrame(testKey(), testGenesis, 7, notAfter, sealed)
-	signature, _, _, _ := envelopesig.SplitLayersFrame(frame)
+	scheme, signature, _, _, _ := envelopesig.SplitLayersFrame(frame)
 	consumer := testConsumerAccount()
 	return layersVector{
 		Genesis:   hex.EncodeToString(testGenesis[:]),
@@ -43,6 +48,7 @@ func buildLayersVector() layersVector {
 		Consumer:  hex.EncodeToString(consumer[:]),
 		NotAfter:  notAfter,
 		Sealed:    hex.EncodeToString(sealed),
+		Scheme:    uint8(scheme),
 		Message:   hex.EncodeToString(envelopesig.LayersFrameMessage(testGenesis, 7, notAfter, sealed)),
 		Signature: hex.EncodeToString(signature),
 		Frame:     hex.EncodeToString(frame),
@@ -237,5 +243,86 @@ func TestSpecEnvelopeRouteIsUnchangedByTheLayersRoute(t *testing.T) {
 	}
 	if server.layers.Len() != 0 {
 		t.Fatal("a spec PUT stored a layer part")
+	}
+}
+
+func TestLayersFrameSr25519AccountIsAccepted(t *testing.T) {
+	secretKey, publicKey, err := schnorrkel.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer := publicKey.Encode()
+	sealed := sealedBytes()
+	notAfter := futureNotAfter(3600)
+	transcript := schnorrkel.NewSigningContext([]byte("substrate"), envelopesig.LayersFrameMessage(testGenesis, 5, notAfter, sealed))
+	signature, err := secretKey.Sign(transcript)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded := signature.Encode()
+	frame := envelopesig.FrameWithSignature(walletlogin.SchemeSr25519, encoded[:], notAfter, sealed)
+	if _, _, ok := envelopesig.VerifyLayersFrame(testGenesis, 5, frame, consumer); !ok {
+		t.Fatal("a genuine Sr25519 frame does not verify")
+	}
+	if _, _, ok := envelopesig.VerifyLayersFrame(testGenesis, 5, append([]byte{0x02}, frame[1:]...), consumer); ok {
+		t.Fatal("an unknown scheme byte verifies")
+	}
+}
+
+func TestLayersPartBeyondTheGrantLifetimeIsRefused(t *testing.T) {
+	server, validator, _, _ := testServer(t)
+	validator.withLease(5, LeaseStateActive, false)
+	frame := layersFrame(testKey(), 5, futureNotAfter(maxLayersLifetime+600), sealedBytes())
+	rec := putLayers(server.Handler(), 5, frame, envelopesig.SignLayersPut(testKey(), testGenesis, 5, frame))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", rec.Code)
+	}
+}
+
+func TestLayersPartOfAMillisecondNotAfterIsRefused(t *testing.T) {
+	server, validator, _, _ := testServer(t)
+	validator.withLease(5, LeaseStateActive, false)
+	frame := layersFrame(testKey(), 5, uint64(time.Now().UnixMilli()), sealedBytes())
+	rec := putLayers(server.Handler(), 5, frame, envelopesig.SignLayersPut(testKey(), testGenesis, 5, frame))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", rec.Code)
+	}
+}
+
+func TestLayersStoreDeletesOnlyTheReadPart(t *testing.T) {
+	store := NewLayersStore(4)
+	var consumer [32]byte
+	if err := store.Put(5, []byte("old"), 100, consumer); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(5, []byte("new"), 200, consumer); err != nil {
+		t.Fatal(err)
+	}
+	if store.DeleteIfUnchanged(5, 100) {
+		t.Fatal("a delete for the read part removed a renewal stored after the read")
+	}
+	if !store.DeleteIfUnchanged(5, 200) {
+		t.Fatal("the current part was not deleted")
+	}
+}
+
+func TestLayersStorePerConsumerShareAndStoreBound(t *testing.T) {
+	store := NewLayersStore(maxLayersPerConsumer + 4)
+	var greedy, other [32]byte
+	greedy[0], other[0] = 1, 2
+	for leaseID := uint64(1); leaseID <= maxLayersPerConsumer; leaseID++ {
+		if err := store.Put(leaseID, []byte("p"), 100, greedy); err != nil {
+			t.Fatalf("lease %d refused: %v", leaseID, err)
+		}
+	}
+	if err := store.Put(999, []byte("p"), 100, greedy); !errors.Is(err, ErrLayersConsumerLimit) {
+		t.Fatalf("a consumer past its share got %v", err)
+	}
+	if err := store.Put(1000, []byte("p"), 100, other); err != nil {
+		t.Fatalf("another consumer was refused: %v", err)
+	}
+	store.Delete(1)
+	if err := store.Put(1001, []byte("p"), 100, greedy); err != nil {
+		t.Fatalf("a freed share was not released: %v", err)
 	}
 }

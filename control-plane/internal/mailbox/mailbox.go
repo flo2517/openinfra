@@ -448,7 +448,7 @@ type Server struct {
 func NewServer(store *Store, validator ChainValidator, log Logger) *Server {
 	return &Server{
 		store:     store,
-		layers:    NewLayersStore(store.maxLeases),
+		layers:    NewLayersStore(maxLayersLeases),
 		secrets:   NewSecretUpdateStore(),
 		validator: validator,
 		log:       log,
