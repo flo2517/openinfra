@@ -179,10 +179,20 @@ pub fn publish(
         return Err(PublishError::TooLarge(wire.len()));
     }
     let hex: String = provider_key.iter().map(|b| format!("{b:02x}")).collect();
-    let path = format!(
-        "{}/endpoint-records/{hex}",
-        target.path_prefix.trim_end_matches('/')
-    );
+    let path = format!("/endpoint-records/{hex}");
+    put_at(target, &path, wire, timeout, tls)
+}
+
+/// PUTs `wire` to `path` (the target's prefix is added here) and expects 204. The
+/// same bounded exchange as [`publish`]; the caller checks the size and the path.
+pub fn put_at(
+    target: &PublishTarget,
+    path: &str,
+    wire: &[u8],
+    timeout: Duration,
+    tls: Option<&TlsConnect>,
+) -> Result<(), PublishError> {
+    let path = format!("{}{path}", target.path_prefix.trim_end_matches('/'));
     let head = format!(
         "PUT {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         target.host,
@@ -512,6 +522,25 @@ pub fn publish_to_mailbox(
     timeout: Duration,
     tls: Option<&TlsConnect>,
 ) -> Result<(), PublishError> {
+    let hex: String = provider_key.iter().map(|b| format!("{b:02x}")).collect();
+    put_to_mailbox_at(
+        mailbox,
+        &format!("/endpoint-records/{hex}"),
+        wire,
+        timeout,
+        tls,
+    )
+}
+
+/// PUTs `wire` to `path` on the named mailbox: every address of the name is tried in
+/// turn within one deadline, as in [`publish_to_mailbox`].
+pub fn put_to_mailbox_at(
+    mailbox: &MailboxUrl,
+    path: &str,
+    wire: &[u8],
+    timeout: Duration,
+    tls: Option<&TlsConnect>,
+) -> Result<(), PublishError> {
     let deadline = Instant::now() + timeout;
     let addrs = resolve_all(mailbox).map_err(|_| PublishError::Unreachable)?;
     let mut last = PublishError::Unreachable;
@@ -520,7 +549,7 @@ pub fn publish_to_mailbox(
         if left.is_zero() {
             break;
         }
-        match publish(&target_at(mailbox, addr), provider_key, wire, left, tls) {
+        match put_at(&target_at(mailbox, addr), path, wire, left, tls) {
             Ok(()) => return Ok(()),
             Err(error @ (PublishError::Unreachable | PublishError::Tls(_))) => last = error,
             Err(error) => return Err(error),

@@ -100,8 +100,9 @@ async function main() {
     chainSpec,
     onLog: ({ level, target, message }) => note(`smoldot[${level}] ${target}: ${message}`),
     onError: (message) => {
-      note('error: ' + message);
-      renderStatus({ state: 'error', text: 'Erreur du client léger : ' + message });
+      // CR15b: the light client's own error text is shown escaped too.
+      note('error: ' + visibleText(message));
+      renderStatus({ state: 'error', text: 'Erreur du client léger : ' + visibleText(message) });
     },
     onNotification: (message) => {
       if (message.method !== 'chain_finalizedHead') return;
@@ -213,6 +214,13 @@ function wireLeaseDetail(connection, lastHead, gate) {
     status.textContent = 'Lecture en cours…';
     try {
       const rpc = await pinFinalized((method, params) => connection.request(method, params));
+      // CR14b: the version is read at the same pinned block as the lease.
+      const runtime = await checkRuntime(rpc);
+      if (!runtime.verified || !gate.allowed()) {
+        status.textContent = 'Runtime non vérifié : aucun bail lu.';
+        detail.hidden = true;
+        return;
+      }
       const lease = await readLease(rpc, leaseId);
       // CR10: a read that returns after the gate closed is not shown.
       if (!gate.allowed()) {
