@@ -4298,6 +4298,156 @@ mod tests {
         (ext, fixture)
     }
 
+    /// ADR-029 Amendment 2 §4 (issue #51): a provider that ends a healthy
+    /// lease early loses only the rest of that lease. It is paid for what it
+    /// measured, the tenant takes the remainder back, the penalty for a breach
+    /// comes from the bond, and its other lease goes on being billed and paid.
+    #[test]
+    fn a_provider_that_stops_early_loses_only_future_income() {
+        use frame_support::{assert_ok, traits::Currency};
+        use sp_core::crypto::Pair as _;
+
+        const START_MS: u64 = 1_700_000_000_000;
+        let (mut ext, fixture) = settle_eligible_lease();
+        ext.execute_with(|| {
+            let tenant = interface::AccountId::from([1_u8; 32]);
+            let provider = fixture.provider.clone();
+            let submitter = RuntimeOrigin::signed(fixture.third_party.clone());
+            let window = EscrowDisputeWindow::get();
+            // The charge of the fixture's own lease is paid first.
+            let at = |block: u32| {
+                System::set_block_number(block);
+                pallet_timestamp::Now::<Runtime>::put(START_MS + u64::from(block) * 3_000);
+            };
+            at(11 + window);
+            assert_ok!(Escrow::release_payout(submitter.clone(), fixture.lease_id));
+
+            let open_lease = |workload: [u8; 32]| {
+                assert_ok!(Scheduling::schedule_workload(
+                    RuntimeOrigin::signed(tenant.clone()),
+                    workload,
+                    pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
+                    pallet_scheduling::BoundedRequirements {
+                        cpu_millicores: 1_000,
+                        ram_mb: 100,
+                        storage_gb: 10,
+                    },
+                    pallet_scheduling::BoundedConstraints {
+                        required_zone: BoundedVec::default(),
+                        min_reputation_bps: 0,
+                        requires_vm: false,
+                    },
+                    10_000,
+                    pallet_scheduling::SPEC_VERSION_V1,
+                    pallet_scheduling::BoundedDelivery::default(),
+                ));
+                let lease_id = pallet_scheduling::ScheduledWorkloads::<Runtime>::get(workload)
+                    .expect("scheduled")
+                    .lease_id;
+                assert_ok!(drive_lease(
+                    lease_id,
+                    pallet_openinfra_lease::LeaseState::Active
+                ));
+                assert_ok!(Escrow::fund_escrow(
+                    RuntimeOrigin::signed(tenant.clone()),
+                    lease_id,
+                    provider.clone(),
+                    1_000,
+                    pallet_escrow::PriceSchedule {
+                        cpu_core_second: 2,
+                        ram_mb_second: 0,
+                        storage_gb_second: 0,
+                        network_mb: 0,
+                    },
+                    1,
+                    pallet_escrow::UsageLimits {
+                        cpu_millicores: 1_000,
+                        ram_mb: 100,
+                        storage_gb: 10,
+                        network_mb_per_second: 0,
+                    },
+                ));
+                lease_id
+            };
+            let statement = |lease_id, sequence, cpu_core_seconds, final_statement| {
+                let now = pallet_timestamp::Now::<Runtime>::get() / 1_000;
+                let mut evidence = pallet_escrow::MeteringSummary {
+                    workload_id: BoundedVec::try_from(b"early-stop".to_vec()).unwrap(),
+                    lease_id,
+                    sequence,
+                    period_start: now - 10,
+                    period_end: now,
+                    metering_schema_version: 1,
+                    cpu_core_seconds,
+                    ram_mb_seconds: 0,
+                    storage_gb_seconds: 0,
+                    network_egress_mb: 0,
+                    network_ingress_mb: 0,
+                    gpu_seconds: 0,
+                    final_statement,
+                    signature: [0u8; 64],
+                };
+                let payload = Escrow::metering_signing_payload(&evidence);
+                evidence.signature = sp_core::ed25519::Pair::from_seed(&[0x47_u8; 32])
+                    .sign(&payload)
+                    .0;
+                evidence
+            };
+
+            let stopped = open_lease([0x51; 32]);
+            let kept = open_lease([0x52; 32]);
+            let tenant_before = Balances::free_balance(&tenant);
+            let provider_before = Balances::free_balance(&provider);
+
+            // Far from its end, the provider closes the first lease: 50 is
+            // owed, 950 goes back at once, with the tenant's scheduling deposit.
+            let stop_block = 100 + window;
+            at(stop_block);
+            assert_ok!(Escrow::complete_and_payout(
+                submitter.clone(),
+                stopped,
+                statement(stopped, 1, 25, true)
+            ));
+            assert_eq!(
+                pallet_openinfra_lease::Leases::<Runtime>::get(stopped).map(|lease| lease.state),
+                Some(pallet_openinfra_lease::LeaseState::Completed)
+            );
+            assert_eq!(
+                Balances::free_balance(&tenant),
+                tenant_before + 950 + SchedulingDeposit::get()
+            );
+
+            // The breach penalty takes the whole bond, and suspends.
+            let issuance = <Balances as Currency<_>>::total_issuance();
+            let (slashed, suspended) =
+                ProviderRegistry::slash_bond(&provider, MinProviderStake::get());
+            assert_eq!((slashed, suspended), (MinProviderStake::get(), true));
+            assert_eq!(
+                <Balances as Currency<_>>::total_issuance(),
+                issuance - slashed
+            );
+            assert_eq!(Balances::free_balance(&provider), provider_before);
+
+            // The other lease is billed after that, and both charges are paid
+            // when their window closes. The network's 1 percent is 1 on the second
+            // charge and rounds to nothing on the first.
+            at(stop_block + 1);
+            assert_ok!(Escrow::stream_settle(
+                submitter.clone(),
+                kept,
+                statement(kept, 1, 50, false)
+            ));
+            assert_eq!(
+                pallet_openinfra_lease::Leases::<Runtime>::get(kept).map(|lease| lease.state),
+                Some(pallet_openinfra_lease::LeaseState::Active)
+            );
+            at(stop_block + 2 + window);
+            assert_ok!(Escrow::release_payout(submitter.clone(), stopped));
+            assert_ok!(Escrow::release_payout(submitter, kept));
+            assert_eq!(Balances::free_balance(&provider), provider_before + 50 + 99);
+        });
+    }
+
     /// ADR-047 §4 + Amendment 2 test 8, end to end on the REAL ledger: a
     /// NON-Agent third party settles the eligible lease, and the points
     /// go to the lease's provider -- not to the caller. This is also the
@@ -7519,52 +7669,121 @@ mod tests {
 
     /// ADR-049 test 3, per origin: every migrated gate accepts the governance
     /// origin and refuses Root (what the sudo key dispatches with) and a plain
-    /// signed account. `PauseOrigin` is the reverse: it is the emergency set
-    /// (ADR-049 §7), Root only.
+    /// signed account. `PauseOrigin` is the reverse and the one exception: the
+    /// bounded emergency set that ADR-049 §8 leaves to Root. An origin wired in
+    /// this runtime and missing here fails the test.
     #[test]
-    fn migrated_gates_accept_governance_and_refuse_root_and_signed() {
+    fn every_wired_origin_refuses_root_except_the_emergency_pause() {
+        use alloc::collections::BTreeSet;
         use frame_support::traits::EnsureOrigin;
 
-        fn check<O: EnsureOrigin<RuntimeOrigin>>(name: &str) {
-            assert!(
-                O::try_origin(governance_origin()).is_ok(),
-                "{name}: governance must satisfy it"
-            );
-            assert!(
-                O::try_origin(RuntimeOrigin::root()).is_err(),
-                "{name}: Root must be refused"
-            );
-            assert!(
-                O::try_origin(RuntimeOrigin::signed(interface::AccountId::from([1u8; 32])))
-                    .is_err(),
-                "{name}: a signed account must be refused"
-            );
+        fn accepted<O: EnsureOrigin<RuntimeOrigin>>() -> [bool; 3] {
+            [
+                governance_origin(),
+                RuntimeOrigin::root(),
+                RuntimeOrigin::signed(interface::AccountId::from([1u8; 32])),
+            ]
+            .map(|origin| O::try_origin(origin).is_ok())
         }
-        check::<<Runtime as pallet_provider_registry::Config>::VerificationOrigin>(
-            "VerificationOrigin",
-        );
-        check::<<Runtime as pallet_provider_registry::Config>::AdjudicationOrigin>(
-            "AdjudicationOrigin",
-        );
-        check::<<Runtime as pallet_openinfra_lease::Config>::DisputeResolutionOrigin>(
-            "DisputeResolutionOrigin",
-        );
-        check::<<Runtime as pallet_network_validator::Config>::SuspensionOrigin>(
-            "SuspensionOrigin",
-        );
-        check::<<Runtime as pallet_escrow::Config>::DisputeOrigin>("DisputeOrigin");
-        check::<<Runtime as pallet_escrow::Config>::FeeGovernanceOrigin>("FeeGovernanceOrigin");
-        check::<<Runtime as pallet_provider_slashing::Config>::SlashAppealOrigin>(
-            "SlashAppealOrigin",
-        );
-        check::<<Runtime as pallet_scheduling::Config>::SchedulingModeOrigin>(
-            "SchedulingModeOrigin",
-        );
+        const GOVERNANCE: [bool; 3] = [true, false, false];
+        const EMERGENCY: [bool; 3] = [false, true, false];
+        const NONE_OF_THEM: [bool; 3] = [false, false, false];
 
-        // The bounded emergency set is NOT migrated.
-        type Pause = <Runtime as pallet_escrow::Config>::PauseOrigin;
-        assert!(Pause::try_origin(governance_origin()).is_err());
-        assert!(Pause::try_origin(RuntimeOrigin::root()).is_ok());
+        macro_rules! matrix {
+            ($($pallet:ident :: $origin:ident => $expected:expr,)*) => {{
+                let mut listed = BTreeSet::new();
+                $(
+                    let name = concat!(stringify!($pallet), "::", stringify!($origin));
+                    assert_eq!(
+                        accepted::<<Runtime as $pallet::Config>::$origin>(),
+                        $expected,
+                        "{name}: accepts [governance, Root, signed]"
+                    );
+                    listed.insert(name.to_string());
+                )*
+                listed
+            }};
+        }
+        let listed = sp_io::TestExternalities::default().execute_with(|| {
+            matrix! {
+                pallet_provider_registry::VerificationOrigin => GOVERNANCE,
+                pallet_provider_registry::AdjudicationOrigin => GOVERNANCE,
+                pallet_scheduling::SchedulingModeOrigin => GOVERNANCE,
+                pallet_openinfra_lease::DisputeResolutionOrigin => GOVERNANCE,
+                pallet_network_validator::SuspensionOrigin => GOVERNANCE,
+                pallet_governance::AdmissionOrigin => GOVERNANCE,
+                pallet_escrow::DisputeOrigin => GOVERNANCE,
+                pallet_escrow::FeeGovernanceOrigin => GOVERNANCE,
+                pallet_provider_slashing::SlashAppealOrigin => GOVERNANCE,
+                pallet_escrow::PauseOrigin => EMERGENCY,
+                // An active validator's own signature.
+                pallet_availability::ProofOrigin => NONE_OF_THEM,
+            }
+        });
+
+        // What is wired, read from this file: the `type …Origin` lines of each
+        // `impl <pallet>::Config for Runtime`.
+        let source = include_str!("lib.rs");
+        let (runtime, _) = source.split_once("\nmod tests {").expect("the tests");
+        let mut pallet = "";
+        let mut wired = BTreeSet::new();
+        for line in runtime.lines() {
+            if let Some(config) = line
+                .strip_prefix("impl ")
+                .and_then(|rest| rest.split_once("::Config for Runtime"))
+            {
+                pallet = config.0;
+            }
+            let Some((name, _)) = line
+                .trim_start()
+                .strip_prefix("type ")
+                .and_then(|rest| rest.split_once(" ="))
+            else {
+                continue;
+            };
+            // The origin type itself, not a gate.
+            if name.ends_with("Origin") && !["RuntimeOrigin", "CallOrigin"].contains(&name) {
+                wired.insert(alloc::format!("{pallet}::{name}"));
+            }
+        }
+        assert_eq!(
+            wired, listed,
+            "left: wired in the runtime, right: checked here"
+        );
+    }
+
+    /// The other way to leave a call to the sudo key: a Root check written in a
+    /// pallet, where no `…Origin` of the runtime shows it.
+    #[test]
+    fn no_pallet_of_ours_checks_for_root_itself() {
+        let pallets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../pallets");
+        let mut read = 0;
+        for pallet in std::fs::read_dir(pallets).expect("the pallets") {
+            let sources = pallet.expect("a pallet").path().join("src");
+            for file in std::fs::read_dir(sources).expect("its sources") {
+                let path = file.expect("a source file").path();
+                // Mocks and benchmarks wire Root on purpose.
+                if ["tests.rs", "mock.rs", "benchmarking.rs"]
+                    .iter()
+                    .any(|name| path.ends_with(name))
+                {
+                    continue;
+                }
+                let source = std::fs::read_to_string(&path).expect("read");
+                read += 1;
+                for line in source.lines().map(str::trim_start) {
+                    assert!(
+                        line.starts_with("//")
+                            || !["ensure_root", "EnsureRoot"]
+                                .iter()
+                                .any(|check| line.contains(check)),
+                        "{}: {line}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        assert!(read >= 12, "only {read} pallet sources read");
     }
 
     /// Stage B's end-to-end criterion on the REAL ledger: a disputed

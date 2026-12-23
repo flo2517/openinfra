@@ -306,6 +306,25 @@ if [[ -n "$rotate_key" ]]; then
   wait_until 120 2 "the Agent's whole offer (start.log)" \
     grep -q "the finalized offer matches this Agent's inventory" "$agent_dir/start.log" \
     || fail "rotation: the Agent never finished publishing its offer (see $agent_dir/start.log)"
+  # ProviderRegistry.EncryptionKeys of the Agent's account, in finalized state.
+  onchain_encryption_key() {
+    python3 -I - "$chain_rpc" "$agent_chain_account" <<'PY'
+import hashlib, json, sys, urllib.request
+
+def rpc(method, *params):
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+    request = urllib.request.Request(sys.argv[1], body, {"content-type": "application/json"})
+    return json.load(urllib.request.urlopen(request, timeout=10))["result"]
+
+account = sys.argv[2]
+hashed = hashlib.blake2b(bytes.fromhex(account), digest_size=16).hexdigest()
+key = "0x8ae833e7616670f24357a8868c9c30cd92cf1b742637570366a1cd074ba35270" + hashed + account
+print(rpc("state_getStorage", key, rpc("chain_getFinalizedHead")) or "")
+PY
+  }
+  old_encryption_key="$(onchain_encryption_key)" || fail "rotation: could not read the published encryption key"
+  [[ "$old_encryption_key" =~ ^0x[0-9a-f]{2432}$ ]] \
+    || fail "rotation: no encryption key on chain before the rotation: '${old_encryption_key:0:80}'"
   # The operator's procedure: stop the Agent, rotate, start it again.
   old_pid="$(cat "$agent_dir/agent.pid")"
   kill "$old_pid" || fail "rotation: could not stop the Agent"
@@ -326,6 +345,10 @@ if [[ -n "$rotate_key" ]]; then
   wait_until 180 2 "the new encryption key's publication (start.log)" \
     grep -qE "encryption key published on chain|already carries this Agent's encryption key" "$agent_dir/start.log" \
     || fail "rotation: the Agent never published its new encryption key (see $agent_dir/start.log)"
+  new_encryption_key="$(onchain_encryption_key)" || fail "rotation: could not read the new encryption key"
+  [[ "$new_encryption_key" =~ ^0x[0-9a-f]{2432}$ && "$new_encryption_key" != "$old_encryption_key" ]] \
+    || fail "rotation: the encryption key on chain did not change (now '${new_encryption_key:0:80}')"
+  log "rotation: the encryption key on chain changed from ${old_encryption_key:0:18}... to ${new_encryption_key:0:18}..."
   log "rotation: the Agent runs with its new key"
 fi
 
