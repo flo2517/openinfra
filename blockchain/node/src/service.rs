@@ -19,18 +19,24 @@ pub(crate) type FullClient =
 type FullBackend = sc_service::TFullBackend<Block>;
 type FullSelectChain = sc_consensus::LongestChain<FullBackend, Block>;
 
-// GRANDPA justification period. `u32::MAX` means no periodic justifications are
-// generated, so the chain stores none after genesis.
+// GRANDPA justification period. `u32::MAX` stops periodic justifications: after the
+// first block this node finalizes, it stores justifications only at authority-set
+// changes (there are none on this chain today).
 //
 // Why: a light client that syncs from genesis can receive the justification for a
 // periodic block (512, 1024, ...) before that block's ancestors are verified. It then
-// loses its only source. Justifications at validator-set changes are still generated.
+// loses its only source.
 //
-// Limits: the chain has no validator-set changes today (the runtime has no session
-// pallet and no authority change). If the authority set ever changes, that change's
-// justification can reach a syncing client the same way, so re-check before it ships.
-// A chain that already stored periodic justifications keeps serving them, so this
-// helps a new chain only (the next testnet starts from a new genesis).
+// Limits, to re-check before this ships:
+// - The same period is the block import's period, so a full node on this build ignores
+//   non-mandatory justifications while it syncs, and finalizes only after a live commit
+//   or a GRANDPA catch-up answer.
+// - The first block finalized (while the finalized number is zero) still stores a
+//   justification, at a height that varies.
+// - A chain that already stored periodic justifications keeps serving them, so this
+//   helps a new chain only (the next testnet starts from a new genesis).
+// - If the authority set changes, that change's justification can reach a syncing
+//   client the same way. The client-side fix is not part of this change.
 const GRANDPA_JUSTIFICATION_PERIOD: u32 = u32::MAX;
 
 pub type Service = sc_service::PartialComponents<
