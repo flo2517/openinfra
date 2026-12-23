@@ -82,7 +82,7 @@ impl LayerSource for DirLayerSource {
 
 /// Opens a blob without following a link and without blocking on a FIFO.
 #[cfg(unix)]
-fn open_blob(path: &Path) -> io::Result<File> {
+pub(crate) fn open_blob(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
 
     fs::OpenOptions::new()
@@ -92,7 +92,7 @@ fn open_blob(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(not(unix))]
-fn open_blob(path: &Path) -> io::Result<File> {
+pub(crate) fn open_blob(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
