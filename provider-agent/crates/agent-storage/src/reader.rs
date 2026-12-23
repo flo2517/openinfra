@@ -78,6 +78,20 @@ impl Default for ReadTimeouts {
     }
 }
 
+impl ReadTimeouts {
+    /// RH7: each holder's share of the image's time. The holders are read in turn, so one read may
+    /// take its part of the total and no more: a holder that drips cannot use up the time the
+    /// others need. The caller gives every holder `total / holders` (the holders' shares add up to
+    /// the image's budget).
+    pub fn share(self, holders: usize) -> Self {
+        let holders = holders.max(1) as u32;
+        Self {
+            total: self.total / holders,
+            ..self
+        }
+    }
+}
+
 /// Why a call did not start a reply.
 pub enum CallError {
     /// The connection failed or was closed: retry at once, with a little jitter.
@@ -471,6 +485,7 @@ mod tests {
         Empty,
         End,
         Silent,
+        Slow(Duration, Vec<u8>),
     }
 
     enum Call {
@@ -505,6 +520,12 @@ mod tests {
                     Msg::Empty => Ok(Some(GetBlobResponse { part: None })),
                     Msg::End => Ok(None),
                     Msg::Silent => std::future::pending().await,
+                    Msg::Slow(wait, bytes) => {
+                        tokio::time::sleep(wait).await;
+                        Ok(Some(GetBlobResponse {
+                            part: Some(ResponsePart::Leaf(bytes)),
+                        }))
+                    }
                 }
             })
         }
@@ -778,6 +799,60 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn a_drip_holder_is_cut_at_its_share_and_the_next_holder_serves() {
+        // RH7: three full leaves, each 300 ms apart, from a holder whose share is 500 ms. The
+        // read ends after the first leaf, not after the image's whole time, and the next holder
+        // serves the digest.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let full = |byte: u8| vec![byte; LEAF_BYTES];
+        let drip = scripted_holder(
+            &runtime,
+            vec![Call::Reply(vec![
+                Msg::Header(3 * LEAF_BYTES as u64),
+                Msg::Slow(Duration::from_millis(300), full(1)),
+                Msg::Slow(Duration::from_millis(300), full(2)),
+                Msg::Slow(Duration::from_millis(300), full(3)),
+                Msg::End,
+            ])],
+            ReadTimeouts {
+                before_leaf: Duration::from_secs(5),
+                idle: Duration::from_secs(5),
+                total: Duration::from_millis(500),
+                ..short_timeouts()
+            },
+        );
+        let started = Instant::now();
+        let (bytes, result) = read_all(&drip);
+        assert!(result.is_err());
+        assert!(bytes.len() < 3 * LEAF_BYTES);
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "{:?}",
+            started.elapsed()
+        );
+        let good = scripted_holder(
+            &runtime,
+            vec![Call::Reply(vec![
+                Msg::Header(3),
+                Msg::Leaf(vec![4, 5, 6]),
+                Msg::End,
+            ])],
+            short_timeouts(),
+        );
+        let (bytes, result) = read_all(&good);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(bytes, vec![4, 5, 6]);
+    }
+
+    #[test]
+    fn the_holders_shares_add_up_to_the_image_budget() {
+        let budget = ReadTimeouts::default().total;
+        let share = ReadTimeouts::default().share(3).total;
+        assert!(share * 3 <= budget);
+        assert_eq!(ReadTimeouts::default().share(0).total, budget);
     }
 
     #[test]

@@ -1135,3 +1135,67 @@ async fn a_failed_put_never_removes_a_copy_already_stored() {
     let mut on_b = connect(&node_b, Some(identity(&tenant.key))).await.unwrap();
     assert_eq!(get(&mut on_b, id).await.unwrap().1, bytes);
 }
+
+/// RH4 against the real node service: the Agent's holder source reads a granted blob over TLS,
+/// and a grant for another reader key is refused, so that read fails and the next holder is tried.
+#[tokio::test]
+async fn a_holder_source_reads_a_granted_blob_and_refuses_another_reader() {
+    use agent_core::layer_fetch::LayerSource;
+    use agent_storage::client::{ClientIdentity as ReaderIdentity, NodeTarget};
+    use agent_storage::reader::{HolderSource, ReadTimeouts};
+    use std::io::Read;
+
+    let (tenant, key) = granting_tenant(4);
+    let reader = Tenant::new();
+    let node = node_with_grant_keys(
+        &[&tenant],
+        HashMap::from([(tenant.public_key(), key.short_id())]),
+        8,
+        reader_timeouts(),
+        Some(running(&reader)),
+    )
+    .await;
+    let mut owner = connect(&node, Some(identity(&tenant.key))).await.unwrap();
+    let (granted_bytes, granted, _) = blob(LEAF_BYTES + 5, 7);
+    put(&mut owner, &granted_bytes, granted).await.unwrap();
+    let size = granted_bytes.len();
+    let digest = format!("sha256:{}", "cd".repeat(32));
+    let reader_identity = |who: &Tenant| {
+        let (certificate, key) = identity(&who.key);
+        ReaderIdentity { certificate, key }
+    };
+    let holder = |grant: ReadGrant| {
+        HolderSource::new(
+            NodeTarget {
+                address: node.address.clone(),
+                public_key: node.public_key,
+            },
+            reader_identity(&reader),
+            grant,
+            HashMap::from([(digest.clone(), granted)]),
+            ReadTimeouts::default(),
+            tokio::runtime::Handle::current(),
+        )
+    };
+    let read = |source: HolderSource| {
+        let digest = digest.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut read = source.open(&digest).unwrap().unwrap();
+            let mut bytes = Vec::new();
+            let result = read.read_to_end(&mut bytes);
+            (bytes, result.map_err(|e| e.to_string()))
+        })
+    };
+
+    let good = sign_grant(&key, &reader, unix_now() + 600, &[(granted, size)]);
+    let (bytes, result) = read(holder(good)).await.unwrap();
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(bytes, granted_bytes);
+
+    // The grant names another reader: the node refuses it, and the read fails.
+    let other = Tenant::new();
+    let for_other = sign_grant(&key, &other, unix_now() + 600, &[(granted, size)]);
+    let (bytes, result) = read(holder(for_other)).await.unwrap();
+    assert!(result.is_err());
+    assert!(bytes.is_empty());
+}
