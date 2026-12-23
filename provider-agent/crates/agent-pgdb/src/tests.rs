@@ -1,7 +1,7 @@
 use super::*;
 use agent_core::epoch_fence::Observation;
 use agent_core::{ExecutorSettings, TenantAccount};
-use agent_executor::{ContainerObservation, TenantNetwork, TenantNetworkPolicy, WorkloadBandwidth};
+use agent_executor::{ContainerObservation, TenantNetwork, TenantNetworkGrant, WorkloadBandwidth};
 use async_trait::async_trait;
 use std::sync::Mutex;
 
@@ -20,10 +20,19 @@ struct FakeEngine {
 
 #[async_trait]
 impl ContainerEngine for FakeEngine {
-    async fn remove_image_reference(&self, _reference: &str) -> Result<(), ExecutorError> {
+    async fn remove_keeping_volumes(
+        &self,
+        _container_id: &str,
+    ) -> Result<(), agent_executor::ExecutorError> {
         Ok(())
     }
-    async fn image_references(&self) -> Result<Vec<String>, ExecutorError> {
+    async fn remove_image_reference(
+        &self,
+        _reference: &str,
+    ) -> Result<(), agent_executor::ExecutorError> {
+        Ok(())
+    }
+    async fn image_references(&self) -> Result<Vec<String>, agent_executor::ExecutorError> {
         Ok(Vec::new())
     }
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError> {
@@ -43,6 +52,10 @@ impl ContainerEngine for FakeEngine {
         self.calls.lock().unwrap().push("stop".into());
         Ok(())
     }
+    async fn remove_volume_securely(&self, _name: &str) -> Result<(), ExecutorError> {
+        self.calls.lock().unwrap().push("remove_volume".into());
+        Ok(())
+    }
     async fn inspect(&self, _id: &str) -> Result<ContainerObservation, ExecutorError> {
         Ok(ContainerObservation {
             running: false,
@@ -50,10 +63,6 @@ impl ContainerEngine for FakeEngine {
         })
     }
     async fn remove(&self, _id: &str) -> Result<(), ExecutorError> {
-        self.calls.lock().unwrap().push("remove".into());
-        Ok(())
-    }
-    async fn remove_keeping_volumes(&self, _id: &str) -> Result<(), ExecutorError> {
         self.calls.lock().unwrap().push("remove".into());
         Ok(())
     }
@@ -74,6 +83,16 @@ impl ContainerEngine for FakeEngine {
             return Err(ExecutorError::Engine("no disk quota".into()));
         }
         Ok(())
+    }
+    async fn ensure_tenant_network(
+        &self,
+        grant: &TenantNetworkGrant,
+    ) -> Result<TenantNetwork, ExecutorError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push("ensure_tenant_network".into());
+        Ok(grant.network())
     }
     async fn ensure_volume(
         &self,
@@ -144,7 +163,7 @@ fn identifiers_are_plain_sql_names() {
 #[test]
 fn spec_carries_the_password_path_and_never_the_password() {
     let s = spec();
-    let cs = container_spec(&s, "/tmp/x".into());
+    let cs = container_spec(&s, "/tmp/x".into(), &granted_network());
     let joined = cs.env.join("\n");
     assert!(joined.contains("POSTGRES_PASSWORD_FILE=/run/openinfra/secrets/postgres_password"));
     assert!(!joined.contains("hunter2"));
@@ -157,26 +176,6 @@ fn spec_carries_the_password_path_and_never_the_password() {
     assert_eq!(cs.pids_limit, 256);
 }
 
-fn tenant_network() -> TenantNetwork {
-    let settings = ExecutorSettings {
-        tenant_networks: true,
-        tenant_network_denied_accounts: Some(Vec::new()),
-        ..Default::default()
-    };
-    TenantNetworkPolicy::from_settings(&settings)
-        .unwrap()
-        .grant(Some(TenantAccount::from_committed_lease([1; 32])))
-        .unwrap()
-        .network()
-}
-
-fn good_placement() -> Placement {
-    Placement {
-        quota: DiskQuota::Enforced,
-        tenant_network: Some(tenant_network()),
-    }
-}
-
 fn instance_for(s: &PgSpec) -> PgInstance {
     PgInstance {
         container_id: "c-1".into(),
@@ -185,62 +184,50 @@ fn instance_for(s: &PgSpec) -> PgInstance {
     }
 }
 
+fn grant_for(tenant: TenantAccount, networks_on: bool) -> Option<TenantNetworkGrant> {
+    agent_executor::policy_for_tests(&ExecutorSettings {
+        tenant_networks: networks_on,
+        tenant_network_denied_accounts: Some(Vec::new()),
+        ..Default::default()
+    })
+    .expect("policy")
+    .grant(Some(tenant))
+}
+
+fn good_placement() -> Placement {
+    Placement {
+        grant: grant_for(TenantAccount::from_committed_lease([7u8; 32]), true).expect("grant"),
+    }
+}
+
+fn granted_network() -> TenantNetwork {
+    good_placement().grant.network()
+}
+
 #[tokio::test]
-async fn provision_is_refused_until_the_tenant_network_can_be_attached() {
-    // A valid placement still stops here: nothing reaches the engine, nothing is stored.
+async fn provision_attaches_the_granted_network_and_creates_once() {
     let engine = FakeEngine::default();
     let st = store("prov");
     let s = spec();
-    assert!(matches!(
-        provision(&engine, &st, &s, "pw-secret-value", &good_placement()).await,
-        Err(PgError::NotImplemented(_))
-    ));
-    assert!(engine.calls.lock().unwrap().is_empty());
-    assert!(!st.dir_for(&s.workload_id.to_string()).exists());
+    let inst = provision(&engine, &st, &s, "pw-secret-value", &good_placement())
+        .await
+        .unwrap();
+    assert_eq!(inst.container_id, "c-1");
+    let created = engine.created.lock().unwrap();
+    assert_eq!(
+        created[0].network.as_ref().map(|n| n.name().to_string()),
+        Some(granted_network().name().to_string())
+    );
+    assert_eq!(created[0].disk_quota, Some(s.disk_limits));
 }
 
 #[test]
-fn a_database_without_an_enforced_quota_outside_development_is_refused() {
-    let outside = Placement {
-        quota: DiskQuota::Waived { development: false },
-        tenant_network: Some(tenant_network()),
-    };
-    assert!(matches!(
-        check_placement(&outside),
-        Err(PgError::Refused(_))
-    ));
-    let dev = Placement {
-        quota: DiskQuota::Waived { development: true },
-        tenant_network: Some(tenant_network()),
-    };
-    assert!(check_placement(&dev).is_ok());
-    assert!(check_placement(&good_placement()).is_ok());
-}
-
-#[test]
-fn a_database_without_its_tenant_network_is_refused() {
-    let none = Placement {
-        quota: DiskQuota::Enforced,
-        tenant_network: None,
-    };
-    assert!(matches!(check_placement(&none), Err(PgError::Refused(_))));
-}
-
-#[tokio::test]
-async fn a_refused_placement_writes_no_secret_and_reaches_no_engine() {
-    let engine = FakeEngine::default();
-    let st = store("refused-placement");
-    let s = spec();
-    let waived = Placement {
-        quota: DiskQuota::Waived { development: false },
-        tenant_network: Some(tenant_network()),
-    };
-    assert!(matches!(
-        provision(&engine, &st, &s, "pw-secret-value", &waived).await,
-        Err(PgError::Refused(_))
-    ));
-    assert!(engine.calls.lock().unwrap().is_empty());
-    assert!(!st.dir_for(&s.workload_id.to_string()).exists());
+fn the_executor_refuses_a_grant_when_tenant_networks_are_off() {
+    // No grant, so no placement can be built and nothing reaches the engine. The database is
+    // never placed on the shared network instead (ADR-079 §6).
+    let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+    assert!(grant_for(tenant, false).is_none());
+    assert!(grant_for(tenant, true).is_some());
 }
 
 #[tokio::test]
@@ -248,7 +235,7 @@ async fn the_container_step_stores_the_password_as_a_file_and_creates_once() {
     let engine = FakeEngine::default();
     let st = store("prov");
     let s = spec();
-    let inst = create_database(&engine, &st, &s, "pw-secret-value")
+    let inst = create_database(&engine, &st, &s, "pw-secret-value", &good_placement())
         .await
         .unwrap();
     assert_eq!(inst.container_id, "c-1");
@@ -274,7 +261,9 @@ async fn a_host_without_the_policy_or_the_quota_creates_nothing() {
         };
         let st = store("refused");
         let s = spec();
-        assert!(create_database(&engine, &st, &s, "pw").await.is_err());
+        assert!(create_database(&engine, &st, &s, "pw", &good_placement())
+            .await
+            .is_err());
         assert!(engine.calls.lock().unwrap().is_empty());
         assert!(engine.volume_sizes.lock().unwrap().is_empty());
         assert!(!st.dir_for(&s.workload_id.to_string()).exists());
@@ -313,11 +302,16 @@ async fn start_proceeds_for_the_named_writer_and_stop_cleans_up() {
     let engine = FakeEngine::default();
     let st = store("ok");
     let s = spec();
-    let inst = create_database(&engine, &st, &s, "pw").await.unwrap();
+    let inst = create_database(&engine, &st, &s, "pw", &good_placement())
+        .await
+        .unwrap();
     start(&engine, &fence_writer(2), &inst, 1).await.unwrap();
     stop(&engine, &st, &inst).await.unwrap();
     let calls = engine.calls.lock().unwrap().clone();
-    assert_eq!(calls, vec!["create", "start", "stop", "remove"]);
+    assert_eq!(
+        calls,
+        vec!["ensure_tenant_network", "create", "start", "stop", "remove"]
+    );
     let dir = engine.created.lock().unwrap()[0]
         .secrets_dir
         .clone()
@@ -453,9 +447,11 @@ mod hardening {
             fail_volume: true,
             ..Default::default()
         };
-        assert!(create_database(&engine, &s, &spec, "pw-123-abc")
-            .await
-            .is_err());
+        assert!(
+            create_database(&engine, &s, &spec, "pw-123-abc", &good_placement())
+                .await
+                .is_err()
+        );
         assert!(
             !s.dir_for(&spec.workload_id.to_string()).exists(),
             "a failed provision must leave no secret on disk"
@@ -731,5 +727,752 @@ mod rotation_salt {
         assert!(!paths.state_file.exists());
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(other);
+    }
+}
+
+/// The real path against a local Docker daemon: create on the tenant network, check the network
+/// with the Docker CLI, then remove. Ignored by default. It needs a Docker host with overlay2 on
+/// XFS mounted with pquota (the disk limits are enforced there, and refused elsewhere), the
+/// workload network policy loaded, and the image named by `OPENINFRA_PGDB_TEST_IMAGE`. Run with
+/// `cargo test --workspace -- --ignored real_path`.
+#[tokio::test]
+#[ignore]
+async fn real_path_create_attach_remove() {
+    use agent_executor::BollardEngine;
+    let image = std::env::var("OPENINFRA_PGDB_TEST_IMAGE").expect("set the test image");
+    let engine = BollardEngine::connect()
+        .unwrap()
+        .with_probe_image(image.clone());
+    let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+    let mut s = spec();
+    s.image = image;
+    let placement = Placement {
+        grant: grant_for(tenant, true).expect("grant"),
+    };
+    let inst = provision(&engine, &store("real"), &s, "pw-real-path", &placement)
+        .await
+        .unwrap();
+    let out = std::process::Command::new("docker")
+        .args([
+            "inspect",
+            "--format",
+            "{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}",
+            &inst.container_id,
+        ])
+        .output()
+        .unwrap();
+    let nets = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        nets.contains("openinfra-tenant"),
+        "container is not on a tenant network: {nets}"
+    );
+    engine.remove(&inst.container_id).await.unwrap();
+    let gone = std::process::Command::new("docker")
+        .args(["inspect", &inst.container_id])
+        .output()
+        .unwrap();
+    assert!(
+        !gone.status.success(),
+        "container still present after removal"
+    );
+}
+
+#[test]
+fn a_placement_comes_only_from_the_executor_policy_for_the_verified_tenant() {
+    let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+    let other = TenantAccount::from_committed_lease([8u8; 32]);
+    let on = agent_executor::policy_for_tests(&ExecutorSettings {
+        tenant_networks: true,
+        tenant_network_denied_accounts: Some(Vec::new()),
+        ..Default::default()
+    })
+    .expect("policy");
+    let off = agent_executor::policy_for_tests(&ExecutorSettings {
+        tenant_networks: false,
+        tenant_network_denied_accounts: Some(Vec::new()),
+        ..Default::default()
+    })
+    .expect("policy");
+    let p = Placement::for_verified_tenant(&on, tenant).unwrap();
+    assert_eq!(p.tenant(), tenant);
+    assert_ne!(p.tenant(), other);
+    assert!(matches!(
+        Placement::for_verified_tenant(&off, tenant),
+        Err(PgError::Refused(_))
+    ));
+}
+
+mod backup_job_tests {
+    use super::*;
+    use crate::backup::backup_job;
+    use agent_core::epoch_fence::Observation;
+
+    fn writer(epoch: u32) -> EpochFence<String> {
+        let mut f = EpochFence::new("agent-a".to_string(), 10_000);
+        f.observe(
+            Observation {
+                epoch,
+                writer: "agent-a".to_string(),
+                finalized_height: 1,
+            },
+            0,
+        )
+        .unwrap();
+        f
+    }
+
+    #[tokio::test]
+    async fn the_job_takes_the_placements_network_and_requires_scram() {
+        let engine = FakeEngine::default();
+        let s = spec();
+        let job = backup_job(
+            &engine,
+            &s,
+            &writer(3),
+            &good_placement(),
+            0,
+            "pg-host",
+            "backup_job",
+            std::path::PathBuf::from("/tmp/unused"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            job.network.as_ref().map(|n| n.name().to_string()),
+            Some(granted_network().name().to_string())
+        );
+        assert!(job.env.iter().any(|e| e == "PGREQUIREAUTH=scram-sha-256"));
+        assert_eq!(job.disk_quota, Some(s.disk_limits));
+    }
+
+    #[tokio::test]
+    async fn the_job_is_refused_when_the_fence_is_not_current() {
+        let engine = FakeEngine::default();
+        let empty = EpochFence::new("agent-a".to_string(), 10_000);
+        assert!(backup_job(
+            &engine,
+            &spec(),
+            &empty,
+            &good_placement(),
+            0,
+            "pg-host",
+            "backup_job",
+            std::path::PathBuf::from("/tmp/unused"),
+        )
+        .await
+        .is_err());
+        assert!(engine.calls.lock().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod caller_tests {
+    use super::*;
+    use crate::caller::{
+        database_key, gate, place, recheck_write_gate, spec_from_block, withdraw, DatabasePath,
+        EpochReader,
+    };
+    use agent_api::proto::DatabaseBlock;
+    use agent_core::local_state::{LocalState, WorkloadPhase};
+
+    struct Epoch(Result<Observation<String>, ()>);
+    impl EpochReader for Epoch {
+        fn finalized(&self) -> Result<Observation<String>, PgError> {
+            self.0
+                .clone()
+                .map_err(|_| PgError::Refused("no finalized epoch".into()))
+        }
+    }
+
+    fn policy_on() -> agent_executor::TenantNetworkPolicy {
+        agent_executor::policy_for_tests(&agent_core::ExecutorSettings {
+            tenant_networks: true,
+            tenant_network_denied_accounts: Some(Vec::new()),
+            ..Default::default()
+        })
+        .expect("policy")
+    }
+
+    fn block() -> DatabaseBlock {
+        DatabaseBlock {
+            engine: "postgresql".into(),
+            version: 18,
+            image: DIGEST.into(),
+            members: 1,
+            storage_bytes: 1 << 30,
+            memory_bytes: 512 << 20,
+            nano_cpus: 1_000_000_000,
+            pids_limit: 256,
+            username: "tenant".into(),
+            database: "app".into(),
+            server_key: vec![9u8; 32],
+            reuse_lease_id: String::new(),
+        }
+    }
+
+    fn live_epoch() -> Epoch {
+        Epoch(Ok(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 10,
+        }))
+    }
+
+    const LEASE_END: i64 = 1_900_000_000;
+
+    /// A fresh local state on disk for one test, leaked so the test's paths can borrow it.
+    fn fresh_state() -> &'static LocalState {
+        let dir = std::env::temp_dir().join(format!("pgdb-state-{}", Uuid::new_v4()));
+        Box::leak(Box::new(LocalState::open(&dir).expect("state")))
+    }
+
+    fn path<'a>(
+        enabled: bool,
+        epochs: &'a Epoch,
+        policy: &'a agent_executor::TenantNetworkPolicy,
+    ) -> DatabasePath<'a> {
+        DatabasePath {
+            me: "agent-a".into(),
+            enabled,
+            container_bytes: 1 << 30,
+            max_staleness_ms: 10_000,
+            epochs,
+            policy,
+            state: fresh_state(),
+            max_workloads: 8,
+            disk_capacity_bytes: 1 << 40,
+        }
+    }
+
+    #[test]
+    fn a_block_is_refused_while_the_flag_is_off() {
+        let (e, a) = (live_epoch(), policy_on());
+        let b = block();
+        assert!(matches!(
+            gate(&path(false, &e, &a), Some(&b)),
+            Err(PgError::Refused(_))
+        ));
+        assert!(!gate(&path(false, &e, &a), None).unwrap());
+        assert!(gate(&path(true, &e, &a), Some(&b)).unwrap());
+    }
+
+    #[tokio::test]
+    async fn with_the_flag_off_nothing_is_created() {
+        let engine = FakeEngine::default();
+        let st = store("caller-off");
+        let (e, a) = (live_epoch(), policy_on());
+        let r = place(
+            &engine,
+            &st,
+            &path(false, &e, &a),
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            TenantAccount::from_committed_lease([7u8; 32]),
+            1,
+        )
+        .await;
+        assert!(matches!(r, Err(PgError::Refused(_))));
+        assert!(engine.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_spec_without_a_database_places_nothing() {
+        let engine = FakeEngine::default();
+        let st = store("caller-none");
+        let (e, a) = (live_epoch(), policy_on());
+        let r = place(
+            &engine,
+            &st,
+            &path(true, &e, &a),
+            None,
+            "lease-1",
+            LEASE_END,
+            TenantAccount::from_committed_lease([7u8; 32]),
+            1,
+        )
+        .await
+        .unwrap();
+        assert!(r.is_none());
+        assert!(engine.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn with_the_flag_on_the_block_places_on_the_tenant_network() {
+        let engine = FakeEngine::default();
+        let st = store("caller-on");
+        let (e, a) = (live_epoch(), policy_on());
+        let (_inst, fence) = place(
+            &engine,
+            &st,
+            &path(true, &e, &a),
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            TenantAccount::from_committed_lease([7u8; 32]),
+            1,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(fence.check_write(2).is_ok());
+        let created = engine.created.lock().unwrap();
+        assert_eq!(
+            created[0].network.as_ref().map(|n| n.name().to_string()),
+            Some(granted_network().name().to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_epoch_creates_nothing() {
+        let engine = FakeEngine::default();
+        let st = store("caller-epoch");
+        let (e, a) = (Epoch(Err(())), policy_on());
+        assert!(place(
+            &engine,
+            &st,
+            &path(true, &e, &a),
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            TenantAccount::from_committed_lease([7u8; 32]),
+            1,
+        )
+        .await
+        .is_err());
+        assert!(engine.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_block_must_be_stage_one() {
+        let w = Uuid::new_v4();
+        assert!(spec_from_block(&block(), w, 1 << 30).is_ok());
+        for bad in [
+            DatabaseBlock {
+                version: 16,
+                ..block()
+            },
+            DatabaseBlock {
+                members: 2,
+                ..block()
+            },
+            DatabaseBlock {
+                engine: "mysql".into(),
+                ..block()
+            },
+            DatabaseBlock {
+                image: "postgres:18".into(),
+                ..block()
+            },
+            DatabaseBlock {
+                server_key: vec![1u8; 31],
+                ..block()
+            },
+            DatabaseBlock {
+                storage_bytes: 0,
+                ..block()
+            },
+        ] {
+            assert!(spec_from_block(&bad, w, 1 << 30).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_record_naming_another_writer_creates_nothing() {
+        // DP5: this Agent is "agent-a" in the fixture. The record names "agent-b".
+        let engine = FakeEngine::default();
+        let st = store("caller-dp5");
+        let other = Epoch(Ok(Observation {
+            epoch: 3,
+            writer: "agent-b".into(),
+            finalized_height: 10,
+        }));
+        let a = policy_on();
+        let r = place(
+            &engine,
+            &st,
+            &path(true, &other, &a),
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            TenantAccount::from_committed_lease([7u8; 32]),
+            1,
+        )
+        .await;
+        assert!(r.is_err());
+        assert!(engine.calls.lock().unwrap().is_empty());
+    }
+
+    /// DP14 part 2: withdrawing a placement stops it, removes its volume and secrets, and holds no slot.
+    #[tokio::test]
+    async fn a_withdrawn_placement_is_stopped_wiped_and_holds_nothing() {
+        let engine = FakeEngine::default();
+        let st = store("caller-withdraw");
+        let mine = Epoch(Ok(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 10,
+        }));
+        let a = policy_on();
+        let state = fresh_state();
+        let p = DatabasePath {
+            state,
+            ..path(true, &mine, &a)
+        };
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed");
+        let key = crate::database_secret_key(database_key(&tenant, "lease-1"));
+        assert!(withdraw(&engine, &st, &p, &tenant, "lease-1")
+            .await
+            .expect("withdraw"));
+        let calls = engine.calls.lock().unwrap().clone();
+        assert!(calls.contains(&"stop".to_string()));
+        assert!(calls.contains(&"remove_volume".to_string()));
+        assert!(state
+            .volume_retentions()
+            .expect("read")
+            .iter()
+            .all(|(id, _)| id != &key));
+        let record = state.workload(&key).expect("record");
+        assert!(!record.phase.consumes_capacity());
+        // Withdrawing again finds nothing left to undo once it is done.
+        assert!(withdraw(&engine, &st, &p, &tenant, "lease-1").await.is_ok());
+    }
+
+    /// DP16 revision 3: the entrypoint's superuser is the Agent's fixed name, never the tenant's role.
+    #[test]
+    fn the_entrypoint_superuser_is_never_the_tenant_role() {
+        let mut s = spec();
+        s.username = "tenant_app".into();
+        s.database = "tenantdb".into();
+        let container = container_spec(&s, std::env::temp_dir(), &granted_network());
+        assert!(container
+            .env
+            .iter()
+            .any(|e| e == &format!("POSTGRES_USER={ADMIN_USER}")));
+        assert!(!container
+            .env
+            .iter()
+            .any(|e| e == "POSTGRES_USER=tenant_app"));
+    }
+
+    /// DP15: a live database stops, and keeps its volume, once this Agent is no longer the writer.
+    #[tokio::test]
+    async fn a_database_stops_when_this_agent_is_no_longer_the_writer() {
+        let engine = FakeEngine::default();
+        let st = store("caller-dp15-stop");
+        let mine = Epoch(Ok(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 10,
+        }));
+        let a = policy_on();
+        let state = fresh_state();
+        let p = DatabasePath {
+            state,
+            ..path(true, &mine, &a)
+        };
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed while this Agent is the writer");
+        assert!(recheck_write_gate(&engine, &p, 2)
+            .await
+            .expect("recheck")
+            .is_empty());
+        assert!(!engine.calls.lock().unwrap().contains(&"stop".to_string()));
+
+        let theirs = Epoch(Ok(Observation {
+            epoch: 4,
+            writer: "agent-b".into(),
+            finalized_height: 11,
+        }));
+        let q = DatabasePath {
+            epochs: &theirs,
+            state,
+            ..path(true, &theirs, &a)
+        };
+        let stopped = recheck_write_gate(&engine, &q, 3).await.expect("recheck");
+        assert_eq!(stopped.len(), 1);
+        assert!(engine.calls.lock().unwrap().contains(&"stop".to_string()));
+        let held = state
+            .volume_retentions()
+            .expect("read")
+            .into_iter()
+            .find(|(id, _)| id == &stopped[0])
+            .expect("the volume is still held");
+        assert!(held.1.retained_until.is_some());
+    }
+
+    /// DP15: a database whose epoch cannot be read is stopped too; no reader means refused.
+    #[tokio::test]
+    async fn a_database_stops_when_the_epoch_cannot_be_read() {
+        let engine = FakeEngine::default();
+        let st = store("caller-dp15-noreader");
+        let mine = Epoch(Ok(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 10,
+        }));
+        let a = policy_on();
+        let state = fresh_state();
+        let p = DatabasePath {
+            state,
+            ..path(true, &mine, &a)
+        };
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed");
+        let none = Epoch(Err(()));
+        let q = DatabasePath {
+            epochs: &none,
+            state,
+            ..path(true, &none, &a)
+        };
+        assert_eq!(
+            recheck_write_gate(&engine, &q, 2)
+                .await
+                .expect("recheck")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn the_database_key_comes_from_the_tenant_and_the_lease_only() {
+        let t7 = TenantAccount::from_committed_lease([7u8; 32]);
+        let t8 = TenantAccount::from_committed_lease([8u8; 32]);
+        // Same tenant and lease: the same key. Another tenant or another lease: another key.
+        assert_eq!(database_key(&t7, "lease-1"), database_key(&t7, "lease-1"));
+        assert_ne!(database_key(&t7, "lease-1"), database_key(&t8, "lease-1"));
+        assert_ne!(database_key(&t7, "lease-1"), database_key(&t7, "lease-2"));
+    }
+
+    #[tokio::test]
+    async fn a_placement_is_recorded_under_its_lease_with_its_capacity_slot() {
+        let engine = FakeEngine::default();
+        let st = store("caller-record");
+        let (e, a) = (live_epoch(), policy_on());
+        let p = path(true, &e, &a);
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let key = crate::database_secret_key(database_key(&tenant, "lease-1"));
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await
+        .unwrap();
+        let record = p.state.workload(&key).expect("recorded");
+        assert_eq!(record.lease_id, "lease-1");
+        assert_eq!(record.lease_end, Some(LEASE_END));
+        assert_eq!(record.tenant, Some(tenant.account()));
+        assert!(record.container_id.is_some());
+        assert_eq!(record.phase, WorkloadPhase::Starting);
+        assert!(record.phase.consumes_capacity());
+    }
+
+    #[tokio::test]
+    async fn a_database_takes_no_slot_beyond_max_workloads_and_creates_nothing() {
+        let engine = FakeEngine::default();
+        let st = store("caller-slot");
+        let (e, a) = (live_epoch(), policy_on());
+        let mut p = path(true, &e, &a);
+        p.max_workloads = 1;
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await
+        .unwrap();
+        let before = engine.calls.lock().unwrap().len();
+        let refused = place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-2",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await;
+        assert!(refused.is_err());
+        assert_eq!(engine.calls.lock().unwrap().len(), before);
+    }
+
+    #[tokio::test]
+    async fn a_recorded_database_survives_a_restart_with_its_lease_end() {
+        let engine = FakeEngine::default();
+        let st = store("caller-restart");
+        let (e, a) = (live_epoch(), policy_on());
+        let dir = std::env::temp_dir().join(format!("pgdb-restart-{}", Uuid::new_v4()));
+        let state = LocalState::open(&dir).expect("state");
+        let p = DatabasePath {
+            state: &state,
+            ..path(true, &e, &a)
+        };
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let key = crate::database_secret_key(database_key(&tenant, "lease-1"));
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await
+        .unwrap();
+        drop(p);
+        drop(state);
+        let reopened = LocalState::open(&dir).expect("reopen");
+        let record = reopened.workload(&key).expect("still recorded");
+        assert_eq!(record.lease_end, Some(LEASE_END));
+        assert!(record.container_id.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_tenant_at_the_cap_of_four_database_volumes_gets_no_fifth_and_nothing_is_created() {
+        use agent_core::local_state::VolumeRetention;
+        let engine = FakeEngine::default();
+        let st = store("caller-cap");
+        let (e, a) = (live_epoch(), policy_on());
+        let p = path(true, &e, &a);
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        for n in 0..4 {
+            let id = format!("retained-{n}");
+            p.state
+                .begin_volume_retention(
+                    &id,
+                    &VolumeRetention {
+                        tenant: tenant.account(),
+                        volume_name: format!("v-{n}"),
+                        retained_until: None,
+                        volume_bytes: 1 << 30,
+                    },
+                )
+                .unwrap();
+            p.state.retain_volume_until(&id, LEASE_END).unwrap();
+        }
+        let r = place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-3",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await;
+        assert!(r.is_err());
+        assert!(engine.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_volume_that_does_not_fit_beside_the_held_ones_creates_nothing() {
+        let engine = FakeEngine::default();
+        let st = store("caller-disk");
+        let (e, a) = (live_epoch(), policy_on());
+        let mut p = path(true, &e, &a);
+        // The disk holds exactly one of the fixture's 1 GiB volumes.
+        p.disk_capacity_bytes = 1 << 30;
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await
+        .unwrap();
+        let before = engine.calls.lock().unwrap().len();
+        let refused = place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-2",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await;
+        assert!(refused.is_err());
+        assert_eq!(engine.calls.lock().unwrap().len(), before);
+        assert!(p
+            .state
+            .workload(&crate::database_secret_key(database_key(
+                &tenant, "lease-2"
+            )))
+            .is_err());
+    }
+
+    #[test]
+    fn a_reuse_request_is_refused_until_the_reuse_path_is_accepted() {
+        let reuse = DatabaseBlock {
+            reuse_lease_id: "lease-0".into(),
+            ..block()
+        };
+        assert!(spec_from_block(&reuse, Uuid::new_v4(), 1 << 30).is_err());
+        assert!(spec_from_block(&block(), Uuid::new_v4(), 1 << 30).is_ok());
+    }
+
+    #[test]
+    fn a_database_record_is_in_a_key_space_no_workload_id_can_reach() {
+        let t = TenantAccount::from_committed_lease([7u8; 32]);
+        let key = crate::database_secret_key(database_key(&t, "lease-1"));
+        assert!(key.starts_with("pgdb-"));
+        // A tenant's workload id must be a plain UUID, so it can never equal a database key.
+        assert!(uuid::Uuid::parse_str(&key).is_err());
     }
 }
