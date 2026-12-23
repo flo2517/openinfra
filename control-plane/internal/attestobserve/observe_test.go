@@ -70,10 +70,15 @@ func goodExport(provider [32]byte) blockchainbridge.TenantExport {
 		Consumer: "0x" + strings.Repeat("22", 32), Bridge: "none", ResourceHash: "0x" + strings.Repeat("33", 32),
 		State: "completed", End: "50", TerminalBlock: "50", ScheduledAt: "40",
 		Scope: "consumer-signed", Answer: "holds",
+		HeadNumber: "100", HeadHash: hex0x([32]byte{0xbb}), HeadState: "completed", HeadTerminalBlock: "50",
 	}
 }
 
-func opts(provider [32]byte) Options { return Options{Provider: provider, Genesis: testGenesis} }
+const testSubject = "provider:w1"
+
+func opts(provider [32]byte) Options {
+	return Options{Provider: provider, Genesis: testGenesis, Subject: testSubject}
+}
 
 func TestTheStoppedLeaseIsShownWithItsReasonAndWhoAsked(t *testing.T) {
 	p := newSigner(t)
@@ -82,8 +87,14 @@ func TestTheStoppedLeaseIsShownWithItsReasonAndWhoAsked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.State != "STOPPED" || got.StopReason != "LEASE_COMPLETED" || got.CompletedBy != "consumer-signed" {
+	if got.State != "STOPPED" || got.StopReason != "LEASE_COMPLETED" || got.WhoAsked != "consumer-signed" {
 		t.Fatalf("want STOPPED, LEASE_COMPLETED, consumer-signed; got %+v", got)
+	}
+	if got.Verdict != VerdictVerified || len(got.Reasons) != 0 {
+		t.Fatalf("a passing log is verified with no reasons: %+v", got)
+	}
+	if got.AsOf != "as of block 100" || len(got.Limits) == 0 {
+		t.Fatalf("the result says as of when, and what it cannot establish: %q %v", got.AsOf, got.Limits)
 	}
 	if !strings.HasPrefix(got.StopReasonCheck, "passes") {
 		t.Fatalf("LEASE_COMPLETED at the anchor must pass: %q", got.StopReasonCheck)
@@ -102,7 +113,18 @@ func TestACutLogIsRefusedWhenTheLeaseIsOver(t *testing.T) {
 	p := newSigner(t)
 	entries := chainOf(p, testLease, anchorHash, [2]string{"RUNNING", runningJSON})
 	if _, err := Observe(entries, goodExport(p.PublicKey()), opts(p.PublicKey())); err == nil {
-		t.Fatal("a log without its STOPPED entry must be refused when the lease is completed")
+		t.Fatal("a log without its STOPPED entry must be refused when the lease completed by the head")
+	}
+	// The same log against a head where the lease is still active is a RUNNING
+	// log that cannot be stopped yet: not verified, never a pass.
+	export := goodExport(p.PublicKey())
+	export.HeadState, export.State, export.Scope, export.Answer = "active", "active", "not-verified", "not-verified"
+	got, err := Observe(entries, export, opts(p.PublicKey()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Verdict != VerdictNotVerified {
+		t.Fatalf("a running log is not verified: %+v", got)
 	}
 }
 
@@ -123,8 +145,22 @@ func TestAProviderWithKeyHistoryIsNotVerifiedNotFailed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("key history means not verified, never a failure: %v", err)
 	}
-	if !strings.HasPrefix(got.Signers[0].Check, "not verified") {
-		t.Fatalf("signer check: %+v", got.Signers)
+	if !strings.HasPrefix(got.Signers[0].Check, "not verified") || got.Verdict != VerdictNotVerified {
+		t.Fatalf("signer check and verdict: %+v", got)
+	}
+}
+
+func TestAStrangersKeyWithKeyHistoryNeverPasses(t *testing.T) {
+	p, stranger := newSigner(t), newSigner(t)
+	entries := chainOf(stranger, testLease, anchorHash, [2]string{"RUNNING", runningJSON}, [2]string{"STOPPED", stoppedJSON})
+	export := goodExport(p.PublicKey())
+	export.ProviderKeyHistory = true
+	got, err := Observe(entries, export, opts(p.PublicKey()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Verdict != VerdictNotVerified {
+		t.Fatalf("one unverified signer makes the whole result not verified: %+v", got)
 	}
 }
 
@@ -174,8 +210,80 @@ func TestATerminalBlockAfterTheAnchorIsNotVerified(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(got.StopReasonCheck, "not verified") {
+	if got.Verdict != VerdictNotVerified || !strings.HasPrefix(got.StopReasonCheck, "not verified") {
 		t.Fatalf("a terminal block above the anchor must not pass: %q", got.StopReasonCheck)
+	}
+}
+
+func TestACommitmentThatIsNotTheLeasesResourceHashIsRefused(t *testing.T) {
+	p := newSigner(t)
+	other := `{"commitment_status":"verified","container_id":"c1","layout":2,"spec_commitment":"` + strings.Repeat("ab", 32) + `","state":"RUNNING"}`
+	entries := chainOf(p, testLease, anchorHash, [2]string{"RUNNING", other}, [2]string{"STOPPED", stoppedJSON})
+	if _, err := Observe(entries, goodExport(p.PublicKey()), opts(p.PublicKey())); err == nil {
+		t.Fatal("a verified commitment other than the lease's resource hash must be refused")
+	}
+}
+
+func TestAnotherSubjectIsRefused(t *testing.T) {
+	p := newSigner(t)
+	entries := chainOf(p, testLease, anchorHash, [2]string{"RUNNING", runningJSON}, [2]string{"STOPPED", stoppedJSON})
+	o := opts(p.PublicKey())
+	o.Subject = "provider:w2"
+	if _, err := Observe(entries, goodExport(p.PublicKey()), o); err == nil {
+		t.Fatal("a log of another subject must be refused")
+	}
+}
+
+func TestACustodialStopNeverPasses(t *testing.T) {
+	p := newSigner(t)
+	entries := chainOf(p, testLease, anchorHash, [2]string{"RUNNING", runningJSON}, [2]string{"STOPPED", stoppedJSON})
+	export := goodExport(p.PublicKey())
+	export.Scope = "custodial"
+	got, err := Observe(entries, export, opts(p.PublicKey()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.WhoAsked != "custodial" || got.Verdict != VerdictNotVerified {
+		t.Fatalf("a custodial request is shown as custodial and never passes: %+v", got)
+	}
+}
+
+func TestAnActiveLeaseWithAHoldsAnswerIsNotConsumerSigned(t *testing.T) {
+	p := newSigner(t)
+	entries := chainOf(p, testLease, anchorHash, [2]string{"RUNNING", runningJSON}, [2]string{"STOPPED", stoppedJSON})
+	export := goodExport(p.PublicKey())
+	export.State = "active"
+	got, err := Observe(entries, export, opts(p.PublicKey()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.WhoAsked == "consumer-signed" {
+		t.Fatalf("an active lease is not a tenant's completion: %+v", got)
+	}
+}
+
+func TestAnExpiredLeaseIsNotVerifiedNotCut(t *testing.T) {
+	p := newSigner(t)
+	entries := chainOf(p, testLease, anchorHash, [2]string{"RUNNING", runningJSON})
+	export := goodExport(p.PublicKey())
+	export.HeadState, export.State = "expired", "expired"
+	got, err := Observe(entries, export, opts(p.PublicKey()))
+	if err != nil {
+		t.Fatalf("an expired lease is not verified, not refused: %v", err)
+	}
+	if got.Verdict != VerdictNotVerified {
+		t.Fatalf("verdict: %+v", got)
+	}
+}
+
+func TestAnExportOfAnotherLastEntryIsRefused(t *testing.T) {
+	p := newSigner(t)
+	entries := chainOf(p, testLease, anchorHash, [2]string{"RUNNING", runningJSON})
+	export := goodExport(p.PublicKey())
+	export.HeadState, export.State = "active", "active"
+	export.Anchor = hex0x([32]byte{0xcc})
+	if _, err := Observe(entries, export, opts(p.PublicKey())); err == nil {
+		t.Fatal("the export must be for the log's last entry's anchor")
 	}
 }
 
@@ -208,10 +316,15 @@ func TestTheExportRefusesUnknownRepeatedAndTrailingData(t *testing.T) {
 		t.Fatalf("a good export parses: %v", err)
 	}
 	for name, data := range map[string]string{
-		"unknown key":    strings.Replace(string(good), "{", `{"extra":1,`, 1),
-		"repeated key":   strings.Replace(string(good), "{", `{"lease":"7",`, 1),
-		"trailing data":  string(good) + " x",
-		"another format": strings.Replace(string(good), "openinfra-tenant-export/2", "openinfra-tenant-export/1", 1),
+		"unknown key":     strings.Replace(string(good), "{", `{"extra":1,`, 1),
+		"repeated key":    strings.Replace(string(good), "{", `{"lease":"7",`, 1),
+		"trailing data":   string(good) + " x",
+		"another format":  strings.Replace(string(good), "openinfra-tenant-export/3", "openinfra-tenant-export/2", 1),
+		"capitalised key": strings.Replace(string(good), `"lease"`, `"Lease"`, 1),
+		"missing key":     strings.Replace(string(good), `"host":"node.example",`, "", 1),
+		"null value":      strings.Replace(string(good), `"bridge":"none"`, `"bridge":null`, 1),
+		"unknown state":   strings.Replace(string(good), `"state":"completed"`, `"state":"unknown"`, 1),
+		"unknown answer":  strings.Replace(string(good), `"answer":"holds"`, `"answer":"yes"`, 1),
 	} {
 		if _, err := ParseExport([]byte(data)); err == nil {
 			t.Fatalf("%s must be refused", name)
