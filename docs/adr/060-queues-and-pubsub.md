@@ -587,60 +587,76 @@ Status: **Proposed**. Built on `claude/queue-create` after the text is in, in it
 ## Amendment 6: a separate dead-letter queue through the registry (Proposed, 2026-12-23)
 
 Proposed after the queue registry landed on `main` (ADR-073, runtime 38, owner-keyed records per its Amendment 2). Amendment 1
-deferred a separate dead-letter queue to this gate. It is the next stage named by Amendment 1 (option 1, "revisit a separate
-dead-letter queue with the queue registry gate"). Refs #351.
+deferred a separate dead-letter queue to this gate. Refs #351. Rewritten after the security review of #870 (QG1 to QG7): the first
+text could not be built on the store and node as they are, so it is replaced by the way below.
 
 ### What it changes
 
-Amendment 1's option 2 becomes the plan: a message that reaches `max_receives` moves to a **dead-letter queue owned by the
-consumer**, a normal registered queue with its own id and retention. The move keeps the original signed entry as opaque bytes,
-so the original producer's signature is not re-made. The dead-letter marker of Amendment 1 stays in the store until the
-dead-letter queue has the entry, so no message can be moved twice or lost in between.
+When a message reaches `max_receives`, the consumer that received it can forward it to a **dead-letter queue owned by that
+consumer**, a normal registered queue with its own id and retention. The forward is an ordinary `Append` by the consumer. The
+original signed entry is carried inside it, byte for byte, so the original producer's signature is kept and checked again by the
+reader. The node never trusts the forwarder about what the original said.
 
-### Id and owner
+### Who forwards, and the entry
 
-- The dead-letter queue's owner is the consumer's account. Its id is `queue_id = source_queue_id || "/dead"` (the source id
-  and the suffix, length-prefixed as §2 requires), so the id names its source and is unique per (consumer, source).
-- The owner is the signer of `register` (ADR-073 Amendment 2), so no other account can take the id.
-- Its record is one entry in the registry, with the same commitment rules as any queue (ADR-073 Amendment 1). No new on-chain fact.
+- Only the consumer that owns the dead-letter queue forwards, and only its own dead letters. The source queue's owner does not
+  co-sign: the entry was already delivered to this consumer, so forwarding gives no new right. Another consumer of the source
+  cannot fill this consumer's queue.
+- The dead-letter queue has one producer and one consumer, both the consumer account. The owner is the same account (ADR-073
+  Amendment 2). Writer and reader are one party, so a forged forward only fools its own author.
+- The outer entry is an ordinary entry in the consumer's own chain: its sequence, the previous entry hash, and a fresh deadline are the
+  consumer's. Its sealed body is the original entry unchanged: the core, the producer's signature, the producer's composite public
+  key, the ciphertext, the source owner, the source queue id, and the source policy version. The reader verifies the original
+  signature with the producer key it pinned from the source's commitment. No node check depends on the source's current policy, so
+  an owner who replaced a producer key (Amendment 4) does not strand old dead letters.
+- No new append path and no exemption in the node: the store takes the outer entry like any other, with its own sequence and
+  deadline. The original's sequence and deadline stay inside the sealed body.
+- **The signing key.** The consumer needs a composite signing key, which it does not have today (its key is the KEM key of
+  `consumer-key`). It is generated at setup with the composite scheme (ADR-050), its Ed25519 part is the consumer's account, and it
+  is stored like a producer key (mode 0600, the ML-DSA seed beside it). Its public key is the producer key of the dead-letter queue's
+  policy. This is a new `tenantctl` step and no on-chain fact.
 
-### How an entry gets in (the decision that needs review)
+### Id, size, retention
 
-A normal append needs the entry's producer to sign it, and the dead-letter queue's producers would be the source queue's producers.
-Two options, recommended first:
+- Id: `blake2b-256("openinfra/queue-dead/v1" || source_owner || len(source_queue_id) || source_queue_id)`, 32 bytes. Ids belong to an
+  owner, and two owners may use the same raw id, so the owner is in the hash. The consumer is the owner of the dead-letter queue, so
+  one consumer gets one dead-letter queue per source. The hash is also the registry key form, so no raw id is used as a key (QG8).
+- Size: an entry holds up to 256 KiB of signature and ciphertext, and the outer entry adds the composite key, its signature and the
+  seal. A dead letter near the limit therefore cannot be forwarded. The limit for a forwarded entry is lowered so the outer entry
+  fits, or the entry stays a marker only (QG6). The exact number is set in the first code PR, with a test at the limit.
+- Retention: at most 14 days, the maximum of Q3 (QG5). The default is the source's retention (Q4), which is 14 days at most as well.
+  A forward made later than the source's retention ends is refused, so a copy never outlives its source's erasure date (QG5).
+  Erasure follows §10: the ciphertext is deleted when the dead-letter queue's retention ends.
 
-1. **Forwarding append, verified against the source.** The consumer sends the original entry bytes to the dead-letter queue's node.
-   The node accepts it only if the entry verifies under the source queue's policy (producer pinned by the source's commitment, the
-   composite signature, the ciphertext hash, §2). The forwarded entry keeps its original sequence number and `entry_hash`, and the
-   dead-letter queue records the source queue id and sequence in its own entry header. No re-signing, so a consumer cannot forge an
-   entry that the producer did not sign.
-2. **Re-sign by the consumer.** The consumer wraps the entry in a new entry it signs. Simpler to verify, but the producer's signature
-   is lost and the dead-letter queue has to trust the consumer about what the original said. Rejected unless option 1 cannot be built.
+### Marker, forward, and the state in between
 
-### Rules
-
-- The dead-letter queue is read by its owner only, in the same paged form as `DeadLetterRead` (Amendment 5): the owner reads and
-  acks its own dead letters. Nothing in the dead-letter queue can be redelivered to another consumer.
-- A forwarded entry that fails verification is refused and stays marked in the source store; the consumer sees the refusal, so a
-  dead letter is never silently dropped.
-- Retention of the dead-letter queue is its own policy (default 30 days, Open question 3). Erasure follows §10: the entry's ciphertext
-  is deleted when the dead-letter queue's retention ends.
-- Replays: a forwarded entry is identified by (source queue id, producer, sequence, entry_hash). A second forward of the same tuple is
-  idempotent and returns the first result.
+- Today a dead-letter marker is final, and it counts like an ack for freeing space. A dead letter not yet forwarded would disappear
+  with its segment, so this changes: the source keeps the message until the forward is confirmed.
+- The source marker is removed only after W replicas of the dead-letter queue hold the same outer entry hash. Until then the message
+  is in the state `forwarding`: it is not redelivered and not freed. A forward must be done before the source's retention ends; after
+  that the source frees the message and the dead letter is lost, so the consumer sees the message as expired, not as forwarded.
+- A message is never in neither place without the consumer being told (QG4): "never in both" across two queues cannot be had,
+  "never in neither" can.
+- A forward that times out is retried with the same outer entry: the dead-letter queue returns the existing entry for the same
+  (source owner, source queue id, producer, sequence, entry hash), so a retry is idempotent.
 
 ### Open for review (not decided here)
 
-- **The deposit.** `register` is free on the testnet (ADR-073). Whether a registration needs a deposit is a question for Florian
-  and stays open; this amendment does not build it, and it is not to be opened to a real network until it is decided.
-- **Who may forward.** Option 1 lets any holder of a consumer lease on the source forward its dead letters. Whether the owner of the
-  source queue must co-sign is open.
-- **Which node holds the dead-letter queue.** It needs the same placement as the source queue (Amendment 2), with no Control Plane
-  authority.
+- **The deposit.** `register` is free on the testnet (ADR-073). Whether a registration needs a deposit is a question for Florian and
+  stays open; this amendment does not build it, and it is not to be opened to a real network until it is decided.
+- **Quota.** A queue owner has 64 queues, and `retire` gives no place back (ADR-073). A consumer of many sources runs out of
+  dead-letter queues. Whether a dead-letter queue is shared per consumer, or freed after use, is open.
+- **Which node holds the dead-letter queue.** It needs the placement of the source queue (Amendment 2), with W of its own replicas,
+  and no Control Plane authority.
 
 ### Tests required before code
 
-- A forwarded entry with a wrong producer signature, a wrong `entry_hash`, or a source sequence that is not dead-lettered is refused.
-- A forward that is retried after a timeout is idempotent.
-- A dead letter is never in both the source's dead-letter marker and the dead-letter queue without the marker removed in order.
-- The dead-letter queue refuses a read by anyone but its owner.
+- A forward whose sealed original has a wrong producer signature, a wrong entry hash, or a wrong source owner is refused by the
+  reader, not by the node.
+- A forward whose outer entry is not the consumer's next sequence in its own chain is refused by the node.
+- A forward after the source's retention ends is refused.
+- A forward retried after a timeout returns the same entry.
+- A message is never freed from the source before W dead-letter replicas hold its outer entry hash.
+- The dead-letter queue refuses an append or a read by anyone but its consumer.
+- A dead letter at the size limit either forwards or is refused with its reason, and the test covers the limit.
 - Break each check on purpose and see the test fail (the same rule as QA3b).
