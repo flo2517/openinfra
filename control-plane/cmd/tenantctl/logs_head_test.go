@@ -182,27 +182,37 @@ func TestProgressAlertsWhenAHeadWasWithheld(t *testing.T) {
 	}
 }
 
-// The old-heads listing keeps the newest verified heads per segment and never the progress head.
-func TestOldHeadNamesKeepsNewestAndTheProgressHead(t *testing.T) {
+// The old-heads listing (SG23, SG21): a checked head whose name matches can be listed, but never the
+// progress head, never a head that is not checked, and never a copy under another name.
+func TestOldHeadNamesOnlyListsCheckedHeadsWithMatchingNames(t *testing.T) {
 	blob, pub := headRustVector(t)
+	rpc := fakeRPC{hash: filled(0xbb)}
 	dir := t.TempDir()
-	for i := 0; i < 3; i++ {
-		name := "head-" + strings.Repeat("0", 19) + string(rune('0'+i)) + "-none.head"
-		if err := os.WriteFile(filepath.Join(dir, name), blob, 0o600); err != nil {
-			t.Fatal(err)
-		}
+	good := "head-00000000000000001234-00000000000000000007.head"
+	if err := os.WriteFile(filepath.Join(dir, good), blob, 0o600); err != nil {
+		t.Fatal(err)
 	}
-	names, err := oldHeadNames(dir, 42, observationbatch.StreamStdout, pub, filled(0xaa), 3, 0)
-	if err != nil || len(names) != 0 {
-		t.Fatalf("with three kept, nothing is old: %v %v", names, err)
+	names, err := oldHeadNames(dir, 42, observationbatch.StreamStdout, pub, filled(0xaa), rpc, 1_300, 0, 0)
+	if err != nil || len(names) != 1 || names[0] != good {
+		t.Fatalf("a checked head with its own name is listed: %v %v", names, err)
 	}
-	names, err = oldHeadNames(dir, 42, observationbatch.StreamStdout, pub, filled(0xaa), 2, 0)
-	if err != nil || len(names) != 1 {
-		t.Fatalf("keeping two of three leaves one old head: %v %v", names, err)
+	if names, _ := oldHeadNames(dir, 42, observationbatch.StreamStdout, pub, filled(0xaa), rpc, 1_300, 1, 0); len(names) != 0 {
+		t.Fatalf("the newest checked head is kept: %v", names)
 	}
-	// All three have the same signed height (1234): keeping only the progress height keeps them all.
-	names, err = oldHeadNames(dir, 42, observationbatch.StreamStdout, pub, filled(0xaa), 2, 1234)
-	if err != nil || len(names) != 0 {
-		t.Fatalf("the progress head was listed for removal: %v %v", names, err)
+	if names, _ := oldHeadNames(dir, 42, observationbatch.StreamStdout, pub, filled(0xaa), rpc, 1_300, 0, 1234); len(names) != 0 {
+		t.Fatalf("the progress head was listed: %v", names)
+	}
+	if names, _ := oldHeadNames(dir, 42, observationbatch.StreamStdout, pub, filled(0xaa), rpc, 1_000, 0, 0); len(names) != 0 {
+		t.Fatalf("a head beyond the finalized height plus slack was listed: %v", names)
+	}
+	if names, _ := oldHeadNames(dir, 42, observationbatch.StreamStdout, pub, filled(0xaa), fakeRPC{hash: filled(0xcc)}, 1_300, 0, 0); len(names) != 0 {
+		t.Fatalf("a head with a hash that is not the finalized block was listed: %v", names)
+	}
+	copyName := "head-00000000000000009999-00000000000000000007.head"
+	if err := os.WriteFile(filepath.Join(dir, copyName), blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if names, _ := oldHeadNames(dir, 42, observationbatch.StreamStdout, pub, filled(0xaa), rpc, 10_000, 0, 0); len(names) != 1 {
+		t.Fatalf("a copy under a name that does not match its signed height was listed: %v", names)
 	}
 }
