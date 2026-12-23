@@ -243,7 +243,7 @@ pub fn usable_address(address: IpAddr) -> bool {
         && !local_or_group
 }
 
-fn check_peers(peers: &[Peer]) -> Result<(), String> {
+pub(crate) fn check_peers(peers: &[Peer]) -> Result<(), String> {
     if peers.len() >= usize::from(MAX_MEMBERS) {
         return Err("more peers than a network can have".into());
     }

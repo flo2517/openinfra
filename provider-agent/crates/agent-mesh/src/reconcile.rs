@@ -9,6 +9,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 
+use crate::helper::usable_address;
 use crate::protocol::{Handshake, Peer};
 use crate::secret::Key;
 
@@ -99,8 +100,14 @@ impl RecordBook {
         if last.is_some_and(|&last| record.sequence <= last) {
             return Err(RecordError::Replayed);
         }
-        if let Some(reason) = record.endpoint.and_then(|e| refuse_endpoint(e.ip())) {
-            return Err(RecordError::Endpoint(reason));
+        if let Some(endpoint) = record.endpoint {
+            // What the helper would refuse, and the whole peer set with it.
+            if endpoint.port() == 0 || !usable_address(endpoint.ip()) {
+                return Err(RecordError::Endpoint("not another host's address"));
+            }
+            if let Some(reason) = refuse_endpoint(endpoint.ip()) {
+                return Err(RecordError::Endpoint(reason));
+            }
         }
         self.sequences
             .insert(record.sender_lease_id, record.sequence);
@@ -125,6 +132,9 @@ pub enum PeerState {
     Configured,
     NoKey,
     NoRecord,
+    /// Another live member shows the same key. WireGuard knows a peer by its
+    /// key, so neither is configured.
+    KeyRepeated,
     KeyMismatch,
     RecordExpired,
     LeaseEnded,
@@ -162,6 +172,12 @@ pub fn desired(view: &View<'_>, book: &RecordBook) -> Desired {
     if view.finality_lag > view.max_finality_lag {
         return Desired::Stale;
     }
+    let mut shown: BTreeMap<[u8; 32], usize> = BTreeMap::new();
+    for member in view.members.iter().filter(|m| live(m, now)) {
+        if let Some(key) = &member.wg_public_key {
+            *shown.entry(key.0).or_default() += 1;
+        }
+    }
     let mut peers = Vec::new();
     let mut states = Vec::new();
     for member in view.members {
@@ -171,6 +187,7 @@ pub fn desired(view: &View<'_>, book: &RecordBook) -> Desired {
         let state = match (&member.wg_public_key, book.records.get(&member.lease_id)) {
             _ if !live(member, now) => PeerState::LeaseEnded,
             (None, _) => PeerState::NoKey,
+            (Some(key), _) if shown.get(&key.0).is_some_and(|&n| n > 1) => PeerState::KeyRepeated,
             (Some(_), None) => PeerState::NoRecord,
             (Some(key), Some(record)) if record.wg_public_key != *key => PeerState::KeyMismatch,
             (Some(_), Some(record)) if record.deadline_block <= now => PeerState::RecordExpired,
@@ -361,6 +378,18 @@ mod tests {
             book.accept(record(2), &sender, 100, |_| Some("private")),
             Err(RecordError::Endpoint("private"))
         );
+        // Below what the helper takes, whatever the Agent's rule says.
+        for unusable in ["203.0.113.9:0", "127.0.0.1:51820", "0.0.0.0:51820"] {
+            let mut record = record(2);
+            record.endpoint = Some(unusable.parse().unwrap());
+            assert!(
+                matches!(
+                    book.accept(record, &sender, 100, any_address),
+                    Err(RecordError::Endpoint(_))
+                ),
+                "{unusable}"
+            );
+        }
         // A refused record consumes no sequence number.
         assert_eq!(book.accept(record(2), &sender, 100, any_address), Ok(()));
         // Nor does a restart reopen the old ones.

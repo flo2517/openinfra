@@ -19,6 +19,12 @@ struct State {
     requests: Vec<Request>,
     handshakes: Vec<Handshake>,
     helper_down: bool,
+    /// What the interface holds: the last peer set the helper took.
+    on_interface: Vec<Peer>,
+    publish_refused: bool,
+    /// The helper refuses these two calls, and takes the others.
+    attach_refused: bool,
+    detach_refused: bool,
 }
 
 /// One fake for the chain, the mailboxes and the helper.
@@ -122,8 +128,13 @@ impl MeshChain for Fake {
     }
 
     async fn publish_mesh_key(&self, lease_id: u64, key: Key) -> Result<(), String> {
-        self.with(|s| s.published.push((lease_id, key)));
-        Ok(())
+        self.with(|s| {
+            if s.publish_refused {
+                return Err("no funds".into());
+            }
+            s.published.push((lease_id, key));
+            Ok(())
+        })
     }
 }
 
@@ -140,6 +151,16 @@ impl MeshHelper for Fake {
         self.with(|s| {
             if s.helper_down {
                 return Err("helper down".into());
+            }
+            match &request {
+                Request::Attach { .. } if s.attach_refused => return Err("refused".into()),
+                Request::Detach { .. } if s.detach_refused => return Err("refused".into()),
+                // The real helper's rule: one bad peer refuses the whole call.
+                Request::SetPeers { peers, .. } => {
+                    crate::helper::check_peers(peers)?;
+                    s.on_interface = peers.clone();
+                }
+                _ => {}
             }
             s.requests.push(request);
             Ok(s.handshakes.clone())
@@ -668,6 +689,122 @@ async fn a_wrong_key_or_a_stranger_configures_no_peer() {
 
 /// Blocks are turned into time with a constant; this fails if the runtime's
 /// block time moves without it.
+/// The slots of the peers the interface holds.
+fn on_interface(world: &World) -> Vec<u8> {
+    world
+        .fake
+        .with(|s| s.on_interface.iter().map(|p| p.slot).collect())
+}
+
+fn leaves(world: &World, lease_id: u64) {
+    world.fake.with(|s| {
+        s.memberships.remove(&lease_id);
+        s.records.retain(|r| r.sender_lease_id != lease_id);
+    });
+}
+
+/// Two peers, at slots 1 and 2, both on the interface.
+async fn two_peers(world: &World, controller: &mut Tested) {
+    published(world, controller).await;
+    world.fake.peer(2, 1, 2, 1);
+    world.fake.peer(3, 2, 3, 1);
+    world.pass(controller).await;
+    assert_eq!(on_interface(world), [1, 2]);
+}
+
+/// A member that publishes another member's key must not stop revocations.
+#[tokio::test]
+async fn a_repeated_key_configures_neither_and_freezes_nothing() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    two_peers(&world, &mut controller).await;
+    world.fake.peer(4, 3, 2, 1);
+    let report = world.pass(&mut controller).await;
+    assert_eq!(on_interface(&world), [2]);
+    let Report::Meshed { peers, .. } = report else {
+        panic!("expected a mesh, got {report:?}");
+    };
+    let repeated = |lease_id| {
+        peers
+            .iter()
+            .any(|p| p.lease_id == lease_id && p.state == PeerState::KeyRepeated)
+    };
+    assert!(repeated(2) && repeated(4), "{peers:?}");
+    leaves(&world, 3);
+    world.pass(&mut controller).await;
+    assert_eq!(on_interface(&world), Vec::<u8>::new());
+}
+
+#[tokio::test]
+async fn a_record_naming_port_zero_is_not_taken_and_freezes_nothing() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    two_peers(&world, &mut controller).await;
+    world.fake.peer(4, 3, 4, 1);
+    world.fake.with(|s| {
+        for record in s.records.iter_mut().filter(|r| r.sender_lease_id == 4) {
+            record.endpoint = Some("203.0.113.9:0".parse().unwrap());
+        }
+    });
+    leaves(&world, 3);
+    world.pass(&mut controller).await;
+    assert_eq!(on_interface(&world), [1]);
+}
+
+#[tokio::test]
+async fn a_refused_publication_of_the_next_key_does_not_keep_a_revoked_peer() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    two_peers(&world, &mut controller).await;
+    controller.rotate(OWN).unwrap();
+    world.fake.with(|s| s.publish_refused = true);
+    leaves(&world, 3);
+    let report = world.pass(&mut controller).await;
+    assert!(matches!(report, Report::Meshed { .. }), "{report:?}");
+    assert_eq!(on_interface(&world), [1]);
+}
+
+#[tokio::test]
+async fn a_failed_pass_still_removes_a_revoked_peer_and_in_time_every_peer() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    two_peers(&world, &mut controller).await;
+    world.fake.with(|s| s.attach_refused = true);
+    leaves(&world, 3);
+    let report = world.pass_at(&mut controller, 10).await;
+    assert!(matches!(report, Report::Failed(_)), "{report:?}");
+    assert_eq!(on_interface(&world), [1]);
+    // Nothing was applied for more than a minute: nobody stays.
+    world.pass_at(&mut controller, 61).await;
+    assert_eq!(on_interface(&world), Vec::<u8>::new());
+}
+
+#[tokio::test]
+async fn an_interface_that_cannot_be_removed_keeps_no_peer() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    two_peers(&world, &mut controller).await;
+    world.fake.with(|s| s.detach_refused = true);
+    leaves(&world, OWN);
+    let report = world.pass(&mut controller).await;
+    assert!(matches!(report, Report::Failed(_)), "{report:?}");
+    assert_eq!(on_interface(&world), Vec::<u8>::new());
+}
+
+/// The chain refuses a key another member shows, so the Agent makes another.
+#[tokio::test]
+async fn a_key_another_member_shows_first_is_replaced() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    world.pass(&mut controller).await;
+    let first = world.fake.with(|s| s.published.pop()).unwrap().1;
+    world.fake.join(2, 1);
+    world.fake.set_key(2, first.clone());
+    world.pass(&mut controller).await;
+    let second = world.fake.with(|s| s.published.pop()).unwrap().1;
+    assert_ne!(first, second);
+}
+
 #[test]
 fn the_block_time_is_the_runtimes() {
     let runtime = include_str!("../../../../../blockchain/runtime/src/lib.rs");
