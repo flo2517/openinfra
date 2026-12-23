@@ -71,6 +71,13 @@ impl FolderBlobStore {
         &self.root
     }
 
+    /// Drops what was verified under a digest's name.
+    fn forget(&self, digest: &Digest) {
+        if let Ok(mut verified) = self.verified.lock() {
+            verified.remove(digest);
+        }
+    }
+
     /// Whether the open file's bytes hash to the digest. Reads from offset 0 without moving
     /// the file's position, so the same descriptor can then be served from the start.
     fn hashes_to(file: &File, digest: &Digest) -> bool {
@@ -97,13 +104,12 @@ impl BlobStore for FolderBlobStore {
     fn open_blob(&self, digest: &Digest) -> Option<BlobHandle> {
         let hex = digest.as_str().strip_prefix("sha256:")?;
         let path = self.root.join(hex);
-        let mut verified = self.verified.lock().ok()?;
         let file = match open_nofollow(&path) {
             Ok(file) => file,
             Err(_) => {
                 // Gone (or a link, or a FIFO): whatever was verified under this name is no
                 // longer the file, so the next open hashes again.
-                verified.remove(digest);
+                self.forget(digest);
                 return None;
             }
         };
@@ -113,18 +119,21 @@ impl BlobStore for FolderBlobStore {
         }
         require_trusted_entry(&path, &meta).ok()?;
         let identity = Identity::of(&meta);
-        if verified.get(digest) != Some(&identity) {
+        // BS5b: the map's lock is held only to read or write it, never across the hash, so one
+        // large blob does not stop the checks of the others.
+        let known = self.verified.lock().ok()?.get(digest) == Some(&identity);
+        if !known {
             if !Self::hashes_to(&file, digest) {
-                verified.remove(digest);
+                self.forget(digest);
                 return None;
             }
             // BS6: the file must still be the one that was hashed (ctime cannot be set back).
             let after = file.metadata().ok().map(|m| Identity::of(&m));
             if after != Some(identity) {
-                verified.remove(digest);
+                self.forget(digest);
                 return None;
             }
-            verified.insert(digest.clone(), identity);
+            self.verified.lock().ok()?.insert(digest.clone(), identity);
         }
         Some(BlobHandle {
             file,
@@ -136,6 +145,34 @@ impl BlobStore for FolderBlobStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn a_large_blob_check_does_not_block_another_blob() {
+        let dir = tempfile::tempdir().expect("dir");
+        let big = vec![7u8; 32 << 20];
+        let big_digest = digest_of(&big);
+        std::fs::write(dir.path().join(name_of(&big_digest)), &big).expect("write big");
+        let small_digest = digest_of(b"small");
+        std::fs::write(dir.path().join(name_of(&small_digest)), b"small").expect("write small");
+        let store = Arc::new(FolderBlobStore::new(dir.path()).expect("store"));
+        let done = Arc::new(AtomicBool::new(false));
+        let (checker, finished) = (store.clone(), done.clone());
+        let large = std::thread::spawn(move || {
+            let served = checker.open_blob(&big_digest).is_some();
+            finished.store(true, Ordering::SeqCst);
+            served
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(store.open_blob(&small_digest).is_some());
+        assert!(
+            !done.load(Ordering::SeqCst),
+            "the small blob waited for the large one's check"
+        );
+        assert!(large.join().expect("join"));
+    }
 
     fn digest_of(bytes: &[u8]) -> Digest {
         Digest::of(bytes)
