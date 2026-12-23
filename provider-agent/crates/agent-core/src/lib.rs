@@ -461,6 +461,15 @@ pub struct AgentSettings {
     // declared".
     #[serde(default)]
     pub zone: String,
+    /// Producer snapshot cadence for the signed event log (ADR-039 Amendment 2):
+    /// entries between SNAPSHOTs. A policy, not a protocol rule, so it is not
+    /// checked against the Control Plane. Must be at least 1.
+    #[serde(default = "default_provider_snapshot_interval")]
+    pub provider_snapshot_interval: u64,
+}
+
+fn default_provider_snapshot_interval() -> u64 {
+    provider_snapshot::PROVIDER_SNAPSHOT_INTERVAL
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -1155,6 +1164,7 @@ impl Default for AgentConfig {
                 bandwidth_ingress_mbps: 0,
                 bandwidth_egress_mbps: 0,
                 zone: String::new(),
+                provider_snapshot_interval: default_provider_snapshot_interval(),
             },
             security: SecuritySettings {
                 key_path: PathBuf::from("identity.key"),
