@@ -7,6 +7,7 @@ mod endpoint_publish;
 #[allow(dead_code)] // wired by the deploy/stop emission change, see event_emit.rs
 mod event_emit;
 mod float;
+mod image_layers_source;
 mod mesh;
 mod mtls;
 mod network_mailboxes;
@@ -760,11 +761,19 @@ fn image_layers_switch_for_start(
     enabled: bool,
     pull_mode: bool,
     bind: &str,
-    source_dir: Option<&str>,
+    storage: bool,
+    dev_dir: Option<&str>,
     disk_limit_bytes: Option<u64>,
 ) -> Result<Option<agent_core::image_layers_switch::ImageLayersSettings>, String> {
+    // One source at a time: the storage source and the dev directory are never both set.
+    if storage && dev_dir.is_some() {
+        return Err(
+            "both the storage source and the dev directory source are set: refusing to start"
+                .to_string(),
+        );
+    }
     if enabled {
-        if let Some(dir) = source_dir {
+        if let Some(dir) = dev_dir {
             agent_core::layer_dir_source::DirLayerSource::new(PathBuf::from(dir))
                 .map_err(|error| format!("image layers source: {error}"))?;
         }
@@ -773,9 +782,37 @@ fn image_layers_switch_for_start(
         enabled,
         pull_mode,
         bind,
-        source_configured: false,
+        source_configured: storage || dev_dir.is_some(),
         disk_limit_bytes,
     })
+}
+
+/// The image-wide entry limit (ADR-077, archive limits), from
+/// OPENINFRA_AGENT_IMAGE_LAYERS_MAX_ENTRIES. Unset means the library default.
+fn image_layers_max_entries() -> Option<u64> {
+    env::var("OPENINFRA_AGENT_IMAGE_LAYERS_MAX_ENTRIES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+}
+
+/// The storage source is on with OPENINFRA_AGENT_IMAGE_LAYERS_STORAGE=true.
+fn storage_source_on() -> bool {
+    matches!(
+        env::var("OPENINFRA_AGENT_IMAGE_LAYERS_STORAGE").as_deref(),
+        Ok("true")
+    )
+}
+
+/// The dev directory source: only with an explicit OPENINFRA_AGENT_IMAGE_LAYERS_DEV_DIR_SOURCE=true
+/// and the directory itself. Without the explicit setting the directory is ignored.
+fn dev_dir_source() -> Option<String> {
+    if !matches!(
+        env::var("OPENINFRA_AGENT_IMAGE_LAYERS_DEV_DIR_SOURCE").as_deref(),
+        Ok("true")
+    ) {
+        return None;
+    }
+    env::var(agent_core::layer_dir_source::SOURCE_DIR_ENV).ok()
 }
 
 #[cfg(test)]
@@ -783,18 +820,49 @@ mod image_layers_start_tests {
     use super::*;
 
     #[test]
-    fn a_source_directory_with_the_switch_on_still_refuses_to_start() {
+    fn with_no_source_the_switch_on_still_refuses_to_start() {
+        let refused =
+            image_layers_switch_for_start(true, true, "127.0.0.1:5055", false, None, Some(1 << 30))
+                .expect_err("LS1: no source is configured, so the start is refused");
+        assert!(refused.contains("source"), "{refused}");
+    }
+
+    #[test]
+    fn the_dev_directory_source_starts_only_when_set_explicitly() {
+        let dir = tempfile::tempdir().expect("dir");
+        let source = dir.path().to_str().expect("utf8");
+        let started = image_layers_switch_for_start(
+            true,
+            true,
+            "127.0.0.1:5055",
+            false,
+            Some(source),
+            Some(1 << 30),
+        );
+        assert!(matches!(started, Ok(Some(_))), "{started:?}");
+    }
+
+    #[test]
+    fn the_storage_source_starts_the_switch() {
+        let started =
+            image_layers_switch_for_start(true, true, "127.0.0.1:5055", true, None, Some(1 << 30));
+        assert!(matches!(started, Ok(Some(_))), "{started:?}");
+    }
+
+    #[test]
+    fn storage_and_the_dev_directory_together_refuse_to_start() {
         let dir = tempfile::tempdir().expect("dir");
         let source = dir.path().to_str().expect("utf8");
         let refused = image_layers_switch_for_start(
             true,
             true,
             "127.0.0.1:5055",
+            true,
             Some(source),
             Some(1 << 30),
         )
-        .expect_err("LS1: no source is wired, so the start is refused");
-        assert!(refused.contains("source"), "{refused}");
+        .expect_err("both sources set");
+        assert!(refused.contains("both"), "{refused}");
     }
 
     #[test]
@@ -803,6 +871,7 @@ mod image_layers_start_tests {
             true,
             true,
             "127.0.0.1:5055",
+            false,
             Some("/nonexistent/openinfra-layers"),
             Some(1 << 30),
         )
@@ -816,6 +885,7 @@ mod image_layers_start_tests {
             false,
             true,
             "127.0.0.1:5055",
+            false,
             Some("/nonexistent"),
             None,
         );
@@ -886,25 +956,50 @@ impl agent_chain::partial::Sampler for SampleWithExecutor {
 /// fetched or tied. `None` when no source directory is configured.
 fn function_image_fetch(
     records: &agent_executor::ImageLayerRecords,
+    factory: Arc<dyn agent_core::layer_fetch::LayerSourceFactory>,
 ) -> Option<Arc<dyn agent_core::function_tie::FunctionImageFetch>> {
-    let source_dir = env::var(agent_core::layer_dir_source::SOURCE_DIR_ENV).ok()?;
-    let source = agent_core::layer_dir_source::DirLayerSource::new(source_dir).ok()?;
     let limits = agent_core::layer_fetch::ImageLimits {
         disk_bytes: records.disk_limit_bytes,
+        max_entries: image_layers_max_entries()
+            .unwrap_or(agent_core::layer_fetch::ImageLimits::default().max_entries),
         ..Default::default()
     };
     let live: agent_core::layer_liveness::LeaseLiveness = records
         .liveness
         .clone()
         .unwrap_or_else(|| Arc::new(|_, _| agent_core::layer_fetch::LiveRead::Unknown));
+    Some(Arc::new(
+        agent_core::function_wiring::function_fetch_with_factory(
+            factory,
+            records.blob_dir.clone(),
+            limits,
+            records.records.clone(),
+            live,
+        ),
+    ))
+}
+
+/// The source factory for this Agent's image layers, or `None` when no source is on. The
+/// storage source asks the lease's part per deployment; the dev directory is one fixed list.
+fn image_layer_factory(
+    delivery: Option<Arc<agent_chain::delivery::SpecDelivery>>,
+    verifier: Option<Arc<dyn agent_chain::ChainVerifier>>,
+    provider: Option<[u8; 32]>,
+    seed: [u8; 32],
+) -> Option<Arc<dyn agent_core::layer_fetch::LayerSourceFactory>> {
+    if storage_source_on() {
+        return Some(Arc::new(image_layers_source::StorageLayerFactory::new(
+            delivery,
+            verifier,
+            provider,
+            seed,
+            tokio::runtime::Handle::current(),
+        )));
+    }
+    let dir = dev_dir_source()?;
+    let source = agent_core::layer_dir_source::DirLayerSource::new(PathBuf::from(dir)).ok()?;
     let sources: Vec<agent_core::layer_fetch::SourceRef> = vec![Arc::new(source)];
-    Some(Arc::new(agent_core::function_wiring::function_fetch(
-        sources,
-        records.blob_dir.clone(),
-        limits,
-        records.records.clone(),
-        live,
-    )))
+    Some(agent_core::layer_fetch::fixed_sources(sources))
 }
 
 async fn start_image_layers_mirror(
@@ -921,15 +1016,22 @@ async fn start_image_layers_mirror(
     let bind = env::var("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR_BIND")
         .unwrap_or_else(|_| "127.0.0.1:5055".to_string());
     let disk_limit_bytes = parse_env::<u64>("OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES")?;
+    if let Ok(raw) = env::var("OPENINFRA_AGENT_IMAGE_LAYERS_MAX_ENTRIES") {
+        raw.parse::<u64>().map_err(|_| {
+            anyhow::anyhow!(
+                "image layers: OPENINFRA_AGENT_IMAGE_LAYERS_MAX_ENTRIES is not a number"
+            )
+        })?;
+    }
     // ADR-077 switch: every requirement is checked before anything starts. No layer source
     // exists yet, so an on switch refuses to start here.
+    let dev_dir = dev_dir_source();
     let settings = image_layers_switch_for_start(
         enabled,
         pull_mode,
         &bind,
-        env::var(agent_core::layer_dir_source::SOURCE_DIR_ENV)
-            .ok()
-            .as_deref(),
+        storage_source_on(),
+        dev_dir.as_deref(),
         disk_limit_bytes,
     )
     .map_err(|reason| anyhow::anyhow!("image layers: {reason}"))?;
@@ -944,7 +1046,7 @@ async fn start_image_layers_mirror(
     let leases = Arc::new(std::sync::RwLock::new(
         agent_core::lease_layers::LeaseLayers::new(),
     ));
-    std::fs::create_dir_all(&blob_dir)
+    agent_core::layer_blob_store::create_private_dir(&blob_dir)
         .map_err(|error| anyhow::anyhow!("image layers folder: {error}"))?;
     // FN7 piece 1: the mirror serves the verified blobs of the folder, and only the blobs that a
     // lease's manifest names are served (the lease decision is in the mirror).
@@ -1064,6 +1166,14 @@ async fn handle_start(dev: bool) -> Result<()> {
         )),
         _ => None,
     };
+    let mut layer_delivery: Option<Arc<agent_chain::delivery::SpecDelivery>> = None;
+    // ADR-077 field 17: the storage factory is set once the delivery component exists.
+    let layer_source_slot: Arc<
+        std::sync::OnceLock<Arc<dyn agent_core::layer_fetch::LayerSourceFactory>>,
+    > = Arc::new(std::sync::OnceLock::new());
+    // ADR-077 storage source inputs, taken before the verifier and identity move below.
+    let layer_verifier = chain_verifier.clone();
+    let layer_seed = identity_manager.ed25519_seed();
     let image_layers =
         start_image_layers_mirror(image_layers_dir, pull_mode, image_layers_liveness).await?;
     // ADR-077 I2: the records a function's tie is checked against, and the mirror address they
@@ -1431,10 +1541,13 @@ async fn handle_start(dev: bool) -> Result<()> {
         }
     }
     let docker_executor = {
-        let executor = DockerExecutor::connect_with_gate(
+        let executor = DockerExecutor::connect_with_gate_and_mirror(
             Arc::clone(&local_state),
             executor_settings,
             pause_gate.clone(),
+            image_layers
+                .as_ref()
+                .map(|(_, records)| records.mirror.clone()),
         )
         .await?
         .with_gpu_devices(enumerated_gpu_refs(
@@ -1711,6 +1824,46 @@ async fn handle_start(dev: bool) -> Result<()> {
                     if let Some(settings) = config.chain.payment.clone() {
                         handler = handler.with_payment_terms(settings, account);
                     }
+                    // ADR-077 field 17: only with the image layers source on.
+                    if let Some((_, records)) = image_layers.as_ref() {
+                        let docker = agent_executor::function_target::connect().map_err(|e| {
+                            anyhow::anyhow!("connect to Docker for the image layers: {e}")
+                        })?;
+                        let limits = agent_core::layer_fetch::ImageLimits {
+                            disk_bytes: records.disk_limit_bytes,
+                            max_entries: image_layers_max_entries().unwrap_or(
+                                agent_core::layer_fetch::ImageLimits::default().max_entries,
+                            ),
+                            ..Default::default()
+                        };
+                        let live: agent_core::layer_liveness::LeaseLiveness =
+                            records.liveness.clone().unwrap_or_else(|| {
+                                Arc::new(|_, _| agent_core::layer_fetch::LiveRead::Unknown)
+                            });
+                        let fetch = agent_core::function_wiring::function_fetch_with_factory(
+                            Arc::new(image_layers_source::SlotFactory {
+                                slot: Arc::clone(&layer_source_slot),
+                            }),
+                            records.blob_dir.clone(),
+                            limits,
+                            records.records.clone(),
+                            live,
+                        );
+                        let pull = agent_executor::function_target::DockerFunctionPull::new(
+                            docker,
+                            records.records.clone(),
+                            records.mirror.clone(),
+                        );
+                        handler = handler.with_image_layers(Arc::new(
+                            image_layers_source::OrdinaryImagePrepare::new(
+                                Arc::new(fetch),
+                                pull,
+                                records.records.clone(),
+                                records.mirror.clone(),
+                                records.blob_dir.clone(),
+                            ),
+                        ));
+                    }
                     let handler = Arc::new(handler);
                     restarts = Some(Arc::clone(&handler));
                     Some(Arc::new(
@@ -1732,6 +1885,15 @@ async fn handle_start(dev: bool) -> Result<()> {
                 }
                 None => None,
             };
+            layer_delivery = delivery.clone();
+            if let Some(factory) = image_layer_factory(
+                layer_delivery.clone(),
+                layer_verifier.clone(),
+                chain_account,
+                layer_seed,
+            ) {
+                let _ = layer_source_slot.set(factory);
+            }
             // ADR-051 §4: the secret-sync pass, off by default. It shares the
             // delivery component (on-chain locators) and the Agent's X-Wing key.
             if config.secret_sync.enabled {
@@ -2023,7 +2185,15 @@ async fn handle_start(dev: bool) -> Result<()> {
             if let Some(chain) = function_sweep_chain.clone() {
                 let tie_fetch: Arc<dyn agent_core::function_tie::FunctionImageFetch> = image_layers
                     .as_ref()
-                    .and_then(|(_, records)| function_image_fetch(records))
+                    .and_then(|(_, records)| {
+                        image_layer_factory(
+                            layer_delivery.clone(),
+                            layer_verifier.clone(),
+                            chain_account,
+                            layer_seed,
+                        )
+                        .and_then(|factory| function_image_fetch(records, factory))
+                    })
                     .unwrap_or_else(|| Arc::new(agent_core::function_tie::NotWiredFetch));
                 let tie_pull: Arc<dyn agent_api::functionsweep::FunctionImagePull> =
                     match image_layers.as_ref() {

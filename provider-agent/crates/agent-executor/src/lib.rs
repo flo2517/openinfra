@@ -437,6 +437,126 @@ fn pinned_image_parts(image: &str) -> Option<(&str, &str)> {
     (well_formed && valid_image_name(name)).then_some((name, digest))
 }
 
+/// IL1: the longest one Docker call for a removal may take before the Agent gives up on it for now.
+const IMAGE_REMOVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// IL1: the most removals one pass asks Docker for. The rest wait for the next pass.
+const MAX_IMAGE_REMOVALS_PER_PASS: usize = 16;
+
+/// What one bounded removal came to (IL1).
+enum Removal {
+    Done,
+    /// Docker answered no: the reference is kept for a later pass.
+    Failed(String),
+    /// Docker did not answer in time: the pass stops here, and the rest waits.
+    TimedOut,
+}
+
+/// One removal, bounded by `IMAGE_REMOVE_TIMEOUT`.
+async fn bounded_removal(engine: &dyn ContainerEngine, reference: &str) -> Removal {
+    match tokio::time::timeout(
+        IMAGE_REMOVE_TIMEOUT,
+        engine.remove_image_reference(reference),
+    )
+    .await
+    {
+        Ok(Ok(())) => Removal::Done,
+        Ok(Err(error)) => Removal::Failed(error.to_string()),
+        Err(_) => Removal::TimedOut,
+    }
+}
+
+/// IL1: where the next pass starts in the pending list, so that references which keep failing
+/// do not starve the rest. Each pass moves on by one pass's worth.
+static REMOVAL_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The references one pass asks Docker for: a window of the pending list, rotated by the cursor.
+fn removal_window(pending: &[String], cursor: usize) -> Vec<String> {
+    let n = pending.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let start = cursor % n;
+    (0..n.min(MAX_IMAGE_REMOVALS_PER_PASS))
+        .map(|i| pending[(start + i) % n].clone())
+        .collect()
+}
+
+#[cfg(test)]
+mod il1_window_tests {
+    use super::*;
+
+    #[test]
+    fn a_pass_takes_a_window_that_moves_on_so_no_reference_is_starved() {
+        let pending: Vec<String> = (0..40).map(|i| format!("r{i:02}")).collect();
+        let first = removal_window(&pending, 0);
+        let second = removal_window(&pending, MAX_IMAGE_REMOVALS_PER_PASS);
+        let third = removal_window(&pending, 2 * MAX_IMAGE_REMOVALS_PER_PASS);
+        assert_eq!(first.len(), MAX_IMAGE_REMOVALS_PER_PASS);
+        assert_eq!(first[0], "r00");
+        assert_eq!(second[0], "r16");
+        assert_eq!(third[0], "r32");
+        let mut reached: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for pass in 0..3 {
+            reached.extend(removal_window(&pending, pass * MAX_IMAGE_REMOVALS_PER_PASS));
+        }
+        assert_eq!(reached.len(), 40);
+        assert!(removal_window(&[], 5).is_empty());
+    }
+}
+
+/// IL5 / ADR-077: a pinned reference under this Agent's own mirror: the mirror's address, a strict
+/// path, and a sha256 digest. Returned in the same shape as [`pinned_image_parts`].
+fn pinned_mirror_parts<'a>(image: &'a str, mirror: &str) -> Option<(&'a str, &'a str)> {
+    let (name, digest) = image.rsplit_once("@sha256:")?;
+    let well_formed = digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    let path = name.strip_prefix(mirror)?.strip_prefix('/')?;
+    let loopback = mirror
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|address| address.ip().is_loopback());
+    (well_formed && loopback && path.split('/').all(valid_name_component)).then_some((name, digest))
+}
+
+/// IL4: a loopback `host:port` mirror name, a strict path, and an optional sha256 digest. Only
+/// names of this shape reach the removal call, so no part of the string can add a request path.
+fn removable_mirror_reference(reference: &str) -> bool {
+    let name = match reference.rsplit_once("@sha256:") {
+        Some((name, digest)) => {
+            let well_formed = digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+            if !well_formed {
+                return false;
+            }
+            name
+        }
+        None => reference,
+    };
+    let Some((host, path)) = name.split_once('/') else {
+        return false;
+    };
+    let loopback = host
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|address| address.ip().is_loopback());
+    loopback && path.split('/').all(valid_name_component)
+}
+
+/// One path component of an image name: lowercase letters and digits, with `.`, `_` and `-`
+/// between them.
+fn valid_name_component(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let alnum = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    !bytes.is_empty()
+        && bytes.first().is_some_and(|byte| alnum(*byte))
+        && bytes.last().is_some_and(|byte| alnum(*byte))
+        && bytes
+            .iter()
+            .all(|byte| alnum(*byte) || matches!(byte, b'.' | b'_' | b'-'))
+}
+
 /// IP1: the image name is validated strictly before it reaches the engine.
 fn valid_image_name(name: &str) -> bool {
     fn component(text: &str) -> bool {
@@ -628,6 +748,9 @@ pub struct BollardEngine {
     /// Shared with the snapshot pass: a container that mounts a volume being read
     /// cannot start until the pass ends.
     gate: agent_core::gate::Gate,
+    /// ADR-077: this Agent's own layer mirror, when the image layers are on. Only a pinned
+    /// reference under it is accepted besides a registry name (IL5).
+    mirror: Option<String>,
 }
 
 /// The Docker Engine major versions this Agent is tested with. Another one can
@@ -679,7 +802,14 @@ impl BollardEngine {
             // instead of `tc`), not a second privilege or a second
             // command-execution abstraction.
             security_group_enforcer: SecurityGroupEnforcer::new(Arc::new(SystemCommandRunner)),
+            mirror: None,
         })
+    }
+
+    /// Names this Agent's layer mirror, so a pinned reference under it passes the image check.
+    pub fn with_mirror(mut self, mirror: Option<String>) -> Self {
+        self.mirror = mirror;
+        self
     }
 
     /// The same checks over a client the caller already holds: the function
@@ -691,6 +821,7 @@ impl BollardEngine {
             probe_image: agent_core::default_isolation_probe_image(),
             rate_limiter: RateLimiter::new(Arc::new(SystemCommandRunner)),
             security_group_enforcer: SecurityGroupEnforcer::new(Arc::new(SystemCommandRunner)),
+            mirror: None,
         }
     }
 
@@ -777,11 +908,17 @@ impl BollardEngine {
     /// contain that digest. A local image that matches by name but not by
     /// digest is refused, never used.
     async fn ensure_pinned_image_present(&self, image: &str) -> Result<(), ExecutorError> {
-        let (_, digest) = pinned_image_parts(image).ok_or_else(|| {
-            ExecutorError::InvalidRequest(
-                "image must be pinned as name@sha256:<64 lowercase hex>".to_string(),
-            )
-        })?;
+        let (_, digest) = pinned_image_parts(image)
+            .or_else(|| {
+                self.mirror
+                    .as_deref()
+                    .and_then(|mirror| pinned_mirror_parts(image, mirror))
+            })
+            .ok_or_else(|| {
+                ExecutorError::InvalidRequest(
+                    "image must be pinned as name@sha256:<64 lowercase hex>".to_string(),
+                )
+            })?;
         // IP1: the inspect calls are bounded.
         let first = tokio::time::timeout(IMAGE_INSPECT_TIMEOUT, self.docker.inspect_image(image))
             .await
@@ -1571,6 +1708,12 @@ impl ContainerEngine for BollardEngine {
     }
 
     async fn remove_image_reference(&self, reference: &str) -> Result<(), ExecutorError> {
+        // IL4: a reference handed to Docker must be a loopback mirror name, strictly formed.
+        if !removable_mirror_reference(reference) {
+            return Err(ExecutorError::InvalidRequest(
+                "refusing to remove an image that is not a loopback mirror reference".to_string(),
+            ));
+        }
         match self.docker.remove_image(reference, None, None).await {
             Ok(_) => Ok(()),
             // Already gone: the removal is done.
@@ -2098,9 +2241,20 @@ impl DockerExecutor {
         settings: ExecutorSettings,
         gate: agent_core::gate::Gate,
     ) -> Result<Self, ExecutorError> {
+        Self::connect_with_gate_and_mirror(state, settings, gate, None).await
+    }
+
+    /// As `connect_with_gate`, and names this Agent's layer mirror to the engine (ADR-077).
+    pub async fn connect_with_gate_and_mirror(
+        state: Arc<LocalState>,
+        settings: ExecutorSettings,
+        gate: agent_core::gate::Gate,
+        mirror: Option<String>,
+    ) -> Result<Self, ExecutorError> {
         Self::validate_settings(&settings)?;
         let engine = BollardEngine::connect_with_gate(gate)?
-            .with_probe_image(settings.isolation_probe_image.clone());
+            .with_probe_image(settings.isolation_probe_image.clone())
+            .with_mirror(mirror);
         engine.report_version().await;
         let executor = Self {
             engine: Arc::new(engine),
@@ -2280,6 +2434,86 @@ impl DockerExecutor {
         self
     }
 
+    /// The pinned parts of an image: a registry name pinned by digest, or a reference under this
+    /// Agent's own layer mirror (ADR-077, IL5).
+    /// IL9: a mirror reference is accepted only when this lease's own layers serve exactly that
+    /// reference for its digest, the one the layer fetch registered. A reference that only has
+    /// this Agent's mirror address and a well-formed digest is not enough: another tenant's or
+    /// another lease's copy never answers for this lease. A digest-pinned reference of a public
+    /// registry is not a mirror reference, and passes here.
+    fn check_served_mirror_reference(
+        &self,
+        request: &DeployRequest,
+        tenant: Option<&TenantAccount>,
+    ) -> Result<()> {
+        let Some(layers) = self.image_layers.as_ref() else {
+            return Ok(());
+        };
+        // Any name under this Agent's mirror is a mirror reference, whatever else is wrong with it:
+        // it must be the one the lease serves. Names elsewhere are not this check's business.
+        if !request.image.starts_with(&format!("{}/", layers.mirror)) {
+            return Ok(());
+        }
+        let Some((_, hex)) = request.image.rsplit_once("@sha256:") else {
+            return Err(ExecutorError::InvalidRequest(
+                "a mirror reference must be pinned by digest".to_string(),
+            )
+            .into());
+        };
+        let tenant = tenant.ok_or_else(|| {
+            ExecutorError::InvalidRequest(
+                "a mirror reference is only accepted for a tenant's lease".to_string(),
+            )
+        })?;
+        let lease: u64 = request.lease_id.parse().map_err(|_| {
+            ExecutorError::InvalidRequest("a mirror reference needs an on-chain lease".to_string())
+        })?;
+        let digest =
+            agent_core::lease_layers::Digest::parse(&format!("sha256:{hex}")).map_err(|_| {
+                ExecutorError::InvalidRequest("the mirror digest is malformed".to_string())
+            })?;
+        let key = agent_core::lease_layers::LeaseKey {
+            tenant: *tenant,
+            lease,
+        };
+        let served = layers
+            .records
+            .read()
+            .map_err(|_| ExecutorError::Engine("image layer records are unreadable".to_string()))?
+            .serving_reference(key, &digest, &layers.mirror);
+        if served.as_deref() == Some(request.image.as_str()) {
+            Ok(())
+        } else {
+            Err(ExecutorError::InvalidRequest(
+                "the mirror reference is not the one this lease's image layers serve".to_string(),
+            )
+            .into())
+        }
+    }
+
+    fn pinned_parts_for<'a>(&self, image: &'a str) -> Option<(&'a str, &'a str)> {
+        pinned_image_parts(image).or_else(|| {
+            self.image_layers
+                .as_ref()
+                .and_then(|layers| pinned_mirror_parts(image, &layers.mirror))
+        })
+    }
+
+    /// KC16b: the stop finished, so no container is left for the workload. A record that no longer
+    /// exists has nothing left to keep, so it counts as finished.
+    fn stop_finished(&self, workload_id: &str) -> bool {
+        match self.state.workload(workload_id) {
+            // A stop that removed the container ends in Stopped; a failed workload's stop ends
+            // only when its container was removed (discard_container clears the id).
+            Ok(record) => match record.phase {
+                WorkloadPhase::Stopped => true,
+                WorkloadPhase::Failed => record.container_id.is_none(),
+                _ => false,
+            },
+            Err(_) => true,
+        }
+    }
+
     /// Lease end for one workload (J3, IW1, IW4). The serving record is dropped at once,
     /// so the listener refuses the lease. Its references stay pending until Docker
     /// confirms each removal, and every pending reference is retried here. Blobs no live
@@ -2322,8 +2556,10 @@ impl DockerExecutor {
         self.delete_unused_blobs(&ended.blobs);
     }
 
-    /// Asks Docker again for every reference still pending. A reference leaves the list
-    /// only when Docker confirms the removal. Returns how many were confirmed.
+    /// Asks Docker again for the pending references, at most `MAX_IMAGE_REMOVALS_PER_PASS` of them,
+    /// each call bounded by `IMAGE_REMOVE_TIMEOUT` (IL1: a slow daemon never holds the operation
+    /// lock for long). A reference leaves the list only when Docker confirms the removal. Returns
+    /// how many were confirmed.
     async fn retry_image_removals(&self) -> usize {
         let Some(layers) = &self.image_layers else {
             return 0;
@@ -2333,19 +2569,29 @@ impl DockerExecutor {
             Err(_) => return 0,
         };
         let mut confirmed = 0;
-        for reference in pending {
-            match self.engine.remove_image_reference(&reference).await {
-                Ok(()) => {
+        // IL1b: the cursor moves by the removals this pass actually tried, so the pass after a
+        // timeout starts after the reference that timed out.
+        let start = REMOVAL_CURSOR.load(std::sync::atomic::Ordering::Relaxed);
+        let mut tried = 0;
+        for reference in removal_window(&pending, start) {
+            tried += 1;
+            match bounded_removal(self.engine.as_ref(), &reference).await {
+                Removal::Done => {
                     if let Ok(mut guard) = layers.records.write() {
                         guard.finish_removal(&reference);
                     }
                     confirmed += 1;
                 }
-                Err(error) => {
+                Removal::Failed(error) => {
                     warn!(%reference, %error, "image layers: reference kept, retried later")
+                }
+                Removal::TimedOut => {
+                    warn!("image layers: the daemon did not answer in time; the pass stops");
+                    break;
                 }
             }
         }
+        REMOVAL_CURSOR.fetch_add(tried, std::sync::atomic::Ordering::Relaxed);
         confirmed
     }
 
@@ -2375,7 +2621,18 @@ impl DockerExecutor {
             warn!(%error, "image layers: workload records unreadable, removing nothing");
             return Ok(0);
         }
-        let references = self.engine.image_references().await?;
+        let references = match tokio::time::timeout(
+            IMAGE_REMOVE_TIMEOUT,
+            self.engine.image_references(),
+        )
+        .await
+        {
+            Ok(references) => references?,
+            Err(_) => {
+                warn!("image layers: the daemon did not list its images in time; nothing removed");
+                return Ok(0);
+            }
+        };
         let mut stale = match layers.records.read() {
             Ok(guard) => guard.references_to_remove(&layers.mirror, &references),
             Err(_) => return Ok(0),
@@ -2396,12 +2653,30 @@ impl DockerExecutor {
             }
         }
         let mut removed = 0;
-        for reference in stale {
-            match self.engine.remove_image_reference(&reference).await {
-                Ok(()) => removed += 1,
-                Err(error) => {
-                    warn!(%reference, %error, "image layers: stale reference not removed")
+        let mut queued = Vec::new();
+        let mut stopped = false;
+        for (index, reference) in stale.iter().enumerate() {
+            if stopped || index >= MAX_IMAGE_REMOVALS_PER_PASS {
+                queued.push(reference.clone());
+                continue;
+            }
+            match bounded_removal(self.engine.as_ref(), reference).await {
+                Removal::Done => removed += 1,
+                Removal::Failed(error) => {
+                    warn!(%reference, %error, "image layers: stale reference not removed");
+                    queued.push(reference.clone());
                 }
+                Removal::TimedOut => {
+                    warn!("image layers: the daemon did not answer in time; the pass stops");
+                    stopped = true;
+                    queued.push(reference.clone());
+                }
+            }
+        }
+        // IL1: what this pass did not reach waits in the pending list for the next pass.
+        if !queued.is_empty() {
+            if let Ok(mut guard) = layers.records.write() {
+                guard.queue_removals(queued);
             }
         }
         removed += self.retry_image_removals().await;
@@ -2790,7 +3065,7 @@ impl DockerExecutor {
         }
         // ADR-052 §1 / Stage 0: tag-only references are refused on the Agent
         // path, because a tag can move after the spec is signed.
-        if pinned_image_parts(&request.image).is_none() {
+        if self.pinned_parts_for(&request.image).is_none() {
             return Err(ExecutorError::InvalidRequest(
                 "image must be pinned as name@sha256:<64 lowercase hex>, not a tag".to_string(),
             ));
@@ -3327,6 +3602,7 @@ impl DockerExecutor {
         request: DeployRequest,
         tenant: Option<TenantAccount>,
     ) -> Result<String> {
+        self.check_served_mirror_reference(&request, tenant.as_ref())?;
         let (mut candidate, mut spec) = self.deployment(&request)?;
         candidate.tenant = tenant.map(|tenant| tenant.account());
         candidate.tenant_network = self.tenant_policy.grant(tenant).is_some();
@@ -3821,6 +4097,17 @@ impl DockerExecutor {
 
 #[async_trait]
 impl Executor for DockerExecutor {
+    async fn check_deploy(&self, req: &DeployRequest) -> anyhow::Result<()> {
+        self.deployment(req).map(|_| ()).map_err(Into::into)
+    }
+
+    fn refused_for_good(&self, error: &anyhow::Error) -> bool {
+        matches!(
+            error.downcast_ref::<ExecutorError>(),
+            Some(ExecutorError::InvalidRequest(_))
+        )
+    }
+
     async fn deploy(&self, request: DeployRequest) -> Result<String> {
         self.deploy_and_tidy(request, None).await
     }
@@ -3841,11 +4128,17 @@ impl Executor for DockerExecutor {
     async fn stop(&self, workload_id: &str) -> Result<()> {
         let _guard = self.operation_lock.lock().await;
         let result = self.stop_locked(workload_id).await;
-        if let Some(account) = self.tenant_of_workload(workload_id) {
-            self.release_tenant_network(account).await;
+        // KC16: the network and the image layers are released only once the stop has finished. A
+        // failed stop may leave the container running, so its network and its layers stay until a
+        // later pass finishes the stop. KC16b: a stop that answered Ok but could not remove the
+        // container (the record still names it) is not finished either.
+        if result.is_ok() && self.stop_finished(workload_id) {
+            if let Some(account) = self.tenant_of_workload(workload_id) {
+                self.release_tenant_network(account).await;
+            }
+            // ADR-077: stop is the lease end, from the Stop RPC and from lease expiry alike.
+            self.release_image_layers(workload_id).await;
         }
-        // ADR-077: stop is the lease end, from the Stop RPC and from lease expiry alike.
-        self.release_image_layers(workload_id).await;
         result
     }
 
@@ -3857,7 +4150,7 @@ impl Executor for DockerExecutor {
     async fn remove_retired(&self, workload_id: &str) -> Result<()> {
         let _guard = self.operation_lock.lock().await;
         let result = self.remove_retired_locked(workload_id).await;
-        if result.is_ok() {
+        if result.is_ok() && self.stop_finished(workload_id) {
             if let Some(account) = self.tenant_of_workload(workload_id) {
                 self.release_tenant_network(account).await;
             }
@@ -4172,6 +4465,17 @@ impl RoutingExecutor {
 
 #[async_trait]
 impl Executor for RoutingExecutor {
+    async fn check_deploy(&self, req: &DeployRequest) -> anyhow::Result<()> {
+        match agent_api::proto::Runtime::try_from(req.runtime) {
+            Ok(agent_api::proto::Runtime::Vm) => Ok(()),
+            _ => self.docker.check_deploy(req).await,
+        }
+    }
+
+    fn refused_for_good(&self, error: &anyhow::Error) -> bool {
+        self.docker.refused_for_good(error)
+    }
+
     async fn deploy(&self, req: DeployRequest) -> Result<String> {
         // RUNTIME_UNSPECIFIED (proto3 default -- every DeployRequest built
         // before this field existed) and an unrecognized future enum
@@ -6679,6 +6983,37 @@ mod tests {
             .await
             .expect("stopped"));
         assert_eq!(engine.started.lock().expect("started").len(), 1);
+    }
+
+    /// KC16b: a stop that answered Ok but left the container on the record is not finished, so the
+    /// network and the layers stay until a later stop removes it.
+    #[tokio::test]
+    async fn kc16b_a_stop_that_left_the_container_is_not_finished_until_it_is_removed() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        engine.security_group_failures.lock().expect("lock").insert(
+            "container-1".to_string(),
+            "nft: Operation not permitted".to_string(),
+        );
+        set(&engine.fail_stop, true);
+        set(&engine.fail_remove, true);
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = ruled_request();
+        let workload_id = request.workload_id.clone();
+        executor.deploy(request).await.expect_err("no rules");
+        assert!(!executor.stop_finished(&workload_id));
+
+        set(&engine.fail_stop, false);
+        set(&engine.fail_remove, true);
+        let _ = executor.stop(&workload_id).await;
+        assert!(
+            !executor.stop_finished(&workload_id),
+            "the container is still on the record"
+        );
+
+        set(&engine.fail_remove, false);
+        executor.stop(&workload_id).await.expect("stop");
+        assert!(executor.stop_finished(&workload_id));
     }
 
     #[tokio::test]
@@ -9975,6 +10310,45 @@ mod tests {
             req
         }
 
+        /// IL9: a mirror reference is accepted only for the lease and tenant whose layers serve it.
+        #[tokio::test]
+        async fn il9_a_mirror_reference_must_be_the_one_this_lease_serves() {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let mut layers = LeaseLayers::new();
+            let (served, manifest) = accept(&mut layers, tenant(1), 42, 7);
+            let layers = Arc::new(RwLock::new(layers));
+            let executor = executor_with(engine, directory.path(), layers);
+            let hex = manifest.as_str().trim_start_matches("sha256:").to_string();
+            let for_lease = |image: String| {
+                let mut req = request_on_lease("42");
+                req.image = image;
+                req
+            };
+            // The reference the layers serve: accepted for the owner.
+            executor
+                .check_served_mirror_reference(&for_lease(served.clone()), Some(&tenant(1)))
+                .expect("the served reference passes");
+            // Another name under the same mirror, or the same name under another tenant: refused.
+            let other_name = format!("{MIRROR}/elsewhere@sha256:{hex}");
+            assert!(executor
+                .check_served_mirror_reference(&for_lease(other_name), Some(&tenant(1)))
+                .is_err());
+            assert!(executor
+                .check_served_mirror_reference(&for_lease(served.clone()), Some(&tenant(2)))
+                .is_err());
+            assert!(executor
+                .check_served_mirror_reference(&for_lease(served.clone()), None)
+                .is_err());
+            // A public digest-pinned reference is not a mirror reference: this check lets it pass.
+            executor
+                .check_served_mirror_reference(
+                    &for_lease(format!("registry.example/app@sha256:{hex}")),
+                    Some(&tenant(1)),
+                )
+                .expect("not a mirror reference");
+        }
+
         #[tokio::test]
         async fn lease_end_removes_its_own_reference_and_no_other() {
             let directory = tempfile::tempdir().expect("directory");
@@ -10805,5 +11179,52 @@ mod start_gate_tests {
             !elsewhere.to_string().contains("snapshot pass"),
             "{elsewhere}"
         );
+    }
+}
+
+#[cfg(test)]
+mod il4_reference_tests {
+    use super::removable_mirror_reference;
+
+    const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn a_loopback_mirror_name_with_a_digest_is_removable() {
+        assert!(removable_mirror_reference(&format!(
+            "127.0.0.1:5055/lease/app@{DIGEST}"
+        )));
+        assert!(removable_mirror_reference("127.0.0.1:5055/lease/app"));
+    }
+
+    #[test]
+    fn only_a_pinned_reference_under_this_agents_mirror_passes_as_a_mirror_image() {
+        use super::pinned_mirror_parts;
+        let mirror = "127.0.0.1:5055";
+        assert!(pinned_mirror_parts(&format!("{mirror}/app/web@{DIGEST}"), mirror).is_some());
+        for bad in [
+            format!("127.0.0.1:6000/app@{DIGEST}"),
+            format!("evil.example:5055/app@{DIGEST}"),
+            format!("{mirror}/app"),
+            format!("{mirror}/app@sha256:XYZ"),
+            format!("{mirror}/../app@{DIGEST}"),
+        ] {
+            assert!(pinned_mirror_parts(&bad, mirror).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn anything_else_never_reaches_docker() {
+        for bad in [
+            "evil.example:80/app",
+            "127.0.0.1:5055/../etc",
+            "127.0.0.1:5055/a b",
+            "127.0.0.1:5055/a/../b",
+            "127.0.0.1:5055/app@sha256:XYZ",
+            "127.0.0.1:5055/app?x=1",
+            "app",
+            "",
+        ] {
+            assert!(!removable_mirror_reference(bad), "{bad}");
+        }
     }
 }

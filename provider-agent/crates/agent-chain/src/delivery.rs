@@ -179,6 +179,9 @@ impl VerifiedSpec {
 pub trait VerifiedSpecHandler: Send + Sync {
     /// Handles one fully verified spec delivery.
     async fn on_verified_spec(&self, verified: VerifiedSpec) -> Result<(), String>;
+    /// The lease is being abandoned at its DeploymentTimeout, so nothing will deploy it (IL7).
+    /// A handler gives back what it kept for the lease. The default keeps nothing.
+    async fn on_abandoned(&self, _lease_id: u64) {}
 }
 
 /// Why a delivery attempt produced no deploy. Every variant names itself
@@ -201,6 +204,16 @@ pub enum DeliveryOutcome {
 /// Issue #300's locator-policy options for [`SpecDelivery`]. The defaults
 /// are the production posture: strict (non-public on-chain locators
 /// refused) + the OS resolver.
+/// What the layer part lookup found for one lease (ADR-077 LY11).
+pub enum LayersLookup {
+    /// The newest valid, unexpired part.
+    Found(crate::image_layers_part::LayersPart),
+    /// No part yet: retry.
+    Absent,
+    /// A held part is invalid for this lease: final.
+    Invalid(String),
+}
+
 #[derive(Default)]
 pub struct DeliveryOptions {
     /// `chain.allow_non_public_locators_dev` (agent-core): the explicit
@@ -388,6 +401,12 @@ pub struct SpecDelivery {
 }
 
 impl SpecDelivery {
+    /// IL7: the lease is being abandoned at its DeploymentTimeout; the handler gives back what it
+    /// kept for it.
+    pub async fn abandoned(&self, lease_id: u64) {
+        self.handler.on_abandoned(lease_id).await;
+    }
+
     /// Builds the component with the production posture ([`DeliveryOptions::default`]:
     /// strict locator policy + the OS resolver). `mailboxes` are the
     /// operator-configured base URLs (ADR-045 §4: "may also poll
@@ -486,20 +505,57 @@ impl SpecDelivery {
         }
     }
 
-    /// The image-layers part of `lease_id` (ADR-077 Amendment 1), from the first candidate mailbox
-    /// whose part opens with this Agent's key or a previous one. A candidate that answers nothing,
-    /// a part that does not open, or a part that does not parse is skipped, as the spec's loop
-    /// skips it. `None` means no candidate holds a part that opens yet.
+    /// The image-layers part of `lease_id` (ADR-077 Amendment 1, LY11). `Found` is the newest valid,
+    /// unexpired part. `Absent` means no part is published yet (or the ones held have expired): a
+    /// later try may find one. `Invalid` means a held part does not open for this lease or does not
+    /// parse, and no valid part was found: that is final. A mailbox that fails to answer is an
+    /// `Err`, which is retried.
     pub async fn fetch_layers_part(
         &self,
         lease_id: u64,
-    ) -> Result<Option<crate::image_layers_part::LayersPart>, ChainError> {
+        this_provider: [u8; 32],
+    ) -> Result<LayersLookup, ChainError> {
         let genesis = self.verifier.signing_genesis_hash().await?;
+        // LY1: the part is signed by the lease's recorded consumer, so that key is read first.
+        // Without a finalized lease there is no key to check against, and no part is used.
+        // LY10: the lease must be live (Created or Active) and assigned to this Agent at the same
+        // head as the consumer is read. An ended lease or another provider's has no part for us.
+        let view =
+            match crate::callerauth_leases::read_finalized_lease(self.verifier.as_ref(), lease_id)
+                .await
+            {
+                Ok(Some(view)) => view,
+                Ok(None) | Err(_) => {
+                    warn!(
+                        lease_id,
+                        "no finalized lease to check the layer part against"
+                    );
+                    return Ok(LayersLookup::Absent);
+                }
+            };
+        if view.provider != this_provider
+            || view.state == agent_core::callerauth::LeaseViewState::Ended
+        {
+            warn!(
+                lease_id,
+                "the lease is ended or not this Agent's; no layer part"
+            );
+            return Ok(LayersLookup::Absent);
+        }
+        let consumer = view.consumer;
         let candidates = self.channel.named_for(lease_id).await?;
         let path = format!(
             "/envelopes/{lease_id}/{}",
             crate::image_layers_part::LAYERS_PATH_SUFFIX
         );
+        // LY9: every candidate is asked, and the valid part with the latest not_after wins. A part
+        // whose not_after has passed never counts, so an old part cannot hide a renewed one.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut newest: Option<crate::image_layers_part::LayersPart> = None;
+        let mut invalid: Option<String> = None;
         for candidate in &candidates {
             let base = &candidate.base;
             let request = match self
@@ -518,24 +574,47 @@ impl SpecDelivery {
                     let opened = std::iter::once(&*self.private_key)
                         .chain(self.previous_keys.iter())
                         .find_map(|key| {
-                            crate::image_layers_part::open(key, &genesis, lease_id, &envelope).ok()
+                            crate::image_layers_part::open_signed(
+                                key, &genesis, lease_id, &consumer, &envelope,
+                            )
+                            .ok()
                         });
                     match opened {
-                        Some(part) => return Ok(Some(part)),
-                        None => warn!(
-                            lease_id,
-                            locator = %base,
-                            "layer part does not open for this lease; trying the next candidate"
-                        ),
+                        Some(part) if part.not_after_unix > now => {
+                            let later = newest
+                                .as_ref()
+                                .is_none_or(|held| part.not_after_unix > held.not_after_unix);
+                            if later {
+                                newest = Some(part);
+                            }
+                        }
+                        Some(_) => {
+                            warn!(lease_id, locator = %base, "layer part has expired; skipped")
+                        }
+                        None => {
+                            warn!(
+                                lease_id,
+                                locator = %base,
+                                "layer part does not open for this lease; trying the next candidate"
+                            );
+                            invalid.get_or_insert_with(|| {
+                                "the layer part does not open for this lease".to_string()
+                            });
+                        }
                     }
                 }
                 Fetch::None | Fetch::Gone => {}
                 Fetch::Unusable(reason) => {
-                    warn!(lease_id, locator = %base, %reason, "layer part unusable; skipped")
+                    warn!(lease_id, locator = %base, %reason, "layer part unusable; skipped");
+                    invalid.get_or_insert_with(|| format!("the layer part is unusable: {reason}"));
                 }
             }
         }
-        Ok(None)
+        Ok(match (newest, invalid) {
+            (Some(part), _) => LayersLookup::Found(part),
+            (None, Some(reason)) => LayersLookup::Invalid(reason),
+            (None, None) => LayersLookup::Absent,
+        })
     }
 
     async fn fetch_verified_spec(&self, lease_id: u64) -> Result<Fetched, ChainError> {
