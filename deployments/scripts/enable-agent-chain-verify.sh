@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# Opts the Compose dev stack's Provider Agent into Phase A chain verification
-# (issue #228 Phase A slice 3, ADR-044 §8's rollout posture: `chain_mode`
-# ships `off` by default; `verify` is an explicit opt-in, rollback is a config
-# change back to `off`).
+# Opts the Compose dev stack's Provider Agent into chain verification
+# (`--mode verify`, the default: issue #228 Phase A slice 3, ADR-044 §8) or into
+# pull dispatch (`--mode pull`: Phase B, ADR-044 Amendment 2). `chain_mode` ships
+# `off`; verify and pull are explicit opt-ins, rollback is a config change back
+# to `off`. An install already in `off`, `verify` or `pull` can be moved to any
+# of the three by re-running this script; a custom `chain_spec_path` is never
+# overwritten.
 #
 # What it does, in order:
 #   1. requires the dev stack running (blockchain-node healthy, the agent
@@ -16,7 +19,7 @@
 #      leases to) from the running stack's own node image, with the node's
 #      in-network multiaddr as the boot node (the reachability trust anchor,
 #      ADR-044 §1 / design §6);
-#   4. flips deployments/local/agent/config.yaml to `chain_mode: verify`
+#   4. flips deployments/local/agent/config.yaml to `chain_mode: <mode>`
 #      against that spec (appending the chain section for configs written by
 #      the container entrypoint, which predates the field; `source` stays the
 #      `light_client` default -- OQ5: the dev stack uses the light client
@@ -31,12 +34,101 @@
 # tests/e2e/ runs the pre-Phase-A behaviour exactly.
 #
 # Usage:
-#   deployments/scripts/enable-agent-chain-verify.sh
+#   deployments/scripts/enable-agent-chain-verify.sh [--mode verify|pull]
+#   deployments/scripts/enable-agent-chain-verify.sh --self-test
+#
+# `make dev-up AGENT_CHAIN_MODE=pull` runs this script for you, between the
+# Agent's one-shot bond/activate steps and the restart that applies it.
 #
 # Rollback: set `chain_mode: off` back in deployments/local/agent/config.yaml
 # (the script prints the exact line) and restart the service. No runtime
 # authority is re-granted either way (ADR-044 §8).
 set -euo pipefail
+
+# Rewrites one Agent config file in place to `chain_mode: <mode>` against the
+# container-side chain spec path. Two shapes exist in the wild: the container
+# entrypoint's template (no chain section at all -- it predates the field) and
+# an agent-cli-init'd config (a full chain section with defaults). Both are
+# handled; the mode line may currently read off, verify or pull (an upgrade or a
+# rollback is the same edit); anything else is refused, never guessed.
+flip_config() {
+  local config_file="$1" mode="$2" spec_path="$3"
+  if grep -q '^chain:' "$config_file"; then
+    if grep -Eq '^  chain_mode: (off|verify|pull)$' "$config_file"; then
+      sed -Ei "s/^  chain_mode: (off|verify|pull)$/  chain_mode: ${mode}/" "$config_file"
+    else
+      echo "enable-agent-chain-verify: $config_file has an unexpected chain_mode line -- edit it manually" >&2
+      return 1
+    fi
+    if grep -q "^  chain_spec_path: ''$" "$config_file"; then
+      sed -i "s|^  chain_spec_path: ''$|  chain_spec_path: ${spec_path}|" "$config_file"
+    elif ! grep -q "^  chain_spec_path: ${spec_path}\$" "$config_file"; then
+      echo "enable-agent-chain-verify: $config_file points chain_spec_path somewhere else -- edit it manually (this script will not overwrite a custom path)" >&2
+      return 1
+    fi
+  else
+    # Every field but these three takes its agent-core default (lag gate 20
+    # blocks / 60 s, verification timeout 10 s; the expected runtime versions
+    # are NOT config fields -- they are build constants in agent-chain, issue
+    # #276 item 1).
+    cat >>"$config_file" <<EOF
+chain:
+  chain_mode: ${mode}
+  source: light_client
+  chain_spec_path: ${spec_path}
+EOF
+  fi
+  grep -q "^  chain_mode: ${mode}\$" "$config_file" \
+    || { echo "enable-agent-chain-verify: the config flip did not take -- inspect $config_file" >&2; return 1; }
+}
+
+# The contract of flip_config, proven on fixtures: every shape moves between
+# the three modes, a re-run is a no-op, a custom path or an unknown mode line is
+# refused, and nothing outside the chain section changes.
+self_test() {
+  local dir spec="/run/openinfra-chain/chain-spec-agent.json" failures=0 empty="''"
+  dir="$(mktemp -d)"
+  trap 'rm -rf "$dir"' RETURN
+  check() { # check <name> <expected rc> <command...>
+    local name="$1" want="$2"; shift 2
+    local rc=0; "$@" >/dev/null 2>&1 || rc=$?
+    if [[ "$rc" -ne "$want" ]]; then echo "self-test FAIL: $name (rc $rc, want $want)" >&2; failures=$((failures + 1)); else echo "self-test ok: $name"; fi
+  }
+  printf 'agent:\n  id: null\n' >"$dir/entrypoint.yaml"
+  check "entrypoint template gets a pull section" 0 flip_config "$dir/entrypoint.yaml" pull "$spec"
+  check "  ... and it reads pull" 0 grep -q '^  chain_mode: pull$' "$dir/entrypoint.yaml"
+  check "  ... a re-run is a no-op" 0 flip_config "$dir/entrypoint.yaml" pull "$spec"
+  [[ "$(grep -c '^chain:' "$dir/entrypoint.yaml")" == 1 ]] || { echo "self-test FAIL: the section was appended twice" >&2; failures=$((failures + 1)); }
+  local from to
+  for from in off verify pull; do
+    for to in off verify pull; do
+      printf 'agent:\n  id: null\nchain:\n  chain_mode: %s\n  source: light_client\n  chain_spec_path: %s\nother: kept\n' "$from" "$empty" >"$dir/init.yaml"
+      check "$from -> $to" 0 flip_config "$dir/init.yaml" "$to" "$spec"
+      check "  ... reads $to" 0 grep -q "^  chain_mode: ${to}\$" "$dir/init.yaml"
+      check "  ... path set" 0 grep -q "^  chain_spec_path: ${spec}\$" "$dir/init.yaml"
+      check "  ... other lines kept" 0 grep -q '^other: kept$' "$dir/init.yaml"
+    done
+  done
+  printf 'chain:\n  chain_mode: verify\n  chain_spec_path: /elsewhere.json\n' >"$dir/custom.yaml"
+  check "a custom chain_spec_path is refused" 1 flip_config "$dir/custom.yaml" pull "$spec"
+  printf 'chain:\n  chain_mode: banana\n  chain_spec_path: %s\n' "$empty" >"$dir/odd.yaml"
+  check "an unknown chain_mode line is refused" 1 flip_config "$dir/odd.yaml" pull "$spec"
+  [[ "$failures" -eq 0 ]] || { echo "enable-agent-chain-verify --self-test: $failures failure(s)" >&2; return 1; }
+  echo "enable-agent-chain-verify --self-test: all checks passed"
+}
+
+mode=verify
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --mode) [[ $# -ge 2 ]] || { echo "enable-agent-chain-verify: --mode needs a value" >&2; exit 1; }; mode="$2"; shift 2 ;;
+    --self-test) self_test; exit $? ;;
+    *) echo "enable-agent-chain-verify: unknown argument '$1' (usage: [--mode verify|pull] | --self-test)" >&2; exit 1 ;;
+  esac
+done
+case "$mode" in
+  verify|pull) ;;
+  *) echo "enable-agent-chain-verify: --mode must be verify or pull (rollback to off is a config edit, see below), got '$mode'" >&2; exit 1 ;;
+esac
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 compose=(docker compose --env-file "$repo_root/.env" -f "$repo_root/deployments/docker-compose.yml")
@@ -96,46 +188,16 @@ mkdir -p "$(dirname "$spec_out")"
   --boot-node "$boot_node" \
   --out "$spec_out"
 
-# 4. Flip the config. Two shapes exist in the wild: the container entrypoint's
-#    template (no chain section at all -- it predates the field) and an
-#    agent-cli-init'd config (a full chain section with defaults). Both are
-#    handled; anything else is refused, never guessed.
-if grep -q '^chain:' "$config_file"; then
-  # A chain section exists: flip chain_mode and chain_spec_path in place.
-  if grep -q '^  chain_mode: off$' "$config_file"; then
-    sed -i 's/^  chain_mode: off$/  chain_mode: verify/' "$config_file"
-  elif ! grep -q '^  chain_mode: verify$' "$config_file"; then
-    echo "enable-agent-chain-verify: $config_file has an unexpected chain_mode line -- edit it manually" >&2
-    exit 1
-  fi
-  if grep -q "^  chain_spec_path: ''$" "$config_file"; then
-    sed -i "s|^  chain_spec_path: ''$|  chain_spec_path: $container_spec_path|" "$config_file"
-  elif ! grep -q "^  chain_spec_path: $container_spec_path\$" "$config_file"; then
-    echo "enable-agent-chain-verify: $config_file points chain_spec_path somewhere else -- edit it manually (this script will not overwrite a custom path)" >&2
-    exit 1
-  fi
-else
-  # The entrypoint's template: append the section (every field but these
-  # three takes its agent-core default -- lag gate 20 blocks / 60 s,
-  # verification timeout 10 s; the expected runtime versions are NOT config
-  # fields -- they are build constants in agent-chain, issue #276 item 1).
-  cat >>"$config_file" <<EOF
-chain:
-  chain_mode: verify
-  source: light_client
-  chain_spec_path: $container_spec_path
-EOF
-fi
-grep -q '^  chain_mode: verify$' "$config_file" \
-  || { echo "enable-agent-chain-verify: the config flip did not take -- inspect $config_file" >&2; exit 1; }
+# 4. Flip the config (flip_config above).
+flip_config "$config_file" "$mode" "$container_spec_path"
 
 echo
-echo "chain_mode: verify is configured for the dev stack's Provider Agent."
+echo "chain_mode: $mode is configured for the dev stack's Provider Agent."
 echo "Next steps (this script never restarts anything itself):"
 echo "  ${compose[*]} restart provider-agent"
 echo "  ${compose[*]} logs -f provider-agent   # watch the verifier sync from the boot peer"
 echo
-echo "Rollback: set 'chain_mode: verify' back to 'chain_mode: off' in"
+echo "Rollback: set 'chain_mode: $mode' back to 'chain_mode: off' in"
 echo "  $config_file"
 echo "and restart the service (ADR-044 §8: rollback is a config change, never"
 echo "a runtime authority re-grant)."
