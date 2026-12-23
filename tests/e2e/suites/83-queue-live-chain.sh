@@ -142,10 +142,10 @@ nonce="$(head -c 32 /dev/urandom | xxd -p -c 64)"
   || fail "queue create failed: $(cat "$work/create.out")"
 queue_id="$(sed -n 's/^queue_id: //p' "$work/create.out")"
 [[ ${#queue_id} -eq 64 ]] || fail "queue create printed no queue id: $(cat "$work/create.out")"
-wait_until 120 5 "the queue registration is final" \
-  bash -c "grep -q 'submitted register' '$work/create.out'" \
-  || fail "queue registration never confirmed"
-"$tenantctl" queue setup --wallet "$tenant_seed" --nonce-hex "$nonce" \
+wait_until 120 5 "the queue registration is on chain" \
+  "$tenantctl" queue version --chain "$chain" --owner-hex "$tenant_account" --queue-id-hex "$queue_id" \
+  || fail "queue registration never confirmed on chain"
+"$tenantctl" queue setup --wallet "$tenant_seed" --chain "$chain" --nonce-hex "$nonce" \
   --replicas-file "$replicas" --policy-file "$policy" --version 1 \
   --out "$work/bundle.bin" >"$work/setup.out" 2>&1 || fail "queue setup failed: $(cat "$work/setup.out")"
 
@@ -209,7 +209,7 @@ log "send, receive and ack: ok"
 # 3b. admission through the registry: a bundle for a queue the registry does
 # not hold must be refused by a node (ADR-073; the node reads the chain)
 bad_nonce="$(head -c 32 /dev/urandom | xxd -p -c 64)"
-"$tenantctl" queue setup --wallet "$tenant_seed" --nonce-hex "$bad_nonce" --replicas-file "$replicas" \
+"$tenantctl" queue setup --wallet "$tenant_seed" --chain "$chain" --nonce-hex "$bad_nonce" --replicas-file "$replicas" \
   --policy-file "$policy" --version 1 --out "$work/bundle-unregistered.bin" >"$work/setup-bad.out" 2>&1 \
   || fail "queue setup for the unregistered queue failed: $(cat "$work/setup-bad.out")"
 mkdir -p "$work/bad/store" "$work/bad/replay"
@@ -256,7 +256,7 @@ for i in 1 2 3; do
   replica_args+=(--replica "$p@127.0.0.1:$((port + i - 1))")
 done
 set +e
-qout="$("$tenantctl" queue receive "${recv[@]}" --bundle "$work/bundle.bin" "${replica_args[@]}" 2>"$work/quorum.err")"
+qout="$("$tenantctl" queue receive "${recv[@]}" --chain-rpc "$chain" --bundle "$work/bundle.bin" "${replica_args[@]}" 2>"$work/quorum.err")"
 qrc=$?
 set -e
 if [[ "$qrc" == "0" ]]; then
