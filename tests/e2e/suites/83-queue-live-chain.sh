@@ -9,8 +9,11 @@
 #          registered refuses it;
 #   Amendment 5  a quorum read over the three replicas (tenantctl --bundle
 #          --replica), which must refuse until the entry is on a write quorum;
-#   crash and redelivery, dead letter after max_receives, and refusal of a
-#          lease the caller does not hold.
+#   crash and redelivery, dead letter after max_receives and its explicit settle
+#          (ADR-060 Amendment 7), and refusal of a lease the caller does not hold.
+#
+# Not covered: a quorum read that succeeds. Quorum append is not on main (it
+#          waits for the replication gate), so a message reaches one replica only.
 #
 # Skips cleanly (exit 0, a SKIPPED line) when the chain has no QueueRegistry
 # pallet. Leases: on the full stack they come from `tenantctl submit` with a
@@ -289,4 +292,4 @@ if "$tenantctl" queue receive "${refused[@]}" >"$work/refused.out" 2>&1; then
 fi
 log "refusal of a lease the caller does not hold: ok"
 
-log "PASS: queue registration, send, receive, ack, crash and redelivery, dead-letter and refusal (unverified on the full stack until it runs on GitHub)"
+log "PASS: queue registration, send, receive, ack, crash and redelivery, dead letter and its settle, a quorum read refused below a write quorum, and a lease refusal. Not proven here: a quorum read that succeeds, because quorum append is not on main (ADR-060 replication gate)."
