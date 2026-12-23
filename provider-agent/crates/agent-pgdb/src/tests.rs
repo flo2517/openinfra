@@ -1386,6 +1386,70 @@ mod caller_tests {
         assert!(engine.calls.lock().unwrap().contains(&"start".to_string()));
     }
 
+    /// DP15 (restart): the gate's stop is on disk, so a fresh pass after an Agent restart (new
+    /// memory) starts the database again once the finalized reads allow it.
+    #[tokio::test]
+    async fn a_gate_stop_survives_a_restart_and_is_undone_by_a_fresh_read() {
+        let engine = FakeEngine::default();
+        let st = store("caller-dp15-restart");
+        let mine = Epoch(Ok(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 10,
+        }));
+        let a = policy_on();
+        let state = fresh_state();
+        let p = DatabasePath {
+            state,
+            ..path(true, &mine, &a)
+        };
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed");
+        let mut memory = HashMap::new();
+        recheck_write_gate(&engine, &p, 2, &mut memory)
+            .await
+            .expect("ok");
+        let down = Epoch(Err(()));
+        let q = DatabasePath {
+            epochs: &down,
+            state,
+            ..path(true, &down, &a)
+        };
+        let stopped = recheck_write_gate(&engine, &q, 10_003, &mut memory)
+            .await
+            .expect("stop");
+        assert_eq!(stopped.stopped.len(), 1);
+        assert_eq!(state.gate_stopped_ids().expect("read"), stopped.stopped);
+        // A restart: the memory is gone. Reads are back at a newer height.
+        let mut fresh = HashMap::new();
+        let back = Epoch(Ok(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 11,
+        }));
+        let r = DatabasePath {
+            epochs: &back,
+            state,
+            ..path(true, &back, &a)
+        };
+        let restarted = recheck_write_gate(&engine, &r, 20_000, &mut fresh)
+            .await
+            .expect("restart");
+        assert_eq!(restarted.restarted, stopped.stopped);
+        assert!(state.gate_stopped_ids().expect("read").is_empty());
+    }
+
     /// DP15: a database whose epoch cannot be read is stopped too; no reader means refused.
     #[tokio::test]
     async fn a_database_stops_when_the_epoch_cannot_be_read() {

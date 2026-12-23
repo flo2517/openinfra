@@ -57,6 +57,9 @@ const RETIRED_TREE: &str = "retired-workloads-v1";
 // fee budget. Keys are scoped to the chain's genesis.
 const PAYOUT_TREE: &str = "payout-release-v1";
 const RETENTION_TREE: &str = "database-volume-retention-v1";
+/// DP15: databases the write gate stopped (ADR-076). Key = workload id; the reason is kept apart
+/// from a tenant's own stop, which is never in this tree.
+const GATE_STOP_TREE: &str = "database-gate-stop-v1";
 
 #[derive(Debug, Error)]
 pub enum LocalStateError {
@@ -587,6 +590,7 @@ pub struct LocalState {
     retired: sled::Tree,
     payouts: sled::Tree,
     retention: sled::Tree,
+    gate_stops: sled::Tree,
     workload_lock: Mutex<()>,
 }
 
@@ -607,6 +611,7 @@ impl LocalState {
         let retired = database.open_tree(RETIRED_TREE)?;
         let payouts = database.open_tree(PAYOUT_TREE)?;
         let retention = database.open_tree(RETENTION_TREE)?;
+        let gate_stops = database.open_tree(GATE_STOP_TREE)?;
         Ok(Self {
             database,
             workloads,
@@ -623,6 +628,7 @@ impl LocalState {
             retired,
             payouts,
             retention,
+            gate_stops,
             workload_lock: Mutex::new(()),
         })
     }
@@ -1332,6 +1338,38 @@ impl LocalState {
             self.retention.flush()?;
         }
         Ok(Some(entry))
+    }
+
+    /// DP15: records that the write gate stopped this database. Survives an Agent restart.
+    pub fn mark_gate_stop(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        self.gate_stops.insert(workload_id.as_bytes(), &[1u8][..])?;
+        self.gate_stops.flush()?;
+        Ok(())
+    }
+
+    /// DP15: clears the gate's stop record, once the database runs again.
+    pub fn clear_gate_stop(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        self.gate_stops.remove(workload_id.as_bytes())?;
+        self.gate_stops.flush()?;
+        Ok(())
+    }
+
+    /// DP15: the databases whose stop the write gate made. A tenant's own stop is never listed.
+    pub fn gate_stopped_ids(&self) -> Result<Vec<String>, LocalStateError> {
+        let mut out = Vec::new();
+        for item in self.gate_stops.iter() {
+            let (key, _) = item?;
+            out.push(String::from_utf8_lossy(&key).into_owned());
+        }
+        Ok(out)
     }
 
     /// The retained-volume entries, with their workload ids.

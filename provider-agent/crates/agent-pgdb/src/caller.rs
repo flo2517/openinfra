@@ -310,11 +310,10 @@ pub async fn withdraw(
 /// finalized epoch. A database whose Agent is no longer the writer, or whose epoch cannot be read, is
 /// stopped. Its volume is kept for the retention: the writer that follows may need the data. The caller
 /// runs this periodically and once after a restart. Returns the stopped database record ids.
-/// One database's gate memory: its fence, and whether the gate itself stopped it (a stop the
-/// gate made is undone when the fence allows writes again; a stop of any other kind is not).
+/// One database's gate memory: its fence. Whether the gate stopped it is kept on disk
+/// (`LocalState::mark_gate_stop`), so it survives an Agent restart.
 pub struct GateState {
     pub fence: EpochFence<String>,
-    pub gate_stopped: bool,
 }
 
 /// DP15: one gate state per database, kept across passes.
@@ -353,6 +352,12 @@ pub async fn recheck_write_gate(
         .filter(|record| agent_core::local_state::is_database_record_id(&record.workload_id))
         .collect();
     let read = path.epochs.finalized();
+    let stopped_by_gate: std::collections::HashSet<String> = path
+        .state
+        .gate_stopped_ids()
+        .map_err(|error| PgError::Refused(format!("the gate record is not read: {error}")))?
+        .into_iter()
+        .collect();
     let mut pass = GatePass::default();
     let mut failures = Vec::new();
     for mut record in records {
@@ -360,7 +365,6 @@ pub async fn recheck_write_gate(
             .entry(record.workload_id.clone())
             .or_insert_with(|| GateState {
                 fence: EpochFence::new(path.me.clone(), path.max_staleness_ms),
-                gate_stopped: false,
             });
         let still_writer = match &read {
             // A finalized read that verifies moves the fence on; a read that says another writer or
@@ -388,10 +392,16 @@ pub async fn recheck_write_gate(
                     failures.push(format!("{}: not recorded: {error}", record.workload_id));
                     continue;
                 }
-                state.gate_stopped = true;
+                if let Err(error) = path.state.mark_gate_stop(&record.workload_id) {
+                    failures.push(format!(
+                        "{}: stop not recorded: {error}",
+                        record.workload_id
+                    ));
+                    continue;
+                }
                 pass.stopped.push(record.workload_id.clone());
             }
-            (WorkloadPhase::Stopped, true) if state.gate_stopped => {
+            (WorkloadPhase::Stopped, true) if stopped_by_gate.contains(&record.workload_id) => {
                 let Some(container) = record.container_id.clone() else {
                     continue;
                 };
@@ -414,7 +424,13 @@ pub async fn recheck_write_gate(
                     failures.push(format!("{}: not recorded: {error}", record.workload_id));
                     continue;
                 }
-                state.gate_stopped = false;
+                if let Err(error) = path.state.clear_gate_stop(&record.workload_id) {
+                    failures.push(format!(
+                        "{}: restart not recorded: {error}",
+                        record.workload_id
+                    ));
+                    continue;
+                }
                 pass.restarted.push(record.workload_id.clone());
             }
             _ => {}
