@@ -115,11 +115,18 @@ pub fn verify(
     Ok(r)
 }
 
-/// LR3: the address rule of ADR-013 Amendment 1, applied when a record is taken and
-/// again at dial. Loopback is allowed only for development.
+/// LR3: the address rule, the same list as the Go gateway's target check
+/// (control-plane/internal/gateway/endpoints.go, checkTarget). An IPv4-mapped address is
+/// judged by its IPv4 form. Loopback is allowed only for development.
 pub fn check_lease_address(r: &LeaseRecord, allow_loopback: bool) -> Result<(), RecordRefused> {
     let sock: SocketAddr = r.host_port.parse().map_err(|_| RecordRefused)?;
-    let ip = sock.ip();
+    let ip = match sock.ip() {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        v4 => v4,
+    };
     if ip.is_loopback() {
         return if allow_loopback {
             Ok(())
@@ -138,30 +145,64 @@ pub fn check_lease_address(r: &LeaseRecord, allow_loopback: bool) -> Result<(), 
     }
 }
 
+fn in_v4(a: Ipv4Addr, net: [u8; 4], bits: u32) -> bool {
+    let mask = if bits == 0 {
+        0
+    } else {
+        u32::MAX << (32 - bits)
+    };
+    (u32::from(a) & mask) == (u32::from_be_bytes(net) & mask)
+}
+
+fn in_v6(a: Ipv6Addr, net: [u16; 8], bits: u32) -> bool {
+    let mut mask = [0u16; 8];
+    for (i, m) in mask.iter_mut().enumerate() {
+        let lo = (i as u32) * 16;
+        *m = if bits >= lo + 16 {
+            u16::MAX
+        } else if bits <= lo {
+            0
+        } else {
+            u16::MAX << (16 - (bits - lo))
+        };
+    }
+    let s = a.segments();
+    (0..8).all(|i| (s[i] & mask[i]) == (net[i] & mask[i]))
+}
+
 fn refused_v4(a: Ipv4Addr) -> bool {
-    let o = a.octets();
     a.is_unspecified()
         || a.is_multicast()
         || a.is_link_local()
         || a.is_private()
-        || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10 shared (CGNAT)
-        || o[0] == 0
-        || (o[0] == 198 && (o[1] & 0xfe) == 18) // 198.18.0.0/15 benchmark
-        || a.is_broadcast()
-        || (o[0] == 192 && o[1] == 0 && o[2] == 2)
-        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
-        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
-        || (o[0] >= 240)
+        || in_v4(a, [100, 64, 0, 0], 10) // shared address space (RFC 6598)
+        || in_v4(a, [0, 0, 0, 0], 8)
+        || in_v4(a, [192, 0, 0, 0], 24)
+        || in_v4(a, [192, 0, 2, 0], 24) // TEST-NET-1
+        || in_v4(a, [192, 88, 99, 0], 24)
+        || in_v4(a, [198, 18, 0, 0], 15) // benchmarking
+        || in_v4(a, [198, 51, 100, 0], 24) // TEST-NET-2
+        || in_v4(a, [203, 0, 113, 0], 24) // TEST-NET-3
+        || in_v4(a, [240, 0, 0, 0], 4)
 }
 
 fn refused_v6(a: Ipv6Addr) -> bool {
     let s = a.segments();
     a.is_unspecified()
         || a.is_multicast()
-        || (s[0] & 0xffc0) == 0xfe80 // link-local
-        || (s[0] & 0xfe00) == 0xfc00 // unique local
-        || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation
-        || !(s[0] & 0xe000 == 0x2000) // outside global unicast 2000::/3
+        || (s[0] & 0xffc0) == 0xfe80 // link-local unicast
+        || (s[0] & 0xfe00) == 0xfc00 // unique local (private)
+        || !in_v6(a, [0x2000, 0, 0, 0, 0, 0, 0, 0], 3) // global unicast 2000::/3 only
+        || in_v6(a, [0, 0, 0, 0, 0, 0, 0, 0], 128)
+        || in_v6(a, [0, 0, 0, 0, 0, 0, 0, 0], 96) // IPv4-compatible (deprecated)
+        || in_v6(a, [0x64, 0xff9b, 0, 0, 0, 0, 0, 0], 96) // NAT64 well-known
+        || in_v6(a, [0x64, 0xff9b, 1, 0, 0, 0, 0, 0], 48)
+        || in_v6(a, [0x100, 0, 0, 0, 0, 0, 0, 0], 64) // discard-only
+        || in_v6(a, [0x2001, 0, 0, 0, 0, 0, 0, 0], 32) // Teredo
+        || in_v6(a, [0x2001, 2, 0, 0, 0, 0, 0, 0], 48) // benchmarking
+        || in_v6(a, [0x2001, 0xdb8, 0, 0, 0, 0, 0, 0], 32) // documentation
+        || in_v6(a, [0x2002, 0, 0, 0, 0, 0, 0, 0], 16) // 6to4
+        || in_v6(a, [0x3fff, 0, 0, 0, 0, 0, 0, 0], 20) // documentation
 }
 
 fn parse_signed(b: &[u8]) -> Result<LeaseRecord, RecordRefused> {
@@ -349,5 +390,42 @@ mod tests {
         }
         r.host_port = "127.0.0.1:8443".to_string();
         assert!(check_lease_address(&r, true).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod address_fixture_tests {
+    use super::*;
+
+    /// The same fixture the Go gateway reads (LR3): both must refuse the same addresses.
+    #[test]
+    fn the_address_rule_matches_the_shared_fixture() {
+        let raw = include_str!(
+            "../../../../control-plane/internal/gateway/testdata/lease-address-rule-v1.json"
+        );
+        let rows: serde_json::Value = serde_json::from_str(raw).expect("fixture parses");
+        for row in rows.as_array().expect("an array") {
+            let addr = row["addr"].as_str().unwrap();
+            let want = row["refused"].as_bool().unwrap();
+            let host_port = match addr.parse::<IpAddr>().unwrap() {
+                IpAddr::V4(_) => format!("{addr}:8443"),
+                IpAddr::V6(_) => format!("[{addr}]:8443"),
+            };
+            let r = LeaseRecord {
+                genesis: [0; 32],
+                lease_id: 1,
+                provider: [0; 32],
+                port: 8443,
+                key_fingerprint: [0; 32],
+                signed_at: 0,
+                lifetime: 60,
+                host_port,
+            };
+            let refused = check_lease_address(&r, false).is_err();
+            assert_eq!(
+                refused, want,
+                "{addr}: refused = {refused}, fixture says {want}"
+            );
+        }
     }
 }
