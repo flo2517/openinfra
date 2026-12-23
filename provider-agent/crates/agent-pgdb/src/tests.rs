@@ -1463,6 +1463,65 @@ mod caller_tests {
         assert!(spec_from_block(&b, Uuid::new_v4(), 1 << 30).is_ok());
     }
 
+    /// ADR-075 Amendment 2: a second database with the same tenant and group id is refused, and a
+    /// withdrawn database frees its group id.
+    #[tokio::test]
+    async fn a_second_database_for_the_same_tenant_and_group_is_refused_until_the_first_is_withdrawn(
+    ) {
+        let engine = FakeEngine::default();
+        let st = store("caller-group-claim");
+        let mine = live_epoch();
+        let a = policy_on();
+        let state = fresh_state();
+        let p = DatabasePath {
+            state,
+            ..path(true, &mine, &a)
+        };
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await
+        .expect("first placed");
+        let second = place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-2",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await;
+        assert!(
+            second.is_err(),
+            "a second database with the same group must be refused"
+        );
+        withdraw(&engine, &st, &p, &tenant, "lease-1")
+            .await
+            .expect("withdrawn");
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-3",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await
+        .expect("the group id is free after withdraw");
+    }
+
     /// DP15: a database whose epoch cannot be read is stopped too; no reader means refused.
     #[tokio::test]
     async fn a_database_stops_when_the_epoch_cannot_be_read() {

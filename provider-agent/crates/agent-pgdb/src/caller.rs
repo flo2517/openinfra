@@ -203,6 +203,22 @@ pub async fn place(
         ));
     }
     let record = database_record(block, &spec, lease_id, lease_end, &tenant);
+    // ADR-075 Amendment 2: one database per (tenant, group id) on this Agent. Checked before anything is
+    // reserved; claimed below, just before the container is created.
+    let group = agent_chain::epoch_reader::check_group_id(&block.group_id)
+        .map_err(|reason| PgError::Refused(format!("the database group id: {reason}")))?;
+    if let Some(holder) = path
+        .state
+        .database_group_holder(&tenant.account(), &group)
+        .map_err(|error| PgError::Refused(format!("the group claims are not read: {error}")))?
+    {
+        if holder != record.workload_id {
+            return Err(PgError::Refused(
+                "this Agent already holds a database for this tenant and group id (ADR-075 Amendment 2)"
+                    .into(),
+            ));
+        }
+    }
     match path
         .state
         .reserve_workload(&record, path.max_workloads)
@@ -227,6 +243,16 @@ pub async fn place(
         )
         .map_err(|error| PgError::Refused(format!("the database is not recorded: {error}")))?;
     let password = generated_password();
+    if !path
+        .state
+        .claim_database_group(&tenant.account(), &group, &key)
+        .map_err(|error| PgError::Refused(format!("the group claim is not recorded: {error}")))?
+    {
+        return Err(PgError::Refused(
+            "this Agent already holds a database for this tenant and group id (ADR-075 Amendment 2)"
+                .into(),
+        ));
+    }
     match provision(engine, store, &spec, &password, &placement).await {
         Ok(instance) => {
             let mut record = record;
@@ -252,6 +278,7 @@ pub async fn place(
                     let _ = path.state.retain_volume_until(&key, until);
                 }
             }
+            let _ = path.state.release_database_groups_of(&key);
             let mut record = record;
             record.phase = WorkloadPhase::Failed;
             let _ = path.state.store_workload(&record);
@@ -302,6 +329,9 @@ pub async fn withdraw(
     store.erase(&id).map_err(|error| {
         PgError::Refused(format!("the database secrets could not be erased: {error}"))
     })?;
+    path.state
+        .release_database_groups_of(&id)
+        .map_err(|error| PgError::Refused(format!("the group claim is not released: {error}")))?;
     record.container_id = None;
     record.phase = WorkloadPhase::Stopped;
     path.state

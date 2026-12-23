@@ -89,30 +89,89 @@ fn hex_lower(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The production database admission. It refuses without an epoch source (`require_epoch_source`),
-/// and it admits nothing yet: the admission itself is built after this gate is wired. The flag
-/// stays off, so the Agent never reaches this with a database to create.
-pub struct GatedDatabaseAdmission {
-    pub source: Option<std::sync::Arc<EpochSnapshot>>,
+/// The production database admission (ADR-075, Amendments 1 and 2). It creates a database through
+/// `place` and removes it through `withdraw`. It refuses without an epoch source, and it creates
+/// nothing while `enabled` is false: `place` refuses a block when the flag is off (ADR-058).
+pub struct PgDatabaseAdmission {
+    pub engine: std::sync::Arc<dyn agent_executor::ContainerEngine>,
+    pub store: agent_executor::SecretStore,
+    pub epochs: std::sync::Arc<EpochSnapshot>,
+    pub me: String,
+    pub enabled: bool,
+    pub container_bytes: i64,
+    pub max_staleness_ms: u64,
+    pub policy: std::sync::Arc<agent_executor::TenantNetworkPolicy>,
+    pub state: std::sync::Arc<agent_core::local_state::LocalState>,
+    pub max_workloads: usize,
+    pub disk_capacity_bytes: i64,
+}
+
+impl PgDatabaseAdmission {
+    fn path(&self) -> crate::caller::DatabasePath<'_> {
+        crate::caller::DatabasePath {
+            me: self.me.clone(),
+            enabled: self.enabled,
+            container_bytes: self.container_bytes,
+            max_staleness_ms: self.max_staleness_ms,
+            epochs: self.epochs.as_ref(),
+            policy: self.policy.as_ref(),
+            state: self.state.as_ref(),
+            max_workloads: self.max_workloads,
+            disk_capacity_bytes: self.disk_capacity_bytes,
+        }
+    }
 }
 
 #[async_trait::async_trait]
-impl agent_api::specdelivery::DatabaseAdmission for GatedDatabaseAdmission {
+impl agent_api::specdelivery::DatabaseAdmission for PgDatabaseAdmission {
     async fn admit(
         &self,
-        _block: &agent_api::proto::DatabaseBlock,
-        _lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+        block: &agent_api::proto::DatabaseBlock,
+        lease: &agent_api::specdelivery::VerifiedDatabaseLease,
     ) -> Result<bool, String> {
-        require_epoch_source(self.source.as_deref()).map_err(|e| e.to_string())?;
-        Err("the managed database admission is not built yet; the flag stays off".into())
+        require_epoch_source(Some(self.epochs.as_ref())).map_err(|e| e.to_string())?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .map_err(|_| "the clock is before 1970".to_string())?;
+        let path = self.path();
+        match crate::caller::place(
+            self.engine.as_ref(),
+            &self.store,
+            &path,
+            Some(block),
+            &lease.lease_id,
+            lease.lease_end_unix,
+            lease.tenant,
+            now_ms,
+        )
+        .await
+        {
+            // Created by this call.
+            Ok(Some(_)) => Ok(true),
+            // Nothing to place: the block is absent (not reached from a database spec).
+            Ok(None) => Ok(false),
+            // DP14/DP19: the same spec for the same lease was placed by an earlier delivery.
+            Err(crate::PgError::AlreadyPlaced) => Ok(false),
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     async fn withdraw(
         &self,
-        _lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+        lease: &agent_api::specdelivery::VerifiedDatabaseLease,
     ) -> Result<(), String> {
-        // Nothing is admitted, so nothing was created here to undo (DP14).
-        Ok(())
+        let path = self.path();
+        crate::caller::withdraw(
+            self.engine.as_ref(),
+            &self.store,
+            &path,
+            &lease.tenant,
+            &lease.lease_id,
+        )
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
     }
 }
 
