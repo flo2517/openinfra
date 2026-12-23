@@ -36,6 +36,29 @@ export E2E_REPO_ROOT="$repo_root"
 # shellcheck source=tests/e2e/lib/common.sh
 . "$repo_root/tests/e2e/lib/common.sh"
 
+# Preflight (review after run 51235857352): everything this suite names must exist on
+# the checked-out branch before the stack is started. A missing test, service or
+# helper fails here in seconds, not after a 40-minute run.
+preflight() {
+  local missing=0 t svc
+  for t in TestK6Assert TestK6RecordReaderAgainstALiveMailbox TestK6Snapshot; do
+    if ! (cd "$repo_root/control-plane" && go test -list "^${t}\$" ./internal/networkvalidator/ 2>/dev/null) | grep -qx "$t"; then
+      echo "preflight: test $t is not in control-plane/internal/networkvalidator" >&2; missing=1
+    fi
+  done
+  for svc in control-plane networkvalidator networkvalidator-2 networkvalidator-3; do
+    if ! grep -q "^  ${svc}:\$" "$repo_root/deployments/docker-compose.yml"; then
+      echo "preflight: compose service $svc is not in deployments/docker-compose.yml" >&2; missing=1
+    fi
+  done
+  for f in tests/e2e/lib/common.sh deployments/docker-compose.yml; do
+    [[ -f "$repo_root/$f" ]] || { echo "preflight: $f is missing" >&2; missing=1; }
+  done
+  (( missing == 0 )) || fail "preflight failed: the branch lacks a piece this suite names"
+  log "preflight: all named tests, services and scripts are on this branch"
+}
+preflight
+
 suite_name="96-endpoint-records-kill"
 mailbox_port=28090
 agent_port=28091
