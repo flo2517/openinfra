@@ -453,7 +453,9 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // emergency set only (§7) and secp256k1 signatures are refused (§4).
     // ADR-045 Amendment 7: bumped 31 -> 32, transaction_version 20 -> 21.
     // pallet-scheduling gains cancel_unstarted_lease; no migration.
-    spec_version: 32,
+    // 32 -> 33, transaction_version stays 21: the runtime gains the
+    // `finality-recovery` build feature. No call, event or storage changes.
+    spec_version: 33,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
