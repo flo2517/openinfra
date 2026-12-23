@@ -52,23 +52,26 @@ require_stack_up postgres control-plane blockchain-node docker-socket-proxy
 # registry on this runner's loopback, and referenced by digest. An operator can
 # still pass E2E_FUNCTION_IMAGE to use an image built elsewhere.
 # Both base images are pinned by digest from the public mirror the repo uses.
-if [[ -z "${E2E_FUNCTION_IMAGE:-}" ]]; then
-  fn_registry="oi-fn-registry-$$"
-  register_cleanup "docker rm -f $fn_registry >/dev/null 2>&1 || true"
-  docker run -d --rm --name "$fn_registry" -p 127.0.0.1:5000:5000 public.ecr.aws/docker/library/registry@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373 >/dev/null \
-    || fail "98-serverless-functions: could not start the throwaway registry"
-  wait_until 30 1 "the throwaway registry" bash -c "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5000/v2/ | grep -q 200" \
-    || fail "98-serverless-functions: the throwaway registry never answered"
-  fn_ref="127.0.0.1:5000/e2e-function:local"
-  register_cleanup "docker image rm -f $fn_ref >/dev/null 2>&1 || true"
-  docker build -q -t "$fn_ref" "$repo_root/tests/e2e/fn-image" >/dev/null \
-    || fail "98-serverless-functions: the function image did not build"
-  docker push "$fn_ref" >/dev/null || fail "98-serverless-functions: the function image did not push"
-  E2E_FUNCTION_IMAGE="$(docker image inspect "$fn_ref" --format '{{index .RepoDigests 0}}')"
-  [[ "$E2E_FUNCTION_IMAGE" == *@sha256:* ]] || fail "98-serverless-functions: no digest for the pushed image"
-  export E2E_FUNCTION_IMAGE
-  log "98-serverless-functions: built and pushed the function image as $E2E_FUNCTION_IMAGE"
-fi
+# ADR-077: the function image is the canonical fixture in tests/e2e/fixtures/serverless. Its blobs
+# are copied into a directory named by the bare hex digest (the directory source's layout), each
+# one checked against its digest, and the Agent serves them through the image-layers mirror. The
+# suite turns the mirror on here, in its own environment only; the product default stays off.
+fixture_blobs="$repo_root/tests/e2e/fixtures/serverless/blobs"
+fixture_manifest="76a72d5cd34dd8bf25fee8099ab48c1cff83d0fc47dd32515265b3e5ceb2c2d1"
+source_dir="$(mktemp -d)"
+register_cleanup "rm -rf \"$source_dir\""
+for blob in "$fixture_blobs"/sha256_*; do
+  hex="${blob##*/sha256_}"
+  [[ "$(sha256sum "$blob" | cut -d' ' -f1)" == "$hex" ]] \
+    || fail "98-serverless-functions: fixture blob $hex does not match its digest"
+  cp "$blob" "$source_dir/$hex"
+done
+[[ -f "$source_dir/$fixture_manifest" ]] || fail "98-serverless-functions: the fixture manifest is missing"
+export OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR=true
+export OPENINFRA_AGENT_IMAGE_LAYERS_SOURCE_DIR="$source_dir"
+export OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES=1073741824
+export E2E_FUNCTION_IMAGE="e2e-function@sha256:$fixture_manifest"
+log "98-serverless-functions: function image $E2E_FUNCTION_IMAGE from the fixture, served by the image-layers mirror"
 ensure_shared_binaries
 
 # The Agent logs each container start at INFO (the signal steps 3 and 4 read).
@@ -114,7 +117,7 @@ agent_pid_file="$test_dir/agent.pid"
 run_zone="e2e98-$(date +%s)-$RANDOM"
 export E2E_AGENT_ZONE="$run_zone"
 provider_id="$(start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_pid_file" "pull" "http://127.0.0.1:${mailbox_port}" "$section")" \
-  || fail "the functions Agent did not join and report a heartbeat"
+  || { grep -hE "ERROR|WARN" "$agent_dir/start.log" 2>/dev/null | sed "s/\x1b\[[0-9;]*m//g" | grep -v "GPU discovery" | tail -20 >&2 || true; fail "the functions Agent did not join and report a heartbeat (last errors above; full log /start.log)"; }
 [[ "$provider_id" =~ ^[0-9a-f]{64}$ ]] || fail "the Agent reported no provider id"
 log "functions Agent joined as $provider_id (pull mode, tenant listener 127.0.0.1:$tenant_port)"
 
