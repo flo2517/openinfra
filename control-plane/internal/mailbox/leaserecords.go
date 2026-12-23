@@ -217,7 +217,7 @@ func (s *Server) putLeaseEndpointRecord(w http.ResponseWriter, r *http.Request, 
 		writeError(w, http.StatusServiceUnavailable, ErrChainUnavailable.Error())
 		return
 	}
-	rec, err := gateway.VerifyLeaseRecord(body, s.leaseRecords.genesis, facts.Provider, ed25519.PublicKey(presentKey[:]), s.leaseRecords.clock())
+	rec, err := gateway.VerifyLeaseRecord(body, s.leaseRecords.genesis, facts.Provider, leaseID, ed25519.PublicKey(presentKey[:]), s.leaseRecords.clock())
 	if err != nil || rec.LeaseID != leaseID {
 		writeError(w, http.StatusForbidden, ErrLeaseRecordNotVerified.Error())
 		return
