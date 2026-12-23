@@ -51,3 +51,10 @@ test('runtime answers are numbered and the version is read at the figures\' bloc
   assert.match(app, /if \(seq < appliedSeq\) return;/);
   assert.match(app, /const runtime = await checkRuntime\(rpc\);\n\s+if \(!runtime\.verified \|\| !gate\.allowed\(\)\) return;/);
 });
+
+// CR14b and CR15b: the lease read checks the version at its pinned block, and the
+// light client's error text is shown escaped.
+test('the lease read checks the version at its block and the client error is escaped', () => {
+  assert.match(app, /\/\/ CR14b[\s\S]*?checkRuntime\(rpc\)[\s\S]*?readLease\(rpc, leaseId\)/);
+  assert.match(app, /'Erreur du client léger : ' \+ visibleText\(message\)/);
+});

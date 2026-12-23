@@ -13,8 +13,8 @@
 #     is coarse on purpose: suite 70 passing means these three rows pass;
 #     suite 70 failing marks all three as failed, with its log path.
 #
-#   - Every row must read "pass": a row that was not exercised fails the
-#     suite like a failed one. Rows:
+#   - Every row but a skipped K8 must read "pass": a row that was not exercised
+#     fails the suite like a failed one. Rows:
 #       K1  provider join without the Control Plane: suite 85, run as a child.
 #       K5  stop by the tenant with the Control Plane down: suite 70's row 1
 #           step after K4 (tenantctl stop, then the Agent removes the container).
@@ -27,7 +27,10 @@
 #           3, run as a child after the others. Two workloads of one tenant
 #           network on two providers reach each other with the Control Plane
 #           stopped, never in clear; a workload outside the network does not.
-#           Needs the WireGuard kernel module.
+#           Run only with on-chain scheduling on (and the WireGuard kernel
+#           module), and, outside GitHub Actions, with E2E_MESH_PRIVILEGED=1
+#           (suite 99 starts a very privileged container); otherwise SKIPPED,
+#           never a pass: suite 99 is the proof.
 #       K9  reconstruction of workload state by an authorized party: covered
 #           by the "K9" block below (ADR-043 §2, issue #339). One workload
 #           reaches RUNNING with the CP up; its signed WORKLOAD_LIFECYCLE log
@@ -302,8 +305,14 @@ row_note[K9]="$k9_note"
 
 # Last: its two Agents leave offers on chain that no later suite should meet.
 sub99_log="$sub_log_dir/suite-99.log"
-log "running suite 99 rows 1 to 3 (evidence for K8); log: $sub99_log"
-if E2E_MESH_ROWS=k8 bash "$repo_root/tests/e2e/suites/99-mesh.sh" >"$sub99_log" 2>&1; then
+if [[ "${OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED:-}" != "true" ]]; then
+  sub99_status="SKIPPED"
+  row_status[K8]="SKIPPED"; row_note[K8]="planification on-chain désactivée pour ce run : voir la suite 99"
+elif [[ "${GITHUB_ACTIONS:-}" != "true" && "${E2E_MESH_PRIVILEGED:-}" != "1" ]]; then
+  sub99_status="SKIPPED"
+  row_status[K8]="SKIPPED"; row_note[K8]="conteneur privilégié non autorisé hors CI (E2E_MESH_PRIVILEGED=1) : voir la suite 99"
+elif log "running suite 99 rows 1 to 3 (evidence for K8); log: $sub99_log" &&
+  E2E_MESH_ROWS=k8 timeout 1500 bash "$repo_root/tests/e2e/suites/99-mesh.sh" >"$sub99_log" 2>&1; then
   sub99_status="pass"
   row_status[K8]="pass"; row_note[K8]="suite 99 lignes 1 à 3 : deux workloads d'un réseau, deux fournisseurs, Control Plane arrêté, rien en clair ; hors réseau, rien ne passe"
 else
@@ -333,13 +342,14 @@ fi
 cat "$report_file"
 log "report written to $report_file"
 
-# Every row must read "pass": one that was not exercised is not a success.
+# Every row must read "pass": one that was not exercised is not a success. A
+# skipped K8 is the one exception: it is proven, or not, by suite 99 itself.
 statuses=()
 for r in "${rows[@]}"; do
-  statuses+=("$r=${row_status[$r]}")
+  [[ "$r" == "K8" && "${row_status[$r]}" == "SKIPPED" ]] || statuses+=("$r=${row_status[$r]}")
 done
 not_passed="$(k67_not_passed "${statuses[@]}" | tr '\n' ' ')"
 if [[ -n "$not_passed" ]]; then
   fail "row(s) not passed: $not_passed-- see $report_file and $sub_log"
 fi
-log "K1 to K9 passed (see report)"
+log "K1 to K7 and K9 passed; K8: ${row_status[K8]} (see report)"
