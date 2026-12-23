@@ -141,11 +141,40 @@ for good, restarts included. Warp sync stops there too: full nodes that kept run
 new or wiped node must use full sync (not `--sync warp`).
 
 At least two new voters publish, each on their own channel, the number and hash of the block that applied the
-change. Every Agent operator then:
+change. Call that number `N` and that hash `H`. Until an Agent is moved it takes no new work and cannot claim its
+payments, and its workloads run to the end of the lease it last saw, so move it without delay.
 
-1. runs their own full node, on the same machine as the Agent;
-2. checks that `chain_getBlockHash` on it returns the published hash, and that its finalized head is past it;
-3. points the Agent at that node in its configuration, and restarts it:
+Every Agent operator then does the following, in this order.
+
+1. **Run a full node on the Agent's machine.** Use the raw chain spec the network publishes, a fresh base path,
+   and no `--sync warp` (full sync is the default). Keep the RPC port on loopback: do not pass `--rpc-external`.
+
+   ```bash
+   openinfra-node --chain <network raw chain spec> --base-path /var/lib/openinfra-node \
+     --rpc-port 9944 --port 30333 --bootnodes <bootnode addresses the network publishes>
+   ```
+
+   Leave it running. It finalizes blocks as the chain goes on.
+
+2. **Check that the node holds the change.** Both checks must pass before the Agent is moved. The results are
+   JSON-RPC answers from `http://127.0.0.1:9944/`.
+
+   ```bash
+   # the hash of block N on the node: must equal H
+   curl -sf -H 'content-type: application/json' \
+     --data '{"jsonrpc":"2.0","id":1,"method":"chain_getBlockHash","params":[N]}' http://127.0.0.1:9944/
+
+   # the finalized head, then its number (hex): must be at least N
+   curl -sf -H 'content-type: application/json' \
+     --data '{"jsonrpc":"2.0","id":1,"method":"chain_getFinalizedHead","params":[]}' http://127.0.0.1:9944/
+   curl -sf -H 'content-type: application/json' \
+     --data '{"jsonrpc":"2.0","id":1,"method":"chain_getHeader","params":["<finalized head hash>"]}' http://127.0.0.1:9944/
+   ```
+
+   If the hash of block `N` differs from `H`, stop. The node is on another fork or is still syncing: do not move
+   the Agent to it.
+
+3. **Point the Agent at that node and restart the Agent.** In the Agent's `config.yaml`:
 
    ```yaml
    chain:
@@ -153,11 +182,30 @@ change. Every Agent operator then:
      operator_node_endpoint: http://127.0.0.1:9944
    ```
 
-Until then an Agent takes no new work and cannot claim its payments, and its workloads run to the end of the
-lease it last saw, so move it without delay.
+   The endpoint must be a loopback address (`127.0.0.1` or `[::1]`) or a local socket (`unix:///path/to/socket`).
+   The Agent refuses any other endpoint when it loads the configuration. Use an Agent release that expects the
+   spec version this recovery applies: the source refuses a node that reports another spec version.
 
-The Agent then trusts its own node about what is final instead of checking it itself (ADR-044 §1 allows this
-for the operator's own node only). The software has no new starting point for light clients yet.
+4. **Confirm the Agent takes work again.** Confirm it with the first new lease it is offered after the restart. If
+   none comes, report it to the network's operators.
+
+   This is not verified in the code yet. The Agent's operator-node source checks the node's finalized view; it does
+   not check the new voters' block itself, and nothing in the rehearsal runs the Agent.
+
+What the operator trusts. The `operator_node` source trusts its own node about what is final, with no GRANDPA
+check in the Agent (ADR-044 §1 allows this for the operator's own node only). The node must be the operator's own.
+
+The bound. The move takes this long: from the moment the voters publish `H`, until each Agent has moved, plus the
+full sync time of its node. The rehearsal (`tests/e2e/finality-recovery.sh`, step 9) prints the full sync time of
+the operator's node. A real network has no measured value yet.
+
+Limits, to state in the release notes:
+
+- Every Agent operator runs a full node. A light-client-only Agent cannot follow a recovery at all.
+- The console follows only once it points at a node the operator trusts.
+- The Agent does not check the new voters' block itself (see step 2 and the trust note above).
+- Starting a light client from a block after the change without a full node is not built. It needs a trust decision
+  first (a design note for it exists).
 
 ## 10. Check, then lift the pause
 
@@ -171,8 +219,9 @@ Calls signed during the stall from the finalized head are lost and must be sent 
 
 ## Rehearsal
 
-`tests/e2e/finality-recovery.sh` runs steps 1 to 10 on a throwaway chain on one machine (step 9 for full nodes
-only): three nodes, three validators, two of the three voter keys destroyed. It takes about 20 minutes, and needs
+`tests/e2e/finality-recovery.sh` runs steps 1 to 10 on a throwaway chain on one machine: three nodes, three
+validators, two of the three voter keys destroyed. Step 9 checks the operator's full node: it must hold the block the
+voters applied the change in, and its full sync time is printed. The rehearsal does not run an Agent. It takes about 20 minutes, and needs
 Docker and a node built with the `fast-governance` windows. Run it again after a change to this procedure.
 
 It passed on 23 December 2026. Finality stopped at block 17 and came back about 300 blocks later, with three new
@@ -191,4 +240,5 @@ the console, a payment settled after the recovery.
 
 - If no block is produced at all, governance cannot run and there is no on-chain recovery: it takes a code
   substitute in the nodes, or a new chain.
-- Light clients need a way to start from a block after the change before they can be used again.
+- Light clients need a way to start from a block after the change before they can be used again. Version 1 is the
+  operator-node procedure in section 9; a start from a trusted anchor is not built.
