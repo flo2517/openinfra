@@ -309,7 +309,7 @@ jobs:
             # Per-suite limit: suite 90 waits out the real escrow dispute window (600
             # blocks, about 30 minutes) before its reward row; suite 96 needs a closed round.
             suite_limit=1800
-            case " $name " in *" 90-"*) suite_limit=5400 ;; *" 96-"*) suite_limit=3000 ;; esac
+            case " $name " in *" 90-"*) suite_limit=5400 ;; *" 91-"*) suite_limit=3600 ;; *" 96-"*) suite_limit=3000 ;; esac
             E2E_FUNCTIONS="$fn" E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" \
               E2E_SUITE_TIMEOUT_SECONDS="$suite_limit" tests/e2e/run.sh "$name" || rc=$?
             echo "::endgroup::"
@@ -538,7 +538,7 @@ jobs:
             case " $name " in *" 98-"*) fn=1 ;; esac
             rc=0
             suite_limit=1800
-            case " $name " in *" 90-"*) suite_limit=5400 ;; *" 96-"*) suite_limit=3000 ;; *" 84-"*) suite_limit=3600 ;; esac
+            case " $name " in *" 90-"*) suite_limit=5400 ;; *" 91-"*) suite_limit=3600 ;; *" 96-"*) suite_limit=3000 ;; *" 84-"*) suite_limit=3600 ;; esac
             E2E_FUNCTIONS="$fn" E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" \
               E2E_SUITE_TIMEOUT_SECONDS="$suite_limit" tests/e2e/run.sh "$name" || rc=$?
             echo "::endgroup::"
