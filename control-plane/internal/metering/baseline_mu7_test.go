@@ -53,3 +53,43 @@ func TestBaselineIsTheAcceptanceTimeNotTheProviderPeriodEnd(t *testing.T) {
 }
 
 func strPtr(s string) *string { return &s }
+
+// MU7b: a period end signed behind the receipt time moves the baseline back to
+// that period end, so usage before it is not billed under a later receipt.
+func TestBaselineIsTheEarlierOfPeriodEndAndReceipt(t *testing.T) {
+	repo := newMemoryRepository()
+	created := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	repo.workloads["w1"] = WorkloadRef{ProviderID: "p1", LeaseID: 7, ConsumerID: strPtr("c1"), CreatedAt: created}
+	var seen []Baseline
+	price := func(_ Usage, b Baseline) (Charge, error) {
+		seen = append(seen, b)
+		return Charge{}, nil
+	}
+	received := time.Date(2026, 12, 23, 10, 0, 30, 0, time.UTC)
+	signedBehind := received.Add(-4 * time.Minute)
+
+	first := AcceptRequest{
+		ProviderID: "p1", WorkloadID: "w1", LeaseID: 7, Sequence: 1,
+		PeriodStart: created, PeriodEnd: signedBehind,
+		Totals:            Usage{CPUCoreSeconds: 10},
+		WorkloadCreatedAt: created, AcceptedAt: received, Price: price,
+	}
+	if _, err := repo.AcceptEvidence(context.Background(), first); err != nil {
+		t.Fatal(err)
+	}
+	second := first
+	second.Sequence = 2
+	second.Totals = Usage{CPUCoreSeconds: 20}
+	second.PeriodStart = signedBehind
+	second.PeriodEnd = received.Add(time.Minute)
+	second.AcceptedAt = received.Add(time.Minute)
+	if _, err := repo.AcceptEvidence(context.Background(), second); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 2 || seen[1].PreviousAcceptedAt == nil {
+		t.Fatalf("second statement not priced with a baseline: %+v", seen)
+	}
+	if !seen[1].PreviousAcceptedAt.Equal(signedBehind) {
+		t.Fatalf("baseline = %v, want the earlier period end %v", *seen[1].PreviousAcceptedAt, signedBehind)
+	}
+}

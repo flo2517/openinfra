@@ -207,6 +207,7 @@ storage:
       quota_bytes: 10000000000
       # grant_key_id: "<64 hex digits>"   # lets this tenant grant reads to other keys
   # path: /var/lib/openinfra-storage   # default: <executor.state_path>-storage
+  # advertised_address: storage.example.org:50060   # publishes it, for good; see below
 ```
 
 - Both sides authenticate with TLS 1.3 (X25519MLKEM768 or X25519, Ed25519 only). The node's certificate is over the Agent's identity key, so a client can compare it with the provider's `public_key` in the finalized registry. No certificate authority or Control Plane is involved.
@@ -218,6 +219,17 @@ storage:
 - **Write grants** ([ADR-068 Amendment 2](../docs/adr/068-storage-nodes-and-encrypted-objects.md), proposed): off by default. With `storage.write_grants: true`, a tenant with a `grant_key_id` may allow one Agent to store a lease's sealed logs on this node, up to the grant's limits per day and in total, inside the tenant's quota. It needs `chain_mode: verify` or `pull`. The writer is no tenant, so it shares the reader connections and their bounds above. Limits and quota count what a write takes on disk, 8 KiB for the smallest. The accepted names are kept in `<storage directory>/named/`, count against the tenant's quota, and are bounded per storage key (one per KiB of its quota, 1,000,000 at most); they stay when their bytes are deleted. A tenant that reaches the bound needs you to remove the journal of an ended lease (`named/<key>/<lease>.log`) and restart. Back the directory up with the blobs.
 - Blobs are files under `<path>/blobs/<tenant key>/<blob id>`. Removing a tenant from the list stops serving their blobs but does not delete them: delete the tenant's directory to reclaim the space.
 - To turn it off, set `enabled: false` and restart.
+
+### Being found (ADR-068 Amendment 3)
+
+By default a tenant must be told your node's address. With `storage.advertised_address` (`host:port`), the Agent signs that address with its identity key and sends it to the network's mailboxes (those of the [endpoint records](../docs/provider-agent/endpoint-records.md), or `AGENT_ENDPOINT_MAILBOXES`), so that tenants can find the node.
+
+**What you publish is public for good.** Anyone who knows your provider account can read the address, and can keep it for ever: turning the setting off stops new records, and the last one expires after a day, but nobody who read it forgets it. Do not set it to a home address you do not want tied to your account. It is separate from `agent.advertised_endpoint`: setting one does not set the other.
+
+- It needs `chain_mode: verify` or `pull` and mailboxes; without them the Agent logs an error and publishes nothing.
+- Tenants' tools refuse private and local addresses, so publish one they can reach from outside.
+- Being found does not admit anyone: the node still serves only the tenants of its list.
+- A new address, or a rotated key, takes effect at the next restart. A mailbox takes the record once it has read your key from the chain.
 
 ## Secrets directory (ADR-051 §5)
 

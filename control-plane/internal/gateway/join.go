@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 )
 
@@ -24,9 +25,14 @@ type Declared struct {
 type declaredRoute struct {
 	revision uint64
 	open     bool
-	endpoint string
+	port     uint16
 	expiry   uint64
 }
+
+// maxDeclaredLeases bounds the join's memory: one entry per lease that was ever
+// declared. A declaration for a new lease past the bound opens nothing (and is not
+// stored), so the memory stays bounded however many declarations arrive.
+const maxDeclaredLeases = 4096
 
 // NewDeclared returns an empty join: no lease routes until a declaration opens it.
 func NewDeclared() *Declared {
@@ -53,25 +59,43 @@ func (d *Declared) Decide(ctx context.Context, c *IngressCaller, decl IngressDec
 	// revision to open it again.
 	if dec.Recorded {
 		d.mu.Lock()
-		d.record(decl, dec)
+		berr := d.record(decl, dec)
 		d.mu.Unlock()
+		if berr != nil && err == nil {
+			// GC16: the join is full. The declaration is not applied, and the answer is
+			// a retryable 503 (ErrIngressDecision), not a 204 that never routes.
+			return Decision{Recorded: true}, fmt.Errorf("%w: %v", ErrIngressDecision, berr)
+		}
 	}
 	return dec, err
 }
 
-// record applies one decision. Callers hold d.mu.
-func (d *Declared) record(decl IngressDeclaration, dec Decision) {
+// record applies one decision. Callers hold d.mu. It returns an error only when the join
+// is full and the decision would open a new lease (GC16).
+func (d *Declared) record(decl IngressDeclaration, dec Decision) error {
 	cur, seen := d.routes[decl.Lease]
 	if seen && decl.Revision <= cur.revision {
-		return // GJ1: not above the highest revision applied for this lease
+		return nil // GJ1: not above the highest revision applied for this lease
 	}
 	switch {
 	case dec.Open:
-		d.routes[decl.Lease] = declaredRoute{revision: decl.Revision, open: true, endpoint: dec.Endpoint, expiry: decl.Expiry}
+		if !seen && len(d.routes) >= maxDeclaredLeases {
+			return errJoinFull
+		}
+		d.routes[decl.Lease] = declaredRoute{revision: decl.Revision, open: true, port: dec.Port, expiry: decl.Expiry}
 	case dec.Recorded:
+		// GC18: a closed decision is stored for a new lease too, so a withdrawal reaches the
+		// join before an earlier opening can be applied (GJ1). Under the bound: a full join
+		// answers 503 (GC16), it does not drop the withdrawal.
+		if !seen && len(d.routes) >= maxDeclaredLeases {
+			return errJoinFull
+		}
 		d.routes[decl.Lease] = declaredRoute{revision: decl.Revision}
 	}
+	return nil
 }
+
+var errJoinFull = errors.New("the join holds the maximum number of leases")
 
 // Joined is the RouteSource the route builder reads. It passes the chain's view
 // of a group through, but keeps only the leases whose latest applied declaration
@@ -105,7 +129,9 @@ func (j *Joined) FinalizedView(ctx context.Context, consumer, commitment [32]byt
 	kept := make(map[uint64]Target, len(view.Targets))
 	for lease, t := range view.Targets {
 		r, ok := j.declared.routes[lease]
-		if !ok || !r.open || r.expiry <= view.Number || r.endpoint != t.Endpoint {
+		// No record in the view (no verified, live record at this head) opens nothing; a
+		// record on another port than the declared one opens nothing (ADR-069 Amendment 3).
+		if !ok || !r.open || r.expiry <= view.Number || r.port != t.Port {
 			continue
 		}
 		kept[lease] = t
