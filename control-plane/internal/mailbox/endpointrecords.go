@@ -43,7 +43,7 @@ import (
 // empty store can accept an old, still valid record from anyone.
 //
 // Refusals: 400 malformed path or key mismatch, 403 the record does not verify
-// or its key is not a Verified or Active provider, 404 no record, 409 stale,
+// or its key is not a Verified or Active provider, 404 no record (503 while Warming), 409 stale,
 // 413 over the size bound, 422 refused by the format rules, 429 too many PUTs
 // from one source, 503 the provider list cannot be trusted, 507 the store is full.
 
@@ -94,11 +94,13 @@ type EndpointRecordStore struct {
 	providers    map[[32]byte]uint8
 	providersAt  time.Time
 	puts         map[string][]time.Time
-	// started and warmup (RR10a): for warmup after start, a GET for an account
-	// the store does not hold answers 503, not 404, so a validator does not read a
-	// restart as "no record" while the Agents' next PUTs are still due.
-	started time.Time
-	warmup  time.Duration
+	// acceptingSince and warmup (RR10a, RR10c): a GET for an account the store does
+	// not hold answers 404 only once the store could accept that account's PUT for
+	// the whole warmup, and 503 before that. acceptingSince is the first good
+	// provider-list read after a start or after the list went stale: with no usable
+	// list every PUT is refused, so a missing record says nothing about the provider.
+	acceptingSince time.Time
+	warmup         time.Duration
 }
 
 // NewEndpointRecordStore returns an empty store for one chain. It refuses
@@ -112,23 +114,30 @@ func NewEndpointRecordStore(chainGenesis [32]byte) *EndpointRecordStore {
 		signedAt:     map[[32]byte]uint64{},
 		providers:    map[[32]byte]uint8{},
 		puts:         map[string][]time.Time{},
-		started:      time.Now(),
 	}
 }
 
-// SetWarmup sets how long after start a missing record answers 503 (RR10a). Zero
-// disables it, for a dev run that must not wait.
+// SetWarmup sets how long the store must have been able to accept records before a
+// missing one answers 404 rather than 503 (RR10a, RR10c). Zero disables it, for a
+// dev run that must not wait.
 func (s *EndpointRecordStore) SetWarmup(d time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.warmup = d
 }
 
-// Warming reports whether the store is inside its warm-up window.
+// Warming reports whether a missing record is still no verdict: the provider list
+// is unread or stale, or it became usable less than the warm-up ago.
 func (s *EndpointRecordStore) Warming() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.warmup > 0 && s.clock().Sub(s.started) < s.warmup
+	return s.warmup > 0 && (!s.listUsableLocked() || s.clock().Sub(s.acceptingSince) < s.warmup)
+}
+
+// listUsableLocked reports whether the held provider list still admits records.
+// Caller holds s.mu.
+func (s *EndpointRecordStore) listUsableLocked() bool {
+	return !s.providersAt.IsZero() && s.clock().Sub(s.providersAt) <= maxProviderListAge
 }
 
 // RefreshProviders reads the provider list through src and, on success,
@@ -144,6 +153,9 @@ func (s *EndpointRecordStore) RefreshProviders(src ProviderSource) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.listUsableLocked() {
+		s.acceptingSince = s.clock()
+	}
 	s.providers = providers
 	s.providersAt = s.clock()
 	return nil
@@ -187,7 +199,7 @@ func (s *EndpointRecordStore) RunProviderRefresh(stop <-chan struct{}, src Provi
 func (s *EndpointRecordStore) providerLive(key [32]byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.providersAt.IsZero() || s.clock().Sub(s.providersAt) > maxProviderListAge {
+	if !s.listUsableLocked() {
 		return ErrRegistryDown
 	}
 	status, found := s.providers[key]
@@ -326,7 +338,7 @@ func (s *Server) endpointRecordsHandler(w http.ResponseWriter, r *http.Request) 
 				// RR10a: unknown during warm-up is not a verdict. The validator reads 503
 				// as a failure and waits.
 				w.Header().Set("Retry-After", "60")
-				writeError(w, http.StatusServiceUnavailable, "the endpoint-record store is warming up after a start; no verdict yet")
+				writeError(w, http.StatusServiceUnavailable, "the endpoint-record store has not accepted records for long enough; no verdict yet")
 				return
 			}
 			writeError(w, http.StatusNotFound, "no endpoint record for this provider")

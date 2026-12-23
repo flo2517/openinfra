@@ -366,29 +366,53 @@ func TestIPv6SourcesShareTheBudgetOfTheirSlash64(t *testing.T) {
 	}
 }
 
-// RR10a: during the warm-up after a start, an unknown provider answers 503, not 404,
-// so a validator does not read a restart as "no record". After the window it is 404.
-func TestAnUnknownProviderIs503DuringWarmupThen404(t *testing.T) {
+// RR10a, RR10c: an unknown provider answers 404 only once the store could accept its
+// record for the whole warm-up. The window starts at the first good provider-list
+// read, not at the process start, and starts again after the list went stale.
+func TestAnUnknownProviderIs404OnlyAfterAWholeWindowOfAcceptingRecords(t *testing.T) {
 	_, key := epRecord(t, 7, epNow-5, "203.0.113.10:7443")
-	srv := &Server{}
-	srv.endpoints = storeAt(listOf(key))
+	store := NewEndpointRecordStore(epGenesis)
 	clock := time.Unix(int64(epNow), 0)
-	srv.endpoints.clock = func() time.Time { return clock }
-	srv.endpoints.started = clock
-	srv.endpoints.SetWarmup(6 * time.Minute)
-	h := srv.Handler()
+	store.clock = func() time.Time { return clock }
+	store.SetWarmup(6 * time.Minute)
+	h := (&Server{endpoints: store}).Handler()
 	path := endpointRecordsPathBase + hex.EncodeToString(key[:])
-
-	get := func() int {
+	want := func(when string, code int) {
+		t.Helper()
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
-		return rec.Code
+		if rec.Code != code {
+			t.Fatalf("%s: want %d, got %d", when, code, rec.Code)
+		}
 	}
-	if code := get(); code != http.StatusServiceUnavailable {
-		t.Fatalf("during warm-up: want 503, got %d", code)
+	refresh := func(after time.Duration, src ProviderSource) {
+		clock = clock.Add(after)
+		_ = store.RefreshProviders(src)
 	}
-	clock = clock.Add(6*time.Minute + time.Second)
-	if code := get(); code != http.StatusNotFound {
-		t.Fatalf("after warm-up: want 404, got %d", code)
+	down := func() (map[[32]byte]uint8, error) { return nil, errors.New("chain down") }
+	up := listOf(key)
+
+	refresh(0, down)
+	refresh(10*time.Minute, down)
+	want("ten minutes after a start with no list read", http.StatusServiceUnavailable)
+
+	refresh(0, up)
+	for range 5 {
+		refresh(time.Minute, up)
 	}
+	want("five minutes after the first good read", http.StatusServiceUnavailable)
+	refresh(time.Minute, up)
+	want("six minutes after the first good read", http.StatusNotFound)
+
+	refresh(5*time.Minute, down)
+	want("a failed read while the held list still admits records", http.StatusNotFound)
+	refresh(time.Second, down)
+	want("once the list is stale", http.StatusServiceUnavailable)
+
+	refresh(time.Hour, up)
+	want("at the first good read after the outage", http.StatusServiceUnavailable)
+	for range 6 {
+		refresh(time.Minute, up)
+	}
+	want("six minutes after the outage", http.StatusNotFound)
 }

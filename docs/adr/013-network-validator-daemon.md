@@ -242,8 +242,9 @@ state, and must check that the provider is Verified or Active.
   per request. It is still used for 5 minutes when reads fail; after that every PUT gets 503.
 - A PUT whose `signed_at` is not newer than the held one gets 409. The same bytes again get 204, so an
   Agent can refill a mailbox that restarted.
-- A GET returns the held record until it expires, then 404. For six minutes after a start
-  (`--endpoint-warmup`) a missing record gives 503 instead of 404.
+- A GET returns the held record until it expires, then 404. A missing record gives 404 only once the
+  mailbox could accept records for six minutes (`--endpoint-warmup`), and 503 before. That time counts from
+  the first good provider-list read after a start or after the list went stale.
 - 30 PUTs per minute per source address (per /64 for IPv6).
 - The store does not check the `host:port` form or the address range. Every reader applies §5 itself.
 
