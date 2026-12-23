@@ -298,19 +298,26 @@ type liveState struct {
 	set   map[[32]byte]uint8
 	since map[[32]byte]time.Time
 	keys  map[[32]byte][32]byte
+	// restarted is when a key change last restarted a provider's window.
+	restarted map[[32]byte]time.Time
 }
 
+// keyRestartInterval bounds how often a key change restarts the window: the
+// chain sets no minimum time between two rotations.
+const keyRestartInterval = time.Hour
+
 func newLiveState() *liveState {
-	return &liveState{set: map[[32]byte]uint8{}, since: map[[32]byte]time.Time{}, keys: map[[32]byte][32]byte{}}
+	return &liveState{set: map[[32]byte]uint8{}, since: map[[32]byte]time.Time{}, keys: map[[32]byte][32]byte{}, restarted: map[[32]byte]time.Time{}}
 }
 
 // noteKeys restarts the window of a provider whose signing key changed: the
 // record under its new key may not have reached a mailbox yet (ADR-049
-// Amendment 6).
+// Amendment 6). Once an hour at most.
 func (ls *liveState) noteKeys(live map[[32]byte]blockchainbridge.LiveProvider, now time.Time) {
 	for account, provider := range live {
-		if held, ok := ls.keys[account]; ok && held != provider.Key {
+		if held, ok := ls.keys[account]; ok && held != provider.Key && now.Sub(ls.restarted[account]) >= keyRestartInterval {
 			ls.since[account] = now
+			ls.restarted[account] = now
 		}
 		ls.keys[account] = provider.Key
 	}

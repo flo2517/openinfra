@@ -421,7 +421,8 @@ async fn handle_rotate_key() -> Result<()> {
     )?;
     println!(
         "New encryption key: it is published when the Agent starts. The replaced ones stay in {} \
-         to open running leases; delete that file once they have ended.",
+         to open running leases; delete that file once they have ended, and not before the \
+         Agent has started and published the new key.",
         agent_chain::encryption::previous_key_path(&config.chain.encryption_key_path).display()
     );
     println!(

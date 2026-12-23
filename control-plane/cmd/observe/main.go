@@ -14,18 +14,31 @@
 package main
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
+	"github.com/openinfra/network/internal/attestobserve"
 	"github.com/openinfra/network/internal/portalindex"
 )
 
+// Exit status: 0 verified, 3 not verified (the result is still printed), 1 refused.
+const exitNotVerified = 3
+
+var errNotVerified = errors.New("not verified")
+
 func main() {
-	if err := run(os.Args[1:], os.Stdout); err != nil {
+	err := run(os.Args[1:], os.Stdout)
+	switch {
+	case err == nil:
+	case errors.Is(err, errNotVerified):
+		os.Exit(exitNotVerified)
+	default:
 		fmt.Fprintln(os.Stderr, "observe:", err)
 		os.Exit(1)
 	}
@@ -35,8 +48,18 @@ func run(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("observe", flag.ContinueOnError)
 	logPath := flags.String("log", "", "path to an exported event log file (required)")
 	trust := flags.String("trust", "", "comma-separated hex Ed25519 public keys to trust (required)")
+	exportPath := flags.String("export", "", "attested mode: a k9export file for the STOPPED entry's anchor")
+	provider := flags.String("provider", "", "attested mode: the lease's provider key, hex, from the chain")
+	genesis := flags.String("genesis", "", "attested mode: the expected genesis hash, hex")
+	subject := flags.String("subject", "", "attested mode: the full PROVIDER_ATTESTED subject, \"<provider id>:<workload id>\"")
 	if err := flags.Parse(args); err != nil {
 		return err
+	}
+	if *exportPath != "" {
+		if *trust != "" {
+			return errors.New("-trust is not used in attested mode: the provider key comes from -provider")
+		}
+		return runAttested(*logPath, *exportPath, *provider, *genesis, *subject, stdout)
 	}
 	if *logPath == "" {
 		return errors.New("-log is required")
@@ -65,4 +88,53 @@ func run(args []string, stdout io.Writer) error {
 	encoder := json.NewEncoder(stdout)
 	encoder.SetIndent("", "  ")
 	return encoder.Encode(view)
+}
+
+// runAttested reads one lease's Agent-signed log and its tenant-call export,
+// and prints the state, the signed stop reason, who asked, and one verdict.
+// Nothing here reads the chain or a Control Plane. -provider is the lease's
+// provider account (the chain account, not the join id); -subject is the full
+// PROVIDER_ATTESTED subject id; -genesis is the expected genesis hash.
+func runAttested(logPath, exportPath, provider, genesis, subject string, stdout io.Writer) error {
+	if logPath == "" {
+		return errors.New("-log is required in attested mode")
+	}
+	if provider == "" || genesis == "" || subject == "" {
+		return errors.New("-provider, -genesis and -subject are required in attested mode")
+	}
+	logData, err := os.ReadFile(logPath)
+	if err != nil {
+		return err
+	}
+	entries, err := portalindex.DecodeLog(logData)
+	if err != nil {
+		return err
+	}
+	exportData, err := os.ReadFile(exportPath)
+	if err != nil {
+		return err
+	}
+	export, err := attestobserve.ParseExport(exportData)
+	if err != nil {
+		return err
+	}
+	raw, err := hex.DecodeString(strings.TrimPrefix(provider, "0x"))
+	if err != nil || len(raw) != 32 {
+		return errors.New("-provider must be 32 bytes of hex")
+	}
+	var key [32]byte
+	copy(key[:], raw)
+	result, err := attestobserve.Observe(entries, export, attestobserve.Options{Provider: key, Genesis: genesis, Subject: subject})
+	if err != nil {
+		return err
+	}
+	encoder := json.NewEncoder(stdout)
+	encoder.SetIndent("", "  ")
+	if err := encoder.Encode(result); err != nil {
+		return err
+	}
+	if result.Verdict != attestobserve.VerdictVerified {
+		return errNotVerified
+	}
+	return nil
 }
