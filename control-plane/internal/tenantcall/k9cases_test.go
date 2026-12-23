@@ -32,8 +32,8 @@ func TestTheSharedK9CasesGiveTheSameAnswers(t *testing.T) {
 		}
 		n++
 	}
-	if n != 52 {
-		t.Fatalf("read %d cases, the file has 52", n)
+	if n != 61 {
+		t.Fatalf("read %d cases, the file has 61", n)
 	}
 }
 
@@ -101,6 +101,19 @@ func runK9Case(t *testing.T, kind, in string) string {
 			return "holds"
 		}
 		return "not"
+	case "answer":
+		f := strings.Fields(in)
+		state, _ := strconv.ParseUint(f[0], 10, 8)
+		term, _ := strconv.ParseUint(f[1], 10, 32)
+		anchor, _ := strconv.ParseUint(f[2], 10, 32)
+		switch TenantRequestedAnswer(Lease{State: LeaseState(state)}, uint32(term), uint32(anchor), k9Result(f[3])) {
+		case AnswerHolds:
+			return "holds"
+		case AnswerFailed:
+			return "failed"
+		default:
+			return "not_verified"
+		}
 	case "block":
 		f := strings.Fields(in)
 		lease, _ := strconv.ParseUint(f[0], 10, 64)

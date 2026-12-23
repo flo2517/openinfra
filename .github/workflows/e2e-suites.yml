@@ -60,7 +60,7 @@ jobs:
           REQUESTED: ${{ inputs.suites }}
         run: |
           set -euo pipefail
-          allowed="40 60 70 75 76 80 86 88 90 92 94 95 97 98"
+          allowed="40 60 70 75 76 80 84 86 88 90 92 94 95 97 98"
           names=()
           for token in $REQUESTED; do
             case " $allowed " in
@@ -184,6 +184,9 @@ jobs:
       - name: Run the requested suites, one after another
         env:
           NAMES: ${{ steps.plan.outputs.names }}
+          # Suite 84 waits for block 540 (about 27 min of chain time) before its
+          # rows, so it needs more than the default 1800 s per suite.
+          E2E_SUITE_TIMEOUT_SECONDS: "3600"
         run: |
           set -uo pipefail
           # Every requested suite runs, even after a failure. Each run is
