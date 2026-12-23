@@ -177,10 +177,11 @@ fi
 mailbox_pid=$!
 register_cleanup "kill $mailbox_pid >/dev/null 2>&1 || true; wait $mailbox_pid 2>/dev/null || true"
 mailbox_ready=0
-for _ in $(seq 1 30); do
-  if curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${mailbox_port}/endpoint-records/0000000000000000000000000000000000000000000000000000000000000000" | grep -qx 404; then
-    mailbox_ready=1; break
-  fi
+# An unknown provider answers 503 for six minutes after a start (RR10a), then 404:
+# both mean the record route is up.
+for _ in $(seq 1 60); do
+  code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${mailbox_port}/endpoint-records/0000000000000000000000000000000000000000000000000000000000000000" || true)"
+  if [[ "$code" == "404" || "$code" == "503" ]]; then mailbox_ready=1; break; fi
   sleep 1
 done
 (( mailbox_ready == 1 )) || fail_with_logs "the mailbox did not answer on :${mailbox_port}"
