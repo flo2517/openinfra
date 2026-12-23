@@ -19,6 +19,7 @@ hex = "0.4"
 thiserror = "1.0"
 tokio = { version = "1.0", features = ["full"] }
 agent-tls = { path = "../agent-tls" }
+tracing = "0.1"
 x509-parser = "0.16"
 rustls = "0.23"
 rustls-pemfile = "2"

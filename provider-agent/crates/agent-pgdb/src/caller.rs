@@ -32,6 +32,11 @@ pub struct DatabasePath<'a> {
     /// Staleness bound of the write fence, in milliseconds.
     pub max_staleness_ms: u64,
     pub epochs: &'a dyn EpochReader,
+    /// DP28: when set, the gate reads each database's own epoch from the board, not `epochs`.
+    pub board: Option<&'a crate::epoch_source::EpochBoard>,
+    /// DP27: the executor's operation lock. A gate step holds it, so a tenant's stop or a lease end cannot
+    /// interleave with the gate's read and write of the same record. `None` in tests with no executor.
+    pub operations: Option<&'a tokio::sync::Mutex<()>>,
     /// The executor's tenant network policy: the only source of a placement (ADR-079 §6).
     pub policy: &'a TenantNetworkPolicy,
     /// The Agent's local state: a database is recorded under its lease here, so the lease-end
@@ -72,6 +77,10 @@ pub fn spec_from_block(
     if block.version != 18 {
         return Err(PgError::Refused("only PostgreSQL 18 is accepted".into()));
     }
+    // ADR-075 Amendment 2: the group id names the database's epoch record; without a valid one
+    // the record cannot be found, so the block is refused.
+    agent_chain::epoch_reader::check_group_id(&block.group_id)
+        .map_err(|reason| PgError::Refused(format!("the database group id: {reason}")))?;
     if block.members != 1 {
         return Err(PgError::Refused("Stage 1 accepts one member only".into()));
     }
@@ -199,6 +208,22 @@ pub async fn place(
         ));
     }
     let record = database_record(block, &spec, lease_id, lease_end, &tenant);
+    // ADR-075 Amendment 2: one database per (tenant, group id) on this Agent. Checked before anything is
+    // reserved; claimed below, just before the container is created.
+    let group = agent_chain::epoch_reader::check_group_id(&block.group_id)
+        .map_err(|reason| PgError::Refused(format!("the database group id: {reason}")))?;
+    if let Some(holder) = path
+        .state
+        .database_group_holder(&tenant.account(), &group)
+        .map_err(|error| PgError::Refused(format!("the group claims are not read: {error}")))?
+    {
+        if holder != record.workload_id {
+            return Err(PgError::Refused(
+                "this Agent already holds a database for this tenant and group id (ADR-075 Amendment 2)"
+                    .into(),
+            ));
+        }
+    }
     match path
         .state
         .reserve_workload(&record, path.max_workloads)
@@ -223,6 +248,16 @@ pub async fn place(
         )
         .map_err(|error| PgError::Refused(format!("the database is not recorded: {error}")))?;
     let password = generated_password();
+    if !path
+        .state
+        .claim_database_group(&tenant.account(), &group, &key)
+        .map_err(|error| PgError::Refused(format!("the group claim is not recorded: {error}")))?
+    {
+        return Err(PgError::Refused(
+            "this Agent already holds a database for this tenant and group id (ADR-075 Amendment 2)"
+                .into(),
+        ));
+    }
     match provision(engine, store, &spec, &password, &placement).await {
         Ok(instance) => {
             let mut record = record;
@@ -248,6 +283,7 @@ pub async fn place(
                     let _ = path.state.retain_volume_until(&key, until);
                 }
             }
+            let _ = path.state.release_database_groups_of(&key);
             let mut record = record;
             record.phase = WorkloadPhase::Failed;
             let _ = path.state.store_workload(&record);
@@ -298,6 +334,9 @@ pub async fn withdraw(
     store.erase(&id).map_err(|error| {
         PgError::Refused(format!("the database secrets could not be erased: {error}"))
     })?;
+    path.state
+        .release_database_groups_of(&id)
+        .map_err(|error| PgError::Refused(format!("the group claim is not released: {error}")))?;
     record.container_id = None;
     record.phase = WorkloadPhase::Stopped;
     path.state
@@ -326,6 +365,11 @@ pub struct GatePass {
     pub restarted: Vec<String>,
 }
 
+/// The phase of a record as it is stored now (DP27: read again after an engine call).
+fn phase_now(state: &LocalState, workload_id: &str) -> Option<WorkloadPhase> {
+    state.workload(workload_id).ok().map(|record| record.phase)
+}
+
 /// The volume a database container mounts, derived from its record id (see `place`).
 pub fn database_volume_name(workload_id: &str) -> String {
     format!("openinfra-pgdata-{workload_id}")
@@ -351,7 +395,6 @@ pub async fn recheck_write_gate(
         .into_iter()
         .filter(|record| agent_core::local_state::is_database_record_id(&record.workload_id))
         .collect();
-    let read = path.epochs.finalized();
     let stopped_by_gate: std::collections::HashSet<String> = path
         .state
         .gate_stopped_ids()
@@ -361,23 +404,55 @@ pub async fn recheck_write_gate(
     let mut pass = GatePass::default();
     let mut failures = Vec::new();
     for mut record in records {
+        // DP27: one lock for this record's read, engine call and write.
+        let _operation = match path.operations {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
         let state = memory
             .entry(record.workload_id.clone())
             .or_insert_with(|| GateState {
                 fence: EpochFence::new(path.me.clone(), path.max_staleness_ms),
             });
+        // DP28: this database's own epoch read.
+        let read = match path.board {
+            Some(board) => board.finalized_for(&record.workload_id),
+            None => path.epochs.finalized(),
+        };
         let still_writer = match &read {
             // A finalized read that verifies moves the fence on; a read that says another writer or
             // an epoch that went back refuses it.
-            Ok(observed) => {
-                state.fence.observe(observed.clone(), now_ms).is_ok()
-                    && state.fence.check_write(now_ms).is_ok()
-            }
+            // DP30: a read from a node one block behind is an old answer, not another writer: it counts as
+            // no new observation. Another writer or a regressed epoch still refuses.
+            Ok(observed) => match state.fence.observe(observed.clone(), now_ms) {
+                Ok(()) => state.fence.check_write(now_ms).is_ok(),
+                Err(agent_core::epoch_fence::Refusal::FinalityRegressed { .. }) => {
+                    state.fence.check_write(now_ms).is_ok()
+                }
+                Err(_) => false,
+            },
             // No new observation: the fence keeps its last one and only the staleness bound can stop it.
             Err(_) => state.fence.check_write(now_ms).is_ok(),
         };
+        let now_s = (now_ms / 1000) as i64;
         match (record.phase, still_writer) {
             (WorkloadPhase::Starting | WorkloadPhase::Running, false) => {
+                // DP27: decide on the record as it is now, under the lock.
+                if !matches!(
+                    phase_now(path.state, &record.workload_id),
+                    Some(WorkloadPhase::Starting | WorkloadPhase::Running)
+                ) {
+                    continue;
+                }
+                // DP31: the mark is written first, so a crash in between leaves a gate stop that is
+                // known to be the gate's, never a tenant's stop that the gate would later undo.
+                if let Err(error) = path.state.mark_gate_stop(&record.workload_id) {
+                    failures.push(format!(
+                        "{}: stop not recorded: {error}",
+                        record.workload_id
+                    ));
+                    continue;
+                }
                 if let Some(container) = record.container_id.clone() {
                     if let Err(error) = engine.stop(&container).await {
                         failures.push(format!(
@@ -387,21 +462,29 @@ pub async fn recheck_write_gate(
                         continue;
                     }
                 }
-                record.phase = WorkloadPhase::Stopped;
+                // DP27: the record is read again after the engine call. A lease end or a tenant's stop
+                // that happened meanwhile is final and is not overwritten by this pause.
+                match phase_now(path.state, &record.workload_id) {
+                    Some(WorkloadPhase::Starting | WorkloadPhase::Running) => {}
+                    _ => continue,
+                }
+                // DP26: a pause, not a final stop. The phase says so; the lease's end and the
+                // tenant's stop override it.
+                record.phase = WorkloadPhase::Fenced;
                 if let Err(error) = path.state.store_workload(&record) {
                     failures.push(format!("{}: not recorded: {error}", record.workload_id));
                     continue;
                 }
-                if let Err(error) = path.state.mark_gate_stop(&record.workload_id) {
-                    failures.push(format!(
-                        "{}: stop not recorded: {error}",
-                        record.workload_id
-                    ));
-                    continue;
-                }
                 pass.stopped.push(record.workload_id.clone());
             }
-            (WorkloadPhase::Stopped, true) if stopped_by_gate.contains(&record.workload_id) => {
+            (WorkloadPhase::Fenced, true)
+                if stopped_by_gate.contains(&record.workload_id)
+                    && record.lease_end.is_none_or(|end| end > now_s) =>
+            {
+                // DP27: a lease end or a tenant's stop since the listing is final; nothing is started.
+                if phase_now(path.state, &record.workload_id) != Some(WorkloadPhase::Fenced) {
+                    continue;
+                }
                 let Some(container) = record.container_id.clone() else {
                     continue;
                 };
@@ -417,6 +500,10 @@ pub async fn recheck_write_gate(
                         "{}: the container could not be started again: {error}",
                         record.workload_id
                     ));
+                    continue;
+                }
+                // DP27: only a database that is still paused is started and recorded as running.
+                if phase_now(path.state, &record.workload_id) != Some(WorkloadPhase::Fenced) {
                     continue;
                 }
                 record.phase = WorkloadPhase::Running;

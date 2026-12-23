@@ -2023,7 +2023,8 @@ pub struct DockerExecutor {
     /// ADR-054: the GPU refs this Agent may assign. Empty unless passthrough
     /// is enabled and the inventory enumerated devices.
     gpu_devices: Vec<String>,
-    operation_lock: Mutex<()>,
+    /// Shared with the database write gate (DP27): one lock orders every stop, start and gate step.
+    operation_lock: std::sync::Arc<Mutex<()>>,
     /// Volumes whose deletion is in progress: no deploy may mount them.
     deleting_volumes: VolumeSet,
     /// #146: per-workload usage accumulators between `usage_summary` calls.
@@ -2112,7 +2113,7 @@ impl DockerExecutor {
             settings,
             gpu_devices: Vec::new(),
             image_layers: None,
-            operation_lock: Mutex::new(()),
+            operation_lock: std::sync::Arc::new(Mutex::new(())),
             deleting_volumes: VolumeSet::default(),
             usage_meters: Default::default(),
             sampling: Default::default(),
@@ -2138,7 +2139,7 @@ impl DockerExecutor {
             settings,
             gpu_devices: Vec::new(),
             image_layers: None,
-            operation_lock: Mutex::new(()),
+            operation_lock: std::sync::Arc::new(Mutex::new(())),
             deleting_volumes: VolumeSet::default(),
             usage_meters: Default::default(),
             sampling: Default::default(),
@@ -2180,6 +2181,7 @@ impl DockerExecutor {
             // that no longer exists may have left.
             self.erase_secrets(workload_id);
             self.drop_workload_volumes(workload_id).await;
+            self.state.clear_gate_stop(workload_id)?;
             record.phase = WorkloadPhase::Stopped;
             self.state.store_workload(&record)?;
             return Ok(());
@@ -2221,6 +2223,8 @@ impl DockerExecutor {
         if !retained {
             self.drop_workload_volumes(workload_id).await;
         }
+        // DP26: a tenant's stop or the lease's end is final and overrides a gate pause: the gate's mark goes.
+        self.state.clear_gate_stop(workload_id)?;
         record.phase = if retained {
             WorkloadPhase::Retained
         } else {
@@ -3839,6 +3843,14 @@ impl DockerExecutor {
 
     fn tenant_of_workload(&self, workload_id: &str) -> Option<[u8; 32]> {
         tenant_on_its_network(&self.state.workload(workload_id).ok()?)
+    }
+}
+
+impl DockerExecutor {
+    /// DP27: the operation lock, for the database write gate. A gate step takes it, so a tenant's stop
+    /// or a lease end cannot interleave with the gate's read and write of the same record.
+    pub fn operation_lock(&self) -> std::sync::Arc<Mutex<()>> {
+        std::sync::Arc::clone(&self.operation_lock)
     }
 }
 

@@ -1,9 +1,11 @@
 package tenantdbkeys
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -46,5 +48,33 @@ func TestCheckGroupIDRefusesEmptyShortAndZero(t *testing.T) {
 	}
 	if _, err := CheckGroupID(make([]byte, 32)); err == nil {
 		t.Error("all-zero accepted")
+	}
+}
+
+func TestGroupIDIsDrawnKeptOnceAndReadBack(t *testing.T) {
+	id, err := NewGroupID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(id[:], make([]byte, 32)) {
+		t.Fatal("drew an all-zero id")
+	}
+	dir := t.TempDir()
+	if err := WriteGroupID(dir, id); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadGroupID(dir)
+	if err != nil || got != id {
+		t.Fatalf("read back %x err %v", got, err)
+	}
+	if err := WriteGroupID(dir, id); err == nil {
+		t.Error("a group id was overwritten")
+	}
+}
+
+func TestMissingGroupIDCarriesTheLossNote(t *testing.T) {
+	_, err := ReadGroupID(t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "write record") {
+		t.Fatalf("missing id: %v", err)
 	}
 }

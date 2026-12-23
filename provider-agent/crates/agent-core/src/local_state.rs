@@ -60,6 +60,9 @@ const RETENTION_TREE: &str = "database-volume-retention-v1";
 /// DP15: databases the write gate stopped (ADR-076). Key = workload id; the reason is kept apart
 /// from a tenant's own stop, which is never in this tree.
 const GATE_STOP_TREE: &str = "database-gate-stop-v1";
+/// ADR-075 Amendment 2: which database holds a (tenant, group id) on this Agent. Key = tenant (32) ++
+/// group id (32); value = the database's workload id.
+const GROUP_CLAIM_TREE: &str = "database-group-claims-v1";
 
 #[derive(Debug, Error)]
 pub enum LocalStateError {
@@ -110,6 +113,10 @@ pub enum WorkloadPhase {
     /// volume is kept until the retention deadline (ADR-075 Amendment 1). It holds only its disk,
     /// not a workload slot; the disk is bounded by the per-tenant cap on retained volumes.
     Retained,
+    /// DP26: a database the write gate paused because its write fence refused writes. It is not a
+    /// final stop: it is live for the stop path, the lease's end, the capacity and the closing. Only
+    /// the gate starts it again, and only while its lease has not ended and the fence allows writes.
+    Fenced,
 }
 
 impl WorkloadPhase {
@@ -574,6 +581,17 @@ fn payout_key(genesis_hash: &[u8; 32], lease_id: Option<u64>) -> Vec<u8> {
     key
 }
 
+/// One group claim: (tenant, group id, database workload id).
+pub type GroupClaim = ([u8; 32], [u8; 32], String);
+
+/// Key of a group claim: tenant then group id.
+fn group_claim_key(tenant: &[u8; 32], group: &[u8; 32]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(64);
+    key.extend_from_slice(tenant);
+    key.extend_from_slice(group);
+    key
+}
+
 pub struct LocalState {
     database: sled::Db,
     workloads: sled::Tree,
@@ -591,6 +609,7 @@ pub struct LocalState {
     payouts: sled::Tree,
     retention: sled::Tree,
     gate_stops: sled::Tree,
+    group_claims: sled::Tree,
     workload_lock: Mutex<()>,
 }
 
@@ -612,6 +631,7 @@ impl LocalState {
         let payouts = database.open_tree(PAYOUT_TREE)?;
         let retention = database.open_tree(RETENTION_TREE)?;
         let gate_stops = database.open_tree(GATE_STOP_TREE)?;
+        let group_claims = database.open_tree(GROUP_CLAIM_TREE)?;
         Ok(Self {
             database,
             workloads,
@@ -629,6 +649,7 @@ impl LocalState {
             payouts,
             retention,
             gate_stops,
+            group_claims,
             workload_lock: Mutex::new(()),
         })
     }
@@ -1338,6 +1359,73 @@ impl LocalState {
             self.retention.flush()?;
         }
         Ok(Some(entry))
+    }
+
+    /// ADR-075 Amendment 2: the database that holds (tenant, group id) on this Agent, if any.
+    pub fn database_group_holder(
+        &self,
+        tenant: &[u8; 32],
+        group: &[u8; 32],
+    ) -> Result<Option<String>, LocalStateError> {
+        let key = group_claim_key(tenant, group);
+        Ok(self
+            .group_claims
+            .get(key)?
+            .map(|value| String::from_utf8_lossy(&value).into_owned()))
+    }
+
+    /// ADR-075 Amendment 2: claims (tenant, group id) for `workload_id`. False when another database
+    /// holds it; a second database with the same tenant and group id is refused.
+    pub fn claim_database_group(
+        &self,
+        tenant: &[u8; 32],
+        group: &[u8; 32],
+        workload_id: &str,
+    ) -> Result<bool, LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let key = group_claim_key(tenant, group);
+        if let Some(held) = self.group_claims.get(&key)? {
+            return Ok(held.as_ref() == workload_id.as_bytes());
+        }
+        self.group_claims.insert(key, workload_id.as_bytes())?;
+        self.group_claims.flush()?;
+        Ok(true)
+    }
+
+    /// ADR-075 Amendment 2: every (tenant, group id, database) this Agent holds, for the epoch timer.
+    pub fn database_group_claims(&self) -> Result<Vec<GroupClaim>, LocalStateError> {
+        let mut out = Vec::new();
+        for item in self.group_claims.iter() {
+            let (key, value) = item?;
+            if key.len() != 64 {
+                continue;
+            }
+            let mut tenant = [0u8; 32];
+            let mut group = [0u8; 32];
+            tenant.copy_from_slice(&key[..32]);
+            group.copy_from_slice(&key[32..]);
+            out.push((tenant, group, String::from_utf8_lossy(&value).into_owned()));
+        }
+        Ok(out)
+    }
+
+    /// Releases the group claim of `workload_id`, whatever group it held (a withdrawn or failed create).
+    pub fn release_database_groups_of(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        for item in self.group_claims.iter() {
+            let (key, value) = item?;
+            if value.as_ref() == workload_id.as_bytes() {
+                self.group_claims.remove(key)?;
+            }
+        }
+        self.group_claims.flush()?;
+        Ok(())
     }
 
     /// DP15: records that the write gate stopped this database. Survives an Agent restart.

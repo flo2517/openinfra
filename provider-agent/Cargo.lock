@@ -98,6 +98,7 @@ dependencies = [
  "agent-executor",
  "agent-inventory",
  "agent-mesh",
+ "agent-pgdb",
  "agent-snapshot",
  "agent-storage",
  "agent-tls",
@@ -234,6 +235,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 1.0.69",
  "tokio",
+ "tracing",
  "uuid",
  "x509-parser",
 ]
