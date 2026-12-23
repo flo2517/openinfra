@@ -135,7 +135,7 @@ scenario_control_plane_restart() {
   [[ "$(tr -d '[:space:]' <<<"$lease_count")" == "1" ]] || fail "workload $wid ended up with more than one distinct lease_id across the restart"
   container_id="$(psql_exec "SELECT container_id FROM workloads WHERE workload_id='$wid';" | tr -d '[:space:]')"
   [[ -n "$container_id" ]] || fail "workload $wid has no container_id after reaching RUNNING"
-  register_cleanup "docker rm -f \"$container_id\" >/dev/null 2>&1 || true"
+  register_cleanup "release_workload \"$api_key\" \"$wid\""
   [[ "$(docker inspect --format='{{.State.Running}}' "$container_id" 2>/dev/null)" == "true" ]] || fail "container $container_id is not running"
 
   log "PASS: control-plane restart -- workload $wid recovered to RUNNING with exactly one lease/container"
@@ -236,7 +236,7 @@ scenario_postgres_recovery() {
   [[ "$state" == "RUNNING" ]] || fail "post-recovery workload $wid did not reach RUNNING (last state: $state)"
   local container_id
   container_id="$(psql_exec "SELECT container_id FROM workloads WHERE workload_id='$wid';" | tr -d '[:space:]')"
-  register_cleanup "docker rm -f \"$container_id\" >/dev/null 2>&1 || true"
+  register_cleanup "release_workload \"$api_key\" \"$wid\""
 
   log "PASS: PostgreSQL recovery -- control-plane survived the outage and a post-recovery workload reached RUNNING"
 }
@@ -306,7 +306,7 @@ scenario_agent_timeout() {
   local container_id
   container_id="$(psql_exec "SELECT container_id FROM workloads WHERE workload_id='$wid';" | tr -d '[:space:]')"
   [[ -n "$container_id" ]] || fail "recovered workload $wid has no container_id"
-  register_cleanup "docker rm -f \"$container_id\" >/dev/null 2>&1 || true"
+  register_cleanup "release_workload \"$api_key\" \"$wid\""
 
   # Explicit teardown now, on the happy path, rather than waiting for the
   # suite-wide EXIT trap: the next scenario (chain delay) must see the
@@ -351,7 +351,7 @@ scenario_chain_delay() {
   lease_count="$(psql_exec "SELECT count(DISTINCT lease_id) FROM workloads WHERE workload_id='$wid';" | tr -d '[:space:]')"
   [[ "$lease_count" == "1" ]] || fail "workload $wid ended up with $lease_count distinct lease_ids across the chain delay"
   container_id="$(psql_exec "SELECT container_id FROM workloads WHERE workload_id='$wid';" | tr -d '[:space:]')"
-  register_cleanup "docker rm -f \"$container_id\" >/dev/null 2>&1 || true"
+  register_cleanup "release_workload \"$api_key\" \"$wid\""
 
   log "PASS: chain delay -- workload $wid retried through the pause and reached RUNNING with exactly one lease"
 }
@@ -437,7 +437,7 @@ scenario_postgres_torn_connection() {
   state="$(wait_workload_terminal "$wid" 180)" || true
   [[ "$state" == "RUNNING" ]] || fail "workload $wid did not reach RUNNING while a torn Postgres connection was live on the toxiproxy-routed worker (last state: $state)"
   container_id="$(psql_exec "SELECT container_id FROM workloads WHERE workload_id='$wid';" | tr -d '[:space:]')"
-  register_cleanup "docker rm -f \"$container_id\" >/dev/null 2>&1 || true"
+  register_cleanup "release_workload \"$api_key\" \"$wid\""
   stop_and_release_capacity "$api_key" "$wid"
 
   log "heal: removing the reset_peer toxics"
@@ -455,7 +455,7 @@ scenario_postgres_torn_connection() {
   lease_count2="$(psql_exec "SELECT count(DISTINCT lease_id) FROM workloads WHERE workload_id='$wid2';" | tr -d '[:space:]')"
   [[ "$lease_count2" == "1" ]] || fail "workload $wid2 ended up with $lease_count2 distinct lease_ids after the torn-connection scenario"
   container_id2="$(psql_exec "SELECT container_id FROM workloads WHERE workload_id='$wid2';" | tr -d '[:space:]')"
-  register_cleanup "docker rm -f \"$container_id2\" >/dev/null 2>&1 || true"
+  register_cleanup "release_workload \"$api_key2\" \"$wid2\""
   stop_and_release_capacity "$api_key2" "$wid2"
 
   # Explicit teardown now (same reasoning as scenario_agent_timeout's own
