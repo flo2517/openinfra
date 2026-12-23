@@ -129,7 +129,10 @@
 # payment rows: a partial statement and the closing statement, both signed by
 # the new key and sent by the Agent itself, accepted on chain. Its encryption
 # key changes too (ADR-045 test 9): a spec sealed before the rotation and one
-# sealed after it both open (rows E1 and E2). Rows 2 and 3 do not run.
+# sealed after it both open (rows E1 and E2). Then the replaced seed is erased
+# (the operator's step: stop, delete <encryption.key>.previous, start): a spec
+# sealed to the replaced key is refused, and one sealed to the new key still
+# opens (rows E3 and E4). Rows 2 and 3 do not run.
 #
 # Infra gating: this suite needs the FULL stack; CI's e2e-migrations job
 # runs only suite 30 -- the full matrix, suite 70 included, runs locally
@@ -396,6 +399,81 @@ PY
   before_container() { [[ "$(docker ps --filter "name=openinfra-${before_workload}" --format '{{.ID}}' | wc -l)" == "1" ]]; }
   before_container || fail "rotation: no running container for lease $before_lease"
   echo "row E1  spec sealed to the replaced encryption key: PASS (lease $before_lease, opened after the rotation, container running)"
+
+  # Row E3 (ADR-045 test 9, erasure): once the replaced seed is erased, a spec
+  # sealed to it is refused, and a spec sealed to the new key still opens. The
+  # steps are the operator's procedure: stop the Agent, erase the previous-keys
+  # file, start the Agent again. The lease for the old-key spec is scheduled
+  # before the erasure, and its envelope is put only after it, so the Agent
+  # cannot open it with the seed it still holds.
+  erased_lease_output="$test_dir/tenant-erased.out"
+  erased_workload="$(uuidgen)"
+  "$E2E_BIN_DIR/tenantctl" submit --wallet "$before_seed" --chain "$chain_rpc" \
+    --mailboxes "http://127.0.0.1:${mailbox_port}" \
+    --image "$(docker inspect --format='{{index .RepoDigests 0}}' registry.k8s.io/pause:3.9)" \
+    --workload-id "$erased_workload" --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
+    --zone "$zone_70" --duration-blocks 20000 --wait-secs 120 --no-deliver >"$erased_lease_output" 2>&1 \
+    || { cat "$erased_lease_output" >&2; fail "row E3: could not schedule the lease for the erased key's spec"; }
+  erased_lease="$(sed -n 's/^lease: *//p' "$erased_lease_output" | head -1)"
+  [[ "$erased_lease" =~ ^[0-9]+$ ]] || fail "row E3: no lease id for the erased key's spec (see $erased_lease_output)"
+
+  erase_agent_seeds() {
+    local old_pid
+    old_pid="$(cat "$agent_dir/agent.pid")"
+    kill "$old_pid" || fail "row E3: could not stop the Agent"
+    wait_until 60 1 "the Agent to exit (row E3)" bash -c "! kill -0 $old_pid 2>/dev/null || grep -q '^State:.Z' /proc/$old_pid/status" \
+      || fail "row E3: the Agent did not exit"
+    [[ -f "$agent_dir/encryption.key.previous" ]] || fail "row E3: there is no previous-keys file to erase"
+    rm -f "$agent_dir/encryption.key.previous"
+    [[ ! -e "$agent_dir/encryption.key.previous" ]] || fail "row E3: the previous-keys file is still there"
+    launch_agent "$agent_dir" "$agent_dir/agent.pid" || fail "row E3: the Agent did not start after the erasure"
+    wait_until 120 2 "the restarted Agent to be ready (row E3)" \
+      grep -qE "encryption key published on chain|already carries this Agent's encryption key" "$agent_dir/start.log" \
+      || fail "row E3: the restarted Agent never reached its ready state (see $agent_dir/start.log)"
+  }
+  erase_agent_seeds
+  [[ ! -e "$agent_dir/encryption.key.previous" ]] || fail "row E3: the old seed survived the erasure"
+
+  # The spec for the erased lease, sealed to the replaced key (the key that was
+  # on chain before the rotation).
+  erased_salt="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  erased_envelope="$test_dir/row-e3-envelope.bin"
+  "$E2E_BIN_DIR/specseal" seal \
+    --chain "$chain_rpc" \
+    --provider "$agent_chain_account" \
+    --encryption-key-hex "$old_encryption_key" \
+    --lease-id "$erased_lease" \
+    --workload-id "$erased_workload" \
+    --image "$alpine_ref" \
+    --salt-hex "$erased_salt" \
+    --out "$erased_envelope" >/dev/null \
+    || fail "row E3: specseal could not seal to the replaced key"
+  put_out="$("$E2E_BIN_DIR/tenantctl" put-envelope --wallet "$before_seed" --chain "$chain_rpc" \
+    --mailbox "http://127.0.0.1:${mailbox_port}" --lease-id "$erased_lease" --envelope "$erased_envelope" 2>&1)" \
+    || fail "row E3: the mailbox refused the consumer-signed envelope ($put_out)"
+  wait_until 180 3 "the Agent to refuse the spec sealed to the erased key" \
+    grep -qE "spec envelope failed to open.*lease_id=$erased_lease|lease_id=$erased_lease.*spec envelope failed to open" "$agent_dir/start.log" \
+    || fail "row E3: the Agent did not refuse the spec sealed to the erased key (see $agent_dir/start.log)"
+  if docker ps --filter "name=openinfra-${erased_workload}" --format '{{.ID}}' | grep -q .; then
+    fail "row E3: a container started from the spec sealed to the erased key"
+  fi
+  echo "row E3  spec sealed to the erased key: REFUSED (lease $erased_lease, no container)"
+
+  # A spec sealed to the new key still opens after the erasure.
+  new_workload="$(uuidgen)"
+  new_out="$test_dir/tenant-new.out"
+  "$E2E_BIN_DIR/tenantctl" submit --wallet "$before_seed" --chain "$chain_rpc" \
+    --mailboxes "http://127.0.0.1:${mailbox_port}" \
+    --image "$(docker inspect --format='{{index .RepoDigests 0}}' registry.k8s.io/pause:3.9)" \
+    --workload-id "$new_workload" --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
+    --zone "$zone_70" --duration-blocks 20000 --wait-secs 120 >"$new_out" 2>&1 \
+    || { cat "$new_out" >&2; fail "row E3: the submission sealed to the new key failed"; }
+  new_lease="$(sed -n 's/^lease: *//p' "$new_out" | head -1)"
+  [[ "$new_lease" =~ ^[0-9]+$ ]] && grep -q "delivery:.*HTTP 200" "$new_out" \
+    || { cat "$new_out" >&2; fail "row E3: the new-key lease was not delivered (see $new_out)"; }
+  wait_until 180 3 "the Agent to deploy the spec sealed to the new key" deployed_from_spec "$new_workload" \
+    || fail "row E3: the Agent did not open the spec sealed to the new key after the erasure (see $agent_dir/start.log)"
+  echo "row E3  spec sealed to the new key after the erasure: PASS (lease $new_lease, container deployed)"
 fi
 
 # --- THE AC: stop the Control Plane ------------------------------------------
