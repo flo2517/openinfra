@@ -456,6 +456,21 @@ async fn bounded_removal(engine: &dyn ContainerEngine, reference: &str) -> Resul
     }
 }
 
+/// IL5 / ADR-077: a pinned reference under this Agent's own mirror: the mirror's address, a strict
+/// path, and a sha256 digest. Returned in the same shape as [`pinned_image_parts`].
+fn pinned_mirror_parts<'a>(image: &'a str, mirror: &str) -> Option<(&'a str, &'a str)> {
+    let (name, digest) = image.rsplit_once("@sha256:")?;
+    let well_formed = digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    let path = name.strip_prefix(mirror)?.strip_prefix('/')?;
+    let loopback = mirror
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|address| address.ip().is_loopback());
+    (well_formed && loopback && path.split('/').all(valid_name_component)).then_some((name, digest))
+}
+
 /// IL4: a loopback `host:port` mirror name, a strict path, and an optional sha256 digest. Only
 /// names of this shape reach the removal call, so no part of the string can add a request path.
 fn removable_mirror_reference(reference: &str) -> bool {
@@ -685,6 +700,9 @@ pub struct BollardEngine {
     /// Shared with the snapshot pass: a container that mounts a volume being read
     /// cannot start until the pass ends.
     gate: agent_core::gate::Gate,
+    /// ADR-077: this Agent's own layer mirror, when the image layers are on. Only a pinned
+    /// reference under it is accepted besides a registry name (IL5).
+    mirror: Option<String>,
 }
 
 /// The Docker Engine major versions this Agent is tested with. Another one can
@@ -736,7 +754,14 @@ impl BollardEngine {
             // instead of `tc`), not a second privilege or a second
             // command-execution abstraction.
             security_group_enforcer: SecurityGroupEnforcer::new(Arc::new(SystemCommandRunner)),
+            mirror: None,
         })
+    }
+
+    /// Names this Agent's layer mirror, so a pinned reference under it passes the image check.
+    pub fn with_mirror(mut self, mirror: Option<String>) -> Self {
+        self.mirror = mirror;
+        self
     }
 
     /// The same checks over a client the caller already holds: the function
@@ -748,6 +773,7 @@ impl BollardEngine {
             probe_image: agent_core::default_isolation_probe_image(),
             rate_limiter: RateLimiter::new(Arc::new(SystemCommandRunner)),
             security_group_enforcer: SecurityGroupEnforcer::new(Arc::new(SystemCommandRunner)),
+            mirror: None,
         }
     }
 
@@ -834,11 +860,17 @@ impl BollardEngine {
     /// contain that digest. A local image that matches by name but not by
     /// digest is refused, never used.
     async fn ensure_pinned_image_present(&self, image: &str) -> Result<(), ExecutorError> {
-        let (_, digest) = pinned_image_parts(image).ok_or_else(|| {
-            ExecutorError::InvalidRequest(
-                "image must be pinned as name@sha256:<64 lowercase hex>".to_string(),
-            )
-        })?;
+        let (_, digest) = pinned_image_parts(image)
+            .or_else(|| {
+                self.mirror
+                    .as_deref()
+                    .and_then(|mirror| pinned_mirror_parts(image, mirror))
+            })
+            .ok_or_else(|| {
+                ExecutorError::InvalidRequest(
+                    "image must be pinned as name@sha256:<64 lowercase hex>".to_string(),
+                )
+            })?;
         // IP1: the inspect calls are bounded.
         let first = tokio::time::timeout(IMAGE_INSPECT_TIMEOUT, self.docker.inspect_image(image))
             .await
@@ -2161,9 +2193,20 @@ impl DockerExecutor {
         settings: ExecutorSettings,
         gate: agent_core::gate::Gate,
     ) -> Result<Self, ExecutorError> {
+        Self::connect_with_gate_and_mirror(state, settings, gate, None).await
+    }
+
+    /// As `connect_with_gate`, and names this Agent's layer mirror to the engine (ADR-077).
+    pub async fn connect_with_gate_and_mirror(
+        state: Arc<LocalState>,
+        settings: ExecutorSettings,
+        gate: agent_core::gate::Gate,
+        mirror: Option<String>,
+    ) -> Result<Self, ExecutorError> {
         Self::validate_settings(&settings)?;
         let engine = BollardEngine::connect_with_gate(gate)?
-            .with_probe_image(settings.isolation_probe_image.clone());
+            .with_probe_image(settings.isolation_probe_image.clone())
+            .with_mirror(mirror);
         engine.report_version().await;
         let executor = Self {
             engine: Arc::new(engine),
@@ -2341,6 +2384,16 @@ impl DockerExecutor {
     pub fn with_image_layers(mut self, layers: ImageLayerRecords) -> Self {
         self.image_layers = Some(layers);
         self
+    }
+
+    /// The pinned parts of an image: a registry name pinned by digest, or a reference under this
+    /// Agent's own layer mirror (ADR-077, IL5).
+    fn pinned_parts_for<'a>(&self, image: &'a str) -> Option<(&'a str, &'a str)> {
+        pinned_image_parts(image).or_else(|| {
+            self.image_layers
+                .as_ref()
+                .and_then(|layers| pinned_mirror_parts(image, &layers.mirror))
+        })
     }
 
     /// Lease end for one workload (J3, IW1, IW4). The serving record is dropped at once,
@@ -2866,7 +2919,7 @@ impl DockerExecutor {
         }
         // ADR-052 §1 / Stage 0: tag-only references are refused on the Agent
         // path, because a tag can move after the spec is signed.
-        if pinned_image_parts(&request.image).is_none() {
+        if self.pinned_parts_for(&request.image).is_none() {
             return Err(ExecutorError::InvalidRequest(
                 "image must be pinned as name@sha256:<64 lowercase hex>, not a tag".to_string(),
             ));
@@ -10901,6 +10954,22 @@ mod il4_reference_tests {
             "127.0.0.1:5055/lease/app@{DIGEST}"
         )));
         assert!(removable_mirror_reference("127.0.0.1:5055/lease/app"));
+    }
+
+    #[test]
+    fn only_a_pinned_reference_under_this_agents_mirror_passes_as_a_mirror_image() {
+        use super::pinned_mirror_parts;
+        let mirror = "127.0.0.1:5055";
+        assert!(pinned_mirror_parts(&format!("{mirror}/app/web@{DIGEST}"), mirror).is_some());
+        for bad in [
+            format!("127.0.0.1:6000/app@{DIGEST}"),
+            format!("evil.example:5055/app@{DIGEST}"),
+            format!("{mirror}/app"),
+            format!("{mirror}/app@sha256:XYZ"),
+            format!("{mirror}/../app@{DIGEST}"),
+        ] {
+            assert!(pinned_mirror_parts(&bad, mirror).is_none(), "{bad}");
+        }
     }
 
     #[test]

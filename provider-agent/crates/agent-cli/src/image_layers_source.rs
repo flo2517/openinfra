@@ -144,3 +144,83 @@ impl LayerSourceFactory for StorageLayerFactory {
         })
     }
 }
+
+/// A source factory that asks the factory set later (the delivery component is built after the
+/// spec handler that needs the layers). Until it is set, a deployment waits (`Retry`).
+pub struct SlotFactory {
+    pub slot: Arc<std::sync::OnceLock<Arc<dyn LayerSourceFactory>>>,
+}
+
+impl LayerSourceFactory for SlotFactory {
+    fn sources_for(
+        &self,
+        tenant: TenantAccount,
+        lease: u64,
+    ) -> Result<Vec<SourceRef>, SourceError> {
+        match self.slot.get() {
+            Some(factory) => factory.sources_for(tenant, lease),
+            None => Err(SourceError::Retry(
+                "the image layers source is not ready yet".to_string(),
+            )),
+        }
+    }
+}
+
+/// ADR-077 field 17 for an ordinary deploy: the lease's layers are fetched through the same
+/// fetch the functions use (same factory, limits and retries), then pulled from this Agent's own
+/// mirror. The reference returned is what the container is created from.
+pub struct OrdinaryImagePrepare {
+    fetch: Arc<dyn agent_core::function_tie::FunctionImageFetch>,
+    pull: agent_executor::function_target::DockerFunctionPull,
+}
+
+impl OrdinaryImagePrepare {
+    pub fn new(
+        fetch: Arc<dyn agent_core::function_tie::FunctionImageFetch>,
+        pull: agent_executor::function_target::DockerFunctionPull,
+    ) -> Self {
+        Self { fetch, pull }
+    }
+}
+
+#[async_trait::async_trait]
+impl agent_api::specdelivery::ImageLayersPrepare for OrdinaryImagePrepare {
+    async fn prepare(
+        &self,
+        tenant: TenantAccount,
+        lease_id: u64,
+        manifest_digest: &str,
+    ) -> Result<String, String> {
+        use agent_core::function_tie::FunctionFetchError;
+        // The fetch blocks, so it runs off the runtime's workers.
+        let fetch = Arc::clone(&self.fetch);
+        let digest = manifest_digest.to_string();
+        let fetched = tokio::task::spawn_blocking(move || {
+            fetch.fetch_for_function(tenant, lease_id, &digest)
+        })
+        .await
+        .map_err(|_| "the image layers fetch stopped".to_string())?;
+        match fetched {
+            Ok(()) => {}
+            Err(FunctionFetchError::NotYet(reason)) => {
+                return Err(format!(
+                    "the image layers are not here yet, tried again: {reason}"
+                ))
+            }
+            Err(FunctionFetchError::Refused(reason)) => {
+                return Err(format!("the image layers are refused: {reason}"))
+            }
+            Err(FunctionFetchError::LeaseEnded) => {
+                return Err("the lease ended before its image layers arrived".to_string())
+            }
+        }
+        self.pull
+            .pull_reference(tenant, lease_id, manifest_digest)
+            .await
+            .map_err(|error| match error {
+                agent_api::functionsweep::PullError::Failed(reason)
+                | agent_api::functionsweep::PullError::Mismatch(reason)
+                | agent_api::functionsweep::PullError::Unavailable(reason) => reason,
+            })
+    }
+}

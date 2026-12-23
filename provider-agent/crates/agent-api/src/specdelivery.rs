@@ -116,6 +116,23 @@ pub struct SpecDeliveryHandler {
     /// (ADR-039 Amendment 1), when the attestation switch is on. Unset = nothing
     /// is written.
     attestor: Option<Arc<dyn RunningAttestor>>,
+    /// Makes an ordinary deploy's image from the lease's layers (ADR-077, field 17). Unset while the
+    /// image layers source is off: such a spec is then refused with that reason.
+    image_layers: Option<Arc<dyn ImageLayersPrepare>>,
+}
+
+/// ADR-077 (field 17): makes an ordinary deploy's image available from the lease's layers, and
+/// returns the local mirror reference the container is created from. An `Err` is the deployment's
+/// refusal for now: the pull watcher keeps the lease tracked and tries again until its deployment
+/// timeout, which is the start limit (LY11).
+#[async_trait]
+pub trait ImageLayersPrepare: Send + Sync {
+    async fn prepare(
+        &self,
+        tenant: agent_core::TenantAccount,
+        lease_id: u64,
+        manifest_digest: &str,
+    ) -> Result<String, String>;
 }
 
 /// Records a workload's RUNNING state (ADR-039 Amendment 1). The attestation
@@ -136,6 +153,12 @@ impl SpecDeliveryHandler {
     /// refused before it is stored or registered.
     pub fn with_delivered_caps(mut self, caps: DeliveredCaps) -> Self {
         self.delivered_caps = Some(caps);
+        self
+    }
+
+    /// Turns on image layers for ordinary deploys (field 17). Without it such a spec is refused.
+    pub fn with_image_layers(mut self, prepare: Arc<dyn ImageLayersPrepare>) -> Self {
+        self.image_layers = Some(prepare);
         self
     }
 
@@ -180,6 +203,7 @@ impl SpecDeliveryHandler {
             payment: None,
             exhausted_for: None,
             attestor: None,
+            image_layers: None,
         }
     }
 
@@ -483,6 +507,31 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                     head_number,
                 )
                 .await;
+        }
+
+        // -- ADR-077 (field 17): an ordinary deploy's image comes from the lease's layers. The
+        // digest must be the one the image is pinned to, and the image is the mirror reference the
+        // layers make. With the source off, the spec is refused with that reason.
+        if let Some(block) = request.image_layers.as_ref() {
+            crate::validate_image_layers(block)
+                .map_err(|reason| format!("the spec's image layers are refused: {reason}"))?;
+            if !request
+                .image
+                .ends_with(&format!("@{}", block.manifest_digest))
+            {
+                return Err(
+                    "the spec's image is not pinned to the digest of its image layers".to_string(),
+                );
+            }
+            let Some(prepare) = self.image_layers.as_ref() else {
+                return Err(
+                    "the spec carries image layers (field 17), and this Agent's image layers source is off"
+                        .to_string(),
+                );
+            };
+            request.image = prepare
+                .prepare(tenant, lease_id, &block.manifest_digest)
+                .await?;
         }
 
         // -- ADR-051 §3: the sealed spec's secret section is checked against
@@ -1830,6 +1879,133 @@ mod tests {
             .on_verified_spec(verified(function_spec(&pinned('e'), 256, 0)))
             .await
             .is_err());
+        assert!(executor.deploys.lock().unwrap().is_empty());
+    }
+
+    /// ADR-077 field 17: a fixed answer from the layers, and the digests it was asked for.
+    struct PrepareDouble {
+        answer: Result<String, String>,
+        asked: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl ImageLayersPrepare for PrepareDouble {
+        async fn prepare(
+            &self,
+            _tenant: agent_core::TenantAccount,
+            _lease_id: u64,
+            manifest_digest: &str,
+        ) -> Result<String, String> {
+            self.asked.lock().unwrap().push(manifest_digest.to_string());
+            self.answer.clone()
+        }
+    }
+
+    fn layers_spec(image: &str, manifest_digest: &str) -> Vec<u8> {
+        let request = DeployRequest {
+            workload_id: "tenant-wl-il".to_string(),
+            image: image.to_string(),
+            image_layers: Some(crate::proto::ImageLayers {
+                manifest_digest: manifest_digest.to_string(),
+            }),
+            ..Default::default()
+        };
+        let mut out = vec![0x5au8; SPEC_SALT_LEN];
+        out.extend_from_slice(&request.encode_to_vec());
+        out
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_spec_with_layers_deploys_the_mirror_reference_it_was_given() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let image = format!("registry.example/app@{digest}");
+        let mirror = format!("127.0.0.1:5055/app@{digest}");
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let prepare = Arc::new(PrepareDouble {
+            answer: Ok(mirror.clone()),
+            asked: std::sync::Mutex::new(Vec::new()),
+        });
+        let handler = handler.with_image_layers(prepare.clone());
+        let handler: &dyn VerifiedSpecHandler = &handler;
+        handler
+            .on_verified_spec(verified(layers_spec(&image, &digest)))
+            .await
+            .expect("the layers are there");
+        assert_eq!(prepare.asked.lock().unwrap().as_slice(), [digest.clone()]);
+        let deploys = executor.deploys.lock().unwrap();
+        assert_eq!(deploys.len(), 1);
+        assert_eq!(deploys[0].image, mirror);
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_spec_with_layers_is_refused_while_the_source_is_off() {
+        let digest = format!("sha256:{}", "b".repeat(64));
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let handler: &dyn VerifiedSpecHandler = &handler;
+        let refused = handler
+            .on_verified_spec(verified(layers_spec(
+                &format!("registry.example/app@{digest}"),
+                &digest,
+            )))
+            .await
+            .expect_err("the source is off");
+        assert!(refused.contains("source is off"), "{refused}");
+        assert!(executor.deploys.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn layers_for_a_different_digest_than_the_image_are_refused_before_any_fetch() {
+        let digest = format!("sha256:{}", "c".repeat(64));
+        let other = format!("sha256:{}", "d".repeat(64));
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let prepare = Arc::new(PrepareDouble {
+            answer: Ok("127.0.0.1:5055/app@x".to_string()),
+            asked: std::sync::Mutex::new(Vec::new()),
+        });
+        let handler = handler.with_image_layers(prepare.clone());
+        let handler: &dyn VerifiedSpecHandler = &handler;
+        let refused = handler
+            .on_verified_spec(verified(layers_spec(
+                &format!("registry.example/app@{digest}"),
+                &other,
+            )))
+            .await
+            .expect_err("the digests differ");
+        assert!(refused.contains("not pinned"), "{refused}");
+        assert!(prepare.asked.lock().unwrap().is_empty());
+        assert!(executor.deploys.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn layers_not_here_yet_leave_the_deploy_for_a_later_try() {
+        let digest = format!("sha256:{}", "e".repeat(64));
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let prepare = Arc::new(PrepareDouble {
+            answer: Err("the image layers are not here yet, tried again".to_string()),
+            asked: std::sync::Mutex::new(Vec::new()),
+        });
+        let handler = handler.with_image_layers(prepare);
+        let handler: &dyn VerifiedSpecHandler = &handler;
+        let refused = handler
+            .on_verified_spec(verified(layers_spec(
+                &format!("registry.example/app@{digest}"),
+                &digest,
+            )))
+            .await
+            .expect_err("not yet");
+        assert!(refused.contains("not here yet"), "{refused}");
         assert!(executor.deploys.lock().unwrap().is_empty());
     }
 

@@ -1166,6 +1166,10 @@ async fn handle_start(dev: bool) -> Result<()> {
         _ => None,
     };
     let mut layer_delivery: Option<Arc<agent_chain::delivery::SpecDelivery>> = None;
+    // ADR-077 field 17: the storage factory is set once the delivery component exists.
+    let layer_source_slot: Arc<
+        std::sync::OnceLock<Arc<dyn agent_core::layer_fetch::LayerSourceFactory>>,
+    > = Arc::new(std::sync::OnceLock::new());
     // ADR-077 storage source inputs, taken before the verifier and identity move below.
     let layer_verifier = chain_verifier.clone();
     let layer_seed = identity_manager.ed25519_seed();
@@ -1537,10 +1541,13 @@ async fn handle_start(dev: bool) -> Result<()> {
         }
     }
     let docker_executor = {
-        let executor = DockerExecutor::connect_with_gate(
+        let executor = DockerExecutor::connect_with_gate_and_mirror(
             Arc::clone(&local_state),
             executor_settings,
             pause_gate.clone(),
+            image_layers
+                .as_ref()
+                .map(|(_, records)| records.mirror.clone()),
         )
         .await?
         .with_gpu_devices(enumerated_gpu_refs(
@@ -1808,6 +1815,40 @@ async fn handle_start(dev: bool) -> Result<()> {
                     if let Some(settings) = config.chain.payment.clone() {
                         handler = handler.with_payment_terms(settings, account);
                     }
+                    // ADR-077 field 17: only with the image layers source on.
+                    if let Some((_, records)) = image_layers.as_ref() {
+                        let docker = agent_executor::function_target::connect().map_err(|e| {
+                            anyhow::anyhow!("connect to Docker for the image layers: {e}")
+                        })?;
+                        let limits = agent_core::layer_fetch::ImageLimits {
+                            disk_bytes: records.disk_limit_bytes,
+                            max_entries: image_layers_max_entries().unwrap_or(
+                                agent_core::layer_fetch::ImageLimits::default().max_entries,
+                            ),
+                            ..Default::default()
+                        };
+                        let live: agent_core::layer_liveness::LeaseLiveness =
+                            records.liveness.clone().unwrap_or_else(|| {
+                                Arc::new(|_, _| agent_core::layer_fetch::LiveRead::Unknown)
+                            });
+                        let fetch = agent_core::function_wiring::function_fetch_with_factory(
+                            Arc::new(image_layers_source::SlotFactory {
+                                slot: Arc::clone(&layer_source_slot),
+                            }),
+                            records.blob_dir.clone(),
+                            limits,
+                            records.records.clone(),
+                            live,
+                        );
+                        let pull = agent_executor::function_target::DockerFunctionPull::new(
+                            docker,
+                            records.records.clone(),
+                            records.mirror.clone(),
+                        );
+                        handler = handler.with_image_layers(Arc::new(
+                            image_layers_source::OrdinaryImagePrepare::new(Arc::new(fetch), pull),
+                        ));
+                    }
                     let handler = Arc::new(handler);
                     restarts = Some(Arc::clone(&handler));
                     Some(Arc::new(
@@ -1830,6 +1871,14 @@ async fn handle_start(dev: bool) -> Result<()> {
                 None => None,
             };
             layer_delivery = delivery.clone();
+            if let Some(factory) = image_layer_factory(
+                layer_delivery.clone(),
+                layer_verifier.clone(),
+                chain_account,
+                layer_seed,
+            ) {
+                let _ = layer_source_slot.set(factory);
+            }
             // ADR-051 §4: the secret-sync pass, off by default. It shares the
             // delivery component (on-chain locators) and the Agent's X-Wing key.
             if config.secret_sync.enabled {
