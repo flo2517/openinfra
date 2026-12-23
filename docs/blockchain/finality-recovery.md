@@ -171,15 +171,21 @@ Calls signed during the stall from the finalized head are lost and must be sent 
 
 ## Rehearsal
 
-Run on 23 December 2026 on three nodes and three validators, with the `fast-governance` windows and one
-machine: two of the three voter keys destroyed, then one node cut off with its own proposal 0 while the others
-voted. The vote signed on one fork was refused on the other (`bad signature`), and the upgrade tool refused to
-approve the other proposal. The upgrade replaced the voters and the authors, finality caught up from the block
-where it had stopped, and a node synced from scratch followed it. A light client stayed behind, both one that
-was running and one started afterwards, and warp sync did not get past the change.
+`tests/e2e/finality-recovery.sh` runs steps 1 to 10 on a throwaway chain on one machine (step 9 for full nodes
+only): three nodes, three validators, two of the three voter keys destroyed. It takes about 20 minutes, and needs
+Docker and a node built with the `fast-governance` windows. Run it again after a change to this procedure.
 
-Not rehearsed: the release governance windows, several machines, the console, a new full node joining while
-finality is stalled.
+It passed on 23 December 2026. Finality stopped at block 17 and came back about 300 blocks later, with three new
+voters. Six nodes then held the same finalized chain: the three voters, a full node that ran all along, one that
+joined 78 blocks into the stall and one that joined after the recovery. The last three also followed after a restart.
+
+An earlier run the same day cut one node off with its own proposal 0 while the others voted. The vote signed on
+one fork was refused on the other (`bad signature`), and the upgrade tool refused to approve the other proposal.
+That run also replaced the authors. A light client stayed behind, both one that was running and one started
+afterwards, and warp sync did not get past the change.
+
+Not rehearsed: the release governance windows (at least 27 hours of blocks that are not final), several machines,
+the console, a payment settled after the recovery.
 
 ## Limits
 

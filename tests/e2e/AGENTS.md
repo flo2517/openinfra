@@ -59,6 +59,11 @@ dependency is unavailable the suite fails loudly (`require_stack_up` in
 | `88-key-rotation.sh` | ADR-049 Amendment 6 on a live chain: a fresh validator rotates its key, its new key's evidence counts in a closed round, and it asks to exit with it; a provider rotates twice (the second time through `Keys.act_as`). The account stays the same in both. Needs the full stack, about 20 minutes. Run it last: it leaves one more registered provider and an exiting validator on the stack. |
 | `89-endpoint-records-kill.sh` | ADR-043 §2 K6 and the ADR-013 endpoint record, with the Control Plane stopped: a fresh Agent joins, publishes its signed address to a standalone mailbox, three validators find it there and challenge it, every dimension closes a round with three submissions and a full pass, and the reputation vector carries it. A second provider that publishes nothing is scored 0 by all three, then goes back to a full pass once it publishes. The stack's own Agent, which publishes nothing either, is left at reputation 0: run it last. Rewards need a settled lease (suite 90). Needs `E2E_SUITE_TIMEOUT_SECONDS=5400`. |
 
+Not a suite: `finality-recovery.sh` rehearses `docs/blockchain/finality-recovery.md` on a chain of its own, with no
+Compose stack: finality is stopped by destroying two of three voter keys, then recovered with the emergency
+runtime, and full nodes that joined before, during and after the stall must follow. `run.sh` does not start it; its
+header says how to.
+
 ## What is out of scope here, and why
 
 - **A real multi-node consensus partition.** The dev chain is a single-node
