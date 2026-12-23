@@ -674,6 +674,10 @@ const MAX_PAX_BYTES: u64 = 1024 * 1024;
 /// GNU long-name headers are read whole, so they are bounded too.
 const MAX_LONG_NAME_BYTES: u64 = 64 * 1024;
 
+/// Every entry costs at least one 4 KiB block on disk, whatever its declared size: a file, a
+/// directory or a link takes an inode and a block, so a layer of empty entries is not free.
+const MIN_ENTRY_BYTES: u64 = 4096;
+
 /// The PAX records a layer may carry: names and times. A record that gives a size, a sparse map or
 /// anything else is refused.
 const PAX_KEYS: &[&str] = &[
@@ -920,6 +924,33 @@ fn header_name(block: &[u8]) -> &[u8] {
         .unwrap_or(name.len())]
 }
 
+/// The name an entry is written under: a PAX path or a GNU long name when there is one, otherwise the
+/// header's name, with its ustar prefix in front. The name is checked against the rules on the
+/// name as written, so a prefix or a long name cannot hide a trailing slash.
+fn effective_name(block: &[u8], long_name: Option<Vec<u8>>, pax_path: Option<Vec<u8>>) -> Vec<u8> {
+    if let Some(path) = pax_path {
+        return path;
+    }
+    if let Some(name) = long_name {
+        return name;
+    }
+    let name = header_name(block).to_vec();
+    if &block[257..262] == b"ustar" {
+        let prefix = &block[345..500];
+        let prefix = &prefix[..prefix
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(prefix.len())];
+        if !prefix.is_empty() {
+            let mut full = prefix.to_vec();
+            full.push(b'/');
+            full.extend(name);
+            return full;
+        }
+    }
+    name
+}
+
 /// The zero bytes that round a tar entry up to a whole block.
 fn padding(size: u64) -> u64 {
     (512 - size % 512) % 512
@@ -937,6 +968,9 @@ fn walk_tar(
     let mut written: u64 = 0;
     let mut first = true;
     let mut zero_blocks = 0u8;
+    // A GNU long name or a PAX path applies to the next real entry only.
+    let mut long_name: Option<Vec<u8>> = None;
+    let mut pax_path: Option<Vec<u8>> = None;
     loop {
         let got = stream.fill(&mut block)?;
         if got == 0 {
@@ -976,13 +1010,14 @@ fn walk_tar(
         // The size comes from this header only. A PAX size record is refused below.
         let size = tar_entry_size(&block)?;
         match block[156] {
-            b'0' | 0 => {
-                if header_name(&block).ends_with(b"/") {
+            b'0' => {
+                let name = effective_name(&block, long_name.take(), pax_path.take());
+                if name.ends_with(b"/") {
                     return Err(CountError::Refused(
                         "a regular file is named like a directory",
                     ));
                 }
-                written = written.saturating_add(size);
+                written = written.saturating_add(size.max(MIN_ENTRY_BYTES));
                 if written > budget {
                     return Err(CountError::Refused(
                         "the layers unpack to more than the unpacked limit",
@@ -990,20 +1025,59 @@ fn walk_tar(
                 }
                 stream.skip(size.saturating_add(padding(size)))?;
             }
+            0 => {
+                return Err(CountError::Refused(
+                    "a layer has an old-format entry, which is refused",
+                ))
+            }
             b'5' | b'1' | b'2' => {
                 if size != 0 {
                     return Err(CountError::Refused("a directory or link carries data"));
                 }
+                long_name.take();
+                pax_path.take();
+                written = written.saturating_add(MIN_ENTRY_BYTES);
+                if written > budget {
+                    return Err(CountError::Refused(
+                        "the layers unpack to more than the unpacked limit",
+                    ));
+                }
             }
-            b'x' | b'g' => {
+            b'x' => {
                 if size > MAX_PAX_BYTES {
                     return Err(CountError::Refused("a PAX header is larger than the limit"));
                 }
                 let data = stream.read_exact_bytes(size)?;
-                check_pax_records(&data)?;
+                if let Some(path) = check_pax_records(&data)? {
+                    pax_path = Some(path);
+                }
                 stream.skip(padding(size))?;
             }
-            b'L' | b'K' => {
+            b'g' => {
+                if size > MAX_PAX_BYTES {
+                    return Err(CountError::Refused("a PAX header is larger than the limit"));
+                }
+                let data = stream.read_exact_bytes(size)?;
+                if check_pax_records(&data)?.is_some() {
+                    return Err(CountError::Refused(
+                        "a global PAX header names entries, which is refused",
+                    ));
+                }
+                stream.skip(padding(size))?;
+            }
+            b'L' => {
+                if size > MAX_LONG_NAME_BYTES {
+                    return Err(CountError::Refused("a long name is larger than the limit"));
+                }
+                let data = stream.read_exact_bytes(size)?;
+                let end = data
+                    .iter()
+                    .position(|byte| *byte == 0)
+                    .unwrap_or(data.len());
+                long_name = Some(data[..end].to_vec());
+                stream.skip(padding(size))?;
+            }
+            b'K' => {
                 if size > MAX_LONG_NAME_BYTES {
                     return Err(CountError::Refused("a long name is larger than the limit"));
                 }
@@ -1035,9 +1109,11 @@ fn finish_archive(stream: &mut CountedStream<'_>) -> Result<(), CountError> {
     }
 }
 
-/// Checks the `length key=value` records of a PAX extended header against the allow-list.
-fn check_pax_records(data: &[u8]) -> Result<(), CountError> {
+/// Checks the `length key=value` records of a PAX extended header against the allow-list. Returns the
+/// `path` record, which names the next entry.
+fn check_pax_records(data: &[u8]) -> Result<Option<Vec<u8>>, CountError> {
     let malformed = || CountError::Refused("a PAX header is malformed");
+    let mut path = None;
     let mut rest = data;
     while !rest.is_empty() {
         let space = rest
@@ -1055,7 +1131,7 @@ fn check_pax_records(data: &[u8]) -> Result<(), CountError> {
             .strip_suffix(b"\n")
             .ok_or_else(malformed)?;
         let text = std::str::from_utf8(record).map_err(|_| malformed())?;
-        let (key, _) = text.split_once('=').ok_or_else(malformed)?;
+        let (key, value) = text.split_once('=').ok_or_else(malformed)?;
         if key.starts_with("GNU.sparse.") {
             return Err(CountError::Refused("a layer has a sparse tar entry"));
         }
@@ -1069,9 +1145,12 @@ fn check_pax_records(data: &[u8]) -> Result<(), CountError> {
         if !PAX_KEYS.contains(&key) {
             return Err(CountError::Refused("a PAX record is not allowed"));
         }
+        if key == "path" {
+            path = Some(value.as_bytes().to_vec());
+        }
         rest = &rest[length..];
     }
-    Ok(())
+    Ok(path)
 }
 
 /// ADR-077 layers fetch, step 2 (the only step that takes the records). Opens the lease's
@@ -1468,6 +1547,91 @@ mod lease_image_tests {
     }
 
     // A manifest whose config and layer are real bytes, plus the store holding all of it.
+    /// An image whose manifest names every layer given, in order.
+    fn image_with_layers(layers: &[Vec<u8>]) -> (String, HashMap<String, Vec<u8>>) {
+        let config_bytes = b"config".to_vec();
+        let config = format!("sha256:{}", sha256_hex(&config_bytes));
+        let digests: Vec<String> = layers
+            .iter()
+            .map(|bytes| format!("sha256:{}", sha256_hex(bytes)))
+            .collect();
+        let parsed: Vec<ImageDigest> = digests
+            .iter()
+            .map(|digest| ImageDigest::parse(digest).unwrap())
+            .collect();
+        let layer_refs: Vec<(&str, u64, &ImageDigest)> = layers
+            .iter()
+            .zip(&parsed)
+            .map(|(bytes, digest)| {
+                (
+                    "application/vnd.docker.image.rootfs.diff.tar.gzip",
+                    bytes.len() as u64,
+                    digest,
+                )
+            })
+            .collect();
+        let manifest = canonical_manifest(
+            "application/vnd.docker.distribution.manifest.v2+json",
+            (
+                "application/vnd.docker.container.image.v1+json",
+                config_bytes.len() as u64,
+                &ImageDigest::parse(&config).unwrap(),
+            ),
+            &layer_refs,
+        );
+        let manifest_digest = format!("sha256:{}", sha256_hex(&manifest));
+        let mut store = HashMap::new();
+        store.insert(config, config_bytes);
+        for (digest, bytes) in digests.iter().zip(layers) {
+            store.insert(digest.clone(), bytes.clone());
+        }
+        store.insert(manifest_digest.clone(), manifest);
+        (manifest_digest, store)
+    }
+
+    /// FN13j: the unpacked limit is for the whole image. Two layers that each pass alone are refused
+    /// together when their sum is past the limit.
+    #[test]
+    fn the_unpacked_limit_is_counted_over_the_whole_image() {
+        use super::layer_deploy_tests::{archive, gzip, tar_file};
+        const MIB: u64 = 1024 * 1024;
+        let first = gzip(&archive(&[tar_file(b"a", &vec![1u8; 600 * 1024])]));
+        let second = gzip(&archive(&[tar_file(b"b", &vec![2u8; 600 * 1024])]));
+        let limits = || ImageLimits {
+            unpacked_bytes: MIB,
+            blob_bytes: 2 * MIB,
+            image_bytes: 4 * MIB,
+            ..limits()
+        };
+        let alone_dir = tempfile::tempdir().unwrap();
+        let (alone_digest, alone_store) = image_with_layers(std::slice::from_ref(&first));
+        let alone_registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        assert!(fetch_image_blobs(
+            &alone_digest,
+            &[src(alone_store)],
+            alone_dir.path(),
+            limits(),
+            &alone_registry,
+        )
+        .is_ok());
+        let both_dir = tempfile::tempdir().unwrap();
+        let (both_digest, both_store) = image_with_layers(&[first, second]);
+        let both_registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let result = fetch_image_blobs(
+            &both_digest,
+            &[src(both_store)],
+            both_dir.path(),
+            limits(),
+            &both_registry,
+        );
+        assert!(matches!(
+            result,
+            Err(LeaseImageError::Limit(
+                "the layers unpack to more than the unpacked limit"
+            ))
+        ));
+    }
+
     fn image() -> (String, HashMap<String, Vec<u8>>, String) {
         let config_bytes = b"config".to_vec();
         // FN13: a layer must be a stream the unpacked-size count can measure, so the fixture layer is
@@ -2706,7 +2870,7 @@ mod layer_deploy_tests {
     }
 
     /// A regular file entry: its header, its data and the padding that rounds it to a block.
-    fn tar_file(name: &[u8], data: &[u8]) -> Vec<u8> {
+    pub(super) fn tar_file(name: &[u8], data: &[u8]) -> Vec<u8> {
         let mut out = tar_header_named(name, data.len() as u64, b'0').to_vec();
         out.extend_from_slice(data);
         out.resize(out.len() + padding(data.len() as u64) as usize, 0);
@@ -2731,13 +2895,13 @@ mod layer_deploy_tests {
     }
 
     /// A complete plain archive: the entries, then the two zero blocks that end it.
-    fn archive(entries: &[Vec<u8>]) -> Vec<u8> {
+    pub(super) fn archive(entries: &[Vec<u8>]) -> Vec<u8> {
         let mut out: Vec<u8> = entries.concat();
         out.extend(vec![0u8; 1024]);
         out
     }
 
-    fn gzip(data: &[u8]) -> Vec<u8> {
+    pub(super) fn gzip(data: &[u8]) -> Vec<u8> {
         use flate2::write::GzEncoder;
         use flate2::Compression;
         let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
@@ -2855,7 +3019,8 @@ mod layer_deploy_tests {
             count_layer(&tar, 1024),
             Err(CountError::Refused(_))
         ));
-        assert_eq!(count_layer(&tar, 4 * 1024), Ok(3072));
+        // Each entry costs at least 4 KiB, so the 3 KiB file counts as one block.
+        assert_eq!(count_layer(&tar, 4 * 1024), Ok(MIN_ENTRY_BYTES));
     }
 
     /// FN13c: a sparse entry is refused whatever its stream length; its header claims 8 GiB.
@@ -2988,7 +3153,10 @@ mod layer_deploy_tests {
             unpacked_bytes_of(&layer, MIB, &cancel, None, 4),
             Err(CountError::Refused(_))
         ));
-        assert_eq!(unpacked_bytes_of(&layer, MIB, &cancel, None, 5), Ok(0));
+        assert_eq!(
+            unpacked_bytes_of(&layer, MIB, &cancel, None, 5),
+            Ok(5 * MIN_ENTRY_BYTES)
+        );
     }
 
     /// GNU long names and ordinary directories, links and PAX names and times are allowed: they are
@@ -2996,7 +3164,7 @@ mod layer_deploy_tests {
     #[test]
     fn ordinary_entries_are_counted_by_their_regular_bytes() {
         let dir = tempfile::tempdir().unwrap();
-        let long = b"a/".repeat(80);
+        let long = format!("dir/{}", "n".repeat(150)).into_bytes();
         let mut long_name =
             tar_header_named(b"././@LongLink", long.len() as u64 + 1, b'L').to_vec();
         long_name.extend_from_slice(&long);
@@ -3011,7 +3179,8 @@ mod layer_deploy_tests {
         ];
         entries.push(tar_header_named(b"dir/hard", 0, b'1').to_vec());
         let layer = write_layer(&dir, "ordinary", &gzip(&archive(&entries)));
-        assert_eq!(count_layer(&layer, MIB), Ok(700));
+        // Four entries, each costing one 4 KiB block whatever its size.
+        assert_eq!(count_layer(&layer, MIB), Ok(4 * MIN_ENTRY_BYTES));
     }
 
     /// Run by suite 98 on a layer a real builder wrote, with `FN13_LAYER_FILE` set to its path:
@@ -3030,6 +3199,87 @@ mod layer_deploy_tests {
         );
         println!("FN13_LAYER_COUNT {count:?}");
         assert!(count.is_ok(), "the layer is refused: {count:?}");
+    }
+
+    /// A GNU long-name header naming the entry after it.
+    fn long_name_file(name: &[u8]) -> Vec<u8> {
+        let mut data = name.to_vec();
+        data.push(0);
+        let mut out = tar_header_named(b"././@LongLink", data.len() as u64, b'L').to_vec();
+        out.extend_from_slice(&data);
+        out.resize(out.len() + padding(data.len() as u64) as usize, 0);
+        out
+    }
+
+    /// FN13f: a regular file whose name ends in a slash is refused however the name is given: in the
+    /// header, in a GNU long name, in a PAX path, or in the ustar prefix.
+    #[test]
+    fn a_regular_file_named_with_a_trailing_slash_is_refused_however_it_is_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let refusal = "a regular file is named like a directory";
+        let via_long = write_layer(
+            &dir,
+            "long",
+            &archive(&[long_name_file(b"d/"), tar_file(b"x", &[0u8; 16])]),
+        );
+        assert!(refused(count_layer(&via_long, MIB), refusal));
+        let via_pax = write_layer(
+            &dir,
+            "pax",
+            &archive(&[pax_file("path=d/"), tar_file(b"x", &[0u8; 16])]),
+        );
+        assert!(refused(count_layer(&via_pax, MIB), refusal));
+        let mut prefixed = tar_header_named(b"", 0, b'0');
+        prefixed[345] = b'd';
+        prefixed[148..156].copy_from_slice(b"        ");
+        let sum: u64 = prefixed.iter().map(|byte| u64::from(*byte)).sum();
+        prefixed[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        let via_prefix = write_layer(&dir, "prefix", &archive(&[prefixed.to_vec()]));
+        assert!(refused(count_layer(&via_prefix, MIB), refusal));
+    }
+
+    /// FN13f: the old entry type (a null type byte) is refused outright.
+    #[test]
+    fn the_old_entry_type_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = write_layer(
+            &dir,
+            "old",
+            &archive(&[tar_header_named(b"f", 0, 0).to_vec()]),
+        );
+        assert!(refused(
+            count_layer(&layer, MIB),
+            "a layer has an old-format entry, which is refused"
+        ));
+    }
+
+    /// FN13j: every entry costs at least 4 KiB, so empty entries count against the budget.
+    #[test]
+    fn every_entry_costs_at_least_4_kib() {
+        let dir = tempfile::tempdir().unwrap();
+        let ten: Vec<Vec<u8>> = (0..10).map(|_| tar_file(b"f", &[])).collect();
+        let nine: Vec<Vec<u8>> = (0..9).map(|_| tar_file(b"f", &[])).collect();
+        let budget = 10 * MIN_ENTRY_BYTES - 1;
+        let ten_layer = write_layer(&dir, "ten", &archive(&ten));
+        assert!(refused(
+            count_layer(&ten_layer, budget),
+            "the layers unpack to more than the unpacked limit"
+        ));
+        let nine_layer = write_layer(&dir, "nine", &archive(&nine));
+        assert_eq!(count_layer(&nine_layer, budget), Ok(9 * MIN_ENTRY_BYTES));
+        let dirs = write_layer(
+            &dir,
+            "dirs",
+            &archive(&[
+                tar_header_named(b"a/", 0, b'5').to_vec(),
+                tar_header_named(b"b/", 0, b'5').to_vec(),
+                tar_header_named(b"c/", 0, b'5').to_vec(),
+            ]),
+        );
+        assert!(refused(
+            count_layer(&dirs, 2 * MIN_ENTRY_BYTES),
+            "the layers unpack to more than the unpacked limit"
+        ));
     }
 
     /// FN13d: the count stops at the cancel flag and at the deadline, and a missing layer is a read
