@@ -233,7 +233,7 @@ executor:
   gpu_passthrough: true
 ```
 
-A workload asks for whole GPUs by count (`tenantctl submit --gpu-count`); the Agent picks the devices and gives each to one workload at a time. If discovery fails, or too few GPUs are free, the deploy is refused. Scheduling does not place by GPU yet. This has not been exercised on GPU hardware.
+A workload asks for whole GPUs by count (`tenantctl submit --gpu-count`); the Agent picks the devices and gives each to one workload at a time. If discovery fails, or too few GPUs are free, the deploy is refused. The chain places GPU requests on providers with enough free GPUs. This has not been exercised on GPU hardware.
 
 ## Operations
 

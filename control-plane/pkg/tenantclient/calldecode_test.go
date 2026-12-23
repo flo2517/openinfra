@@ -35,7 +35,7 @@ func TestDecodeRoundTripsTheRealEncoders(t *testing.T) {
 	}
 	want := map[string]string{
 		"profile":      "1",
-		"requirements": "{cpu_millicores=500, ram_mb=512, storage_gb=2}",
+		"requirements": "{cpu_millicores=500, ram_mb=512, storage_gb=2, gpu_count=0}",
 		"constraints":  `{required_zone="eu-west", min_reputation_bps=7000, requires_vm=true}`,
 		"duration":     "900",
 		"spec_version": "2",
@@ -69,7 +69,7 @@ func TestDecodeReadsAReplicaGroup(t *testing.T) {
 		WorkloadIDHashes: [][32]byte{{0x01}, {0x02}},
 		Deliveries:       [][][]byte{{locator}, {other}},
 		Shared: blockchainbridge.ScheduleRequest{
-			Profile: 1, CPUMillicores: 1000, RAMMB: 100, StorageGB: 10, DurationBlocks: 100,
+			Profile: 1, CPUMillicores: 1000, RAMMB: 100, StorageGB: 10, GPUCount: 2, DurationBlocks: 100,
 		},
 	}, blockchainbridge.SpecVersionTenantV2)
 	if err != nil {
@@ -83,8 +83,9 @@ func TestDecodeReadsAReplicaGroup(t *testing.T) {
 		t.Fatalf("name = %s", got.Name)
 	}
 	want := map[string]string{
-		"deliveries": `[["https://mailbox.example/a"], ["https://mailbox.example/b"]]`,
-		"duration":   "100",
+		"deliveries":   `[["https://mailbox.example/a"], ["https://mailbox.example/b"]]`,
+		"requirements": "{cpu_millicores=1000, ram_mb=100, storage_gb=10, gpu_count=2}",
+		"duration":     "100",
 	}
 	for _, a := range got.Args {
 		if w, ok := want[a.Name]; ok && a.Value != w {
@@ -232,12 +233,12 @@ func TestDecoderTableMatchesTheManifest(t *testing.T) {
 var kindTypeID = map[argKind]int{
 	kindBytes32: 1, kindU8: 2, kindU16: 58, kindU32: 4, kindU64: 6, kindBool: 9,
 	kindAccount: 0, kindLeaseState: 50, kindZoneBytes: 128, kindLocators: 66,
-	kindRequirements: 140, kindConstraints: 141,
-	kindHashes: 142, kindDeliveries: 144,
+	kindRequirements: 141, kindConstraints: 142,
+	kindHashes: 143, kindDeliveries: 145,
 }
 
 var compositeFields = map[argKind][]argSpec{
-	kindRequirements: {{"cpu_millicores", kindU32}, {"ram_mb", kindU64}, {"storage_gb", kindU64}},
+	kindRequirements: {{"cpu_millicores", kindU32}, {"ram_mb", kindU64}, {"storage_gb", kindU64}, {"gpu_count", kindU8}},
 	kindConstraints:  {{"required_zone", kindZoneBytes}, {"min_reputation_bps", kindU16}, {"requires_vm", kindBool}},
 }
 

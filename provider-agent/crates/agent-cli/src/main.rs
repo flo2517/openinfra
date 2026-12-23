@@ -2362,6 +2362,14 @@ fn inventory_offer(
         &config.agent.zone,
         inventory.virtualization_capable,
     )
+    // Offer GPUs only if this Agent would actually pass them through.
+    .with_gpus(
+        config
+            .executor
+            .gpu_passthrough
+            .then(|| agent_inventory::offered_gpus(&inventory.gpu.devices))
+            .flatten(),
+    )
 }
 
 /// Whether a failed CompleteJoin is ADR-049 stage C's self-activation

@@ -495,6 +495,20 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         // (round(cpu_cores × 1000), half away from zero) is the push path's.
         if let Some(limits) = request.limits.as_ref() {
             check_limits_within_commitment(limits, &scheduled, lease_id)?;
+            if limits.gpu_count > 0 {
+                let reserved = self
+                    .verifier
+                    .read_scheduled_gpus(lease_id)
+                    .await
+                    .map_err(|error| format!("chain read failed: {error}"))?;
+                if limits.gpu_count > i32::from(reserved) {
+                    return Err(format!(
+                        "limits.gpu_count {} exceeds the on-chain reservation of {reserved} \
+                         GPU(s) for lease {lease_id}",
+                        limits.gpu_count
+                    ));
+                }
+            }
         }
 
         // -- Check 4 (the push path's, unchanged): a confirmed lease needs
@@ -777,6 +791,7 @@ mod tests {
     /// The minimal chain double this hook reads: the confirmation marker.
     struct ConfirmationChain {
         confirmation: u32,
+        gpus: u8,
     }
 
     #[async_trait]
@@ -803,9 +818,10 @@ mod tests {
         }
         async fn read_storage_finalized(
             &self,
-            _key: &[u8],
+            key: &[u8],
         ) -> Result<Option<Vec<u8>>, agent_chain::verifier::ChainError> {
-            Ok(None)
+            let gpu_key = agent_chain::codec::scheduled_gpus_storage_key(4294967303);
+            Ok((key == gpu_key.as_slice() && self.gpus > 0).then(|| vec![self.gpus]))
         }
         async fn read_storage_keys_paged(
             &self,
@@ -924,7 +940,10 @@ mod tests {
             SpecDeliveryHandler::new(
                 executor,
                 None,
-                Arc::new(ConfirmationChain { confirmation }),
+                Arc::new(ConfirmationChain {
+                    confirmation,
+                    gpus: 0,
+                }),
                 state,
             ),
             dir,
@@ -1018,7 +1037,10 @@ mod tests {
         let checked = SpecDeliveryHandler::new(
             Arc::clone(&executor) as Arc<dyn Executor>,
             None,
-            Arc::new(ConfirmationChain { confirmation: 0 }),
+            Arc::new(ConfirmationChain {
+                confirmation: 0,
+                gpus: 0,
+            }),
             state,
         )
         .with_payment_terms(
@@ -1087,7 +1109,10 @@ mod tests {
         );
         let submitter_for = |identity: Arc<dyn agent_core::identity::IdentityManager>| {
             Arc::new(ConfirmationSubmitter::with_timing(
-                Arc::new(ConfirmationChain { confirmation: 0 }),
+                Arc::new(ConfirmationChain {
+                    confirmation: 0,
+                    gpus: 0,
+                }),
                 identity,
                 [0u8; 32],
                 timing.clone(),
@@ -1103,7 +1128,10 @@ mod tests {
         let handler = SpecDeliveryHandler::new(
             Arc::clone(&executor) as Arc<dyn Executor>,
             Some(Arc::clone(&submitter)),
-            Arc::new(ConfirmationChain { confirmation: 0 }),
+            Arc::new(ConfirmationChain {
+                confirmation: 0,
+                gpus: 0,
+            }),
             state,
         );
         let handler_ref: &dyn VerifiedSpecHandler = &handler;
@@ -1127,7 +1155,10 @@ mod tests {
         let refused_handler = SpecDeliveryHandler::new(
             Arc::clone(&refused_executor) as Arc<dyn Executor>,
             Some(Arc::clone(&refused_submitter)),
-            Arc::new(ConfirmationChain { confirmation: 0 }),
+            Arc::new(ConfirmationChain {
+                confirmation: 0,
+                gpus: 0,
+            }),
             refused_state,
         );
         let key = agent_core::composite::CompositeKeyPair::generate(
@@ -1210,7 +1241,12 @@ mod tests {
         let executor = Arc::new(RecordingExecutor {
             deploys: std::sync::Mutex::new(Vec::new()),
         });
-        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let (state, _dir) = local_state();
+        let chain = Arc::new(ConfirmationChain {
+            confirmation: 0,
+            gpus: 2,
+        });
+        let handler = SpecDeliveryHandler::new(Arc::clone(&executor) as _, None, chain, state);
         let handler: &dyn VerifiedSpecHandler = &handler;
         let mut request =
             DeployRequest::decode(&spec_bytes("tenant-wl-gpu", 1.0, 256)[SPEC_SALT_LEN..])
@@ -1226,6 +1262,24 @@ mod tests {
 
         let deploys = executor.deploys.lock().unwrap();
         assert_eq!(deploys[0].limits.as_ref().expect("limits").gpu_count, 2);
+    }
+
+    #[tokio::test]
+    async fn a_gpu_count_the_chain_did_not_reserve_is_refused() {
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let handler: &dyn VerifiedSpecHandler = &handler;
+        let mut request =
+            DeployRequest::decode(&spec_bytes("tenant-wl-gpu", 1.0, 256)[SPEC_SALT_LEN..])
+                .expect("decode");
+        request.limits.as_mut().expect("limits").gpu_count = 1;
+        let mut spec = vec![0xa5u8; SPEC_SALT_LEN];
+        spec.extend_from_slice(&request.encode_to_vec());
+
+        assert!(handler.on_verified_spec(verified(spec)).await.is_err());
+        assert!(executor.deploys.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

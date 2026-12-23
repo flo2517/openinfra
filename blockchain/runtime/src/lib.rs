@@ -471,7 +471,11 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // or is abandoned. No storage migration.
     // ADR-069: 37 -> 38, transaction_version 24 -> 25. pallet-gateway at
     // index 26, three new calls. InitBondAmount writes the starting bond.
-    spec_version: 38,
+    // ADR-054 slices 2 and 3: 38 -> 39, transaction_version 25 -> 26.
+    // declare_offer_gpu is added, ResourceOffer gains the GPU fields
+    // (MigrateResourceOfferGpu) and BoundedRequirements gains gpu_count,
+    // which re-encodes schedule_workload and schedule_replica_group.
+    spec_version: 39,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -636,7 +640,8 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 22 -> 23: schedule_replica_group joins the call space.
     // 23 -> 24: pallet-mesh's three calls (index 22).
     // 24 -> 25: pallet-gateway's three calls (index 26).
-    transaction_version: 25,
+    // 25 -> 26: declare_offer_gpu, and gpu_count in both schedule calls.
+    transaction_version: 26,
     system_version: 1,
 };
 
@@ -988,6 +993,17 @@ parameter_types! {
     // availability-zone name lengths; zone was heartbeat-only until now,
     // so there is no existing on-chain bound to mirror.
     pub const MaxZoneLen: u32 = 64;
+    // ADR-054 §3.4: GPU capacity bounds on an offer.
+    pub const MaxGpusPerOffer: u8 = 16;
+    pub const MaxGpuClassLen: u32 = 32;
+    // ADR-054 Q1: the named models chosen by the owner. Keep in step with
+    // the Agent's agent-inventory::gpu_class.
+    pub const GpuClasses: &'static [&'static [u8]] = &[
+        b"nvidia-t4",
+        b"nvidia-rtx-4090",
+        b"nvidia-a100-80g",
+        b"nvidia-h100-80g",
+    ];
     // ADR-038 §3's bounded candidate mirror: the proposed 1024, grounded
     // the same way the ADR grounds it (MaxValidators=256's precedent with
     // a deliberate multiple; the dev stack runs 3 providers).
@@ -1231,6 +1247,8 @@ impl frame_system::Config for Runtime {
     // (pallet-governance 0 -> 1).
     type SingleBlockMigrations = (
         migrations::MigrateResourceOfferAttributes,
+        // ADR-054 §3.4: after MigrateResourceOfferAttributes (needs version 1).
+        migrations::MigrateResourceOfferGpu,
         migrations::MigrateEscrowStorageVersion,
         migrations::MigrateValidatorChallenges,
         migrations::MigrateEscrowPeriodBlock,
@@ -1583,15 +1601,19 @@ impl pallet_provider_registry::Config for Runtime {
 pub struct ResourceMarketWeightInfo;
 impl pallet_resource_market::WeightInfo for ResourceMarketWeightInfo {
     fn announce_offer() -> Weight {
-        measured(74_100_000, 36_710, 8, 4)
+        measured(74_100_000, 37_103, 8, 4)
     }
 
     fn remove_offer() -> Weight {
-        measured(72_230_000, 36_742, 8, 5)
+        measured(72_230_000, 36_784, 8, 6)
     }
 
     fn declare_offer_attributes() -> Weight {
-        measured(22_210_000, 3_701, 5, 3)
+        measured(22_210_000, 4_093, 5, 3)
+    }
+
+    fn declare_offer_gpu() -> Weight {
+        measured(22_210_000, 4_093, 5, 3)
     }
 }
 
@@ -1601,6 +1623,9 @@ impl pallet_resource_market::Config for Runtime {
     // gated are gone; a provider publishes its own offer.
     type MaxCapabilitiesLen = MaxCapabilitiesLen;
     type MaxZoneLen = MaxZoneLen;
+    type MaxGpusPerOffer = MaxGpusPerOffer;
+    type MaxGpuClassLen = MaxGpuClassLen;
+    type GpuClasses = GpuClasses;
     // ADR-038 §3: every announce/remove notifies the scheduling mirror.
     type SchedulableMirror = Scheduling;
     type WeightInfo = ResourceMarketWeightInfo;
@@ -1658,12 +1683,30 @@ impl pallet_scheduling::CandidateSource<interface::AccountId> for SchedulingCand
             offer.storage.checked_sub(committed.storage)?,
         ))
     }
+    fn available_gpus(provider: &interface::AccountId) -> u8 {
+        pallet_resource_market::Offers::<Runtime>::get(provider).map_or(0, |offer| {
+            offer
+                .gpu_count
+                .saturating_sub(pallet_resource_market::CommittedGpus::<Runtime>::get(
+                    provider,
+                ))
+        })
+    }
 }
 
 /// ADR-038 §4's ledger entry points, forwarded to pallet-resource-market's
 /// internal (non-extrinsic) reserve/release.
 pub struct SchedulingCapacityBridge;
 impl pallet_scheduling::CapacityLedger<interface::AccountId> for SchedulingCapacityBridge {
+    fn reserve_gpus(
+        provider: &interface::AccountId,
+        count: u8,
+    ) -> frame_support::dispatch::DispatchResult {
+        pallet_resource_market::Pallet::<Runtime>::reserve_gpus(provider, count)
+    }
+    fn release_gpus(provider: &interface::AccountId, count: u8) {
+        pallet_resource_market::Pallet::<Runtime>::release_gpus(provider, count)
+    }
     fn reserve(
         provider: &interface::AccountId,
         cpu: u32,
@@ -1906,72 +1949,19 @@ pub struct SchedulingWeightInfo;
 impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
     fn schedule_replica_group(n: u32, _delivery_locators: u32) -> Weight {
         // Measured over the full candidate mirror with two locators per
-        // replica: ref_time 29_003_889_000 + 36_401_880_492 x n ps, reads
-        // 5130 + 2 x n, writes 6 + 6 x n, proof_size 3_017_017 + 2_475 x n.
-        // A candidate is read from the database once however many replicas
-        // scan it. The reads assume the candidate bound the suite runs at.
+        // replica and a GPU in each request. A candidate is read from the
+        // database once however many replicas scan it. The reads assume the
+        // candidate bound the suite runs at.
         let n = u64::from(n);
-        measured(29_003_889_000, 3_017_017, 5_130 + 2 * n, 6 + 6 * n)
-            .saturating_add(Weight::from_parts(36_401_880_492, 2_475).saturating_mul(n))
+        measured(45_389_477_000, 3_439_529, 6_154 + 2 * n, 6 + 8 * n)
+            .saturating_add(Weight::from_parts(38_056_294_016, 2_475).saturating_mul(n))
     }
     fn schedule_workload() -> Weight {
-        // Measured (CI run 48224883320, min-squares fit over the
-        // Linear<1, 1024> sweep): ref_time 60_995_000 + 18_353_448 x n ps,
-        // reads 9 + 4 x n, writes 7 + 0 x n, proof_size 351 + 385 x n.
-        //
-        // Issue #229 slice 1 (ADR-045 §3): the v2 branch of the scan adds
-        // ONE read per candidate -- the EncryptionKeySource lookup
-        // (pallet-provider-registry's EncryptionKeys map) that excludes
-        // key-less providers from tenant-signed requests. The DbWeight
-        // reads term is raised 9 + 4n -> 9 + 5n to price it at the
-        // production RocksDB rate (the canonical generated-weights form
-        // prices reads through DbWeight); ONE weight covers both versions
-        // (FRAME charges one weight per call), so v1 carries the upper
-        // bound -- the conservative direction, the same convention
-        // LeaseWeightInfo::update_lease_state's terminal arm already
-        // sets. The measured ref_time constants above were fitted on the
-        // v1 (4-reads) path: the benchmark suite now measures the v2 (5-
-        // reads) path, and the constants get re-fitted from the first
-        // Benchmarks CI run that includes this change (named in the PR);
-        // until then the DbWeight term is the honest carrier of the extra
-        // read's production price.
-        //
-        // Issue #229 slice 2 (ADR-045 §4): the writes term is raised
-        // 7 -> 8 -- DERIVED (see the struct doc): the delivery argument's
-        // DeliveryLocators insert, O(1), measured at the suite's max-shape
-        // delivery (two 128-byte locators); the ref_time/proof constants
-        // get re-fitted from the first Benchmarks CI run including this
-        // change (named in the PR). An empty delivery (the custodial v1
-        // argument) writes nothing -- the declared weight stays the upper
-        // bound.
-        //
-        // Issue #230 (ADR-046 §3/§4): reads 9 + 5n -> 18 + 5n, writes
-        // 8 -> 14 -- DERIVED, counted from the storage items the call
-        // now touches on top of the above:
-        //   - the deposit hold (pallet-balances 50's MutateHold path,
-        //     counted from its implementation): ensure_can_hold's
-        //     reducible-balance read + hold_available's providers and
-        //     Holds reads (3R), decrease_balance's Account R+W, and
-        //     increase_balance_on_hold's balance_on_hold Holds read +
-        //     set_balance_on_hold's Account R+W + Holds R+W -- 7R + 3W;
-        //   - PendingLeases: the cap-check get (1R) + the commit-phase
-        //     mutate (1R + 1W);
-        //   - SchedulingDeposits: the insert (1W);
-        //   - the Held event append (~1W).
-        // The ref_time/proof constants stay the run's fit; the DbWeight
-        // terms carry the new ops at the production rate (the canonical
-        // generated-weights form). RE-FIT from the first Benchmarks CI
-        // run including this change (named in the PR -- the suite now
-        // funds the caller, so the hold path executes under measurement;
-        // #291/#296's same-PR derived-bump precedent). An under-funded
-        // caller never reaches the scan (the hold is Exact), so the
-        // O(N) term is unaffected by the funding state.
+        // Measured on the heaviest path (a version 2 spec, two locators, a
+        // GPU), fitted over 1 to 1024 candidates and charged at the bound.
         let n = u64::from(MaxSchedulableProviders::get());
-        let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(60_995_000, 351)
-            .saturating_add(Weight::from_parts(18_353_448, 385).saturating_mul(n))
-            .saturating_add(db.reads(18u64.saturating_add(5u64.saturating_mul(n))))
-            .saturating_add(db.writes(14))
+        measured(138_637_000, 4_015, 11 + 6 * n, 13)
+            .saturating_add(Weight::from_parts(46_684_921, 3_358).saturating_mul(n))
     }
 
     fn abandon_unstarted_lease() -> Weight {
@@ -3684,6 +3674,7 @@ mod tests {
                         cpu_millicores: 1_000,
                         ram_mb: 100,
                         storage_gb: 10,
+                        gpu_count: 0,
                     },
                     pallet_scheduling::BoundedConstraints {
                         required_zone: BoundedVec::default(),
@@ -3713,6 +3704,7 @@ mod tests {
                     cpu_millicores: 1_000,
                     ram_mb: 100,
                     storage_gb: 10,
+                    gpu_count: 0,
                 },
                 pallet_scheduling::BoundedConstraints {
                     required_zone: BoundedVec::default(),
@@ -3762,6 +3754,7 @@ mod tests {
                     cpu_millicores: 1_000,
                     ram_mb: 100,
                     storage_gb: 10,
+                    gpu_count: 0,
                 },
                 pallet_scheduling::BoundedConstraints {
                     required_zone: BoundedVec::default(),
@@ -3799,6 +3792,7 @@ mod tests {
                         cpu_millicores: 1_000,
                         ram_mb: 100,
                         storage_gb: 10,
+                        gpu_count: 0,
                     },
                     pallet_scheduling::BoundedConstraints {
                         required_zone: BoundedVec::default(),
@@ -3911,6 +3905,7 @@ mod tests {
                     cpu_millicores: 1_000,
                     ram_mb: 100,
                     storage_gb: 10,
+                    gpu_count: 0,
                 },
                 pallet_scheduling::BoundedConstraints {
                     required_zone: BoundedVec::default(),
@@ -4047,6 +4042,7 @@ mod tests {
                         cpu_millicores: 1_000,
                         ram_mb: 100,
                         storage_gb: 10,
+                        gpu_count: 0,
                     },
                     pallet_scheduling::BoundedConstraints {
                         required_zone: BoundedVec::default(),
@@ -4294,6 +4290,7 @@ mod tests {
                     cpu_millicores: 1_000,
                     ram_mb: 100,
                     storage_gb: 10,
+                    gpu_count: 0,
                 },
                 pallet_scheduling::BoundedConstraints {
                     required_zone: BoundedVec::default(),
@@ -4423,6 +4420,7 @@ mod tests {
                         cpu_millicores: 1_000,
                         ram_mb: 100,
                         storage_gb: 10,
+                        gpu_count: 0,
                     },
                     pallet_scheduling::BoundedConstraints {
                         required_zone: BoundedVec::default(),
@@ -4935,6 +4933,7 @@ mod tests {
             cpu_millicores: 1,
             ram_mb: 1,
             storage_gb: 1,
+            gpu_count: u8::MAX,
         };
         let constraints = pallet_scheduling::BoundedConstraints::<Runtime> {
             required_zone: vec![b'z'; MaxZoneLen::get() as usize]
@@ -5324,6 +5323,7 @@ mod tests {
                         cpu_millicores: 1_000,
                         ram_mb: 100,
                         storage_gb: 10,
+                        gpu_count: 0,
                     },
                     pallet_scheduling::BoundedConstraints {
                         required_zone: BoundedVec::default(),
@@ -5369,6 +5369,7 @@ mod tests {
                         cpu_millicores: 1_000,
                         ram_mb: 100,
                         storage_gb: 10,
+                        gpu_count: 0,
                     },
                     pallet_scheduling::BoundedConstraints {
                         required_zone: BoundedVec::default(),
@@ -5624,6 +5625,7 @@ mod tests {
                         cpu_millicores: 1_000,
                         ram_mb: 100,
                         storage_gb: 10,
+                        gpu_count: 0,
                     },
                     pallet_scheduling::BoundedConstraints {
                         required_zone: BoundedVec::default(),
@@ -5750,6 +5752,7 @@ mod tests {
                         cpu_millicores: 1_000,
                         ram_mb: 100,
                         storage_gb: 10,
+                        gpu_count: 0,
                     },
                     pallet_scheduling::BoundedConstraints {
                         required_zone: BoundedVec::default(),
@@ -5804,6 +5807,7 @@ mod tests {
                     cpu_millicores: 1_000,
                     ram_mb: 100,
                     storage_gb: 10,
+                    gpu_count: 0,
                 },
                 pallet_scheduling::BoundedConstraints {
                     required_zone: BoundedVec::default(),
@@ -5932,6 +5936,7 @@ mod tests {
                 cpu_millicores: 1_000,
                 ram_mb: 100,
                 storage_gb: 10,
+                gpu_count: 0,
             },
             constraints: pallet_scheduling::BoundedConstraints {
                 required_zone: frame_support::BoundedVec::default(),
@@ -6183,6 +6188,7 @@ mod tests {
                         cpu_millicores: 1_000,
                         ram_mb: 100,
                         storage_gb: 10,
+                        gpu_count: 0,
                     },
                     pallet_scheduling::BoundedConstraints {
                         required_zone: frame_support::BoundedVec::default(),
@@ -6212,6 +6218,7 @@ mod tests {
                     cpu_millicores: 1_000,
                     ram_mb: 100,
                     storage_gb: 10,
+                    gpu_count: 0,
                 },
                 pallet_scheduling::BoundedConstraints {
                     required_zone: frame_support::BoundedVec::default(),
@@ -6244,6 +6251,7 @@ mod tests {
                     cpu_millicores: 1_000,
                     ram_mb: 100,
                     storage_gb: 10,
+                    gpu_count: 0,
                 },
                 pallet_scheduling::BoundedConstraints {
                     required_zone: frame_support::BoundedVec::default(),
@@ -6307,6 +6315,7 @@ mod tests {
                     cpu_millicores: 1_000,
                     ram_mb: 100,
                     storage_gb: 10,
+                    gpu_count: 0,
                 },
                 pallet_scheduling::BoundedConstraints {
                     required_zone: frame_support::BoundedVec::default(),
@@ -6404,36 +6413,13 @@ mod tests {
     fn scheduling_weight_is_the_measured_benchmark_formula() {
         use pallet_openinfra_lease::WeightInfo as _;
         use pallet_scheduling::WeightInfo;
-        // The measured constants (CI run 48224883320, min-squares fit for
-        // schedule_workload over the Linear<1, 1024> sweep; the O(1)
-        // extrinsics are medians of samples -- no components).
-        // PER_CAND_READS is 5, not the fit run's 4: issue #229 slice 1
-        // (ADR-045 §3) added the v2 encryption-key read per candidate and
-        // the suite now measures the v2 path -- the DbWeight term prices
-        // it at the production rate; the ref_time constants are re-fit
-        // from the first Benchmarks run including the change (named in
-        // the PR). See SchedulingWeightInfo's doc.
-        // BASE_WRITES is 8, not the fit run's 7: issue #229 slice 2
-        // (ADR-045 §4) added the delivery argument's DeliveryLocators
-        // insert -- DERIVED (the suite measures the max-shape delivery;
-        // an empty argument saves the write, the declared weight stays
-        // the upper bound); re-fit from the first Benchmarks run
-        // including the change (named in the PR).
-        // BASE_READS is 18, not the fit run's 9, and BASE_WRITES is 14,
-        // not slice 2's 8: issue #230 (ADR-046 §3/§4) added the
-        // scheduling deposit's hold (pallet-balances' MutateHold path:
-        // 7R + 3W), the PendingLeases cap-check get + commit-phase
-        // mutate (2R + 1W), the SchedulingDeposits insert (1W), and the
-        // Held event (~1W) -- DERIVED, counted from the implementation
-        // (see SchedulingWeightInfo's doc); re-fit from the first
-        // Benchmarks run including the change (named in the PR).
-        const BASE_REF: u64 = 60_995_000;
-        const PER_CAND_REF: u64 = 18_353_448;
-        const BASE_READS: u64 = 18;
-        const PER_CAND_READS: u64 = 5;
-        const BASE_WRITES: u64 = 14;
-        const BASE_PROOF: u64 = 351;
-        const PER_CAND_PROOF: u64 = 385;
+        const BASE_REF: u64 = 138_637_000;
+        const PER_CAND_REF: u64 = 46_684_921;
+        const BASE_READS: u64 = 11;
+        const PER_CAND_READS: u64 = 6;
+        const BASE_WRITES: u64 = 13;
+        const BASE_PROOF: u64 = 4_015;
+        const PER_CAND_PROOF: u64 = 3_358;
         let n = u64::from(MaxSchedulableProviders::get());
         let db = <Runtime as frame_system::Config>::DbWeight::get();
         // The exact measured formula, evaluated at the runtime's bound --
@@ -7540,6 +7526,7 @@ mod tests {
                         cpu_millicores: 1_000,
                         ram_mb: 100,
                         storage_gb: 10,
+                        gpu_count: 0,
                     },
                     pallet_scheduling::BoundedConstraints {
                         required_zone: BoundedVec::default(),
@@ -7745,6 +7732,7 @@ mod tests {
                     cpu_millicores: 1_000,
                     ram_mb: 100,
                     storage_gb: 10,
+                    gpu_count: 0,
                 },
                 pallet_scheduling::BoundedConstraints {
                     required_zone: BoundedVec::default(),

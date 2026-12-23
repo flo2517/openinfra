@@ -23,6 +23,7 @@ pub const SUPPORTED_RUNTIMES: &[(u32, u32)] = &[
     (36, 23),
     (37, 24),
     (38, 25),
+    (39, 26),
 ];
 
 pub const LEASE_RECORD_LEN: usize = 32 + 32 + 32 + 4 + 4 + 1;
@@ -158,13 +159,14 @@ pub fn scheduled_resource_hash(call: &[u8]) -> Result<Option<[u8; 32]>, Envelope
 }
 
 /// spec_version of a `schedule_workload` call. The walk follows the argument
-/// order: hash, profile u8, requirements (u32, u64, u64), constraints (compact
-/// length + zone bytes, u16, bool), duration u32, then spec_version u8.
-pub fn schedule_version(call: &[u8]) -> Result<u8, EnvelopeError> {
+/// order: hash, profile u8, requirements (u32, u64, u64, and from spec 39 a
+/// u8 GPU count), constraints (compact length + zone bytes, u16, bool),
+/// duration u32, then spec_version u8.
+pub fn schedule_version(spec: u32, call: &[u8]) -> Result<u8, EnvelopeError> {
     if call.len() < 2 || call[0] != PALLET_SCHEDULING || call[1] != CALL_SCHEDULE_WORKLOAD {
         return Err(EnvelopeError::Unknown("not a schedule_workload call"));
     }
-    let mut p = 2 + 32 + 1 + (4 + 8 + 8);
+    let mut p = 2 + 32 + 1 + (4 + 8 + 8) + usize::from(spec >= 39);
     if call.len() < p {
         return Err(EnvelopeError::Unknown("truncated at requirements"));
     }
@@ -345,7 +347,8 @@ pub fn read_block_for(
         || (tx == 22 && (spec == 34 || spec == 35))
         || (tx == 23 && spec == 36)
         || (tx == 24 && spec == 37)
-        || (tx == 25 && spec == 38))
+        || (tx == 25 && spec == 38)
+        || (tx == 26 && spec == 39))
     {
         return Err(EnvelopeError::Unknown("no block reader for this row"));
     }
@@ -422,7 +425,7 @@ pub fn read_schedules(
         let Ok(Some(hash)) = scheduled_resource_hash(&d.call) else {
             continue;
         };
-        let version = schedule_version(&d.call).unwrap_or(0);
+        let version = schedule_version(spec, &d.call).unwrap_or(0);
         out.push(ScheduleCall {
             signer: d.signer,
             hash,
@@ -504,7 +507,8 @@ mod tests {
         assert!(check_runtime(36, 23).is_ok());
         assert!(check_runtime(37, 24).is_ok());
         assert!(check_runtime(38, 25).is_ok());
-        assert!(check_runtime(39, 25).is_err());
+        assert!(check_runtime(39, 26).is_ok());
+        assert!(check_runtime(40, 26).is_err());
     }
 
     #[test]
@@ -606,7 +610,11 @@ mod tests {
             "/../agent-chain/testdata/runtime-fixtures/call_schedule_workload.bin"
         ))
         .unwrap();
-        assert_eq!(schedule_version(&b).unwrap(), 2);
+        assert_eq!(schedule_version(39, &b).unwrap(), 2);
+        // The same bytes without the GPU count are the layout before spec 39.
+        let mut before = b.clone();
+        before.remove(2 + 32 + 1 + 20);
+        assert_eq!(schedule_version(38, &before).unwrap(), 2);
     }
 
     #[test]
@@ -793,6 +801,6 @@ mod shared_cases {
             assert_eq!(got, f[3], "{} {}", f[0], f[1]);
             n += 1;
         }
-        assert_eq!(n, 67);
+        assert_eq!(n, 68);
     }
 }

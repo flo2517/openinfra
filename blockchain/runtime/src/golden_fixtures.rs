@@ -109,7 +109,7 @@ mod fixture_values {
     pub const SCHED_DURATION_BLOCKS: u32 = 1000;
     pub const SCHED_LOCATOR_1: &[u8] = b"http://mailbox-1.example";
     pub const SCHED_LOCATOR_2: &[u8] = b"http://mailbox-2.example";
-    /// The `Offers` value fixture's inputs (issue #315): the six fields
+    /// The `Offers` value fixture's inputs (issue #315): the eight fields
     /// `pallet_resource_market::ResourceOffer` has carried since
     /// ADR-038 §4 / ADR-033 §7 added `zone` + `virtualization_capable`.
     /// The capacity values mirror the existing golden-vector inputs in
@@ -125,6 +125,9 @@ mod fixture_values {
     /// at false could not tell a real 0x00 from a decoder that ignores
     /// the field and reads whatever byte follows.
     pub const OFFER_VIRTUALIZATION_CAPABLE: bool = true;
+    /// ADR-054 §3.4. Non-zero and non-empty on purpose, like the bool above.
+    pub const OFFER_GPU_COUNT: u8 = 2;
+    pub const OFFER_GPU_CLASS: &[u8] = b"nvidia-a100-80g";
 }
 
 /// The committed fixture directory: `provider-agent/crates/agent-chain/
@@ -149,8 +152,8 @@ fn control_plane_fixture_dir() -> PathBuf {
 
 /// The `Offers` value fixture (issue #315): the actual
 /// `pallet_resource_market::ResourceOffer::<Runtime>` -- the real
-/// six-field struct (cpu, ram, storage, capabilities, zone,
-/// virtualization_capable, in the pallet's declaration order) SCALE
+/// eight-field struct (cpu, ram, storage, capabilities, zone,
+/// virtualization_capable, gpu_count, gpu_class, in the pallet's declaration order) SCALE
 /// encoded by the real derive. The Go bridge's `decodeResourceOffer`
 /// must decode these exact bytes field for field; a field added,
 /// reordered, or retyped runtime-side changes these bytes and fails the
@@ -166,6 +169,9 @@ fn offer_fixture() -> Vec<u8> {
         zone: frame_support::BoundedVec::try_from(OFFER_ZONE.to_vec())
             .expect("the fixture zone fits MaxZoneLen"),
         virtualization_capable: OFFER_VIRTUALIZATION_CAPABLE,
+        gpu_count: OFFER_GPU_COUNT,
+        gpu_class: frame_support::BoundedVec::try_from(OFFER_GPU_CLASS.to_vec())
+            .expect("the fixture GPU class fits MaxGpuClassLen"),
     }
     .encode()
 }
@@ -253,6 +259,7 @@ fn regenerate_fixtures() -> Vec<(&'static str, Vec<u8>)> {
             cpu_millicores: SCHED_CPU_MILLICORES,
             ram_mb: SCHED_RAM_MB,
             storage_gb: SCHED_STORAGE_GB,
+            gpu_count: 0,
         },
         constraints: pallet_scheduling::BoundedConstraints {
             required_zone: frame_support::BoundedVec::try_from(SCHED_ZONE.to_vec())
@@ -526,7 +533,7 @@ fn offer_fixture_matches_the_committed_file() {
         committed,
         generated,
         "the golden fixture offer.bin does not match the bytes the REAL \
-         pallet_resource_market::ResourceOffer encodes -- the six-field layout drifted \
+         pallet_resource_market::ResourceOffer encodes -- the eight-field layout drifted \
          (a field added, reordered, or retyped, a BoundedVec bound changed) or the \
          committed file was edited by hand. If this change is intentional, regenerate \
          (OPENINFRA_REGENERATE_RUNTIME_FIXTURES=1 cargo test -p openinfra-runtime \

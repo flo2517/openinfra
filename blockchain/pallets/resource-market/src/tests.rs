@@ -53,12 +53,20 @@ impl pallet_provider_registry::Config for Test {
 
 frame_support::parameter_types! { pub const MaxCapabilitiesLen: u32 = 4; }
 frame_support::parameter_types! { pub const MaxZoneLen: u32 = 64; }
+frame_support::parameter_types! { pub const MaxGpusPerOffer: u8 = 16; }
+frame_support::parameter_types! { pub const MaxGpuClassLen: u32 = 32; }
+frame_support::parameter_types! {
+    pub const GpuClasses: &'static [&'static [u8]] = &[b"nvidia-t4", b"nvidia-a100-80g"];
+}
 
 impl crate::Config for Test {
     type ProviderRegistry = ProviderRegistry;
     type SchedulableMirror = ();
     type MaxCapabilitiesLen = MaxCapabilitiesLen;
     type MaxZoneLen = MaxZoneLen;
+    type MaxGpusPerOffer = MaxGpusPerOffer;
+    type MaxGpuClassLen = MaxGpuClassLen;
+    type GpuClasses = GpuClasses;
     type WeightInfo = ();
 }
 
@@ -536,12 +544,18 @@ fn only_the_providers_own_signed_calls_exist() {
     use frame_support::traits::GetCallName;
     // announce_offer_for, remove_offer_for and declare_offer_attributes_for
     // (call_index 2, 3, 5) are retired with AnnounceOrigin: the pallet's call
-    // surface is exactly the three provider-signed calls.
+    // surface is exactly the provider-signed calls (declare_offer_gpu added
+    // by ADR-054 §3.4, provider-signed like the others).
     let mut names = pallet_resource_market::Call::<Test>::get_call_names().to_vec();
     names.sort_unstable();
     assert_eq!(
         names,
-        ["announce_offer", "declare_offer_attributes", "remove_offer"]
+        [
+            "announce_offer",
+            "declare_offer_attributes",
+            "declare_offer_gpu",
+            "remove_offer"
+        ]
     );
 }
 
@@ -616,5 +630,81 @@ fn offer_calls_require_a_signed_provider_that_is_active() {
             true
         ));
         assert_eq!(ResourceMarket::offers(1).unwrap().zone, zone("eu-west-1"));
+    });
+}
+
+fn gpu_class(name: &str) -> BoundedVec<u8, MaxGpuClassLen> {
+    BoundedVec::try_from(name.as_bytes().to_vec()).unwrap()
+}
+
+fn announce(provider: u64, cpu: u32) {
+    assert_ok!(ResourceMarket::announce_offer(
+        RuntimeOrigin::signed(provider),
+        cpu,
+        1024,
+        4096,
+        BoundedVec::try_from(vec![1]).unwrap()
+    ));
+}
+
+#[test]
+fn a_new_offer_declares_no_gpu_and_replacement_preserves_a_declared_one() {
+    new_test_ext().execute_with(|| {
+        activate(1);
+        announce(1, 2);
+        let offer = ResourceMarket::offers(1).unwrap();
+        assert_eq!(offer.gpu_count, 0);
+        assert!(offer.gpu_class.is_empty());
+
+        assert_ok!(ResourceMarket::declare_offer_gpu(
+            RuntimeOrigin::signed(1),
+            2,
+            gpu_class("nvidia-a100-80g")
+        ));
+        announce(1, 4);
+        let offer = ResourceMarket::offers(1).unwrap();
+        assert_eq!(offer.cpu, 4);
+        assert_eq!(offer.gpu_count, 2);
+        assert_eq!(offer.gpu_class, gpu_class("nvidia-a100-80g"));
+    });
+}
+
+#[test]
+fn declare_offer_gpu_bounds_count_and_requires_a_consistent_class() {
+    new_test_ext().execute_with(|| {
+        activate(1);
+        assert_noop!(
+            ResourceMarket::declare_offer_gpu(RuntimeOrigin::signed(1), 1, gpu_class("nvidia-t4")),
+            Error::<Test>::OfferNotFound
+        );
+        announce(1, 2);
+        assert_noop!(
+            ResourceMarket::declare_offer_gpu(RuntimeOrigin::signed(1), 17, gpu_class("nvidia-t4")),
+            Error::<Test>::TooManyGpus
+        );
+        assert_noop!(
+            ResourceMarket::declare_offer_gpu(RuntimeOrigin::signed(1), 1, gpu_class("")),
+            Error::<Test>::GpuClassMismatch
+        );
+        assert_noop!(
+            ResourceMarket::declare_offer_gpu(RuntimeOrigin::signed(1), 0, gpu_class("nvidia-t4")),
+            Error::<Test>::GpuClassMismatch
+        );
+        assert_noop!(
+            ResourceMarket::declare_offer_gpu(RuntimeOrigin::signed(1), 1, gpu_class("t4")),
+            Error::<Test>::UnknownGpuClass
+        );
+        assert_ok!(ResourceMarket::declare_offer_gpu(
+            RuntimeOrigin::signed(1),
+            16,
+            gpu_class("nvidia-t4")
+        ));
+        // (0, empty) withdraws the declaration.
+        assert_ok!(ResourceMarket::declare_offer_gpu(
+            RuntimeOrigin::signed(1),
+            0,
+            gpu_class("")
+        ));
+        assert_eq!(ResourceMarket::offers(1).unwrap().gpu_count, 0);
     });
 }
