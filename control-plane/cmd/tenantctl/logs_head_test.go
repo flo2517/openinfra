@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -119,5 +120,99 @@ func TestReportHeadsShowsTwoHeadsThatDisagree(t *testing.T) {
 	reportHeads(&out, []observationbatch.Head{a, b}, 0, logReport{Spans: []linkSpan{{Last: 9, Link: [32]byte{2}}}, Last: 9}, 120)
 	if !strings.Contains(out.String(), "disagree at sequence 9") {
 		t.Fatalf("two disagreeing heads were not reported:\n%s", out.String())
+	}
+}
+
+// SG19: junk head names with a huge height must not push out the good heads of the segment.
+func TestReadHeadsGoesDownTheNamesPastJunk(t *testing.T) {
+	blob, pub := headRustVector(t)
+	dir := t.TempDir()
+	junk := []byte("not a head")
+	for i := 0; i < 5; i++ {
+		name := "head-18446744073709551615-" + strings.Repeat("0", 19) + string(rune('0'+i)) + ".head"
+		if err := os.WriteFile(filepath.Join(dir, name), junk, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		name := "head-" + strings.Repeat("0", 19) + string(rune('0'+i)) + "-none.head"
+		if err := os.WriteFile(filepath.Join(dir, name), blob, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	heads, _, err := readHeads(dir, 42, observationbatch.StreamStdout, pub, filled(0xaa))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(heads) != 3 {
+		t.Fatalf("the good heads were pushed out by junk names: %d kept", len(heads))
+	}
+}
+
+// fakeRPC answers chain_getBlockHash with a fixed hash.
+type fakeRPC struct{ hash [32]byte }
+
+func (f fakeRPC) Call(method string, params ...any) (json.RawMessage, error) {
+	return json.Marshal("0x" + hex.EncodeToString(f.hash[:]))
+}
+
+// SG20: a head far above the finalized height is refused; one within the slack is set aside.
+func TestHeadsFarAheadAreRefusedAndNearOnesUnchecked(t *testing.T) {
+	far := observationbatch.Head{Height: 1_000 + headAheadSlack + 1}
+	near := observationbatch.Head{Height: 1_000 + 1}
+	checked, unchecked, refused, err := headsOnChain(fakeRPC{}, []observationbatch.Head{far, near}, 1_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(checked) != 0 || unchecked != 1 || refused != 1 {
+		t.Fatalf("checked %d, unchecked %d, refused %d", len(checked), unchecked, refused)
+	}
+}
+
+// SG18: a read whose newest checked head is lower than one seen before raises an alert.
+func TestProgressAlertsWhenAHeadWasWithheld(t *testing.T) {
+	span := linkSpan{First: 0, Last: 7, Link: [32]byte{9}}
+	prev := &verifiedPoint{LastSequence: 7, LastLinkHex: hex.EncodeToString(span.Link[:]), HeadHeight: 500}
+	alerts := progressAlerts(prev, logReport{Started: true, Spans: []linkSpan{span}, Last: 7, HeadHeight: 0}, false)
+	if len(alerts) != 1 || !strings.Contains(alerts[0], "a head was withheld") {
+		t.Fatalf("a withheld head was not alerted: %v", alerts)
+	}
+	if alerts := progressAlerts(prev, logReport{Started: true, Spans: []linkSpan{span}, Last: 7, HeadHeight: 500}, false); len(alerts) != 0 {
+		t.Fatalf("an unchanged head alerted: %v", alerts)
+	}
+}
+
+// The old-heads listing (SG23, SG21): a checked head whose name matches can be listed, but never the
+// progress head, never a head that is not checked, and never a copy under another name.
+func TestOldHeadNamesOnlyListsCheckedHeadsWithMatchingNames(t *testing.T) {
+	blob, pub := headRustVector(t)
+	rpc := fakeRPC{hash: filled(0xbb)}
+	dir := t.TempDir()
+	good := "head-00000000000000001234-00000000000000000007.head"
+	if err := os.WriteFile(filepath.Join(dir, good), blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	names, err := oldHeadNames(dir, 42, observationbatch.StreamStdout, pub, filled(0xaa), rpc, 1_300, 0, 0)
+	if err != nil || len(names) != 1 || names[0] != good {
+		t.Fatalf("a checked head with its own name is listed: %v %v", names, err)
+	}
+	if names, _ := oldHeadNames(dir, 42, observationbatch.StreamStdout, pub, filled(0xaa), rpc, 1_300, 1, 0); len(names) != 0 {
+		t.Fatalf("the newest checked head is kept: %v", names)
+	}
+	if names, _ := oldHeadNames(dir, 42, observationbatch.StreamStdout, pub, filled(0xaa), rpc, 1_300, 0, 1234); len(names) != 0 {
+		t.Fatalf("the progress head was listed: %v", names)
+	}
+	if names, _ := oldHeadNames(dir, 42, observationbatch.StreamStdout, pub, filled(0xaa), rpc, 1_000, 0, 0); len(names) != 0 {
+		t.Fatalf("a head beyond the finalized height plus slack was listed: %v", names)
+	}
+	if names, _ := oldHeadNames(dir, 42, observationbatch.StreamStdout, pub, filled(0xaa), fakeRPC{hash: filled(0xcc)}, 1_300, 0, 0); len(names) != 0 {
+		t.Fatalf("a head with a hash that is not the finalized block was listed: %v", names)
+	}
+	copyName := "head-00000000000000009999-00000000000000000007.head"
+	if err := os.WriteFile(filepath.Join(dir, copyName), blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if names, _ := oldHeadNames(dir, 42, observationbatch.StreamStdout, pub, filled(0xaa), rpc, 10_000, 0, 0); len(names) != 1 {
+		t.Fatalf("a copy under a name that does not match its signed height was listed: %v", names)
 	}
 }

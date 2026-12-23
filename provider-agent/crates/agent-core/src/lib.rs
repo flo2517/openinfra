@@ -9,6 +9,7 @@ pub mod lease_endpoint_record;
 pub mod lease_layers;
 pub mod lease_mirror;
 pub mod lease_record_publisher;
+pub mod object_seal;
 pub mod oci_mirror;
 pub mod tenant;
 pub use tenant::TenantAccount;
