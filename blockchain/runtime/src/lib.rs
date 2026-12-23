@@ -478,7 +478,13 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // ADR-074: pallet-storage at index 23, two new calls.
     // ADR-073: pallet-queue-registry at index 24, three new calls.
     // ADR-076: pallet-epoch at index 25, three new calls.
-    spec_version: 38,
+    // 38 -> 39, transaction_version 25 -> 26: withdrawing an offer keeps what
+    // leases hold; validators vote on registered providers only and clear_round
+    // is added (ADR-047 Amendment 4); proofs count one by one (ADR-047
+    // Amendment 5); a proposal does not outlive a runtime upgrade (ADR-049);
+    // the gateway's update call is added (ADR-069 Amendment 4). No storage
+    // migration: governance's RuntimeSince is written by its upgrade hook.
+    spec_version: 39,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -645,7 +651,8 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 24 -> 25: the calls of pallet-storage (index 23), pallet-queue-registry
     // (24), pallet-epoch (25) and pallet-gateway (26), declare_offer_gpu, and
     // gpu_count in both schedule calls.
-    transaction_version: 25,
+    // 25 -> 26: network-validator's clear_round and the gateway's update.
+    transaction_version: 26,
     system_version: 1,
 };
 
