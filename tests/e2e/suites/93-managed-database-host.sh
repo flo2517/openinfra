@@ -14,6 +14,8 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 # shellcheck source=tests/e2e/lib/managed-db.sh
 . "$repo_root/tests/e2e/lib/managed-db.sh"
+# shellcheck source=tests/e2e/lib/quota-docker.sh
+. "$repo_root/tests/e2e/lib/quota-docker.sh"
 
 # The pinned PostgreSQL 18 digest (the same one the real-image check uses); MDB_PG18_IMAGE may override it.
 MDB_PG18_IMAGE="${MDB_PG18_IMAGE:-postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579}"
@@ -29,10 +31,14 @@ cleanup() {
   docker network rm "$net" >/dev/null 2>&1 || true
   rm -rf "$work"
 }
-trap cleanup EXIT
+trap 'cleanup; mdb_quota_docker_stop' EXIT
 
 log() { echo "[93] $*"; }
 fail() { echo "[93] FAIL: $*" >&2; exit 1; }
+
+# The quota step needs XFS with pquota under a separate daemon. If the disk cannot be prepared the suite
+# fails here, with the reason; it never goes on with the quota step skipped.
+mdb_quota_docker_start || fail "the quota disk cannot be prepared on this runner (see above)"
 
 log "1. Enforced quota on the pinned image: writing past the limit must fail"
 docker pull "$MDB_PG18_IMAGE" >/dev/null
