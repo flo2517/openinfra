@@ -1303,10 +1303,9 @@ async fn handle_start(dev: bool) -> Result<()> {
     // the only authority; the Control Plane's push is ignored from here on.
     let mut published_mailboxes = None;
     if let Some(verifier) = chain_verifier.clone() {
-        let chain_spec = agent_chain::configured_chain_spec(&config.chain).unwrap_or_else(|error| {
-            tracing::error!(%error, "the chain spec file could not be read; the network's published mailbox list is NOT used");
-            None
-        });
+        // RR18: an unreadable file or a wrong pin stops the start, like a malformed
+        // list: the Agent would otherwise run and publish nowhere.
+        let chain_spec = agent_chain::configured_chain_spec(&config.chain)?;
         published_mailboxes = chain_spec
             .as_ref()
             .and_then(|spec| spec.endpoint_mailboxes().cloned());
@@ -1901,6 +1900,11 @@ async fn handle_start(dev: bool) -> Result<()> {
                     // converted; anything else is refused here, at start, not signed.
                     let record_endpoint = agent_core::endpoint_publisher::record_endpoint(&publisher_endpoint)
                         .map_err(|error| anyhow::anyhow!("endpoint publisher: {error}; the Agent does not start"))?;
+                    // HT4: a published list turns this on without a setting.
+                    info!(
+                        endpoint = %record_endpoint,
+                        "endpoint publisher: this address is public; anyone who knows this provider's key can read it from the mailboxes"
+                    );
                     let seed = Ed25519IdentityManager::new(publisher_key_path)?.ed25519_seed();
                     let state_path = PathBuf::from(format!(
                         "{}-endpoint-signed-at",
