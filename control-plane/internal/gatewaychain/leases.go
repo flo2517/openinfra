@@ -5,6 +5,7 @@ package gatewaychain
 
 import (
 	"context"
+	"errors"
 
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/gateway"
@@ -17,6 +18,9 @@ type LeaseChain interface {
 	FinalizedLeaseFactsAt(ctx context.Context, head string, lease uint64) (blockchainbridge.LeaseFacts, bool, error)
 	ReplicaLeasesAt(ctx context.Context, head string, consumer, commitment [32]byte) ([]uint64, bool, error)
 }
+
+// ErrNoPinnedHead is returned when a read is asked for without the intake's pinned head.
+var ErrNoPinnedHead = errors.New("no finalized head is pinned to this decision")
 
 // Leases is a gateway.LeaseReader over the chain.
 //
@@ -33,7 +37,7 @@ type Leases struct {
 // lease's end (reader rule 3 of Amendment 3): an Active lease past its end is not
 // live.
 func (l Leases) LeaseFacts(ctx context.Context, lease uint64) (gateway.LeaseFacts, bool, error) {
-	head, err := l.Chain.ReadHead(ctx)
+	head, err := headFor(ctx, l.Chain)
 	if err != nil {
 		return gateway.LeaseFacts{}, false, err
 	}
@@ -53,9 +57,19 @@ type Replicas struct {
 
 // ReplicaLeases implements gateway.ReplicaSource.
 func (r Replicas) ReplicaLeases(ctx context.Context, consumer, commitment [32]byte) ([]uint64, bool, error) {
-	head, err := r.Chain.ReadHead(ctx)
+	head, err := headFor(ctx, r.Chain)
 	if err != nil {
 		return nil, false, err
 	}
 	return r.Chain.ReplicaLeasesAt(ctx, head, consumer, commitment)
+}
+
+// headFor returns the head the intake pinned to ctx, so one decision reads one block
+// (GC3b). A reader that finds no pinned head refuses: it never reads a fresh block for
+// a decision that was started elsewhere.
+func headFor(ctx context.Context, c LeaseChain) (string, error) {
+	if head, ok := gateway.PinnedHead(ctx); ok {
+		return head, nil
+	}
+	return "", ErrNoPinnedHead
 }
