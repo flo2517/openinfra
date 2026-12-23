@@ -105,6 +105,8 @@ Geo-discovery, Proof of Resource (PoR), and decentralized S3/block storage. Stag
 | #58 — S3-compatible object storage | ADR-021 |
 | #59 — replicated block volumes | ADR-021 |
 
+Also in this version: each provider's detailed event log (container start and stop, restarts) is copied, encrypted, to several providers over the decentralized storage, so it stays readable when one server fails. Only a fingerprint of each log's head goes on chain, so that tampering can be shown. This extends ADR-039 §10 (export) and §7 (encryption). Committing the fingerprint on chain is the checkpoint question ADR-039 leaves open, so it needs its own ADR before it is built.
+
 ## v6.0 — Confidential Cloud & Auto-Healing
 
 TEE support, distributed attestation, auto-migration and P2P IaC. Stage 4 of ADR-012 §5: close the operator-collusion gap and remove human intervention from failure recovery.

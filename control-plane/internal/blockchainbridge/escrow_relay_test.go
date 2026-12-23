@@ -1495,6 +1495,14 @@ func TestRelayRecordsTheSubmittedHashBeforeInclusion(t *testing.T) {
 
 	wait := rf.runBatchAsync()
 	rf.waitUntil(func() bool { return rf.chain.pendingCount() > 0 }, "the relay to submit the settlement extrinsic")
+	// The pool sees the extrinsic before the relay writes its hash on the row,
+	// so wait for the row, not for the pool.
+	rf.waitUntil(func() bool {
+		var h []byte
+		err := rf.db.pool.QueryRow(rf.ctx,
+			`SELECT tx_hash FROM escrow_settlements WHERE settlement_id = $1`, settlementID).Scan(&h)
+		return err == nil && len(h) == 32
+	}, "the relay to record the submitted hash on the row")
 
 	var txHash []byte
 	if err := rf.db.pool.QueryRow(rf.ctx,

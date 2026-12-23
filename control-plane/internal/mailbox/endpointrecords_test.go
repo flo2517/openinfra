@@ -365,3 +365,30 @@ func TestIPv6SourcesShareTheBudgetOfTheirSlash64(t *testing.T) {
 		t.Fatal("addresses in different /64s must not share a budget")
 	}
 }
+
+// RR10a: during the warm-up after a start, an unknown provider answers 503, not 404,
+// so a validator does not read a restart as "no record". After the window it is 404.
+func TestAnUnknownProviderIs503DuringWarmupThen404(t *testing.T) {
+	_, key := epRecord(t, 7, epNow-5, "203.0.113.10:7443")
+	srv := &Server{}
+	srv.endpoints = storeAt(listOf(key))
+	clock := time.Unix(int64(epNow), 0)
+	srv.endpoints.clock = func() time.Time { return clock }
+	srv.endpoints.started = clock
+	srv.endpoints.SetWarmup(6 * time.Minute)
+	h := srv.Handler()
+	path := endpointRecordsPathBase + hex.EncodeToString(key[:])
+
+	get := func() int {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		return rec.Code
+	}
+	if code := get(); code != http.StatusServiceUnavailable {
+		t.Fatalf("during warm-up: want 503, got %d", code)
+	}
+	clock = clock.Add(6*time.Minute + time.Second)
+	if code := get(); code != http.StatusNotFound {
+		t.Fatalf("after warm-up: want 404, got %d", code)
+	}
+}

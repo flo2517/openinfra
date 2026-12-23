@@ -317,9 +317,17 @@ jobs:
             || { echo "::error::smoldot v0.19.4 is not in agent-chain's dependency graph (the ADR-044 licence amendment pins this exact version)"; exit 1; }
           printf '%s\n' "$tree_light" | grep -qx 'smoldot-light v0.17.2' \
             || { echo "::error::smoldot-light v0.17.2 is not in agent-chain's dependency graph (the ADR-044 licence amendment pins this exact version)"; exit 1; }
-          # 2. The manifest: smoldot-light stays an EXACT requirement.
-          grep -qx 'smoldot-light = "=0.17.2"' crates/agent-chain/Cargo.toml \
-            || { echo "::error::crates/agent-chain/Cargo.toml no longer pins smoldot-light = \"=0.17.2\" exactly"; exit 1; }
+          # 2. The manifest: smoldot-light stays an EXACT requirement, with the
+          #    feature set the licence review read (default features off, std
+          #    only; wasmtime is not enabled). Any change to the version, the
+          #    features or the line's form fails here, on purpose.
+          grep -qxF 'smoldot-light = { version = "=0.17.2", default-features = false, features = ["std"] }' crates/agent-chain/Cargo.toml \
+            || { echo "::error::crates/agent-chain/Cargo.toml no longer has the pinned smoldot-light line (=0.17.2, default-features = false, features = [\"std\"]) -- a licence-relevant change needing an owner decision"; exit 1; }
+          #    wasmtime must stay out of agent-chain's graph (its alerts are the
+          #    reason for the change). Its presence fails loudly.
+          if cargo tree -p agent-chain -i wasmtime --locked >/dev/null 2>&1; then
+            echo "::error::wasmtime is back in agent-chain's dependency graph (the smoldot-light feature change was reverted)"; exit 1
+          fi
           # 3. The lockfile: both crates resolve from the crates.io registry
           #    at the exact versions. A git source, a path override, or a
           #    [patch] section would show a different (or absent) source
