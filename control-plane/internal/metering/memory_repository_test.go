@@ -28,6 +28,8 @@ type memoryRepository struct {
 
 	cursors        map[string]uint64 // key: providerID+"/"+workloadID
 	totals         map[string]Usage  // key: providerID+"/"+leaseID+"/"+workloadID
+	lastPeriodEnd  map[string]*time.Time
+	lastAccepted   map[string]*time.Time
 	evidenceBySeq  map[string]storedEvidence
 	invoiceByEvID  map[string]storedInvoiceLine
 	rejections     []Rejection
@@ -53,6 +55,8 @@ func newMemoryRepository() *memoryRepository {
 		workloads:           make(map[string]WorkloadRef),
 		cursors:             make(map[string]uint64),
 		totals:              make(map[string]Usage),
+		lastPeriodEnd:       make(map[string]*time.Time),
+		lastAccepted:        make(map[string]*time.Time),
 		evidenceBySeq:       make(map[string]storedEvidence),
 		invoiceByEvID:       make(map[string]storedInvoiceLine),
 		disputes:            make(map[string]Dispute),
@@ -111,11 +115,23 @@ func (r *memoryRepository) AcceptEvidence(_ context.Context, request AcceptReque
 	if !ok {
 		return Result{Outcome: OutcomeTotalsDecreased}, nil
 	}
-	charge, err := request.Price(added)
+	// MU4: a statement that moved no total is not stored unless it is the first
+	// or a final one. Nothing else changes: the cursor stays where it was.
+	prevEnd := r.lastPeriodEnd[totalsKey]
+	if prevEnd != nil && added.IsZero() && !request.FinalStatement {
+		return Result{Outcome: OutcomeUnchanged}, nil
+	}
+	// MU7: the baseline is the time the previous statement was accepted, never
+	// the provider's period end.
+	charge, err := request.Price(added, Baseline{PreviousAcceptedAt: r.lastAccepted[totalsKey], WorkloadCreatedAt: request.WorkloadCreatedAt})
 	if err != nil {
 		return Result{Outcome: OutcomeChargeOverflow}, nil
 	}
 	r.totals[totalsKey] = request.Totals
+	periodEnd := request.PeriodEnd
+	r.lastPeriodEnd[totalsKey] = &periodEnd
+	accepted := request.AcceptedAt
+	r.lastAccepted[totalsKey] = &accepted
 
 	r.cursors[key] = request.Sequence
 	evidenceID := uuid.NewString()
@@ -123,6 +139,10 @@ func (r *memoryRepository) AcceptEvidence(_ context.Context, request AcceptReque
 		evidenceID: evidenceID, hash: request.EvidenceHash,
 	}
 	r.compositeSignatures[evidenceID] = request.CompositeSignature
+	if charge.TotalAmount == 0 {
+		// MU4: a zero charge writes no invoice line.
+		return Result{Outcome: OutcomeAccepted, EvidenceID: evidenceID}, nil
+	}
 	invoiceLineID := uuid.NewString()
 	r.invoiceByEvID[evidenceID] = storedInvoiceLine{invoiceLineID: invoiceLineID, totalAmount: charge.TotalAmount}
 	r.invoiceLineIDs[invoiceLineID] = true

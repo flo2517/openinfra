@@ -127,6 +127,9 @@ func apply(view *View, entry eventlog.Entry) error {
 		view.LeaseID = entry.ChainAnchor.LeaseID
 	}
 	switch entry.EventType {
+	case "NOTICE":
+		// A planned stop the Agent signed (ADR-039 Amendment 5): not a lifecycle
+		// state, so the view does not change.
 	case "SCHEDULING", "LEASED", "DEPLOYING", "STOPPED":
 		view.State = entry.EventType
 	case "LEASE_PENDING":
