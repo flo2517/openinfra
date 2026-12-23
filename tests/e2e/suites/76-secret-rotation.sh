@@ -240,18 +240,35 @@ on_requests="$(grep -c "/secret-updates/" "$count_file" || true)"
 log "row 2: version 2 is live in the mount without restarting the workload ($on_requests sync requests counted)"
 
 # --- row 3: a replay of version 2 is refused ---------------------------------
-"$E2E_BIN_DIR/tenantctl" secret-update \
+# The mailbox refuses a version that is not newer than the stored one with HTTP 409
+# (ErrUpdateStale; secretupdates_test.go TestSecretUpdateRefusesStaleAndEqualVersions and
+# secretupdates_http_test.go TestSecretUpdateStaleVersionIsConflict). The row passes only
+# on that 409 and then requires v2 to stay in the host file and the container across at
+# least two sync passes (the interval is 10 s; the sleep is 30 s). The Agent's own refusal
+# of a mailbox that lies is covered by unit tests: agent-core secret_rotation.rs
+# replayed_and_lower_versions_are_refused_after_a_newer_one and
+# replay_is_still_refused_after_an_agent_restart.
+set +e
+replay_out="$("$E2E_BIN_DIR/tenantctl" secret-update \
   --wallet "$tenant_seed" --tsi-seed "$tsi_seed" --chain "$chain_rpc" \
   --mailbox "http://127.0.0.1:${mailbox_port}" --lease-id "$row1_lease" \
   --provider "$row1_provider" --secret-name db \
-  --value-file "$test_dir/db-replay" --version 2 --not-after "$secret_not_after" \
-  || fail "row 3: tenantctl secret-update (replay) could not post the replay"
+  --value-file "$test_dir/db-replay" --version 2 --not-after "$secret_not_after" 2>&1)"
+replay_rc=$?
+set -e
+[[ "$replay_rc" != "0" && "$replay_out" == *"HTTP 409"* ]] \
+  || { printf '%s\n' "$replay_out" >&2; fail "row 3: the replay of version 2 was not refused with HTTP 409 (rc=$replay_rc)"; }
 sleep 30
 [[ "$(cat "$host_file")" == "value-two" ]] || fail "row 3: a replayed version 2 changed the host file"
 [[ "$(container_db "$row1_workload")" == "value-two" ]] || fail "row 3: a replayed version 2 changed the container"
-log "row 3: a replay of version 2 was refused; the value stayed v2"
+log "row 3: a replay of version 2 was refused with HTTP 409; the value stayed v2 across two sync passes"
 
-# --- row 4: an update under a different wallet is refused by the mailbox -----
+# --- row 4: an update under a different wallet is never sent --------------------
+# tenantctl checks the wallet against the finalized lease's consumer before it signs, and
+# refuses with "the wallet is not this lease's consumer: no update is sent" (no PUT, no
+# HTTP status). The row passes only on that refusal, and the value must stay v2. The
+# mailbox's own refusal of a wrong signer (HTTP 403, secretupdates_http.go) is covered by
+# the Go test TestConsumerRefusesForgedHighVersion in control-plane/internal/secretupdate.
 set +e
 forged_out="$("$E2E_BIN_DIR/tenantctl" secret-update \
   --wallet "$other_wallet" --tsi-seed "$tsi_seed" --chain "$chain_rpc" \
@@ -260,11 +277,12 @@ forged_out="$("$E2E_BIN_DIR/tenantctl" secret-update \
   --value-file "$test_dir/db-forged" --version 3 --not-after "$secret_not_after" 2>&1)"
 forged_rc=$?
 set -e
-[[ "$forged_rc" != "0" ]] || fail "row 4: an update under a different wallet was accepted by the mailbox"
+[[ "$forged_rc" != "0" && "$forged_out" == *"the wallet is not this lease's consumer: no update is sent"* ]] \
+  || { printf '%s\n' "$forged_out" >&2; fail "row 4: a wrong-wallet update was not refused by the consumer check (rc=$forged_rc)"; }
 sleep 30
 [[ "$(cat "$host_file")" == "value-two" ]] || fail "row 4: a wrong-wallet update changed the host file"
 [[ "$(container_db "$row1_workload")" == "value-two" ]] || fail "row 4: a wrong-wallet update changed the container"
-log "row 4: an update under a different wallet was refused; the value stayed v2"
+log "row 4: an update under a different wallet was refused before it was sent; the value stayed v2"
 
 # --- row 5: the latest value survives an Agent restart -----------------------
 restart_agent
