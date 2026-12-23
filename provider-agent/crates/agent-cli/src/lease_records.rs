@@ -19,7 +19,6 @@ use agent_core::endpoint_publisher::{MailboxUrl, TlsConnect};
 use agent_core::lease_record_publisher::{LeaseRecordPublisher, LeaseSpec, Sent, SignedAtStore};
 use agent_core::local_state::LocalState;
 use anyhow::{Context, Result};
-use ed25519_dalek::SigningKey;
 use tracing::{debug, error, info, warn};
 
 use crate::endpoint_publish;
@@ -307,6 +306,7 @@ mod tests {
     use agent_chain::ChainError;
     use agent_core::endpoint_publisher::{parse_mailbox_url, Connection, DeadlineStream};
     use agent_core::lease_record_publisher::MAX_LEASE_RECORD_BYTES;
+    use ed25519_dalek::SigningKey;
     use ed25519_dalek::{Signature, Verifier, VerifyingKey};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
