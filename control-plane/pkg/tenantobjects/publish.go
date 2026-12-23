@@ -135,6 +135,8 @@ type BucketStatus struct {
 	Sequence  uint64
 	// Unpublished reports changes the published manifest does not have.
 	Unpublished bool
+	// Digest is of the objects the index names now.
+	Digest []byte
 }
 
 // Status reads the index alone; it does not ask the chain.
@@ -148,6 +150,7 @@ func (s *Store) Status() (BucketStatus, error) {
 		Name:        loaded.Bucket.Name,
 		Sequence:    loaded.Bucket.Sequence,
 		Unpublished: !bytes.Equal(loaded.Bucket.Digest, digestOf(loaded.Objects)),
+		Digest:      digestOf(loaded.Objects),
 	}, nil
 }
 
@@ -263,6 +266,13 @@ type PublishResult struct {
 // Publish seals the index as the next manifest of the bucket named name, puts
 // it on the nodes and records it on chain.
 func (s *Store) Publish(ctx context.Context, chain Chain, name string, nodes []NodeAddress) (PublishResult, error) {
+	return s.publish(ctx, chain, name, nodes, nil)
+}
+
+// publish is Publish that, with expected, refuses with errIndexChanged unless
+// the objects the index names still have that digest, checked under its lock.
+func (s *Store) publish(ctx context.Context, chain Chain, name string, nodes []NodeAddress,
+	expected []byte) (PublishResult, error) {
 	var result PublishResult
 	if s.root == nil || s.dialer == nil {
 		return result, errors.New("tenantobjects: publish needs the secrets root and the storage key")
@@ -281,6 +291,9 @@ func (s *Store) Publish(ctx context.Context, chain Chain, name string, nodes []N
 	loaded, err := s.load()
 	if err != nil {
 		return result, err
+	}
+	if expected != nil && !bytes.Equal(expected, digestOf(loaded.Objects)) {
+		return result, errIndexChanged
 	}
 	account := chain.Account()
 	if err := loaded.sameBucket(name, account); err != nil {

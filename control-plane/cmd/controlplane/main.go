@@ -497,6 +497,7 @@ func run() error {
 		WithUserLimiter(limiter).
 		WithOverviewLimiter(overviewLimiter).
 		WithTrustedProxies(trustedProxies).
+		WithMetering(metering.NewPostgresRepository(pool)).
 		WithAllowedOrigins(allowedOrigins).
 		WithFrontendReleases(releaseRepository).
 		WithFrontendReleaseTrustKey(frontendReleaseTrustedKey).

@@ -74,10 +74,13 @@ func run(args []string) error {
 	maxLeases := flags.Int("max-leases", 1024, "the held-lease bound: Puts beyond it are refused (503), bounding the mailbox's resource use")
 	layersLeases := flags.Int("layers-max-leases", 1024, "the image-layers store's held-lease bound (ADR-077 LY6b): a part lasts for the whole lease, so this defaults to the spec store's bound. Puts beyond it are refused (503)")
 	layersPerConsumer := flags.Int("layers-per-consumer", 16, "the image-layers parts one consumer account may hold at once (ADR-077 LY6b): a consumer past it is refused (429)")
+	secretsLeases := flags.Int("secrets-max-leases", mailbox.DefaultMaxSecretLeases, "the secret update store's held-lease bound (ADR-051 §4). Puts beyond it are refused (503)")
+	secretsBytes := flags.Int("secrets-max-bytes", mailbox.DefaultMaxSecretBytes, "the secret update store's bound on the bytes held for all leases. Puts beyond it are refused (503)")
 	snapshotOrders := flags.Bool("snapshot-orders", false, "serve the snapshot order route (/snapshot-orders/). Off by default: the route answers 404 and nothing is stored until the snapshot caller exists (ADR-057)")
 	peerRecords := flags.Bool("peer-records", false, "serve the mesh peer record route (/peer-records/, ADR-065 §3): meshed providers PUT records sealed to each other and GET their own. Refused signatures are limited by source address, so no proxy may sit in front. Off by default: the route answers 404 and nothing is stored")
 	endpointWarmup := flags.Duration("endpoint-warmup", 6*time.Minute, "with --endpoint-records: a GET for an unknown provider answers 404 only once the mailbox could accept that provider's record for this long, and 503 before: the time counts from the first provider list read that has it, after a start, an outage, a join or a key rotation, since Agents resend every 300 s (RR10a, RR10c, RR15). 0 disables it, for dev only")
 	endpointRecords := flags.Bool("endpoint-records", false, "serve the endpoint-record route (/endpoint-records/, ADR-013 amendment §2): providers PUT their signed endpoint records and validators GET them. Off by default: the route answers 404 and nothing is stored")
+	storageRecords := flags.Bool("storage-records", false, "serve the storage node record routes (/storage-records, ADR-068 Amendment 3): providers PUT their signed records and tenants GET and list them. Off by default. --endpoint-warmup also sets how long after a start or an outage a list says it is incomplete")
 	leaseRecords := flags.Bool("lease-records", false, "serve the signed lease endpoint record route (/lease-endpoint-records/, ADR-069 Amendment 3): Agents PUT their signed record for each lease, registered gateways GET it signed. Off by default: the route answers 404 and nothing is stored. Needs --lease-mailbox-id")
 	leaseMailboxID := flags.String("lease-mailbox-id", "", "with --lease-records: the public base URL this mailbox is served at, exactly as gateways and Agents are configured to name it (normalised to lower case, no final slash). Gateways sign it into every read")
 	leaseDevHTTP := flags.Bool("lease-dev-http", false, "with --lease-records: serve the signed read over plain http to a loopback connection only. Dev only; production is https. Not behind a proxy on this machine: a proxy that ends TLS makes every request look loopback, so expose --tls-listen instead")
@@ -114,6 +117,9 @@ func run(args []string) error {
 	store := mailbox.NewStore(*maxLeases)
 	server := mailbox.NewServer(store, mailbox.NewRPCValidator(rpc), logger)
 	if err := server.ConfigureLayers(*layersLeases, *layersPerConsumer); err != nil {
+		return err
+	}
+	if err := server.ConfigureSecretUpdates(*secretsLeases, *secretsBytes); err != nil {
 		return err
 	}
 	if *snapshotOrders {
@@ -179,6 +185,34 @@ func run(args []string) error {
 		recordsStop = make(chan struct{})
 		go records.RunProviderRefresh(recordsStop, source)
 		logger.Info("mailbox: endpoint-record route on", "max_records", mailbox.MaxEndpointRecords)
+	}
+
+	if *storageRecords {
+		genesisCtx, genesisCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		genesis, err := chainGenesis(genesisCtx, rpc)
+		genesisCancel()
+		if err != nil {
+			return fmt.Errorf("read the chain genesis for the storage records: %w", err)
+		}
+		records := server.EnableStorageRecords(genesis)
+		records.SetWarmup(*endpointWarmup)
+		source := func() (map[[32]byte]mailbox.StorageProvider, error) {
+			readCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			live, skipped, err := rpc.FinalizedLiveProviders(readCtx)
+			if skipped > 0 {
+				logger.Warn("mailbox: skipped provider keys that do not decode in the live list", "skipped", skipped)
+			}
+			providers := make(map[[32]byte]mailbox.StorageProvider, len(live))
+			for account, provider := range live {
+				providers[account] = mailbox.StorageProvider{Status: provider.Status, Key: provider.Key}
+			}
+			return providers, err
+		}
+		storageStop := make(chan struct{})
+		defer close(storageStop)
+		go records.RunProviderRefresh(storageStop, source)
+		logger.Info("mailbox: storage record routes on", "max_records", mailbox.MaxStorageRecords)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

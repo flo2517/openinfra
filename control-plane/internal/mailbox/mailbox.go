@@ -433,6 +433,8 @@ type Server struct {
 	orders *SnapshotOrderStore
 	// endpoints is nil unless EnableEndpointRecords was called (ADR-013 §2).
 	endpoints *EndpointRecordStore
+	// storage is nil unless EnableStorageRecords was called (ADR-068 Amendment 3).
+	storage *StorageRecordStore
 	// leaseRecords and leaseMesh are nil unless EnableLeaseEndpointRecords was
 	// called (ADR-069 Amendment 3).
 	leaseRecords *LeaseEndpointStore
@@ -479,6 +481,10 @@ func (s *Server) Handler() http.Handler {
 	}
 	if s.endpoints != nil {
 		mux.HandleFunc(endpointRecordsPathBase, s.endpointRecordsHandler)
+	}
+	if s.storage != nil {
+		mux.HandleFunc(storageRecordsPath, s.storageListHandler)
+		mux.HandleFunc(storageRecordsPathBase, s.storageRecordHandler)
 	}
 	if s.leaseRecords != nil {
 		mux.HandleFunc(leaseEndpointRecordsPathBase, s.leaseEndpointRecordsHandler)
@@ -705,6 +711,7 @@ func (s *Server) SweepOnce(ctx context.Context) int {
 	deleted := s.sweepSnapshotOrders(ctx)
 	deleted += s.sweepPeerRecords(ctx)
 	deleted += s.sweepLayers(ctx)
+	deleted += s.sweepSecretUpdates(ctx)
 	for _, leaseID := range s.store.LeaseIDs() {
 		didDelete, err := s.deleteIfDone(ctx, leaseID)
 		if err != nil {
@@ -730,8 +737,8 @@ func (s *Server) RunSweeper(ctx context.Context, interval time.Duration) {
 			return
 		case <-ticker.C:
 			if deleted := s.SweepOnce(ctx); deleted > 0 {
-				s.log.Info("sweep deleted envelopes for confirmed/terminal leases",
-					"deleted", deleted, "held", s.store.Len())
+				s.log.Info("sweep deleted held entries",
+					"deleted", deleted, "held_envelopes", s.store.Len())
 			}
 		}
 	}

@@ -20,6 +20,7 @@ import (
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/clientaddr"
 	"github.com/openinfra/network/internal/frontendrelease"
+	"github.com/openinfra/network/internal/metering"
 	"github.com/openinfra/network/internal/userauth"
 	"github.com/openinfra/network/internal/walletlogin"
 	"github.com/openinfra/network/internal/workloadapi"
@@ -74,7 +75,11 @@ type Server struct {
 	// (workloadapi.NewPostgresRepository(s.pool)) and there is no reason
 	// to disturb it for this change.
 	workloads *workloadapi.Service
-	now       func() time.Time
+	// metering is the usage ledger behind the tenant's invoice-line and dispute
+	// routes (consumerbilling.go). Set by WithMetering; nil answers 503.
+	metering        *metering.PostgresRepository
+	meteringService *metering.Service
+	now             func() time.Time
 	// allowedOrigins is ADR-037 §4's static cross-origin allowlist for
 	// credentialed requests -- the canonical DNSLink origin and the
 	// self-hosted kubo gateway origin, sourced from operator config
@@ -369,6 +374,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/my/workloads", s.requireRole(userauth.RoleTenant, s.submitMyWorkload))
 	mux.HandleFunc("GET /api/v1/my/workloads/{workload_id}", s.requireRole(userauth.RoleTenant, s.myWorkload))
 	mux.HandleFunc("POST /api/v1/my/workloads/{workload_id}/stop", s.requireRole(userauth.RoleTenant, s.stopMyWorkload))
+	mux.HandleFunc("GET /api/v1/my/invoice-lines", s.requireRole(userauth.RoleTenant, s.myInvoiceLines))
+	mux.HandleFunc("GET /api/v1/my/invoice-lines/{invoice_line_id}", s.requireRole(userauth.RoleTenant, s.myInvoiceLine))
+	mux.HandleFunc("GET /api/v1/my/invoice-lines/{invoice_line_id}/disputes", s.requireRole(userauth.RoleTenant, s.myInvoiceLineDisputes))
+	mux.HandleFunc("POST /api/v1/my/invoice-lines/{invoice_line_id}/disputes", s.requireRole(userauth.RoleTenant, s.raiseMyInvoiceLineDispute))
+	mux.HandleFunc("POST /api/v1/operator/disputes/{dispute_id}/resolve", s.requireRole(userauth.RoleOperatorAdmin, s.resolveDispute))
 	mux.HandleFunc("GET /api/v1/operator/queue", s.requireRole(userauth.RoleOperatorReadOnly, s.operatorQueue))
 	mux.HandleFunc("GET /api/v1/operator/workers", s.requireRole(userauth.RoleOperatorReadOnly, s.operatorWorkers))
 	mux.HandleFunc("GET /api/v1/operator/audit", s.requireRole(userauth.RoleOperatorReadOnly, s.operatorAudit))
