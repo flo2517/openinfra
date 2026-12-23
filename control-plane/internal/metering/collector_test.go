@@ -34,14 +34,17 @@ func (f *fakeLister) ListRunningWorkloads(_ context.Context, after string, limit
 	return page, nil
 }
 
-func (f *fakeLister) ListFinalStatementWorkloads(_ context.Context, limit int) ([]RunningWorkload, error) {
+func (f *fakeLister) ListFinalStatementWorkloads(_ context.Context, after string, limit int) ([]RunningWorkload, error) {
 	if f.err != nil {
 		return nil, f.err
 	}
-	if len(f.stopped) > limit {
-		return f.stopped[:limit], nil
+	var page []RunningWorkload
+	for _, w := range f.stopped {
+		if w.WorkloadID > after && len(page) < limit {
+			page = append(page, w)
+		}
 	}
-	return f.stopped, nil
+	return page, nil
 }
 
 // recorder notes the order of fetches, safely across providers.
@@ -289,4 +292,21 @@ func fmtID(i int) string {
 		i /= 10
 	}
 	return string(id)
+}
+
+// MU9: a retry is asked of the provider the fresh lists name. A retry that no
+// list names any more is dropped, so it is never asked of a stale provider.
+func TestRetryIsAskedOfTheProviderTheListsNameNow(t *testing.T) {
+	collector := NewCollector(&fakeLister{}, nil, NewService(newMemoryRepository()), 0)
+	collector.pending["moved"] = RunningWorkload{WorkloadID: "moved", ProviderID: "old"}
+	collector.pending["gone"] = RunningWorkload{WorkloadID: "gone", ProviderID: "old"}
+
+	work := collector.takeWork(nil, []RunningWorkload{{WorkloadID: "moved", ProviderID: "new"}})
+
+	if len(work) != 1 || work[0].WorkloadID != "moved" || work[0].ProviderID != "new" {
+		t.Fatalf("work = %+v, want the retried workload with its current provider", work)
+	}
+	if len(collector.pending) != 0 {
+		t.Fatalf("pending = %d, want every retry consumed", len(collector.pending))
+	}
 }

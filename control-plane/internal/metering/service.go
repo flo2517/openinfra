@@ -132,12 +132,13 @@ type WorkloadRef struct {
 }
 
 // Baseline says where the counters a statement adds start (see AcceptRequest's
-// Price). PreviousPeriodEnd is the period end of the last accepted statement of
-// this lease and workload, nil when there is none. WorkloadCreatedAt bounds the
-// usage before the first accepted statement.
+// Price). PreviousAcceptedAt is the time the Control Plane accepted the last
+// accepted statement of this lease and workload, nil when there is none. It is
+// never the provider's own period end (MU7). WorkloadCreatedAt bounds the usage
+// before the first accepted statement.
 type Baseline struct {
-	PreviousPeriodEnd *time.Time
-	WorkloadCreatedAt time.Time
+	PreviousAcceptedAt *time.Time
+	WorkloadCreatedAt  time.Time
 }
 
 var ErrProviderNotFound = errors.New("metering: provider not found")
@@ -194,9 +195,9 @@ type AcceptRequest struct {
 	// WorkloadCreatedAt is the workload's creation time, passed to Price through
 	// its Baseline.
 	WorkloadCreatedAt time.Time
-	// AcceptedAt is the server's time when the statement was received. A
-	// baseline is never taken later than this (MU7: the provider signs its
-	// period end, which may run ahead of our clock).
+	// AcceptedAt is the server's time when the statement was received. It is
+	// what the next statement's baseline is taken from (MU7): the provider's
+	// signed period end never sets a baseline.
 	AcceptedAt time.Time
 	// Price is the charge for what a statement adds. The repository passes the
 	// Baseline it read under the cursor lock, so the price gate can tell whether
@@ -328,11 +329,16 @@ func (s *Service) RecordUsage(ctx context.Context, providerID string, response *
 		// accepted statement, or at the workload's creation for the first one.
 		// Charge them only when that start is inside the epoch, so usage from
 		// before the epoch is never billed, even when the first accepted
-		// statement comes after the epoch.
+		// statement comes after the epoch. The start is the server's own time
+		// (MU7), never the provider's period_start.
 		if !s.epoch.BaselineInEpoch(baseline) {
 			return Charge{}, nil
 		}
-		return ChargeForPeriod(s.epoch, periodStart, schedule, added.CPUCoreSeconds, added.RAMMBSeconds, added.StorageGBSeconds, added.NetworkEgressMB, added.NetworkIngressMB)
+		start := baseline.WorkloadCreatedAt
+		if baseline.PreviousAcceptedAt != nil {
+			start = *baseline.PreviousAcceptedAt
+		}
+		return ChargeForPeriod(s.epoch, start, schedule, added.CPUCoreSeconds, added.RAMMBSeconds, added.StorageGBSeconds, added.NetworkEgressMB, added.NetworkIngressMB)
 	}
 
 	hash := evidenceHash(signedBytes(summary))

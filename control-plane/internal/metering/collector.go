@@ -56,8 +56,9 @@ type CollectableWorkloadLister interface {
 	// afterWorkloadID ("" is the first page).
 	ListRunningWorkloads(ctx context.Context, afterWorkloadID string, limit int) ([]RunningWorkload, error)
 	// ListFinalStatementWorkloads returns workloads that left RUNNING within the
-	// grace window and have no accepted final statement yet.
-	ListFinalStatementWorkloads(ctx context.Context, limit int) ([]RunningWorkload, error)
+	// grace window and have no accepted final statement yet, in workload_id
+	// order after afterWorkloadID ("" is the first page).
+	ListFinalStatementWorkloads(ctx context.Context, afterWorkloadID string, limit int) ([]RunningWorkload, error)
 }
 
 // UsageFetcher pulls one signed MeteringSummary from the provider's Agent.
@@ -85,6 +86,8 @@ type Collector struct {
 	// cursor is the last RUNNING workload_id listed. The next sweep starts
 	// after it, and wraps to the first page once a page comes back short.
 	cursor string
+	// stoppedCursor is the same for the stopped-workload list (MU8).
+	stoppedCursor string
 
 	mu sync.Mutex
 	// lastRead is when each RUNNING workload was last read successfully.
@@ -134,9 +137,14 @@ func (c *Collector) Run(ctx context.Context) {
 // is retried by a later sweep, and the per-workload sequence cursor makes a
 // repeated summary idempotent.
 func (c *Collector) Sweep(ctx context.Context) error {
-	stopped, err := c.lister.ListFinalStatementWorkloads(ctx, collectorBatch)
+	stopped, err := c.lister.ListFinalStatementWorkloads(ctx, c.stoppedCursor, collectorBatch)
 	if err != nil {
 		return err
+	}
+	if len(stopped) < collectorBatch {
+		c.stoppedCursor = ""
+	} else {
+		c.stoppedCursor = stopped[len(stopped)-1].WorkloadID
 	}
 	running, err := c.lister.ListRunningWorkloads(ctx, c.cursor, collectorBatch)
 	if err != nil {
@@ -194,8 +202,19 @@ func (c *Collector) takeWork(stopped, running []RunningWorkload) []RunningWorklo
 			work = append(work, workload)
 		}
 	}
-	for id, workload := range c.pending {
-		add(workload)
+	// MU9: a retry is asked of the provider the fresh lists name now, never of
+	// the one it was first put with. A retry no list names any more is dropped.
+	fresh := make(map[string]RunningWorkload, len(stopped)+len(running))
+	for _, workload := range stopped {
+		fresh[workload.WorkloadID] = workload
+	}
+	for _, workload := range running {
+		fresh[workload.WorkloadID] = workload
+	}
+	for id := range c.pending {
+		if workload, ok := fresh[id]; ok {
+			add(workload)
+		}
 		delete(c.pending, id)
 	}
 	for _, workload := range stopped {

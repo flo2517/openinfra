@@ -146,30 +146,25 @@ func (r *PostgresRepository) AcceptEvidence(ctx context.Context, request AcceptR
 	if !ok {
 		return Result{Outcome: OutcomeTotalsDecreased}, nil
 	}
-	// The baseline the counters being charged start from: the latest period end
-	// accepted for this lease and workload, read under the same cursor lock.
-	var previousPeriodEnd *time.Time
+	// The baseline the counters being charged start from: the time the Control
+	// Plane received the previous accepted statement of this lease and workload,
+	// read under the same cursor lock. MU7: the provider's signed period end never
+	// sets it, since a date signed in advance would move the baseline.
+	var previousAcceptedAt *time.Time
 	if err := tx.QueryRow(ctx, `
-		SELECT MAX(period_end) FROM metering_evidence
+		SELECT MAX(received_at) FROM metering_evidence
 		WHERE provider_id = $1 AND lease_id = $2 AND workload_id = $3`,
 		request.ProviderID, request.LeaseID, request.WorkloadID,
-	).Scan(&previousPeriodEnd); err != nil {
+	).Scan(&previousAcceptedAt); err != nil {
 		return Result{}, err
 	}
 	// MU4: a statement that moved no total is not stored, unless it is the
 	// first one or a final one. Returning early rolls back, so the sequence
 	// cursor does not move and the statement is not a rejection.
-	if previousPeriodEnd != nil && added.IsZero() && !request.FinalStatement {
+	if previousAcceptedAt != nil && added.IsZero() && !request.FinalStatement {
 		return Result{Outcome: OutcomeUnchanged}, nil
 	}
-	// MU7: the baseline is the earlier of the signed period end and the time of
-	// acceptance, so a provider clock ahead of ours cannot move it into the epoch.
-	baseline := previousPeriodEnd
-	if baseline != nil && !request.AcceptedAt.IsZero() && request.AcceptedAt.Before(*baseline) {
-		accepted := request.AcceptedAt
-		baseline = &accepted
-	}
-	charge, err := request.Price(added, Baseline{PreviousPeriodEnd: baseline, WorkloadCreatedAt: request.WorkloadCreatedAt})
+	charge, err := request.Price(added, Baseline{PreviousAcceptedAt: previousAcceptedAt, WorkloadCreatedAt: request.WorkloadCreatedAt})
 	if err != nil || !chargeFitsBigint(charge) {
 		return Result{Outcome: OutcomeChargeOverflow}, nil
 	}
@@ -420,10 +415,11 @@ func (r *PostgresRepository) ListRunningWorkloads(ctx context.Context, afterWork
 }
 
 // ListFinalStatementWorkloads returns up to limit workloads that left RUNNING
-// within graceSeconds and have no accepted final statement yet, oldest stop
-// first. It has no cursor: the set is small and the window is short, so every
-// sweep sees all of it (MU6).
-func (r *PostgresRepository) ListFinalStatementWorkloads(ctx context.Context, limit int) ([]RunningWorkload, error) {
+// within graceSeconds and have no accepted final statement yet, whose
+// workload_id sorts after afterWorkloadID. It pages by a cursor like
+// ListRunningWorkloads (MU8): a provider that never answers cannot keep the
+// same first rows in every sweep and starve the rest of the window.
+func (r *PostgresRepository) ListFinalStatementWorkloads(ctx context.Context, afterWorkloadID string, limit int) ([]RunningWorkload, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
@@ -432,12 +428,13 @@ func (r *PostgresRepository) ListFinalStatementWorkloads(ctx context.Context, li
 		FROM workloads w
 		WHERE w.provider_id IS NOT NULL
 		  AND w.state IN ('STOPPED', 'FAILED')
-		  AND w.updated_at > now() - make_interval(secs => $2)
+		  AND w.updated_at > now() - make_interval(secs => $3)
+		  AND w.workload_id::text > $1
 		  AND NOT EXISTS (
 		        SELECT 1 FROM metering_evidence e
 		        WHERE e.workload_id = w.workload_id AND e.final_statement)
-		ORDER BY w.updated_at
-		LIMIT $1`, limit, FinalStatementGraceSeconds)
+		ORDER BY w.workload_id::text
+		LIMIT $2`, afterWorkloadID, limit, FinalStatementGraceSeconds)
 	if err != nil {
 		return nil, err
 	}

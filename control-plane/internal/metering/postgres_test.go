@@ -543,7 +543,7 @@ func TestPostgresCollectableWorkloadsFollowTheFinalStatement(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ListRunningWorkloads: %v", err)
 		}
-		stopped, err := repository.ListFinalStatementWorkloads(ctx, 100)
+		stopped, err := repository.ListFinalStatementWorkloads(ctx, "", 100)
 		if err != nil {
 			t.Fatalf("ListFinalStatementWorkloads: %v", err)
 		}
