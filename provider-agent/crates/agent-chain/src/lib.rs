@@ -75,6 +75,7 @@ pub mod verifier;
 use std::sync::Arc;
 
 use agent_core::ChainSettings;
+use sha2::Digest;
 
 pub use verifier::{ChainError, ChainVerifier, FinalizedHead, LagStatus, RuntimeVersionInfo};
 
@@ -142,6 +143,34 @@ pub struct ChainSpecDocument {
     /// document except `bootNodes` carries only ADR-048 §3-compliant
     /// (TCP/WebSocket + Noise) multiaddrs.
     sanitized_json: String,
+    /// See [`ChainSpecDocument::genesis_sha256`].
+    genesis_sha256: [u8; 32],
+    /// The `endpointMailboxes` property, unchecked (ADR-013 Amendment 2).
+    endpoint_mailboxes: Option<serde_json::Value>,
+}
+
+/// The chain spec file the operator configured, whichever source is used, or `None`
+/// when none is. A pinned `chain_spec_sha256` must match here too.
+pub fn configured_chain_spec(
+    settings: &ChainSettings,
+) -> Result<Option<ChainSpecDocument>, ChainError> {
+    if settings.chain_spec_path.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    let contents = std::fs::read_to_string(&settings.chain_spec_path).map_err(|error| {
+        ChainError::ChainSpec(format!(
+            "read chain spec {}: {error}",
+            settings.chain_spec_path.display()
+        ))
+    })?;
+    if let Some(pin) = settings.chain_spec_sha256.as_deref() {
+        if !eclipse::pin_matches(&eclipse::spec_sha256_hex(contents.as_bytes()), pin) {
+            return Err(ChainError::ChainSpec(
+                "the chain spec does not match the pinned chain_spec_sha256".into(),
+            ));
+        }
+    }
+    ChainSpecDocument::parse(&contents).map(Some)
 }
 
 impl ChainSpecDocument {
@@ -249,6 +278,15 @@ impl ChainSpecDocument {
                 ),
             );
         }
+        let genesis_sha256 = sha2::Sha256::digest(
+            serde_json::to_vec(&serde_json::json!([id, value.get("genesis")]))
+                .map_err(|error| ChainError::ChainSpec(format!("re-serialize genesis: {error}")))?,
+        )
+        .into();
+        let endpoint_mailboxes = value
+            .get("properties")
+            .and_then(|properties| properties.get("endpointMailboxes"))
+            .cloned();
         let sanitized_json = serde_json::to_string(&value)
             .map_err(|error| ChainError::ChainSpec(format!("re-serialize chain spec: {error}")))?;
 
@@ -258,7 +296,21 @@ impl ChainSpecDocument {
             state_root_hash,
             original_boot_nodes,
             sanitized_json,
+            genesis_sha256,
+            endpoint_mailboxes,
         })
+    }
+
+    /// SHA-256 over the spec's `id` and `genesis`: which chain the file describes.
+    /// Known before any sync, and unchanged when only the properties or the boot
+    /// nodes change. It is not the genesis block hash.
+    pub fn genesis_sha256(&self) -> [u8; 32] {
+        self.genesis_sha256
+    }
+
+    /// The network's published mailbox list, as written. The caller checks it.
+    pub fn endpoint_mailboxes(&self) -> Option<&serde_json::Value> {
+        self.endpoint_mailboxes.as_ref()
     }
 
     /// The spec's genesis state root when the export carries one (see the
@@ -436,6 +488,53 @@ mod tests {
             "bootNodes": boot_nodes,
         })
         .to_string()
+    }
+
+    /// The saved validator list is bound to `genesis_sha256` (ADR-013 Amendment 2): a
+    /// new mailbox list or boot node must not change it, another chain must.
+    #[test]
+    fn the_genesis_digest_ignores_the_properties_and_the_boot_nodes() {
+        let base: serde_json::Value = serde_json::from_str(&spec_json(vec![])).unwrap();
+        let digest = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut spec = base.clone();
+            change(&mut spec);
+            ChainSpecDocument::parse(&spec.to_string())
+                .unwrap()
+                .genesis_sha256()
+        };
+        let original = digest(&|_| {});
+        assert_eq!(
+            original,
+            digest(&|spec| {
+                spec["properties"] = serde_json::json!({"endpointMailboxes": [1]});
+                spec["bootNodes"] = serde_json::json!(["/ip4/192.0.2.1/tcp/30333"]);
+            })
+        );
+        assert_ne!(
+            original,
+            digest(&|spec| spec["genesis"]["stateRootHash"] = "cd".repeat(32).into())
+        );
+        assert_ne!(original, digest(&|spec| spec["id"] = "other".into()));
+    }
+
+    #[test]
+    fn the_configured_spec_gives_the_mailbox_list_and_obeys_the_pin() {
+        let file = std::env::temp_dir().join(format!("mailbox-spec-{}", std::process::id()));
+        let mut spec: serde_json::Value = serde_json::from_str(&spec_json(vec![])).unwrap();
+        spec["properties"] = serde_json::json!({"endpointMailboxes": ["entry"]});
+        std::fs::write(&file, spec.to_string()).unwrap();
+        let mut settings = ChainSettings::default();
+        assert!(configured_chain_spec(&settings).unwrap().is_none());
+        settings.chain_spec_path = file.clone();
+        let list = configured_chain_spec(&settings).unwrap().unwrap();
+        assert_eq!(
+            list.endpoint_mailboxes(),
+            Some(&serde_json::json!(["entry"]))
+        );
+        settings.chain_spec_sha256 = Some("00".repeat(32));
+        assert!(configured_chain_spec(&settings).is_err());
+        std::fs::remove_file(&file).unwrap();
+        assert!(configured_chain_spec(&settings).is_err());
     }
 
     #[test]

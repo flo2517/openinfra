@@ -1,6 +1,6 @@
 // Package queueregistry is the queue node's admission check (ADR-073, policy
-// amendment, Proposed). The chain commits to a queue: queue_id_hash maps to
-// owner, commitment and retired. The full policy (the owner's producers and
+// amendment, Proposed). The chain commits to a queue: an owner and a
+// queue_id_hash map to a commitment, a version and retired. The full policy (the owner's producers and
 // consumers, bounded and sorted) is not on chain; the owner hands it to the
 // node, and the node accepts it only when the policy and the replica set hash
 // to the commitment the chain holds at a finalized block.
@@ -16,10 +16,9 @@ import (
 	"github.com/openinfra/network/pkg/tenantclient"
 )
 
-// Record is the on-chain entry for one queue_id_hash.
+// Record is the on-chain entry of one owner's queue_id_hash.
 type Record struct {
 	Found      bool
-	Owner      [32]byte
 	Commitment [32]byte
 	// Version counts the commitment's updates on chain (update_commitment).
 	Version uint32
@@ -29,7 +28,7 @@ type Record struct {
 // Chain reads the registry at the finalized head. An error means the read
 // failed, and the caller refuses.
 type Chain interface {
-	Queue(queueIDHash [32]byte) (Record, error)
+	Queue(owner, queueIDHash [32]byte) (Record, error)
 	FinalizedHeight() (uint64, error)
 }
 
@@ -78,7 +77,7 @@ func Admit(chain Chain, queueID []byte, policy tenantclient.QueuePolicy, replica
 		return nil, err
 	}
 	idHash := tenantclient.QueueIDHash(policy.Owner, queueID)
-	rec, err := chain.Queue(idHash)
+	rec, err := chain.Queue(policy.Owner, idHash)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrChainUnreadable, err)
 	}
@@ -142,7 +141,7 @@ func (a *Admitted) Current(chain Chain) error {
 // renew re-reads the queue record and compares its commitment with the stored
 // policy. Only a read failure is ErrChainUnreadable; anything else is final.
 func (a *Admitted) renew(chain Chain, height uint64) error {
-	rec, err := chain.Queue(tenantclient.QueueIDHash(a.Policy.Owner, a.QueueID))
+	rec, err := chain.Queue(a.Policy.Owner, tenantclient.QueueIDHash(a.Policy.Owner, a.QueueID))
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrChainUnreadable, err)
 	}

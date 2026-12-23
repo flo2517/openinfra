@@ -28,7 +28,7 @@ func TestEncodedCallCarriesTheRequiredZone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const zoneAt = 2 + 32 + 1 + 4 + 8 + 8
+	const zoneAt = 2 + 32 + 1 + 4 + 8 + 8 + 1 // profile, then requirements: cpu, ram, storage, gpu
 	want := append(append([]byte{}, blockchainbridge.CompactUint(uint64(len(zone)))...), zone...)
 	if got := call[zoneAt : zoneAt+len(want)]; !bytes.Equal(got, want) {
 		t.Fatalf("required_zone bytes = %x, want %x", got, want)
@@ -43,7 +43,7 @@ func TestEncodedCallWithoutAZoneHasAnEmptyZoneField(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const zoneAt = 2 + 32 + 1 + 4 + 8 + 8
+	const zoneAt = 2 + 32 + 1 + 4 + 8 + 8 + 1 // profile, then requirements: cpu, ram, storage, gpu
 	if call[zoneAt] != 0 {
 		t.Fatalf("zone length byte = %d, want 0", call[zoneAt])
 	}

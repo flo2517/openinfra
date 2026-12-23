@@ -86,6 +86,10 @@ impl WeightInfo for () {
 /// millicores, available ram MB, available storage GB).
 pub trait CandidateSource<AccountId> {
     fn candidate_info(provider: &AccountId) -> Option<(alloc::vec::Vec<u8>, bool, u32, u64, u64)>;
+    /// ADR-054: offered GPUs not yet reserved. The default is fail-closed.
+    fn available_gpus(_provider: &AccountId) -> u8 {
+        0
+    }
 }
 
 /// ADR-038 §4's capacity ledger, as pallet-resource-market exposes it
@@ -95,6 +99,8 @@ pub trait CandidateSource<AccountId> {
 pub trait CapacityLedger<AccountId> {
     fn reserve(provider: &AccountId, cpu: u32, ram: u64, storage: u64) -> DispatchResult;
     fn release(provider: &AccountId, cpu: u32, ram: u64, storage: u64);
+    fn reserve_gpus(provider: &AccountId, count: u8) -> DispatchResult;
+    fn release_gpus(provider: &AccountId, count: u8);
 }
 
 /// The reputation seam. The vector is the on-chain
@@ -254,6 +260,9 @@ pub mod pallet {
         pub cpu_millicores: u32,
         pub ram_mb: u64,
         pub storage_gb: u64,
+        /// ADR-054: whole GPUs, 0 = none. A provider without that many
+        /// free GPUs is not a candidate.
+        pub gpu_count: u8,
     }
 
     /// schedule_workload's constraints (ADR-038 §5). `required_zone` empty =
@@ -661,6 +670,13 @@ pub mod pallet {
     #[pallet::getter(fn scheduled_lease)]
     pub type ScheduledLeases<T: Config> =
         StorageMap<_, Blake2_128Concat, u64, SchedulingRecord<T>, OptionQuery>;
+
+    /// Whole GPUs reserved for a scheduled lease (ADR-054). Absent = 0. The
+    /// Agent reads it so a delivered spec cannot ask for more than the chain
+    /// reserved.
+    #[pallet::storage]
+    #[pallet::getter(fn scheduled_gpus)]
+    pub type ScheduledGpus<T: Config> = StorageMap<_, Blake2_128Concat, u64, u8, ValueQuery>;
 
     /// ADR-045 §4's per-lease delivery locators (issue #229 slice 2):
     /// schedule_workload's `delivery` argument, stored per lease and
@@ -1713,11 +1729,21 @@ pub mod pallet {
             let Some(record) = ScheduledLeases::<T>::get(lease_id) else {
                 return;
             };
+            Self::release_scheduled_gpus(lease_id, &record.provider);
             let Some(consumer) = Self::consumer_of_record(&record) else {
                 return;
             };
             Self::release_deposit(&consumer, lease_id);
             Self::remove_pending(&consumer, lease_id);
+        }
+
+        /// `take` makes this idempotent across abandonment and the
+        /// terminal hook.
+        fn release_scheduled_gpus(lease_id: u64, provider: &T::AccountId) {
+            let count = ScheduledGpus::<T>::take(lease_id);
+            if count > 0 {
+                T::CapacityLedger::release_gpus(provider, count);
+            }
         }
 
         /// The consumer that submitted `record`'s schedule_workload --
@@ -1749,6 +1775,7 @@ pub mod pallet {
                     record.storage,
                 );
             }
+            Self::release_scheduled_gpus(lease_id, &record.provider);
             ScheduledLeases::<T>::remove(lease_id);
             // The lease can no longer be activated.
             T::LeaseCreator::close_unstarted_lease(lease_id);
@@ -1934,6 +1961,10 @@ pub mod pallet {
                 requirements.ram_mb,
                 requirements.storage_gb,
             )?;
+            T::CapacityLedger::reserve_gpus(&provider, requirements.gpu_count)?;
+            if requirements.gpu_count > 0 {
+                ScheduledGpus::<T>::insert(lease_id, requirements.gpu_count);
+            }
             T::LeaseCreator::create_lease(
                 caller.clone(),
                 lease_id,
@@ -2072,6 +2103,11 @@ pub mod pallet {
             }
             let (zone, virtualization_capable, avail_cpu, avail_ram, avail_storage) =
                 T::CandidateSource::candidate_info(provider)?;
+            if requirements.gpu_count > 0
+                && T::CandidateSource::available_gpus(provider) < requirements.gpu_count
+            {
+                return None;
+            }
 
             // Hard constraints first -- the same fail-closed shapes as
             // rank.go's zone/VM/min-reputation exclusions: no neutral

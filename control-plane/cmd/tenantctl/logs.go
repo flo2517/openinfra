@@ -50,6 +50,7 @@ func runLogs(args []string) error {
 	root := flags.String("root", "", "the tenant's secrets root file (with --from-storage)")
 	key := flags.String("key", "", "the wallet seed file, for the storage client key (with --from-storage)")
 	acceptLaterStart := flags.Bool("accept-later-start", false, "accept that the stream now starts later, e.g. after retention removed its old batches (shorter or re-sealed streams still alert). For a single read by a person, not for scripts: it moves the remembered start")
+	oldHeads := flags.Bool("old-heads", false, "list the head objects the tenant could remove: all but the newest three verified per segment, never the head the saved progress relies on. Read-only: nothing is deleted (deletion waits for the storage listing)")
 	acceptFork := flags.String("accept-fork", "", "accept named forks, comma-separated, each <sequence>:<segment>:<segment> (SG6). A named fork is reported with both branches; its records are not printed yet")
 	raw := flags.Bool("raw", false, "print payload control bytes as they are (default: escaped, so a payload cannot forge or hide a report line)")
 	strict := flags.Bool("strict", false, "exit 3 when a gap is declared, 4 when the stream has no closing record (for scripts)")
@@ -164,11 +165,31 @@ func runLogs(args []string) error {
 	if err != nil {
 		return fmt.Errorf("read the finalized height: %w", err)
 	}
-	heads, offChain, err := headsOnChain(rpc, heads, finalized)
+	heads, unchecked, offChain, err := headsOnChain(rpc, heads, finalized)
 	if err != nil {
 		return err
 	}
+	if unchecked > 0 {
+		fmt.Fprintf(os.Stderr, "%d head(s) are newer than the reader's finalized height and cannot be checked yet; the age shown is from the newest checked head\n", unchecked)
+	}
 	reportHeads(os.Stderr, heads, refusedHeads+offChain, report, finalized)
+	report.HeadHeight = newestHeight(heads)
+	if *oldHeads {
+		var mustKeep uint64
+		if file, err := readProgress(progressPath(*pinPath)); err == nil {
+			if point := findPoint(file, hex.EncodeToString(genesis[:]), *leaseID, *streamName); point != nil {
+				mustKeep = point.HeadHeight
+			}
+		}
+		names, err := oldHeadNames(dir, *leaseID, stream, composite, genesis, headsKept, mustKeep)
+		if err != nil {
+			return err
+		}
+		for _, name := range names {
+			fmt.Fprintf(os.Stdout, "old head (not deleted): %s\n", name)
+		}
+		fmt.Fprintf(os.Stderr, "%d old head(s) listed; deleting them needs the storage listing (ADR-068 slice 4)\n", len(names))
+	}
 	if err := applyProgress(progressPath(*pinPath), genesis, *leaseID, *streamName, report, *acceptLaterStart, os.Stderr); err != nil {
 		return err
 	}
@@ -186,8 +207,10 @@ type logReport struct {
 	Spans []linkSpan
 	// Started, From and Last are the verified range: the first and last verified sequence.
 	Started bool
-	From    uint64
-	Last    uint64
+	// HeadHeight is the highest checked head height of this read (0 when none; SG18).
+	HeadHeight uint64
+	From       uint64
+	Last       uint64
 	// ClosingRecord is whether the stream says it ended. The batch format has no
 	// closing record yet (ADR-053 Amendment 4), so it is always false.
 	ClosingRecord bool
@@ -335,6 +358,10 @@ const maxHeadFileBytes = 64 * 1024
 
 const maxSealedFileBytes = observationbatch.MaxEnvelopeBytes + observationbatch.MaxSignatureBytes + 1024
 
+// headTriesPerSegment bounds how many head files of one segment the reader opens, so that junk
+// names cannot make it read the whole folder (SG19).
+const headTriesPerSegment = 12
+
 // headsKept is how many heads per segment the reader fetches and verifies: the newest few. Older
 // heads stay in the store (SG17); the reader does not download or verify all of them.
 const headsKept = 3
@@ -370,54 +397,134 @@ func readHeads(dir string, leaseID uint64, stream observationbatch.Stream, signe
 	var heads []observationbatch.Head
 	refused := 0
 	for _, list := range bySegment {
+		// The height in a name is a hint: nobody signed it (SG19). Go down the list, newest name
+		// first, until headsKept heads verify, with a bound on the tries.
 		sort.Slice(list, func(i, j int) bool { return list[i].height > list[j].height })
-		if len(list) > headsKept {
-			list = list[:headsKept]
-		}
-		for _, c := range list {
-			info, err := os.Stat(filepath.Join(dir, c.name))
-			if err != nil {
-				return nil, 0, fmt.Errorf("stat %s: %w", c.name, err)
+		kept := 0
+		for tries, c := range list {
+			if kept == headsKept || tries == headTriesPerSegment {
+				break
 			}
-			if info.Size() > maxHeadFileBytes {
+			head, ok, err := readVerifiedHead(dir, c.name, signer, genesis, leaseID, stream)
+			if err != nil {
+				return nil, 0, err
+			}
+			if !ok {
 				refused++
 				continue
 			}
-			blob, err := os.ReadFile(filepath.Join(dir, c.name))
-			if err != nil {
-				return nil, 0, fmt.Errorf("read %s: %w", c.name, err)
-			}
-			head, err := observationbatch.DecodeHead(blob)
-			if err != nil || observationbatch.VerifyHead(signer, head) != nil || head.Genesis != genesis {
-				refused++
-				continue
-			}
-			if head.LeaseID == leaseID && head.Stream == stream {
-				heads = append(heads, head)
-			}
+			heads = append(heads, head)
+			kept++
 		}
 	}
 	return heads, refused, nil
 }
 
+// readVerifiedHead reads one head file and reports whether it verifies for this stream and chain.
+func readVerifiedHead(dir, name string, signer []byte, genesis [32]byte, leaseID uint64, stream observationbatch.Stream) (observationbatch.Head, bool, error) {
+	info, err := os.Stat(filepath.Join(dir, name))
+	if err != nil {
+		return observationbatch.Head{}, false, fmt.Errorf("stat %s: %w", name, err)
+	}
+	if info.Size() > maxHeadFileBytes {
+		return observationbatch.Head{}, false, nil
+	}
+	blob, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil {
+		return observationbatch.Head{}, false, fmt.Errorf("read %s: %w", name, err)
+	}
+	head, err := observationbatch.DecodeHead(blob)
+	if err != nil || observationbatch.VerifyHead(signer, head) != nil || head.Genesis != genesis {
+		return observationbatch.Head{}, false, nil
+	}
+	if head.LeaseID != leaseID || head.Stream != stream {
+		return observationbatch.Head{}, false, nil
+	}
+	return head, true, nil
+}
+
+// headAheadSlack is how many finalized blocks above the reader's own finalized height a head may
+// be and still be read: the reader's view can lag by a few blocks. Further ahead it is refused
+// (SG20): a head that cannot be checked must not become the newest one.
+const headAheadSlack = 3
+
+// newestHeight is the highest height among the checked heads, 0 when there are none.
+func newestHeight(heads []observationbatch.Head) uint64 {
+	var highest uint64
+	for _, h := range heads {
+		if h.Height > highest {
+			highest = h.Height
+		}
+	}
+	return highest
+}
+
+// oldHeadNames lists the head objects of a stream that could be removed: per segment, all but the
+// newest `keep` verified heads, and never a head at mustKeepHeight, the one the saved progress relies
+// on. Every head file is verified, because the listing decides what is kept. Nothing is deleted here.
+func oldHeadNames(dir string, leaseID uint64, stream observationbatch.Stream, signer []byte, genesis [32]byte, keep int, mustKeepHeight uint64) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("read the batches directory: %w", err)
+	}
+	type verified struct {
+		name string
+		head observationbatch.Head
+	}
+	bySegment := map[[16]byte][]verified{}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), observationbatch.HeadSuffix) {
+			continue
+		}
+		head, ok, err := readVerifiedHead(dir, entry.Name(), signer, genesis, leaseID, stream)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			bySegment[head.Segment] = append(bySegment[head.Segment], verified{name: entry.Name(), head: head})
+		}
+	}
+	var names []string
+	for _, list := range bySegment {
+		sort.Slice(list, func(i, j int) bool {
+			if list[i].head.Height != list[j].head.Height {
+				return list[i].head.Height > list[j].head.Height
+			}
+			return list[i].name < list[j].name
+		})
+		for i, v := range list {
+			if i < keep || v.head.Height == mustKeepHeight {
+				continue
+			}
+			names = append(names, v.name)
+		}
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
 // headsOnChain keeps the heads whose block hash is the hash of the finalized block at their height
 // (SG15). A head at a height above the reader's finalized height cannot be checked yet and is kept
 // with "age unknown" from reportHeads. Returns the kept heads and how many were refused.
-func headsOnChain(rpc queueregistry.RPC, heads []observationbatch.Head, finalized uint64) ([]observationbatch.Head, int, error) {
+func headsOnChain(rpc queueregistry.RPC, heads []observationbatch.Head, finalized uint64) (checked []observationbatch.Head, unchecked, refused int, err error) {
 	var kept []observationbatch.Head
-	refused := 0
 	for _, h := range heads {
+		if h.Height > finalized+headAheadSlack {
+			refused++
+			continue
+		}
 		if h.Height > finalized {
-			kept = append(kept, h)
+			// Within the slack: its block cannot be checked yet, so it is not the newest checked head.
+			unchecked++
 			continue
 		}
 		raw, err := rpc.Call("chain_getBlockHash", h.Height)
 		if err != nil {
-			return nil, 0, fmt.Errorf("read the finalized block at height %d: %w", h.Height, err)
+			return nil, 0, 0, fmt.Errorf("read the finalized block at height %d: %w", h.Height, err)
 		}
 		var text string
 		if err := json.Unmarshal(raw, &text); err != nil {
-			return nil, 0, fmt.Errorf("chain_getBlockHash: %w", err)
+			return nil, 0, 0, fmt.Errorf("chain_getBlockHash: %w", err)
 		}
 		want, err := hex.DecodeString(strings.TrimPrefix(text, "0x"))
 		if err != nil || len(want) != 32 || !bytes.Equal(want, h.BlockHash[:]) {
@@ -426,7 +533,7 @@ func headsOnChain(rpc queueregistry.RPC, heads []observationbatch.Head, finalize
 		}
 		kept = append(kept, h)
 	}
-	return kept, refused, nil
+	return kept, unchecked, refused, nil
 }
 
 // reportHeads says what the newest verified head shows (SG4). It never says the stream is

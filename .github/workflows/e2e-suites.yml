@@ -46,10 +46,10 @@ on:
       groups:
         description: >-
           Parallel mode: groups separated by commas; suites inside a group separated by
-          spaces, run in that order on the group's stack. Same allowlist as single mode.
+          spaces, run in that order on the group's stack. Same allowlist as single mode. Put "pull:" in front of a group (for example "pull:90") to run that group's stack with the Compose Agent in pull mode; other groups use agent_chain_mode.
           A suite that is missing from tests/e2e/suites makes the run red.
         required: false
-        default: "90,84,94,60,70,71,40 75,88,89,99"
+        default: "pull:90,84,94,60,70,pull:71,40 75 87,88,89,85,76,80,86,91,92,95,97,10,20,50,96,98,99"
         type: string
       k9_attestation:
         description: >-
@@ -87,13 +87,19 @@ jobs:
         id: groups
         env:
           GROUPS: ${{ inputs.groups }}
+          DEFAULT_MODE: ${{ inputs.agent_chain_mode }}
         run: |
           set -euo pipefail
-          allowed="40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 94 95 96 97 98 99"
+          allowed="10 20 40 50 60 70 71 75 76 80 84 85 86 87 88 89 90 91 92 94 95 96 97 98 99"
           lines=()
           IFS=',' read -r -a groups <<< "$GROUPS"
           [[ ${#groups[@]} -gt 0 ]] || { echo "e2e-suites: no groups given" >&2; exit 1; }
           for group in "${groups[@]}"; do
+            # "pull:" in front of a group runs that group's stack in pull mode;
+            # any other group uses the workflow's agent_chain_mode input.
+            mode="$DEFAULT_MODE"
+            group="${group#"${group%%[![:space:]]*}"}"
+            if [[ "$group" == pull:* ]]; then mode=pull; group="${group#pull:}"; fi
             names=()
             for token in $group; do
               case " $allowed " in
@@ -105,9 +111,9 @@ jobs:
               names+=("$token")
             done
             [[ ${#names[@]} -gt 0 ]] || { echo "e2e-suites: an empty group in '$GROUPS'" >&2; exit 1; }
-            lines+=("${names[*]}")
+            lines+=("$mode"$'\t'"${names[*]}")
           done
-          matrix=$(printf '%s\n' "${lines[@]}" | jq -R -s -c 'split("\n") | map(select(length > 0)) | map({suites: .}) | {include: .}')
+          matrix=$(printf '%s\n' "${lines[@]}" | jq -R -s -c 'split("\n") | map(select(length > 0)) | map(split("\t") | {mode: .[0], suites: .[1]}) | {include: .}')
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           echo "Parallel groups: $matrix"
 
@@ -149,7 +155,7 @@ jobs:
           REQUESTED: ${{ inputs.suites }}
         run: |
           set -euo pipefail
-          allowed="40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 94 95 96 97 98 99"
+          allowed="10 20 40 50 60 70 71 75 76 80 84 85 86 87 88 89 90 91 92 94 95 96 97 98 99"
           names=()
           for token in $REQUESTED; do
             case " $allowed " in
@@ -175,7 +181,10 @@ jobs:
       # before the build if the runner's kernel lost the module.
       - name: Load WireGuard for suites 90 and 99
         if: contains(steps.plan.outputs.names, '99-') || contains(steps.plan.outputs.names, '90-')
-        run: sudo modprobe wireguard
+        run: |
+          sudo modprobe wireguard
+          lsmod | grep -q "^wireguard " || { echo "::error::WireGuard did not load: suites 90 and 99 need the module"; exit 1; }
+          echo "WireGuard loaded"
 
       - name: Set up Go
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
@@ -328,7 +337,7 @@ jobs:
             # blocks, about 30 minutes) before its reward row; suite 84 waits for block 540;
             # suites 88 and 89 (K6) wait for validator rounds to close.
             suite_limit=1800
-            case " $name " in *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 91-"*) suite_limit=3600 ;; *" 84-"*|*" 88-"*|*" 99-"*) suite_limit=3600 ;; esac
+            case " $name " in *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 76-"*|*" 80-"*|*" 84-"*|*" 85-"*|*" 86-"*|*" 87-"*|*" 88-"*|*" 91-"*|*" 92-"*|*" 95-"*|*" 97-"*|*" 99-"*|*" 10-"*|*" 20-"*|*" 50-"*|*" 96-"*|*" 98-"*) suite_limit=3600 ;; esac
             out="$RUNNER_TEMP/suite-output-$name.txt"
             E2E_FUNCTIONS="$fn" E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" \
               E2E_SUITE_TIMEOUT_SECONDS="$suite_limit" tests/e2e/run.sh "$name" 2>&1 | tee "$out" || rc=$?
@@ -473,7 +482,7 @@ jobs:
           SUITES: ${{ matrix.suites }}
         run: |
           set -euo pipefail
-          allowed="40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 94 95 96 97 98 99"
+          allowed="10 20 40 50 60 70 71 75 76 80 84 85 86 87 88 89 90 91 92 94 95 96 97 98 99"
           names=()
           for token in $SUITES; do
             case " $allowed " in
@@ -496,7 +505,10 @@ jobs:
 
       - name: Load WireGuard for suites 90 and 99
         if: contains(steps.plan.outputs.names, '99-') || contains(steps.plan.outputs.names, '90-')
-        run: sudo modprobe wireguard
+        run: |
+          sudo modprobe wireguard
+          lsmod | grep -q "^wireguard " || { echo "::error::WireGuard did not load: suites 90 and 99 need the module"; exit 1; }
+          echo "WireGuard loaded"
 
       - name: Set up Go
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
@@ -567,7 +579,7 @@ jobs:
           buildx-cache-dir: ${{ runner.temp }}/buildx-cache
           node-cache-dir: ${{ runner.temp }}/buildx-node-cache
           onchain-scheduling: ${{ steps.plan.outputs.onchain }}
-          agent-chain-mode: ${{ inputs.agent_chain_mode }}
+          agent-chain-mode: ${{ matrix.mode }}
 
       - name: Check the runtime version served by the node
         run: |
@@ -595,7 +607,7 @@ jobs:
             case " $name " in *" 98-"*) fn=1 ;; esac
             rc=0
             suite_limit=1800
-            case " $name " in *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 91-"*) suite_limit=3600 ;; *" 84-"*|*" 88-"*|*" 99-"*) suite_limit=3600 ;; esac
+            case " $name " in *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 76-"*|*" 80-"*|*" 84-"*|*" 85-"*|*" 86-"*|*" 87-"*|*" 88-"*|*" 91-"*|*" 92-"*|*" 95-"*|*" 97-"*|*" 99-"*|*" 10-"*|*" 20-"*|*" 50-"*|*" 96-"*|*" 98-"*) suite_limit=3600 ;; esac
             out="$RUNNER_TEMP/suite-output-$name.txt"
             E2E_FUNCTIONS="$fn" E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" \
               E2E_SUITE_TIMEOUT_SECONDS="$suite_limit" tests/e2e/run.sh "$name" 2>&1 | tee "$out" || rc=$?

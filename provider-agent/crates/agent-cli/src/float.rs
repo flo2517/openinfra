@@ -202,7 +202,7 @@ pub fn spawn_monitor(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use agent_chain::codec;
     use agent_chain::verifier::{
@@ -321,8 +321,8 @@ mod tests {
     /// The minimal [`ChainVerifier`] the reading path touches: only
     /// `read_storage_finalized` is exercised; every other method is
     /// unreachable from this module and refuses loudly if ever called.
-    struct FakeVerifier {
-        storage: Option<Vec<u8>>,
+    pub(crate) struct FakeVerifier {
+        pub(crate) storage: Option<Vec<u8>>,
     }
 
     #[async_trait::async_trait]

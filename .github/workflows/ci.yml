@@ -266,7 +266,9 @@ jobs:
           #     Without this path, the drift guard is only checked by
           #     chance -- the next unrelated provider-agent PR would go
           #     red on main (issue #291's review, 2026-12-09).
-          if grep -qE "^(provider-agent|protocol|blockchain/runtime)/" "${CHANGED_FILE}"; then
+          # tests/e2e and deployments: provider-agent's pinned-image test reads those
+          # files (every digest-pinned reference in them must be accepted).
+          if grep -qE "^(provider-agent|protocol|blockchain/runtime|tests/e2e|deployments)/" "${CHANGED_FILE}"; then
             echo "Relevant paths changed: running in full."
             echo "run=true" >> "${GITHUB_OUTPUT}"
             exit 0
@@ -1031,7 +1033,7 @@ jobs:
           echo "benchmarking blob: $BLOB"
           ./target/release/openinfra-node benchmark pallet \
             --runtime "$BLOB" \
-            --pallet=pallet_scheduling,pallet_openinfra_lease,pallet_governance,pallet_provider_registry,pallet_escrow,pallet_network_validator,pallet_keys,pallet_resource_market,pallet_openinfra_rewards,pallet_availability,pallet_provider_slashing,pallet_mesh \
+            --pallet=pallet_scheduling,pallet_openinfra_lease,pallet_governance,pallet_provider_registry,pallet_escrow,pallet_network_validator,pallet_keys,pallet_resource_market,pallet_openinfra_rewards,pallet_availability,pallet_provider_slashing,pallet_mesh,pallet_gateway,pallet_storage,pallet_queue_registry,pallet_epoch \
             --extrinsic='*' \
             --steps=10 \
             --repeat=20 \

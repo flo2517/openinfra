@@ -81,6 +81,10 @@ pub trait Config:
     + pallet_resource_market::Config
     + pallet_scheduling::Config
     + pallet_timestamp::Config
+    + pallet_gateway::Config
+    + pallet_storage::Config
+    + pallet_epoch::Config
+    + pallet_queue_registry::Config
 {
     /// ADR-046 §3 (issue #230): endows `who` with `amount` of the
     /// runtime's balance. The deposit holds are Exact -- a benchmark
@@ -144,6 +148,10 @@ pub struct ProviderRegistryBench<T: Config>(pallet_provider_registry::Pallet<T>)
 /// pallet's own name (`pallet_governance`).
 pub struct GovernanceBench<T: Config>(pallet_governance::Pallet<T>);
 
+/// The `#[benchmarks]`-generated `Benchmarking` impl target for the storage
+/// suite (ADR-074): `set_manifest` and `remove_bucket`.
+pub struct StorageBench<T: Config>(pallet_storage::Pallet<T>);
+
 /// The workload requirements every benchmark asks for (1 core / 100 MB /
 /// 10 GB -- the same figures `pallet-lease`'s hook tests seed), against an
 /// offer with generous headroom so available capacity never becomes the
@@ -197,6 +205,13 @@ pub fn fund_scheduled_escrow<T: Config>(consumer: &T::AccountId, lease_id: u64) 
             network_mb_per_second: 1,
         },
     ));
+}
+
+/// A bounded byte string at its bound.
+fn filled<S: Get<u32>>(byte: u8) -> frame_support::BoundedVec<u8, S> {
+    alloc::vec![byte; S::get() as usize]
+        .try_into()
+        .expect("exactly the bound")
 }
 
 /// The mesh network every suite joins.
@@ -300,11 +315,16 @@ pub fn seed_candidate<T: Config>(provider: &T::AccountId) {
             cpu: OFFER_CPU,
             ram: OFFER_RAM,
             storage: OFFER_STORAGE,
-            capabilities: Default::default(),
-            zone: Default::default(),
-            virtualization_capable: false,
+            // The largest offer record: every bounded field at its bound.
+            capabilities: filled(b'c'),
+            zone: filled(b'z'),
+            virtualization_capable: true,
+            gpu_count: <T as pallet_resource_market::Config>::MaxGpusPerOffer::get(),
+            gpu_class: filled(b'g'),
         },
     );
+    // ADR-054: the committed-GPU read is a hit, like the ledger's below.
+    pallet_resource_market::CommittedGpus::<T>::insert(provider, 1);
     // ValueQuery ledger: seeded explicitly so the scan's committed-ledger
     // read is a hit like production's, not a default-valued miss.
     pallet_resource_market::Committed::<T>::insert(
@@ -334,16 +354,19 @@ pub fn requirements() -> pallet_scheduling::BoundedRequirements {
         cpu_millicores: REQ_CPU,
         ram_mb: REQ_RAM,
         storage_gb: REQ_STORAGE,
+        // ADR-054: a GPU request takes the extra read per candidate and the
+        // two extra writes, so it is the path the weight is measured on.
+        gpu_count: 1,
     }
 }
 
-/// No zone constraint, no reputation floor, no VM requirement: the
-/// constraint set every seeded candidate satisfies.
+/// A full-length zone, a reputation floor and a VM requirement, so every
+/// filter runs: the constraint set every seeded candidate satisfies.
 pub fn constraints<T: Config>() -> pallet_scheduling::BoundedConstraints<T> {
     pallet_scheduling::BoundedConstraints {
-        required_zone: Default::default(),
-        min_reputation_bps: 0,
-        requires_vm: false,
+        required_zone: filled(b'z'),
+        min_reputation_bps: 1,
+        requires_vm: true,
     }
 }
 
@@ -388,10 +411,13 @@ pub fn fill_mirror<T: Config>(member: Option<&T::AccountId>) {
 
 pub mod availability;
 pub mod benchmarks;
+pub mod epoch;
 pub mod escrow;
+pub mod gateway;
 pub mod keys;
 pub mod market;
 pub mod mesh;
+pub mod queue_registry;
 pub mod ratings;
 pub mod rewards;
 pub mod slashing;

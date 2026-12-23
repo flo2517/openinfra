@@ -7,9 +7,11 @@ the clock or the saved state misbehaves.
 
 ## Configuration
 
-Set `AGENT_ENDPOINT_MAILBOXES` to a comma-separated list of mailbox base URLs,
-together with `AGENT_TLS_CERT_FILE` (the serving certificate) and an advertised
-endpoint. Optional: `AGENT_ENDPOINT_INGRESS_KBPS` and `AGENT_ENDPOINT_EGRESS_KBPS`
+On a network whose chain spec publishes a mailbox list, nothing names the mailboxes:
+the Agent publishes to every one of them (see "The published mailbox list"). It needs
+`AGENT_TLS_CERT_FILE` (the serving certificate) and an advertised endpoint. To use
+other mailboxes, set `AGENT_ENDPOINT_MAILBOXES` to a comma-separated list of base
+URLs. Optional: `AGENT_ENDPOINT_INGRESS_KBPS` and `AGENT_ENDPOINT_EGRESS_KBPS`
 (declared bandwidth, kilobits per second).
 
 - A mailbox URL is `https://host[:port][/prefix]`, for the Agent and for the
@@ -32,21 +34,52 @@ endpoint. Optional: `AGENT_ENDPOINT_INGRESS_KBPS` and `AGENT_ENDPOINT_EGRESS_KBP
   proxy's address and so one budget. Expose the mailbox directly, or set the limit
   at the proxy. Reads and idle connections on the mailbox time out (30 s and 60 s).
 
+## The published mailbox list
+
+The chain spec's `endpointMailboxes` property lists the network's mailboxes, each with
+its operator and its own CA certificate (ADR-013 Amendment 2). Providers and validators
+must use common mailboxes: a provider the validators find no record of is scored zero.
+
+- **Agent:** it reads the list from `chain_spec_path`.
+- **Validator:** set `VALIDATOR_CHAIN_SPEC_FILE` to the spec file published with the
+  network. The list is never asked of the node.
+- Both log the list's hash at start. Compare it with the one the network published.
+  `networkvalidator mailboxes <chain-spec.json>` checks a file and prints its hash.
+- A malformed list stops both at start.
+- `AGENT_ENDPOINT_MAILBOXES` and `VALIDATOR_ENDPOINT_MAILBOXES` replace the list, with a
+  warning. If none of your mailboxes is on the list, the Agent logs an error every hour:
+  add one of the list, or unset the variable.
+- A new list is a new spec file and a restart. Update the Agents first, then the
+  validators, and update `chain_spec_sha256` where it is set.
+
+To publish or change the list, write the entries in a JSON file (`url`, `operator`,
+`ca`), put them in the spec, and check the result before you publish it:
+
+```bash
+jq --slurpfile list mailboxes.json '.properties.endpointMailboxes = $list[0]' \
+  chain-spec.json > chain-spec-new.json
+networkvalidator mailboxes chain-spec-new.json
+```
+
+This does not change the genesis. Keep entries of at least two operators in common
+between the old and the new list until every operator has moved.
+
 ## TLS to the mailboxes
 
 A record is signed, so nobody on the path can forge one. "No record for this
 provider" is not signed, and it lowers the provider's score. Only the connection
 to the mailbox shows who gave that answer, so both sides use `https://`.
 
-- `AGENT_ENDPOINT_MAILBOX_CA_FILE` (Agent) and `VALIDATOR_ENDPOINT_MAILBOX_CA_FILE`
-  (validator) name a PEM file with the certificates that sign the mailboxes'
-  certificates, one or more per operator. It is required as soon as one mailbox is
-  `https://`; without it the Agent and the validator do not start.
+- The published list carries each mailbox's CA certificate. With your own list,
+  `AGENT_ENDPOINT_MAILBOX_CA_FILE` (Agent) and `VALIDATOR_ENDPOINT_MAILBOX_CA_FILE`
+  (validator) name the PEM files: comma-separated, one per mailbox, in the same order.
+  They are required as soon as one mailbox is `https://`; without them the Agent and
+  the validator do not start.
 - The system's public authorities are not used. ADR-048 allows Ed25519 certificates
   only, which they do not issue. Get each operator's CA certificate from the
   operator over a channel you trust.
-- Every authority in the file is trusted for every mailbox in the list. List only
-  authorities of mailboxes you use.
+- Each mailbox is verified with its own file only. A single file for several mailboxes
+  is accepted, but the validator then counts them as one (see "The dashboard fallback").
 - The connection is TLS 1.3 with X25519MLKEM768 or X25519. The certificate must name
   the host or the IP address in the URL.
 - `http://` is refused unless `AGENT_ALLOW_HTTP_MAILBOXES=true` (Agent) or
@@ -94,17 +127,18 @@ In every other case (a mailbox down, timing out, failing, or serving a record th
 does not verify; a provider that only just became live) nothing is submitted and
 the provider is retried after a backoff. A mailbox that is unreachable must never
 turn an honest provider into a failed one. Off needs
-`VALIDATOR_ENDPOINT_MAILBOXES`, and the K6 suite runs with it off.
+mailboxes, and the K6 suite runs with it off.
 
 Two rules settle a read with no record held (RR9c, RR9d, RR9e):
 
 - A record the provider itself signed that verifies but fails the endpoint rule
   (for example a private address) is the provider's answer. It is scored failed at
   once, with no grace period. It is not dialed, and the dashboard is not asked.
-- A "no record" verdict, or a refused verdict, needs at least two counted
-  mailboxes (one, when only one is configured). Every counted mailbox must answer
+- A "no record" verdict, or a refused verdict, needs counted mailboxes of at least two
+  parties. Mailboxes with the same host, a CA key in common or the same operator in the
+  published list are one party. Every counted mailbox must answer
   404 for "no record", and no counted mailbox may fail in the same read. Fewer
-  than two counted mailboxes give no verdict: nothing is scored.
+  than two counted parties give no verdict: nothing is scored.
 - A mailbox that has given no usable answer for ten minutes is left out of the
   count, with an error log that names its address. Its silence blocks the verdict
   until then, so the validator waits up to ten minutes per mailbox outage. Leaving
@@ -112,14 +146,16 @@ Two rules settle a read with no record held (RR9c, RR9d, RR9e):
 - Every read records every mailbox's outcome, including reads that end with a
   held record, so a mailbox that serves records is not treated as silent.
 
-- A mailbox answers 404 for an unknown provider only once it could accept records
-  for six minutes (`-endpoint-warmup`, default 6m). Before that it answers 503, so a
-  validator waits instead of scoring the provider as having no record. The time
-  counts from the first good read of the provider list, not from the start of the
-  process, and starts again after the list went stale (no good read for five
-  minutes), because the mailbox refuses every record in that state. Agents send
+- A mailbox answers 404 for a provider only once it could accept that provider's
+  record for six minutes (`-endpoint-warmup`, default 6m). Before that it answers 503,
+  so a validator waits instead of scoring the provider as having no record. The time
+  counts, for each key, from the first good read of the provider list that has it as
+  Verified or Active: a provider that just joined or just changed its key has the whole
+  window. It starts again for everyone after a start or after the list went stale (no
+  good read for five minutes), because the mailbox refuses every record in that state.
+  A key that is not live, and any key while the store is full, get 503. Agents send
   again every 300 s, or sooner after a refusal. `-endpoint-warmup 0` is a dev setting.
-- One configured mailbox gives no "no record" or refused verdict unless the
+- A single party gives no "no record" or refused verdict unless the
   validator sets `VALIDATOR_SINGLE_MAILBOX_VERDICTS=true`, a test setting. The
   validator warns at start when it is not set.
 
@@ -127,8 +163,8 @@ A real network needs at least two mailboxes, and three of different operators
 are better: with two, one long outage stops "no record" verdicts until it ends
 (providers without a record go unscored by this validator meanwhile; providers
 with a held record are dialed as before). With three, one outage neither blocks
-nor decides. One configured mailbox is a test setting: its 404 decides alone, and
-a mailbox that restarted and lost its records can answer 404 for everyone.
+nor decides. One mailbox deciding alone (`VALIDATOR_SINGLE_MAILBOX_VERDICTS=true`) is
+a test setting.
 
 A provider the chain does not list as Verified or Active is not attempted at all.
 If the validator cannot read the live list, it keeps the last list it read
