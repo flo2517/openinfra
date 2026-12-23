@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // LeaseRecordClient reads a lease's signed endpoint record from a mailbox (ADR-069
@@ -42,20 +43,24 @@ func NormalMailbox(raw string) string {
 	return strings.TrimSuffix(strings.ToLower(raw), "/")
 }
 
-// Fetch returns the wire record of lease, read at block, from the first mailbox that
-// serves one. A refusal or a failed mailbox moves on to the next.
+// RecordWait is how long Fetch collects answers after it starts, once every mailbox
+// has been asked (GC19). An answer that arrives early ends the wait at once.
+const RecordWait = time.Second
+
+// Fetch returns the newest verified wire record of lease, read at block. Every mailbox is
+// asked at once. Answers are collected until all have arrived or RecordWait has passed,
+// and the answer with the highest signed_at that verifies is kept (GC19): a fast mailbox
+// with an older record that is still valid does not win.
 //
-// accept decides whether one mailbox's answer is the record (GC13): an answer that fails
-// it is not the record, and the next mailbox is asked. A nil accept accepts any answer.
-func (c LeaseRecordClient) Fetch(ctx context.Context, lease, block uint64, accept func([]byte) bool) ([]byte, error) {
+// accept checks one mailbox's answer. It returns the record's signed_at and whether it
+// verifies (GC13). A nil accept refuses nothing and ranks every answer equal.
+func (c LeaseRecordClient) Fetch(ctx context.Context, lease, block uint64, accept func([]byte) (uint64, bool)) ([]byte, error) {
 	if c.HTTP == nil {
 		return nil, errors.New("lease record client has no http client")
 	}
 	if accept == nil {
-		accept = func([]byte) bool { return true }
+		accept = func([]byte) (uint64, bool) { return 0, true }
 	}
-	// GC14c: every mailbox is asked at once; the first answer that verifies wins. A silent
-	// mailbox cannot delay a healthy one, and the others are cancelled when a winner is found.
 	type answer struct {
 		wire []byte
 		err  error
@@ -80,19 +85,40 @@ func (c LeaseRecordClient) Fetch(ctx context.Context, lease, block uint64, accep
 		n++
 		go func(m string) {
 			wire, err := c.fetchFrom(ctx, m, lease, block)
-			if err == nil && !accept(wire) {
-				err = fmt.Errorf("mailbox %s served a record that does not verify", m)
+			if err == nil {
+				if _, ok := accept(wire); !ok {
+					err = fmt.Errorf("mailbox %s served a record that does not verify", m)
+				}
 			}
 			ch <- answer{wire: wire, err: err}
 		}(m)
 	}
-	var last error
-	for i := 0; i < n; i++ {
-		a := <-ch
-		if a.err == nil {
-			return a.wire, nil
+	var (
+		best     []byte
+		bestRank uint64
+		last     error
+		timer    = time.NewTimer(RecordWait)
+	)
+	defer timer.Stop()
+	for got := 0; got < n; got++ {
+		select {
+		case a := <-ch:
+			if a.err != nil {
+				last = a.err
+				continue
+			}
+			rank, _ := accept(a.wire)
+			if best == nil || rank > bestRank {
+				best, bestRank = a.wire, rank
+			}
+		case <-timer.C:
+			got = n // the wait is over: keep what has verified
+		case <-ctx.Done():
+			got = n
 		}
-		last = a.err
+	}
+	if best != nil {
+		return best, nil
 	}
 	if last == nil {
 		last = ErrNoRecord

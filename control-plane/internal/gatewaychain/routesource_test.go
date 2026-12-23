@@ -45,8 +45,8 @@ type fakeRecords struct {
 	wire map[uint64][]byte
 }
 
-func (f fakeRecords) Fetch(_ context.Context, lease, _ uint64, accept func([]byte) bool) ([]byte, error) {
-	if w, ok := f.wire[lease]; ok && (accept == nil || accept(w)) {
+func (f fakeRecords) Fetch(_ context.Context, lease, _ uint64, accept func([]byte) (uint64, bool)) ([]byte, error) {
+	if w, ok := f.wire[lease]; ok && (accept == nil || func() bool { _, v := accept(w); return v }()) {
 		return w, nil
 	}
 	return nil, errors.New("no record")
@@ -177,12 +177,12 @@ func TestWithoutAPinnedHeadTheSourceRefuses(t *testing.T) {
 // seqRecords serves its wires in order, one per read.
 type seqRecords struct{ wires [][]byte }
 
-func (s *seqRecords) Fetch(_ context.Context, _, _ uint64, accept func([]byte) bool) ([]byte, error) {
+func (s *seqRecords) Fetch(_ context.Context, _, _ uint64, accept func([]byte) (uint64, bool)) ([]byte, error) {
 	w := s.wires[0]
 	if len(s.wires) > 1 {
 		s.wires = s.wires[1:]
 	}
-	if accept != nil && !accept(w) {
+	if _, ok := accept(w); accept != nil && !ok {
 		return nil, errors.New("refused")
 	}
 	return w, nil

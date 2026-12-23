@@ -23,9 +23,9 @@ type RouteChain interface {
 }
 
 // RecordFetcher reads a lease's signed endpoint record at a block (gateway.LeaseRecordClient).
-// accept is asked of each mailbox's answer; the first accepted answer is the record.
+// accept checks one answer and returns its signed_at; the newest verified answer is kept (GC19).
 type RecordFetcher interface {
-	Fetch(ctx context.Context, lease, block uint64, accept func([]byte) bool) ([]byte, error)
+	Fetch(ctx context.Context, lease, block uint64, accept func([]byte) (uint64, bool)) ([]byte, error)
 }
 
 // fetchConcurrency bounds the record reads of one refresh (GC14). recordBudget is the one
@@ -143,12 +143,12 @@ var _ RouteChain = (*blockchainbridge.Registrar)(nil)
 // resolve returns the lease's target from a verified record, or from the last verified
 // record while that record's own lifetime runs and its key is unchanged (GC14).
 func (s *RouteSource) resolve(ctx context.Context, lease, number uint64, provider, present [32]byte, now time.Time) (gateway.Target, bool) {
-	accept := func(wire []byte) bool {
+	accept := func(wire []byte) (uint64, bool) {
 		rec, err := gateway.VerifyLeaseRecord(wire, s.Genesis, provider, lease, ed25519.PublicKey(present[:]), now)
-		if err != nil {
-			return false
+		if err != nil || gateway.CheckLeaseAddress(rec, s.AllowLoopback) != nil {
+			return 0, false
 		}
-		return gateway.CheckLeaseAddress(rec, s.AllowLoopback) == nil
+		return rec.SignedAt, true
 	}
 	wire, err := s.Records.Fetch(ctx, lease, number, accept)
 	if err == nil {
