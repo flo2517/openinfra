@@ -35,6 +35,7 @@ type tipRec struct {
 	queueID  []byte
 	producer [32]byte
 	seq      uint64
+	first    uint64 // the first retained sequence, written before a file is removed (QG40)
 	hash     [32]byte
 }
 
@@ -52,13 +53,18 @@ func (s *Store) Dirs() (dir, state string) { return s.cfg.Dir, s.stateDir() }
 
 func (s *Store) tipsPath() string { return filepath.Join(s.stateDir(), tipsName) }
 
-func tipLen(queueIDLen int) int { return 2 + queueIDLen + 32 + 8 + 32 + 4 }
+func tipLen(queueIDLen int) int { return 2 + queueIDLen + 32 + 8 + 8 + 32 + 4 }
+
+// maxTipLen is the largest record (a queue id of 64 bytes). A torn write leaves less
+// than this at the end of the file, so a longer cut part is damage (QG38).
+var maxTipLen = tipLen(64)
 
 func encodeTip(r tipRec) []byte {
 	b := binary.BigEndian.AppendUint16(nil, uint16(len(r.queueID)))
 	b = append(b, r.queueID...)
 	b = append(b, r.producer[:]...)
 	b = binary.BigEndian.AppendUint64(b, r.seq)
+	b = binary.BigEndian.AppendUint64(b, r.first)
 	b = append(b, r.hash[:]...)
 	return binary.BigEndian.AppendUint32(b, crc32Of(b))
 }
@@ -77,7 +83,10 @@ func parseTips(raw []byte) (recs map[string]tipRec, good, repeats int, damaged b
 		n := int(binary.BigEndian.Uint16(raw[off:]))
 		end := off + tipLen(n)
 		if end > len(raw) {
-			return recs, off, repeats, false
+			// A torn write is shorter than one record. A longer cut part means a
+			// damaged length in the middle, and the good records after it must not
+			// be cut (QG38).
+			return recs, off, repeats, len(raw)-off > maxTipLen
 		}
 		if crc32Of(raw[off:end-4]) != binary.BigEndian.Uint32(raw[end-4:end]) {
 			if end == len(raw) {
@@ -90,7 +99,8 @@ func parseTips(raw []byte) (recs map[string]tipRec, good, repeats int, damaged b
 		p := off + 2 + n
 		copy(r.producer[:], raw[p:p+32])
 		r.seq = binary.BigEndian.Uint64(raw[p+32:])
-		copy(r.hash[:], raw[p+40:p+72])
+		r.first = binary.BigEndian.Uint64(raw[p+40:])
+		copy(r.hash[:], raw[p+48:p+80])
 		_, key := chainKey(r.queueID, r.producer)
 		if _, dup := recs[key]; dup {
 			repeats++
@@ -162,19 +172,32 @@ func (s *Store) rewriteTips(recs map[string]tipRec) error {
 	return syncDir(s.stateDir())
 }
 
-// ensureTip makes the chain's durable tip at least seq, writing a record if it is not
-// already there. The caller holds the store lock.
-func (s *Store) ensureTip(queueID []byte, producer [32]byte, seq uint64, hash [32]byte) error {
+// writeChainTip durably appends the chain's record and makes it the chain's tip. The
+// caller holds the store lock.
+func (s *Store) writeChainTip(queueID []byte, producer [32]byte, seq uint64, hash [32]byte, first uint64) error {
 	_, key := chainKey(queueID, producer)
-	if cur, ok := s.tips[key]; ok && cur.seq >= seq {
-		return nil
-	}
-	r := tipRec{queueID: append([]byte(nil), queueID...), producer: producer, seq: seq, hash: hash}
+	r := tipRec{queueID: append([]byte(nil), queueID...), producer: producer, seq: seq, first: first, hash: hash}
 	if err := s.writeTip(r); err != nil {
 		return err
 	}
 	s.tips[key] = r
 	return nil
+}
+
+// ensureTip makes the chain's durable tip at least seq, writing a record if it is not
+// already there. A chain with no record starts at first sequence 1. The caller holds
+// the store lock.
+func (s *Store) ensureTip(queueID []byte, producer [32]byte, seq uint64, hash [32]byte) error {
+	_, key := chainKey(queueID, producer)
+	cur, ok := s.tips[key]
+	if ok && cur.seq >= seq {
+		return nil
+	}
+	first := uint64(1)
+	if ok {
+		first = cur.first
+	}
+	return s.writeChainTip(queueID, producer, seq, hash, first)
 }
 
 // checkTips applies the rule at open (QG33 to QG36). It cuts a torn tail before anything
@@ -215,12 +238,29 @@ func (s *Store) checkTips() error {
 			}
 		}
 	}
+	ahead := 0  // chains whose store is ahead of their tip record
+	ahead1 := 0 // chains ahead by exactly one entry
 	for key, r := range recs {
 		c := s.chains[key]
-		if c == nil || c.tipSeq < r.seq {
-			return s.markLost() // the chain is missing or shorter than its tip
+		if c == nil {
+			if r.seq == 0 {
+				continue // QG39: the first record of a chain whose segment was never written
+			}
+			return s.markLost()
 		}
-		if r.seq < c.firstSeq {
+		if c.tipSeq < r.seq {
+			return s.markLost() // the chain is shorter than its tip
+		}
+		if c.tipSeq > 0 && c.firstSeq > r.first {
+			return s.markLost() // QG40: segments are missing below the recorded first sequence
+		}
+		if c.tipSeq > r.seq {
+			ahead++
+			if c.tipSeq == r.seq+1 {
+				ahead1++
+			}
+		}
+		if r.seq == 0 || r.seq < c.firstSeq {
 			continue // expired by retention, not lost
 		}
 		old, err := s.readLoc(c.locs[r.seq-c.firstSeq])
@@ -230,6 +270,22 @@ func (s *Store) checkTips() error {
 		h, err := queueentry.EntryHash(old.Entry)
 		if err != nil || h != r.hash {
 			return s.markLost() // another entry at the recorded sequence
+		}
+	}
+	// QG38: a cut that dropped the tail of a damaged record is caught up only when
+	// the store is ahead of exactly that one chain, by exactly one entry: the store is
+	// synced before the tip, so a real torn tip is always one entry behind.
+	if good < len(raw) && (ahead != 1 || ahead1 != 1) {
+		return s.markLost()
+	}
+	// QG42: the store is ahead of a tip that went back, so the tip is raised to the
+	// store's tip now. A later loss of the store's tail is then seen at the next open.
+	for key, r := range recs {
+		c := s.chains[key]
+		if c != nil && c.tipSeq > r.seq {
+			if err := s.writeChainTip(r.queueID, r.producer, c.tipSeq, c.tipHash, r.first); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

@@ -255,6 +255,13 @@ func (s *Store) Append(e queueentry.Entry, signature, ciphertext []byte) error {
 	if s.queues[qh]+int64(len(frame)) > s.cfg.MaxQueueBytes {
 		return ErrResourceExhausted
 	}
+	if tip == 0 {
+		// QG39: the chain's first record (sequence 0) is durable before its first
+		// segment exists, so a kill between the two is not a lost vote.
+		if err := s.ensureTip(e.QueueID, e.ProducerKey, 0, [32]byte{}); err != nil {
+			return err
+		}
+	}
 	seg, err := s.activeSegment(c, qh, e.ProducerKey, int64(len(frame)))
 	if err != nil {
 		return err
@@ -331,6 +338,11 @@ func (s *Store) Sweep() (int, error) {
 		}
 		for len(c.segs) > 1 && c.segs[0].newest < cutoff && s.segmentAckedByAll(c, pk, consumers) {
 			seg := c.segs[0]
+			// QG40: the first retained sequence is durable before the file goes, so a
+			// missing oldest file is seen at open as expiry, never as a lost chain.
+			if err := s.writeChainTip(qid, pk, c.tipSeq, c.tipHash, c.firstSeq+uint64(seg.count)); err != nil {
+				return removed, err
+			}
 			if err := seg.f.Close(); err != nil {
 				return removed, err
 			}

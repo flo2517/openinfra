@@ -10,9 +10,10 @@ import (
 
 // One test per condition of the caught-up rule (tips.go).
 
-// Rule 3, a torn tail: three bytes cut short after the last good record. Open cuts
-// them, the replica stays caught up, and the next tip is readable after a restart.
-func TestRuleTornTipTailIsCutAndStaysCaughtUp(t *testing.T) {
+// Rule 3, a torn tail (QG38): three bytes cut short after the last record, with the
+// store not ahead of its tips. The store synced every entry before its tip, so this
+// tip never confirmed anything it could cover: the replica is lost until a repair.
+func TestRuleTornTipTailWithStoreNotAheadIsLost(t *testing.T) {
 	dir, state, c := storeWithThreeEntries(t)
 	f, err := os.OpenFile(filepath.Join(state, tipsName), os.O_APPEND|os.O_WRONLY, 0)
 	if err != nil {
@@ -21,26 +22,12 @@ func TestRuleTornTipTailIsCutAndStaysCaughtUp(t *testing.T) {
 	f.Write([]byte{0, 9, 9})
 	f.Close()
 	s := reopen(t, dir, state, c)
-	if !s.CaughtUp() {
-		t.Fatal("a torn tip tail was never confirmed: the replica stays caught up")
-	}
-	es, cts, sigs := seq(t, 1, 4, [32]byte{})
-	appendAll(t, s, es[3:], cts[3:], sigs[3:])
-	s.Close()
-	s = reopen(t, dir, state, c)
 	defer s.Close()
-	if !s.CaughtUp() {
-		t.Fatal("a tip written after the cut must read back")
-	}
-	recs, _, _, _ := parseTips(mustRead(t, filepath.Join(state, tipsName)))
-	if len(recs) != 1 || recs[mustKey(t)].seq != 4 {
-		t.Fatalf("the tip after the cut must be sequence 4, got %+v", recs)
+	if s.CaughtUp() {
+		t.Fatal("a torn tip whose store is not ahead must not stay caught up")
 	}
 }
 
-// Rule 3, damage before the tail: a byte flipped in the first of three records. The
-// damage is followed by intact records, so it is not a torn tail: the replica is not
-// caught up.
 func TestRuleDamageBeforeTheTailIsLost(t *testing.T) {
 	dir, state, c := storeWithThreeEntries(t)
 	path := filepath.Join(state, tipsName)
