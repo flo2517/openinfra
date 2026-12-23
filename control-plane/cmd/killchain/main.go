@@ -37,6 +37,9 @@ import (
 
 const exitNotYet = 3
 
+// submitWaitTimeout bounds the wait for a submitted call's outcome.
+const submitWaitTimeout = 120 * time.Second
+
 func main() {
 	code, err := run(context.Background(), os.Args[1:], os.Stdout)
 	if err != nil {
@@ -162,7 +165,9 @@ func run(ctx context.Context, args []string, out *os.File) (int, error) {
 		}
 		// The call is awaited for inclusion, so a dispatch error (for example
 		// DisputeWindowOpen) is returned by name instead of reported as submitted.
-		included, err := registrar.SubmitCallAndWait(ctx, blockchainbridge.EncodeSettleProviderRewardCall(*lease))
+		waitCtx, cancel := context.WithTimeout(ctx, submitWaitTimeout)
+		defer cancel()
+		included, err := registrar.SubmitCallAndWait(waitCtx, blockchainbridge.EncodeSettleProviderRewardCall(*lease))
 		if err != nil {
 			return 1, err
 		}
@@ -193,7 +198,7 @@ func run(ctx context.Context, args []string, out *os.File) (int, error) {
 		fmt.Fprintf(out, "submitted 0x%x\n", hash)
 		// The node's pool accepts a call that then fails in its block, so the
 		// finalized outcome is read here and a failure is reported with its name.
-		waitCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+		waitCtx, cancel := context.WithTimeout(ctx, submitWaitTimeout)
 		defer cancel()
 		outcome, err := blockchainbridge.ExtrinsicOutcome(waitCtx, rpc, hash, sinceBlock)
 		if err != nil {

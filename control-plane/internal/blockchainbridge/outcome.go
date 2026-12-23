@@ -19,12 +19,26 @@ var escrowErrorNames = []string{
 	"InsufficientFreeBalance", "EscrowNotFound", "EscrowNotFunded", "LeaseIdMismatch",
 	"MeteringSchemaVersionMismatch", "ProviderKeyNotFound", "InvalidSignature",
 	"EvidenceSequenceReplay", "InvalidMeteringPeriod", "MeteringPeriodTooLong",
-	"ArithmeticOverflow", "ChargedAmountExceedsCap", "ReserveAccountingInconsistent",
+	"ArithmeticOverflow", "TotalBelowSettled", "ReserveAccountingInconsistent",
 	"RefundWindowNotElapsed", "NotPayer", "NotPartyToEscrow", "AlreadyDisputed",
 	"EscrowAlreadyDisputedOnce", "DisputeWindowElapsed", "NotDisputed", "PayoutExceedsCap",
 	"PayerIsRegisteredValidator", "PayerIsBondedProvider", "FeeExceedsCap",
 	"TreasuryAccountNotConfigured", "MeteringPeriodOverlap", "PayoutBelowAlreadyStreamed",
-	"QuarantinedEscrowNotFound",
+	"QuarantinedEscrowNotFound", "NotLeaseProvider", "NotLeaseConsumer", "UsageLimitsMismatch",
+	"StatementNotFinal", "StatementIsFinal", "NothingToRelease", "PayoutUnderDispute",
+	"LeaseNotStarted", "LeaseOver", "LeaseStillRunning", "DisputeLapsed",
+	"SettledDisputeByProvider",
+}
+
+// rewardsErrorNames are pallet_openinfra_rewards::Error's variants in source order
+// (blockchain/pallets/rewards/src/lib.rs).
+var rewardsErrorNames = []string{
+	"LeaseAlreadyRewarded", "InvalidResourceUnits", "InvalidDuration",
+	"ReputationOutOfBounds", "AvailabilityOutOfBounds", "ArithmeticOverflow", "ZeroReward",
+	"InsufficientPoints", "LeaseNotFound", "LeaseNotTerminal", "NotDeployConfirmed",
+	"NoTerminalBlock", "NotScheduledOnChain", "EscrowNotFound", "PayerNotConsumer",
+	"EscrowProviderMismatch", "EscrowNotSettledInProvidersFavour", "DisputeWindowOpen",
+	"NoChargedPeriods", "NoChargedPeriodBlock",
 }
 
 // moduleErrorName names a pallet's error by its runtime index and code, for the
@@ -35,6 +49,8 @@ func moduleErrorName(pallet, code byte) string {
 		return "Governance." + governanceErrorNames[code]
 	case pallet == escrowPalletIndex && int(code) < len(escrowErrorNames):
 		return "Escrow." + escrowErrorNames[code]
+	case pallet == rewardsPalletIndex && int(code) < len(rewardsErrorNames):
+		return "Rewards." + rewardsErrorNames[code]
 	}
 	return fmt.Sprintf("pallet %d error %d", pallet, code)
 }
