@@ -22,9 +22,51 @@ use crate::eventlog::{sign_entry, ChainAnchor, EntryFields, SignedEntry};
 use crate::identity::IdentityManager;
 use serde::{Deserialize, Serialize};
 
-/// How many entries a provider-attested chain takes before it needs a
-/// snapshot. Must equal `ProviderSnapshotInterval` in Go.
+/// Default number of entries a provider-attested chain takes before it needs a
+/// snapshot (ADR-039 Amendment 2). Mirrors `ProviderSnapshotInterval` in Go.
 pub const PROVIDER_SNAPSHOT_INTERVAL: u64 = 256;
+
+/// A producer's snapshot cadence. It is a setting, not a protocol rule: a
+/// verifier never reads the interval, so the Agent and the Control Plane may
+/// use different values. Mirrors `SnapshotPolicy` in Go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotPolicy {
+    interval: u64,
+}
+
+impl SnapshotPolicy {
+    /// Builds a policy for a configured interval. Zero is refused, because it
+    /// would make every entry due.
+    pub fn new(interval: u64) -> Result<Self, SnapshotError> {
+        if interval == 0 {
+            return Err(SnapshotError::Invalid(
+                "snapshot interval must be at least 1",
+            ));
+        }
+        Ok(Self { interval })
+    }
+
+    pub fn interval(&self) -> u64 {
+        self.interval
+    }
+
+    /// Whether a chain needs a snapshot. `last_snapshot_sequence` is the
+    /// sequence of its last snapshot (0 for none); `latest_sequence` is its
+    /// newest entry. A subtraction, not an addition, so a sequence near the top
+    /// of u64 cannot wrap.
+    pub fn due(&self, last_snapshot_sequence: u64, latest_sequence: u64) -> bool {
+        latest_sequence >= last_snapshot_sequence
+            && latest_sequence - last_snapshot_sequence >= self.interval
+    }
+}
+
+impl Default for SnapshotPolicy {
+    fn default() -> Self {
+        Self {
+            interval: PROVIDER_SNAPSHOT_INTERVAL,
+        }
+    }
+}
 
 /// Event type of a snapshot entry. Must equal the Go constant.
 pub const PROVIDER_SNAPSHOT_EVENT_TYPE: &str = "SNAPSHOT";
@@ -50,13 +92,10 @@ pub enum SnapshotError {
     Identity(#[from] IdentityError),
 }
 
-/// Whether a provider-attested chain needs a snapshot. `last_snapshot_sequence`
-/// is the sequence of its last snapshot (0 for none); `latest_sequence` is its
-/// newest entry. Mirrors `ProviderSnapshotDue` in Go.
+/// Whether a provider-attested chain needs a snapshot at the default cadence.
+/// Mirrors `ProviderSnapshotDue` in Go.
 pub fn snapshot_due(last_snapshot_sequence: u64, latest_sequence: u64) -> bool {
-    last_snapshot_sequence
-        .checked_add(PROVIDER_SNAPSHOT_INTERVAL)
-        .is_some_and(|threshold| latest_sequence >= threshold)
+    SnapshotPolicy::default().due(last_snapshot_sequence, latest_sequence)
 }
 
 /// The entries a snapshot names: the entry it covers, and the earlier entry
@@ -298,5 +337,50 @@ mod tests {
         let mut zero = cover();
         zero.covered_sequence = 0;
         assert!(sign_snapshot(&id, subject, &zero).await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    #[test]
+    fn default_policy_is_the_adr_interval() {
+        assert_eq!(
+            SnapshotPolicy::default().interval(),
+            PROVIDER_SNAPSHOT_INTERVAL
+        );
+        assert_eq!(PROVIDER_SNAPSHOT_INTERVAL, 256);
+    }
+
+    #[test]
+    fn custom_interval_is_due_exactly_every_interval_entries() {
+        let policy = SnapshotPolicy::new(10).expect("interval 10 is valid");
+        assert!(!policy.due(0, 9));
+        assert!(policy.due(0, 10));
+        assert!(!policy.due(10, 19));
+        assert!(policy.due(10, 20));
+    }
+
+    #[test]
+    fn zero_interval_is_refused() {
+        assert!(matches!(
+            SnapshotPolicy::new(0),
+            Err(SnapshotError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn near_maximum_sequence_does_not_wrap_into_a_due_snapshot() {
+        let policy = SnapshotPolicy::default();
+        assert!(!policy.due(u64::MAX - 5, u64::MAX));
+    }
+
+    #[test]
+    fn default_policy_agrees_with_snapshot_due() {
+        let policy = SnapshotPolicy::default();
+        for (last, latest) in [(0, 0), (0, 255), (0, 256), (256, 511), (256, 512), (10, 5)] {
+            assert_eq!(policy.due(last, latest), snapshot_due(last, latest));
+        }
     }
 }
