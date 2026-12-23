@@ -153,7 +153,11 @@ impl PartialSettler {
                 Ok(PartialOutcome::Sent { charge }) => {
                     info!(lease_id, charge, "partial statement sent (stream_settle)")
                 }
-                Ok(_) => {}
+                Ok(outcome) => info!(
+                    lease_id,
+                    ?outcome,
+                    "no partial statement this period: nothing is collected"
+                ),
                 Err(error) => {
                     warn!(%error, lease_id, "partial statement not sent; the next period tries again")
                 }
