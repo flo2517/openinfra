@@ -246,6 +246,16 @@ pub trait Executor: Send + Sync {
     }
 }
 
+/// Starts and ends a lease's log session (ADR-053). Both calls return at once: the work runs on a
+/// task of its own, so a deploy or a stop never waits on the logs, and a failure there is never a
+/// deploy or stop error.
+pub trait LogSessionHook: Send + Sync {
+    /// The container for a lease is running; its logs may start.
+    fn lease_started(&self, lease_id: u64, container_id: &str);
+    /// The lease was stopped on this Agent; its logs end.
+    fn lease_stopped(&self, lease_id: u64);
+}
+
 pub struct AgentGrpcServer {
     pub config: AgentConfig,
     pub event_bus: mpsc::Sender<AgentEvent>,
@@ -278,6 +288,8 @@ pub struct AgentGrpcServer {
     /// attestations. `None` when the Agent has not joined (no provider id), so
     /// nothing is attested.
     pub provider_events: Option<Arc<providerevents::ProviderEventEmitter>>,
+    /// The lease log sessions (ADR-053). Both calls return at once; the work runs elsewhere.
+    pub log_sessions: Option<Arc<dyn LogSessionHook>>,
 }
 
 /// Sentinel key for a MeasureBandwidth caller this handler could not
@@ -804,6 +816,11 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
 
         match tokio::time::timeout(Duration::from_secs(60), rx).await {
             Ok(Ok(Ok(container_id))) => {
+                if let (Some(hook), Ok(lease_id)) =
+                    (self.log_sessions.as_ref(), req.lease_id.parse::<u64>())
+                {
+                    hook.lease_started(lease_id, &container_id);
+                }
                 // design §4.1 (ADR-044 §3/§6): enqueue the provider-signed
                 // confirmation ASYNCHRONOUSLY -- the gRPC response goes back
                 // to the Control Plane immediately (the push path's latency
@@ -1180,6 +1197,9 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                         crate::attestation_payload::StopReason::ControlPlaneRequested,
                     );
                     emitter.record(&attested_workload_id, lease_id, "STOPPED", payload);
+                }
+                if let (Some(hook), Some(lease_id)) = (self.log_sessions.as_ref(), attested_lease) {
+                    hook.lease_stopped(lease_id);
                 }
                 Ok(Response::new(StopResponse {
                     success: true,
@@ -1873,6 +1893,7 @@ mod tests {
             confirmations: None,
             local_state,
             provider_events: None,
+            log_sessions: None,
         };
         (server, dir)
     }
@@ -1978,6 +1999,7 @@ mod tests {
             confirmations: None,
             local_state,
             provider_events: Some(emitter),
+            log_sessions: None,
         };
         (server, identity_dir)
     }
@@ -2150,6 +2172,115 @@ mod tests {
         assert_eq!(sent[0].sequence, 1);
     }
 
+    /// Records the log-session calls, so a test sees exactly when the hook fired.
+    #[derive(Default)]
+    struct RecordingLogs(std::sync::Mutex<Vec<String>>);
+
+    impl LogSessionHook for RecordingLogs {
+        fn lease_started(&self, lease_id: u64, container_id: &str) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("start {lease_id} {container_id}"));
+        }
+        fn lease_stopped(&self, lease_id: u64) {
+            self.0.lock().unwrap().push(format!("stop {lease_id}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_successful_deploy_starts_the_lease_log_session_with_its_container() {
+        let events = Arc::new(RecordingEvents::default());
+        let (event_bus, mut receiver) = mpsc::channel(4);
+        let (mut server, _dir) =
+            attesting_server(Arc::new(NoopExecutor), event_bus, events.clone());
+        let logs = Arc::new(RecordingLogs::default());
+        server.log_sessions = Some(logs.clone());
+        tokio::spawn(async move {
+            if let Some(AgentEvent::CmdDeploy { responder, .. }) = receiver.recv().await {
+                let _ = responder.send(Ok("container-1".to_string()));
+            }
+        });
+        let response = provider_agent_service_server::ProviderAgentService::deploy(
+            &server,
+            Request::new(deploy_request(
+                "workload-9",
+                "9",
+                "busybox:1.36",
+                Vec::new(),
+                None,
+            )),
+        )
+        .await
+        .expect("deploy")
+        .into_inner();
+        assert!(response.success);
+        assert_eq!(
+            logs.0.lock().unwrap().as_slice(),
+            ["start 9 container-1".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_successful_stop_ends_the_lease_log_session() {
+        let events = Arc::new(RecordingEvents::default());
+        let (event_bus, mut receiver) = mpsc::channel(4);
+        let (mut server, _dir) =
+            attesting_server(Arc::new(NoopExecutor), event_bus, events.clone());
+        let logs = Arc::new(RecordingLogs::default());
+        server.log_sessions = Some(logs.clone());
+        server
+            .local_state
+            .reserve_workload(&workload_record("w1", "9", WorkloadPhase::Running), 8)
+            .expect("reserve workload");
+        tokio::spawn(async move {
+            if let Some(AgentEvent::CmdStop { responder, .. }) = receiver.recv().await {
+                let _ = responder.send(Ok(()));
+            }
+        });
+        let response = provider_agent_service_server::ProviderAgentService::stop(
+            &server,
+            Request::new(StopRequest {
+                workload_id: "w1".to_string(),
+            }),
+        )
+        .await
+        .expect("stop")
+        .into_inner();
+        assert!(response.success);
+        assert_eq!(logs.0.lock().unwrap().as_slice(), ["stop 9".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_stop_leaves_the_log_session_running() {
+        let events = Arc::new(RecordingEvents::default());
+        let (event_bus, mut receiver) = mpsc::channel(4);
+        let (mut server, _dir) =
+            attesting_server(Arc::new(NoopExecutor), event_bus, events.clone());
+        let logs = Arc::new(RecordingLogs::default());
+        server.log_sessions = Some(logs.clone());
+        server
+            .local_state
+            .reserve_workload(&workload_record("w1", "9", WorkloadPhase::Running), 8)
+            .expect("reserve workload");
+        tokio::spawn(async move {
+            if let Some(AgentEvent::CmdStop { responder, .. }) = receiver.recv().await {
+                let _ = responder.send(Err("refused".to_string()));
+            }
+        });
+        let response = provider_agent_service_server::ProviderAgentService::stop(
+            &server,
+            Request::new(StopRequest {
+                workload_id: "w1".to_string(),
+            }),
+        )
+        .await
+        .expect("stop")
+        .into_inner();
+        assert!(!response.success);
+        assert!(logs.0.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn a_refused_stop_is_not_attested() {
         let events = Arc::new(RecordingEvents::default());
@@ -2193,6 +2324,7 @@ mod tests {
             confirmations: None,
             local_state,
             provider_events: None,
+            log_sessions: None,
         });
         server.disconnect_state.record_failure();
         server.disconnect_state.record_failure();
@@ -2347,6 +2479,7 @@ mod tests {
             confirmations: None,
             local_state,
             provider_events: None,
+            log_sessions: None,
         });
         for _ in 0..agent_core::disconnect::DISCONNECT_THRESHOLD {
             server.disconnect_state.record_failure();
@@ -3247,6 +3380,7 @@ mod tests {
             confirmations,
             local_state,
             provider_events: None,
+            log_sessions: None,
         };
         (server, receiver, dir)
     }
