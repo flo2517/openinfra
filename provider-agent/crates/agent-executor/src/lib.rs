@@ -2180,6 +2180,7 @@ impl DockerExecutor {
             // that no longer exists may have left.
             self.erase_secrets(workload_id);
             self.drop_workload_volumes(workload_id).await;
+            self.state.clear_gate_stop(workload_id)?;
             record.phase = WorkloadPhase::Stopped;
             self.state.store_workload(&record)?;
             return Ok(());
@@ -2221,6 +2222,8 @@ impl DockerExecutor {
         if !retained {
             self.drop_workload_volumes(workload_id).await;
         }
+        // DP26: a tenant's stop or the lease's end is final and overrides a gate pause: the gate's mark goes.
+        self.state.clear_gate_stop(workload_id)?;
         record.phase = if retained {
             WorkloadPhase::Retained
         } else {
@@ -10833,6 +10836,8 @@ mod image_pinning_tests {
             };
             for (index, _) in text.match_indices("@sha256:") {
                 let head = &text[..index];
+                // `${VAR:-repo}@sha256:...` is a default value: the name starts after its `:-`.
+                let head = head.rsplit(":-").next().unwrap_or(head);
                 let start = head
                     .rfind(|c: char| !(c.is_ascii_alphanumeric() || "._/:-".contains(c)))
                     .map_or(0, |at| at + 1);

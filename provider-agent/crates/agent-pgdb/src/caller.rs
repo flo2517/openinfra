@@ -32,6 +32,8 @@ pub struct DatabasePath<'a> {
     /// Staleness bound of the write fence, in milliseconds.
     pub max_staleness_ms: u64,
     pub epochs: &'a dyn EpochReader,
+    /// DP28: when set, the gate reads each database's own epoch from the board, not `epochs`.
+    pub board: Option<&'a crate::epoch_source::EpochBoard>,
     /// The executor's tenant network policy: the only source of a placement (ADR-079 §6).
     pub policy: &'a TenantNetworkPolicy,
     /// The Agent's local state: a database is recorded under its lease here, so the lease-end
@@ -360,6 +362,11 @@ pub struct GatePass {
     pub restarted: Vec<String>,
 }
 
+/// The phase of a record as it is stored now (DP27: read again after an engine call).
+fn phase_now(state: &LocalState, workload_id: &str) -> Option<WorkloadPhase> {
+    state.workload(workload_id).ok().map(|record| record.phase)
+}
+
 /// The volume a database container mounts, derived from its record id (see `place`).
 pub fn database_volume_name(workload_id: &str) -> String {
     format!("openinfra-pgdata-{workload_id}")
@@ -385,7 +392,6 @@ pub async fn recheck_write_gate(
         .into_iter()
         .filter(|record| agent_core::local_state::is_database_record_id(&record.workload_id))
         .collect();
-    let read = path.epochs.finalized();
     let stopped_by_gate: std::collections::HashSet<String> = path
         .state
         .gate_stopped_ids()
@@ -400,6 +406,11 @@ pub async fn recheck_write_gate(
             .or_insert_with(|| GateState {
                 fence: EpochFence::new(path.me.clone(), path.max_staleness_ms),
             });
+        // DP28: this database's own epoch read.
+        let read = match path.board {
+            Some(board) => board.finalized_for(&record.workload_id),
+            None => path.epochs.finalized(),
+        };
         let still_writer = match &read {
             // A finalized read that verifies moves the fence on; a read that says another writer or
             // an epoch that went back refuses it.
@@ -436,6 +447,12 @@ pub async fn recheck_write_gate(
                         continue;
                     }
                 }
+                // DP27: the record is read again after the engine call. A lease end or a tenant's stop
+                // that happened meanwhile is final and is not overwritten by this pause.
+                match phase_now(path.state, &record.workload_id) {
+                    Some(WorkloadPhase::Starting | WorkloadPhase::Running) => {}
+                    _ => continue,
+                }
                 // DP26: a pause, not a final stop. The phase says so; the lease's end and the
                 // tenant's stop override it.
                 record.phase = WorkloadPhase::Fenced;
@@ -464,6 +481,10 @@ pub async fn recheck_write_gate(
                         "{}: the container could not be started again: {error}",
                         record.workload_id
                     ));
+                    continue;
+                }
+                // DP27: only a database that is still paused is started and recorded as running.
+                if phase_now(path.state, &record.workload_id) != Some(WorkloadPhase::Fenced) {
                     continue;
                 }
                 record.phase = WorkloadPhase::Running;

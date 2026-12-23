@@ -581,6 +581,9 @@ fn payout_key(genesis_hash: &[u8; 32], lease_id: Option<u64>) -> Vec<u8> {
     key
 }
 
+/// One group claim: (tenant, group id, database workload id).
+pub type GroupClaim = ([u8; 32], [u8; 32], String);
+
 /// Key of a group claim: tenant then group id.
 fn group_claim_key(tenant: &[u8; 32], group: &[u8; 32]) -> Vec<u8> {
     let mut key = Vec::with_capacity(64);
@@ -1390,6 +1393,23 @@ impl LocalState {
         self.group_claims.insert(key, workload_id.as_bytes())?;
         self.group_claims.flush()?;
         Ok(true)
+    }
+
+    /// ADR-075 Amendment 2: every (tenant, group id, database) this Agent holds, for the epoch timer.
+    pub fn database_group_claims(&self) -> Result<Vec<GroupClaim>, LocalStateError> {
+        let mut out = Vec::new();
+        for item in self.group_claims.iter() {
+            let (key, value) = item?;
+            if key.len() != 64 {
+                continue;
+            }
+            let mut tenant = [0u8; 32];
+            let mut group = [0u8; 32];
+            tenant.copy_from_slice(&key[..32]);
+            group.copy_from_slice(&key[32..]);
+            out.push((tenant, group, String::from_utf8_lossy(&value).into_owned()));
+        }
+        Ok(out)
     }
 
     /// Releases the group claim of `workload_id`, whatever group it held (a withdrawn or failed create).

@@ -939,6 +939,7 @@ mod caller_tests {
             container_bytes: 1 << 30,
             max_staleness_ms: 10_000,
             epochs,
+            board: None,
             policy,
             state: fresh_state(),
             max_workloads: 8,

@@ -311,6 +311,8 @@ mod dp23_tests {
         assert!(is_over(WorkloadPhase::Retained));
         assert!(is_over(WorkloadPhase::Stopped));
         assert!(!is_over(WorkloadPhase::Running));
+        // DP26: a paused database is not over; its lease is not closed as if it had stopped.
+        assert!(!is_over(WorkloadPhase::Fenced));
         assert!(!is_over(WorkloadPhase::Starting));
     }
 }
