@@ -919,10 +919,11 @@ mod tests {
     #[test]
     fn a_store_holding_other_bytes_at_the_next_name_stops_the_stream_as_diverged() {
         let f = fixture();
+        let segment = [0x77; 16];
         let inner = MemoryStore::new();
         inner
             .put(
-                &crate::observation_chain::object_name(LEASE, Stream::Stdout, 0),
+                &crate::observation_chain::object_name(LEASE, Stream::Stdout, &segment, 0),
                 b"other chain",
             )
             .unwrap();
@@ -930,15 +931,9 @@ mod tests {
             inner,
             failures: AtomicU32::new(0),
         });
-        let running = spawn(
-            writer(&f, Arc::clone(&store)),
-            marker(&f),
-            LEASE,
-            Stream::Stdout,
-            config(2),
-            &slots(),
-        )
-        .unwrap();
+        let mut w = writer(&f, Arc::clone(&store));
+        w.fix_segment_for_test(segment);
+        let running = spawn(w, marker(&f), LEASE, Stream::Stdout, config(2), &slots()).unwrap();
         running.sender.offer(record(0));
         running.sender.offer(record(1));
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -954,6 +949,7 @@ mod tests {
                 .get(&crate::observation_chain::object_name(
                     LEASE,
                     Stream::Stdout,
+                    &[0x77; 16],
                     0
                 ))
                 .unwrap()

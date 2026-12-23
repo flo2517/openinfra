@@ -88,12 +88,19 @@ impl<T: BatchStore + ?Sized> BatchStore for std::sync::Arc<T> {
     }
 }
 
-/// The object name of a batch: lease, stream and first sequence, 20 digits, so a
-/// listing is in sequence order. The Go reader lists the same prefix.
-pub fn object_name(lease_id: u64, stream: Stream, first_sequence: u64) -> String {
+/// The object name of a batch: lease, stream, segment and first sequence, so the segment
+/// is in the name (SG9) and a segment's batches sit under one folder. The sequence has 20
+/// digits. The Go reader lists the lease and stream prefix and sorts what it decodes.
+pub fn object_name(
+    lease_id: u64,
+    stream: Stream,
+    segment: &[u8; 16],
+    first_sequence: u64,
+) -> String {
     format!(
-        "observation/{lease_id}/{}/{first_sequence:020}.sealed",
-        stream.as_str()
+        "observation/{lease_id}/{}/{}/{first_sequence:020}.sealed",
+        stream.as_str(),
+        hex::encode(segment)
     )
 }
 
@@ -421,6 +428,8 @@ pub struct BatchWriter<S: BatchStore> {
     run_segment: Option<Segment>,
     #[cfg(test)]
     fail_next_state_save: bool,
+    #[cfg(test)]
+    fixed_segment: Option<[u8; 16]>,
 }
 
 impl<S: BatchStore> BatchWriter<S> {
@@ -451,6 +460,8 @@ impl<S: BatchStore> BatchWriter<S> {
             run_segment: None,
             #[cfg(test)]
             fail_next_state_save: false,
+            #[cfg(test)]
+            fixed_segment: None,
         };
         if enabled {
             writer.recover()?;
@@ -460,6 +471,13 @@ impl<S: BatchStore> BatchWriter<S> {
 
     fn pending_path(&self) -> PathBuf {
         self.dir.join(PENDING_FILE)
+    }
+
+    /// Test only: the next segment this writer opens takes this id, so a test can name the
+    /// object it will write.
+    #[cfg(test)]
+    pub(crate) fn fix_segment_for_test(&mut self, id: [u8; 16]) {
+        self.fixed_segment = Some(id);
     }
 
     /// Writes `state` durably. The in-memory state changes only after this succeeds.
@@ -502,7 +520,12 @@ impl<S: BatchStore> BatchWriter<S> {
                 got: header.first_sequence,
             });
         }
-        let name = object_name(header.lease_id, header.stream, header.first_sequence);
+        let name = object_name(
+            header.lease_id,
+            header.stream,
+            &header.segment.id,
+            header.first_sequence,
+        );
         // The store refuses other bytes at a name it already holds (Conflict), so a chain
         // that diverged from the store is never forked over (OW1b).
         self.store.put(&name, &encode_sealed(&sealed))?;
@@ -570,7 +593,12 @@ impl<S: BatchStore> BatchWriter<S> {
         });
         self.recover()?;
         Ok(WrittenBatch {
-            name: object_name(header.lease_id, header.stream, header.first_sequence),
+            name: object_name(
+                header.lease_id,
+                header.stream,
+                &header.segment.id,
+                header.first_sequence,
+            ),
             first_sequence: header.first_sequence,
             last_sequence: header.last_sequence,
             link: self.state.last_link,
@@ -585,6 +613,10 @@ impl<S: BatchStore> BatchWriter<S> {
         rand::rngs::OsRng
             .try_fill_bytes(&mut id)
             .map_err(|error| ChainError::Random(error.to_string()))?;
+        #[cfg(test)]
+        if let Some(fixed) = self.fixed_segment {
+            id = fixed;
+        }
         let predecessor = match (self.state.started, self.state.segment) {
             (true, Some(segment)) => Some(Predecessor {
                 segment,
@@ -681,6 +713,19 @@ mod tests {
         )
     }
 
+    /// The one object of the lease's stdout stream whose first sequence is `first`. Its name
+    /// holds the segment the writer chose, so a test finds it rather than computing it.
+    fn name_at(store: &MemoryStore, first: u64) -> String {
+        let suffix = format!("/{first:020}.sealed");
+        let found: Vec<String> = store
+            .names()
+            .into_iter()
+            .filter(|n| n.starts_with("observation/42/stdout/") && n.ends_with(&suffix))
+            .collect();
+        assert_eq!(found.len(), 1, "one object at sequence {first}: {found:?}");
+        found.into_iter().next().unwrap()
+    }
+
     fn stored(store: &MemoryStore, name: &str) -> SealedBatch {
         decode_sealed(&store.get(name).unwrap().unwrap()).unwrap()
     }
@@ -716,7 +761,7 @@ mod tests {
             .write(header(0, 1), &[record(0), record(1)], &[])
             .unwrap();
         let second = writer.write(header(2, 2), &[record(2)], &[]).unwrap();
-        assert_eq!(first.name, object_name(LEASE, Stream::Stdout, 0));
+        assert_eq!(first.name, name_at(&writer.store, 0));
         assert_eq!(second.first_sequence, 2);
 
         let store = writer.store;
@@ -757,10 +802,7 @@ mod tests {
         let mut restarted = open_writer(&f, store, true).unwrap();
         assert!(!f.dir.path().join(PENDING_FILE).exists());
         assert_eq!(restarted.recorded().map(|(seq, _)| seq), Some(0));
-        assert_eq!(
-            restarted.store.names(),
-            vec![object_name(LEASE, Stream::Stdout, 0)]
-        );
+        assert_eq!(restarted.store.names(), vec![name_at(&restarted.store, 0)]);
 
         // The next batch continues from the recovered link.
         let next = restarted.write(header(1, 1), &[record(1)], &[]).unwrap();
@@ -771,7 +813,7 @@ mod tests {
             &stored(&restarted.store, &next.name),
         )
         .unwrap();
-        let recovered = stored(&restarted.store, &object_name(LEASE, Stream::Stdout, 0));
+        let recovered = stored(&restarted.store, &name_at(&restarted.store, 0));
         assert_eq!(opened.previous_digest, batch_link(&recovered));
     }
 
@@ -793,15 +835,9 @@ mod tests {
         );
         assert!(!f.dir.path().join(PENDING_FILE).exists());
         assert_eq!(writer.recorded().map(|(seq, _)| seq), Some(0));
+        assert_eq!(writer.store.names(), vec![name_at(&writer.store, 0)]);
         assert_eq!(
-            writer.store.names(),
-            vec![object_name(LEASE, Stream::Stdout, 0)]
-        );
-        assert_eq!(
-            encode_sealed(&stored(
-                &writer.store,
-                &object_name(LEASE, Stream::Stdout, 0)
-            )),
+            encode_sealed(&stored(&writer.store, &name_at(&writer.store, 0))),
             pending_before,
             "the stored bytes are the pending batch's own bytes"
         );
@@ -897,14 +933,16 @@ mod tests {
     fn an_object_with_different_bytes_is_a_refused_fork() {
         let f = fixture();
         create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
+        let segment = [0x5a; 16];
         let store = MemoryStore::new();
         store
             .put(
-                &object_name(LEASE, Stream::Stdout, 0),
+                &object_name(LEASE, Stream::Stdout, &segment, 0),
                 b"someone else's bytes",
             )
             .unwrap();
         let mut writer = open_writer(&f, store, true).unwrap();
+        writer.fix_segment_for_test(segment);
         assert!(matches!(
             writer.write(header(0, 0), &[record(0)], &[]),
             Err(ChainError::Conflict(_))
@@ -950,8 +988,8 @@ mod tests {
         let mut writer = open_writer(&f, MemoryStore::new(), true).unwrap();
         writer.write(header(0, 0), &[record(0)], &[]).unwrap();
         writer.write(header(1, 1), &[record(1)], &[]).unwrap();
-        let first = stored(&writer.store, &object_name(LEASE, Stream::Stdout, 0));
-        let second = stored(&writer.store, &object_name(LEASE, Stream::Stdout, 1));
+        let first = stored(&writer.store, &name_at(&writer.store, 0));
+        let second = stored(&writer.store, &name_at(&writer.store, 1));
         assert_eq!(first.header.segment.predecessor, None);
         assert_ne!(
             first.header.segment.id, [0u8; 16],
@@ -973,7 +1011,7 @@ mod tests {
         let mut run1 = open_writer(&f, MemoryStore::new(), true).unwrap();
         run1.write(header(0, 0), &[record(0)], &[]).unwrap();
         run1.write(header(1, 1), &[record(1)], &[]).unwrap();
-        let last = stored(&run1.store, &object_name(LEASE, Stream::Stdout, 1));
+        let last = stored(&run1.store, &name_at(&run1.store, 1));
         let first_segment = last.header.segment.id;
         let last_link = batch_link(&last);
         let store = run1.store;
@@ -981,8 +1019,8 @@ mod tests {
         let mut run2 = open_writer(&f, store, true).unwrap();
         run2.write(header(2, 2), &[record(2)], &[]).unwrap();
         run2.write(header(3, 3), &[record(3)], &[]).unwrap();
-        let opened = stored(&run2.store, &object_name(LEASE, Stream::Stdout, 2));
-        let next = stored(&run2.store, &object_name(LEASE, Stream::Stdout, 3));
+        let opened = stored(&run2.store, &name_at(&run2.store, 2));
+        let next = stored(&run2.store, &name_at(&run2.store, 3));
         assert_ne!(opened.header.segment.id, first_segment);
         assert_eq!(
             opened.header.segment.predecessor,
@@ -1006,7 +1044,7 @@ mod tests {
         create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
         let mut run1 = open_writer(&f, MemoryStore::new(), true).unwrap();
         run1.write(header(0, 0), &[record(0)], &[]).unwrap();
-        let first = stored(&run1.store, &object_name(LEASE, Stream::Stdout, 0));
+        let first = stored(&run1.store, &name_at(&run1.store, 0));
         let first_segment = first.header.segment.id;
         let store = run1.store;
 
@@ -1020,7 +1058,7 @@ mod tests {
         // Run 3: the pending batch is finished with its own bytes, in its own segment.
         let mut run3 = open_writer(&f, store, true).unwrap();
         assert!(!f.dir.path().join(PENDING_FILE).exists());
-        let frozen = stored(&run3.store, &object_name(LEASE, Stream::Stdout, 1));
+        let frozen = stored(&run3.store, &name_at(&run3.store, 1));
         assert_eq!(
             frozen.header.segment.predecessor,
             Some(Predecessor {
@@ -1031,7 +1069,7 @@ mod tests {
         let frozen_segment = frozen.header.segment.id;
 
         run3.write(header(2, 2), &[record(2)], &[]).unwrap();
-        let after = stored(&run3.store, &object_name(LEASE, Stream::Stdout, 2));
+        let after = stored(&run3.store, &name_at(&run3.store, 2));
         assert_ne!(after.header.segment.id, frozen_segment);
         assert_eq!(
             after.header.segment.predecessor,
