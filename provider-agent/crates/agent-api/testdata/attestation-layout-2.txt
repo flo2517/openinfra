@@ -3,3 +3,4 @@
 {"layout":2,"state":"STOPPED","stop_reason":"CONTROL_PLANE_REQUESTED"}
 {"layout":2,"state":"STOPPED","stop_reason":"LEASE_COMPLETED"}
 {"cause":"ESCROW_EXHAUSTED","layout":2,"planned_stop_unix":1700000000,"state":"NOTICE"}
+{"cause":"LEASE_END","layout":2,"planned_stop_block":123456,"state":"NOTICE"}
