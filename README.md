@@ -34,11 +34,11 @@ The chain lives in [`blockchain/`](blockchain/): a Cargo workspace containing th
 
 | | |
 |---|---|
-| Runtime | `openinfra-runtime`, `spec_version` 10, `transaction_version` 4 ([`runtime/src/lib.rs`](blockchain/runtime/src/lib.rs)) |
+| Runtime | `openinfra-runtime`, `spec_version` 38, `transaction_version` 25 ([`runtime/src/lib.rs`](blockchain/runtime/src/lib.rs)) |
 | SDK | `polkadot-sdk` 2606.0.0, solochain (not a parachain) |
 | Block production | Aura (sr25519), 3 s slots |
 | Finality | GRANDPA (ed25519), justification period 512 |
-| Governance | `pallet-sudo`, held by the Control Plane's bridge account. **Development only.** |
+| Governance | `pallet-sudo` on the development chain, held by the Control Plane's bridge account (**development only**). Governance by validator quorum is `pallet-governance` (index 21). Its origins are live for the calls ADR-049 moved to it (stages A to D, part 1). |
 | Fees | none yet ([ADR-046](docs/adr/046-transaction-fees-and-anti-spam.md) is accepted but not implemented) |
 | Chain specs | `dev` / `openinfra-dev`: one authority (Alice), used by `make dev-up`. `local` / `openinfra-local`: Alice + Bob, used by the three-node testnet. Or a JSON spec file. |
 | Node subcommands | the standard Substrate CLI, plus `benchmark pallet` (built with `--features runtime-benchmarks`) |
@@ -60,11 +60,17 @@ The index is the `#[runtime::pallet_index]` in `construct_runtime`. It is part o
 | 17 | `pallet-escrow` | Lease payments: escrow, metering-gated payout, streaming settlement, disputes ([ADR-029](docs/adr/029-metering-billing-escrow-settlement.md)) | `fund_escrow`, `complete_and_payout`, `stream_settle`, `release_payout`, `dispute_escrow` |
 | 18 | `pallet-provider-slashing` | Slashing stake for missed availability, with appeal ([ADR-036](docs/adr/036-provider-slashing-economics.md)) | `record_breach`, `appeal_slash`, `execute_slash` |
 | 19 | `pallet-scheduling` | The on-chain scheduling decision and deploy confirmation ([ADR-038](docs/adr/038-on-chain-workload-orchestration.md)) | `schedule_workload`, `confirm_deployed_by_provider`, `abandon_unstarted_lease`, `set_on_chain_scheduling` |
-| 21 | `pallet-governance` | Validator-quorum governance, two thirds of the active validator set plus a timelock ([ADR-049](docs/adr/049-decentralized-identity-governance-validators.md) stage A: **inert**, no runtime origin accepts it yet) | `propose`, `vote`, `execute`, `expire` |
+| 21 | `pallet-governance` | Validator-quorum governance, two thirds of the active validator set plus a timelock ([ADR-049](docs/adr/049-decentralized-identity-governance-validators.md)) | `propose`, `vote`, `execute`, `expire` |
+| 22 | `pallet-mesh` | Membership of the peer-to-peer WireGuard mesh, by network ([ADR-065](docs/adr/065-p2p-wireguard-mesh.md)). The Agent's use of it is off by default. | see the pallet |
+| 23 | `pallet-storage` | On-chain pointer to a tenant's sealed bucket manifest ([ADR-068](docs/adr/068-storage-nodes-and-encrypted-objects.md) and [ADR-074](docs/adr/074-replicated-manifest-and-onchain-pointer.md)) | see the pallet |
+| 24 | `pallet-queue-registry` | Commitments-only registry of queues ([ADR-073](docs/adr/073-queue-registry-gate.md)) | see the pallet |
+| 25 | `pallet-epoch` | On-chain epoch record that fences replicated volumes and database groups ([ADR-076](docs/adr/076-on-chain-epoch-record-fencing.md)) | see the pallet |
+| 26 | `pallet-gateway` | Registry of bonded gateways for public ingress ([ADR-069](docs/adr/069-gateway-nodes-public-ingress.md)) | see the pallet |
+| 27 | `pallet-keys` | Key rotation: the key that may act for an identity, while the identity stays put ([ADR-049](docs/adr/049-decentralized-identity-governance-validators.md) Amendment 6) | see the pallet |
 
 `pallet-scheduling-benchmarks` is a separate crate holding the benchmark suites for `pallet-scheduling`, `pallet-lease` and `pallet-governance`. It is separate because the pallets it seeds would otherwise create a dependency cycle.
 
-**On-chain scheduling is off by default.** `OnChainSchedulingEnabled` is a root-only switch. While it is off, the Control Plane schedules off chain and creates leases with `create_lease`. Turning it on makes `schedule_workload` the authoritative path, with capacity reserved in `pallet-resource-market` and released by the lease terminal hook.
+**On-chain scheduling is off by default** (see [`docs/feature-switches.md`](docs/feature-switches.md)). `OnChainSchedulingEnabled` is a root-only switch. While it is off, the Control Plane schedules off chain and creates leases with `create_lease`. Turning it on makes `schedule_workload` the authoritative path, with capacity reserved in `pallet-resource-market` and released by the lease terminal hook.
 
 **Runtime rules.** These are binding, see [`AGENTS.md`](AGENTS.md) and [`blockchain/AGENTS.md`](blockchain/AGENTS.md):
 - no floats, no unchecked arithmetic and no unbounded storage;
@@ -156,6 +162,11 @@ The **E2E suites** in [`tests/e2e/suites/`](tests/e2e/suites/) run against the l
 | `40-content-addressed-frontend` | signed, IPFS-pinned dashboard releases | no |
 | `50-nova-placement` | OpenStack Nova/Placement-compatible API | no |
 | `60-agent-chain-verify` | Agent verify/pull against the chain | no |
+| `70-agent-spec-delivery` | Spec delivery to a pull Agent, with the attested check | no |
+| `76-secret-rotation` | Tenant secret rotation into a running workload | no |
+| `99-mesh` | The WireGuard mesh (needs a real host for the kernel check) | no |
+
+A suite is named as proof of a feature only with a passing run to point to. The passing runs are listed in [`ROADMAP.md`](ROADMAP.md).
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs these jobs:
 - the Control Plane, Provider Agent, Protocol and Blockchain jobs, each running fmt, lint and tests;
@@ -173,10 +184,12 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs these jobs:
 
 ## Known limits
 
-- **Development-only chain.** The genesis authorities are Alice (and Bob), `sudo` is held by the Control Plane, and there are no fees. None of this is production governance or consensus.
-- **The Control Plane is still on the critical path** for spec delivery ([ADR-045](docs/adr/045-tenant-identity-and-spec-delivery.md) is accepted but not yet implemented) and for off-chain scheduling.
+- **Development-only chain.** The genesis authorities are Alice (and Bob), the chain has a development `sudo` account, and there are no fees. None of this is production governance or consensus.
+- **The Control Plane is still on the critical path** for workload scheduling unless the on-chain switch is on, and for the parts of spec delivery that ADR-045 has not moved to the Agent yet. Every switch and its default is on [`docs/feature-switches.md`](docs/feature-switches.md).
 - **The scheduler** (`control-plane/internal/scheduler`) is a minimal scorer, not the reputation-vector scheduler described in [`docs/`](docs/).
-- **Not supported** unless an ADR approves them: Kubernetes, GPUs and token economics.
+- **GPU** (ADR-054): inventory, the class list and Docker passthrough are on `main`. They have not been run on GPU hardware.
+- **Not built:** Kubernetes ([#27](https://github.com/flo2517/openinfra/issues/27)) and token economics ([#353](https://github.com/flo2517/openinfra/issues/353)).
+- **Security-relevant limits** are not listed here. A feature with such a limit needs a security review before use.
 
 ## Contributing
 
