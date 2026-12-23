@@ -662,3 +662,30 @@ reader. The node never trusts the forwarder about what the original said.
 - The dead-letter queue refuses an append or a read by anyone but its consumer.
 - A dead letter at the size limit either forwards or is refused with its reason, and the test covers the limit.
 - Break each check on purpose and see the test fail (the same rule as QA3b).
+
+## Amendment 7: the consumer settles a dead letter explicitly (Accepted 2026-12-23, technical part; decided by the coordinator under Florian's delegation)
+
+Found by the native run of suite 83 on runtime 38. After a dead letter, the node skips the sequence on receive, but the
+consumer's record kept it as opened, and the client refused every later receive with "opened and not acknowledged". A plain
+ack of a dead letter is refused by the node, so the consumer had no call to move past it.
+
+The earlier text, which this amendment completes: §7 says a dead-lettered message is "not a deletion" (Dead letters). Amendment 1
+says the marker "is never redelivered, and cannot be acked" (Option 1, the marker of Stage Q1). Amendment 5 defines the
+dead-letter settle, `Ack` with `dead_letter` and the entry hash, which the node already serves (`DeadLetterAck`). Nothing in the
+text says how the client uses it, and the client had no call. This amendment writes that rule.
+
+1. **Receive never skips a dead letter silently.** A skipped message would be lost without anyone being told. The consumer settles
+   each dead letter explicitly, with `Ack` and `dead_letter = true` and the entry hash it delivered (`tenantctl queue ack
+   --dead-letter`). The node keeps the marker for that consumer only.
+2. **The normal path forwards it.** With a dead-letter queue configured, the consumer's client forwards the dead letter (ADR-060
+   Amendment 6, `internal/queuedead`) and settles it only once the forward is confirmed. The consumer then takes the next one.
+3. **Without a dead-letter queue**, the client settles with the one explicit call above. The message is then not redelivered and
+   not in the consumer's view, but it stays in the store until retention, as the marker does (Amendment 1).
+4. **A refused receive names the settle.** The refusal says which sequence to settle, and that the settle is `queue ack` or
+   `queue ack --dead-letter`, so a consumer is never stuck without knowing why.
+5. **A settle is per consumer.** Another consumer of the same queue keeps its own view of the sequence. The store test
+   `TestDeadLetterSettleDoesNotAffectAnotherConsumer` checks it.
+6. **A plain ack of a dead letter stays refused.** Only the explicit dead-letter settle moves a consumer past one.
+
+Unchanged: the node accepts a dead-letter only with the hash of the entry it stores (Amendment 5, QA3b); a repeated settle is
+idempotent; a sequence the consumer acknowledged cannot be dead-lettered (Amendment 5).
