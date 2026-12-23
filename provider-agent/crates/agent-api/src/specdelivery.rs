@@ -127,12 +127,17 @@ pub struct SpecDeliveryHandler {
 /// timeout, which is the start limit (LY11).
 #[async_trait]
 pub trait ImageLayersPrepare: Send + Sync {
+    /// The mirror reference to deploy, once the layers are here. An `Err` is a refusal or a try
+    /// later; the reason says which. The fetch runs aside, so this returns at once (IL6).
     async fn prepare(
         &self,
         tenant: agent_core::TenantAccount,
         lease_id: u64,
         manifest_digest: &str,
     ) -> Result<String, String>;
+    /// A prepared lease's deploy ended: `deployed` keeps its layers, otherwise they are given back
+    /// (IL7).
+    async fn release(&self, lease_id: u64, deployed: bool);
 }
 
 /// Records a workload's RUNNING state (ADR-039 Amendment 1). The attestation
@@ -523,15 +528,12 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                     "the spec's image is not pinned to the digest of its image layers".to_string(),
                 );
             }
-            let Some(prepare) = self.image_layers.as_ref() else {
+            if self.image_layers.is_none() {
                 return Err(
                     "the spec carries image layers (field 17), and this Agent's image layers source is off"
                         .to_string(),
                 );
-            };
-            request.image = prepare
-                .prepare(tenant, lease_id, &block.manifest_digest)
-                .await?;
+            }
         }
 
         // -- ADR-051 §3: the sealed spec's secret section is checked against
@@ -659,17 +661,39 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             .await?;
         }
 
+        // -- ADR-077 (IL6, IL7): the layers are fetched only now, after every check above, and
+        // aside: a fetch that is not finished is a try later, so the pull watcher is not held. The
+        // prepared reference is what the deploy runs.
+        let prepared = match request.image_layers.as_ref() {
+            Some(block) => {
+                let prepare = self
+                    .image_layers
+                    .as_ref()
+                    .ok_or_else(|| "this Agent's image layers source is off".to_string())?;
+                request.image = prepare
+                    .prepare(tenant, lease_id, &block.manifest_digest)
+                    .await?;
+                Some(Arc::clone(prepare))
+            }
+            None => None,
+        };
+
         // -- Deploy through the SAME executor the push path uses (its own
         // validations -- limits required, lease_end required, capacity --
         // run unchanged), then queue the confirmation exactly as the push
         // path does: the executor persisted the lease_id -> container
         // record BEFORE returning, so the submission can never precede the
         // durable mapping.
-        let container_id = self
+        let deployed = self
             .executor
             .deploy_for_tenant(request.clone(), tenant)
-            .await
-            .map_err(|error| format!("executor refused the deploy: {error}"))?;
+            .await;
+        // IL7: a prepared lease whose deploy did not happen gives its layers back at once.
+        if let Some(prepare) = prepared.as_ref() {
+            prepare.release(lease_id, deployed.is_ok()).await;
+        }
+        let container_id =
+            deployed.map_err(|error| format!("executor refused the deploy: {error}"))?;
         info!(
             lease_id,
             workload_id = %request.workload_id,
@@ -1886,6 +1910,7 @@ mod tests {
     struct PrepareDouble {
         answer: Result<String, String>,
         asked: std::sync::Mutex<Vec<String>>,
+        released: std::sync::Mutex<Vec<(u64, bool)>>,
     }
 
     #[async_trait]
@@ -1898,6 +1923,10 @@ mod tests {
         ) -> Result<String, String> {
             self.asked.lock().unwrap().push(manifest_digest.to_string());
             self.answer.clone()
+        }
+
+        async fn release(&self, lease_id: u64, deployed: bool) {
+            self.released.lock().unwrap().push((lease_id, deployed));
         }
     }
 
@@ -1927,6 +1956,7 @@ mod tests {
         let prepare = Arc::new(PrepareDouble {
             answer: Ok(mirror.clone()),
             asked: std::sync::Mutex::new(Vec::new()),
+            released: std::sync::Mutex::new(Vec::new()),
         });
         let handler = handler.with_image_layers(prepare.clone());
         let handler: &dyn VerifiedSpecHandler = &handler;
@@ -1935,6 +1965,11 @@ mod tests {
             .await
             .expect("the layers are there");
         assert_eq!(*prepare.asked.lock().unwrap(), vec![digest.clone()]);
+        // IL7: a deployed lease keeps its layers; the hook only forgets its prepared state.
+        assert_eq!(
+            *prepare.released.lock().unwrap(),
+            vec![(lease_id_of_layers(), true)]
+        );
         let deploys = executor.deploys.lock().unwrap();
         assert_eq!(deploys.len(), 1);
         assert_eq!(deploys[0].image, mirror);
@@ -1970,6 +2005,7 @@ mod tests {
         let prepare = Arc::new(PrepareDouble {
             answer: Ok("127.0.0.1:5055/app@x".to_string()),
             asked: std::sync::Mutex::new(Vec::new()),
+            released: std::sync::Mutex::new(Vec::new()),
         });
         let handler = handler.with_image_layers(prepare.clone());
         let handler: &dyn VerifiedSpecHandler = &handler;
@@ -1995,6 +2031,7 @@ mod tests {
         let prepare = Arc::new(PrepareDouble {
             answer: Err("the image layers are not here yet, tried again".to_string()),
             asked: std::sync::Mutex::new(Vec::new()),
+            released: std::sync::Mutex::new(Vec::new()),
         });
         let handler = handler.with_image_layers(prepare);
         let handler: &dyn VerifiedSpecHandler = &handler;
@@ -2006,6 +2043,50 @@ mod tests {
             .await
             .expect_err("not yet");
         assert!(refused.contains("not here yet"), "{refused}");
+        assert!(executor.deploys.lock().unwrap().is_empty());
+    }
+
+    /// The lease `verified` builds (see `verified_on`'s default).
+    fn lease_id_of_layers() -> u64 {
+        4294967303
+    }
+
+    #[tokio::test]
+    async fn il7_a_spec_refused_by_the_checks_never_reaches_the_layers() {
+        let digest = format!("sha256:{}", "f".repeat(64));
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let prepare = Arc::new(PrepareDouble {
+            answer: Ok("127.0.0.1:5055/app@x".to_string()),
+            asked: std::sync::Mutex::new(Vec::new()),
+            released: std::sync::Mutex::new(Vec::new()),
+        });
+        let handler = handler.with_image_layers(prepare.clone());
+        let handler: &dyn VerifiedSpecHandler = &handler;
+        // A memory limit above the on-chain commitment: refused by the check, before any fetch.
+        let request = DeployRequest {
+            workload_id: "tenant-wl-il7".to_string(),
+            image: format!("registry.example/app@{digest}"),
+            image_layers: Some(crate::proto::ImageLayers {
+                manifest_digest: digest.clone(),
+            }),
+            limits: Some(crate::proto::ResourceLimits {
+                cpu_cores: 1.0,
+                memory_mb: 1 << 40,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut spec = vec![0x5au8; SPEC_SALT_LEN];
+        spec.extend_from_slice(&request.encode_to_vec());
+        assert!(handler.on_verified_spec(verified(spec)).await.is_err());
+        assert!(
+            prepare.asked.lock().unwrap().is_empty(),
+            "no fetch before the checks pass"
+        );
+        assert!(prepare.released.lock().unwrap().is_empty());
         assert!(executor.deploys.lock().unwrap().is_empty());
     }
 

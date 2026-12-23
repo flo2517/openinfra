@@ -183,20 +183,66 @@ impl LayerSourceFactory for SlotFactory {
     }
 }
 
-/// ADR-077 field 17 for an ordinary deploy: the lease's layers are fetched through the same
-/// fetch the functions use (same factory, limits and retries), then pulled from this Agent's own
-/// mirror. The reference returned is what the container is created from.
+/// IL6, IL7, IL8: an ordinary deploy's layers are fetched aside, one lease at a time. A prepare
+/// that is not finished says try later at once, so the pull watcher is never held. A final refusal
+/// is remembered per lease and never fetched again. A not-yet waits longer each time.
 pub struct OrdinaryImagePrepare {
     fetch: Arc<dyn agent_core::function_tie::FunctionImageFetch>,
-    pull: agent_executor::function_target::DockerFunctionPull,
+    pull: Arc<agent_executor::function_target::DockerFunctionPull>,
+    records: Arc<std::sync::RwLock<agent_core::lease_layers::LeaseLayers>>,
+    mirror: String,
+    blob_dir: std::path::PathBuf,
+    state: Arc<std::sync::Mutex<PrepareState>>,
+}
+
+#[derive(Default)]
+struct PrepareState {
+    /// Fetched and pulled: the reference to deploy, for the digest it was fetched for.
+    ready: std::collections::BTreeMap<u64, (String, String)>,
+    /// A final refusal: the digest and the reason. Not fetched again.
+    refused: std::collections::BTreeMap<u64, (String, String)>,
+    /// Being fetched now.
+    running: std::collections::BTreeSet<u64>,
+    /// Not here yet: the earliest time to try again, and how many tries have said so.
+    waiting: std::collections::BTreeMap<u64, (std::time::Instant, u32)>,
+}
+
+/// The wait after the n-th "not yet", doubling from 15 s and capped at 10 min (as the functions).
+fn not_yet_wait(tries: u32) -> std::time::Duration {
+    let secs = 15u64.saturating_mul(1u64 << tries.min(10)).min(600);
+    std::time::Duration::from_secs(secs)
 }
 
 impl OrdinaryImagePrepare {
     pub fn new(
         fetch: Arc<dyn agent_core::function_tie::FunctionImageFetch>,
         pull: agent_executor::function_target::DockerFunctionPull,
+        records: Arc<std::sync::RwLock<agent_core::lease_layers::LeaseLayers>>,
+        mirror: String,
+        blob_dir: std::path::PathBuf,
     ) -> Self {
-        Self { fetch, pull }
+        Self {
+            fetch,
+            pull: Arc::new(pull),
+            records,
+            mirror,
+            blob_dir,
+            state: Arc::new(std::sync::Mutex::new(PrepareState::default())),
+        }
+    }
+
+    /// Gives a lease's layers back: its references go pending, and blobs no live lease needs are
+    /// deleted (the same as the executor's lease end, without a Docker call).
+    fn end_layers(&self, lease_id: u64) {
+        let ended = match self.records.write() {
+            Ok(mut guard) => guard.end_lease_number(lease_id, &self.mirror),
+            Err(_) => return,
+        };
+        let in_use = match self.records.read() {
+            Ok(guard) => guard.digests_in_use(),
+            Err(_) => return,
+        };
+        agent_core::layer_fetch::remove_unused_blobs(&self.blob_dir, &ended.blobs, &in_use);
     }
 }
 
@@ -209,36 +255,106 @@ impl agent_api::specdelivery::ImageLayersPrepare for OrdinaryImagePrepare {
         manifest_digest: &str,
     ) -> Result<String, String> {
         use agent_core::function_tie::FunctionFetchError;
-        // The fetch blocks, so it runs off the runtime's workers.
-        let fetch = Arc::clone(&self.fetch);
-        let digest = manifest_digest.to_string();
-        let fetched = tokio::task::spawn_blocking(move || {
-            fetch.fetch_for_function(tenant, lease_id, &digest)
-        })
-        .await
-        .map_err(|_| "the image layers fetch stopped".to_string())?;
-        match fetched {
-            Ok(()) => {}
-            Err(FunctionFetchError::NotYet(reason)) => {
-                return Err(format!(
-                    "the image layers are not here yet, tried again: {reason}"
-                ))
+        let now = std::time::Instant::now();
+        {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| "the image layers state is unavailable".to_string())?;
+            if let Some((digest, reference)) = state.ready.get(&lease_id) {
+                if digest == manifest_digest {
+                    return Ok(reference.clone());
+                }
             }
-            Err(FunctionFetchError::Refused(reason)) => {
-                return Err(format!("the image layers are refused: {reason}"))
+            if let Some((digest, reason)) = state.refused.get(&lease_id) {
+                if digest == manifest_digest {
+                    return Err(format!("the image layers are refused: {reason}"));
+                }
             }
-            Err(FunctionFetchError::LeaseEnded) => {
-                return Err("the lease ended before its image layers arrived".to_string())
+            if state.running.contains(&lease_id) {
+                return Err("the image layers are being fetched, tried again".to_string());
             }
+            if let Some((next, _)) = state.waiting.get(&lease_id) {
+                if *next > now {
+                    return Err("the image layers are not here yet, tried again".to_string());
+                }
+            }
+            state.running.insert(lease_id);
         }
-        self.pull
-            .pull_reference(tenant, lease_id, manifest_digest)
-            .await
-            .map_err(|error| match error {
-                agent_api::functionsweep::PullError::Failed(reason)
-                | agent_api::functionsweep::PullError::Mismatch(reason)
-                | agent_api::functionsweep::PullError::Unavailable(reason) => reason,
-            })
+        // IL6: the fetch and the pull run aside; this call returns at once.
+        let fetch = Arc::clone(&self.fetch);
+        let pull = Arc::clone(&self.pull);
+        let state = Arc::clone(&self.state);
+        let digest = manifest_digest.to_string();
+        let records = Arc::clone(&self.records);
+        let mirror = self.mirror.clone();
+        let blob_dir = self.blob_dir.clone();
+        tokio::spawn(async move {
+            let fetched = {
+                let digest = digest.clone();
+                tokio::task::spawn_blocking(move || {
+                    fetch.fetch_for_function(tenant, lease_id, &digest)
+                })
+                .await
+            };
+            let outcome: Result<String, Result<String, String>> = match fetched {
+                Ok(Ok(())) => pull
+                    .pull_reference(tenant, lease_id, &digest)
+                    .await
+                    .map_err(|error| match error {
+                        agent_api::functionsweep::PullError::Unavailable(reason) => Err(reason),
+                        agent_api::functionsweep::PullError::Failed(reason)
+                        | agent_api::functionsweep::PullError::Mismatch(reason) => Ok(reason),
+                    }),
+                Ok(Err(FunctionFetchError::NotYet(reason))) => Err(Err(reason)),
+                Ok(Err(FunctionFetchError::Refused(reason))) => Err(Ok(reason)),
+                Ok(Err(FunctionFetchError::LeaseEnded)) => Err(Ok(
+                    "the lease ended before its image layers arrived".to_string(),
+                )),
+                Err(_) => Err(Ok("the image layers fetch stopped".to_string())),
+            };
+            let Ok(mut state) = state.lock() else { return };
+            state.running.remove(&lease_id);
+            match outcome {
+                Ok(reference) => {
+                    state.waiting.remove(&lease_id);
+                    state.ready.insert(lease_id, (digest, reference));
+                }
+                Err(Err(reason)) => {
+                    let tries = state.waiting.get(&lease_id).map_or(0, |(_, tries)| *tries) + 1;
+                    state.waiting.insert(
+                        lease_id,
+                        (std::time::Instant::now() + not_yet_wait(tries), tries),
+                    );
+                    tracing::info!(lease_id, %reason, "image layers not here yet; tried again");
+                }
+                Err(Ok(reason)) => {
+                    state.waiting.remove(&lease_id);
+                    state.refused.insert(lease_id, (digest, reason));
+                    // A refused fetch leaves nothing behind to keep (IL7).
+                    drop(state);
+                    let ended = match records.write() {
+                        Ok(mut guard) => guard.end_lease_number(lease_id, &mirror),
+                        Err(_) => return,
+                    };
+                    let in_use = match records.read() {
+                        Ok(guard) => guard.digests_in_use(),
+                        Err(_) => return,
+                    };
+                    agent_core::layer_fetch::remove_unused_blobs(&blob_dir, &ended.blobs, &in_use);
+                }
+            }
+        });
+        Err("the image layers are being fetched, tried again".to_string())
+    }
+
+    async fn release(&self, lease_id: u64, deployed: bool) {
+        if let Ok(mut state) = self.state.lock() {
+            state.ready.remove(&lease_id);
+        }
+        if !deployed {
+            self.end_layers(lease_id);
+        }
     }
 }
 

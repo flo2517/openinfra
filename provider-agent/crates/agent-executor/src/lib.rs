@@ -2444,6 +2444,61 @@ impl DockerExecutor {
 
     /// The pinned parts of an image: a registry name pinned by digest, or a reference under this
     /// Agent's own layer mirror (ADR-077, IL5).
+    /// IL9: a mirror reference is accepted only when this lease's own layers serve exactly that
+    /// reference for its digest, the one the layer fetch registered. A reference that only has
+    /// this Agent's mirror address and a well-formed digest is not enough: another tenant's or
+    /// another lease's copy never answers for this lease. A digest-pinned reference of a public
+    /// registry is not a mirror reference, and passes here.
+    fn check_served_mirror_reference(
+        &self,
+        request: &DeployRequest,
+        tenant: Option<&TenantAccount>,
+    ) -> Result<()> {
+        let Some(layers) = self.image_layers.as_ref() else {
+            return Ok(());
+        };
+        // Any name under this Agent's mirror is a mirror reference, whatever else is wrong with it:
+        // it must be the one the lease serves. Names elsewhere are not this check's business.
+        if !request.image.starts_with(&format!("{}/", layers.mirror)) {
+            return Ok(());
+        }
+        let Some((_, hex)) = request.image.rsplit_once("@sha256:") else {
+            return Err(ExecutorError::InvalidRequest(
+                "a mirror reference must be pinned by digest".to_string(),
+            )
+            .into());
+        };
+        let tenant = tenant.ok_or_else(|| {
+            ExecutorError::InvalidRequest(
+                "a mirror reference is only accepted for a tenant's lease".to_string(),
+            )
+        })?;
+        let lease: u64 = request.lease_id.parse().map_err(|_| {
+            ExecutorError::InvalidRequest("a mirror reference needs an on-chain lease".to_string())
+        })?;
+        let digest =
+            agent_core::lease_layers::Digest::parse(&format!("sha256:{hex}")).map_err(|_| {
+                ExecutorError::InvalidRequest("the mirror digest is malformed".to_string())
+            })?;
+        let key = agent_core::lease_layers::LeaseKey {
+            tenant: *tenant,
+            lease,
+        };
+        let served = layers
+            .records
+            .read()
+            .map_err(|_| ExecutorError::Engine("image layer records are unreadable".to_string()))?
+            .serving_reference(key, &digest, &layers.mirror);
+        if served.as_deref() == Some(request.image.as_str()) {
+            Ok(())
+        } else {
+            Err(ExecutorError::InvalidRequest(
+                "the mirror reference is not the one this lease's image layers serve".to_string(),
+            )
+            .into())
+        }
+    }
+
     fn pinned_parts_for<'a>(&self, image: &'a str) -> Option<(&'a str, &'a str)> {
         pinned_image_parts(image).or_else(|| {
             self.image_layers
@@ -2452,10 +2507,6 @@ impl DockerExecutor {
         })
     }
 
-    /// Lease end for one workload (J3, IW1, IW4). The serving record is dropped at once,
-    /// so the listener refuses the lease. Its references stay pending until Docker
-    /// confirms each removal, and every pending reference is retried here. Blobs no live
-    /// lease covers are deleted. A failure is logged and never blocks the stop.
     /// KC16b: the stop finished, so no container is left for the workload. A record that no longer
     /// exists has nothing left to keep, so it counts as finished.
     fn stop_finished(&self, workload_id: &str) -> bool {
@@ -2471,6 +2522,10 @@ impl DockerExecutor {
         }
     }
 
+    /// Lease end for one workload (J3, IW1, IW4). The serving record is dropped at once,
+    /// so the listener refuses the lease. Its references stay pending until Docker
+    /// confirms each removal, and every pending reference is retried here. Blobs no live
+    /// lease covers are deleted. A failure is logged and never blocks the stop.
     async fn release_image_layers(&self, workload_id: &str) {
         if self.image_layers.is_none() {
             return;
@@ -3549,6 +3604,7 @@ impl DockerExecutor {
         request: DeployRequest,
         tenant: Option<TenantAccount>,
     ) -> Result<String> {
+        self.check_served_mirror_reference(&request, tenant.as_ref())?;
         let (mut candidate, mut spec) = self.deployment(&request)?;
         candidate.tenant = tenant.map(|tenant| tenant.account());
         candidate.tenant_network = self.tenant_policy.grant(tenant).is_some();
@@ -10232,6 +10288,45 @@ mod tests {
             // RD5: with layers on, the entrance requires a pinned image.
             req.image = format!("registry.example/app@sha256:{}", "e".repeat(64));
             req
+        }
+
+        /// IL9: a mirror reference is accepted only for the lease and tenant whose layers serve it.
+        #[tokio::test]
+        async fn il9_a_mirror_reference_must_be_the_one_this_lease_serves() {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let mut layers = LeaseLayers::new();
+            let (served, manifest) = accept(&mut layers, tenant(1), 42, 7);
+            let layers = Arc::new(RwLock::new(layers));
+            let executor = executor_with(engine, directory.path(), layers);
+            let hex = manifest.as_str().trim_start_matches("sha256:").to_string();
+            let for_lease = |image: String| {
+                let mut req = request_on_lease("42");
+                req.image = image;
+                req
+            };
+            // The reference the layers serve: accepted for the owner.
+            executor
+                .check_served_mirror_reference(&for_lease(served.clone()), Some(&tenant(1)))
+                .expect("the served reference passes");
+            // Another name under the same mirror, or the same name under another tenant: refused.
+            let other_name = format!("{MIRROR}/elsewhere@sha256:{hex}");
+            assert!(executor
+                .check_served_mirror_reference(&for_lease(other_name), Some(&tenant(1)))
+                .is_err());
+            assert!(executor
+                .check_served_mirror_reference(&for_lease(served.clone()), Some(&tenant(2)))
+                .is_err());
+            assert!(executor
+                .check_served_mirror_reference(&for_lease(served.clone()), None)
+                .is_err());
+            // A public digest-pinned reference is not a mirror reference: this check lets it pass.
+            executor
+                .check_served_mirror_reference(
+                    &for_lease(format!("registry.example/app@sha256:{hex}")),
+                    Some(&tenant(1)),
+                )
+                .expect("not a mirror reference");
         }
 
         #[tokio::test]

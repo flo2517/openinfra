@@ -1846,7 +1846,13 @@ async fn handle_start(dev: bool) -> Result<()> {
                             records.mirror.clone(),
                         );
                         handler = handler.with_image_layers(Arc::new(
-                            image_layers_source::OrdinaryImagePrepare::new(Arc::new(fetch), pull),
+                            image_layers_source::OrdinaryImagePrepare::new(
+                                Arc::new(fetch),
+                                pull,
+                                records.records.clone(),
+                                records.mirror.clone(),
+                                records.blob_dir.clone(),
+                            ),
                         ));
                     }
                     let handler = Arc::new(handler);
