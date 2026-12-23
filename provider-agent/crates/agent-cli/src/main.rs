@@ -918,7 +918,7 @@ async fn start_image_layers_mirror(
         agent_core::layer_blob_store::FolderBlobStore::new(blob_dir.clone())
             .map_err(|error| anyhow::anyhow!("image layers folder: {error}"))?,
     );
-    let (address, task) = agent_core::lease_mirror::serve(leases.clone(), blobs, listener)
+    let (address, task) = agent_core::lease_mirror::serve(leases.clone(), blobs, listener, liveness.clone())
         .await
         .map_err(|error| anyhow::anyhow!("image layers mirror: {error:?}"))?;
     info!("image layers mirror listening on {address} (loopback only)");

@@ -30,6 +30,8 @@ struct Identity {
     size: u64,
     mtime: i64,
     mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
 }
 
 impl Identity {
@@ -40,6 +42,8 @@ impl Identity {
             size: meta.size(),
             mtime: meta.mtime(),
             mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
         }
     }
 }
@@ -111,6 +115,12 @@ impl BlobStore for FolderBlobStore {
         let identity = Identity::of(&meta);
         if verified.get(digest) != Some(&identity) {
             if !Self::hashes_to(&file, digest) {
+                verified.remove(digest);
+                return None;
+            }
+            // BS6: the file must still be the one that was hashed (ctime cannot be set back).
+            let after = file.metadata().ok().map(|m| Identity::of(&m));
+            if after != Some(identity) {
                 verified.remove(digest);
                 return None;
             }
