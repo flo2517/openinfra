@@ -8,6 +8,8 @@ package blockchainbridge
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"strings"
 )
 
 // ReadHead returns the finalized head as the RPC layer names it.
@@ -57,4 +59,36 @@ func (r *Registrar) FinalizedLeaseFactsAt(ctx context.Context, head string, leas
 		End:         l.End,
 		BlockNumber: l.FinalizedBlockNumber,
 	}, true, nil
+}
+
+// PresentKeyAt returns the key that signs for account at head (ADR-049 Amendment 6):
+// Keys::CurrentKey when one is set, the account itself otherwise. A value that is not
+// 32 bytes is an error, never a guess.
+func (r *Registrar) PresentKeyAt(ctx context.Context, head string, account [32]byte) ([32]byte, error) {
+	value, found, err := r.rpc.Storage(ctx, MapStorageKey("Keys", "CurrentKey", account[:]), head)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	if !found {
+		return account, nil
+	}
+	if len(value) != 32 {
+		return [32]byte{}, fmt.Errorf("Keys.CurrentKey is %d bytes, want 32", len(value))
+	}
+	var key [32]byte
+	copy(key[:], value)
+	return key, nil
+}
+
+// HeaderNumberAt returns the block number of head (chain_getHeader, hex in the node's answer).
+func (r *Registrar) HeaderNumberAt(ctx context.Context, head string) (uint64, error) {
+	header, err := r.rpc.HeaderAt(ctx, head)
+	if err != nil {
+		return 0, err
+	}
+	n, err := strconv.ParseUint(strings.TrimPrefix(header.Number, "0x"), 16, 64)
+	if err != nil {
+		return 0, fmt.Errorf("header number %q: %w", header.Number, err)
+	}
+	return n, nil
 }
