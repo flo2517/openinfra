@@ -213,7 +213,8 @@ func TestSNIWithdrawalClosesLiveConnectionsAtOnce(t *testing.T) {
 	}
 }
 
-// SN2: connections that never finish their hello are capped per source.
+// SN2 and SN5: when a source is over its share, its oldest stalled hello is
+// dropped and the newcomer is kept.
 func TestSNIStalledHellosAreCappedPerSource(t *testing.T) {
 	l := startSNI(t, SNIConfig{HelloTimeout: 2 * time.Second, MaxHellosPerSource: 2})
 	var held []net.Conn
@@ -235,14 +236,19 @@ func TestSNIStalledHellosAreCappedPerSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer third.Close()
-	_ = third.SetReadDeadline(time.Now().Add(time.Second))
-	start := time.Now()
-	if _, err := third.Read(make([]byte, 1)); err == nil {
-		t.Fatal("a third stalled hello from one source was not refused")
+	_ = held[0].SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := held[0].Read(make([]byte, 1)); err == nil {
+		t.Fatal("the oldest stalled hello was not dropped")
 	}
-	if time.Since(start) > 500*time.Millisecond {
-		t.Fatal("the refused hello waited for the deadline instead of being refused at once")
+	_ = third.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	if _, err := third.Read(make([]byte, 1)); err == nil || !isTimeout(err) {
+		t.Fatalf("the newcomer was not kept open: %v", err)
 	}
+}
+
+func isTimeout(err error) bool {
+	ne, ok := err.(net.Error)
+	return ok && ne.Timeout()
 }
 
 // SN1: a stalled hello ends at its deadline.
@@ -453,8 +459,16 @@ func TestASecondServeAfterStopIsRefused(t *testing.T) {
 	}
 }
 
-// SN5: sixteen sources at their share hold at most 64 of the 128 hello slots, so a
-// seventeenth source still gets one.
+// pipeConn returns a connection and its peer. A closed client shows as EOF on the peer.
+func pipeConn(t *testing.T) (net.Conn, net.Conn) {
+	t.Helper()
+	a, b := net.Pipe()
+	t.Cleanup(func() { a.Close(); b.Close() })
+	return a, b
+}
+
+// SN5: sixteen sources at their share hold 64 of the 128 hello slots, and a
+// seventeenth source is admitted without evicting anyone.
 func TestSixteenSourcesCannotFillTheHelloSlots(t *testing.T) {
 	l, err := NewSNIListener(SNIConfig{Enabled: true, ListenAddr: "127.0.0.1:0"})
 	if err != nil {
@@ -463,15 +477,85 @@ func TestSixteenSourcesCannotFillTheHelloSlots(t *testing.T) {
 	for i := 0; i < 16; i++ {
 		src := net.IPv4(10, 0, 0, byte(i+1)).String()
 		for j := 0; j < l.cfg.MaxHellosPerSource; j++ {
-			if !l.admitHello(src) {
+			c, _ := pipeConn(t)
+			if _, ok := l.admitHello(src, c); !ok {
 				t.Fatalf("source %d refused at its own share", i)
 			}
 		}
-		if l.admitHello(src) {
-			t.Fatalf("source %d exceeded its share", i)
-		}
 	}
-	if !l.admitHello("10.0.0.99") {
-		t.Fatal("a seventeenth source was refused: sixteen sources filled every slot (SN5)")
+	if l.hellos != 16*l.cfg.MaxHellosPerSource {
+		t.Fatalf("hellos = %d; want %d", l.hellos, 16*l.cfg.MaxHellosPerSource)
+	}
+	c, _ := pipeConn(t)
+	if _, ok := l.admitHello("10.0.0.99", c); !ok {
+		t.Fatal("a seventeenth source was refused (SN5)")
+	}
+}
+
+// SN5: a source over its share drops its own oldest hello, not anyone else's.
+func TestAHelloOverASourcesShareDropsThatSourcesOldest(t *testing.T) {
+	l, err := NewSNIListener(SNIConfig{Enabled: true, ListenAddr: "127.0.0.1:0", MaxHellosPerSource: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldC, oldPeer := pipeConn(t)
+	otherC, _ := pipeConn(t)
+	l.admitHello("10.0.0.1", oldC)
+	l.admitHello("10.0.0.2", otherC)
+	c2, _ := pipeConn(t)
+	l.admitHello("10.0.0.1", c2)
+	c3, _ := pipeConn(t)
+	l.admitHello("10.0.0.1", c3)
+
+	_ = oldPeer.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := oldPeer.Read(make([]byte, 1)); err == nil {
+		t.Fatal("the source's oldest hello was not dropped")
+	}
+	if l.hellosBySrc["10.0.0.1"] != 2 || l.hellosBySrc["10.0.0.2"] != 1 {
+		t.Fatalf("counts = %v; want 2 for the source and 1 for the other", l.hellosBySrc)
+	}
+}
+
+// SN5: when the total is full, the oldest unfinished hello is dropped for the newcomer.
+func TestTheOldestHelloIsDroppedWhenTheTotalIsFull(t *testing.T) {
+	l, err := NewSNIListener(SNIConfig{Enabled: true, ListenAddr: "127.0.0.1:0", MaxHellos: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldC, oldPeer := pipeConn(t)
+	c2, _ := pipeConn(t)
+	c3, _ := pipeConn(t)
+	l.admitHello("10.0.0.1", oldC)
+	l.admitHello("10.0.0.2", c2)
+	if _, ok := l.admitHello("10.0.0.3", c3); !ok {
+		t.Fatal("the newcomer was refused while the total was full")
+	}
+	_ = oldPeer.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := oldPeer.Read(make([]byte, 1)); err == nil {
+		t.Fatal("the oldest hello was not dropped")
+	}
+	if l.hellos != 2 {
+		t.Fatalf("hellos = %d; want 2", l.hellos)
+	}
+}
+
+// Two Serve calls at the same time: the second is refused while the first runs.
+func TestAConcurrentSecondServeIsRefused(t *testing.T) {
+	l, err := NewSNIListener(SNIConfig{Enabled: true, ListenAddr: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = l.Serve(ctx) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for l.Addr() == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("listener did not start")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := l.Serve(context.Background()); err != ErrAlreadyServing {
+		t.Fatalf("second Serve err = %v; want ErrAlreadyServing", err)
 	}
 }
