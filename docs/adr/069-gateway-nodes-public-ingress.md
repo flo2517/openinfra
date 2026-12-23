@@ -262,9 +262,9 @@ Without the record, Option A is not in force, and the sensitive site keeps the h
 
 References: RFC 8657 (`accounturi`, `validationmethods`), RFC 8659 (CAA, including the CNAME rule in section 3), and https://letsencrypt.org/docs/caa/.
 
-## Amendment 3: the endpoint of a lease, as a signed off-chain record (Proposed, 2026-12-23)
+## Amendment 3: the endpoint of a lease, as a signed off-chain record (Accepted, 2026-12-23)
 
-Status: Proposed. Not accepted; for the coordinator to accept under the delegation for technical ADRs. Replaces the on-chain version of 2026-12-22, which is withdrawn. Nothing here is wired yet. Depends on the ADR-013 endpoint record (Amendment 1, PR #784) for the wire style and the address rules, and on the chain reads named below.
+Status: Accepted (2026-12-23, decided by the coordinator under Florian's delegation for technical ADRs). It adds no public port, no deposit and no charge. Replaces the on-chain version of 2026-12-22, which is withdrawn. Nothing here is wired yet. Depends on the ADR-013 endpoint record (Amendment 1, PR #784) for the wire style and the address rules, and on the chain reads named below.
 
 ## Why
 
