@@ -49,6 +49,7 @@ pub mod mesh_chain;
 pub mod mesh_exchange;
 pub mod metering;
 pub mod observation_chain;
+pub mod observation_head;
 pub mod observation_pipeline;
 pub mod observation_seal;
 pub mod offer;

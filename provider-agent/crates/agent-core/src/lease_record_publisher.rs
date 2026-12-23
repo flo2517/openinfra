@@ -1,0 +1,282 @@
+//! ADR-069 Amendment 3: the Agent's side of the signed lease endpoint record.
+//!
+//! What this module does, and nothing else: sign a record with the provider's present
+//! key, keep the last signed_at on disk so it strictly rises (also across restarts and
+//! a clock that moved back), and decide when a record must be published again. It
+//! does not send anything; the HTTP publish is the caller's job.
+//!
+//! Rules (Amendment 3, "Who publishes, and when"):
+//! - publish at start, on a change of address, at once on a change of signing key,
+//!   and when less than a third of the lifetime remains;
+//! - the same signed bytes are sent again every 300 s while the record is valid
+//!   (re-sending does not sign again);
+//! - nothing is signed while the saved signed_at is more than 60 s ahead of the clock.
+
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+
+use ed25519_dalek::{Signer, SigningKey};
+
+use crate::lease_endpoint_record::LeaseRecord;
+
+/// A saved signed_at more than this many seconds ahead of the clock blocks signing.
+pub const FUTURE_SKEW_SECS: u64 = 60;
+/// A held record is sent again at this interval while it is valid.
+pub const RESEND_SECS: u64 = 300;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublishError {
+    /// The saved signed_at is too far ahead of the clock: signing is refused.
+    ClockBehindSaved { saved: u64, now: u64 },
+    /// The saved state could not be read or written.
+    Store(String),
+}
+
+impl std::fmt::Display for PublishError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PublishError::ClockBehindSaved { saved, now } => write!(
+                f,
+                "saved signed_at {saved} is more than {FUTURE_SKEW_SECS} s ahead of the clock {now}; not signing"
+            ),
+            PublishError::Store(e) => write!(f, "lease record state: {e}"),
+        }
+    }
+}
+
+/// The last signed_at the Agent used, kept on disk.
+#[derive(Debug, Clone)]
+pub struct SignedAtStore {
+    path: PathBuf,
+}
+
+impl SignedAtStore {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    /// The saved signed_at, or 0 when nothing is saved yet.
+    pub fn load(&self) -> Result<u64, PublishError> {
+        match fs::read_to_string(&self.path) {
+            Ok(s) => s
+                .trim()
+                .parse::<u64>()
+                .map_err(|e| PublishError::Store(format!("{}: {e}", self.path.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(PublishError::Store(format!("{}: {e}", self.path.display()))),
+        }
+    }
+
+    /// Writes the value through a temporary file, synced, then renamed over the old one.
+    pub fn save(&self, value: u64) -> Result<(), PublishError> {
+        let store =
+            |e: std::io::Error| PublishError::Store(format!("{}: {e}", self.path.display()));
+        let tmp = self.path.with_extension("tmp");
+        let mut f = fs::File::create(&tmp).map_err(store)?;
+        f.write_all(format!("{value}\n").as_bytes())
+            .map_err(store)?;
+        f.sync_all().map_err(store)?;
+        drop(f);
+        fs::rename(&tmp, &self.path).map_err(store)?;
+        if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            if let Ok(d) = fs::File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The signed_at for a new record: now, but never at or below the saved value.
+/// Refuses while the saved value is more than the future skew ahead of now.
+pub fn next_signed_at(saved: u64, now: u64) -> Result<u64, PublishError> {
+    if saved > now + FUTURE_SKEW_SECS {
+        return Err(PublishError::ClockBehindSaved { saved, now });
+    }
+    Ok(now.max(saved + 1))
+}
+
+/// Signs the record's signed bytes with the provider's present key and returns the wire form
+/// (signed bytes followed by the 64-byte signature), which is what the mailboxes store.
+pub fn sign_record(record: &LeaseRecord, present_seed: &[u8; 32]) -> Vec<u8> {
+    let signed = record.signed_bytes();
+    let signature = SigningKey::from_bytes(present_seed)
+        .sign(&signed)
+        .to_bytes();
+    let mut wire = signed;
+    wire.extend_from_slice(&signature);
+    wire
+}
+
+/// What is currently published: the wire bytes and the fields that decide a republish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Published {
+    pub wire: Vec<u8>,
+    pub signed_at: u64,
+    pub lifetime: u32,
+    pub key: [u8; 32],
+    pub host_port: String,
+    pub sent_at: u64,
+}
+
+/// Why a publish is due now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Due {
+    Start,
+    KeyChanged,
+    AddressChanged,
+    LifetimeThird,
+    Resend,
+}
+
+/// Decides whether a publish is due. `current` is None before the first publish.
+/// The order of the checks is the order of urgency; a key change wins over an address change.
+pub fn due(current: Option<&Published>, key: [u8; 32], host_port: &str, now: u64) -> Option<Due> {
+    let Some(p) = current else {
+        return Some(Due::Start);
+    };
+    if p.key != key {
+        return Some(Due::KeyChanged);
+    }
+    if p.host_port != host_port {
+        return Some(Due::AddressChanged);
+    }
+    let end = p.signed_at + u64::from(p.lifetime);
+    if now + u64::from(p.lifetime) / 3 >= end {
+        return Some(Due::LifetimeThird);
+    }
+    if now >= p.sent_at + RESEND_SECS {
+        return Some(Due::Resend);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VECTOR: &str = include_str!(
+        "../../../../control-plane/internal/gateway/testdata/lease-endpoint-record-v1.json"
+    );
+
+    fn field(name: &str) -> String {
+        let key = format!("\"{name}\": \"");
+        let start = VECTOR.find(&key).expect("field") + key.len();
+        let end = start + VECTOR[start..].find('"').expect("end");
+        VECTOR[start..end].to_string()
+    }
+
+    fn num(name: &str) -> u64 {
+        let key = format!("\"{name}\": ");
+        let start = VECTOR.find(&key).expect("field") + key.len();
+        let rest = &VECTOR[start..];
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        rest[..end].parse().expect("number")
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    fn arr32(s: &str) -> [u8; 32] {
+        unhex(s).try_into().expect("32 bytes")
+    }
+
+    fn vector_record() -> LeaseRecord {
+        LeaseRecord {
+            genesis: arr32(&field("genesis_hex")),
+            lease_id: num("lease_id"),
+            provider: arr32(&field("provider_hex")),
+            port: num("port") as u16,
+            key_fingerprint: arr32(&field("key_fingerprint_hex")),
+            signed_at: num("signed_at"),
+            lifetime: num("lifetime") as u32,
+            host_port: field("host_port"),
+        }
+    }
+
+    #[test]
+    fn signing_the_vector_inputs_reproduces_the_shared_wire_bytes() {
+        let wire = sign_record(&vector_record(), &arr32(&field("seed_hex")));
+        assert_eq!(
+            wire,
+            unhex(&field("wire_hex")),
+            "the Agent's bytes differ from the shared vector"
+        );
+    }
+
+    #[test]
+    fn the_signed_at_rises_even_when_the_clock_is_behind_the_saved_value() {
+        assert_eq!(next_signed_at(0, 1000), Ok(1000));
+        assert_eq!(next_signed_at(1000, 1000), Ok(1001));
+        assert_eq!(next_signed_at(1000, 990), Ok(1001));
+    }
+
+    #[test]
+    fn nothing_is_signed_while_the_saved_value_is_more_than_a_minute_ahead() {
+        assert_eq!(next_signed_at(1060, 1000), Ok(1061));
+        assert_eq!(
+            next_signed_at(1061, 1000),
+            Err(PublishError::ClockBehindSaved {
+                saved: 1061,
+                now: 1000
+            })
+        );
+    }
+
+    #[test]
+    fn the_saved_value_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!("lrp-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("signed_at");
+        let store = SignedAtStore::new(&path);
+        assert_eq!(store.load(), Ok(0));
+        store.save(1_798_000_123).unwrap();
+        assert_eq!(SignedAtStore::new(&path).load(), Ok(1_798_000_123));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn held(key: [u8; 32], host_port: &str, signed_at: u64, sent_at: u64) -> Published {
+        Published {
+            wire: vec![],
+            signed_at,
+            lifetime: 3600,
+            key,
+            host_port: host_port.to_string(),
+            sent_at,
+        }
+    }
+
+    #[test]
+    fn the_publish_triggers_follow_the_amendment() {
+        let k1 = [1u8; 32];
+        let k2 = [2u8; 32];
+        let p = held(k1, "203.0.113.7:8443", 1000, 1000);
+        assert_eq!(due(None, k1, "203.0.113.7:8443", 1000), Some(Due::Start));
+        assert_eq!(due(Some(&p), k1, "203.0.113.7:8443", 1100), None);
+        assert_eq!(
+            due(Some(&p), k1, "203.0.113.7:8443", 1000 + 300),
+            Some(Due::Resend)
+        );
+        assert_eq!(
+            due(Some(&p), k1, "198.51.100.9:8443", 1100),
+            Some(Due::AddressChanged)
+        );
+        assert_eq!(
+            due(Some(&p), k2, "198.51.100.9:8443", 1100),
+            Some(Due::KeyChanged)
+        );
+        // less than a third of the lifetime (1200 s) left: 1000 + 3600 - 1200 = 3400
+        assert_eq!(
+            due(Some(&p), k1, "203.0.113.7:8443", 3400),
+            Some(Due::LifetimeThird)
+        );
+        assert_eq!(due(Some(&p), k1, "203.0.113.7:8443", 1299), None);
+    }
+}

@@ -21,7 +21,7 @@ register_cleanup "rm -rf \"$test_dir\""
 provider_id=""
 (
   cd "$test_dir"
-  "$E2E_BIN_DIR/agent-cli" init >/dev/null
+  "$E2E_BIN_DIR/agent-cli" init --chain-mode off >/dev/null
 )
 eval "$(agent_client_tls_env)"
 # A bonded join needs a chain source and funds (ADR-036 §1, ADR-049): see

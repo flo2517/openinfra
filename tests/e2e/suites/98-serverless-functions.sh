@@ -52,23 +52,26 @@ require_stack_up postgres control-plane blockchain-node docker-socket-proxy
 # registry on this runner's loopback, and referenced by digest. An operator can
 # still pass E2E_FUNCTION_IMAGE to use an image built elsewhere.
 # Both base images are pinned by digest from the public mirror the repo uses.
-if [[ -z "${E2E_FUNCTION_IMAGE:-}" ]]; then
-  fn_registry="oi-fn-registry-$$"
-  register_cleanup "docker rm -f $fn_registry >/dev/null 2>&1 || true"
-  docker run -d --rm --name "$fn_registry" -p 127.0.0.1:5000:5000 public.ecr.aws/docker/library/registry@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373 >/dev/null \
-    || fail "98-serverless-functions: could not start the throwaway registry"
-  wait_until 30 1 "the throwaway registry" bash -c "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5000/v2/ | grep -q 200" \
-    || fail "98-serverless-functions: the throwaway registry never answered"
-  fn_ref="127.0.0.1:5000/e2e-function:local"
-  register_cleanup "docker image rm -f $fn_ref >/dev/null 2>&1 || true"
-  docker build -q -t "$fn_ref" "$repo_root/tests/e2e/fn-image" >/dev/null \
-    || fail "98-serverless-functions: the function image did not build"
-  docker push "$fn_ref" >/dev/null || fail "98-serverless-functions: the function image did not push"
-  E2E_FUNCTION_IMAGE="$(docker image inspect "$fn_ref" --format '{{index .RepoDigests 0}}')"
-  [[ "$E2E_FUNCTION_IMAGE" == *@sha256:* ]] || fail "98-serverless-functions: no digest for the pushed image"
-  export E2E_FUNCTION_IMAGE
-  log "98-serverless-functions: built and pushed the function image as $E2E_FUNCTION_IMAGE"
-fi
+# ADR-077: the function image is the canonical fixture in tests/e2e/fixtures/serverless. Its blobs
+# are copied into a directory named by the bare hex digest (the directory source's layout), each
+# one checked against its digest, and the Agent serves them through the image-layers mirror. The
+# suite turns the mirror on here, in its own environment only; the product default stays off.
+fixture_blobs="$repo_root/tests/e2e/fixtures/serverless/blobs"
+fixture_manifest="76a72d5cd34dd8bf25fee8099ab48c1cff83d0fc47dd32515265b3e5ceb2c2d1"
+source_dir="$(mktemp -d)"
+register_cleanup "rm -rf \"$source_dir\""
+for blob in "$fixture_blobs"/sha256_*; do
+  hex="${blob##*/sha256_}"
+  [[ "$(sha256sum "$blob" | cut -d' ' -f1)" == "$hex" ]] \
+    || fail "98-serverless-functions: fixture blob $hex does not match its digest"
+  cp "$blob" "$source_dir/$hex"
+done
+[[ -f "$source_dir/$fixture_manifest" ]] || fail "98-serverless-functions: the fixture manifest is missing"
+export OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR=true
+export OPENINFRA_AGENT_IMAGE_LAYERS_SOURCE_DIR="$source_dir"
+export OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES=1073741824
+export E2E_FUNCTION_IMAGE="e2e-function@sha256:$fixture_manifest"
+log "98-serverless-functions: function image $E2E_FUNCTION_IMAGE from the fixture, served by the image-layers mirror"
 ensure_shared_binaries
 
 # The Agent logs each container start at INFO (the signal steps 3 and 4 read).
@@ -124,7 +127,7 @@ agent_pid_file="$test_dir/agent.pid"
 run_zone="e2e98-$(date +%s)-$RANDOM"
 export E2E_AGENT_ZONE="$run_zone"
 provider_id="$(start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_pid_file" "pull" "http://127.0.0.1:${mailbox_port}" "$section")" \
-  || fail "the functions Agent did not join and report a heartbeat"
+  || { grep -hE "ERROR|WARN" "$agent_dir/start.log" 2>/dev/null | sed "s/\x1b\[[0-9;]*m//g" | grep -v "GPU discovery" | tail -20 >&2 || true; fail "the functions Agent did not join and report a heartbeat (last errors above; full log /start.log)"; }
 [[ "$provider_id" =~ ^[0-9a-f]{64}$ ]] || fail "the Agent reported no provider id"
 log "functions Agent joined as $provider_id (pull mode, tenant listener 127.0.0.1:$tenant_port)"
 
@@ -155,8 +158,9 @@ invoke_as() {
     --genesis-hex "$genesis_hex" --provider-hex "$provider_id" \
     --lease-id "$2" --input "$3" 2>"$test_dir/invoke.err"
 }
-# The owner's call on a function whose input "hi" is hex 6869: the image echoes "ok:6869".
-owner_call_ok() { [[ "$(invoke_as "$owner_seed" "$lease" hi 2>/dev/null || true)" == "ok:6869" ]]; }
+# The owner's call on a function whose input "hi" is hex 6869. The fixture decodes OI_INVOKE_BODY
+# and replies "ok:hi|net=..|ro=..|tmp=..", so the reply is matched by its "ok:hi|" prefix.
+owner_call_ok() { [[ "$(invoke_as "$owner_seed" "$lease" hi 2>/dev/null || true)" == ok:hi\|* ]]; }
 # Once the lease has ended and the sweep has removed its function, the Agent answers
 # NotFound with this exact text. A refusal with any other text does not count.
 owner_call_not_found() {
@@ -191,9 +195,9 @@ provider_out="$(sed -n 's/^provider: *//p' "$submit_out" | tr -d '[:space:]')"
 [[ "$provider_out" == "$provider_id" ]] \
   || { dump_placement; fail "step 1: lease $lease went to provider '$provider_out', not this suite's Agent $provider_id (zone $run_zone)"; }
 grep -q '^delivered:' "$submit_out" || { dump_placement; fail "step 1: the spec envelope was not delivered (see $submit_out)"; }
-wait_until 180 3 "step 1: the owner's call returns ok:6869" owner_call_ok \
-  || { dump_placement; fail "step 1: the owner's call never returned ok:6869 (last error: $(cat "$test_dir/invoke.err" 2>/dev/null))"; }
-log "step 1 ok: lease $lease, owner call returned ok:6869"
+wait_until 180 3 "step 1: the owner's call returns ok:hi|" owner_call_ok \
+  || { dump_placement; fail "step 1: the owner's call never returned ok:hi| (last error: $(cat "$test_dir/invoke.err" 2>/dev/null))"; }
+log "step 1 ok: lease $lease, owner call returned ok:hi|"
 
 # --- step 2: a second tenant calling the same function and lease is refused --
 if invoke_as "$other_seed" "$lease" hi >/dev/null 2>&1; then
@@ -211,8 +215,8 @@ count_starts() { grep -cE "function container started.*start=\"?$1\"?" "$agent_d
 cold_before="$(count_starts cold)"
 first="$(invoke_as "$owner_seed" "$lease" hi 2>/dev/null || true)"
 second="$(invoke_as "$owner_seed" "$lease" hi 2>/dev/null || true)"
-[[ "$first" == "ok:6869" && "$second" == "ok:6869" ]] \
-  || fail "step 3: repeated calls did not both return ok:6869 (got '$first' then '$second')"
+[[ "$first" == ok:hi\|* && "$second" == ok:hi\|* ]] \
+  || fail "step 3: repeated calls did not both return ok:hi| (got '$first' then '$second')"
 [[ "$(count_starts cold)" -eq $((cold_before + 2)) ]] \
   || fail "step 3: the two calls did not each log a container start (see $agent_dir/start.log)"
 [[ "$(count_starts warm)" -eq 0 ]] || fail "step 3: a warm start was logged, which this build does not produce"
@@ -233,10 +237,10 @@ wait_until 15 1 "the restarted Agent's heartbeat" heartbeat_ttl_positive "$provi
   || fail "step 4: the restarted Agent never reported a heartbeat (see $agent_dir/start.log)"
 cold_before_restart_check="$(count_starts cold)"
 wait_until 120 3 "step 4: the owner's call after restart" owner_call_ok \
-  || fail "step 4: the owner's call after restart never returned ok:6869 (see $agent_dir/start.log)"
+  || fail "step 4: the owner's call after restart never returned ok:hi| (see $agent_dir/start.log)"
 [[ "$(count_starts cold)" -gt "$cold_before_restart_check" ]] \
   || fail "step 4: the first call after the restart was not logged as a cold start"
-log "step 4 ok: after SIGKILL and restart the owner's call returned ok:6869, logged as a cold start"
+log "step 4 ok: after SIGKILL and restart the owner's call returned ok:hi|, logged as a cold start"
 
 # --- step 5: stop the lease; the function is no longer served -----------------
 "$E2E_BIN_DIR/tenantctl" stop --wallet "$owner_seed" --chain "$chain_rpc" --lease-id "$lease" \

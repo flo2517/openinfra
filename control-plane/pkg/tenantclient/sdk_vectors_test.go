@@ -69,6 +69,14 @@ type specSaltVector struct {
 	Salt       string `json:"salt"`
 }
 
+// meshTagVector pins DeriveMeshNetworkTag: the name is hashed as its UTF-8
+// bytes, as given (no normalisation).
+type meshTagVector struct {
+	Seed string `json:"seed"`
+	Name string `json:"name"`
+	Tag  string `json:"tag"`
+}
+
 type blake2bVector struct {
 	Input  string `json:"input"`
 	Digest string `json:"digest"`
@@ -120,6 +128,7 @@ type sdkVectors struct {
 	ScheduleWorkload  []scheduleVector          `json:"schedule_workload"`
 	Envelope          []envelopeVector          `json:"envelope"`
 	SpecSalt          []specSaltVector          `json:"spec_salt"`
+	MeshNetworkTag    []meshTagVector           `json:"mesh_network_tag"`
 }
 
 func sdkVectorsPath(t *testing.T) string {
@@ -282,6 +291,23 @@ func buildSDKVectors(t *testing.T) sdkVectors {
 			Genesis:    hex.EncodeToString(genesis[:]),
 			WorkloadID: id,
 			Salt:       hex.EncodeToString(salt),
+		})
+	}
+
+	otherSeed := make([]byte, ed25519.SeedSize)
+	for i := range otherSeed {
+		otherSeed[i] = 0x42
+	}
+	for _, c := range []struct {
+		seed []byte
+		name string
+	}{{seed, "prod"}, {seed, "r\u00e9seau priv\u00e9"}, {otherSeed, "prod"}} {
+		tag, err := DeriveMeshNetworkTag(c.seed, c.name)
+		if err != nil {
+			t.Fatalf("mesh network tag %q: %v", c.name, err)
+		}
+		out.MeshNetworkTag = append(out.MeshNetworkTag, meshTagVector{
+			Seed: hex.EncodeToString(c.seed), Name: c.name, Tag: hex.EncodeToString(tag[:]),
 		})
 	}
 
