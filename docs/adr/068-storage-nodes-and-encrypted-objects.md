@@ -338,7 +338,9 @@ follows ADR-013 amendment §5: public unicast only, outside the development swit
 at most 4096 records, in memory), and only when the mailbox runs with `--storage-records`.
 `GET /storage-records?after={account}&limit={1..256}` lists them in account order, with `next` while there
 are more, and `complete: false` while the mailbox has not been able to take records for the whole warm-up
-or is full. A mailbox cannot forge or change a record. It can withhold one or serve an older valid one.
+or is full. A missing record is a 404 only once the mailbox could have taken that account's record, under
+its present key, for the warm-up, and a 503 before. A source gets at most 120 reads a minute. A mailbox
+cannot forge or change a record. It can withhold one or serve an older valid one.
 
 ### The node
 
@@ -349,19 +351,28 @@ expiry does not take it back. The operator's documentation says so where the set
 ### The tenant
 
 - A command, run by the tenant, asks each mailbox, verifies each record as above, applies the address
-  rules **before** it dials, and probes a bounded number of nodes at a time with a short timeout, using the
+  rules of ADR-013 §5 **before** it dials (one lookup, the checked address is the one dialled, nothing is
+  followed elsewhere), and probes a bounded number of nodes at a time with a short timeout, using the
   tenant's storage key. It prints those that accept the tenant.
+- A provider can sign a third party's address. A run therefore contacts each `ip:port` **once**, however
+  many accounts name it, and at most 256 addresses in all. It says when it stops at that limit.
 - When mailboxes disagree, do not answer or say their list is incomplete, the command says so. It never
   shows a short list as a whole one.
 - A holder that does not answer at its indexed address is looked up by account. The index takes the new
   address only after the node there has answered with the account's key **and** proved it still holds the
-  copy, and an older record never replaces a newer address.
+  copy. **The index keeps the record's `signed_at` beside the address it took from it, and publishes it
+  with the list (ADR-074)**, so that no record that is not newer replaces that address, here or on another
+  of the tenant's machines.
+- A moved address is the command's change to the index, not the tenant's: it never stops a later
+  publication, and never causes one by itself, so a node that keeps moving costs no fee. The next
+  publication made for another reason carries it; until then another machine finds the node the same way.
 
 ### What it costs
 
 - An operator who publishes makes `key -> address` public. A tenant that probes shows each node its IP
   address and storage public key.
-- Only bonded providers are listed, which bounds flooding. Three accounts are still not three
+- Only Verified or Active providers are listed. Both take a governance decision, which is what bounds
+  flooding; a Verified provider has not necessarily posted a bond. Three accounts are still not three
   independent operators.
 
 ### Slices
