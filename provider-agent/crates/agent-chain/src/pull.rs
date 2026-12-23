@@ -984,6 +984,11 @@ impl PullWatcher {
         if self.abandon.enqueue(lease_id) {
             *attempts += 1;
             outcome.abandon_enqueued += 1;
+            // IL7: past the timeout nothing deploys this lease, so what the delivery kept for it
+            // is given back now (the handler checks that no workload record holds it).
+            if let Some(delivery) = self.delivery.clone() {
+                tokio::spawn(async move { delivery.abandoned(lease_id).await });
+            }
             info!(
                 lease_id,
                 attempt = *attempts,

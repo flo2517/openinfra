@@ -752,6 +752,23 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         // on the next restart. It is set by the tenant-aware deploy, before a start.
         Ok(())
     }
+
+    async fn on_abandoned(&self, lease_id: u64) {
+        // IL7: a lease with no workload record holds nothing of the Agent's, so its layers (kept
+        // aside by the prepare) are given back. A lease with a record keeps them: its deploy
+        // owns them.
+        let Some(prepare) = self.image_layers.as_ref() else {
+            return;
+        };
+        let held = self
+            .local_state
+            .workloads_for_lease(&lease_id.to_string())
+            .map(|records| !records.is_empty())
+            .unwrap_or(true);
+        if !held {
+            prepare.release(lease_id, false).await;
+        }
+    }
 }
 
 /// ADR-057 Amendment 4, rule 5: the spec's tenant key must be the composite
@@ -2049,6 +2066,25 @@ mod tests {
     /// The lease `verified` builds (see `verified_on`'s default).
     fn lease_id_of_layers() -> u64 {
         4294967303
+    }
+
+    #[tokio::test]
+    async fn il7_an_abandoned_lease_with_no_record_gives_its_layers_back() {
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let prepare = Arc::new(PrepareDouble {
+            answer: Ok("127.0.0.1:5055/app@x".to_string()),
+            asked: std::sync::Mutex::new(Vec::new()),
+            released: std::sync::Mutex::new(Vec::new()),
+        });
+        let handler = handler.with_image_layers(prepare.clone());
+        handler.on_abandoned(77).await;
+        assert_eq!(*prepare.released.lock().unwrap(), vec![(77, false)]);
+        // Without the layers source there is nothing to give back.
+        let (plain, _dir2) = self::handler(Arc::clone(&executor), 0);
+        plain.on_abandoned(77).await;
     }
 
     #[tokio::test]

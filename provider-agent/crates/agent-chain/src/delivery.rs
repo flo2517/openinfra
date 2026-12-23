@@ -179,6 +179,9 @@ impl VerifiedSpec {
 pub trait VerifiedSpecHandler: Send + Sync {
     /// Handles one fully verified spec delivery.
     async fn on_verified_spec(&self, verified: VerifiedSpec) -> Result<(), String>;
+    /// The lease is being abandoned at its DeploymentTimeout, so nothing will deploy it (IL7).
+    /// A handler gives back what it kept for the lease. The default keeps nothing.
+    async fn on_abandoned(&self, _lease_id: u64) {}
 }
 
 /// Why a delivery attempt produced no deploy. Every variant names itself
@@ -398,6 +401,12 @@ pub struct SpecDelivery {
 }
 
 impl SpecDelivery {
+    /// IL7: the lease is being abandoned at its DeploymentTimeout; the handler gives back what it
+    /// kept for it.
+    pub async fn abandoned(&self, lease_id: u64) {
+        self.handler.on_abandoned(lease_id).await;
+    }
+
     /// Builds the component with the production posture ([`DeliveryOptions::default`]:
     /// strict locator policy + the OS resolver). `mailboxes` are the
     /// operator-configured base URLs (ADR-045 §4: "may also poll
