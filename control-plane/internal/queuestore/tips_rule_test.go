@@ -1,6 +1,7 @@
 package queuestore
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
@@ -10,10 +11,11 @@ import (
 
 // One test per condition of the caught-up rule (tips.go).
 
-// Rule 3, a torn tail (QG38): three bytes cut short after the last record, with the
-// store not ahead of its tips. The store synced every entry before its tip, so this
-// tip never confirmed anything it could cover: the replica is lost until a repair.
-func TestRuleTornTipTailWithStoreNotAheadIsLost(t *testing.T) {
+// Rule 3, a torn tail shorter than one record (QG49): three bytes cut short after the
+// last record, with the store not ahead. A part that cannot hold a whole record is a
+// torn write of a record that confirmed nothing, so it is cut and the replica stays
+// caught up. The sequence-0 record and Sweep's record are written this way.
+func TestRuleTornTipTailShorterThanARecordKeepsTheVote(t *testing.T) {
 	dir, state, c := storeWithThreeEntries(t)
 	f, err := os.OpenFile(filepath.Join(state, tipsName), os.O_APPEND|os.O_WRONLY, 0)
 	if err != nil {
@@ -23,8 +25,27 @@ func TestRuleTornTipTailWithStoreNotAheadIsLost(t *testing.T) {
 	f.Close()
 	s := reopen(t, dir, state, c)
 	defer s.Close()
+	if !s.CaughtUp() {
+		t.Fatal("a torn part shorter than one record is cut, and the vote stays")
+	}
+	if got := tipsSize(t, state); got != int64(tipLen(len(queueID))) { // one record: the repeats are compacted
+		t.Fatalf("the torn bytes must be cut: file is %d bytes", got)
+	}
+}
+
+// QG49: a cut part of one whole record or more, with the store not ahead, is lost.
+func TestRuleTornTipOfAWholeRecordWithStoreNotAheadIsLost(t *testing.T) {
+	dir, state, c := storeWithThreeEntries(t)
+	f, err := os.OpenFile(filepath.Join(state, tipsName), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Write(make([]byte, tipLen(1)))
+	f.Close()
+	s := reopen(t, dir, state, c)
+	defer s.Close()
 	if s.CaughtUp() {
-		t.Fatal("a torn tip whose store is not ahead must not stay caught up")
+		t.Fatal("a torn part that could hold a whole record, with the store not ahead, is lost")
 	}
 }
 
@@ -142,4 +163,64 @@ func mustKey(t *testing.T) string {
 	t.Helper()
 	_, key := chainKey(queueID, producer())
 	return key
+}
+
+// appendBadCopyOfLastRecord writes a copy of the tip file's last record with its checksum
+// damaged: a complete last record that fails its checksum (QG38 b).
+func appendBadCopyOfLastRecord(t *testing.T, state string) {
+	t.Helper()
+	path := filepath.Join(state, tipsName)
+	raw := mustRead(t, path)
+	l := tipLen(len(queueID))
+	last := append([]byte(nil), raw[len(raw)-l:]...)
+	last[len(last)-1] ^= 0xff
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(last); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+}
+
+// QG38 (b) and QG48: a complete last record with a bad checksum, with the store not ahead,
+// is lost, and the file is left as it was, so the evidence stays on disk.
+func TestRuleLostVerdictLeavesTheTipFileUncut(t *testing.T) {
+	dir, state, c := storeWithThreeEntries(t)
+	appendBadCopyOfLastRecord(t, state)
+	before := mustRead(t, filepath.Join(state, tipsName))
+	s := reopen(t, dir, state, c)
+	defer s.Close()
+	if s.CaughtUp() {
+		t.Fatal("a bad checksum on a complete last record with the store not ahead is lost")
+	}
+	if after := mustRead(t, filepath.Join(state, tipsName)); !bytes.Equal(before, after) {
+		t.Fatalf("a lost replica must keep its tip file: %d bytes before, %d after", len(before), len(after))
+	}
+}
+
+// QG38 (b): the same bad checksum on a complete last record stays caught up when the store
+// is ahead of exactly that chain by one entry, and the tip is raised to the store's entry.
+func TestRuleBadChecksumOnACompleteLastRecordWithStoreAheadStaysCaughtUp(t *testing.T) {
+	dir, state, c := storeWithThreeEntries(t)
+	s := reopen(t, dir, state, c)
+	es, cts, sigs := seq(t, 1, 4, [32]byte{})
+	appendAll(t, s, es[3:], cts[3:], sigs[3:])
+	s.Close()
+	path := filepath.Join(state, tipsName)
+	raw := mustRead(t, path)
+	if err := os.WriteFile(path, raw[:len(raw)-tipLen(len(queueID))], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	appendBadCopyOfLastRecord(t, state)
+	s = reopen(t, dir, state, c)
+	defer s.Close()
+	if !s.CaughtUp() {
+		t.Fatal("a bad checksum one entry behind the store, on a complete last record, stays caught up")
+	}
+	recs, _, _, _ := parseTips(mustRead(t, path))
+	if recs[mustKey(t)].seq != 4 {
+		t.Fatalf("the tip must be raised to the store's sequence 4, got %d", recs[mustKey(t)].seq)
+	}
 }

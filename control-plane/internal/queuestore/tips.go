@@ -220,17 +220,9 @@ func (s *Store) checkTips() error {
 	if damaged {
 		return s.markLost()
 	}
-	if good < len(raw) {
-		if err := s.cutTipsTo(good); err != nil {
-			return err
-		}
-	}
-	s.tips = recs
-	if repeats > 0 || good < len(raw) {
-		if err := s.rewriteTips(recs); err != nil {
-			return err
-		}
-	}
+	// QG48: every check is judged on the parsed records before the file is cut or
+	// rewritten. Otherwise a stop between the cut and the judgement leaves no evidence,
+	// and the next open says caught up with an entry missing.
 	for key, c := range s.chains {
 		if c.tipSeq > 0 {
 			if _, ok := recs[key]; !ok {
@@ -272,11 +264,24 @@ func (s *Store) checkTips() error {
 			return s.markLost() // another entry at the recorded sequence
 		}
 	}
-	// QG38: a cut that dropped the tail of a damaged record is caught up only when
-	// the store is ahead of exactly that one chain, by exactly one entry: the store is
-	// synced before the tip, so a real torn tip is always one entry behind.
-	if good < len(raw) && (ahead != 1 || ahead1 != 1) {
+	// QG38, QG49: a cut part of a whole record (tipLen(1) bytes or more) is caught up only
+	// when the store is ahead of exactly that one chain, by exactly one entry. A shorter
+	// part cannot hold a whole record, so it is cut and the vote stays: the sequence-0
+	// record and Sweep's record can each be torn with nothing confirmed lost.
+	if cut := len(raw) - good; cut >= tipLen(1) && (ahead != 1 || ahead1 != 1) {
 		return s.markLost()
+	}
+	// The judgement passed, so the cut and the rewrite can go ahead.
+	if good < len(raw) {
+		if err := s.cutTipsTo(good); err != nil {
+			return err
+		}
+	}
+	s.tips = recs
+	if repeats > 0 || good < len(raw) {
+		if err := s.rewriteTips(recs); err != nil {
+			return err
+		}
 	}
 	// QG42: the store is ahead of a tip that went back, so the tip is raised to the
 	// store's tip now. A later loss of the store's tail is then seen at the next open.
