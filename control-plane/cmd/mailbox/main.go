@@ -78,7 +78,7 @@ func run(args []string) error {
 	endpointRecords := flags.Bool("endpoint-records", false, "serve the endpoint-record route (/endpoint-records/, ADR-013 amendment §2): providers PUT their signed endpoint records and validators GET them. Off by default: the route answers 404 and nothing is stored")
 	leaseRecords := flags.Bool("lease-records", false, "serve the signed lease endpoint record route (/lease-endpoint-records/, ADR-069 Amendment 3): Agents PUT their signed record for each lease, registered gateways GET it signed. Off by default: the route answers 404 and nothing is stored. Needs --lease-mailbox-id")
 	leaseMailboxID := flags.String("lease-mailbox-id", "", "with --lease-records: the public base URL this mailbox is served at, exactly as gateways and Agents are configured to name it (normalised to lower case, no final slash). Gateways sign it into every read")
-	leaseDevHTTP := flags.Bool("lease-dev-http", false, "with --lease-records: serve the signed read over plain http to a loopback connection only. Dev only; production is https")
+	leaseDevHTTP := flags.Bool("lease-dev-http", false, "with --lease-records: serve the signed read over plain http to a loopback connection only. Dev only; production is https. Not behind a proxy on this machine: a proxy that ends TLS makes every request look loopback, so expose --tls-listen instead")
 	sweepSeconds := flags.Int("sweep-secs", 30, "the deletion sweep's cadence in seconds (0 disables the background sweep; the lazy per-Get deletion still runs)")
 	flags.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: mailbox --chain <json-rpc-endpoint> [--listen addr] [--max-leases n] [--sweep-secs n] [--tls-listen addr --tls-cert file --tls-key file]")
@@ -117,6 +117,10 @@ func run(args []string) error {
 	if *leaseRecords {
 		if *leaseMailboxID == "" {
 			return errors.New("--lease-records needs --lease-mailbox-id: the signed read names the mailbox")
+		}
+		// LM3: without a TLS listener and without the dev flag, every signed read gets 403.
+		if !*leaseDevHTTP && *tlsListen == "" {
+			return errors.New("--lease-records needs --tls-listen (with --tls-cert and --tls-key): the signed read is https only outside --lease-dev-http")
 		}
 		genesisCtx, genesisCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		genesis, err := chainGenesis(genesisCtx, rpc)

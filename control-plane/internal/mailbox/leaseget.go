@@ -124,6 +124,10 @@ func (s *LeaseEndpointStore) SetLeaseMailboxID(id string, requireTLS bool) error
 	if len(id) > math.MaxUint16 {
 		return errors.New("mailbox: the mailbox identifier is longer than 65,535 bytes")
 	}
+	// LM4: outside the dev flag the identifier is the https URL gateways sign.
+	if requireTLS && !strings.HasPrefix(id, "https://") {
+		return errors.New("mailbox: the mailbox identifier must begin with https:// (plain http needs the dev flag)")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reads.mailboxID = id

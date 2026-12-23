@@ -284,3 +284,18 @@ func TestExpiredSourcesMakeRoomForNewcomers(t *testing.T) {
 		t.Fatalf("%d entries kept, want 1", len(l.stamps))
 	}
 }
+
+// LM4: outside the dev flag the identifier must be an https URL.
+func TestTheMailboxIdentifierIsHTTPSOutsideTheDevFlag(t *testing.T) {
+	s := &LeaseEndpointStore{}
+	s.reads.requireTLS = true
+	if err := s.SetLeaseMailboxID("http://mail.example", true); err == nil {
+		t.Fatal("a plain http identifier was accepted outside the dev flag")
+	}
+	if err := s.SetLeaseMailboxID("HTTPS://Mail.Example/", true); err != nil {
+		t.Fatalf("an https identifier was refused: %v", err)
+	}
+	if err := s.SetLeaseMailboxID("http://127.0.0.1:8080", false); err != nil {
+		t.Fatalf("the dev flag refused plain http: %v", err)
+	}
+}
