@@ -3,7 +3,7 @@
 //! blocks, and `stop` closes the store first, so a waiting put settles at once, then joins the
 //! workers on a thread of its own. A lease whose session cannot start has no logs; its deploy goes on.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
