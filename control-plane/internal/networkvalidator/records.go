@@ -195,8 +195,8 @@ type Mailbox struct {
 	base *url.URL
 }
 
-// String is the mailbox's base URL, for logs.
-func (m Mailbox) String() string { return m.base.String() }
+// String is the mailbox's base URL, for logs. It never shows userinfo (RR10).
+func (m Mailbox) String() string { return m.base.Redacted() }
 
 // ParseMailbox checks a mailbox base URL once, at construction.
 func ParseMailbox(raw string) (Mailbox, error) {
@@ -206,6 +206,10 @@ func ParseMailbox(raw string) (Mailbox, error) {
 	}
 	if parsed.Scheme != "http" || parsed.Host == "" {
 		return Mailbox{}, fmt.Errorf("mailbox URL %q must be an absolute http:// URL", raw)
+	}
+	if parsed.User != nil {
+		// RR10: credentials in a mailbox URL would reach logs and proxies; refuse them.
+		return Mailbox{}, fmt.Errorf("mailbox URL %q must not contain userinfo", parsed.Redacted())
 	}
 	return Mailbox{base: parsed}, nil
 }

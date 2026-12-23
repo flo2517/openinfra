@@ -274,3 +274,17 @@ func TestEveryMailboxDownSendsNoScore(t *testing.T) {
 		t.Fatalf("the dashboard must not be asked with the fallback off, asked %d times", dashboardHits.Load())
 	}
 }
+
+// RR10: a mailbox URL with userinfo is refused, and its log form never shows it.
+func TestAMailboxURLWithUserinfoIsRefused(t *testing.T) {
+	if _, err := ParseMailbox("http://user:secret@127.0.0.1:28090/"); err == nil {
+		t.Fatal("a mailbox URL with userinfo must be refused")
+	}
+	m, err := ParseMailbox("http://127.0.0.1:28090/prefix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.String() != "http://127.0.0.1:28090/prefix" {
+		t.Fatalf("String() = %q", m.String())
+	}
+}
