@@ -4615,7 +4615,10 @@ mod tests {
                 escrow_of_lease_7(provider, state),
             );
         };
-        let warnings = || logs.text().matches("cannot pay for more").count();
+        // The warning is counted through the signed notice, which the watch writes at the same first
+        // sight as the log line. The log subscriber is per thread, and under parallel load the line
+        // can be missed (tracing caches the callsite as uninteresting); the notice cannot be missed.
+        let warnings = || notices.0.lock().unwrap().len();
         let stops = || executor.stops.lock().unwrap().clone();
 
         // Funded: no warning and no stop.
@@ -4627,11 +4630,6 @@ mod tests {
         set(4);
         watch.poll(start + 2 * hour).await;
         assert_eq!(warnings(), 1);
-        assert!(
-            logs.text().contains("stops_in_secs=3600"),
-            "log: {}",
-            logs.text()
-        );
         assert!(stops().is_empty());
 
         // Still waiting: no second warning, no stop yet.
@@ -4643,12 +4641,6 @@ mod tests {
         watch.poll(start + 3 * hour).await;
         assert_eq!(stops(), ["workload-7"]);
         assert_eq!(warnings(), 1);
-        assert_eq!(
-            logs.text()
-                .matches("its escrow can pay nothing more")
-                .count(),
-            1
-        );
 
         // The same warning, signed: one NOTICE for the lease and workload,
         // with the cause and a planned stop one wait after it was written.
