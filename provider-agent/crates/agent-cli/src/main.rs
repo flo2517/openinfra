@@ -189,14 +189,46 @@ fn initial_config(chain_spec: Option<&std::path::Path>) -> Result<AgentConfig> {
         }
         None => {
             warn!(
-                "no --chain-spec given: config.yaml is written with chain_mode: off, so the \
-                 Control Plane's push is the only way work arrives. Re-run init with \
-                 --chain-spec <path> (or set chain.chain_mode: pull and chain.chain_spec_path) \
-                 to let this Agent find its work on the finalized chain (ADR-044 Amendment 2)."
+                "no --chain-spec given, so config.yaml is written with chain_mode: off. {} \
+                 What is missing is a chain spec file (see deployments/scripts/\
+                 export-agent-chain-spec.sh): re-run init with --chain-spec <path>, or set \
+                 chain.chain_mode: pull and chain.chain_spec_path in config.yaml \
+                 (ADR-044 Amendment 2).",
+                UNPAID_NOTICE
             );
         }
     }
     Ok(config)
+}
+
+/// What a provider running with `chain_mode: off` must be told. In `off` the
+/// Agent signs no usage statement, releases no held charge and closes no escrow
+/// (ADR-029 Amendment 1/2: those loops start for `verify` and `pull` only), and
+/// nothing else submits them, so it earns nothing.
+const UNPAID_NOTICE: &str = "This provider will not be paid: with chain_mode off the Agent \
+    signs no usage statement, collects no held charge and closes no escrow, and nothing else \
+    does it for it.";
+
+/// `Some(notice)` when this chain mode leaves the provider unpaid.
+fn unpaid_notice(mode: agent_core::ChainMode) -> Option<&'static str> {
+    match mode {
+        agent_core::ChainMode::Off => Some(UNPAID_NOTICE),
+        agent_core::ChainMode::Verify | agent_core::ChainMode::Pull => None,
+    }
+}
+
+/// Logs the notice and prints it on stderr, so an operator sees it in a terminal
+/// and in a service log.
+fn warn_if_unpaid(mode: agent_core::ChainMode, context: &str) {
+    if let Some(notice) = unpaid_notice(mode) {
+        warn!(
+            context,
+            "{notice} Set chain.chain_mode to pull (ADR-044 Amendment 2)."
+        );
+        eprintln!(
+            "WARNING ({context}): {notice} Set chain.chain_mode to pull (ADR-044 Amendment 2)."
+        );
+    }
 }
 
 async fn handle_init(chain_spec: Option<PathBuf>) -> Result<()> {
@@ -207,6 +239,20 @@ async fn handle_init(chain_spec: Option<PathBuf>) -> Result<()> {
     persist_config(&config)?;
     info!("agent initialized");
     Ok(())
+}
+
+/// The `doctor` line about getting paid, from the config when there is one.
+fn payment_status(config: Option<&AgentConfig>) -> String {
+    match config {
+        None => "UNKNOWN (no readable config.yaml)".to_string(),
+        Some(config) => match unpaid_notice(config.chain.chain_mode) {
+            Some(notice) => format!("NOT PAID (chain_mode off). {notice}"),
+            None => format!(
+                "OK (chain_mode {})",
+                format!("{:?}", config.chain.chain_mode).to_lowercase()
+            ),
+        },
+    }
 }
 
 async fn handle_doctor() -> Result<()> {
@@ -220,6 +266,7 @@ async fn handle_doctor() -> Result<()> {
     println!("Identity: {}", if identity_ok { "OK" } else { "MISSING" });
     println!("Config: {}", if config_ok { "OK" } else { "MISSING" });
     println!("Docker: {}", if docker_ok { "OK" } else { "UNAVAILABLE" });
+    println!("Payment: {}", payment_status(load_config().ok().as_ref()));
     println!("Network isolation: {}", isolation_status().await);
     println!("Disk quota: {}", disk_quota_status().await);
     Ok(())
@@ -842,6 +889,7 @@ async fn handle_start(dev: bool) -> Result<()> {
     } else {
         load_trusted_config()?
     };
+    warn_if_unpaid(config.chain.chain_mode, "start");
     // ADR-079: refused before anything starts.
     disk_waiver::check_vm_backend(
         config.executor.vm_enabled,
@@ -1882,6 +1930,7 @@ async fn handle_start(dev: bool) -> Result<()> {
 
 async fn handle_join(dev: bool) -> Result<()> {
     let mut config = load_config()?;
+    warn_if_unpaid(config.chain.chain_mode, "join");
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     // The bond step records the marker through one handle when it can get one
     // (issue #283 class: never two handles in one process). A running Agent
@@ -3541,6 +3590,26 @@ mod tests {
         );
         std::fs::write(&path, spec).unwrap();
         path
+    }
+
+    /// A provider in `off` is told it will not be paid; `verify` and `pull`
+    /// earn through the Agent's own statements, so they get no warning.
+    #[test]
+    fn only_off_mode_is_told_it_will_not_be_paid() {
+        let notice = unpaid_notice(agent_core::ChainMode::Off).expect("a notice");
+        assert!(notice.contains("will not be paid"));
+        assert!(unpaid_notice(agent_core::ChainMode::Verify).is_none());
+        assert!(unpaid_notice(agent_core::ChainMode::Pull).is_none());
+    }
+
+    /// `doctor` states it, from the config; an unreadable config is UNKNOWN.
+    #[test]
+    fn doctor_payment_line_follows_the_chain_mode() {
+        let mut config = AgentConfig::default();
+        assert!(payment_status(Some(&config)).starts_with("NOT PAID"));
+        config.chain.chain_mode = agent_core::ChainMode::Pull;
+        assert_eq!(payment_status(Some(&config)), "OK (chain_mode pull)");
+        assert!(payment_status(None).starts_with("UNKNOWN"));
     }
 
     /// ADR-044 Amendment 2 test 1: a named chain spec yields `pull`, and the
