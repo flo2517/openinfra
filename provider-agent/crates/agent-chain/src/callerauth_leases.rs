@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use agent_core::callerauth::{CallerAuthError, FinalizedLeases, LeaseView, LeaseViewState};
+use agent_core::layer_liveness::{FinalizedLeaseWindows, LeaseWindow};
 
 use crate::codec::{self, Lease, LeaseState};
 use crate::verifier::ChainVerifier;
@@ -59,6 +60,51 @@ impl<'a> ChainLeases<'a> {
 impl FinalizedLeases for ChainLeases<'_> {
     async fn lease(&self, lease_id: u64) -> Result<Option<LeaseView>, CallerAuthError> {
         read_finalized_lease(self.chain, lease_id).await
+    }
+}
+
+/// One finalized lease read together with the finalized head it is checked against (ADR-077
+/// LS3). The lease is read first and the head second, so the head is never older than the
+/// storage read: a lease that ends at or before that head is refused, which is the safe side.
+pub async fn read_finalized_lease_window(
+    chain: &dyn ChainVerifier,
+    lease_id: u64,
+) -> Result<Option<LeaseWindow>, CallerAuthError> {
+    let key = codec::leases_storage_key(lease_id);
+    let raw = chain
+        .read_storage_finalized(&key)
+        .await
+        .map_err(|e| CallerAuthError::ChainRead(e.to_string()))?;
+    let Some(bytes) = raw else {
+        return Ok(None);
+    };
+    let lease = Lease::decode(&bytes).map_err(|e| CallerAuthError::ChainRead(e.to_string()))?;
+    let head = chain
+        .finalized_head()
+        .await
+        .map_err(|e| CallerAuthError::ChainRead(e.to_string()))?;
+    Ok(Some(LeaseWindow {
+        view: lease_view(&lease),
+        ends_at: lease.end,
+        head: head.number,
+    }))
+}
+
+/// Reads finalized lease windows through an owned [`ChainVerifier`] handle.
+pub struct ChainLeaseWindows {
+    chain: Arc<dyn ChainVerifier>,
+}
+
+impl ChainLeaseWindows {
+    pub fn new(chain: Arc<dyn ChainVerifier>) -> Self {
+        Self { chain }
+    }
+}
+
+#[async_trait::async_trait]
+impl FinalizedLeaseWindows for ChainLeaseWindows {
+    async fn lease_window(&self, lease_id: u64) -> Result<Option<LeaseWindow>, CallerAuthError> {
+        read_finalized_lease_window(self.chain.as_ref(), lease_id).await
     }
 }
 
@@ -127,6 +173,22 @@ mod tests {
         assert_eq!(view.provider, lease.provider);
         assert_eq!(view.consumer, lease.consumer);
         assert!(view.active);
+    }
+
+    #[tokio::test]
+    async fn a_lease_window_carries_its_end_and_the_head_it_was_read_at() {
+        let chain = TestChain::new();
+        let lease = chain.lease([0x11; 32], LeaseState::Active);
+        chain.with_lease(7, &lease);
+        chain.finalized_number.store(123, Ordering::SeqCst);
+        let window = ChainLeaseWindows::new(Arc::new(chain))
+            .lease_window(7)
+            .await
+            .unwrap()
+            .expect("lease is finalized");
+        assert_eq!(window.ends_at, lease.end);
+        assert_eq!(window.head, 123);
+        assert!(window.view.active);
     }
 
     #[tokio::test]

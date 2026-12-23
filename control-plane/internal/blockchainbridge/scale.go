@@ -1,11 +1,10 @@
 package blockchainbridge
 
-// Issue #51 slice 1 (design docs/51-streaming-payments-design.md §4):
-// the minimal hand-rolled SCALE encoder for pallet-escrow's settlement
+// The minimal hand-rolled SCALE encoder for pallet-escrow's settlement
 // calls. Like registrar.go's existing byte assembly (and every other
 // codec in this package), these encoders are deliberately hand-maintained
 // copies of the runtime's wire shapes, not generated from metadata: the
-// three calls below have fixed-width, compact-free argument lists --
+// calls below have fixed-width, compact-free argument lists --
 // except for the evidence's workload_id, which is a BoundedVec and so
 // carries a SCALE compact length prefix -- so a few dozen lines of
 // LittleEndian appends are the whole encoder, and the golden vectors in
@@ -30,23 +29,11 @@ package blockchainbridge
 // compact encoding is the workload_id BoundedVec's length prefix (which
 // is why appendCompactUint exists).
 //
-// Block-number width: the runtime's Block type is
-// frame::runtime::types_common::BlockOf (blockchain/runtime/src/lib.rs),
-// whose header number type is u32 (verified against polkadot-sdk's
-// types_common at implementation time; TestRuntimeBlockNumberIsU32 in
-// scale_test.go fails if the runtime's Block alias stops referencing
-// BlockOf). The summary's PeriodStart/PeriodEnd are NOT block numbers
-// since #234 -- they are the Agent's signed Unix seconds, carried
-// verbatim -- but the relay still converts the period to BlockNumbers
-// for the escrow_settlements record columns (escrow.go, design §3.3),
-// and that converter range-checks against u32 and fails closed, so a
-// runtime that ever widens BlockNumber produces a loud conversion error
-// rather than silently truncated block numbers -- the same fail-closed
-// discipline as the spec-version drift guard.
+// The summary's PeriodStart/PeriodEnd are the Agent's signed Unix seconds,
+// carried verbatim, not block numbers (#234).
 
 import (
 	"encoding/binary"
-	"errors"
 	"fmt"
 )
 
@@ -54,13 +41,9 @@ const (
 	// escrowPalletIndex is pallet_escrow's construct_runtime index
 	// (blockchain/runtime/src/lib.rs, #[runtime::pallet_index(17)]).
 	escrowPalletIndex = 17
-	// fundEscrowCallIndex, completeAndPayoutCallIndex and
-	// streamSettleCallIndex are the pallet's own #[pallet::call_index]
-	// values for fund_escrow (0), complete_and_payout (1) and
-	// stream_settle (8).
+	// The pallet's own #[pallet::call_index] values.
 	fundEscrowCallIndex        = 0
 	completeAndPayoutCallIndex = 1
-	streamSettleCallIndex      = 8
 
 	// maxOnchainWorkloadIDLen mirrors pallet_escrow's
 	// MeteringSummary.workload_id bound (BoundedVec<u8, ConstU32<64>>,
@@ -75,11 +58,8 @@ const (
 // OnchainMeteringSummary mirrors pallet_escrow's MeteringSummary
 // (blockchain/pallets/escrow/src/lib.rs) field for field, in declaration
 // order. PeriodStart/PeriodEnd are the Agent's signed Unix seconds (#234)
-// -- the exact values the signature covers -- NOT converted block numbers:
-// the relay converts the period separately for the settlement record's
-// onchain_start/onchain_end columns only (escrow.go, design §3.3). The
-// on-chain charge is computed from the signed usage counters, never from
-// the period length (design J2).
+// -- the exact values the signature covers. The on-chain charge is computed
+// from the signed usage counters, never from the period length (design J2).
 //
 // Since issue #234 (option A) this tuple carries every field the
 // pallet's metering_signing_payload reconstructs into the canonical
@@ -186,8 +166,7 @@ func EncodeMeteringSummary(summary OnchainMeteringSummary) []byte {
 	return encoded
 }
 
-// validateSettlementSummary applies the checks both settlement-call
-// encoders share: the evidence lease_id must name the call's lease
+// validateSettlementSummary checks what the chain would refuse anyway: the evidence lease_id must name the call's lease
 // (the pallet rejects LeaseIdMismatch otherwise), and the workload_id
 // must fit the pallet's BoundedVec bound (SCALE decode would reject an
 // over-bound tuple; failing here is cheaper and names the evidence).
@@ -207,24 +186,10 @@ func validateSettlementSummary(leaseID uint64, summary OnchainMeteringSummary) e
 	return nil
 }
 
-// EncodeStreamSettleCall builds pallet-escrow's stream_settle call bytes
-// (call index 8): the call envelope [pallet, call] followed by its
-// arguments in declaration order -- lease_id u64 then the evidence
-// tuple. Direct-signed-call submission (design J6) passes these bytes to
-// Registrar.submitSigned unwrapped: stream_settle is ensure_signed, so
-// the bridge account is the origin, not a sudo wrapper.
-func EncodeStreamSettleCall(leaseID uint64, summary OnchainMeteringSummary) ([]byte, error) {
-	if err := validateSettlementSummary(leaseID, summary); err != nil {
-		return nil, err
-	}
-	call := []byte{escrowPalletIndex, streamSettleCallIndex}
-	call = binary.LittleEndian.AppendUint64(call, leaseID)
-	return append(call, EncodeMeteringSummary(summary)...), nil
-}
-
 // EncodeCompleteAndPayoutCall builds pallet-escrow's complete_and_payout
-// call bytes (call index 1) -- the terminal settlement call, same
-// argument shape as stream_settle.
+// call bytes (call index 1) -- the terminal settlement call: the call
+// envelope [pallet, call], lease_id u64, then the evidence tuple. Any signed
+// account may submit it.
 func EncodeCompleteAndPayoutCall(leaseID uint64, summary OnchainMeteringSummary) ([]byte, error) {
 	if err := validateSettlementSummary(leaseID, summary); err != nil {
 		return nil, err
@@ -250,13 +215,8 @@ type OnchainUsageLimits struct {
 // u64, price PriceSchedule (four u64s), metering_schema_version u16, limits
 // UsageLimits (u32 then three u64s).
 //
-// Slice 1 encodes it for completeness and test coverage only: funding is
-// a slice-3 concern that requires a tenant-held key signing a real
-// extrinsic relayed unmodified (design §6 Q1, ADR-029 §3) -- the Control
-// Plane must never construct AND sign a funding call itself, because the
-// payer identity in that call is the signer, and the CP is not the
-// tenant. This function exists so the encoder surface is complete and
-// golden-tested; nothing in the relay calls it.
+// The payer is the signer, so this is always the tenant's own key: the
+// Control Plane never signs a funding call (design §6 Q1, ADR-029 §3).
 func EncodeFundEscrowCall(
 	leaseID uint64,
 	provider [32]byte,
@@ -281,8 +241,3 @@ func EncodeFundEscrowCall(
 	call = binary.LittleEndian.AppendUint64(call, limits.StorageGB)
 	return binary.LittleEndian.AppendUint64(call, limits.NetworkMBPerSecond)
 }
-
-// ErrUnsupportedSettlementKind guards the kind -> call mapping: any
-// status/kind value outside the two the design defines must surface as
-// an error at the relay's dispatch point, never silently pick a call.
-var ErrUnsupportedSettlementKind = errors.New("blockchainbridge: unsupported escrow settlement kind")
