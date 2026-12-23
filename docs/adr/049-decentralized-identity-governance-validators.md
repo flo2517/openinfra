@@ -1284,10 +1284,15 @@ rotate-key` refuses to run when a Control Plane is configured.
 
 Off chain, the old key keeps working wherever a verifier has not moved. Each of these reads
 `Provider.public_key` from finalized state and refuses a retired key before rotation counts as
-protection there (for a provider with two keys a rotation changes nothing off chain): the
-Control Plane, storage nodes (write and read grants), gateways (join), snapshot orders, validators'
-probes, the event-log verifier and the Agent's validator allowlist (`ActiveValidatorSet` lists
-identities, so the Agent reads each one's present key).
+protection there (for a provider with two keys a rotation changes nothing off chain): the Control Plane,
+storage nodes (write and read grants), gateways (join), snapshot orders, validators' probes, the
+event-log verifier and the Agent's validator allowlist (`ActiveValidatorSet` lists identities, so the
+Agent reads each one's present key). Validators' probes, the mailbox's endpoint records and the Agent's
+validator allowlist have moved, with the `rotate-key` commands. Storage clients read
+`Provider.public_key` and follow it. What a Control Plane verifies has not: hence `rotate-key` refuses
+to run behind one. Snapshot orders are signed by the consumer, so a provider's rotation does not touch
+them. The gateway join and the event-log verifier have no check of the provider's key yet: whatever adds one
+must read the present key, and `KeyHistory` for older entries.
 
 ### Limits that stay
 

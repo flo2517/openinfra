@@ -1,6 +1,7 @@
 package networkvalidator
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/binary"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/endpointrecord"
 )
 
@@ -99,6 +101,31 @@ func TestARecordSignedByAnotherKeyIsRefused(t *testing.T) {
 	// A record that does not verify is an answer that is not usable, not "no record" (RR9b).
 	if _, src := readerAt(t, rrNow, box.URL).Endpoint(context.Background(), accountOf(victim), true); src != SourceUnanswered {
 		t.Fatalf("a record signed by another key must not resolve the victim: source=%v", src)
+	}
+}
+
+// ADR-049 Amendment 6: after a rotation the record is read and checked under
+// the key the provider signs with now, and the old key's record is dropped.
+func TestARotatedProviderIsReadUnderItsPresentKey(t *testing.T) {
+	old, present := rrKey(5), rrKey(6)
+	account := accountOf(old)
+	var gets atomic.Int32
+	oldBox := fakeMailbox(t, account, rrRecord(old, rrGenesis, rrNow-20, "203.0.113.7:7443"), &gets)
+	newBox := fakeMailbox(t, accountOf(present), rrRecord(present, rrGenesis, rrNow-30, "203.0.113.9:7443"), &gets)
+	reader := readerAt(t, rrNow, oldBox.URL, newBox.URL)
+
+	ep, src := reader.Endpoint(context.Background(), account, true)
+	if src != SourceRecord || ep.Host != "203.0.113.7" {
+		t.Fatalf("before the rotation the account's record is used, got %+v src=%v", ep, src)
+	}
+	reader.SetSigningKeys(map[[32]byte]blockchainbridge.LiveProvider{account: {Key: accountOf(present)}})
+	ep, src = reader.Endpoint(context.Background(), account, true)
+	if src != SourceRecord || ep.Host != "203.0.113.9" {
+		t.Fatalf("after the rotation the present key's record is used, got %+v src=%v", ep, src)
+	}
+	want := accountOf(present)
+	if !bytes.Equal(ep.PublicKey, want[:]) {
+		t.Fatal("answers must be checked against the present key")
 	}
 }
 
