@@ -5,7 +5,7 @@
   "description": "Read-only tenant and provider console, stage C0 (ADR-063). No signing, no key material.",
   "type": "module",
   "scripts": {
-    "test": "node --test test/chain-status.test.js test/no-unsafe-sinks.test.js test/resource-market.test.js test/hash.test.js test/storage-keys.test.js test/catalogue.test.js test/csp-bootnodes.test.js test/imports.test.js test/runtime-spec.test.js test/runtime-gate.test.js test/actions-gated.test.js test/light-client.test.js test/deploy-preview.test.js test/deploy-sdk.test.js test/lease.test.js test/vendor-sdk.test.js"
+    "test": "node --test test/chain-status.test.js test/no-unsafe-sinks.test.js test/resource-market.test.js test/hash.test.js test/storage-keys.test.js test/catalogue.test.js test/csp-bootnodes.test.js test/imports.test.js test/runtime-spec.test.js test/runtime-gate.test.js test/actions-gated.test.js test/light-client.test.js test/deploy-preview.test.js test/deploy-sdk.test.js test/lease.test.js test/finalized-rpc.test.js test/visible-text.test.js test/csp-directives.test.js test/vendor-sdk.test.js"
   },
   "dependencies": {
     "smoldot": "3.10.1"

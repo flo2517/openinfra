@@ -12,9 +12,9 @@ import (
 )
 
 // LeaseChain is the finalized read the gateway needs. Each read takes the head as
-// an argument, and ReadHead names it. *blockchainbridge.Registrar satisfies it.
+// an argument; the head comes from the intake's pinned context. *blockchainbridge.Registrar
+// satisfies it (checked below, so a signature change breaks the build here).
 type LeaseChain interface {
-	ReadHead(ctx context.Context) (string, error)
 	FinalizedLeaseFactsAt(ctx context.Context, head string, lease uint64) (blockchainbridge.LeaseFacts, bool, error)
 	ReplicaLeasesAt(ctx context.Context, head string, consumer, commitment [32]byte) ([]uint64, bool, error)
 }
@@ -32,12 +32,14 @@ type Leases struct {
 	Chain LeaseChain
 }
 
-// LeaseFacts implements gateway.LeaseReader. One finalized head is read for the
+var _ LeaseChain = (*blockchainbridge.Registrar)(nil)
+
+// LeaseFacts implements gateway.LeaseReader. The intake's pinned head is read for the
 // lease. Active is true only when the state is Active and the head is before the
 // lease's end (reader rule 3 of Amendment 3): an Active lease past its end is not
 // live.
 func (l Leases) LeaseFacts(ctx context.Context, lease uint64) (gateway.LeaseFacts, bool, error) {
-	head, err := headFor(ctx, l.Chain)
+	head, err := headFor(ctx)
 	if err != nil {
 		return gateway.LeaseFacts{}, false, err
 	}
@@ -49,7 +51,7 @@ func (l Leases) LeaseFacts(ctx context.Context, lease uint64) (gateway.LeaseFact
 	return gateway.LeaseFacts{Active: live, Consumer: f.Consumer}, true, nil
 }
 
-// Replicas is a gateway.ReplicaSource over the chain. One finalized head is read per
+// Replicas is a gateway.ReplicaSource over the chain. It reads at the pinned head.
 // call.
 type Replicas struct {
 	Chain LeaseChain
@@ -57,7 +59,7 @@ type Replicas struct {
 
 // ReplicaLeases implements gateway.ReplicaSource.
 func (r Replicas) ReplicaLeases(ctx context.Context, consumer, commitment [32]byte) ([]uint64, bool, error) {
-	head, err := headFor(ctx, r.Chain)
+	head, err := headFor(ctx)
 	if err != nil {
 		return nil, false, err
 	}
@@ -67,7 +69,7 @@ func (r Replicas) ReplicaLeases(ctx context.Context, consumer, commitment [32]by
 // headFor returns the head the intake pinned to ctx, so one decision reads one block
 // (GC3b). A reader that finds no pinned head refuses: it never reads a fresh block for
 // a decision that was started elsewhere.
-func headFor(ctx context.Context, c LeaseChain) (string, error) {
+func headFor(ctx context.Context) (string, error) {
 	if head, ok := gateway.PinnedHead(ctx); ok {
 		return head, nil
 	}

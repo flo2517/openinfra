@@ -5,7 +5,7 @@
   <title>OpenInfra : console (lecture seule)</title>
   <!-- ADR-063 §7: strict CSP. The release tier sends the same policy as a header. -->
   <!-- sync-network:begin -->
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-vyrKMlN5DG4Xtxw50Aee2Dh31+iz8+PG0yNqCbiVUBw='; style-src 'self'; img-src 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'; connect-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-vyrKMlN5DG4Xtxw50Aee2Dh31+iz8+PG0yNqCbiVUBw='; style-src 'self'; img-src 'self'">
   <!-- sync-network:end -->
   <!-- connect-src lists only the configured bootnodes (scripts/sync-network.mjs writes it; no wss: wildcard). -->
   <!-- frame-ancestors is enforced only as a response header on the canonical tier (ADR-063 §7). -->

@@ -16,6 +16,8 @@ export const MAX_LOCATOR_BYTES = 128;
 export const MAX_U32 = 0xffff_ffffn;
 export const MAX_U64 = 0xffff_ffff_ffff_ffffn;
 export const MAX_ZONE_BYTES = 64;
+import { visibleText } from './visible-text.js';
+
 const encoder = new TextEncoder();
 
 // validateDeployForm turns the page's raw form values into the encoder's
@@ -67,19 +69,20 @@ export function validateDeployForm(form) {
 // and every argument in plain terms. It is built from the validated params, not
 // from the encoder's output, so a mismatch shows up when the signer decodes.
 export function summarize(params) {
+  const show = visibleText;
   return [
     'Appel : Scheduling::schedule_workload',
-    `Spécification (hash) : ${params.specHashHex}`,
+    `Spécification (hash) : ${show(params.specHashHex)}`,
     `Profil : ${params.profile}`,
     `CPU : ${params.cpuMillicores} millicores`,
     `RAM : ${params.ramMB} Mo`,
     `Stockage : ${params.storageGB} Go`,
     `GPU : ${params.gpuCount}`,
-    `Zone : ${params.zone || '(toute zone)'}`,
+    `Zone : ${params.zone ? show(params.zone) : '(toute zone)'}`,
     `Réputation minimale : ${params.minReputationBps} points de base`,
     `Machine virtuelle requise : ${params.requiresVM ? 'oui' : 'non'}`,
     `Durée : ${params.durationBlocks} blocs`,
-    `Localisateurs de livraison : ${params.locators.length ? params.locators.join(', ') : '(aucun)'}`,
+    `Localisateurs de livraison : ${params.locators.length ? params.locators.map(show).join(', ') : '(aucun)'}`,
   ];
 }
 
