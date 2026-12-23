@@ -8,21 +8,25 @@ import (
 	"time"
 )
 
-// installGroup writes a ScheduledGroup value the way the chain stores it, with
-// empty deliveries (the custodial shape). The deliveries are not read back by
-// the bridge, so the empty vector is enough for these tests.
-func installGroup(chain *fakeScheduleChain, commitment [32]byte, consumer [32]byte, hashes [][32]byte, leases []uint64) {
-	value := append([]byte{}, consumer[:]...)
-	value = append(value, CompactUint(uint64(len(hashes)))...)
-	for _, hash := range hashes {
+// installGroup writes the ScheduledGroup value the chain stores once consumer
+// placed req as a custodial group.
+func installGroup(t *testing.T, chain *fakeScheduleChain, consumer [32]byte, req ReplicaGroupRequest, leases []uint64) {
+	t.Helper()
+	call, err := EncodeScheduleReplicaGroupCall(req, SpecVersionCustodialV1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requestHash := replicaGroupRequestHash(call)
+	value := append([]byte{}, requestHash[:]...)
+	value = append(value, CompactUint(uint64(len(req.WorkloadIDHashes)))...)
+	for _, hash := range req.WorkloadIDHashes {
 		value = append(value, hash[:]...)
 	}
 	value = append(value, CompactUint(uint64(len(leases)))...)
 	for _, lease := range leases {
 		value = binary.LittleEndian.AppendUint64(value, lease)
 	}
-	value = append(value, CompactUint(0)...) // deliveries: none (custodial)
-	chain.put(ScheduledGroupStorageKey(commitment), value)
+	chain.put(ScheduledGroupStorageKey(consumer, req.GroupCommitment), value)
 }
 
 func sampleGroupRequest() ReplicaGroupRequest {
@@ -63,7 +67,7 @@ func TestReplicaGroupReturnsTheFinalizedLeasesOnceFlagIsOn(t *testing.T) {
 	req := sampleGroupRequest()
 	enableFlag(chain, 1)
 	chain.onSubmit = func(c *fakeScheduleChain) {
-		installGroup(c, req.GroupCommitment, registrar.account, req.WorkloadIDHashes, []uint64{1<<32 + 1, 1<<32 + 2})
+		installGroup(t, c, registrar.account, req, []uint64{1<<32 + 1, 1<<32 + 2})
 	}
 
 	decision, err := registrar.ScheduleReplicaGroup(context.Background(), req, SpecVersionCustodialV1)
@@ -87,7 +91,7 @@ func TestReplicaGroupRetryReturnsTheRecordedGroupWithoutSubmitting(t *testing.T)
 	registrar.EnableReplicaGroups(true)
 	req := sampleGroupRequest()
 	enableFlag(chain, 1)
-	installGroup(chain, req.GroupCommitment, registrar.account, req.WorkloadIDHashes, []uint64{7, 8})
+	installGroup(t, chain, registrar.account, req, []uint64{7, 8})
 
 	decision, err := registrar.ScheduleReplicaGroup(context.Background(), req, SpecVersionCustodialV1)
 	if err != nil {
@@ -106,40 +110,61 @@ func TestReplicaGroupReplayIsAnsweredEvenWhenTheFlagIsOff(t *testing.T) {
 	registrar := newScheduleTestRegistrar(t, chain)
 	req := sampleGroupRequest()
 	enableFlag(chain, 0)
-	installGroup(chain, req.GroupCommitment, registrar.account, req.WorkloadIDHashes, []uint64{9, 10})
+	installGroup(t, chain, registrar.account, req, []uint64{9, 10})
 
 	if _, err := registrar.ScheduleReplicaGroup(context.Background(), req, SpecVersionCustodialV1); err != nil {
 		t.Fatalf("a recorded group must replay with the flag off: %v", err)
 	}
 }
 
-func TestReplicaGroupReplayWithAnotherReplicaSetIsRefused(t *testing.T) {
-	chain := &fakeScheduleChain{storage: map[string][]byte{}}
-	registrar := newScheduleTestRegistrar(t, chain)
-	registrar.EnableReplicaGroups(true)
-	req := sampleGroupRequest()
-	installGroup(chain, req.GroupCommitment, registrar.account, req.WorkloadIDHashes, []uint64{11, 12})
-
-	changed := req
-	changed.WorkloadIDHashes = [][32]byte{req.WorkloadIDHashes[0], {0xFF}}
-	_, err := registrar.ScheduleReplicaGroup(context.Background(), changed, SpecVersionCustodialV1)
-	if !errors.Is(err, ErrGroupCommitmentTaken) {
-		t.Fatalf("err = %v, want ErrGroupCommitmentTaken", err)
+func TestReplicaGroupReplayWithAnyOtherTermIsRefused(t *testing.T) {
+	changes := map[string]func(*ReplicaGroupRequest){
+		"replica set": func(r *ReplicaGroupRequest) {
+			r.WorkloadIDHashes = [][32]byte{r.WorkloadIDHashes[0], {0xFF}}
+		},
+		"cpu":        func(r *ReplicaGroupRequest) { r.Shared.CPUMillicores++ },
+		"duration":   func(r *ReplicaGroupRequest) { r.Shared.DurationBlocks++ },
+		"profile":    func(r *ReplicaGroupRequest) { r.Shared.Profile++ },
+		"zone":       func(r *ReplicaGroupRequest) { r.Shared.RequiredZone = "eu" },
+		"reputation": func(r *ReplicaGroupRequest) { r.Shared.MinReputationBps = 1 },
 	}
-	if len(chain.submitted) != 0 {
-		t.Fatalf("submitted %d extrinsics for a refused replay", len(chain.submitted))
+	for name, change := range changes {
+		t.Run(name, func(t *testing.T) {
+			chain := &fakeScheduleChain{storage: map[string][]byte{}}
+			registrar := newScheduleTestRegistrar(t, chain)
+			registrar.EnableReplicaGroups(true)
+			installGroup(t, chain, registrar.account, sampleGroupRequest(), []uint64{11, 12})
+
+			changed := sampleGroupRequest()
+			change(&changed)
+			_, err := registrar.ScheduleReplicaGroup(context.Background(), changed, SpecVersionCustodialV1)
+			if !errors.Is(err, ErrGroupCommitmentTaken) {
+				t.Fatalf("err = %v, want ErrGroupCommitmentTaken", err)
+			}
+			if len(chain.submitted) != 0 {
+				t.Fatalf("submitted %d extrinsics for a refused replay", len(chain.submitted))
+			}
+		})
 	}
 }
 
-func TestReplicaGroupRecordedForAnotherConsumerIsRefused(t *testing.T) {
+func TestReplicaGroupOfAnotherConsumerDoesNotTakeTheCommitment(t *testing.T) {
 	chain := &fakeScheduleChain{storage: map[string][]byte{}}
 	registrar := newScheduleTestRegistrar(t, chain)
+	registrar.EnableReplicaGroups(true)
+	enableFlag(chain, 1)
 	req := sampleGroupRequest()
-	installGroup(chain, req.GroupCommitment, providerAccount(0x55), req.WorkloadIDHashes, []uint64{13, 14})
+	installGroup(t, chain, providerAccount(0x55), req, []uint64{13, 14})
+	chain.onSubmit = func(c *fakeScheduleChain) {
+		installGroup(t, c, registrar.account, req, []uint64{15, 16})
+	}
 
-	_, err := registrar.ScheduleReplicaGroup(context.Background(), req, SpecVersionCustodialV1)
-	if !errors.Is(err, ErrWorkloadIDTaken) {
-		t.Fatalf("err = %v, want ErrWorkloadIDTaken", err)
+	decision, err := registrar.ScheduleReplicaGroup(context.Background(), req, SpecVersionCustodialV1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decision.LeaseIDs) != 2 || decision.LeaseIDs[0] != 15 {
+		t.Fatalf("leases = %v, want this account's own group", decision.LeaseIDs)
 	}
 }
 

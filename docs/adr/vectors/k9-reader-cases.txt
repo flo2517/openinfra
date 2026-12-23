@@ -12,6 +12,9 @@
 #   signer C = consumer (0xc0 x32), O = another (0x01 x32), B = bridge (0xb0 x32);
 #   hash H1 = 0x33 x32, H2 = 0x99 x32; expected = tenant | custodial | not_verified
 #   (a consumer equal to the bridge is custodial before any call is counted)
+# kind schedules: input = extrinsics (hex, ';'-separated) of a spec 36 / tx 23 block, read then scoped
+#   for hash H1, consumer C and no bridge; a schedule_replica_group call (19/5) places leases but is
+#   never read as a schedule call, so its leases are not verified; expected as for kind scope
 # kind terminal: input = lease state, terminal block, anchor, result in the terminal block
 #   (found | not_verified | not_found); expected = holds | not
 # kind block: input = lease, extrinsics (hex, ';'-separated; ff = undecodable); consumer = C,
@@ -54,6 +57,8 @@ scope | consumer_is_bridge_v1 | B:H1:1 B B | custodial
 scope | consumer_is_bridge_v2 | B:H1:2 B B | custodial
 scope | consumer_is_bridge_no_call | - B B | custodial
 scope | version_unreadable_counts_as_match | C:H1:0 - C | not_verified
+schedules | schedule_workload_v2_is_read | a1048400c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000065020c001300333333333333333333333333333333333333333333333333333333333333333301e803000064000000000000000a0000000000000000000000640000000204aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | tenant
+schedules | replica_group_call_is_not_a_schedule | 29058400c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000065020c00130533333333333333333333333333333333333333333333333333333333333333330433333333333333333333333333333333333333333333333333333333333333330404aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa01e803000064000000000000000a00000000000000000000006400000002 | not_verified
 terminal | completed_at_anchor_found | 2 100 100 found | holds
 terminal | terminal_after_anchor | 2 101 100 found | not
 terminal | wrapped_only | 2 100 100 not_verified | not

@@ -9,7 +9,7 @@ package blockchainbridge
 // Call layout (pallet-scheduling's #[pallet::call_index(5)]):
 //
 //	[19, 5] ++ group_commitment(32) ++ compact(N) ++ workload_id_hash(32)*N
-//	  ++ compact(D) ++ (compact(K) ++ locator(128)*K)*D   (D = 0 or N; K <= 2)
+//	  ++ compact(D) ++ (compact(K) ++ locator(128)*K)*D   (v1: D = 0; v2: D = N, K = 1 or 2)
 //	  ++ profile(1) ++ cpu_millicores(u32 LE) ram_mb(u64 LE) storage_gb(u64 LE)
 //	  ++ compact(len(zone)) zone ++ min_reputation_bps(u16 LE) ++ requires_vm(1)
 //	  ++ duration(u32 LE) ++ spec_version(1)
@@ -20,13 +20,15 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"golang.org/x/crypto/blake2b"
 )
 
 const (
 	// scheduleReplicaGroupCallIndex is the explicit call index (lib.rs).
 	scheduleReplicaGroupCallIndex = 5
-	// MaxReplicasPerGroup mirrors the runtime's MaxReplicasPerGroup. It is a
-	// placeholder of 8 pending the owner's decision (ADR-038 Amendment 1).
+	// MaxReplicasPerGroup mirrors the runtime's MaxReplicasPerGroup (ADR-038
+	// Amendment 1).
 	MaxReplicasPerGroup = 8
 	// maxDeliveryLocators and deliveryLocatorLen mirror pallet-scheduling's
 	// MAX_DELIVERY_LOCATORS (2) and MAX_DELIVERY_LOCATOR_LEN (128).
@@ -40,9 +42,9 @@ const (
 type ReplicaGroupRequest struct {
 	GroupCommitment  [32]byte
 	WorkloadIDHashes [][32]byte
-	// Deliveries is empty for a custodial group, or holds exactly one entry
+	// Deliveries is empty for a custodial group, and holds exactly one entry
 	// per replica for a tenant-signed (v2) group (ADR-038 Amendment 2). Each
-	// entry is that replica's locators, each exactly 128 bytes, at most two.
+	// entry is that replica's one or two locators, each exactly 128 bytes.
 	Deliveries [][][]byte
 	Shared     ScheduleRequest
 }
@@ -71,10 +73,13 @@ func EncodeScheduleReplicaGroupCall(req ReplicaGroupRequest, specVersion uint8) 
 	switch {
 	case specVersion == SpecVersionCustodialV1 && len(req.Deliveries) != 0:
 		return nil, fmt.Errorf("a custodial replica group takes no deliveries")
-	case len(req.Deliveries) != 0 && len(req.Deliveries) != n:
-		return nil, fmt.Errorf("deliveries hold %d entries, want 0 or %d (one per replica)", len(req.Deliveries), n)
+	case specVersion == SpecVersionTenantV2 && len(req.Deliveries) != n:
+		return nil, fmt.Errorf("deliveries hold %d entries, want %d (one per replica)", len(req.Deliveries), n)
 	}
-	for _, locators := range req.Deliveries {
+	for i, locators := range req.Deliveries {
+		if len(locators) == 0 {
+			return nil, fmt.Errorf("replica %d has no delivery locator", i)
+		}
 		if len(locators) > maxDeliveryLocators {
 			return nil, fmt.Errorf("a delivery holds %d locators, the on-chain bound is %d", len(locators), maxDeliveryLocators)
 		}
@@ -131,15 +136,18 @@ var (
 	// Control Plane's replica-group flag is off (the default). A group already
 	// on record is still returned on replay.
 	ErrReplicaGroupsDisabled = errors.New("replica-group submission is disabled on this Control Plane")
-	// ErrGroupCommitmentTaken: the commitment already names a different
-	// replica set (the chain would refuse the same change).
-	ErrGroupCommitmentTaken = errors.New("the group commitment already names a different replica set")
+	// ErrGroupCommitmentTaken: this account already used the commitment for a
+	// request that differs in at least one term (the chain refuses it too).
+	ErrGroupCommitmentTaken = errors.New("the group commitment already names a different request")
 )
 
 // ReplicaGroupDecision is a group the chain placed, read from finalized
 // storage: one lease per replica, in replica-index order.
 type ReplicaGroupDecision struct {
-	Consumer         [32]byte
+	Consumer [32]byte
+	// RequestHash is the chain's hash of every argument the group was placed
+	// with, the commitment aside.
+	RequestHash      [32]byte
 	WorkloadIDHashes [][32]byte
 	LeaseIDs         []uint64
 	// FinalizedBlockNumber and FinalizedBlockHash name the head the group was
@@ -148,27 +156,32 @@ type ReplicaGroupDecision struct {
 	FinalizedBlockHash   []byte
 }
 
-// ScheduledGroupStorageKey is pallet-scheduling's ScheduledGroups[commitment].
-func ScheduledGroupStorageKey(commitment [32]byte) string {
-	return MapStorageKey("Scheduling", "ScheduledGroups", commitment[:])
+// ScheduledGroupStorageKey is pallet-scheduling's
+// ScheduledGroups[consumer][commitment].
+func ScheduledGroupStorageKey(consumer, commitment [32]byte) string {
+	return DoubleMapStorageKey("Scheduling", "ScheduledGroups", consumer[:], commitment[:])
 }
 
-// decodeScheduledGroup reads a ScheduledGroup value: consumer(32) ++
-// compact(H) ++ hash(32)*H ++ compact(L) ++ lease_id(u64 LE)*L ++ deliveries.
-// The deliveries are not decoded: the chain already refused any change to them,
-// and the replay check here compares the replica set only.
-func decodeScheduledGroup(value []byte) (consumer [32]byte, hashes [][32]byte, leases []uint64, err error) {
+// replicaGroupRequestHash is the pallet's request hash: blake2-256 of the
+// encoded call without its two index bytes and the 32-byte commitment.
+func replicaGroupRequestHash(call []byte) [32]byte {
+	return blake2b.Sum256(call[2+32:])
+}
+
+// decodeScheduledGroup reads a ScheduledGroup value: request_hash(32) ++
+// compact(H) ++ hash(32)*H ++ compact(L) ++ lease_id(u64 LE)*L.
+func decodeScheduledGroup(value []byte) (requestHash [32]byte, hashes [][32]byte, leases []uint64, err error) {
 	if len(value) < 32 {
-		return consumer, nil, nil, fmt.Errorf("ScheduledGroups value is %d bytes, too short for a consumer", len(value))
+		return requestHash, nil, nil, fmt.Errorf("ScheduledGroups value is %d bytes, too short for a request hash", len(value))
 	}
-	copy(consumer[:], value[:32])
+	copy(requestHash[:], value[:32])
 	rest := value[32:]
 	count, rest, err := readCompact(rest)
 	if err != nil {
-		return consumer, nil, nil, err
+		return requestHash, nil, nil, err
 	}
 	if uint64(len(rest)) < count*32 {
-		return consumer, nil, nil, fmt.Errorf("ScheduledGroups names %d hashes but holds fewer bytes", count)
+		return requestHash, nil, nil, fmt.Errorf("ScheduledGroups names %d hashes but holds fewer bytes", count)
 	}
 	for i := uint64(0); i < count; i++ {
 		var hash [32]byte
@@ -178,16 +191,19 @@ func decodeScheduledGroup(value []byte) (consumer [32]byte, hashes [][32]byte, l
 	}
 	count, rest, err = readCompact(rest)
 	if err != nil {
-		return consumer, nil, nil, err
+		return requestHash, nil, nil, err
 	}
 	if uint64(len(rest)) < count*8 {
-		return consumer, nil, nil, fmt.Errorf("ScheduledGroups names %d leases but holds fewer bytes", count)
+		return requestHash, nil, nil, fmt.Errorf("ScheduledGroups names %d leases but holds fewer bytes", count)
 	}
 	for i := uint64(0); i < count; i++ {
 		leases = append(leases, binary.LittleEndian.Uint64(rest[:8]))
 		rest = rest[8:]
 	}
-	return consumer, hashes, leases, nil
+	if len(rest) != 0 {
+		return requestHash, nil, nil, fmt.Errorf("ScheduledGroups value has %d bytes after its leases", len(rest))
+	}
+	return requestHash, hashes, leases, nil
 }
 
 // readCompact reads a SCALE compact integer in the one- and two-byte modes,
@@ -217,18 +233,18 @@ func (r *Registrar) EnableReplicaGroups(enabled bool) {
 	r.replicaGroupsEnabled = enabled
 }
 
-// finalizedScheduledGroup reads ScheduledGroups[commitment] at the finalized
-// head.
+// finalizedScheduledGroup reads this account's ScheduledGroups[commitment] at
+// the finalized head.
 func (r *Registrar) finalizedScheduledGroup(ctx context.Context, commitment [32]byte) (ReplicaGroupDecision, bool, error) {
 	head, err := r.rpc.FinalizedHead(ctx)
 	if err != nil {
 		return ReplicaGroupDecision{}, false, err
 	}
-	value, found, err := r.rpc.Storage(ctx, ScheduledGroupStorageKey(commitment), head)
+	value, found, err := r.rpc.Storage(ctx, ScheduledGroupStorageKey(r.account, commitment), head)
 	if err != nil || !found {
 		return ReplicaGroupDecision{}, false, err
 	}
-	consumer, hashes, leases, err := decodeScheduledGroup(value)
+	requestHash, hashes, leases, err := decodeScheduledGroup(value)
 	if err != nil {
 		return ReplicaGroupDecision{}, false, fmt.Errorf("ScheduledGroups[%x]: %w", commitment, err)
 	}
@@ -245,7 +261,8 @@ func (r *Registrar) finalizedScheduledGroup(ctx context.Context, commitment [32]
 		return ReplicaGroupDecision{}, false, err
 	}
 	return ReplicaGroupDecision{
-		Consumer:             consumer,
+		Consumer:             r.account,
+		RequestHash:          requestHash,
 		WorkloadIDHashes:     hashes,
 		LeaseIDs:             leases,
 		FinalizedBlockNumber: number,
@@ -273,7 +290,7 @@ func (r *Registrar) ScheduleReplicaGroup(ctx context.Context, req ReplicaGroupRe
 		return ReplicaGroupDecision{}, err
 	}
 	if found {
-		return r.ownedGroupDecision(decision, req.WorkloadIDHashes)
+		return sameGroupRequest(decision, call)
 	}
 	if !r.replicaGroupsEnabled {
 		return ReplicaGroupDecision{}, ErrReplicaGroupsDisabled
@@ -318,7 +335,7 @@ func (r *Registrar) ScheduleReplicaGroup(ctx context.Context, req ReplicaGroupRe
 			return ReplicaGroupDecision{}, err
 		}
 		if found {
-			return r.ownedGroupDecision(decision, req.WorkloadIDHashes)
+			return sameGroupRequest(decision, call)
 		}
 		select {
 		case <-ctx.Done():
@@ -328,19 +345,11 @@ func (r *Registrar) ScheduleReplicaGroup(ctx context.Context, req ReplicaGroupRe
 	}
 }
 
-// ownedGroupDecision refuses a group recorded for another consumer or for a
-// different replica set, and otherwise returns the recorded group.
-func (r *Registrar) ownedGroupDecision(decision ReplicaGroupDecision, requested [][32]byte) (ReplicaGroupDecision, error) {
-	if decision.Consumer != r.account {
-		return ReplicaGroupDecision{}, ErrWorkloadIDTaken
-	}
-	if len(decision.WorkloadIDHashes) != len(requested) {
+// sameGroupRequest returns the recorded group if it was placed by exactly this
+// call, and refuses it if any term differs.
+func sameGroupRequest(decision ReplicaGroupDecision, call []byte) (ReplicaGroupDecision, error) {
+	if decision.RequestHash != replicaGroupRequestHash(call) {
 		return ReplicaGroupDecision{}, ErrGroupCommitmentTaken
-	}
-	for i := range requested {
-		if decision.WorkloadIDHashes[i] != requested[i] {
-			return ReplicaGroupDecision{}, ErrGroupCommitmentTaken
-		}
 	}
 	return decision, nil
 }

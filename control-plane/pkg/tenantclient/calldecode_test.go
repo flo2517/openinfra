@@ -62,10 +62,12 @@ func TestDecodeRoundTripsTheRealEncoders(t *testing.T) {
 func TestDecodeReadsAReplicaGroup(t *testing.T) {
 	locator := make([]byte, LocatorLen)
 	copy(locator, "https://mailbox.example/a")
+	other := make([]byte, LocatorLen)
+	copy(other, "https://mailbox.example/b")
 	raw, err := blockchainbridge.EncodeScheduleReplicaGroupCall(blockchainbridge.ReplicaGroupRequest{
 		GroupCommitment:  [32]byte{0xc0},
 		WorkloadIDHashes: [][32]byte{{0x01}, {0x02}},
-		Deliveries:       [][][]byte{{locator}, {}},
+		Deliveries:       [][][]byte{{locator}, {other}},
 		Shared: blockchainbridge.ScheduleRequest{
 			Profile: 1, CPUMillicores: 1000, RAMMB: 100, StorageGB: 10, DurationBlocks: 100,
 		},
@@ -81,7 +83,7 @@ func TestDecodeReadsAReplicaGroup(t *testing.T) {
 		t.Fatalf("name = %s", got.Name)
 	}
 	want := map[string]string{
-		"deliveries": `[["https://mailbox.example/a"], []]`,
+		"deliveries": `[["https://mailbox.example/a"], ["https://mailbox.example/b"]]`,
 		"duration":   "100",
 	}
 	for _, a := range got.Args {

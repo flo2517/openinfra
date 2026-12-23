@@ -228,6 +228,7 @@ pub mod pallet {
             tokens::{fungible::MutateHold, Fortitude, Precision},
             ConstU32, EnsureOrigin, Get,
         },
+        Blake2_256, StorageHasher,
     };
     use frame_system::pallet_prelude::*;
 
@@ -604,12 +605,13 @@ pub mod pallet {
     )]
     #[scale_info(skip_type_params(T))]
     pub struct ScheduledGroup<T: Config> {
-        pub consumer: T::AccountId,
+        /// Blake2-256 of every argument that follows the group commitment,
+        /// SCALE-encoded in call order. A replay must match it, so no term of
+        /// the group can change under a commitment already used. The record
+        /// is permanent, so it keeps this hash and not the deliveries.
+        pub request_hash: [u8; 32],
         pub workload_id_hashes: BoundedVec<[u8; 32], T::MaxReplicasPerGroup>,
         pub lease_ids: BoundedVec<u64, T::MaxReplicasPerGroup>,
-        /// Empty for a custodial group; otherwise one delivery per replica,
-        /// kept so a replay can be checked against the first submission.
-        pub deliveries: BoundedVec<BoundedDelivery, T::MaxReplicasPerGroup>,
     }
 
     /// The forward idempotency index's value: the lease the chain decided
@@ -637,12 +639,20 @@ pub mod pallet {
     pub type ScheduledWorkloads<T: Config> =
         StorageMap<_, Blake2_128Concat, [u8; 32], ScheduledWorkload<T>, OptionQuery>;
 
-    /// ADR-038 Amendment 1: one record per group commitment, the
-    /// idempotency key of `schedule_replica_group`. A replay with the same
-    /// consumer and replica set returns the existing leases.
+    /// ADR-038 Amendment 1: one record per consumer and group commitment, the
+    /// idempotency key of `schedule_replica_group`. A replay of the same
+    /// request is an Ok no-op. The consumer is part of the key, so nobody can
+    /// use up another consumer's commitment by submitting it first.
     #[pallet::storage]
-    pub type ScheduledGroups<T: Config> =
-        StorageMap<_, Blake2_128Concat, [u8; 32], ScheduledGroup<T>, OptionQuery>;
+    pub type ScheduledGroups<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        T::AccountId,
+        Blake2_128Concat,
+        [u8; 32],
+        ScheduledGroup<T>,
+        OptionQuery,
+    >;
 
     /// The reverse index: lease -> its scheduling record. One-shot per
     /// lease (abandon removes it); the forward index above is permanent
@@ -980,16 +990,18 @@ pub mod pallet {
         EmptyReplicaGroup,
         /// Two replicas of one group name the same workload hash.
         DuplicateReplicaHash,
-        /// The group commitment already names a different consumer or a
-        /// different replica set.
+        /// The caller already used this group commitment for a request that
+        /// differs in at least one argument.
         GroupCommitmentTaken,
         /// The group's lease list exceeded MaxReplicasPerGroup. Unreachable
         /// once the input is bounded by the same constant; kept as a named
         /// refusal rather than a panic.
         ReplicaGroupBoundExceeded,
-        /// `deliveries` must be empty (custodial) or hold exactly one entry
-        /// per replica (tenant-signed). Anything else is refused whole.
+        /// A tenant-signed (v2) group needs exactly one delivery per replica.
         DeliveriesLengthMismatch,
+        /// A replica of a tenant-signed (v2) group has a delivery with no
+        /// locator, so its provider would have nowhere to fetch the spec.
+        EmptyReplicaDelivery,
         /// A custodial (v1) group takes no delivery argument.
         CustodialGroupTakesNoDelivery,
     }
@@ -1130,11 +1142,13 @@ pub mod pallet {
         /// fewer distinct eligible providers than replicas is refused, and no
         /// smaller group is ever created (ADR-056 Q2). Replicas are selected
         /// before any is committed, so a refusal writes nothing. The group
-        /// commitment is the idempotency key: a replay by the same consumer
-        /// with the same replica set returns the existing leases.
+        /// commitment is the consumer's idempotency key: a replay with the
+        /// same arguments is an Ok no-op, one with any other argument is
+        /// refused.
         ///
         /// A custodial (v1) group carries no `deliveries`; a tenant-signed
-        /// (v2) one carries one per replica, in replica order (Amendment 2).
+        /// (v2) one carries one per replica, in replica order, none of them
+        /// empty (Amendment 2).
         #[pallet::call_index(5)]
         #[pallet::weight(T::WeightInfo::schedule_replica_group(
             workload_id_hashes.len() as u32,
@@ -1165,18 +1179,24 @@ pub mod pallet {
                 spec_version == SPEC_VERSION_V1 || spec_version == SPEC_VERSION_V2,
                 Error::<T>::InvalidSpecVersion
             );
-            // ADR-038 Amendment 2: deliveries is empty (custodial) or exactly
-            // one entry per replica (tenant-signed). A custodial group carries
-            // no delivery at all.
+            // ADR-038 Amendment 2: a custodial group carries no delivery at
+            // all; a tenant-signed one carries one per replica, none empty.
             let replicas = workload_id_hashes.len();
-            ensure!(
-                deliveries.is_empty() || deliveries.len() == replicas,
-                Error::<T>::DeliveriesLengthMismatch
-            );
-            ensure!(
-                spec_version == SPEC_VERSION_V2 || deliveries.is_empty(),
-                Error::<T>::CustodialGroupTakesNoDelivery
-            );
+            if spec_version == SPEC_VERSION_V2 {
+                ensure!(
+                    deliveries.len() == replicas,
+                    Error::<T>::DeliveriesLengthMismatch
+                );
+                ensure!(
+                    deliveries.iter().all(|delivery| !delivery.is_empty()),
+                    Error::<T>::EmptyReplicaDelivery
+                );
+            } else {
+                ensure!(
+                    deliveries.is_empty(),
+                    Error::<T>::CustodialGroupTakesNoDelivery
+                );
+            }
             ensure!(
                 !workload_id_hashes.is_empty(),
                 Error::<T>::EmptyReplicaGroup
@@ -1188,14 +1208,22 @@ pub mod pallet {
                 );
             }
 
-            // Idempotency (ADR-038 Amendment 1): a replay by the same consumer
-            // with the same replica set is an Ok no-op. Anything else under
-            // this commitment is refused, never silently re-placed.
-            if let Some(existing) = ScheduledGroups::<T>::get(group_commitment) {
+            // Idempotency (ADR-038 Amendment 1): a replay of the same request
+            // is an Ok no-op. Any other request under this commitment is
+            // refused, never answered Ok with the old terms still in force.
+            let request = (
+                &workload_id_hashes,
+                &deliveries,
+                profile,
+                &requirements,
+                &constraints,
+                duration,
+                spec_version,
+            );
+            let request_hash = Blake2_256::hash(&request.encode());
+            if let Some(existing) = ScheduledGroups::<T>::get(&caller, group_commitment) {
                 ensure!(
-                    existing.consumer == caller
-                        && existing.workload_id_hashes == workload_id_hashes
-                        && existing.deliveries == deliveries,
+                    existing.request_hash == request_hash,
                     Error::<T>::GroupCommitmentTaken
                 );
                 return Ok(());
@@ -1259,12 +1287,12 @@ pub mod pallet {
                 BoundedVec::try_from(lease_ids.clone())
                     .map_err(|_| Error::<T>::ReplicaGroupBoundExceeded)?;
             ScheduledGroups::<T>::insert(
+                &caller,
                 group_commitment,
                 ScheduledGroup::<T> {
-                    consumer: caller.clone(),
+                    request_hash,
                     workload_id_hashes,
                     lease_ids: bounded_leases,
-                    deliveries,
                 },
             );
             Self::deposit_event(Event::ReplicaGroupScheduled {

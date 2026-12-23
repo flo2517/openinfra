@@ -57,8 +57,8 @@ func TestEncodeScheduleReplicaGroupCallTenantV2Deliveries(t *testing.T) {
 	req := ReplicaGroupRequest{
 		GroupCommitment:  commitment,
 		WorkloadIDHashes: [][32]byte{first, second},
-		// Replica 0 has two locators, replica 1 has none.
-		Deliveries: [][][]byte{{locatorA, locatorB}, {}},
+		// Replica 0 has two locators, replica 1 has one.
+		Deliveries: [][][]byte{{locatorA, locatorB}, {locatorB}},
 		Shared: ScheduleRequest{
 			Profile:        1,
 			CPUMillicores:  1000,
@@ -80,7 +80,8 @@ func TestEncodeScheduleReplicaGroupCallTenantV2Deliveries(t *testing.T) {
 	want = append(want, 0x08)        // compact(2) locators for replica 0
 	want = append(want, locatorA...) // locator 0
 	want = append(want, locatorB...) // locator 1
-	want = append(want, 0x00)        // compact(0) locators for replica 1
+	want = append(want, 0x04)        // compact(1) locator for replica 1
+	want = append(want, locatorB...)
 	want = append(want, 1)
 	want = append(want, 0xe8, 0x03, 0, 0)
 	want = append(want, 100, 0, 0, 0, 0, 0, 0, 0)
@@ -133,6 +134,18 @@ func TestEncodeScheduleReplicaGroupCallRefusesBadShapes(t *testing.T) {
 	}
 	if _, err := EncodeScheduleReplicaGroupCall(wrongCount, SpecVersionTenantV2); err == nil {
 		t.Error("a delivery vector of the wrong length must be refused")
+	}
+	noDeliveries := ok
+	if _, err := EncodeScheduleReplicaGroupCall(noDeliveries, SpecVersionTenantV2); err == nil {
+		t.Error("a tenant-signed group with no deliveries must be refused")
+	}
+	emptyDelivery := ReplicaGroupRequest{
+		WorkloadIDHashes: [][32]byte{{1}, {2}},
+		Deliveries:       [][][]byte{{bytes.Repeat([]byte{1}, 128)}, {}},
+		Shared:           ScheduleRequest{DurationBlocks: 1},
+	}
+	if _, err := EncodeScheduleReplicaGroupCall(emptyDelivery, SpecVersionTenantV2); err == nil {
+		t.Error("a replica with an empty delivery must be refused")
 	}
 	shortLocator := ReplicaGroupRequest{
 		WorkloadIDHashes: [][32]byte{{1}},

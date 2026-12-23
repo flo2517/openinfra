@@ -637,6 +637,14 @@ mod shared_cases {
         }
     }
 
+    fn scope_name(scope: Scope) -> String {
+        match scope {
+            Scope::TenantSigned => "tenant".into(),
+            Scope::Custodial => "custodial".into(),
+            Scope::NotVerified => "not_verified".into(),
+        }
+    }
+
     fn run(kind: &str, input: &str) -> String {
         let f: Vec<&str> = input.split_whitespace().collect();
         match kind {
@@ -684,11 +692,17 @@ mod shared_cases {
                 } else {
                     Some(account(f[1]))
                 };
-                match schedule_scope(&calls, &hash("H1"), &consumer, bridge.as_ref()) {
-                    Scope::TenantSigned => "tenant".into(),
-                    Scope::Custodial => "custodial".into(),
-                    Scope::NotVerified => "not_verified".into(),
-                }
+                scope_name(schedule_scope(
+                    &calls,
+                    &hash("H1"),
+                    &consumer,
+                    bridge.as_ref(),
+                ))
+            }
+            "schedules" => {
+                let raw: Vec<Vec<u8>> = input.split(';').map(|i| hex::decode(i).unwrap()).collect();
+                let calls = read_schedules(36, 23, &raw).unwrap();
+                scope_name(schedule_scope(&calls, &hash("H1"), &account("C"), None))
             }
             "terminal" => {
                 let state: u8 = f[0].parse().unwrap();
@@ -758,6 +772,6 @@ mod shared_cases {
             assert_eq!(got, f[3], "{} {}", f[0], f[1]);
             n += 1;
         }
-        assert_eq!(n, 63);
+        assert_eq!(n, 65);
     }
 }

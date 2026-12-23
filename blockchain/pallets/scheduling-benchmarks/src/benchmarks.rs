@@ -312,8 +312,8 @@ mod scheduling {
             pallet_scheduling::SPEC_VERSION_V2,
         );
 
-        let group =
-            pallet_scheduling::ScheduledGroups::<T>::get(commitment).expect("group committed");
+        let group = pallet_scheduling::ScheduledGroups::<T>::get(&caller, commitment)
+            .expect("group committed");
         assert_eq!(group.lease_ids.len() as u32, n, "one lease per replica");
         for lease_id in group.lease_ids.iter() {
             assert!(

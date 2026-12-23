@@ -32,8 +32,8 @@ func TestTheSharedK9CasesGiveTheSameAnswers(t *testing.T) {
 		}
 		n++
 	}
-	if n != 63 {
-		t.Fatalf("read %d cases, the file has 63", n)
+	if n != 65 {
+		t.Fatalf("read %d cases, the file has 65", n)
 	}
 }
 
@@ -44,6 +44,17 @@ func unhexOrDie(t *testing.T, s string) []byte {
 		t.Fatalf("hex %q: %v", s, err)
 	}
 	return b
+}
+
+func k9Scope(scope Scope) string {
+	switch scope {
+	case ScopeTenantSigned:
+		return "tenant"
+	case ScopeCustodial:
+		return "custodial"
+	default:
+		return "not_verified"
+	}
 }
 
 func runK9Case(t *testing.T, kind, in string) string {
@@ -83,14 +94,17 @@ func runK9Case(t *testing.T, kind, in string) string {
 		if f[1] != "-" {
 			bridge = k9Account(f[1])
 		}
-		switch ScheduleScope(calls, k9Hash("H1"), k9Account(f[2]), bridge) {
-		case ScopeTenantSigned:
-			return "tenant"
-		case ScopeCustodial:
-			return "custodial"
-		default:
-			return "not_verified"
+		return k9Scope(ScheduleScope(calls, k9Hash("H1"), k9Account(f[2]), bridge))
+	case "schedules":
+		var raw [][]byte
+		for _, item := range strings.Split(in, ";") {
+			raw = append(raw, unhexOrDie(t, item))
 		}
+		calls, err := ReadSchedules(36, 23, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k9Scope(ScheduleScope(calls, k9Hash("H1"), k9Account("C"), Account{}))
 	case "terminal":
 		f := strings.Fields(in)
 		state, _ := strconv.ParseUint(f[0], 10, 8)
