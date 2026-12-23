@@ -630,7 +630,38 @@ pub struct BollardEngine {
     gate: agent_core::gate::Gate,
 }
 
+/// The Docker Engine major versions this Agent is tested with. Another one can
+/// answer in a form the Agent cannot read, such as a usage reading.
+const TESTED_DOCKER_MAJORS: std::ops::RangeInclusive<u32> = 27..=29;
+
+fn is_tested_docker(version: &str) -> bool {
+    version
+        .split('.')
+        .next()
+        .and_then(|major| major.parse().ok())
+        .is_some_and(|major| TESTED_DOCKER_MAJORS.contains(&major))
+}
+
 impl BollardEngine {
+    /// Logs the engine's version at start, as a warning when it is not tested.
+    async fn report_version(&self) {
+        match self.docker.version().await {
+            Ok(answer) => {
+                let version = answer.version.unwrap_or_default();
+                if is_tested_docker(&version) {
+                    info!(version, "Docker Engine found");
+                } else {
+                    warn!(
+                        version,
+                        tested = "27 to 29",
+                        "this Docker Engine version is not tested with the Agent: check that running workloads are measured"
+                    );
+                }
+            }
+            Err(error) => warn!(%error, "the Docker Engine version could not be read"),
+        }
+    }
+
     pub fn connect() -> Result<Self, ExecutorError> {
         Self::connect_with_gate(agent_core::gate::Gate::new())
     }
@@ -1681,10 +1712,13 @@ impl ContainerEngine for BollardEngine {
         &self,
         container_id: &str,
     ) -> Result<Option<ContainerUsage>, ExecutorError> {
-        // One-shot, non-streaming: a single cumulative reading per call.
+        // One cumulative reading per call. Not `one_shot`: Docker 28 and older
+        // leave `name` and `id` out of that answer, bollard refuses it without
+        // them, and nothing is ever measured. This form takes Docker a second
+        // or two, since it also fills the previous reading.
         let options = bollard::container::StatsOptions {
             stream: false,
-            one_shot: true,
+            one_shot: false,
         };
         let mut stats = self.docker.stats(container_id, Some(options));
         let Some(reading) = futures_util::StreamExt::next(&mut stats).await else {
@@ -1985,7 +2019,25 @@ pub struct DockerExecutor {
     usage_meters: std::sync::Mutex<HashMap<String, usage_meter::UsageMeter>>,
     /// #146: per-workload egress accumulators from the veth byte counter.
     network_meters: std::sync::Mutex<HashMap<String, usage_meter::NetworkMeter>>,
+    /// One sample at a time per workload. A reading takes Docker a second or
+    /// two: two of them applied out of order would count the same time twice.
+    sampling: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Failed CPU and memory samples in a row, by workload.
+    unmeasured_samples: std::sync::Mutex<HashMap<String, u32>>,
     tenant_policy: TenantNetworkPolicy,
+}
+
+/// From this many failed samples in a row, a workload is reported as unpaid.
+const UNMEASURED_SAMPLES_ALERT: u32 = 3;
+/// The report is repeated every this many failed samples (one a minute while
+/// the workload's escrow is watched).
+const UNMEASURED_SAMPLES_REPEAT: u32 = 30;
+
+/// Whether the `failures`-th failed sample in a row is reported as an error.
+fn reports_unmeasured(failures: u32) -> bool {
+    failures
+        .checked_sub(UNMEASURED_SAMPLES_ALERT)
+        .is_some_and(|past| past % UNMEASURED_SAMPLES_REPEAT == 0)
 }
 
 type VolumeSet = Arc<std::sync::Mutex<HashSet<String>>>;
@@ -2036,11 +2088,11 @@ impl DockerExecutor {
         gate: agent_core::gate::Gate,
     ) -> Result<Self, ExecutorError> {
         Self::validate_settings(&settings)?;
+        let engine = BollardEngine::connect_with_gate(gate)?
+            .with_probe_image(settings.isolation_probe_image.clone());
+        engine.report_version().await;
         let executor = Self {
-            engine: Arc::new(
-                BollardEngine::connect_with_gate(gate)?
-                    .with_probe_image(settings.isolation_probe_image.clone()),
-            ),
+            engine: Arc::new(engine),
             state,
             tenant_policy: TenantNetworkPolicy::from_settings(&settings)?,
             secret_store: SecretStore::new(settings.secrets_dir.clone()),
@@ -2050,6 +2102,8 @@ impl DockerExecutor {
             operation_lock: Mutex::new(()),
             deleting_volumes: VolumeSet::default(),
             usage_meters: Default::default(),
+            sampling: Default::default(),
+            unmeasured_samples: Default::default(),
             network_meters: Default::default(),
         };
         executor.recover().await?;
@@ -2074,6 +2128,8 @@ impl DockerExecutor {
             operation_lock: Mutex::new(()),
             deleting_volumes: VolumeSet::default(),
             usage_meters: Default::default(),
+            sampling: Default::default(),
+            unmeasured_samples: Default::default(),
             network_meters: Default::default(),
         })
     }
@@ -3217,6 +3273,44 @@ fn tenant_on_its_network(record: &WorkloadRecord) -> Option<[u8; 32]> {
 }
 
 impl DockerExecutor {
+    fn note_measured(&self, workload_id: &str) {
+        let failures = self
+            .unmeasured_samples
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(workload_id)
+            .unwrap_or(0);
+        if failures >= UNMEASURED_SAMPLES_ALERT {
+            info!(
+                workload_id,
+                failures, "CPU and memory of this workload are measured again"
+            );
+        }
+    }
+
+    fn note_unmeasured(&self, workload_id: &str, error: &ExecutorError) {
+        let failures = {
+            let mut samples = self
+                .unmeasured_samples
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let failures = samples.entry(workload_id.to_string()).or_default();
+            *failures = failures.saturating_add(1);
+            *failures
+        };
+        if reports_unmeasured(failures) {
+            error!(
+                workload_id,
+                failures,
+                error = %error,
+                "NOT PAID: the CPU and memory of this running workload cannot be measured, \
+                 so nothing is charged for them; check the Docker Engine of this host"
+            );
+        } else {
+            warn!(workload_id, failures, error = %error, "usage sample failed; billing deferred to the next sample");
+        }
+    }
+
     async fn deploy_locked(
         &self,
         request: DeployRequest,
@@ -3830,6 +3924,15 @@ impl Executor for DockerExecutor {
         now: u64,
         max_period_seconds: u64,
     ) -> Result<UsageSample> {
+        self.state.workload(workload_id)?;
+        let sampling = Arc::clone(
+            self.sampling
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entry(workload_id.to_string())
+                .or_default(),
+        );
+        let _one_at_a_time = sampling.lock().await;
         let record = self.state.workload(workload_id)?;
         let period = self
             .state
@@ -3838,6 +3941,12 @@ impl Executor for DockerExecutor {
         // failure. Without its meters, a workload that recovers starts from a
         // new baseline and the gap is not billed.
         let failed = matches!(record.phase, WorkloadPhase::Failed | WorkloadPhase::Lost);
+        if record.phase != WorkloadPhase::Running {
+            self.unmeasured_samples
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(workload_id);
+        }
         if failed {
             self.usage_meters
                 .lock()
@@ -3851,9 +3960,16 @@ impl Executor for DockerExecutor {
         let sampled_container = record.container_id.as_deref().filter(|_| !failed);
         let sampled = match sampled_container {
             Some(container_id) => match self.engine.usage_counters(container_id).await {
-                Ok(counters) => counters,
+                Ok(counters) => {
+                    self.note_measured(workload_id);
+                    counters
+                }
                 Err(error) => {
-                    warn!(workload_id, error = %error, "usage sample failed; billing deferred to the next sample");
+                    // The container of a workload that ended may be gone: its
+                    // totals are already stored.
+                    if record.phase == WorkloadPhase::Running {
+                        self.note_unmeasured(workload_id, &error);
+                    }
                     None
                 }
             },
@@ -4140,6 +4256,11 @@ mod tests {
         // for a configured reading, `Err` (or simply absent) to exercise
         // collect_workload_bandwidth's skip-and-warn degrade path.
         bandwidth_readings: StdMutex<HashMap<String, Result<WorkloadBandwidth, String>>>,
+        // #146: the next CPU and memory reading of every container.
+        usage_reading: StdMutex<Option<ContainerUsage>>,
+        fail_usage_reading: std::sync::atomic::AtomicBool,
+        // How long the answer to each reading in turn takes.
+        usage_reading_delays: StdMutex<std::collections::VecDeque<std::time::Duration>>,
         // ADR-025 §3: every rate_limit() call this engine received, in
         // order, as (container_id, egress_mbps) -- lets tests assert
         // deploy() invoked it with exactly the right target and rate (or
@@ -4408,6 +4529,26 @@ mod tests {
                 .expect("dropped volumes lock")
                 .push(workload_id.to_string());
             Ok(())
+        }
+
+        async fn usage_counters(
+            &self,
+            _container_id: &str,
+        ) -> Result<Option<ContainerUsage>, ExecutorError> {
+            if self
+                .fail_usage_reading
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(ExecutorError::Engine("no stats".to_string()));
+            }
+            let reading = *self.usage_reading.lock().expect("usage reading lock");
+            let delay = self
+                .usage_reading_delays
+                .lock()
+                .expect("delays lock")
+                .pop_front();
+            tokio::time::sleep(delay.unwrap_or_default()).await;
+            Ok(reading)
         }
 
         async fn bandwidth(&self, container_id: &str) -> Result<WorkloadBandwidth, ExecutorError> {
@@ -7411,6 +7552,89 @@ mod tests {
         assert_eq!(sample.network_egress_mb, 6);
     }
 
+    /// What a container used before the Agent restarted is already in the stored
+    /// totals: its past CPU time is not counted a second time.
+    #[tokio::test]
+    async fn an_agent_restart_counts_no_past_cpu_or_memory_again() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let workload = request(Uuid::new_v4(), Uuid::new_v4());
+        let workload_id = workload.workload_id.clone();
+        let read = |cpu_seconds: u64| {
+            *engine.usage_reading.lock().expect("usage reading lock") = Some(ContainerUsage {
+                cpu_total_ns: cpu_seconds * 1_000_000_000,
+                memory_bytes: Some(1024 * 1024),
+            });
+        };
+        let now = 1_700_000_000;
+        let used = |sample: Result<UsageSample>| {
+            let sample = sample.expect("sample");
+            (sample.cpu_core_seconds, sample.ram_mb_seconds)
+        };
+
+        let first = executor(engine.clone(), directory.path(), 2);
+        first.deploy(workload).await.expect("deploy");
+        read(100);
+        assert_eq!(
+            used(first.usage_summary(&workload_id, now, 3600).await),
+            (0, 0)
+        );
+        read(130);
+        assert_eq!(
+            used(first.usage_summary(&workload_id, now + 60, 3600).await),
+            (30, 60)
+        );
+        drop(first);
+
+        let second = executor(engine.clone(), directory.path(), 2);
+        read(150);
+        assert_eq!(
+            used(second.usage_summary(&workload_id, now + 120, 3600).await),
+            (30, 60)
+        );
+        read(155);
+        assert_eq!(
+            used(second.usage_summary(&workload_id, now + 180, 3600).await),
+            (35, 120)
+        );
+    }
+
+    /// Two callers sample one workload at once and the older reading comes back
+    /// last: the time between the two is counted once.
+    #[tokio::test]
+    async fn overlapping_samples_count_the_same_time_once() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let workload = request(Uuid::new_v4(), Uuid::new_v4());
+        let workload_id = workload.workload_id.clone();
+        let read = |cpu_seconds: u64| {
+            *engine.usage_reading.lock().expect("usage reading lock") = Some(ContainerUsage {
+                cpu_total_ns: cpu_seconds * 1_000_000_000,
+                memory_bytes: Some(1024 * 1024),
+            });
+        };
+        let executor = executor(engine.clone(), directory.path(), 1);
+        executor.deploy(workload).await.expect("deploy");
+        let now = 1_700_000_000;
+        let sample = |at: u64| executor.usage_summary(&workload_id, now + at, 3600);
+
+        read(0);
+        sample(0).await.expect("baseline");
+        *engine.usage_reading_delays.lock().expect("delays lock") =
+            [100, 0].map(std::time::Duration::from_millis).into();
+        read(60);
+        let (slow, fast) = tokio::join!(sample(60), async {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            read(90);
+            sample(90).await
+        });
+        slow.expect("slow");
+        fast.expect("fast");
+        read(120);
+        let last = sample(120).await.expect("last");
+        assert_eq!((last.cpu_core_seconds, last.ram_mb_seconds), (120, 120));
+    }
+
     fn set_phase(executor: &DockerExecutor, workload_id: &str, phase: WorkloadPhase) {
         let mut record = executor.state.workload(workload_id).expect("record");
         record.phase = phase;
@@ -8458,6 +8682,202 @@ mod tests {
             .await
             .expect("enforce_lease_expiry after restart");
         assert_eq!(stopped, vec![workload_id]);
+    }
+
+    /// Answers one request as Docker 28 does: without `name` and `id` when the
+    /// client asks for a one-shot reading.
+    async fn docker_28_stats_server() -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut request = Vec::new();
+            while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                let mut chunk = [0u8; 1024];
+                let read = stream.read(&mut chunk).await.expect("read");
+                assert!(read > 0, "request cut short");
+                request.extend_from_slice(&chunk[..read]);
+            }
+            let cpu = serde_json::json!({
+                "cpu_usage": {
+                    "total_usage": 5_000_000_000u64,
+                    "usage_in_kernelmode": 0,
+                    "usage_in_usermode": 0
+                },
+                "throttling_data": {"periods": 0, "throttled_periods": 0, "throttled_time": 0}
+            });
+            let mut body = serde_json::json!({
+                "read": "2026-12-23T14:00:00Z",
+                "preread": "2026-12-23T13:59:59Z",
+                "num_procs": 0,
+                "pids_stats": {},
+                "blkio_stats": {},
+                "storage_stats": {},
+                "memory_stats": {"usage": 4096},
+                "cpu_stats": cpu,
+                "precpu_stats": cpu,
+            });
+            if !String::from_utf8_lossy(&request).contains("one-shot=true") {
+                body["name"] = "/probe".into();
+                body["id"] = "probe".into();
+            }
+            let body = body.to_string();
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(answer.as_bytes()).await.expect("write");
+        });
+        address
+    }
+
+    #[tokio::test]
+    async fn usage_is_read_from_a_docker_that_names_no_container_in_a_one_shot_answer() {
+        let address = docker_28_stats_server().await;
+        let mut engine = BollardEngine::connect().expect("engine");
+        engine.docker =
+            Docker::connect_with_http(&address.to_string(), 5, bollard::API_DEFAULT_VERSION)
+                .expect("client");
+        let usage = engine
+            .usage_counters("probe")
+            .await
+            .expect("sample")
+            .expect("reading");
+        assert_eq!(usage.cpu_total_ns, 5_000_000_000);
+    }
+
+    #[test]
+    fn only_the_tested_docker_versions_pass_without_a_warning() {
+        for version in ["27.5.1", "28.0.4", "29.9.3"] {
+            assert!(is_tested_docker(version), "{version}");
+        }
+        for version in ["26.1.4", "30.0.0", "", "dev"] {
+            assert!(!is_tested_docker(version), "{version}");
+        }
+    }
+
+    #[test]
+    fn unmeasured_usage_is_reported_from_the_third_failure_then_at_times() {
+        let reported: Vec<u32> = (0..=70)
+            .filter(|&failures| reports_unmeasured(failures))
+            .collect();
+        assert_eq!(reported, [3, 33, 63]);
+    }
+
+    #[tokio::test]
+    async fn failed_usage_samples_of_a_running_workload_count_in_a_row() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let workload = request(Uuid::new_v4(), Uuid::new_v4());
+        let workload_id = workload.workload_id.clone();
+        executor.deploy(workload).await.expect("deploy");
+        let fails = |fails: bool| {
+            engine
+                .fail_usage_reading
+                .store(fails, std::sync::atomic::Ordering::SeqCst)
+        };
+        let failures = || {
+            let samples = executor.unmeasured_samples.lock().expect("samples");
+            samples.get(&workload_id).copied()
+        };
+        let mut now = 1_700_000_000;
+        let mut sample = async || {
+            now += 60;
+            executor
+                .usage_summary(&workload_id, now, 3600)
+                .await
+                .expect("a statement is still possible")
+        };
+
+        fails(true);
+        sample().await;
+        sample().await;
+        assert_eq!(failures(), Some(2));
+        fails(false);
+        sample().await;
+        assert_eq!(failures(), None);
+
+        // The container of a stopped workload may be gone: not a fault.
+        fails(true);
+        sample().await;
+        assert_eq!(failures(), Some(1));
+        set_phase(&executor, &workload_id, WorkloadPhase::Stopped);
+        sample().await;
+        assert_eq!(failures(), None);
+    }
+
+    /// From a container on the host's real Docker, whatever its version, to the
+    /// usage a statement charges for.
+    #[tokio::test]
+    async fn docker_integration_measures_a_running_workload() {
+        let image = match std::env::var("OPENINFRA_TEST_DOCKER_IMAGE") {
+            Ok(image) => image,
+            Err(_) => return,
+        };
+        let engine = BollardEngine::connect().expect("connect Docker");
+        engine.report_version().await;
+        let docker = engine.docker.clone();
+        let config = bollard::container::Config {
+            image: Some(image),
+            cmd: Some(
+                ["sh", "-c", "while :; do :; done"]
+                    .map(String::from)
+                    .to_vec(),
+            ),
+            ..Default::default()
+        };
+        let container = docker
+            .create_container::<String, String>(None, config)
+            .await
+            .expect("create")
+            .id;
+        docker
+            .start_container::<String>(&container, None)
+            .await
+            .expect("start");
+
+        // The workload's record comes from a fake deployment, so that the test
+        // does not need the host's network policy.
+        let directory = tempfile::tempdir().expect("directory");
+        let workload = request(Uuid::new_v4(), Uuid::new_v4());
+        let workload_id = workload.workload_id.clone();
+        let fake = executor(Arc::new(FakeEngine::default()), directory.path(), 1);
+        fake.deploy(workload).await.expect("record");
+        let mut record = fake.state.workload(&workload_id).expect("record");
+        record.container_id = Some(container.clone());
+        fake.state.store_workload(&record).expect("store");
+        let real = DockerExecutor {
+            engine: Arc::new(engine),
+            ..fake
+        };
+
+        // Each reading takes Docker a second or more, so the loop uses at least
+        // one second of CPU in between. The memory is counted over the minute
+        // the two samples are dated apart.
+        let now = 1_700_000_000;
+        let first = real.usage_summary(&workload_id, now, 3600).await;
+        let second = real.usage_summary(&workload_id, now + 60, 3600).await;
+        let third = real.usage_summary(&workload_id, now + 120, 3600).await;
+        let options = bollard::container::RemoveContainerOptions {
+            force: true,
+            ..Default::default()
+        };
+        docker
+            .remove_container(&container, Some(options))
+            .await
+            .expect("remove");
+
+        let first = first.expect("first sample");
+        assert_eq!((first.cpu_core_seconds, first.ram_mb_seconds), (0, 0));
+        assert!(second.expect("second sample").ram_mb_seconds > 0);
+        let third = third.expect("third sample");
+        println!("measured: {third:?}");
+        assert!(third.cpu_core_seconds > 0, "no CPU time measured");
+        assert!(third.ram_mb_seconds > 0, "no memory measured");
     }
 
     #[tokio::test]
