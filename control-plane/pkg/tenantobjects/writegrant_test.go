@@ -3,6 +3,7 @@ package tenantobjects
 import (
 	"bytes"
 	"crypto/ed25519"
+	"google.golang.org/grpc/codes"
 	"strings"
 	"testing"
 
@@ -171,5 +172,27 @@ func TestCheckWritePutRoundsDiskUpToBlocks(t *testing.T) {
 	}
 	if err := CheckWritePut(terms, ok, 9_000, 4_000, 1, 0); err == nil {
 		t.Fatal("9,000 bytes plus one byte of day use passed a three-block limit")
+	}
+}
+
+func TestPutAfterRefusalSeparatesBusyLimitsAndFinal(t *testing.T) {
+	cases := []struct {
+		code  codes.Code
+		again bool
+		want  PutAction
+	}{
+		{codes.Unavailable, false, PutRetrySoon},
+		{codes.ResourceExhausted, false, PutHoldUntilNextWindow},
+		{codes.ResourceExhausted, true, PutFinal},
+		{codes.AlreadyExists, false, PutFinal},
+		{codes.PermissionDenied, false, PutFinal},
+	}
+	for _, c := range cases {
+		if got := PutAfterRefusal(c.code, c.again); got != c.want {
+			t.Fatalf("%v (again %v): got %v, want %v", c.code, c.again, got, c.want)
+		}
+	}
+	if ListAfterRefusal(codes.ResourceExhausted) != PutRetrySoon {
+		t.Fatal("a listing refused for rate must wait, not stop")
 	}
 }
