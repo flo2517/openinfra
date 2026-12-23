@@ -98,7 +98,7 @@ fn open_blob(path: &Path) -> io::Result<File> {
 
 /// Refuses a blob or the root that someone other than the Agent's user or root could write.
 #[cfg(unix)]
-fn require_trusted_entry(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
+pub(crate) fn require_trusted_entry(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
 
     let mode = metadata.mode() & 0o7777;
