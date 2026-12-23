@@ -49,10 +49,14 @@ async fn main() -> anyhow::Result<()> {
         bail!("not in the host network namespace");
     }
     let containers = DockerContainers::connect().context("connecting to Docker")?;
-    let helper = Arc::new(Helper::new(containers, ports, LinkKind::Kernel));
-
     let listener = listen(&socket, 0, agent_gid)
         .with_context(|| format!("listening on {}", socket.display()))?;
+    // Beside the socket, in the directory only root can write to.
+    let leases = socket.with_file_name("mesh-leases.json");
+    let helper = Helper::new(containers, ports, LinkKind::Kernel)
+        .remembering(leases.clone())
+        .with_context(|| format!("reading {}", leases.display()))?;
+    let helper = Arc::new(helper);
     tracing::info!(socket = %socket.display(), "mesh helper listening");
     serve(helper, listener, agent_uid).await?;
     Ok(())

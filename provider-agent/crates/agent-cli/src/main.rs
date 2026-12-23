@@ -6,6 +6,7 @@ mod endpoint_publish;
 #[allow(dead_code)] // wired by the deploy/stop emission change, see event_emit.rs
 mod event_emit;
 mod float;
+mod mesh;
 mod mtls;
 mod network_policy;
 mod pki;
@@ -269,6 +270,13 @@ async fn handle_doctor() -> Result<()> {
     println!("Payment: {}", payment_status(load_config().ok().as_ref()));
     println!("Network isolation: {}", isolation_status().await);
     println!("Disk quota: {}", disk_quota_status().await);
+    Ok(())
+}
+
+/// Only the mesh is reported so far (ADR-065 §6).
+fn handle_status() -> Result<()> {
+    print!("{}", mesh::status(&load_config()?));
+    println!("other status is not implemented");
     Ok(())
 }
 
@@ -967,6 +975,19 @@ async fn handle_start(dev: bool) -> Result<()> {
     } else {
         None
     };
+
+    // ADR-065: the mesh between a tenant's leases, off unless the operator
+    // enables it. Off, it takes down what an earlier run left.
+    match mesh::configured(
+        &config,
+        chain_verifier.as_ref(),
+        identity_manager.clone(),
+        chain_account,
+        Arc::clone(&local_state),
+    )? {
+        Some(mesh) => mesh.spawn()?,
+        None => mesh::take_down(&config),
+    }
 
     // ADR-067: tenant-signed RPCs are off unless the operator enables them.
     // Enabling them needs the chain source the lease reads come from.
@@ -3018,6 +3039,19 @@ fn apply_executor_env_overrides(config: &mut AgentConfig) -> Result<()> {
     }
     // ADR-051 §4: the secret-sync pass. Off unless set; the interval is floored
     // by SecretSyncSettings::effective_interval_secs.
+    // ADR-065 §9: the mesh. Off unless set.
+    if let Some(value) = parse_env("OPENINFRA_MESH_ENABLED")? {
+        config.mesh.enabled = value;
+    }
+    if let Some(value) = parse_env::<std::path::PathBuf>("OPENINFRA_MESH_HELPER_SOCKET")? {
+        config.mesh.helper_socket = value;
+    }
+    if let Some(value) = parse_env("OPENINFRA_MESH_PORTS")? {
+        config.mesh.ports = value;
+    }
+    if let Some(value) = parse_env("OPENINFRA_MESH_ALLOW_NON_PUBLIC_DEV")? {
+        config.mesh.allow_non_public_dev = value;
+    }
     if let Some(value) = parse_env("OPENINFRA_SECRET_SYNC_ENABLED")? {
         config.secret_sync.enabled = value;
     }
@@ -3528,7 +3562,7 @@ async fn main() -> Result<()> {
         Commands::RotateKey => handle_rotate_key().await?,
         Commands::NetworkPolicy(command) => network_policy::run(command).await?,
         Commands::Attestation(command) => handle_attestation(command)?,
-        Commands::Status => error!("status is not implemented"),
+        Commands::Status => handle_status()?,
     }
     Ok(())
 }

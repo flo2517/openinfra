@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::future::Future;
-use std::io;
+use std::io::{self, Read};
 use std::net::IpAddr;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
@@ -22,6 +22,7 @@ use zeroize::Zeroizing;
 use crate::dial::Dialer;
 use crate::keys::{public_of, KeyStore};
 use crate::private_file;
+use crate::private_file::require_private;
 use crate::protocol::{Handshake, HelperClient, Peer, Request};
 use crate::reconcile::{
     desired, reachable, Desired, Member, PeerRecord, PeerState, RecordBook, View,
@@ -140,9 +141,10 @@ impl MeshHelper for HelperClient {
 pub struct LocalLease {
     pub lease_id: u64,
     pub container_id: String,
-    /// The Agent verified the spec as signed by the tenant (ADR-045 v2). A
-    /// custodial spec is never meshed (ADR-065 §1).
-    pub tenant_signed: bool,
+    /// The consumer whose signed spec (ADR-045 v2) the Agent deployed this
+    /// workload from. A custodial spec has none and is never meshed
+    /// (ADR-065 §1).
+    pub tenant: Option<AccountId>,
 }
 
 /// The two clocks of a pass.
@@ -174,7 +176,7 @@ pub struct PeerReport {
 pub enum Report {
     /// In no network, or ended: nothing is configured.
     NotMeshed,
-    /// Its spec is not tenant-signed.
+    /// Its spec was not signed by the tenant whose network the lease is in.
     Refused,
     /// The chain view is too old: the interface stays, without peers.
     Stale,
@@ -293,9 +295,15 @@ impl<C: MeshChain, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
     ) -> io::Result<Self> {
         let directory = directory.into();
         let keys = KeyStore::open(&directory)?;
-        let state: BTreeMap<u64, LeaseRecord> = match fs::read(directory.join(STATE_FILE)) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "mesh state file"))?,
+        // It holds pre-shared keys: read only as private as the key files.
+        let state: BTreeMap<u64, LeaseRecord> = match fs::File::open(directory.join(STATE_FILE)) {
+            Ok(mut file) => {
+                require_private(&file.metadata()?, "mesh state file")?;
+                let mut bytes = Zeroizing::new(Vec::new());
+                file.read_to_end(&mut bytes)?;
+                serde_json::from_slice(&bytes)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "mesh state file"))?
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
             Err(error) => return Err(error),
         };
@@ -367,7 +375,7 @@ impl<C: MeshChain, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
         now: Now,
     ) -> Result<Report, String> {
         let lease_id = lease.lease_id;
-        if !lease.tenant_signed {
+        if lease.tenant.is_none() {
             self.leave(lease_id, false).await?;
             return Ok(Report::Refused);
         }
@@ -466,6 +474,12 @@ impl<C: MeshChain, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
             self.leave(lease_id, false).await?;
             return Ok(Report::NotMeshed);
         };
+        // The network is the tenant's: a workload deployed for another, or
+        // kept from another chain, does not go into it.
+        if lease.tenant != Some(membership.consumer) {
+            self.leave(lease_id, false).await?;
+            return Ok(Report::Refused);
+        }
         let open = members.iter().any(|m| {
             m.lease_id == lease_id
                 && m.open
@@ -685,13 +699,21 @@ impl<C: MeshChain, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
         let published = on_chain == Some(&public_of(&private));
         // Another member shows a key that is not on the chain for this lease
         // yet: it could not be published here, so another is made.
-        let public = public_of(&private);
-        let taken = members
-            .iter()
-            .any(|m| m.lease_id != lease_id && m.wg_public_key.as_ref() == Some(&public));
-        if taken && !published && self.keys.staged(lease_id).map_err(failed)?.is_none() {
-            self.keys.destroy(lease_id).map_err(failed)?;
-            private = self.keys.private_key(lease_id).map_err(failed)?;
+        let shown = |key: &Key| {
+            members
+                .iter()
+                .any(|m| m.lease_id != lease_id && m.wg_public_key.as_ref() == Some(key))
+        };
+        match self.keys.staged(lease_id).map_err(failed)? {
+            Some(next) if shown(&public_of(&next)) => {
+                self.keys.unstage(lease_id).map_err(failed)?;
+                self.keys.stage(lease_id).map_err(failed)?;
+            }
+            None if !published && shown(&public_of(&private)) => {
+                self.keys.destroy(lease_id).map_err(failed)?;
+                private = self.keys.private_key(lease_id).map_err(failed)?;
+            }
+            _ => {}
         }
         // What the chain should show next.
         let wanted = match self.keys.staged(lease_id).map_err(failed)? {
