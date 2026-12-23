@@ -425,6 +425,30 @@ struct SnapshotState {
     queued: bool,
 }
 
+/// SN4: the Control Plane's rules for a snapshot, run here before the entry is
+/// written to the outbox, so an entry the Control Plane would refuse is never
+/// signed and stored.
+fn check_snapshot_locally(
+    payload: &[u8],
+    sequence: u64,
+    prev_event_hash: &[u8; 32],
+) -> std::result::Result<(), Failure> {
+    let decoded =
+        agent_core::provider_snapshot::decode_payload(payload).map_err(Failure::refused_from)?;
+    if sequence < 2
+        || decoded.covered_sequence != sequence - 1
+        || decoded.anchor_sequence != decoded.covered_sequence
+    {
+        return Err(Failure::refused(
+            "a snapshot does not cover the entry before it",
+        ));
+    }
+    if decoded.covered_event_id != hex::encode(prev_event_hash) {
+        return Err(Failure::refused("a snapshot does not name the head entry"));
+    }
+    Ok(())
+}
+
 /// The event type of a snapshot job. The job is queued after an entry, and its
 /// payload is built when it is signed, from the head then.
 const SNAPSHOT_JOB: &str = agent_core::provider_snapshot::PROVIDER_SNAPSHOT_EVENT_TYPE;
@@ -521,6 +545,9 @@ impl Signer {
                 Err(e) => return Err(Failure::Transient(e)),
             }
         };
+        if job.event_type == SNAPSHOT_JOB {
+            check_snapshot_locally(payload, sequence, &prev_event_hash)?;
+        }
         let fields = EntryFields {
             subject_type: PROVIDER_ATTESTED,
             subject_id: &subject,
@@ -573,16 +600,22 @@ impl Signer {
         }
     }
 
-    /// Drops a snapshot job. A snapshot is optional, so nothing about the
-    /// subject changes: its outbox entry (when this job wrote one) and its
-    /// pending record go, and the next entry may queue a new one.
+    /// Whether this job's entry is signed and in the outbox. Once it is, it is
+    /// an entry like any other: it is resent unchanged, and never dropped (SN4).
+    fn snapshot_signed(&self, job: &Job, subject: &[u8]) -> bool {
+        matches!(
+            self.heads.outbox(PROVIDER_ATTESTED, subject),
+            Ok(Some(record)) if matches!(decode_outbox(&record), Ok((id, _)) if id == job.id)
+        )
+    }
+
+    /// Drops a snapshot job that is not signed yet. A snapshot is optional, so
+    /// nothing about the subject changes: its pending record goes, and the next
+    /// entry may queue a new one. A signed one is never dropped (SN4).
     fn drop_snapshot(&self, job: &Job, subject: &[u8]) {
-        if let Ok(Some(record)) = self.heads.outbox(PROVIDER_ATTESTED, subject) {
-            if matches!(decode_outbox(&record), Ok((id, _)) if id == job.id) {
-                if let Err(e) = self.heads.clear_outbox(PROVIDER_ATTESTED, subject) {
-                    warn!(error = %e, "a dropped snapshot's outbox entry could not be cleared");
-                }
-            }
+        if self.snapshot_signed(job, subject) {
+            warn!("a signed snapshot is not dropped; it is retried like an entry");
+            return;
         }
         if let Err(e) = self.heads.remove_pending(job.id) {
             warn!(error = %e, "a dropped snapshot's pending record could not be removed");
@@ -1141,7 +1174,10 @@ impl ProviderEventEmitter {
                                     let _ = reply.send(Ok(signed));
                                 }
                             }
-                            Step::Done(Err(e)) if job.event_type == SNAPSHOT_JOB => {
+                            Step::Done(Err(e))
+                                if job.event_type == SNAPSHOT_JOB
+                                    && !worker.snapshot_signed(&job, &subject) =>
+                            {
                                 // SN2: a refused snapshot is dropped. The subject is
                                 // not stopped, and its entries go on.
                                 warn!(
@@ -1152,7 +1188,10 @@ impl ProviderEventEmitter {
                                 worker.drop_snapshot(&job, &subject);
                                 worker_queued.fetch_sub(1, Ordering::SeqCst);
                             }
-                            Step::Park(e) if job.event_type == SNAPSHOT_JOB => {
+                            Step::Park(e)
+                                if job.event_type == SNAPSHOT_JOB
+                                    && !worker.snapshot_signed(&job, &subject) =>
+                            {
                                 // SN2: a snapshot never parks its subject.
                                 warn!(
                                     workload_id = %job.workload_id,
@@ -1799,10 +1838,11 @@ mod tests {
         assert_eq!(sent[2].chain_anchor, sent[1].chain_anchor);
     }
 
-    /// SN2: a snapshot the Control Plane refuses is dropped. It does not stop
-    /// the workload, and the next attestation goes through.
+    /// SN4: a snapshot refused after it was signed is an entry like any other:
+    /// it is kept in the outbox and resent unchanged. The next entry never takes
+    /// its sequence.
     #[tokio::test]
-    async fn a_refused_snapshot_is_dropped_and_the_workload_goes_on() {
+    async fn a_snapshot_refused_after_signing_keeps_its_sequence() {
         let submitter = Arc::new(RecordingSubmitter::default());
         *submitter.refuse_event_type.lock().unwrap() = Some("SNAPSHOT".to_string());
         let heads = Arc::new(MemoryHeads::default());
@@ -1822,17 +1862,74 @@ mod tests {
         })
         .await
         .expect("the snapshot was attempted");
-        // The worker is serial: this attestation runs after the snapshot is dropped.
-        spawn_attest(&emitter, "RUNNING").await.unwrap().unwrap();
+        assert!(
+            heads
+                .outbox(PROVIDER_ATTESTED, b"provider-a:w1")
+                .unwrap()
+                .is_some(),
+            "the signed snapshot stays in the outbox"
+        );
 
+        // The Control Plane accepts it now: the same bytes go, and the next
+        // entry takes the sequence after the snapshot.
+        *submitter.refuse_event_type.lock().unwrap() = None;
+        tokio::time::timeout(Duration::from_secs(5), spawn_attest(&emitter, "RUNNING"))
+            .await
+            .expect("the parked workload is retried and lands")
+            .unwrap()
+            .unwrap();
+
+        let sent = submitter.sent.lock().unwrap().clone();
+        let at_three: Vec<&str> = sent
+            .iter()
+            .filter(|e| e.sequence == 3)
+            .map(|e| e.event_type.as_str())
+            .collect();
+        assert_eq!(
+            at_three,
+            vec!["SNAPSHOT"],
+            "one entry at sequence 3, the snapshot"
+        );
+        assert_eq!(sent.last().unwrap().sequence, 4);
+        assert_eq!(sent.last().unwrap().event_type, "RUNNING");
+    }
+
+    /// SN2: a snapshot with no known anchor for the entry it covers is dropped
+    /// before it is signed. The workload is not stopped, and its next entry goes on.
+    #[tokio::test]
+    async fn an_unsigned_snapshot_is_dropped_and_the_workload_goes_on() {
+        let submitter = Arc::new(RecordingSubmitter::default());
+        let heads = Arc::new(MemoryHeads::default());
+        let first = emitter_with_snapshots_on(
+            submitter.clone(),
+            heads.clone(),
+            Arc::new(FixedAnchors { refuse: false }),
+            None,
+        );
+        first.attest("w1", 9, "RUNNING", b"{}").await.unwrap();
+        // A restarted emitter knows no anchor for the entry at sequence 1.
+        let restarted = emitter_with_snapshots_on(
+            submitter.clone(),
+            heads.clone(),
+            Arc::new(FixedAnchors { refuse: false }),
+            None,
+        );
+        restarted.record("w1", 9, "SNAPSHOT", Vec::new());
+        let next = restarted.attest("w1", 9, "STOPPED", b"{}").await.unwrap();
+
+        let _ = next;
         assert!(heads
             .refused(PROVIDER_ATTESTED, b"provider-a:w1")
             .unwrap()
             .is_none());
-        let sent = submitter.sent.lock().unwrap().clone();
-        assert_eq!(sent.len(), 3);
-        assert_eq!(sent[2].event_type, "RUNNING");
-        assert_eq!(sent[2].sequence, 3);
+        assert!(
+            heads.pending().unwrap().is_empty(),
+            "the dropped snapshot leaves no record"
+        );
+        let sent = submitter.sent.lock().unwrap();
+        assert!(sent.iter().all(|e| e.event_type != "SNAPSHOT"));
+        let last = sent.last().expect("the next entry was sent");
+        assert_eq!((last.event_type.as_str(), last.sequence), ("STOPPED", 2));
     }
 
     /// ADR-039 Amendment 2: with snapshots on, one is queued once the interval
