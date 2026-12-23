@@ -80,9 +80,25 @@ func (l *sourceLimiter) allow(src string, now time.Time) bool {
 		l.stamps[src] = recent
 		return false
 	}
-	// GT4: when the table is full, a new source is refused, never forgetting the others.
+	// GT5: entries expire. A full table first drops every source with no stamp in the
+	// last minute; a newcomer is refused only if the table is still full (GT4), so no
+	// source's live count is forgotten.
 	if _, ok := l.stamps[src]; !ok && len(l.stamps) >= maxLeaseSourcesTracked {
-		return false
+		for k, stamps := range l.stamps {
+			live := false
+			for _, at := range stamps {
+				if now.Sub(at) < time.Minute {
+					live = true
+					break
+				}
+			}
+			if !live {
+				delete(l.stamps, k)
+			}
+		}
+		if len(l.stamps) >= maxLeaseSourcesTracked {
+			return false
+		}
 	}
 	l.stamps[src] = append(recent, now)
 	return true
@@ -107,6 +123,10 @@ func (s *LeaseEndpointStore) SetLeaseMailboxID(id string, requireTLS bool) error
 	id = strings.TrimSuffix(strings.ToLower(id), "/")
 	if len(id) > math.MaxUint16 {
 		return errors.New("mailbox: the mailbox identifier is longer than 65,535 bytes")
+	}
+	// LM4: outside the dev flag the identifier is the https URL gateways sign.
+	if requireTLS && !strings.HasPrefix(id, "https://") {
+		return errors.New("mailbox: the mailbox identifier must begin with https:// (plain http needs the dev flag)")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -193,7 +213,7 @@ func (s *Server) getLeaseEndpointRecord(w http.ResponseWriter, r *http.Request, 
 		writeError(w, http.StatusTooManyRequests, "too many reads from this source")
 		return
 	}
-	if r.TLS == nil && !(!st.reads.requireTLS && loopbackHost(r.Host)) {
+	if r.TLS == nil && !(!st.reads.requireTLS && loopbackConn(r.RemoteAddr)) {
 		writeError(w, http.StatusForbidden, "https is required for a signed read")
 		return
 	}
@@ -270,14 +290,12 @@ func (s *Server) getLeaseEndpointRecord(w http.ResponseWriter, r *http.Request, 
 	_, _ = w.Write(bytes.Clone(wire))
 }
 
-// loopbackHost reports whether a Host header names the loopback interface (dev only).
-func loopbackHost(hostport string) bool {
-	host := hostport
-	if h, _, err := net.SplitHostPort(hostport); err == nil {
-		host = h
-	}
-	if host == "localhost" {
-		return true
+// loopbackConn reports whether the connection itself comes from the loopback interface
+// (GT1c: the Host header is the client's choice, the remote address is not). Dev only.
+func loopbackConn(remote string) bool {
+	host, _, err := net.SplitHostPort(remote)
+	if err != nil {
+		return false
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
