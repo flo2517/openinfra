@@ -37,7 +37,7 @@ type roundKey struct {
 // does. Kept separate from the I/O-driving loop in run.go so the
 // assignment-selection logic itself is directly unit-testable without a
 // mock RPC server.
-func AssignedWork(self [32]byte, providers [][32]byte, round uint64, activeValidators [][32]byte, targetCommitteeSize uint32, roundSeed *[32]byte, done map[roundKey]bool) []roundKey {
+func AssignedWork(self [32]byte, providers [][32]byte, round uint64, candidates [][32]byte, targetCommitteeSize uint32, roundSeed *[32]byte, done map[roundKey]bool) []roundKey {
 	var assigned []roundKey
 	for _, provider := range providers {
 		// A validator is never assigned to score itself -- committee()
@@ -48,7 +48,7 @@ func AssignedWork(self [32]byte, providers [][32]byte, round uint64, activeValid
 		if provider == self {
 			continue
 		}
-		committee := blockchainbridge.Committee(provider, round, activeValidators, targetCommitteeSize, roundSeed)
+		committee := blockchainbridge.Committee(provider, round, candidates, targetCommitteeSize, roundSeed)
 		inCommittee := false
 		for _, member := range committee {
 			if member == self {

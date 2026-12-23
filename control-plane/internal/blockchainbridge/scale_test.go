@@ -228,12 +228,10 @@ func TestEncodeFundEscrowCallGoldenVector(t *testing.T) {
 // TestRuntimeBlockNumberIsU32 is the issue #51 slice 1 block-number
 // width guard (design §3.3: "the encoder re-verifies this at
 // implementation time and fails closed on mismatch"). The runtime's
-// Block type must remain types_common's BlockOf, whose header number
-// type is u32 (polkadot-sdk's types_common::BlockNumber = u32 -- the
-// crate source is outside this repo, so the guard anchors on the
-// runtime's own alias line). If the runtime ever rebinds Block to a
-// u64-numbered header, this test fails and the converter's u32
-// range checks in escrow.go must be re-audited against the new width.
+// Block type must keep a u32-numbered header. If the runtime ever
+// rebinds Block to a u64-numbered header, this test fails and the
+// converter's u32 range checks in escrow.go must be re-audited against
+// the new width.
 func TestRuntimeBlockNumberIsU32(t *testing.T) {
 	_, thisFile, _, ok := runtime.Caller(0)
 	if !ok {
@@ -244,9 +242,9 @@ func TestRuntimeBlockNumberIsU32(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read %s: %v", path, err)
 	}
-	pattern := regexp.MustCompile(`type Block = frame::runtime::types_common::BlockOf<`)
+	pattern := regexp.MustCompile(`type Block = sp_runtime::generic::Block<\s+sp_runtime::generic::Header<u32,`)
 	if !pattern.Match(contents) {
-		t.Fatalf("%s no longer defines `type Block = frame::runtime::types_common::BlockOf<...>`; "+
+		t.Fatalf("%s no longer defines `type Block` with a `Header<u32, ...>`; "+
 			"the runtime's block-number width may have changed from u32 -- re-audit the u32 "+
 			"range checks in unixSecondsToBlockNumber (control-plane/internal/blockchainbridge/escrow.go)", path)
 	}

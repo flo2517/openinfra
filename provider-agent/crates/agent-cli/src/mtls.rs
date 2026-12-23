@@ -67,6 +67,9 @@ struct PushedValidators {
     /// amendment §1). Set before the first read, so the set fails closed
     /// (empty) until the chain has answered.
     chain_authoritative: bool,
+    /// A list has come from the finalized chain in this process. A saved copy is
+    /// loaded only while this is false, so it can never replace a newer list (GV1).
+    chain_list_seen: bool,
 }
 
 impl ValidatorAllowlist {
@@ -111,6 +114,25 @@ impl ValidatorAllowlist {
         guard.at = Some(Instant::now());
         guard.from_chain = true;
         guard.chain_authoritative = true;
+        guard.chain_list_seen = true;
+    }
+
+    /// Loads the saved copy of the last finalized list. Refused, and the set left
+    /// alone, once a list has come from the chain in this process (GV1). Returns
+    /// whether the saved list was applied.
+    pub fn set_from_saved(&self, keys: impl IntoIterator<Item = [u8; 32]>) -> bool {
+        let mut guard = self
+            .pushed
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.chain_list_seen {
+            return false;
+        }
+        guard.keys = keys.into_iter().collect();
+        guard.at = Some(Instant::now());
+        guard.from_chain = true;
+        guard.chain_authoritative = true;
+        true
     }
 
     /// Whether a chain read would change the set (the file is written only then).
@@ -920,6 +942,27 @@ mod tests {
         assert!(!portals.is_stale());
         assert!(portals.contains_at(&key, before + PORTAL_KEYS_STALE_AFTER / 2));
         assert!(!portals.contains_at(&key, after + PORTAL_KEYS_STALE_AFTER));
+    }
+
+    #[test]
+    fn a_saved_copy_never_replaces_a_list_that_came_from_the_chain() {
+        let saved = ValidatorAllowlist::new();
+        saved.enable_chain_authority();
+        assert!(
+            saved.set_from_saved([[1u8; 32]]),
+            "a fresh set takes the saved copy"
+        );
+        assert!(saved.contains_at(&[1u8; 32], Instant::now()));
+
+        let live = ValidatorAllowlist::new();
+        live.enable_chain_authority();
+        live.set_from_chain([[2u8; 32]]);
+        assert!(
+            !live.set_from_saved([[9u8; 32]]),
+            "a saved copy is refused after a chain list"
+        );
+        assert!(live.contains_at(&[2u8; 32], Instant::now()));
+        assert!(!live.contains_at(&[9u8; 32], Instant::now()));
     }
 
     #[test]

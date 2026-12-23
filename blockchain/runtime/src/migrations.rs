@@ -967,6 +967,85 @@ pub type MigrateEscrowPeriodBlock = frame_support::migrations::VersionedMigratio
     <crate::Runtime as frame_system::Config>::DbWeight,
 >;
 
+// ---------------------------------------------------------------------------
+// pallet-network-validator: storage version 0 -> 1, the per-round
+// validator sets (ADR-047 Amendment 3)
+// ---------------------------------------------------------------------------
+//
+// `committee()` now draws from `RoundValidators[round]`, written by the
+// pallet's `on_initialize` at each round's first block. The rounds already
+// in flight at the upgrade never had that write, so they are given the
+// active set as it stands: the round of the last block, and the one before
+// it (still open for evidence under the one-round grace). Bounded: one
+// read of the set and at most two inserts.
+
+/// Unchecked by design; the registered migration below gates it.
+pub struct ValidatorRoundSetsBackfill;
+
+impl UncheckedOnRuntimeUpgrade for ValidatorRoundSetsBackfill {
+    fn on_runtime_upgrade() -> Weight {
+        let db_weight = <crate::Runtime as frame_system::Config>::DbWeight::get();
+        // `System::Number` still holds the last block here, so this is the
+        // round that was in progress.
+        let Ok(current) = pallet_network_validator::Pallet::<crate::Runtime>::current_round()
+        else {
+            return db_weight.reads(1);
+        };
+        let set = pallet_network_validator::ActiveValidatorSet::<crate::Runtime>::get();
+        let mut written = 0u64;
+        for round in [Some(current), current.checked_sub(1)]
+            .into_iter()
+            .flatten()
+        {
+            // Round 0 has no stored set by design.
+            if round > 0 {
+                pallet_network_validator::RoundValidators::<crate::Runtime>::insert(round, &set);
+                written = written.saturating_add(1);
+            }
+        }
+        db_weight.reads_writes(3, written.saturating_add(1))
+    }
+}
+
+pub type MigrateValidatorRoundSets = frame_support::migrations::VersionedMigration<
+    0,
+    1,
+    ValidatorRoundSetsBackfill,
+    pallet_network_validator::Pallet<crate::Runtime>,
+    <crate::Runtime as frame_system::Config>::DbWeight,
+>;
+
+// ---------------------------------------------------------------------------
+// pallet-governance: storage version 0 -> 1, admitted members
+// (ADR-049 Amendment 4)
+// ---------------------------------------------------------------------------
+//
+// Governance now counts only admitted validators. The ones active at the
+// upgrade are the sitting set: they are admitted for every proposal, live
+// ones included. Bounded by `MaxValidators`.
+
+/// Unchecked by design; the registered migration below gates it.
+pub struct GovernanceMembersBackfill;
+
+impl UncheckedOnRuntimeUpgrade for GovernanceMembersBackfill {
+    fn on_runtime_upgrade() -> Weight {
+        let db_weight = <crate::Runtime as frame_system::Config>::DbWeight::get();
+        let active = pallet_network_validator::ActiveValidatorSet::<crate::Runtime>::get();
+        for validator in &active {
+            pallet_governance::Members::<crate::Runtime>::insert(validator, 0);
+        }
+        db_weight.reads_writes(2, (active.len() as u64).saturating_add(1))
+    }
+}
+
+pub type MigrateGovernanceMembers = frame_support::migrations::VersionedMigration<
+    0,
+    1,
+    GovernanceMembersBackfill,
+    pallet_governance::Pallet<crate::Runtime>,
+    <crate::Runtime as frame_system::Config>::DbWeight,
+>;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2186,6 +2265,69 @@ mod tests {
             assert!(pallet_escrow::Escrows::<crate::Runtime>::iter()
                 .next()
                 .is_none());
+        });
+    }
+
+    #[test]
+    fn validator_round_sets_are_backfilled_once_for_the_rounds_in_flight() {
+        let mut ext = TestExternalities::default();
+        ext.execute_with(|| {
+            let round_length =
+                <crate::Runtime as pallet_network_validator::Config>::RoundLength::get();
+            // `System::Number` is the last block when migrations run.
+            frame_system::Pallet::<crate::Runtime>::set_block_number(
+                u32::try_from(7 * round_length + 5).unwrap(),
+            );
+            let set: BoundedVec<
+                _,
+                <crate::Runtime as pallet_network_validator::Config>::MaxValidators,
+            > = BoundedVec::try_from(alloc::vec![account(1), account(2)]).unwrap();
+            pallet_network_validator::ActiveValidatorSet::<crate::Runtime>::put(&set);
+
+            MigrateValidatorRoundSets::on_runtime_upgrade();
+
+            for round in [6u64, 7] {
+                assert_eq!(
+                    pallet_network_validator::RoundValidators::<crate::Runtime>::get(round),
+                    Some(set.clone()),
+                );
+            }
+            assert_eq!(
+                pallet_network_validator::RoundValidators::<crate::Runtime>::iter().count(),
+                2
+            );
+
+            // The version gate: a second upgrade changes nothing.
+            pallet_network_validator::RoundValidators::<crate::Runtime>::remove(6);
+            MigrateValidatorRoundSets::on_runtime_upgrade();
+            assert!(!pallet_network_validator::RoundValidators::<crate::Runtime>::contains_key(6));
+        });
+    }
+
+    #[test]
+    fn governance_admits_the_validators_active_at_the_upgrade_once() {
+        let mut ext = TestExternalities::default();
+        ext.execute_with(|| {
+            let set: BoundedVec<
+                _,
+                <crate::Runtime as pallet_network_validator::Config>::MaxValidators,
+            > = BoundedVec::try_from(alloc::vec![account(1), account(2), account(3)]).unwrap();
+            pallet_network_validator::ActiveValidatorSet::<crate::Runtime>::put(&set);
+
+            MigrateGovernanceMembers::on_runtime_upgrade();
+
+            for seed in 1..=3 {
+                assert_eq!(
+                    pallet_governance::Members::<crate::Runtime>::get(account(seed)),
+                    Some(0)
+                );
+            }
+            // The version gate: a later upgrade admits nobody.
+            pallet_governance::Members::<crate::Runtime>::remove(account(1));
+            MigrateGovernanceMembers::on_runtime_upgrade();
+            assert!(!pallet_governance::Members::<crate::Runtime>::contains_key(
+                account(1)
+            ));
         });
     }
 }

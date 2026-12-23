@@ -64,6 +64,7 @@ pub const MAX_CANDIDATES: u32 = 1024;
 pub trait Config:
     pallet_escrow::Config
     + pallet_governance::Config
+    + pallet_network_validator::Config
     + pallet_openinfra_lease::Config
     + pallet_provider_registry::Config
     + pallet_reputation::Config
@@ -90,6 +91,11 @@ pub trait Config:
     /// A governance proposal call of `len` remark bytes, as the runtime's
     /// call type (the SCALE-encoded size is what the suite varies).
     fn remark_proposal(len: u32) -> <Self as pallet_governance::Config>::Proposal;
+
+    /// The origin of an executed governance proposal. Not `try_successful_origin`:
+    /// that needs frame-support's `runtime-benchmarks`, which this crate does
+    /// not enable.
+    fn governance_origin() -> <Self as frame_system::Config>::RuntimeOrigin;
 }
 
 /// ADR-046 §3 (issue #230): the benchmark endowment -- far above the
@@ -154,6 +160,30 @@ pub fn delivery() -> pallet_scheduling::BoundedDelivery {
 /// the benchmarks whose measured dispatch does not touch delivery.
 pub fn no_delivery() -> pallet_scheduling::BoundedDelivery {
     pallet_scheduling::BoundedDelivery::default()
+}
+
+/// Funds an escrow on `lease_id`, scheduled by `consumer`.
+pub fn fund_scheduled_escrow<T: Config>(consumer: &T::AccountId, lease_id: u64) {
+    let record = pallet_scheduling::ScheduledLeases::<T>::get(lease_id).expect("setup recorded");
+    frame_support::assert_ok!(pallet_escrow::Pallet::<T>::fund_escrow(
+        frame_system::RawOrigin::Signed(consumer.clone()).into(),
+        lease_id,
+        record.provider,
+        <T as pallet_escrow::Config>::MinEscrowAmount::get(),
+        pallet_escrow::PriceSchedule {
+            cpu_core_second: 1,
+            ram_mb_second: 0,
+            storage_gb_second: 0,
+            network_mb: 0,
+        },
+        1,
+        pallet_escrow::UsageLimits {
+            cpu_millicores: record.cpu,
+            ram_mb: record.ram,
+            storage_gb: record.storage,
+            network_mb_per_second: 1,
+        },
+    ));
 }
 
 /// A real scheduled lease, still `Created`, with the max-shape delivery.
@@ -288,3 +318,4 @@ pub fn setup_candidates<T: Config>(n: u32) {
 
 pub mod benchmarks;
 pub mod escrow;
+pub mod ratings;

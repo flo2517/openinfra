@@ -89,6 +89,14 @@ export function encodeSchedulingAbandonUnstartedLeaseCall(args: { leaseId: bigin
   ]);
 }
 
+/** Scheduling::cancel_unstarted_lease: pallet 19, call 6. */
+export function encodeSchedulingCancelUnstartedLeaseCall(args: { leaseId: bigint }): Uint8Array {
+  return concatAll([
+    Uint8Array.of(19, 6),
+    leBytes(args.leaseId, 8, "leaseId"),
+  ]);
+}
+
 /** Scheduling::confirm_deployed: pallet 19, call 2. */
 export function encodeSchedulingConfirmDeployedCall(args: { leaseId: bigint }): Uint8Array {
   return concatAll([

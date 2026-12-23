@@ -17,7 +17,9 @@
 #   2. The genesis depends on the dev sudo key (OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE)
 #      and, for openinfra-dev, on the issue #312 funder key
 #      (OPENINFRA_DEV_FUNDER_PUBLIC_KEY_FILE -- the Compose stack endows it
-#      at genesis), all generated per-environment by
+#      at genesis) and on the governance members
+#      (OPENINFRA_DEV_GOVERNANCE_MEMBERS_FILE, ADR-049 Amendment 4), all
+#      generated per-environment by
 #      deployments/scripts/generate-dev-certs.sh, so the exported spec is
 #      environment-specific and must not be committed.
 #
@@ -93,6 +95,13 @@
 #                                       different genesis state root -- the spec
 #                                       the Agent's light client would sync with
 #                                       must carry the same endowments.
+#   OPENINFRA_DEV_GOVERNANCE_MEMBERS_FILE
+#                                       the accounts admitted to governance at
+#                                       genesis; defaults to
+#                                       deployments/local/chain/governance-members.hex.
+#                                       Passed like the funder key, for
+#                                       --chain openinfra-dev only, and for
+#                                       the same reason.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -147,6 +156,18 @@ if [[ "$chain" == "openinfra-dev" ]]; then
   fi
 fi
 
+# ADR-049 Amendment 4: the same for the accounts the Compose chain admits to
+# governance at genesis. Leaving them out changes the genesis hash, and the
+# Agent's light client then finds no peer of its chain.
+members_file=""
+if [[ "$chain" == "openinfra-dev" ]]; then
+  members_file="${OPENINFRA_DEV_GOVERNANCE_MEMBERS_FILE:-$repo_root/deployments/local/chain/governance-members.hex}"
+  if [[ ! -f "$members_file" ]]; then
+    echo "governance members file not found: $members_file (run deployments/scripts/generate-dev-certs.sh first, or set OPENINFRA_DEV_GOVERNANCE_MEMBERS_FILE)" >&2
+    exit 1
+  fi
+fi
+
 # The spec-building environment and the container-image equivalents, built
 # once so the --node-bin and --node-image forms below cannot drift apart.
 spec_env=(OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE="$sudo_key_file")
@@ -156,6 +177,11 @@ if [[ -n "$funder_key_file" ]]; then
   spec_env+=(OPENINFRA_DEV_FUNDER_PUBLIC_KEY_FILE="$funder_key_file")
   docker_env+=(-e OPENINFRA_DEV_FUNDER_PUBLIC_KEY_FILE=/run/funder-key.hex)
   docker_mounts+=(-v "$funder_key_file:/run/funder-key.hex:ro")
+fi
+if [[ -n "$members_file" ]]; then
+  spec_env+=(OPENINFRA_DEV_GOVERNANCE_MEMBERS_FILE="$members_file")
+  docker_env+=(-e OPENINFRA_DEV_GOVERNANCE_MEMBERS_FILE=/run/governance-members.hex)
+  docker_mounts+=(-v "$members_file:/run/governance-members.hex:ro")
 fi
 
 if [[ -z "$node_bin" && -z "$node_image" ]]; then
