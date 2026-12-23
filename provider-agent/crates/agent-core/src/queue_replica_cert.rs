@@ -67,7 +67,9 @@ pub fn issue(
     not_after: u64,
 ) -> Result<Certificate, CertError> {
     if not_after <= issued_at {
-        return Err(CertError::Refused("not_after is not after issued_at".into()));
+        return Err(CertError::Refused(
+            "not_after is not after issued_at".into(),
+        ));
     }
     if not_after - issued_at > MAX_VALIDITY_SECS {
         return Err(CertError::Refused("valid for more than 30 days".into()));
@@ -76,7 +78,9 @@ pub fn issue(
     let provider = SigningKey::from_bytes(&identity.ed25519_seed())
         .verifying_key()
         .to_bytes();
-    let msg = message(&genesis, &provider, &node_key, PURPOSE, issued_at, not_after);
+    let msg = message(
+        &genesis, &provider, &node_key, PURPOSE, issued_at, not_after,
+    );
     Ok(Certificate {
         genesis,
         provider,
@@ -130,8 +134,9 @@ pub fn verify(
         cert.issued_at,
         cert.not_after,
     );
-    key.verify(&msg, &sig)
-        .map_err(|_| CertError::Refused("signature does not verify under the provider's current key".into()))
+    key.verify(&msg, &sig).map_err(|_| {
+        CertError::Refused("signature does not verify under the provider's current key".into())
+    })
 }
 
 #[cfg(test)]
@@ -160,7 +165,11 @@ mod tests {
             let issued = v["IssuedAt"].as_u64().unwrap();
             let not_after = v["NotAfter"].as_u64().unwrap();
             let msg = message(&genesis, &provider, &node, PURPOSE, issued, not_after);
-            assert_eq!(hex::encode(&msg), v["MessageHex"].as_str().unwrap(), "case {i}");
+            assert_eq!(
+                hex::encode(&msg),
+                v["MessageHex"].as_str().unwrap(),
+                "case {i}"
+            );
             let sig: [u8; 64] = hex::decode(v["SignatureHex"].as_str().unwrap())
                 .unwrap()
                 .try_into()
@@ -202,10 +211,24 @@ mod tests {
             not_after,
             signature: sig,
         };
-        assert!(verify(&cert, &genesis, &provider, &provider_pub, not_after).is_err(), "expired");
-        let rotated = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]).verifying_key().to_bytes();
-        assert!(verify(&cert, &genesis, &provider, &rotated, issued + 1).is_err(), "rotated key");
-        let long = Certificate { not_after: issued + MAX_VALIDITY_SECS + 1, ..cert.clone() };
-        assert!(verify(&long, &genesis, &provider, &provider_pub, issued + 1).is_err(), "too long");
+        assert!(
+            verify(&cert, &genesis, &provider, &provider_pub, not_after).is_err(),
+            "expired"
+        );
+        let rotated = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32])
+            .verifying_key()
+            .to_bytes();
+        assert!(
+            verify(&cert, &genesis, &provider, &rotated, issued + 1).is_err(),
+            "rotated key"
+        );
+        let long = Certificate {
+            not_after: issued + MAX_VALIDITY_SECS + 1,
+            ..cert.clone()
+        };
+        assert!(
+            verify(&long, &genesis, &provider, &provider_pub, issued + 1).is_err(),
+            "too long"
+        );
     }
 }
