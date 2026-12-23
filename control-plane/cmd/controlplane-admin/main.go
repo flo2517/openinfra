@@ -130,6 +130,8 @@ func run(args []string) error {
 		return runSetEscrowPause(ctx, args)
 	case "verify-provider":
 		return runVerifyProvider(ctx, args)
+	case "export-attested-log":
+		return runExportAttestedLog(ctx, args[1:])
 	case "export-workload-log":
 		return runExportWorkloadLog(ctx, args)
 	case "portal-key":
@@ -869,4 +871,48 @@ func parseUpholdOrReject(value string) (bool, error) {
 
 func usageError() error {
 	return errors.New("usage: controlplane-admin <create-user <display-name> | issue-key <user-id> | revoke-key <key-id> | grant-role <user-id> <tenant|operator_readonly|operator_admin> | create-project <name> <owner-user-id> | set-quota <project-id> <max-cpu-millicores> <max-ram-mb> <max-storage-gb> <max-workloads> | revoke-provider <provider-id> | resolve-dispute <provider-hex> <round> <dimension> <uphold|reject> --validator-key <pem-file> ... | fund-account <account-hex> <amount> | set-on-chain-scheduling --enable|--disable --validator-key <pem-file> ... [--i-know-this-is-not-dev] | set-escrow-pause --pause [--finality-stalled] | --resume | verify-provider <provider-hex> --validator-key <pem-file> [--validator-key <pem-file> ...] [--timeout <duration>] [--timelock-wait <duration>] | portal-key [agent-client-certificate.pem]>")
+}
+
+// runExportAttestedLog writes one provider's Agent-signed log for one workload
+// (subject PROVIDER_ATTESTED, keyed "<provider_id>:<workload_id>"). The output
+// carries signatures, not trust: an observer is still given the provider's key
+// out-of-band.
+func runExportAttestedLog(ctx context.Context, args []string) error {
+	if len(args) != 3 {
+		return errors.New("usage: controlplane-admin export-attested-log <provider-id> <workload-id> <out-file>")
+	}
+	providerID, workloadID, outPath := args[0], args[1], args[2]
+	if providerID == "" || strings.Contains(providerID, ":") {
+		return fmt.Errorf("provider id %q is not usable as a subject part", providerID)
+	}
+	if len(workloadID) != 36 {
+		return fmt.Errorf("workload id %q is not a UUID", workloadID)
+	}
+	databaseURL := os.Getenv("DATABASE_URL")
+	if databaseURL == "" {
+		return errors.New("DATABASE_URL is required")
+	}
+	pool, err := pgxpool.New(ctx, databaseURL)
+	if err != nil {
+		return fmt.Errorf("connect to Postgres: %w", err)
+	}
+	defer pool.Close()
+
+	subject := []byte(providerID + ":" + workloadID)
+	entries, err := eventlog.NewPostgresRepository(pool).ExportSubject(ctx, eventlog.SubjectProviderAttested, subject, 0, 0)
+	if err != nil {
+		return fmt.Errorf("export attested log %s: %w", string(subject), err)
+	}
+	if len(entries) == 0 {
+		return fmt.Errorf("no PROVIDER_ATTESTED events for %s", string(subject))
+	}
+	data, err := portalindex.EncodeLog(entries)
+	if err != nil {
+		return fmt.Errorf("encode log: %w", err)
+	}
+	if err := os.WriteFile(outPath, data, 0o600); err != nil {
+		return fmt.Errorf("write %s: %w", outPath, err)
+	}
+	fmt.Printf("exported %d PROVIDER_ATTESTED entries to %s\n", len(entries), outPath)
+	return nil
 }
