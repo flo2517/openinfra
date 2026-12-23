@@ -250,8 +250,11 @@ type cachedRecord struct {
 
 // RecordReader resolves an account to its endpoint from the mailboxes.
 type RecordReader struct {
-	keys         map[[32]byte][32]byte
-	mailboxes    []Mailbox
+	keys      map[[32]byte][32]byte
+	mailboxes []Mailbox
+	// parties is the party of each mailbox, by index, on the whole list: a silent
+	// mailbox still ties the two it links (RR17).
+	parties      []int
 	genesis      [32]byte
 	allowPrivate bool
 	now          func() time.Time
@@ -283,6 +286,7 @@ func (m Mailbox) TLS() bool { return m.base.Scheme == "https" }
 func NewRecordReader(mailboxes []Mailbox, genesis [32]byte, allowPrivate bool) *RecordReader {
 	return &RecordReader{
 		mailboxes:      mailboxes,
+		parties:        partiesOf(mailboxes),
 		genesis:        genesis,
 		allowPrivate:   allowPrivate,
 		now:            time.Now,
@@ -495,7 +499,7 @@ func (r *RecordReader) noteOutcomes(outcomes []mailboxOutcome, now time.Time) {
 //     "refused" alike.
 func (r *RecordReader) verdict(outcomes []mailboxOutcome, now time.Time) (AgentEndpoint, EndpointSource) {
 	r.mu.Lock()
-	var counted []Mailbox
+	var counted []int // the parties of the counted mailboxes
 	missing := 0
 	failed := false
 	refused := false
@@ -512,7 +516,7 @@ func (r *RecordReader) verdict(outcomes []mailboxOutcome, now time.Time) (AgentE
 			}
 			continue
 		}
-		counted = append(counted, r.mailboxes[i])
+		counted = append(counted, r.parties[i])
 		switch outcome {
 		case outcomeMissing:
 			missing++
@@ -526,14 +530,14 @@ func (r *RecordReader) verdict(outcomes []mailboxOutcome, now time.Time) (AgentE
 	// RR9d: need = min(2, configured). Leaving a silent mailbox out may shrink the
 	// count, never below need.
 	// HT2: what counts is parties, not URLs. See sameParty.
-	need := min(minRecordMailboxes, DistinctParties(r.mailboxes))
+	need := min(minRecordMailboxes, countParties(r.parties))
 	if need < minRecordMailboxes && !r.singleMailboxVerdicts {
 		// RR10b: one configured mailbox gives no "none" or refused verdict unless the
 		// operator set VALIDATOR_SINGLE_MAILBOX_VERDICTS=true.
 		need = minRecordMailboxes
 	}
 	switch {
-	case len(counted) == 0 || failed || DistinctParties(counted) < need:
+	case len(counted) == 0 || failed || countParties(counted) < need:
 		return AgentEndpoint{}, SourceUnanswered
 	case refused:
 		return AgentEndpoint{}, SourceRefused
