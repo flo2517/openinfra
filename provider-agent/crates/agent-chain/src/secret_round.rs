@@ -257,6 +257,58 @@ pub type LeaseSources = std::collections::HashMap<
 /// by the operator's configured mailboxes. Each locator goes through the same
 /// address policy and resolve-once dial as spec delivery (ADR-045 §4). A
 /// locator the policy refuses is skipped and named in the log, never a veto.
+/// The longest one lease's sources may take to resolve in a pass (SU10): past it the
+/// lease gets no sources for this pass, backs off, and the pass goes on.
+pub const SOURCE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// A lease's mailbox sources, one per lease, as built by [`mailbox_sources`].
+type SourceList = Vec<Box<dyn agent_core::secret_rotation::UpdateSource + Send + Sync>>;
+
+/// Resolves the mailbox sources of many leases, at most [`SYNC_THREADS`] at once, each
+/// under [`SOURCE_DEADLINE`]. A lease whose resolution panics or expires gets an empty
+/// list (logged), and the others are not held up by it.
+pub async fn gather_sources<F, Fut>(leases: Vec<u64>, resolve: F) -> LeaseSources
+where
+    F: Fn(u64) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = SourceList> + Send + 'static,
+{
+    use std::sync::Arc;
+    let slots = Arc::new(tokio::sync::Semaphore::new(SYNC_THREADS));
+    let resolve = Arc::new(resolve);
+    let mut tasks = tokio::task::JoinSet::new();
+    for lease in leases {
+        let slots = Arc::clone(&slots);
+        let resolve = Arc::clone(&resolve);
+        tasks.spawn(async move {
+            // One slot per lookup in flight: at most SYNC_THREADS run together.
+            let _slot = slots.acquire_owned().await;
+            let list = match tokio::time::timeout(SOURCE_DEADLINE, resolve(lease)).await {
+                Ok(list) => list,
+                Err(_) => {
+                    tracing::warn!(
+                        lease_id = lease,
+                        "secret sync: the mailbox lookup for this lease ran past its deadline; no sources this pass"
+                    );
+                    Vec::new()
+                }
+            };
+            (lease, list)
+        });
+    }
+    let mut sources: LeaseSources = std::collections::HashMap::new();
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok((lease, list)) => {
+                sources.insert(lease, list);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "secret sync: a lease's source lookup failed; no sources this pass")
+            }
+        }
+    }
+    sources
+}
+
 pub async fn mailbox_sources(
     resolver: &dyn crate::delivery::HostResolver,
     allow_non_public_locators_dev: bool,
@@ -1030,5 +1082,42 @@ mod tests {
         )
         .await;
         assert!(sources.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_that_never_answers_does_not_hold_up_the_others() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (r, p) = (running.clone(), peak.clone());
+        let sources = gather_sources((0..12).collect(), move |lease| {
+            let (r, p) = (r.clone(), p.clone());
+            async move {
+                let now = r.fetch_add(1, Ordering::SeqCst) + 1;
+                p.fetch_max(now, Ordering::SeqCst);
+                if lease == 0 {
+                    // The lookup that never answers: only its own deadline ends it.
+                    std::future::pending::<()>().await;
+                }
+                r.fetch_sub(1, Ordering::SeqCst);
+                Vec::new()
+            }
+        })
+        .await;
+        assert_eq!(
+            sources.len(),
+            12,
+            "every lease gets an entry, even the one that timed out"
+        );
+        assert!(
+            sources[&0].is_empty(),
+            "the lease that never answered gets no sources"
+        );
+        assert!(sources.values().all(|list| list.is_empty()));
+        assert!(
+            peak.load(Ordering::SeqCst) <= SYNC_THREADS,
+            "no more than SYNC_THREADS lookups run together"
+        );
     }
 }
