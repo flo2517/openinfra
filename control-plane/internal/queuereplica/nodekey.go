@@ -23,21 +23,11 @@ type NodeSigner struct {
 	pub  [32]byte
 }
 
-// LoadOrCreateNodeKey returns the node's signer, creating the 0600 key file with
-// fresh randomness when it does not exist. An existing file is never overwritten.
-// A creator that loses the race leaves the file the other one wrote.
-func LoadOrCreateNodeKey(path string) (*NodeSigner, error) {
+// LoadNodeKey loads the node's signer from its key file. It never creates a key: a
+// missing key is an error, so a restart cannot quietly make a new identity (QG35).
+// A key that is a link or readable by others is refused (QG29).
+func LoadNodeKey(path string) (*NodeSigner, error) {
 	seed, err := readNodeSeed(path)
-	if errors.Is(err, os.ErrNotExist) {
-		fresh := make([]byte, ed25519.SeedSize)
-		if _, rerr := rand.Read(fresh); rerr != nil {
-			return nil, fmt.Errorf("generate node key: %w", rerr)
-		}
-		if cerr := createNodeSeed(path, fresh); cerr != nil {
-			return nil, cerr
-		}
-		seed, err = readNodeSeed(path)
-	}
 	if err != nil {
 		return nil, err
 	}
@@ -157,5 +147,5 @@ func InitNodeKey(path string) (*NodeSigner, error) {
 	if err := createNodeSeed(path, fresh); err != nil {
 		return nil, err
 	}
-	return LoadOrCreateNodeKey(path)
+	return LoadNodeKey(path)
 }

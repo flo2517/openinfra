@@ -88,10 +88,17 @@ A replica's confirmation (ADR-084 rules 6 and 7) is a signature by the replica's
 
 **Built here.** The node's key file is created by `InitNodeKey`, the one-time init, which refuses a key that exists (a lost key needs a new certificate, QG31). It is 0600 and a link or a file open to others is refused (QG29). The node signs a confirmation only when the entry is durable and the store says the replica is caught up.
 
-The store owns the caught-up state (QG30, QG31):
-- `InitCaughtUp` is the one-time init of a new replica. It writes the durable `caught-up` marker into a directory that holds no chain, no tip record and no marker.
-- A tip record is written durably before an append returns, in `tips.bin` beside the node's key (the state directory), with each chain's highest durable sequence and its entry hash.
-- At open, a chain below its recorded tip, a chain that is missing, or an entry whose hash differs from the recorded one removes the marker. This covers a lost queue directory, a lost store directory, a tail cut at open, and a restored older copy.
+The caught-up state is one rule (QG30 to QG36). A replica is caught up only if:
+
+1. the node key and the empty state were created by one init, `queuenode.InitReplica`, which refuses when a key exists or the state holds anything, and writes the empty tip file and the marker;
+2. the state directory (tips and key) is separate from the store directory, and the key is in the state directory;
+3. the tip file parses after cutting only a torn tail; damage before the tail is lost (the tail is cut at open, before anything is appended);
+4. every chain that holds entries has a tip record, and no record is ahead of its chain or names another entry at its sequence;
+5. the marker exists.
+
+Any other state removes the marker at open, and the node signs nothing until a repair (not built). A rolled-back tip file is safe: the store still holds the newer entries and refuses any fork at their sequences. A whole-node restore from an old backup (store, state and key together) cannot be detected locally: a restored state is never reused, so a restore means a new key and a new certificate. A node starts by loading its key only; a missing key is an error, never a new one.
+
+The tip file is compacted to one record per chain at open (QG36). A size-triggered compaction is not built yet.
 
 `AppendResponse` carries `replica_key`, `status` and `signature` (fields 2 to 4, empty when unsigned), and `ReplicaCertificate` serves the certificate. The node refuses at construction a certificate for another key, chain or provider, and logs a certificate that ends within 48 hours (QG32).
 

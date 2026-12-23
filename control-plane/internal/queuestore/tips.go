@@ -11,9 +11,23 @@ import (
 	"github.com/openinfra/network/internal/queueentry"
 )
 
-// tipsName is the tip record file, kept in the state directory beside the node's
-// key (QG31). Each record is the highest sequence a chain has stored durably, with
-// its entry hash, and it is written before an append returns.
+// The caught-up rule (ADR-084 amendment 1, QG31 to QG36). A replica is caught up only if
+//
+//  1. the node key exists and was created by the same one-time init that made the empty
+//     tip file and the marker (queuenode.InitReplica);
+//  2. the state directory (tips and key) is separate from the store directory;
+//  3. the tip file parses after cutting only a torn tail; damage before it is lost;
+//  4. every chain that holds entries has a tip record, and no record is ahead of its
+//     chain or names another entry at its sequence;
+//  5. the marker exists.
+//
+// Any other state removes the marker at open, and the node signs nothing until a
+// repair (not built). A rolled-back tip file is not lost: the store still holds the
+// newer entries and refuses any fork at their sequences.
+
+// tipsName is the tip file, kept in the state directory beside the node key. Each
+// record is a chain's highest durable sequence with its entry hash, written before an
+// append returns.
 const tipsName = "tips.bin"
 
 // tipRec is one chain's durable tip.
@@ -24,6 +38,8 @@ type tipRec struct {
 	hash     [32]byte
 }
 
+// stateDir is the directory of the tip file and the node key. It is never the store
+// directory when a signer is configured (node.New checks it).
 func (s *Store) stateDir() string {
 	if s.cfg.StateDir != "" {
 		return s.cfg.StateDir
@@ -31,7 +47,12 @@ func (s *Store) stateDir() string {
 	return s.cfg.Dir
 }
 
+// Dirs returns the store directory and the state directory.
+func (s *Store) Dirs() (dir, state string) { return s.cfg.Dir, s.stateDir() }
+
 func (s *Store) tipsPath() string { return filepath.Join(s.stateDir(), tipsName) }
+
+func tipLen(queueIDLen int) int { return 2 + queueIDLen + 32 + 8 + 32 + 4 }
 
 func encodeTip(r tipRec) []byte {
 	b := binary.BigEndian.AppendUint16(nil, uint16(len(r.queueID)))
@@ -42,20 +63,27 @@ func encodeTip(r tipRec) []byte {
 	return binary.BigEndian.AppendUint32(b, crc32Of(b))
 }
 
-// parseTips returns the records of the good prefix, keyed by chain, and its length.
-// A torn or damaged record ends the prefix; it was never confirmed.
-func parseTips(raw []byte) (map[string]tipRec, int) {
-	out := map[string]tipRec{}
+// parseTips reads the tip file. It returns the records by chain, the length of the
+// good prefix, the number of repeated chains, and whether the file is damaged before
+// its tail. A last record that is incomplete, or fails its checksum and ends the
+// file, is a torn tail: its append never returned success, so it is cut.
+func parseTips(raw []byte) (recs map[string]tipRec, good, repeats int, damaged bool) {
+	recs = map[string]tipRec{}
 	off := 0
-	for off+2 <= len(raw) {
-		n := int(binary.BigEndian.Uint16(raw[off:]))
-		end := off + 2 + n + 32 + 8 + 32 + 4
-		if end > len(raw) {
-			break
+	for off < len(raw) {
+		if off+2 > len(raw) {
+			return recs, off, repeats, false
 		}
-		body := raw[off : end-4]
-		if crc32Of(body) != binary.BigEndian.Uint32(raw[end-4:end]) {
-			break
+		n := int(binary.BigEndian.Uint16(raw[off:]))
+		end := off + tipLen(n)
+		if end > len(raw) {
+			return recs, off, repeats, false
+		}
+		if crc32Of(raw[off:end-4]) != binary.BigEndian.Uint32(raw[end-4:end]) {
+			if end == len(raw) {
+				return recs, off, repeats, false
+			}
+			return recs, off, repeats, true
 		}
 		var r tipRec
 		r.queueID = append([]byte(nil), raw[off+2:off+2+n]...)
@@ -64,10 +92,13 @@ func parseTips(raw []byte) (map[string]tipRec, int) {
 		r.seq = binary.BigEndian.Uint64(raw[p+32:])
 		copy(r.hash[:], raw[p+40:p+72])
 		_, key := chainKey(r.queueID, r.producer)
-		out[key] = r
+		if _, dup := recs[key]; dup {
+			repeats++
+		}
+		recs[key] = r
 		off = end
 	}
-	return out, off
+	return recs, off, repeats, false
 }
 
 // writeTip appends one record to the tip file and fsyncs it before it returns.
@@ -102,8 +133,37 @@ func (s *Store) writeTip(r tipRec) error {
 	return nil
 }
 
-// ensureTip makes the chain's durable tip at least seq, writing a record if it is
-// not already there. The caller holds the store lock.
+// rewriteTips replaces the tip file with one record per chain, atomically: a temporary
+// file is written and fsynced, then renamed over the old file (QG36).
+func (s *Store) rewriteTips(recs map[string]tipRec) error {
+	var out []byte
+	for _, r := range recs {
+		out = append(out, encodeTip(r)...)
+	}
+	tmp := s.tipsPath() + ".tmp"
+	f, err := fsys.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteAt(out, 0); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := fsys.Rename(tmp, s.tipsPath()); err != nil {
+		return err
+	}
+	return syncDir(s.stateDir())
+}
+
+// ensureTip makes the chain's durable tip at least seq, writing a record if it is not
+// already there. The caller holds the store lock.
 func (s *Store) ensureTip(queueID []byte, producer [32]byte, seq uint64, hash [32]byte) error {
 	_, key := chainKey(queueID, producer)
 	if cur, ok := s.tips[key]; ok && cur.seq >= seq {
@@ -117,24 +177,48 @@ func (s *Store) ensureTip(queueID []byte, producer [32]byte, seq uint64, hash [3
 	return nil
 }
 
-// checkTips runs at open (QG31). A chain below its recorded tip, a chain that is
-// missing, or an entry whose hash differs from the recorded one means this directory
-// is not what the replica confirmed: it loses caught-up and cannot vote until a
-// repair, which is not built yet. Any restore of an older copy lands here too.
+// checkTips applies the rule at open (QG33 to QG36). It cuts a torn tail before anything
+// is appended, compacts repeated records, and removes the marker on any failure.
 func (s *Store) checkTips() error {
+	_, statErr := fsys.Stat(s.caughtUpPath())
+	markerExists := statErr == nil
 	raw, err := fsys.ReadFile(s.tipsPath())
 	if errors.Is(err, fs.ErrNotExist) {
+		// QG34: no tip file. Chains, or a marker, without one cannot be caught up.
+		if len(s.chains) > 0 || markerExists {
+			return s.markLost()
+		}
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	recs, _ := parseTips(raw)
+	recs, good, repeats, damaged := parseTips(raw)
+	if damaged {
+		return s.markLost()
+	}
+	if good < len(raw) {
+		if err := s.cutTipsTo(good); err != nil {
+			return err
+		}
+	}
 	s.tips = recs
+	if repeats > 0 || good < len(raw) {
+		if err := s.rewriteTips(recs); err != nil {
+			return err
+		}
+	}
+	for key, c := range s.chains {
+		if c.tipSeq > 0 {
+			if _, ok := recs[key]; !ok {
+				return s.markLost() // rule 4: entries without a tip record
+			}
+		}
+	}
 	for key, r := range recs {
 		c := s.chains[key]
 		if c == nil || c.tipSeq < r.seq {
-			return s.markLost()
+			return s.markLost() // the chain is missing or shorter than its tip
 		}
 		if r.seq < c.firstSeq {
 			continue // expired by retention, not lost
@@ -145,12 +229,26 @@ func (s *Store) checkTips() error {
 		}
 		h, err := queueentry.EntryHash(old.Entry)
 		if err != nil || h != r.hash {
-			return s.markLost()
+			return s.markLost() // another entry at the recorded sequence
 		}
 	}
 	return nil
 }
 
+// cutTipsTo truncates the tip file to its good prefix, durably.
+func (s *Store) cutTipsTo(n int) error {
+	f, err := fsys.OpenFile(s.tipsPath(), os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := f.Truncate(int64(n)); err != nil {
+		return err
+	}
+	return f.Sync()
+}
+
+// markLost removes the marker: the replica cannot sign until a repair writes it back.
 func (s *Store) markLost() error {
 	s.lost = true
 	if err := fsys.Remove(s.caughtUpPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {

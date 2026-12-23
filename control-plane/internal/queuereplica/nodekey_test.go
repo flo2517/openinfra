@@ -13,7 +13,7 @@ import (
 // The node creates its own key file, mode 0600, and reloads the same key.
 func TestNodeKeyCreatedOnceAndReloaded(t *testing.T) {
 	path := NodeKeyPath(t.TempDir())
-	a, err := LoadOrCreateNodeKey(path)
+	a, err := InitNodeKey(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -23,7 +23,7 @@ func TestNodeKeyCreatedOnceAndReloaded(t *testing.T) {
 			t.Fatalf("the node key must be mode 0600, got %v", info.Mode().Perm())
 		}
 	}
-	b, err := LoadOrCreateNodeKey(path)
+	b, err := LoadNodeKey(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,7 +38,7 @@ func TestNodeKeyRefusesAShortFile(t *testing.T) {
 	if err := os.WriteFile(path, []byte("abcd\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadOrCreateNodeKey(path); err == nil {
+	if _, err := LoadNodeKey(path); err == nil {
 		t.Fatal("a short key file must be refused")
 	}
 	if raw, _ := os.ReadFile(path); string(raw) != "abcd\n" {
@@ -49,7 +49,7 @@ func TestNodeKeyRefusesAShortFile(t *testing.T) {
 // A durable, caught-up confirmation verifies under the node key; any other state
 // is refused, so an unsigned reply never votes.
 func TestSignConfirmationOnlyWhenDurableAndCaught(t *testing.T) {
-	s, err := LoadOrCreateNodeKey(NodeKeyPath(t.TempDir()))
+	s, err := InitNodeKey(NodeKeyPath(t.TempDir()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,20 +81,20 @@ func TestNodeKeyRefusesWideModeAndLinks(t *testing.T) {
 	if err := os.WriteFile(path, []byte(hex.EncodeToString(seed)+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadOrCreateNodeKey(path); err == nil {
+	if _, err := LoadNodeKey(path); err == nil {
 		t.Fatal("a key file readable by others must be refused")
 	}
 	if err := os.Chmod(path, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadOrCreateNodeKey(path); err != nil {
+	if _, err := LoadNodeKey(path); err != nil {
 		t.Fatalf("the same key at mode 0600 must load: %v", err)
 	}
 	link := NodeKeyPath(t.TempDir())
 	if err := os.Symlink(path, link); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadOrCreateNodeKey(link); err == nil {
+	if _, err := LoadNodeKey(link); err == nil {
 		t.Fatal("a link to a key must be refused")
 	}
 }
@@ -109,8 +109,19 @@ func TestInitNodeKeyRefusesAnExistingKey(t *testing.T) {
 	if _, err := InitNodeKey(path); !errors.Is(err, ErrKeyExists) {
 		t.Fatalf("a second init must be refused: %v", err)
 	}
-	again, err := LoadOrCreateNodeKey(path)
+	again, err := LoadNodeKey(path)
 	if err != nil || again.PublicKey() != first.PublicKey() {
 		t.Fatal("the refused init must leave the key as it was")
+	}
+}
+
+// QG35: a load never creates a key; a missing key is an error and no file appears.
+func TestLoadNeverCreatesAKey(t *testing.T) {
+	path := NodeKeyPath(t.TempDir())
+	if _, err := LoadNodeKey(path); err == nil {
+		t.Fatal("a missing key must be an error, not a new key")
+	}
+	if _, err := os.Stat(path); err == nil {
+		t.Fatal("the load must not create the key file")
 	}
 }

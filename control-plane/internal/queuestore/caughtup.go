@@ -19,9 +19,10 @@ var ErrNotNew = errors.New("queuestore: not a new replica: the directory already
 
 func (s *Store) caughtUpPath() string { return filepath.Join(s.cfg.Dir, caughtUpName) }
 
-// InitCaughtUp is the one-time init of a new replica (QG31). It writes the caught-up
-// marker durably, and only into a directory that holds nothing: no chain, no tip
-// record and no marker. A replica that lost its disk is not new and is refused.
+// InitCaughtUp is the one-time init of a new replica's state (QG35). It creates the
+// empty tip file and then the marker, durably, and only into a state that holds
+// nothing: no chain, no tip record and no marker. It is called by queuenode.InitReplica,
+// which creates the node key in the same step and refuses an existing key.
 func (s *Store) InitCaughtUp() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -34,16 +35,11 @@ func (s *Store) InitCaughtUp() error {
 	if _, err := fsys.Stat(s.tipsPath()); err == nil {
 		return ErrNotNew
 	}
-	if err := mkdirDurable(s.cfg.Dir); err != nil {
+	if err := mkdirDurable(s.stateDir()); err != nil {
 		return err
 	}
-	tmp := s.caughtUpPath() + ".tmp"
-	f, err := fsys.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	f, err := fsys.OpenFile(s.tipsPath(), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return err
-	}
-	if _, err := f.WriteAt([]byte("caught-up\n"), 0); err != nil {
-		f.Close()
 		return err
 	}
 	if err := f.Sync(); err != nil {
@@ -53,7 +49,29 @@ func (s *Store) InitCaughtUp() error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, s.caughtUpPath()); err != nil {
+	if err := syncDir(s.stateDir()); err != nil {
+		return err
+	}
+	if err := mkdirDurable(s.cfg.Dir); err != nil {
+		return err
+	}
+	tmp := s.caughtUpPath() + ".tmp"
+	m, err := fsys.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := m.WriteAt([]byte("caught-up\n"), 0); err != nil {
+		m.Close()
+		return err
+	}
+	if err := m.Sync(); err != nil {
+		m.Close()
+		return err
+	}
+	if err := m.Close(); err != nil {
+		return err
+	}
+	if err := fsys.Rename(tmp, s.caughtUpPath()); err != nil {
 		return err
 	}
 	return syncDir(s.cfg.Dir)
@@ -78,4 +96,20 @@ func (s *Store) CaughtUp() bool {
 	}
 	_, err := fsys.Stat(s.caughtUpPath())
 	return err == nil
+}
+
+// CheckNew reports whether the state is one a new replica may be initialised into,
+// without writing anything (the same conditions as InitCaughtUp).
+func (s *Store) CheckNew() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.chains) > 0 || len(s.tips) > 0 || !s.emptyForNewReplica() {
+		return ErrNotNew
+	}
+	for _, p := range []string{s.caughtUpPath(), s.tipsPath()} {
+		if _, err := fsys.Stat(p); err == nil {
+			return ErrNotNew
+		}
+	}
+	return nil
 }

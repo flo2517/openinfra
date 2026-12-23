@@ -3,16 +3,32 @@ package queuenode
 import (
 	"crypto/ed25519"
 	"crypto/rand"
-	"path/filepath"
+	"errors"
 	"testing"
 	"time"
-
-	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
 
 	"github.com/openinfra/network/internal/queueentry"
 	"github.com/openinfra/network/internal/queuereplica"
 	"github.com/openinfra/network/internal/queuestore"
+	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
 )
+
+// separateStore opens a store whose state directory is apart from its own, as a
+// signing node needs. It returns the store and the state directory.
+func separateStore(t *testing.T, f *fixture) (*queuestore.Store, string) {
+	t.Helper()
+	state := t.TempDir()
+	st, err := queuestore.Open(queuestore.Config{
+		Enabled: true, Dir: t.TempDir(), StateDir: state,
+		Now:         func() time.Time { return f.now },
+		BlockHeight: func() uint64 { return 100 },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(st.Close)
+	return st, state
+}
 
 // certFor issues a certificate for the signer's key, on the fixture's chain.
 func certFor(t *testing.T, f *fixture, signer *queuereplica.NodeSigner) *queuereplica.Certificate {
@@ -27,17 +43,18 @@ func certFor(t *testing.T, f *fixture, signer *queuereplica.NodeSigner) *queuere
 	return &c
 }
 
-// A stored entry is signed only when the store says the replica is caught up, and
-// the signed reply counts toward a quorum of one.
+// A stored entry is signed only when the store is caught up; the one-time init of
+// the replica is what makes it so, and the signed reply counts toward W=1.
 func TestAppendReplyIsSignedOnlyWhenCaughtUp(t *testing.T) {
 	f := newFixture(t)
-	signer, err := queuereplica.LoadOrCreateNodeKey(queuereplica.NodeKeyPath(t.TempDir()))
+
+	// A store that has not been initialised: the replica is not caught up, so unsigned.
+	stA, stateA := separateStore(t, f)
+	signerA, err := queuereplica.InitNodeKey(queuereplica.NodeKeyPath(stateA))
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.signer, f.cert = signer, certFor(t, f, signer)
-
-	// The fixture's store was not opened as a new replica: not caught up, so unsigned.
+	f.store, f.signer, f.cert = stA, signerA, certFor(t, f, signerA)
 	f.start(t)
 	req, _ := f.appendReq(t, 1, [32]byte{}, []byte("first"))
 	var plain queuev1.AppendResponse
@@ -48,20 +65,13 @@ func TestAppendReplyIsSignedOnlyWhenCaughtUp(t *testing.T) {
 		t.Fatal("a replica that is not caught up must not sign a vote")
 	}
 
-	// A new replica's store is caught up from the store's own marker.
-	st, err := queuestore.Open(queuestore.Config{
-		Enabled: true, Dir: t.TempDir(),
-		Now:         func() time.Time { return f.now },
-		BlockHeight: func() uint64 { return 100 },
-	})
+	// The one-time init of a new replica: the key and the state, together.
+	stB, stateB := separateStore(t, f)
+	signerB, err := InitReplica(stB, queuereplica.NodeKeyPath(stateB))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.InitCaughtUp(); err != nil { // the one-time init of a new replica (QG31)
-		t.Fatal(err)
-	}
-	t.Cleanup(st.Close)
-	f.store = st
+	f.store, f.signer, f.cert = stB, signerB, certFor(t, f, signerB)
 	f.start(t)
 	req, e := f.appendReq(t, 1, [32]byte{}, []byte("first"))
 	var resp queuev1.AppendResponse
@@ -75,7 +85,7 @@ func TestAppendReplyIsSignedOnlyWhenCaughtUp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pub := signer.PublicKey()
+	pub := signerB.PublicKey()
 	reply := queuestore.ReplicaReply{Key: pub, EntryHash: hash, Sequence: 1, Status: byte(resp.Status), Signature: resp.Signature}
 	if err := queuestore.ConfirmAppend(1, f.genesis, [][32]byte{pub}, hash, 1, []queuestore.ReplicaReply{reply}); err != nil {
 		t.Fatalf("the signed reply must count toward W=1: %v", err)
@@ -85,16 +95,17 @@ func TestAppendReplyIsSignedOnlyWhenCaughtUp(t *testing.T) {
 	}
 }
 
-// The certificate is served as issued; a certificate for another key or chain is
-// refused at construction, so a node never serves a mismatched pair.
+// The certificate is served as issued; a certificate for another key is refused at
+// construction, so a node never serves a mismatched pair.
 func TestCertificateMustMatchTheNodeKeyAndChain(t *testing.T) {
 	f := newFixture(t)
-	signer, err := queuereplica.LoadOrCreateNodeKey(queuereplica.NodeKeyPath(t.TempDir()))
+	st, state := separateStore(t, f)
+	signer, err := InitReplica(st, queuereplica.NodeKeyPath(state))
 	if err != nil {
 		t.Fatal(err)
 	}
 	cert := certFor(t, f, signer)
-	f.signer, f.cert = signer, cert
+	f.store, f.signer, f.cert = st, signer, cert
 	f.start(t)
 	got, err := f.node.doReplicaCertificate()
 	if err != nil {
@@ -105,13 +116,13 @@ func TestCertificateMustMatchTheNodeKeyAndChain(t *testing.T) {
 		t.Fatal("the node must serve its certificate as issued")
 	}
 
-	other, err := queuereplica.LoadOrCreateNodeKey(filepath.Join(t.TempDir(), "k"))
+	other, err := queuereplica.InitNodeKey(queuereplica.NodeKeyPath(t.TempDir()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	bad := *cert
 	bad.NodeKey = other.PublicKey()
-	if _, err := New(Config{Enabled: true, ListenAddr: "127.0.0.1:0", Store: f.store, Leases: f.leases,
+	if _, err := New(Config{Enabled: true, ListenAddr: "127.0.0.1:0", Store: st, Leases: f.leases,
 		Genesis: f.genesis, Provider: f.provider, ReplayDir: f.replay, Admissions: f.admissions,
 		Registry: f.registry, Signer: signer, Certificate: &bad}); err == nil {
 		t.Fatal("a certificate for another key must be refused at construction")
@@ -121,15 +132,67 @@ func TestCertificateMustMatchTheNodeKeyAndChain(t *testing.T) {
 // QG32: a certificate naming another provider is refused at construction.
 func TestCertificateMustNameThisProvider(t *testing.T) {
 	f := newFixture(t)
-	signer, err := queuereplica.LoadOrCreateNodeKey(queuereplica.NodeKeyPath(t.TempDir()))
+	st, state := separateStore(t, f)
+	signer, err := InitReplica(st, queuereplica.NodeKeyPath(state))
 	if err != nil {
 		t.Fatal(err)
 	}
 	cert := certFor(t, f, signer)
 	cert.Provider = [32]byte{0xee}
-	if _, err := New(Config{Enabled: true, ListenAddr: "127.0.0.1:0", Store: f.store, Leases: f.leases,
+	if _, err := New(Config{Enabled: true, ListenAddr: "127.0.0.1:0", Store: st, Leases: f.leases,
 		Genesis: f.genesis, Provider: f.provider, ReplayDir: f.replay, Admissions: f.admissions,
 		Registry: f.registry, Signer: signer, Certificate: cert}); err == nil {
 		t.Fatal("a certificate for another provider must be refused")
+	}
+}
+
+// QG34: a signing node whose state directory is its store directory is refused, and
+// the init refuses a key outside the state directory.
+func TestSharedStateDirIsRefused(t *testing.T) {
+	f := newFixture(t)
+	shared, err := queuestore.Open(queuestore.Config{Enabled: true, Dir: t.TempDir(),
+		Now: func() time.Time { return f.now }, BlockHeight: func() uint64 { return 100 }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(shared.Close)
+	signer, err := queuereplica.InitNodeKey(queuereplica.NodeKeyPath(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(Config{Enabled: true, ListenAddr: "127.0.0.1:0", Store: shared, Leases: f.leases,
+		Genesis: f.genesis, Provider: f.provider, ReplayDir: f.replay, Admissions: f.admissions,
+		Registry: f.registry, Signer: signer}); !errors.Is(err, ErrSharedStateDir) {
+		t.Fatalf("a shared state directory must be refused: %v", err)
+	}
+	st, _ := separateStore(t, f)
+	if _, err := InitReplica(st, queuereplica.NodeKeyPath(t.TempDir())); !errors.Is(err, ErrKeyOutsideState) {
+		t.Fatalf("a key outside the state directory must be refused: %v", err)
+	}
+}
+
+// QG35: one init for both. A key that exists refuses the init, and the state is not
+// touched; a state that lost its tips while the key stayed cannot be re-initialised.
+func TestInitReplicaRefusesAnExistingKey(t *testing.T) {
+	f := newFixture(t)
+	st, state := separateStore(t, f)
+	first, err := InitReplica(st, queuereplica.NodeKeyPath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st2, state2 := separateStore(t, f)
+	keyPath := queuereplica.NodeKeyPath(state2)
+	if _, err := queuereplica.InitNodeKey(keyPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InitReplica(st2, keyPath); !errors.Is(err, queuereplica.ErrKeyExists) {
+		t.Fatalf("a state with a key must not be re-initialised: %v", err)
+	}
+	if err := st2.CheckNew(); err != nil {
+		t.Fatal("the refused init must leave the state new, with no marker written")
+	}
+	again, err := queuereplica.LoadNodeKey(queuereplica.NodeKeyPath(state))
+	if err != nil || again.PublicKey() != first.PublicKey() {
+		t.Fatal("the key must be the one the init created")
 	}
 }

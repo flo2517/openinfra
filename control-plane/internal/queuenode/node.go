@@ -232,6 +232,13 @@ func New(cfg Config) (*Node, error) {
 	if cfg.Store == nil || cfg.Leases == nil {
 		return nil, ErrNoStore
 	}
+	if cfg.Signer != nil {
+		// QG34: the tips and the key live apart from the store, so an old store copy
+		// cannot bring its own tips back.
+		if dir, state := cfg.Store.Dirs(); dir == state {
+			return nil, ErrSharedStateDir
+		}
+	}
 	if cfg.Signer != nil && cfg.Certificate != nil {
 		// The certificate must name the key the node signs with, for this chain.
 		if cfg.Certificate.NodeKey != cfg.Signer.PublicKey() || cfg.Certificate.Genesis != cfg.Genesis {
