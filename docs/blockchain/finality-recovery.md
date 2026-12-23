@@ -28,8 +28,10 @@ Do this **only when more than one third of the voting weight is destroyed**: key
 sign again. The new runtime cannot stop the old voters from finalizing. While two thirds of them can still
 sign, they can finalize one block while the new voters finalize a different one.
 
-- Every operator of a surviving old voter restarts their node with `--no-grandpa`, and leaves it so until
-  step 8 is done.
+- Every operator of a surviving old voter moves the old GRANDPA key out of the node's keystore (the file in
+  `<base-path>/chains/<id>/keystore` named `6772616e` followed by the public key) and restarts the node.
+  `author_hasKey ["0x<old key>","gran"]` on that node must then answer `false`. Do not use `--no-grandpa`
+  instead: such a node currently loses its peers.
 - **If the finalized head of any node moves past `F` before step 7 applies the upgrade, stop.** Reject the
   proposal (`networkvalidator reject-proposal <id>`), do not apply, and go back to step 1.
 - Treat the old voter keys as compromised from now on. Never reuse one. Nothing on this chain punishes a key
@@ -105,14 +107,13 @@ which follows the one with the apply). Step 9 needs it.
 
 ## 8. Start the new voters
 
-Put each new GRANDPA key in its node's keystore, then restart the node without `--no-grandpa`:
+Put each new GRANDPA key in its node's keystore, then restart the node:
 
 ```sh
 openinfra-node key insert --base-path <dir> --chain <spec> --key-type gran --scheme ed25519
 ```
 
-Finality resumes from the forced change and catches up with the head. The old voters' nodes may then drop
-`--no-grandpa` too: their keys no longer vote.
+Finality resumes from the forced change and catches up with the head.
 
 ## 9. Move the Agents and other light clients
 
