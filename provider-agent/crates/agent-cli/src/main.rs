@@ -3159,12 +3159,13 @@ impl agent_chain::pull::LeaseActions for ExecutorLeaseActions {
             .map_err(|error| error.to_string())
     }
 
-    /// Layout 2, LEASE_ENDED: a Completed lease is terminal on chain. The
-    /// Agent records only that; who asked is read from the tenant's call.
-    fn record_lease_ended(&self, workload_id: &str, lease_id: u64) {
+    /// Layout 2, LEASE_COMPLETED: the lease is Completed at the finalized head
+    /// and its terminal block is at or before it. Who asked is read from the
+    /// tenant's call, not claimed here.
+    fn record_lease_completed(&self, workload_id: &str, lease_id: u64) {
         if let Some(emitter) = self.attestor.as_ref() {
             let payload = agent_api::attestation_payload::stopped(
-                agent_api::attestation_payload::StopReason::LeaseEnded,
+                agent_api::attestation_payload::StopReason::LeaseCompleted,
             );
             emitter.record(workload_id, lease_id, "STOPPED", payload);
         }

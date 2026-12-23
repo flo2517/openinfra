@@ -255,10 +255,11 @@ pub trait LeaseActions: Send + Sync {
     }
 
     /// Records the Agent's own attestation that a Completed lease's container
-    /// was stopped (layout 2, LEASE_ENDED: the lease is terminal on chain).
-    /// The Agent does not say who asked; a reader joins that with the
-    /// tenant's finalized call. Default: nothing recorded.
-    fn record_lease_ended(&self, _workload_id: &str, _lease_id: u64) {}
+    /// was stopped (layout 2, LEASE_COMPLETED: Completed at the finalized head
+    /// and its terminal block at or before it). The Agent does not say who
+    /// asked; a reader joins that with the tenant's finalized call. Default:
+    /// nothing recorded.
+    fn record_lease_completed(&self, _workload_id: &str, _lease_id: u64) {}
 }
 
 /// The pull watcher (ADR-044 §4). Constructed by agent-cli in
@@ -334,6 +335,25 @@ impl PullWatcher {
         tokio::spawn(async move { watcher.run().await })
     }
 
+    /// True when `TerminalLeaseBlocks[lease_id]` is set at the finalized head
+    /// and names a block at or before it (ADR-039 Amendment 3, point 3).
+    async fn terminal_at_or_before_head(&self, lease_id: u64) -> Result<bool, ChainError> {
+        let key = crate::codec::map_storage_key(
+            "Scheduling",
+            "TerminalLeaseBlocks",
+            &crate::codec::encode_u64_key(lease_id),
+        );
+        let Some(value) = self.verifier.read_storage_finalized(&key).await? else {
+            return Ok(false);
+        };
+        let bytes: [u8; 4] = value.as_slice().try_into().map_err(|_| {
+            ChainError::MalformedResponse("TerminalLeaseBlocks is not a u32".into())
+        })?;
+        let terminal = u64::from(u32::from_le_bytes(bytes));
+        let head = self.verifier.finalized_head().await?;
+        Ok(terminal <= head.number)
+    }
+
     /// ADR-043 K5: stops every workload this Agent runs (phase Running) whose
     /// finalized lease has ended, and marks its record Stopped. Per-workload
     /// failures are logged and retried on the next cycle, never silent.
@@ -381,15 +401,25 @@ impl PullWatcher {
             }
             match stop.stop_workload(&record.workload_id).await {
                 Ok(()) => {
+                    // Record before the phase is stored: a crash in between
+                    // repeats the stop and writes one more entry, never loses it.
+                    if lease.state == LeaseState::Completed {
+                        match self.terminal_at_or_before_head(lease_id).await {
+                            Ok(true) => stop.record_lease_completed(&record.workload_id, lease_id),
+                            Ok(false) => {}
+                            Err(error) => warn!(
+                                lease_id,
+                                %error,
+                                "pull watcher: terminal block read failed; LEASE_COMPLETED not recorded"
+                            ),
+                        }
+                    }
                     let mut stopped_record = record.clone();
                     stopped_record.phase = WorkloadPhase::Stopped;
                     self.local_state
                         .store_workload(&stopped_record)
                         .map_err(|error| error.to_string())?;
                     stopped += 1;
-                    if lease.state == LeaseState::Completed {
-                        stop.record_lease_ended(&record.workload_id, lease_id);
-                    }
                     info!(
                         lease_id,
                         workload_id = %record.workload_id,
@@ -1380,7 +1410,7 @@ mod tests {
             Ok(())
         }
 
-        fn record_lease_ended(&self, workload_id: &str, lease_id: u64) {
+        fn record_lease_completed(&self, workload_id: &str, lease_id: u64) {
             self.ended
                 .lock()
                 .unwrap()
@@ -1501,6 +1531,83 @@ mod tests {
         }
     }
 
+    /// LEASE_COMPLETED is recorded only when the terminal block is set and at
+    /// or before the finalized head. The stop itself still happens.
+    #[tokio::test]
+    async fn a_completed_stop_without_a_terminal_block_at_the_head_is_not_recorded() {
+        for (lease_id, terminal) in [(20u64, None), (21, Some(101u32))] {
+            let fx = fixture(0x79);
+            let workload_id = format!("00000000-0000-4000-8000-00000000000{lease_id}");
+            fx.local_state
+                .reserve_workload(
+                    &agent_core::local_state::WorkloadRecord {
+                        tenant: None,
+                        tenant_network: false,
+                        volume_uuid: None,
+                        tenant_key: None,
+                        workload_id: workload_id.clone(),
+                        lease_id: lease_id.to_string(),
+                        image: "busybox:1.36".to_string(),
+                        spec_hash: [0x42; 32],
+                        container_id: Some(format!("container-{workload_id}")),
+                        vm_handle: None,
+                        runtime: agent_core::local_state::WorkloadRuntime::Container,
+                        phase: WorkloadPhase::Running,
+                        egress_mbps: 0,
+                        rate_limited: false,
+                        lease_end: Some(17_000_003_600),
+                        volume_mounts: Vec::new(),
+                        security_group_rules: None,
+                        security_groups_applied: false,
+                        verified_deploy: None,
+                        gpu_devices: Vec::new(),
+                    },
+                    8,
+                )
+                .expect("reserve workload");
+            fx.chain.with_lease(
+                lease_id,
+                &Lease {
+                    state: LeaseState::Completed,
+                    end: 5000,
+                    ..active_lease(fx.account)
+                },
+            );
+            if let Some(height) = terminal {
+                let key = crate::codec::map_storage_key(
+                    "Scheduling",
+                    "TerminalLeaseBlocks",
+                    &crate::codec::encode_u64_key(lease_id),
+                );
+                fx.chain
+                    .storage
+                    .lock()
+                    .unwrap()
+                    .insert(key, height.to_le_bytes().to_vec());
+            }
+            let stop = Arc::new(RecordingStop::default());
+            let watcher = PullWatcher {
+                verifier: Arc::clone(&fx.chain) as Arc<dyn ChainVerifier>,
+                account: fx.account,
+                local_state: Arc::clone(&fx.local_state),
+                abandon: Arc::clone(&fx.abandon),
+                delivery: None,
+                actions: Some(Arc::clone(&stop) as Arc<dyn LeaseActions>),
+                state: Mutex::new(WatcherState::default()),
+            };
+            assert_eq!(watcher.stop_finished_leases().await.expect("sweep"), 1);
+            assert_eq!(
+                stop.stopped.lock().unwrap().len(),
+                1,
+                "the container is stopped"
+            );
+            assert!(
+                stop.ended.lock().unwrap().is_empty(),
+                "terminal {terminal:?}: LEASE_COMPLETED must not be recorded"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_running_workload_whose_finalized_lease_ended_is_stopped_once() {
         // ADR-043 K5: Completed, Expired, Disputed (ADR-044 Amendment 6) and a
@@ -1552,6 +1659,18 @@ mod tests {
                     ..active_lease(fx.account)
                 },
             );
+            if state == LeaseState::Completed {
+                let key = crate::codec::map_storage_key(
+                    "Scheduling",
+                    "TerminalLeaseBlocks",
+                    &crate::codec::encode_u64_key(lease_id),
+                );
+                fx.chain
+                    .storage
+                    .lock()
+                    .unwrap()
+                    .insert(key, 50u32.to_le_bytes().to_vec());
+            }
             let stop = Arc::new(RecordingStop::default());
             let watcher = PullWatcher {
                 verifier: Arc::clone(&fx.chain) as Arc<dyn ChainVerifier>,
@@ -1577,7 +1696,7 @@ mod tests {
                 };
                 assert_eq!(
                     ended, want_ended,
-                    "{state:?} lease: LEASE_ENDED recorded only for Completed, once"
+                    "{state:?} lease: LEASE_COMPLETED recorded only for Completed, once"
                 );
                 assert_eq!(
                     fx.local_state.workload(&workload_id).expect("record").phase,
