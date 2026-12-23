@@ -786,6 +786,8 @@ start_chain_verify_agent() {
 # logging to work_dir/start.log, and passes the genesis gate.
 launch_agent() {
   local work_dir="$1" pid_file="$2"
+  # On a restart, the gate below must not read the previous process's log.
+  rm -f "$work_dir/start.log"
   # `exec` for the same reason start_provider_agent's does: $! must be
   # agent-cli's real pid so the suite's kill and the cleanup trap reach it.
   # The server TLS environment stays inside the subshell.
