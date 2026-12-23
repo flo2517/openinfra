@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	meshv1 "github.com/openinfra/network/protocol/generated/go/mesh/v1"
 	"google.golang.org/protobuf/proto"
@@ -17,7 +20,50 @@ const (
 	// ProviderSignatureHeader and BlockHeader authorize a fetch.
 	ProviderSignatureHeader = "X-OpenInfra-Provider-Signature"
 	BlockHeader             = "X-OpenInfra-Block"
+
+	// A false signature costs the node several reads: past this many in a
+	// minute, a source is turned away before any.
+	maxBadSignaturesPerMinute = 30
+	maxSourcesCounted         = 4096
 )
+
+// badSignatures counts, by source address, the signatures refused this minute.
+type badSignatures struct {
+	mu     sync.Mutex
+	since  time.Time
+	counts map[string]int
+}
+
+func source(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+// window starts a new minute when the last one is over. The caller holds mu.
+func (b *badSignatures) window() {
+	if b.counts == nil || time.Since(b.since) >= time.Minute {
+		b.since, b.counts = time.Now(), map[string]int{}
+	}
+}
+
+func (b *badSignatures) over(r *http.Request) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.window()
+	return b.counts[source(r)] >= maxBadSignaturesPerMinute
+}
+
+func (b *badSignatures) add(r *http.Request) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.window()
+	if from := source(r); b.counts[from] > 0 || len(b.counts) < maxSourcesCounted {
+		b.counts[from]++
+	}
+}
 
 // EnablePeerRecords serves the peer record route. Call it before Handler.
 func (s *Server) EnablePeerRecords(mesh MeshValidator, maxRecipients int) {
@@ -25,6 +71,10 @@ func (s *Server) EnablePeerRecords(mesh MeshValidator, maxRecipients int) {
 }
 
 func (s *Server) peerRecords(w http.ResponseWriter, r *http.Request) {
+	if s.refused.over(r) {
+		writeError(w, http.StatusTooManyRequests, "mailbox: too many refused signatures from this address; retry in a minute")
+		return
+	}
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, peerRecordsPathBase), "/")
 	ids := make([]uint64, len(parts))
 	for i, part := range parts {
@@ -53,8 +103,8 @@ func (s *Server) peerChainError(w http.ResponseWriter, leaseID uint64, err error
 }
 
 // liveLease returns the lease's facts, or answers why there are none.
-func (s *Server) liveLease(ctx context.Context, w http.ResponseWriter, leaseID uint64) (LeaseFacts, bool) {
-	facts, exists, err := s.validator.Lease(ctx, leaseID)
+func (s *Server) liveLease(ctx context.Context, w http.ResponseWriter, head MeshHead, leaseID uint64) (LeaseFacts, bool) {
+	facts, exists, err := head.Lease(ctx, leaseID)
 	switch {
 	case err != nil:
 		s.peerChainError(w, leaseID, err)
@@ -85,8 +135,8 @@ func decodePeerRecord(body []byte) (*meshv1.PeerRecord, error) {
 
 // inNetwork reports whether the lease is a member of the record's network
 // under the key the record names.
-func (s *Server) inNetwork(ctx context.Context, leaseID uint64, record *meshv1.PeerRecord, key []byte) (bool, error) {
-	membership, exists, err := s.mesh.Membership(ctx, leaseID)
+func inNetwork(ctx context.Context, head MeshHead, leaseID uint64, record *meshv1.PeerRecord, key []byte) (bool, error) {
+	membership, exists, err := head.Membership(ctx, leaseID)
 	if err != nil || !exists {
 		return false, err
 	}
@@ -110,7 +160,12 @@ func (s *Server) putPeerRecord(w http.ResponseWriter, r *http.Request, recipient
 		writeError(w, http.StatusBadRequest, "mailbox: the record does not name the leases of the path")
 		return
 	}
-	senderLease, ok := s.liveLease(r.Context(), w, sender)
+	head, err := s.mesh.AtHead(r.Context())
+	if err != nil {
+		s.peerChainError(w, sender, err)
+		return
+	}
+	senderLease, ok := s.liveLease(r.Context(), w, head, sender)
 	if !ok {
 		return
 	}
@@ -119,20 +174,17 @@ func (s *Server) putPeerRecord(w http.ResponseWriter, r *http.Request, recipient
 		s.peerChainError(w, sender, err)
 		return
 	}
-	signer, err := s.mesh.PresentKey(r.Context(), senderLease.Provider)
+	signer, err := head.PresentKey(r.Context(), senderLease.Provider)
 	if err != nil {
 		s.peerChainError(w, sender, err)
 		return
 	}
 	if !verifyProvider(signer, peerRecordSignedMessage(genesis, record), record.Signature) {
+		s.refused.add(r)
 		writeError(w, http.StatusForbidden, "mailbox: not signed by the sender lease's provider")
 		return
 	}
-	finalized, err := s.validator.FinalizedBlock(r.Context())
-	if err != nil {
-		s.peerChainError(w, sender, err)
-		return
-	}
+	finalized := head.FinalizedBlock()
 	// The sequence is held below the deadline, and the deadline near the head,
 	// so that no record can leave a floor the next ones cannot pass.
 	if record.DeadlineBlock <= finalized || record.DeadlineBlock > finalized+maxPeerValidityBlocks ||
@@ -140,14 +192,14 @@ func (s *Server) putPeerRecord(w http.ResponseWriter, r *http.Request, recipient
 		writeError(w, http.StatusUnprocessableEntity, "mailbox: the record's deadline or sequence is out of bounds")
 		return
 	}
-	if _, ok := s.liveLease(r.Context(), w, recipient); !ok {
+	if _, ok := s.liveLease(r.Context(), w, head, recipient); !ok {
 		return
 	}
 	for _, member := range []struct {
 		leaseID uint64
 		key     []byte
 	}{{sender, record.WgPublicKey}, {recipient, record.RecipientWgPublicKey}} {
-		in, err := s.inNetwork(r.Context(), member.leaseID, record, member.key)
+		in, err := inNetwork(r.Context(), head, member.leaseID, record, member.key)
 		if err != nil {
 			s.peerChainError(w, member.leaseID, err)
 			return
@@ -177,14 +229,14 @@ func (s *Server) putPeerRecord(w http.ResponseWriter, r *http.Request, recipient
 
 // current returns the records still valid for a recipient, dropping those that
 // expired or whose sender has since changed its key.
-func (s *Server) current(ctx context.Context, recipient, finalized uint64) ([][]byte, error) {
-	records := [][]byte{}
+func (s *Server) current(ctx context.Context, head MeshHead, recipient uint64) ([][]byte, error) {
+	records, finalized := [][]byte{}, head.FinalizedBlock()
 	for _, record := range s.peers.list(recipient) {
 		if record.deadline <= finalized {
 			s.peers.drop(recipient, record)
 			continue
 		}
-		present, err := s.mesh.PresentKey(ctx, record.provider)
+		present, err := head.PresentKey(ctx, record.provider)
 		if err != nil {
 			return nil, err
 		}
@@ -204,31 +256,36 @@ func (s *Server) getPeerRecords(w http.ResponseWriter, r *http.Request, recipien
 		writeError(w, http.StatusBadRequest, "mailbox: a fetch carries a block number and the provider's signature")
 		return
 	}
-	lease, ok := s.liveLease(r.Context(), w, recipient)
-	if !ok {
-		return
-	}
-	finalized, err := s.validator.FinalizedBlock(r.Context())
+	head, err := s.mesh.AtHead(r.Context())
 	if err != nil {
 		s.peerChainError(w, recipient, err)
 		return
 	}
+	lease, ok := s.liveLease(r.Context(), w, head, recipient)
+	if !ok {
+		return
+	}
+	finalized := head.FinalizedBlock()
 	genesis, err := s.validator.Genesis(r.Context())
 	if err != nil {
 		s.peerChainError(w, recipient, err)
 		return
 	}
-	key, err := s.mesh.PresentKey(r.Context(), lease.Provider)
+	key, err := head.PresentKey(r.Context(), lease.Provider)
 	if err != nil {
 		s.peerChainError(w, recipient, err)
 		return
 	}
 	recent := block <= finalized+peerFetchWindowBlocks && block+peerFetchWindowBlocks >= finalized
-	if !recent || !verifyProvider(key, peerRecordFetchMessage(genesis, recipient, block), signature) {
+	signed := verifyProvider(key, peerRecordFetchMessage(genesis, recipient, block), signature)
+	if !signed {
+		s.refused.add(r)
+	}
+	if !recent || !signed {
 		writeError(w, http.StatusForbidden, "mailbox: not a recent fetch by the lease's provider")
 		return
 	}
-	records, err := s.current(r.Context(), recipient, finalized)
+	records, err := s.current(r.Context(), head, recipient)
 	if err != nil {
 		s.peerChainError(w, recipient, err)
 		return

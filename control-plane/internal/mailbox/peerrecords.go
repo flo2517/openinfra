@@ -28,6 +28,8 @@ const (
 	// A network has 15 peers for a lease; the rest is room for members that
 	// left. Past it the record put longest ago goes.
 	maxSendersPerRecipient = 32
+	// What all records may take together, far above what running networks need.
+	maxPeerStoreBytes = 64 << 20
 	// How far from the finalized head a fetch's block may be, either way.
 	peerFetchWindowBlocks = 100
 	// The furthest deadline taken: a record lives 1,200 blocks, and the
@@ -80,6 +82,14 @@ type Membership struct {
 
 // MeshValidator is the chain surface peer records need besides ChainValidator.
 type MeshValidator interface {
+	// AtHead fixes the finalized head, so that one request reads one state.
+	AtHead(ctx context.Context) (MeshHead, error)
+}
+
+// MeshHead is the chain at one finalized block.
+type MeshHead interface {
+	FinalizedBlock() uint64
+	Lease(ctx context.Context, leaseID uint64) (LeaseFacts, bool, error)
 	Membership(ctx context.Context, leaseID uint64) (Membership, bool, error)
 	// PresentKey is the key that signs for the account now (ADR-049
 	// Amendment 6): Keys.CurrentKey, or the account itself.
@@ -104,22 +114,39 @@ func decodeMembership(value []byte) (Membership, error) {
 	return membership, nil
 }
 
-func (v *RPCValidator) finalizedStorage(ctx context.Context, key string) ([]byte, bool, error) {
-	head, err := v.rpc.FinalizedHead(ctx)
+type rpcHead struct {
+	rpc    *blockchainbridge.RPCClient
+	hash   string
+	number uint64
+}
+
+// AtHead reads the finalized head once; what follows is read at that block.
+func (v *RPCValidator) AtHead(ctx context.Context) (MeshHead, error) {
+	hash, number, err := v.finalized(ctx)
 	if err != nil {
-		return nil, false, fmt.Errorf("%w: finalized head: %v", ErrChainUnavailable, err)
+		return nil, err
 	}
-	value, found, err := v.rpc.Storage(ctx, key, head)
+	return &rpcHead{v.rpc, hash, number}, nil
+}
+
+func (h *rpcHead) FinalizedBlock() uint64 { return h.number }
+
+func (h *rpcHead) Lease(ctx context.Context, leaseID uint64) (LeaseFacts, bool, error) {
+	return leaseAt(ctx, h.rpc, h.hash, leaseID)
+}
+
+func (h *rpcHead) storage(ctx context.Context, key string) ([]byte, bool, error) {
+	value, found, err := h.rpc.Storage(ctx, key, h.hash)
 	if err != nil {
 		return nil, false, fmt.Errorf("%w: storage read: %v", ErrChainUnavailable, err)
 	}
 	return value, found, nil
 }
 
-// Membership reads Mesh.Memberships[lease_id] at the finalized head. A chain
-// without the pallet holds nothing there, so every record is refused.
-func (v *RPCValidator) Membership(ctx context.Context, leaseID uint64) (Membership, bool, error) {
-	value, found, err := v.finalizedStorage(ctx, blockchainbridge.MeshMembershipStorageKey(leaseID))
+// Membership reads Mesh.Memberships[lease_id]. A chain without the pallet
+// holds nothing there, so every record is refused.
+func (h *rpcHead) Membership(ctx context.Context, leaseID uint64) (Membership, bool, error) {
+	value, found, err := h.storage(ctx, blockchainbridge.MeshMembershipStorageKey(leaseID))
 	if err != nil || !found {
 		return Membership{}, false, err
 	}
@@ -130,9 +157,9 @@ func (v *RPCValidator) Membership(ctx context.Context, leaseID uint64) (Membersh
 	return membership, true, nil
 }
 
-// PresentKey reads Keys.CurrentKey[account] at the finalized head.
-func (v *RPCValidator) PresentKey(ctx context.Context, account [32]byte) ([32]byte, error) {
-	value, found, err := v.finalizedStorage(ctx, blockchainbridge.MapStorageKey("Keys", "CurrentKey", account[:]))
+// PresentKey reads Keys.CurrentKey[account].
+func (h *rpcHead) PresentKey(ctx context.Context, account [32]byte) ([32]byte, error) {
+	value, found, err := h.storage(ctx, blockchainbridge.MapStorageKey("Keys", "CurrentKey", account[:]))
 	if err != nil || !found {
 		return account, err
 	}
@@ -158,11 +185,13 @@ type PeerRecordStore struct {
 	records       map[uint64]map[uint64]heldPeerRecord
 	maxRecipients int
 	puts          uint64
+	// size is the bytes held, never above maxBytes.
+	size, maxBytes int
 }
 
 // NewPeerRecordStore bounds the recipients held for.
 func NewPeerRecordStore(maxRecipients int) *PeerRecordStore {
-	return &PeerRecordStore{records: map[uint64]map[uint64]heldPeerRecord{}, maxRecipients: max(maxRecipients, 1)}
+	return &PeerRecordStore{records: map[uint64]map[uint64]heldPeerRecord{}, maxRecipients: max(maxRecipients, 1), maxBytes: maxPeerStoreBytes}
 }
 
 // put keeps the record if it comes after the one held from this sender. The
@@ -173,7 +202,7 @@ func (s *PeerRecordStore) put(recipient, sender, finalized uint64, record heldPe
 	defer s.mu.Unlock()
 	senders, ok := s.records[recipient]
 	if !ok {
-		if len(s.records) >= s.maxRecipients {
+		if len(s.records) >= s.maxRecipients || s.size+len(record.bytes) > s.maxBytes {
 			return ErrStoreFull
 		}
 		senders = map[uint64]heldPeerRecord{}
@@ -185,15 +214,25 @@ func (s *PeerRecordStore) put(recipient, sender, finalized uint64, record heldPe
 			record.sequence == held.sequence && !bytes.Equal(record.bytes, held.bytes)) {
 		return ErrStaleRecord
 	}
-	if !known && len(senders) >= maxSendersPerRecipient {
-		oldest, first := uint64(0), true
+	replaced, full := held, !known && len(senders) >= maxSendersPerRecipient
+	oldest := sender
+	if full {
+		first := true
 		for id, other := range senders {
 			if first || other.put < senders[oldest].put {
 				oldest, first = id, false
 			}
 		}
+		replaced = senders[oldest]
+	}
+	size := s.size - len(replaced.bytes) + len(record.bytes)
+	if size > s.maxBytes {
+		return ErrStoreFull
+	}
+	if full {
 		delete(senders, oldest)
 	}
+	s.size = size
 	s.puts++
 	record.put = s.puts
 	record.bytes = bytes.Clone(record.bytes)
@@ -223,9 +262,11 @@ func (s *PeerRecordStore) drop(recipient uint64, record senderRecord) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	senders := s.records[recipient]
-	if held, ok := senders[record.sender]; !ok || held.put != record.put {
+	held, ok := senders[record.sender]
+	if !ok || held.put != record.put {
 		return
 	}
+	s.size -= len(held.bytes)
 	delete(senders, record.sender)
 	if len(senders) == 0 {
 		delete(s.records, recipient)
@@ -236,6 +277,9 @@ func (s *PeerRecordStore) drop(recipient uint64, record senderRecord) {
 func (s *PeerRecordStore) forget(recipient uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for _, held := range s.records[recipient] {
+		s.size -= len(held.bytes)
+	}
 	delete(s.records, recipient)
 }
 
