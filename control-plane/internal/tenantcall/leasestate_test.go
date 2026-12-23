@@ -44,7 +44,7 @@ func TestAnUnknownRuntimeIsRefused(t *testing.T) {
 	if err := CheckRuntime(32, 21); err != nil {
 		t.Fatalf("the runtime on main after #721 must pass: %v", err)
 	}
-	if err := CheckRuntime(33, 21); !errors.Is(err, ErrUnknownRuntime) {
+	if err := CheckRuntime(35, 22); !errors.Is(err, ErrUnknownRuntime) {
 		t.Fatalf("an unknown runtime must be refused: %v", err)
 	}
 }
