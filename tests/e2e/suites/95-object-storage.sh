@@ -17,7 +17,8 @@
 # object under the tenant's read grant (ADR-068 Amendment 1), and is refused
 # with an expired grant, with another key's, for an object outside it and once
 # the lease has ended; `repair --all` restores a node's lost copies and
-# publishes the bucket again; `rm` leaves no blob on any node.
+# publishes the bucket again, and left running it waits for a node that comes
+# back; `rm` leaves no blob on any node.
 #
 # Needs the Compose stack (`make dev-up`). Not in CI, like the other suites
 # that need it.
@@ -284,6 +285,51 @@ grep -q "3 object(s) checked: 0 repaired" <<<"$output" || fail "repair --all aga
 "${compose[@]}" start control-plane >/dev/null || fail "restarting the control plane"
 wait_service_healthy control-plane 60 || fail "control-plane did not become healthy again"
 log "a bucket was published, recovered without its index and unpublished"
+
+# `repair --all --every`: left running. A node that is stopped and back within
+# the grace costs no copy; a copy a node says it lost is restored at the next
+# pass, without waiting.
+restart_node_1() {
+  ( cd "$work/node-1" || exit 1
+    eval "$(agent_client_tls_env)"
+    eval "$(agent_server_tls_env)"
+    exec "$E2E_BIN_DIR/agent-cli" start >>"$work/node-1/start.log" 2>&1
+  ) &
+  echo $! >"$work/node-1/agent.pid"
+  register_cleanup "kill $! >/dev/null 2>&1 || true; wait $! 2>/dev/null || true"
+}
+passes() {
+  # passes <n> -- the loop has finished at least <n> passes.
+  (($(grep -c 'object(s) checked' "$work/loop.log" || true) >= $1))
+}
+pass_is() {
+  # pass_is <n> <what it says>
+  wait_until 200 5 "pass $1 of repair --every" passes "$1" || fail "no pass $1: $(cat "$work/loop.log")"
+  [[ "$(grep 'object(s) checked' "$work/loop.log" | sed -n "$1p")" == "$2" ]] \
+    || fail "pass $1: $(cat "$work/loop.log")"
+}
+written() {
+  # written <node> -- when each of its blobs was written.
+  blob_files "$1" | sort | xargs -r stat -c '%n %y'
+}
+before="$(written 1)"
+node_1="$(cat "$work/node-1/agent.pid")"
+stopped() { ! kill -0 "$1" 2>/dev/null; }
+kill "$node_1"
+wait_until 30 1 "node 1 to stop" stopped "$node_1" || fail "node 1 did not stop"
+"$tenantctl" object repair --all --every 1m --index "$work/index.json" --root "$work/root.seed" \
+  --key "$work/storage.key" --chain "$chain" --nodes "$node_list" >"$work/loop.log" 2>&1 &
+loop_pid=$!
+register_cleanup "kill $loop_pid >/dev/null 2>&1 || true; wait $loop_pid 2>/dev/null || true"
+pass_is 1 "3 object(s) checked: 0 repaired, 3 waiting, 0 not repaired"
+restart_node_1
+pass_is 2 "3 object(s) checked: 0 repaired, 0 waiting, 0 not repaired"
+[[ "$(written 1)" == "$before" ]] || fail "a node back within the grace was written to again"
+while IFS= read -r blob; do rm "$blob"; done < <(blob_files 1)
+pass_is 3 "3 object(s) checked: 3 repaired, 0 waiting, 0 not repaired"
+kill "$loop_pid"
+wait "$loop_pid" || fail "repair --every did not stop cleanly: $(cat "$work/loop.log")"
+log "repair left running waited for a node that came back, and restored a lost copy"
 
 kill "$(cat "$work/node-1/agent.pid")"
 round_trip big

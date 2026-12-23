@@ -56,7 +56,8 @@ tenantctl object repair --all $base --root root.seed --nodes $nodes --every 1h -
 - It runs only where you start it. Without `--every` it makes one pass and ends, with an error if an object is still short of copies, so a scheduler of your own can call it instead.
 - `--nodes` are the nodes that may take a new copy. Give more than three: with exactly three, a node that is gone for good has nothing to replace it.
 - Each pass asks every holder for one random part of every object, as `audit` does, so a partly damaged copy is found only by chance. An object that needs repair has every copy read in full.
-- An object that still answers from two accounts is left alone for `--grace` (24h) before it is copied again, so that a node which restarts costs nothing. Below two it is repaired at once. The grace starts again when the command does.
+- While a node does not answer, an object that still answers from two accounts is left alone for `--grace` (24h) before it is copied again, so that a restart costs nothing. Below two, or when a node says a copy is gone or damaged, it is repaired at once. The grace starts again when the command does.
+- A repair that fails for an object with two copies is tried again after `--grace`, not at the next pass: each attempt reads every copy.
 - It deletes nothing: a node that is gone stays listed for the object, so that `rm` still asks it to delete.
 - While it runs, it holds your storage key and secrets root in memory, and the wallet's key if you give `--wallet`. Publishing pays a fee each time copies moved. A bucket with changes you have not published is not published for you.
 - One command looks after one index. The S3 gateway keeps one per bucket (`<buckets>/<bucket>.json`).

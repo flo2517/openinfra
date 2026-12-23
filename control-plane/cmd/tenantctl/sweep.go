@@ -126,7 +126,7 @@ func printSweep(report tenantobjects.SweepReport, stdout, stderr io.Writer) (rep
 			fmt.Fprintf(stdout, "repaired\t%q\t%d copies answered before\n", result.Name, result.Answering)
 		case tenantobjects.SweepWaiting:
 			waiting++
-			fmt.Fprintf(stdout, "waiting\t%q\t%d copies answer; copied again in %s if it stays so\n",
+			fmt.Fprintf(stdout, "waiting\t%q\t%d copies answer; repair in %s if it stays so\n",
 				result.Name, result.Answering, result.Remaining.Round(time.Second))
 		case tenantobjects.SweepFailed:
 			failed++

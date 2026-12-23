@@ -20,13 +20,22 @@ type Sweeper struct {
 	// Nodes may take a new copy, as for Repair.
 	Nodes []NodeAddress
 	// Grace is how long an object that still has a quorum of copies is left
-	// alone before it is copied again, so that a node which restarts costs
-	// nothing. An object below the quorum is repaired at once.
+	// alone while a holder does not answer, so that a node which restarts costs
+	// nothing, and how long a failed repair of such an object waits before the
+	// next one. An object below the quorum is repaired at once, and so is one
+	// that a holder says it no longer has.
 	Grace time.Duration
 
 	now func() time.Time
-	// short is when each object was first seen under Replicas, by name and blob.
-	short map[string]time.Time
+	// short is what is remembered of each object under Replicas, by name and
+	// blob.
+	short map[string]shortObject
+}
+
+type shortObject struct {
+	// due is when an object with a quorum may next be repaired.
+	due    time.Time
+	failed bool
 }
 
 // SweepAction is what a pass did about an object short of copies.
@@ -35,7 +44,7 @@ type SweepAction int
 const (
 	// SweepRepaired: the object has Replicas good copies again.
 	SweepRepaired SweepAction = iota
-	// SweepWaiting: it has a quorum, and its grace is running.
+	// SweepWaiting: it has a quorum, and is left until its grace ends.
 	SweepWaiting
 	// SweepFailed: it is still short; Err says why.
 	SweepFailed
@@ -78,7 +87,7 @@ func (w *Sweeper) Pass(ctx context.Context) (SweepReport, error) {
 	if clock == nil {
 		clock = time.Now
 	}
-	seen := map[string]time.Time{}
+	seen := map[string]shortObject{}
 	// A node that could not be reached is not dialled again for the audits of
 	// this pass: each attempt may take a minute.
 	unreachable := map[string]error{}
@@ -96,6 +105,8 @@ func (w *Sweeper) Pass(ctx context.Context) (SweepReport, error) {
 		}
 		report.Checked++
 		accounts := map[[32]byte]bool{}
+		// lost: a holder answered, and its copy is gone or wrong.
+		lost := false
 		for _, holder := range entry.Holders {
 			address, err := ParseNodeAddress(holder)
 			if err != nil || unreachable[holder] != nil {
@@ -106,8 +117,11 @@ func (w *Sweeper) Pass(ctx context.Context) (SweepReport, error) {
 				accounts[address.Account] = true
 				continue
 			}
-			if code := status.Code(err); code == codes.Unavailable || code == codes.DeadlineExceeded {
+			switch code := status.Code(err); {
+			case code == codes.Unavailable || code == codes.DeadlineExceeded:
 				unreachable[holder] = err
+			case code == codes.NotFound || code == codes.DataLoss || errors.Is(err, ErrCorrupt):
+				lost = true
 			}
 		}
 		if err := ctx.Err(); err != nil {
@@ -119,13 +133,17 @@ func (w *Sweeper) Pass(ctx context.Context) (SweepReport, error) {
 
 		key := object.Name + "\x00" + string(id[:])
 		result := SweepResult{Name: object.Name, Answering: len(accounts)}
-		since, known := w.short[key]
+		state, known := w.short[key]
 		if !known {
-			since = clock()
+			state.due = clock().Add(w.Grace)
 		}
-		if waited := clock().Sub(since); len(accounts) >= WriteQuorum && waited < w.Grace {
-			seen[key] = since
-			result.Action, result.Remaining = SweepWaiting, w.Grace-waited
+		// What is gone does not come back: only silence is worth waiting for.
+		if lost && !state.failed {
+			state.due = clock()
+		}
+		if left := state.due.Sub(clock()); len(accounts) >= WriteQuorum && left > 0 {
+			seen[key] = state
+			result.Action, result.Remaining = SweepWaiting, left
 			report.Short = append(report.Short, result)
 			continue
 		}
@@ -135,8 +153,9 @@ func (w *Sweeper) Pass(ctx context.Context) (SweepReport, error) {
 		case errors.Is(err, ErrNoSuchObject):
 			continue
 		case err != nil:
-			// Keeps its date, so that the next pass tries at once.
-			seen[key] = since
+			// A repair reads every copy in full: with a quorum left, it is not
+			// tried again at every pass.
+			seen[key] = shortObject{due: clock().Add(w.Grace), failed: true}
 			result.Action, result.Err = SweepFailed, err
 		default:
 			result.Action = SweepRepaired
