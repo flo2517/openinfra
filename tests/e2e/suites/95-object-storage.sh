@@ -133,7 +133,9 @@ e2e_reader() {
   E2E_CHAIN="$chain" go test -C "$repo_root/control-plane" -tags e2e -count=1 -run "^$1\$" \
     ./pkg/tenantobjects/ >"$work/grant.log" 2>&1 || fail "$2: $(cat "$work/grant.log")"
 }
-lease=$((9000000000 + RANDOM))
+# Below the lease pallet's RESERVED_ID_BASE (2^32): `create_lease` refuses the
+# ids above it, which belong to on-chain scheduling.
+lease=$((4000000000 + RANDOM))
 E2E_BRIDGE_KEY="$repo_root/deployments/local/certs/bridge-key.pem" E2E_PROVIDER="${accounts[2]}" \
   E2E_LEASE="$lease" E2E_CONSUMER_OUT="$work/consumer" e2e_reader TestE2ECreateLease "no lease for node 3"
 consumer="$(cat "$work/consumer")"
@@ -261,9 +263,10 @@ grep -q '"e2e-published"' <<<"$output" || fail "buckets: $output"
 # first index is then behind.
 output="$(bucket publish "$work/recovered.json" --bucket e2e-published --nodes "$node_list")" || fail "publish again"
 grep -q "sequence 2" <<<"$output" || fail "publish again: $output"
-if bucket publish "$work/index.json" --bucket e2e-published --nodes "$node_list" >/dev/null 2>&1; then
+if output="$(bucket publish "$work/index.json" --bucket e2e-published --nodes "$node_list" 2>&1)"; then
   fail "a stale index published over a newer one"
 fi
+grep -q "published from elsewhere since" <<<"$output" || fail "the stale publication was refused for another reason: $output"
 bucket pull "$work/index.json" --bucket e2e-published --nodes "$node_list" >/dev/null || fail "pull after publish"
 # Removing the record also removes the manifests, so that rm can leave the
 # nodes empty below.
