@@ -1011,12 +1011,35 @@ func deleteListedHeads(dir string, leaseID uint64, stream observationbatch.Strea
 	if err != nil {
 		return err
 	}
-	var failures []error
+	var nodeList []tenantobjects.NodeAddress
 	for _, value := range splitLocators(nodesValue) {
 		node, err := tenantobjects.ParseNodeAddress(value)
 		if err != nil {
 			return err
 		}
+		nodeList = append(nodeList, node)
+	}
+	// SG28: before anything is deleted, every node must hold the bytes the tenant has under each
+	// name: the blob id of the local file is what the node lists for it.
+	want := make(map[string]tenantobjects.Hash, len(names))
+	for _, name := range names {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			return fmt.Errorf("read %s to check it: %w", name, err)
+		}
+		id, err := tenantobjects.BlobIDOf(data)
+		if err != nil {
+			return err
+		}
+		want[strings.ReplaceAll(name, "_", "/")] = id
+	}
+	for _, node := range nodeList {
+		if err := store.CheckNamedIDs(context.Background(), node, want); err != nil {
+			return err
+		}
+	}
+	var failures []error
+	for _, node := range nodeList {
 		// One call per segment (SG26): the node lists the common prefix of a call, so a segment's
 		// own prefix keeps each listing short. A stop names where it was, so a run can resume.
 		del := func(ctx context.Context, names []string) ([]string, error) {
