@@ -12,7 +12,10 @@ pub const PASSWORD_FILE_ENV: &str = "POSTGRES_PASSWORD_FILE";
 /// The secret name the password is stored under in the secret store.
 pub const PASSWORD_SECRET_NAME: &str = "postgres_password";
 /// Where PostgreSQL keeps its data inside the container.
-pub const DATA_DIR: &str = "/var/lib/postgresql/data";
+/// The volume's mount point: the whole PostgreSQL 18 tree, so the data is on the quota'd, retained volume (DR6).
+pub const DATA_DIR: &str = "/var/lib/postgresql";
+/// The data directory, set explicitly: the PostgreSQL 18 image keeps its data under the mount point (DR6).
+pub const PGDATA: &str = "/var/lib/postgresql/18/docker";
 
 /// The Agent's own access file, in the secret mount (DP16 revision 3): applied at every start with
 /// `-c hba_file=`, so the entrypoint's appended line is in a file nobody reads.
@@ -61,14 +64,20 @@ pub fn validate_scram_verifier(verifier: &str) -> Result<(), PgError> {
     if !(4096..=1_000_000).contains(&iterations) {
         return Err(refused());
     }
-    let b64 = |text: &str, decoded_len: usize| {
-        text.len() == base64_len(decoded_len)
-            && text
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+    // DR2: strict base64. The value must decode, re-encode to the same text (canonical padding, no stray '='),
+    // and decode to the exact length. PostgreSQL hashes any other text as a clear password (DL16).
+    use base64::Engine;
+    let strict = |text: &str, min_len: usize, exact: Option<usize>| {
+        match base64::engine::general_purpose::STANDARD.decode(text) {
+            Ok(bytes) => {
+                bytes.len() >= min_len
+                    && exact.is_none_or(|n| bytes.len() == n)
+                    && base64::engine::general_purpose::STANDARD.encode(&bytes) == text
+            }
+            Err(_) => false,
+        }
     };
-    if !(salt.len() >= 16 && b64(salt, salt.len() * 3 / 4)) || !b64(stored, 32) || !b64(server, 32)
-    {
+    if !strict(salt, 16, None) || !strict(stored, 32, Some(32)) || !strict(server, 32, Some(32)) {
         return Err(refused());
     }
     Ok(())
@@ -77,6 +86,17 @@ pub fn validate_scram_verifier(verifier: &str) -> Result<(), PgError> {
 /// DP16 revision 3.1: the certificate's public key (SPKI, DER) hashes to `server_key` in the signed
 /// block. The pin is what the tenant's client checks; the Agent refuses to start otherwise. The
 /// private key's match with the certificate is checked separately (not yet: needs a signing crate).
+/// DR5: the server's certificate, key and signed pin are checked together, as one decision. The pin must
+/// hash the certificate's public key, and the key must be the certificate's own (DP16 sections 2 and 5).
+pub fn check_server_identity(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    server_key_pin: &[u8],
+) -> Result<(), PgError> {
+    check_server_pin(cert_pem, server_key_pin)?;
+    check_server_key_pair(cert_pem, key_pem)
+}
+
 pub fn check_server_pin(cert_pem: &[u8], server_key: &[u8]) -> Result<(), PgError> {
     use sha2::{Digest, Sha256};
     let refused = |why: &str| {
@@ -199,6 +219,13 @@ pub struct DataDirFacts<'a> {
 /// or one recorded for another lease, is refused: it is never started, and never initialised over.
 pub fn start_mode(facts: &DataDirFacts) -> Result<StartMode, PgError> {
     if !facts.present {
+        // DR3: a record or a marker with no directory means the volume did not mount. Refuse; never
+        // initialise an empty database in its place.
+        if facts.recorded_lease.is_some() || facts.completion_marker.is_some() {
+            return Err(PgError::Refused(
+                "the data directory is missing but this database has a record or a marker; it is not initialised".into(),
+            ));
+        }
         return Ok(StartMode::FirstStart);
     }
     match facts.pg_version.map(str::trim) {
@@ -260,11 +287,6 @@ pub fn init_script_mounted(mode: StartMode) -> bool {
     mode == StartMode::FirstStart
 }
 
-/// Length of the padded base64 text of `bytes` bytes.
-fn base64_len(bytes: usize) -> usize {
-    bytes.div_ceil(3) * 4
-}
-
 /// The init script (DP16 revision 3): creates the tenant's role with the verified SCRAM verifier, and
 /// its database owned by that role. The role is not a superuser and cannot create roles or databases.
 /// The identifiers are validated plain names, quoted; the verifier is validated and contains no quote.
@@ -290,29 +312,52 @@ pub fn init_sql(database: &str, role: &str, verifier: &str) -> Result<String, Pg
 /// The access file (DP16 revision 3): the Agent's superuser reaches the local socket only, with its password; the tenant's role reaches its own
 /// database over TLS with SCRAM and nothing else; every other connection is rejected.
 pub fn hba_conf(database: &str, role: &str) -> Result<String, PgError> {
+    // Plain lower-case identifiers only (DR1): quoted in the file, so no keyword in the access file
+    // ("all", "replication", "sameuser", "samerole") can change its meaning.
     let identifier = |name: &str| {
         !name.is_empty()
             && name.len() <= 63
             && !name.starts_with(|c: char| c.is_ascii_digit())
-            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
     };
     if !identifier(database) || !identifier(role) {
         return Err(PgError::Refused(
-            "the database and role names must be plain identifiers".into(),
+            "the database and role names must be lower-case plain identifiers".into(),
         ));
     }
+    const RESERVED_DATABASES: &[&str] = &[
+        "all",
+        "replication",
+        "sameuser",
+        "samerole",
+        "samenet",
+        "template0",
+        "template1",
+        "postgres",
+    ];
+    if RESERVED_DATABASES.contains(&database) {
+        return Err(PgError::Refused(format!(
+            "the database name {database} is reserved"
+        )));
+    }
+    if role == "postgres" || role.starts_with("pg_") || role == ADMIN_USER || role == "all" {
+        return Err(PgError::Refused(format!(
+            "the role name {role} is reserved"
+        )));
+    }
+    // DP16 section 4: the client range is samenet, every network the container is attached to (DL17 keeps
+    // the container on its tenant network only), never 0.0.0.0/0 or ::/0.
     Ok(format!(
-        "# Written by the Agent (DP16 revision 3). Applied with -c hba_file=.\n\
-         local all openinfra_admin scram-sha-256\n\
-         hostssl {database} {role} 0.0.0.0/0 scram-sha-256\n\
-         hostssl {database} {role} ::/0 scram-sha-256\n\
+        "# Written by the Agent (DP16 revision 4, section 4). Applied with -c hba_file=.\n\
+         local all {ADMIN_USER} scram-sha-256\n\
+         hostssl \"{database}\" \"{role}\" samenet scram-sha-256\n\
          host all all all reject\n\
          local all all reject\n"
     ))
 }
 
-/// The server's arguments (DP16 revision 3). The entrypoint passes them to its temporary init server
-/// too, so the file and TLS apply in the init phase as well.
 pub fn server_command() -> Vec<String> {
     let dir = SECRETS_MOUNT_PATH;
     vec![
@@ -364,13 +409,77 @@ mod access_tests {
         // The Agent's superuser on the local socket, with its password (peer would refuse it, DP16 3.2).
         assert!(conf.contains("local all openinfra_admin scram-sha-256"));
         assert!(!conf.contains("peer"));
-        assert!(conf.contains("hostssl tenantdb tenant_app 0.0.0.0/0 scram-sha-256"));
+        assert!(conf.contains("hostssl \"tenantdb\" \"tenant_app\" samenet scram-sha-256"));
+        assert!(!conf.contains("0.0.0.0/0") && !conf.contains("::/0"));
         assert!(!conf
             .lines()
             .any(|l| l.starts_with("host ") && !l.ends_with("reject")));
         assert!(conf
             .trim_end()
             .ends_with("host all all all reject\nlocal all all reject"));
+    }
+
+    #[test]
+    fn reserved_and_upper_case_names_are_refused_in_the_access_file() {
+        for db in [
+            "all",
+            "replication",
+            "sameuser",
+            "samerole",
+            "template1",
+            "postgres",
+            "Tenant",
+        ] {
+            assert!(
+                hba_conf(db, "tenant_app").is_err(),
+                "database {db} must be refused"
+            );
+        }
+        for role in [
+            "all",
+            "postgres",
+            "pg_read_all_data",
+            "openinfra_admin",
+            "Tenant",
+        ] {
+            assert!(
+                hba_conf("tenantdb", role).is_err(),
+                "role {role} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn the_verifier_must_be_strict_base64_with_exact_lengths() {
+        let good = "SCRAM-SHA-256$4096:c2FsdHNhbHRzYWx0c2FsdA==$".to_string()
+            + &"A".repeat(43)
+            + "=:"
+            + &"A".repeat(43)
+            + "=";
+        assert!(validate_scram_verifier(&good).is_ok());
+        // A stored key with '=' in the middle, of the right length (DR2).
+        let bad = good.replacen(&"A".repeat(43), &format!("{}=", "A".repeat(42)), 1);
+        assert!(validate_scram_verifier(&bad).is_err());
+    }
+
+    #[test]
+    fn a_missing_directory_with_a_record_or_marker_is_refused_not_initialised() {
+        let facts = DataDirFacts {
+            present: false,
+            pg_version: None,
+            recorded_lease: Some("lease-1"),
+            spec_lease: "lease-1",
+            completion_marker: Some("lease-1"),
+        };
+        assert!(start_mode(&facts).is_err());
+        let fresh = DataDirFacts {
+            present: false,
+            pg_version: None,
+            recorded_lease: None,
+            spec_lease: "lease-1",
+            completion_marker: None,
+        };
+        assert!(matches!(start_mode(&fresh), Ok(StartMode::FirstStart)));
     }
 
     #[test]
@@ -420,7 +529,7 @@ mod tenant_material_tests {
             "SCRAM-SHA-256$4096:{}${}:{}",
             "c2FsdHNhbHRzYWx0c2FsdA==",
             "A".repeat(43) + "=",
-            "B".repeat(43) + "="
+            "A".repeat(43) + "="
         )
     }
 
@@ -581,7 +690,7 @@ mod revision_four_tests {
             "SCRAM-SHA-256$4096:{}${}:{}",
             "c2FsdHNhbHRzYWx0c2FsdA==",
             "A".repeat(43) + "=",
-            "B".repeat(43) + "="
+            "A".repeat(43) + "="
         );
         let sql = init_sql("tenantdb", "tenant_app", &verifier).expect("sql");
         let last = sql.trim_end().lines().last().expect("a line");
@@ -610,7 +719,14 @@ mod restart_tests {
 
     #[test]
     fn an_absent_data_directory_is_a_first_start_with_the_init_script() {
-        let mode = start_mode(&facts(false, None, None, "lease-1")).expect("mode");
+        let absent = DataDirFacts {
+            present: false,
+            pg_version: None,
+            recorded_lease: None,
+            spec_lease: "lease-1",
+            completion_marker: None,
+        };
+        let mode = start_mode(&absent).expect("mode");
         assert_eq!(mode, StartMode::FirstStart);
         assert!(init_script_mounted(mode));
     }
