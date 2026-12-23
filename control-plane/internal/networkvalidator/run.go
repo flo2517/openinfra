@@ -3,6 +3,7 @@ package networkvalidator
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -262,6 +263,25 @@ func scoredFailed(err error, registered, recentlyLive bool) bool {
 	return errors.Is(err, errNoSignedRecord) && !recentlyLive
 }
 
+// unattemptedEvidenceHash is the payload_hash of a failed score with no challenge
+// behind it: there is no payload to hash. The pallet refuses a payload_hash that
+// another validator already submitted for the round (CopiedEvidence), so each
+// validator's must be its own. The nonce keeps it unpredictable, as a challenge's
+// random payload does: nobody can submit it first to block this validator.
+func unattemptedEvidenceHash(self [32]byte, key roundKey, reason string) ([32]byte, error) {
+	var nonce [32]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return [32]byte{}, err
+	}
+	input := append([]byte("openinfra-unattempted-challenge-v1\x00"), nonce[:]...)
+	input = append(input, self[:]...)
+	input = append(input, key.provider[:]...)
+	input = binary.LittleEndian.AppendUint64(input, key.round)
+	input = append(input, byte(key.dimension))
+	input = append(input, reason...)
+	return sha256.Sum256(input), nil
+}
+
 // RecentLiveWindow: a provider that entered the live set this recently is not
 // scored failed for a missing record (RR9b). Its record may simply not have
 // reached a mailbox yet.
@@ -359,7 +379,12 @@ func challengeAndSubmit(ctx context.Context, cfg LoopConfig, self [32]byte, key 
 		// UnscoredRetryInterval.
 		if scoredFailed(err, registered, ls.recentlyLive(key.provider, time.Now())) {
 			logger.Warn("networkvalidator: no signed record and every mailbox answered 404; scored failed", "reason", err.Error())
-			result = ChallengeResult{ScoreBps: failingScoreBps, SampleCount: 1, Reason: err.Error()}
+			hash, hashErr := unattemptedEvidenceHash(self, key, err.Error())
+			if hashErr != nil {
+				logger.Error("networkvalidator: could not build the evidence hash, submitting nothing yet", "error", hashErr)
+				return
+			}
+			result = ChallengeResult{ScoreBps: failingScoreBps, SampleCount: 1, PayloadHash: hash, Reason: err.Error()}
 		} else {
 			lastUnscored[key] = time.Now()
 			logger.Warn("networkvalidator: could not attempt challenge; submitting nothing, retrying after the backoff", "error", err)

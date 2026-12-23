@@ -829,3 +829,55 @@ func TestRunSubmitsNothingWhenTheValidatorLeavesDuringAChallenge(t *testing.T) {
 		t.Errorf("%d submissions after leaving the active set, want 0", got)
 	}
 }
+
+// Every validator scores a live provider with no signed record as failed, and the
+// pallet refuses a second submission with a payload_hash it already holds for the
+// round (CopiedEvidence). With one hash for all of them only one landed, the round
+// never reached its quorum, and the provider was never marked down (suite 96, run
+// 51289372116: "round ended without quorum" with submissions=1, every round).
+func TestValidatorsScoringAProviderWithNoRecordSendDistinctEvidence(t *testing.T) {
+	seen := map[[32]byte]bool{}
+	for range 3 {
+		_, agentPriv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chain := &fakeChain{blockNumber: 4200}
+		chainServer := httptest.NewServer(http.HandlerFunc(chain.handler))
+		defer chainServer.Close()
+		rpc, err := blockchainbridge.NewRPCClient(chainServer.URL, &http.Client{Timeout: 5 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		registrar := loadRegistrarFromPrivateKey(t, rpc, agentPriv)
+		self := registrar.Account()
+		chain.activeSetSCALE = scaleEncodeAccountIdVec([][32]byte{self})
+
+		provider := accountOf(rrKey(31))
+		var gets, dashboardHits atomic.Int32
+		box := fakeMailbox(t, accountOf(rrKey(32)), nil, &gets) // answers 404 for provider
+		dash := dashboardFor(t, provider, "198.51.100.9:7443", &dashboardHits)
+		client := clientFor(t, dash.URL, readerAt(t, rrNow, box.URL))
+		client.config.NoDashboardFallback = true
+
+		cfg := LoopConfig{Chain: rpc, Registrar: registrar, Challenger: client, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+		cfg.applyDefaults()
+		ls := newLiveState()
+		ls.update(map[[32]byte]uint8{provider: 2}, nil, time.Now().Add(-2*RecentLiveWindow))
+		key := roundKey{provider: provider, round: 42, dimension: blockchainbridge.DimensionCompute}
+		challengeAndSubmit(context.Background(), cfg, self, key, ls, map[roundKey]bool{}, map[roundKey]*pendingClose{}, map[roundKey]time.Time{})
+
+		if got := countEvidenceCalls(chain); got != 1 {
+			t.Fatalf("submit_evidence calls = %d, want 1", got)
+		}
+		call := chain.calls()[0]
+		hash := [32]byte(call[len(call)-32:]) // payload_hash is the last argument
+		if hash == [32]byte{} {
+			t.Error("the evidence carries an empty payload_hash")
+		}
+		if seen[hash] {
+			t.Error("two validators sent the same payload_hash: the chain keeps only the first")
+		}
+		seen[hash] = true
+	}
+}
