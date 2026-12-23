@@ -70,6 +70,10 @@ pub const LIVENESS_READ_TIMEOUT: std::time::Duration = std::time::Duration::from
 /// error, or a task that died before it sent. The closure never panics, from a blocking thread
 /// or from an async task, and it does not depend on the thread it runs on.
 ///
+/// LS7: a read that cannot be answered in time is `Unknown`, and the fetch waits (`NotYet`).
+/// Until a read answers, the function is not ended, so a lease whose end has passed while the
+/// view is blocked stays live for the fetch. Only an answer that says `Ended` ends it.
+///
 /// Called from an async task, the closure blocks that worker thread for up to `timeout` while it
 /// waits. The fetch runs on a blocking thread, so the closure is meant for that use.
 pub fn liveness_closure(
@@ -78,6 +82,10 @@ pub fn liveness_closure(
     this_provider: [u8; 32],
     timeout: std::time::Duration,
 ) -> LeaseLiveness {
+    // LS6: the highest finalized head this closure has seen. A read that answers with an older
+    // head (a lagging node) is checked against this one, so a lease that ended is not made live
+    // again by a stale answer.
+    let highest_head = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     std::sync::Arc::new(move |tenant: TenantAccount, lease: u64| {
         let (sender, receiver) = std::sync::mpsc::channel();
         let leases = std::sync::Arc::clone(&leases);
@@ -93,7 +101,12 @@ pub fn liveness_closure(
             let _ = sender.send(finalized);
         });
         let finalized = match receiver.recv_timeout(timeout + LIVENESS_BACKSTOP_MARGIN) {
-            Ok(finalized) => finalized,
+            Ok(Ok(Some(mut window))) => {
+                let seen = highest_head.fetch_max(window.head, std::sync::atomic::Ordering::SeqCst);
+                window.head = seen.max(window.head);
+                Ok(Some(window))
+            }
+            Ok(other) => other,
             Err(_) => Err(()),
         };
         live_read(finalized, tenant.account(), this_provider)
@@ -285,6 +298,38 @@ mod bridge_tests {
             LIVENESS_READ_TIMEOUT,
         );
         assert_eq!(closure(tenant(), 9), LiveRead::Live);
+    }
+
+    struct Sequence(std::sync::Mutex<std::collections::VecDeque<LeaseWindow>>);
+
+    #[async_trait::async_trait]
+    impl FinalizedLeaseWindows for Sequence {
+        async fn lease_window(&self, _: u64) -> Result<Option<LeaseWindow>, CallerAuthError> {
+            Ok(self.0.lock().unwrap().pop_front())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stale_head_cannot_make_an_ended_lease_live_again() {
+        let past_end = LeaseWindow {
+            view: LeaseView::new(AGENT, TENANT, LeaseViewState::Active),
+            ends_at: 1000,
+            head: 1001,
+        };
+        let stale = LeaseWindow {
+            head: 500,
+            ..past_end
+        };
+        let closure = liveness_closure(
+            std::sync::Arc::new(Sequence(std::sync::Mutex::new(
+                [past_end, stale].into_iter().collect(),
+            ))),
+            tokio::runtime::Handle::current(),
+            AGENT,
+            LIVENESS_READ_TIMEOUT,
+        );
+        assert_eq!(closure(tenant(), 9), LiveRead::Ended);
+        assert_eq!(closure(tenant(), 9), LiveRead::Ended);
     }
 
     #[tokio::test(flavor = "multi_thread")]
