@@ -757,6 +757,11 @@ impl LeaseLayers {
             .collect()
     }
 
+    /// The lease a name belongs to, for the serve path's liveness check (FN7).
+    pub fn key_of_name(&self, name: &LeaseName) -> Option<LeaseKey> {
+        self.by_name.get(name).copied()
+    }
+
     pub fn entry_by_name(&self, name: &LeaseName) -> Option<&LeaseEntry> {
         let key = self.by_name.get(name)?;
         self.by_key.get(key)
@@ -1079,6 +1084,19 @@ mod tests {
             parse_manifest(&d, &bytes),
             Err(AcceptError::UnsupportedMediaType(_))
         ));
+    }
+
+    // PL1: the bytes push-layers writes (no trailing newline) are accepted with their own digest,
+    // and the same bytes with a newline are refused, since that is not the canonical form.
+    #[test]
+    fn a_manifest_written_by_push_layers_is_accepted_and_a_newline_is_refused() {
+        let bytes: &[u8] = include_bytes!("../testdata/push-layers-manifest.json");
+        let digest = Digest::of(bytes);
+        assert!(parse_manifest(&digest, bytes).is_ok());
+        let mut with_newline = bytes.to_vec();
+        with_newline.push(b'\n');
+        let digest_with_newline = Digest::of(&with_newline);
+        assert!(parse_manifest(&digest_with_newline, &with_newline).is_err());
     }
 
     // The Go and Rust writers share these vectors (ADR-077 K1).
