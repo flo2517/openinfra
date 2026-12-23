@@ -15,7 +15,9 @@
 // must match it. The files must be exports or copies kept elsewhere: this
 // command cannot fetch entries that only a stopped Control Plane holds.
 //
-// rebuild replaces the whole index, or changes nothing if it refuses any log.
+// rebuild replaces the whole index, or changes nothing if it refuses any log: it
+// then names every refused lease. show prints the block the index was read at,
+// its limits, then one line per lease.
 // It holds no key, signs nothing and opens no port. -rpc must be a node the
 // operator trusts. For a provider-signed log it needs the state of the lease's
 // scheduling block, which a node that prunes old state no longer has.
@@ -65,11 +67,15 @@ func run(args []string, stdout io.Writer) error {
 			return errors.New(usage)
 		}
 		return withIndex(ctx, func(index *portal.Index) error {
+			asOf, err := index.AsOf(ctx)
+			if err != nil {
+				return err
+			}
 			rows, err := index.Rows(ctx)
 			if err != nil {
 				return err
 			}
-			return printRows(stdout, rows)
+			return printIndex(stdout, asOf, rows)
 		})
 	default:
 		return errors.New(usage)
@@ -118,11 +124,11 @@ func rebuild(ctx context.Context, args []string, stdout io.Writer) error {
 		return err
 	}
 	return withIndex(ctx, func(index *portal.Index) error {
-		rows, err := index.Rebuild(ctx, chain, logs, options)
+		rows, asOf, err := index.Rebuild(ctx, chain, logs, options)
 		if err != nil {
 			return fmt.Errorf("index unchanged: %w", err)
 		}
-		_, err = fmt.Fprintf(stdout, "index rebuilt: %d leases\n", len(rows))
+		_, err = fmt.Fprintf(stdout, "index rebuilt: %d leases, as of finalized block %d (%s)\n", len(rows), asOf.Block, asOf.Hash)
 		return err
 	})
 }
@@ -174,8 +180,23 @@ func withIndex(ctx context.Context, use func(*portal.Index) error) error {
 	return use(portal.NewIndex(pool))
 }
 
-func printRows(stdout io.Writer, rows []portal.Row) error {
+// limits is what the index cannot establish, printed with it.
+var limits = []string{
+	"the logs may be missing later entries: a log cut while its lease was running is not detected",
+	"the chain is read from one node its operator trusts",
+	"the workload id is the one the log's signer wrote: the chain does not hold it",
+}
+
+// printIndex prints one line for the index, then one per lease.
+func printIndex(stdout io.Writer, asOf portal.AsOf, rows []portal.Row) error {
 	encoder := json.NewEncoder(stdout)
+	if err := encoder.Encode(struct {
+		portal.AsOf
+		Leases int      `json:"leases"`
+		Limits []string `json:"limits"`
+	}{asOf, len(rows), limits}); err != nil {
+		return err
+	}
 	for _, row := range rows {
 		if err := encoder.Encode(row); err != nil {
 			return err

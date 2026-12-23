@@ -74,10 +74,11 @@ func (chain fakeChain) TenantCalls(_ context.Context, leaseID uint64, anchorHash
 	lease := chain[leaseID]
 	export := blockchainbridge.TenantExport{
 		Format: blockchainbridge.TenantExportFormat, Host: "node.example", Genesis: lease.Genesis,
-		Anchor: anchorHash, AnchorNumber: "100", Lease: strconv.FormatUint(leaseID, 10),
+		ProviderKeyHistory: len(lease.ProviderKeys) > 1,
+		Anchor:             anchorHash, AnchorNumber: "100", Lease: strconv.FormatUint(leaseID, 10),
 		Provider: "0x" + hex.EncodeToString(lease.Provider[:]), Consumer: "0x" + strings.Repeat("22", 32),
 		Bridge: "none", ResourceHash: "0x" + commitment, State: lease.State, HeadState: lease.State,
-		HeadNumber: strconv.FormatUint(lease.Head, 10), HeadHash: "0x" + strings.Repeat("44", 32),
+		HeadNumber: strconv.FormatUint(lease.Head, 10), HeadHash: lease.HeadHash,
 		ScheduledAt: "40", Scope: "consumer-signed", Answer: "not-verified", TerminalBlock: "none", HeadTerminalBlock: "none",
 	}
 	if lease.State == "completed" {
@@ -87,7 +88,25 @@ func (chain fakeChain) TenantCalls(_ context.Context, leaseID uint64, anchorHash
 }
 
 func leaseOf(provider [32]byte, state string) blockchainbridge.HeadLease {
-	return blockchainbridge.HeadLease{Genesis: genesis, Head: 120, Provider: provider, State: state}
+	return blockchainbridge.HeadLease{Genesis: genesis, Head: 120, HeadHash: "0x" + strings.Repeat("44", 32), Provider: provider, ProviderKeys: [][32]byte{provider}, State: state}
+}
+
+// rotated is lease after its provider changed its key to each of keys.
+func rotated(lease blockchainbridge.HeadLease, keys ...[32]byte) blockchainbridge.HeadLease {
+	lease.ProviderKeys = append([][32]byte{lease.Provider}, keys...)
+	return lease
+}
+
+// resign signs entries again with s, under the same subject.
+func resign(s signer, entries []eventlog.Entry) []eventlog.Entry {
+	var signed []eventlog.Entry
+	previous := eventlog.ZeroHash
+	for i, entry := range entries {
+		next := eventlog.Sign(s, entry.SubjectType, entry.SubjectID, uint64(i+1), previous, entry.EventType, entry.Payload, entry.ChainAnchor)
+		signed = append(signed, next)
+		previous = next.EventID
+	}
+	return signed
 }
 
 // attested signs a provider's log for one lease; steps are (event type, payload).
@@ -239,7 +258,7 @@ func TestAPortalRebuildsTheSameStateAndTwoPortalsAgree(t *testing.T) {
 
 	firstDatabase := newDatabase(t)
 	first := portal.NewIndex(firstDatabase)
-	if _, err := first.Rebuild(ctx, chain, logs, options); err != nil {
+	if _, _, err := first.Rebuild(ctx, chain, logs, options); err != nil {
 		t.Fatal(err)
 	}
 	before := rowsOf(t, first)
@@ -251,11 +270,12 @@ func TestAPortalRebuildsTheSameStateAndTwoPortalsAgree(t *testing.T) {
 		fromRecord.ContainerID != record.ContainerID || fromRecord.ErrorCode != record.ErrorCode || fromRecord.LeaseID != recordLease {
 		t.Fatalf("the Portal's row differs from the Control Plane's record:\nportal: %+v\nrecord: %+v", fromRecord, record)
 	}
-	if fromRecord.SignedBy != portal.SignedByControlPlane || fromRecord.Verdict != "not verified" {
+	if fromRecord.SignedBy != portal.SignedByControlPlane || fromRecord.Verdict != "not verified" || len(fromRecord.Reasons) == 0 {
 		t.Fatalf("a Control Plane's word must not read as verified: %+v", fromRecord)
 	}
 	if ended.State != "STOPPED" || ended.StopReason != "LEASE_COMPLETED" || ended.WhoAsked != "consumer-signed" ||
-		ended.Verdict != "verified" || ended.SignedBy != portal.SignedByProvider || ended.WorkloadID != "w-ended" {
+		ended.WhoScheduled != "consumer-signed" ||
+		ended.Verdict != "verified" || len(ended.Reasons) != 0 || ended.SignedBy != portal.SignedByProvider || ended.WorkloadID != "w-ended" {
 		t.Fatalf("unexpected ended lease: %+v", ended)
 	}
 	if running.State != "RUNNING" || running.ContainerID != "c1" || running.LeaseState != "active" {
@@ -269,7 +289,7 @@ func TestAPortalRebuildsTheSameStateAndTwoPortalsAgree(t *testing.T) {
 	if _, err := first.Rows(ctx); err == nil {
 		t.Fatal("the index survived the wipe: the test proves nothing")
 	}
-	if _, err := first.Rebuild(ctx, chain, logs, options); err != nil {
+	if _, _, err := first.Rebuild(ctx, chain, logs, options); err != nil {
 		t.Fatal(err)
 	}
 	if after := rowsOf(t, first); !reflect.DeepEqual(before, after) {
@@ -278,7 +298,7 @@ func TestAPortalRebuildsTheSameStateAndTwoPortalsAgree(t *testing.T) {
 
 	// Another Portal, its own database, the logs in another order.
 	second := portal.NewIndex(newDatabase(t))
-	if _, err := second.Rebuild(ctx, chain, []portal.Log{logs[2], logs[0], logs[1]}, options); err != nil {
+	if _, _, err := second.Rebuild(ctx, chain, []portal.Log{logs[2], logs[0], logs[1]}, options); err != nil {
 		t.Fatal(err)
 	}
 	if other := rowsOf(t, second); !reflect.DeepEqual(before, other) {
@@ -291,16 +311,18 @@ func TestAPortalRebuildsTheSameStateAndTwoPortalsAgree(t *testing.T) {
 func TestARefusedLogChangesNothing(t *testing.T) {
 	ctx := context.Background()
 	provider, stranger, controlPlane := newSigner(t), newSigner(t), newSigner(t)
-	const lease, other, active = attestedLease, attestedLease + 1, attestedLease + 2
+	const lease, other, active, turned, beside = attestedLease, attestedLease + 1, attestedLease + 2, attestedLease + 3, attestedLease + 4
 	chain := fakeChain{
 		lease:  leaseOf(provider.PublicKey(), "completed"),
 		other:  leaseOf(provider.PublicKey(), "completed"),
 		active: leaseOf(provider.PublicKey(), "active"),
+		beside: leaseOf(provider.PublicKey(), "active"),
+		turned: rotated(leaseOf(provider.PublicKey(), "completed"), newSigner(t).PublicKey()),
 	}
 	options := portal.Options{Genesis: genesis, ControlPlaneKeys: [][32]byte{controlPlane.PublicKey()}}
 	index := portal.NewIndex(newDatabase(t))
-	good := file(t, active, attested(provider, active, "w-good", [2]string{"RUNNING", runningJSON}))
-	if _, err := index.Rebuild(ctx, chain, []portal.Log{good}, options); err != nil {
+	good := file(t, beside, attested(provider, beside, "w-good", [2]string{"RUNNING", runningJSON}))
+	if _, _, err := index.Rebuild(ctx, chain, []portal.Log{good}, options); err != nil {
 		t.Fatal(err)
 	}
 	before := rowsOf(t, index)
@@ -311,17 +333,6 @@ func TestARefusedLogChangesNothing(t *testing.T) {
 	edit := func(change func([]eventlog.Entry)) []eventlog.Entry {
 		entries := full()
 		change(entries)
-		return entries
-	}
-	// A log signed by a stranger, under the provider's own subject.
-	forged := func() []eventlog.Entry {
-		var entries []eventlog.Entry
-		previous := eventlog.ZeroHash
-		for i, entry := range full() {
-			signed := eventlog.Sign(stranger, entry.SubjectType, entry.SubjectID, uint64(i+1), previous, entry.EventType, entry.Payload, entry.ChainAnchor)
-			entries = append(entries, signed)
-			previous = signed.EventID
-		}
 		return entries
 	}
 	lifecycle := func(s signer, providerID, state string) []eventlog.Entry {
@@ -340,27 +351,32 @@ func TestARefusedLogChangesNothing(t *testing.T) {
 		options portal.Options
 		want    error // nil: any refusal
 	}{
-		"unsigned event":                  {log: file(t, lease, edit(func(e []eventlog.Entry) { e[1].Signature = [64]byte{} }))},
-		"changed payload":                 {log: file(t, lease, edit(func(e []eventlog.Entry) { e[0].Payload = []byte(strings.Replace(runningJSON, "c1", "c2", 1)) }))},
-		"signed by a stranger":            {log: file(t, lease, forged())},
-		"a stranger's own subject":        {log: file(t, lease, attested(stranger, lease, "w1", [2]string{"RUNNING", runningJSON}, [2]string{"STOPPED", stoppedJSON})), want: portal.ErrWrongProvider},
-		"cut at the end":                  {log: file(t, lease, full()[:1])},
-		"cut at the start":                {log: file(t, lease, full()[1:])},
-		"given for another lease":         {log: file(t, other, full()), want: portal.ErrLeaseMismatch},
-		"a lease that does not exist":     {log: file(t, 12, attested(provider, 12, "w1", [2]string{"RUNNING", runningJSON}))},
-		"empty log":                       {log: file(t, lease, nil), want: portalindex.ErrEmptyLog},
-		"another chain":                   {log: file(t, lease, full()), options: portal.Options{Genesis: "0x" + strings.Repeat("22", 32)}, want: portal.ErrWrongChain},
-		"control plane: untrusted key":    {log: file(t, lease, lifecycle(stranger, provider.providerID(), "STOPPED")), want: portalindex.ErrUntrustedSigner},
-		"control plane: no trusted key":   {log: file(t, lease, lifecycle(controlPlane, provider.providerID(), "STOPPED")), options: portal.Options{Genesis: genesis}, want: portalindex.ErrUntrustedSigner},
-		"control plane: cut at the end":   {log: file(t, lease, lifecycle(controlPlane, provider.providerID(), "RUNNING")), want: portal.ErrCutLog},
-		"control plane: another lease":    {log: file(t, other, lifecycle(controlPlane, provider.providerID(), "STOPPED")), want: portal.ErrLeaseMismatch},
-		"control plane: another provider": {log: file(t, lease, lifecycle(controlPlane, stranger.providerID(), "STOPPED")), want: portal.ErrWrongProvider},
+		"unsigned event":                                 {log: file(t, lease, edit(func(e []eventlog.Entry) { e[1].Signature = [64]byte{} }))},
+		"changed payload":                                {log: file(t, lease, edit(func(e []eventlog.Entry) { e[0].Payload = []byte(strings.Replace(runningJSON, "c1", "c2", 1)) }))},
+		"signed by a stranger":                           {log: file(t, lease, resign(stranger, full())), want: portal.ErrWrongSigner},
+		"a stranger's own subject":                       {log: file(t, lease, attested(stranger, lease, "w1", [2]string{"RUNNING", runningJSON}, [2]string{"STOPPED", stoppedJSON})), want: portal.ErrWrongSigner},
+		"the provider's keys, another subject":           {log: file(t, lease, resign(provider, attested(stranger, lease, "w1", [2]string{"RUNNING", runningJSON}, [2]string{"STOPPED", stoppedJSON}))), want: portal.ErrWrongProvider},
+		"signed by a stranger, provider changed its key": {log: file(t, turned, resign(stranger, attested(provider, turned, "w1", [2]string{"RUNNING", runningJSON}, [2]string{"STOPPED", stoppedJSON}))), want: portal.ErrWrongSigner},
+		"workload id with a zero byte":                   {log: file(t, active, attested(provider, active, "w\x00", [2]string{"RUNNING", runningJSON})), want: portal.ErrUnreadable},
+		"workload id not UTF-8":                          {log: file(t, active, attested(provider, active, "w\xff", [2]string{"RUNNING", runningJSON})), want: portal.ErrUnreadable},
+		"workload id too long":                           {log: file(t, active, attested(provider, active, strings.Repeat("w", 300), [2]string{"RUNNING", runningJSON})), want: portal.ErrUnreadable},
+		"cut at the end":                                 {log: file(t, lease, full()[:1])},
+		"cut at the start":                               {log: file(t, lease, full()[1:])},
+		"given for another lease":                        {log: file(t, other, full()), want: portal.ErrLeaseMismatch},
+		"a lease that does not exist":                    {log: file(t, 12, attested(provider, 12, "w1", [2]string{"RUNNING", runningJSON}))},
+		"empty log":                                      {log: file(t, lease, nil), want: portalindex.ErrEmptyLog},
+		"another chain":                                  {log: file(t, lease, full()), options: portal.Options{Genesis: "0x" + strings.Repeat("22", 32)}, want: portal.ErrWrongChain},
+		"control plane: untrusted key":                   {log: file(t, lease, lifecycle(stranger, provider.providerID(), "STOPPED")), want: portalindex.ErrUntrustedSigner},
+		"control plane: no trusted key":                  {log: file(t, lease, lifecycle(controlPlane, provider.providerID(), "STOPPED")), options: portal.Options{Genesis: genesis}, want: portalindex.ErrUntrustedSigner},
+		"control plane: cut at the end":                  {log: file(t, lease, lifecycle(controlPlane, provider.providerID(), "RUNNING")), want: portal.ErrCutLog},
+		"control plane: another lease":                   {log: file(t, other, lifecycle(controlPlane, provider.providerID(), "STOPPED")), want: portal.ErrLeaseMismatch},
+		"control plane: another provider":                {log: file(t, lease, lifecycle(controlPlane, stranger.providerID(), "STOPPED")), want: portal.ErrWrongProvider},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if c.options.Genesis == "" {
 				c.options = options
 			}
-			_, err := index.Rebuild(ctx, chain, []portal.Log{good, c.log}, c.options)
+			_, _, err := index.Rebuild(ctx, chain, []portal.Log{good, c.log}, c.options)
 			if err == nil {
 				t.Fatal("the log was accepted")
 			}
@@ -376,16 +392,61 @@ func TestARefusedLogChangesNothing(t *testing.T) {
 
 	// The same logs, uncut and given for their own lease, are accepted: the
 	// refusals above are about the change, not the fixture.
-	if _, err := index.Rebuild(ctx, chain, []portal.Log{good, file(t, lease, full())}, options); err != nil {
+	if _, _, err := index.Rebuild(ctx, chain, []portal.Log{good, file(t, lease, full())}, options); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := index.Rebuild(ctx, chain, []portal.Log{good, file(t, lease, lifecycle(controlPlane, provider.providerID(), "STOPPED"))}, options); err != nil {
+	if _, _, err := index.Rebuild(ctx, chain, []portal.Log{good, file(t, lease, lifecycle(controlPlane, provider.providerID(), "STOPPED"))}, options); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := index.Rebuild(ctx, chain, []portal.Log{good, good}, options); err == nil {
+	if _, _, err := index.Rebuild(ctx, chain, []portal.Log{good, good}, options); err == nil {
 		t.Fatal("a lease given twice was accepted")
 	}
-	if _, err := index.Rebuild(ctx, chain, nil, options); !errors.Is(err, portal.ErrNoLogs) {
+	if _, _, err := index.Rebuild(ctx, chain, nil, options); !errors.Is(err, portal.ErrNoLogs) {
 		t.Fatalf("an empty rebuild must not erase the index: %v", err)
+	}
+}
+
+// A provider that changed its key: an entry signed by any key that has served it
+// is accepted, the row says the key was not dated, and it is never verified.
+func TestALogOfAProviderThatChangedItsKeyIsNeverVerified(t *testing.T) {
+	provider, second, third := newSigner(t), newSigner(t), newSigner(t)
+	chain := fakeChain{attestedLease: rotated(leaseOf(provider.PublicKey(), "completed"), third.PublicKey(), second.PublicKey())}
+	entries := attested(provider, attestedLease, "w1", [2]string{"RUNNING", runningJSON}, [2]string{"STOPPED", stoppedJSON})
+	for name, s := range map[string]signer{"first key": provider, "past key": second, "present key": third} {
+		row, _, err := portal.Derive(context.Background(), chain, file(t, attestedLease, resign(s, entries)), portal.Options{Genesis: genesis})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if row.SignedBy != portal.SignedByProviderKeyNotDated || row.Verdict != "not verified" || len(row.Reasons) == 0 {
+			t.Fatalf("%s: %+v", name, row)
+		}
+	}
+}
+
+// Every refused lease is named in one pass, and the index carries the oldest
+// block it was read at.
+func TestEveryRefusedLeaseIsNamedAndTheBlockReadIsKept(t *testing.T) {
+	ctx := context.Background()
+	provider := newSigner(t)
+	running := func(lease uint64) portal.Log {
+		return file(t, lease, attested(provider, lease, "w", [2]string{"RUNNING", runningJSON}))
+	}
+	older := leaseOf(provider.PublicKey(), "active")
+	older.Head, older.HeadHash = 110, "0x"+strings.Repeat("55", 32)
+	chain := fakeChain{
+		1: leaseOf(provider.PublicKey(), "active"), 2: older,
+		3: leaseOf(provider.PublicKey(), "completed"), 4: leaseOf(provider.PublicKey(), "completed"),
+	}
+	index := portal.NewIndex(newDatabase(t))
+	if _, _, err := index.Rebuild(ctx, chain, []portal.Log{running(1), running(2)}, portal.Options{Genesis: genesis}); err != nil {
+		t.Fatal(err)
+	}
+	want := portal.AsOf{Block: 110, Hash: older.HeadHash}
+	_, _, err := index.Rebuild(ctx, chain, []portal.Log{running(3), running(1), running(4)}, portal.Options{Genesis: genesis})
+	if err == nil || !strings.Contains(err.Error(), "lease 3:") || !strings.Contains(err.Error(), "lease 4:") || strings.Contains(err.Error(), "lease 1:") {
+		t.Fatalf("want leases 3 and 4 named: %v", err)
+	}
+	if got, err := index.AsOf(ctx); err != nil || got != want {
+		t.Fatalf("as of %+v, %v; want %+v", got, err, want)
 	}
 }
