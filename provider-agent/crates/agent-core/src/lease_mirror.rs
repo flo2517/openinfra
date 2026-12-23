@@ -243,10 +243,12 @@ struct Slots {
 pub const LIVE_REUSE: Duration = Duration::from_secs(10);
 
 /// What the serve path needs to judge a lease: the liveness answer (FN7), if the Agent has a
-/// chain source, and the Live answers recently seen per lease (BS4).
+/// chain source, the Live answers recently seen per lease (BS4), and one read at a time per
+/// lease (BS7).
 pub struct Gate {
     liveness: Option<LeaseLiveness>,
     live_seen: Mutex<HashMap<LeaseKey, std::time::Instant>>,
+    turns: Mutex<HashMap<LeaseKey, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Gate {
@@ -254,20 +256,39 @@ impl Gate {
         Self {
             liveness,
             live_seen: Mutex::new(HashMap::new()),
+            turns: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Whether a Live answer for the lease is still fresh.
+    fn seen_live(&self, key: LeaseKey) -> bool {
+        self.live_seen
+            .lock()
+            .is_ok_and(|seen| seen.get(&key).is_some_and(|at| at.elapsed() < LIVE_REUSE))
     }
 
     /// The liveness answer for a lease, read off the async thread. Without a liveness answer,
     /// or when the read fails, times out, or is Unknown, the answer is Unknown and the request
-    /// waits (503). Only a Live answer is reused, for `LIVE_REUSE`.
+    /// waits (503). Only a Live answer is reused, for `LIVE_REUSE`. Only one read runs per lease
+    /// at a time: a request that waits for it reuses its answer (BS7). An Unknown answer leaves
+    /// a fresh Live in place, and an Ended answer removes it (BS4, BS7).
     async fn live(&self, key: LeaseKey) -> LiveRead {
         let Some(liveness) = self.liveness.clone() else {
             return LiveRead::Unknown;
         };
-        if let Ok(seen) = self.live_seen.lock() {
-            if seen.get(&key).is_some_and(|at| at.elapsed() < LIVE_REUSE) {
-                return LiveRead::Live;
-            }
+        if self.seen_live(key) {
+            return LiveRead::Live;
+        }
+        let turn = match self.turns.lock() {
+            Ok(mut turns) => turns
+                .entry(key)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone(),
+            Err(_) => return LiveRead::Unknown,
+        };
+        let _turn = turn.lock().await;
+        if self.seen_live(key) {
+            return LiveRead::Live;
         }
         let tenant = key.tenant;
         let read = tokio::time::timeout(
@@ -282,11 +303,14 @@ impl Gate {
         if let Ok(mut seen) = self.live_seen.lock() {
             match answer {
                 LiveRead::Live => {
+                    // BS8: entries older than the reuse window are dropped when one is added.
+                    seen.retain(|_, at| at.elapsed() < LIVE_REUSE);
                     seen.insert(key, std::time::Instant::now());
                 }
-                _ => {
+                LiveRead::Ended => {
                     seen.remove(&key);
                 }
+                LiveRead::Unknown => {}
             }
         }
         answer
