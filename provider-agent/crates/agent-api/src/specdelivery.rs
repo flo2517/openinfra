@@ -388,6 +388,15 @@ impl SpecDeliveryHandler {
         let end_unix = u64::try_from(end.seconds).unwrap_or(0);
         // Durable before registered: a restart re-registers from the store, because
         // the pull watcher does not re-deliver a confirmed lease with no workload record.
+        if let Some(reason) = self
+            .local_state
+            .function_refusal(lease_id)
+            .map_err(|error| format!("function refusal read failed: {error}"))?
+        {
+            return Err(format!(
+                "lease {lease_id}: the function was refused for good and stays refused: {reason}"
+            ));
+        }
         self.local_state
             .store_function(&agent_core::local_state::StoredFunction {
                 lease_id,

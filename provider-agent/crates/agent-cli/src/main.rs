@@ -1949,9 +1949,10 @@ async fn handle_start(dev: bool) -> Result<()> {
             let expiry_state = Arc::clone(&local_state);
             let sweep_chain = function_sweep_chain.clone();
             let release_executor = Arc::clone(&function_release_executor);
-            // ADR-077 I2 (FN4, FN7): delivered and restored functions wait in one queue for their
-            // image. One pass, on its own task, fetches, pulls, then registers, makes live and
-            // confirms each function. A confirmation goes to the chain only once it is tied (FN9).
+            // ADR-077 I2 (FN4, FN7, FN10): delivered and restored functions wait in one queue for
+            // their image. At most FUNCTION_PREPARE_AT_ONCE are prepared at once, one per tenant,
+            // each on its own blocking task, so one slow image holds only its own slot. A
+            // function is confirmed to the chain only once it is tied (FN9).
             if let Some(chain) = function_sweep_chain.clone() {
                 let tie_fetch: Arc<dyn agent_core::function_tie::FunctionImageFetch> = image_layers
                     .as_ref()
@@ -1976,70 +1977,122 @@ async fn handle_start(dev: bool) -> Result<()> {
                 let tie_confirm = confirmation_submitter.clone();
                 let tie_release = Arc::clone(&function_release_executor);
                 tokio::spawn(async move {
-                    let mut pending: std::collections::BTreeMap<
-                        u64,
-                        agent_api::functionsweep::PendingTie,
-                    > = std::collections::BTreeMap::new();
+                    type Waiting =
+                        std::collections::BTreeMap<u64, agent_api::functionsweep::PendingTie>;
+                    let waiting: Arc<std::sync::Mutex<Waiting>> =
+                        Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+                    let busy: Arc<
+                        std::sync::Mutex<std::collections::BTreeSet<agent_core::TenantAccount>>,
+                    > = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+                    let slots = Arc::new(tokio::sync::Semaphore::new(
+                        agent_api::functionsweep::FUNCTION_PREPARE_AT_ONCE,
+                    ));
                     loop {
-                        pending.extend(tie_queue.take());
-                        if !pending.is_empty() {
-                            let now = agent_api::specdelivery::now_unix();
-                            let handle = tokio::runtime::Handle::current();
-                            let mut taken = std::mem::take(&mut pending);
+                        if let Ok(mut queued) = waiting.lock() {
+                            queued.extend(tie_queue.take());
+                        }
+                        loop {
+                            // The next lease whose tenant is not already being prepared.
+                            let next = {
+                                let Ok(mut queued) = waiting.lock() else {
+                                    break;
+                                };
+                                let Ok(in_flight) = busy.lock() else { break };
+                                let candidate = queued
+                                    .iter()
+                                    .find(|(_, entry)| {
+                                        !entry
+                                            .declaration
+                                            .tenant
+                                            .is_some_and(|t| in_flight.contains(&t))
+                                    })
+                                    .map(|(lease, _)| *lease);
+                                candidate.and_then(|lease| {
+                                    queued.remove(&lease).map(|entry| (lease, entry))
+                                })
+                            };
+                            let Some((lease, entry)) = next else { break };
+                            let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+                                if let Ok(mut queued) = waiting.lock() {
+                                    queued.entry(lease).or_insert(entry);
+                                }
+                                break;
+                            };
+                            let tenant = entry.declaration.tenant;
+                            if let (Some(t), Ok(mut in_flight)) = (tenant, busy.lock()) {
+                                in_flight.insert(t);
+                            }
+                            let task_waiting = Arc::clone(&waiting);
+                            let task_busy = Arc::clone(&busy);
                             let chain = Arc::clone(&chain);
                             let service = Arc::clone(&tie_service);
                             let state = Arc::clone(&tie_state);
                             let fetch = Arc::clone(&tie_fetch);
                             let pull = Arc::clone(&tie_pull);
                             let confirm = tie_confirm.clone();
+                            let release = Arc::clone(&tie_release);
                             let registry =
                                 agent_executor::function_target::DockerFunctionRegistry::new(
                                     tie_docker.clone(),
                                     Arc::clone(&tie_service),
                                     tie_layers_for_pass.clone(),
                                 );
-                            let pass = tokio::task::spawn_blocking(move || {
-                                let tied = |lease: u64| {
-                                    if let Some(submitter) = confirm.as_ref() {
-                                        submitter.enqueue(lease);
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                let now = agent_api::specdelivery::now_unix();
+                                let handle = tokio::runtime::Handle::current();
+                                let mut one: Waiting =
+                                    std::collections::BTreeMap::from([(lease, entry)]);
+                                let outcome = tokio::task::spawn_blocking(move || {
+                                    let tied = |tied_lease: u64| {
+                                        if let Some(submitter) = confirm.as_ref() {
+                                            submitter.enqueue(tied_lease);
+                                        }
+                                    };
+                                    let report =
+                                        handle.block_on(agent_api::functionsweep::recover_ties(
+                                            &mut one,
+                                            &service,
+                                            &state,
+                                            chain.as_ref(),
+                                            fetch.as_ref(),
+                                            pull.as_ref(),
+                                            &registry,
+                                            &tied,
+                                            now,
+                                        ));
+                                    (one, report)
+                                })
+                                .await;
+                                if let (Some(t), Ok(mut in_flight)) = (tenant, task_busy.lock()) {
+                                    in_flight.remove(&t);
+                                }
+                                match outcome {
+                                    Ok((one, report)) => {
+                                        if let Ok(mut queued) = task_waiting.lock() {
+                                            for (kept_lease, kept) in one {
+                                                // A newer delivery for the lease is kept over this copy.
+                                                queued.entry(kept_lease).or_insert(kept);
+                                            }
+                                        }
+                                        if !report.tied.is_empty()
+                                            || !report.refused.is_empty()
+                                            || !report.ended.is_empty()
+                                        {
+                                            info!(?report, "function tie: a function was prepared");
+                                        }
+                                        for (refused_lease, reason) in &report.refused {
+                                            error!(refused_lease, %reason, "a function is refused for good");
+                                        }
+                                        for ended in &report.ended {
+                                            release.release_lease_layers(*ended).await;
+                                        }
                                     }
-                                };
-                                let report =
-                                    handle.block_on(agent_api::functionsweep::recover_ties(
-                                        &mut taken,
-                                        &service,
-                                        &state,
-                                        chain.as_ref(),
-                                        fetch.as_ref(),
-                                        pull.as_ref(),
-                                        &registry,
-                                        &tied,
-                                        now,
-                                    ));
-                                (taken, report)
-                            })
-                            .await;
-                            match pass {
-                                Ok((ties, report)) => {
-                                    pending = ties;
-                                    if !report.tied.is_empty()
-                                        || !report.refused.is_empty()
-                                        || !report.ended.is_empty()
-                                    {
-                                        info!(?report, "function tie pass done");
-                                    }
-                                    for (lease, reason) in &report.refused {
-                                        error!(lease, %reason, "a function is refused for good");
-                                    }
-                                    for lease in &report.ended {
-                                        tie_release.release_lease_layers(*lease).await;
+                                    Err(error) => {
+                                        error!(%error, lease, "preparing a function failed; it stays refused");
                                     }
                                 }
-                                Err(error) => {
-                                    error!(%error, "the function tie pass failed; its functions stay refused");
-                                    break;
-                                }
-                            }
+                            });
                         }
                         tie_queue.wait(std::time::Duration::from_secs(15)).await;
                     }

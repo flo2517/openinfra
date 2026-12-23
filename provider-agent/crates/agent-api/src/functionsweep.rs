@@ -47,6 +47,9 @@ pub async fn sweep_once(
                 store
                     .remove_function(lease_id)
                     .map_err(|error| format!("removing lease {lease_id} failed: {error}"))?;
+                store
+                    .clear_function_refusal(lease_id)
+                    .map_err(|error| format!("clearing lease {lease_id} failed: {error}"))?;
                 report.removed.push(lease_id);
             }
             Err(_) => report.unreadable.push(lease_id),
@@ -77,6 +80,10 @@ impl PendingTie {
         }
     }
 }
+
+/// How many functions are prepared (fetched and pulled) at once. At most one per tenant runs at a
+/// time, so a slow image holds one slot and never the other tenants (FN10).
+pub const FUNCTION_PREPARE_AT_ONCE: usize = 4;
 
 /// A pull that fails this many times refuses its function for good.
 pub const MAX_FAILED_PULLS: u32 = 6;
@@ -213,6 +220,7 @@ pub async fn recover_ties(
                 pending.remove(&lease_id);
                 service.remove(lease_id);
                 let _ = store.remove_function(lease_id);
+                let _ = store.clear_function_refusal(lease_id);
                 report.ended.push(lease_id);
                 continue;
             }
@@ -268,6 +276,7 @@ pub async fn recover_ties(
                         pending.remove(&lease_id);
                         service.remove(lease_id);
                         let _ = store.remove_function(lease_id);
+                        let _ = store.clear_function_refusal(lease_id);
                         report.ended.push(lease_id);
                         continue;
                     }
@@ -292,6 +301,9 @@ pub async fn recover_ties(
                         lease_id,
                         format!("the pulled image is not the one declared: {reason}"),
                     ));
+                    if let Some((_, reason)) = report.refused.last() {
+                        let _ = store.refuse_function(lease_id, reason);
+                    }
                 }
                 Err(PullError::Failed(reason)) => {
                     let failed = entry.failed_pulls + 1;
@@ -303,6 +315,9 @@ pub async fn recover_ties(
                             lease_id,
                             format!("the image pull kept failing ({failed} tries): {reason}"),
                         ));
+                        if let Some((_, reason)) = report.refused.last() {
+                            let _ = store.refuse_function(lease_id, reason);
+                        }
                     } else if let Some(waiting) = pending.get_mut(&lease_id) {
                         waiting.failed_pulls = failed;
                         waiting.next_attempt_unix = now + pull_wait_secs(failed);
@@ -315,6 +330,7 @@ pub async fn recover_ties(
                 pending.remove(&lease_id);
                 service.remove(lease_id);
                 let _ = store.remove_function(lease_id);
+                let _ = store.clear_function_refusal(lease_id);
                 report.ended.push(lease_id);
             }
             Err(FunctionFetchError::Refused(reason)) => {
@@ -323,6 +339,9 @@ pub async fn recover_ties(
                 service.remove(lease_id);
                 let _ = store.remove_function(lease_id);
                 report.refused.push((lease_id, reason));
+                if let Some((_, reason)) = report.refused.last() {
+                    let _ = store.refuse_function(lease_id, reason);
+                }
             }
         }
     }

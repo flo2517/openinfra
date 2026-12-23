@@ -539,7 +539,51 @@ mod live_tests {
             .len()
     }
 
+    /// FN7 piece 2 on the real daemon: the lease's copy, fetched through the real path, is served
+    /// over loopback by the mirror (FolderBlobStore), and DockerFunctionPull pulls the serving
+    /// reference into the daemon and checks the digest. Needs a Docker daemon and OI_FN_FIXTURE,
+    /// the serverless fixture folder (blobs/ named by bare digest).
     #[tokio::test]
+    #[ignore = "needs a Docker daemon and OI_FN_FIXTURE (the serverless fixture folder)"]
+    async fn the_serving_reference_pulls_and_its_digest_is_checked() {
+        use agent_api::functionsweep::{FunctionImagePull, PullError};
+        use agent_core::layer_blob_store::FolderBlobStore;
+        use agent_core::lease_mirror::BlobStore;
+        const FIXTURE_DIGEST: &str =
+            "sha256:76a72d5cd34dd8bf25fee8099ab48c1cff83d0fc47dd32515265b3e5ceb2c2d1";
+        let layers = Arc::new(RwLock::new(LeaseLayers::new()));
+        let work = tempfile::tempdir().expect("work folder");
+        fetch_lease_image(
+            lease_key(70),
+            FIXTURE_DIGEST,
+            &[Arc::new(Fixture(fixture_dir())) as agent_core::layer_fetch::SourceRef],
+            work.path(),
+            ImageLimits::default(),
+            &layers,
+            true,
+        )
+        .expect("the fixture image fetches and is accepted for this lease");
+        let blobs: Arc<dyn BlobStore> =
+            Arc::new(FolderBlobStore::new(work.path()).expect("the blob folder"));
+        let listener = agent_core::lease_mirror::listener_config(true, "127.0.0.1:0")
+            .expect("a loopback listener");
+        let (address, _serving) = agent_core::lease_mirror::serve(layers.clone(), blobs, listener)
+            .await
+            .expect("the mirror serves");
+        let docker = Docker::connect_with_local_defaults().expect("a Docker client");
+        let pull = DockerFunctionPull::new(docker, layers.clone(), address.to_string());
+        let tenant = lease_key(70).tenant;
+        pull.pull(tenant, 70, FIXTURE_DIGEST)
+            .await
+            .expect("the pulled image checks out against its digest");
+        // A digest this lease's copy does not serve is never pulled: the pass retries, it does not pull.
+        let unserved = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+        assert!(matches!(
+            pull.pull(tenant, 70, unserved).await,
+            Err(PullError::Failed(_))
+        ));
+    }
+
     #[ignore = "needs a Docker daemon, the loopback registry and OI_FN_FIXTURE"]
     async fn a_tied_function_runs_in_the_sandbox_and_its_container_is_removed() {
         let (layers, _work) = fetched_layers(60);
