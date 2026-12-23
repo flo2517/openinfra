@@ -2,6 +2,7 @@ mod authz;
 mod chain_allowlist;
 mod channel_binding;
 mod disk_waiver;
+mod endpoint_publish;
 #[allow(dead_code)] // wired by the deploy/stop emission change, see event_emit.rs
 mod event_emit;
 mod float;
@@ -660,6 +661,13 @@ impl agent_chain::closing::Retire for RetireWithExecutor {
     async fn retire(&self, workload_id: &str) -> std::result::Result<bool, String> {
         self.0
             .retire(workload_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn remove_retired(&self, workload_id: &str) -> std::result::Result<(), String> {
+        self.0
+            .remove_retired(workload_id)
             .await
             .map_err(|error| error.to_string())
     }
@@ -1349,6 +1357,9 @@ async fn handle_start(dev: bool) -> Result<()> {
             let sync_key = encryption_keypair
                 .as_ref()
                 .map(|(private, _)| private.clone());
+            // The handler also restarts kept containers, behind the same
+            // payment check as a first start.
+            let mut restarts = None;
             let delivery = match encryption_keypair {
                 Some((private, _public)) => {
                     // ADR-061 Stage 1 / ADR-045 Amendment 5: one invocation service for the whole
@@ -1389,6 +1400,7 @@ async fn handle_start(dev: bool) -> Result<()> {
                         handler = handler.with_payment_terms(settings, account);
                     }
                     let handler = Arc::new(handler);
+                    restarts = Some(Arc::clone(&handler));
                     Some(Arc::new(
                         agent_chain::delivery::SpecDelivery::with_options(
                             Arc::clone(verifier),
@@ -1436,7 +1448,10 @@ async fn handle_start(dev: bool) -> Result<()> {
                 Arc::clone(&local_state),
                 abandon_submitter,
                 delivery,
-                Some(Arc::new(ExecutorTerminalStop(Arc::clone(&executor)))),
+                Some(Arc::new(ExecutorLeaseActions {
+                    executor: Arc::clone(&executor),
+                    restarts,
+                })),
             );
             info!(
                 mailboxes = config.chain.mailboxes.len(),
@@ -1517,6 +1532,11 @@ async fn handle_start(dev: bool) -> Result<()> {
         )),
         _ => None,
     };
+    // The endpoint-record publisher's inputs, taken before the server state moves them.
+    let publisher_chain = chain_verifier.clone();
+    let publisher_endpoint = config.agent.advertised_endpoint.clone();
+    let publisher_key_path = config.security.key_path.clone();
+    let publisher_state_path = config.executor.state_path.clone();
     let server = AgentGrpcServer {
         config,
         event_bus,
@@ -1571,6 +1591,44 @@ async fn handle_start(dev: bool) -> Result<()> {
             validator_allowlist.clone(),
         )
         .await?;
+        // ADR-013 amendment §2: the endpoint-record publisher. It pins the
+        // certificate this listener was started with (PB2) and runs with or without
+        // a Control Plane (PB1); its genesis comes from the chain, retried until it
+        // answers. Off unless mailboxes are configured.
+        if let Some(settings) = endpoint_publish::Settings::from_env()? {
+            let pin = endpoint_publish::tls_key_pin(
+                std::str::from_utf8(&certificate)
+                    .map_err(|_| anyhow::anyhow!("the serving certificate is not PEM"))?,
+            )?;
+            match (publisher_chain, publisher_endpoint.is_empty()) {
+                (Some(verifier), false) => {
+                    let seed = Ed25519IdentityManager::new(publisher_key_path)?.ed25519_seed();
+                    let state_path = PathBuf::from(format!(
+                        "{}-endpoint-signed-at",
+                        publisher_state_path.display()
+                    ));
+                    endpoint_publish::spawn(
+                        settings,
+                        seed,
+                        pin,
+                        publisher_endpoint,
+                        state_path,
+                        move || {
+                            let verifier = Arc::clone(&verifier);
+                            async move {
+                                verifier
+                                    .signing_genesis_hash()
+                                    .await
+                                    .map_err(|error| anyhow::anyhow!("{error}"))
+                            }
+                        },
+                    );
+                }
+                _ => tracing::error!(
+                    "AGENT_ENDPOINT_MAILBOXES is set, but the endpoint publisher needs a chain (chain_mode) and an advertised_endpoint: it is NOT publishing"
+                ),
+            }
+        }
         // A removed or added key applies without a restart.
         authz::spawn_reload(portals.clone(), || {
             Ok(load_trusted_config()?.control_plane.load_portal_keys()?)
@@ -3019,17 +3077,29 @@ fn control_plane_client_identity(state: &LocalState) -> Result<Option<(String, S
         .map(|leaf| (leaf.certificate_pem, leaf.private_key_pem)))
 }
 
-/// ADR-043 K5: the pull watcher's terminal-lease sweep stops a container
-/// through the executor (the same stop the gRPC Stop path runs).
-struct ExecutorTerminalStop(Arc<dyn agent_api::Executor>);
+/// The pull watcher's actions on a deployed workload go through the executor:
+/// the stop the gRPC Stop path runs (ADR-043 K5). A kept container is
+/// restarted through the delivery handler (ADR-079 §4).
+struct ExecutorLeaseActions {
+    executor: Arc<dyn agent_api::Executor>,
+    /// `None` without a delivery component: nothing is restarted.
+    restarts: Option<Arc<agent_api::specdelivery::SpecDeliveryHandler>>,
+}
 
 #[async_trait::async_trait]
-impl agent_chain::pull::TerminalStop for ExecutorTerminalStop {
+impl agent_chain::pull::LeaseActions for ExecutorLeaseActions {
     async fn stop_workload(&self, workload_id: &str) -> Result<(), String> {
-        self.0
+        self.executor
             .stop(workload_id)
             .await
             .map_err(|error| error.to_string())
+    }
+
+    async fn restart_kept(&self, workload_id: &str, consumer: [u8; 32]) -> Result<bool, String> {
+        match self.restarts.as_ref() {
+            Some(handler) => handler.restart_kept(workload_id, consumer).await,
+            None => Ok(false),
+        }
     }
 }
 
