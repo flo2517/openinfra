@@ -47,7 +47,7 @@ func runQueueSetup(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("queue setup", flag.ContinueOnError)
 	genesisOpts := genesisFlags(fs)
 	walletPath := fs.String("wallet", "", "the owner's wallet (the policy's owner account)")
-	queueIDHex := fs.String("queue-id-hex", "", "the queue id as hex")
+	nonceHex := fs.String("nonce-hex", "", "the queue's 32-byte nonce, as printed by queue create; the queue id is derived from the owner and this nonce")
 	replicasPath := fs.String("replicas-file", "", "the replica set: one hex provider id per line")
 	policyPath := fs.String("policy-file", "", "the policy: key=value lines")
 	version := fs.Uint64("version", 0, "the chain's version of this queue's commitment; when 0, read from the chain with --chain")
@@ -57,16 +57,18 @@ func runQueueSetup(args []string, out io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *walletPath == "" || *chainRPC == "" || *queueIDHex == "" || *replicasPath == "" || *policyPath == "" || *outPath == "" {
-		return errors.New("missing required flags: --wallet, --chain, --queue-id-hex, --replicas-file, --policy-file and --out")
+	if *walletPath == "" || *chainRPC == "" || *nonceHex == "" || *replicasPath == "" || *policyPath == "" || *outPath == "" {
+		return errors.New("missing required flags: --wallet, --chain, --nonce-hex, --replicas-file, --policy-file and --out")
 	}
 	if *version > math.MaxUint32 {
 		return errors.New("--version must be from 1 to 4294967295")
 	}
-	queueID, err := hex.DecodeString(*queueIDHex)
-	if err != nil || len(queueID) == 0 {
-		return errors.New("--queue-id-hex must be hex")
+	nonceRaw, err := hex.DecodeString(*nonceHex)
+	if err != nil || len(nonceRaw) != 32 {
+		return errors.New("--nonce-hex must be 32 bytes of hex")
 	}
+	var nonce [32]byte
+	copy(nonce[:], nonceRaw)
 	// The bundle is signed for a network, so the wallet is checked against the
 	// node and pinned the same way as every other signing command (EF4).
 	endpoints, err := tenantclient.ParseEndpoints(*chainRPC)
@@ -86,6 +88,8 @@ func runQueueSetup(args []string, out io.Writer) error {
 		return err
 	}
 	owner := client.Account()
+	id := tenantclient.QueueIDFromNonce(owner, nonce)
+	queueID := id[:]
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	if _, err := resolveSigningGenesis(ctx, client, *walletPath, *genesisOpts, os.Stderr); err != nil {
@@ -146,13 +150,13 @@ func runQueueSetup(args []string, out io.Writer) error {
 		case prev.Version > v:
 			return fmt.Errorf("--out holds version %d, newer than %d; refusing the older policy", prev.Version, v)
 		case prev.Version == v && sameBundleContent(prev, queueID, policy, replicaSet):
-			fmt.Fprintf(out, "already set: queue %s version %d is in %s\n", *queueIDHex, v, *outPath)
+			fmt.Fprintf(out, "already set: queue %s version %d is in %s\n", hex.EncodeToString(queueID), v, *outPath)
 			return nil
 		case prev.Version == v:
 			return fmt.Errorf("--out already holds version %d with a different policy; a change needs a new version", v)
 		}
 	}
-	bundle, err := queueregistry.NewBundle(ck, queueID, v, policy, replicaSet)
+	bundle, err := queueregistry.NewBundle(ck, nonce, v, policy, replicaSet)
 	if err != nil {
 		return err
 	}
@@ -164,7 +168,7 @@ func runQueueSetup(args []string, out io.Writer) error {
 	if err := writeStateAtomic(*outPath, blob); err != nil {
 		return fmt.Errorf("write --out: %w", err)
 	}
-	return json.NewEncoder(out).Encode(map[string]any{"queue_id": *queueIDHex, "version": v, "file": *outPath})
+	return json.NewEncoder(out).Encode(map[string]any{"queue_id": hex.EncodeToString(queueID), "version": v, "file": *outPath})
 }
 
 // sameBundleContent compares what the owner decided, not the signature, which

@@ -115,8 +115,8 @@ func (r *consumerRecord) acceptDelivery(seq uint64, entryHash, prev [32]byte) er
 		if seq == r.Delivered.Sequence && r.Delivered.EntryHash == hex.EncodeToString(entryHash[:]) {
 			return nil
 		}
-		return fmt.Errorf("sequence %d is opened and not acknowledged; the node returned another entry (sequence %d). Acknowledge the opened entry first, or do not trust the node",
-			r.Delivered.Sequence, seq)
+		return fmt.Errorf("sequence %d is opened and not settled; the node returned sequence %d. Settle sequence %d first: `queue ack --sequence %d` if it was acknowledged, or `queue ack --dead-letter --sequence %d` if it reached max receives (ADR-060 Amendment 7)",
+			r.Delivered.Sequence, seq, r.Delivered.Sequence, r.Delivered.Sequence, r.Delivered.Sequence)
 	}
 	if seq <= r.AckedSequence {
 		return fmt.Errorf("sequence %d was already acknowledged (last is %d): a replayed entry is refused", seq, r.AckedSequence)

@@ -50,10 +50,48 @@
     <p id="deploy-errors" role="alert" hidden></p>
     <pre id="deploy-summary" hidden></pre>
     <p>Appel encodé (à comparer avec le décodage du signataire) : <code id="deploy-call"></code></p>
+    <h2>Réseau privé du locataire (lecture)</h2>
+    <form id="mesh-form">
+      <label>Compte du locataire (hex, 32 octets) <input name="tenant" required autocomplete="off"></label>
+      <label>Étiquette du réseau (hex, 32 octets) <input name="tag" required autocomplete="off"></label>
+      <button type="submit" disabled>Lire le réseau</button>
+    </form>
+    <p id="mesh-status" role="status"></p>
+    <table>
+      <thead><tr><th>Créneau</th><th>Bail</th><th>État</th><th>Consommateur</th><th>Clé WireGuard</th><th>Dépôt</th></tr></thead>
+      <tbody id="mesh-body"></tbody>
+    </table>
+    <h2>Stockage : pointeur de bucket (lecture)</h2>
+    <form id="bucket-form">
+      <label>Compte du propriétaire (hex, 32 octets) <input name="owner" required autocomplete="off"></label>
+      <label>Clé du bucket (hex, 32 octets) <input name="bucket" required autocomplete="off"></label>
+      <button type="submit" disabled>Lire le pointeur</button>
+    </form>
+    <p id="bucket-status" role="status"></p>
+    <dl id="bucket-detail" hidden>
+      <dt>Séquence</dt><dd id="bucket-sequence"></dd>
+      <dt>Identifiant du manifeste</dt><dd id="bucket-manifest"></dd>
+      <dt>Adresse du blob</dt><dd id="bucket-blob"></dd>
+      <dt>Détenteurs</dt><dd id="bucket-holders"></dd>
+      <dt>Mis à jour au bloc</dt><dd id="bucket-updated"></dd>
+      <dt>Dépôt</dt><dd id="bucket-deposit"></dd>
+    </dl>
+    <h2>Files d’attente (lecture)</h2>
+    <form id="queue-form">
+      <label>Compte du propriétaire (hex, 32 octets) <input name="owner" required autocomplete="off"></label>
+      <label>Identifiant de la file (hex, 32 octets) <input name="queue" required autocomplete="off"></label>
+      <button type="submit" disabled>Lire la file</button>
+    </form>
+    <p id="queue-status" role="status"></p>
+    <dl id="queue-detail" hidden>
+      <dt>Engagement</dt><dd id="queue-commitment"></dd>
+      <dt>Version</dt><dd id="queue-version"></dd>
+      <dt>Retirée</dt><dd id="queue-retired"></dd>
+    </dl>
     <h2>Fournisseurs (offres finalisées)</h2>
     <p id="catalogue-status" role="status"></p>
     <table>
-      <thead><tr><th>Compte</th><th>CPU</th><th>RAM</th><th>Stockage</th><th>Disponible</th><th>Zone</th></tr></thead>
+      <thead><tr><th>Compte</th><th>CPU</th><th>RAM</th><th>Stockage</th><th>Disponible</th><th>Zone</th><th>GPU</th></tr></thead>
       <tbody id="catalogue-body"></tbody>
     </table>
   </main>
