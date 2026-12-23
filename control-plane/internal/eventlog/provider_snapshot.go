@@ -9,9 +9,41 @@ import (
 	"io"
 )
 
-// ProviderSnapshotInterval is how many entries a provider-attested chain takes
-// before it needs a SNAPSHOT (ADR-039 Amendment 2). It is a constant in code.
+// ProviderSnapshotInterval is the default number of entries a provider-attested
+// chain takes before it needs a SNAPSHOT (ADR-039 Amendment 2). Producers may
+// choose another cadence with SnapshotPolicy; verifiers never read it.
 const ProviderSnapshotInterval uint64 = 256
+
+// ErrSnapshotInterval is returned for a snapshot interval below one entry.
+var ErrSnapshotInterval = errors.New("eventlog: snapshot interval must be at least 1")
+
+// SnapshotPolicy is a producer's snapshot cadence. It is a setting, not a
+// protocol rule: CheckProviderSnapshot accepts a SNAPSHOT whatever interval
+// produced it.
+type SnapshotPolicy struct {
+	Interval uint64
+}
+
+// DefaultSnapshotPolicy is the ADR-039 Amendment 2 cadence.
+func DefaultSnapshotPolicy() SnapshotPolicy {
+	return SnapshotPolicy{Interval: ProviderSnapshotInterval}
+}
+
+// NewSnapshotPolicy builds a policy for a configured interval. Zero is refused,
+// because it would make every entry due.
+func NewSnapshotPolicy(interval uint64) (SnapshotPolicy, error) {
+	if interval == 0 {
+		return SnapshotPolicy{}, ErrSnapshotInterval
+	}
+	return SnapshotPolicy{Interval: interval}, nil
+}
+
+// Due reports whether the chain needs a snapshot under this policy. It uses a
+// subtraction rather than last+Interval, so a sequence near the top of uint64
+// cannot wrap around.
+func (p SnapshotPolicy) Due(lastSnapshotSequence, latestSequence uint64) bool {
+	return latestSequence >= lastSnapshotSequence && latestSequence-lastSnapshotSequence >= p.Interval
+}
 
 // providerSnapshotEventType is the event type of a snapshot entry.
 const providerSnapshotEventType = "SNAPSHOT"
@@ -72,7 +104,7 @@ func DecodeProviderSnapshotPayload(payload []byte) (ProviderSnapshotPayload, err
 // none), and latestSequence is the sequence of its newest entry. Only the two
 // sequences decide it, so no counter is persisted.
 func ProviderSnapshotDue(lastSnapshotSequence, latestSequence uint64) bool {
-	return latestSequence >= lastSnapshotSequence+ProviderSnapshotInterval
+	return DefaultSnapshotPolicy().Due(lastSnapshotSequence, latestSequence)
 }
 
 // CheckProviderSnapshot verifies a provider-attested SNAPSHOT against the

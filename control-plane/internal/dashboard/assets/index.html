@@ -86,6 +86,13 @@
       <div id="tenant-workloads-warning" class="warning" role="alert" hidden></div>
       <div class="table-wrap" role="region" tabindex="0" aria-label="Mes workloads (zone défilable)"><table><caption class="sr-only">Mes workloads, les plus récents en premier</caption><thead><tr><th scope="col">Workload</th><th scope="col">État</th><th scope="col">Image</th><th scope="col">CPU</th><th scope="col">RAM</th><th scope="col">Stockage</th><th scope="col">Erreur</th><th scope="col">Action</th></tr></thead><tbody id="tenant-workloads"></tbody></table></div>
     </section>
+    <section class="panel" id="governance-panel">
+      <div class="panel-head"><div><span class="eyebrow">GOVERNANCE</span><h2>Propositions vivantes et votes</h2></div><button id="governance-refresh" type="button">Actualiser</button></div>
+      <p class="muted">Lu sur l'état finalisé de la chaîne. <span id="governance-closed-note">—</span></p>
+      <div id="governance-warning" class="warning" role="alert" hidden></div>
+      <p id="governance-scan" class="muted" role="status" aria-live="polite"></p>
+      <div class="table-wrap" role="region" tabindex="0" aria-label="Propositions de gouvernance vivantes et leurs votes (zone défilable)"><table><caption class="sr-only">Propositions de gouvernance encore vivantes, les plus récentes en premier, avec leur statut, leur appel, leurs votes et leur fenêtre d'exécution</caption><thead><tr><th scope="col">Proposition</th><th scope="col">Statut</th><th scope="col">Appel</th><th scope="col">Votes</th><th scope="col">Fenêtre d'exécution</th></tr></thead><tbody id="governance-rows"></tbody></table></div>
+    </section>
     <section class="panel"><div class="panel-head"><div><span class="eyebrow">WORKLOADS</span><h2>Orchestration durable</h2></div></div>
       <div class="table-wrap" role="region" tabindex="0" aria-label="Nombre de workloads par état (zone défilable)"><table><caption class="sr-only">Nombre de workloads par état</caption><thead><tr><th scope="col">État</th><th scope="col">Nombre</th></tr></thead><tbody id="workloads"></tbody></table></div>
       <p class="muted">Vue publique : uniquement des totaux par état. Le détail par workload est réservé à son propriétaire, après authentification.</p>

@@ -424,13 +424,17 @@ type Logger interface {
 type Server struct {
 	store *Store
 	// layers holds the image-layers parts (ADR-077 Amendment 1), one per lease.
-	layers  *LayersStore
-	secrets *SecretUpdateStore
+	layers *LayersStore
+	// logGrants holds the log-grant parts (ADR-068 Amendment 2), one per lease.
+	logGrants *LayersStore
+	secrets   *SecretUpdateStore
 	// orders is nil unless EnableSnapshotOrders was called: with the route off the
 	// snapshot order mailbox holds nothing and answers 404 like any unknown path.
 	orders *SnapshotOrderStore
 	// endpoints is nil unless EnableEndpointRecords was called (ADR-013 §2).
 	endpoints *EndpointRecordStore
+	// storage is nil unless EnableStorageRecords was called (ADR-068 Amendment 3).
+	storage *StorageRecordStore
 	// leaseRecords and leaseMesh are nil unless EnableLeaseEndpointRecords was
 	// called (ADR-069 Amendment 3).
 	leaseRecords *LeaseEndpointStore
@@ -449,6 +453,7 @@ func NewServer(store *Store, validator ChainValidator, log Logger) *Server {
 	return &Server{
 		store:     store,
 		layers:    NewLayersStore(defaultLayersLeases, defaultLayersPerConsumer),
+		logGrants: NewLayersStoreFor(envelopesig.LogGrant, defaultLayersLeases, defaultLayersPerConsumer),
 		secrets:   NewSecretUpdateStore(),
 		validator: validator,
 		log:       log,
@@ -477,6 +482,10 @@ func (s *Server) Handler() http.Handler {
 	if s.endpoints != nil {
 		mux.HandleFunc(endpointRecordsPathBase, s.endpointRecordsHandler)
 	}
+	if s.storage != nil {
+		mux.HandleFunc(storageRecordsPath, s.storageListHandler)
+		mux.HandleFunc(storageRecordsPathBase, s.storageRecordHandler)
+	}
 	if s.leaseRecords != nil {
 		mux.HandleFunc(leaseEndpointRecordsPathBase, s.leaseEndpointRecordsHandler)
 	}
@@ -486,6 +495,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/envelopes/", func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, LayersPathSuffix) {
 			s.layersRoute(w, r)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, LogGrantPathSuffix) {
+			s.logGrantRoute(w, r)
 			return
 		}
 		leaseID, err := leaseIDFromPath(r.URL.Path)
@@ -698,6 +711,7 @@ func (s *Server) SweepOnce(ctx context.Context) int {
 	deleted := s.sweepSnapshotOrders(ctx)
 	deleted += s.sweepPeerRecords(ctx)
 	deleted += s.sweepLayers(ctx)
+	deleted += s.sweepSecretUpdates(ctx)
 	for _, leaseID := range s.store.LeaseIDs() {
 		didDelete, err := s.deleteIfDone(ctx, leaseID)
 		if err != nil {
@@ -723,8 +737,8 @@ func (s *Server) RunSweeper(ctx context.Context, interval time.Duration) {
 			return
 		case <-ticker.C:
 			if deleted := s.SweepOnce(ctx); deleted > 0 {
-				s.log.Info("sweep deleted envelopes for confirmed/terminal leases",
-					"deleted", deleted, "held", s.store.Len())
+				s.log.Info("sweep deleted held entries",
+					"deleted", deleted, "held_envelopes", s.store.Len())
 			}
 		}
 	}

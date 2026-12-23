@@ -135,3 +135,32 @@ func TestVerifyProviderSnapshotsReadsTheExportedChain(t *testing.T) {
 		t.Fatalf("a snapshot whose covered entry is missing must be refused, got %v", err)
 	}
 }
+
+func TestSnapshotPolicyDefaultMatchesProviderSnapshotDue(t *testing.T) {
+	policy := DefaultSnapshotPolicy()
+	if policy.Interval != ProviderSnapshotInterval {
+		t.Fatalf("default interval = %d, want %d", policy.Interval, ProviderSnapshotInterval)
+	}
+	for _, c := range []struct{ last, latest uint64 }{{0, 0}, {0, 255}, {0, 256}, {256, 511}, {256, 512}, {10, 5}} {
+		if got, want := policy.Due(c.last, c.latest), ProviderSnapshotDue(c.last, c.latest); got != want {
+			t.Fatalf("Due(%d, %d) = %v, ProviderSnapshotDue = %v", c.last, c.latest, got, want)
+		}
+	}
+}
+
+func TestSnapshotPolicyCustomIntervalAndBounds(t *testing.T) {
+	policy, err := NewSnapshotPolicy(10)
+	if err != nil {
+		t.Fatalf("NewSnapshotPolicy(10): %v", err)
+	}
+	if policy.Due(0, 9) || !policy.Due(0, 10) || policy.Due(10, 19) || !policy.Due(10, 20) {
+		t.Fatalf("interval 10 must be due exactly every 10 entries")
+	}
+	if _, err := NewSnapshotPolicy(0); !errors.Is(err, ErrSnapshotInterval) {
+		t.Fatalf("NewSnapshotPolicy(0) error = %v, want ErrSnapshotInterval", err)
+	}
+	const maxSeq = ^uint64(0)
+	if policy.Due(maxSeq-5, maxSeq) {
+		t.Fatalf("a near-maximum sequence must not wrap into a due snapshot")
+	}
+}

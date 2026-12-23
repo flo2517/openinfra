@@ -231,6 +231,14 @@ impl InvocationService {
         }
     }
 
+    /// Whether a function is registered for the lease, tied or not.
+    pub fn contains(&self, lease_id: u64) -> bool {
+        self.functions
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&lease_id)
+    }
+
     /// Whether a function has been tied (FN18). A restored function waiting for its image is
     /// registered but not tied.
     pub fn is_tied(&self, lease_id: u64) -> bool {
