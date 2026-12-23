@@ -78,9 +78,55 @@ if ! wait_until 180 5 "the verify Agent's on-chain resource offer (account $agen
 fi
 log "the verify Agent's on-chain offer is present"
 
+# --- a queue on this suite's dev chain, for the queue page check ----------------
+# The page reads a real record: this suite creates one with tenantctl (a raw-seed wallet,
+# funded like the other dev accounts, one composite producer key from tenantctl image-key),
+# then the browser check reads it back through the queue page and compares the values.
+# Bucket and private network checks are not made here: their records need suites 95 and 99.
+go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/tenantctl" ./cmd/tenantctl || fail "building tenantctl"
+tenantctl="$E2E_BIN_DIR/tenantctl"
+(umask 077 && head -c 32 /dev/urandom >"$test_dir/queue-wallet.key")
+queue_owner="$("$tenantctl" account --wallet "$test_dir/queue-wallet.key" 2>/dev/null)"
+[[ "$queue_owner" =~ ^[0-9a-f]{64}$ ]] || fail "no queue wallet account"
+# A plain transfer from the dev funder (fund-dev-providers would also bond the account as a
+# provider, and its bond extrinsics share the wallet's nonce sequence with the register call).
+SUBSTRATE_SIGNER_KEY_FILE="$repo_root/deployments/local/certs/funder-key.pem" SUBSTRATE_RPC_URL="$chain_rpc" \
+  "$E2E_BIN_DIR/controlplane-admin" fund-account "$queue_owner" 20000 >"$test_dir/queue-fund.log" 2>&1 \
+  || fail "funding the queue wallet: $(cat "$test_dir/queue-fund.log")"
+producer="$("$tenantctl" image-key new --out "$test_dir/queue-producer.key" 2>/dev/null | awk '/^publisher_public_key:/{print $2}')"
+[[ "$producer" =~ ^[0-9a-f]{3968}$ ]] || fail "tenantctl image-key new gave no composite public key"
+queue_id="$(od -An -vtx1 -N32 /dev/urandom | tr -d ' \n')"
+replicas="$(od -An -vtx1 -N32 /dev/urandom | tr -d ' \n')"
+printf '%s\n' "$replicas" >"$test_dir/queue-replicas.txt"
+printf 'owner=%s\nproducer=%s\nconsumer=%s\nreplication_factor=1\nwrite_quorum=1\nretention_days=7\nmax_receives=3\n' \
+  "$queue_owner" "$producer" "$queue_owner" >"$test_dir/queue-policy.txt"
+create_log="$test_dir/queue-create.log"
+# The transfer is visible to the register call only once it is in a block, so a refused
+# submit (error 1010, the wallet's balance not yet visible) is retried a few times.
+created=0
+for attempt in 1 2 3 4 5 6; do
+  if "$tenantctl" queue create --wallet "$test_dir/queue-wallet.key" --chain "$chain_rpc" \
+      --replicas-file "$test_dir/queue-replicas.txt" --policy-file "$test_dir/queue-policy.txt" \
+      --queue-id-hex "$queue_id" --trust-rpc >"$create_log" 2>&1; then
+    created=1
+    break
+  fi
+  sleep 10
+done
+[[ "$created" -eq 1 ]] || fail "tenantctl queue create: $(cat "$create_log")"
+queue_commitment="$(awk '/^commitment:/{print $2}' "$create_log")"
+# The storage key (and so the page's queue field) is the queue id hash tenantctl prints, not the raw id.
+queue_hash="$(awk '/^queue_id_hash:/{print $2}' "$create_log")"
+[[ "$queue_hash" =~ ^[0-9a-f]{64}$ ]] || fail "tenantctl queue create printed no queue_id_hash"
+[[ "$queue_commitment" =~ ^[0-9a-f]{64}$ ]] || fail "tenantctl queue create printed no commitment"
+records="$test_dir/console-records.json"
+printf '{"queue":{"owner":"%s","id":"%s","commitment":"%s","version":1,"retired":false}}\n' \
+  "$queue_owner" "$queue_hash" "$queue_commitment" >"$records"
+log "queue $queue_id (owner $queue_owner) created on the dev chain (commitment $queue_commitment) for the page check"
+
 # --- the console live check ---------------------------------------------------
 set +e
-bash "$repo_root/console/scripts/live-check.sh" 2>&1 | tee "$log_file"
+bash "$repo_root/console/scripts/live-check.sh" --records "$records" 2>&1 | tee "$log_file"
 check_status=${PIPESTATUS[0]}
 set -e
 
