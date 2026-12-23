@@ -422,7 +422,9 @@ type Logger interface {
 
 // Server is the mailbox's HTTP surface: the two ADR-045 §4 operations.
 type Server struct {
-	store   *Store
+	store *Store
+	// layers holds the image-layers parts (ADR-077 Amendment 1), one per lease.
+	layers  *LayersStore
 	secrets *SecretUpdateStore
 	// orders is nil unless EnableSnapshotOrders was called: with the route off the
 	// snapshot order mailbox holds nothing and answers 404 like any unknown path.
@@ -446,6 +448,7 @@ type Server struct {
 func NewServer(store *Store, validator ChainValidator, log Logger) *Server {
 	return &Server{
 		store:     store,
+		layers:    NewLayersStore(store.maxLeases),
 		secrets:   NewSecretUpdateStore(),
 		validator: validator,
 		log:       log,
@@ -481,6 +484,10 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc(peerRecordsPathBase, s.peerRecords)
 	}
 	mux.HandleFunc("/envelopes/", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, LayersPathSuffix) {
+			s.layersRoute(w, r)
+			return
+		}
 		leaseID, err := leaseIDFromPath(r.URL.Path)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
@@ -690,6 +697,7 @@ func (s *Server) deleteIfDone(ctx context.Context, leaseID uint64) (bool, error)
 func (s *Server) SweepOnce(ctx context.Context) int {
 	deleted := s.sweepSnapshotOrders(ctx)
 	deleted += s.sweepPeerRecords(ctx)
+	deleted += s.sweepLayers(ctx)
 	for _, leaseID := range s.store.LeaseIDs() {
 		didDelete, err := s.deleteIfDone(ctx, leaseID)
 		if err != nil {
