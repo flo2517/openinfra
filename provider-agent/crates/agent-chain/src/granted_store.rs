@@ -32,6 +32,13 @@ use crate::observation_chain::{BatchStore, ChainError};
 /// block height: it is compared with this at each use, never with a clock (ADR-068 Amendment 2).
 pub type FinalizedHeight = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
+/// When a grant ends: its expiry height, and the reader of the finalized height it is compared with.
+#[derive(Clone)]
+pub struct Expiry {
+    pub height: u64,
+    pub finalized: FinalizedHeight,
+}
+
 /// Whether the grant may be used at this moment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Standing {
@@ -277,8 +284,7 @@ impl GrantedStore {
         has_grant: bool,
         node_count: usize,
         max_bytes: usize,
-        expiry_height: u64,
-        finalized: FinalizedHeight,
+        expiry: Expiry,
         putter: P,
         backoff: Backoff,
     ) -> Option<Arc<Self>> {
@@ -290,8 +296,8 @@ impl GrantedStore {
             buffer: Mutex::new(Buffer::new(max_bytes)),
             wake: Notify::new(),
             stopped: Mutex::new(false),
-            expiry_height,
-            finalized,
+            expiry_height: expiry.height,
+            finalized: expiry.finalized,
         });
         let drain = Arc::clone(&store);
         tokio::spawn(async move { drain.run(&putter, backoff).await });
@@ -436,6 +442,10 @@ mod tests {
         }
     }
 
+    fn expiry(height: u64, finalized: FinalizedHeight) -> Expiry {
+        Expiry { height, finalized }
+    }
+
     /// A finalized height that stays at `height`, as the chain would report it.
     fn finalized_at(height: u64) -> FinalizedHeight {
         Arc::new(move || Some(height))
@@ -532,21 +542,32 @@ mod tests {
             .unwrap();
         rt.block_on(async {
             let b = Backoff::default();
-            assert!(
-                GrantedStore::start(false, true, 3, 1024, u64::MAX, finalized_at(1), Never, b)
-                    .is_none()
-            );
-            assert!(
-                GrantedStore::start(true, false, 3, 1024, u64::MAX, finalized_at(1), Never, b)
-                    .is_none()
-            );
+            assert!(GrantedStore::start(
+                false,
+                true,
+                3,
+                1024,
+                expiry(u64::MAX, finalized_at(1)),
+                Never,
+                b
+            )
+            .is_none());
+            assert!(GrantedStore::start(
+                true,
+                false,
+                3,
+                1024,
+                expiry(u64::MAX, finalized_at(1)),
+                Never,
+                b
+            )
+            .is_none());
             assert!(GrantedStore::start(
                 true,
                 true,
                 WRITE_QUORUM - 1,
                 1024,
-                u64::MAX,
-                finalized_at(1),
+                expiry(u64::MAX, finalized_at(1)),
                 Never,
                 b
             )
@@ -586,8 +607,7 @@ mod tests {
             true,
             3,
             1 << 20,
-            u64::MAX,
-            finalized_at(1),
+            expiry(u64::MAX, finalized_at(1)),
             Arc::clone(&putter),
             fast(),
         )
@@ -610,8 +630,7 @@ mod tests {
             true,
             3,
             1 << 20,
-            u64::MAX,
-            finalized_at(1),
+            expiry(u64::MAX, finalized_at(1)),
             Arc::clone(&putter),
             fast(),
         )
@@ -639,8 +658,7 @@ mod tests {
             true,
             3,
             1 << 20,
-            u64::MAX,
-            finalized_at(1),
+            expiry(u64::MAX, finalized_at(1)),
             Arc::clone(&putter),
             fast(),
         )
@@ -668,8 +686,7 @@ mod tests {
             true,
             3,
             1 << 20,
-            u64::MAX,
-            finalized_at(1),
+            expiry(u64::MAX, finalized_at(1)),
             Arc::clone(&putter),
             fast(),
         )
@@ -698,8 +715,7 @@ mod tests {
             true,
             3,
             1 << 20,
-            u64::MAX,
-            finalized_at(1),
+            expiry(u64::MAX, finalized_at(1)),
             Arc::clone(&putter),
             fast(),
         )
@@ -730,8 +746,7 @@ mod tests {
             true,
             3,
             1 << 20,
-            10,
-            finalized_at(10),
+            expiry(10, finalized_at(10)),
             Arc::clone(&putter),
             fast(),
         )
@@ -781,8 +796,7 @@ mod tests {
             true,
             3,
             1 << 20,
-            50,
-            finalized_at(50),
+            expiry(50, finalized_at(50)),
             Arc::clone(&putter),
             fast(),
         )
@@ -807,8 +821,7 @@ mod tests {
             true,
             3,
             1 << 20,
-            u64::MAX,
-            unknown,
+            expiry(u64::MAX, unknown),
             Arc::clone(&putter),
             fast(),
         )
