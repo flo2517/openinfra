@@ -147,6 +147,17 @@ for the operator's own node only). The software has no new starting point for li
 
 Calls signed during the stall from the finalized head are lost and must be sent again.
 
+## Rehearsal
+
+Run on 23 December 2026 on three nodes and three validators, with the `fast-governance` windows and one
+machine: two of the three voter keys destroyed, then one node cut off with its own proposal 0 while the others
+voted. The vote signed on one fork was refused on the other (`bad signature`), and the upgrade tool refused to
+approve the other proposal. The upgrade replaced the voters and the authors, finality caught up from the block
+where it had stopped, and a node synced from scratch followed it. A light client stayed behind, both one that
+was running and one started afterwards, and warp sync did not get past the change.
+
+Not rehearsed: the release governance windows, several machines, the console.
+
 ## Limits
 
 - If no block is produced at all, governance cannot run and there is no on-chain recovery: it takes a code
