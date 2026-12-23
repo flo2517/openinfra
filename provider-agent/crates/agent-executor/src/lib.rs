@@ -2164,7 +2164,7 @@ impl DockerExecutor {
             ))
             .into());
         }
-        if record.phase == WorkloadPhase::Stopped {
+        if record.phase == WorkloadPhase::Stopped || record.phase == WorkloadPhase::Retained {
             return Ok(());
         }
         // A stop is final: the Agent never starts this workload again on its
@@ -2201,8 +2201,29 @@ impl DockerExecutor {
         // them is gone (idempotent: a workload without secrets has no
         // directory).
         self.erase_secrets(workload_id);
-        self.drop_workload_volumes(workload_id).await;
-        record.phase = WorkloadPhase::Stopped;
+        // ADR-075 Amendment 1: a database keeps its volume for the retention period. The deadline is
+        // recorded first, so a crash after this point still leaves the record to be finished on the
+        // next pass; only then is the volume left alone.
+        let retained = agent_core::local_state::is_database_record_id(workload_id)
+            && self
+                .state
+                .retain_volume_until(
+                    workload_id,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|duration| duration.as_secs() as i64)
+                        .unwrap_or(0)
+                        .saturating_add(agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS),
+                )?
+                .is_some();
+        if !retained {
+            self.drop_workload_volumes(workload_id).await;
+        }
+        record.phase = if retained {
+            WorkloadPhase::Retained
+        } else {
+            WorkloadPhase::Stopped
+        };
         self.state.store_workload(&record)?;
         info!(%workload_id, %container_id, "Docker confirmed workload stopped");
         Ok(())
