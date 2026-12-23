@@ -57,26 +57,29 @@ pub fn message(
     msg
 }
 
-/// Issues a certificate for `node_key`, signed by the provider's identity. It is
-/// run offline on the provider's side; the provider key never leaves the Agent.
+/// Issues a certificate for `node_key` under the provider account `provider`,
+/// signed by the identity's present key (QG25): after a rotation the account stays
+/// the same and the signature comes from the new key. It runs offline on the
+/// provider's side; the key never leaves the Agent.
 pub fn issue(
     identity: &Ed25519IdentityManager,
+    provider: [u8; 32],
     genesis: [u8; 32],
     node_key: [u8; 32],
     issued_at: u64,
     not_after: u64,
 ) -> Result<Certificate, CertError> {
     if not_after <= issued_at {
-        return Err(CertError::Refused("not_after is not after issued_at".into()));
+        return Err(CertError::Refused(
+            "not_after is not after issued_at".into(),
+        ));
     }
     if not_after - issued_at > MAX_VALIDITY_SECS {
         return Err(CertError::Refused("valid for more than 30 days".into()));
     }
-    // The provider is the identity's own Ed25519 public key: the one the chain knows.
-    let provider = SigningKey::from_bytes(&identity.ed25519_seed())
-        .verifying_key()
-        .to_bytes();
-    let msg = message(&genesis, &provider, &node_key, PURPOSE, issued_at, not_after);
+    let msg = message(
+        &genesis, &provider, &node_key, PURPOSE, issued_at, not_after,
+    );
     Ok(Certificate {
         genesis,
         provider,
@@ -130,8 +133,9 @@ pub fn verify(
         cert.issued_at,
         cert.not_after,
     );
-    key.verify(&msg, &sig)
-        .map_err(|_| CertError::Refused("signature does not verify under the provider's current key".into()))
+    key.verify(&msg, &sig).map_err(|_| {
+        CertError::Refused("signature does not verify under the provider's current key".into())
+    })
 }
 
 #[cfg(test)]
@@ -160,7 +164,11 @@ mod tests {
             let issued = v["IssuedAt"].as_u64().unwrap();
             let not_after = v["NotAfter"].as_u64().unwrap();
             let msg = message(&genesis, &provider, &node, PURPOSE, issued, not_after);
-            assert_eq!(hex::encode(&msg), v["MessageHex"].as_str().unwrap(), "case {i}");
+            assert_eq!(
+                hex::encode(&msg),
+                v["MessageHex"].as_str().unwrap(),
+                "case {i}"
+            );
             let sig: [u8; 64] = hex::decode(v["SignatureHex"].as_str().unwrap())
                 .unwrap()
                 .try_into()
@@ -177,6 +185,52 @@ mod tests {
             verify(&cert, &genesis, &provider, &provider_pub, issued + 3600)
                 .unwrap_or_else(|e| panic!("case {i}: {e}"));
         }
+    }
+
+    /// QG25: the account A is certified, and the present key B signs. The
+    /// certificate verifies under (A, B), so a rotation keeps the account valid.
+    #[test]
+    fn issued_under_an_account_signed_by_the_present_key_verifies() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = Ed25519IdentityManager::generate(dir.path().join("key")).unwrap();
+        let key_b = SigningKey::from_bytes(&identity.ed25519_seed())
+            .verifying_key()
+            .to_bytes();
+        let account_a = [0xaa; 32];
+        let genesis = [0x67; 32];
+        let node = [0x22; 32];
+        let cert = issue(&identity, account_a, genesis, node, 1_000, 1_000 + 3600).unwrap();
+        assert_eq!(
+            cert.provider, account_a,
+            "the certificate names the account"
+        );
+        verify(&cert, &genesis, &account_a, &key_b, 1_500)
+            .expect("verifies under (account, present key)");
+        let key_b_other = SigningKey::from_bytes(&[9u8; 32])
+            .verifying_key()
+            .to_bytes();
+        assert!(verify(&cert, &genesis, &account_a, &key_b_other, 1_500).is_err());
+    }
+
+    #[test]
+    fn refuses_a_2_pow_55_validity_in_rust_too() {
+        let file: serde_json::Value = serde_json::from_str(FIXTURE).expect("json");
+        let v = &file["cases"][0];
+        let genesis = hex32(v["Genesis"].as_str().unwrap());
+        let provider = hex32(v["Provider"].as_str().unwrap());
+        let node = hex32(v["NodeKey"].as_str().unwrap());
+        let provider_pub = hex32(v["ProviderPub"].as_str().unwrap());
+        let issued = v["IssuedAt"].as_u64().unwrap();
+        let cert = Certificate {
+            genesis,
+            provider,
+            node_key: node,
+            purpose: PURPOSE.into(),
+            issued_at: issued,
+            not_after: issued + (1u64 << 55),
+            signature: [0; 64],
+        };
+        assert!(verify(&cert, &genesis, &provider, &provider_pub, issued + 1).is_err());
     }
 
     #[test]
@@ -202,10 +256,24 @@ mod tests {
             not_after,
             signature: sig,
         };
-        assert!(verify(&cert, &genesis, &provider, &provider_pub, not_after).is_err(), "expired");
-        let rotated = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]).verifying_key().to_bytes();
-        assert!(verify(&cert, &genesis, &provider, &rotated, issued + 1).is_err(), "rotated key");
-        let long = Certificate { not_after: issued + MAX_VALIDITY_SECS + 1, ..cert.clone() };
-        assert!(verify(&long, &genesis, &provider, &provider_pub, issued + 1).is_err(), "too long");
+        assert!(
+            verify(&cert, &genesis, &provider, &provider_pub, not_after).is_err(),
+            "expired"
+        );
+        let rotated = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32])
+            .verifying_key()
+            .to_bytes();
+        assert!(
+            verify(&cert, &genesis, &provider, &rotated, issued + 1).is_err(),
+            "rotated key"
+        );
+        let long = Certificate {
+            not_after: issued + MAX_VALIDITY_SECS + 1,
+            ..cert.clone()
+        };
+        assert!(
+            verify(&long, &genesis, &provider, &provider_pub, issued + 1).is_err(),
+            "too long"
+        );
     }
 }

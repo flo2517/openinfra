@@ -70,6 +70,18 @@ func (s *NodeSigner) SignConfirmation(genesis, entryHash [32]byte, sequence uint
 }
 
 func readNodeSeed(path string) ([]byte, error) {
+	// QG29: a link, or a key readable by anyone but its owner, is refused and never
+	// read or overwritten.
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("queuereplica: node key %s is a link; refusing", path)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("queuereplica: node key %s is readable by others (mode %v); refusing", path, info.Mode().Perm())
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err

@@ -74,11 +74,11 @@ Status: Accepted 2026-12-23, decided by the coordinator under Florian's delegati
 
 A replica's confirmation (ADR-084 rules 6 and 7) is a signature by the replica's own key, so a producer needs to know that key belongs to a provider the chain knows. The provider's identity cannot sign every append, so it signs once, offline, a certificate for the node's key.
 
-**Certificate.** The provider's Ed25519 identity signs, offline (`agent-cli`, the provider key never leaves the Agent), a message of the form `openinfra-queue-replica-cert-v1 || genesis (32) || provider account (32) || node key (32) || u8 length || purpose || issued_at (u64 BE) || not_after (u64 BE)`. The purpose is `queue replica`. The validity is at most 30 days from `issued_at`.
+**Certificate.** The provider's identity signs, offline (`agent-cli`, the provider key never leaves the Agent), with its present Ed25519 key (`Keys.CurrentKey[account]`, or the account's own key when there is none), a message of the form `openinfra-queue-replica-cert-v1 || genesis (32) || provider account (32) || node key (32) || u8 length || purpose || issued_at (u64 BE) || not_after (u64 BE)`. The purpose is `queue replica`. The validity is at most 30 days from `issued_at`, compared in whole seconds (QG24).
 
 **Node key.** The queue node holds its own Ed25519 key in a 0600 file it creates itself. Nothing else signs for the node. The file is `replica.ed25519` in the node's directory, holding the 32-byte seed in hex.
 
-**Rotated identity.** When the provider's identity rotates, the certificate must be issued again with the new key before that provider's replies count. A certificate signed by the old key is refused once the registry shows the new key, so a rotation never leaves an old vote standing.
+**Rotated identity.** The certificate names the provider's account, not its key, so the account is the same before and after a rotation. After a rotation the certificate is issued again, signed by the new present key, and the producer verifies it under that key. A certificate signed by the old key is refused at once against the new key, so a rotation never leaves an old vote standing. The registry value read is `Keys.CurrentKey[account]` (or the account when there is none), read at the finalized head.
 
 **Confirmation.** A replica answers an append with its signed status, `replica_key` (the node key), `status` and a signature over `openinfra-queue-confirm-v1 || genesis || entry hash || sequence (u64 BE) || status (u8)`. Status `0x03` (durable and caught up) is the only one that votes. A reply that is unsigned, unsigned for this chain, or for another status does not vote.
 

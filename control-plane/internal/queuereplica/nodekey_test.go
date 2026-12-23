@@ -1,6 +1,7 @@
 package queuereplica
 
 import (
+	"encoding/hex"
 	"errors"
 	"os"
 	"runtime"
@@ -65,5 +66,35 @@ func TestSignConfirmationOnlyWhenDurableAndCaught(t *testing.T) {
 		if _, _, err := s.SignConfirmation(genesis, hash, 7, c[0], c[1]); !errors.Is(err, ErrNotConfirmable) {
 			t.Fatalf("%s must not be signed: %v", name, err)
 		}
+	}
+}
+
+// QG29: a key file open to others, or a link to one, is refused and left alone.
+func TestNodeKeyRefusesWideModeAndLinks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX modes")
+	}
+	dir := t.TempDir()
+	path := NodeKeyPath(dir)
+	seed := make([]byte, 32)
+	seed[0] = 1
+	if err := os.WriteFile(path, []byte(hex.EncodeToString(seed)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadOrCreateNodeKey(path); err == nil {
+		t.Fatal("a key file readable by others must be refused")
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadOrCreateNodeKey(path); err != nil {
+		t.Fatalf("the same key at mode 0600 must load: %v", err)
+	}
+	link := NodeKeyPath(t.TempDir())
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadOrCreateNodeKey(link); err == nil {
+		t.Fatal("a link to a key must be refused")
 	}
 }

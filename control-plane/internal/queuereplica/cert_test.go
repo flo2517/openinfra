@@ -79,6 +79,11 @@ func TestCertificateRefusals(t *testing.T) {
 			d.NotAfter = d.IssuedAt + uint64((MaxValidity+time.Hour)/time.Second)
 			return Verify(sign(priv, d), genesis, provider, pub, now)
 		},
+		"valid for 2^55 seconds (wraps a Duration)": func() error {
+			d := base(node)
+			d.NotAfter = d.IssuedAt + 1<<55
+			return Verify(sign(priv, d), genesis, provider, pub, now)
+		},
 		"expired": func() error {
 			return Verify(c, genesis, provider, pub, issued.Add(MaxValidity+time.Second))
 		},

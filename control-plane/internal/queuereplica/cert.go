@@ -63,7 +63,8 @@ func Verify(c Certificate, genesis, provider, providerKey [32]byte, now time.Tim
 		return fmt.Errorf("%w: purpose %q", ErrInvalid, c.Purpose)
 	case c.NotAfter <= c.IssuedAt:
 		return fmt.Errorf("%w: not_after is not after issued_at", ErrInvalid)
-	case time.Duration(c.NotAfter-c.IssuedAt)*time.Second > MaxValidity:
+	// Whole seconds in uint64: a multiplication into time.Duration wraps (QG24).
+	case c.NotAfter-c.IssuedAt > uint64(MaxValidity/time.Second):
 		return fmt.Errorf("%w: valid for more than %s", ErrInvalid, MaxValidity)
 	case now.Unix() < int64(c.IssuedAt):
 		return fmt.Errorf("%w: not yet issued", ErrInvalid)
