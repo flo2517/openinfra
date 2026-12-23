@@ -3,6 +3,7 @@ package mailbox
 import (
 	"context"
 	"crypto/ed25519"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -14,7 +15,6 @@ import (
 
 	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/secretupdate"
-	"github.com/openinfra/network/internal/tenantsecrets"
 )
 
 // One byte budget covers every store: what one holds counts against the others.
@@ -174,7 +174,7 @@ func consumerOf(key ed25519.PrivateKey) [32]byte {
 // ADR-051 Q2 allows a lease 16 secrets of 64 KiB. A lease that uses all of it
 // stores them and rotates every one, whatever the store's configured size.
 func TestSecretUpdateFullAllowanceCanAlwaysRotate(t *testing.T) {
-	envelope := make([]byte, MinEnvelopeBytes+tenantsecrets.MaxSecretBytes)
+	envelope := make([]byte, MinEnvelopeBytes+MaxSecretValueBytes)
 	tsi := make([]byte, compositesig.Composite87.SignatureSize())
 	for name, st := range map[string]*SecretUpdateStore{
 		"default":     NewSecretUpdateStore(),
@@ -187,5 +187,48 @@ func TestSecretUpdateFullAllowanceCanAlwaysRotate(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// A full source table does not shut a new source out: the sources it has no room
+// for share one budget.
+func TestPutLimitFullTableStillServesNewSources(t *testing.T) {
+	l := &putLimit{max: 2}
+	for i := 0; i < maxPutSources; i++ {
+		l.allow(fmt.Sprintf("10.%d.%d.1", i/256, i%256))
+	}
+	for i := 0; i < 5; i++ {
+		if !l.allow(fmt.Sprintf("192.0.2.%d", i)) {
+			t.Fatalf("new source %d refused with the table full", i)
+		}
+	}
+	// The shared budget is bounded.
+	refused := false
+	for i := 0; i < 100*l.max; i++ {
+		refused = refused || !l.allow(fmt.Sprintf("198.51.%d.%d", i/256, i%256))
+	}
+	if !refused {
+		t.Fatal("the sources beyond the table have no bound")
+	}
+}
+
+// The /64s of one /48 cannot take the whole table: beyond a few, they share one
+// budget.
+func TestPutLimitCountsAnIPv6SiteAsWell(t *testing.T) {
+	l := &putLimit{max: 2}
+	accepted := 0
+	for i := 0; i < maxPutSources; i++ {
+		if l.allow(fmt.Sprintf("2001:db8:1:%x::", i)) {
+			accepted++
+		}
+	}
+	if accepted > 200 {
+		t.Fatalf("one /48 had %d PUTs accepted", accepted)
+	}
+	if len(l.counts) > 200 {
+		t.Fatalf("one /48 takes %d entries of the table", len(l.counts))
+	}
+	if !l.allow("2001:db8:2::") || !l.allow("192.0.2.1") {
+		t.Fatal("a source outside that /48 was refused")
 	}
 }

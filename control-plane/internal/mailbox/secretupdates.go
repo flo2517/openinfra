@@ -6,7 +6,6 @@ import (
 	"sync"
 
 	"github.com/openinfra/network/internal/compositesig"
-	"github.com/openinfra/network/internal/tenantsecrets"
 )
 
 // ADR-051 §4 (Stage 2) holding area for signed SecretUpdates. The mailbox
@@ -34,6 +33,10 @@ const MaxSecretUpdateBytes = 256 * 1024
 
 // MaxSecretsPerLease is ADR-051 Q2's limit on distinct secrets per lease.
 const MaxSecretsPerLease = 16
+
+// MaxSecretValueBytes is ADR-051 Q2's bound on one secret value. The same figure
+// as tenantsecrets.MaxSecretBytes, which a test of that package checks.
+const MaxSecretValueBytes = 64 * 1024
 
 // The default store-wide bounds: the leases with a pending update, and the bytes
 // of envelopes and TSI signatures held for all of them.
@@ -113,7 +116,7 @@ func NewSecretUpdateStore() *SecretUpdateStore {
 // ADR-051 Q2 (MaxSecretsPerLease values of the largest size), so a lease within
 // it can always rotate every one of its secrets.
 func newSecretUpdateStore(maxLeases, maxBytes, maxPerConsumer int) *SecretUpdateStore {
-	allowance := MaxSecretsPerLease * (MinEnvelopeBytes + tenantsecrets.MaxSecretBytes + compositesig.Composite87.SignatureSize())
+	allowance := MaxSecretsPerLease * (MinEnvelopeBytes + MaxSecretValueBytes + compositesig.Composite87.SignatureSize())
 	return &SecretUpdateStore{
 		maxLeases:      maxLeases,
 		maxBytes:       maxBytes,

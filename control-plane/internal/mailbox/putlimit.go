@@ -2,6 +2,7 @@ package mailbox
 
 import (
 	"errors"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -10,16 +11,23 @@ import (
 
 // A PUT makes the mailbox read the chain before it can check who signed it, so
 // each source gets a bounded number of PUTs a minute. A source is the peer's
-// address (an IPv6 one by its /64), so no proxy may sit in front of a mailbox
-// that keeps the limit on. The endpoint and lease endpoint record routes have
+// address (an IPv6 one by its /64, and the /64s of one /48 beyond a few count as
+// one), so no proxy may sit in front of a mailbox that keeps the limit on. The endpoint and lease endpoint record routes have
 // their own limits.
 
 // DefaultPutsPerSourcePerMinute is the default limit.
 const DefaultPutsPerSourcePerMinute = 600
 
-// maxPutSources bounds the sources counted in one minute. A source beyond it is
-// refused until the next one, so no counted source is forgotten.
-const maxPutSources = 10000
+const (
+	// maxPutSources bounds the sources counted in one minute. No counted source
+	// is forgotten: those beyond it share one budget.
+	maxPutSources = 10000
+	// putOverflowShare is that budget, in per-source limits.
+	putOverflowShare = 10
+	// maxSourcesPer48 is how many /64s of one IPv6 /48 are counted each on its
+	// own; the others of that /48 are counted together as one source.
+	maxSourcesPer48 = 64
+)
 
 // putLimit counts the PUTs of each source in the current minute.
 type putLimit struct {
@@ -27,6 +35,10 @@ type putLimit struct {
 	max    int
 	since  time.Time
 	counts map[string]int
+	// per48 counts the /64s of each IPv6 /48 that have their own entry, and
+	// overflow the PUTs of the sources the table had no room for.
+	per48    map[string]int
+	overflow int
 }
 
 func (l *putLimit) allow(source string) bool {
@@ -36,14 +48,38 @@ func (l *putLimit) allow(source string) bool {
 		return true
 	}
 	if l.counts == nil || time.Since(l.since) >= time.Minute {
-		l.since, l.counts = time.Now(), map[string]int{}
+		l.since, l.counts, l.per48, l.overflow = time.Now(), map[string]int{}, map[string]int{}, 0
 	}
 	count, known := l.counts[source]
-	if count >= l.max || (!known && len(l.counts) >= maxPutSources) {
+	site := siteOf(source)
+	if !known && site != "" && l.per48[site] >= maxSourcesPer48 {
+		source, site = site, ""
+		count, known = l.counts[source]
+	}
+	if !known && len(l.counts) >= maxPutSources {
+		if l.overflow >= putOverflowShare*l.max {
+			return false
+		}
+		l.overflow++
+		return true
+	}
+	if count >= l.max {
 		return false
+	}
+	if !known && site != "" {
+		l.per48[site]++
 	}
 	l.counts[source] = count + 1
 	return true
+}
+
+// siteOf is the /48 of an IPv6 source, or "" for any other source.
+func siteOf(source string) string {
+	ip := net.ParseIP(source)
+	if ip == nil || ip.To4() != nil {
+		return ""
+	}
+	return ip.Mask(net.CIDRMask(48, 128)).String() + "/48"
 }
 
 // ConfigurePutLimit sets how many PUTs a source may send in a minute; 0 removes
