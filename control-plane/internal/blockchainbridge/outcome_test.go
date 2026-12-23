@@ -19,6 +19,9 @@ func TestModuleErrorNamesEscrowVariantsInSourceOrder(t *testing.T) {
 	if got := moduleErrorName(escrowPalletIndex, 200); got != "pallet 17 error 200" {
 		t.Fatalf("an unknown code keeps its raw form, got %q", got)
 	}
+	if got := moduleErrorName(rewardsPalletIndex, 0); got != "Rewards.LeaseAlreadyRewarded" {
+		t.Fatalf("rewards naming, got %q", got)
+	}
 	if got := moduleErrorName(21, 1); got != "Governance.BelowBootstrapFloor" {
 		t.Fatalf("governance naming kept, got %q", got)
 	}
