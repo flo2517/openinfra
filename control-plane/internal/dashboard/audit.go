@@ -15,10 +15,11 @@ import (
 // enumerable in one place -- an operator reading the log should not have
 // to grep handlers to learn what actions exist.
 const (
-	auditActionWorkloadStop   = "workload.stop"
-	auditActionWorkloadSubmit = "workload.submit"
-	auditActionAPIKeyIssue    = "api_key.issue"
-	auditActionDisputeResolve = "dispute.resolve"
+	auditActionWorkloadStop              = "workload.stop"
+	auditActionWorkloadSubmit            = "workload.submit"
+	auditActionAPIKeyIssue               = "api_key.issue"
+	auditActionDisputeResolvePayProvider = "dispute.resolve_pay_provider"
+	auditActionDisputeResolveRefundPayer = "dispute.resolve_refund_payer"
 
 	auditTargetWorkload = "workload"
 	auditTargetUser     = "user"

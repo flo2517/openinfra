@@ -164,7 +164,7 @@ type Repository interface {
 	// comments for what this PR does and does not implement.
 	InsertDispute(ctx context.Context, dispute Dispute) (Dispute, error)
 	GetDispute(ctx context.Context, disputeID string) (Dispute, error)
-	ResolveDispute(ctx context.Context, disputeID string, outcome DisputeStatus) (Dispute, error)
+	ResolveDispute(ctx context.Context, disputeID string, outcome DisputeStatus, actorID string) (Dispute, error)
 	ListDisputesForInvoiceLine(ctx context.Context, invoiceLineID string) ([]Dispute, error)
 	InvoiceLineExists(ctx context.Context, invoiceLineID string) (bool, error)
 }
@@ -475,6 +475,10 @@ var ErrDisputeNotFound = errors.New("metering: dispute not found")
 // ErrDisputeNotOpen is returned when a dispute was already resolved.
 var ErrDisputeNotOpen = errors.New("metering: dispute is not open")
 
+// ErrDisputeResolverIsConsumer is returned when the tenant of an invoice line
+// tries to decide a dispute on that line.
+var ErrDisputeResolverIsConsumer = errors.New("metering: the tenant of an invoice line cannot decide its dispute")
+
 // ErrInvalidDisputeOutcome is returned for an outcome other than the two
 // resolved statuses.
 var ErrInvalidDisputeOutcome = errors.New("metering: outcome must be resolved_pay_provider or resolved_refund_payer")
@@ -508,11 +512,11 @@ func (s *Service) RaiseDispute(ctx context.Context, invoiceLineID string, raised
 // ResolveDispute records how an open dispute was decided. The outcome is
 // stored only: moving money on the outcome is the on-chain resolve_dispute
 // path, which this method does not reach.
-func (s *Service) ResolveDispute(ctx context.Context, disputeID string, outcome DisputeStatus) (Dispute, error) {
+func (s *Service) ResolveDispute(ctx context.Context, disputeID string, outcome DisputeStatus, actorID string) (Dispute, error) {
 	if outcome != DisputeStatusResolvedPayProvider && outcome != DisputeStatusResolvedRefundPayer {
 		return Dispute{}, ErrInvalidDisputeOutcome
 	}
-	return s.repository.ResolveDispute(ctx, disputeID, outcome)
+	return s.repository.ResolveDispute(ctx, disputeID, outcome, actorID)
 }
 
 // ListDisputes returns every dispute ever raised against

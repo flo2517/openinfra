@@ -70,11 +70,13 @@ migration, export the table if the rows matter
 ```sql
 DROP TRIGGER IF EXISTS metering_disputes_limits ON metering_disputes;
 DROP FUNCTION IF EXISTS metering_disputes_enforce_limits();
-DROP INDEX IF EXISTS metering_disputes_one_open_payer_idx;
+DROP INDEX IF EXISTS metering_disputes_one_open_per_party_idx;
+ALTER TABLE metering_disputes DROP COLUMN IF EXISTS resolved_by;
 ```
-Rolling back removes the limits only. Every dispute row stays. After the
-rollback a tenant can again hold more than five open disputes, and a line can
-again hold more than one open payer dispute.
+Rolling back removes the limits and the resolver column only. Every dispute row
+stays. After the rollback a tenant can again hold more than five open disputes
+of one party, and a line can again hold more than one open dispute of one party.
+The resolver of resolved disputes is lost; the outcome and resolved_at stay.
 
 ## 000032_metering_final_statement.sql
 ```sql

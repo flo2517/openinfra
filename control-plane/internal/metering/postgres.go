@@ -348,27 +348,41 @@ func (r *PostgresRepository) openDispute(ctx context.Context, invoiceLineID stri
 	return dispute, nil
 }
 
-// ResolveDispute records the outcome of an open dispute. It moves the dispute
-// out of 'open' and frees its slot under the limits; it does not move money.
-// A dispute that is not open gets ErrDisputeNotOpen, an unknown id gets
-// ErrDisputeNotFound.
-func (r *PostgresRepository) ResolveDispute(ctx context.Context, disputeID string, outcome DisputeStatus) (Dispute, error) {
+// ResolveDispute records the outcome of an open dispute, with the resolver and
+// the time, in one update. It frees the dispute's slot under the limits; it does
+// not move money. The tenant of the line cannot decide its dispute
+// (ErrDisputeResolverIsConsumer). A dispute that is not open gets
+// ErrDisputeNotOpen, an unknown id gets ErrDisputeNotFound.
+func (r *PostgresRepository) ResolveDispute(ctx context.Context, disputeID string, outcome DisputeStatus, actorID string) (Dispute, error) {
+	var consumerID string
+	err := r.pool.QueryRow(ctx, `
+		SELECT i.consumer_id::text
+		FROM metering_disputes d
+		JOIN invoice_lines i ON i.invoice_line_id = d.invoice_line_id
+		WHERE d.dispute_id = $1`,
+		disputeID,
+	).Scan(&consumerID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Dispute{}, ErrDisputeNotFound
+	}
+	if err != nil {
+		return Dispute{}, err
+	}
+	if consumerID == actorID {
+		return Dispute{}, ErrDisputeResolverIsConsumer
+	}
+
 	var dispute Dispute
 	var raisedBy, status string
-	err := r.pool.QueryRow(ctx, `
-		UPDATE metering_disputes SET status = $2
+	err = r.pool.QueryRow(ctx, `
+		UPDATE metering_disputes
+		SET status = $2, resolved_at = now(), resolved_by = $3::uuid
 		WHERE dispute_id = $1 AND status = 'open'
 		RETURNING dispute_id, invoice_line_id, raised_by, reason, status, raised_at`,
-		disputeID, string(outcome),
+		disputeID, string(outcome), actorID,
 	).Scan(&dispute.DisputeID, &dispute.InvoiceLineID, &raisedBy, &dispute.Reason, &status, &dispute.RaisedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
-		var exists bool
-		if err := r.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM metering_disputes WHERE dispute_id = $1)`, disputeID).Scan(&exists); err != nil {
-			return Dispute{}, err
-		}
-		if !exists {
-			return Dispute{}, ErrDisputeNotFound
-		}
+		// The dispute exists (checked above), so no open row means it was resolved.
 		return Dispute{}, ErrDisputeNotOpen
 	}
 	if err != nil {

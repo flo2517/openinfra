@@ -267,7 +267,7 @@ func TestAnOperatorResolutionFreesAPayerSlot(t *testing.T) {
 	if _, err := f.service.RaiseDispute(ctx, lines[5], DisputePartyPayer, "sixth"); !errors.Is(err, ErrDisputeLimitReached) {
 		t.Fatalf("sixth before resolution: err = %v, want ErrDisputeLimitReached", err)
 	}
-	resolved, err := f.service.ResolveDispute(ctx, first.DisputeID, DisputeStatusResolvedRefundPayer)
+	resolved, err := f.service.ResolveDispute(ctx, first.DisputeID, DisputeStatusResolvedRefundPayer, operatorFor(t, f))
 	if err != nil || resolved.Status != DisputeStatusResolvedRefundPayer {
 		t.Fatalf("resolve: %+v, err=%v", resolved, err)
 	}
@@ -284,16 +284,16 @@ func TestResolveRefusesWhatIsNotAnOpenDispute(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.service.ResolveDispute(ctx, d.DisputeID, DisputeStatusOpen); !errors.Is(err, ErrInvalidDisputeOutcome) {
+	if _, err := f.service.ResolveDispute(ctx, d.DisputeID, DisputeStatusOpen, operatorFor(t, f)); !errors.Is(err, ErrInvalidDisputeOutcome) {
 		t.Fatalf("open as an outcome: err = %v, want ErrInvalidDisputeOutcome", err)
 	}
-	if _, err := f.service.ResolveDispute(ctx, "00000000-0000-0000-0000-000000000000", DisputeStatusResolvedPayProvider); !errors.Is(err, ErrDisputeNotFound) {
+	if _, err := f.service.ResolveDispute(ctx, "00000000-0000-0000-0000-000000000000", DisputeStatusResolvedPayProvider, operatorFor(t, f)); !errors.Is(err, ErrDisputeNotFound) {
 		t.Fatalf("unknown dispute: err = %v, want ErrDisputeNotFound", err)
 	}
-	if _, err := f.service.ResolveDispute(ctx, d.DisputeID, DisputeStatusResolvedPayProvider); err != nil {
+	if _, err := f.service.ResolveDispute(ctx, d.DisputeID, DisputeStatusResolvedPayProvider, operatorFor(t, f)); err != nil {
 		t.Fatalf("first resolution: %v", err)
 	}
-	if _, err := f.service.ResolveDispute(ctx, d.DisputeID, DisputeStatusResolvedRefundPayer); !errors.Is(err, ErrDisputeNotOpen) {
+	if _, err := f.service.ResolveDispute(ctx, d.DisputeID, DisputeStatusResolvedRefundPayer, operatorFor(t, f)); !errors.Is(err, ErrDisputeNotOpen) {
 		t.Fatalf("second resolution: err = %v, want ErrDisputeNotOpen", err)
 	}
 }
@@ -330,5 +330,54 @@ func TestParallelDisputesCannotPassTheTenantLimit(t *testing.T) {
 	}
 	if open != 5 {
 		t.Fatalf("open disputes in the database = %d, want 5", open)
+	}
+}
+
+// operatorFor creates an operator's user row, which the resolver column refers to.
+func operatorFor(t *testing.T, f *postgresFixture) string {
+	t.Helper()
+	id := uuid.NewString()
+	if _, err := f.pool.Exec(t.Context(), `INSERT INTO users (user_id, display_name, role) VALUES ($1, 'operator', 'operator_admin')`, id); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func TestTheTenantOfALineCannotDecideItsDispute(t *testing.T) {
+	f, lines := consumerFixtureWithTwoLines(t)
+	ctx := t.Context()
+
+	d, err := f.service.RaiseDispute(ctx, lines[0], DisputePartyPayer, "open")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.service.ResolveDispute(ctx, d.DisputeID, DisputeStatusResolvedPayProvider, f.ownerID); !errors.Is(err, ErrDisputeResolverIsConsumer) {
+		t.Fatalf("tenant deciding its own dispute: err = %v, want ErrDisputeResolverIsConsumer", err)
+	}
+	var status string
+	if err := f.pool.QueryRow(ctx, `SELECT status FROM metering_disputes WHERE dispute_id=$1`, d.DisputeID).Scan(&status); err != nil || status != "open" {
+		t.Fatalf("status after the refused decision = %q, err=%v, want open", status, err)
+	}
+}
+
+func TestAResolutionRecordsWhoDecidedAndWhen(t *testing.T) {
+	f, lines := consumerFixtureWithTwoLines(t)
+	ctx := t.Context()
+
+	d, err := f.service.RaiseDispute(ctx, lines[0], DisputePartyPayer, "open")
+	if err != nil {
+		t.Fatal(err)
+	}
+	operator := operatorFor(t, f)
+	if _, err := f.service.ResolveDispute(ctx, d.DisputeID, DisputeStatusResolvedRefundPayer, operator); err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	var by string
+	var at *time.Time
+	if err := f.pool.QueryRow(ctx, `SELECT resolved_by::text, resolved_at FROM metering_disputes WHERE dispute_id=$1`, d.DisputeID).Scan(&by, &at); err != nil {
+		t.Fatal(err)
+	}
+	if by != operator || at == nil {
+		t.Fatalf("resolved_by = %q (want %s), resolved_at = %v; both must be set by the same update", by, operator, at)
 	}
 }

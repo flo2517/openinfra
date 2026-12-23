@@ -17,6 +17,9 @@
 -- Resolving a dispute (status set to a resolved value) takes no lock here: it
 -- only frees a slot, so it cannot pass a limit.
 
+-- The resolver of a dispute, set in the same update that resolves it.
+ALTER TABLE metering_disputes ADD COLUMN IF NOT EXISTS resolved_by uuid REFERENCES users (user_id);
+
 CREATE UNIQUE INDEX IF NOT EXISTS metering_disputes_one_open_per_party_idx
     ON metering_disputes (invoice_line_id, raised_by)
     WHERE status = 'open';

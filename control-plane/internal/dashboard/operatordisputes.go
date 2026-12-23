@@ -41,23 +41,35 @@ func (s *Server) resolveDispute(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "body must be JSON with an outcome"})
 		return
 	}
-	dispute, err := s.meteringService.ResolveDispute(ctx, disputeID, metering.DisputeStatus(body.Outcome))
-	switch {
-	case errors.Is(err, metering.ErrInvalidDisputeOutcome):
+	outcome := metering.DisputeStatus(body.Outcome)
+	if outcome != metering.DisputeStatusResolvedPayProvider && outcome != metering.DisputeStatusResolvedRefundPayer {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "outcome must be resolved_pay_provider or resolved_refund_payer"})
 		return
+	}
+	// The audit action names the outcome, so the audit row says what was decided.
+	action := auditActionDisputeResolvePayProvider
+	if outcome == metering.DisputeStatusResolvedRefundPayer {
+		action = auditActionDisputeResolveRefundPayer
+	}
+	dispute, err := s.meteringService.ResolveDispute(ctx, disputeID, outcome, actor.UserID)
+	switch {
+	case errors.Is(err, metering.ErrDisputeResolverIsConsumer):
+		s.recordAudit(ctx, actor, action, auditTargetDispute, disputeID, auditOutcomeDenied)
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "the tenant of this invoice line cannot decide its dispute"})
+		return
 	case errors.Is(err, metering.ErrDisputeNotFound):
-		s.recordAudit(ctx, actor, auditActionDisputeResolve, auditTargetDispute, disputeID, auditOutcomeError)
+		s.recordAudit(ctx, actor, action, auditTargetDispute, disputeID, auditOutcomeError)
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "dispute not found"})
 		return
 	case errors.Is(err, metering.ErrDisputeNotOpen):
+		s.recordAudit(ctx, actor, action, auditTargetDispute, disputeID, auditOutcomeError)
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "dispute is already resolved"})
 		return
 	case err != nil:
-		s.recordAudit(ctx, actor, auditActionDisputeResolve, auditTargetDispute, disputeID, auditOutcomeError)
+		s.recordAudit(ctx, actor, action, auditTargetDispute, disputeID, auditOutcomeError)
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "dispute could not be resolved"})
 		return
 	}
-	s.recordAudit(ctx, actor, auditActionDisputeResolve, auditTargetDispute, disputeID, auditOutcomeSuccess)
+	s.recordAudit(ctx, actor, action, auditTargetDispute, disputeID, auditOutcomeSuccess)
 	writeJSON(w, http.StatusOK, dispute)
 }

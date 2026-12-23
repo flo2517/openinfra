@@ -192,7 +192,9 @@ func (r *memoryRepository) GetDispute(_ context.Context, disputeID string) (Disp
 	return dispute, nil
 }
 
-func (r *memoryRepository) ResolveDispute(_ context.Context, disputeID string, outcome DisputeStatus) (Dispute, error) {
+// The memory repository keeps no invoice lines, so the consumer rule is checked
+// by the Postgres repository only.
+func (r *memoryRepository) ResolveDispute(_ context.Context, disputeID string, outcome DisputeStatus, _ string) (Dispute, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	dispute, ok := r.disputes[disputeID]
