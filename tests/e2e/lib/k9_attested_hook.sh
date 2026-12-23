@@ -19,7 +19,9 @@
 #
 # Inputs (from suite 70): E2E_HOOK_LEASE, E2E_HOOK_PROVIDER (chain account, hex),
 # E2E_HOOK_WORKLOAD, E2E_HOOK_CHAIN_RPC, E2E_HOOK_REPO_ROOT, E2E_HOOK_BRIDGE (the
-# configured custodial account, 32 bytes of hex), E2E_BIN_DIR, and E2E_HOOK_TEST_DIR. Exits non-zero with the reason on any failure.
+# configured custodial account, 32 bytes of hex), E2E_BIN_DIR, E2E_HOOK_TEST_DIR,
+# and E2E_HOOK_AGENT_LOG (the pull Agent's log, optional, shown on a failure).
+# Exits non-zero with the reason on any failure.
 
 set -euo pipefail
 
@@ -59,12 +61,33 @@ done
 #    the Agent's outbox while it was down; a restart delivers them.
 compose start control-plane >/dev/null || fail "could not start control-plane for the attested export"
 log_file="$work/attested.log.json"
+export_err="$work/export-attested-log.err"
+wait_secs="${E2E_K9_ATTESTED_WAIT_SECS:-600}"
+
+# What the wait was missing, for the job log: the export's last error, the
+# Control Plane's own refusals, and what the Agent said about its entries.
+explain_missing_entries() {
+  log "last export-attested-log result: $(tail -n 1 "$export_err" 2>/dev/null || true)"
+  log "refusals the Control Plane recorded for this subject:"
+  compose exec -T postgres sh -c "psql -U \"\$POSTGRES_USER\" -d \"\$POSTGRES_DB\" -tA -c \"SELECT count(*), sequence, reason, max(detail) FROM event_log_rejections WHERE subject_id = convert_to('$subject', 'UTF8') GROUP BY sequence, reason\"" >&2 || true
+  if [[ -f "${E2E_HOOK_AGENT_LOG:-}" ]]; then
+    log "the Agent's last lines about its entries:"
+    grep -iE "attestation|provider event|LEASE_COMPLETED|lease ended on chain" "$E2E_HOOK_AGENT_LOG" | tail -n 25 >&2 || true
+  fi
+  log "the Control Plane's last lines:"
+  compose logs --no-color --tail=25 control-plane >&2 || true
+}
+
+# The Agent retries an outage at most 30 s apart, and a refusal that may clear
+# after 30, 60, 120, then 300 s. The wait covers all four.
 exported=0
-for _ in $(seq 1 48); do
-  if "$E2E_BIN_DIR/controlplane-admin" export-attested-log "$provider_id" "$E2E_HOOK_WORKLOAD" "$log_file" >/dev/null 2>&1; then
+deadline=$((SECONDS + wait_secs))
+while ((SECONDS < deadline)); do
+  if "$E2E_BIN_DIR/controlplane-admin" export-attested-log "$provider_id" "$E2E_HOOK_WORKLOAD" "$log_file" >"$export_err" 2>&1; then
     if python3 - "$log_file" <<'PY'
 import json, sys
 types = [e["event_type"] for e in json.load(open(sys.argv[1]))["entries"]]
+print("exported entries: " + ", ".join(types))
 sys.exit(0 if "RUNNING" in types and "STOPPED" in types else 1)
 PY
     then
@@ -73,8 +96,12 @@ PY
     fi
   fi
   sleep 5
-done
-[[ "$exported" == "1" ]] || fail "the Control Plane did not hold the Agent's RUNNING and STOPPED entries within 240s (see the Agent's log)"
+done >"$work/wait.out"
+if [[ "$exported" != "1" ]]; then
+  tail -n 1 "$work/wait.out" >&2 || true
+  explain_missing_entries
+  fail "the Control Plane did not hold the Agent's RUNNING and STOPPED entries within ${wait_secs}s"
+fi
 log "the Control Plane holds the Agent's RUNNING and STOPPED entries for $subject"
 
 # The export names the anchor of the STOPPED entry shown: the first STOPPED after

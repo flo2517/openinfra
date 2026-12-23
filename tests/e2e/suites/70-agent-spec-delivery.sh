@@ -510,13 +510,13 @@ wait_until 120 3 "the Agent to remove the container of the stopped workload" \
   || { tail -30 "$agent_dir/start.log" >&2 || true; fail "row 1 K5: the Agent did not remove the container for $row1_workload after the tenant's stop (see $agent_dir/start.log)"; }
 echo "row 1 K5  tenant-signed stop with no Control Plane: PASS (request_completion signed by the consumer -> finalized Completed -> Agent removed the container)"
 
-# KL2: the configured custodial (bridge) account, the public half of the dev
+# The configured custodial (bridge) account, the public half of the dev
 # bridge key that generate-dev-certs.sh writes next to the signing key. Only the
 # public account is read here; the signing key is never printed.
 bridge_account_file="$repo_root/deployments/local/certs/bridge-public.hex"
-[[ -f "$bridge_account_file" ]] || fail "KL2: the dev bridge public key is missing ($bridge_account_file); run deployments/scripts/generate-dev-certs.sh"
+[[ -f "$bridge_account_file" ]] || fail "row 1 K9: the dev bridge public key is missing ($bridge_account_file); run deployments/scripts/generate-dev-certs.sh"
 k9_bridge_account="$(tr -d '[:space:]' < "$bridge_account_file")"
-[[ "$k9_bridge_account" =~ ^[0-9a-f]{64}$ ]] || fail "KL2: the dev bridge public key is not 32 bytes of hex"
+[[ "$k9_bridge_account" =~ ^[0-9a-f]{64}$ ]] || fail "row 1 K9: the dev bridge public key is not 32 bytes of hex"
 
 # --- row 1, K9: the live TENANT_REQUESTED check (ADR-039 Amendment 3, #339) ---
 # The lease the tenant just stopped itself must read holds: Completed, its
@@ -560,6 +560,7 @@ if [[ "${E2E_K9_ATTESTATION:-}" == "1" ]]; then
   E2E_HOOK_REPO_ROOT="$repo_root" \
   E2E_HOOK_TEST_DIR="$test_dir" \
   E2E_HOOK_BRIDGE="$k9_bridge_account" \
+  E2E_HOOK_AGENT_LOG="$agent_dir/start.log" \
     bash "$repo_root/tests/e2e/lib/k9_attested_hook.sh" >"$test_dir/k9-attested.out" 2>&1 \
     || { cat "$test_dir/k9-attested.out" >&2; fail "row 1 K9 attested: the Agent's signed log did not join the chain's state (see $test_dir/k9-attested.out)"; }
   log "$(grep -v '^K9_ATTESTED_STATUS' "$test_dir/k9-attested.out" | tail -n 1)"
@@ -597,14 +598,14 @@ if [[ "$row2_rc" != "0" ]]; then
 fi
 row2_lease="$(sed -n 's/^lease: *//p' "$row2_out" | head -1)"
 [[ "$row2_lease" =~ ^[0-9]+$ ]] || fail "row 2: tenantctl did not report a lease id (see $row2_out)"
-# KL1: row 2's lease is never completed (its spec is refused, and nothing stops
+# Row 2's lease is never completed (its spec is refused, and nothing stops
 # it), so the live tenant-request check on it must NOT hold: it reads not verified.
 row2_k9_log="$test_dir/k9-wiring-row2.log"
 if ! ( cd "$repo_root/control-plane" && OPENINFRA_K9_WIRING_RPC="$chain_rpc" OPENINFRA_K9_WIRING_LEASE="$row2_lease" OPENINFRA_K9_WIRING_BRIDGE="$k9_bridge_account" OPENINFRA_K9_WIRING_EXPECT=not-verified go test ./internal/blockchainbridge/ -run '^TestK9WiringAgainstALiveNode$' -count=1 -v ) >"$row2_k9_log" 2>&1; then
   tail -40 "$row2_k9_log" >&2
-  fail "row 2 K9 (KL1): the live check on the never-completed lease $row2_lease held or did not run (see $row2_k9_log)"
+  fail "row 2 K9: the live check on the never-completed lease $row2_lease held or did not run (see $row2_k9_log)"
 fi
-grep -q "K9WIRING lease=$row2_lease " "$row2_k9_log" || fail "row 2 K9 (KL1): the wiring check did not run for lease $row2_lease (see $row2_k9_log)"
+grep -q "K9WIRING lease=$row2_lease " "$row2_k9_log" || fail "row 2 K9: the wiring check did not run for lease $row2_lease (see $row2_k9_log)"
 log "$(grep 'K9WIRING' "$row2_k9_log" | head -1)"
 
 # Spec B: a DIFFERENT image (=> a different v2 commitment) sealed to the
