@@ -37,3 +37,10 @@ func (totals Usage) Since(prior Usage) (Usage, bool) {
 		GPUSeconds:       totals.GPUSeconds - prior.GPUSeconds,
 	}, true
 }
+
+// IsZero reports whether no total moved: every counter, network and GPU
+// included, is zero. MU4: a statement whose added counters are all zero
+// proves nothing the stored one does not.
+func (totals Usage) IsZero() bool {
+	return totals == (Usage{})
+}
