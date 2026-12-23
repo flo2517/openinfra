@@ -828,6 +828,24 @@ impl frame_support::traits::Contains<RuntimeCall> for PresentKeyCalls {
     }
 }
 
+/// Measured by `pallet-scheduling-benchmarks::keys` (steps 10, repeat 20); the
+/// worst case of a rotation is a provider's second one. `act_as` adds the
+/// weight of the call it carries.
+pub struct KeysWeightInfo;
+impl pallet_keys::WeightInfo for KeysWeightInfo {
+    fn act_as() -> Weight {
+        measured(23_827_000, 3_722, 5, 2)
+    }
+
+    fn rotate() -> Weight {
+        measured(306_439_000, 9_586, 23, 15)
+    }
+
+    fn rotate_by_signature() -> Weight {
+        measured(337_658_000, 9_586, 23, 15)
+    }
+}
+
 impl pallet_keys::Config for Runtime {
     type RuntimeCall = RuntimeCall;
     type Currency = Balances;
@@ -837,7 +855,7 @@ impl pallet_keys::Config for Runtime {
     type RotationFee = RotationFee;
     type RotationFloat = RotationFloat;
     type MaxDeadline = MaxRotationDeadline;
-    type WeightInfo = ();
+    type WeightInfo = KeysWeightInfo;
 }
 
 type TxExtension = (
