@@ -7,9 +7,9 @@ name: SDK release
 # To arm the publish job, the owner must, in one reviewed change:
 #   1. set "private" to false in sdk/typescript/package.json (npm refuses to
 #      publish a private package);
-#   2. create the GitHub environment "sdk-release" with a required reviewer and
-#      configure PyPI trusted publishing for openinfra-tenant-sdk (no long-lived
-#      token), plus an npm token or npm trusted publishing for @openinfra/tenant-sdk;
+#   2. create the GitHub environment "sdk-release" with a required reviewer, and
+#      add the publish permissions and registry credentials in that same change
+#      (PyPI trusted publishing or npm trusted publishing preferred over tokens);
 #   3. remove the "if: false" line from the publish job and replace its
 #      placeholder step with the publish commands.
 # Until then the publish job is skipped on every run.
@@ -68,7 +68,6 @@ jobs:
     environment: sdk-release
     permissions:
       contents: read
-      id-token: write
     steps:
       - name: Not implemented while disarmed
         run: echo "The publish job is disarmed; nothing is published." && exit 1
