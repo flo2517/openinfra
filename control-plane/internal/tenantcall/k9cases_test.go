@@ -32,8 +32,8 @@ func TestTheSharedK9CasesGiveTheSameAnswers(t *testing.T) {
 		}
 		n++
 	}
-	if n != 61 {
-		t.Fatalf("read %d cases, the file has 61", n)
+	if n != 62 {
+		t.Fatalf("read %d cases, the file has 62", n)
 	}
 }
 

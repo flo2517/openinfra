@@ -62,11 +62,14 @@ pub const MAX_CANDIDATES: u32 = 1024;
 /// `endow_account`); at `T = Runtime` the extrinsics dispatch through the
 /// real pallets with the real runtime wiring.
 pub trait Config:
-    pallet_escrow::Config
+    pallet_availability::Config
+    + pallet_escrow::Config
     + pallet_governance::Config
     + pallet_keys::Config
     + pallet_network_validator::Config
     + pallet_openinfra_lease::Config
+    + pallet_openinfra_rewards::Config
+    + pallet_provider_slashing::Config
     + pallet_provider_registry::Config
     + pallet_reputation::Config
     + pallet_resource_market::Config
@@ -203,7 +206,7 @@ pub fn scheduled_lease_with_delivery<T: Config>() -> (T::AccountId, T::AccountId
         pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
         requirements(),
         constraints::<T>(),
-        T::MaxDuration::get(),
+        <T as pallet_openinfra_lease::Config>::MaxDuration::get(),
         pallet_scheduling::SPEC_VERSION_V1,
         delivery(),
     ));
@@ -320,7 +323,25 @@ pub fn setup_candidates<T: Config>(n: u32) {
     pallet_scheduling::SchedulableProviders::<T>::put(set);
 }
 
+/// The scheduling mirror one short of its bound, plus `member` as its last
+/// entry: with no `member`, the list a provider joins in the last free slot.
+pub fn fill_mirror<T: Config>(member: Option<&T::AccountId>) {
+    let others = MAX_CANDIDATES - 1;
+    let set: Vec<T::AccountId> = (0..others)
+        .map(|i| frame_benchmarking::account("mirror", i, 0))
+        .chain(member.cloned())
+        .collect();
+    let set: frame_support::BoundedVec<T::AccountId, T::MaxSchedulableProviders> = set
+        .try_into()
+        .expect("at most MAX_CANDIDATES, the runtime's MaxSchedulableProviders");
+    pallet_scheduling::SchedulableProviders::<T>::put(set);
+}
+
+pub mod availability;
 pub mod benchmarks;
 pub mod escrow;
 pub mod keys;
+pub mod market;
 pub mod ratings;
+pub mod rewards;
+pub mod slashing;
