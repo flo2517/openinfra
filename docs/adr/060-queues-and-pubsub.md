@@ -584,7 +584,7 @@ Status: **Proposed**. Built on `claude/queue-create` after the text is in, in it
 
 **Limits, stated.** An ack or a dead-letter needs no lease, only the entry hash. The hash is the only proof that the caller means this entry, so an ack from a consumer that never read the entry is accepted if it has the hash; it frees only that consumer's own space, and it harms no other consumer. The dead-letter ack has no separate signature: it is authenticated like every ack, by the consumer's caller credentials at the Agent route. The node cannot count deliveries, so a consumer that dead-letters before `max_receives` is not detected; only its own record enforces the limit, and it harms only itself, since its own messages are skipped while every other consumer still receives them. **Not built yet.** Owner access to dead letters: `DeadLetterRead` serves the consumer only, and the owner has no read path to another consumer's dead letters; owner read is a follow-up that needs its own design for how the owner authenticates to the node. The lease check in the handler for `DeadLetterRead` (and for `DeadLetters` and `Ack`) repeats the gate's check, so it is defence in depth: a test cannot reach it through the wire. There is no queue status command. The sweep runs on a timer in the node (`--sweep-every`, one minute by default) and frees nothing without a consumer list; a running node is not yet tested on a real chain.
 
-## Amendment 6: a separate dead-letter queue through the registry (Proposed, 2026-12-23)
+## Amendment 6: a separate dead-letter queue through the registry (Accepted 2026-12-23, technical part; decided by the coordinator under Florian's delegation)
 
 Proposed after the queue registry landed on `main` (ADR-073, runtime 38, owner-keyed records per its Amendment 2). Amendment 1
 deferred a separate dead-letter queue to this gate. Refs #351. Rewritten after the security review of #870 (QG1 to QG13): the first
@@ -618,10 +618,11 @@ reader. The node never trusts the forwarder about what the original said.
 
 ### Id, size, retention
 
-- Id: `blake2b-256("openinfra/queue-dead/v1" || consumer || source_owner || len(source_queue_id) || source_queue_id)`, 32 bytes. The
-  consumer is in the hash, so two consumers of one source get different ids (QG10). The source owner is in it too, because ids belong to
-  an owner. The next queue-id change (the id proves its owner, with a random nonce) replaces this form; until then no queue id is
-  used as a key without its owner in the id.
+- Id: the id of ADR-073 Amendment 3, with owner = the consumer and nonce = `blake2b-256("openinfra/queue-dead/v1" || source_owner ||
+  len(source_queue_id) || source_queue_id)`, 32 bytes. That is, `queue_id = blake2b-256("openinfra/queue-raw-id/v1" || consumer ||
+  nonce)`. The nonce is derived, not random, so the consumer finds the same id again after losing its record (QG14). Two consumers of
+  one source get two ids, because the consumer is the owner in the outer hash (QG10). The node accepts this id as it accepts any id
+  of Amendment 3.
 - Size: an entry holds up to 256 KiB of signature and ciphertext, and the outer entry adds the composite key, its signature and the
   seal. A dead letter near the limit therefore cannot be forwarded. The limit for a forwarded entry is lowered so the outer entry
   fits, or the entry stays a marker only (QG6). The exact number is set in the first code PR, with a test at the limit.
@@ -643,10 +644,11 @@ reader. The node never trusts the forwarder about what the original said.
 
 ### Open for review (not decided here)
 
-- **The deposit.** `register` is free on the testnet (ADR-073). Whether a registration needs a deposit is a question for Florian and
-  stays open; this amendment does not build it, and it is not to be opened to a real network until it is decided.
-- **Quota.** A queue owner has 64 queues, and `retire` gives no place back (ADR-073). A consumer of many sources runs out of
-  dead-letter queues. Whether a dead-letter queue is shared per consumer, or freed after use, is open.
+- **The deposit (Florian's decision).** `register` is free on the testnet (ADR-073). Whether a registration needs a deposit stays open
+  for Florian. This amendment does not build it.
+- **The 64-queue quota (Florian's decision).** A queue owner has 64 queues, and `retire` gives no place back (ADR-073). A consumer of many
+  sources runs out of dead-letter queues. Whether a dead-letter queue is shared per consumer, or freed after use, stays open.
+- **Real network.** The code waits for both decisions before any real network. Off by default.
 - **Which node holds the dead-letter queue.** It needs the placement of the source queue (Amendment 2), with W of its own replicas,
   and no Control Plane authority.
 
