@@ -910,14 +910,18 @@ async fn start_image_layers_mirror(
     let leases = Arc::new(std::sync::RwLock::new(
         agent_core::lease_layers::LeaseLayers::new(),
     ));
-    let blobs: Arc<dyn agent_core::lease_mirror::BlobStore> =
-        Arc::new(agent_core::lease_mirror::NoBlobs);
+    std::fs::create_dir_all(&blob_dir)
+        .map_err(|error| anyhow::anyhow!("image layers folder: {error}"))?;
+    // FN7 piece 1: the mirror serves the verified blobs of the folder, and only the blobs that a
+    // lease's manifest names are served (the lease decision is in the mirror).
+    let blobs: Arc<dyn agent_core::lease_mirror::BlobStore> = Arc::new(
+        agent_core::layer_blob_store::FolderBlobStore::new(blob_dir.clone())
+            .map_err(|error| anyhow::anyhow!("image layers folder: {error}"))?,
+    );
     let (address, task) = agent_core::lease_mirror::serve(leases.clone(), blobs, listener)
         .await
         .map_err(|error| anyhow::anyhow!("image layers mirror: {error:?}"))?;
     info!("image layers mirror listening on {address} (loopback only)");
-    std::fs::create_dir_all(&blob_dir)
-        .map_err(|error| anyhow::anyhow!("image layers folder: {error}"))?;
     let records = agent_executor::ImageLayerRecords {
         records: leases,
         mirror: address.to_string(),
