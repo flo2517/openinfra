@@ -27,6 +27,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -288,11 +289,42 @@ func runLoop(chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Regi
 	if allowPrivateEndpoints {
 		fmt.Println("networkvalidator: VALIDATOR_ALLOW_PRIVATE_ENDPOINTS=true: private and other non-public agent addresses are dialed (dev only)")
 	}
+	// ADR-013 amendment §3: with VALIDATOR_ENDPOINT_MAILBOXES set (a comma-separated
+	// list of http:// mailbox URLs), each Agent's endpoint comes from its signed
+	// record, keyed on its account. The dashboard stays the fallback for a provider
+	// that never had a record. Unset, the validator behaves as before.
+	var records *networkvalidator.RecordReader
+	if raw := os.Getenv("VALIDATOR_ENDPOINT_MAILBOXES"); raw != "" {
+		var mailboxes []networkvalidator.Mailbox
+		for _, item := range strings.Split(raw, ",") {
+			mailbox, err := networkvalidator.ParseMailbox(strings.TrimSpace(item))
+			if err != nil {
+				return fmt.Errorf("VALIDATOR_ENDPOINT_MAILBOXES: %w", err)
+			}
+			mailboxes = append(mailboxes, mailbox)
+		}
+		genesisCtx, genesisCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		genesisHex, err := chain.BlockHash(genesisCtx, 0)
+		genesisCancel()
+		if err != nil {
+			return fmt.Errorf("read the chain genesis for the endpoint records: %w", err)
+		}
+		genesisBytes, err := hex.DecodeString(strings.TrimPrefix(genesisHex, "0x"))
+		if err != nil || len(genesisBytes) != 32 {
+			return fmt.Errorf("the chain genesis %q is not a 32-byte hash", genesisHex)
+		}
+		var genesis [32]byte
+		copy(genesis[:], genesisBytes)
+		records = networkvalidator.NewRecordReader(mailboxes, genesis, allowPrivateEndpoints)
+		fmt.Printf("networkvalidator: endpoints from signed records (%d mailboxes); the dashboard only for providers with no record\n", len(mailboxes))
+	}
+
 	challenger := networkvalidator.NewChallengeClient(networkvalidator.ChallengeClientConfig{
 		Resolver:              resolver,
 		ClientCertificate:     clientCert,
 		AgentServerCAPool:     agentCAPool,
 		AllowPrivateEndpoints: allowPrivateEndpoints,
+		Records:               records,
 	})
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
