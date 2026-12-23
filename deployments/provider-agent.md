@@ -130,7 +130,7 @@ The Agent's fixed storage layouts (`Lease` 105 B, `SchedulingRecord` 88 B, `Depl
 ### Opting the dev stack into `verify`
 
 ```bash
-make dev-up                                    # stack up (default: chain_mode off)
+make dev-up AGENT_CHAIN_MODE=verify           # stack up (the default is pull)
 deployments/scripts/enable-agent-chain-verify.sh   # export the spec + flip the config
 docker compose --env-file .env -f deployments/docker-compose.yml restart provider-agent
 ```
@@ -167,19 +167,19 @@ The staleness bound covers a finalized head that stops. It does not cover a head
 - **ADR-044 §5 amends ADR-028 §2 for this mode**: the deploy handler's Control Plane disconnect gate is **dropped** in `pull` mode — losing the Control Plane no longer stops a provider from taking work; the chain's readiness gate is what gates new work. `stop` stays exempt, as always. `off`/`verify` keep ADR-028's gate exactly.
 - **Fees (ADR-044 §7)**: the precondition named there is met. ADR-046 (#298) put fees, holds and `MaxPendingPerConsumer` on the Agent's and the tenant's extrinsics, so a pull-mode Agent needs a funded account (`deployments/scripts/fund-dev-providers.sh` on the dev stack). Whether `pull` may be the default on a public network is ADR-044 Amendment 2's exit criteria, not this document's.
 
-`agent-cli init --chain-spec <path>` (ADR-044 Amendment 2) writes `chain_mode: pull` with the spec's absolute path, after loading and validating the spec; without `--chain-spec` it keeps `off` and logs why, since `pull` cannot start without a chain spec. An existing `config.yaml` is never rewritten by a later release.
+`agent-cli init --chain-spec <path>` (ADR-044 Amendment 2) writes `chain_mode: pull` with the spec's absolute path, after loading and validating the spec. `pull` is the default, so `init` without `--chain-spec` refuses and says that a chain spec file is missing; `init --chain-mode off` is the explicit rollback, it logs that the provider will not be paid, and `init --chain-spec <path> --chain-mode verify` picks verify. An existing `config.yaml` is never rewritten by a later release.
 
-**Getting paid.** In `off` the Agent starts no payout loop and no partial statement (ADR-029 Amendments 1 and 2), so a provider left in `off` is not paid. `agent-cli start` and `join` log and print that warning, and `agent-cli doctor` shows a `Payment:` line. For the container image, set `OPENINFRA_AGENT_CHAIN_SPEC_PATH` (a mounted chain spec file) to get a `pull` config on first start, and `OPENINFRA_AGENT_CHAIN_MODE=verify` to choose verify instead; a mode without a spec is refused at start.
+**Getting paid.** In `off` the Agent starts no payout loop and no partial statement (ADR-029 Amendments 1 and 2), so a provider left in `off` is not paid. `agent-cli start` and `join` log and print that warning, and `agent-cli doctor` shows a `Payment:` line. For the container image, the default is `pull`: set `OPENINFRA_AGENT_CHAIN_SPEC_PATH` (a mounted chain spec file) to get a `pull` config on first start, and `OPENINFRA_AGENT_CHAIN_MODE=verify` to choose verify instead. Without a spec the first start is refused with a message naming the missing file, unless `OPENINFRA_AGENT_CHAIN_MODE=off` is set explicitly (the rollback; the entrypoint then warns that the provider will not be paid). The Compose stack sets `off` for its first start only, because the chain does not exist yet, and `make dev-up` moves the config to `pull` after activation.
 
 Rollout and upgrade path (ADR-044 Amendment 2). An install is in `off`, `verify` or `pull`, and any of the three moves to any other by one config edit and a restart. The machinery is the same for all of them: the exported chain spec, the `light_client` source against the chain's peers, the `./local/chain` mount.
 
 | From | To `pull` | Back |
 |---|---|---|
-| A fresh dev stack | `make dev-up AGENT_CHAIN_MODE=pull` | `make dev-up` (default `off`) after `make dev-clean`, or edit the line below |
+| A fresh dev stack | `make dev-up` (default `pull`) | `make dev-up AGENT_CHAIN_MODE=off` after `make dev-clean`, or edit the line below |
 | A running stack in `off` or `verify` | `deployments/scripts/enable-agent-chain-verify.sh --mode pull`, then `docker compose restart provider-agent` | set `chain_mode: off` in `deployments/local/agent/config.yaml`, restart |
-| An Agent outside Compose | `agent-cli init --chain-spec <path>` for a new install; for an existing `config.yaml` set `chain.chain_mode: pull` and `chain.chain_spec_path` by hand (a later release never rewrites a config) | `chain.chain_mode: off`, restart |
+| An Agent outside Compose | `agent-cli init --chain-spec <path>` for a new install (`init --chain-mode off` to roll back); for an existing `config.yaml` set `chain.chain_mode: pull` and `chain.chain_spec_path` by hand (a later release never rewrites a config) | `chain.chain_mode: off`, restart |
 
-The script refuses a `chain_spec_path` that points somewhere else and a `chain_mode` line it does not know; it never guesses. Its `--self-test` proves those contracts on fixture configs. A pushed `DeployRequest` is still accepted in `pull` when it matches a finalized lease, so a Control Plane that still pushes keeps working during the move. The compose default stays `off` until suites 60, 70, 80 and 90 pass in `pull` on a fresh stack (the amendment's exit criteria); the manual workflow "E2E suites (manual)" takes an `agent_chain_mode` input to run them.
+The script refuses a `chain_spec_path` that points somewhere else and a `chain_mode` line it does not know; it never guesses. Its `--self-test` proves those contracts on fixture configs. A pushed `DeployRequest` is still accepted in `pull` when it matches a finalized lease, so a Control Plane that still pushes keeps working during the move. `pull` became the default for `make dev-up`, `agent-cli init` and the container image on 2026-12-23, ahead of the full proof: decided by the coordinator under Florian's delegation, since Florian asked to merge v4.0 first and test it as a whole afterwards (suite 90 in `pull` was still running at that time). The manual workflow "E2E suites (manual)" takes an `agent_chain_mode` input to run the suites in either mode; the CI dev-stack action still defaults to `off` until that run is green.
 
 ### Spec delivery — the tenant-signed path (ADR-045 §3-§4, issue #229 slice 2)
 

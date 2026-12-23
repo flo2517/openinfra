@@ -82,6 +82,9 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "account" {
 		return runAccount(args[1:])
 	}
+	if len(args) > 0 && args[0] == "mesh" {
+		return runMesh(args[1:], os.Stdout)
+	}
 	if len(args) > 0 && args[0] == "login-sign" {
 		return runLoginSign(args[1:], os.Stdout)
 	}
@@ -139,6 +142,7 @@ func run(args []string) error {
 		fmt.Fprintln(os.Stderr, "   or: tenantctl login-sign --wallet <seed-file> --nonce <hex>   (signs a dashboard login challenge -- ADR-014 Amendment 1)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl put-envelope --wallet <seed-file> --chain <json-rpc> --mailbox <url> --lease-id <n> --envelope <file>   (signs + PUTs an already-sealed envelope -- ADR-045 Amendment 1)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl status --chain <json-rpc> --lease-id <n>   (reads the lease at the finalized head; no wallet needed)")
+		fmt.Fprintln(os.Stderr, "   or: tenantctl mesh add|remove|status ...   (a private network between your own leases -- ADR-065)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl stop --wallet <seed-file> --chain <json-rpc> --lease-id <n>   (the tenant's own signed request_completion, ADR-045 §5 / K5)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl call --call-hex <hex> --wallet <seed-file> --chain <json-rpc>   (decodes a call against the tenant manifest, shows it, signs and submits only after you type yes)")
 		fmt.Fprintln(os.Stderr, "   or: tenantctl keystore new --out <file> | tenantctl keystore migrate --wallet <seed-file>   (encrypted wallet keystore, ADR-062 §3.2)")

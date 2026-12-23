@@ -1,10 +1,10 @@
 # Extra compose files for CI only (e.g. -f deployments/docker-compose.ci-cache.yml).
 COMPOSE_EXTRA ?=
 # The Compose Provider Agent's chain mode (ADR-044 Amendment 2): off, verify or
-# pull. `off` stays the default until suites 60, 70, 80 and 90 pass in `pull`
-# on a fresh stack (the amendment's exit criteria); the default then becomes one
-# word here. `make dev-up AGENT_CHAIN_MODE=pull` runs it today.
-AGENT_CHAIN_MODE ?= off
+# pull. `pull` is the default: the Agent finds its work on the finalized chain
+# and is paid through its own statements. `off` is the explicit rollback
+# (`make dev-up AGENT_CHAIN_MODE=off`): that provider is not paid.
+AGENT_CHAIN_MODE ?= pull
 # Resolve the Go toolchain from PATH first: hosted runners (and some dev
 # machines) do not install Go under /usr/local/go, which made dev-up's
 # bootstrap fail with "go: No such file" (nightly kill test, #338).

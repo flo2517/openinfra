@@ -104,6 +104,8 @@ struct Slot {
     /// An exchange writes only while its lease still has the slot it was
     /// started for.
     id: u64,
+    /// The chain it reads: what waits here is of no other.
+    genesis: [u8; 32],
     task: Option<JoinHandle<()>>,
     records: Vec<PeerRecord>,
     /// By peer lease: its mesh key, and the pre-shared key this end made.
@@ -562,8 +564,15 @@ where
     async fn exchange(&self, turn: Turn<'_>) -> Arrived {
         let lease_id = turn.lease_id;
         let mut slots = self.inner.slots();
+        let genesis = turn.head.genesis;
+        if slots.get(&lease_id).is_some_and(|s| s.genesis != genesis) {
+            if let Some(task) = slots.remove(&lease_id).and_then(|s| s.task) {
+                task.abort();
+            }
+        }
         let slot = slots.entry(lease_id).or_insert_with(|| Slot {
             id: self.inner.next_slot.fetch_add(1, Ordering::Relaxed),
+            genesis,
             task: None,
             records: Vec::new(),
             preshared: BTreeMap::new(),
@@ -803,6 +812,23 @@ mod tests {
         let state = low.exchange.inner.sent.lock().await;
         assert!(state.leases.is_empty());
         assert!(low.exchange.inner.slots().is_empty());
+    }
+
+    #[tokio::test]
+    async fn what_waited_from_another_chain_is_not_handed_out() {
+        let world = World::default();
+        let low = end(&world, 1, "93.184.216.34").await;
+        let high = end(&world, 2, "93.184.216.35").await;
+        let members = members(&[&low, &high]);
+        pass(&high, &members, 1).await;
+        settle(&high).await;
+        pass(&low, &members, 1).await;
+        settle(&low).await;
+        assert!(!pass(&low, &members, 1).await.records.is_empty());
+        settle(&low).await;
+        let arrived = pass(&low, &members, 2).await;
+        assert!(arrived.records.is_empty() && arrived.preshared.is_empty());
+        settle(&low).await;
     }
 
     #[tokio::test]

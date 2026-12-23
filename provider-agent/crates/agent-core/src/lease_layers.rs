@@ -297,6 +297,10 @@ pub struct LeaseLayers {
 
 /// ADR-077 ID4: most background image fetches at once, over all tenants.
 pub const FETCHES_OVERALL: usize = 4;
+/// RD3e: most abandoned reads (helpers still inside a read) at once, over all tenants. Threads and
+/// sockets are what they hold, so this is well above the running cap; reaching it stops every new
+/// fetch on the Agent until a read returns, and logs an error the operator sees.
+pub const STUCK_CAP: usize = 16;
 /// ADR-077 ID4: most background image fetches at once, for one tenant.
 pub const FETCHES_PER_TENANT: usize = 1;
 /// A lease that has not asked for a slot for this long leaves the line, so an abandoned
@@ -369,8 +373,14 @@ impl FetchSlots {
             .stuck
             .iter()
             .any(|(stuck, _)| stuck.tenant == key.tenant)
-            || self.stuck.len() >= FETCHES_OVERALL
+            || self.stuck.len() >= STUCK_CAP
         {
+            if self.stuck.len() >= STUCK_CAP {
+                tracing::error!(
+                    stuck = self.stuck.len(),
+                    "image fetches stopped: too many reads that never returned"
+                );
+            }
             return FetchAnswer::Retry;
         }
         if self.not_before.get(&key).is_some_and(|at| *at > now) {
@@ -757,6 +767,11 @@ impl LeaseLayers {
             .collect()
     }
 
+    /// The lease a name belongs to, for the serve path's liveness check (FN7).
+    pub fn key_of_name(&self, name: &LeaseName) -> Option<LeaseKey> {
+        self.by_name.get(name).copied()
+    }
+
     pub fn entry_by_name(&self, name: &LeaseName) -> Option<&LeaseEntry> {
         let key = self.by_name.get(name)?;
         self.by_key.get(key)
@@ -1081,6 +1096,19 @@ mod tests {
         ));
     }
 
+    // PL1: the bytes push-layers writes (no trailing newline) are accepted with their own digest,
+    // and the same bytes with a newline are refused, since that is not the canonical form.
+    #[test]
+    fn a_manifest_written_by_push_layers_is_accepted_and_a_newline_is_refused() {
+        let bytes: &[u8] = include_bytes!("../testdata/push-layers-manifest.json");
+        let digest = Digest::of(bytes);
+        assert!(parse_manifest(&digest, bytes).is_ok());
+        let mut with_newline = bytes.to_vec();
+        with_newline.push(b'\n');
+        let digest_with_newline = Digest::of(&with_newline);
+        assert!(parse_manifest(&digest_with_newline, &with_newline).is_err());
+    }
+
     // The Go and Rust writers share these vectors (ADR-077 K1).
     #[test]
     fn the_canonical_writer_matches_the_shared_vectors() {
@@ -1140,11 +1168,12 @@ mod fetch_slot_tests {
             &other,
             Err(FunctionFetchError::NotYet("x".to_string())),
         );
-        // Three more stuck reads reach the overall cap: no tenant starts.
-        for tenant in 3..=5 {
+        // Stuck reads up to the cap (RD3e): no tenant starts, and the running cap is not the limit.
+        for tenant in 3..(2 + STUCK_CAP as u8) {
             slots.note_stuck(key(tenant, 1), Arc::new(AtomicBool::new(false)));
         }
-        assert!(matches!(slots.ask(key(6, 1), now), FetchAnswer::Retry));
+        assert_eq!(slots.stuck.len(), STUCK_CAP);
+        assert!(matches!(slots.ask(key(200, 1), now), FetchAnswer::Retry));
         // A read that returns frees its account and its share of the cap.
         first_stuck.store(true, Ordering::SeqCst);
         started(slots.ask(key(1, 2), now));

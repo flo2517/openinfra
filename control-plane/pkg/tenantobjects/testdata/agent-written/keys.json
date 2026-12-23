@@ -3,16 +3,16 @@
   "lease_id": 42,
   "objects": [
     {
-      "file": "observation_42_stdout_00000000000000000000.sealed",
-      "name": "observation/42/stdout/00000000000000000000.sealed"
+      "file": "observation_42_stdout_76406b7760b250d000f132859efce381_00000000000000000000.sealed",
+      "name": "observation/42/stdout/76406b7760b250d000f132859efce381/00000000000000000000.sealed"
     },
     {
-      "file": "observation_42_stdout_00000000000000000003.sealed",
-      "name": "observation/42/stdout/00000000000000000003.sealed"
+      "file": "observation_42_stdout_76406b7760b250d000f132859efce381_00000000000000000003.sealed",
+      "name": "observation/42/stdout/76406b7760b250d000f132859efce381/00000000000000000003.sealed"
     },
     {
-      "file": "observation_42_stdout_00000000000000000005.sealed",
-      "name": "observation/42/stdout/00000000000000000005.sealed"
+      "file": "observation_42_stdout_76406b7760b250d000f132859efce381_00000000000000000005.sealed",
+      "name": "observation/42/stdout/76406b7760b250d000f132859efce381/00000000000000000005.sealed"
     }
   ],
   "recipient_seed_hex": "1111111111111111111111111111111111111111111111111111111111111111",
