@@ -1381,6 +1381,7 @@ mod tests {
                         volume_uuid: None,
                         security_group_rules: None,
                         security_groups_applied: false,
+                        verified_deploy: None,
                     },
                     10,
                 )

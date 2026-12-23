@@ -17,7 +17,9 @@
 use std::collections::BTreeSet;
 
 use agent_core::identity::IdentityManager;
-use agent_core::local_state::{ClosingAttempt, LocalState, UsageTotals, WorkloadPhase};
+use agent_core::local_state::{
+    ClosingAttempt, LocalState, UsageTotals, WorkloadPhase, WorkloadRecord,
+};
 use tracing::{error, info, warn};
 
 use crate::codec::LeaseState;
@@ -35,11 +37,33 @@ pub fn wait_blocks(seconds: u64) -> u64 {
     seconds.saturating_mul(DAY_BLOCKS) / 86_400
 }
 
-/// Makes a stopped, failed or lost workload final. `true` once nothing can run
-/// it again.
+/// Ends a stopped, failed or lost workload in two steps, so that its data
+/// outlives a closing that fails (ADR-079).
 #[async_trait::async_trait]
 pub trait Retire: Send + Sync {
+    /// Makes the workload final: it never runs again, and its data stays.
+    /// `true` once nothing can run it again.
     async fn retire(&self, workload_id: &str) -> Result<bool, String>;
+    /// Removes what a final workload left, once its escrow is closed on chain.
+    async fn remove_retired(&self, workload_id: &str) -> Result<(), String>;
+}
+
+/// Removes what the lease's final workloads left. A failure is tried again at
+/// a later pass.
+async fn remove_retired(
+    local_state: &LocalState,
+    retirer: &dyn Retire,
+    records: &[WorkloadRecord],
+) -> Result<(), ReleaseError> {
+    for record in records {
+        if record.phase == WorkloadPhase::Stopped || !local_state.is_retired(&record.workload_id)? {
+            continue;
+        }
+        if let Err(error) = retirer.remove_retired(&record.workload_id).await {
+            warn!(workload_id = %record.workload_id, %error, "closing: a closed workload could not be removed; tried again later");
+        }
+    }
+    Ok(())
 }
 /// Blocks between two tries: one hour.
 pub const CLOSE_RETRY_BLOCKS: u64 = DAY_BLOCKS / 24;
@@ -123,6 +147,12 @@ pub async fn close_once(
         Some(escrow) if &escrow.provider == account => escrow,
         _ => return Ok(CloseOutcome::NothingToClose),
     };
+    // Closed on chain: what was made final for it can go now, also when the
+    // Agent restarted in between.
+    if !escrow.funded && !escrow.disputed {
+        remove_retired(local_state, retirer, &records).await?;
+        return Ok(CloseOutcome::NothingToClose);
+    }
     let head = verifier.finalized_head().await?.number;
     let standing = read_standing(verifier, lease_id, &escrow, head).await?;
     if standing.disputed {
@@ -235,6 +265,7 @@ pub async fn close_once(
         match read_escrow(verifier, lease_id).await {
             // A lapsed dispute reads as disputed until the call lands.
             Ok(escrow) if escrow.is_none_or(|escrow| !escrow.funded && !escrow.disputed) => {
+                remove_retired(local_state, retirer, &records).await?;
                 return Ok(CloseOutcome::Closed);
             }
             Ok(_) => {}
@@ -327,7 +358,6 @@ mod tests {
     use crate::payout::{dispute_storage_key, DISPUTE_LAPSE_BLOCKS};
     use crate::testutil::TestChain;
     use agent_core::identity::Ed25519IdentityManager;
-    use agent_core::local_state::WorkloadRecord;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
@@ -373,6 +403,7 @@ mod tests {
                     volume_uuid: None,
                     security_group_rules: None,
                     security_groups_applied: false,
+                    verified_deploy: None,
                     tenant: None,
                     tenant_network: false,
                     tenant_key: None,
@@ -422,6 +453,7 @@ mod tests {
         chain: &'a TestChain,
         runs: bool,
         sent_before: std::sync::Mutex<Vec<usize>>,
+        removed: std::sync::Mutex<Vec<String>>,
     }
 
     impl<'a> Retirer<'a> {
@@ -431,6 +463,7 @@ mod tests {
                 chain,
                 runs: false,
                 sent_before: Default::default(),
+                removed: Default::default(),
             }
         }
     }
@@ -445,11 +478,60 @@ mod tests {
             if self.runs {
                 return Ok(false);
             }
+            self.state.retire_workload(workload_id).unwrap();
+            Ok(true)
+        }
+
+        async fn remove_retired(&self, workload_id: &str) -> Result<(), String> {
+            self.removed.lock().unwrap().push(workload_id.to_string());
             let mut record = self.state.workload(workload_id).unwrap();
             record.phase = WorkloadPhase::Stopped;
             self.state.store_workload(&record).unwrap();
-            Ok(true)
+            Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn a_closing_that_fails_removes_nothing() {
+        let chain = TestChain::new();
+        let agent = agent(WorkloadPhase::Failed);
+        escrow(&chain, &agent.account, 0);
+        let retirer = Retirer::new(&agent, &chain);
+
+        assert_eq!(
+            close_with(&chain, &agent, &retirer, 10, 100).await,
+            CloseOutcome::Waiting
+        );
+        // Sent, and the escrow stays open.
+        assert_eq!(
+            close_with(&chain, &agent, &retirer, 10, 200).await,
+            CloseOutcome::Unconfirmed
+        );
+
+        assert!(agent.state.is_retired("workload-7").unwrap());
+        assert!(retirer.removed.lock().unwrap().is_empty());
+        assert_eq!(
+            agent.state.workload("workload-7").unwrap().phase,
+            WorkloadPhase::Failed
+        );
+    }
+
+    #[tokio::test]
+    async fn a_closing_that_landed_while_the_agent_was_down_is_followed_by_the_removal() {
+        let chain = TestChain::new();
+        let agent = agent(WorkloadPhase::Failed);
+        // The Agent made the workload final and sent the call, then stopped.
+        agent.state.retire_workload("workload-7").unwrap();
+        escrow(&chain, &agent.account, 1);
+        let retirer = Retirer::new(&agent, &chain);
+
+        assert_eq!(
+            close_with(&chain, &agent, &retirer, 10, 100).await,
+            CloseOutcome::NothingToClose
+        );
+
+        assert_eq!(*retirer.removed.lock().unwrap(), ["workload-7"]);
+        assert!(chain.submissions.lock().unwrap().is_empty());
     }
 
     async fn close(chain: &TestChain, agent: &Agent, head: u64) -> CloseOutcome {
@@ -609,10 +691,9 @@ mod tests {
             );
             assert_eq!(*retirer.sent_before.lock().unwrap(), vec![0]);
             assert_eq!(chain.submissions.lock().unwrap().len(), 1);
-            assert_eq!(
-                agent.state.workload("workload-7").unwrap().phase,
-                WorkloadPhase::Stopped
-            );
+            // Final, and kept: the escrow is still open.
+            assert!(agent.state.is_retired("workload-7").unwrap());
+            assert_eq!(agent.state.workload("workload-7").unwrap().phase, phase);
         }
     }
 

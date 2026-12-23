@@ -302,6 +302,23 @@ pub struct WorkloadRecord {
     /// backward-compat reason as `rate_limited`.
     #[serde(default)]
     pub security_groups_applied: bool,
+    /// What the verified deploy that started this workload left. While it is
+    /// set, the Agent may restart the kept container on its own (ADR-079); a
+    /// stop clears it.
+    #[serde(default)]
+    pub verified_deploy: Option<VerifiedDeploy>,
+}
+
+/// What a restart of a kept container is checked against: the lease's spec
+/// commitment, and the limits the workload asked for, which the lease's escrow
+/// must still pay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VerifiedDeploy {
+    pub commitment: [u8; 32],
+    pub cpu_millicores: u32,
+    pub ram_mb: u64,
+    pub storage_gb: u64,
+    pub network_mb_per_second: u64,
 }
 
 impl WorkloadRecord {
@@ -1262,6 +1279,35 @@ impl LocalState {
         Ok(())
     }
 
+    /// Records what a verified deploy left on the workload it just started.
+    /// Nothing is written unless it still runs that container, so a stop that
+    /// came in between wins.
+    pub fn set_verified_deploy(
+        &self,
+        workload_id: &str,
+        container_id: &str,
+        deploy: VerifiedDeploy,
+    ) -> Result<(), LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let Some(encoded) = self.workloads.get(workload_id.as_bytes())? else {
+            return Err(LocalStateError::WorkloadNotFound(workload_id.to_string()));
+        };
+        let mut record: WorkloadRecord = serde_json::from_slice(&encoded)?;
+        if record.phase != WorkloadPhase::Running
+            || record.container_id.as_deref() != Some(container_id)
+        {
+            return Ok(());
+        }
+        record.verified_deploy = Some(deploy);
+        self.workloads
+            .insert(workload_id.as_bytes(), serde_json::to_vec(&record)?)?;
+        self.workloads.flush()?;
+        Ok(())
+    }
+
     pub fn workloads(&self) -> Result<Vec<WorkloadRecord>, LocalStateError> {
         self.workloads
             .iter()
@@ -1733,6 +1779,7 @@ mod tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
+            verified_deploy: None,
         };
         {
             let state = LocalState::open(directory.path()).expect("open state");
@@ -1782,6 +1829,7 @@ mod tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
+            verified_deploy: None,
         };
         state
             .reserve_workload(&record("w1", "42"), 8)
@@ -1829,6 +1877,7 @@ mod tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
+            verified_deploy: None,
         };
         let first = record("w1", WorkloadPhase::Provisioning);
         state.reserve_workload(&first, 1).expect("reserve");
@@ -1889,6 +1938,7 @@ mod tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
+            verified_deploy: None,
         };
         let vm_record = |id: &str| WorkloadRecord {
             tenant: None,
@@ -1910,6 +1960,7 @@ mod tests {
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
+            verified_deploy: None,
         };
 
         // A container workload at max_active=1 fills the Container
