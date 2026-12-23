@@ -121,14 +121,18 @@ func TestARotatedValidatorIsPushedByItsPresentKey(t *testing.T) {
 // leads anywhere, and submits nothing (the node refuses any other call).
 func TestRotateKeyRunAgainAfterALaterRotationIsDone(t *testing.T) {
 	identity, old, next, other := [32]byte{1}, [32]byte{2}, [32]byte{3}, [32]byte{4}
+	// identity went from its own key to old, then to next.
 	client := storageNode(t, map[string][]byte{
 		MapStorageKey("Keys", "IdentityOfKey", next[:]): identity[:],
-		MapStorageKey("Keys", "RetiredKeys", old[:]):    {1, 0, 0, 0},
+		MapStorageKey("Keys", "Rotations", identity[:]): {2, 0, 0, 0},
+		keyHistoryStorageKey(identity, 0):               append(identity[:], make([]byte, 8)...),
+		keyHistoryStorageKey(identity, 1):               append(old[:], make([]byte, 8)...),
 	})
 	retired := &Registrar{rpc: client, account: old}
 	if err := retired.RotateKey(context.Background(), &Registrar{account: next}); err != nil {
 		t.Fatalf("a finished rotation is not an error: %v", err)
 	}
+	// A key that never served this identity, retired or not: two files mixed up.
 	stranger := &Registrar{rpc: client, account: other}
 	if err := stranger.RotateKey(context.Background(), &Registrar{account: next}); err == nil {
 		t.Fatal("a key that signs for another identity must be refused")

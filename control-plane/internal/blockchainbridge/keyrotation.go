@@ -7,9 +7,12 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/OneOfOne/xxhash"
 )
 
 const (
@@ -60,14 +63,51 @@ func (r *Registrar) identityOfKey(ctx context.Context, key [32]byte) ([32]byte, 
 	return identity, true, nil
 }
 
-// retired reports whether key was rotated out.
-func (r *Registrar) retired(ctx context.Context, key [32]byte) (bool, error) {
+// rotations is how many times identity has changed its key.
+func (r *Registrar) rotations(ctx context.Context, identity [32]byte) (uint32, error) {
+	head, err := r.rpc.FinalizedHead(ctx)
+	if err != nil {
+		return 0, err
+	}
+	value, found, err := r.rpc.Storage(ctx, MapStorageKey("Keys", "Rotations", identity[:]), head)
+	if err != nil || !found {
+		return 0, err
+	}
+	if len(value) != 4 {
+		return 0, fmt.Errorf("Keys.Rotations is %d bytes, want 4", len(value))
+	}
+	return binary.LittleEndian.Uint32(value), nil
+}
+
+// servedBefore reports whether key signed for identity before its present key.
+func (r *Registrar) servedBefore(ctx context.Context, identity, key [32]byte) (bool, error) {
+	count, err := r.rotations(ctx, identity)
+	if err != nil {
+		return false, err
+	}
 	head, err := r.rpc.FinalizedHead(ctx)
 	if err != nil {
 		return false, err
 	}
-	_, found, err := r.rpc.Storage(ctx, MapStorageKey("Keys", "RetiredKeys", key[:]), head)
-	return found, err
+	// The latest first: the usual case is the key just replaced.
+	for i := count; i > 0; i-- {
+		value, found, err := r.rpc.Storage(ctx, keyHistoryStorageKey(identity, i-1), head)
+		if err != nil {
+			return false, err
+		}
+		if found && len(value) >= len(key) && [32]byte(value[:32]) == key {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// keyHistoryStorageKey is Keys::KeyHistory[identity][rotation]
+// (Blake2_128Concat, then Twox64Concat).
+func keyHistoryStorageKey(identity [32]byte, rotation uint32) string {
+	index := binary.LittleEndian.AppendUint32(nil, rotation)
+	suffix := binary.LittleEndian.AppendUint64(nil, xxhash.Checksum64S(index, 0))
+	return mapStorageKey("Keys", "KeyHistory", identity) + hex.EncodeToString(append(suffix, index...))
 }
 
 // signedCall is what this signer puts in an extrinsic for call. A present key
@@ -114,17 +154,20 @@ func keyRotationMessage(genesis, identity, present, newKey [32]byte, rotations, 
 func (r *Registrar) RotateKey(ctx context.Context, next *Registrar) error {
 	identity := r.Account()
 	// The old key of a rotation that is over no longer leads to the identity:
-	// the new key does.
+	// the new key does, and the history says whether the old one served it.
 	held, found, err := r.identityOfKey(ctx, next.account)
 	if err != nil {
 		return err
 	}
 	if found {
-		retired, err := r.retired(ctx, r.account)
+		if held == identity {
+			return nil
+		}
+		served, err := r.servedBefore(ctx, held, r.account)
 		if err != nil {
 			return err
 		}
-		if held == identity || retired {
+		if served {
 			return nil
 		}
 		return fmt.Errorf("the new key already signs for another identity, %x", held)
@@ -140,20 +183,9 @@ func (r *Registrar) RotateKey(ctx context.Context, next *Registrar) error {
 		return ErrNotPresentKey
 	}
 
-	head, err := r.rpc.FinalizedHead(ctx)
+	rotations, err := r.rotations(ctx, identity)
 	if err != nil {
 		return err
-	}
-	value, found, err := r.rpc.Storage(ctx, MapStorageKey("Keys", "Rotations", identity[:]), head)
-	if err != nil {
-		return err
-	}
-	var rotations uint32
-	if found {
-		if len(value) != 4 {
-			return fmt.Errorf("Keys.Rotations is %d bytes, want 4", len(value))
-		}
-		rotations = binary.LittleEndian.Uint32(value)
 	}
 	_, genesis, err := r.signingChain(ctx)
 	if err != nil {
