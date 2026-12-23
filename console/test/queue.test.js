@@ -32,3 +32,12 @@ test('readQueue: null when none, the decoded record when present', async () => {
   assert.equal(await readQueue(async () => null, OWNER, QID), null);
   assert.equal((await readQueue(rpc, OWNER, QID)).version, 3);
 });
+
+// Real chain record (dev chain, runtime 38): QueueRegistry.Queues value of a queue created with
+// tenantctl queue create, read by state_getStorage from the finalized head.
+test('real chain record: a queue record decodes as the chain shows it', () => {
+  const q = decodeQueueRecord(hexToBytes('0x5e4eb516fc749c283bc771d8ec320c53e6c5e27441921ca6b6ca48dbfeb142920100000000'));
+  assert.equal(q.commitment, '5e4eb516fc749c283bc771d8ec320c53e6c5e27441921ca6b6ca48dbfeb14292');
+  assert.equal(q.version, 1);
+  assert.equal(q.retired, false);
+});

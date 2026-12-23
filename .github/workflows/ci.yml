@@ -137,7 +137,8 @@ jobs:
           #     spec_version drift tests read that file directly across the
           #     directory boundary (specversion_drift_test.go), so a runtime
           #     version bump with no Go change must still re-run this job.
-          if grep -qE "^(control-plane|protocol)/" "${CHANGED_FILE}" ||
+          #   - tests/e2e/tools/chainverify/**: tested by a step below.
+          if grep -qE "^(control-plane|protocol|tests/e2e/tools/chainverify)/" "${CHANGED_FILE}" ||
              grep -qxF "blockchain/runtime/src/lib.rs" "${CHANGED_FILE}"; then
             echo "Relevant paths changed: running in full."
             echo "run=true" >> "${GITHUB_OUTPUT}"
@@ -205,6 +206,12 @@ jobs:
         # be replayed here across CI runs after that file changes with no
         # Go source touched, defeating the drift detector it exists to be.
         run: go test -count=1 ./...
+      # The suites' chain reader is its own module. Its test reads the offer the
+      # runtime wrote for control-plane's tests, so a new offer field fails here.
+      - name: Test the E2E chain reader
+        if: steps.guard.outputs.run == 'true'
+        working-directory: tests/e2e/tools/chainverify
+        run: go vet ./... && go test -count=1 ./...
 
   provider-agent:
     name: Provider Agent / Rust
@@ -378,6 +385,17 @@ jobs:
           OPENINFRA_TEST_DOCKER_IMAGE=alpine:3.20 cargo test --locked -p agent-executor --lib \
             docker_integration_measures_a_running_workload -- --nocapture | tee measured.log
           grep -q '^measured: ' measured.log
+      - name: Test the snapshot pause against the Docker daemon (ADR-057)
+        if: steps.guard.outputs.run == 'true'
+        working-directory: provider-agent
+        # The pause tests skip unless the daemon answers and an image is named,
+        # so a skip is a failure here: they must run and pass (#817).
+        run: |
+          set -euo pipefail
+          docker pull -q alpine:3.20
+          OPENINFRA_PAUSE_TEST_IMAGE=alpine:3.20 cargo test --locked -p agent-snapshot --lib docker_ -- --nocapture 2>&1 | tee pause.log
+          ! grep -q '^skipped:' pause.log
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' pause.log
       - name: Test the mesh tunnel on kernel WireGuard (ADR-065)
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent
