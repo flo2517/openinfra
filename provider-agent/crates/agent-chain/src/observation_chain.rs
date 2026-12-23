@@ -45,6 +45,8 @@ use crate::observation_seal::{
 const MAGIC: &[u8] = b"OISB";
 const SEALED_VERSION: u8 = 2;
 const STATE_FILE: &str = "chain.json";
+/// The lock a writer holds while it is open: one writer per stream folder (SG41).
+const LOCK_FILE: &str = "writer.lock";
 const PENDING_FILE: &str = "pending.sealed";
 
 #[derive(Debug, Error)]
@@ -418,6 +420,7 @@ pub struct WrittenBatch {
 
 /// The Agent's batch writer for one stream.
 pub struct BatchWriter<S: BatchStore> {
+    lock: StreamLock,
     store: S,
     dir: PathBuf,
     enabled: bool,
@@ -441,7 +444,25 @@ pub struct BatchWriter<S: BatchStore> {
     fixed_segment: Option<[u8; 16]>,
 }
 
+/// The folder lock a writer holds while it is open. Released when it drops.
+struct StreamLock {
+    path: PathBuf,
+}
+
+impl Drop for StreamLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 impl<S: BatchStore> BatchWriter<S> {
+    /// Gives the store back and releases the folder lock, so the folder can be opened again.
+    pub fn into_store(self) -> S {
+        let BatchWriter { store, lock, .. } = self;
+        drop(lock);
+        store
+    }
+
     /// Opens the stream's writer from its state directory, then finishes any batch
     /// that a crash left pending. Refuses a missing state.
     pub fn open(
@@ -458,7 +479,18 @@ impl<S: BatchStore> BatchWriter<S> {
         }
         let value: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
         let state = ChainState::from_json(&value)?;
+        // SG41: a second writer on the same folder would start its own segments at sequence 0, which
+        // a reader takes for a fork. The lock is released when this writer drops.
+        let lock_path = dir.join(LOCK_FILE);
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .map_err(|_| {
+                ChainError::Store("the stream folder is already open for writing".to_string())
+            })?;
         let mut writer = Self {
+            lock: StreamLock { path: lock_path },
             store,
             dir,
             enabled,
@@ -808,6 +840,19 @@ mod tests {
     }
 
     #[test]
+    fn a_second_writer_on_the_same_folder_is_refused_until_the_first_drops() {
+        let f = fixture();
+        create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
+        let first = open_writer(&f, MemoryStore::new(), true).unwrap();
+        assert!(
+            open_writer(&f, MemoryStore::new(), true).is_err(),
+            "one writer per stream folder"
+        );
+        drop(first);
+        assert!(open_writer(&f, MemoryStore::new(), true).is_ok());
+    }
+
+    #[test]
     fn a_writer_is_disabled_by_default_and_writes_nothing() {
         let f = fixture();
         create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
@@ -841,7 +886,7 @@ mod tests {
         assert_eq!(first.name, name_at(&writer.store, 0));
         assert_eq!(second.first_sequence, 2);
 
-        let store = writer.store;
+        let store = writer.into_store();
         let opened_first = open_batch(
             &f.secret,
             &GENESIS,
@@ -875,7 +920,7 @@ mod tests {
         assert!(writer.recorded().is_none());
 
         // Restart: a new writer finishes the pending batch.
-        let store = writer.store;
+        let store = writer.into_store();
         let mut restarted = open_writer(&f, store, true).unwrap();
         assert!(!f.dir.path().join(PENDING_FILE).exists());
         assert_eq!(restarted.recorded().map(|(seq, _)| seq), Some(0));
@@ -935,7 +980,7 @@ mod tests {
         bytes[middle] ^= 0x01;
         fs::write(&path, &bytes).unwrap();
 
-        let store = writer.store;
+        let store = writer.into_store();
         assert!(
             open_writer(&f, store, true).is_err(),
             "an altered pending batch is refused at once"
@@ -954,7 +999,7 @@ mod tests {
         assert!(writer.recorded().is_none());
 
         // Restart: the same bytes are put again (accepted, identical), and the state advances.
-        let mut restarted = open_writer(&f, writer.store, true).unwrap();
+        let mut restarted = open_writer(&f, writer.into_store(), true).unwrap();
         assert_eq!(
             restarted.store.names().len(),
             1,
@@ -1091,7 +1136,7 @@ mod tests {
         let last = stored(&run1.store, &name_at(&run1.store, 1));
         let first_segment = last.header.segment.id;
         let last_link = batch_link(&last);
-        let store = run1.store;
+        let store = run1.into_store();
 
         let mut run2 = open_writer(&f, store, true).unwrap();
         run2.write(header(2, 2), &[record(2)], &[]).unwrap();
@@ -1123,14 +1168,14 @@ mod tests {
         run1.write(header(0, 0), &[record(0)], &[]).unwrap();
         let first = stored(&run1.store, &name_at(&run1.store, 0));
         let first_segment = first.header.segment.id;
-        let store = run1.store;
+        let store = run1.into_store();
 
         // Run 2: the put of its first batch is refused, so the batch stays pending.
         store.fail_next_put();
         let mut run2 = open_writer(&f, store, true).unwrap();
         assert!(run2.write(header(1, 1), &[record(1)], &[]).is_err());
         assert!(f.dir.path().join(PENDING_FILE).exists());
-        let store = run2.store;
+        let store = run2.into_store();
 
         // Run 3: the pending batch is finished with its own bytes, in its own segment.
         let mut run3 = open_writer(&f, store, true).unwrap();

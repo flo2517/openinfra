@@ -971,7 +971,7 @@ mod tests {
         )
         .unwrap();
         let refused = spawn(
-            writer(&f, MemoryStore::new()),
+            writer(&fixture(), MemoryStore::new()),
             marker(&f),
             LEASE,
             Stream::Stdout,
@@ -981,7 +981,7 @@ mod tests {
         assert_eq!(refused.err(), Some(PipelineError::TooMany));
         first.finish();
         let again = spawn(
-            writer(&f, MemoryStore::new()),
+            writer(&fixture(), MemoryStore::new()),
             marker(&f),
             LEASE,
             Stream::Stdout,

@@ -4,8 +4,9 @@
 //! workers on a thread of its own. A lease whose session cannot start has no logs; its deploy goes on.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use agent_core::observation::{Record, Stream};
 
@@ -46,11 +47,16 @@ pub struct SessionSpec<P> {
     pub height: HeightSource,
 }
 
+/// How long a stop lets the workers write what is queued before the store closes (SG40). A store
+/// that answers flushes well inside this; one that does not is closed after it, and its lines are lost.
+pub const DRAIN_BOUND: Duration = Duration::from_secs(20);
+
 /// A running session for one lease.
 pub struct LeaseLogSession {
     store: Arc<GrantedStore>,
     running: Vec<Running<Arc<GrantedStore>>>,
     senders: Vec<(Stream, PipelineSender)>,
+    ended: bool,
 }
 
 /// Starts a lease's session. `Ok(None)` means logs are off for this lease (the setting, the grant
@@ -87,6 +93,7 @@ where
         store,
         running: Vec::new(),
         senders: Vec::new(),
+        ended: false,
     };
     for stream_writer in writers {
         match spawn_with_heads(
@@ -131,16 +138,37 @@ impl LeaseLogSession {
         self.store.snapshot()
     }
 
-    /// Ends the session without waiting: the store closes first, so a put that waits on it settles
-    /// at once, then the workers are joined on a thread of their own (SG34, SG36).
-    pub fn stop(self) {
-        self.store.stop();
-        let running = self.running;
+    /// Ends the session without waiting. The workers write what is queued, on a thread of their
+    /// own, for up to `DRAIN_BOUND` (SG40); then the store closes, so anything still waiting on it
+    /// settles (SG34, SG36). Dropping a session ends it the same way (SG42).
+    pub fn stop(mut self) {
+        self.end();
+    }
+
+    fn end(&mut self) {
+        if self.ended {
+            return;
+        }
+        self.ended = true;
+        let running = std::mem::take(&mut self.running);
+        let store = Arc::clone(&self.store);
         thread::spawn(move || {
-            for pipeline in running {
-                let _ = pipeline.finish();
-            }
+            let (done_tx, done_rx) = mpsc::channel::<()>();
+            thread::spawn(move || {
+                for pipeline in running {
+                    let _ = pipeline.finish();
+                }
+                let _ = done_tx.send(());
+            });
+            let _ = done_rx.recv_timeout(DRAIN_BOUND);
+            store.stop();
         });
+    }
+}
+
+impl Drop for LeaseLogSession {
+    fn drop(&mut self) {
+        self.end();
     }
 }
 
