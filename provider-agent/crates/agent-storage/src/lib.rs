@@ -9,11 +9,15 @@
 //! - [`store`]: the files on disk, the quotas, the atomic writes;
 //! - [`service`]: the `openinfra.storage.v1` gRPC service;
 //! - [`grant`]: the read grant of another reader (ADR-068 Amendment 1);
+//! - [`write`]: the write grant of an Agent that stores a lease's logs
+//!   (ADR-068 Amendment 2);
 //! - [`server`]: the listener and its TLS policy.
 //!
 //! The node **promises no retention**. It takes no payment and serves only the
-//! tenant keys its operator lists, and the readers those tenants grant.
+//! tenant keys its operator lists, and the readers and writers those tenants
+//! grant.
 
+mod books;
 pub mod client;
 pub mod grant;
 pub mod lease;
@@ -24,6 +28,7 @@ mod readers;
 pub mod server;
 pub mod service;
 pub mod store;
+pub mod write;
 
 // The generated server trait returns `tonic::Status`, an external type.
 #[allow(clippy::result_large_err)]

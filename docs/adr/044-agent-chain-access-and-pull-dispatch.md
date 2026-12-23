@@ -393,6 +393,12 @@ only, because the chain does not exist yet. The serde default of a config with n
 `off`, so an existing install is never moved by an upgrade. The exit criteria stay the proof to read
 when the run is over; a failure there is corrected, not hidden.
 
+Correction (2026-12-23): run 51397609657 passed, but it is not proof of suite 90 in `pull`. Its log
+does not show the mode the Compose Agent ran in, and at that commit a join that ended late could put
+the Agent back to `off`, which suite 90 did not check. Suite 90 now reads the mode from the running
+Agent's log and fails when it is not the one asked for. The criterion for suite 90 stays open until a
+run with that check passes; that run is to be named here.
+
 ### Not decided here
 
 Pull dispatch on a public network also depends on the multi-operator testnet (#340) and its boot-node

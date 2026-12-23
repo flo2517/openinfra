@@ -11,7 +11,7 @@ use crate::lease_layers::{
 };
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -639,15 +639,20 @@ pub fn fetch_image_blobs_owned(
     // FN13: the layers' unpacked size is bounded, not only their stored size. The config is the
     // first blob and is not a layer. A refusal drops the reservation, so the blobs go with it.
     let mut unpacked: u64 = 0;
+    let deadline = Some(Instant::now() + limits.deadline);
     for blob in manifest.blobs.iter().skip(1) {
         let path = dest_dir.join(blob.as_str().trim_start_matches("sha256:"));
         let budget = limits.unpacked_bytes.saturating_sub(unpacked);
-        match unpacked_bytes_of(&path, budget) {
+        match unpacked_bytes_of(&path, budget, cancel, deadline, MAX_TAR_ENTRIES) {
             Ok(size) => unpacked = unpacked.saturating_add(size),
-            Err(_) => {
-                return Err(LeaseImageError::Limit(
-                    "the layers unpack to more than the unpacked limit",
-                ))
+            Err(CountError::Refused(reason)) => return Err(LeaseImageError::Limit(reason)),
+            Err(CountError::Read(error)) => return Err(LeaseImageError::Read(error)),
+            Err(CountError::Cancelled) => return Err(LeaseImageError::LeaseEnded),
+            Err(CountError::TimedOut) => {
+                return Err(LeaseImageError::Blob {
+                    digest: blob.as_str().to_owned(),
+                    error: LayerFetchError::TimedOut,
+                })
             }
         }
     }
@@ -659,32 +664,304 @@ pub fn fetch_image_blobs_owned(
     })
 }
 
-/// FN13: the bytes one stored layer unpacks to. A gzip layer is decompressed and a plain tar layer is
-/// counted as it is. Reading stops once `budget` is passed, so no more than `budget` plus one chunk
-/// is ever produced, whatever the layer holds.
-fn unpacked_bytes_of(path: &Path, budget: u64) -> Result<u64, String> {
-    let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
-    let mut magic = [0u8; 2];
-    let gzip = file.read_exact(&mut magic).is_ok() && magic == [0x1f, 0x8b];
-    file.seek(SeekFrom::Start(0))
-        .map_err(|error| error.to_string())?;
-    let mut reader: Box<dyn Read> = if gzip {
-        Box::new(flate2::read::GzDecoder::new(file))
-    } else {
-        Box::new(file)
-    };
-    let mut total: u64 = 0;
-    let mut chunk = vec![0u8; 64 * 1024];
-    loop {
-        let read = reader.read(&mut chunk).map_err(|error| error.to_string())?;
-        if read == 0 {
-            return Ok(total);
-        }
-        total = total.saturating_add(read as u64);
-        if total > budget {
-            return Err(format!("it unpacks to more than {budget} bytes"));
+/// Tar entries one layer may hold. A header is 512 bytes, so 200,000 of them are about 100 MiB of
+/// bare headers: a bound against inode exhaustion, far above any real layer.
+const MAX_TAR_ENTRIES: u64 = 200_000;
+
+/// PAX extended headers are read whole, so they are bounded.
+const MAX_PAX_BYTES: u64 = 1024 * 1024;
+
+/// Why a layer was not counted. Only `Refused` and `Read` describe the layer or the disk; `Cancelled`
+/// and `TimedOut` say the fetch ended first.
+#[derive(Debug, PartialEq, Eq)]
+enum CountError {
+    /// The layer is not a stream the limit can measure, or unpacks past the budget.
+    Refused(&'static str),
+    /// Reading the layer failed locally. Not a refusal of the layer: a later try may succeed.
+    Read(String),
+    /// The lease's cancel flag was set while counting.
+    Cancelled,
+    /// The deadline passed while counting.
+    TimedOut,
+}
+
+/// FN13: the bytes one stored layer unpacks to, counted the way the unpacker reads it.
+///
+/// * A gzip layer must start with a gzip member header (`1f 8b 08`), and every member is counted:
+///   the unpacker reads them all, not only the first.
+/// * A plain layer must start with a valid tar header block; any other compression (zstd, xz, bzip2)
+///   is refused, because the unpacker sniffs the bytes, not the declared media type.
+/// * The stream is walked as tar headers. A sparse entry (type `S`, or a PAX `GNU.sparse.*` record)
+///   is refused: its header declares a size that is not in the stream, and the unpacker writes the
+///   zeroes out to that size. A PAX `size` record is honoured, as the unpacker does.
+/// * Reading stops at the budget, and checks the cancel flag and the deadline on every chunk.
+fn unpacked_bytes_of(
+    path: &Path,
+    budget: u64,
+    cancel: &AtomicBool,
+    deadline: Option<Instant>,
+    max_entries: u64,
+) -> Result<u64, CountError> {
+    let read_error = |error: std::io::Error| CountError::Read(error.to_string());
+    let mut file = fs::File::open(path).map_err(read_error)?;
+    let mut head = [0u8; 512];
+    let mut got = 0;
+    while got < head.len() {
+        match file.read(&mut head[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(read_error(error)),
         }
     }
+    if got == 0 {
+        return Ok(0);
+    }
+    file.seek(SeekFrom::Start(0)).map_err(read_error)?;
+    let gzip = got >= 3 && head[..3] == [0x1f, 0x8b, 0x08];
+    let source: Box<dyn Read> = if gzip {
+        Box::new(flate2::read::MultiGzDecoder::new(BufReader::new(file)))
+    } else {
+        if !is_tar_block(&head[..got]) {
+            return Err(CountError::Refused(
+                "a layer is neither a gzip stream nor a tar stream",
+            ));
+        }
+        Box::new(BufReader::new(file))
+    };
+    let mut stream = CountedStream {
+        source,
+        total: 0,
+        budget,
+        cancel,
+        deadline,
+        chunk: vec![0u8; 64 * 1024],
+    };
+    walk_tar(&mut stream, max_entries)?;
+    Ok(stream.total)
+}
+
+/// Reads from the decompressed stream and counts every byte of it against the budget.
+struct CountedStream<'a> {
+    source: Box<dyn Read>,
+    total: u64,
+    budget: u64,
+    cancel: &'a AtomicBool,
+    deadline: Option<Instant>,
+    chunk: Vec<u8>,
+}
+
+impl CountedStream<'_> {
+    fn check(&self) -> Result<(), CountError> {
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(CountError::Cancelled);
+        }
+        if self.deadline.is_some_and(|at| Instant::now() > at) {
+            return Err(CountError::TimedOut);
+        }
+        Ok(())
+    }
+
+    /// Fills `buf` from the stream, or as far as the stream goes. Returns the bytes read.
+    fn fill(&mut self, buf: &mut [u8]) -> Result<usize, CountError> {
+        let mut got = 0;
+        while got < buf.len() {
+            self.check()?;
+            let read = match self.source.read(&mut buf[got..]) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                // A malformed compressed stream is a refusal of the layer, not a read failure.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::InvalidData
+                            | std::io::ErrorKind::InvalidInput
+                            | std::io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    return Err(CountError::Refused(
+                        "a layer's compressed stream is malformed",
+                    ))
+                }
+                Err(error) => return Err(CountError::Read(error.to_string())),
+            };
+            got += read;
+            self.total = self.total.saturating_add(read as u64);
+            if self.total > self.budget {
+                return Err(CountError::Refused(
+                    "the layers unpack to more than the unpacked limit",
+                ));
+            }
+        }
+        Ok(got)
+    }
+
+    /// Reads and discards `count` bytes. Stops early, without error, at the end of the stream.
+    fn skip(&mut self, mut count: u64) -> Result<(), CountError> {
+        while count > 0 {
+            let want = count.min(self.chunk.len() as u64) as usize;
+            let mut chunk = std::mem::take(&mut self.chunk);
+            let got = self.fill(&mut chunk[..want]);
+            self.chunk = chunk;
+            let got = got?;
+            if got < want {
+                return Ok(());
+            }
+            count -= want as u64;
+        }
+        Ok(())
+    }
+
+    /// Reads a whole PAX extended header, for its records.
+    fn read_pax(&mut self, size: u64) -> Result<Vec<u8>, CountError> {
+        if size > MAX_PAX_BYTES {
+            return Err(CountError::Refused("a PAX header is larger than the limit"));
+        }
+        let mut data = vec![0u8; size as usize];
+        let got = self.fill(&mut data)?;
+        data.truncate(got);
+        Ok(data)
+    }
+}
+
+/// True when the first bytes of a plain layer are a tar header (or an all-zero end-of-archive block).
+fn is_tar_block(block: &[u8]) -> bool {
+    if block.len() < 512 {
+        return false;
+    }
+    if block[..512].iter().all(|byte| *byte == 0) {
+        return true;
+    }
+    let stored = match parse_tar_octal(&block[148..156]) {
+        Some(value) => value,
+        None => return false,
+    };
+    let computed: u64 = block[..512]
+        .iter()
+        .enumerate()
+        .map(|(index, byte)| {
+            if (148..156).contains(&index) {
+                u64::from(b' ')
+            } else {
+                u64::from(*byte)
+            }
+        })
+        .sum();
+    stored == computed
+}
+
+/// A tar numeric field in octal, the form every header written by the common tools uses.
+fn parse_tar_octal(field: &[u8]) -> Option<u64> {
+    let trimmed: Vec<u8> = field
+        .iter()
+        .copied()
+        .skip_while(|byte| *byte == b' ' || *byte == 0)
+        .take_while(|byte| *byte != b' ' && *byte != 0)
+        .collect();
+    if trimmed.is_empty() {
+        return Some(0);
+    }
+    let text = std::str::from_utf8(&trimmed).ok()?;
+    u64::from_str_radix(text, 8).ok()
+}
+
+/// The size field of a header: octal, or base-256 when its high bit is set (as the GNU format
+/// writes very large sizes). A negative base-256 size is refused.
+fn tar_entry_size(block: &[u8]) -> Result<u64, CountError> {
+    let field = &block[124..136];
+    if field[0] & 0x80 == 0 {
+        return parse_tar_octal(field)
+            .ok_or(CountError::Refused("a tar header has a malformed size"));
+    }
+    if field[0] & 0x40 != 0 {
+        return Err(CountError::Refused("a tar header has a negative size"));
+    }
+    let mut value: u64 = 0;
+    for byte in &field[4..] {
+        value = value
+            .checked_mul(256)
+            .map_or(u64::MAX, |v| v.saturating_add(u64::from(*byte)));
+    }
+    Ok(value)
+}
+
+/// Walks the decompressed stream as tar entries. Refuses sparse entries and too many entries.
+fn walk_tar(stream: &mut CountedStream<'_>, max_entries: u64) -> Result<(), CountError> {
+    let mut block = [0u8; 512];
+    let mut entries: u64 = 0;
+    // The size a PAX `size` record gives the next entry. The unpacker uses it instead of the header's.
+    let mut pax_size: Option<u64> = None;
+    loop {
+        let got = stream.fill(&mut block)?;
+        if got < block.len() {
+            // The stream ends inside a header: nothing more can be written from it.
+            return Ok(());
+        }
+        if block.iter().all(|byte| *byte == 0) {
+            continue;
+        }
+        entries += 1;
+        if entries > max_entries {
+            return Err(CountError::Refused("a layer has too many tar entries"));
+        }
+        let kind = block[156];
+        let header_size = tar_entry_size(&block)?;
+        if kind == b'S' {
+            return Err(CountError::Refused("a layer has a sparse tar entry"));
+        }
+        if kind == b'x' || kind == b'g' {
+            let data = stream.read_pax(header_size)?;
+            for (key, value) in pax_records(&data)? {
+                if key.starts_with("GNU.sparse.") {
+                    return Err(CountError::Refused("a layer has a sparse tar entry"));
+                }
+                if key == "size" && kind == b'x' {
+                    pax_size = Some(
+                        value
+                            .parse::<u64>()
+                            .map_err(|_| CountError::Refused("a PAX size record is malformed"))?,
+                    );
+                }
+            }
+            stream.skip(padding(header_size))?;
+            continue;
+        }
+        let size = pax_size.take().unwrap_or(header_size);
+        stream.skip(size.saturating_add(padding(size)))?;
+    }
+}
+
+/// The zero bytes that round a tar entry up to a whole block.
+fn padding(size: u64) -> u64 {
+    (512 - size % 512) % 512
+}
+
+/// The `length key=value` records of a PAX extended header, as (key, value) pairs.
+fn pax_records(data: &[u8]) -> Result<Vec<(String, String)>, CountError> {
+    let malformed = || CountError::Refused("a PAX header is malformed");
+    let mut records = Vec::new();
+    let mut rest = data;
+    while !rest.is_empty() {
+        let space = rest
+            .iter()
+            .position(|byte| *byte == b' ')
+            .ok_or_else(malformed)?;
+        let length: usize = std::str::from_utf8(&rest[..space])
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .ok_or_else(malformed)?;
+        if length <= space + 1 || length > rest.len() {
+            return Err(malformed());
+        }
+        let record = &rest[space + 1..length];
+        let record = record.strip_suffix(b"\n").ok_or_else(malformed)?;
+        let text = std::str::from_utf8(record).map_err(|_| malformed())?;
+        let (key, value) = text.split_once('=').ok_or_else(malformed)?;
+        records.push((key.to_owned(), value.to_owned()));
+        rest = &rest[length..];
+    }
+    Ok(records)
 }
 
 /// ADR-077 layers fetch, step 2 (the only step that takes the records). Opens the lease's
@@ -1083,7 +1360,15 @@ mod lease_image_tests {
     // A manifest whose config and layer are real bytes, plus the store holding all of it.
     fn image() -> (String, HashMap<String, Vec<u8>>, String) {
         let config_bytes = b"config".to_vec();
-        let layer_bytes = b"layer".to_vec();
+        // FN13: a layer must be a stream the unpacked-size count can measure, so the fixture layer is
+        // a gzip stream of one empty tar block.
+        let layer_bytes = {
+            use flate2::write::GzEncoder;
+            use flate2::Compression;
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+            encoder.write_all(&[0u8; 1024]).unwrap();
+            encoder.finish().unwrap()
+        };
         let config = format!("sha256:{}", sha256_hex(&config_bytes));
         let layer = format!("sha256:{}", sha256_hex(&layer_bytes));
         let manifest = canonical_manifest(
@@ -2291,32 +2576,220 @@ mod layer_deploy_tests {
         ));
     }
 
+    /// A 512-byte tar header with a valid checksum, for the counting tests.
+    fn tar_header(size: u64, kind: u8) -> [u8; 512] {
+        let mut block = [0u8; 512];
+        block[..4].copy_from_slice(b"f.nm");
+        block[100..108].copy_from_slice(b"0000644\0");
+        block[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
+        block[148..156].copy_from_slice(b"        ");
+        block[156] = kind;
+        block[257..263].copy_from_slice(b"ustar\0");
+        block[263..265].copy_from_slice(b"00");
+        let sum: u64 = block.iter().map(|byte| u64::from(*byte)).sum();
+        block[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        block
+    }
+
+    /// One PAX record, `length key=value\n` with its own length counted in.
+    fn pax_record(key_value: &str) -> Vec<u8> {
+        let body = format!(" {key_value}\n");
+        let mut length = body.len() + 1;
+        loop {
+            let record = format!("{length}{body}");
+            if record.len() == length {
+                return record.into_bytes();
+            }
+            length = record.len();
+        }
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn padded(data: &[u8]) -> Vec<u8> {
+        let mut out = data.to_vec();
+        out.resize(data.len() + padding(data.len() as u64) as usize, 0);
+        out
+    }
+
+    fn count_layer(path: &Path, budget: u64) -> Result<u64, CountError> {
+        let cancel = AtomicBool::new(false);
+        unpacked_bytes_of(path, budget, &cancel, None, MAX_TAR_ENTRIES)
+    }
+
+    fn write_layer(dir: &tempfile::TempDir, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    const MIB: u64 = 1024 * 1024;
+
     /// FN13: a gzip layer is counted by what it unpacks to, and a small one that unpacks large is
     /// refused at its budget without being read to the end.
     #[test]
     fn a_layer_is_counted_by_its_unpacked_size_and_refused_past_the_budget() {
-        use flate2::write::GzEncoder;
-        use flate2::Compression;
         let dir = tempfile::tempdir().unwrap();
-        let bomb = dir.path().join("bomb");
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-        encoder.write_all(&vec![0u8; 64 * 1024 * 1024]).unwrap();
-        std::fs::write(&bomb, encoder.finish().unwrap()).unwrap();
+        let bomb = write_layer(&dir, "bomb", &gzip(&vec![0u8; 64 * 1024 * 1024]));
         // 64 MiB unpacks from a layer of a few kilobytes: refused against a 1 MiB budget.
-        assert!(std::fs::metadata(&bomb).unwrap().len() < 1024 * 1024);
-        assert!(unpacked_bytes_of(&bomb, 1024 * 1024).is_err());
-        assert_eq!(
-            unpacked_bytes_of(&bomb, 128 * 1024 * 1024).unwrap(),
-            64 * 1024 * 1024
-        );
-        // A plain tar layer is counted as it is.
-        let plain = dir.path().join("plain");
-        std::fs::write(&plain, vec![7u8; 3 * 1024]).unwrap();
-        assert!(unpacked_bytes_of(&plain, 1024).is_err());
-        assert_eq!(unpacked_bytes_of(&plain, 4 * 1024).unwrap(), 3 * 1024);
+        assert!(std::fs::metadata(&bomb).unwrap().len() < MIB);
+        assert!(matches!(
+            count_layer(&bomb, MIB),
+            Err(CountError::Refused(_))
+        ));
+        assert_eq!(count_layer(&bomb, 128 * MIB), Ok(64 * MIB));
         // An empty layer unpacks to nothing and is never refused for its size.
-        let empty = dir.path().join("empty");
-        std::fs::write(&empty, b"").unwrap();
-        assert_eq!(unpacked_bytes_of(&empty, 0).unwrap(), 0);
+        let empty = write_layer(&dir, "empty", b"");
+        assert_eq!(count_layer(&empty, 0), Ok(0));
+    }
+
+    /// FN13b: the unpacker reads every gzip member, so a second member is counted too.
+    #[test]
+    fn a_second_gzip_member_is_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = gzip(&[0u8; 512]);
+        bytes.extend(gzip(&vec![0u8; 64 * 1024 * 1024]));
+        let layer = write_layer(&dir, "two-members", &bytes);
+        assert!(matches!(
+            count_layer(&layer, MIB),
+            Err(CountError::Refused(_))
+        ));
+        assert_eq!(count_layer(&layer, 128 * MIB), Ok(64 * MIB + 512));
+    }
+
+    /// FN13b: a layer the unpacker would sniff as another compression is refused, not counted as tar.
+    #[test]
+    fn a_stream_that_is_neither_gzip_nor_tar_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut zstd = vec![0x28, 0xb5, 0x2f, 0xfd];
+        zstd.extend(vec![0u8; 4096]);
+        let zstd = write_layer(&dir, "zstd", &zstd);
+        assert!(matches!(
+            count_layer(&zstd, MIB),
+            Err(CountError::Refused(_))
+        ));
+        let plain = write_layer(&dir, "plain", &vec![7u8; 3 * 1024]);
+        assert!(matches!(
+            count_layer(&plain, MIB),
+            Err(CountError::Refused(_))
+        ));
+        // A truncated gzip is a malformed stream, a refusal rather than a read failure.
+        let mut cut = gzip(&vec![0u8; 1024 * 1024]);
+        cut.truncate(cut.len() / 2);
+        let cut = write_layer(&dir, "cut", &cut);
+        assert!(matches!(
+            count_layer(&cut, 128 * MIB),
+            Err(CountError::Refused(_))
+        ));
+    }
+
+    /// A plain tar layer is counted by its headers and its data, and refused past its budget.
+    #[test]
+    fn a_plain_tar_layer_is_counted_through_its_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = tar_header(3072, b'0').to_vec();
+        bytes.extend(vec![7u8; 3072]);
+        let tar = write_layer(&dir, "tar", &bytes);
+        assert!(matches!(
+            count_layer(&tar, 1024),
+            Err(CountError::Refused(_))
+        ));
+        assert_eq!(count_layer(&tar, 4 * 1024), Ok(512 + 3072));
+    }
+
+    /// FN13c: a sparse entry is refused even though its stream is 512 bytes; its header claims 8 GiB
+    /// (the largest size an octal field holds), far past the budget.
+    #[test]
+    fn a_sparse_entry_is_refused_whatever_its_stream_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let sparse = write_layer(&dir, "sparse", &tar_header((1 << 33) - 1, b'S'));
+        assert_eq!(
+            count_layer(&sparse, MIB),
+            Err(CountError::Refused("a layer has a sparse tar entry"))
+        );
+    }
+
+    /// FN13c: a PAX record that declares a GNU sparse map is refused like the sparse type.
+    #[test]
+    fn a_pax_sparse_record_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = pax_record("GNU.sparse.realsize=1099511627776");
+        let mut bytes = tar_header(record.len() as u64, b'x').to_vec();
+        bytes.extend(padded(&record));
+        bytes.extend(tar_header(0, b'0'));
+        let layer = write_layer(&dir, "pax-sparse", &bytes);
+        assert_eq!(
+            count_layer(&layer, MIB),
+            Err(CountError::Refused("a layer has a sparse tar entry"))
+        );
+    }
+
+    /// The PAX `size` record sets the size the unpacker writes for the next entry, so the walk must
+    /// skip that many bytes and count them, not the header's zero.
+    #[test]
+    fn a_pax_size_record_is_honoured_as_the_unpacker_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = pax_record("size=2048");
+        let mut bytes = tar_header(record.len() as u64, b'x').to_vec();
+        bytes.extend(padded(&record));
+        bytes.extend(tar_header(0, b'0'));
+        bytes.extend(vec![9u8; 2048]);
+        let layer = write_layer(&dir, "pax-size", &bytes);
+        assert_eq!(count_layer(&layer, MIB), Ok(512 + 512 + 512 + 2048));
+        assert!(matches!(
+            count_layer(&layer, 1024),
+            Err(CountError::Refused(_))
+        ));
+    }
+
+    /// FN13c: the number of entries is bounded, so bare headers cannot exhaust inodes.
+    #[test]
+    fn a_layer_with_too_many_entries_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = Vec::new();
+        for _ in 0..5 {
+            bytes.extend(tar_header(0, b'0'));
+        }
+        let layer = write_layer(&dir, "headers", &bytes);
+        let cancel = AtomicBool::new(false);
+        assert!(matches!(
+            unpacked_bytes_of(&layer, MIB, &cancel, None, 4),
+            Err(CountError::Refused(_))
+        ));
+        assert_eq!(
+            unpacked_bytes_of(&layer, MIB, &cancel, None, 5),
+            Ok(5 * 512)
+        );
+    }
+
+    /// FN13d: the count stops at the cancel flag and at the deadline, and a local read error is a
+    /// read error, not a refusal of the layer.
+    #[test]
+    fn cancel_and_the_deadline_stop_the_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let bomb = write_layer(&dir, "bomb", &gzip(&vec![0u8; 64 * 1024 * 1024]));
+        let cancel = AtomicBool::new(true);
+        assert_eq!(
+            unpacked_bytes_of(&bomb, 128 * MIB, &cancel, None, MAX_TAR_ENTRIES),
+            Err(CountError::Cancelled)
+        );
+        let cancel = AtomicBool::new(false);
+        let passed = Instant::now();
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(
+            unpacked_bytes_of(&bomb, 128 * MIB, &cancel, Some(passed), MAX_TAR_ENTRIES),
+            Err(CountError::TimedOut)
+        );
+        let missing = dir.path().join("missing");
+        assert!(matches!(
+            count_layer(&missing, MIB),
+            Err(CountError::Read(_))
+        ));
     }
 }
