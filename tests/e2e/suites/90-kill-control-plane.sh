@@ -17,14 +17,17 @@
 #     the reason. A "non disponible" row is never a pass and never a failure
 #     of this suite; the suite exits non-zero only when a row that this
 #     suite actually exercises fails. Rows:
-#       K1  provider join without the Control Plane: suite 80 still goes
-#           through the Control Plane's register/verify/activate, so there is
-#           no no-CP join path to run yet.
-#       K5  running and stop by the tenant: workloadctl stop goes through the
-#           Control Plane; no tenant-signed stop exists in the suites yet.
-#       K6  challenges, proofs, reputation, rewards: no suite drives the
-#           validator challenge path (see issue #361) end to end.
-#       K7  escrow settlement to the provider: no suite asserts settlement.
+#       K1  provider join without the Control Plane: not in this suite's
+#           scope; it stays "non disponible" here (its evidence is suite 85,
+#           a separate change).
+#       K5  stop by the tenant with the Control Plane down: suite 70's row 1
+#           step after K4 (tenantctl stop, then the Agent removes the container).
+#       K6  challenges, proofs, reputation, rewards: the reward step is suite 91
+#           (its hook); the validator round is suite 94, but the endpoint lookup
+#           needs the Control Plane dashboard, so the round cannot reach a provider
+#           with the CP stopped (not proven here).
+#       K7  escrow settlement to the provider: suite 91 (its hook), from the Agent's
+#           signed usage summary with no Control Plane.
 #       K8  private networking between workloads of one lease: expected
 #           "non disponible" for step 1 (ADR-043 §6): the P2P mesh (#53) is a
 #           Stage 2 deliverable, not yet built.
@@ -57,8 +60,13 @@ require_stack_up postgres redis blockchain-node control-plane docker-socket-prox
 report_dir="${E2E_REPORT_DIR:-$repo_root/tests/e2e/reports}"
 mkdir -p "$report_dir"
 report_file="$report_dir/kill-control-plane-$E2E_RUN_ID.md"
-sub_log_dir="$(mktemp -d)"
-register_cleanup "rm -rf '$sub_log_dir'"
+# Logs live in E2E_LOG_DIR and are never deleted: they are the only record of
+# a failure, so nothing in this suite's cleanup removes them.
+log_dir="${E2E_LOG_DIR:-${TMPDIR:-/tmp}/openinfra-e2e-logs/$E2E_RUN_ID}"
+mkdir -p "$log_dir"
+export E2E_LOG_DIR="$log_dir"
+sub_log_dir="$log_dir/suite-90-files"
+mkdir -p "$sub_log_dir"
 
 rows=(K1 K2 K3 K4 K5 K6 K7 K8 K9)
 declare -A row_status=()
@@ -67,9 +75,7 @@ for r in "${rows[@]}"; do
   row_status[$r]="non disponible"
   row_note[$r]="pas encore couvert par une suite E2E (voir l'en-tête de cette suite)"
 done
-row_note[K1]="la suite 80 passe encore par le Control Plane (register/verify/activate) : pas de join sans CP à exécuter"
-row_note[K5]="workloadctl stop passe par le Control Plane ; pas d'arrêt signé par le tenant dans les suites"
-row_note[K6]="pas de suite qui conduit le chemin de challenge des validateurs (#361) de bout en bout"
+row_note[K6]="non prouvé : suite 91 prouve la récompense (points de récompense, settle_provider_reward) ; la ronde de validateurs (suite 94) ne tourne pas encore avec le Control Plane arrêté, car le daemon résout l'endpoint de l'Agent via le dashboard du Control Plane (ADR-013 slice 2)"
 row_note[K7]="pas de suite qui vérifie le règlement de l'escrow"
 row_note[K8]="attendu à l'étape 1 : le mesh P2P (#53) est une livraison de l'étape 2 (ADR-043 §6)"
 row_note[K9]="pas de suite qui reconstruit l'état depuis la chaîne et le journal signé"
@@ -79,6 +85,35 @@ row_note[K9]="pas de suite qui reconstruit l'état depuis la chaîne et le journ
 # can fail sets k9_note and returns 1; nothing here calls `fail`, so the
 # report below is always written and the failure lands in row K9 only.
 k9_note=""
+# --- K9 diagnostics -----------------------------------------------------------
+# A failed K9 command keeps its own stdout and stderr in the report folder, and
+# its note carries the last stderr line. The Control Plane's last log lines go
+# to the suite log too. Secrets are removed: API keys, and any line that names a
+# password, token, key or DATABASE_URL.
+k9_diag_dir="${E2E_REPORT_DIR:-$repo_root/tests/e2e/reports}/k9-diagnostics-$E2E_RUN_ID"
+k9_cp_tail() {
+  "${compose[@]}" logs --no-color --tail=100 control-plane 2>/dev/null \
+    | sed -E 's/oiu_[0-9a-f]{64}/oiu_<redacted>/g' \
+    | grep -viE 'secret|password|token|api_key|private|DATABASE_URL' || true
+}
+# k9_cmd_failed <label> <stdout file> <stderr file>: copy both into the report
+# folder, set k9_note to the label and the stderr's last line, print the CP tail.
+k9_cmd_failed() {
+  local label="$1" out="$2" err="$3" last
+  mkdir -p "$k9_diag_dir"
+  cp -f "$out" "$k9_diag_dir/$label.out" 2>/dev/null || true
+  cp -f "$err" "$k9_diag_dir/$label.err" 2>/dev/null || true
+  last="$(grep -v '^[[:space:]]*$' "$err" 2>/dev/null | tail -n 1 | sed -E 's/oiu_[0-9a-f]{64}/oiu_<redacted>/g')"
+  k9_note="$label failed: ${last:-no stderr} (stdout and stderr in $k9_diag_dir/$label.out and .err)"
+  {
+    echo "----- $label stderr (last 40 lines) -----"
+    tail -n 40 "$err" 2>/dev/null | sed -E 's/oiu_[0-9a-f]{64}/oiu_<redacted>/g' || true
+    echo "----- Control Plane log, last 100 lines (redacted) -----"
+    k9_cp_tail
+    echo "----- end -----"
+  } | tee "$k9_diag_dir/$label.cp-tail.log" >&2
+}
+
 k9_observe_without_cp() {
   local user_out user_id api_key image_ref submit_out workload_id
   local get_out state provider_id container_id trust_key log_file view_file
@@ -89,8 +124,12 @@ k9_observe_without_cp() {
     k9_note="could not build cmd/observe (see $sub_log_dir/k9-build.log)"; return 1
   fi
 
-  user_out="$("$E2E_BIN_DIR/controlplane-admin" create-user "e2e-kill-cp-k9")" \
-    || { k9_note="controlplane-admin create-user failed"; return 1; }
+  mkdir -p "$sub_log_dir"
+  if ! user_out="$("$E2E_BIN_DIR/controlplane-admin" create-user "e2e-kill-cp-k9" 2>"$sub_log_dir/k9-create-user.err")"; then
+    printf '%s\n' "$user_out" >"$sub_log_dir/k9-create-user.out"
+    k9_cmd_failed k9-create-user "$sub_log_dir/k9-create-user.out" "$sub_log_dir/k9-create-user.err"
+    return 1
+  fi
   user_id="$(sed -n 's/^user_id: //p' <<<"$user_out")"
   api_key="$(sed -n 's/^api_key: //p' <<<"$user_out" | awk '{print $1}')"
   [[ "$user_id" =~ ^[0-9a-f-]{36}$ && "$api_key" =~ ^oiu_[0-9a-f]{64}$ ]] \
@@ -127,8 +166,12 @@ k9_observe_without_cp() {
   # and take the CP's signer key from its startup log: the trust anchor.
   log_file="$sub_log_dir/k9-workload-log.json"
   view_file="$sub_log_dir/k9-view.json"
-  "$E2E_BIN_DIR/controlplane-admin" export-workload-log "$workload_id" "$log_file" >/dev/null \
-    || { k9_note="controlplane-admin export-workload-log failed"; return 1; }
+  # Keep the command's own error: the report must say why the export failed,
+  # not just that it did. The full stderr stays in the suite's log directory.
+  if ! "$E2E_BIN_DIR/controlplane-admin" export-workload-log "$workload_id" "$log_file" >"$sub_log_dir/k9-export.out" 2>"$sub_log_dir/k9-export.err"; then
+    k9_cmd_failed k9-export-workload-log "$sub_log_dir/k9-export.out" "$sub_log_dir/k9-export.err"
+    return 1
+  fi
   trust_key="$("${compose[@]}" logs --no-color control-plane 2>/dev/null \
     | grep -oE 'ed25519_public_key=[0-9a-f]{64}' | tail -1 | cut -d= -f2)"
   [[ "$trust_key" =~ ^[0-9a-f]{64}$ ]] || { k9_note="the Control Plane did not log its event-signer key at startup"; return 1; }
@@ -139,7 +182,8 @@ k9_observe_without_cp() {
   register_cleanup "${compose[*]} start control-plane >/dev/null 2>&1 || true"
 
   if ! "$E2E_BIN_DIR/observe" -log "$log_file" -trust "$trust_key" >"$view_file" 2>"$sub_log_dir/k9-observe.err"; then
-    k9_note="observe rejected the exported log under the CP's key: $(tr '\n' ' ' <"$sub_log_dir/k9-observe.err")"; return 1
+    k9_cmd_failed k9-observe "$view_file" "$sub_log_dir/k9-observe.err"
+    k9_note="observe rejected the exported log under the CP's key: ${k9_note}"; return 1
   fi
   state_in_view="$(sed -n 's/^  "state": "\(.*\)",\{0,1\}$/\1/p' "$view_file")"
   workload_in_view="$(sed -n 's/^  "workload_id": "\(.*\)",\{0,1\}$/\1/p' "$view_file")"
@@ -175,29 +219,6 @@ else
   [[ -n "$k9_note" ]] || k9_note="K9 failed without a note"
 fi
 
-# Suite 70 is the evidence for K2-K4. Run it as a child process: it owns its
-# own fixtures and cleanup trap, and run.sh's contract is one suite per process.
-sub_log="$sub_log_dir/suite-70.log"
-log "running suite 70 (evidence for K2-K4) with the Control Plane stopped in its body; log: $sub_log"
-if bash "$repo_root/tests/e2e/suites/70-agent-spec-delivery.sh" >"$sub_log" 2>&1; then
-  sub70_status="pass"
-else
-  sub70_status="fail"
-fi
-
-if [[ "$sub70_status" == "pass" ]]; then
-  row_status[K2]="pass"; row_note[K2]="suite 70 ligne 1 : soumission tenant sans Control Plane (tenantctl, escrow)"
-  row_status[K3]="pass"; row_note[K3]="suite 70 ligne 1 : la chaîne décide et réserve (schedule_workload)"
-  row_status[K4]="pass"; row_note[K4]="suite 70 ligne 1 : l'Agent déploie ; RUNNING confirmé on-chain (marqueur de confirmation finalisée)"
-else
-  for r in K2 K3 K4; do
-    row_status[$r]="fail"
-    row_note[$r]="suite 70 a échoué ; journal : $sub_log"
-  done
-fi
-
-row_status[K9]="$row_k9"
-row_note[K9]="$k9_note"
 
 # Suite 85 is the evidence for K1. Run it as a child process: it owns its own
 # fixtures and cleanup trap, and run.sh's contract is one suite per process.
@@ -212,6 +233,80 @@ else
 fi
 
 
+# ORDER (review, 23 Dec): suite 85 (K1) runs before suites 70 and 91 (K2-K7), so K6 is the
+# last reward step, after K7 and K9. The K9 row is computed above; its status is set here.
+# Suite 70 is the evidence for K2-K4. Run it as a child process: it owns its
+# own fixtures and cleanup trap, and run.sh's contract is one suite per process.
+# Suite 91 runs suite 70 with a hook (issue #338, ADR-047 slice 5): suite 70
+# is still the evidence for K2-K4, and the hook drives K6 and K7 while the
+# lease and Agent are alive. Suite 91 reports its own rows through a result file.
+sub_log="$log_dir/suite-91.log"
+k67_results="$log_dir/k6-k7-results.log"
+: >"$k67_results"
+log "running suite 91 (suite 70 for K2-K4, the K6/K7 hook) with the Control Plane stopped in its body; log: $sub_log"
+set +e
+E2E_KILL_RESULT_FILE="$k67_results" bash "$repo_root/tests/e2e/suites/91-kill-k6-k7.sh" >"$sub_log" 2>&1
+sub91_rc=$?
+set -e
+if [[ $sub91_rc -eq 0 ]]; then
+  sub91_status="pass"
+else
+  sub91_status="fail"
+  echo "[suite 90] FAIL: sub-suite 91 (K6/K7, which runs suite 70) exited $sub91_rc" >&2
+  echo "----- last 100 lines of suite 91 ($sub_log) -----" >&2
+  tail -n 100 "$sub_log" >&2 || true
+  echo "----- end of suite 91 output; full log: $sub_log -----" >&2
+fi
+# Tolerant reads: a missing or short result file must never abort this suite
+# with set -e (that is how an earlier run exited 2 with no message).
+# shellcheck source=tests/e2e/lib/k67_results.sh
+. "$repo_root/tests/e2e/lib/k67_results.sh"
+sub70_status="$(k67_fact "$k67_results" SUITE70_STATUS)"
+[[ -n "$sub70_status" ]] || sub70_status="fail"
+row_status[K6]="$(k67_fact "$k67_results" K6_STATUS)"; row_note[K6]="$(k67_fact "$k67_results" K6_NOTE)"
+row_status[K7]="$(k67_fact "$k67_results" K7_STATUS)"; row_note[K7]="$(k67_fact "$k67_results" K7_NOTE)"
+# A missing or incomplete result from suite 91 is a failure of K6 and K7, never a
+# success and never silently "non disponible": suite 90 then exits non-zero.
+if ! k67_complete "$k67_results"; then
+  if [[ -f "$k67_results" ]]; then reason="le fichier existe mais il est incomplet"; else reason="le fichier n'existe pas"; fi
+  if [[ "$sub70_status" == "fail" || -z "$(k67_fact "$k67_results" SUITE70_STATUS)" ]]; then
+    cause="probablement une conséquence de l'échec de la suite 70 (K2 à K4), qui arrête la suite 91 avant d'écrire son fichier"
+  else
+    cause="la suite 91 a tourné (statut $sub91_status, code $sub91_rc) sans écrire de résultat complet"
+  fi
+  echo "[suite 90] FAIL: résultat de la suite 91 absent ou incomplet : $reason ($k67_results) ; $cause" >&2
+  for r in K6 K7; do
+    if [[ -z "${row_status[$r]}" ]]; then
+      row_status[$r]="fail"
+      row_note[$r]="résultat de la suite 91 absent ou incomplet ($reason) ; $cause ; journal : $sub_log"
+    fi
+  done
+fi
+
+if [[ "$sub70_status" == "pass" ]]; then
+  row_status[K2]="pass"; row_note[K2]="suite 70 ligne 1 : soumission tenant sans Control Plane (tenantctl, escrow)"
+  row_status[K3]="pass"; row_note[K3]="suite 70 ligne 1 : la chaîne décide et réserve (schedule_workload)"
+  row_status[K4]="pass"; row_note[K4]="suite 70 ligne 1 : l'Agent déploie ; RUNNING confirmé on-chain (marqueur de confirmation finalisée)"
+else
+  for r in K2 K3 K4; do
+    row_status[$r]="fail"
+    row_note[$r]="suite 70 a échoué ; journal : $sub_log"
+  done
+fi
+
+# K5 is suite 70's row 1 step after K4 (the tenant's own signed stop, then the
+# Agent removing the container), so it rides on the same run. It never reads as
+# "non disponible" when that step did not run: a missing step is a failure.
+if [[ "$sub70_status" == "pass" ]]; then
+  row_status[K5]="pass"; row_note[K5]="suite 70 ligne 1, K5 : arrêt signé par le tenant (tenantctl stop, lease Completed finalisé) puis le conteneur retiré par l'Agent, Control Plane arrêté"
+else
+  row_status[K5]="fail"; row_note[K5]="suite 70 a échoué avant ou pendant l'étape K5 (arrêt signé par le tenant) ; journal : $sub_log"
+fi
+
+row_status[K9]="$row_k9"
+row_note[K9]="$k9_note"
+
+
 {
   echo "# Kill-Control-Plane report (issue #338, ADR-043 §2)"
   echo
@@ -219,6 +314,7 @@ fi
   echo "- Date (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "- Suite 85 (evidence K1): ${sub85_status:-not run}"
   echo "- Suite 70 (evidence K2-K4): $sub70_status"
+  echo "- Suite 91 (K6, K7 via the suite 70 hook): $sub91_status"
   echo
   echo "| Row | Statut | Détail |"
   echo "|---|---|---|"
@@ -237,4 +333,4 @@ done
 if (( ${#failed[@]} > 0 )); then
   fail "row(s) failed: ${failed[*]} -- see $report_file and $sub_log"
 fi
-log "no exercised row failed; K5-K8 are non disponible or not run (see report)"
+log "no exercised row failed; K1 and K8 non disponible, K5-K7 and K9 exercised (see report)"

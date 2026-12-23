@@ -274,6 +274,13 @@ func runEscrowFund(ctx context.Context, req escrowFundRequest, stdin io.Reader, 
 	if err := checkFundable(leaseFound, lease, signer, req.provider, existing, escrowFound); err != nil {
 		return fmt.Errorf("refusing to fund lease %d: %w", req.lease, err)
 	}
+	free, err := client.FreeBalance(ctx)
+	if err != nil {
+		return fmt.Errorf("read the tenant's free balance: %w", err)
+	}
+	if err := checkEscrowBalance(free, req.maxCharge); err != nil {
+		return fmt.Errorf("refusing to fund lease %d: %w", req.lease, err)
+	}
 
 	fmt.Fprintf(stdout, "escrow to create for lease %d (lease state %s, end block %d)\n", req.lease, leaseStateLabel(lease.State), lease.End)
 	fmt.Fprintf(stdout, "  payer (this wallet):  %x\n", signer)
@@ -396,4 +403,30 @@ func decode32Hex(value string) ([32]byte, error) {
 		out[i] = byte(b)
 	}
 	return out, nil
+}
+
+// checkEscrowBalance refuses a cap the tenant cannot reserve. fund_escrow
+// reserves max_charge from the payer's free balance; when it cannot, the call
+// is still included in a block and fails there, which no finalized-state read
+// reports. Refusing here names the cause instead of a timeout.
+func checkEscrowBalance(free, maxCharge uint64) error {
+	if free < maxCharge {
+		return fmt.Errorf("the tenant's free balance is %d, below the max charge %d: fund_escrow reserves the max charge, and the chain fails the call inside its block (no error is reported to this command); fund the tenant or lower --max-charge", free, maxCharge)
+	}
+	return nil
+}
+
+// describeUnfinalizedEscrow says where the submitted extrinsic is, as far as
+// the node can tell from its transaction pool: still pending, or not in the
+// pool (included and failed, or dropped).
+func describeUnfinalizedEscrow(ctx context.Context, client *tenantclient.Client, hash string) string {
+	pending, err := client.PendingExtrinsicIn(ctx, hash)
+	if err != nil {
+		return fmt.Sprintf("submitted %s; the transaction pool could not be read (%v)", hash, err)
+	}
+	if pending {
+		return fmt.Sprintf("submitted %s and still in the transaction pool (not yet included)", hash)
+	}
+	free, _ := client.FreeBalance(ctx)
+	return fmt.Sprintf("submitted %s and not in the transaction pool any more: it was included and failed, or dropped. The tenant's free balance is %d; check the chain's events for that extrinsic before retrying", hash, free)
 }
