@@ -847,9 +847,36 @@ impl agent_chain::partial::Sampler for SampleWithExecutor {
 /// ADR-077: starts the loopback OCI mirror when `OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR`
 /// is true. The bind must be loopback (default 127.0.0.1:5055). Until the layer fetch
 /// fills a store (piece 4), the mirror serves no blobs.
+/// ADR-077 I2: the function fetch over the configured layer source, answering liveness from the
+/// records. Without a liveness answer every lease reads as Unknown, which is NotYet: nothing is
+/// fetched or tied. `None` when no source directory is configured.
+fn function_image_fetch(
+    records: &agent_executor::ImageLayerRecords,
+) -> Option<Arc<dyn agent_core::function_tie::FunctionImageFetch>> {
+    let source_dir = env::var(agent_core::layer_dir_source::SOURCE_DIR_ENV).ok()?;
+    let source = agent_core::layer_dir_source::DirLayerSource::new(source_dir).ok()?;
+    let limits = agent_core::layer_fetch::ImageLimits {
+        disk_bytes: records.disk_limit_bytes,
+        ..Default::default()
+    };
+    let live: agent_core::layer_liveness::LeaseLiveness = records
+        .liveness
+        .clone()
+        .unwrap_or_else(|| Arc::new(|_, _| agent_core::layer_fetch::LiveRead::Unknown));
+    let sources: Vec<agent_core::layer_fetch::SourceRef> = vec![Arc::new(source)];
+    Some(Arc::new(agent_core::function_wiring::function_fetch(
+        sources,
+        records.blob_dir.clone(),
+        limits,
+        records.records.clone(),
+        live,
+    )))
+}
+
 async fn start_image_layers_mirror(
     blob_dir: PathBuf,
     pull_mode: bool,
+    liveness: Option<agent_core::layer_liveness::LeaseLiveness>,
 ) -> Result<
     Option<(
         tokio::task::JoinHandle<()>,
@@ -896,6 +923,7 @@ async fn start_image_layers_mirror(
         mirror: address.to_string(),
         blob_dir,
         disk_limit_bytes: settings.disk_limit_bytes,
+        liveness,
     };
     Ok(Some((task, records)))
 }
@@ -965,7 +993,6 @@ async fn handle_start(dev: bool) -> Result<()> {
         .unwrap_or_else(|| std::path::Path::new("."))
         .join("image-layers");
     let pull_mode = matches!(config.chain.chain_mode, agent_core::ChainMode::Pull);
-    let image_layers = start_image_layers_mirror(image_layers_dir, pull_mode).await?;
     let identity_manager = Arc::new(Ed25519IdentityManager::new(
         config.security.key_path.clone(),
     )?);
@@ -986,19 +1013,25 @@ async fn handle_start(dev: bool) -> Result<()> {
     } else {
         None
     };
-
-    // ADR-065: the mesh between a tenant's leases, off unless the operator
-    // enables it. Off, it takes down what an earlier run left.
-    match mesh::configured(
-        &config,
-        chain_verifier.as_ref(),
-        identity_manager.clone(),
-        chain_account,
-        Arc::clone(&local_state),
-    )? {
-        Some(mesh) => mesh.spawn()?,
-        None => mesh::take_down(&config),
-    }
+    // ADR-077 LS3/LS8: the liveness answer is read from the finalized chain, for this provider.
+    let image_layers_liveness = match (chain_verifier.clone(), chain_account) {
+        (Some(chain), Some(provider)) => Some(agent_core::layer_liveness::liveness_closure(
+            Arc::new(agent_chain::callerauth_leases::ChainLeaseWindows::new(
+                chain,
+            )),
+            tokio::runtime::Handle::current(),
+            provider,
+            agent_core::layer_liveness::LIVENESS_READ_TIMEOUT,
+        )),
+        _ => None,
+    };
+    let image_layers =
+        start_image_layers_mirror(image_layers_dir, pull_mode, image_layers_liveness).await?;
+    // ADR-077 I2: the records a function's tie is checked against, and the mirror address they
+    // are served from. None while the mirror is off.
+    let tie_layers = image_layers
+        .as_ref()
+        .map(|(_, records)| (records.records.clone(), records.mirror.clone()));
 
     // ADR-067: tenant-signed RPCs are off unless the operator enables them.
     // Enabling them needs the chain source the lease reads come from.
@@ -1127,6 +1160,23 @@ async fn handle_start(dev: bool) -> Result<()> {
         }
         _ => None,
     };
+
+    // ADR-065: the mesh between a tenant's leases, off unless the operator
+    // enables it. Off, it takes down what an earlier run left.
+    match mesh::configured(
+        &config,
+        chain_verifier.as_ref(),
+        identity_manager.clone(),
+        chain_account,
+        Arc::clone(&local_state),
+        encryption_keypair
+            .as_ref()
+            .map(|(private, _)| private.clone()),
+    )? {
+        Some(mesh) => mesh.spawn()?,
+        None => mesh::take_down(&config),
+    }
+
     // ADR-044 Amendment 1 rules 2-3: the AUTO-BOND loop -- in `verify` and
     // `pull` modes the Agent places its own bond (pallet-provider-registry's
     // `bond_stake`, signed with its own key) through the same agent-chain
@@ -1354,6 +1404,8 @@ async fn handle_start(dev: bool) -> Result<()> {
     // DockerExecutor::enforce_lease_expiry's own doc comment for why this
     // is deliberately not gated on disconnect_state.
     let lease_expiry_executor = Arc::clone(&docker_executor);
+    // FN3: the function sweep releases an ended function's layers through the executor.
+    let function_release_executor = Arc::clone(&docker_executor);
     tokio::spawn(async move {
         loop {
             match lease_expiry_executor
@@ -1577,6 +1629,7 @@ async fn handle_start(dev: bool) -> Result<()> {
                                 agent_executor::function_target::DockerFunctionRegistry::new(
                                     docker,
                                     Arc::clone(&function_service),
+                                    tie_layers.clone(),
                                 ),
                             ));
                             handler = handler.with_delivered_caps(
@@ -1823,8 +1876,12 @@ async fn handle_start(dev: bool) -> Result<()> {
         // Portal listener keeps its own surface and mounts no function RPC.
         let invocation_core = if functions_settings.enabled {
             agent_core::validate_functions(&functions_settings).map_err(anyhow::Error::msg)?;
-            agent_core::validate_functions_on_listener(&functions_settings, tenant_listener_on)
-                .map_err(anyhow::Error::msg)?;
+            agent_core::validate_functions_on_listener(
+                &functions_settings,
+                tenant_listener_on,
+                tie_layers.is_some(),
+            )
+            .map_err(anyhow::Error::msg)?;
             if tenant_gate.is_none() {
                 anyhow::bail!(
                     "functions.enabled needs tenant_callers.enabled: invocations arrive through the tenant gate"
@@ -1854,31 +1911,116 @@ async fn handle_start(dev: bool) -> Result<()> {
             // ADR-045 Amendment 5 / ADR-061: a function is removed when its lease
             // ends. The cadence matches the lease-expiry sweep (15 s).
             // Restart recovery: re-register every stored function. A lease that ended
-            // while the Agent was down is removed by the first expiry pass below.
+            // while the Agent was down is removed by the first expiry pass below. Each
+            // restored function is refused until its tenant is read from the chain and its
+            // image is fetched again (ADR-077 I2): the recovery pass below does that.
+            let mut restored_ties: std::collections::BTreeMap<
+                u64,
+                agent_api::functionsweep::PendingTie,
+            > = std::collections::BTreeMap::new();
             {
                 use agent_core::invocation_service::FunctionRegistry as _;
                 let registry = agent_executor::function_target::DockerFunctionRegistry::new(
                     docker.clone(),
                     Arc::clone(&function_service),
+                    tie_layers.clone(),
                 );
                 for stored in local_state.functions()? {
+                    // No tenant after a restart: the grant lives in memory only (ADR-077), so
+                    // these functions are refused until the tenant's image is fetched again.
                     let declaration = agent_core::invocation_service::FunctionDeclaration {
                         image_digest: stored.image_digest.clone(),
                         memory_mb: stored.memory_mb,
                         max_duration_ms: stored.max_duration_ms,
+                        tenant: None,
                     };
                     registry
                         .register(stored.lease_id, &declaration, stored.lease_end_unix)
                         .map_err(anyhow::Error::msg)?;
+                    restored_ties.insert(
+                        stored.lease_id,
+                        agent_api::functionsweep::PendingTie {
+                            declaration,
+                            lease_end_unix: stored.lease_end_unix,
+                        },
+                    );
                 }
             }
             let expiry = Arc::clone(&function_service);
             let expiry_state = Arc::clone(&local_state);
             let sweep_chain = function_sweep_chain.clone();
+            let release_executor = Arc::clone(&function_release_executor);
+            // ADR-077 I2 (FN4): restored functions wait for their tenant's image. The recovery pass
+            // runs on its own task, off the 15 s sweep, one pass at a time. The fetch is synchronous
+            // and bounded by its deadline, so each pass runs on the blocking pool.
+            if let (Some(chain), false) = (function_sweep_chain.clone(), restored_ties.is_empty()) {
+                let tie_fetch: Arc<dyn agent_core::function_tie::FunctionImageFetch> = image_layers
+                    .as_ref()
+                    .and_then(|(_, records)| function_image_fetch(records))
+                    .unwrap_or_else(|| Arc::new(agent_core::function_tie::NotWiredFetch));
+                let tie_service = Arc::clone(&function_service);
+                let tie_state = Arc::clone(&local_state);
+                let tie_docker = docker.clone();
+                let tie_layers_for_pass = tie_layers.clone();
+                let tie_release = Arc::clone(&function_release_executor);
+                tokio::spawn(async move {
+                    let mut pending = restored_ties;
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                        if pending.is_empty() {
+                            continue;
+                        }
+                        let now = agent_api::specdelivery::now_unix();
+                        let handle = tokio::runtime::Handle::current();
+                        let taken = std::mem::take(&mut pending);
+                        let chain = Arc::clone(&chain);
+                        let service = Arc::clone(&tie_service);
+                        let state = Arc::clone(&tie_state);
+                        let fetch = Arc::clone(&tie_fetch);
+                        let registry = agent_executor::function_target::DockerFunctionRegistry::new(
+                            tie_docker.clone(),
+                            Arc::clone(&tie_service),
+                            tie_layers_for_pass.clone(),
+                        );
+                        let pass = tokio::task::spawn_blocking(move || {
+                            let mut ties = taken;
+                            let report = handle.block_on(agent_api::functionsweep::recover_ties(
+                                &mut ties,
+                                &service,
+                                &state,
+                                chain.as_ref(),
+                                fetch.as_ref(),
+                                &registry,
+                                now,
+                            ));
+                            (ties, report)
+                        })
+                        .await;
+                        let (ties, report) = match pass {
+                            Ok(done) => done,
+                            Err(error) => {
+                                error!(%error, "the function recovery pass failed; its functions stay refused");
+                                break;
+                            }
+                        };
+                        pending = ties;
+                        if !report.tied.is_empty() || !report.refused.is_empty() {
+                            info!(?report, "restored function ties: pass done");
+                        }
+                        for (lease, reason) in &report.refused {
+                            error!(lease, %reason, "a restored function is refused for good");
+                        }
+                        for lease in &report.ended {
+                            tie_release.release_lease_layers(*lease).await;
+                        }
+                    }
+                });
+            }
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                     let now = agent_api::specdelivery::now_unix();
+                    let mut ended: Vec<u64> = Vec::new();
                     // Finalized lease state first: a lease that ended for any reason is removed
                     // at once, and a live one marks its function live. Without a verifier (push
                     // mode) nothing marks a function live, so its calls are refused.
@@ -1896,6 +2038,7 @@ async fn handle_start(dev: bool) -> Result<()> {
                     match swept {
                         Ok(report) if !report.removed.is_empty() => {
                             info!(?report.removed, "function leases ended on chain: functions removed");
+                            ended.extend(report.removed.iter().copied());
                         }
                         Ok(_) => {}
                         Err(error) => error!(%error, "function lease sweep failed"),
@@ -1907,6 +2050,12 @@ async fn handle_start(dev: bool) -> Result<()> {
                             error!(lease_id, %error, "removing an ended function from the store failed");
                         }
                         info!(lease_id, "function removed at its lease end");
+                        ended.push(lease_id);
+                    }
+                    // FN3 (ADR-077): an ended function's layers are released through the executor, so
+                    // its references are removed and its blobs deleted unless another lease needs them.
+                    for lease in &ended {
+                        release_executor.release_lease_layers(*lease).await;
                     }
                 }
             });
@@ -3090,6 +3239,9 @@ fn apply_executor_env_overrides(config: &mut AgentConfig) -> Result<()> {
     }
     if let Some(value) = parse_env("OPENINFRA_MESH_PORTS")? {
         config.mesh.ports = value;
+    }
+    if let Some(value) = parse_env("OPENINFRA_MESH_ENDPOINT")? {
+        config.mesh.endpoint = Some(value);
     }
     if let Some(value) = parse_env("OPENINFRA_MESH_ALLOW_NON_PUBLIC_DEV")? {
         config.mesh.allow_non_public_dev = value;

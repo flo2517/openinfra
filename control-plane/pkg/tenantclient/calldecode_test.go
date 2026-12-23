@@ -230,10 +230,10 @@ func TestDecoderTableMatchesTheManifest(t *testing.T) {
 
 // kindTypeID maps each decoder kind to the manifest type id it reads.
 var kindTypeID = map[argKind]int{
-	kindBytes32: 1, kindU8: 2, kindU16: 56, kindU32: 4, kindU64: 6, kindBool: 9,
-	kindAccount: 0, kindLeaseState: 50, kindZoneBytes: 124, kindLocators: 64,
-	kindRequirements: 136, kindConstraints: 137,
-	kindHashes: 138, kindDeliveries: 140,
+	kindBytes32: 1, kindU8: 2, kindU16: 57, kindU32: 4, kindU64: 6, kindBool: 9,
+	kindAccount: 0, kindLeaseState: 50, kindZoneBytes: 126, kindLocators: 65,
+	kindRequirements: 138, kindConstraints: 139,
+	kindHashes: 140, kindDeliveries: 142,
 }
 
 var compositeFields = map[argKind][]argSpec{

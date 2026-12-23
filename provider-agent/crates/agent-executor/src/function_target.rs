@@ -9,7 +9,10 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
+use std::sync::{Arc, RwLock};
+
 use agent_core::invocation_service::InvocationTarget;
+use agent_core::lease_layers::{Digest, LeaseKey, LeaseLayers};
 use bollard::container::{
     Config, CreateContainerOptions, LogOutput, LogsOptions, RemoveContainerOptions,
 };
@@ -38,7 +41,27 @@ pub struct DockerFunctionTarget {
     docker: Docker,
     image: String,
     memory_bytes: i64,
+    tie: Option<FunctionTie>,
 }
+
+/// The image-to-tenant tie (ADR-077 I2): the lease whose own fetched copy must hold the
+/// function's image. Another tenant's copy, or a copy Docker already holds, never counts.
+#[derive(Clone)]
+pub struct FunctionTie {
+    pub layers: Arc<RwLock<LeaseLayers>>,
+    pub key: LeaseKey,
+    /// The mirror address this lease's copy is served from (FI2): the container starts from
+    /// the reference it serves, never from the spec's own name.
+    pub mirror: String,
+}
+
+/// The refusal when no grant serves the image. It names the rule and nothing about other tenants.
+pub const TIE_REFUSED: &str =
+    "the function image is not held for this lease (ADR-077): refused until the tenant's image is fetched for it";
+/// The refusal for a function with no tenant to tie to: a static config entry, a function
+/// registered after a restart before its tenant is read again, or the image layers mirror off.
+pub const TIE_UNTIED: &str =
+    "this function has no tenant to tie its image to (static config, restart, or the image layers mirror is off): refused (ADR-077)";
 
 impl DockerFunctionTarget {
     /// `image` must be a digest-pinned reference in production (ADR-066 §3).
@@ -47,7 +70,38 @@ impl DockerFunctionTarget {
             docker,
             image: image.into(),
             memory_bytes: i64::from(memory_mb) * 1024 * 1024,
+            tie: None,
         }
+    }
+
+    /// Binds the function to its lease's tenant copy (ADR-077 I2). Without a tie every call is refused.
+    pub fn with_tie(mut self, tie: FunctionTie) -> Self {
+        self.tie = Some(tie);
+        self
+    }
+
+    /// Refuses unless this lease's own fetched copy holds the function's digest. Runs before any
+    /// container is created, so a refused call starts nothing.
+    pub fn check_tie(&self) -> Result<(), String> {
+        self.serving_image().map(|_| ())
+    }
+
+    /// The reference a container starts from: this lease's own copy's mirror reference for the
+    /// digest (FI2). Refused when that copy does not serve it, so no other tenant's copy counts.
+    pub fn serving_image(&self) -> Result<String, String> {
+        let Some(tie) = &self.tie else {
+            return Err(TIE_UNTIED.to_string());
+        };
+        let digest = self
+            .image
+            .rsplit_once('@')
+            .and_then(|(_, digest)| Digest::parse(digest).ok())
+            .ok_or_else(|| TIE_REFUSED.to_string())?;
+        tie.layers
+            .read()
+            .ok()
+            .and_then(|layers| layers.serving_reference(tie.key, &digest, &tie.mirror))
+            .ok_or_else(|| TIE_REFUSED.to_string())
     }
 
     /// The sandbox of one invocation: no network (ADR-061 §8; stricter than the
@@ -124,12 +178,13 @@ fn hex(bytes: &[u8]) -> String {
 #[async_trait::async_trait]
 impl InvocationTarget for DockerFunctionTarget {
     async fn run(&self, lease_id: u64, body: &[u8]) -> Result<Vec<u8>, String> {
+        let image = self.serving_image()?;
         if body.len() > MAX_INPUT_BYTES {
             return Err("input is larger than the function accepts".to_string());
         }
         let name = format!("oi-fn-{lease_id}-{}", hex(&rand_suffix()));
         let config = Config {
-            image: Some(self.image.clone()),
+            image: Some(image),
             env: Some(vec![format!("OI_INVOKE_BODY={}", hex(body))]),
             network_disabled: Some(true),
             host_config: Some(self.host_config()),
@@ -217,14 +272,22 @@ fn rand_suffix() -> [u8; 8] {
 pub struct DockerFunctionRegistry {
     docker: Docker,
     service: std::sync::Arc<agent_core::invocation_service::InvocationService>,
+    /// The lease layer records (ADR-077) and the mirror address they are served from. `None`
+    /// while the image layers mirror is off: then no function can be tied, and every call is refused.
+    layers: Option<(Arc<RwLock<LeaseLayers>>, String)>,
 }
 
 impl DockerFunctionRegistry {
     pub fn new(
         docker: Docker,
         service: std::sync::Arc<agent_core::invocation_service::InvocationService>,
+        layers: Option<(Arc<RwLock<LeaseLayers>>, String)>,
     ) -> Self {
-        Self { docker, service }
+        Self {
+            docker,
+            service,
+            layers,
+        }
     }
 }
 
@@ -235,11 +298,22 @@ impl agent_core::invocation_service::FunctionRegistry for DockerFunctionRegistry
         declaration: &agent_core::invocation_service::FunctionDeclaration,
         lease_end_unix: u64,
     ) -> Result<(), String> {
-        let target = DockerFunctionTarget::new(
+        let mut target = DockerFunctionTarget::new(
             self.docker.clone(),
             declaration.image_digest.clone(),
             declaration.memory_mb,
         );
+        // ADR-077 I2: the tie is this lease's own key, from the finalized lease's tenant.
+        if let (Some((layers, mirror)), Some(tenant)) = (&self.layers, declaration.tenant) {
+            target = target.with_tie(FunctionTie {
+                layers: layers.clone(),
+                mirror: mirror.clone(),
+                key: LeaseKey {
+                    tenant,
+                    lease: lease_id,
+                },
+            });
+        }
         let function = agent_core::invocation_service::ReservedFunction::new(
             lease_id,
             declaration.memory_mb,
@@ -260,10 +334,111 @@ impl agent_core::invocation_service::FunctionRegistry for DockerFunctionRegistry
 mod live_tests {
     use super::*;
     use agent_core::invocation_service::{InvocationService, InvokeError, ReservedFunction};
-    use std::sync::Arc;
+    use agent_core::layer_fetch::{fetch_lease_image, ImageLimits, LayerSource};
+    use agent_core::lease_layers::{LeaseKey, LeaseLayers};
+    use agent_core::TenantAccount;
+    use std::io::Read;
+    use std::sync::{Arc, RwLock};
 
-    const IMAGE: &str = "openinfra-function-test:local";
+    /// The test image: `openinfra-function-test` pushed to a loopback registry, so Docker
+    /// resolves this digest reference. Its folder is named by `OI_FN_FIXTURE`; see the
+    /// fixture notes in the PR that added this module.
+    const DIGEST: &str = "sha256:6ec19fc2ba3db4665d1fb1ff5681df3a95bbe8c48b3c786f8ea2c8482e061658";
+    const REFERENCE: &str =
+        "127.0.0.1:5000/fn-test@sha256:6ec19fc2ba3db4665d1fb1ff5681df3a95bbe8c48b3c786f8ea2c8482e061658";
     const TENANT: [u8; 32] = [9; 32];
+
+    /// Serves the fixture's blobs by digest, the way the registry would.
+    struct Fixture(std::path::PathBuf);
+
+    impl LayerSource for Fixture {
+        fn open(&self, digest: &str) -> std::io::Result<Option<Box<dyn Read + Send>>> {
+            let path = self.0.join("blobs").join(digest.replace(':', "_"));
+            match std::fs::File::open(path) {
+                Ok(file) => Ok(Some(Box::new(file) as Box<dyn Read + Send>)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+            }
+        }
+    }
+
+    fn fixture_dir() -> std::path::PathBuf {
+        std::env::var_os("OI_FN_FIXTURE")
+            .map(std::path::PathBuf::from)
+            .expect("OI_FN_FIXTURE must name the fixture folder")
+    }
+
+    fn lease_key(lease: u64) -> LeaseKey {
+        LeaseKey {
+            tenant: TenantAccount::from_committed_lease(TENANT),
+            lease,
+        }
+    }
+
+    /// The lease's own copy, fetched and accepted through the real path (ADR-077).
+    fn fetched_layers(lease: u64) -> (Arc<RwLock<LeaseLayers>>, tempfile::TempDir) {
+        let layers = Arc::new(RwLock::new(LeaseLayers::new()));
+        let source = Fixture(fixture_dir());
+        let work = tempfile::tempdir().expect("work folder");
+        fetch_lease_image(
+            lease_key(lease),
+            DIGEST,
+            &[Arc::new(source) as agent_core::layer_fetch::SourceRef],
+            work.path(),
+            ImageLimits::default(),
+            &layers,
+            true,
+        )
+        .expect("the fixture image fetches and is accepted for this lease");
+        (layers, work)
+    }
+
+    fn tied_service(
+        layers: Arc<RwLock<LeaseLayers>>,
+        lease: u64,
+        memory_mb: u32,
+    ) -> InvocationService {
+        let docker = Docker::connect_with_local_defaults().unwrap();
+        let target =
+            DockerFunctionTarget::new(docker, REFERENCE, memory_mb).with_tie(FunctionTie {
+                layers,
+                key: lease_key(lease),
+                mirror: "127.0.0.1:5055".to_string(),
+            });
+        InvocationService::new(vec![ReservedFunction::new(
+            lease,
+            memory_mb,
+            Arc::new(target),
+        )
+        .unwrap()])
+    }
+
+    /// The guard removes a container in a spawned task after the call returns, so a test
+    /// waits for it (up to ten seconds) instead of racing it.
+    async fn removed(docker: &Docker, lease: u64) -> bool {
+        for _ in 0..100 {
+            if containers_for(docker, lease).await == 0 {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    fn now_unix() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    /// A finalized read showed the lease live; invoke needs that mark.
+    fn live(svc: &InvocationService, lease: u64) {
+        assert!(
+            svc.mark_live(lease, now_unix()),
+            "the function is registered"
+        );
+    }
 
     async fn containers_for(docker: &Docker, lease: u64) -> usize {
         let mut filters: std::collections::HashMap<String, Vec<String>> =
@@ -280,75 +455,119 @@ mod live_tests {
             .len()
     }
 
-    fn now_unix() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0)
-    }
-
-    fn one_function(memory_mb: u32) -> InvocationService {
+    #[tokio::test]
+    #[ignore = "needs a Docker daemon, the loopback registry and OI_FN_FIXTURE"]
+    async fn a_tied_function_runs_in_the_sandbox_and_its_container_is_removed() {
+        let (layers, _work) = fetched_layers(60);
+        let svc = tied_service(layers, 60, 128);
+        live(&svc, 60);
+        let out = svc
+            .invoke(TENANT, 60, [11; 16], b"hi", 20_000)
+            .await
+            .unwrap();
+        // net=closed: no outbound dial. ro=yes: the root refuses writes. tmp=noexec: a copy of
+        // the binary in /tmp cannot run.
+        assert_eq!(out, b"ok:hi|net=closed|ro=yes|tmp=noexec");
         let docker = Docker::connect_with_local_defaults().unwrap();
-        let target = DockerFunctionTarget::new(docker, IMAGE, memory_mb);
-        let svc =
-            InvocationService::new(vec![
-                ReservedFunction::new(51, memory_mb, Arc::new(target)).unwrap()
-            ]);
-        // A function refuses invocations until its lease is marked live.
-        assert!(svc.mark_live(51, now_unix()), "lease 51 is registered");
-        svc
+        assert!(removed(&docker, 60).await, "the container is removed");
     }
 
     #[tokio::test]
-    #[ignore = "needs a Docker daemon and the local test image"]
-    async fn a_live_function_has_no_network() {
-        let svc = one_function(128);
+    #[ignore = "needs a Docker daemon, the loopback registry and OI_FN_FIXTURE"]
+    async fn a_tied_function_has_no_capabilities_and_no_new_privileges() {
+        let (layers, _work) = fetched_layers(61);
+        let svc = tied_service(layers, 61, 128);
+        live(&svc, 61);
         let out = svc
-            .invoke(TENANT, 51, [11; 16], b"net", 20_000)
+            .invoke(TENANT, 61, [13; 16], b"proc", 20_000)
             .await
             .unwrap();
-        assert_eq!(out, b"no-network");
-    }
-
-    #[tokio::test]
-    #[ignore = "needs a Docker daemon and the local test image"]
-    async fn a_live_function_has_a_read_only_root() {
-        let svc = one_function(128);
-        let out = svc
-            .invoke(TENANT, 51, [12; 16], b"write", 20_000)
-            .await
-            .unwrap();
-        assert_eq!(out, b"readonly");
-    }
-
-    #[tokio::test]
-    #[ignore = "needs a Docker daemon and the local test image"]
-    async fn a_live_function_has_no_capabilities_and_no_new_privileges() {
-        let svc = one_function(128);
-        let out = svc
-            .invoke(TENANT, 51, [13; 16], b"proc", 20_000)
-            .await
-            .unwrap();
-        let text = String::from_utf8(out).unwrap();
+        let text = String::from_utf8_lossy(&out);
         assert!(text.contains("CapEff:\t0000000000000000"), "{text}");
         assert!(text.contains("NoNewPrivs:\t1"), "{text}");
+        let docker = Docker::connect_with_local_defaults().unwrap();
+        assert!(removed(&docker, 61).await, "the container is removed");
     }
 
     #[tokio::test]
-    #[ignore = "needs a Docker daemon and the local test image"]
-    async fn a_live_function_past_its_memory_cap_is_killed() {
-        let svc = one_function(64);
-        let res = svc.invoke(TENANT, 51, [14; 16], b"alloc", 20_000).await;
+    #[ignore = "needs a Docker daemon, the loopback registry and OI_FN_FIXTURE"]
+    async fn a_tied_function_past_its_memory_cap_is_killed() {
+        let (layers, _work) = fetched_layers(62);
+        let svc = tied_service(layers, 62, 128);
+        live(&svc, 62);
+        let res = svc.invoke(TENANT, 62, [14; 16], b"alloc", 20_000).await;
+        assert!(matches!(res, Err(InvokeError::TargetFailed(_))), "{res:?}");
+        let docker = Docker::connect_with_local_defaults().unwrap();
         assert!(
-            matches!(res, Err(InvokeError::TargetFailed(_))),
-            "a 200 MB allocation under a 64 MB cap must fail: {res:?}"
+            removed(&docker, 62).await,
+            "the killed container is removed"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a Docker daemon, the loopback registry and OI_FN_FIXTURE"]
+    async fn a_tied_function_past_its_time_limit_is_stopped_and_its_container_removed() {
+        let (layers, _work) = fetched_layers(63);
+        let svc = tied_service(layers, 63, 128);
+        live(&svc, 63);
+        let started = std::time::Instant::now();
+        let res = svc.invoke(TENANT, 63, [2; 16], b"sleep", 2_000).await;
+        assert_eq!(res, Err(InvokeError::Timeout));
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        let docker = Docker::connect_with_local_defaults().unwrap();
+        assert!(
+            removed(&docker, 63).await,
+            "a timed-out function left its container behind"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a Docker daemon, the loopback registry and OI_FN_FIXTURE"]
+    async fn an_untied_function_is_refused_before_any_container_starts() {
+        let docker = Docker::connect_with_local_defaults().unwrap();
+        let target = DockerFunctionTarget::new(docker.clone(), REFERENCE, 128);
+        let svc = InvocationService::new(vec![
+            ReservedFunction::new(64, 128, Arc::new(target)).unwrap()
+        ]);
+        live(&svc, 64);
+        let res = svc.invoke(TENANT, 64, [15; 16], b"hi", 20_000).await;
+        match res {
+            Err(InvokeError::TargetFailed(message)) => {
+                assert_eq!(message, TIE_UNTIED);
+            }
+            other => panic!("an untied function must be refused, got {other:?}"),
+        }
+        assert_eq!(
+            containers_for(&docker, 64).await,
+            0,
+            "no container was created"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a Docker daemon, the loopback registry and OI_FN_FIXTURE"]
+    async fn a_tied_function_whose_lease_never_fetched_the_image_is_refused() {
+        // Another tenant's copy never counts: this lease's copy is empty here.
+        let layers = Arc::new(RwLock::new(LeaseLayers::new()));
+        let svc = tied_service(layers, 65, 128);
+        live(&svc, 65);
+        let docker = Docker::connect_with_local_defaults().unwrap();
+        let res = svc.invoke(TENANT, 65, [16; 16], b"hi", 20_000).await;
+        match res {
+            Err(InvokeError::TargetFailed(message)) => assert_eq!(message, TIE_REFUSED),
+            other => panic!("an unfetched image must be refused, got {other:?}"),
+        }
+        assert_eq!(
+            containers_for(&docker, 65).await,
+            0,
+            "no container was created"
         );
     }
 
     #[test]
     fn the_sandbox_settings_are_the_ones_the_design_names() {
         let docker = Docker::connect_with_local_defaults().unwrap();
-        let hc = DockerFunctionTarget::new(docker, IMAGE, 256).host_config();
+        let hc = DockerFunctionTarget::new(docker, REFERENCE, 256).host_config();
         assert_eq!(hc.network_mode.as_deref(), Some("none"));
         assert_eq!(hc.readonly_rootfs, Some(true));
         assert_eq!(hc.cap_drop, Some(vec!["ALL".to_string()]));
@@ -360,37 +579,5 @@ mod live_tests {
         assert_eq!(hc.nano_cpus, Some(FUNCTION_NANO_CPUS));
         assert_eq!(hc.memory, Some(256 * 1024 * 1024));
         assert_eq!(hc.memory_swap, hc.memory, "no swap beyond the memory cap");
-    }
-
-    #[tokio::test]
-    #[ignore = "needs a Docker daemon and the local test image"]
-    async fn a_live_invocation_echoes_and_a_timeout_removes_its_container() {
-        let docker = Docker::connect_with_local_defaults().unwrap();
-        let target = DockerFunctionTarget::new(docker.clone(), IMAGE, 128);
-        let f = ReservedFunction::new(41, 128, Arc::new(target)).unwrap();
-        let svc = InvocationService::new(vec![f]);
-        assert!(svc.mark_live(41, now_unix()), "lease 41 is registered");
-
-        let out = svc
-            .invoke(TENANT, 41, [1; 16], b"hello", 20_000)
-            .await
-            .unwrap();
-        assert_eq!(out, b"hello");
-
-        let started = std::time::Instant::now();
-        let res = svc.invoke(TENANT, 41, [2; 16], b"sleep", 2_000).await;
-        assert_eq!(res, Err(InvokeError::Timeout));
-        assert!(started.elapsed() < std::time::Duration::from_secs(20));
-
-        // The guard removes the container asynchronously; give it a moment.
-        let mut left = containers_for(&docker, 41).await;
-        for _ in 0..20 {
-            if left == 0 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            left = containers_for(&docker, 41).await;
-        }
-        assert_eq!(left, 0, "a timed-out function left its container behind");
     }
 }

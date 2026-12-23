@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -66,7 +67,7 @@ func readerAt(t *testing.T, now uint64, boxes ...string) *RecordReader {
 	t.Helper()
 	var parsed []Mailbox
 	for _, raw := range boxes {
-		m, err := ParseMailbox(raw)
+		m, err := ParseMailbox(raw, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -214,11 +215,34 @@ func TestTheEndpointGrammarRefusesMalformedAndPrivateAddresses(t *testing.T) {
 	}
 }
 
-func TestAMailboxMustBeHTTP(t *testing.T) {
-	if _, err := ParseMailbox("https://mail.example"); err == nil {
-		t.Fatal("https must be refused")
+// RR9f: https is accepted; http only with the dev switch; userinfo refused whatever
+// the scheme, and the error never shows the credentials.
+func TestAMailboxIsHTTPSUnlessTheDevSwitchIsSet(t *testing.T) {
+	if _, err := ParseMailbox("https://mail.example/prefix", false); err != nil {
+		t.Fatalf("an https URL must parse, got %v", err)
 	}
-	if _, err := ParseMailbox("http://mail.example/prefix"); err != nil {
-		t.Fatalf("an http URL with a prefix must parse, got %v", err)
+	if _, err := ParseMailbox("http://mail.example/prefix", false); err == nil {
+		t.Fatal("http must be refused without VALIDATOR_ALLOW_HTTP_MAILBOXES")
+	}
+	if _, err := ParseMailbox("http://mail.example/prefix", true); err != nil {
+		t.Fatalf("http with the dev switch must parse, got %v", err)
+	}
+	if _, err := ParseMailbox("ftp://mail.example", true); err == nil {
+		t.Fatal("a non-http scheme must be refused")
+	}
+}
+
+func TestAMailboxWithCredentialsIsRefusedWithoutPrintingThem(t *testing.T) {
+	for _, raw := range []string{"https://user:secret@mail.example", "http://user:secret@mail.example",
+		"ftp://user:secret@mail.example", "https://user:secret@mail.example:port", "https://user:sec ret@mail.example",
+		"user:secret@mail.example", "https:user:secret@mail.example", "https:/user:secret@mail.example",
+		"https://secret@mail.example", "https://mail.example/?token=secret", "https://mail.example/#secret"} {
+		_, err := ParseMailbox(raw, true)
+		if err == nil {
+			t.Fatalf("%s must be refused", raw)
+		}
+		if strings.Contains(err.Error(), "sec") {
+			t.Fatalf("the error must not show the password: %v", err)
+		}
 	}
 }

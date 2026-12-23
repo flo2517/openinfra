@@ -1,6 +1,7 @@
 //! The Agent's side of the endpoint record (ADR-013 amendment §2): it signs its
-//! own record and PUTs it to each configured mailbox, over the same plain-HTTP
-//! style the secret pull uses, dialing an address that was checked once.
+//! own record and PUTs it to each configured mailbox, dialing an address that
+//! was checked once. This crate carries no TLS: the caller of an `https://`
+//! mailbox passes the handshake in ([`TlsConnect`]).
 //!
 //! Off unless mailbox targets are configured. Republished at start, on any
 //! change of its endpoint or bandwidth, and whenever less than a third of the
@@ -8,7 +9,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ed25519_dalek::SigningKey;
 
@@ -21,7 +22,58 @@ pub struct PublishTarget {
     /// The `Host` header and any path prefix, as the configured URL had them.
     pub host: String,
     pub path_prefix: String,
+    /// The name or address the certificate must carry, for an `https://` mailbox.
+    pub tls_name: Option<String>,
 }
+
+/// A connection whose reads and writes all end by one deadline (PB4), so a peer
+/// that drips its bytes cannot hold it open.
+pub struct DeadlineStream {
+    stream: TcpStream,
+    deadline: Instant,
+}
+
+impl DeadlineStream {
+    fn connect(addr: &SocketAddr, deadline: Instant) -> std::io::Result<Self> {
+        let stream = TcpStream::connect_timeout(addr, time_left(deadline)?)?;
+        Ok(Self { stream, deadline })
+    }
+}
+
+fn time_left(deadline: Instant) -> std::io::Result<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    Ok(left)
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream
+            .set_read_timeout(Some(time_left(self.deadline)?))?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stream
+            .set_write_timeout(Some(time_left(self.deadline)?))?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+pub trait Connection: Read + Write {}
+impl<T: Read + Write> Connection for T {}
+
+/// Completes a TLS handshake with the named mailbox over the connection.
+pub type TlsConnect =
+    dyn Fn(DeadlineStream, &str) -> std::io::Result<Box<dyn Connection>> + Send + Sync;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum PublishError {
@@ -29,6 +81,8 @@ pub enum PublishError {
     TooLarge(usize),
     #[error("could not reach the mailbox")]
     Unreachable,
+    #[error("no TLS connection to the mailbox: {0}")]
+    Tls(String),
     #[error("the mailbox answered {0}, not 204")]
     Refused(u16),
     #[error("the mailbox's reply was not HTTP")]
@@ -113,12 +167,13 @@ pub fn sign_record(
 
 /// PUTs the wire record to `/endpoint-records/{key_hex}` on the target. The
 /// reply must be 204. The connection and both directions are bounded by
-/// `timeout`.
+/// `timeout`. An `https://` target needs `tls`.
 pub fn publish(
     target: &PublishTarget,
     provider_key: &[u8; 32],
     wire: &[u8],
     timeout: Duration,
+    tls: Option<&TlsConnect>,
 ) -> Result<(), PublishError> {
     if wire.len() > MAX_RECORD_BYTES {
         return Err(PublishError::TooLarge(wire.len()));
@@ -133,36 +188,27 @@ pub fn publish(
         target.host,
         wire.len()
     );
-    // One deadline for the whole exchange (PB4): connect, send and the reply
-    // share `timeout`, so a mailbox that drips its reply cannot hold the others.
-    let deadline = std::time::Instant::now() + timeout;
-    let remaining = || -> Result<Duration, PublishError> {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        if left.is_zero() {
-            Err(PublishError::Unreachable)
-        } else {
-            Ok(left)
+    // One deadline for the whole exchange (PB4): connect, handshake, send and
+    // the reply share `timeout`.
+    let plain = DeadlineStream::connect(&target.addr, Instant::now() + timeout)
+        .map_err(|_| PublishError::Unreachable)?;
+    let mut stream: Box<dyn Connection> = match (&target.tls_name, tls) {
+        (None, _) => Box::new(plain),
+        (Some(name), Some(connect)) => {
+            connect(plain, name).map_err(|error| PublishError::Tls(error.to_string()))?
         }
+        (Some(_), None) => return Err(PublishError::Tls("no certificate authority".into())),
     };
-    let mut stream = TcpStream::connect_timeout(&target.addr, remaining()?)
-        .map_err(|_| PublishError::Unreachable)?;
-    stream
-        .set_write_timeout(Some(remaining()?))
-        .map_err(|_| PublishError::Unreachable)?;
     stream
         .write_all(head.as_bytes())
-        .map_err(|_| PublishError::Unreachable)?;
-    stream
-        .write_all(wire)
+        .and_then(|()| stream.write_all(wire))
+        .and_then(|()| stream.flush())
         .map_err(|_| PublishError::Unreachable)?;
     // Read until the status line is complete or the reply is too large: the
     // code needs only the status line, and a mailbox may keep the connection open.
     let mut reply = Vec::new();
     let mut chunk = [0u8; 1024];
     while !reply.contains(&b'\n') && reply.len() < 16 * 1024 {
-        stream
-            .set_read_timeout(Some(remaining()?))
-            .map_err(|_| PublishError::Unreachable)?;
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => reply.extend_from_slice(&chunk[..n]),
@@ -224,6 +270,7 @@ mod tests {
                 addr,
                 host: "mailbox.test".to_string(),
                 path_prefix: String::new(),
+                tls_name: None,
             },
             handle,
         )
@@ -238,7 +285,7 @@ mod tests {
         let (target, server) = fake_mailbox("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
         let (wire, provider) =
             sign_record(&key(), [0x47; 32], 1_000, "a.example:7443", 1, 1, [0; 32]).unwrap();
-        publish(&target, &provider, &wire, Duration::from_secs(5)).unwrap();
+        publish(&target, &provider, &wire, Duration::from_secs(5), None).unwrap();
         let seen = server.join().unwrap();
         let text = String::from_utf8_lossy(&seen);
         let hex: String = provider.iter().map(|b| format!("{b:02x}")).collect();
@@ -252,7 +299,7 @@ mod tests {
         let (wire, provider) =
             sign_record(&key(), [0x47; 32], 1_000, "a.example:7443", 1, 1, [0; 32]).unwrap();
         assert_eq!(
-            publish(&target, &provider, &wire, Duration::from_secs(5)),
+            publish(&target, &provider, &wire, Duration::from_secs(5), None),
             Err(PublishError::Refused(409))
         );
         server.join().unwrap();
@@ -264,11 +311,12 @@ mod tests {
             addr: "127.0.0.1:1".parse().unwrap(),
             host: "x".into(),
             path_prefix: String::new(),
+            tls_name: None,
         };
         let (wire, provider) =
             sign_record(&key(), [0x47; 32], 1_000, "a.example:7443", 1, 1, [0; 32]).unwrap();
         assert_eq!(
-            publish(&target, &provider, &wire, Duration::from_millis(300)),
+            publish(&target, &provider, &wire, Duration::from_millis(300), None),
             Err(PublishError::Unreachable)
         );
     }
@@ -338,8 +386,12 @@ mod tests {
 /// Why a configured mailbox URL is refused.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum TargetError {
-    #[error("the mailbox URL must start with http://")]
-    NotHttp,
+    #[error("the mailbox URL must start with https://")]
+    NotHttps,
+    #[error("the mailbox URL is http://, which is accepted only on a dev run")]
+    PlainHttp,
+    #[error("the mailbox URL must not contain credentials")]
+    Credentials,
     #[error("the mailbox URL has no host")]
     NoHost,
     #[error("the mailbox URL's port is not a number")]
@@ -359,24 +411,35 @@ pub struct MailboxUrl {
     pub host_header: String,
     /// The path prefix, without a trailing slash.
     pub path_prefix: String,
+    /// Whether the mailbox is reached over `https://`.
+    pub tls: bool,
 }
 
-/// Checks an `http://host[:port][/prefix]` mailbox URL (ADR-013 amendment §5).
-/// `https://` is refused, as it is for the secret pull: the envelope does not
-/// ride the transport. IPv6 literals are written in brackets.
-pub fn parse_mailbox_url(url: &str) -> Result<MailboxUrl, TargetError> {
-    let rest = url.strip_prefix("http://").ok_or(TargetError::NotHttp)?;
+/// Checks an `https://host[:port][/prefix]` mailbox URL. `http://` is accepted
+/// only with `allow_http`, a dev setting (RR9f). IPv6 literals are written in
+/// brackets. No error carries the URL, which could hold a password (RR9g).
+pub fn parse_mailbox_url(url: &str, allow_http: bool) -> Result<MailboxUrl, TargetError> {
+    let (rest, tls) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
+        (Some(rest), _) => (rest, true),
+        (None, Some(rest)) if allow_http => (rest, false),
+        (None, Some(_)) => return Err(TargetError::PlainHttp),
+        (None, None) => return Err(TargetError::NotHttps),
+    };
+    let default_port = if tls { 443 } else { 80 };
     let (authority, path_prefix) = match rest.find('/') {
         Some(i) => (&rest[..i], rest[i..].trim_end_matches('/').to_string()),
         None => (rest, String::new()),
     };
+    if authority.contains('@') {
+        return Err(TargetError::Credentials);
+    }
     if authority.is_empty() {
         return Err(TargetError::NoHost);
     }
     let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
         let end = inner.find(']').ok_or(TargetError::NoHost)?;
         let port = match &inner[end + 1..] {
-            "" => 80,
+            "" => default_port,
             tail => tail
                 .strip_prefix(':')
                 .and_then(|p| p.parse::<u16>().ok())
@@ -389,7 +452,7 @@ pub fn parse_mailbox_url(url: &str) -> Result<MailboxUrl, TargetError> {
                 host.to_string(),
                 port.parse::<u16>().map_err(|_| TargetError::BadPort)?,
             ),
-            None => (authority.to_string(), 80),
+            None => (authority.to_string(), default_port),
         }
     };
     if host.is_empty() {
@@ -400,6 +463,7 @@ pub fn parse_mailbox_url(url: &str) -> Result<MailboxUrl, TargetError> {
         port,
         host_header: authority.to_string(),
         path_prefix,
+        tls,
     })
 }
 
@@ -410,11 +474,16 @@ pub fn resolve(mailbox: &MailboxUrl) -> Result<PublishTarget, TargetError> {
         .into_iter()
         .next()
         .ok_or(TargetError::Unresolved)?;
-    Ok(PublishTarget {
+    Ok(target_at(mailbox, addr))
+}
+
+fn target_at(mailbox: &MailboxUrl, addr: SocketAddr) -> PublishTarget {
+    PublishTarget {
         addr,
         host: mailbox.host_header.clone(),
         path_prefix: mailbox.path_prefix.clone(),
-    })
+        tls_name: mailbox.tls.then(|| mailbox.host.clone()),
+    }
 }
 
 /// Every address a mailbox name resolves to, in the resolver's order (PB7). The
@@ -432,7 +501,8 @@ pub fn resolve_all(mailbox: &MailboxUrl) -> Result<Vec<SocketAddr>, TargetError>
 }
 
 /// PUTs a record to a mailbox given by name (PB7): the name is resolved, then each
-/// address is tried in turn within one deadline. An address that cannot be reached
+/// address is tried in turn within one deadline. An address that cannot be reached,
+/// or whose certificate is refused,
 /// moves on to the next; a mailbox that answers (accepts or refuses) ends the
 /// attempt. Meant to run on a blocking thread.
 pub fn publish_to_mailbox(
@@ -440,23 +510,19 @@ pub fn publish_to_mailbox(
     provider_key: &[u8; 32],
     wire: &[u8],
     timeout: Duration,
+    tls: Option<&TlsConnect>,
 ) -> Result<(), PublishError> {
-    let deadline = std::time::Instant::now() + timeout;
+    let deadline = Instant::now() + timeout;
     let addrs = resolve_all(mailbox).map_err(|_| PublishError::Unreachable)?;
     let mut last = PublishError::Unreachable;
     for addr in addrs {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;
         }
-        let target = PublishTarget {
-            addr,
-            host: mailbox.host_header.clone(),
-            path_prefix: mailbox.path_prefix.clone(),
-        };
-        match publish(&target, provider_key, wire, left) {
+        match publish(&target_at(mailbox, addr), provider_key, wire, left, tls) {
             Ok(()) => return Ok(()),
-            Err(PublishError::Unreachable) => last = PublishError::Unreachable,
+            Err(error @ (PublishError::Unreachable | PublishError::Tls(_))) => last = error,
             Err(error) => return Err(error),
         }
     }
@@ -469,7 +535,7 @@ mod target_tests {
 
     #[test]
     fn an_http_url_with_a_port_and_prefix_parses() {
-        let m = parse_mailbox_url("http://mail.example:7000/mail/").unwrap();
+        let m = parse_mailbox_url("http://mail.example:7000/mail/", true).unwrap();
         assert_eq!((m.host.as_str(), m.port), ("mail.example", 7000));
         assert_eq!(m.host_header, "mail.example:7000");
         assert_eq!(m.path_prefix, "/mail");
@@ -477,46 +543,81 @@ mod target_tests {
 
     #[test]
     fn a_url_without_a_port_uses_port_80() {
-        let m = parse_mailbox_url("http://mail.example").unwrap();
+        let m = parse_mailbox_url("http://mail.example", true).unwrap();
         assert_eq!(m.port, 80);
         assert_eq!(m.path_prefix, "");
     }
 
     #[test]
     fn an_ipv6_literal_parses_with_its_brackets_in_the_host_header() {
-        let m = parse_mailbox_url("http://[::1]:7000/x").unwrap();
+        let m = parse_mailbox_url("http://[::1]:7000/x", true).unwrap();
         assert_eq!((m.host.as_str(), m.port), ("::1", 7000));
         assert_eq!(m.host_header, "[::1]:7000");
-        assert_eq!(parse_mailbox_url("http://[::1]").unwrap().port, 80);
+        assert_eq!(parse_mailbox_url("http://[::1]", true).unwrap().port, 80);
     }
 
     #[test]
-    fn https_and_a_missing_host_or_a_bad_port_are_refused() {
+    fn https_is_the_default_and_http_needs_the_dev_switch() {
+        let m = parse_mailbox_url("https://mail.example/x", false).unwrap();
+        assert_eq!((m.port, m.tls), (443, true));
         assert_eq!(
-            parse_mailbox_url("https://mail.example"),
-            Err(TargetError::NotHttp)
+            target_at(&m, "192.0.2.1:443".parse().unwrap()).tls_name,
+            Some("mail.example".to_string())
         );
-        assert_eq!(parse_mailbox_url("http://"), Err(TargetError::NoHost));
-        assert_eq!(parse_mailbox_url("http://:7000"), Err(TargetError::NoHost));
         assert_eq!(
-            parse_mailbox_url("http://mail.example:port"),
+            parse_mailbox_url("http://mail.example", false),
+            Err(TargetError::PlainHttp)
+        );
+        assert!(!parse_mailbox_url("http://mail.example", true).unwrap().tls);
+        assert_eq!(
+            parse_mailbox_url("ftp://mail.example", true),
+            Err(TargetError::NotHttps)
+        );
+        assert_eq!(
+            parse_mailbox_url("https://user:secret@mail.example", true),
+            Err(TargetError::Credentials)
+        );
+    }
+
+    /// An https mailbox is never sent the record in the clear.
+    #[test]
+    fn an_https_mailbox_without_tls_is_not_published_to() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mailbox = parse_mailbox_url(&format!("https://127.0.0.1:{port}"), false).unwrap();
+        assert!(matches!(
+            publish_to_mailbox(&mailbox, &[1; 32], b"record", Duration::from_secs(5), None),
+            Err(PublishError::Tls(_))
+        ));
+    }
+
+    #[test]
+    fn a_missing_host_or_a_bad_port_is_refused() {
+        assert_eq!(parse_mailbox_url("http://", true), Err(TargetError::NoHost));
+        assert_eq!(
+            parse_mailbox_url("http://:7000", true),
+            Err(TargetError::NoHost)
+        );
+        assert_eq!(
+            parse_mailbox_url("http://mail.example:port", true),
             Err(TargetError::BadPort)
         );
         assert_eq!(
-            parse_mailbox_url("http://[::1]x"),
+            parse_mailbox_url("http://[::1]x", true),
             Err(TargetError::BadPort)
         );
     }
 
     #[test]
     fn an_unresolvable_name_parses_and_fails_only_at_resolution() {
-        let m = parse_mailbox_url("http://mailbox.invalid:7000").expect("the URL is well formed");
+        let m =
+            parse_mailbox_url("http://mailbox.invalid:7000", true).expect("the URL is well formed");
         assert_eq!(resolve(&m), Err(TargetError::Unresolved));
     }
 
     #[test]
     fn a_literal_address_resolves_without_a_lookup() {
-        let target = resolve(&parse_mailbox_url("http://127.0.0.1:7000").unwrap()).unwrap();
+        let target = resolve(&parse_mailbox_url("http://127.0.0.1:7000", true).unwrap()).unwrap();
         assert_eq!(target.addr.port(), 7000);
     }
 }

@@ -474,6 +474,18 @@ tenant_listener:
 YAML
 }
 
+# Appends an extra config section. agent-cli init already writes every top-level block with its
+# defaults (functions, tenant_listener, ...), so a top-level key the section writes first drops the
+# init block of that name: the Agent never sees the same key twice (serde: "duplicate field").
+append_section() {
+  local config="$1" section="$2" key
+  while IFS= read -r key; do
+    awk -v k="$key" '/^[A-Za-z_]/ { skip = ($0 == k ":") } !skip { print }' "$config" >"$config.tmp" \
+      && mv "$config.tmp" "$config"
+  done < <(grep -E '^[A-Za-z_][A-Za-z0-9_]*:$' "$section" | sed 's/:$//')
+  cat "$section" >>"$config"
+}
+
 start_provider_agent() {
   local work_dir="$1" listen_port="$2" storage_section="${3:-}" extra_section="${4:-}"
   mkdir -p "$work_dir"
@@ -495,7 +507,7 @@ start_provider_agent() {
   # Optional extra top-level config (suite 98's functions and loopback tenant listener).
   # Appended before the join; empty by default, so no other suite changes.
   if [[ -n "$extra_section" ]]; then
-    cat "$extra_section" >>"$work_dir/config.yaml"
+    append_section "$work_dir/config.yaml" "$extra_section"
   fi
 
   # ADR-036 §1 / ADR-049: becoming ACTIVE needs the provider's own bond, which
@@ -904,7 +916,7 @@ start_chain_mode_agent() {
 
   # Optional extra top-level config (suite 98's functions block); empty by default.
   if [[ -n "$extra_section" ]]; then
-    cat "$extra_section" >>"$work_dir/config.yaml"
+    append_section "$work_dir/config.yaml" "$extra_section"
   fi
 
   # ADR-046 §2 operational float, BEFORE the join (owner decision
@@ -983,7 +995,8 @@ start_chain_mode_agent() {
   launch_agent "$work_dir" "$pid_file" || return 1
 
   if ! wait_until 15 1 "heartbeat TTL for $provider_id" heartbeat_ttl_positive "$provider_id"; then
-    log "${mode} agent in $work_dir never reported a live heartbeat"
+    log "${mode} agent in $work_dir never reported a live heartbeat; last lines of its log:"
+    tail -n 80 "$work_dir/start.log" >&2 || true
     return 1
   fi
 

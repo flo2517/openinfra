@@ -271,11 +271,16 @@ mod suite {
 
     /// The final statement after a lapsed dispute: the lapse applied, both
     /// held tranches paid, the last charge held, the unused cap returned and
-    /// the lease completed with all its terminal effects.
+    /// the lease completed with all its terminal effects, its mesh network left
+    /// included.
     #[benchmark]
     fn complete_and_payout() {
         let who = parties::<T>();
         let lease_id = active_lease::<T>();
+        let consumer = pallet_openinfra_lease::Leases::<T>::get(lease_id)
+            .expect("scheduled")
+            .consumer;
+        crate::join_full_network::<T>(&consumer, lease_id);
         let mut record = escrow::<T>(&who, 15_000, 2 * TRANCHE + 5_000);
         record.state = EscrowState::Disputed;
         pallet_escrow::Escrows::<T>::insert(lease_id, record);
@@ -294,6 +299,7 @@ mod suite {
             pallet_openinfra_lease::Leases::<T>::get(lease_id).map(|lease| lease.state),
             Some(pallet_openinfra_lease::pallet::LeaseState::Completed)
         );
+        assert!(!pallet_mesh::Memberships::<T>::contains_key(lease_id));
     }
 
     /// Nothing held, so the refund also closes the payer's open escrow, after

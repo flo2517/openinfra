@@ -6,7 +6,8 @@ edition = "2021"
 [dependencies]
 prost = "0.13"
 agent-core = { path = "../agent-core" }
-# ADR-065: the chain adapter of the mesh controller.
+# ADR-065: the chain adapter of the mesh controller, and the peer record it
+# consumes.
 agent-mesh = { path = "../agent-mesh" }
 anyhow = "1.0"
 thiserror = "1.0"

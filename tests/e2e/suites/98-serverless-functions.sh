@@ -107,6 +107,16 @@ wait_until 15 1 "the mailbox" bash -c "curl -s -o /dev/null -w '%{http_code}' ht
 
 section="$test_dir/functions-section.yaml"
 write_functions_section "$section" "$tenant_port"
+# Throwaway diagnostic (test-98-with-702 only): the chain's best and finalized heights before the Agent starts.
+chain_height_of() {
+  local params="$1" hex
+  hex="$(curl -s -H 'content-type: application/json' \
+    --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"chain_getHeader\",\"params\":[$params]}" "$chain_rpc" \
+    | sed -n 's/.*"number":"0x\([0-9a-f]*\)".*/\1/p')"
+  [[ -n "$hex" ]] && echo $((16#$hex)) || echo "unreadable"
+}
+fin_hash="$(curl -s -H 'content-type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"chain_getFinalizedHead","params":[]}' "$chain_rpc" | sed -n 's/.*"result":"\(0x[0-9a-f]*\)".*/\1/p')"
+log "98 heights before the Agent: best=$(chain_height_of '') finalized=$(chain_height_of "\"${fin_hash}\"")"
 agent_dir="$test_dir/agent"
 agent_pid_file="$test_dir/agent.pid"
 # The Agent declares a per-run zone, and the function's lease asks for it: no other provider can

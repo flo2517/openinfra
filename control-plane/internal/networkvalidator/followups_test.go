@@ -305,10 +305,10 @@ func TestEveryMailboxDownSendsNoScore(t *testing.T) {
 
 // RR10: a mailbox URL with userinfo is refused, and its log form never shows it.
 func TestAMailboxURLWithUserinfoIsRefused(t *testing.T) {
-	if _, err := ParseMailbox("http://user:secret@127.0.0.1:28090/"); err == nil {
+	if _, err := ParseMailbox("http://user:secret@127.0.0.1:28090/", true); err == nil {
 		t.Fatal("a mailbox URL with userinfo must be refused")
 	}
-	m, err := ParseMailbox("http://127.0.0.1:28090/prefix")
+	m, err := ParseMailbox("http://127.0.0.1:28090/prefix", true)
 	if err != nil {
 		t.Fatal(err)
 	}

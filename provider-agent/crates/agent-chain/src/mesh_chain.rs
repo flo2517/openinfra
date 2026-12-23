@@ -1,12 +1,14 @@
 //! The mesh controller's view of the chain (ADR-065 §8), over whichever chain
 //! source the Agent already uses: `pallet-mesh` membership and keys, the
-//! leases, and the one call, `publish_mesh_key`.
+//! leases, the peers' present signing and encryption keys, and the one call,
+//! `publish_mesh_key`.
 //!
 //! The layouts are pinned to one runtime, so nothing is read from a chain whose
 //! version is not the expected one. Each read is at the source's finalized head
 //! of the moment; a block finalized between two reads gives a view that the
 //! next pass corrects.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use agent_core::identity::IdentityManager;
@@ -15,6 +17,9 @@ use agent_mesh::controller::{
     BLOCK_TIME,
 };
 use agent_mesh::secret::Key;
+
+use crate::hybridkem::PublicKey;
+use crate::mesh_exchange::{PeerDirectory, Provider};
 
 use crate::codec::{self, blake2_128, compact_decode, twox128, CodecError, LeaseState};
 use crate::submit::sign_and_submit;
@@ -111,6 +116,9 @@ pub struct ChainMesh {
     identity: Arc<dyn IdentityManager>,
     /// The provider account: the identity's public key.
     account: AccountId,
+    /// The highest finalized block seen. A source behind it (a lagging node
+    /// behind a balancer) still shows members that have left.
+    highest: Arc<AtomicU64>,
 }
 
 impl ChainMesh {
@@ -123,6 +131,7 @@ impl ChainMesh {
             verifier,
             identity,
             account,
+            highest: Arc::default(),
         }
     }
 
@@ -147,10 +156,30 @@ impl ChainMesh {
         self.verifier.read_storage_finalized(&key).await
     }
 
+    /// The key that signs for `account` now (ADR-049 Amendment 6):
+    /// `Keys.CurrentKey`, or the account itself.
+    async fn present_key(&self, account: &AccountId) -> Result<[u8; 32], ChainError> {
+        match self
+            .value(codec::map_storage_key("Keys", "CurrentKey", account))
+            .await?
+        {
+            None => Ok(*account),
+            Some(value) => value
+                .try_into()
+                .map_err(|_| ChainError::Source("Keys.CurrentKey is not a key".to_owned())),
+        }
+    }
+
     async fn read_head(&self) -> Result<Head, ChainError> {
         self.check_version().await?;
         let status = self.verifier.lag_status().await?;
         let number = status.finalized.number;
+        let seen = self.highest.fetch_max(number, Ordering::Relaxed);
+        if number < seen {
+            return Err(ChainError::Source(format!(
+                "the source's finalized head went back, from block {seen} to {number}"
+            )));
+        }
         let behind = status
             .announced
             .map_or(0, |best| best.number.saturating_sub(number));
@@ -159,6 +188,7 @@ impl ChainMesh {
             .finalized_head_stale
             .map_or(0, |since| since.as_secs() / BLOCK_TIME.as_secs());
         Ok(Head {
+            genesis: self.verifier.signing_genesis_hash().await?,
             hash: status.finalized.hash,
             number,
             finality_lag: behind.max(still),
@@ -198,9 +228,13 @@ impl MeshChain for ChainMesh {
 
     async fn lease(&self, _: BlockHash, lease_id: u64) -> Result<Option<MeshLease>, String> {
         let lease = self.verifier.read_lease(lease_id).await.map_err(text)?;
-        Ok(lease.map(|lease| MeshLease {
+        let Some(lease) = lease else {
+            return Ok(None);
+        };
+        Ok(Some(MeshLease {
             open: matches!(lease.state, LeaseState::Created | LeaseState::Active),
             end_block: u64::from(lease.end),
+            signer: self.present_key(&lease.provider).await.map_err(text)?,
         }))
     }
 
@@ -214,6 +248,29 @@ impl MeshChain for ChainMesh {
         )
         .await
         .map_err(text)
+    }
+}
+
+impl PeerDirectory for ChainMesh {
+    async fn provider(&self, _: BlockHash, lease_id: u64) -> Result<Option<Provider>, String> {
+        let Some(lease) = self.verifier.read_lease(lease_id).await.map_err(text)? else {
+            return Ok(None);
+        };
+        let key = self
+            .value(codec::encryption_keys_storage_key(&lease.provider))
+            .await
+            .map_err(text)?;
+        let encryption_key = key
+            .map(|bytes| {
+                let raw = codec::decode_encryption_key(&bytes).map_err(text)?;
+                PublicKey::from_bytes(&raw).map_err(text)
+            })
+            .transpose()?;
+        Ok(Some(Provider {
+            account: lease.provider,
+            signer: self.present_key(&lease.provider).await.map_err(text)?,
+            encryption_key,
+        }))
     }
 }
 
@@ -285,11 +342,35 @@ mod tests {
             mesh.lease(at, 7).await,
             Ok(Some(MeshLease {
                 open: true,
-                end_block: 5000
+                end_block: 5000,
+                signer: [5; 32],
             }))
         );
+        let provider = mesh.provider(at, 7).await.unwrap().unwrap();
+        assert_eq!((provider.account, provider.signer), ([5; 32], [5; 32]));
+        assert!(provider.encryption_key.is_none());
+        // A rotated signing key is the one a peer's records are checked with.
+        put(
+            &chain,
+            codec::map_storage_key("Keys", "CurrentKey", &[5; 32]),
+            vec![6; 32],
+        );
+        assert_eq!(mesh.lease(at, 7).await.unwrap().unwrap().signer, [6; 32]);
+        assert_eq!(mesh.provider(at, 7).await.unwrap().unwrap().signer, [6; 32]);
         chain.with_lease(7, &chain.lease([5; 32], LeaseState::Completed));
         assert!(!mesh.lease(at, 7).await.unwrap().unwrap().open);
+    }
+
+    #[tokio::test]
+    async fn a_source_that_goes_back_is_not_read() {
+        let chain = Arc::new(TestChain::new());
+        let (mesh, _dir) = mesh(&chain);
+        chain.finalized_number.store(100, Ordering::SeqCst);
+        assert_eq!(mesh.head().await.map(|h| h.number), Ok(100));
+        chain.finalized_number.store(99, Ordering::SeqCst);
+        assert!(mesh.clone().head().await.is_err());
+        chain.finalized_number.store(100, Ordering::SeqCst);
+        assert!(mesh.head().await.is_ok());
     }
 
     #[tokio::test]
