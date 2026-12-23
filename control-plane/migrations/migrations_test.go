@@ -8,6 +8,7 @@ package migrations_test
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 
@@ -102,5 +103,94 @@ func TestApplyIsIdempotent(t *testing.T) {
 	defer freshPool.Close()
 	if err := migrations.Apply(ctx, freshPool); err != nil {
 		t.Fatalf("third Apply() from a fresh connection pool: %v", err)
+	}
+}
+
+// Migration 000033 drops the settlement queue only when every row is an
+// unsubmitted copy of its evidence and invoice line.
+func TestDropEscrowSettlementsKeepsAnythingNotDerived(t *testing.T) {
+	const migration = "000033_drop_escrow_settlements.sql"
+	rollback, err := os.ReadFile("ROLLBACK.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, section, _ := strings.Cut(string(rollback), "## "+migration+"\n```sql\n")
+	recreate, _, found := strings.Cut(section, "```")
+	if !found {
+		t.Fatalf("ROLLBACK.md has no SQL for %s", migration)
+	}
+
+	for name, tc := range map[string]struct {
+		change  string
+		dropped bool
+	}{
+		"no row":                {`DELETE FROM escrow_settlements`, true},
+		"copies only":           {`SELECT 1`, true},
+		"claimed once":          {`UPDATE escrow_settlements SET attempts = 1 WHERE sequence = 2`, false},
+		"finalized":             {`UPDATE escrow_settlements SET status = 'finalized' WHERE sequence = 2`, false},
+		"submitted":             {`UPDATE escrow_settlements SET tx_hash = '\x01' WHERE sequence = 2`, false},
+		"other charge":          {`UPDATE escrow_settlements SET charge_total = 8 WHERE sequence = 2`, false},
+		"other lease":           {`UPDATE escrow_settlements SET lease_id = 43 WHERE sequence = 2`, false},
+		"other kind":            {`UPDATE escrow_settlements SET kind = 'stream' WHERE sequence = 2`, false},
+		"evidence missing":      {`DELETE FROM metering_evidence WHERE sequence = 2`, false},
+		"invoice line missing":  {`DELETE FROM invoice_lines WHERE total_amount = 2`, false},
+		"adjusted invoice line": {`UPDATE invoice_lines SET supersedes_invoice_line_id = invoice_line_id WHERE total_amount = 2`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, pool := newScratchSchema(t)
+			if err := migrations.Apply(ctx, pool); err != nil {
+				t.Fatal(err)
+			}
+			tx, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			// The rows' own foreign keys (provider, workload) do not matter here.
+			for _, statement := range []string{
+				recreate,
+				`DELETE FROM schema_migrations WHERE name = '` + migration + `'`,
+				`SET LOCAL session_replication_role = replica`,
+				`INSERT INTO metering_evidence (evidence_id, provider_id, workload_id, lease_id, sequence,
+					period_start, period_end, metering_schema_version, cpu_core_seconds, ram_mb_seconds,
+					storage_gb_seconds, network_egress_mb, network_ingress_mb, gpu_seconds, evidence_hash,
+					signature, final_statement)
+				 SELECT gen_random_uuid(), 'p', gen_random_uuid(), 42, n, 'epoch', 'epoch', 1, 0, 0, 0, 0, 0, 0,
+					decode(repeat('00', 32), 'hex'), decode(repeat('00', 64), 'hex'), n = 2
+				 FROM generate_series(1, 2) n`,
+				`INSERT INTO invoice_lines (invoice_line_id, evidence_id, provider_id, workload_id, lease_id,
+					price_version, cpu_amount, ram_amount, storage_amount, network_amount, total_amount, evidence_hash)
+				 SELECT gen_random_uuid(), evidence_id, provider_id, workload_id, lease_id, 1, 0, 0, 0, 0, sequence, evidence_hash
+				 FROM metering_evidence`,
+				`INSERT INTO escrow_settlements (settlement_id, lease_id, sequence, evidence_id, kind,
+					period_start, period_end, charge_total)
+				 SELECT gen_random_uuid(), lease_id, sequence, evidence_id,
+					CASE WHEN final_statement THEN 'terminal' ELSE 'stream' END, period_start, period_end, sequence
+				 FROM metering_evidence`,
+				tc.change,
+			} {
+				if _, err := tx.Exec(ctx, statement); err != nil {
+					t.Fatalf("%s: %v", statement, err)
+				}
+			}
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			err = migrations.Apply(ctx, pool)
+			if tc.dropped != (err == nil) {
+				t.Fatalf("Apply() = %v, want dropped = %t", err, tc.dropped)
+			}
+			if err != nil && !strings.Contains(err.Error(), "holds 1 row(s)") {
+				t.Fatalf("Apply() failed for another reason: %v", err)
+			}
+			var dropped bool
+			if err := pool.QueryRow(ctx, `SELECT to_regclass('escrow_settlements') IS NULL`).Scan(&dropped); err != nil {
+				t.Fatal(err)
+			}
+			if dropped != tc.dropped {
+				t.Fatalf("table dropped = %t, want %t", dropped, tc.dropped)
+			}
+		})
 	}
 }
