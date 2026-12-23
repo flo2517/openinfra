@@ -62,7 +62,16 @@ impl LeaseRecord {
             return Err(RecordRefused);
         }
         // A zone, a name, or anything that is not a socket address is refused by the parse.
+        // LR5: a numeric zone parses here but is not one spelling: refuse any '%' and any scope id.
+        if hp.contains('%') {
+            return Err(RecordRefused);
+        }
         let sock: SocketAddr = hp.parse().map_err(|_| RecordRefused)?;
+        if let SocketAddr::V6(v6) = sock {
+            if v6.scope_id() != 0 {
+                return Err(RecordRefused);
+            }
+        }
         if sock.port() != self.port || self.port == 0 {
             return Err(RecordRefused);
         }
