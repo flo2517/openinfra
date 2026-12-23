@@ -10158,6 +10158,7 @@ mod tests {
             .with_tie(crate::function_target::FunctionTie {
                 layers: layers.clone(),
                 key,
+                mirror: "127.0.0.1:5055".to_string(),
             })
         }
 
