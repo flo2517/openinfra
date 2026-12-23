@@ -187,7 +187,19 @@ fn fetch_layer_bounded(
 
     for source in sources {
         let helper = spawn_reader(Arc::clone(source), digest.to_string());
-        match stream_from_helper(&helper, &partial_path, cap, deadline, cancel, stall) {
+        let outcome = stream_from_helper(&helper, &partial_path, cap, deadline, cancel, stall);
+        // RD3d: a helper still inside its read when the fetch leaves, whatever the reason
+        // (stall, timeout, cancel, size, write error), is counted against the lease's account.
+        if !helper.finished.load(Ordering::SeqCst) {
+            if let Some((registry, key)) = owner {
+                if let Ok(mut records) = registry.write() {
+                    records
+                        .fetches()
+                        .note_stuck(key, Arc::clone(&helper.finished));
+                }
+            }
+        }
+        match outcome {
             Ok(actual) if actual == digest => {
                 // IW3: the link fails if a final file is already there, so a file in use
                 // is never replaced. An existing file is kept only if its bytes hash to
@@ -217,13 +229,6 @@ fn fetch_layer_bounded(
             }
             Err(LayerFetchError::Stalled) => {
                 let _ = fs::remove_file(&partial_path);
-                if let Some((registry, key)) = owner {
-                    if let Ok(mut records) = registry.write() {
-                        records
-                            .fetches()
-                            .note_stuck(key, Arc::clone(&helper.finished));
-                    }
-                }
                 return Err(LayerFetchError::Stalled);
             }
             Err(error @ (LayerFetchError::TimedOut | LayerFetchError::Cancelled)) => {
@@ -991,6 +996,7 @@ mod tests {
 mod lease_image_tests {
     use super::*;
     use crate::lease_layers::canonical_manifest;
+    use crate::lease_layers::FetchAnswer;
     use std::collections::HashMap;
 
     struct Store(HashMap<String, Vec<u8>>);
@@ -1549,6 +1555,51 @@ mod lease_image_tests {
                     .unwrap_or(false)
             })
             .count()
+    }
+
+    #[test]
+    fn a_read_left_by_a_timeout_is_counted_against_its_account() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let (manifest_digest, store, layer) = image();
+        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let release = Arc::new(AtomicBool::new(false));
+        let source: SourceRef = Arc::new(HangingBlob {
+            inner: Store(store),
+            hang: layer,
+            release: release.clone(),
+        });
+        // The image deadline passes while the read hangs, long before the stall limit.
+        let mut limits = limits();
+        limits.deadline = Duration::from_millis(300);
+        limits.read_stall = Duration::from_secs(30);
+        let cancel = AtomicBool::new(false);
+        let result = fetch_image_blobs_owned(
+            &manifest_digest,
+            &[source],
+            dir.path(),
+            limits,
+            &registry,
+            &cancel,
+            Some(key()),
+        );
+        assert!(
+            matches!(
+                result,
+                Err(LeaseImageError::Blob {
+                    error: LayerFetchError::TimedOut,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        let answer = registry
+            .write()
+            .unwrap()
+            .fetches()
+            .ask(key(), Instant::now());
+        assert!(matches!(answer, FetchAnswer::Retry), "{answer:?}");
+        release.store(true, Ordering::SeqCst);
     }
 
     #[test]

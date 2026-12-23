@@ -127,7 +127,7 @@ work_dir="$(mktemp -d)"
 register_cleanup "rm -rf \"$work_dir\""
 (
   cd "$work_dir"
-  "$E2E_BIN_DIR/agent-cli" init >/dev/null
+  "$E2E_BIN_DIR/agent-cli" init --chain-mode off >/dev/null
 )
 
 # The Agent's chain account (its identity key's public half): the account
