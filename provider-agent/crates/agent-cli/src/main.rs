@@ -966,6 +966,10 @@ async fn handle_start(dev: bool) -> Result<()> {
         .join("image-layers");
     let pull_mode = matches!(config.chain.chain_mode, agent_core::ChainMode::Pull);
     let image_layers = start_image_layers_mirror(image_layers_dir, pull_mode).await?;
+    // ADR-077 I2: the records a function's tie is checked against. None while the mirror is off.
+    let tie_layers = image_layers
+        .as_ref()
+        .map(|(_, records)| records.records.clone());
     let identity_manager = Arc::new(Ed25519IdentityManager::new(
         config.security.key_path.clone(),
     )?);
@@ -1577,6 +1581,7 @@ async fn handle_start(dev: bool) -> Result<()> {
                                 agent_executor::function_target::DockerFunctionRegistry::new(
                                     docker,
                                     Arc::clone(&function_service),
+                                    tie_layers.clone(),
                                 ),
                             ));
                             handler = handler.with_delivered_caps(
@@ -1823,8 +1828,12 @@ async fn handle_start(dev: bool) -> Result<()> {
         // Portal listener keeps its own surface and mounts no function RPC.
         let invocation_core = if functions_settings.enabled {
             agent_core::validate_functions(&functions_settings).map_err(anyhow::Error::msg)?;
-            agent_core::validate_functions_on_listener(&functions_settings, tenant_listener_on)
-                .map_err(anyhow::Error::msg)?;
+            agent_core::validate_functions_on_listener(
+                &functions_settings,
+                tenant_listener_on,
+                tie_layers.is_some(),
+            )
+            .map_err(anyhow::Error::msg)?;
             if tenant_gate.is_none() {
                 anyhow::bail!(
                     "functions.enabled needs tenant_callers.enabled: invocations arrive through the tenant gate"
@@ -1854,31 +1863,54 @@ async fn handle_start(dev: bool) -> Result<()> {
             // ADR-045 Amendment 5 / ADR-061: a function is removed when its lease
             // ends. The cadence matches the lease-expiry sweep (15 s).
             // Restart recovery: re-register every stored function. A lease that ended
-            // while the Agent was down is removed by the first expiry pass below.
+            // while the Agent was down is removed by the first expiry pass below. Each
+            // restored function is refused until its tenant is read from the chain and its
+            // image is fetched again (ADR-077 I2): the recovery pass below does that.
+            let mut restored_ties: std::collections::BTreeMap<
+                u64,
+                agent_api::functionsweep::PendingTie,
+            > = std::collections::BTreeMap::new();
             {
                 use agent_core::invocation_service::FunctionRegistry as _;
                 let registry = agent_executor::function_target::DockerFunctionRegistry::new(
                     docker.clone(),
                     Arc::clone(&function_service),
+                    tie_layers.clone(),
                 );
                 for stored in local_state.functions()? {
+                    // No tenant after a restart: the grant lives in memory only (ADR-077), so
+                    // these functions are refused until the tenant's image is fetched again.
                     let declaration = agent_core::invocation_service::FunctionDeclaration {
                         image_digest: stored.image_digest.clone(),
                         memory_mb: stored.memory_mb,
                         max_duration_ms: stored.max_duration_ms,
+                        tenant: None,
                     };
                     registry
                         .register(stored.lease_id, &declaration, stored.lease_end_unix)
                         .map_err(anyhow::Error::msg)?;
+                    restored_ties.insert(
+                        stored.lease_id,
+                        agent_api::functionsweep::PendingTie {
+                            declaration,
+                            lease_end_unix: stored.lease_end_unix,
+                        },
+                    );
                 }
             }
             let expiry = Arc::clone(&function_service);
             let expiry_state = Arc::clone(&local_state);
             let sweep_chain = function_sweep_chain.clone();
+            let tie_docker = docker.clone();
+            let tie_layers_for_pass = tie_layers.clone();
+            let tie_end = image_layers
+                .as_ref()
+                .map(|(_, records)| (records.records.clone(), records.mirror.clone()));
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                     let now = agent_api::specdelivery::now_unix();
+                    let mut ended: Vec<u64> = Vec::new();
                     // Finalized lease state first: a lease that ended for any reason is removed
                     // at once, and a live one marks its function live. Without a verifier (push
                     // mode) nothing marks a function live, so its calls are refused.
@@ -1896,6 +1928,7 @@ async fn handle_start(dev: bool) -> Result<()> {
                     match swept {
                         Ok(report) if !report.removed.is_empty() => {
                             info!(?report.removed, "function leases ended on chain: functions removed");
+                            ended.extend(report.removed.iter().copied());
                         }
                         Ok(_) => {}
                         Err(error) => error!(%error, "function lease sweep failed"),
@@ -1907,6 +1940,43 @@ async fn handle_start(dev: bool) -> Result<()> {
                             error!(lease_id, %error, "removing an ended function from the store failed");
                         }
                         info!(lease_id, "function removed at its lease end");
+                        ended.push(lease_id);
+                    }
+                    // ADR-077 I2: restored functions wait for their tenant's image. A pass reads
+                    // each lease from the finalized chain; the fetch is not wired yet, so none is
+                    // tied and each stays refused until it is.
+                    if let (Some(chain), false) = (sweep_chain.as_ref(), restored_ties.is_empty()) {
+                        let tie_registry =
+                            agent_executor::function_target::DockerFunctionRegistry::new(
+                                tie_docker.clone(),
+                                Arc::clone(&expiry),
+                                tie_layers_for_pass.clone(),
+                            );
+                        let report = agent_api::functionsweep::recover_ties(
+                            &mut restored_ties,
+                            &expiry,
+                            &expiry_state,
+                            chain.as_ref(),
+                            &agent_core::function_tie::NotWiredFetch,
+                            &tie_registry,
+                            now,
+                        )
+                        .await;
+                        if !report.tied.is_empty() || !report.refused.is_empty() {
+                            info!(?report, "restored function ties: pass done");
+                        }
+                        for (lease, reason) in &report.refused {
+                            error!(lease, %reason, "a restored function is refused for good");
+                        }
+                        ended.extend(report.ended.iter().copied());
+                    }
+                    // ADR-077: a lease that ended drops its layer record, so its tie ends with it.
+                    if let (Some((layers, mirror)), false) = (&tie_end, ended.is_empty()) {
+                        if let Ok(mut records) = layers.write() {
+                            for lease in &ended {
+                                let _ = records.end_lease_number(*lease, mirror);
+                            }
+                        }
                     }
                 }
             });
