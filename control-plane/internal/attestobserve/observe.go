@@ -12,7 +12,7 @@ import (
 )
 
 // Format names observe's output.
-const Format = "openinfra-observe-attested/2"
+const Format = "openinfra-observe-attested/3"
 
 // TenantCallsSource is printed with every tenant-call result: nothing signs the
 // export, so the observer reads it from a node it trusts and it is not checked here.
@@ -91,6 +91,7 @@ type Result struct {
 	StopReason       string      `json:"stop_reason,omitempty"`
 	StopAnchor       string      `json:"stop_anchor,omitempty"`
 	StopReasonCheck  string      `json:"stop_reason_check,omitempty"`
+	WhoScheduled     string      `json:"who_scheduled"`
 	WhoAsked         string      `json:"who_asked"`
 	Signers          []Signer    `json:"signers"`
 	TenantCalls      TenantCalls `json:"tenant_calls"`
@@ -253,6 +254,13 @@ func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt
 		reasons = append(reasons, fmt.Sprintf("the lease is disputed at block %s and can still end: the reading is not final", export.HeadNumber))
 	}
 
+	// ADR-039 Amendment 3, point 1: the lease's own scheduling call. It is its
+	// own check, so a lease the tenant did not schedule never passes, whatever
+	// the log says about its end.
+	result.WhoScheduled = whoScheduled(export)
+	if result.WhoScheduled != "consumer-signed" {
+		reasons = append(reasons, "who scheduled: "+result.WhoScheduled+", not the tenant's own signed call")
+	}
 	result.WhoAsked = whoAsked(export)
 	if stop < 0 {
 		// Without a stop, the export is for the log's last entry.
@@ -318,6 +326,19 @@ func completedAtAnchor(export blockchainbridge.TenantExport) (bool, error) {
 		return false, errors.New("attestobserve: the export's anchor number is not a number")
 	}
 	return terminal <= anchorNumber, nil
+}
+
+// whoScheduled names who signed the lease's scheduling call, as the export read
+// it in the scheduling block: "consumer-signed" is exactly one version 2 call
+// signed by the lease's consumer, "custodial" is a version 1 call or the
+// configured bridge account, and anything else is "not verified".
+func whoScheduled(export blockchainbridge.TenantExport) string {
+	switch export.Scope {
+	case "consumer-signed", "custodial":
+		return export.Scope
+	default:
+		return "not verified"
+	}
 }
 
 // whoAsked says who asked for the stop, as the export reads the tenant's call.

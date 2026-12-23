@@ -252,6 +252,44 @@ func TestACustodialStopNeverPasses(t *testing.T) {
 	}
 }
 
+// The start of the lease is checked by itself: the stop side is left passing
+// or absent, and the scheduling call alone decides.
+func TestALeaseTheTenantDidNotScheduleNeverPasses(t *testing.T) {
+	p := newSigner(t)
+	ended := chainOf(p, testLease, anchorHash, [2]string{"RUNNING", verifiedRunningJSON}, [2]string{"STOPPED", stoppedJSON})
+	running := chainOf(p, testLease, anchorHash, [2]string{"RUNNING", verifiedRunningJSON})
+	for _, c := range []struct{ scope, want string }{
+		{"consumer-signed", "consumer-signed"},
+		{"custodial", "custodial"},
+		{"not-verified", "not verified"},
+	} {
+		export := goodExport(p.PublicKey())
+		export.Scope = c.scope
+		got, err := Observe(ended, export, opts(p.PublicKey()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		signed := c.want == "consumer-signed"
+		if got.WhoScheduled != c.want || (got.Verdict == VerdictVerified) != signed {
+			t.Fatalf("scope %s: who scheduled %q, verdict %q", c.scope, got.WhoScheduled, got.Verdict)
+		}
+		if strings.Contains(strings.Join(got.Reasons, "; "), "who scheduled") == signed {
+			t.Fatalf("scope %s: the start must be its own reason exactly when it fails: %v", c.scope, got.Reasons)
+		}
+
+		// Still running: the start is shown before any stop exists.
+		export.State, export.HeadState, export.Answer = "active", "active", "not-verified"
+		export.TerminalBlock, export.HeadTerminalBlock = "", ""
+		got, err = Observe(running, export, opts(p.PublicKey()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.WhoScheduled != c.want {
+			t.Fatalf("scope %s, running lease: who scheduled %q", c.scope, got.WhoScheduled)
+		}
+	}
+}
+
 func TestAnActiveLeaseWithAHoldsAnswerIsNotConsumerSigned(t *testing.T) {
 	p := newSigner(t)
 	entries := chainOf(p, testLease, anchorHash, [2]string{"RUNNING", runningJSON}, [2]string{"STOPPED", stoppedJSON})
