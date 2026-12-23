@@ -22,7 +22,7 @@ OpenInfra Network is an MVP of a decentralized provider cloud. Independent provi
 3. **Run.** The Agent runs the container through Docker. A workload is reported `RUNNING` only once its lease is `Active` at a **finalized** block and the Agent has confirmed the container is up.
 4. **Account.** Availability evidence from Network Validators feeds reputation, and escrowed payments and Reward Points settle on chain.
 
-**Agent chain access** ([ADR-044](docs/adr/044-agent-chain-access-and-pull-dispatch.md)) is opt-in through `chain_mode`, which is `off` by default today. **A provider is paid from an escrow only in `verify` or `pull` mode,** where its Agent submits its own signed usage statements, releases held charges and closes escrows; no relay or Control Plane process does it for it. In `off` it is not paid, and the Agent, `agent-cli join` and `agent-cli doctor` say so. `agent-cli init --chain-spec <path>` and the container's `OPENINFRA_AGENT_CHAIN_SPEC_PATH` write a `pull` config.
+**Agent chain access** ([ADR-044](docs/adr/044-agent-chain-access-and-pull-dispatch.md)) is set through `chain_mode`, which is `pull` by default for `agent-cli init`, the container image and `make dev-up`. **A provider is paid from an escrow only in `verify` or `pull` mode,** where its Agent submits its own signed usage statements, releases held charges and closes escrows; no relay or Control Plane process does it for it. In `off` it is not paid, and the Agent, `agent-cli join` and `agent-cli doctor` say so. `agent-cli init --chain-spec <path>` and the container's `OPENINFRA_AGENT_CHAIN_SPEC_PATH` write the `pull` config; without a chain spec file `init` and the image refuse, and `--chain-mode off` (`OPENINFRA_AGENT_CHAIN_MODE=off`) is the explicit, unpaid rollback.
 - In `verify` mode, the Agent checks every pushed deploy against finalized chain state with an embedded smoldot light client, and signs its own deploy confirmation.
 - In `pull` mode, it also discovers its leases from the chain, and abandons leases that never receive a spec.
 
@@ -106,7 +106,9 @@ make dev-up        # builds the stack and waits for every healthcheck
 It also generates development certificates and keys, and registers the validator. Then join a provider from the host:
 
 ```bash
-(cd provider-agent && cargo run -p agent-cli -- init)
+# paid path: the chain spec of the dev chain (written by make dev-up under deployments/local/chain/)
+(cd provider-agent && cargo run -p agent-cli -- init --chain-spec ../deployments/local/chain/chain-spec-agent.json)
+# tests only, not paid: (cd provider-agent && cargo run -p agent-cli -- init --chain-mode off)
 (set -a; . ./.env; set +a; cd provider-agent && cargo run -p agent-cli -- join)
 ```
 
