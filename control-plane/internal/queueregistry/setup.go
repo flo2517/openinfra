@@ -21,7 +21,10 @@ const SetupContext = "openinfra-queue-setup-v1"
 // the queue, the chain's version it applies to, the policy, the replica set,
 // and the owner's composite signature over all of them.
 type Bundle struct {
+	// QueueID is derived from the owner and Nonce (tenantclient.QueueIDFromNonce);
+	// Verify refuses a bundle whose id is not.
 	QueueID    []byte
+	Nonce      [32]byte
 	Version    uint32
 	OwnerKey   []byte // the owner's composite public key; its Ed25519 part is the owner account
 	Policy     tenantclient.QueuePolicy
@@ -34,8 +37,8 @@ type Bundle struct {
 }
 
 // bundleCore is the signed preimage: u32le-prefixed queue id, u32le version,
-// u32le-prefixed canonical policy, replica set commitment.
-func bundleCore(queueID []byte, version uint32, policy tenantclient.QueuePolicy, replicaSet [32]byte) ([]byte, error) {
+// u32le-prefixed canonical policy, replica set commitment, nonce.
+func bundleCore(queueID []byte, version uint32, policy tenantclient.QueuePolicy, replicaSet, nonce [32]byte) ([]byte, error) {
 	canon, err := tenantclient.CanonicalPolicy(policy)
 	if err != nil {
 		return nil, err
@@ -44,7 +47,8 @@ func bundleCore(queueID []byte, version uint32, policy tenantclient.QueuePolicy,
 	out = appendU32LenPrefixed(out, queueID)
 	out = binary.LittleEndian.AppendUint32(out, version)
 	out = appendU32LenPrefixed(out, canon)
-	return append(out, replicaSet[:]...), nil
+	out = append(out, replicaSet[:]...)
+	return append(out, nonce[:]...), nil
 }
 
 func appendU32LenPrefixed(dst, v []byte) []byte {
@@ -53,14 +57,16 @@ func appendU32LenPrefixed(dst, v []byte) []byte {
 }
 
 // NewBundle signs a setup bundle with the owner's key. The key's account must
-// be the policy's owner.
-func NewBundle(owner *compositesig.PrivateKey, queueID []byte, version uint32,
+// be the policy's owner. The queue id is derived from the owner and the nonce.
+func NewBundle(owner *compositesig.PrivateKey, nonce [32]byte, version uint32,
 	policy tenantclient.QueuePolicy, replicaSet [32]byte) (*Bundle, error) {
 	pub := owner.PublicKey()
 	if !bytes.Equal(pub[:32], policy.Owner[:]) {
 		return nil, errors.New("the wallet's account is not the policy's owner")
 	}
-	core, err := bundleCore(queueID, version, policy, replicaSet)
+	id := tenantclient.QueueIDFromNonce(policy.Owner, nonce)
+	queueID := id[:]
+	core, err := bundleCore(queueID, version, policy, replicaSet, nonce)
 	if err != nil {
 		return nil, err
 	}
@@ -68,7 +74,7 @@ func NewBundle(owner *compositesig.PrivateKey, queueID []byte, version uint32,
 	if err != nil {
 		return nil, err
 	}
-	return &Bundle{QueueID: append([]byte(nil), queueID...), Version: version, OwnerKey: pub,
+	return &Bundle{QueueID: append([]byte(nil), queueID...), Nonce: nonce, Version: version, OwnerKey: pub,
 		Policy: policy, ReplicaSet: replicaSet, Signature: sig}, nil
 }
 
@@ -84,7 +90,11 @@ func (b *Bundle) Verify() error {
 			return errors.New("the bundle's replica list does not match its replica set commitment")
 		}
 	}
-	core, err := bundleCore(b.QueueID, b.Version, b.Policy, b.ReplicaSet)
+	want := tenantclient.QueueIDFromNonce(b.Policy.Owner, b.Nonce)
+	if !bytes.Equal(b.QueueID, want[:]) {
+		return errors.New("the bundle's queue id is not derived from its owner and nonce")
+	}
+	core, err := bundleCore(b.QueueID, b.Version, b.Policy, b.ReplicaSet, b.Nonce)
 	if err != nil {
 		return err
 	}
@@ -104,6 +114,7 @@ type bundleJSON struct {
 	Consumers   []string `json:"consumers"`
 	ReplicaSet  string   `json:"replica_set_commitment"`
 	Replicas    []string `json:"replicas,omitempty"`
+	Nonce       string   `json:"nonce"`
 	Signature   string   `json:"signature"`
 }
 
@@ -114,7 +125,8 @@ func MarshalBundle(b *Bundle) ([]byte, error) {
 		OwnerKey: hex.EncodeToString(b.OwnerKey), Owner: hex.EncodeToString(b.Policy.Owner[:]),
 		Replication: b.Policy.ReplicationFactor, Quorum: b.Policy.WriteQuorum,
 		Retention: b.Policy.RetentionDays, MaxReceives: b.Policy.MaxReceives,
-		ReplicaSet: hex.EncodeToString(b.ReplicaSet[:]), Signature: hex.EncodeToString(b.Signature),
+		ReplicaSet: hex.EncodeToString(b.ReplicaSet[:]), Nonce: hex.EncodeToString(b.Nonce[:]),
+		Signature: hex.EncodeToString(b.Signature),
 	}
 	for _, r := range b.Replicas {
 		j.Replicas = append(j.Replicas, hex.EncodeToString(r[:]))
@@ -152,6 +164,9 @@ func ParseBundle(raw []byte) (*Bundle, error) {
 	}
 	if err := decodeHex32Field(j.ReplicaSet, &b.ReplicaSet); err != nil {
 		return nil, fmt.Errorf("bundle: replica_set_commitment: %w", err)
+	}
+	if err := decodeHex32Field(j.Nonce, &b.Nonce); err != nil {
+		return nil, fmt.Errorf("bundle: nonce: %w", err)
 	}
 	for _, r := range j.Replicas {
 		var id [32]byte

@@ -129,6 +129,31 @@ service_container_id() {
   "${compose[@]}" ps -q "$1" 2>/dev/null
 }
 
+# control_plane_env <name> -- the value of an environment variable in the
+# Control Plane container that is actually running, empty when it is not set.
+control_plane_env() {
+  docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$(service_container_id control-plane)" \
+    | sed -n "s/^$1=//p" | tr -d '[:space:]'
+}
+
+# compose_agent_mode -- the chain mode the Compose Agent runs in (off, verify or
+# pull), from its own log since it last started; fails when the log does not say.
+# The config file is not the answer: the running process read it once, at start.
+compose_agent_mode() {
+  local cid agent_log
+  cid="$(service_container_id provider-agent)" && [[ -n "$cid" ]] || return 1
+  agent_log="$(docker logs --since "$(docker inspect --format '{{.State.StartedAt}}' "$cid")" "$cid" 2>&1)"
+  if grep -q "chain_mode = pull: the finalized-chain watch loop" <<<"$agent_log"; then
+    echo pull
+  elif grep -q "with chain_mode off the Agent" <<<"$agent_log"; then
+    echo off
+  elif grep -q "chain_mode = verify|pull: the auto-bond loop" <<<"$agent_log"; then
+    echo verify
+  else
+    return 1
+  fi
+}
+
 # wait_service_healthy <service> [timeout_s] -- polls Docker's own health
 # status for a service with a healthcheck (deployments/docker-compose.yml
 # defines one for every service these suites touch), falling back to
@@ -172,6 +197,46 @@ wait_until() {
     waited=$((waited + interval_s))
   done
   log "timed out after ${timeout_s}s waiting for: $description"
+  return 1
+}
+
+# wait_until_reporting <timeout_s> <interval_s> <description> [--fatal <code>] -- <command...>
+# wait_until for a chain-side read whose failure has a cause waiting does not
+# fix (chainverify offer). On timeout it logs the last exit code and the last
+# 20 lines of the command's output. With --fatal <code>, an exit with that code
+# ends the wait at once (chainverify's exit 3: a value that does not decode).
+# Use it only for commands that print no secret. Key-handling calls stay on
+# wait_until, which stays silent.
+wait_until_reporting() {
+  local timeout_s="$1" interval_s="$2" description="$3"
+  shift 3
+  local fatal=""
+  if [[ "${1:-}" == "--fatal" ]]; then
+    fatal="$2"
+    shift 2
+  fi
+  [[ "${1:-}" == "--" ]] && shift
+  local waited=0 rc=0 out
+  out="$(mktemp)"
+  while (( waited < timeout_s )); do
+    rc=0
+    "$@" >"$out" 2>&1 || rc=$?
+    if (( rc == 0 )); then
+      rm -f "$out"
+      return 0
+    fi
+    if [[ -n "$fatal" && "$rc" == "$fatal" ]]; then
+      log "stopped at once, not retried: $description (exit $rc: waiting does not fix it)"
+      tail -n 20 "$out" | sed 's/^/  | /' >&2
+      rm -f "$out"
+      return 1
+    fi
+    sleep "$interval_s"
+    waited=$((waited + interval_s))
+  done
+  log "timed out after ${timeout_s}s waiting for: $description (last exit $rc)"
+  tail -n 20 "$out" | sed 's/^/  | /' >&2
+  rm -f "$out"
   return 1
 }
 
@@ -834,6 +899,9 @@ launch_agent() {
   # The server TLS environment stays inside the subshell.
   ( cd "$work_dir" || exit 1
     eval "$(agent_server_tls_env)"
+    # A suite that gives an Agent a Docker engine of its own (suite 99) says so
+    # here, so that the suite's own docker calls stay on the host's engine.
+    [[ -z "${E2E_AGENT_DOCKER_HOST:-}" ]] || export DOCKER_HOST="$E2E_AGENT_DOCKER_HOST"
     exec "$E2E_BIN_DIR/agent-cli" start >"$work_dir/start.log" 2>&1
   ) &
   local agent_pid=$!
