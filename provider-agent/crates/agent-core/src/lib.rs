@@ -183,6 +183,10 @@ pub struct StorageSettings {
     pub max_concurrent_streams: usize,
     /// The only tenants served.
     pub tenants: Vec<StorageTenant>,
+    /// Take the writes of a write grant (ADR-068 Amendment 2): an Agent that
+    /// a tenant with a `grant_key_id` allows may then store on this node. Off
+    /// by default, and it needs a `chain_mode` other than `off`.
+    pub write_grants: bool,
     /// `host:port` at which tenants reach this node, to be published so that
     /// they can find it (ADR-068 Amendment 3). Unset, nothing is published.
     /// A published address is public for good.
@@ -212,6 +216,7 @@ impl Default for StorageSettings {
             quota_bytes: 0,
             max_concurrent_streams: 16,
             tenants: Vec::new(),
+            write_grants: false,
             advertised_address: None,
         }
     }

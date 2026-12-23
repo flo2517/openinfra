@@ -43,6 +43,41 @@ An S3 client can use the same storage through a gateway on your machine: see [S3
 - A `get` that is killed outright leaves a partial plaintext file `.download-*` beside `--out`.
 - The S3 gateway writes what it is about to send to a private temporary directory beside the bucket indexes and deletes it after the answer. Deleted is not overwritten: the plaintext may stay on the disk until the space is reused, so keep that disk encrypted.
 
+## Repair without being there
+
+Nothing repairs itself on a node, and only you can: the index and the keys are yours. `repair --all` checks every object of an index and restores the copies that were lost. Leave it running on a machine that stays on:
+
+```bash
+tenantctl object repair --all $base --root root.seed --nodes $nodes --every 1h
+# a published bucket: publish the list again after copies moved
+tenantctl object repair --all $base --root root.seed --nodes $nodes --every 1h --bucket photos --wallet wallet.key
+```
+
+- It runs only where you start it. Without `--every` it makes one pass and ends, with an error if an object is still short of copies, so a scheduler of your own can call it instead.
+- `--nodes` are the nodes that may take a new copy. Give more than three: with exactly three, a node that is gone for good has nothing to replace it.
+- Each pass asks every holder for one random part of every object, as `audit` does, so a partly damaged copy is found only by chance. An object that needs repair has every copy read in full.
+- While a node does not answer, an object that still answers from two accounts is left alone for `--grace` (24h) before it is copied again, so that a restart costs nothing. Below two, or when a node says a copy is gone or damaged, it is repaired at once. The grace starts again when the command does.
+- A repair that fails for an object with two copies is tried again after `--grace`, not at the next pass: each attempt reads every copy.
+- It deletes nothing: a node that is gone stays listed for the object, so that `rm` still asks it to delete.
+- A node that no longer has copies this command wrote to it, in three passes, is sent nothing more until the command starts again.
+- With `--every`, a bucket is published again at most every 6 hours. Repairs made since the last publication are recorded in your index meanwhile.
+- While it runs, it holds your storage key and secrets root in memory, and the wallet's key if you give `--wallet`. Publishing pays a fee each time copies moved. A bucket with changes you have not published is not published for you. Give it a wallet of its own with a small balance.
+- One command looks after one index. The S3 gateway keeps one per bucket (`<buckets>/<bucket>.json`).
+
+## Named objects
+
+An Agent that stores a lease's logs under a write grant ([ADR-068 Amendment 2](../docs/adr/068-storage-nodes-and-encrypted-objects.md), proposed) names them `observation/<lease>/...`. They are not in your index; ask the nodes, with your storage key alone:
+
+```bash
+tenantctl object names   --key storage.key --chain $chain --nodes $nodes --prefix observation/42/
+tenantctl object rm-name --key storage.key --chain $chain --nodes $nodes --name <name> [--name <name>]...
+```
+
+- A node serves ten pages of 1,000 names a minute. A listing cannot prove that nothing was left out.
+- `rm-name` deletes the bytes on each node given. The node keeps the name, marked `deleted`, so that "written then removed" does not look like "never written". While its grant still holds, the Agent can send the same bytes again, and the name is then `held` again.
+- `rm-name` deletes in name order, page by page. When a node's pace stops it, it prints what it deleted and the name it stopped after: run it again a minute later with the names that follow. Names that start alike (one segment's) keep its listings short.
+- A node takes these writes only if its operator turned `storage.write_grants` on.
+
 ## Let one reader read some objects (read grant)
 
 Another key can read named objects, read only, until a date ([ADR-068 Amendment 1](../docs/adr/068-storage-nodes-and-encrypted-objects.md)): for example the Agent that runs one of your private images. Once per storage key:
@@ -62,6 +97,7 @@ tenantctl object grant $base --root root.seed \
 - The lease is read from `--chain`: it names the reader, which is the Agent of its provider (the registered key; `--reader` makes the command check it), and it must still be running.
 - `--account` is the account that holds the lease, and the command refuses a lease of any other: your wallet's (`tenantctl account`) for a lease you signed. A workload submitted through the Control Plane is held by its custodial account, so for it the check cannot tell one tenant's lease from another's: check the lease number. The command prints the provider and the consumer of the lease.
 - The grant expires after `--ttl`, at the end of the lease at the latest and 30 days at most. Without `--ttl` it lasts the shorter of 24 h and what is left of the lease. Only the holder of the reader's key can use it, and never to write or delete.
+- A grant names one key. When the lease's Agent rotates its identity key, its grants stop working: sign a new one.
 - **A grant cannot be withdrawn**, and what a reader has downloaded stays with them. A node also checks the lease at each read: once the lease is over, it serves nothing more, whatever `--ttl` said. A node serves at most four times the bytes named, counted again after a restart, until the grant expires or its operator removes your `grant_key_id`.
 - The file does not contain the data keys: without them the reader gets ciphertext. Passing them sealed to the reader is the work of the client that deploys the workload, not of this command.
 - Keep `storage.key.mldsa` with `storage.key`. It is not encrypted, even when the key is a password-protected keystore. It signs nothing without the storage key. If you lose it, run `grant-key` again and give operators the new id.
@@ -92,6 +128,7 @@ tenantctl object unpublish $base --root root.seed --wallet wallet.key
 - **What the chain shows:** your account, how many buckets it has, how often each is published and which providers hold the list. No bucket or object name.
 - **The wallet** signs each publication and pays its fee and the bucket's deposit, which `unpublish` gives back. As with every signing command, the first use pins it to the chain's genesis (`<wallet>.genesis`); `--genesis` names it, `--accept-genesis` re-pins. The S3 gateway never holds it: what S3 clients write stays on your machine until you publish.
 - **To recover** you need the secrets root, the storage client key, your account, a chain node and the addresses of the storage nodes. Nodes serve a blob only to the key that wrote it. `tenantctl object keygen --root root.seed --out storage.key` derives that key from the root, so that the root's recovery phrase recovers it too; a key created with `keystore new` must be backed up beside the root.
+- **Recover through a chain node you run.** An index that is empty has no earlier sequence to compare with, so the chain node you ask decides which publication is the latest. A node that lies can answer with an older one whose list is still on a storage node, and nothing shows it. If the node is not yours, run `pull` against a second, independent one and compare the sequence it prints.
 - `publish` is refused when the bucket was published from elsewhere since: `pull` first. `pull` refuses to drop unpublished changes unless you give `--discard`. Nothing is merged.
 - `unpublish` forgets the sequence: a bucket published again starts at 1, and an index that had read a later sequence refuses it until it is made new.
 - If `publish` ends without seeing its change on chain, run it again.

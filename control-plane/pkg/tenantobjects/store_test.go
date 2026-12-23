@@ -41,11 +41,24 @@ type fakeNode struct {
 
 	refusePuts    bool
 	refuseDeletes bool
+	// silent answers no challenge, as a node that is stopped.
+	silent bool
+	// onGet runs once, as the next download starts.
+	onGet func()
 	// cutAfter ends a download as the node's time bound does, after that many
 	// leaves. Zero: never.
 	cutAfter int
 	// damage flips a byte of every blob served.
 	damage bool
+
+	// names is what a listing of named objects serves; disorder makes it
+	// ignore the cursor.
+	names    map[string]Hash
+	disorder bool
+	// pages, when set, is how many listings the node serves; asked is where
+	// each one it served started.
+	pages int
+	asked []string
 
 	address NodeAddress
 	key     [32]byte
@@ -161,6 +174,13 @@ func (n *fakeNode) held(ctx context.Context, id []byte, request proto.Message) (
 }
 
 func (n *fakeNode) GetBlob(request *storagev1.GetBlobRequest, stream storagev1.StorageNodeService_GetBlobServer) error {
+	n.mu.Lock()
+	hook := n.onGet
+	n.onGet = nil
+	n.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	leaves, hashes, err := n.held(stream.Context(), request.BlobId, request)
 	if err != nil {
 		return err
@@ -185,6 +205,12 @@ func (n *fakeNode) GetBlob(request *storagev1.GetBlobRequest, stream storagev1.S
 }
 
 func (n *fakeNode) ChallengeBlob(ctx context.Context, request *storagev1.ChallengeBlobRequest) (*storagev1.ChallengeBlobResponse, error) {
+	n.mu.Lock()
+	silent := n.silent
+	n.mu.Unlock()
+	if silent {
+		return nil, status.Error(codes.Unavailable, "stopped")
+	}
 	leaves, hashes, err := n.held(ctx, request.BlobId, request)
 	if err != nil {
 		return nil, err
