@@ -108,6 +108,9 @@ type chain struct {
 	locs        []loc
 	segs        []*segment
 	bytes       int64
+	// nextFile is the number of the next segment file. It only grows: retention
+	// removes the oldest files, so len(segs) is not a name nobody is using (QG41).
+	nextFile uint64
 }
 
 // Store is a single-node queue store.
@@ -389,7 +392,11 @@ func (s *Store) activeSegment(c *chain, qh string, producer [32]byte, n int64) (
 	if err := mkdirDurable(dir); err != nil {
 		return nil, err
 	}
-	path := filepath.Join(dir, fmt.Sprintf("%08d.log", len(c.segs)+1))
+	if c.nextFile == 0 {
+		c.nextFile = 1
+	}
+	path := filepath.Join(dir, fmt.Sprintf("%08d.log", c.nextFile))
+	c.nextFile++
 	f, err := fsys.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return nil, err
@@ -477,6 +484,10 @@ func (s *Store) loadChain(qh, ph string) error {
 		}
 		c.segs = append(c.segs, seg)
 		s.queues[qh] += seg.size
+		var n uint64
+		if _, err := fmt.Sscanf(name, "%08d.log", &n); err == nil && n >= c.nextFile {
+			c.nextFile = n + 1
+		}
 	}
 	if len(c.segs) == 0 {
 		delete(s.chains, key)
