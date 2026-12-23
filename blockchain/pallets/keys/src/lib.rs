@@ -341,6 +341,10 @@ pub mod pallet {
             key_signature: Option<KeySignature>,
             new_key_signature: KeySignature,
         ) -> DispatchResult {
+            // The zero account is nobody's: it is neither an identity nor a key.
+            let zero = AccountId32::new([0; 32]);
+            ensure!(identity != zero, Error::<T>::NotRotatable);
+            ensure!(new_key != zero, Error::<T>::KeyNotFresh);
             ensure!(T::Rules::may_rotate(&identity), Error::<T>::NotRotatable);
             ensure!(
                 !IdentityOfKey::<T>::contains_key(&identity)

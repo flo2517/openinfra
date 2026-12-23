@@ -444,11 +444,12 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // emergency set only (§7) and secp256k1 signatures are refused (§4).
     // ADR-045 Amendment 7: bumped 31 -> 32, transaction_version 20 -> 21.
     // pallet-scheduling gains cancel_unstarted_lease; no migration.
-    // ADR-049 Amendment 6 (issue #341): 32 -> 33, transaction_version
+    // ADR-049 Amendment 6 (issue #341): 33 -> 34, transaction_version
     // 21 -> 22. New pallet-keys (index 27), the CheckRetiredKey extension
-    // (no bytes on the wire) and register_provider refusing another
-    // account's key. No storage migration.
-    spec_version: 33,
+    // (no bytes on the wire) and register_provider refusing any key but
+    // the one the signer acts with. No storage migration. (33 is the
+    // finality recovery feature.)
+    spec_version: 34,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -744,11 +745,12 @@ impl<T: frame_system::Config + Send + Sync> TransactionExtension<T::RuntimeCall>
     sp_runtime::impl_tx_ext_default!(T::RuntimeCall; prepare);
 }
 
-/// ADR-049 Amendment 6: an account is its own statement key.
-pub struct AccountIsKey;
-impl pallet_provider_registry::KeyOwnership<interface::AccountId> for AccountIsKey {
+/// ADR-049 Amendment 6: the key an identity acts with is the statement key it
+/// may register: its own account until it rotates, its present key after.
+pub struct ActingKeyOnly;
+impl pallet_provider_registry::KeyOwnership<interface::AccountId> for ActingKeyOnly {
     fn is_own_key(owner: &interface::AccountId, public_key: &[u8; 32]) -> bool {
-        AsRef::<[u8; 32]>::as_ref(owner) == public_key
+        AsRef::<[u8; 32]>::as_ref(&pallet_keys::Pallet::<Runtime>::acting_key(owner)) == public_key
     }
 }
 
@@ -1546,7 +1548,7 @@ impl pallet_provider_registry::WeightInfo for ProviderRegistryWeightInfo {
 }
 
 impl pallet_provider_registry::Config for Runtime {
-    type KeyOwnership = AccountIsKey;
+    type KeyOwnership = ActingKeyOnly;
     // ADR-049 Amendment 3 (issue #337): Registered -> Verified is a
     // governance act (two thirds of the active validators + the timelock).
     // `StatusOrigin` is gone, and with it the Control Plane's root arm on
@@ -2627,11 +2629,14 @@ impl pallet_governance::Config for Runtime {
 pub struct ProviderKeyLookupBridge;
 impl pallet_escrow::ProviderKeyLookup<interface::AccountId> for ProviderKeyLookupBridge {
     fn public_key(provider: &interface::AccountId) -> Option<[u8; 32]> {
-        // A retired key pays no statement (ADR-049 Amendment 6).
+        // A retired key pays no statement, nor does the own account of an
+        // identity that has rotated (ADR-049 Amendment 6).
         pallet_provider_registry::Providers::<Runtime>::get(provider)
             .map(|record| record.public_key)
             .filter(|key| {
-                !pallet_keys::RetiredKeys::<Runtime>::contains_key(interface::AccountId::new(*key))
+                let account = interface::AccountId::new(*key);
+                !pallet_keys::RetiredKeys::<Runtime>::contains_key(&account)
+                    && !pallet_keys::CurrentKey::<Runtime>::contains_key(&account)
             })
     }
 }
@@ -2737,11 +2742,11 @@ impl pallet_escrow::WeightInfo for EscrowWeightInfo {
     }
 
     fn stream_settle() -> Weight {
-        measured(279_273_000, 10_342, 22, 11)
+        measured(279_273_000, 10_384, 24, 11)
     }
 
     fn complete_and_payout() -> Weight {
-        measured(420_961_000, 13_263, 29, 19)
+        measured(420_961_000, 13_305, 31, 19)
     }
 
     fn refund_escrow() -> Weight {
@@ -8166,6 +8171,77 @@ mod tests {
                 amount: 1_000,
             });
             assert_ok!(apply_signed(&third, act_as_call(&identity, bond)).expect("valid"));
+        });
+    }
+
+    #[test]
+    fn a_provider_that_registers_after_rotating_declares_its_present_key() {
+        use frame_support::{assert_err, assert_ok};
+        let (first, identity) = key_pair(0x61);
+        let (second, second_key) = key_pair(0x62);
+        let (third, third_key) = key_pair(0x63);
+        rotation_ext(&[&identity]).execute_with(|| {
+            let bytes = |who: &interface::AccountId| <[u8; 32]>::from(who.clone());
+            let rotate = rotate_call(&identity, &second, &second_key);
+            assert_ok!(apply_signed(&first, rotate).expect("valid"));
+
+            // What the present key sends through `act_as`.
+            let act = |call: RuntimeCall| {
+                pallet_keys::Pallet::<Runtime>::act_as(
+                    RuntimeOrigin::signed(second_key.clone()),
+                    identity.clone(),
+                    alloc::boxed::Box::new(call),
+                )
+                .map(|_| ())
+                .map_err(|error| error.error)
+            };
+            let register = |key: &interface::AccountId| {
+                RuntimeCall::ProviderRegistry(pallet_provider_registry::Call::register_provider {
+                    public_key: bytes(key),
+                })
+            };
+            assert_err!(
+                act(register(&identity)),
+                pallet_provider_registry::Error::<Runtime>::PublicKeyNotOwnAccount
+            );
+            assert_ok!(act(register(&second_key)));
+            assert_eq!(statement_key(&identity), Some(bytes(&second_key)));
+
+            // The next rotation replaces it.
+            assert_ok!(act(rotate_call(&identity, &third, &third_key)));
+            assert_eq!(statement_key(&identity), Some(bytes(&third_key)));
+            assert!(
+                !pallet_provider_registry::ProviderByKey::<Runtime>::contains_key(bytes(
+                    &second_key
+                ))
+            );
+        });
+    }
+
+    /// A provider registered before this step could declare another account's
+    /// key. Once that account rotates, the key pays no statement.
+    #[test]
+    fn the_own_account_of_an_identity_that_rotated_is_no_statement_key() {
+        use frame_support::assert_ok;
+        let (_, provider) = key_pair(0x61);
+        let (other_pair, other) = key_pair(0x62);
+        let (next, next_key) = key_pair(0x63);
+        rotation_ext(&[&provider, &other]).execute_with(|| {
+            let bytes = |who: &interface::AccountId| <[u8; 32]>::from(who.clone());
+            assert_ok!(
+                pallet_provider_registry::Pallet::<Runtime>::register_provider(
+                    RuntimeOrigin::signed(provider.clone()),
+                    bytes(&provider)
+                )
+            );
+            pallet_provider_registry::Providers::<Runtime>::mutate(&provider, |record| {
+                record.as_mut().expect("registered").public_key = bytes(&other);
+            });
+            assert_eq!(statement_key(&provider), Some(bytes(&other)));
+
+            let rotate = rotate_call(&other, &next, &next_key);
+            assert_ok!(apply_signed(&other_pair, rotate).expect("valid"));
+            assert_eq!(statement_key(&provider), None);
         });
     }
 

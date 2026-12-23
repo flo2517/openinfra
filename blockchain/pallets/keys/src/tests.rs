@@ -308,6 +308,28 @@ fn a_new_key_must_be_fresh_and_an_identity_must_be_one() {
 }
 
 #[test]
+fn the_zero_account_is_neither_an_identity_nor_a_key() {
+    new_test_ext().execute_with(|| {
+        let zero = AccountId32::new([0; 32]);
+        assert_noop!(
+            Keys::rotate_by_signature(
+                signed(seed(8)),
+                zero.clone(),
+                seed(2),
+                50,
+                KeySignature::Ed25519([0; 64]),
+                sign(2, &Keys::rotation_message(&zero, &seed(2), 50)),
+            ),
+            Error::<Test>::NotRotatable
+        );
+        assert_noop!(
+            Keys::rotate(signed(seed(1)), zero, 50, KeySignature::Ed25519([0; 64])),
+            Error::<Test>::KeyNotFresh
+        );
+    });
+}
+
+#[test]
 fn act_as_dispatches_as_the_identity_and_fails_when_its_call_fails() {
     new_test_ext().execute_with(|| {
         assert_ok!(rotate(2, 1));

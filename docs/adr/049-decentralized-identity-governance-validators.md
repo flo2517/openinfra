@@ -1193,8 +1193,8 @@ a node can choose. It is a development tool: never give it the keys of real vali
 ## Amendment 6: the identity stays, the signing key rotates (Accepted, 2026-12-22)
 
 Status: **accepted by the coordinator under Florian's delegation** (technical). It replaces the sentence
-of Decision §4 by which a validator's record, stake and set entry move to the new account. No code
-exists; this text is read for security before any is written.
+of Decision §4 by which a validator's record, stake and set entry move to the new account. The text
+was read for security before the code was written.
 
 ### The rule
 
@@ -1222,8 +1222,10 @@ were. There is no multi-map move that can be left incomplete.
 The acting key, and no other: the identity's own key until its first rotation, its present key after.
 The key that signs statements (`Provider.public_key`) is never enough by itself.
 
-- `register_provider` refuses a `public_key` that is not the signer's own account. This is part of the
-  same step, before rotation relies on it.
+- `register_provider` refuses a `public_key` that is not the key the signer acts with: its own account
+  until its first rotation, its present key after. This is part of the same step, before rotation
+  relies on it. A registered key that is the own account of an identity that has rotated pays no
+  escrow statement, like a retired key.
 - A provider registered earlier with two different keys rotates only its acting key. Its statement
   key stays as it is: no call changes `Provider.public_key`, so a stolen statement key has no remedy
   there but leaving and registering again.
@@ -1231,11 +1233,12 @@ The key that signs statements (`Provider.public_key`) is never enough by itself.
 
 ### What a new key must be
 
-It signs the rotation itself, has account nonce 0, is not retired, is no identity's present key, is
-not an identity that has rotated, is no registered `Provider.public_key`, is not the sudo key
-account, and holds no provider, validator or governance record (a reaped account has nonce 0 again).
-For a provider identity it is Ed25519, the only kind statements are verified with. The list of records
-only keeps a new key from orphaning its own roles, so a pallet added later extends it.
+It signs the rotation itself, is not the zero account (which is no identity either), has account nonce
+0, is not retired, is no identity's present key, is not an identity that has rotated, is no registered
+`Provider.public_key`, is not the sudo key account, and holds no provider, validator or governance
+record (a reaped account has nonce 0 again). For a provider identity it is Ed25519, the only kind
+statements are verified with. The list of records only keeps a new key from orphaning its own roles, so
+a pallet added later extends it.
 
 Identities, present keys and retired keys are three disjoint sets, checked on both paths: neither
 path accepts as identity an account that is somebody's present key or a retired key. The sudo key
@@ -1293,5 +1296,7 @@ identities, so the Agent reads each one's present key).
 - A tenant's rotation changes who signs chain calls only. Keys derived from the old seed (the
   secret-update key in a delivered spec, delivery salts) stay valid for existing leases, so after a
   theft the tenant also ends and schedules them again.
+- A rotation leaves the provider's published encryption key as it was. After a theft of the server's
+  secrets, the provider also publishes a new one, or deliveries made to the old one stay readable.
 - Consensus keys (Aura, GRANDPA) are not rotated here. With no session pallet, only a runtime upgrade
   changes them.
