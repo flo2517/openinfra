@@ -901,7 +901,16 @@ Consequences.
 - The tenant signs nothing new. The tenant's workflow is unchanged.
 - A custodial lease passes only as `custodial, no tenant signature`. That is not a pass for tenant intent.
 - The deploy and stop payloads change once, with their layout, before the switch goes on in any environment.
-- Today the entries are written only on the Control Plane's Deploy and Stop RPCs. Nothing is written on the pull path, for a stop by the watcher, the lease-expiry sweep or the closing. So no entry carries a verified commitment, `TENANT_REQUESTED` or `LEASE_ENDED` until those paths are wired (the watcher's `LEASE_COMPLETED` is wired by #754); the layout has room for them.
+- Accepting this amendment replaces the sentence of issue #339 that asks tenants to sign the events they emit. The log would hold no tenant entry. A lease scheduled by the Control Plane's account would never pass as the tenant's. A tenant action that never becomes a finalized call (a secret update, for example) would have no proof here.
+
+What is built (2026-12-23). This list describes the code on main and does not change the status above.
+
+- Scheduling call (point 1): the tenant-call export reads it in the scheduling block, and `observe` prints it as `who_scheduled`: `consumer-signed`, `custodial` or `not verified`. A lease whose value is not `consumer-signed` never gets the verdict `verified`. The export is a node's reading; `observe` does not check it again.
+- RUNNING is written on the push path (Deploy RPC) and on the pull path. The commitment is `verified` on the pull path, and on the push path when the Agent checked the spec against the chain.
+- STOPPED is written with `CONTROL_PLANE_REQUESTED` (Stop RPC) and `LEASE_COMPLETED` (the pull watcher). No path writes `TENANT_REQUESTED`, `LEASE_ENDED` or the other reasons. The lease-expiry sweep and the closing write nothing.
+- `observe` passes one stop reason, `LEASE_COMPLETED`. It reports every other reason as `not verified`, `LEASE_ENDED` and `TENANT_REQUESTED` included, although point 3 defines a check for them. The tenant's stop call is reported separately, as `who_asked`.
+- Reading the runtime version at the scheduling block needs that block's state. A node that prunes state after 256 blocks can no longer answer, so an export taken later than that needs a node that keeps old state. Point 4's "no archive node is needed" does not hold for this read.
+- The Agent's switch is off by default.
 
 Tests required (in the code PR).
 

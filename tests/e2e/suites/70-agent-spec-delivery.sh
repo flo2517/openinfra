@@ -673,7 +673,7 @@ if [[ "$k9_attested" == "1" ]]; then
     bash "$repo_root/tests/e2e/lib/k9_attested_hook.sh" >"$test_dir/k9-attested.out" 2>&1 \
     || { cat "$test_dir/k9-attested.out" >&2; fail "row 1 K9 attested: the Agent's signed log did not join the chain's state (see $test_dir/k9-attested.out)"; }
   log "$(grep -v '^K9_ATTESTED_STATUS' "$test_dir/k9-attested.out" | tail -n 1)"
-  echo "row 1 K9 attested  signed log + tenant-call export joined by observe: PASS (LEASE_COMPLETED, consumer-signed; the export is read by the exporter, not checked here)"
+  echo "row 1 K9 attested  signed log + tenant-call export joined by observe: PASS (scheduling call consumer-signed, LEASE_COMPLETED, stop call consumer-signed; the export is read by the exporter, not checked here)"
 elif [[ "${E2E_K9_ATTESTATION:-}" == "1" ]]; then
   echo "row 1 K9 attested  SKIPPED: this run carries another suite's hook; only suite 70 run on its own proves the attested log"
 else

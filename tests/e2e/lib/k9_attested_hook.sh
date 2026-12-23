@@ -12,7 +12,8 @@
 #   2. the tenant-call export for the STOPPED entry's anchor reads the lease as
 #      completed, with the terminal block at or before that anchor;
 #   3. observe, run with the Control Plane STOPPED again, joins them and says
-#      verified: LEASE_COMPLETED, consumer-signed, provider-signed entries.
+#      verified: scheduled by a call the consumer signed, LEASE_COMPLETED, stop
+#      asked by a call the consumer signed, provider-signed entries.
 # It does not prove the whole of K9: the lease's detailed history cannot be read
 # elsewhere while its Control Plane is down, the RUNNING anchors are not checked,
 # and the time of the stop is not proved (observe prints these as its limits).
@@ -146,10 +147,11 @@ import json, sys
 r = json.load(open(sys.argv[1]))
 assert r["verdict"] == "verified", r["verdict"]
 assert r["stop_reason"] == "LEASE_COMPLETED", r.get("stop_reason")
+assert r["who_scheduled"] == "consumer-signed", r["who_scheduled"]
 assert r["who_asked"] == "consumer-signed", r["who_asked"]
 assert r["subject"] and r["as_of"].startswith("as of block "), r
 assert r["tenant_calls"]["source"] == "read by the exporter, not checked here", r["tenant_calls"]
 assert r["limits"], "observe must print its limits"
 PY
-log "observe: verified (LEASE_COMPLETED, consumer-signed, $subject, as of the finalized head)"
+log "observe: verified (scheduled: consumer-signed, LEASE_COMPLETED, stop: consumer-signed, $subject, as of the finalized head)"
 echo "K9_ATTESTED_STATUS=pass"
