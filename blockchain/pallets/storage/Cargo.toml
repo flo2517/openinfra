@@ -1,0 +1,33 @@
+[package]
+name = "pallet-storage"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+# ADR-074 (ADR-068 slice 4, issue #58): the on-chain pointer to a tenant's
+# sealed bucket manifest. It depends on no sibling pallet crate: the only
+# fact it needs about providers is reached through the narrow `Holders`
+# trait, which the runtime bridges onto pallet-provider-registry.
+[dependencies]
+codec = { workspace = true }
+frame-support = { workspace = true }
+frame-system = { workspace = true }
+scale-info = { workspace = true }
+sp-runtime = { workspace = true }
+
+[dev-dependencies]
+pallet-balances = { version = "=50.0.0" }
+sp-io = { version = "48.0.0" }
+
+[features]
+default = ["std"]
+# Empty marker, like the repo's other pallets; the suite lives in
+# pallet-scheduling-benchmarks.
+runtime-benchmarks = []
+std = [
+    "codec/std",
+    "frame-support/std",
+    "frame-system/std",
+    "scale-info/std",
+    "sp-runtime/std",
+]

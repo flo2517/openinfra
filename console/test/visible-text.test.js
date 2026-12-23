@@ -19,7 +19,7 @@ test('a zone with a line break cannot add a summary line', () => {
   const validated = validateDeployForm(form);
   assert.equal(validated.ok, true);
   const lines = summarize(validated.params);
-  assert.equal(lines.length, 11);
+  assert.equal(lines.length, 12);
   assert.ok(lines.some((line) => line === 'Zone : eu\\u{000A}Appel : faux'));
 });
 

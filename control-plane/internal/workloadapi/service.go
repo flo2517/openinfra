@@ -183,6 +183,7 @@ type Service struct {
 	// operator-configured environment variable, matching this codebase's
 	// existing envOrDefault convention for operator tunables.
 	vmImageAllowlist []string
+	gpuWorkloads     bool
 	// maxActiveWorkloads is the per-owner ceiling on non-terminal workloads
 	// enforced by SubmitWorkload (see ErrQuotaExceeded). It is never zero:
 	// a configured value below 1 is rejected rather than read as "no
@@ -203,6 +204,13 @@ func (s *Service) SetMaxActiveWorkloads(n int) error {
 	s.maxActiveWorkloads = n
 	return nil
 }
+
+// MaxGPUsPerWorkload mirrors the runtime's MaxGpusPerOffer (ADR-054 §3.4).
+const MaxGPUsPerWorkload = 16
+
+// EnableGPUWorkloads lifts ADR-054's GpuCount rejection. Call it only when
+// the orchestrator schedules on-chain: nothing else places a GPU.
+func (s *Service) EnableGPUWorkloads() { s.gpuWorkloads = true }
 
 // SetVMImageAllowlist installs the operator-configured VM guest-image
 // allowlist (ADR-033 §7). See the vmImageAllowlist field's doc comment for
@@ -453,8 +461,20 @@ func (s *Service) validateSubmission(request *controlplanev1.SubmitWorkloadReque
 	if requirements.Cpu <= 0 || math.IsNaN(float64(requirements.Cpu)) || math.IsInf(float64(requirements.Cpu), 0) {
 		return nil, [32]byte{}, errors.New("CPU must be finite and positive")
 	}
-	if requirements.RamMb <= 0 || requirements.StorageGb < 0 || requirements.GpuCount != 0 {
-		return nil, [32]byte{}, errors.New("RAM must be positive, storage non-negative, and GPU unsupported in MVP")
+	if requirements.RamMb <= 0 || requirements.StorageGb < 0 {
+		return nil, [32]byte{}, errors.New("RAM must be positive and storage non-negative")
+	}
+	if requirements.GpuCount != 0 {
+		switch {
+		case !s.gpuWorkloads:
+			return nil, [32]byte{}, errors.New("GPU workloads need on-chain scheduling, which this Control Plane has not enabled")
+		case requirements.GpuCount < 0 || requirements.GpuCount > MaxGPUsPerWorkload:
+			return nil, [32]byte{}, fmt.Errorf("gpu_count must be between 0 and %d", MaxGPUsPerWorkload)
+		case definition.GetConstraints().GetRequiresVm():
+			return nil, [32]byte{}, errors.New("GPUs are not available to VM workloads")
+		case requirements.Bandwidth.GetIngressMbps() > 0 || requirements.Bandwidth.GetEgressMbps() > 0:
+			return nil, [32]byte{}, errors.New("a GPU workload cannot also reserve bandwidth: bandwidth is scheduled off-chain and GPUs on-chain")
+		}
 	}
 	if bandwidth := requirements.Bandwidth; bandwidth != nil {
 		if bandwidth.IngressMbps < 0 || bandwidth.EgressMbps < 0 {

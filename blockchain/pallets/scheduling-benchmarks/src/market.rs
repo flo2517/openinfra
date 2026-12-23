@@ -82,4 +82,28 @@ mod suite {
                 .virtualization_capable
         );
     }
+
+    #[benchmark]
+    fn declare_offer_gpu() {
+        let provider: T::AccountId = account("provider", 0, 0);
+        seed_candidate::<T>(&provider);
+        // Only a listed class is accepted: the longest one.
+        let class: BoundedVec<u8, <T as pallet_resource_market::Config>::MaxGpuClassLen> =
+            <T as pallet_resource_market::Config>::GpuClasses::get()
+                .iter()
+                .max_by_key(|class| class.len())
+                .expect("the runtime lists GPU classes")
+                .to_vec()
+                .try_into()
+                .expect("a listed class fits the bound");
+        let count = <T as pallet_resource_market::Config>::MaxGpusPerOffer::get() - 1;
+
+        #[extrinsic_call]
+        _(RawOrigin::Signed(provider.clone()), count, class);
+
+        assert_eq!(
+            pallet_resource_market::Offers::<T>::get(&provider).map(|offer| offer.gpu_count),
+            Some(count)
+        );
+    }
 }
