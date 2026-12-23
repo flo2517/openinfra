@@ -188,6 +188,27 @@ func TestDataAfterTheDeclarationIsRefused(t *testing.T) {
 	}
 }
 
+// GI4: a chain error in the lease read answers 503, not 409.
+func TestAChainErrorInTheLeaseReadAnswers503(t *testing.T) {
+	c, leases, decl, _, _ := callerFixture(t, activeFacts())
+	leases.err = errors.New("lease read failed")
+	in := intakeFor(t, c, NewDeclared(), 100, nil)
+	if rec := post(t, in, wireOf(decl)); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d for a failed chain read; want 503", rec.Code)
+	}
+}
+
+// GI4: a declaration that is refused still answers 409.
+func TestARefusedDeclarationStillAnswers409(t *testing.T) {
+	c, _, decl, _, _ := callerFixture(t, activeFacts())
+	forged := decl
+	forged.Revision++
+	in := intakeFor(t, c, NewDeclared(), 100, nil)
+	if rec := post(t, in, wireOf(forged)); rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d for a forged declaration; want 409", rec.Code)
+	}
+}
+
 // GC3c: the intake never decides at a head below one it has already used.
 func TestTheIntakeNeverGoesBackToAnOlderHead(t *testing.T) {
 	c, _, decl, _, _ := callerFixture(t, activeFacts())
