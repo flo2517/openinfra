@@ -871,7 +871,7 @@ mod caller_tests {
     use super::*;
     use crate::caller::{
         database_key, gate, place, recheck_write_gate, spec_from_block, withdraw, DatabasePath,
-        EpochReader,
+        EpochReader, GatePass,
     };
     use agent_api::proto::DatabaseBlock;
     use agent_core::local_state::{LocalState, WorkloadPhase};
@@ -1198,10 +1198,12 @@ mod caller_tests {
         )
         .await
         .expect("placed while this Agent is the writer");
-        assert!(recheck_write_gate(&engine, &p, 2, &mut memory)
-            .await
-            .expect("recheck")
-            .is_empty());
+        assert_eq!(
+            recheck_write_gate(&engine, &p, 2, &mut memory)
+                .await
+                .expect("recheck"),
+            GatePass::default()
+        );
         assert!(!engine.calls.lock().unwrap().contains(&"stop".to_string()));
 
         let theirs = Epoch(Ok(Observation {
@@ -1217,14 +1219,14 @@ mod caller_tests {
         let stopped = recheck_write_gate(&engine, &q, 3, &mut memory)
             .await
             .expect("recheck");
-        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped.stopped.len(), 1);
         assert!(engine.calls.lock().unwrap().contains(&"stop".to_string()));
         // DP15: a gate stop is reversible; no retention clock starts before the lease ends.
         let held = state
             .volume_retentions()
             .expect("read")
             .into_iter()
-            .find(|(id, _)| id == &stopped[0]);
+            .find(|(id, _)| id == &stopped.stopped[0]);
         assert!(held.is_none_or(|(_, r)| r.retained_until.is_none()));
     }
 
@@ -1261,7 +1263,7 @@ mod caller_tests {
         let ok = recheck_write_gate(&engine, &p, 2, &mut memory)
             .await
             .expect("recheck");
-        assert!(ok.is_empty());
+        assert_eq!(ok, GatePass::default());
         let none = Epoch(Err(()));
         let q = DatabasePath {
             epochs: &none,
@@ -1272,10 +1274,116 @@ mod caller_tests {
             .await
             .expect("recheck after one failed read");
         assert!(
-            stopped.is_empty(),
+            stopped.stopped.is_empty(),
             "one failed read must not stop it: {stopped:?}"
         );
         assert!(!engine.calls.lock().unwrap().contains(&"stop".to_string()));
+    }
+
+    /// DP15 (outage): reads that fail longer than the staleness bound stop the database; when the
+    /// finalized reads come back, the same database is started again by the gate, by itself.
+    #[tokio::test]
+    async fn a_database_stops_after_an_outage_longer_than_the_bound_and_starts_when_reads_return() {
+        let engine = FakeEngine::default();
+        let st = store("caller-dp15-outage");
+        let mine = Epoch(Ok(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 10,
+        }));
+        let a = policy_on();
+        let state = fresh_state();
+        let p = DatabasePath {
+            state,
+            ..path(true, &mine, &a)
+        };
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed");
+        let mut memory = HashMap::new();
+        // The fence verifies the last finalized read at t = 2.
+        assert_eq!(
+            recheck_write_gate(&engine, &p, 2, &mut memory)
+                .await
+                .expect("ok"),
+            GatePass::default()
+        );
+        // Reads fail; still inside the bound, nothing stops.
+        let down = Epoch(Err(()));
+        let q = DatabasePath {
+            epochs: &down,
+            state,
+            ..path(true, &down, &a)
+        };
+        assert_eq!(
+            recheck_write_gate(&engine, &q, 5_000, &mut memory)
+                .await
+                .expect("inside the bound"),
+            GatePass::default()
+        );
+        // Past the bound (2 + 10_000 ms): the database stops.
+        let stopped = recheck_write_gate(&engine, &q, 10_003, &mut memory)
+            .await
+            .expect("stop");
+        assert_eq!(
+            stopped.stopped.len(),
+            1,
+            "the database must stop after the outage"
+        );
+        let id = stopped.stopped[0].clone();
+        assert_eq!(
+            state
+                .workloads()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.workload_id == id)
+                .unwrap()
+                .phase,
+            agent_core::local_state::WorkloadPhase::Stopped
+        );
+        // Reads still failing: it stays stopped and nothing starts.
+        assert_eq!(
+            recheck_write_gate(&engine, &q, 10_500, &mut memory)
+                .await
+                .expect("still down"),
+            GatePass::default()
+        );
+        // Reads come back with a newer finalized height: the gate starts it again by itself.
+        let back = Epoch(Ok(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 11,
+        }));
+        let r = DatabasePath {
+            epochs: &back,
+            state,
+            ..path(true, &back, &a)
+        };
+        let restarted = recheck_write_gate(&engine, &r, 10_600, &mut memory)
+            .await
+            .expect("restart");
+        assert_eq!(restarted.restarted, vec![id.clone()]);
+        assert_eq!(
+            state
+                .workloads()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.workload_id == id)
+                .unwrap()
+                .phase,
+            agent_core::local_state::WorkloadPhase::Running
+        );
+        assert!(engine.calls.lock().unwrap().contains(&"start".to_string()));
     }
 
     /// DP15: a database whose epoch cannot be read is stopped too; no reader means refused.
@@ -1317,6 +1425,7 @@ mod caller_tests {
             recheck_write_gate(&engine, &q, 2, &mut HashMap::new())
                 .await
                 .expect("recheck")
+                .stopped
                 .len(),
             1
         );

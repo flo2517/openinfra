@@ -64,6 +64,114 @@ pub fn require_epoch_source(source: Option<&EpochSnapshot>) -> Result<(), PgErro
     }
 }
 
+/// Reads the finalized epoch record of `(account, resource)` into `snapshot`, with the height of the
+/// finalized block it was served at. A missing record or a failed read is stored as a failure, so
+/// the gate refuses to write on it. The timer calls this; the gate never reads the chain itself.
+pub async fn refresh_epoch<S: agent_chain::epoch_reader::FinalizedStorage + ?Sized>(
+    snapshot: &EpochSnapshot,
+    storage: &S,
+    account: &[u8; 32],
+    resource: &[u8; 32],
+    finalized_height: u64,
+) {
+    match agent_chain::epoch_reader::read_epoch_entry(storage, account, resource).await {
+        Ok(Some(entry)) => snapshot.record_finalized(
+            entry.epoch,
+            format!("0x{}", hex_lower(&entry.writer)),
+            finalized_height,
+        ),
+        Ok(None) => snapshot.record_failed("no epoch record for this resource".into()),
+        Err(error) => snapshot.record_failed(error.to_string()),
+    }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The production database admission. It refuses without an epoch source (`require_epoch_source`),
+/// and it admits nothing yet: the admission itself is built after this gate is wired. The flag
+/// stays off, so the Agent never reaches this with a database to create.
+pub struct GatedDatabaseAdmission {
+    pub source: Option<std::sync::Arc<EpochSnapshot>>,
+}
+
+#[async_trait::async_trait]
+impl agent_api::specdelivery::DatabaseAdmission for GatedDatabaseAdmission {
+    async fn admit(
+        &self,
+        _block: &agent_api::proto::DatabaseBlock,
+        _lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+    ) -> Result<bool, String> {
+        require_epoch_source(self.source.as_deref()).map_err(|e| e.to_string())?;
+        Err("the managed database admission is not built yet; the flag stays off".into())
+    }
+
+    async fn withdraw(
+        &self,
+        _lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+    ) -> Result<(), String> {
+        // Nothing is admitted, so nothing was created here to undo (DP14).
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod gate_wiring_tests {
+    use super::*;
+    use agent_chain::epoch_reader::{epochs_storage_key, FinalizedStorage};
+    use async_trait::async_trait;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    struct Mem {
+        map: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl FinalizedStorage for Mem {
+        async fn read_storage_finalized(&self, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
+            if self.fail {
+                return Err("node down".into());
+            }
+            Ok(self.map.lock().unwrap().get(key).cloned())
+        }
+    }
+
+    fn record(epoch: u32, writer: [u8; 32]) -> Vec<u8> {
+        let mut out = epoch.to_le_bytes().to_vec();
+        out.extend_from_slice(&writer);
+        out.extend_from_slice(&[9u8; 32]);
+        out.extend_from_slice(&5u64.to_le_bytes());
+        out
+    }
+
+    #[tokio::test]
+    async fn refresh_stores_the_finalized_writer_and_a_failure_stores_a_refusal() {
+        let account = [1u8; 32];
+        let resource = [2u8; 32];
+        let snap = EpochSnapshot::new();
+        let mem = Mem {
+            map: Mutex::new(HashMap::from([(
+                epochs_storage_key(&account, &resource),
+                record(4, [3u8; 32]),
+            )])),
+            fail: false,
+        };
+        refresh_epoch(&snap, &mem, &account, &resource, 12).await;
+        let o = snap.finalized().expect("stored");
+        assert_eq!((o.epoch, o.finalized_height), (4, 12));
+        assert_eq!(o.writer, format!("0x{}", "03".repeat(32)));
+        let down = Mem {
+            map: Mutex::new(HashMap::new()),
+            fail: true,
+        };
+        refresh_epoch(&snap, &down, &account, &resource, 13).await;
+        assert!(snap.finalized().is_err());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
