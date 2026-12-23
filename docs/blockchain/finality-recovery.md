@@ -66,8 +66,9 @@ make runtime-recovery SPEC_VERSION=<n> FINALIZED=<F> GRANDPA_KEYS=<key>,<key>,<k
 Add `AURA_KEYS=<key>,<key>,<key>` if the authors are replaced too. Keys are lower-case hex without `0x`.
 
 The build refuses a `SPEC_VERSION` that is not higher than the one the commit declares, and prints the one it
-built on the first line of `openinfra_runtime.hashes`. Check that it is above what the stuck chain reports: the
-build cannot ask the chain.
+built on the first line of `openinfra_runtime.hashes`. **Check that it is exactly the running version plus
+one:** the build cannot ask the chain and accepts any higher number, which would use up the versions of later
+releases.
 
 The file is `out/runtime-recovery/openinfra_runtime.compact.compressed.wasm`, and the command prints its
 hashes. The same commit and values give the same hash on any machine; the order of the keys counts.
