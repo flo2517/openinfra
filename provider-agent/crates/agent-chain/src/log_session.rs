@@ -172,22 +172,27 @@ impl Drop for LeaseLogSession {
     }
 }
 
-/// One workload's slot: its session is starting, or running.
+/// The claim a `begin` hands out. Only the holder of the current ticket may attach or report a
+/// failed start (SG46): a start that was ended and begun again cannot take the new one's slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ticket(u64);
+
+/// One workload's slot: its session is starting under a ticket, or running.
 enum Slot<T> {
-    Starting,
+    Starting(Ticket),
     Running(T),
 }
 
 /// The running sessions, keyed by workload, in memory. A stop ends a workload's session by its
-/// workload id, so it holds even when the lease record cannot be read. A stop that arrives while
-/// the session is still starting is remembered, and the session is stopped as soon as it attaches.
+/// workload id, so it holds even when the lease record cannot be read. A stop during a start
+/// removes the slot, so the session that starts after it is handed back to be stopped.
 pub struct SessionRegistry<T> {
     inner: Mutex<RegistryState<T>>,
 }
 
 struct RegistryState<T> {
     slots: HashMap<String, Slot<T>>,
-    ended_while_starting: HashSet<String>,
+    next: u64,
 }
 
 impl<T> Default for SessionRegistry<T> {
@@ -195,39 +200,39 @@ impl<T> Default for SessionRegistry<T> {
         Self {
             inner: Mutex::new(RegistryState {
                 slots: HashMap::new(),
-                ended_while_starting: HashSet::new(),
+                next: 0,
             }),
         }
     }
 }
 
 impl<T> SessionRegistry<T> {
-    /// Claims a workload's slot before its session starts. `false` when it already has one.
-    pub fn begin(&self, workload: &str) -> bool {
+    /// Claims a workload's slot before its session starts. `None` when it already has one.
+    pub fn begin(&self, workload: &str) -> Option<Ticket> {
         let mut state = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if state.slots.contains_key(workload) {
-            return false;
+            return None;
         }
-        state.ended_while_starting.remove(workload);
-        state.slots.insert(workload.to_string(), Slot::Starting);
-        true
+        state.next += 1;
+        let ticket = Ticket(state.next);
+        state
+            .slots
+            .insert(workload.to_string(), Slot::Starting(ticket));
+        Some(ticket)
     }
 
-    /// Attaches a started session. Returns it back when the workload ended meanwhile (or never
-    /// began), so the caller stops it at once.
-    pub fn attach(&self, workload: &str, session: T) -> Option<T> {
+    /// Attaches a started session under its ticket. Returns it back when the slot is no longer
+    /// this ticket's (the workload ended meanwhile, or never began), so the caller stops it.
+    pub fn attach(&self, workload: &str, ticket: Ticket, session: T) -> Option<T> {
         let mut state = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.ended_while_starting.remove(workload) {
-            return Some(session);
-        }
         match state.slots.get(workload) {
-            Some(Slot::Starting) => {
+            Some(Slot::Starting(current)) if *current == ticket => {
                 state
                     .slots
                     .insert(workload.to_string(), Slot::Running(session));
@@ -237,8 +242,21 @@ impl<T> SessionRegistry<T> {
         }
     }
 
+    /// A start that failed gives its slot back, so a later deploy may begin again (SG46). Only the
+    /// current ticket's slot is cleared; a slot another start has since claimed is left alone.
+    pub fn fail(&self, workload: &str, ticket: Ticket) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if matches!(state.slots.get(workload), Some(Slot::Starting(current)) if *current == ticket)
+        {
+            state.slots.remove(workload);
+        }
+    }
+
     /// Ends a workload. Returns its running session for the caller to stop. A session still
-    /// starting is marked, and stopped when it attaches.
+    /// starting loses its slot, so it is handed back when it attaches.
     pub fn end(&self, workload: &str) -> Option<T> {
         let mut state = self
             .inner
@@ -246,11 +264,7 @@ impl<T> SessionRegistry<T> {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match state.slots.remove(workload) {
             Some(Slot::Running(session)) => Some(session),
-            Some(Slot::Starting) => {
-                state.ended_while_starting.insert(workload.to_string());
-                None
-            }
-            None => None,
+            Some(Slot::Starting(_)) | None => None,
         }
     }
 }
@@ -325,9 +339,9 @@ mod tests {
     #[test]
     fn a_workload_has_one_slot_and_a_stop_returns_its_running_session() {
         let registry: SessionRegistry<u32> = SessionRegistry::default();
-        assert!(registry.begin("w1"));
-        assert!(!registry.begin("w1"), "one slot per workload");
-        assert_eq!(registry.attach("w1", 7), None);
+        let ticket = registry.begin("w1").expect("the first begin");
+        assert!(registry.begin("w1").is_none(), "one slot per workload");
+        assert_eq!(registry.attach("w1", ticket, 7), None);
         assert_eq!(registry.end("w1"), Some(7));
         assert_eq!(registry.end("w1"), None, "a second stop has nothing to end");
     }
@@ -335,15 +349,15 @@ mod tests {
     #[test]
     fn a_stop_during_the_start_stops_the_session_when_it_attaches() {
         let registry: SessionRegistry<u32> = SessionRegistry::default();
-        assert!(registry.begin("w1"));
+        let ticket = registry.begin("w1").expect("begin");
         assert_eq!(registry.end("w1"), None);
         assert_eq!(
-            registry.attach("w1", 9),
+            registry.attach("w1", ticket, 9),
             Some(9),
             "the session that starts after the stop is handed back to be stopped"
         );
         assert!(
-            registry.begin("w1"),
+            registry.begin("w1").is_some(),
             "a later deploy of the same workload may begin again"
         );
     }
@@ -351,7 +365,38 @@ mod tests {
     #[test]
     fn an_attach_for_a_workload_that_never_began_is_handed_back() {
         let registry: SessionRegistry<u32> = SessionRegistry::default();
-        assert_eq!(registry.attach("w9", 3), Some(3));
+        let stale = {
+            let other: SessionRegistry<u32> = SessionRegistry::default();
+            other.begin("w9").expect("begin")
+        };
+        assert_eq!(registry.attach("w9", stale, 3), Some(3));
+    }
+
+    #[test]
+    fn a_failed_start_frees_its_slot() {
+        // SG46: a start that fails (no session, or an error) must not hold its slot for ever.
+        let registry: SessionRegistry<u32> = SessionRegistry::default();
+        let ticket = registry.begin("w1").expect("begin");
+        registry.fail("w1", ticket);
+        assert!(registry.begin("w1").is_some(), "the slot is free again");
+    }
+
+    #[test]
+    fn a_begin_after_an_end_is_not_taken_by_the_first_start() {
+        // SG46: the first start is still running when the workload ends and begins again. The
+        // first start's attach and failure must not touch the new start's slot.
+        let registry: SessionRegistry<u32> = SessionRegistry::default();
+        let first = registry.begin("w1").expect("begin");
+        assert_eq!(registry.end("w1"), None);
+        let second = registry.begin("w1").expect("second begin");
+        assert_eq!(
+            registry.attach("w1", first, 1),
+            Some(1),
+            "the first start's session is stopped, not given the new slot"
+        );
+        registry.fail("w1", first);
+        assert_eq!(registry.attach("w1", second, 2), None);
+        assert_eq!(registry.end("w1"), Some(2));
     }
 
     #[test]
