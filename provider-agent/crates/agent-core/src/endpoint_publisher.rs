@@ -317,3 +317,87 @@ mod tests {
         ));
     }
 }
+
+/// Why a configured mailbox URL is refused.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum TargetError {
+    #[error("the mailbox URL must start with http://")]
+    NotHttp,
+    #[error("the mailbox URL has no host")]
+    NoHost,
+    #[error("the mailbox URL's port is not a number")]
+    BadPort,
+    #[error("the mailbox host does not resolve")]
+    Unresolved,
+}
+
+/// Parses an `http://host[:port][/prefix]` mailbox URL and resolves its host
+/// once (ADR-013 amendment §5: the address is checked and then dialed, never
+/// resolved again per PUT). `https://` is refused here as it is for the secret
+/// pull: the envelope does not ride the transport.
+pub fn parse_target(url: &str) -> Result<PublishTarget, TargetError> {
+    use std::net::ToSocketAddrs;
+    let rest = url.strip_prefix("http://").ok_or(TargetError::NotHttp)?;
+    let (authority, path_prefix) = match rest.find('/') {
+        Some(i) => (&rest[..i], rest[i..].trim_end_matches('/').to_string()),
+        None => (rest, String::new()),
+    };
+    if authority.is_empty() {
+        return Err(TargetError::NoHost);
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, port.parse::<u16>().map_err(|_| TargetError::BadPort)?),
+        None => (authority, 80),
+    };
+    if host.is_empty() {
+        return Err(TargetError::NoHost);
+    }
+    let addr = (host, port)
+        .to_socket_addrs()
+        .map_err(|_| TargetError::Unresolved)?
+        .next()
+        .ok_or(TargetError::Unresolved)?;
+    Ok(PublishTarget {
+        addr,
+        host: authority.to_string(),
+        path_prefix,
+    })
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    #[test]
+    fn an_http_url_with_a_port_and_prefix_parses() {
+        let target = parse_target("http://127.0.0.1:7000/mail/").unwrap();
+        assert_eq!(target.addr.port(), 7000);
+        assert_eq!(target.host, "127.0.0.1:7000");
+        assert_eq!(target.path_prefix, "/mail");
+    }
+
+    #[test]
+    fn a_url_without_a_port_uses_port_80() {
+        let target = parse_target("http://127.0.0.1").unwrap();
+        assert_eq!(target.addr.port(), 80);
+        assert_eq!(target.path_prefix, "");
+    }
+
+    #[test]
+    fn https_is_refused() {
+        assert_eq!(
+            parse_target("https://127.0.0.1:7000"),
+            Err(TargetError::NotHttp)
+        );
+    }
+
+    #[test]
+    fn a_missing_host_or_a_bad_port_is_refused() {
+        assert_eq!(parse_target("http://"), Err(TargetError::NoHost));
+        assert_eq!(parse_target("http://:7000"), Err(TargetError::NoHost));
+        assert_eq!(
+            parse_target("http://127.0.0.1:port"),
+            Err(TargetError::BadPort)
+        );
+    }
+}

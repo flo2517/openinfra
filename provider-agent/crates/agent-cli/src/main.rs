@@ -2,6 +2,7 @@ mod authz;
 mod chain_allowlist;
 mod channel_binding;
 mod disk_waiver;
+mod endpoint_publish;
 #[allow(dead_code)] // wired by the deploy/stop emission change, see event_emit.rs
 mod event_emit;
 mod float;
@@ -3061,6 +3062,38 @@ fn spawn_secret_sync(
     let allow_dev = config.chain.allow_non_public_locators_dev;
     let interval = std::time::Duration::from_secs(config.secret_sync.effective_interval_secs());
     let policy = SyncPolicy::default();
+
+    // ADR-013 amendment §2: the endpoint-record publisher. Off unless mailboxes
+    // are configured; it needs the chain genesis (the record binds to it), the
+    // serving certificate (its key is pinned), and an advertised endpoint.
+    if let Some(settings) = endpoint_publish::Settings::from_env()? {
+        match (
+            verifier.genesis_hash(),
+            std::env::var("AGENT_TLS_CERT_FILE"),
+            config.agent.advertised_endpoint.is_empty(),
+        ) {
+            (Some(genesis), Ok(certificate), false) => {
+                let seed = Ed25519IdentityManager::new(config.security.key_path.clone())?
+                    .ed25519_seed();
+                let state_path = PathBuf::from(format!(
+                    "{}-endpoint-signed-at",
+                    config.executor.state_path.display()
+                ));
+                endpoint_publish::spawn(
+                    settings,
+                    seed,
+                    genesis,
+                    config.agent.advertised_endpoint.clone(),
+                    PathBuf::from(certificate),
+                    state_path,
+                );
+            }
+            _ => warn!(
+                "AGENT_ENDPOINT_MAILBOXES is set, but the endpoint publisher needs the chain genesis, \
+                 AGENT_TLS_CERT_FILE and advertised_endpoint: not publishing"
+            ),
+        }
+    }
 
     tokio::spawn(async move {
         let mut failures = LeaseFailures::default();
