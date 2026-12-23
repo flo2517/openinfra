@@ -140,9 +140,10 @@ impl MeshHelper for HelperClient {
 pub struct LocalLease {
     pub lease_id: u64,
     pub container_id: String,
-    /// The Agent verified the spec as signed by the tenant (ADR-045 v2). A
-    /// custodial spec is never meshed (ADR-065 §1).
-    pub tenant_signed: bool,
+    /// The consumer whose signed spec (ADR-045 v2) the Agent deployed this
+    /// workload from. A custodial spec has none and is never meshed
+    /// (ADR-065 §1).
+    pub tenant: Option<AccountId>,
 }
 
 /// The two clocks of a pass.
@@ -174,7 +175,7 @@ pub struct PeerReport {
 pub enum Report {
     /// In no network, or ended: nothing is configured.
     NotMeshed,
-    /// Its spec is not tenant-signed.
+    /// Its spec was not signed by the tenant whose network the lease is in.
     Refused,
     /// The chain view is too old: the interface stays, without peers.
     Stale,
@@ -367,7 +368,7 @@ impl<C: MeshChain, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
         now: Now,
     ) -> Result<Report, String> {
         let lease_id = lease.lease_id;
-        if !lease.tenant_signed {
+        if lease.tenant.is_none() {
             self.leave(lease_id, false).await?;
             return Ok(Report::Refused);
         }
@@ -466,6 +467,12 @@ impl<C: MeshChain, R: PeerRecords, H: MeshHelper> Controller<C, R, H> {
             self.leave(lease_id, false).await?;
             return Ok(Report::NotMeshed);
         };
+        // The network is the tenant's: a workload deployed for another, or
+        // kept from another chain, does not go into it.
+        if lease.tenant != Some(membership.consumer) {
+            self.leave(lease_id, false).await?;
+            return Ok(Report::Refused);
+        }
         let open = members.iter().any(|m| {
             m.lease_id == lease_id
                 && m.open

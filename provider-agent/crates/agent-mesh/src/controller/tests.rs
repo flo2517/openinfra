@@ -222,7 +222,7 @@ fn local(lease_id: u64) -> LocalLease {
     LocalLease {
         lease_id,
         container_id: format!("{lease_id:012x}"),
-        tenant_signed: true,
+        tenant: Some(CONSUMER),
     }
 }
 
@@ -455,13 +455,32 @@ async fn a_custodial_lease_is_never_meshed() {
     let world = World::new();
     let mut controller = world.controller(51820..=51821);
     let lease = LocalLease {
-        tenant_signed: false,
+        tenant: None,
         ..local(OWN)
     };
     let reports = controller.reconcile(&[lease], world.at(0)).await;
     assert_eq!(reports[&OWN], Report::Refused);
     assert!(world.fake.requests().is_empty());
     assert!(world.fake.with(|s| s.published.is_empty()));
+}
+
+/// ADR-065 §1: the workload's tenant and the network's must be one.
+#[tokio::test]
+async fn a_workload_of_another_tenant_is_never_meshed() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    published(&world, &mut controller).await;
+    let leases = [LocalLease {
+        tenant: Some([1; 32]),
+        ..local(OWN)
+    }];
+    let report = controller.reconcile(&leases, world.at(0)).await;
+    assert_eq!(report[&OWN], Report::Refused);
+    assert!(matches!(
+        world.fake.requests()[..],
+        [Request::Detach { lease_id: OWN, .. }]
+    ));
+    assert!(controller.keys.leases().unwrap().is_empty());
 }
 
 #[tokio::test]
