@@ -1592,6 +1592,23 @@ impl pallet_provider_registry::Config for Runtime {
     type WeightInfo = ProviderRegistryWeightInfo;
 }
 
+/// Measured (`MarketBench`): an offer change that joins or leaves a full
+/// scheduling mirror.
+pub struct ResourceMarketWeightInfo;
+impl pallet_resource_market::WeightInfo for ResourceMarketWeightInfo {
+    fn announce_offer() -> Weight {
+        measured(55_523_000, 36_710, 8, 4)
+    }
+
+    fn remove_offer() -> Weight {
+        measured(55_616_000, 36_742, 8, 5)
+    }
+
+    fn declare_offer_attributes() -> Weight {
+        measured(16_425_000, 3_701, 5, 3)
+    }
+}
+
 impl pallet_resource_market::Config for Runtime {
     type ProviderRegistry = ProviderRegistry;
     // ADR-049 §2 (issue #337): AnnounceOrigin and the three `_for` calls it
@@ -1600,7 +1617,7 @@ impl pallet_resource_market::Config for Runtime {
     type MaxZoneLen = MaxZoneLen;
     // ADR-038 §3: every announce/remove notifies the scheduling mirror.
     type SchedulableMirror = Scheduling;
-    type WeightInfo = ();
+    type WeightInfo = ResourceMarketWeightInfo;
 }
 
 // --- ADR-038: pallet-scheduling's bridges -------------------------------
@@ -2283,6 +2300,18 @@ impl pallet_openinfra_rewards::ReputationInspector<interface::AccountId>
     }
 }
 
+/// Measured (`RewardsBench`): a settlement of a streamed escrow.
+pub struct RewardsWeightInfo;
+impl pallet_openinfra_rewards::WeightInfo for RewardsWeightInfo {
+    fn claim_reward() -> Weight {
+        measured(15_335_000, 3_681, 5, 3)
+    }
+
+    fn settle_provider_reward() -> Weight {
+        measured(54_890_000, 4_783, 13, 4)
+    }
+}
+
 impl pallet_openinfra_rewards::Config for Runtime {
     type MaxResourceUnits = MaxRewardResourceUnits;
     type MaxDuration = MaxRewardDuration;
@@ -2296,7 +2325,20 @@ impl pallet_openinfra_rewards::Config for Runtime {
     type SchedulingInspector = RewardsSchedulingBridge;
     type EscrowInspector = RewardsEscrowBridge;
     type ReputationInspector = RewardsReputationBridge;
-    type WeightInfo = ();
+    type WeightInfo = RewardsWeightInfo;
+}
+
+/// Measured (`AvailabilityBench`): a refunded heartbeat, and a proof with the
+/// longest signature.
+pub struct AvailabilityWeightInfo;
+impl pallet_availability::WeightInfo for AvailabilityWeightInfo {
+    fn submit_heartbeat() -> Weight {
+        measured(22_778_000, 3_788, 6, 4)
+    }
+
+    fn submit_proof() -> Weight {
+        measured(30_502_000, 3_899, 7, 5)
+    }
 }
 
 impl pallet_availability::Config for Runtime {
@@ -2313,7 +2355,7 @@ impl pallet_availability::Config for Runtime {
     // ADR-046 §2 (issue #230): the heartbeat duty-refund window.
     type HeartbeatRefundInterval = HeartbeatRefundInterval;
     type MaxProofSamples = frame::traits::ConstU32<10_000>;
-    type WeightInfo = ();
+    type WeightInfo = AvailabilityWeightInfo;
 }
 
 /// Applies closed-round aggregates to the reputation vector, mapping the
@@ -2915,6 +2957,27 @@ impl pallet_provider_slashing::ProviderStakeSlasher<interface::AccountId, u64>
     }
 }
 
+/// Measured (`SlashingBench`): a slash that suspends the provider and takes it
+/// out of a full scheduling mirror.
+pub struct ProviderSlashingWeightInfo;
+impl pallet_provider_slashing::WeightInfo for ProviderSlashingWeightInfo {
+    fn record_breach() -> Weight {
+        measured(42_517_000, 8_828, 9, 3)
+    }
+
+    fn appeal_slash() -> Weight {
+        measured(16_620_000, 3_662, 5, 3)
+    }
+
+    fn resolve_slash_appeal() -> Weight {
+        measured(86_684_000, 36_892, 11, 9)
+    }
+
+    fn execute_slash() -> Weight {
+        measured(85_379_000, 36_892, 11, 9)
+    }
+}
+
 impl pallet_provider_slashing::Config for Runtime {
     type Balance = u64;
     type AvailabilityRoundOracle = AvailabilityRoundOracleBridge;
@@ -2929,7 +2992,7 @@ impl pallet_provider_slashing::Config for Runtime {
     type BreachRounds = ProviderBreachRounds;
     type ProviderSlashAmount = ProviderSlashAmount;
     type SlashAppealWindow = SlashAppealWindow;
-    type WeightInfo = ();
+    type WeightInfo = ProviderSlashingWeightInfo;
 }
 
 /// FRAME's `types_common::BlockOf` with [`AccountSignature`] in place of
@@ -3039,6 +3102,10 @@ mod benches {
         [pallet_governance, GovernanceBench::<Runtime>]
         [pallet_escrow, EscrowBench::<Runtime>]
         [pallet_keys, KeysBench::<Runtime>]
+        [pallet_resource_market, MarketBench::<Runtime>]
+        [pallet_openinfra_rewards, RewardsBench::<Runtime>]
+        [pallet_availability, AvailabilityBench::<Runtime>]
+        [pallet_provider_slashing, SlashingBench::<Runtime>]
         [pallet_network_validator, RatingsBench::<Runtime>]
     );
 }
@@ -3131,9 +3198,13 @@ impl_runtime_apis! {
         ) {
             use frame_benchmarking::BenchmarkList;
             use pallet_scheduling_benchmarks::{
+                availability::AvailabilityBench,
                 escrow::EscrowBench,
                 keys::KeysBench,
+                market::MarketBench,
                 ratings::RatingsBench,
+                rewards::RewardsBench,
+                slashing::SlashingBench,
                 GovernanceBench, LeaseBench, ProviderRegistryBench, SchedulingBench,
             };
 
@@ -3152,9 +3223,13 @@ impl_runtime_apis! {
         ) -> Result<Vec<frame_benchmarking::BenchmarkBatch>, alloc::string::String> {
             use frame_benchmarking::BenchmarkBatch;
             use pallet_scheduling_benchmarks::{
+                availability::AvailabilityBench,
                 escrow::EscrowBench,
                 keys::KeysBench,
+                market::MarketBench,
                 ratings::RatingsBench,
+                rewards::RewardsBench,
+                slashing::SlashingBench,
                 GovernanceBench, LeaseBench, ProviderRegistryBench, SchedulingBench,
             };
             use sp_storage::TrackedStorageKey;

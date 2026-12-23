@@ -74,7 +74,7 @@ mod scheduling {
             // The lease seam's duration bound (the runtime's
             // MaxLeaseDuration): non-zero, in range, and its value does
             // not change the measured read/write set.
-            T::MaxDuration::get(),
+            <T as pallet_openinfra_lease::Config>::MaxDuration::get(),
             // ADR-045 §3: the v2 path -- the heavier per-candidate read
             // set (the encryption-key lookup), measured per candidate.
             pallet_scheduling::SPEC_VERSION_V2,
@@ -126,7 +126,7 @@ mod scheduling {
             pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
             requirements(),
             constraints::<T>(),
-            T::MaxDuration::get(),
+            <T as pallet_openinfra_lease::Config>::MaxDuration::get(),
             pallet_scheduling::SPEC_VERSION_V1,
             delivery(),
         ));
@@ -176,7 +176,7 @@ mod scheduling {
             pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
             requirements(),
             constraints::<T>(),
-            T::MaxDuration::get(),
+            <T as pallet_openinfra_lease::Config>::MaxDuration::get(),
             pallet_scheduling::SPEC_VERSION_V1,
             delivery(),
         ));
@@ -286,7 +286,7 @@ mod scheduling {
             pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
             requirements(),
             constraints::<T>(),
-            T::MaxDuration::get(),
+            <T as pallet_openinfra_lease::Config>::MaxDuration::get(),
             // Unmeasured setup call: the v1 (custodial) path -- the
             // measured run above is the v2 one.
             pallet_scheduling::SPEC_VERSION_V1,
@@ -358,7 +358,7 @@ mod lease {
             pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
             requirements(),
             constraints::<T>(),
-            T::MaxDuration::get(),
+            <T as pallet_openinfra_lease::Config>::MaxDuration::get(),
             pallet_scheduling::SPEC_VERSION_V1,
             delivery(),
         ));
@@ -405,7 +405,7 @@ mod lease {
             pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
             requirements(),
             constraints::<T>(),
-            T::MaxDuration::get(),
+            <T as pallet_openinfra_lease::Config>::MaxDuration::get(),
             pallet_scheduling::SPEC_VERSION_V1,
             delivery(),
         ));
@@ -480,7 +480,7 @@ mod lease {
             pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
             requirements(),
             constraints::<T>(),
-            T::MaxDuration::get(),
+            <T as pallet_openinfra_lease::Config>::MaxDuration::get(),
             pallet_scheduling::SPEC_VERSION_V1,
             delivery(),
         ));
