@@ -27,4 +27,93 @@ if err="$("$bin_dir/gateway" --enable 2>&1)"; then
 fi
 grep -q "needs --chain" <<<"$err" || fail "the refusal did not name the missing flags"
 
-log "suite 82: check 1 (off by default) passed; checks 2-9 are not written yet"
+log "suite 82: check 1 (off by default) passed"
+
+# --- checks 2 to 9 run on the stack: they need the chain, the Control Plane and an Agent ---
+# Check 2 (publish, the short path): a workload gives an Agent a lease; the Agent signs
+# the lease's record for its present key, and the mailbox stores it (ADR-069 Amendment 3).
+require_stack_up blockchain-node
+ensure_shared_binaries
+
+stack_dir="$(mktemp -d)"
+register_cleanup "rm -rf \"$stack_dir\""
+mailbox_tls_port=28181
+agent_port=28182
+chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
+(cd "$repo_root/control-plane" && go build -o "$stack_dir/mailbox" ./cmd/mailbox) || fail "the mailbox does not build"
+
+# The mailbox's certificate: a loopback CA, and a server certificate with the address as SAN.
+mkdir -p "$stack_dir/mb"
+openssl req -x509 -newkey ed25519 -nodes -keyout "$stack_dir/mb/ca.key" -out "$stack_dir/mb/ca.crt" -days 2 \
+  -subj "/CN=suite 82 mailbox CA" -addext "basicConstraints=critical,CA:TRUE" 2>/dev/null \
+  && openssl req -newkey ed25519 -nodes -keyout "$stack_dir/mb/tls.key" -out "$stack_dir/mb/tls.csr" -subj "/CN=mailbox" 2>/dev/null \
+  && openssl x509 -req -in "$stack_dir/mb/tls.csr" -CA "$stack_dir/mb/ca.crt" -CAkey "$stack_dir/mb/ca.key" -CAcreateserial -days 2 \
+    -extfile <(printf 'subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n') -out "$stack_dir/mb/tls.crt" 2>/dev/null \
+  || fail "could not make the mailbox certificates"
+
+# The chain spec the Agent reads: the dev chain, with the one mailbox of the published list.
+peer_id="$(blockchain_node_peer_id)" || fail "cannot discover blockchain-node's p2p peer id"
+chain_spec_path="$stack_dir/chain-spec-dev.json"
+export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/30333/p2p/$peer_id" || fail "chain spec export failed"
+jq --arg url "https://127.0.0.1:${mailbox_tls_port}" --rawfile ca "$stack_dir/mb/ca.crt" \
+   '.properties.endpointMailboxes = [{url: $url, ca: $ca, operator: "suite 82 operator"}]' "$chain_spec_path" >"$chain_spec_path.new" \
+  && mv "$chain_spec_path.new" "$chain_spec_path" || fail "could not publish the mailbox list in the chain spec"
+
+# The mailbox, with lease records on (the route is off without the flag).
+mailbox_log="$stack_dir/mailbox.log"
+"$stack_dir/mailbox" --chain "$chain_rpc" --listen 127.0.0.1:28180 \
+  --tls-listen "127.0.0.1:${mailbox_tls_port}" --tls-cert "$stack_dir/mb/tls.crt" --tls-key "$stack_dir/mb/tls.key" \
+  --lease-records --lease-mailbox-id "https://127.0.0.1:${mailbox_tls_port}" >"$mailbox_log" 2>&1 &
+mailbox_pid=$!
+register_cleanup "kill $mailbox_pid >/dev/null 2>&1 || true; wait $mailbox_pid 2>/dev/null || true"
+wait_until 60 1 "the mailbox's TLS port" bash -c "exec 3<>/dev/tcp/127.0.0.1/${mailbox_tls_port}" \
+  || { tail -n 40 "$mailbox_log" >&2; fail "the mailbox did not start"; }
+
+# The zone the workload is placed in: only this suite's Agent is in it.
+zone="e2e-82-$(unique_suffix)"
+
+# The Agent: a verify-mode daemon in the zone, lease records on in its config and on its
+# command line. Its advertised address is the loopback one the record carries (a literal IP).
+agent_dir="$(mktemp -d)"
+agent_log="$agent_dir/start.log"
+E2E_AGENT_ZONE="$zone" \
+E2E_AGENT_START_FLAGS="--lease-records" \
+E2E_AGENT_CONFIG_EDIT="sed -i -e 's#^  advertised_endpoint: .*#  advertised_endpoint: https://127.0.0.1:${agent_port}#' -e 's/^  lease_records: .*/  lease_records: true/' config.yaml && grep -q '^  lease_records: true$' config.yaml && grep -q '^  advertised_endpoint: https://127.0.0.1:${agent_port}$' config.yaml" \
+  start_chain_verify_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" >/dev/null \
+  || { tail -n 60 "$agent_log" >&2 || true; fail "the verify Agent did not start with lease records on"; }
+
+# A tenant and a workload in that zone (suite 60's pattern).
+create_user_output="$("$E2E_BIN_DIR/controlplane-admin" create-user "e2e-gateway-82")"
+api_key="$(sed -n 's/^api_key: //p' <<<"$create_user_output" | awk '{print $1}')"
+[[ "$api_key" =~ ^oiu_[0-9a-f]{64}$ ]] || fail "create-user did not return an api_key"
+docker pull -q registry.k8s.io/pause:3.9 >/dev/null || fail "the pause image does not pull"
+deploy_image_ref="$(docker inspect --format='{{index .RepoDigests 0}}' registry.k8s.io/pause:3.9)"
+cd "$repo_root"
+submit_output="$(OPENINFRA_API_KEY="$api_key" "$E2E_BIN_DIR/workloadctl" submit "$deploy_image_ref" 0.1 64 0 3600 --zone "$zone")" \
+  || fail "the workload was not submitted: $submit_output"
+workload_id="$(sed -n 's/^workload_id: //p' <<<"$submit_output")"
+[[ "$workload_id" =~ ^[0-9a-f-]{36}$ ]] || fail "submit did not return a workload_id"
+
+# The lease the workload was given, and its RUNNING state.
+lease_id=""
+for _ in $(seq 60); do
+  out="$(OPENINFRA_API_KEY="$api_key" "$E2E_BIN_DIR/workloadctl" get "$workload_id" 2>/dev/null || true)"
+  lease_id="$(sed -n 's/^lease_id: //p' <<<"$out")"
+  if [[ "$(sed -n 's/^state: //p' <<<"$out")" == *RUNNING* && "$lease_id" =~ ^[0-9]+$ ]]; then break; fi
+  sleep 5
+done
+[[ "$lease_id" =~ ^[0-9]+$ ]] || { tail -n 60 "$agent_log" >&2; fail "the workload never reached RUNNING with a lease"; }
+log "workload $workload_id is RUNNING on lease $lease_id"
+
+# Check 2: the Agent signs the lease's record and the mailbox stores it.
+# The Agent's log is written with colour codes: strip them before matching.
+logged() { sed 's/\x1b\[[0-9;]*m//g' "$2" | grep -q -- "$1"; }
+wait_until 180 3 "the Agent signs the record of lease $lease_id" \
+  logged "lease record: signed and sent.*lease=${lease_id}\b" "$agent_log" \
+  || { grep -i "lease" "$agent_log" | tail -n 40 >&2; fail "check 2: the Agent did not sign a record for lease $lease_id"; }
+wait_until 120 3 "the mailbox stores the record of lease $lease_id" \
+  logged "lease endpoint record stored.*lease_id=${lease_id}\b" "$mailbox_log" \
+  || { tail -n 40 "$mailbox_log" >&2; fail "check 2: the mailbox did not store the record of lease $lease_id"; }
+log "check 2 (publish): the Agent signed the record of lease $lease_id for its present key, and the mailbox stored it"
+
+log "suite 82: checks 3 to 9 are not written yet"
