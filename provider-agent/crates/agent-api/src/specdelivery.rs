@@ -774,9 +774,6 @@ mod tests {
         ) -> Result<Vec<Vec<u8>>, agent_chain::verifier::ChainError> {
             Ok(Vec::new())
         }
-        fn genesis_hash(&self) -> Option<[u8; 32]> {
-            None
-        }
         async fn signing_genesis_hash(
             &self,
         ) -> Result<[u8; 32], agent_chain::verifier::ChainError> {

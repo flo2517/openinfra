@@ -36,6 +36,7 @@ const WORKLOAD_TREE: &str = "workloads-v1";
 const EVENT_HEAD_TREE: &str = "event_heads";
 const PENDING_ATTESTATION_TREE: &str = "pending_attestations";
 const EVENT_OUTBOX_TREE: &str = "event_outbox";
+const EVENT_REFUSED_TREE: &str = "event_refused";
 const METERING_TREE: &str = "metering-cursors-v1";
 const FUNCTION_TREE: &str = "functions-v1";
 /// ADR-051 §4: per-lease rotation binding (TSI public key and secret names),
@@ -551,6 +552,7 @@ pub struct LocalState {
     rotations: sled::Tree,
     event_heads: sled::Tree,
     event_outbox: sled::Tree,
+    event_refused: sled::Tree,
     pending_attestations: sled::Tree,
     metering_totals: sled::Tree,
     closing: sled::Tree,
@@ -568,6 +570,7 @@ impl LocalState {
         let rotations = database.open_tree(ROTATION_TREE)?;
         let event_heads = database.open_tree(EVENT_HEAD_TREE)?;
         let event_outbox = database.open_tree(EVENT_OUTBOX_TREE)?;
+        let event_refused = database.open_tree(EVENT_REFUSED_TREE)?;
         let pending_attestations = database.open_tree(PENDING_ATTESTATION_TREE)?;
         let metering_totals = database.open_tree(METERING_TOTALS_TREE)?;
         let closing = database.open_tree(CLOSING_TREE)?;
@@ -581,6 +584,7 @@ impl LocalState {
             rotations,
             event_heads,
             event_outbox,
+            event_refused,
             pending_attestations,
             metering_totals,
             closing,
@@ -651,6 +655,58 @@ impl LocalState {
             .remove(event_head_key(subject_type, subject_id))?;
         self.database.flush()?;
         Ok(())
+    }
+
+    /// Records that a subject is stopped for good. Durable when it returns.
+    pub fn mark_event_refused(
+        &self,
+        subject_type: &str,
+        subject_id: &[u8],
+        reason: &str,
+    ) -> Result<(), LocalStateError> {
+        self.event_refused
+            .insert(event_head_key(subject_type, subject_id), reason.as_bytes())?;
+        self.database.flush()?;
+        Ok(())
+    }
+
+    /// Clears a recorded stop, so the subject is signed for again. Nothing
+    /// else changes: the stored unaccepted entry is sent again first, never a
+    /// new entry at a used sequence. Durable when it returns.
+    pub fn clear_event_refused(
+        &self,
+        subject_type: &str,
+        subject_id: &[u8],
+    ) -> Result<(), LocalStateError> {
+        self.event_refused
+            .remove(event_head_key(subject_type, subject_id))?;
+        self.database.flush()?;
+        Ok(())
+    }
+
+    /// Every recorded stop: (subject key, reason).
+    pub fn list_event_refused(&self) -> Result<Vec<(String, String)>, LocalStateError> {
+        let mut out = Vec::new();
+        for item in self.event_refused.iter() {
+            let (key, value) = item?;
+            out.push((
+                describe_key(&key),
+                String::from_utf8_lossy(&value).into_owned(),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// The recorded stop of a subject, if any.
+    pub fn event_refused(
+        &self,
+        subject_type: &str,
+        subject_id: &[u8],
+    ) -> Result<Option<String>, LocalStateError> {
+        Ok(self
+            .event_refused
+            .get(event_head_key(subject_type, subject_id))?
+            .map(|value| String::from_utf8_lossy(&value).into_owned()))
     }
 
     /// Sets the head to an entry the Control Plane holds and that the Agent
@@ -1241,6 +1297,13 @@ impl LocalState {
             bindings.push((lease_id, serde_json::from_slice(&value)?));
         }
         Ok(bindings)
+    }
+
+    /// Drop a lease's rotation binding once the lease has ended (SU6). Removing
+    /// an absent binding is a no-op.
+    pub fn remove_rotation_binding(&self, lease_id: &str) -> Result<(), LocalStateError> {
+        self.rotations.remove(lease_id.as_bytes())?;
+        Ok(())
     }
 
     /// The lease's rotation binding, or `None` for a lease deployed without
@@ -2158,6 +2221,24 @@ mod tests {
 mod rotation_binding_tests {
     use super::*;
 
+    #[test]
+    fn an_ended_lease_binding_is_removed_and_survives_no_restart() {
+        // SU6: once the lease has ended its binding is dropped, and a second removal is a no-op.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state");
+        {
+            let state = LocalState::open(&path).expect("open");
+            state
+                .store_rotation_binding("lease-9", &binding(3))
+                .unwrap();
+            state.remove_rotation_binding("lease-9").unwrap();
+            state.remove_rotation_binding("lease-9").unwrap();
+            assert_eq!(state.rotation_binding("lease-9").unwrap(), None);
+        }
+        let reopened = LocalState::open(&path).expect("reopen");
+        assert_eq!(reopened.rotation_binding("lease-9").unwrap(), None);
+    }
+
     fn binding(key: u8) -> RotationBinding {
         RotationBinding {
             tsi_public_key: vec![key; 32],
@@ -2303,5 +2384,30 @@ mod event_head_tests {
         assert!(state
             .advance_event_head("PROVIDER_ATTESTED", b"p:w1", 1, [1u8; 32])
             .is_err());
+    }
+
+    #[test]
+    fn a_stop_is_listed_until_it_is_cleared_and_clearing_changes_no_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = LocalState::open(dir.path()).unwrap();
+        state
+            .advance_event_head("PROVIDER_ATTESTED", b"p:w1", 1, [1u8; 32])
+            .unwrap();
+        state
+            .mark_event_refused("PROVIDER_ATTESTED", b"p:w1", "sequence taken")
+            .unwrap();
+        let stops = state.list_event_refused().unwrap();
+        assert_eq!(stops.len(), 1);
+        assert_eq!(stops[0].1, "sequence taken");
+
+        state
+            .clear_event_refused("PROVIDER_ATTESTED", b"p:w1")
+            .unwrap();
+        assert!(state.list_event_refused().unwrap().is_empty());
+        assert_eq!(
+            state.event_head("PROVIDER_ATTESTED", b"p:w1").unwrap(),
+            Some((1, [1u8; 32])),
+            "clearing a stop never moves or rewinds the head"
+        );
     }
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"log/slog"
+	"maps"
 	"time"
 
 	"github.com/openinfra/network/internal/blockchainbridge"
@@ -143,6 +144,8 @@ func Run(ctx context.Context, cfg LoopConfig) error {
 	// done/pending (see their comment above): a process restart just
 	// means one extra unbacked-off attempt, not a correctness problem.
 	lastUnscored := make(map[roundKey]time.Time)
+	// lastLive is the last good Verified-or-Active set (RR8, see tick).
+	lastLive := make(map[[32]byte]uint8)
 
 	ticker := time.NewTicker(cfg.PollInterval)
 	defer ticker.Stop()
@@ -152,13 +155,13 @@ func Run(ctx context.Context, cfg LoopConfig) error {
 			return ctx.Err()
 		case <-ticker.C:
 		}
-		if err := tick(ctx, cfg, self, done, pending, lastUnscored); err != nil {
+		if err := tick(ctx, cfg, self, done, pending, lastUnscored, lastLive); err != nil {
 			cfg.Logger.Error("networkvalidator: tick failed", "error", err)
 		}
 	}
 }
 
-func tick(ctx context.Context, cfg LoopConfig, self [32]byte, done map[roundKey]bool, pending map[roundKey]*pendingClose, lastUnscored map[roundKey]time.Time) error {
+func tick(ctx context.Context, cfg LoopConfig, self [32]byte, done map[roundKey]bool, pending map[roundKey]*pendingClose, lastUnscored map[roundKey]time.Time, lastLive map[[32]byte]uint8) error {
 	head, err := cfg.Chain.FinalizedHead(ctx)
 	if err != nil {
 		return err
@@ -173,7 +176,9 @@ func tick(ctx context.Context, cfg LoopConfig, self [32]byte, done map[roundKey]
 	}
 	round := cfg.RoundLength.Round(blockNumber)
 
-	activeValidators, err := cfg.Chain.ActiveNetworkValidators(ctx, head)
+	// ADR-047 Amendment 3: the round's candidates are those of its first
+	// block, not the set as it is now.
+	candidates, err := cfg.Chain.CommitteeCandidatesAt(ctx, head, round)
 	if err != nil {
 		return err
 	}
@@ -195,16 +200,39 @@ func tick(ctx context.Context, cfg LoopConfig, self [32]byte, done map[roundKey]
 		cfg.Logger.Warn("networkvalidator: skipped provider keys that do not decode", "skipped", skippedKeys)
 	}
 
-	assignments := AssignedWork(self, providers, round, activeValidators, cfg.TargetCommitteeSize, roundSeed, done)
+	// The live set (Verified or Active) says which providers may have their
+	// endpoint read from a signed record and which are attempted at all: a
+	// registered provider that is neither Verified nor Active is not attempted
+	// (SourceNotLive). RR8: a failed read keeps the last good set, so a single
+	// failed RPC does not refuse every provider for a tick. Before any good read
+	// the set is empty, and nothing is attempted.
+	live, _, err := cfg.Chain.FinalizedLiveProviders(ctx)
+	if err != nil {
+		cfg.Logger.Warn("networkvalidator: could not read live providers; keeping the last good set", "error", err, "live_providers", len(lastLive))
+	}
+	live = keepLiveSet(lastLive, live, err)
+
+	assignments := AssignedWork(self, providers, round, candidates, cfg.TargetCommitteeSize, roundSeed, done)
 	for _, key := range assignments {
-		challengeAndSubmit(ctx, cfg, key, done, pending, lastUnscored)
+		challengeAndSubmit(ctx, cfg, key, live, done, pending, lastUnscored)
 	}
 
 	attemptPendingCloses(ctx, cfg, self, pending, blockNumber)
 	return nil
 }
 
-func challengeAndSubmit(ctx context.Context, cfg LoopConfig, key roundKey, done map[roundKey]bool, pending map[roundKey]*pendingClose, lastUnscored map[roundKey]time.Time) {
+// keepLiveSet is the RR8 rule for the live set: a good read replaces the kept set,
+// and a failed read leaves it. It returns the set to use this tick.
+func keepLiveSet(kept map[[32]byte]uint8, live map[[32]byte]uint8, readErr error) map[[32]byte]uint8 {
+	if readErr != nil {
+		return kept
+	}
+	clear(kept)
+	maps.Copy(kept, live)
+	return kept
+}
+
+func challengeAndSubmit(ctx context.Context, cfg LoopConfig, key roundKey, live map[[32]byte]uint8, done map[roundKey]bool, pending map[roundKey]*pendingClose, lastUnscored map[roundKey]time.Time) {
 	providerID := providerIDHex(key.provider)
 	logger := cfg.Logger.With("provider_id", providerID, "round", key.round, "dimension", key.dimension.String())
 
@@ -229,9 +257,11 @@ func challengeAndSubmit(ctx context.Context, cfg LoopConfig, key roundKey, done 
 	var result ChallengeResult
 	var err error
 	if key.dimension == blockchainbridge.DimensionNetwork {
-		result, err = cfg.Challenger.MeasureBandwidth(ctx, providerID)
+		_, registered := live[key.provider]
+		result, err = cfg.Challenger.MeasureBandwidthAccount(ctx, key.provider, registered)
 	} else {
-		result, err = cfg.Challenger.Challenge(ctx, providerID, key.dimension)
+		_, registered := live[key.provider]
+		result, err = cfg.Challenger.ChallengeAccount(ctx, key.provider, registered, key.dimension)
 	}
 	if err != nil {
 		// Discovery/setup could not even be attempted (e.g. dashboard

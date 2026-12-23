@@ -143,16 +143,16 @@ pub async fn close_once(
         local_state.clear_pending_close(&genesis, lease_id)?;
         return Ok(CloseOutcome::NotStopped);
     };
+    // Closed on chain, or no entry at all: what was made final for it can go
+    // now, also when the Agent restarted in between.
     let escrow = match read_escrow(verifier, lease_id).await? {
-        Some(escrow) if &escrow.provider == account => escrow,
-        _ => return Ok(CloseOutcome::NothingToClose),
+        Some(escrow) if &escrow.provider != account => return Ok(CloseOutcome::NothingToClose),
+        Some(escrow) if escrow.funded || escrow.disputed => escrow,
+        _ => {
+            remove_retired(local_state, retirer, &records).await?;
+            return Ok(CloseOutcome::NothingToClose);
+        }
     };
-    // Closed on chain: what was made final for it can go now, also when the
-    // Agent restarted in between.
-    if !escrow.funded && !escrow.disputed {
-        remove_retired(local_state, retirer, &records).await?;
-        return Ok(CloseOutcome::NothingToClose);
-    }
     let head = verifier.finalized_head().await?.number;
     let standing = read_standing(verifier, lease_id, &escrow, head).await?;
     if standing.disputed {
@@ -297,11 +297,13 @@ fn is_over(phase: WorkloadPhase) -> bool {
 }
 
 /// One pass over the workloads of this Agent. `done` holds the leases that need
-/// no more reads until the Agent restarts.
+/// no more reads until the Agent restarts, `given_up` the ones whose failure was
+/// already reported.
 pub async fn sweep(
     closer: &Closer<'_>,
     now_unix: u64,
     done: &mut BTreeSet<u64>,
+    given_up: &mut BTreeSet<u64>,
 ) -> Result<(), ReleaseError> {
     closer.verifier.readiness().await?;
     let records = closer.local_state.workloads()?;
@@ -332,14 +334,20 @@ pub async fn sweep(
                 }
             }
             Ok(CloseOutcome::GaveUp) => {
-                error!(
-                    lease_id,
-                    attempts = MAX_CLOSE_ATTEMPTS,
-                    "the escrow of a finished workload is still open and every try to close it \
-                     failed: what it owes is unpaid, and the tenant can take it back after the \
-                     refund window"
-                );
-                done.insert(lease_id);
+                if given_up.insert(lease_id) {
+                    error!(
+                        lease_id,
+                        attempts = MAX_CLOSE_ATTEMPTS,
+                        "the escrow of a finished workload is still open and every try to close \
+                         it failed: what it owes is unpaid, and the tenant can take it back after \
+                         the refund window"
+                    );
+                }
+                // With something still to remove, the lease is read again: the
+                // escrow can close by another path.
+                if !unfinished.contains(lease_id.to_string().as_str()) {
+                    done.insert(lease_id);
+                }
             }
             Ok(CloseOutcome::BudgetSpent) => {
                 warn!("the daily fee budget is spent; escrows left open wait");
@@ -532,6 +540,63 @@ mod tests {
 
         assert_eq!(*retirer.removed.lock().unwrap(), ["workload-7"]);
         assert!(chain.submissions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_given_up_closing_is_followed_by_the_removal_once_the_escrow_closes() {
+        let chain = TestChain::new();
+        let agent = agent(WorkloadPhase::Failed);
+        agent.state.retire_workload("workload-7").unwrap();
+        escrow(&chain, &agent.account, 0);
+        let genesis = chain.signing_genesis_hash().await.unwrap();
+        agent
+            .state
+            .put_closing_attempt(
+                &genesis,
+                7,
+                &ClosingAttempt {
+                    since_block: 0,
+                    attempts: MAX_CLOSE_ATTEMPTS,
+                },
+            )
+            .unwrap();
+        let retirer = Retirer::new(&agent, &chain);
+        let timing = SubmitTiming::default();
+        let closer = Closer {
+            verifier: &chain,
+            identity: &agent.identity,
+            account: &agent.account,
+            local_state: &agent.state,
+            retirer: &retirer,
+            wait_blocks: 10,
+            daily_limit: 20,
+            timing: &timing,
+        };
+        let (mut done, mut given_up) = (BTreeSet::new(), BTreeSet::new());
+
+        sweep(&closer, NOW, &mut done, &mut given_up).await.unwrap();
+        assert!(done.is_empty());
+        assert!(retirer.removed.lock().unwrap().is_empty());
+
+        // The tenant takes a refund.
+        escrow(&chain, &agent.account, 1);
+        sweep(&closer, NOW, &mut done, &mut given_up).await.unwrap();
+        assert_eq!(*retirer.removed.lock().unwrap(), ["workload-7"]);
+    }
+
+    #[tokio::test]
+    async fn a_missing_escrow_entry_removes_what_was_made_final() {
+        let chain = TestChain::new();
+        let agent = agent(WorkloadPhase::Failed);
+        agent.state.retire_workload("workload-7").unwrap();
+        let retirer = Retirer::new(&agent, &chain);
+
+        assert_eq!(
+            close_with(&chain, &agent, &retirer, 10, 100).await,
+            CloseOutcome::NothingToClose
+        );
+
+        assert_eq!(*retirer.removed.lock().unwrap(), ["workload-7"]);
     }
 
     async fn close(chain: &TestChain, agent: &Agent, head: u64) -> CloseOutcome {

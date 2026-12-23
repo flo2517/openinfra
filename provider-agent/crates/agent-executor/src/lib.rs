@@ -2912,6 +2912,11 @@ impl DockerExecutor {
             if record.phase == WorkloadPhase::Stopped {
                 continue;
             }
+            // A stop that has not finished stays a stop: the lease pass
+            // completes it (ADR-079).
+            if record.phase == WorkloadPhase::Stopping {
+                continue;
+            }
             let Some(container_id) = record.container_id.as_deref() else {
                 if record.phase.consumes_capacity() {
                     record.phase = WorkloadPhase::Failed;
@@ -2970,8 +2975,6 @@ impl DockerExecutor {
                             record.phase = WorkloadPhase::Failed;
                             self.erase_secrets(&record.workload_id);
                         }
-                    } else if record.phase == WorkloadPhase::Stopping {
-                        record.phase = WorkloadPhase::Stopped;
                     } else {
                         record.phase = WorkloadPhase::Failed;
                     }
@@ -3071,6 +3074,7 @@ impl DockerExecutor {
             .map(|duration| duration.as_secs() as i64)
             .unwrap_or(0);
         self.stop_unenforced().await?;
+        self.forget_removed_containers().await?;
         let mut stopped = Vec::new();
         for record in self.state.workloads()? {
             // A failed workload is stopped too: its container, or one that
@@ -3105,6 +3109,7 @@ impl DockerExecutor {
                 }
             }
         }
+        self.finish_stops().await?;
         Ok(stopped)
     }
 
@@ -3245,6 +3250,13 @@ impl DockerExecutor {
                 record.tenant_network = candidate.tenant_network;
             }
         }
+        if record.phase == WorkloadPhase::Stopping {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "workload {} is being stopped",
+                record.workload_id
+            ))
+            .into());
+        }
         if reservation == Reservation::Existing
             && record.phase == WorkloadPhase::Stopped
             && record.container_id.is_none()
@@ -3262,12 +3274,7 @@ impl DockerExecutor {
                     Ok(observation) => Some(observation),
                     // Removed by someone else: the record forgets it and a new
                     // one is created. Its volumes stay (ADR-079 §4).
-                    Err(ExecutorError::NotFound(_))
-                        if !matches!(
-                            record.phase,
-                            WorkloadPhase::Stopping | WorkloadPhase::Stopped
-                        ) =>
-                    {
+                    Err(ExecutorError::NotFound(_)) if record.phase != WorkloadPhase::Stopped => {
                         record.container_id = None;
                         self.state.store_workload(&record)?;
                         None
@@ -3573,6 +3580,47 @@ impl DockerExecutor {
         }
         self.start_and_confirm(&mut record, &container_id).await?;
         Ok(true)
+    }
+
+    /// Completes the stops that failed, without waiting for the caller to ask
+    /// again.
+    async fn finish_stops(&self) -> Result<()> {
+        for record in self.state.workloads()? {
+            if record.runtime != WorkloadRuntime::Container
+                || record.phase != WorkloadPhase::Stopping
+            {
+                continue;
+            }
+            if let Err(error) = Executor::stop(self, &record.workload_id).await {
+                warn!(workload_id = %record.workload_id, %error, "a stop has not finished; will retry on the next pass");
+            }
+        }
+        Ok(())
+    }
+
+    /// A failed workload whose container was removed gives its slot back. Its
+    /// volumes stay until the stop, the closing or the lease's end (ADR-079 §4).
+    async fn forget_removed_containers(&self) -> Result<()> {
+        let _guard = self.operation_lock.lock().await;
+        for mut record in self.state.workloads()? {
+            if record.runtime != WorkloadRuntime::Container || record.phase != WorkloadPhase::Failed
+            {
+                continue;
+            }
+            let Some(container_id) = record.container_id.as_deref() else {
+                continue;
+            };
+            // Any other answer is a doubt, and the record keeps its container.
+            if matches!(
+                self.engine.inspect(container_id).await,
+                Err(ExecutorError::NotFound(_))
+            ) {
+                info!(workload_id = %record.workload_id, "the container of a failed workload is gone; its slot is free");
+                record.container_id = None;
+                self.state.store_workload(&record)?;
+            }
+        }
+        Ok(())
     }
 
     /// A container whose security rules could not be installed, and that could
@@ -5560,6 +5608,73 @@ mod tests {
             executor.enforce_lease_expiry(now).await.expect("expiry"),
             vec![request.workload_id.clone()]
         );
+    }
+
+    #[tokio::test]
+    async fn a_stop_that_failed_stays_a_stop_after_a_restart() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = new_request();
+        executor.deploy(request.clone()).await.expect("deploy");
+
+        set(&engine.fail_stop, true);
+        assert!(executor.stop(&request.workload_id).await.is_err());
+        executor.recover().await.expect("recover");
+        assert_eq!(
+            phase(&executor, &request.workload_id),
+            WorkloadPhase::Stopping
+        );
+        // A deploy delivered again does not revive it.
+        assert!(executor.deploy(request.clone()).await.is_err());
+
+        // Long before the lease's end, and without the caller asking again.
+        set(&engine.fail_stop, false);
+        executor
+            .enforce_lease_expiry(UNIX_EPOCH)
+            .await
+            .expect("pass");
+        assert_eq!(
+            phase(&executor, &request.workload_id),
+            WorkloadPhase::Stopped
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_workload_whose_container_is_gone_gives_its_slot_back() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = new_request();
+        let container_id = executor.deploy(request.clone()).await.expect("deploy");
+        let mut record = executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        record.phase = WorkloadPhase::Failed;
+        executor.state.store_workload(&record).expect("store");
+
+        // In doubt, the record keeps its container and its slot.
+        set(&engine.fail_inspect, true);
+        executor
+            .enforce_lease_expiry(UNIX_EPOCH)
+            .await
+            .expect("pass");
+        assert!(executor.deploy(new_request()).await.is_err());
+
+        set(&engine.fail_inspect, false);
+        engine.remove(&container_id).await.expect("removed by hand");
+        executor
+            .enforce_lease_expiry(UNIX_EPOCH)
+            .await
+            .expect("pass");
+        let record = executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Failed);
+        assert!(record.container_id.is_none());
+        executor.deploy(new_request()).await.expect("slot is free");
     }
 
     #[tokio::test]

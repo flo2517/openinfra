@@ -209,8 +209,18 @@ func (r *WorkloadResource) Read(ctx context.Context, req resource.ReadRequest, r
 		return
 	}
 	// A lease that is gone or has ended (drift) is removed from state, so the
-	// next plan creates a new workload. Created and Active keep the resource.
+	// next plan creates a new workload. Created and Active keep the resource,
+	// unless the lease was cancelled or abandoned before it started.
 	if !found || leaseEnded(lease.State) {
+		resp.State.RemoveResource(ctx)
+		return
+	}
+	cancelled, err := client.CancelledUnstarted(ctx, uint64(m.LeaseID.ValueInt64()))
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload read", err.Error())
+		return
+	}
+	if cancelled {
 		resp.State.RemoveResource(ctx)
 	}
 }
@@ -289,8 +299,24 @@ func (r *WorkloadResource) Delete(ctx context.Context, req resource.DeleteReques
 		resp.Diagnostics.AddWarning("openinfra_workload stop", "the lease has already ended on chain; nothing to stop")
 		return
 	}
-	if err := client.RequestCompletion(ctx, uint64(m.LeaseID.ValueInt64()), submitWait); err != nil {
+	cancelledCtx, cancelCancelled := context.WithTimeout(ctx, chainTimeout)
+	cancelled, err := client.CancelledUnstarted(cancelledCtx, uint64(m.LeaseID.ValueInt64()))
+	cancelCancelled()
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload read", err.Error())
+		return
+	}
+	if cancelled {
+		resp.Diagnostics.AddWarning("openinfra_workload stop", "the lease was cancelled before it started; nothing to stop")
+		return
+	}
+	outcome, err := client.Stop(ctx, uint64(m.LeaseID.ValueInt64()), submitWait)
+	if err != nil {
 		resp.Diagnostics.AddError("openinfra_workload stop", err.Error())
+		return
+	}
+	if outcome == tenantclient.StopCancelled {
+		resp.Diagnostics.AddWarning("openinfra_workload stop", "the lease had not started and was cancelled; within the cancel window the base scheduling deposit is burned")
 	}
 }
 

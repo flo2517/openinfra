@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -52,7 +53,10 @@ type fakeChain struct {
 	// PR #308): empty = an unseeded round -- the chain's own pre-§2
 	// fallback state (round 0; the round in progress at the mechanism's
 	// upgrade), which the daemon mirrors by passing Committee a nil seed.
-	roundSeedHex   string
+	roundSeedHex string
+	// roundSetSCALE answers the RoundValidators key; nil = no stored set,
+	// so the daemon falls back to activeSetSCALE.
+	roundSetSCALE  []byte
 	submittedCalls [][]byte // decoded call bytes (pallet_index, call_index, ...) per accepted extrinsic
 	// What the Rounds and Evidence maps answer, for every key: whether the
 	// round is closed, and who has a submission on chain.
@@ -91,6 +95,9 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 	defer f.mu.Unlock()
 	switch method {
 	case "state_getRuntimeVersion":
+		// specVersion 32, transactionVersion 21: ADR-045 Amendment 7 (cancel).
+		// specVersion 31, transactionVersion 20: ADR-049 Amendment 4.
+		// specVersion 30, transactionVersion 19: ADR-047 Amendment 3.
 		// specVersion 29, transactionVersion 18: ADR-029 Amendment 1 (escrow).
 		// Before that, specVersion 28, transactionVersion 17, not 27/16: audit #341
 		// (pallet-reputation's three extrinsics removed).
@@ -188,7 +195,7 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 		// #231 slice 2 (ADR-047 §3), and the 18/10 sync for #231 slice 3
 		// (ADR-047 §4 -- settle_provider_reward), and the 20/12 sync for #333
 		// (ADR-049 stage A -- the inert pallet-governance).
-		return map[string]any{"specVersion": 29, "transactionVersion": 18}, nil
+		return map[string]any{"specVersion": 32, "transactionVersion": 21}, nil
 	case "chain_getBlockHash":
 		return fixedHashHex, nil
 	case "chain_getFinalizedHead":
@@ -205,6 +212,13 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 		decoded, err := hex.DecodeString(key[2:])
 		if err != nil {
 			return nil, err
+		}
+		roundSetPrefix := hex.EncodeToString(append(blockchainbridge.Twox128([]byte("NetworkValidator")), blockchainbridge.Twox128([]byte("RoundValidators"))...))
+		if strings.HasPrefix(key[2:], roundSetPrefix) {
+			if f.roundSetSCALE == nil {
+				return nil, nil
+			}
+			return "0x" + hex.EncodeToString(f.roundSetSCALE), nil
 		}
 		switch len(decoded) {
 		case 32: // ActiveValidatorSet: twox128(pallet)+twox128(item), no map key
@@ -374,10 +388,11 @@ func startValidatorLoop(t *testing.T, fake *fakeAgentServer, configure ...func(*
 		t.Fatalf("client identity: %v", err)
 	}
 	challenger := NewChallengeClient(ChallengeClientConfig{
-		Resolver:          resolver,
-		ClientCertificate: clientCert,
-		DialTimeout:       2 * time.Second,
-		ChallengeTimeout:  2 * time.Second,
+		AllowPrivateEndpoints: true, // the test agent listens on loopback
+		Resolver:              resolver,
+		ClientCertificate:     clientCert,
+		DialTimeout:           2 * time.Second,
+		ChallengeTimeout:      2 * time.Second,
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -643,7 +658,19 @@ func TestRunSubmitsNothingForAnUnscorableNetworkDimension(t *testing.T) {
 	for time.Now().Before(deadline) && countEvidenceCalls(chain) < len(Dimensions)-1 {
 		time.Sleep(10 * time.Millisecond)
 	}
-	time.Sleep(200 * time.Millisecond)
+	// The Network probe is retried on a later tick (UnscoredRetryInterval is 10 ms
+	// here). Wait for that retry itself, with a deadline, rather than for a fixed
+	// window: a loaded runner can close a fixed window before the next tick runs.
+	retryDeadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(retryDeadline) {
+		fake.mu.Lock()
+		probes := fake.measureBandwidthCalls
+		fake.mu.Unlock()
+		if probes > DefaultBandwidthProbesPerRound {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	cancel()
 	<-done
 

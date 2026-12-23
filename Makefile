@@ -146,24 +146,21 @@ dev-up:
 		exit 1; \
 	}
 	# On-chain scheduling flag (issue #281, owner decision 2026-12-10):
-	# enable OnChainSchedulingEnabled AFTER the funding step -- the flip is
-	# ADR-038 §8's root act (sudo-wrapped set_on_chain_scheduling) and signs
-	# with the SAME bridge key the funding script just used, so it runs
-	# after that script's own finalized-nonce reads and landing verification
-	# (the #311 review's nonce-contention note). The tool itself makes the
-	# step idempotent and contention-safe: it re-reads the flag from
-	# finalized storage before submitting (already ON => no-op, nothing
-	# submitted), retries the submission on transient failures, waits for
-	# finalization, and reports the READ-BACK value -- never an assumed
-	# success. The tool refuses any chain that is not a dev spec; this
-	# stack's chain is openinfra-dev. A failure here does NOT mean the
-	# stack is down -- same framing as the funding step: rerun `make
-	# dev-up` to retry just the flag.
+	# enable OnChainSchedulingEnabled AFTER the dev validators are registered --
+	# the flip is a governance act (ADR-049 §8): the three dev validators
+	# propose set_on_chain_scheduling(true), vote it, wait out the node image's
+	# `fast-governance` timelock and execute it. The tool is idempotent (the
+	# flag already ON in finalized storage => nothing submitted), waits for
+	# finalization and reports the READ-BACK value. It refuses any chain that is
+	# not a dev spec; this stack's chain is openinfra-dev. A failure here does
+	# NOT mean the stack is down: rerun `make dev-up` to retry just the flag.
 	@echo "dev-up: enabling the on-chain scheduling flag (issue #281, idempotent)..." && \
 	cd control-plane && \
 	SUBSTRATE_RPC_URL="$${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}" \
-	SUBSTRATE_SIGNER_KEY_FILE="$(CURDIR)/deployments/local/certs/bridge-key.pem" \
-	$(GO) run ./cmd/controlplane-admin set-on-chain-scheduling --enable || { \
+	$(GO) run ./cmd/controlplane-admin set-on-chain-scheduling --enable \
+		--validator-key "$(CURDIR)/deployments/local/validators/validator-key.pem" \
+		--validator-key "$(CURDIR)/deployments/local/validators/validator-2-key.pem" \
+		--validator-key "$(CURDIR)/deployments/local/validators/validator-3-key.pem" || { \
 		echo "dev-up: the core stack is up and healthy -- this failure is only in the on-chain scheduling flag (issue #281)." >&2; \
 		echo "dev-up: rerun \`make dev-up\` to retry the flag; no need to \`make dev-clean\` first." >&2; \
 		exit 1; \
