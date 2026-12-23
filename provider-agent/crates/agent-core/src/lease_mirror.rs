@@ -5,20 +5,63 @@
 //! serve, and streams the file it opened once (K3). It never fetches or writes
 //! because of a request (I4).
 
-use crate::lease_layers::{Digest, LeaseLayers, LeaseName};
+use crate::layer_fetch::LiveRead;
+use crate::layer_liveness::{LeaseLiveness, LIVENESS_READ_TIMEOUT};
+use crate::lease_layers::{Digest, LeaseKey, LeaseLayers, LeaseName};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
-/// Where finished, verified blobs live. The fetch path writes a file only after
-/// its digest matched, so this store never re-hashes on a request (I7).
+/// An opened blob: the file the response streams from, and its length taken from that
+/// same file (K3). Opening it is the only way to serve a blob, so a check made when it is
+/// opened is made on the file that is sent (FN7).
+pub struct BlobHandle {
+    pub file: std::fs::File,
+    pub size: u64,
+}
+
+impl std::fmt::Debug for BlobHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlobHandle")
+            .field("size", &self.size)
+            .finish()
+    }
+}
+
+impl PartialEq for BlobHandle {
+    fn eq(&self, other: &Self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        if self.size != other.size {
+            return false;
+        }
+        match (self.file.metadata(), other.file.metadata()) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for BlobHandle {}
+
+/// Opens a file as a blob, with no checks beyond opening it. For stores whose files were
+/// verified when they were written, and for tests.
+pub fn open_plain_blob(path: &std::path::Path) -> Option<BlobHandle> {
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    meta.is_file().then(|| BlobHandle {
+        file,
+        size: meta.len(),
+    })
+}
+
+/// Where finished, verified blobs live. The fetch path writes a file only after its digest
+/// matched. A store that re-checks a file does so in `open_blob`, on the file it returns.
 pub trait BlobStore: Send + Sync {
-    fn blob_path(&self, digest: &Digest) -> Option<PathBuf>;
+    fn open_blob(&self, digest: &Digest) -> Option<BlobHandle>;
 }
 
 #[derive(Debug, Clone)]
@@ -80,7 +123,7 @@ pub fn listener_config(enabled: bool, bind: &str) -> Result<ListenerConfig, Star
 pub struct NoBlobs;
 
 impl BlobStore for NoBlobs {
-    fn blob_path(&self, _digest: &Digest) -> Option<PathBuf> {
+    fn open_blob(&self, _digest: &Digest) -> Option<BlobHandle> {
         None
     }
 }
@@ -98,9 +141,17 @@ pub fn check_bind(addr: SocketAddr) -> Result<(), StartError> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Decision {
     Status(u16),
-    /// Send the file at `path`. `manifest_media_type` is set for manifests only.
+    /// The lease covers the request. The serve path still checks liveness and opens the blob
+    /// (FN7), so nothing is read from the store here.
+    Lookup {
+        key: LeaseKey,
+        name: LeaseName,
+        digest: Digest,
+        manifest_media_type: Option<String>,
+    },
+    /// Send the opened blob. `manifest_media_type` is set for manifests only.
     Serve {
-        path: PathBuf,
+        blob: BlobHandle,
         digest: Digest,
         manifest_media_type: Option<String>,
     },
@@ -114,7 +165,6 @@ pub fn decide(
     path: &str,
     own_address: &str,
     leases: &LeaseLayers,
-    blobs: &dyn BlobStore,
 ) -> Decision {
     if host != Some(own_address) {
         return Decision::Status(403);
@@ -143,9 +193,10 @@ pub fn decide(
         }
         None
     };
-    match blobs.blob_path(&digest) {
-        Some(path) => Decision::Serve {
-            path,
+    match leases.key_of_name(&name) {
+        Some(key) => Decision::Lookup {
+            key,
+            name,
             digest,
             manifest_media_type,
         },
@@ -188,12 +239,92 @@ struct Slots {
     per_lease: Mutex<HashMap<LeaseName, Arc<Semaphore>>>,
 }
 
+/// How long a Live answer for a lease is reused (BS4). Unknown and Ended are never reused.
+pub const LIVE_REUSE: Duration = Duration::from_secs(10);
+
+/// What the serve path needs to judge a lease: the liveness answer (FN7), if the Agent has a
+/// chain source, the Live answers recently seen per lease (BS4), and one read at a time per
+/// lease (BS7).
+pub struct Gate {
+    liveness: Option<LeaseLiveness>,
+    live_seen: Mutex<HashMap<LeaseKey, std::time::Instant>>,
+    turns: Mutex<HashMap<LeaseKey, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl Gate {
+    pub fn new(liveness: Option<LeaseLiveness>) -> Self {
+        Self {
+            liveness,
+            live_seen: Mutex::new(HashMap::new()),
+            turns: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Whether a Live answer for the lease is still fresh.
+    fn seen_live(&self, key: LeaseKey) -> bool {
+        self.live_seen
+            .lock()
+            .is_ok_and(|seen| seen.get(&key).is_some_and(|at| at.elapsed() < LIVE_REUSE))
+    }
+
+    /// The liveness answer for a lease, read off the async thread. Without a liveness answer,
+    /// or when the read fails, times out, or is Unknown, the answer is Unknown and the request
+    /// waits (503). Only a Live answer is reused, for `LIVE_REUSE`. Only one read runs per lease
+    /// at a time: a request that waits for it reuses its answer (BS7). An Unknown answer leaves
+    /// a fresh Live in place, and an Ended answer removes it (BS4, BS7).
+    async fn live(&self, key: LeaseKey) -> LiveRead {
+        let Some(liveness) = self.liveness.clone() else {
+            return LiveRead::Unknown;
+        };
+        if self.seen_live(key) {
+            return LiveRead::Live;
+        }
+        let turn = match self.turns.lock() {
+            Ok(mut turns) => turns
+                .entry(key)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone(),
+            Err(_) => return LiveRead::Unknown,
+        };
+        let _turn = turn.lock().await;
+        if self.seen_live(key) {
+            return LiveRead::Live;
+        }
+        let tenant = key.tenant;
+        let read = tokio::time::timeout(
+            LIVENESS_READ_TIMEOUT + Duration::from_secs(1),
+            tokio::task::spawn_blocking(move || liveness(tenant, key.lease)),
+        )
+        .await;
+        let answer = match read {
+            Ok(Ok(answer)) => answer,
+            _ => LiveRead::Unknown,
+        };
+        if let Ok(mut seen) = self.live_seen.lock() {
+            match answer {
+                LiveRead::Live => {
+                    // BS8: entries older than the reuse window are dropped when one is added.
+                    seen.retain(|_, at| at.elapsed() < LIVE_REUSE);
+                    seen.insert(key, std::time::Instant::now());
+                }
+                LiveRead::Ended => {
+                    seen.remove(&key);
+                }
+                LiveRead::Unknown => {}
+            }
+        }
+        answer
+    }
+}
+
 /// Starts the listener. Refuses unless `config.enabled` is set and the bind is
 /// loopback (K2). The caller gets the bound address and a task to keep running.
+/// `liveness` is the finalized-lease answer (FN7). Without it every blob request waits (503).
 pub async fn serve(
     leases: Arc<RwLock<LeaseLayers>>,
     blobs: Arc<dyn BlobStore>,
     config: ListenerConfig,
+    liveness: Option<LeaseLiveness>,
 ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), StartError> {
     if !config.enabled {
         return Err(StartError::Disabled);
@@ -206,6 +337,11 @@ pub async fn serve(
         .local_addr()
         .map_err(|e| StartError::Bind(e.to_string()))?;
     let own_address = format!("{}:{}", own.ip(), own.port());
+    let shared = Arc::new(Shared {
+        leases,
+        blobs,
+        gate: Gate::new(liveness),
+    });
     let slots = Arc::new(Slots {
         total: Arc::new(Semaphore::new(config.max_slots)),
         unnamed: Arc::new(Semaphore::new(config.max_unnamed)),
@@ -223,8 +359,7 @@ pub async fn serve(
                     continue;
                 }
             };
-            let leases = leases.clone();
-            let blobs = blobs.clone();
+            let shared = shared.clone();
             let slots = slots.clone();
             let own_address = own_address.clone();
             let config = config.clone();
@@ -240,15 +375,7 @@ pub async fn serve(
                     let _ = write_status(&mut stream, 503).await;
                     return;
                 };
-                let work = handle(
-                    &mut stream,
-                    &own_address,
-                    &leases,
-                    blobs.as_ref(),
-                    &slots,
-                    unnamed,
-                    &config,
-                );
+                let work = handle(&mut stream, &own_address, shared, &slots, unnamed, &config);
                 // A stalled reader or a slow body is dropped at the deadline (I6).
                 let _ = tokio::time::timeout(config.response_deadline, work).await;
             });
@@ -275,11 +402,17 @@ fn lease_slots(slots: &Slots, leases: &RwLock<LeaseLayers>, name: &LeaseName) ->
         .clone()
 }
 
+/// What every connection shares: the lease table, the blob store, and the liveness gate.
+struct Shared {
+    leases: Arc<RwLock<LeaseLayers>>,
+    blobs: Arc<dyn BlobStore>,
+    gate: Gate,
+}
+
 async fn handle(
     stream: &mut TcpStream,
     own_address: &str,
-    leases: &RwLock<LeaseLayers>,
-    blobs: &dyn BlobStore,
+    shared: Arc<Shared>,
     slots: &Slots,
     unnamed: tokio::sync::OwnedSemaphorePermit,
     config: &ListenerConfig,
@@ -313,7 +446,8 @@ async fn handle(
     // Any other connection answers at once and frees its unnamed slot.
     let named = parse_target(&path).map(|(name, _, _)| name);
     let live = match &named {
-        Some(name) => leases
+        Some(name) => shared
+            .leases
             .read()
             .map_err(|_| std::io::Error::other("lease table poisoned"))?
             .entry_by_name(name)
@@ -322,7 +456,7 @@ async fn handle(
     };
     let (_lease_permit, _total_permit) = if live {
         let name = named.as_ref().expect("live implies named");
-        let Ok(lease_permit) = lease_slots(slots, leases, name).try_acquire_owned() else {
+        let Ok(lease_permit) = lease_slots(slots, &shared.leases, name).try_acquire_owned() else {
             return write_status(stream, 503).await;
         };
         let Ok(total_permit) = slots.total.clone().try_acquire_owned() else {
@@ -336,28 +470,46 @@ async fn handle(
     };
 
     let decision = {
-        let guard = leases
+        let guard = shared
+            .leases
             .read()
             .map_err(|_| std::io::Error::other("lease table poisoned"))?;
-        decide(&method, host.as_deref(), &path, own_address, &guard, blobs)
+        decide(&method, host.as_deref(), &path, own_address, &guard)
+    };
+    let decision = match decision {
+        Decision::Lookup {
+            key,
+            digest,
+            manifest_media_type,
+            ..
+        } => {
+            let found = Found {
+                key,
+                digest,
+                manifest_media_type,
+            };
+            resolve(
+                &found,
+                (&method, host.as_deref(), &path, own_address),
+                &shared.leases,
+                &shared.blobs,
+                &shared.gate,
+            )
+            .await
+        }
+        other => other,
     };
     match decision {
         Decision::Status(code) => write_status(stream, code).await,
+        Decision::Lookup { .. } => write_status(stream, 404).await,
         Decision::Serve {
-            path,
+            blob,
             digest,
             manifest_media_type,
         } => {
-            // K3: open once, take the length from that handle, send exactly that many bytes.
-            let file = match tokio::fs::File::open(&path).await {
-                Ok(file) => file,
-                Err(_) => return write_status(stream, 404).await,
-            };
-            let meta = file.metadata().await?;
-            if !meta.is_file() {
-                return write_status(stream, 404).await;
-            }
-            let len = meta.len();
+            // K3: the length comes from the opened handle, and exactly that many bytes are sent.
+            let len = blob.size;
+            let file = tokio::fs::File::from_std(blob.file);
             let mut head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nDocker-Content-Digest: {digest}\r\nConnection: close\r\n"
             );
@@ -372,6 +524,58 @@ async fn handle(
             }
             stream.shutdown().await
         }
+    }
+}
+
+/// A request the lease table covers, waiting for its liveness answer and its blob (FN7).
+struct Found {
+    key: LeaseKey,
+    digest: Digest,
+    manifest_media_type: Option<String>,
+}
+
+/// Judges a covered request off the lease table's lock, in three steps:
+/// 1. the liveness answer for its lease: Live goes on, Ended is 404, Unknown is 503;
+/// 2. the table again, because the lease may have ended while the answer was read: a request
+///    the table no longer covers is answered as the table now says (404);
+/// 3. the blob, opened and checked on a blocking thread, so a first hash never runs on the
+///    async thread. A blob that is missing or fails its check is 404.
+async fn resolve(
+    found: &Found,
+    (method, host, path, own_address): (&str, Option<&str>, &str, &str),
+    leases: &RwLock<LeaseLayers>,
+    blobs: &Arc<dyn BlobStore>,
+    gate: &Gate,
+) -> Decision {
+    match gate.live(found.key).await {
+        LiveRead::Live => {}
+        LiveRead::Ended => return Decision::Status(404),
+        LiveRead::Unknown => return Decision::Status(503),
+    }
+    let again = {
+        let Ok(guard) = leases.read() else {
+            return Decision::Status(503);
+        };
+        decide(method, host, path, own_address, &guard)
+    };
+    match again {
+        Decision::Lookup { key, .. } if key == found.key => {}
+        Decision::Lookup { .. } => return Decision::Status(404),
+        other => return other,
+    }
+    let blobs = Arc::clone(blobs);
+    let digest = found.digest.clone();
+    let opened = tokio::task::spawn_blocking(move || blobs.open_blob(&digest))
+        .await
+        .ok()
+        .flatten();
+    match opened {
+        Some(blob) => Decision::Serve {
+            blob,
+            digest: found.digest.clone(),
+            manifest_media_type: found.manifest_media_type.clone(),
+        },
+        None => Decision::Status(404),
     }
 }
 
@@ -426,13 +630,40 @@ mod tests {
 
     struct Files {
         _dir: tempfile::TempDir,
-        map: HashMap<Digest, PathBuf>,
+        map: HashMap<Digest, std::path::PathBuf>,
     }
 
     impl BlobStore for Files {
-        fn blob_path(&self, digest: &Digest) -> Option<PathBuf> {
-            self.map.get(digest).cloned()
+        fn open_blob(&self, digest: &Digest) -> Option<BlobHandle> {
+            self.map.get(digest).and_then(|path| open_plain_blob(path))
         }
+    }
+
+    /// A liveness answer that says every lease is live.
+    fn live_always() -> Option<LeaseLiveness> {
+        Some(Arc::new(|_, _| LiveRead::Live))
+    }
+
+    /// A liveness answer of the given kind.
+    fn live_with(answer: LiveRead) -> Option<LeaseLiveness> {
+        Some(Arc::new(move |_, _| answer))
+    }
+
+    /// Sends one request to the listener and returns the status line of its answer.
+    async fn status_of(addr: SocketAddr, request_target: &str) -> String {
+        use tokio::io::AsyncReadExt as _;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let request = format!("GET {request_target} HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+        tokio::io::AsyncWriteExt::write_all(&mut stream, request.as_bytes())
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        stream.read_to_end(&mut out).await.unwrap();
+        String::from_utf8_lossy(&out)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string()
     }
 
     fn files(items: &[(&Digest, &[u8])]) -> Files {
@@ -486,9 +717,9 @@ mod tests {
 
     struct Counting<'a>(&'a Files, AtomicU32);
     impl BlobStore for Counting<'_> {
-        fn blob_path(&self, digest: &Digest) -> Option<PathBuf> {
+        fn open_blob(&self, digest: &Digest) -> Option<BlobHandle> {
             self.1.fetch_add(1, Ordering::SeqCst);
-            self.0.blob_path(digest)
+            self.0.open_blob(digest)
         }
     }
 
@@ -496,17 +727,16 @@ mod tests {
     #[test]
     fn a_manifest_is_served_for_its_own_lease() {
         let (leases, name, _c, cb, m, mb) = open_lease();
-        let store = files(&[(&m, &mb), (&Digest::of(&cb), &cb)]);
+        let _store = files(&[(&m, &mb), (&Digest::of(&cb), &cb)]);
         assert!(matches!(
             decide(
                 "GET",
                 Some(OWN),
                 &target(&name, &m, "manifests"),
                 OWN,
-                &leases,
-                &store
+                &leases
             ),
-            Decision::Serve {
+            Decision::Lookup {
                 manifest_media_type: Some(_),
                 ..
             }
@@ -517,10 +747,9 @@ mod tests {
                 Some(OWN),
                 &target(&name, &m, "manifests"),
                 OWN,
-                &leases,
-                &store
+                &leases
             ),
-            Decision::Serve { .. }
+            Decision::Lookup { .. }
         ));
     }
 
@@ -528,7 +757,7 @@ mod tests {
     #[test]
     fn another_leases_name_for_the_same_manifest_is_refused() {
         let (leases, _name, _c, cb, m, mb) = open_lease();
-        let store = files(&[(&m, &mb), (&Digest::of(&cb), &cb)]);
+        let _store = files(&[(&m, &mb), (&Digest::of(&cb), &cb)]);
         let other = LeaseName::random();
         assert_eq!(
             decide(
@@ -536,8 +765,7 @@ mod tests {
                 Some(OWN),
                 &target(&other, &m, "manifests"),
                 OWN,
-                &leases,
-                &store
+                &leases
             ),
             Decision::Status(404)
         );
@@ -547,7 +775,7 @@ mod tests {
     #[test]
     fn a_manifest_request_is_refused_when_its_blob_is_not_covered() {
         let (_leases, _name, _c, cb, m, mb) = open_lease();
-        let store = files(&[(&m, &mb), (&Digest::of(&cb), &cb)]);
+        let _store = files(&[(&m, &mb), (&Digest::of(&cb), &cb)]);
         let mut fresh = LeaseLayers::new();
         let name = fresh.open_lease(key());
         fresh.record_opened(key(), &m).unwrap();
@@ -557,8 +785,7 @@ mod tests {
                 Some(OWN),
                 &target(&name, &m, "manifests"),
                 OWN,
-                &fresh,
-                &store
+                &fresh
             ),
             Decision::Status(404)
         );
@@ -577,8 +804,7 @@ mod tests {
                 Some(OWN),
                 &target(&unknown, &m, "manifests"),
                 OWN,
-                &leases,
-                &counting
+                &leases
             ),
             Decision::Status(404)
         );
@@ -589,27 +815,19 @@ mod tests {
     #[test]
     fn a_wrong_host_header_is_refused() {
         let (leases, name, _c, cb, m, mb) = open_lease();
-        let store = files(&[(&m, &mb), (&Digest::of(&cb), &cb)]);
+        let _store = files(&[(&m, &mb), (&Digest::of(&cb), &cb)]);
         assert_eq!(
             decide(
                 "GET",
                 Some("evil.example:5055"),
                 &target(&name, &m, "manifests"),
                 OWN,
-                &leases,
-                &store
+                &leases
             ),
             Decision::Status(403)
         );
         assert_eq!(
-            decide(
-                "GET",
-                None,
-                &target(&name, &m, "manifests"),
-                OWN,
-                &leases,
-                &store
-            ),
+            decide("GET", None, &target(&name, &m, "manifests"), OWN, &leases),
             Decision::Status(403)
         );
     }
@@ -618,10 +836,10 @@ mod tests {
     #[test]
     fn tags_writes_and_bad_digests_are_refused() {
         let (leases, name, _c, cb, m, mb) = open_lease();
-        let store = files(&[(&m, &mb), (&Digest::of(&cb), &cb)]);
+        let _store = files(&[(&m, &mb), (&Digest::of(&cb), &cb)]);
         let tag = format!("/v2/{}/manifests/latest", name.as_hex());
         assert_eq!(
-            decide("GET", Some(OWN), &tag, OWN, &leases, &store),
+            decide("GET", Some(OWN), &tag, OWN, &leases),
             Decision::Status(404)
         );
         assert_eq!(
@@ -630,14 +848,13 @@ mod tests {
                 Some(OWN),
                 &target(&name, &m, "manifests"),
                 OWN,
-                &leases,
-                &store
+                &leases
             ),
             Decision::Status(405)
         );
         let bad = format!("/v2/{}/blobs/sha256:ABC", name.as_hex());
         assert_eq!(
-            decide("GET", Some(OWN), &bad, OWN, &leases, &store),
+            decide("GET", Some(OWN), &bad, OWN, &leases),
             Decision::Status(404)
         );
     }
@@ -652,7 +869,9 @@ mod tests {
             ..ListenerConfig::default()
         };
         assert_eq!(
-            serve(leases.clone(), blobs.clone(), off).await.err(),
+            serve(leases.clone(), blobs.clone(), off, live_always())
+                .await
+                .err(),
             Some(StartError::Disabled)
         );
         let public = ListenerConfig {
@@ -661,7 +880,7 @@ mod tests {
             ..ListenerConfig::default()
         };
         assert!(matches!(
-            serve(leases, blobs, public).await,
+            serve(leases, blobs, public, live_always()).await,
             Err(StartError::NotLoopback(_))
         ));
     }
@@ -718,6 +937,7 @@ mod tests {
             leases,
             blobs,
             config_on_loopback(4, 2, 2, Duration::from_millis(200)),
+            live_always(),
         )
         .await
         .unwrap();
@@ -745,7 +965,7 @@ mod tests {
             read_timeout: Duration::from_millis(300),
             ..ListenerConfig::default()
         };
-        let (addr, _task) = serve(leases, store, config).await.unwrap();
+        let (addr, _task) = serve(leases, store, config, live_always()).await.unwrap();
         let _idle = TcpStream::connect(addr).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         let mut stream = TcpStream::connect(addr).await.unwrap();
@@ -775,6 +995,7 @@ mod tests {
             leases,
             store,
             config_on_loopback(8, 2, 4, Duration::from_secs(5)),
+            live_always(),
         )
         .await
         .unwrap();
@@ -807,7 +1028,7 @@ mod tests {
             bind: "127.0.0.1:0".parse().unwrap(),
             ..ListenerConfig::default()
         };
-        let (addr, _task) = serve(leases, store, config).await.unwrap();
+        let (addr, _task) = serve(leases, store, config, live_always()).await.unwrap();
         for _round in 0..20 {
             let mut clients = Vec::new();
             for _ in 0..6 {
@@ -834,5 +1055,133 @@ mod tests {
                 );
             }
         }
+    }
+
+    // FN7: a blob the store does not hold is 404, even for a live covered lease.
+    #[tokio::test]
+    async fn a_blob_missing_from_the_store_is_404() {
+        let (leases, name, _c, cb, m, mb) = open_lease();
+        let store = files(&[(&m, &mb)]);
+        let (addr, _task) = serve(
+            Arc::new(RwLock::new(leases)),
+            Arc::new(store),
+            config_on_loopback(8, 2, 4, Duration::from_secs(5)),
+            live_always(),
+        )
+        .await
+        .unwrap();
+        let answer = status_of(addr, &target(&name, &Digest::of(&cb), "blobs")).await;
+        assert!(answer.starts_with("HTTP/1.1 404"), "{answer}");
+    }
+
+    // FN7: a lease that ends while its liveness is read is not served, because the table is
+    // read again after the answer.
+    #[tokio::test]
+    async fn a_lease_that_ends_while_its_liveness_is_read_is_404() {
+        let (leases, name, _c, cb, m, mb) = open_lease();
+        let store = files(&[(&m, &mb), (&Digest::of(&cb), &cb)]);
+        let leases = Arc::new(RwLock::new(leases));
+        let ending = leases.clone();
+        let liveness: Option<LeaseLiveness> = Some(Arc::new(move |_, _| {
+            ending.write().unwrap().end_lease(key(), OWN);
+            LiveRead::Live
+        }));
+        let (addr, _task) = serve(
+            leases,
+            Arc::new(store),
+            config_on_loopback(8, 2, 4, Duration::from_secs(5)),
+            liveness,
+        )
+        .await
+        .unwrap();
+        let answer = status_of(addr, &target(&name, &Digest::of(&cb), "blobs")).await;
+        assert!(answer.starts_with("HTTP/1.1 404"), "{answer}");
+    }
+
+    // FN7: an Unknown liveness answer waits (503); so does having no chain source at all.
+    #[tokio::test]
+    async fn an_unknown_or_missing_liveness_answer_is_503() {
+        for liveness in [live_with(LiveRead::Unknown), None] {
+            let (leases, name, _c, cb, m, mb) = open_lease();
+            let store = files(&[(&m, &mb), (&Digest::of(&cb), &cb)]);
+            let (addr, _task) = serve(
+                Arc::new(RwLock::new(leases)),
+                Arc::new(store),
+                config_on_loopback(8, 2, 4, Duration::from_secs(5)),
+                liveness,
+            )
+            .await
+            .unwrap();
+            let answer = status_of(addr, &target(&name, &Digest::of(&cb), "blobs")).await;
+            assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+        }
+    }
+
+    // FN7: an Ended liveness answer is 404.
+    #[tokio::test]
+    async fn an_ended_liveness_answer_is_404() {
+        let (leases, name, _c, cb, m, mb) = open_lease();
+        let store = files(&[(&m, &mb), (&Digest::of(&cb), &cb)]);
+        let (addr, _task) = serve(
+            Arc::new(RwLock::new(leases)),
+            Arc::new(store),
+            config_on_loopback(8, 2, 4, Duration::from_secs(5)),
+            live_with(LiveRead::Ended),
+        )
+        .await
+        .unwrap();
+        let answer = status_of(addr, &target(&name, &Digest::of(&cb), "blobs")).await;
+        assert!(answer.starts_with("HTTP/1.1 404"), "{answer}");
+    }
+
+    // BS5: a slow check of a large blob runs off the lease table's lock, so the table stays
+    // free for every other tenant while it runs.
+    struct SlowStore {
+        inner: Files,
+        entered: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl BlobStore for SlowStore {
+        fn open_blob(&self, digest: &Digest) -> Option<BlobHandle> {
+            self.entered.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(400));
+            self.inner.open_blob(digest)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_blob_check_does_not_hold_the_lease_table() {
+        use std::sync::atomic::AtomicBool;
+
+        let (leases, name, _c, cb, m, mb) = open_lease();
+        let entered = Arc::new(AtomicBool::new(false));
+        let store = SlowStore {
+            inner: files(&[(&m, &mb), (&Digest::of(&cb), &cb)]),
+            entered: entered.clone(),
+        };
+        let leases = Arc::new(RwLock::new(leases));
+        let (addr, _task) = serve(
+            leases.clone(),
+            Arc::new(store),
+            config_on_loopback(8, 2, 4, Duration::from_secs(5)),
+            live_always(),
+        )
+        .await
+        .unwrap();
+        let request = target(&name, &Digest::of(&cb), "blobs");
+        let answer = tokio::spawn(async move { status_of(addr, &request).await });
+        for _ in 0..400 {
+            if entered.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(entered.load(Ordering::SeqCst), "the check never ran");
+        assert!(
+            leases.try_write().is_ok(),
+            "the lease table is locked while a blob is checked"
+        );
+        let answer = answer.await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
     }
 }

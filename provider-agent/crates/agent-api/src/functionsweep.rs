@@ -47,6 +47,9 @@ pub async fn sweep_once(
                 store
                     .remove_function(lease_id)
                     .map_err(|error| format!("removing lease {lease_id} failed: {error}"))?;
+                store
+                    .clear_function_refusal(lease_id)
+                    .map_err(|error| format!("clearing lease {lease_id} failed: {error}"))?;
                 report.removed.push(lease_id);
             }
             Err(_) => report.unreadable.push(lease_id),
@@ -55,12 +58,114 @@ pub async fn sweep_once(
     Ok(report)
 }
 
-/// A function restored after a restart: registered without a tenant, so it is refused, and
-/// waiting for its tenant's image to be fetched again for its lease (ADR-077 I2).
+/// A function waiting for its tenant's image: delivered (new) or restored after a restart
+/// (ADR-077 I2). It is registered only once its image is fetched and pulled (FN7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingTie {
     pub declaration: FunctionDeclaration,
     pub lease_end_unix: u64,
+    /// Pulls that failed so far. A failed pull is retried after a growing wait.
+    pub failed_pulls: u32,
+    /// The earliest unix second of the next attempt.
+    pub next_attempt_unix: u64,
+}
+
+impl PendingTie {
+    pub fn new(declaration: FunctionDeclaration, lease_end_unix: u64) -> Self {
+        Self {
+            declaration,
+            lease_end_unix,
+            failed_pulls: 0,
+            next_attempt_unix: 0,
+        }
+    }
+}
+
+/// How many functions are prepared (fetched and pulled) at once. At most one per tenant runs at a
+/// time, so a slow image holds one slot and never the other tenants (FN10).
+pub const FUNCTION_PREPARE_AT_ONCE: usize = 4;
+
+/// A pull that fails this many times refuses its function for good.
+pub const MAX_FAILED_PULLS: u32 = 6;
+/// The longest wait between two tries of a failed pull, in seconds.
+pub const MAX_PULL_WAIT_SECS: u64 = 600;
+
+/// The wait after the `failed`-th failed pull: 15 seconds, doubling, capped at ten minutes.
+pub fn pull_wait_secs(failed: u32) -> u64 {
+    15u64
+        .saturating_mul(1u64 << failed.min(16))
+        .min(MAX_PULL_WAIT_SECS)
+}
+
+/// Why a pull did not give the image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PullError {
+    /// The daemon holds a different image under this reference: final, the function is refused.
+    Mismatch(String),
+    /// The pull failed or timed out: retried after a wait.
+    Failed(String),
+}
+
+/// Pulls a fetched function's serving reference into the Docker daemon and checks it (FN7).
+#[async_trait::async_trait]
+pub trait FunctionImagePull: Send + Sync {
+    async fn pull(
+        &self,
+        tenant: TenantAccount,
+        lease_id: u64,
+        digest: &str,
+    ) -> Result<(), PullError>;
+}
+
+/// The pull used while no image layers mirror is configured: every pull fails. The fetch is
+/// NotYet in that case, so a pull is never reached in production.
+pub struct NotWiredPull;
+
+#[async_trait::async_trait]
+impl FunctionImagePull for NotWiredPull {
+    async fn pull(
+        &self,
+        _tenant: TenantAccount,
+        _lease_id: u64,
+        _digest: &str,
+    ) -> Result<(), PullError> {
+        Err(PullError::Failed(
+            "the image layers mirror is off".to_string(),
+        ))
+    }
+}
+
+/// Functions waiting for their image. A delivery adds one and wakes the pass at once. The pass
+/// takes them all at the start of each round, and a newer entry for the same lease replaces it.
+#[derive(Default)]
+pub struct PendingTies {
+    queue: std::sync::Mutex<BTreeMap<u64, PendingTie>>,
+    wake: tokio::sync::Notify,
+}
+
+impl PendingTies {
+    pub fn enqueue(&self, lease_id: u64, pending: PendingTie) {
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.insert(lease_id, pending);
+        }
+        self.wake.notify_one();
+    }
+
+    /// Takes every queued entry, leaving the queue empty.
+    pub fn take(&self) -> BTreeMap<u64, PendingTie> {
+        self.queue
+            .lock()
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default()
+    }
+
+    /// Waits for a delivery or for `period`, whichever comes first.
+    pub async fn wait(&self, period: std::time::Duration) {
+        tokio::select! {
+            _ = self.wake.notified() => {}
+            _ = tokio::time::sleep(period) => {}
+        }
+    }
 }
 
 /// What one recovery pass did, for the log.
@@ -68,29 +173,38 @@ pub struct PendingTie {
 pub struct TieReport {
     /// Tied: the function is registered with its tenant and serves again.
     pub tied: Vec<u64>,
-    /// Still waiting for the fetch (not yet, or the chain could not be read); tried again.
+    /// Still waiting for the fetch or the pull (not yet, a failed pull, or the chain could not be
+    /// read); tried again.
     pub waiting: Vec<u64>,
     /// The chain could not be read for these leases; they stay refused and are tried again.
     pub unreadable: Vec<u64>,
     /// The lease ended: the function is gone.
     pub ended: Vec<u64>,
+    /// A newer delivery or a removed store entry replaced the pending one (FN5): dropped here.
+    pub superseded: Vec<u64>,
     /// Refused for good: the function stays refused, with the reason.
     pub refused: Vec<(u64, String)>,
 }
 
 /// One recovery pass at unix second `now`. A lease is read from the finalized chain, so the
-/// tenant comes from the chain (`consumer`), never from a local file. Each pending function
-/// is fetched for its lease; the three outcomes are the ones the fetch reports.
+/// tenant comes from the chain (`consumer`), never from a local file. Each pending function is
+/// fetched for its lease, then pulled into the daemon, and only then registered and live. The
+/// store must still hold the pending declaration before anything is fetched (FN5). `tied` runs
+/// for each function that is tied.
+#[allow(clippy::too_many_arguments)]
 pub async fn recover_ties(
     pending: &mut BTreeMap<u64, PendingTie>,
     service: &InvocationService,
     store: &LocalState,
     chain: &dyn ChainVerifier,
     fetch: &dyn FunctionImageFetch,
+    pull: &dyn FunctionImagePull,
     registry: &dyn FunctionRegistry,
+    tied: &dyn Fn(u64),
     now: u64,
 ) -> TieReport {
     let mut report = TieReport::default();
+    let stored = store.functions();
     let lease_ids: Vec<u64> = pending.keys().copied().collect();
     for lease_id in lease_ids {
         let lease = match chain.read_lease(lease_id).await {
@@ -106,6 +220,7 @@ pub async fn recover_ties(
                 pending.remove(&lease_id);
                 service.remove(lease_id);
                 let _ = store.remove_function(lease_id);
+                let _ = store.clear_function_refusal(lease_id);
                 report.ended.push(lease_id);
                 continue;
             }
@@ -114,29 +229,119 @@ pub async fn recover_ties(
         let Some(entry) = pending.get(&lease_id).cloned() else {
             continue;
         };
-        match fetch.fetch_for_function(tenant, lease_id, &entry.declaration.image_digest) {
-            Ok(()) => {
-                let mut declaration = entry.declaration.clone();
-                declaration.tenant = Some(tenant);
-                match registry.register(lease_id, &declaration, entry.lease_end_unix) {
-                    Ok(()) => {
-                        pending.remove(&lease_id);
-                        service.mark_live(lease_id, now);
-                        report.tied.push(lease_id);
-                    }
-                    Err(_) => report.waiting.push(lease_id),
-                }
+        // FN5: the store is the truth for the declaration. An entry it no longer matches is stale.
+        let stored_now = match &stored {
+            Ok(all) => all.iter().find(|f| f.lease_id == lease_id),
+            Err(_) => {
+                report.waiting.push(lease_id);
+                continue;
             }
+        };
+        let current = stored_now.is_some_and(|f| {
+            f.image_digest == entry.declaration.image_digest
+                && f.memory_mb == entry.declaration.memory_mb
+                && f.max_duration_ms == entry.declaration.max_duration_ms
+        });
+        if !current {
+            pending.remove(&lease_id);
+            report.superseded.push(lease_id);
+            continue;
+        }
+        if now < entry.next_attempt_unix {
+            report.waiting.push(lease_id);
+            continue;
+        }
+        match fetch.fetch_for_function(tenant, lease_id, &entry.declaration.image_digest) {
+            Ok(()) => match pull
+                .pull(tenant, lease_id, &entry.declaration.image_digest)
+                .await
+            {
+                Ok(()) => {
+                    // FN11: the lease is read again after the download. It must still be live and still
+                    // belong to the tenant the image was fetched for. Only this pass registers, one lease at
+                    // a time, so the check and the registration cannot interleave with another.
+                    let fresh = chain.read_lease(lease_id).await;
+                    let fresh_ok = match &fresh {
+                        Ok(Some(l)) => {
+                            matches!(l.state, LeaseState::Created | LeaseState::Active)
+                                && l.consumer == lease.consumer
+                        }
+                        _ => false,
+                    };
+                    if !fresh_ok {
+                        if fresh.is_err() {
+                            report.waiting.push(lease_id);
+                            continue;
+                        }
+                        pending.remove(&lease_id);
+                        service.remove(lease_id);
+                        let _ = store.remove_function(lease_id);
+                        let _ = store.clear_function_refusal(lease_id);
+                        report.ended.push(lease_id);
+                        continue;
+                    }
+                    let mut declaration = entry.declaration.clone();
+                    declaration.tenant = Some(tenant);
+                    match registry.register(lease_id, &declaration, entry.lease_end_unix) {
+                        Ok(()) => {
+                            pending.remove(&lease_id);
+                            service.mark_live(lease_id, now);
+                            tied(lease_id);
+                            report.tied.push(lease_id);
+                        }
+                        Err(_) => report.waiting.push(lease_id),
+                    }
+                }
+                Err(PullError::Mismatch(reason)) => {
+                    // FN12: a final refusal is kept on disk: the stored entry goes, so a restart cannot retry it.
+                    pending.remove(&lease_id);
+                    service.remove(lease_id);
+                    let _ = store.remove_function(lease_id);
+                    report.refused.push((
+                        lease_id,
+                        format!("the pulled image is not the one declared: {reason}"),
+                    ));
+                    if let Some((_, reason)) = report.refused.last() {
+                        let _ = store.refuse_function(lease_id, reason);
+                    }
+                }
+                Err(PullError::Failed(reason)) => {
+                    let failed = entry.failed_pulls + 1;
+                    if failed >= MAX_FAILED_PULLS {
+                        pending.remove(&lease_id);
+                        service.remove(lease_id);
+                        let _ = store.remove_function(lease_id);
+                        report.refused.push((
+                            lease_id,
+                            format!("the image pull kept failing ({failed} tries): {reason}"),
+                        ));
+                        if let Some((_, reason)) = report.refused.last() {
+                            let _ = store.refuse_function(lease_id, reason);
+                        }
+                    } else if let Some(waiting) = pending.get_mut(&lease_id) {
+                        waiting.failed_pulls = failed;
+                        waiting.next_attempt_unix = now + pull_wait_secs(failed);
+                        report.waiting.push(lease_id);
+                    }
+                }
+            },
             Err(FunctionFetchError::NotYet(_)) => report.waiting.push(lease_id),
             Err(FunctionFetchError::LeaseEnded) => {
                 pending.remove(&lease_id);
                 service.remove(lease_id);
                 let _ = store.remove_function(lease_id);
+                let _ = store.clear_function_refusal(lease_id);
                 report.ended.push(lease_id);
             }
             Err(FunctionFetchError::Refused(reason)) => {
+                // FN12: a final refusal is kept on disk (see above).
                 pending.remove(&lease_id);
+                service.remove(lease_id);
+                let _ = store.remove_function(lease_id);
                 report.refused.push((lease_id, reason));
+                if let Some((_, reason)) = report.refused.last() {
+                    let _ = store.refuse_function(lease_id, reason);
+                }
             }
         }
     }
@@ -236,6 +441,35 @@ mod recovery_tests {
         }
     }
 
+    /// A pull double: the daemon has the image, or the scripted refusal.
+    struct Pull {
+        script: Mutex<std::collections::VecDeque<Result<(), PullError>>>,
+    }
+
+    impl Pull {
+        fn scripted(outcomes: Vec<Result<(), PullError>>) -> Pull {
+            Pull {
+                script: Mutex::new(outcomes.into()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl FunctionImagePull for Pull {
+        async fn pull(
+            &self,
+            _tenant: TenantAccount,
+            _lease: u64,
+            _digest: &str,
+        ) -> Result<(), PullError> {
+            self.script.lock().unwrap().pop_front().unwrap_or(Ok(()))
+        }
+    }
+
+    fn pull_ok() -> Pull {
+        Pull::scripted(Vec::new())
+    }
+
     /// A fetch double with a scripted outcome, recording who it was asked for.
     struct Fetch {
         outcome: Mutex<Result<(), FunctionFetchError>>,
@@ -311,6 +545,8 @@ mod recovery_tests {
                     tenant: None,
                 },
                 lease_end_unix: 1_000,
+                failed_pulls: 0,
+                next_attempt_unix: 0,
             },
         );
         (service, store, pending, dir)
@@ -344,7 +580,9 @@ mod recovery_tests {
             &store,
             &chain,
             &fetch,
+            &pull_ok(),
             &registry,
+            &|_: u64| {},
             10,
         )
         .await;
@@ -378,7 +616,9 @@ mod recovery_tests {
             &store,
             &chain,
             &fetch,
+            &pull_ok(),
             &registry,
+            &|_: u64| {},
             10,
         )
         .await;
@@ -408,7 +648,9 @@ mod recovery_tests {
             &store,
             &chain,
             &fetch,
+            &pull_ok(),
             &registry,
+            &|_: u64| {},
             10,
         )
         .await;
@@ -423,7 +665,9 @@ mod recovery_tests {
             &store,
             &chain,
             &fetch,
+            &pull_ok(),
             &registry,
+            &|_: u64| {},
             20,
         )
         .await;
@@ -445,7 +689,9 @@ mod recovery_tests {
             &store,
             &chain,
             &fetch,
+            &pull_ok(),
             &registry,
+            &|_: u64| {},
             10,
         )
         .await;
@@ -468,7 +714,9 @@ mod recovery_tests {
             &store,
             &chain,
             &fetch,
+            &pull_ok(),
             &registry,
+            &|_: u64| {},
             10,
         )
         .await;
@@ -488,5 +736,237 @@ mod recovery_tests {
             DIGEST,
         );
         assert!(matches!(outcome, Err(FunctionFetchError::NotYet(_))));
+    }
+
+    /// A registry that registers into a real service, so a call can be answered.
+    struct ServiceRegistry {
+        service: Arc<InvocationService>,
+    }
+
+    /// Answers every call with a fixed body.
+    struct Answer;
+
+    #[async_trait]
+    impl InvocationTarget for Answer {
+        async fn run(&self, _lease_id: u64, _body: &[u8]) -> Result<Vec<u8>, String> {
+            Ok(b"answer".to_vec())
+        }
+    }
+
+    impl FunctionRegistry for ServiceRegistry {
+        fn register(
+            &self,
+            lease_id: u64,
+            declaration: &FunctionDeclaration,
+            lease_end_unix: u64,
+        ) -> Result<(), String> {
+            let function = ReservedFunction::new(lease_id, declaration.memory_mb, Arc::new(Answer))
+                .map_err(|error| error.to_string())?
+                .with_bounds(declaration.max_duration_ms, Some(lease_end_unix));
+            self.service.register(function);
+            Ok(())
+        }
+        fn mark_live(&self, lease_id: u64, now_unix: u64) {
+            self.service.mark_live(lease_id, now_unix);
+        }
+    }
+
+    fn agent_api_now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0)
+    }
+
+    fn declared(tenant: u8) -> FunctionDeclaration {
+        FunctionDeclaration {
+            image_digest: DIGEST.to_string(),
+            memory_mb: 128,
+            max_duration_ms: 1_000,
+            tenant: Some(TenantAccount::from_committed_lease([tenant; 32])),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_delivered_function_answers_only_after_its_image_is_pulled_and_tied() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalState::open(dir.path()).unwrap();
+        store
+            .store_function(&agent_core::local_state::StoredFunction {
+                lease_id: 9,
+                image_digest: DIGEST.to_string(),
+                memory_mb: 128,
+                max_duration_ms: 1_000,
+                lease_end_unix: 1_000,
+            })
+            .unwrap();
+        let service = Arc::new(InvocationService::new(Vec::new()));
+        let registry = ServiceRegistry {
+            service: service.clone(),
+        };
+        let chain = chain_with(9, lease(6, LeaseState::Active));
+        let fetch = fetch_with(Ok(()));
+        // A delivery only queues the function (FN7): nothing is registered yet.
+        let queue = PendingTies::default();
+        queue.enqueue(9, PendingTie::new(declared(6), 4_000_000_000));
+        assert!(service.invoke([6; 32], 9, [1; 16], b"", 100).await.is_err());
+        let mut pending = queue.take();
+        let tied = Mutex::new(Vec::new());
+        let report = recover_ties(
+            &mut pending,
+            &service,
+            &store,
+            &chain,
+            &fetch,
+            &pull_ok(),
+            &registry,
+            &|lease: u64| tied.lock().unwrap().push(lease),
+            agent_api_now(),
+        )
+        .await;
+        assert_eq!(report.tied, vec![9]);
+        assert_eq!(*tied.lock().unwrap(), vec![9]);
+        let answer = service.invoke([6; 32], 9, [2; 16], b"", 100).await;
+        assert_eq!(answer.unwrap(), b"answer".to_vec());
+    }
+
+    #[tokio::test]
+    async fn a_pull_that_differs_from_the_declared_digest_refuses_for_good() {
+        let (service, store, mut pending, _dir) = restarted(7);
+        let chain = chain_with(7, lease(5, LeaseState::Active));
+        let fetch = fetch_with(Ok(()));
+        let registry = Registry::default();
+        let pull = Pull::scripted(vec![Err(PullError::Mismatch("another image".into()))]);
+        let report = recover_ties(
+            &mut pending,
+            &service,
+            &store,
+            &chain,
+            &fetch,
+            &pull,
+            &registry,
+            &|_: u64| {},
+            10,
+        )
+        .await;
+        assert!(pending.is_empty());
+        assert_eq!(report.refused.len(), 1);
+        assert!(registry.registered.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_pull_waits_its_growing_wait_and_is_retried_then() {
+        let (service, store, mut pending, _dir) = restarted(7);
+        let chain = chain_with(7, lease(5, LeaseState::Active));
+        let fetch = fetch_with(Ok(()));
+        let registry = Registry::default();
+        let pull = Pull::scripted(vec![Err(PullError::Failed("slow".into())), Ok(())]);
+        let first = recover_ties(
+            &mut pending,
+            &service,
+            &store,
+            &chain,
+            &fetch,
+            &pull,
+            &registry,
+            &|_: u64| {},
+            10,
+        )
+        .await;
+        assert_eq!(first.waiting, vec![7]);
+        assert_eq!(pending[&7].failed_pulls, 1);
+        // Before the wait is over, the pass does not fetch or pull again.
+        let early = recover_ties(
+            &mut pending,
+            &service,
+            &store,
+            &chain,
+            &fetch,
+            &pull,
+            &registry,
+            &|_: u64| {},
+            20,
+        )
+        .await;
+        assert_eq!(early.waiting, vec![7]);
+        assert_eq!(fetch.asked.lock().unwrap().len(), 1);
+        let later = recover_ties(
+            &mut pending,
+            &service,
+            &store,
+            &chain,
+            &fetch,
+            &pull,
+            &registry,
+            &|_: u64| {},
+            10 + pull_wait_secs(1),
+        )
+        .await;
+        assert_eq!(later.tied, vec![7]);
+    }
+
+    #[tokio::test]
+    async fn a_pull_that_keeps_failing_is_refused_at_the_limit() {
+        let (service, store, mut pending, _dir) = restarted(7);
+        let chain = chain_with(7, lease(5, LeaseState::Active));
+        let fetch = fetch_with(Ok(()));
+        let registry = Registry::default();
+        let pull = Pull::scripted(
+            (0..MAX_FAILED_PULLS)
+                .map(|_| Err(PullError::Failed("down".into())))
+                .collect(),
+        );
+        let mut now = 10;
+        let mut last = TieReport::default();
+        for _ in 0..MAX_FAILED_PULLS {
+            last = recover_ties(
+                &mut pending,
+                &service,
+                &store,
+                &chain,
+                &fetch,
+                &pull,
+                &registry,
+                &|_: u64| {},
+                now,
+            )
+            .await;
+            now += MAX_PULL_WAIT_SECS;
+        }
+        assert!(pending.is_empty());
+        assert_eq!(last.refused.len(), 1);
+        assert!(registry.registered.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_newer_store_entry_supersedes_the_pending_declaration_before_any_fetch() {
+        let (service, store, mut pending, _dir) = restarted(7);
+        store
+            .store_function(&agent_core::local_state::StoredFunction {
+                lease_id: 7,
+                image_digest: DIGEST.to_string(),
+                memory_mb: 256,
+                max_duration_ms: 1_000,
+                lease_end_unix: 1_000,
+            })
+            .unwrap();
+        let chain = chain_with(7, lease(5, LeaseState::Active));
+        let fetch = fetch_with(Ok(()));
+        let registry = Registry::default();
+        let report = recover_ties(
+            &mut pending,
+            &service,
+            &store,
+            &chain,
+            &fetch,
+            &pull_ok(),
+            &registry,
+            &|_: u64| {},
+            10,
+        )
+        .await;
+        assert_eq!(report.superseded, vec![7]);
+        assert!(pending.is_empty());
+        assert!(fetch.asked.lock().unwrap().is_empty());
     }
 }
