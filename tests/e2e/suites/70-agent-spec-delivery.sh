@@ -582,6 +582,19 @@ if [[ -n "$rotate_key" ]]; then
   exit 0
 fi
 
+# --- row 1, K9: the live TENANT_REQUESTED check (ADR-039 Amendment 3, #339) ---
+# The lease the tenant just stopped itself must read holds: Completed, its
+# terminal block holds the consumer's own request_completion, and its schedule
+# call is tenant-signed. Any other answer fails the suite.
+k9_log="$test_dir/k9-wiring.log"
+if ! ( cd "$repo_root/control-plane" && OPENINFRA_K9_WIRING_RPC="$chain_rpc" OPENINFRA_K9_WIRING_LEASE="$row1_lease" OPENINFRA_K9_WIRING_EXPECT=holds go test ./internal/blockchainbridge/ -run '^TestK9WiringAgainstALiveNode$' -count=1 -v ) >"$k9_log" 2>&1; then
+  tail -40 "$k9_log" >&2
+  fail "row 1 K9: the live TENANT_REQUESTED check did not hold for lease $row1_lease (see $k9_log)"
+fi
+grep -q "K9WIRING lease=$row1_lease " "$k9_log" || fail "row 1 K9: the wiring check did not run (no K9WIRING line; see $k9_log)"
+log "$(grep 'K9WIRING' "$k9_log" | head -1)"
+echo "row 1 K9  live TENANT_REQUESTED on the tenant-stopped lease: PASS (answer holds, tenant-signed; the chain's own finalized state, read live)"
+
 # --- optional hook for suite 91 (ADR-043 K6/K7, issue #338) ------------------
 # Off by default: suite 70's behavior is unchanged unless E2E_SUITE70_HOOK
 # names a script. The hook runs here, with the lease still on chain and the

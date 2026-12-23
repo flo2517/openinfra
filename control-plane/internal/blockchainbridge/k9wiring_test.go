@@ -48,4 +48,15 @@ func TestK9WiringAgainstALiveNode(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("K9WIRING lease=%d anchor=%s scheduled_at=%d scope=%d answer=%d state=%d", lease, head, reading.ScheduledAt, reading.Scope, reading.Answer, reading.Lease.State)
+	// OPENINFRA_K9_WIRING_EXPECT=holds makes any other answer fail the test, so a
+	// suite that runs this check fails with it. A lease the tenant stopped itself
+	// must read holds and tenant-signed.
+	if os.Getenv("OPENINFRA_K9_WIRING_EXPECT") == "holds" {
+		if reading.Answer != tenantcall.AnswerHolds {
+			t.Fatalf("K9 wiring: lease %d answer %d, expected holds", lease, reading.Answer)
+		}
+		if reading.Scope != tenantcall.ScopeTenantSigned {
+			t.Fatalf("K9 wiring: lease %d scope %d, expected tenant-signed", lease, reading.Scope)
+		}
+	}
 }
