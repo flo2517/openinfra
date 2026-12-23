@@ -7,7 +7,7 @@ RUN cargo build --locked --release --package agent-mesh
 
 FROM debian:bookworm-slim@sha256:362e64223cc0da95422b3b13c045186fc0a81250e765d31c025fbddf257f6143
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends iproute2 wireguard-tools util-linux iptables tcpdump \
+    && apt-get install -y --no-install-recommends iproute2 wireguard-tools util-linux iptables nftables tcpdump \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /src/provider-agent/target/release/openinfra-mesh-helper /usr/local/bin/
 ENTRYPOINT ["/usr/local/bin/openinfra-mesh-helper"]
