@@ -847,9 +847,36 @@ impl agent_chain::partial::Sampler for SampleWithExecutor {
 /// ADR-077: starts the loopback OCI mirror when `OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR`
 /// is true. The bind must be loopback (default 127.0.0.1:5055). Until the layer fetch
 /// fills a store (piece 4), the mirror serves no blobs.
+/// ADR-077 I2: the function fetch over the configured layer source, answering liveness from the
+/// records. Without a liveness answer every lease reads as Unknown, which is NotYet: nothing is
+/// fetched or tied. `None` when no source directory is configured.
+fn function_image_fetch(
+    records: &agent_executor::ImageLayerRecords,
+) -> Option<Arc<dyn agent_core::function_tie::FunctionImageFetch>> {
+    let source_dir = env::var(agent_core::layer_dir_source::SOURCE_DIR_ENV).ok()?;
+    let source = agent_core::layer_dir_source::DirLayerSource::new(source_dir).ok()?;
+    let limits = agent_core::layer_fetch::ImageLimits {
+        disk_bytes: records.disk_limit_bytes,
+        ..Default::default()
+    };
+    let live: agent_core::layer_liveness::LeaseLiveness = records
+        .liveness
+        .clone()
+        .unwrap_or_else(|| Arc::new(|_, _| agent_core::layer_fetch::LiveRead::Unknown));
+    let sources: Vec<agent_core::layer_fetch::SourceRef> = vec![Arc::new(source)];
+    Some(Arc::new(agent_core::function_wiring::function_fetch(
+        sources,
+        records.blob_dir.clone(),
+        limits,
+        records.records.clone(),
+        live,
+    )))
+}
+
 async fn start_image_layers_mirror(
     blob_dir: PathBuf,
     pull_mode: bool,
+    liveness: Option<agent_core::layer_liveness::LeaseLiveness>,
 ) -> Result<
     Option<(
         tokio::task::JoinHandle<()>,
@@ -896,6 +923,7 @@ async fn start_image_layers_mirror(
         mirror: address.to_string(),
         blob_dir,
         disk_limit_bytes: settings.disk_limit_bytes,
+        liveness,
     };
     Ok(Some((task, records)))
 }
@@ -965,11 +993,6 @@ async fn handle_start(dev: bool) -> Result<()> {
         .unwrap_or_else(|| std::path::Path::new("."))
         .join("image-layers");
     let pull_mode = matches!(config.chain.chain_mode, agent_core::ChainMode::Pull);
-    let image_layers = start_image_layers_mirror(image_layers_dir, pull_mode).await?;
-    // ADR-077 I2: the records a function's tie is checked against. None while the mirror is off.
-    let tie_layers = image_layers
-        .as_ref()
-        .map(|(_, records)| records.records.clone());
     let identity_manager = Arc::new(Ed25519IdentityManager::new(
         config.security.key_path.clone(),
     )?);
@@ -990,6 +1013,25 @@ async fn handle_start(dev: bool) -> Result<()> {
     } else {
         None
     };
+    // ADR-077 LS3/LS8: the liveness answer is read from the finalized chain, for this provider.
+    let image_layers_liveness = match (chain_verifier.clone(), chain_account) {
+        (Some(chain), Some(provider)) => Some(agent_core::layer_liveness::liveness_closure(
+            Arc::new(agent_chain::callerauth_leases::ChainLeaseWindows::new(
+                chain,
+            )),
+            tokio::runtime::Handle::current(),
+            provider,
+            agent_core::layer_liveness::LIVENESS_READ_TIMEOUT,
+        )),
+        _ => None,
+    };
+    let image_layers =
+        start_image_layers_mirror(image_layers_dir, pull_mode, image_layers_liveness).await?;
+    // ADR-077 I2: the records a function's tie is checked against, and the mirror address they
+    // are served from. None while the mirror is off.
+    let tie_layers = image_layers
+        .as_ref()
+        .map(|(_, records)| (records.records.clone(), records.mirror.clone()));
 
     // ADR-065: the mesh between a tenant's leases, off unless the operator
     // enables it. Off, it takes down what an earlier run left.
@@ -1358,6 +1400,8 @@ async fn handle_start(dev: bool) -> Result<()> {
     // DockerExecutor::enforce_lease_expiry's own doc comment for why this
     // is deliberately not gated on disconnect_state.
     let lease_expiry_executor = Arc::clone(&docker_executor);
+    // FN3: the function sweep releases an ended function's layers through the executor.
+    let function_release_executor = Arc::clone(&docker_executor);
     tokio::spawn(async move {
         loop {
             match lease_expiry_executor
@@ -1901,11 +1945,73 @@ async fn handle_start(dev: bool) -> Result<()> {
             let expiry = Arc::clone(&function_service);
             let expiry_state = Arc::clone(&local_state);
             let sweep_chain = function_sweep_chain.clone();
-            let tie_docker = docker.clone();
-            let tie_layers_for_pass = tie_layers.clone();
-            let tie_end = image_layers
-                .as_ref()
-                .map(|(_, records)| (records.records.clone(), records.mirror.clone()));
+            let release_executor = Arc::clone(&function_release_executor);
+            // ADR-077 I2 (FN4): restored functions wait for their tenant's image. The recovery pass
+            // runs on its own task, off the 15 s sweep, one pass at a time. The fetch is synchronous
+            // and bounded by its deadline, so each pass runs on the blocking pool.
+            if let (Some(chain), false) = (function_sweep_chain.clone(), restored_ties.is_empty()) {
+                let tie_fetch: Arc<dyn agent_core::function_tie::FunctionImageFetch> = image_layers
+                    .as_ref()
+                    .and_then(|(_, records)| function_image_fetch(records))
+                    .unwrap_or_else(|| Arc::new(agent_core::function_tie::NotWiredFetch));
+                let tie_service = Arc::clone(&function_service);
+                let tie_state = Arc::clone(&local_state);
+                let tie_docker = docker.clone();
+                let tie_layers_for_pass = tie_layers.clone();
+                let tie_release = Arc::clone(&function_release_executor);
+                tokio::spawn(async move {
+                    let mut pending = restored_ties;
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                        if pending.is_empty() {
+                            continue;
+                        }
+                        let now = agent_api::specdelivery::now_unix();
+                        let handle = tokio::runtime::Handle::current();
+                        let taken = std::mem::take(&mut pending);
+                        let chain = Arc::clone(&chain);
+                        let service = Arc::clone(&tie_service);
+                        let state = Arc::clone(&tie_state);
+                        let fetch = Arc::clone(&tie_fetch);
+                        let registry = agent_executor::function_target::DockerFunctionRegistry::new(
+                            tie_docker.clone(),
+                            Arc::clone(&tie_service),
+                            tie_layers_for_pass.clone(),
+                        );
+                        let pass = tokio::task::spawn_blocking(move || {
+                            let mut ties = taken;
+                            let report = handle.block_on(agent_api::functionsweep::recover_ties(
+                                &mut ties,
+                                &service,
+                                &state,
+                                chain.as_ref(),
+                                fetch.as_ref(),
+                                &registry,
+                                now,
+                            ));
+                            (ties, report)
+                        })
+                        .await;
+                        let (ties, report) = match pass {
+                            Ok(done) => done,
+                            Err(error) => {
+                                error!(%error, "the function recovery pass failed; its functions stay refused");
+                                break;
+                            }
+                        };
+                        pending = ties;
+                        if !report.tied.is_empty() || !report.refused.is_empty() {
+                            info!(?report, "restored function ties: pass done");
+                        }
+                        for (lease, reason) in &report.refused {
+                            error!(lease, %reason, "a restored function is refused for good");
+                        }
+                        for lease in &report.ended {
+                            tie_release.release_lease_layers(*lease).await;
+                        }
+                    }
+                });
+            }
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(15)).await;
@@ -1942,41 +2048,10 @@ async fn handle_start(dev: bool) -> Result<()> {
                         info!(lease_id, "function removed at its lease end");
                         ended.push(lease_id);
                     }
-                    // ADR-077 I2: restored functions wait for their tenant's image. A pass reads
-                    // each lease from the finalized chain; the fetch is not wired yet, so none is
-                    // tied and each stays refused until it is.
-                    if let (Some(chain), false) = (sweep_chain.as_ref(), restored_ties.is_empty()) {
-                        let tie_registry =
-                            agent_executor::function_target::DockerFunctionRegistry::new(
-                                tie_docker.clone(),
-                                Arc::clone(&expiry),
-                                tie_layers_for_pass.clone(),
-                            );
-                        let report = agent_api::functionsweep::recover_ties(
-                            &mut restored_ties,
-                            &expiry,
-                            &expiry_state,
-                            chain.as_ref(),
-                            &agent_core::function_tie::NotWiredFetch,
-                            &tie_registry,
-                            now,
-                        )
-                        .await;
-                        if !report.tied.is_empty() || !report.refused.is_empty() {
-                            info!(?report, "restored function ties: pass done");
-                        }
-                        for (lease, reason) in &report.refused {
-                            error!(lease, %reason, "a restored function is refused for good");
-                        }
-                        ended.extend(report.ended.iter().copied());
-                    }
-                    // ADR-077: a lease that ended drops its layer record, so its tie ends with it.
-                    if let (Some((layers, mirror)), false) = (&tie_end, ended.is_empty()) {
-                        if let Ok(mut records) = layers.write() {
-                            for lease in &ended {
-                                let _ = records.end_lease_number(*lease, mirror);
-                            }
-                        }
+                    // FN3 (ADR-077): an ended function's layers are released through the executor, so
+                    // its references are removed and its blobs deleted unless another lease needs them.
+                    for lease in &ended {
+                        release_executor.release_lease_layers(*lease).await;
                     }
                 }
             });

@@ -50,6 +50,9 @@ pub struct DockerFunctionTarget {
 pub struct FunctionTie {
     pub layers: Arc<RwLock<LeaseLayers>>,
     pub key: LeaseKey,
+    /// The mirror address this lease's copy is served from (FI2): the container starts from
+    /// the reference it serves, never from the spec's own name.
+    pub mirror: String,
 }
 
 /// The refusal when no grant serves the image. It names the rule and nothing about other tenants.
@@ -80,6 +83,12 @@ impl DockerFunctionTarget {
     /// Refuses unless this lease's own fetched copy holds the function's digest. Runs before any
     /// container is created, so a refused call starts nothing.
     pub fn check_tie(&self) -> Result<(), String> {
+        self.serving_image().map(|_| ())
+    }
+
+    /// The reference a container starts from: this lease's own copy's mirror reference for the
+    /// digest (FI2). Refused when that copy does not serve it, so no other tenant's copy counts.
+    pub fn serving_image(&self) -> Result<String, String> {
         let Some(tie) = &self.tie else {
             return Err(TIE_UNTIED.to_string());
         };
@@ -88,16 +97,11 @@ impl DockerFunctionTarget {
             .rsplit_once('@')
             .and_then(|(_, digest)| Digest::parse(digest).ok())
             .ok_or_else(|| TIE_REFUSED.to_string())?;
-        let serves = tie
-            .layers
+        tie.layers
             .read()
-            .map(|layers| layers.serves_manifest(tie.key, &digest))
-            .unwrap_or(false);
-        if serves {
-            Ok(())
-        } else {
-            Err(TIE_REFUSED.to_string())
-        }
+            .ok()
+            .and_then(|layers| layers.serving_reference(tie.key, &digest, &tie.mirror))
+            .ok_or_else(|| TIE_REFUSED.to_string())
     }
 
     /// The sandbox of one invocation: no network (ADR-061 §8; stricter than the
@@ -174,13 +178,13 @@ fn hex(bytes: &[u8]) -> String {
 #[async_trait::async_trait]
 impl InvocationTarget for DockerFunctionTarget {
     async fn run(&self, lease_id: u64, body: &[u8]) -> Result<Vec<u8>, String> {
-        self.check_tie()?;
+        let image = self.serving_image()?;
         if body.len() > MAX_INPUT_BYTES {
             return Err("input is larger than the function accepts".to_string());
         }
         let name = format!("oi-fn-{lease_id}-{}", hex(&rand_suffix()));
         let config = Config {
-            image: Some(self.image.clone()),
+            image: Some(image),
             env: Some(vec![format!("OI_INVOKE_BODY={}", hex(body))]),
             network_disabled: Some(true),
             host_config: Some(self.host_config()),
@@ -268,16 +272,16 @@ fn rand_suffix() -> [u8; 8] {
 pub struct DockerFunctionRegistry {
     docker: Docker,
     service: std::sync::Arc<agent_core::invocation_service::InvocationService>,
-    /// The lease layer records (ADR-077). `None` while the image layers mirror is off:
-    /// then no function can be tied, and every call is refused.
-    layers: Option<Arc<RwLock<LeaseLayers>>>,
+    /// The lease layer records (ADR-077) and the mirror address they are served from. `None`
+    /// while the image layers mirror is off: then no function can be tied, and every call is refused.
+    layers: Option<(Arc<RwLock<LeaseLayers>>, String)>,
 }
 
 impl DockerFunctionRegistry {
     pub fn new(
         docker: Docker,
         service: std::sync::Arc<agent_core::invocation_service::InvocationService>,
-        layers: Option<Arc<RwLock<LeaseLayers>>>,
+        layers: Option<(Arc<RwLock<LeaseLayers>>, String)>,
     ) -> Self {
         Self {
             docker,
@@ -300,9 +304,10 @@ impl agent_core::invocation_service::FunctionRegistry for DockerFunctionRegistry
             declaration.memory_mb,
         );
         // ADR-077 I2: the tie is this lease's own key, from the finalized lease's tenant.
-        if let (Some(layers), Some(tenant)) = (&self.layers, declaration.tenant) {
+        if let (Some((layers, mirror)), Some(tenant)) = (&self.layers, declaration.tenant) {
             target = target.with_tie(FunctionTie {
                 layers: layers.clone(),
+                mirror: mirror.clone(),
                 key: LeaseKey {
                     tenant,
                     lease: lease_id,
@@ -398,6 +403,7 @@ mod live_tests {
             DockerFunctionTarget::new(docker, REFERENCE, memory_mb).with_tie(FunctionTie {
                 layers,
                 key: lease_key(lease),
+                mirror: "127.0.0.1:5055".to_string(),
             });
         InvocationService::new(vec![ReservedFunction::new(
             lease,
