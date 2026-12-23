@@ -15,6 +15,7 @@ members = [
     "pallets/resource-market",
     "pallets/rewards",
     "pallets/scheduling",
+    "pallets/queue-registry",
     "pallets/scheduling-benchmarks",
     "pallets/storage",
     "runtime",

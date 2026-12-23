@@ -83,6 +83,7 @@ pub trait Config:
     + pallet_timestamp::Config
     + pallet_gateway::Config
     + pallet_storage::Config
+    + pallet_queue_registry::Config
 {
     /// ADR-046 §3 (issue #230): endows `who` with `amount` of the
     /// runtime's balance. The deposit holds are Exact -- a benchmark
@@ -414,6 +415,7 @@ pub mod gateway;
 pub mod keys;
 pub mod market;
 pub mod mesh;
+pub mod queue_registry;
 pub mod ratings;
 pub mod rewards;
 pub mod slashing;

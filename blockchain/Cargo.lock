@@ -8648,6 +8648,7 @@ dependencies = [
  "pallet-openinfra-rewards",
  "pallet-provider-registry",
  "pallet-provider-slashing",
+ "pallet-queue-registry",
  "pallet-reputation",
  "pallet-resource-market",
  "pallet-scheduling",
@@ -10357,6 +10358,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "pallet-queue-registry"
+version = "0.1.0"
+dependencies = [
+ "frame-support",
+ "frame-system",
+ "parity-scale-codec",
+ "scale-info",
+ "sp-core",
+ "sp-io",
+ "sp-runtime",
+]
+
+[[package]]
 name = "pallet-ranked-collective"
 version = "49.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10660,6 +10674,7 @@ dependencies = [
  "pallet-openinfra-rewards",
  "pallet-provider-registry",
  "pallet-provider-slashing",
+ "pallet-queue-registry",
  "pallet-reputation",
  "pallet-resource-market",
  "pallet-scheduling",

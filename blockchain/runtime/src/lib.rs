@@ -477,7 +477,9 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // which re-encodes schedule_workload and schedule_replica_group.
     // ADR-074: 39 -> 40, transaction_version 26 -> 27. pallet-storage at
     // index 23, two new calls. No storage migration.
-    spec_version: 40,
+    // ADR-073: 40 -> 41, transaction_version 27 -> 28. pallet-queue-registry at
+    // index 24, three new calls. No storage migration.
+    spec_version: 41,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -644,7 +646,8 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 24 -> 25: pallet-gateway's three calls (index 26).
     // 25 -> 26: declare_offer_gpu, and gpu_count in both schedule calls.
     // 26 -> 27: pallet-storage's two calls (index 23).
-    transaction_version: 27,
+    // 27 -> 28: pallet-queue-registry's three calls (index 24).
+    transaction_version: 28,
     system_version: 1,
 };
 
@@ -988,6 +991,10 @@ mod runtime {
     // ADR-069: the registry of bonded gateways. It knows no lease and no route.
     #[runtime::pallet_index(26)]
     pub type Gateway = pallet_gateway::Pallet<Runtime>;
+    // ADR-073: the commitments-only queue registry. Index 24, the pallet's
+    // own RUNTIME_PALLET_INDEX.
+    #[runtime::pallet_index(24)]
+    pub type QueueRegistry = pallet_queue_registry::Pallet<Runtime>;
     #[runtime::pallet_index(27)]
     pub type Keys = pallet_keys::Pallet<Runtime>;
 }
@@ -2750,6 +2757,33 @@ impl pallet_storage::Config for Runtime {
     type WeightInfo = StorageWeightInfo;
 }
 
+parameter_types! {
+    /// ADR-073 R-Q4: queues one account may ever register, retired ones
+    /// included. The ADR leaves the number to review.
+    pub const MaxQueuesPerOwner: u32 = 64;
+}
+
+/// Measured (`QueueRegistryBench`).
+pub struct QueueRegistryWeightInfo;
+impl pallet_queue_registry::WeightInfo for QueueRegistryWeightInfo {
+    fn register() -> Weight {
+        measured(28_446_000, 183, 6, 4)
+    }
+
+    fn update_commitment() -> Weight {
+        measured(20_579_000, 285, 5, 3)
+    }
+
+    fn retire() -> Weight {
+        measured(15_841_000, 285, 5, 3)
+    }
+}
+
+impl pallet_queue_registry::Config for Runtime {
+    type MaxQueuesPerOwner = MaxQueuesPerOwner;
+    type WeightInfo = QueueRegistryWeightInfo;
+}
+
 /// Bridges `pallet-provider-registry`'s already-on-chain
 /// `Provider.public_key` into escrow's narrow `ProviderKeyLookup` trait
 /// (ADR-029 §3), so `pallet-escrow` carries no hard compile dependency on
@@ -3184,6 +3218,7 @@ mod benches {
         [pallet_network_validator, RatingsBench::<Runtime>]
         [pallet_mesh, MeshBench::<Runtime>]
         [pallet_gateway, GatewayBench::<Runtime>]
+        [pallet_queue_registry, QueueRegistryBench::<Runtime>]
         // ADR-074: pallet-storage's two extrinsics.
         [pallet_storage, StorageBench::<Runtime>]
     );
@@ -3282,6 +3317,7 @@ impl_runtime_apis! {
                 keys::KeysBench,
                 mesh::MeshBench,
                 gateway::GatewayBench,
+                queue_registry::QueueRegistryBench,
                 market::MarketBench,
                 ratings::RatingsBench,
                 rewards::RewardsBench,
@@ -3309,6 +3345,7 @@ impl_runtime_apis! {
                 keys::KeysBench,
                 mesh::MeshBench,
                 gateway::GatewayBench,
+                queue_registry::QueueRegistryBench,
                 market::MarketBench,
                 ratings::RatingsBench,
                 rewards::RewardsBench,
@@ -5067,6 +5104,20 @@ mod tests {
             }
             .into(),
             pallet_storage::Call::remove_bucket { bucket_id: hash }.into(),
+            pallet_queue_registry::Call::register {
+                queue_id_hash: hash,
+                commitment: hash,
+            }
+            .into(),
+            pallet_queue_registry::Call::update_commitment {
+                queue_id_hash: hash,
+                commitment: hash,
+            }
+            .into(),
+            pallet_queue_registry::Call::retire {
+                queue_id_hash: hash,
+            }
+            .into(),
             pallet_escrow::Call::release_payout { lease_id: 1 }.into(),
             pallet_escrow::Call::fund_escrow {
                 lease_id: 1,
@@ -8996,6 +9047,7 @@ mod tests {
                 "Governance",
                 "Mesh",
                 "BucketStorage",
+                "QueueRegistry",
                 "Gateway",
                 "Keys",
             ]
@@ -9015,6 +9067,10 @@ mod tests {
             ("mesh", include_str!("../../pallets/mesh/src/lib.rs")),
             ("gateway", include_str!("../../pallets/gateway/src/lib.rs")),
             ("storage", include_str!("../../pallets/storage/src/lib.rs")),
+            (
+                "queue-registry",
+                include_str!("../../pallets/queue-registry/src/lib.rs"),
+            ),
             (
                 "network-validator",
                 include_str!("../../pallets/network-validator/src/lib.rs"),
@@ -9107,5 +9163,40 @@ mod tests {
                 assert_eq!(StorageHolderBridge::may_hold(&account(5)), allowed);
             }
         });
+    }
+
+    /// ADR-073: off-chain encoders build queue-registry calls from the
+    /// pallet's constants, so the runtime's indexes have to match them.
+    #[test]
+    fn queue_registry_call_indexes_match_the_pallet_constants() {
+        use pallet_queue_registry::{
+            CALL_REGISTER, CALL_RETIRE, CALL_UPDATE_COMMITMENT, RUNTIME_PALLET_INDEX,
+        };
+
+        for (call, index) in [
+            (
+                pallet_queue_registry::Call::register {
+                    queue_id_hash: [1; 32],
+                    commitment: [2; 32],
+                },
+                CALL_REGISTER,
+            ),
+            (
+                pallet_queue_registry::Call::update_commitment {
+                    queue_id_hash: [1; 32],
+                    commitment: [2; 32],
+                },
+                CALL_UPDATE_COMMITMENT,
+            ),
+            (
+                pallet_queue_registry::Call::retire {
+                    queue_id_hash: [1; 32],
+                },
+                CALL_RETIRE,
+            ),
+        ] {
+            let encoded = RuntimeCall::QueueRegistry(call).encode();
+            assert_eq!(&encoded[..2], &[RUNTIME_PALLET_INDEX, index]);
+        }
     }
 }
