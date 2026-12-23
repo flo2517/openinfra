@@ -639,6 +639,7 @@ pub async fn backup(_instance: &PgInstance) -> Result<(), PgError> {
 
 pub mod backup;
 pub mod caller;
+pub mod epoch_source;
 pub mod rotate;
 pub mod rules;
 
