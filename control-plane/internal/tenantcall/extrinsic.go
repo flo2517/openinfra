@@ -175,6 +175,12 @@ func isBare(raw []byte) bool {
 	return v == 0x04 || v == 0x05
 }
 
+// blockReaderRow reports the rows whose block reader has the pallet list above:
+// spec 32 and 33 with tx 21 (the list is the same; #720 changes no call).
+func blockReaderRow(spec, tx uint32) bool {
+	return (tx == 21 && (spec == 32 || spec == 33)) || (tx == 22 && spec == 34)
+}
+
 // ReadBlockFor turns a block's raw extrinsics into the reader's input for one
 // lease and one consumer, on the spec 32 / tx 21 row (security review, R2b):
 //  1. request_completion: parsed, the consumer and this lease = direct; parsed
@@ -188,7 +194,7 @@ func ReadBlockFor(spec, tx uint32, consumer Account, lease uint64, raw [][]byte)
 	if err := CheckRuntime(spec, tx); err != nil {
 		return nil, err
 	}
-	if spec != 32 || tx != 21 {
+	if !blockReaderRow(spec, tx) {
 		return nil, fmt.Errorf("%w: no block reader for spec %d tx %d", ErrUnknownRuntime, spec, tx)
 	}
 	var out []Extrinsic
