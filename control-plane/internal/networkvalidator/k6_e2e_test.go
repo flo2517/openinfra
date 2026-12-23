@@ -64,14 +64,14 @@ func TestK6RecordReaderAgainstALiveMailbox(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reader := NewRecordReader([]Mailbox{mailbox}, genesis, true) // the dev option: the local Agent is on loopback
 	bundle, err := os.ReadFile(os.Getenv("E2E_K6_MAILBOX_CA"))
 	if err != nil {
 		t.Fatalf("read E2E_K6_MAILBOX_CA: %v", err)
 	}
-	if err := reader.TrustMailboxCAs(bundle); err != nil {
+	if err := mailbox.TrustCAs(bundle); err != nil {
 		t.Fatal(err)
 	}
+	reader := NewRecordReader([]Mailbox{mailbox}, genesis, true) // the dev option: the local Agent is on loopback
 	endpoint, source := reader.Endpoint(ctx, account, true)
 	if source != SourceRecord {
 		t.Fatalf("the reader must hold the Agent's signed record, got source %v", source)

@@ -11,7 +11,7 @@ import (
 // backwards, as a lagging or lying replica would answer.
 type settableRegistry struct{ h *uint64 }
 
-func (r settableRegistry) Queue([32]byte) (queueregistry.Record, error) {
+func (r settableRegistry) Queue(_, _ [32]byte) (queueregistry.Record, error) {
 	return queueregistry.Record{}, nil
 }
 func (r settableRegistry) FinalizedHeight() (uint64, error) { return *r.h, nil }

@@ -47,33 +47,34 @@ export function checkedVariant(name: string, value: number, members: number[]): 
   return value;
 }
 
-export interface Args138 {
+export interface Args146 {
   cpuMillicores: number;
   ramMb: bigint;
   storageGb: bigint;
+  gpuCount: number;
 }
 
-export function encodeArgs138(value: Args138): Uint8Array {
-  return concatAll([leBytes(value.cpuMillicores, 4, "value.cpuMillicores"), leBytes(value.ramMb, 8, "value.ramMb"), leBytes(value.storageGb, 8, "value.storageGb")]);
+export function encodeArgs146(value: Args146): Uint8Array {
+  return concatAll([leBytes(value.cpuMillicores, 4, "value.cpuMillicores"), leBytes(value.ramMb, 8, "value.ramMb"), leBytes(value.storageGb, 8, "value.storageGb"), leBytes(value.gpuCount, 1, "value.gpuCount")]);
 }
 
-export interface Args139 {
+export interface Args147 {
   requiredZone: Uint8Array;
   minReputationBps: number;
   requiresVm: boolean;
 }
 
-export function encodeArgs139(value: Args139): Uint8Array {
+export function encodeArgs147(value: Args147): Uint8Array {
   return concatAll([concatAll([compact(BigInt(value.requiredZone.length)), value.requiredZone]), leBytes(value.minReputationBps, 2, "value.minReputationBps"), Uint8Array.of(value.requiresVm ? 1 : 0)]);
 }
 
 /** Scheduling::schedule_workload: pallet 19, call 0. */
-export function encodeSchedulingScheduleWorkloadCall(args: { workloadIdHash: Uint8Array; profile: number; requirements: Args138; constraints: Args139; duration: number; specVersion: number; delivery: Uint8Array[] }): Uint8Array {
+export function encodeSchedulingScheduleWorkloadCall(args: { workloadIdHash: Uint8Array; profile: number; requirements: Args146; constraints: Args147; duration: number; specVersion: number; delivery: Uint8Array[] }): Uint8Array {
   return concatAll([
     Uint8Array.of(19, 0),
     fixedBytes(args.workloadIdHash, 32),
     leBytes(args.profile, 1, "profile"),
-    concatAll([leBytes(args.requirements.cpuMillicores, 4, "requirements.cpuMillicores"), leBytes(args.requirements.ramMb, 8, "requirements.ramMb"), leBytes(args.requirements.storageGb, 8, "requirements.storageGb")]),
+    concatAll([leBytes(args.requirements.cpuMillicores, 4, "requirements.cpuMillicores"), leBytes(args.requirements.ramMb, 8, "requirements.ramMb"), leBytes(args.requirements.storageGb, 8, "requirements.storageGb"), leBytes(args.requirements.gpuCount, 1, "requirements.gpuCount")]),
     concatAll([concatAll([compact(BigInt(args.constraints.requiredZone.length)), args.constraints.requiredZone]), leBytes(args.constraints.minReputationBps, 2, "constraints.minReputationBps"), Uint8Array.of(args.constraints.requiresVm ? 1 : 0)]),
     leBytes(args.duration, 4, "duration"),
     leBytes(args.specVersion, 1, "specVersion"),

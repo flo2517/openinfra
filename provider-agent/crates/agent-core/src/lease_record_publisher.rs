@@ -12,12 +12,19 @@
 //!   (re-sending does not sign again);
 //! - nothing is signed while the saved signed_at is more than 60 s ahead of the clock.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 
 use ed25519_dalek::{Signer, SigningKey};
 
+use std::time::Duration;
+
+use crate::endpoint_publisher::{
+    parse_mailbox_url, put_to_mailbox_at, MailboxUrl, PublishError as MailboxPublishError,
+    TlsConnect,
+};
 use crate::lease_endpoint_record::LeaseRecord;
 
 /// A saved signed_at more than this many seconds ahead of the clock blocks signing.
@@ -45,7 +52,9 @@ impl std::fmt::Display for PublishError {
     }
 }
 
-/// The last signed_at the Agent used, kept on disk.
+/// The last signed_at used for each lease, kept on disk (LP1: one value per lease,
+/// dropped when the lease ends). A value is never shared between leases, so many leases
+/// signed in one second do not push each other ahead.
 #[derive(Debug, Clone)]
 pub struct SignedAtStore {
     path: PathBuf,
@@ -56,26 +65,39 @@ impl SignedAtStore {
         Self { path: path.into() }
     }
 
-    /// The saved signed_at, or 0 when nothing is saved yet.
-    pub fn load(&self) -> Result<u64, PublishError> {
-        match fs::read_to_string(&self.path) {
-            Ok(s) => s
-                .trim()
-                .parse::<u64>()
-                .map_err(|e| PublishError::Store(format!("{}: {e}", self.path.display()))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
-            Err(e) => Err(PublishError::Store(format!("{}: {e}", self.path.display()))),
+    fn read_all(&self) -> Result<BTreeMap<u64, u64>, PublishError> {
+        let store = |e: String| PublishError::Store(format!("{}: {e}", self.path.display()));
+        let text = match fs::read_to_string(&self.path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(e) => return Err(store(e.to_string())),
+        };
+        let mut all = BTreeMap::new();
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let mut parts = line.split_whitespace();
+            let lease = parts.next().and_then(|v| v.parse::<u64>().ok());
+            let value = parts.next().and_then(|v| v.parse::<u64>().ok());
+            match (lease, value, parts.next()) {
+                (Some(l), Some(v), None) => {
+                    all.insert(l, v);
+                }
+                _ => return Err(store(format!("unreadable line {line:?}"))),
+            }
         }
+        Ok(all)
     }
 
-    /// Writes the value through a temporary file, synced, then renamed over the old one.
-    pub fn save(&self, value: u64) -> Result<(), PublishError> {
+    /// Writes the whole map through a temporary file, synced, then renamed over the old one.
+    fn write_all(&self, all: &BTreeMap<u64, u64>) -> Result<(), PublishError> {
         let store =
             |e: std::io::Error| PublishError::Store(format!("{}: {e}", self.path.display()));
         let tmp = self.path.with_extension("tmp");
+        let mut text = String::new();
+        for (lease, value) in all {
+            text.push_str(&format!("{lease} {value}\n"));
+        }
         let mut f = fs::File::create(&tmp).map_err(store)?;
-        f.write_all(format!("{value}\n").as_bytes())
-            .map_err(store)?;
+        f.write_all(text.as_bytes()).map_err(store)?;
         f.sync_all().map_err(store)?;
         drop(f);
         fs::rename(&tmp, &self.path).map_err(store)?;
@@ -86,15 +108,56 @@ impl SignedAtStore {
         }
         Ok(())
     }
+
+    /// The saved signed_at of `lease`, or 0 when none is saved. An unreadable file is an
+    /// error: the Agent does not start again at 0.
+    pub fn load(&self, lease: u64) -> Result<u64, PublishError> {
+        Ok(self.read_all()?.get(&lease).copied().unwrap_or(0))
+    }
+
+    pub fn save(&self, lease: u64, value: u64) -> Result<(), PublishError> {
+        let mut all = self.read_all()?;
+        all.insert(lease, value);
+        self.write_all(&all)
+    }
+
+    /// Drops the value of a lease that has ended.
+    pub fn forget(&self, lease: u64) -> Result<(), PublishError> {
+        let mut all = self.read_all()?;
+        if all.remove(&lease).is_some() {
+            self.write_all(&all)?;
+        }
+        Ok(())
+    }
 }
 
-/// The signed_at for a new record: now, but never at or below the saved value.
-/// Refuses while the saved value is more than the future skew ahead of now.
+/// The signed_at for a new record: now, but never at or below the saved value. Refused
+/// when the result itself, not only the saved value, would be more than the skew ahead
+/// of now (LP1: readers refuse a record that far ahead).
 pub fn next_signed_at(saved: u64, now: u64) -> Result<u64, PublishError> {
-    if saved > now + FUTURE_SKEW_SECS {
+    let candidate = now.max(saved + 1);
+    if candidate > now + FUTURE_SKEW_SECS {
         return Err(PublishError::ClockBehindSaved { saved, now });
     }
-    Ok(now.max(saved + 1))
+    Ok(candidate)
+}
+
+/// The one way to make a record that may be sent (LP2): the shape is checked, the
+/// signed_at is chosen and saved to disk, and only then is the record signed. A caller
+/// cannot sign without saving, and cannot save a value it did not sign.
+pub fn prepare_record(
+    store: &SignedAtStore,
+    mut record: LeaseRecord,
+    present_seed: &[u8; 32],
+    now: u64,
+) -> Result<Vec<u8>, PublishError> {
+    record
+        .check_shape()
+        .map_err(|_| PublishError::Store("the record's shape is refused".into()))?;
+    let saved = store.load(record.lease_id)?;
+    record.signed_at = next_signed_at(saved, now)?;
+    store.save(record.lease_id, record.signed_at)?;
+    Ok(sign_record(&record, present_seed))
 }
 
 /// Signs the record's signed bytes with the provider's present key and returns the wire form
@@ -220,7 +283,7 @@ mod tests {
 
     #[test]
     fn nothing_is_signed_while_the_saved_value_is_more_than_a_minute_ahead() {
-        assert_eq!(next_signed_at(1060, 1000), Ok(1061));
+        assert_eq!(next_signed_at(1059, 1000), Ok(1060));
         assert_eq!(
             next_signed_at(1061, 1000),
             Err(PublishError::ClockBehindSaved {
@@ -236,9 +299,13 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("signed_at");
         let store = SignedAtStore::new(&path);
-        assert_eq!(store.load(), Ok(0));
-        store.save(1_798_000_123).unwrap();
-        assert_eq!(SignedAtStore::new(&path).load(), Ok(1_798_000_123));
+        assert_eq!(store.load(7), Ok(0));
+        store.save(7, 1_798_000_123).unwrap();
+        store.save(8, 5).unwrap();
+        assert_eq!(SignedAtStore::new(&path).load(7), Ok(1_798_000_123));
+        store.forget(7).unwrap();
+        assert_eq!(SignedAtStore::new(&path).load(7), Ok(0));
+        assert_eq!(SignedAtStore::new(&path).load(8), Ok(5));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -251,6 +318,39 @@ mod tests {
             host_port: host_port.to_string(),
             sent_at,
         }
+    }
+
+    #[test]
+    fn a_prepared_record_is_saved_before_it_is_signed_and_verifies() {
+        let dir = std::env::temp_dir().join(format!("lrp-prep-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = SignedAtStore::new(dir.join("signed_at"));
+        let seed = arr32(&field("seed_hex"));
+        let mut record = vector_record();
+        let now = record.signed_at;
+        record.signed_at = 0;
+        let wire = prepare_record(&store, record.clone(), &seed, now).unwrap();
+        assert_eq!(store.load(record.lease_id), Ok(now));
+        let key = SigningKey::from_bytes(&seed).verifying_key();
+        let genesis = record.genesis;
+        let provider = record.provider;
+        let verified = crate::lease_endpoint_record::verify(
+            &wire,
+            &genesis,
+            &provider,
+            record.lease_id,
+            &key,
+            now,
+        );
+        assert!(
+            verified.is_ok(),
+            "the prepared record does not verify: {verified:?}"
+        );
+        // The next record for the same lease is strictly later.
+        let second = prepare_record(&store, record.clone(), &seed, now).unwrap();
+        assert_ne!(second, wire);
+        assert_eq!(store.load(record.lease_id), Ok(now + 1));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -278,5 +378,117 @@ mod tests {
             Some(Due::LifetimeThird)
         );
         assert_eq!(due(Some(&p), k1, "203.0.113.7:8443", 1299), None);
+    }
+}
+
+/// The largest wire record a mailbox takes for a lease (the Amendment's bound).
+pub const MAX_LEASE_RECORD_BYTES: usize = 512;
+
+/// Parses the configured mailbox URLs. An https URL is the rule. A plain http URL is
+/// refused unless `dev` is set and its host is loopback. Empty input means no publish.
+pub fn parse_mailboxes(urls: &[String], dev: bool) -> Result<Vec<MailboxUrl>, String> {
+    urls.iter()
+        .map(|raw| {
+            let m = parse_mailbox_url(raw, dev).map_err(|e| format!("mailbox {raw:?}: {e:?}"))?;
+            let loopback = matches!(m.host.as_str(), "127.0.0.1" | "::1" | "localhost");
+            if !m.tls && !loopback {
+                return Err(format!("mailbox {raw:?}: plain http is for loopback only"));
+            }
+            Ok(m)
+        })
+        .collect()
+}
+
+/// PUTs the lease's wire record to each mailbox at /lease-endpoint-records/{lease_id}.
+/// One result per mailbox; a failed mailbox does not stop the others. Off with no mailboxes.
+pub fn publish_lease_record(
+    mailboxes: &[MailboxUrl],
+    lease_id: u64,
+    wire: &[u8],
+    timeout: Duration,
+    tls: Option<&TlsConnect>,
+) -> Vec<Result<(), MailboxPublishError>> {
+    if wire.len() > MAX_LEASE_RECORD_BYTES {
+        return mailboxes
+            .iter()
+            .map(|_| Err(MailboxPublishError::TooLarge(wire.len())))
+            .collect();
+    }
+    let path = format!("/lease-endpoint-records/{lease_id}");
+    mailboxes
+        .iter()
+        .map(|m| put_to_mailbox_at(m, &path, wire, timeout, tls))
+        .collect()
+}
+
+#[cfg(test)]
+mod publish_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    /// A loopback mailbox that records the request line and body, then answers 204.
+    fn mailbox() -> (String, std::thread::JoinHandle<(String, Vec<u8>)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                seen.extend_from_slice(&buf[..n]);
+                if let Some(at) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&seen[..at]).to_string();
+                    let length: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Content-Length: "))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    if seen.len() >= at + 4 + length {
+                        let line = head.lines().next().unwrap_or("").to_string();
+                        stream
+                            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                            .unwrap();
+                        return (line, seen[at + 4..at + 4 + length].to_vec());
+                    }
+                }
+            }
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn plain_http_is_refused_except_loopback_in_dev() {
+        assert!(parse_mailboxes(&["https://mail.example".into()], false).is_ok());
+        assert!(parse_mailboxes(&["http://mail.example".into()], true).is_err());
+        assert!(parse_mailboxes(&["http://127.0.0.1:7000".into()], false).is_err());
+        assert!(parse_mailboxes(&["http://127.0.0.1:7000".into()], true).is_ok());
+        assert!(parse_mailboxes(&[], false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_record_is_put_to_the_lease_path_and_acknowledged() {
+        let (url, handle) = mailbox();
+        let mailboxes = parse_mailboxes(&[url], true).unwrap();
+        let wire = vec![7u8; 40];
+        let results = publish_lease_record(&mailboxes, 7, &wire, Duration::from_secs(5), None);
+        assert_eq!(results, vec![Ok(())]);
+        let (line, body) = handle.join().unwrap();
+        assert_eq!(line, "PUT /lease-endpoint-records/7 HTTP/1.1");
+        assert_eq!(body, wire);
+    }
+
+    #[test]
+    fn an_oversized_record_is_not_sent() {
+        let mailboxes = parse_mailboxes(&["http://127.0.0.1:9".into()], true).unwrap();
+        let results = publish_lease_record(
+            &mailboxes,
+            7,
+            &vec![0u8; MAX_LEASE_RECORD_BYTES + 1],
+            Duration::from_secs(1),
+            None,
+        );
+        assert!(matches!(results[0], Err(MailboxPublishError::TooLarge(_))));
     }
 }

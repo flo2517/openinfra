@@ -1,7 +1,7 @@
 package blockchainbridge
 
 // Issue #315's test surface for the resource-market read path: the
-// six-field decode pinned against the runtime's golden fixture
+// eight-field decode pinned against the runtime's golden fixture
 // (testdata/offer.bin, regenerated from the REAL
 // pallet_resource_market::ResourceOffer by
 // blockchain/runtime/src/golden_fixtures.rs), the byte-level drift
@@ -16,7 +16,7 @@ import (
 )
 
 // encodeResourceOfferForTest SCALE-encodes a ResourceOffer in the
-// six-field on-chain layout decodeResourceOffer reads -- the field order
+// eight-field on-chain layout decodeResourceOffer reads -- the field order
 // pallet_resource_market::pallet::ResourceOffer declares: cpu u32 LE, ram
 // u64 LE, storage u64 LE, capabilities BoundedVec (compact length +
 // bytes), zone BoundedVec (compact length + bytes), virtualization_capable
@@ -36,7 +36,8 @@ func encodeResourceOfferForTest(o ResourceOffer) []byte {
 	} else {
 		data = append(data, 0)
 	}
-	return data
+	data = append(data, o.GPUCount)
+	return append(data, encodeBoundedBytes([]byte(o.GPUClass))...)
 }
 
 // goldenOffer is the value set blockchain/runtime/src/golden_fixtures.rs
@@ -53,6 +54,8 @@ var goldenOffer = ResourceOffer{
 	Capabilities:          []byte("gpu,fast-nvme"),
 	Zone:                  "eu-west-1",
 	VirtualizationCapable: true,
+	GPUCount:              2,
+	GPUClass:              "nvidia-a100-80g",
 }
 
 func offerFixturePath() string { return filepath.Join("testdata", "offer.bin") }
@@ -75,7 +78,7 @@ func readOfferFixture(t *testing.T) []byte {
 // struct encodes must decode, field for field, to the values the runtime
 // encoded -- and re-encoding must reproduce the committed bytes exactly.
 // Before #315's fix these very bytes were refused with "trailing bytes
-// past its capabilities field" (the four-field decoder met the six-field
+// past its capabilities field" (the four-field decoder met the eight-field
 // layout), which is the bug this test exists to keep fixed.
 func TestDecodeResourceOfferMatchesTheRuntimeGoldenFixture(t *testing.T) {
 	committed := readOfferFixture(t)
@@ -89,7 +92,9 @@ func TestDecodeResourceOfferMatchesTheRuntimeGoldenFixture(t *testing.T) {
 		got.StorageGB != goldenOffer.StorageGB ||
 		!bytes.Equal(got.Capabilities, goldenOffer.Capabilities) ||
 		got.Zone != goldenOffer.Zone ||
-		got.VirtualizationCapable != goldenOffer.VirtualizationCapable {
+		got.VirtualizationCapable != goldenOffer.VirtualizationCapable ||
+		got.GPUCount != goldenOffer.GPUCount ||
+		got.GPUClass != goldenOffer.GPUClass {
 		t.Fatalf("decodeResourceOffer(fixture) = %+v, want the runtime's fixture values %+v", got, goldenOffer)
 	}
 
@@ -114,7 +119,7 @@ func TestEncodeResourceOfferForTestMatchesTheGoldenFixture(t *testing.T) {
 // TestEveryGoldenOfferFixtureByteIsPinned is the drift simulation,
 // codified: for EVERY byte of the committed fixture, every single-bit
 // mutation must either fail to decode or decode to something DIFFERENT
-// from the pinned values -- no byte of the six-field encoding may be
+// from the pinned values -- no byte of the eight-field encoding may be
 // ignorable. A future runtime field change (or a decoder change) that
 // leaves some region unread or mis-framed fails here. (The live-fire
 // version: flip a byte of testdata/offer.bin itself and watch
@@ -140,7 +145,9 @@ func resourceOfferEqual(a, b ResourceOffer) bool {
 		a.StorageGB == b.StorageGB &&
 		bytes.Equal(a.Capabilities, b.Capabilities) &&
 		a.Zone == b.Zone &&
-		a.VirtualizationCapable == b.VirtualizationCapable
+		a.VirtualizationCapable == b.VirtualizationCapable &&
+		a.GPUCount == b.GPUCount &&
+		a.GPUClass == b.GPUClass
 }
 
 func TestDecodeResourceOfferRoundTripsFixedFieldsAndCapabilities(t *testing.T) {
@@ -152,7 +159,7 @@ func TestDecodeResourceOfferRoundTripsFixedFieldsAndCapabilities(t *testing.T) {
 		// two-byte compact length mode on both BoundedVec fields (both
 		// at the runtime's own bounds: MaxCapabilitiesLen 256,
 		// MaxZoneLen 64).
-		{CPUMillicores: 64000, RAMMB: 1 << 20, StorageGB: 1 << 16, Capabilities: bytes.Repeat([]byte("c"), 64), Zone: string(bytes.Repeat([]byte("z"), 64)), VirtualizationCapable: true},
+		{CPUMillicores: 64000, RAMMB: 1 << 20, StorageGB: 1 << 16, Capabilities: bytes.Repeat([]byte("c"), 64), Zone: string(bytes.Repeat([]byte("z"), 64)), VirtualizationCapable: true, GPUCount: 16, GPUClass: string(bytes.Repeat([]byte("g"), 32))},
 	}
 	for _, want := range cases {
 		got, err := decodeResourceOffer(encodeResourceOfferForTest(want))
@@ -165,7 +172,7 @@ func TestDecodeResourceOfferRoundTripsFixedFieldsAndCapabilities(t *testing.T) {
 	}
 }
 
-func TestDecodeResourceOfferRejectsMalformedSixFieldValues(t *testing.T) {
+func TestDecodeResourceOfferRejectsMalformedValues(t *testing.T) {
 	valid := encodeResourceOfferForTest(ResourceOffer{CPUMillicores: 1, RAMMB: 1, StorageGB: 1, Capabilities: []byte("x"), Zone: "eu-west-1", VirtualizationCapable: true})
 
 	cases := []struct {
@@ -179,13 +186,13 @@ func TestDecodeResourceOfferRejectsMalformedSixFieldValues(t *testing.T) {
 			want: "shorter than its fixed-size fields",
 		},
 		{
-			name: "trailing byte past the virtualization_capable bool",
+			name: "trailing byte past gpu_class",
 			data: append(append([]byte(nil), valid...), 0xFF),
-			want: "after its zone field",
+			want: "after gpu_class",
 		},
 		{
-			name: "missing the virtualization_capable bool",
-			data: valid[:len(valid)-1],
+			name: "missing gpu_count and gpu_class",
+			data: valid[:len(valid)-2],
 			want: "after its zone field",
 		},
 		{
@@ -200,8 +207,13 @@ func TestDecodeResourceOfferRejectsMalformedSixFieldValues(t *testing.T) {
 		},
 		{
 			name: "virtualization_capable is not a SCALE bool",
-			data: append(valid[:len(valid)-1], 0x02),
+			data: append(append(append([]byte(nil), valid[:len(valid)-3]...), 0x02), valid[len(valid)-2:]...),
 			want: "not a SCALE bool",
+		},
+		{
+			name: "gpu_class length exceeds the encoded value",
+			data: append(append([]byte(nil), valid[:len(valid)-1]...), compactUint(1000)...),
+			want: "gpu_class length",
 		},
 		{
 			name: "huge capabilities length fails closed, never panics",

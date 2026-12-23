@@ -37,7 +37,7 @@ export function encodeScheduleWorkload(p) {
     return encodeSchedulingScheduleWorkloadCall({
         workloadIdHash: specHash,
         profile: p.profile,
-        requirements: { cpuMillicores: p.cpuMillicores, ramMb: p.ramMB, storageGb: p.storageGB },
+        requirements: { cpuMillicores: p.cpuMillicores, ramMb: p.ramMB, storageGb: p.storageGB, gpuCount: p.gpuCount ?? 0 },
         constraints: {
             requiredZone: new TextEncoder().encode(p.zone),
             minReputationBps: p.minReputationBps,
