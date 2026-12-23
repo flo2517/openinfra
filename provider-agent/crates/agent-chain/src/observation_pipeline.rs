@@ -641,7 +641,7 @@ mod tests {
     }
 
     fn writer<S: BatchStore>(f: &Fixture, store: S) -> BatchWriter<S> {
-        let signer = CompositeKeyPair::from_seed(ParamSet::Composite65, &f.signer.seed()).unwrap();
+        let signer = std::sync::Arc::new(CompositeKeyPair::from_seed(ParamSet::Composite65, &f.signer.seed()).unwrap());
         BatchWriter::open(
             store,
             f.dir.path().to_path_buf(),

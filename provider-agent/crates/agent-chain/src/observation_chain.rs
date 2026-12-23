@@ -423,7 +423,7 @@ pub struct BatchWriter<S: BatchStore> {
     enabled: bool,
     recipient: PublicKey,
     genesis: [u8; 32],
-    signer: CompositeKeyPair,
+    signer: std::sync::Arc<CompositeKeyPair>,
     state: ChainState,
     /// The segment this run writes in (OW1b), opened by the first batch of the run. Its
     /// predecessor is named by that first batch only: cleared once a batch of the segment is
@@ -450,7 +450,7 @@ impl<S: BatchStore> BatchWriter<S> {
         enabled: bool,
         recipient: PublicKey,
         genesis: [u8; 32],
-        signer: CompositeKeyPair,
+        signer: std::sync::Arc<CompositeKeyPair>,
     ) -> Result<Self, ChainError> {
         let path = dir.join(STATE_FILE);
         if !path.exists() {
@@ -777,7 +777,7 @@ mod tests {
     ) -> Result<BatchWriter<MemoryStore>, ChainError> {
         // A second key pair of the same shape stands in for the Agent's signer on reopen:
         // the writer must sign with the same key, so the test reuses the fixture's signer.
-        let signer = CompositeKeyPair::from_seed(ParamSet::Composite65, &f.signer.seed()).unwrap();
+        let signer = std::sync::Arc::new(CompositeKeyPair::from_seed(ParamSet::Composite65, &f.signer.seed()).unwrap());
         BatchWriter::open(
             store,
             f.dir.path().to_path_buf(),
@@ -1353,6 +1353,7 @@ mod tests {
             .public_key();
         let signer = CompositeKeyPair::from_seed(ParamSet::Composite65, &[0x22; 64]).unwrap();
         let signer_public = signer.public_key();
+        let signer = std::sync::Arc::new(signer);
         let store = std::sync::Arc::new(MemoryStore::new());
         let mut writer = BatchWriter::open(
             std::sync::Arc::clone(&store),
