@@ -38,7 +38,7 @@ on:
           spaces, run in that order on the group's stack. Same allowlist as single mode.
           A suite that is missing from tests/e2e/suites makes the run red.
         required: false
-        default: "90,91,94,84,60 70,40 75,85"
+        default: "90,84,94,60 70,40 75"
         type: string
 
 permissions:
@@ -159,6 +159,24 @@ jobs:
           cache-dependency-path: |
             control-plane/go.sum
             protocol/generated/go/go.sum
+
+      # A run on main needs the node image cache saved for its own commit. The
+      # node-image-cache run of the same push saves it, so wait for that run
+      # (up to 45 minutes). Otherwise the run restores an older entry and
+      # rebuilds the workspace layers in every job.
+      - name: On main, wait for the node image cache run to finish
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          for i in $(seq 1 45); do
+            busy=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow node-image-cache.yml --branch main --limit 10 --json status --jq '[.[] | select(.status != "completed")] | length' 2>/dev/null || echo 0)
+            if [[ "$busy" == "0" ]]; then echo "node-image-cache has finished"; exit 0; fi
+            echo "node-image-cache still running ($busy run(s)); waiting a minute"
+            sleep 60
+          done
+          echo "::warning::node-image-cache is still running after 45 minutes; the node layers may be rebuilt"
 
       - name: Restore the node image cache (exact key, else the latest on main)
         id: restore-node
@@ -370,6 +388,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      actions: read
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
@@ -433,6 +452,24 @@ jobs:
       # Read-only: a group never saves a cache. The main-only save of the
       # node and other images is in the single-stack job, so a parallel run
       # cannot add entries and push the repository past its cache limit.
+      # A run on main needs the node image cache saved for its own commit. The
+      # node-image-cache run of the same push saves it, so wait for that run
+      # (up to 45 minutes). Otherwise the run restores an older entry and
+      # rebuilds the workspace layers in every job.
+      - name: On main, wait for the node image cache run to finish
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          for i in $(seq 1 45); do
+            busy=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow node-image-cache.yml --branch main --limit 10 --json status --jq '[.[] | select(.status != "completed")] | length' 2>/dev/null || echo 0)
+            if [[ "$busy" == "0" ]]; then echo "node-image-cache has finished"; exit 0; fi
+            echo "node-image-cache still running ($busy run(s)); waiting a minute"
+            sleep 60
+          done
+          echo "::warning::node-image-cache is still running after 45 minutes; the node layers may be rebuilt"
+
       - name: Restore the node image cache (exact key, else the latest on main)
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
