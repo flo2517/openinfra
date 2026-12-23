@@ -30,6 +30,9 @@ mod golden_fixtures;
 #[cfg(test)]
 mod metadata_export;
 
+/// The most block authors (Aura) and finality voters (GRANDPA) the chain takes.
+pub const MAX_AUTHORITIES: u32 = 16;
+
 /// The block time every block-counted duration below derives from: Aura's
 /// slot, twice pallet-timestamp's `MinimumPeriod`. Audit #341: the windows
 /// were approved as durations but counted at 6 s a block, so they lasted half
@@ -1068,7 +1071,7 @@ impl pallet_timestamp::Config for Runtime {
 impl pallet_aura::Config for Runtime {
     type AuthorityId = sp_consensus_aura::sr25519::AuthorityId;
     type DisabledValidators = ();
-    type MaxAuthorities = frame::traits::ConstU32<16>;
+    type MaxAuthorities = frame::traits::ConstU32<MAX_AUTHORITIES>;
     type AllowMultipleBlocksPerSlot = frame::traits::ConstBool<false>;
     type SlotDuration = pallet_aura::MinimumPeriodTimesTwo<Runtime>;
 }
@@ -1076,7 +1079,7 @@ impl pallet_aura::Config for Runtime {
 impl pallet_grandpa::Config for Runtime {
     type RuntimeEvent = RuntimeEvent;
     type WeightInfo = ();
-    type MaxAuthorities = frame::traits::ConstU32<16>;
+    type MaxAuthorities = frame::traits::ConstU32<MAX_AUTHORITIES>;
     type MaxNominators = frame::traits::ConstU32<0>;
     type MaxSetIdSessionEntries = frame::traits::ConstU64<0>;
     type KeyOwnerProof = sp_core::Void;

@@ -9,11 +9,12 @@ BUF_VERSION ?= v1.72.0
 PROTO_TOOL_BIN := $(CURDIR)/protocol/.tools/bin
 
 RUNTIME_REFERENCE_OUT ?= out/runtime-reference
+RUNTIME_RECOVERY_OUT ?= out/runtime-recovery
 
-.PHONY: help runtime-reference fmt lint test test-agent test-control-plane test-blockchain proto proto-tools sdk-sync sdk-dump dev-up dev-down dev-clean e2e e2e-happy-path e2e-multi-provider e2e-chaos e2e-migrations
+.PHONY: help runtime-reference runtime-recovery fmt lint test test-agent test-control-plane test-blockchain proto proto-tools sdk-sync sdk-dump dev-up dev-down dev-clean e2e e2e-happy-path e2e-multi-provider e2e-chaos e2e-migrations
 
 help:
-	@echo "fmt lint test test-agent test-control-plane test-blockchain proto sdk-sync sdk-dump dev-up dev-down dev-clean e2e e2e-happy-path e2e-multi-provider e2e-chaos e2e-migrations runtime-reference"
+	@echo "fmt lint test test-agent test-control-plane test-blockchain proto sdk-sync sdk-dump dev-up dev-down dev-clean e2e e2e-happy-path e2e-multi-provider e2e-chaos e2e-migrations runtime-reference runtime-recovery"
 
 fmt:
 	cd provider-agent && cargo fmt --all -- --check
@@ -49,6 +50,22 @@ test-blockchain:
 runtime-reference:
 	docker build -f deployments/runtime-reference/Dockerfile --target export --output type=local,dest=$(RUNTIME_REFERENCE_OUT) blockchain
 	cat $(RUNTIME_REFERENCE_OUT)/openinfra_runtime.hashes
+
+# The emergency runtime of a finality recovery
+# (docs/blockchain/finality-recovery.md). The same commit and values give the
+# same file. AURA_KEYS also replaces the block authors.
+runtime-recovery:
+	@test -n "$(SPEC_VERSION)" && test -n "$(GRANDPA_KEYS)" && test -n "$(FINALIZED)" || \
+	  { echo "usage: make runtime-recovery SPEC_VERSION=<running+1> GRANDPA_KEYS=<hex,...> FINALIZED=<block> [AURA_KEYS=<hex,...>]"; exit 1; }
+	docker build -f deployments/runtime-reference/Dockerfile --target export \
+	  --output type=local,dest=$(RUNTIME_RECOVERY_OUT) \
+	  --build-arg RUNTIME_FEATURES=finality-recovery \
+	  --build-arg SPEC_VERSION="$(SPEC_VERSION)" \
+	  --build-arg OPENINFRA_RECOVERY_GRANDPA_KEYS="$(GRANDPA_KEYS)" \
+	  --build-arg OPENINFRA_RECOVERY_AURA_KEYS="$(AURA_KEYS)" \
+	  --build-arg OPENINFRA_RECOVERY_FINALIZED="$(FINALIZED)" \
+	  blockchain
+	cat $(RUNTIME_RECOVERY_OUT)/openinfra_runtime.hashes
 
 proto-tools:
 	mkdir -p $(PROTO_TOOL_BIN)

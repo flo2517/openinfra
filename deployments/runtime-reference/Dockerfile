@@ -9,6 +9,10 @@
 #
 # From the repository root:
 #   make runtime-reference
+#   make runtime-recovery SPEC_VERSION=... GRANDPA_KEYS=... FINALIZED=... [AURA_KEYS=...]
+# The second builds the emergency runtime of a finality recovery
+# (docs/blockchain/finality-recovery.md): the same file for the same commit and
+# the same values, which is what lets each voter check what it approves.
 FROM rust:1.97-bookworm@sha256:705e294093973d7c10e83400393dce7b3611f8e03e55a80af7fff6d02ae1affb AS build
 
 RUN apt-get update \
@@ -19,8 +23,24 @@ RUN rustup target add wasm32v1-none && rustup component add rust-src
 # The context is blockchain/.
 WORKDIR /src
 COPY . .
+# Unset for the ordinary runtime: an ARG without a value is not in the build's
+# environment.
+ARG RUNTIME_FEATURES
+ARG SPEC_VERSION
+ARG OPENINFRA_RECOVERY_GRANDPA_KEYS
+ARG OPENINFRA_RECOVERY_AURA_KEYS
+ARG OPENINFRA_RECOVERY_FINALIZED
+# The emergency runtime needs a higher spec_version than the running one. No
+# commit holds it: it is one of the values the build is given.
+RUN set -eu; \
+    if [ -n "${SPEC_VERSION:-}" ]; then \
+        line='^( +spec_version: )[0-9]+,'; \
+        [ "$(grep -cE "$line" runtime/src/lib.rs)" = 1 ]; \
+        sed -i -E "s/$line/\\1${SPEC_VERSION},/" runtime/src/lib.rs; \
+        grep -qE "^ +spec_version: ${SPEC_VERSION}," runtime/src/lib.rs; \
+    fi
 # The on-chain code hash is BLAKE2b-256 (`b2sum -l 256`), not SHA-256.
-RUN cargo build --locked --release -p openinfra-runtime \
+RUN cargo build --locked --release -p openinfra-runtime ${RUNTIME_FEATURES:+--features "$RUNTIME_FEATURES"} \
     && mkdir /out \
     && cp target/release/wbuild/openinfra-runtime/openinfra_runtime.compact.compressed.wasm /out/ \
     && cd /out \

@@ -5,44 +5,75 @@ Blocks are still produced when GRANDPA stops, but nothing is finalized, so the A
 whatever these tools sign from the finalized head arrives expired. The commands below take
 `--finality-stalled` to sign from a recent best block instead.
 
+Follow the steps in order. The RPC calls are sent to your own node.
+
 ## 1. Diagnose
 
-`chain_getFinalizedHead` stays put while `chain_getHeader` advances. Note the last finalized number `F`.
+`chain_getFinalizedHead` stays put while `chain_getHeader` advances. Ask **every** node operator for the
+number and hash of their finalized head. `F` is the highest number reported: what one node finalized is
+final. `chain_getBlockHash [F]` must give the same hash on every node.
 
 ## 2. Pause the escrows
 
 With the sudo key: `controlplane-admin set-escrow-pause --pause --finality-stalled`. Without one, by governance
-proposal, which takes as long as step 5.
+proposal, which takes as long as step 7.
 
 ## 3. If the voters are only offline
 
-Bring at least two thirds of them back. Finality catches up by itself. Go to step 7.
+Bring at least two thirds of them back. Finality catches up by itself. Go to step 10.
 
-## 4. If their keys are lost, build the emergency runtime
+## 4. Decide to replace the voters
 
-From the source of the running runtime:
+Do this **only when more than one third of the voting weight is destroyed**: keys that are gone and can never
+sign again. The new runtime cannot stop the old voters from finalizing. While two thirds of them can still
+sign, they can finalize one block while the new voters finalize a different one.
 
-1. Raise `spec_version` by one in `blockchain/runtime/src/lib.rs`.
-2. Collect the new voters' Ed25519 public keys, in hex without `0x`.
-3. Build:
+- Every operator of a surviving old voter restarts their node with `--no-grandpa`, and leaves it so until
+  step 8 is done.
+- **If the finalized head of any node moves past `F` before step 7 applies the upgrade, stop.** Reject the
+  proposal (`networkvalidator reject-proposal <id>`), do not apply, and go back to step 1.
+- Treat the old voter keys as compromised from now on. Never reuse one. Nothing on this chain punishes a key
+  that signs twice.
 
-   ```sh
-   cd blockchain
-   OPENINFRA_RECOVERY_GRANDPA_KEYS=<key>,<key>,<key> \
-   OPENINFRA_RECOVERY_FINALIZED=<F> \
-   cargo build --release -p openinfra-runtime --features finality-recovery
-   ```
+## 5. Collect the values
 
-   `OPENINFRA_RECOVERY_AURA_KEYS` (Sr25519, same format) also replaces the block authors.
+- Each new voter generates an Ed25519 key (`openinfra-node key generate --scheme ed25519`) and sends the
+  public key to the others themselves. A mistyped key is a voter nobody holds.
+- To also replace the block authors, each new author does the same with `--scheme sr25519`.
+- `SPEC_VERSION` is the running `spec_version` (`state_getRuntimeVersion`) plus one.
+- `FINALIZED` is `F`.
+- Both lists hold at most 16 keys, each once. The build refuses anything else.
 
-4. Publish the code hash with the source and the values used. Each validator builds the same file before
-   approving it: the build path changes the hash, so build as `deployments/runtime-reference` does.
+## 6. Build the emergency runtime
 
-The upgrade schedules a forced GRANDPA change dated at `F`, applied 10 blocks later.
+The proposer publishes: the commit of the running runtime, `SPEC_VERSION`, `FINALIZED`, the key lists in
+order, and the `blake2b-256` hash of the file they built. **Every voter then builds the file themselves**, from
+a clean checkout of that commit, with Docker (BuildKit):
 
-## 5. Authorize and apply it through governance
+```sh
+git checkout <commit>
+make runtime-recovery SPEC_VERSION=<n> FINALIZED=<F> GRANDPA_KEYS=<key>,<key>,<key>
+```
 
-Each validator runs its own commands, with its own key in `VALIDATOR_SIGNER_KEY_FILE`:
+Add `AURA_KEYS=<key>,<key>,<key>` if the authors are replaced too. Keys are lower-case hex without `0x`.
+
+The file is `out/runtime-recovery/openinfra_runtime.compact.compressed.wasm`, and the command prints its
+hashes. The same commit and values give the same hash on any machine; the order of the keys counts.
+**Approve only a file you built yourself, with a hash equal to the published one, after each new voter
+confirmed its key.** A plain `cargo build` gives another hash, which depends on where the checkout lies.
+
+## 7. Authorize and apply it through governance
+
+If the authors are replaced, **start the new author nodes first**, synced and with their keys: they produce
+the blocks from two blocks after the apply, and block production stops without them.
+
+```sh
+openinfra-node key insert --base-path <dir> --chain <spec> --key-type aura --scheme sr25519
+```
+
+The command asks for the secret; do not pass it on the command line.
+
+Each validator then runs its own commands, with its own key in `VALIDATOR_SIGNER_KEY_FILE`:
 
 ```sh
 networkvalidator propose-upgrade runtime.wasm --finality-stalled        # one validator
@@ -54,16 +85,62 @@ networkvalidator apply-upgrade runtime.wasm --finality-stalled
 A proposal can be named once 8 blocks follow it. With the release windows the vote takes 3 hours, the timelock
 24 hours, and execution is open for 24 more: plan on at least 27 hours of unfinalized blocks.
 
-## 6. Start the new voters
+**Before `apply-upgrade`**, every operator checks that their finalized head is still `F`, and that
+`chain_getBlockHash` for a recent block gives the same hash as the others: all nodes are on one fork.
 
-Put each new GRANDPA key in its node's keystore (`openinfra-node key insert --key-type gran --scheme ed25519`)
-and restart the node. Finality resumes from the forced change and catches up with the head.
+**About a minute after `apply-upgrade`**, check that the upgrade replaced the voters:
 
-## 7. Check, then lift the pause
+```sh
+# Grandpa.Authorities: a count, then each new key followed by its weight (01 00 00 00 00 00 00 00)
+curl -s -H 'content-type: application/json' http://127.0.0.1:9944 --data '{"jsonrpc":"2.0","id":1,
+  "method":"state_getStorage","params":["0x5f9cc45b7a00c5899361e1c6099678dc5e0621c4869aa60c02be9adcc98a0d1d"]}'
+```
+
+The upgrade schedules a forced GRANDPA change dated at `F`, applied 10 blocks after the block that runs it. If
+the old keys are still there, the node log says why (`finality recovery: nothing was replaced`). The new
+`spec_version` is then used up: build again from step 5 with a higher one.
+
+Note the number and hash of the block that applied the change (10 blocks after the one that runs the upgrade,
+which follows the one with the apply). Step 9 needs it.
+
+## 8. Start the new voters
+
+Put each new GRANDPA key in its node's keystore, then restart the node without `--no-grandpa`:
+
+```sh
+openinfra-node key insert --base-path <dir> --chain <spec> --key-type gran --scheme ed25519
+```
+
+Finality resumes from the forced change and catches up with the head. The old voters' nodes may then drop
+`--no-grandpa` too: their keys no longer vote.
+
+## 9. Move the Agents and other light clients
+
+A light client does **not** follow a forced change. The Agent's built-in client and the console stay at `F`
+for good, restarts included. Warp sync stops there too: full nodes that kept running follow the change, and a
+new or wiped node must use full sync (not `--sync warp`).
+
+At least two new voters publish, each on their own channel, the number and hash of the block that applied the
+change. Every Agent operator then:
+
+1. runs their own full node, on the same machine as the Agent;
+2. checks that `chain_getBlockHash` on it returns the published hash, and that its finalized head is past it;
+3. points the Agent at that node in its configuration, and restarts it:
+
+   ```yaml
+   chain:
+     source: operator_node
+     operator_node_endpoint: http://127.0.0.1:9944
+   ```
+
+The Agent then trusts its own node about what is final instead of checking it itself (ADR-044 §1 allows this
+for the operator's own node only). The software has no new starting point for light clients yet.
+
+## 10. Check, then lift the pause
 
 - The finalized head follows the best block.
-- Release the tools built for the new `spec_version`: until then they refuse to sign, as after any upgrade.
-  Restart any Agent whose light client does not move.
+- Commit the `spec_version` bump as for any upgrade, and release the tools built for it: until then they
+  refuse to sign. No later build may carry the `finality-recovery` feature.
 - A tenant call and a settlement go through.
 - Only then: `controlplane-admin set-escrow-pause --resume`.
 
@@ -73,6 +150,4 @@ Calls signed during the stall from the finalized head are lost and must be sent 
 
 - If no block is produced at all, governance cannot run and there is no on-chain recovery: it takes a code
   substitute in the nodes, or a new chain.
-- Rehearsed on 23 December 2026 on one node with three validators and the `fast-governance` windows: voters
-  replaced, about 260 blocks finalized again. Not yet rehearsed with several nodes, forks or the release
-  windows.
+- Light clients need a way to start from a block after the change before they can be used again.

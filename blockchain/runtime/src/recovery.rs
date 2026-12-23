@@ -3,25 +3,84 @@
 //! finality to come back.
 //!
 //! Built only with the `finality-recovery` feature, with the new keys given at
-//! build time so that every voter can rebuild it and compare code hashes:
+//! build time so that every voter can rebuild it and compare code hashes (see
+//! `make runtime-recovery`):
 //!
 //! - `OPENINFRA_RECOVERY_GRANDPA_KEYS`: the new voters, comma-separated hex
 //!   Ed25519 public keys, each of weight 1;
 //! - `OPENINFRA_RECOVERY_FINALIZED`: the number of the last finalized block;
 //! - `OPENINFRA_RECOVERY_AURA_KEYS`, optional: the new authors, hex Sr25519.
 //!
-//! `spec_version` must be raised by hand in the same build, or the chain refuses
-//! the code.
+//! `spec_version` must be raised in the same build, or the chain refuses the
+//! code: the reference build does it from its `SPEC_VERSION` value.
+//!
+//! An unusable list of keys stops the build, and is refused again by the upgrade
+//! step, which then changes nothing: an empty voter set would stop block
+//! production, and the step cannot run twice.
 
+use crate::MAX_AUTHORITIES;
 use alloc::vec::Vec;
 use polkadot_sdk::{
     frame_support, frame_system, pallet_aura, pallet_grandpa, sp_consensus_aura,
     sp_consensus_grandpa, sp_core,
-    sp_runtime::{DispatchResult, Saturating},
+    sp_runtime::{DispatchError, DispatchResult, Saturating},
 };
 
 /// Blocks between the upgrade and the new voters taking over.
 pub const FORCED_CHANGE_DELAY: u32 = 10;
+
+/// Why a list of authorities cannot be used, if it cannot. Both pallets would
+/// take a longer list or a repeated key: GRANDPA only warns, and counts a
+/// repeated key twice.
+pub const fn list_fault(keys: &[[u8; 32]]) -> Option<&'static str> {
+    if keys.len() > MAX_AUTHORITIES as usize {
+        return Some("more keys than the chain takes authorities");
+    }
+    let mut i = 0;
+    while i < keys.len() {
+        let mut j = i + 1;
+        while j < keys.len() {
+            let mut byte = 0;
+            while byte < 32 && keys[i][byte] == keys[j][byte] {
+                byte += 1;
+            }
+            if byte == 32 {
+                return Some("a key is listed twice");
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// [`list_fault`] for the voters, which cannot be left out.
+pub const fn voters_fault(voters: &[[u8; 32]]) -> Option<&'static str> {
+    if voters.is_empty() {
+        return Some("no voter: the chain would stop producing blocks");
+    }
+    list_fault(voters)
+}
+
+/// Replaces the voters and, if `authors` is not empty, the authors. Both lists
+/// are checked first: on an error nothing is changed.
+pub fn replace_authorities<T>(
+    voters: &[[u8; 32]],
+    authors: &[[u8; 32]],
+    finalized: u32,
+) -> DispatchResult
+where
+    T: pallet_grandpa::Config
+        + pallet_aura::Config<AuthorityId = sp_consensus_aura::sr25519::AuthorityId>
+        + frame_system::Config,
+    frame_system::pallet_prelude::BlockNumberFor<T>: From<u32>,
+{
+    if let Some(fault) = list_fault(authors) {
+        return Err(DispatchError::Other(fault));
+    }
+    replace_voters::<T>(voters, finalized)?;
+    replace_authors::<T>(authors)
+}
 
 /// Schedules a forced GRANDPA authority change. Call it from a runtime upgrade,
 /// before the block is initialized.
@@ -30,6 +89,9 @@ where
     T: pallet_grandpa::Config + frame_system::Config,
     frame_system::pallet_prelude::BlockNumberFor<T>: From<u32>,
 {
+    if let Some(fault) = voters_fault(voters) {
+        return Err(DispatchError::Other(fault));
+    }
     let authorities = voters
         .iter()
         .map(|key| {
@@ -55,19 +117,26 @@ where
 }
 
 /// Replaces the Aura authorities. Does nothing for an empty list.
-pub fn replace_authors<T>(authors: &[[u8; 32]])
+pub fn replace_authors<T>(authors: &[[u8; 32]]) -> DispatchResult
 where
     T: pallet_aura::Config<AuthorityId = sp_consensus_aura::sr25519::AuthorityId>,
 {
+    if authors.is_empty() {
+        return Ok(());
+    }
+    if let Some(fault) = list_fault(authors) {
+        return Err(DispatchError::Other(fault));
+    }
     let authorities: Vec<_> = authors
         .iter()
         .map(|key| {
             sp_consensus_aura::sr25519::AuthorityId::from(sp_core::sr25519::Public::from_raw(*key))
         })
         .collect();
-    pallet_aura::Pallet::<T>::change_authorities(frame_support::BoundedVec::truncate_from(
-        authorities,
-    ));
+    let authorities = frame_support::BoundedVec::try_from(authorities)
+        .map_err(|_| DispatchError::Other("more keys than the chain takes authorities"))?;
+    pallet_aura::Pallet::<T>::change_authorities(authorities);
+    Ok(())
 }
 
 #[cfg(feature = "finality-recovery")]
@@ -88,15 +157,23 @@ mod built {
     const AUTHORS: [[u8; 32]; key_count(AUTHORS_TEXT)] = parse_keys(AUTHORS_TEXT);
     const FINALIZED: u32 = parse_number(env!("OPENINFRA_RECOVERY_FINALIZED"));
 
+    const _: () = {
+        if let Some(fault) = voters_fault(&VOTERS) {
+            panic!("{}", fault);
+        }
+        if let Some(fault) = list_fault(&AUTHORS) {
+            panic!("{}", fault);
+        }
+    };
+
     /// The one-time upgrade step of the emergency runtime. It never panics: a
     /// panic here would stop block production too.
     pub struct ReplaceAuthorities;
 
     impl frame_support::traits::OnRuntimeUpgrade for ReplaceAuthorities {
         fn on_runtime_upgrade() -> Weight {
-            replace_authors::<Runtime>(&AUTHORS);
-            if let Err(error) = replace_voters::<Runtime>(&VOTERS, FINALIZED) {
-                log::error!("finality recovery: the voters were not replaced: {error:?}");
+            if let Err(error) = replace_authorities::<Runtime>(&VOTERS, &AUTHORS, FINALIZED) {
+                log::error!("finality recovery: nothing was replaced: {error:?}");
             }
             <Runtime as frame_system::Config>::DbWeight::get().reads_writes(4, 4)
         }
@@ -213,11 +290,57 @@ mod tests {
     #[test]
     fn authors_are_replaced_only_when_some_are_given() {
         TestExternalities::default().execute_with(|| {
-            replace_authors::<Runtime>(&[[9; 32]]);
-            replace_authors::<Runtime>(&[]);
+            replace_authors::<Runtime>(&[[9; 32]]).expect("replaced");
+            replace_authors::<Runtime>(&[]).expect("nothing to do");
             let authors = pallet_aura::Authorities::<Runtime>::get();
             assert_eq!(authors.len(), 1);
             assert_eq!(AsRef::<[u8]>::as_ref(&authors[0]), &[9; 32]);
+        });
+    }
+
+    fn keys(count: u8) -> Vec<[u8; 32]> {
+        (1..=count).map(|byte| [byte; 32]).collect()
+    }
+
+    #[test]
+    fn an_unusable_list_is_named() {
+        assert!(voters_fault(&[]).is_some());
+        assert!(list_fault(&[]).is_none());
+        assert!(voters_fault(&keys(1)).is_none());
+        assert!(voters_fault(&keys(MAX_AUTHORITIES as u8)).is_none());
+        assert!(voters_fault(&keys(MAX_AUTHORITIES as u8 + 1)).is_some());
+        assert!(list_fault(&[[1; 32], [2; 32], [1; 32]]).is_some());
+        let mut nearly_the_same = [1; 32];
+        nearly_the_same[31] = 2;
+        assert!(list_fault(&[[1; 32], nearly_the_same]).is_none());
+    }
+
+    /// The step must not half-apply: it cannot run again.
+    #[test]
+    fn a_refused_list_changes_nothing() {
+        TestExternalities::default().execute_with(|| {
+            System::set_block_number(100);
+            let good = keys(3);
+            let too_many = keys(MAX_AUTHORITIES as u8 + 1);
+            let twice = [[4; 32], [4; 32]];
+            for (voters, authors) in [
+                (&[][..], &good[..]),
+                (&too_many[..], &good[..]),
+                (&twice[..], &good[..]),
+                (&good[..], &too_many[..]),
+                (&good[..], &twice[..]),
+            ] {
+                assert!(replace_authorities::<Runtime>(voters, authors, 40).is_err());
+                assert!(pallet_grandpa::PendingChange::<Runtime>::get().is_none());
+                assert!(pallet_aura::Authorities::<Runtime>::get().is_empty());
+            }
+            assert!(replace_authors::<Runtime>(&too_many).is_err());
+            assert!(replace_authors::<Runtime>(&twice).is_err());
+            assert!(pallet_aura::Authorities::<Runtime>::get().is_empty());
+
+            replace_authorities::<Runtime>(&good, &good, 40).expect("usable lists");
+            assert!(pallet_grandpa::PendingChange::<Runtime>::get().is_some());
+            assert_eq!(pallet_aura::Authorities::<Runtime>::get().len(), 3);
         });
     }
 }
