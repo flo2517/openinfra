@@ -11,6 +11,7 @@ import { preview } from './src/deploy-preview.js';
 import { readLease, remainingBlocks } from './src/lease.js';
 import { visibleText } from './src/visible-text.js';
 import { pinFinalized } from './src/finalized-rpc.js';
+import { gpuLabel } from './src/gpu-label.js';
 import { checkRuntime } from './src/verified-runtime.js';
 import { createRuntimeGate } from './src/runtime-gate.js';
 
@@ -37,6 +38,7 @@ function renderCatalogue(result) {
       entry.offer.storage.toString(),
       entry.available ? `${entry.available.cpu} CPU / ${entry.available.ram} RAM / ${entry.available.storage} stockage` : 'incohérent',
       visibleText(new TextDecoder().decode(entry.offer.zone)) || '(non déclaré)',
+      gpuLabel(entry.offer),
     ];
     for (const value of cells) {
       const cell = document.createElement('td');
@@ -100,8 +102,9 @@ async function main() {
     chainSpec,
     onLog: ({ level, target, message }) => note(`smoldot[${level}] ${target}: ${message}`),
     onError: (message) => {
-      note('error: ' + message);
-      renderStatus({ state: 'error', text: 'Erreur du client léger : ' + message });
+      // CR15b: the light client's own error text is shown escaped too.
+      note('error: ' + visibleText(message));
+      renderStatus({ state: 'error', text: 'Erreur du client léger : ' + visibleText(message) });
     },
     onNotification: (message) => {
       if (message.method !== 'chain_finalizedHead') return;
@@ -213,6 +216,13 @@ function wireLeaseDetail(connection, lastHead, gate) {
     status.textContent = 'Lecture en cours…';
     try {
       const rpc = await pinFinalized((method, params) => connection.request(method, params));
+      // CR14b: the version is read at the same pinned block as the lease.
+      const runtime = await checkRuntime(rpc);
+      if (!runtime.verified || !gate.allowed()) {
+        status.textContent = 'Runtime non vérifié : aucun bail lu.';
+        detail.hidden = true;
+        return;
+      }
       const lease = await readLease(rpc, leaseId);
       // CR10: a read that returns after the gate closed is not shown.
       if (!gate.allowed()) {

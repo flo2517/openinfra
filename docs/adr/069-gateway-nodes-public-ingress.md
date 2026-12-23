@@ -413,7 +413,8 @@ this text does, and a transport key is used only as an Ed25519 public key.
 
 GT1. The request must arrive over https with a verified certificate. This is what protects the read:
 whoever captures a request would otherwise receive the provider's address. A mailbox serves plain http
-only in dev, and only to a request whose Host names the loopback interface.
+only in dev, and only to a connection that comes from the loopback interface (GT1c: the connection's
+address decides, never the Host header, which the client chooses).
 
 GT2. Anyone can become a gateway: registration needs only a bond posted from an account of its
 own. Presence in the registry is therefore not a trust decision. It limits who may read a record

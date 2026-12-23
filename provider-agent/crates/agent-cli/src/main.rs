@@ -2052,6 +2052,8 @@ async fn handle_start(dev: bool) -> Result<()> {
                     > = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
                     // FN20: the chain is read for housekeeping at most once per 15 s, bounded.
                     let mut last_housekeeping: u64 = 0;
+                    // FN21: where the next refused-lease window starts, so every refusal is reached.
+                    let mut refused_offset: usize = 0;
                     loop {
                         let incoming = tie_queue.take();
                         let preparing_now = preparing.lock().map(|p| p.clone()).unwrap_or_default();
@@ -2113,12 +2115,11 @@ async fn handle_start(dev: bool) -> Result<()> {
                         // FN15: a refusal is kept until its lease ends; then it is cleared and the
                         // layers released (a refused function must not hold the disk).
                         let refused_leases = if housekeeping {
-                            tie_state
-                                .refused_function_leases()
-                                .unwrap_or_default()
-                                .into_iter()
-                                .take(16)
-                                .collect::<Vec<u64>>()
+                            let all = tie_state.refused_function_leases().unwrap_or_default();
+                            let (window, next) =
+                                agent_api::functionsweep::rotate_window(&all, refused_offset, 16);
+                            refused_offset = next;
+                            window
                         } else {
                             Vec::new()
                         };
@@ -2135,6 +2136,22 @@ async fn handle_start(dev: bool) -> Result<()> {
                             if ended {
                                 let _ = tie_state.clear_function_refusal(lease);
                                 tie_release.release_lease_layers(lease).await;
+                            }
+                        }
+                        // FN11b: a reference held for a lease that is neither registered, nor being prepared,
+                        // nor waiting is no longer needed (its function ended normally).
+                        if housekeeping {
+                            for lease in tie_pull.held() {
+                                let waiting_now = waiting
+                                    .lock()
+                                    .map(|queued| queued.contains_key(&lease))
+                                    .unwrap_or(true);
+                                if !tie_service.contains(lease)
+                                    && !preparing_now.contains_key(&lease)
+                                    && !waiting_now
+                                {
+                                    tie_pull.forget(lease).await;
+                                }
                             }
                         }
                         loop {
@@ -2214,16 +2231,20 @@ async fn handle_start(dev: bool) -> Result<()> {
                                 if let (Some(t), Ok(mut in_flight)) = (tenant, task_busy.lock()) {
                                     in_flight.remove(&t);
                                 }
-                                if let Ok(mut in_progress) = task_preparing.lock() {
-                                    in_progress.remove(&lease);
-                                }
                                 match outcome {
-                                    Ok((one, report)) => {
-                                        if let Ok(mut queued) = task_waiting.lock() {
-                                            for (kept_lease, kept) in one {
-                                                // A newer delivery for the lease is kept over this copy.
-                                                queued.entry(kept_lease).or_insert(kept);
-                                            }
+                                    Ok((mut one, report)) => {
+                                        // FN22: the entry goes back to waiting before it leaves preparing,
+                                        // so a delivery landing between the two cannot reset its count.
+                                        let kept = one.remove(&lease);
+                                        if let (Ok(mut queued), Ok(mut in_progress)) =
+                                            (task_waiting.lock(), task_preparing.lock())
+                                        {
+                                            agent_api::functionsweep::finish_preparation(
+                                                &mut queued,
+                                                &mut in_progress,
+                                                lease,
+                                                kept,
+                                            );
                                         }
                                         if !report.tied.is_empty()
                                             || !report.refused.is_empty()
@@ -2241,6 +2262,10 @@ async fn handle_start(dev: bool) -> Result<()> {
                                         }
                                     }
                                     Err(error) => {
+                                        // FN22: a failed preparation leaves the preparing map too.
+                                        if let Ok(mut in_progress) = task_preparing.lock() {
+                                            in_progress.remove(&lease);
+                                        }
                                         error!(%error, lease, "preparing a function failed; it stays refused");
                                     }
                                 }
@@ -2819,21 +2844,25 @@ fn inventory_offer(
     config: &AgentConfig,
     inventory: &agent_inventory::SystemResources,
 ) -> agent_chain::offer::DesiredOffer {
-    agent_chain::offer::DesiredOffer::from_inventory(
+    let offer = agent_chain::offer::DesiredOffer::from_inventory(
         inventory.cpu_cores,
         inventory.total_memory_mb,
         inventory.total_storage_gb,
         &config.agent.zone,
         inventory.virtualization_capable,
-    )
+    );
     // Offer GPUs only if this Agent would actually pass them through.
-    .with_gpus(
-        config
-            .executor
-            .gpu_passthrough
-            .then(|| agent_inventory::offered_gpus(&inventory.gpu.devices))
-            .flatten(),
-    )
+    if !config.executor.gpu_passthrough {
+        return offer;
+    }
+    if let Some(error) = &inventory.gpu.error {
+        warn!(
+            %error,
+            "could not read this host's GPUs: the GPU part of the on-chain offer stays as it is"
+        );
+        return offer.with_unknown_gpus();
+    }
+    offer.with_gpus(agent_inventory::offered_gpus(&inventory.gpu.devices))
 }
 
 /// Whether a failed CompleteJoin is ADR-049 stage C's self-activation

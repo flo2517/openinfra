@@ -1,6 +1,7 @@
 package tenantobjects
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -77,5 +78,36 @@ func TestSealedChunkVectors(t *testing.T) {
 	}
 	if string(want) != string(data) {
 		t.Fatal("the sealed-chunk vectors differ from what the Go writer seals; regenerate them")
+	}
+}
+
+// The object vector: a whole small object sealed by sealObject (one chunk, padded to 64 KiB),
+// opened by the Agent's ObjectOpener (object_seal tests). The same key and object id as above.
+func TestSealedObjectVector(t *testing.T) {
+	var key tenantsecrets.DEK
+	for i := range key {
+		key[i] = byte(0x40 + i)
+	}
+	var objectID [tenantsecrets.ObjectIDSize]byte
+	for i := range objectID {
+		objectID[i] = byte(0xA0 + i)
+	}
+	plain := []byte("a small layer, sealed by the tenant's writer")
+	var blob bytes.Buffer
+	if _, _, err := sealObject(&blob, bytes.NewReader(plain), key, objectID); err != nil {
+		t.Fatal(err)
+	}
+	vector := filepath.Join("..", "..", "..", "provider-agent", "crates", "agent-core", "testdata", "sealed-object-vector.bin")
+	if os.Getenv("OPENINFRA_REGENERATE_SEALED_CHUNK_VECTORS") == "1" {
+		if err := os.WriteFile(vector, blob.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := os.ReadFile(vector)
+	if err != nil {
+		t.Fatalf("read vector: %v", err)
+	}
+	if !bytes.Equal(want, blob.Bytes()) {
+		t.Fatal("the object vector differs from what the Go writer seals; regenerate it")
 	}
 }
