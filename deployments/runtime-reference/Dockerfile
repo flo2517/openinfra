@@ -33,9 +33,14 @@ ARG OPENINFRA_RECOVERY_FINALIZED
 # The emergency runtime needs a higher spec_version than the running one. No
 # commit holds it: it is one of the values the build is given.
 RUN set -eu; \
+    if [ "${RUNTIME_FEATURES:-}" = finality-recovery ] && [ -z "${SPEC_VERSION:-}" ]; then \
+        echo "the finality recovery build needs SPEC_VERSION" >&2; exit 1; \
+    fi; \
     if [ -n "${SPEC_VERSION:-}" ]; then \
         line='^( +spec_version: )[0-9]+,'; \
         [ "$(grep -cE "$line" runtime/src/lib.rs)" = 1 ]; \
+        current="$(sed -nE 's/^ +spec_version: ([0-9]+),.*/\1/p' runtime/src/lib.rs)"; \
+        [ "$SPEC_VERSION" -gt "$current" ] || { echo "SPEC_VERSION=$SPEC_VERSION is not higher than the commit's $current" >&2; exit 1; }; \
         sed -i -E "s/$line/\\1${SPEC_VERSION},/" runtime/src/lib.rs; \
         grep -qE "^ +spec_version: ${SPEC_VERSION}," runtime/src/lib.rs; \
     fi
@@ -44,7 +49,8 @@ RUN cargo build --locked --release -p openinfra-runtime ${RUNTIME_FEATURES:+--fe
     && mkdir /out \
     && cp target/release/wbuild/openinfra-runtime/openinfra_runtime.compact.compressed.wasm /out/ \
     && cd /out \
-    && { printf 'blake2b-256 0x%s\n' "$(b2sum -l 256 openinfra_runtime.compact.compressed.wasm | cut -d' ' -f1)"; \
+    && { printf 'spec_version %s\n' "$(sed -nE 's/^ +spec_version: ([0-9]+),.*/\1/p' /src/runtime/src/lib.rs)"; \
+         printf 'blake2b-256 0x%s\n' "$(b2sum -l 256 openinfra_runtime.compact.compressed.wasm | cut -d' ' -f1)"; \
          printf 'sha256      %s\n' "$(sha256sum openinfra_runtime.compact.compressed.wasm | cut -d' ' -f1)"; } > openinfra_runtime.hashes
 
 FROM scratch AS export

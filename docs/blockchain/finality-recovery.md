@@ -46,7 +46,8 @@ sign, they can finalize one block while the new voters finalize a different one.
 - Each new voter generates an Ed25519 key (`openinfra-node key generate --scheme ed25519`) and sends the
   public key to the others themselves. A mistyped key is a voter nobody holds.
 - To also replace the block authors, each new author does the same with `--scheme sr25519`.
-- `SPEC_VERSION` is the running `spec_version` (`state_getRuntimeVersion`) plus one.
+- `SPEC_VERSION` is the running `spec_version` (`state_getRuntimeVersion`) plus one. It has to be higher
+  than the running one: the chain refuses to apply anything else (`SpecVersionNeedsToIncrease`).
 - `FINALIZED` is `F`.
 - Both lists hold at most 16 keys, each once. The build refuses anything else.
 
@@ -63,6 +64,10 @@ make runtime-recovery SPEC_VERSION=<n> FINALIZED=<F> GRANDPA_KEYS=<key>,<key>,<k
 ```
 
 Add `AURA_KEYS=<key>,<key>,<key>` if the authors are replaced too. Keys are lower-case hex without `0x`.
+
+The build refuses a `SPEC_VERSION` that is not higher than the one the commit declares, and prints the one it
+built on the first line of `openinfra_runtime.hashes`. Check that it is above what the stuck chain reports: the
+build cannot ask the chain.
 
 The file is `out/runtime-recovery/openinfra_runtime.compact.compressed.wasm`, and the command prints its
 hashes. The same commit and values give the same hash on any machine; the order of the keys counts.
@@ -95,8 +100,10 @@ A proposal can be named once 8 blocks follow it. With the release windows the vo
 **Before `apply-upgrade`**, every operator checks that their finalized head is still `F`, and that
 `chain_getBlockHash` for a recent block gives the same hash as the others: all nodes are on one fork.
 
-**One block after the apply**, the scheduled change is in storage: `state_getStorage` of
-`0x5f9cc45b7a00c5899361e1c6099678dc2ff65991b1c915dd6cc8d4825eacfcb4` (`Grandpa.PendingChange`) is not `null`.
+**During the ten blocks after the apply** (about 30 seconds), the scheduled change is in storage:
+`state_getStorage` of `0x5f9cc45b7a00c5899361e1c6099678dc2ff65991b1c915dd6cc8d4825eacfcb4`
+(`Grandpa.PendingChange`) is not `null`. After that it reads `null` again, also when all went well, and only
+the check of the authorities below tells.
 
 **About a minute after `apply-upgrade`**, check that the upgrade replaced the voters:
 
@@ -167,7 +174,8 @@ approve the other proposal. The upgrade replaced the voters and the authors, fin
 where it had stopped, and a node synced from scratch followed it. A light client stayed behind, both one that
 was running and one started afterwards, and warp sync did not get past the change.
 
-Not rehearsed: the release governance windows, several machines, the console.
+Not rehearsed: the release governance windows, several machines, the console, a new full node joining while
+finality is stalled.
 
 ## Limits
 
