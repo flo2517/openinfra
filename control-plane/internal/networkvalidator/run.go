@@ -268,18 +268,23 @@ func scoredFailed(err error, registered, recentlyLive bool) bool {
 // another validator already submitted for the round (CopiedEvidence), so each
 // validator's must be its own. The nonce keeps it unpredictable, as a challenge's
 // random payload does: nobody can submit it first to block this validator.
-func unattemptedEvidenceHash(self [32]byte, key roundKey, reason string) ([32]byte, error) {
-	var nonce [32]byte
+func unattemptedEvidenceHash(self [32]byte, key roundKey, reason string) (hash, nonce [32]byte, err error) {
 	if _, err := rand.Read(nonce[:]); err != nil {
-		return [32]byte{}, err
+		return hash, nonce, err
 	}
+	return unattemptedEvidenceHashWith(nonce, self, key, reason), nonce, nil
+}
+
+// unattemptedEvidenceHashWith hashes the domain, nonce, validator, provider, round
+// (u64 LE), dimension (one byte) and reason, in that order.
+func unattemptedEvidenceHashWith(nonce, self [32]byte, key roundKey, reason string) [32]byte {
 	input := append([]byte("openinfra-unattempted-challenge-v1\x00"), nonce[:]...)
 	input = append(input, self[:]...)
 	input = append(input, key.provider[:]...)
 	input = binary.LittleEndian.AppendUint64(input, key.round)
 	input = append(input, byte(key.dimension))
 	input = append(input, reason...)
-	return sha256.Sum256(input), nil
+	return sha256.Sum256(input)
 }
 
 // RecentLiveWindow: a provider that entered the live set this recently is not
@@ -385,12 +390,16 @@ func challengeAndSubmit(ctx context.Context, cfg LoopConfig, self [32]byte, key 
 		// attempt": nothing is submitted, and the key is not retried before
 		// UnscoredRetryInterval.
 		if scoredFailed(err, registered, ls.recentlyLive(key.provider, time.Now())) {
-			logger.Warn("networkvalidator: no signed record and every mailbox answered 404; scored failed", "reason", err.Error())
-			hash, hashErr := unattemptedEvidenceHash(self, key, err.Error())
+			hash, nonce, hashErr := unattemptedEvidenceHash(self, key, err.Error())
 			if hashErr != nil {
 				logger.Error("networkvalidator: could not build the evidence hash, submitting nothing yet", "error", hashErr)
 				return
 			}
+			// RR12: with this line the hash on chain can be recomputed in a dispute,
+			// and it covers what each mailbox answered (in the reason).
+			logger.Warn("networkvalidator: no usable signed record; scored failed without a challenge", "reason", err.Error(),
+				"validator", hex.EncodeToString(self[:]), "provider", hex.EncodeToString(key.provider[:]),
+				"payload_hash", hex.EncodeToString(hash[:]), "nonce", hex.EncodeToString(nonce[:]))
 			result = ChallengeResult{ScoreBps: failingScoreBps, SampleCount: 1, PayloadHash: hash, Reason: err.Error()}
 		} else {
 			lastUnscored[key] = time.Now()

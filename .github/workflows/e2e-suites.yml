@@ -1,21 +1,53 @@
 name: E2E suites (manual)
 
-# Runs chosen E2E suites in a row on one dev stack, started by hand from the
-# Actions tab. Not a PR check and not scheduled: a full stack needs a
-# from-source Substrate build (see tests/e2e/README.md for what runs here and
-# what still needs a real machine).
+# Runs chosen E2E suites, started by hand from the Actions tab. Not a PR check
+# and not scheduled: a full stack needs a from-source Substrate build (see
+# tests/e2e/README.md for what runs here and what still needs a real machine).
+#
+# mode single   (the original behaviour): every suite in one stack, in the order
+#               given. Suite order has found real bugs, so this stays available.
+# mode parallel: each group in `groups` runs on a stack of its own, in its own
+#               job, and the groups run at the same time. Each job is a fresh VM,
+#               so fixed ports and shared paths cannot collide between jobs. The
+#               run is green only if every group passed. Within a group, the
+#               suites run in order, as in single mode.
 
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: "single: all suites on one stack, in order. parallel: one stack per group."
+        required: true
+        default: "single"
+        type: choice
+        options:
+          - single
+          - parallel
       suites:
         description: >-
-          Suite numbers to run, in order, separated by spaces. Allowed:
-          60 70 75 80 86 88 90 92 95 97 98. Suite 90 needs no extra setup; 60 and 70 need the
-          on-chain scheduling flag, which this workflow sets for the whole run.
+          Single mode: suite numbers to run, in order, separated by spaces.
+          Allowed: 40 60 70 75 76 80 84 85 86 88 89 90 91 92 94 95 97 98.
+          Suites 60, 70 and 86 need the on-chain scheduling flag, which this workflow
+          sets for the whole run.
         required: true
         default: "60 70"
         type: string
+      groups:
+        description: >-
+          Parallel mode: groups separated by commas; suites inside a group separated by
+          spaces, run in that order on the group's stack. Same allowlist as single mode.
+          A suite that is missing from tests/e2e/suites makes the run red.
+        required: false
+        default: "90,84,94,60 70,40 75,88,89"
+        type: string
+      k9_attestation:
+        description: >-
+          Set E2E_K9_ATTESTATION=1 for every group of this run: suite 70 turns on the
+          pull Agent's attestation switch (this stack only) and runs the attested-log
+          check. Suite 90 runs suite 70 inside, so it gets the flag through the environment.
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -26,8 +58,51 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  plan:
+    name: Check the parallel groups
+    if: inputs.mode == 'parallel'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.groups.outputs.matrix }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      # The input is passed through the environment, never interpolated into the script.
+      - name: Validate the groups and build the matrix
+        id: groups
+        env:
+          GROUPS: ${{ inputs.groups }}
+        run: |
+          set -euo pipefail
+          allowed="40 60 70 75 76 80 84 85 86 88 89 90 91 92 94 95 97 98"
+          lines=()
+          IFS=',' read -r -a groups <<< "$GROUPS"
+          [[ ${#groups[@]} -gt 0 ]] || { echo "e2e-suites: no groups given" >&2; exit 1; }
+          for group in "${groups[@]}"; do
+            names=()
+            for token in $group; do
+              case " $allowed " in
+                *" $token "*) ;;
+                *) echo "e2e-suites: '$token' is not an allowed suite (allowed: $allowed)" >&2; exit 1 ;;
+              esac
+              match=$(ls tests/e2e/suites/ | grep -E "^${token}-.*\.sh$" || true)
+              [[ $(wc -l <<<"$match" | tr -d ' ') -eq 1 && -n "$match" ]] || { echo "e2e-suites: suite $token has no single file in tests/e2e/suites/ (not on this branch yet?)" >&2; exit 1; }
+              names+=("$token")
+            done
+            [[ ${#names[@]} -gt 0 ]] || { echo "e2e-suites: an empty group in '$GROUPS'" >&2; exit 1; }
+            lines+=("${names[*]}")
+          done
+          matrix=$(printf '%s\n' "${lines[@]}" | jq -R -s -c 'split("\n") | map(select(length > 0)) | map({suites: .}) | {include: .}')
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "Parallel groups: $matrix"
+
   e2e:
     name: E2E suites on one stack
+    if: inputs.mode == 'single'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -63,7 +138,7 @@ jobs:
           REQUESTED: ${{ inputs.suites }}
         run: |
           set -euo pipefail
-          allowed="40 60 70 75 76 80 84 86 88 90 92 94 95 97 98"
+          allowed="40 60 70 75 76 80 84 85 86 88 89 90 91 92 94 95 97 98"
           names=()
           for token in $REQUESTED; do
             case " $allowed " in
@@ -92,6 +167,24 @@ jobs:
           cache-dependency-path: |
             control-plane/go.sum
             protocol/generated/go/go.sum
+
+      # A run on main needs the node image cache saved for its own commit. The
+      # node-image-cache run of the same push saves it, so wait for that run
+      # (up to 45 minutes). Otherwise the run restores an older entry and
+      # rebuilds the workspace layers in every job.
+      - name: On main, wait for the node image cache run to finish
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          for i in $(seq 1 45); do
+            busy=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow node-image-cache.yml --branch main --limit 10 --json status --jq '[.[] | select(.status != "completed")] | length' 2>/dev/null || echo 0)
+            if [[ "$busy" == "0" ]]; then echo "node-image-cache has finished"; exit 0; fi
+            echo "node-image-cache still running ($busy run(s)); waiting a minute"
+            sleep 60
+          done
+          echo "::warning::node-image-cache is still running after 45 minutes; the node layers may be rebuilt"
 
       - name: Restore the node image cache (exact key, else the latest on main)
         id: restore-node
@@ -194,6 +287,7 @@ jobs:
       - name: Run the requested suites, one after another
         env:
           NAMES: ${{ steps.plan.outputs.names }}
+          E2E_K9_ATTESTATION: ${{ inputs.k9_attestation && '1' || '' }}
           # Suite 84 waits for block 540 (about 27 min of chain time) before its
           # rows, so it needs more than the default 1800 s per suite.
           E2E_SUITE_TIMEOUT_SECONDS: "3600"
@@ -213,9 +307,10 @@ jobs:
             case " $name " in *" 98-"*) fn=1 ;; esac
             rc=0
             # Per-suite limit: suite 90 waits out the real escrow dispute window (600
-            # blocks, about 30 minutes) before its reward row; suite 96 needs a closed round.
+            # blocks, about 30 minutes) before its reward row; suite 84 waits for block 540;
+            # suite 89 (K6) waits for validator rounds to close.
             suite_limit=1800
-            case " $name " in *" 90-"*) suite_limit=5400 ;; *" 96-"*) suite_limit=3000 ;; esac
+            case " $name " in *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 91-"*) suite_limit=3600 ;; *" 84-"*) suite_limit=3600 ;; esac
             E2E_FUNCTIONS="$fn" E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" \
               E2E_SUITE_TIMEOUT_SECONDS="$suite_limit" tests/e2e/run.sh "$name" || rc=$?
             echo "::endgroup::"
@@ -234,6 +329,31 @@ jobs:
             { echo "## E2E suite results"; printf '%s' "$summary" | sed 's/^/- /'; } >> "$GITHUB_STEP_SUMMARY"
           fi
           exit "$failed"
+
+      # Artifacts can't always be downloaded, so a failure is printed here: the
+      # tail of every suite log, and of the Control Plane, Agent, network
+      # validator and chain containers. Hex keys and secret-looking values are
+      # masked before they reach the job log.
+      - name: Show the failure details (tails only, masked)
+        if: failure()
+        run: |
+          set -uo pipefail
+          mask() {
+            sed -E \
+              -e 's/0x[0-9a-fA-F]{64}/0x<redacted>/g' \
+              -e 's/[0-9a-fA-F]{64}/<hex-redacted>/g' \
+              -e 's/((secret|token|password|passwd|mnemonic|seed|private[_-]?key|api[_-]?key)[^[:space:]]*[=:][[:space:]]*)[^[:space:]]+/\1<redacted>/Ig'
+          }
+          while IFS= read -r f; do
+            echo "::group::log tail: $f"
+            tail -n 200 "$f" | mask
+            echo "::endgroup::"
+          done < <(find "$RUNNER_TEMP/e2e-logs" -type f -name '*.log' 2>/dev/null | sort)
+          for svc in control-plane provider-agent provider-agent-2 provider-agent-3 networkvalidator blockchain-node; do
+            echo "::group::container tail: $svc"
+            docker compose --env-file .env -f deployments/docker-compose.yml logs --no-color --tail 150 "$svc" 2>&1 | mask || true
+            echo "::endgroup::"
+          done
 
       - name: Collect the logs and reports (no secrets, no config)
         id: collect
@@ -287,6 +407,265 @@ jobs:
       - name: Tear the stack down
         if: always()
         run: docker compose --env-file .env -f deployments/docker-compose.yml down -v || true
+
+  group:
+    name: E2E group ${{ matrix.suites }}
+    needs: plan
+    if: inputs.mode == 'parallel'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      # Same build argument as the single-stack job and deployments/docker-compose.yml.
+      NODE_FEATURES: "fast-governance"
+    timeout-minutes: 240
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Check the node build argument against docker-compose.yml
+        run: |
+          set -euo pipefail
+          compose_value="$(grep -E '^[[:space:]]+NODE_FEATURES:' deployments/docker-compose.yml | head -1 | sed -E 's/.*NODE_FEATURES:[[:space:]]*//; s/[[:space:]]+$//')"
+          if [[ "$compose_value" != "$NODE_FEATURES" ]]; then
+            echo "NODE_FEATURES is '$NODE_FEATURES' in this workflow but '$compose_value' in deployments/docker-compose.yml" >&2
+            exit 1
+          fi
+          echo "node build argument matches docker-compose.yml: '$NODE_FEATURES'"
+
+      # The group's suites, in order, and whether the on-chain flag is needed.
+      # Suite 90 and suite 91 run suite 70 as a child, so they need the flag too.
+      - name: Resolve this group's suites
+        id: plan
+        env:
+          SUITES: ${{ matrix.suites }}
+        run: |
+          set -euo pipefail
+          allowed="40 60 70 75 76 80 84 85 86 88 89 90 91 92 94 95 97 98"
+          names=()
+          for token in $SUITES; do
+            case " $allowed " in
+              *" $token "*) ;;
+              *) echo "e2e-suites: '$token' is not an allowed suite" >&2; exit 1 ;;
+            esac
+            match=$(ls tests/e2e/suites/ | grep -E "^${token}-.*\.sh$" || true)
+            [[ $(wc -l <<<"$match" | tr -d ' ') -eq 1 && -n "$match" ]] || { echo "e2e-suites: suite $token has no single file in tests/e2e/suites/" >&2; exit 1; }
+            names+=("${match%.sh}")
+          done
+          onchain=false
+          for n in "${names[@]}"; do
+            case "$n" in 60-*|70-*|86-*) onchain=true ;; esac
+          done
+          {
+            echo "names=${names[*]}"
+            echo "onchain=$onchain"
+          } >> "$GITHUB_OUTPUT"
+          echo "Group in order: ${names[*]} (on-chain scheduling: $onchain)"
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: control-plane/go.mod
+          cache-dependency-path: |
+            control-plane/go.sum
+            protocol/generated/go/go.sum
+
+      # Read-only: a group never saves a cache. The main-only save of the
+      # node and other images is in the single-stack job, so a parallel run
+      # cannot add entries and push the repository past its cache limit.
+      # A run on main needs the node image cache saved for its own commit. The
+      # node-image-cache run of the same push saves it, so wait for that run
+      # (up to 45 minutes). Otherwise the run restores an older entry and
+      # rebuilds the workspace layers in every job.
+      - name: On main, wait for the node image cache run to finish
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          for i in $(seq 1 45); do
+            busy=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow node-image-cache.yml --branch main --limit 10 --json status --jq '[.[] | select(.status != "completed")] | length' 2>/dev/null || echo 0)
+            if [[ "$busy" == "0" ]]; then echo "node-image-cache has finished"; exit 0; fi
+            echo "node-image-cache still running ($busy run(s)); waiting a minute"
+            sleep 60
+          done
+          echo "::warning::node-image-cache is still running after 45 minutes; the node layers may be rebuilt"
+
+      - name: Restore the node image cache (exact key, else the latest on main)
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/buildx-node-cache
+          key: buildx-node-v1-${{ hashFiles('blockchain/**') }}-${{ env.NODE_FEATURES }}
+          restore-keys: |
+            buildx-node-v1-
+
+      - name: Restore the other images' build cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/buildx-cache
+          key: buildx-cache-v2-${{ hashFiles('control-plane/**', 'provider-agent/**', 'protocol/**', 'deployments/**', '**/Cargo.lock', '**/go.sum') }}
+          restore-keys: |
+            buildx-cache-v2-
+
+      - name: Build the E2E Go tools before the stack
+        run: |
+          for tool in tests/e2e/tools/chainverify; do
+            ok=0
+            for attempt in 1 2 3; do
+              if (cd "$tool" && go mod download); then ok=1; break; fi
+              echo "go mod download failed for $tool (attempt $attempt of 3)"
+              sleep $((attempt * 10))
+            done
+            if [ "$ok" != 1 ]; then
+              echo "::error::go mod download failed for $tool after 3 attempts"
+              exit 1
+            fi
+            bin_dir="$(mktemp -d)"
+            (cd "$tool" && go build -buildvcs=false -o "$bin_dir/chainverify" .) || { echo "::error::go build failed for $tool"; exit 1; }
+            echo "built $tool into $bin_dir"
+          done
+
+      - name: Bring up the dev stack
+        uses: ./.github/actions/dev-stack
+        with:
+          buildx-cache-dir: ${{ runner.temp }}/buildx-cache
+          node-cache-dir: ${{ runner.temp }}/buildx-node-cache
+          onchain-scheduling: ${{ steps.plan.outputs.onchain }}
+
+      - name: Check the runtime version served by the node
+        run: |
+          set -euo pipefail
+          source_spec=$(grep -oE '^[[:space:]]*spec_version: [0-9]+' blockchain/runtime/src/lib.rs | grep -oE '[0-9]+$' | head -n 1)
+          served=$(curl --fail --silent --max-time 10 -H 'content-type: application/json' \
+            --data '{"jsonrpc":"2.0","id":1,"method":"state_getRuntimeVersion","params":[]}' \
+            http://127.0.0.1:9944/)
+          served_spec=$(grep -oE '"specVersion": *[0-9]+' <<<"$served" | grep -oE '[0-9]+$' || true)
+          echo "source spec_version=$source_spec, served spec_version=$served_spec"
+          [[ "$served_spec" == "$source_spec" ]] || { echo "e2e-suites: the node serves spec $served_spec, the source declares $source_spec" >&2; exit 1; }
+
+      - name: Run this group's suites, one after another
+        env:
+          NAMES: ${{ steps.plan.outputs.names }}
+          E2E_K9_ATTESTATION: ${{ inputs.k9_attestation && '1' || '' }}
+        run: |
+          set -uo pipefail
+          failed=0
+          summary=""
+          # shellcheck disable=SC2086 -- the names were validated above; word splitting is intended
+          for name in $NAMES; do
+            echo "::group::suite $name"
+            fn=0
+            case " $name " in *" 98-"*) fn=1 ;; esac
+            rc=0
+            suite_limit=1800
+            case " $name " in *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 91-"*) suite_limit=3600 ;; *" 84-"*) suite_limit=3600 ;; esac
+            E2E_FUNCTIONS="$fn" E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" \
+              E2E_SUITE_TIMEOUT_SECONDS="$suite_limit" tests/e2e/run.sh "$name" || rc=$?
+            echo "::endgroup::"
+            if [[ $rc -eq 0 ]]; then
+              summary+="$name: PASS"$'\n'
+            else
+              summary+="$name: FAIL (exit $rc)"$'\n'
+              failed=1
+              echo "::warning::suite $name failed (exit $rc); restoring stopped services before the next suite"
+            fi
+            docker compose --env-file .env -f deployments/docker-compose.yml up -d >/dev/null 2>&1 || true
+          done
+          echo "Group results (${NAMES}):"
+          printf '%s' "$summary"
+          if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            { echo "## E2E group results"; printf '%s' "$summary" | sed 's/^/- /'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$failed"
+
+      # Artifacts can't always be downloaded, so a failure is printed here: the
+      # tail of every suite log, and of the Control Plane, Agent, network
+      # validator and chain containers. Hex keys and secret-looking values are
+      # masked before they reach the job log.
+      - name: Show the failure details (tails only, masked)
+        if: failure()
+        run: |
+          set -uo pipefail
+          mask() {
+            sed -E \
+              -e 's/0x[0-9a-fA-F]{64}/0x<redacted>/g' \
+              -e 's/[0-9a-fA-F]{64}/<hex-redacted>/g' \
+              -e 's/((secret|token|password|passwd|mnemonic|seed|private[_-]?key|api[_-]?key)[^[:space:]]*[=:][[:space:]]*)[^[:space:]]+/\1<redacted>/Ig'
+          }
+          while IFS= read -r f; do
+            echo "::group::log tail: $f"
+            tail -n 200 "$f" | mask
+            echo "::endgroup::"
+          done < <(find "$RUNNER_TEMP/e2e-logs" -type f -name '*.log' 2>/dev/null | sort)
+          for svc in control-plane provider-agent provider-agent-2 provider-agent-3 networkvalidator blockchain-node; do
+            echo "::group::container tail: $svc"
+            docker compose --env-file .env -f deployments/docker-compose.yml logs --no-color --tail 150 "$svc" 2>&1 | mask || true
+            echo "::endgroup::"
+          done
+
+      - name: Collect the logs and reports (no secrets, no config)
+        id: collect
+        if: always()
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/e2e-artifact"
+          mkdir -p "$out"
+          for dir in "$RUNNER_TEMP/e2e-reports" "$RUNNER_TEMP/e2e-logs"; do
+            [[ -d "$dir" ]] || continue
+            find "$dir" -type f \( -name '*.log' -o -name '*.md' -o -name '*.err' -o -name '*.out' -o -name '*.json' \) \
+              ! -iname '*key*' ! -iname '*token*' ! -iname '*secret*' ! -iname '*config*' ! -iname '*.env*' ! -iname '*wallet*' \
+              -exec cp --parents {} "$out/" \;
+          done
+          docker compose --env-file .env -f deployments/docker-compose.yml logs --no-color --tail=500 > "$out/compose-tail.log" 2>&1 || true
+          if find "$out" -type f ! \( -name '*.log' -o -name '*.md' -o -name '*.err' -o -name '*.out' -o -name '*.json' \) | grep -q .; then
+            echo "e2e-suites: a file outside the allowed extensions reached the artifact folder" >&2; exit 1
+          fi
+          if find "$out" -type f \( -iname '*key*' -o -iname '*token*' -o -iname '*secret*' -o -iname '*config*' -o -iname '*.env*' -o -iname '*wallet*' \) | grep -q .; then
+            echo "e2e-suites: a credential-like file reached the artifact folder" >&2; exit 1
+          fi
+          bash tests/e2e/tools/scan_artifact.sh "$out"
+          find "$out" -type f | sort
+
+      - name: Upload the logs
+        if: always() && steps.collect.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: e2e-group-${{ github.run_id }}-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/e2e-artifact
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Tear the stack down
+        if: always()
+        run: docker compose --env-file .env -f deployments/docker-compose.yml down -v || true
+
+  final:
+    name: E2E parallel run result
+    needs: [plan, group]
+    if: always() && inputs.mode == 'parallel'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # Red if any group failed, or was skipped or cancelled: a group that did not
+      # run counts as a failure, never as a pass.
+      - name: Check every group passed
+        env:
+          PLAN: ${{ needs.plan.result }}
+          GROUP: ${{ needs.group.result }}
+        run: |
+          set -uo pipefail
+          echo "plan: $PLAN, groups: $GROUP"
+          if [[ "$PLAN" != "success" || "$GROUP" != "success" ]]; then
+            echo "e2e-suites: not every group passed (groups: $GROUP)" >&2
+            exit 1
+          fi
+          echo "every group passed"
 
   # The other images' cache is saved under a new key on each main change and
   # was never pruned, so each entry stayed (about 1.6 GB). This job runs on
