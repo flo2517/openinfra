@@ -159,9 +159,8 @@ func New(cfg Config) (*Gateway, error) {
 	if ip == nil || !ip.IsLoopback() {
 		return nil, ErrNotLoopback
 	}
-	if len(cfg.Group) == 0 {
-		return nil, errors.New("a route needs at least one replica")
-	}
+	// GC10: an empty group is allowed. The route builder fills the group from the chain
+	// after start, and until then nothing is routable (refused, never open).
 	own, err := buildOwn(cfg, readInterfaces)
 	if err != nil {
 		return nil, err

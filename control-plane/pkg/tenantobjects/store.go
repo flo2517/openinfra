@@ -1,6 +1,7 @@
 package tenantobjects
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -748,33 +749,46 @@ type RepairResult struct {
 	// Good are the holders whose whole copy was read and verified, or written.
 	Good     []string
 	Failures []NodeFailure
+	// Written are the holders a copy was sent to and accepted by.
+	Written []string
+	// Before and After are the digests of the objects the index names, around
+	// the repair's own write: what Publication compares. Nil if it wrote none.
+	Before, After []byte
 }
+
+// indexWait is how long a repair waits, once its copies are made, for another
+// command to let go of the index.
+const indexWait = 15 * time.Minute
 
 // Repair reads every holder's copy in full, rewrites the damaged or missing
 // ones and, if fewer than Replicas are good, copies the blob to other nodes of
 // distinct accounts from candidates. It moves ciphertext: it opens nothing.
 //
+// The index is locked only to record the result, so that a node that drips a
+// copy does not stop put, rm or the gateway. An object removed or replaced
+// meanwhile is ErrNoSuchObject, and the new copies are left for `prune`.
+//
 // A holder that could not be repaired stays in the index, so that Remove still
 // asks it to delete.
 func (s *Store) Repair(ctx context.Context, name string, candidates []NodeAddress) (RepairResult, error) {
+	return s.repair(ctx, name, candidates, nil)
+}
+
+// repair is Repair that sends nothing to the accounts in aside.
+func (s *Store) repair(ctx context.Context, name string, candidates []NodeAddress,
+	aside map[[32]byte]bool) (RepairResult, error) {
 	var result RepairResult
 	if s.dialer == nil || s.root == nil {
 		return result, errors.New("tenantobjects: repair needs the storage key and the secrets root")
-	}
-	unlock, err := lockIndex(s.indexPath)
-	if err != nil {
-		return result, err
-	}
-	defer unlock()
-	loaded, err := s.load()
-	if err != nil {
-		return result, err
 	}
 	e, id, err := s.entry(name)
 	if err != nil {
 		return result, err
 	}
 
+	if err := os.MkdirAll(filepath.Dir(s.indexPath), 0o700); err != nil {
+		return result, fmt.Errorf("tenantobjects: create the index directory: %w", err)
+	}
 	file, err := os.CreateTemp(filepath.Dir(s.indexPath), ".blob-*")
 	if err != nil {
 		return result, fmt.Errorf("tenantobjects: temporary file: %w", err)
@@ -796,7 +810,10 @@ func (s *Store) Repair(ctx context.Context, name string, candidates []NodeAddres
 			continue
 		}
 		have = true
-		good[address.Account] = true
+		// A node set aside may be read from, but is not one of the copies.
+		if !aside[address.Account] {
+			good[address.Account] = true
+		}
 		result.Good = append(result.Good, holder)
 	}
 	if !have {
@@ -808,7 +825,7 @@ func (s *Store) Repair(ctx context.Context, name string, candidates []NodeAddres
 		if len(good) >= Replicas {
 			break
 		}
-		if good[address.Account] {
+		if good[address.Account] || aside[address.Account] {
 			continue
 		}
 		if err := s.upload(ctx, address, blob); err != nil {
@@ -819,11 +836,47 @@ func (s *Store) Repair(ctx context.Context, name string, candidates []NodeAddres
 		}
 		good[address.Account] = true
 		result.Good = append(result.Good, address.String())
-		if !slices.Contains(e.Holders, address.String()) {
-			e.Holders = append(e.Holders, address.String())
+		result.Written = append(result.Written, address.String())
+	}
+
+	unlock, err := waitForIndex(ctx, s.indexPath, indexWait)
+	if err != nil {
+		return result, err
+	}
+	defer unlock()
+	loaded, err := s.load()
+	if err != nil {
+		return result, err
+	}
+	current, ok := loaded.Objects[name]
+	if !ok || !bytes.Equal(current.BlobID, e.BlobID) {
+		if len(result.Written) > 0 {
+			nodes := slices.Clone(result.Written)
+			for _, l := range loaded.Leftovers {
+				if bytes.Equal(l.BlobID, e.BlobID) {
+					nodes = append(nodes, l.Nodes...)
+				}
+			}
+			slices.Sort(nodes)
+			loaded.setLeftover(e.BlobID, slices.Compact(nodes))
+			if err := s.save(&loaded); err != nil {
+				return result, err
+			}
+		}
+		return result, ErrNoSuchObject
+	}
+	// The entry must still be the root's before it is written again.
+	if err := checkEntry(s.root, name, current); err != nil {
+		return result, err
+	}
+	result.Before = digestOf(loaded.Objects)
+	for _, holder := range result.Written {
+		if !slices.Contains(current.Holders, holder) {
+			current.Holders = append(current.Holders, holder)
 		}
 	}
-	loaded.Objects[name] = e
+	loaded.Objects[name] = current
+	result.After = digestOf(loaded.Objects)
 	if err := s.save(&loaded); err != nil {
 		return result, err
 	}
