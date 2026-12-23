@@ -156,7 +156,20 @@ func (r *PostgresRepository) AcceptEvidence(ctx context.Context, request AcceptR
 	).Scan(&previousPeriodEnd); err != nil {
 		return Result{}, err
 	}
-	charge, err := request.Price(added, Baseline{PreviousPeriodEnd: previousPeriodEnd, WorkloadCreatedAt: request.WorkloadCreatedAt})
+	// MU4: a statement that moved no total is not stored, unless it is the
+	// first one or a final one. Returning early rolls back, so the sequence
+	// cursor does not move and the statement is not a rejection.
+	if previousPeriodEnd != nil && added.IsZero() && !request.FinalStatement {
+		return Result{Outcome: OutcomeUnchanged}, nil
+	}
+	// MU7: the baseline is the earlier of the signed period end and the time of
+	// acceptance, so a provider clock ahead of ours cannot move it into the epoch.
+	baseline := previousPeriodEnd
+	if baseline != nil && !request.AcceptedAt.IsZero() && request.AcceptedAt.Before(*baseline) {
+		accepted := request.AcceptedAt
+		baseline = &accepted
+	}
+	charge, err := request.Price(added, Baseline{PreviousPeriodEnd: baseline, WorkloadCreatedAt: request.WorkloadCreatedAt})
 	if err != nil || !chargeFitsBigint(charge) {
 		return Result{Outcome: OutcomeChargeOverflow}, nil
 	}
@@ -192,22 +205,26 @@ func (r *PostgresRepository) AcceptEvidence(ctx context.Context, request AcceptR
 		return Result{}, err
 	}
 
-	var consumerID any
-	if request.ConsumerID != nil {
-		consumerID = *request.ConsumerID
-	}
-	invoiceLineID := uuid.NewString()
-	_, err = tx.Exec(ctx, `
-		INSERT INTO invoice_lines (
-			invoice_line_id, evidence_id, provider_id, consumer_id, workload_id, lease_id, price_version,
-			cpu_amount, ram_amount, storage_amount, network_amount, total_amount, evidence_hash
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
-		invoiceLineID, evidenceID, request.ProviderID, consumerID, request.WorkloadID, request.LeaseID, int32(request.PriceVersion),
-		int64(charge.CPUAmount), int64(charge.RAMAmount), int64(charge.StorageAmount),
-		int64(charge.NetworkAmount), int64(charge.TotalAmount), request.EvidenceHash[:],
-	)
-	if err != nil {
-		return Result{}, err
+	// MU4: a zero charge writes no invoice line. The evidence row is kept.
+	var invoiceLineID string
+	if charge.TotalAmount > 0 {
+		var consumerID any
+		if request.ConsumerID != nil {
+			consumerID = *request.ConsumerID
+		}
+		invoiceLineID = uuid.NewString()
+		_, err = tx.Exec(ctx, `
+			INSERT INTO invoice_lines (
+				invoice_line_id, evidence_id, provider_id, consumer_id, workload_id, lease_id, price_version,
+				cpu_amount, ram_amount, storage_amount, network_amount, total_amount, evidence_hash
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+			invoiceLineID, evidenceID, request.ProviderID, consumerID, request.WorkloadID, request.LeaseID, int32(request.PriceVersion),
+			int64(charge.CPUAmount), int64(charge.RAMAmount), int64(charge.StorageAmount),
+			int64(charge.NetworkAmount), int64(charge.TotalAmount), request.EvidenceHash[:],
+		)
+		if err != nil {
+			return Result{}, err
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -249,6 +266,10 @@ func (r *PostgresRepository) classifyStaleSequence(ctx context.Context, tx pgx.T
 		WHERE evidence_id = $1 AND supersedes_invoice_line_id IS NULL`,
 		existingID,
 	).Scan(&invoiceLineID, &totalAmount)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// MU4: a zero-charge statement has evidence but no invoice line.
+		return Result{Outcome: OutcomeDuplicate, EvidenceID: existingID}, nil
+	}
 	if err != nil {
 		return Result{}, err
 	}
@@ -379,12 +400,30 @@ func nilIfEmpty(b []byte) []byte {
 	return b
 }
 
-// ListCollectableWorkloads returns up to limit workloads, after
-// afterWorkloadID in workload_id order, that the collector should read: RUNNING
-// workloads that hold a provider, and workloads that left RUNNING within
-// graceSeconds and have no accepted final statement yet. The cursor compares
-// the text form so it matches the Go side.
-func (r *PostgresRepository) ListCollectableWorkloads(ctx context.Context, afterWorkloadID string, limit int) ([]RunningWorkload, error) {
+// ListRunningWorkloads returns up to limit RUNNING workloads that hold a
+// provider and whose workload_id sorts after afterWorkloadID. The text form of
+// the id keeps the collector's cursor in step with this order.
+func (r *PostgresRepository) ListRunningWorkloads(ctx context.Context, afterWorkloadID string, limit int) ([]RunningWorkload, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT workload_id::text, provider_id
+		FROM workloads
+		WHERE state = 'RUNNING' AND provider_id IS NOT NULL AND workload_id::text > $1
+		ORDER BY workload_id::text
+		LIMIT $2`, afterWorkloadID, limit)
+	if err != nil {
+		return nil, err
+	}
+	return scanRunningWorkloads(rows)
+}
+
+// ListFinalStatementWorkloads returns up to limit workloads that left RUNNING
+// within graceSeconds and have no accepted final statement yet, oldest stop
+// first. It has no cursor: the set is small and the window is short, so every
+// sweep sees all of it (MU6).
+func (r *PostgresRepository) ListFinalStatementWorkloads(ctx context.Context, limit int) ([]RunningWorkload, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
@@ -392,19 +431,20 @@ func (r *PostgresRepository) ListCollectableWorkloads(ctx context.Context, after
 		SELECT w.workload_id::text, w.provider_id
 		FROM workloads w
 		WHERE w.provider_id IS NOT NULL
-		  AND w.workload_id::text > $1
-		  AND (
-		        w.state = 'RUNNING'
-		     OR (w.state IN ('STOPPED', 'FAILED')
-		         AND w.updated_at > now() - make_interval(secs => $3)
-		         AND NOT EXISTS (
-		               SELECT 1 FROM metering_evidence e
-		               WHERE e.workload_id = w.workload_id AND e.final_statement)))
-		ORDER BY w.workload_id::text
-		LIMIT $2`, afterWorkloadID, limit, FinalStatementGraceSeconds)
+		  AND w.state IN ('STOPPED', 'FAILED')
+		  AND w.updated_at > now() - make_interval(secs => $2)
+		  AND NOT EXISTS (
+		        SELECT 1 FROM metering_evidence e
+		        WHERE e.workload_id = w.workload_id AND e.final_statement)
+		ORDER BY w.updated_at
+		LIMIT $1`, limit, FinalStatementGraceSeconds)
 	if err != nil {
 		return nil, err
 	}
+	return scanRunningWorkloads(rows)
+}
+
+func scanRunningWorkloads(rows pgx.Rows) ([]RunningWorkload, error) {
 	defer rows.Close()
 	var workloads []RunningWorkload
 	for rows.Next() {

@@ -65,6 +65,10 @@ const (
 	// OutcomeTotalsDecreased: a total is below one already accepted for the
 	// lease (ADR-029 Amendment 1).
 	OutcomeTotalsDecreased
+	// OutcomeUnchanged: the statement's totals equal the last accepted ones
+	// and it is not a final statement. Nothing is stored, the sequence cursor
+	// does not move, and it is not a rejection (MU4).
+	OutcomeUnchanged
 )
 
 func (o Outcome) String() string {
@@ -99,6 +103,8 @@ func (o Outcome) String() string {
 		return "lease_mismatch"
 	case OutcomeTotalsDecreased:
 		return "totals_decreased"
+	case OutcomeUnchanged:
+		return "unchanged"
 	default:
 		return "unknown"
 	}
@@ -188,6 +194,10 @@ type AcceptRequest struct {
 	// WorkloadCreatedAt is the workload's creation time, passed to Price through
 	// its Baseline.
 	WorkloadCreatedAt time.Time
+	// AcceptedAt is the server's time when the statement was received. A
+	// baseline is never taken later than this (MU7: the provider signs its
+	// period end, which may run ahead of our clock).
+	AcceptedAt time.Time
 	// Price is the charge for what a statement adds. The repository passes the
 	// Baseline it read under the cursor lock, so the price gate can tell whether
 	// the counters being charged start inside the epoch.
@@ -349,12 +359,13 @@ func (s *Service) RecordUsage(ctx context.Context, providerID string, response *
 		EvidenceHash:       hash,
 		PriceVersion:       CurrentPriceVersion,
 		WorkloadCreatedAt:  workload.CreatedAt,
+		AcceptedAt:         s.now().UTC(),
 		Price:              price,
 	})
 	if err != nil {
 		return Result{}, err
 	}
-	if result.Outcome != OutcomeAccepted && result.Outcome != OutcomeDuplicate {
+	if result.Outcome != OutcomeAccepted && result.Outcome != OutcomeDuplicate && result.Outcome != OutcomeUnchanged {
 		detail := fmt.Sprintf("sequence=%d", summary.Sequence)
 		_ = s.repository.RecordRejection(ctx, Rejection{
 			ProviderID: providerID, WorkloadID: &summary.WorkloadId, Sequence: &summary.Sequence,

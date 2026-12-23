@@ -113,7 +113,19 @@ func (r *memoryRepository) AcceptEvidence(_ context.Context, request AcceptReque
 	if !ok {
 		return Result{Outcome: OutcomeTotalsDecreased}, nil
 	}
-	charge, err := request.Price(added, Baseline{PreviousPeriodEnd: r.lastPeriodEnd[totalsKey], WorkloadCreatedAt: request.WorkloadCreatedAt})
+	// MU4: a statement that moved no total is not stored unless it is the first
+	// or a final one. Nothing else changes: the cursor stays where it was.
+	prevEnd := r.lastPeriodEnd[totalsKey]
+	if prevEnd != nil && added.IsZero() && !request.FinalStatement {
+		return Result{Outcome: OutcomeUnchanged}, nil
+	}
+	// MU7: the baseline is never later than the time of acceptance.
+	baseline := prevEnd
+	if baseline != nil && !request.AcceptedAt.IsZero() && request.AcceptedAt.Before(*baseline) {
+		accepted := request.AcceptedAt
+		baseline = &accepted
+	}
+	charge, err := request.Price(added, Baseline{PreviousPeriodEnd: baseline, WorkloadCreatedAt: request.WorkloadCreatedAt})
 	if err != nil {
 		return Result{Outcome: OutcomeChargeOverflow}, nil
 	}
@@ -127,6 +139,10 @@ func (r *memoryRepository) AcceptEvidence(_ context.Context, request AcceptReque
 		evidenceID: evidenceID, hash: request.EvidenceHash,
 	}
 	r.compositeSignatures[evidenceID] = request.CompositeSignature
+	if charge.TotalAmount == 0 {
+		// MU4: a zero charge writes no invoice line.
+		return Result{Outcome: OutcomeAccepted, EvidenceID: evidenceID}, nil
+	}
 	invoiceLineID := uuid.NewString()
 	r.invoiceByEvID[evidenceID] = storedInvoiceLine{invoiceLineID: invoiceLineID, totalAmount: charge.TotalAmount}
 	r.invoiceLineIDs[invoiceLineID] = true

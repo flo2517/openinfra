@@ -11,14 +11,16 @@ import (
 	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
 )
 
-// fakeLister serves a fixed, workload_id-sorted set, page by page.
+// fakeLister serves a fixed set: RUNNING workloads sorted by id, page by page,
+// and a fixed stopped list.
 type fakeLister struct {
 	workloads []RunningWorkload
+	stopped   []RunningWorkload
 	err       error
 	afters    []string
 }
 
-func (f *fakeLister) ListCollectableWorkloads(_ context.Context, after string, limit int) ([]RunningWorkload, error) {
+func (f *fakeLister) ListRunningWorkloads(_ context.Context, after string, limit int) ([]RunningWorkload, error) {
 	f.afters = append(f.afters, after)
 	if f.err != nil {
 		return nil, f.err
@@ -32,7 +34,35 @@ func (f *fakeLister) ListCollectableWorkloads(_ context.Context, after string, l
 	return page, nil
 }
 
-func okFetch(_ context.Context, _, _ string) (*agentv1.GetUsageSummaryResponse, error) {
+func (f *fakeLister) ListFinalStatementWorkloads(_ context.Context, limit int) ([]RunningWorkload, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	if len(f.stopped) > limit {
+		return f.stopped[:limit], nil
+	}
+	return f.stopped, nil
+}
+
+// recorder notes the order of fetches, safely across providers.
+type recorder struct {
+	mu    sync.Mutex
+	reads []string
+}
+
+func (r *recorder) note(id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reads = append(r.reads, id)
+}
+
+func (r *recorder) list() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.reads...)
+}
+
+func okResponse() (*agentv1.GetUsageSummaryResponse, error) {
 	return &agentv1.GetUsageSummaryResponse{}, nil
 }
 
@@ -42,42 +72,37 @@ func TestSweepContinuesPastFailedFetch(t *testing.T) {
 		{WorkloadID: "w-1", ProviderID: "p-1"},
 		{WorkloadID: "w-2", ProviderID: "p-2"},
 	}}
-	var mu sync.Mutex
-	var fetched []string
-	fetch := func(_ context.Context, providerID, workloadID string) (*agentv1.GetUsageSummaryResponse, error) {
-		mu.Lock()
-		fetched = append(fetched, workloadID)
-		mu.Unlock()
+	rec := &recorder{}
+	fetch := func(_ context.Context, _, workloadID string) (*agentv1.GetUsageSummaryResponse, error) {
+		rec.note(workloadID)
 		if workloadID == "w-1" {
 			return nil, errors.New("agent unreachable")
 		}
-		return &agentv1.GetUsageSummaryResponse{}, nil
+		return okResponse()
 	}
 	collector := NewCollector(lister, fetch, NewService(newMemoryRepository()), 0)
 	if err := collector.Sweep(context.Background()); err != nil {
 		t.Fatalf("Sweep returned error: %v", err)
 	}
-	sort.Strings(fetched)
-	if len(fetched) != 2 || fetched[0] != "w-1" || fetched[1] != "w-2" {
-		t.Fatalf("fetched %v, want both workloads", fetched)
+	got := rec.list()
+	sort.Strings(got)
+	if len(got) != 2 || got[0] != "w-1" || got[1] != "w-2" {
+		t.Fatalf("fetched %v, want both workloads", got)
 	}
 }
 
-// MU1: with more workloads than one batch, successive sweeps reach all of
-// them, and the cursor wraps back to the first page.
+// Across successive sweeps the cursor reaches every RUNNING workload, and wraps
+// back to the first page after a short one.
 func TestCursorCoversEveryWorkloadAndWraps(t *testing.T) {
 	var workloads []RunningWorkload
 	for i := 0; i < collectorBatch+3; i++ {
 		workloads = append(workloads, RunningWorkload{WorkloadID: fmtID(i), ProviderID: "p-1"})
 	}
 	lister := &fakeLister{workloads: workloads}
-	var mu sync.Mutex
-	seen := map[string]bool{}
+	rec := &recorder{}
 	fetch := func(_ context.Context, _, workloadID string) (*agentv1.GetUsageSummaryResponse, error) {
-		mu.Lock()
-		seen[workloadID] = true
-		mu.Unlock()
-		return &agentv1.GetUsageSummaryResponse{}, nil
+		rec.note(workloadID)
+		return okResponse()
 	}
 	collector := NewCollector(lister, fetch, NewService(newMemoryRepository()), 0)
 	for i := 0; i < 3; i++ {
@@ -85,47 +110,46 @@ func TestCursorCoversEveryWorkloadAndWraps(t *testing.T) {
 			t.Fatalf("sweep %d: %v", i, err)
 		}
 	}
+	seen := map[string]bool{}
+	for _, id := range rec.list() {
+		seen[id] = true
+	}
 	if len(seen) != len(workloads) {
-		t.Fatalf("reached %d of %d workloads over the first two sweeps", len(seen), len(workloads))
+		t.Fatalf("reached %d of %d workloads over two sweeps", len(seen), len(workloads))
 	}
 	want := []string{"", fmtID(collectorBatch - 1), ""}
 	if len(lister.afters) != len(want) || lister.afters[0] != want[0] || lister.afters[1] != want[1] || lister.afters[2] != want[2] {
-		t.Fatalf("cursor sequence %q, want %q (first page, the tail after a full page, then wrap)", lister.afters, want)
+		t.Fatalf("cursor sequence %q, want %q", lister.afters, want)
 	}
 }
 
-// MU2: a provider whose read times out is skipped for the rest of the sweep,
-// while other providers are still read.
-func TestTimedOutProviderIsSkippedForTheSweep(t *testing.T) {
+// A provider whose read times out is skipped for the rest of the round, and
+// its unreached workloads are retried first next round. Other providers are
+// still read.
+func TestTimedOutProviderIsSkippedForTheRound(t *testing.T) {
 	lister := &fakeLister{workloads: []RunningWorkload{
 		{WorkloadID: "a-1", ProviderID: "p-slow"},
 		{WorkloadID: "a-2", ProviderID: "p-slow"},
 		{WorkloadID: "a-3", ProviderID: "p-slow"},
 		{WorkloadID: "b-1", ProviderID: "p-ok"},
 	}}
-	var mu sync.Mutex
-	var fetched []string
+	rec := &recorder{}
 	fetch := func(ctx context.Context, providerID, workloadID string) (*agentv1.GetUsageSummaryResponse, error) {
+		rec.note(workloadID)
 		if providerID == "p-slow" {
-			mu.Lock()
-			fetched = append(fetched, workloadID)
-			mu.Unlock()
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}
-		mu.Lock()
-		fetched = append(fetched, workloadID)
-		mu.Unlock()
-		return &agentv1.GetUsageSummaryResponse{}, nil
+		return okResponse()
 	}
 	collector := NewCollector(lister, fetch, NewService(newMemoryRepository()), 0)
 	collector.fetchTimeout = 20 * time.Millisecond
 	if err := collector.Sweep(context.Background()); err != nil {
 		t.Fatalf("Sweep: %v", err)
 	}
-	slowReads := 0
-	okRead := false
-	for _, id := range fetched {
+	reads := rec.list()
+	slowReads, okRead := 0, false
+	for _, id := range reads {
 		if id == "b-1" {
 			okRead = true
 		}
@@ -133,11 +157,109 @@ func TestTimedOutProviderIsSkippedForTheSweep(t *testing.T) {
 			slowReads++
 		}
 	}
-	if slowReads != 1 {
-		t.Fatalf("slow provider was read %d times, want 1 (then skipped)", slowReads)
+	if slowReads != 1 || !okRead {
+		t.Fatalf("reads %v: slow provider read %d times (want 1), healthy read %t", reads, slowReads, okRead)
 	}
-	if !okRead {
-		t.Fatalf("healthy provider was not read")
+	// The timed-out read and the two behind it all wait for the next round.
+	if len(collector.pending) != 3 {
+		t.Fatalf("pending = %d, want the timed-out workload and the two behind it", len(collector.pending))
+	}
+}
+
+// MU2: a provider that answers slowly, under the read limit, runs out its share
+// of the round, and the rest of its workloads wait. A healthy provider is not
+// held by it.
+func TestSlowProviderRunsOutItsShareWithoutHoldingOthers(t *testing.T) {
+	var workloads []RunningWorkload
+	for i := 0; i < 10; i++ {
+		workloads = append(workloads, RunningWorkload{WorkloadID: "s-" + fmtID(i), ProviderID: "p-slow"})
+	}
+	workloads = append(workloads,
+		RunningWorkload{WorkloadID: "h-1", ProviderID: "p-ok"},
+		RunningWorkload{WorkloadID: "h-2", ProviderID: "p-ok"},
+	)
+	lister := &fakeLister{workloads: workloads}
+	rec := &recorder{}
+	fetch := func(_ context.Context, providerID, workloadID string) (*agentv1.GetUsageSummaryResponse, error) {
+		rec.note(workloadID)
+		if providerID == "p-slow" {
+			time.Sleep(30 * time.Millisecond)
+		}
+		return okResponse()
+	}
+	collector := NewCollector(lister, fetch, NewService(newMemoryRepository()), 0)
+	collector.providerShare = 100 * time.Millisecond
+	collector.fetchTimeout = time.Second
+	if err := collector.Sweep(context.Background()); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	reads := rec.list()
+	healthy, slow := 0, 0
+	for _, id := range reads {
+		if id[0] == 'h' {
+			healthy++
+		} else {
+			slow++
+		}
+	}
+	if healthy != 2 {
+		t.Fatalf("healthy provider read %d of 2 workloads", healthy)
+	}
+	if slow >= 10 {
+		t.Fatalf("slow provider read all %d workloads inside one share", slow)
+	}
+	if len(collector.pending) == 0 {
+		t.Fatalf("the slow provider's unreached workloads must wait for the next round")
+	}
+}
+
+// MU6: stopped workloads are read before the RUNNING batch, so a long running
+// page cannot push a stopped workload past its grace window.
+func TestStoppedWorkloadsAreReadBeforeRunning(t *testing.T) {
+	lister := &fakeLister{
+		workloads: []RunningWorkload{{WorkloadID: "r-1", ProviderID: "p-1"}},
+		stopped:   []RunningWorkload{{WorkloadID: "s-1", ProviderID: "p-1"}},
+	}
+	rec := &recorder{}
+	fetch := func(_ context.Context, _, workloadID string) (*agentv1.GetUsageSummaryResponse, error) {
+		rec.note(workloadID)
+		return okResponse()
+	}
+	collector := NewCollector(lister, fetch, NewService(newMemoryRepository()), 0)
+	if err := collector.Sweep(context.Background()); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	reads := rec.list()
+	if len(reads) != 2 || reads[0] != "s-1" || reads[1] != "r-1" {
+		t.Fatalf("reads %v, want the stopped workload first", reads)
+	}
+}
+
+// MU4: a RUNNING workload is read once per spacing, not on every sweep.
+func TestRunningWorkloadIsReadOncePerSpacing(t *testing.T) {
+	lister := &fakeLister{workloads: []RunningWorkload{{WorkloadID: "r-1", ProviderID: "p-1"}}}
+	rec := &recorder{}
+	fetch := func(_ context.Context, _, workloadID string) (*agentv1.GetUsageSummaryResponse, error) {
+		rec.note(workloadID)
+		return okResponse()
+	}
+	collector := NewCollector(lister, fetch, NewService(newMemoryRepository()), 0)
+	clock := time.Unix(1_700_000_000, 0)
+	collector.now = func() time.Time { return clock }
+	for i := 0; i < 2; i++ {
+		if err := collector.Sweep(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := len(rec.list()); n != 1 {
+		t.Fatalf("read %d times within one spacing, want 1", n)
+	}
+	clock = clock.Add(collectorReadSpacing)
+	if err := collector.Sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(rec.list()); n != 2 {
+		t.Fatalf("read %d times after one spacing, want 2", n)
 	}
 }
 
