@@ -93,6 +93,11 @@ func DeployConfirmationsStorageKey(leaseID uint64) string {
 	return MapStorageKey("Scheduling", "DeployConfirmations", u64KeyBytes(leaseID))
 }
 
+// MeshMembershipStorageKey is `pallet_mesh::Memberships[lease_id]` (ADR-065).
+func MeshMembershipStorageKey(leaseID uint64) string {
+	return MapStorageKey("Mesh", "Memberships", u64KeyBytes(leaseID))
+}
+
 // DeliveryLocatorsStorageKey is `pallet_scheduling::DeliveryLocators[lease_id]`
 // -- ADR-045 §4's bounded `delivery` argument's storage (issue #229 slice
 // 2's on-chain half): the value is the SCALE encoding of
