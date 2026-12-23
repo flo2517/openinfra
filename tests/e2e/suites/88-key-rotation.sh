@@ -136,7 +136,7 @@ seen = set(open(sys.argv[1]).read().splitlines())
 for dim in json.load(sys.stdin).get("dimensions") or []:
     for r in dim.get("rounds") or []:
         line = "%d %s" % (r["round"], dim["dimension"])
-        if line in seen and r["status"] == "final" and r["submissions"] >= 3:
+        if line in seen and r["status"] == "final" and r["submissions"] >= 3 and r["score_bps"] > 0:
             print("round %s, final with %d submissions, score %d bps" % (line, r["submissions"], r["score_bps"]))
             sys.exit(0)
 sys.exit(1)
