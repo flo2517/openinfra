@@ -1,0 +1,24 @@
+# ADR-039 Amendment 3, shared case file for the tenant-call reader (Go and Rust read it).
+# Format: name | lease queried | items | expected
+# items separated by ';' ('-' for an empty block):
+#   d,<who>,<lease>,<call>  direct extrinsic signed by <who>
+#   w,<who>,<lease>,<call>  act_as: signed by key K, acting for identity <who>
+#   u                       an extrinsic with a wrapper the reader does not know
+# who: C = consumer, O = another account, K = the signing key of act_as
+# call: rc = lease.request_completion, x = any other call
+# expected: found | not_verified | not_found
+direct_completion_of_the_lease | 1 | d,C,1,rc | found
+direct_wins_over_wrapped | 1 | w,C,1,rc;d,C,1,rc | found
+direct_wins_over_wrapped_reversed | 1 | d,C,1,rc;w,C,1,rc | found
+wrapped_only | 1 | w,C,1,rc | not_verified
+unknown_before_direct | 1 | u;d,C,1,rc | found
+unknown_after_direct | 1 | d,C,1,rc;u | found
+unknown_alone | 1 | u | not_verified
+unknown_with_a_wrapped_call_only | 1 | u;w,C,1,rc | not_verified
+other_lease_completion_in_the_same_block | 2 | d,C,1,rc | not_found
+two_leases_one_direct_one_other_call | 2 | d,C,1,rc;d,C,2,x | not_found
+wrapped_for_another_lease | 1 | w,C,2,rc | not_found
+another_account_completes_the_lease | 1 | d,O,1,rc | not_found
+a_wrapped_call_for_another_identity | 1 | w,O,1,rc | not_found
+another_call_for_the_lease | 1 | d,C,1,x | not_found
+empty_block | 1 | - | not_found

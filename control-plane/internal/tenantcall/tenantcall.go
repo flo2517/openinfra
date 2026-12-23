@@ -1,146 +1,101 @@
-// Package tenantcall reads a tenant's finalized call out of a block's
-// extrinsics for ADR-039 Amendment 3 (K9). It is pure: the caller decodes the
-// block and passes the extrinsics in. A call whose wrapper is not known is an
-// error, never skipped as if absent (KR3).
+// Package tenantcall reads a lease's completion out of one finalized block for
+// ADR-039 Amendment 3 (K9). It is pure: the caller decodes the block and passes
+// the extrinsics in. The same rules, and the same shared case file
+// (docs/adr/vectors/tenant-call-cases.txt), are in the Agent's Rust twin.
 package tenantcall
-
-import (
-	"errors"
-	"fmt"
-)
 
 // Account is a 32-byte account or key public key.
 type Account [32]byte
 
-// Wrapper names of the calls that may carry a tenant's call.
-const (
-	// WrapperNone: the extrinsic is the call itself.
-	WrapperNone = ""
-	// WrapperActAs: pallet-keys act_as. The signer is a key acting for an
-	// identity; the chain refuses any signer but the identity's present key.
-	WrapperActAs = "keys.act_as"
-)
+// WrapperNone marks an extrinsic that is the call itself.
+const WrapperNone = ""
 
-// ErrUnknownWrapper is returned for a wrapper this verifier does not know.
-var ErrUnknownWrapper = errors.New("tenantcall: unknown wrapper refused")
+// WrapperActAs is pallet-keys act_as: a key acting for an identity.
+const WrapperActAs = "keys.act_as"
 
-// Extrinsic is one decoded extrinsic of a finalized block.
-type Extrinsic struct {
-	// Signer is the account or key that signed the extrinsic.
-	Signer Account
-	// Wrapper is WrapperNone or WrapperActAs; anything else is refused.
-	Wrapper string
-	// Identity is the account act_as acts for. Used only with WrapperActAs.
-	Identity Account
-	// Inner is the call inside act_as. Used only with WrapperActAs.
-	Inner *Call
-	// Outer is the call of a WrapperNone extrinsic.
-	Outer *Call
-	// Succeeded is the extrinsic's own outcome from its block events.
-	Succeeded bool
-}
+// CompletionCall is the call that completes a lease.
+const CompletionCall = "lease.request_completion"
 
-// Call names a call of a pallet.
+// Call names a call and the lease it is for.
 type Call struct {
-	Name      string // e.g. "lease.request_completion"
-	Succeeded bool   // the call's own outcome, from its events
+	Name  string
+	Lease uint64
 }
 
-// Acting is the account a call counts for, the call's name, and whether it
-// succeeded. Presence in the body is not success: both the wrapper and the
-// call must have succeeded.
-type Acting struct {
-	Account   Account
-	Call      string
-	Succeeded bool
-}
-
-// Of returns the acting account, call and outcome of one extrinsic. An
-// unknown wrapper, or a missing call, is an error: the verifier must not
-// read past it as if it were absent.
-func Of(e Extrinsic) (Acting, error) {
-	switch e.Wrapper {
-	case WrapperNone:
-		if e.Outer == nil {
-			return Acting{}, errors.New("tenantcall: extrinsic has no call")
-		}
-		return Acting{
-			Account:   e.Signer,
-			Call:      e.Outer.Name,
-			Succeeded: e.Succeeded && e.Outer.Succeeded,
-		}, nil
-	case WrapperActAs:
-		if e.Inner == nil {
-			return Acting{}, errors.New("tenantcall: act_as has no inner call")
-		}
-		// act_as fails whenever its inner call fails, so the wrapper's own
-		// outcome already covers it; both are checked anyway.
-		return Acting{
-			Account:   e.Identity,
-			Call:      e.Inner.Name,
-			Succeeded: e.Succeeded && e.Inner.Succeeded,
-		}, nil
-	default:
-		return Acting{}, fmt.Errorf("%w: %q", ErrUnknownWrapper, e.Wrapper)
-	}
+// Extrinsic is one decoded extrinsic of a finalized block. Its outcome is not
+// used: a direct call counts by its presence in a finalized block (C8).
+type Extrinsic struct {
+	Signer   Account
+	Wrapper  string
+	Identity Account // act_as: the account acted for
+	Inner    *Call   // act_as: the call inside
+	Outer    *Call   // WrapperNone: the call itself
 }
 
 // Result is what one block says about a lease's completion.
 type Result int
 
 const (
-	// NotFound: no call of the consumer completes the lease in this block.
+	// NotFound: nothing in the block concerns this lease's completion.
 	NotFound Result = iota
-	// Found: a direct request_completion signed by the consumer. Success is
-	// not checked for a direct call: the extrinsic is in a finalized block, so
-	// the consumer's signature is valid, and the state already says the lease
-	// is Completed with its terminal block.
+	// Found: the consumer's direct request_completion for this lease.
 	Found
-	// WrappedOnly: only a wrapped call (act_as) matches. It is not verified,
-	// never failed: anyone can place a failing wrapped call in a block.
-	WrappedOnly
+	// NotVerified: a wrapped call for this lease, or a wrapper this verifier
+	// does not know. Never a failure: anyone can place such an extrinsic.
+	NotVerified
 )
 
-// FindCompletion reads one block. A direct call wins over a wrapped one. An
-// unknown wrapper anywhere in the block is an error, and the scan stops there.
-func FindCompletion(block []Extrinsic, consumer Account) (Result, error) {
-	wrapped := false
+// FindCompletion reads one block for the consumer's completion of one lease.
+// The result does not depend on the order of the extrinsics (D2):
+//  1. a direct call by the consumer for this lease wins;
+//  2. otherwise, a wrapped call for this lease by the consumer, or any unknown
+//     wrapper in the block, gives NotVerified;
+//  3. otherwise NotFound.
+//
+// A call for another lease never counts (D1).
+func FindCompletion(block []Extrinsic, consumer Account, lease uint64) Result {
+	direct, notVerified := false, false
 	for _, e := range block {
-		a, err := Of(e)
-		if err != nil {
-			return NotFound, err
+		switch e.Wrapper {
+		case WrapperNone:
+			if e.Outer != nil && e.Outer.Name == CompletionCall && e.Outer.Lease == lease && e.Signer == consumer {
+				direct = true
+			}
+		case WrapperActAs:
+			if e.Inner != nil && e.Inner.Name == CompletionCall && e.Inner.Lease == lease && e.Identity == consumer {
+				notVerified = true
+			}
+		default:
+			notVerified = true
 		}
-		if a.Call != "lease.request_completion" || a.Account != consumer {
-			continue
-		}
-		if e.Wrapper == WrapperNone {
-			return Found, nil
-		}
-		wrapped = true
 	}
-	if wrapped {
-		return WrappedOnly, nil
+	switch {
+	case direct:
+		return Found
+	case notVerified:
+		return NotVerified
+	default:
+		return NotFound
 	}
-	return NotFound, nil
 }
 
-// SignerResult is what an entry's signer means for the provider of its lease
-// (ADR-039 Amendment 3, rule 5 and C9).
+// SignerResult is what an entry's signer means for the lease's provider
+// (ADR-039 Amendment 3, rule 5 and C9). "Provider" is the registered public key
+// of the lease's provider, compared with the entry's signer, both 32 bytes.
 type SignerResult int
 
 const (
-	// SignerMatches: the signer is the provider of the lease.
+	// SignerMatches: the signer is the provider's registered key.
 	SignerMatches SignerResult = iota
-	// SignerNotVerified: it does not match, and the provider has key history.
-	// The key valid at the anchor block is not yet read, so this is never
-	// a failure.
+	// SignerNotVerified: it differs, and the provider has key history. The key
+	// valid at the anchor block is not read yet, so this is never a failure.
 	SignerNotVerified
-	// SignerFails: it does not match, and the provider has no key history.
+	// SignerFails: it differs, and the provider has no key history.
 	SignerFails
 )
 
-// CheckSigner reports the signer result. A provider that has changed its key
-// is never shown as failed.
+// CheckSigner reports the signer result. A provider that has changed its key is
+// never shown as failed.
 func CheckSigner(signer, provider Account, hasKeyHistory bool) SignerResult {
 	if signer == provider {
 		return SignerMatches

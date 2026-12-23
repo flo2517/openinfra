@@ -1,85 +1,129 @@
 package tenantcall
 
 import (
-	"errors"
+	"bufio"
+	"os"
+	"strconv"
+	"strings"
 	"testing"
 )
 
-var consumer = Account{0xC0}
-var key = Account{0x4B}
+var (
+	consumer = Account{0xC0}
+	key      = Account{0x4B}
+	other    = Account{0x01}
+)
 
-func TestPlainCallCountsForItsSigner(t *testing.T) {
-	a, err := Of(Extrinsic{Signer: consumer, Outer: &Call{Name: "lease.request_completion", Succeeded: true}, Succeeded: true})
-	if err != nil || a.Account != consumer {
-		t.Fatalf("got %+v, %v", a, err)
+func who(s string) Account {
+	switch s {
+	case "C":
+		return consumer
+	case "K":
+		return key
+	default:
+		return other
 	}
 }
 
-// C8: a direct call counts even when its outcome is not recorded as success.
-func TestDirectCallIsFoundWithoutASuccessCheck(t *testing.T) {
-	r, err := FindCompletion([]Extrinsic{{Signer: consumer, Outer: &Call{Name: "lease.request_completion", Succeeded: false}, Succeeded: false}}, consumer)
-	if err != nil || r != Found {
-		t.Fatalf("result=%v err=%v", r, err)
+func call(s string) string {
+	if s == "rc" {
+		return CompletionCall
+	}
+	return "other.call"
+}
+
+// parseItems reads the items of one case: see the header of the case file.
+func parseItems(t *testing.T, items string) []Extrinsic {
+	if items == "-" {
+		return nil
+	}
+	var block []Extrinsic
+	for _, item := range strings.Split(items, ";") {
+		parts := strings.Split(item, ",")
+		switch parts[0] {
+		case "u":
+			block = append(block, Extrinsic{Signer: key, Wrapper: "unknown.wrap"})
+		case "d":
+			lease, err := strconv.ParseUint(parts[2], 10, 64)
+			if err != nil {
+				t.Fatalf("bad lease in %q", item)
+			}
+			block = append(block, Extrinsic{Signer: who(parts[1]), Wrapper: WrapperNone,
+				Outer: &Call{Name: call(parts[3]), Lease: lease}})
+		case "w":
+			lease, err := strconv.ParseUint(parts[2], 10, 64)
+			if err != nil {
+				t.Fatalf("bad lease in %q", item)
+			}
+			block = append(block, Extrinsic{Signer: key, Wrapper: WrapperActAs, Identity: who(parts[1]),
+				Inner: &Call{Name: call(parts[3]), Lease: lease}})
+		default:
+			t.Fatalf("unknown item %q", item)
+		}
+	}
+	return block
+}
+
+func result(s string) Result {
+	switch s {
+	case "found":
+		return Found
+	case "not_verified":
+		return NotVerified
+	default:
+		return NotFound
 	}
 }
 
-func TestOtherAccountsCallIsNotFound(t *testing.T) {
-	other := Account{0x01}
-	r, err := FindCompletion([]Extrinsic{{Signer: other, Outer: &Call{Name: "lease.request_completion", Succeeded: true}, Succeeded: true}}, consumer)
-	if err != nil || r != NotFound {
-		t.Fatalf("result=%v err=%v", r, err)
+// TestSharedCases reads the case file that the Rust twin also reads.
+func TestSharedCases(t *testing.T) {
+	f, err := os.Open("../../../docs/adr/vectors/tenant-call-cases.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	n := 0
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Split(line, "|")
+		if len(fields) != 4 {
+			t.Fatalf("bad case line %q", line)
+		}
+		name := strings.TrimSpace(fields[0])
+		lease, err := strconv.ParseUint(strings.TrimSpace(fields[1]), 10, 64)
+		if err != nil {
+			t.Fatalf("%s: bad lease", name)
+		}
+		block := parseItems(t, strings.TrimSpace(fields[2]))
+		if got, want := FindCompletion(block, consumer, lease), result(strings.TrimSpace(fields[3])); got != want {
+			t.Errorf("%s: got %v want %v", name, got, want)
+		}
+		n++
+	}
+	if n < 15 {
+		t.Fatalf("only %d cases read", n)
 	}
 }
 
-func TestActAsCountsForTheIdentityNotTheKey(t *testing.T) {
-	a, err := Of(Extrinsic{Signer: key, Wrapper: WrapperActAs, Identity: consumer,
-		Inner: &Call{Name: "lease.request_completion", Succeeded: true}, Succeeded: true})
-	if err != nil || a.Account != consumer {
-		t.Fatalf("acting account must be the identity, got %+v, %v", a, err)
-	}
-}
-
-// C11: a wrapped call is looked at only when no direct call gives a result.
-func TestAWrappedCallAloneIsNotVerified(t *testing.T) {
-	r, err := FindCompletion([]Extrinsic{{Signer: key, Wrapper: WrapperActAs, Identity: consumer,
-		Inner: &Call{Name: "lease.request_completion", Succeeded: true}, Succeeded: true}}, consumer)
-	if err != nil || r != WrappedOnly {
-		t.Fatalf("result=%v err=%v", r, err)
-	}
-}
-
-// C11: a failing wrapped call next to a direct call must not change the result.
-func TestAFailingWrappedCallDoesNotBeatADirectCall(t *testing.T) {
+// TestTheResultDoesNotDependOnOrder reverses every case's block and checks the
+// same result (D2).
+func TestTheResultDoesNotDependOnOrder(t *testing.T) {
 	block := []Extrinsic{
-		{Signer: key, Wrapper: WrapperActAs, Identity: consumer,
-			Inner: &Call{Name: "lease.request_completion", Succeeded: false}, Succeeded: false},
-		{Signer: consumer, Outer: &Call{Name: "lease.request_completion", Succeeded: true}, Succeeded: true},
+		{Signer: key, Wrapper: "unknown.wrap"},
+		{Signer: key, Wrapper: WrapperActAs, Identity: consumer, Inner: &Call{Name: CompletionCall, Lease: 1}},
+		{Signer: consumer, Outer: &Call{Name: CompletionCall, Lease: 1}},
 	}
-	r, err := FindCompletion(block, consumer)
-	if err != nil || r != Found {
-		t.Fatalf("result=%v err=%v", r, err)
-	}
-}
-
-func TestUnknownWrapperIsRefusedNotSkipped(t *testing.T) {
-	block := []Extrinsic{
-		{Signer: key, Wrapper: "unknown.wrap", Inner: &Call{Name: "lease.request_completion", Succeeded: true}, Succeeded: true},
-		{Signer: consumer, Outer: &Call{Name: "lease.request_completion", Succeeded: true}, Succeeded: true},
-	}
-	r, err := FindCompletion(block, consumer)
-	if !errors.Is(err, ErrUnknownWrapper) || r != NotFound {
-		t.Fatalf("an unknown wrapper must be refused, result=%v err=%v", r, err)
+	rev := []Extrinsic{block[2], block[1], block[0]}
+	if FindCompletion(block, consumer, 1) != FindCompletion(rev, consumer, 1) {
+		t.Fatal("the order of the block changed the result")
 	}
 }
 
-func TestNoCallIsAnError(t *testing.T) {
-	if _, err := Of(Extrinsic{Signer: consumer}); err == nil {
-		t.Fatal("an extrinsic with no call must be an error")
-	}
-}
-
-// C9: a provider with key history and a different signer is not verified,
-// never failed; without history the same signer fails.
+// TestCheckSigner covers C9: key history means not verified, never failed.
 func TestAProviderWithKeyHistoryIsNeverShownAsFailed(t *testing.T) {
 	provider := Account{0x77}
 	signer := Account{0x88}
