@@ -44,6 +44,7 @@ pub mod delivery;
 pub mod eclipse;
 pub mod encryption;
 pub mod gateway_registry;
+pub mod granted_store;
 pub mod hybridkem;
 pub mod image_layers_part;
 pub mod mesh_chain;

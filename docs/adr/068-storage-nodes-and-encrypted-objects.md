@@ -261,7 +261,9 @@ read that image's layers. Giving it the storage key or the index would give it e
      `pallet-lease::Leases`). The grant's chain must be that chain, the lease must be Created or Active on
      the finalized head, the newest block the source knows must be before its end, and its provider must be
      the reader's key. That compares the lease's provider account with the key: an Agent's account is its
-     identity key (ADR-044 §1.2), and where the registry names another key the node refuses. The provider's
+     identity key (ADR-044 §1.2), and where the registry names another key the node refuses. Once an
+     Agent has rotated its key (ADR-049 Amendment 6), the node compares the reader with the account's
+     present key on the finalized chain: a rotation ends the grants that name the old key. The provider's
      status is not looked at. An answer is reused for 6 seconds, a failed read for 1. The node refuses
      when it has no chain source (`chain_mode = off`), when the read fails and when the source is not
      ready (another runtime version, finality too far behind). A node's operator who wants to serve grants
@@ -298,3 +300,67 @@ An expired grant, one too far ahead, another reader's key, a blob outside the gr
 signature with either half wrong, a tenant without `grant_key_id`, an exhausted allowance, a lease that is
 over or another provider's, and a node that cannot read the chain are refused;
 a grant never allows a write or a delete; Go and Rust agree on the signed grant through shared vectors.
+
+## Amendment 2: a write grant for an Agent that stores a tenant's logs (Proposed)
+
+Refs #343 (the sink of [ADR-053](053-tenant-logs-metrics-alarms.md) Amendment 4), #58.
+
+### Context
+
+The Agent seals observation batches under the tenant's observation key and has to store them on storage
+nodes. A node takes a write only from a tenant key it lists, which the Agent does not hold. The tenant's
+object index is on the tenant's machine (§5), so the tenant also cannot name what the Agent wrote, and the
+logs matter most when the provider is gone.
+
+### Decision
+
+1. **The grant.** The tenant signs, with the composite of its storage key and an ML-DSA-65 key (context
+   `openinfra/storage-write-grant/v1`), a fixed layout with little-endian integers: `"OIWG"`, version 1,
+   genesis [32], lease u64, agent [32] (the provider account key the writes come from), streams u8
+   (stdout 1, stderr 2, metrics 4), maximum bytes per day u64 and in total u64, expiry as a finalized
+   height u64, node count u8 (at most 3), node accounts [32] each. No trailing bytes.
+2. **Scope.** A node takes a grant only from a tenant it lists with the matching `grant_key_id`, only when
+   the grant names that node's account and no account twice, and only over a connection authenticated with
+   the agent key it names. That key is the account's present key on the finalized chain. It covers `observation/<lease>/<stream>/<segment>/<leaf>` of an allowed stream,
+   where the leaf is `<20 digits>.sealed` or `head-<20 digits>-<20 digits or none>.head`. It gives no
+   right to read, delete or replace.
+3. **Lease and expiry.** At each put the node reads the lease on the finalized chain: its provider is the
+   agent, and the finalized height is below both the grant's expiry and the lease's recorded end plus
+   1,200 blocks. A node that cannot read the chain refuses, and the writer retries.
+4. **Names and limits.** Names and counts are per storage key and lease, and the bytes also count against
+   that key's quota on the node. A day is a fixed window of 28,800 finalized blocks, so up to twice the
+   day limit can be written across a boundary. The name is on disk before the put is acknowledged, and the
+   counts are read back from the names, so a restart resets neither. The name is on disk before its bytes
+   are put in place, so the node holds no granted bytes without a name. A write counts what it takes on
+   disk, its bytes and its leaf cache in whole 4 KiB blocks, as the quota does. The names a node keeps for
+   one storage key are bounded, and their journals count against its quota. The same bytes under a held name
+   succeed, with the height of the first acceptance, and are not counted again. Other bytes are refused.
+5. **Finding the logs again.** With its storage key, the tenant lists its names under a prefix that starts
+   with `observation/<lease>/`: at most 1,000 per page with a start-after cursor, ten pages a minute. Each
+   entry has the blob id, the size, the finalized height of acceptance and whether the node still holds
+   the blob. An entry stays when its blob is deleted. Contents are read with `GetBlob`, as for any blob.
+6. **What the reader does.** It asks every node its grant names and takes the union. The same name with
+   different bytes on two nodes is a fork, and both are kept. A batch found on one node only is accepted
+   if its signature verifies. The writer also stores a signed head at a fixed pace, with or without
+   activity, so that silence is a stored fact. Before its first batch a run writes one start head, which
+   covers no batch and is written once per run (SG18). A stream that started and wrote nothing is then
+   "started, silent", not "no head at all".
+
+### What it does not give
+
+- **A listing cannot prove completeness.** A node can leave entries out; the chain of batches, the signed
+  heads and the union over nodes limit this and do not remove it.
+- **No retention** is promised (§7).
+- A grant cannot be withdrawn before it expires. An operator ends all of a tenant's by removing its
+  `grant_key_id`.
+- A node now depends on its chain source to take logs: while it cannot be read, they wait on the Agent,
+  whose buffer is bounded.
+
+### Tests required
+
+A name outside the lease, the streams or the grammar, another writer's key, an unlisted or altered grant,
+a grant that does not name the node, a day or total limit, an expiry, a lease past its margin and a chain
+that cannot be read are refused; the same bytes succeed once and other bytes conflict; the names and
+counts survive a restart; a listing pages, is rate limited and keeps the entry of a deleted blob.
+The bytes of a grant, its verdicts and the name forms are fixed in `sdk/vectors/storage-write-grant.json`,
+which the node and the writer are both held to.
