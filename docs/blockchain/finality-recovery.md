@@ -224,6 +224,9 @@ validators, two of the three voter keys destroyed. Step 9 checks the operator's 
 voters applied the change in, and its full sync time is printed. The rehearsal does not run an Agent. It takes about 20 minutes, and needs
 Docker and a node built with the `fast-governance` windows. Run it again after a change to this procedure.
 
+It passed again on 23 December 2026 at spec 38, with the operator steps of section 9 and the full sync time measured
+from the start of the late node until it finalized the recovery block.
+
 It passed on 23 December 2026. Finality stopped at block 17 and came back about 300 blocks later, with three new
 voters. Six nodes then held the same finalized chain: the three voters, a full node that ran all along, one that
 joined 78 blocks into the stall and one that joined after the recovery. The last three also followed after a restart.
