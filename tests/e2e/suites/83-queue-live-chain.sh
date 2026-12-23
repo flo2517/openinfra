@@ -133,15 +133,19 @@ replicas="$work/replicas.txt"
 policy="$work/policy.txt"
 printf 'owner=%s\nreplication_factor=3\nwrite_quorum=2\nretention_days=7\nmax_receives=3\nproducer=%s\nconsumer=%s\n' \
   "$tenant_account" "$producer_hex" "$tenant_account" >"$policy"
-queue_id="$(head -c 32 /dev/urandom | xxd -p -c 64)"
+# The queue id is derived from the owner and a random nonce (ADR-073 Amendment 3):
+# create prints the id it derived, setup takes the nonce.
+nonce="$(head -c 32 /dev/urandom | xxd -p -c 64)"
 
-"$tenantctl" queue create --wallet "$tenant_seed" --chain "$chain" --queue-id-hex "$queue_id" \
+"$tenantctl" queue create --wallet "$tenant_seed" --chain "$chain" --nonce-hex "$nonce" \
   --replicas-file "$replicas" --policy-file "$policy" >"$work/create.out" 2>&1 \
   || fail "queue create failed: $(cat "$work/create.out")"
+queue_id="$(sed -n 's/^queue_id: //p' "$work/create.out")"
+[[ ${#queue_id} -eq 64 ]] || fail "queue create printed no queue id: $(cat "$work/create.out")"
 wait_until 120 5 "the queue registration is final" \
   bash -c "grep -q 'submitted register' '$work/create.out'" \
   || fail "queue registration never confirmed"
-"$tenantctl" queue setup --wallet "$tenant_seed" --queue-id-hex "$queue_id" \
+"$tenantctl" queue setup --wallet "$tenant_seed" --nonce-hex "$nonce" \
   --replicas-file "$replicas" --policy-file "$policy" --version 1 \
   --out "$work/bundle.bin" >"$work/setup.out" 2>&1 || fail "queue setup failed: $(cat "$work/setup.out")"
 
@@ -204,8 +208,8 @@ log "send, receive and ack: ok"
 
 # 3b. admission through the registry: a bundle for a queue the registry does
 # not hold must be refused by a node (ADR-073; the node reads the chain)
-bad_id="$(head -c 32 /dev/urandom | xxd -p -c 64)"
-"$tenantctl" queue setup --wallet "$tenant_seed" --queue-id-hex "$bad_id" --replicas-file "$replicas" \
+bad_nonce="$(head -c 32 /dev/urandom | xxd -p -c 64)"
+"$tenantctl" queue setup --wallet "$tenant_seed" --nonce-hex "$bad_nonce" --replicas-file "$replicas" \
   --policy-file "$policy" --version 1 --out "$work/bundle-unregistered.bin" >"$work/setup-bad.out" 2>&1 \
   || fail "queue setup for the unregistered queue failed: $(cat "$work/setup-bad.out")"
 mkdir -p "$work/bad/store" "$work/bad/replay"
