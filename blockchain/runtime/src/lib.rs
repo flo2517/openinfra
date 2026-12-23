@@ -482,6 +482,8 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // leases hold; validators vote on registered providers only and clear_round
     // is added (ADR-047 Amendment 4); proofs count one by one (ADR-047
     // Amendment 5); a proposal does not outlive a runtime upgrade (ADR-049);
+    // a round's score is its median and a round waits for its whole committee
+    // while it takes evidence (ADR-011 Amendments 1 and 2);
     // the gateway's update call is added (ADR-069 Amendment 4). No storage
     // migration: governance's RuntimeSince is written by its upgrade hook.
     spec_version: 39,
