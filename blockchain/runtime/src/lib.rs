@@ -9290,6 +9290,32 @@ mod tests {
         }
     }
 
+    /// The record a tenant's tools read back. The same bytes are decoded by
+    /// control-plane/pkg/tenantclient (`TestBucketRecordDecoding`).
+    #[test]
+    fn bucket_record_encoding_matches_the_tenant_client() {
+        let account = |byte: u8| interface::AccountId::from([byte; 32]);
+        let record = pallet_storage::pallet::BucketPointer::<Runtime> {
+            sequence: 7,
+            manifest_id: [3; 16],
+            blob_id: [4; 32],
+            holders: vec![account(5), account(6)]
+                .try_into()
+                .expect("two of three"),
+            updated_at: 9,
+            deposit: 10,
+        };
+        let mut expected = 7_u64.to_le_bytes().to_vec();
+        expected.extend([3; 16]);
+        expected.extend([4; 32]);
+        expected.push(2 << 2);
+        expected.extend([5; 32]);
+        expected.extend([6; 32]);
+        expected.extend(9_u32.to_le_bytes());
+        expected.extend(10_u64.to_le_bytes());
+        assert_eq!(record.encode(), expected);
+    }
+
     /// ADR-074: the call encodings a client builds, and the holder rule read
     /// from the real provider registry.
     #[test]

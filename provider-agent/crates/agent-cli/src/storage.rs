@@ -13,7 +13,7 @@ use agent_core::{
 };
 use agent_inventory::{InventoryManager, SystemResources};
 use agent_storage::{
-    lease::Leases,
+    lease::{Leases, Seen},
     server::{serve, tls_config},
     service::{Service, Timeouts},
     store::{held_bytes, Limits, Store, TenantKey},
@@ -144,6 +144,45 @@ impl Leases for ChainLeases {
             .map_err(|error| error.to_string())?;
         Ok(running_provider(lease.as_ref(), &heads))
     }
+
+    async fn observed_lease(&self, genesis: &[u8; 32], id: u64) -> Result<Option<Seen>, String> {
+        let chain = &self.0;
+        chain.readiness().await.map_err(|error| error.to_string())?;
+        let own = chain
+            .signing_genesis_hash()
+            .await
+            .map_err(|error| error.to_string())?;
+        if own != *genesis {
+            return Ok(None);
+        }
+        let lease = chain
+            .read_lease(id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let provider_key = match &lease {
+            Some(lease) => Some(
+                agent_chain::rotation::present_key(chain.as_ref(), &lease.provider)
+                    .await
+                    .map_err(|error| error.to_string())?,
+            ),
+            None => None,
+        };
+        Ok(Some(Seen {
+            lease: lease.map(|lease| (lease.provider, u64::from(lease.end))),
+            provider_key,
+            finalized: self.finalized_height().await?,
+        }))
+    }
+
+    async fn finalized_height(&self) -> Result<u64, String> {
+        let chain = &self.0;
+        chain.readiness().await.map_err(|error| error.to_string())?;
+        let heads = chain
+            .lag_status()
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(heads.finalized.number)
+    }
 }
 
 /// The lease's provider, unless the lease is over. Its end is compared with the
@@ -191,8 +230,19 @@ pub(crate) async fn start(
         config.storage.max_concurrent_streams,
         Timeouts::default(),
     );
+    let writes = config.storage.write_grants && readers;
+    if config.storage.write_grants && !writes {
+        warn!(
+            "storage.write_grants is on but no tenant has a grant_key_id or chain.chain_mode \
+             is off: no write grant is taken"
+        );
+    }
     if let Some(chain) = chain {
         service = service.with_leases(Arc::new(ChainLeases(chain)));
+    }
+    if writes {
+        // A grant names the node by its account, which a rotation keeps.
+        service = service.writing_as(identity.account().await.context("the provider account")?);
     }
     let listener = TcpListener::bind(&config.storage.listen_address)
         .await
@@ -207,8 +257,9 @@ pub(crate) async fn start(
         directory = %path.display(),
         quota_bytes = config.storage.quota_bytes,
         tenants = config.storage.tenants.len(),
-        read_grants = readers,
-        "storage node listening (ADR-068: listed tenants and their read grants, no payment, no retention promise)"
+        grants = readers,
+        write_grants = writes,
+        "storage node listening (ADR-068: listed tenants and their grants, no payment, no retention promise)"
     );
     tokio::spawn(async move {
         if let Err(error) = serve(listener, tls, service).await {
@@ -243,6 +294,13 @@ mod tests {
         let without = yaml.split("\nstorage:").next().unwrap();
         let config: AgentConfig = serde_yaml::from_str(without).unwrap();
         assert!(!config.storage.enabled);
+    }
+
+    #[test]
+    fn write_grants_are_taken_only_when_the_operator_says_so() {
+        assert!(!StorageSettings::default().write_grants);
+        let parsed: StorageSettings = serde_yaml::from_str("write_grants: true\n").unwrap();
+        assert!(parsed.write_grants);
     }
 
     #[test]
