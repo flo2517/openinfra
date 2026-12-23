@@ -82,7 +82,7 @@ impl LayerSource for DirLayerSource {
 
 /// Opens a blob without following a link and without blocking on a FIFO.
 #[cfg(unix)]
-fn open_blob(path: &Path) -> io::Result<File> {
+pub(crate) fn open_blob(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
 
     fs::OpenOptions::new()
@@ -92,13 +92,13 @@ fn open_blob(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(not(unix))]
-fn open_blob(path: &Path) -> io::Result<File> {
+pub(crate) fn open_blob(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
 /// Refuses a blob or the root that someone other than the Agent's user or root could write.
 #[cfg(unix)]
-fn require_trusted_entry(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
+pub(crate) fn require_trusted_entry(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
 
     let mode = metadata.mode() & 0o7777;
