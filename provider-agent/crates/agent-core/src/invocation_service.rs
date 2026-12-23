@@ -208,6 +208,16 @@ impl InvocationService {
         }
     }
 
+    /// Whether a function is registered and has been marked live, so it is tied (FN9b). A
+    /// restored function that is still waiting for its image is registered but not live.
+    pub fn is_live(&self, lease_id: u64) -> bool {
+        self.functions
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&lease_id)
+            .is_some_and(|f| f.live_at.load(Ordering::SeqCst) != 0)
+    }
+
     /// Removes every function whose lease ended at or before `now_unix`, and
     /// returns their lease ids. Called on the Agent's expiry cadence.
     pub fn expire(&self, now_unix: u64) -> Vec<u64> {

@@ -1996,22 +1996,78 @@ async fn handle_start(dev: bool) -> Result<()> {
                         if let Ok(mut queued) = waiting.lock() {
                             queued.extend(tie_queue.take());
                         }
+                        // FN14: a restored function has no tenant yet. Its tenant is read from the
+                        // finalized chain before it can take a place, and a lease that has ended is
+                        // dropped here, with its layers released.
+                        let unknown: Vec<u64> = match waiting.lock() {
+                            Ok(queued) => queued
+                                .iter()
+                                .filter(|(_, entry)| entry.declaration.tenant.is_none())
+                                .map(|(lease, _)| *lease)
+                                .collect(),
+                            Err(_) => Vec::new(),
+                        };
+                        for lease in unknown {
+                            match chain.read_lease(lease).await {
+                                Ok(Some(found))
+                                    if matches!(
+                                        found.state,
+                                        agent_chain::codec::LeaseState::Created
+                                            | agent_chain::codec::LeaseState::Active
+                                    ) =>
+                                {
+                                    if let Ok(mut queued) = waiting.lock() {
+                                        if let Some(entry) = queued.get_mut(&lease) {
+                                            entry.declaration.tenant = Some(
+                                                agent_core::TenantAccount::from_committed_lease(
+                                                    found.consumer,
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                                Ok(_) => {
+                                    if let Ok(mut queued) = waiting.lock() {
+                                        queued.remove(&lease);
+                                    }
+                                    tie_service.remove(lease);
+                                    let _ = tie_state.remove_function(lease);
+                                    let _ = tie_state.clear_function_refusal(lease);
+                                    tie_release.release_lease_layers(lease).await;
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        // FN15: a refusal is kept until its lease ends; then it is cleared and the
+                        // layers released (a refused function must not hold the disk).
+                        for lease in tie_state.refused_function_leases().unwrap_or_default() {
+                            let ended = match chain.read_lease(lease).await {
+                                Ok(Some(found)) => !matches!(
+                                    found.state,
+                                    agent_chain::codec::LeaseState::Created
+                                        | agent_chain::codec::LeaseState::Active
+                                ),
+                                Ok(None) => true,
+                                Err(_) => false,
+                            };
+                            if ended {
+                                let _ = tie_state.clear_function_refusal(lease);
+                                tie_release.release_lease_layers(lease).await;
+                            }
+                        }
                         loop {
-                            // The next lease whose tenant is not already being prepared.
+                            // The function due first whose tenant is not already being prepared. A
+                            // function that is not due yet takes no place (FN14).
                             let next = {
                                 let Ok(mut queued) = waiting.lock() else {
                                     break;
                                 };
                                 let Ok(in_flight) = busy.lock() else { break };
-                                let candidate = queued
-                                    .iter()
-                                    .find(|(_, entry)| {
-                                        !entry
-                                            .declaration
-                                            .tenant
-                                            .is_some_and(|t| in_flight.contains(&t))
-                                    })
-                                    .map(|(lease, _)| *lease);
+                                let candidate = agent_api::functionsweep::next_due(
+                                    &queued,
+                                    &in_flight,
+                                    agent_api::specdelivery::now_unix(),
+                                );
                                 candidate.and_then(|lease| {
                                     queued.remove(&lease).map(|entry| (lease, entry))
                                 })
@@ -2088,6 +2144,8 @@ async fn handle_start(dev: bool) -> Result<()> {
                                         }
                                         for (refused_lease, reason) in &report.refused {
                                             error!(refused_lease, %reason, "a function is refused for good");
+                                            // FN15: a refused function holds no layers.
+                                            release.release_lease_layers(*refused_lease).await;
                                         }
                                         for ended in &report.ended {
                                             release.release_lease_layers(*ended).await;
