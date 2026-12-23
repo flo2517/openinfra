@@ -56,6 +56,7 @@ const RETIRED_TREE: &str = "retired-workloads-v1";
 // sent, so a restart neither re-sends one that may still land nor resets the
 // fee budget. Keys are scoped to the chain's genesis.
 const PAYOUT_TREE: &str = "payout-release-v1";
+const RETENTION_TREE: &str = "database-volume-retention-v1";
 
 #[derive(Debug, Error)]
 pub enum LocalStateError {
@@ -102,12 +103,36 @@ pub enum WorkloadPhase {
     Stopped,
     Failed,
     Lost,
+    /// A database whose lease ended: its container is gone and its secrets are wiped, but its
+    /// volume is kept until the retention deadline (ADR-075 Amendment 1). It holds only its disk,
+    /// not a workload slot; the disk is bounded by the per-tenant cap on retained volumes.
+    Retained,
 }
 
 impl WorkloadPhase {
     pub fn consumes_capacity(self) -> bool {
-        !matches!(self, Self::Stopped | Self::Failed | Self::Lost)
+        // A retained database volume holds only its disk, never a workload slot, so an ended
+        // database takes no paid capacity while its volume waits for the wipe.
+        !matches!(
+            self,
+            Self::Stopped | Self::Failed | Self::Lost | Self::Retained
+        )
     }
+}
+
+/// ADR-075 Amendment 1: how long a database's volume is kept after its lease ends (7 days).
+pub const DATABASE_VOLUME_RETENTION_SECS: i64 = 7 * 24 * 3600;
+
+/// ADR-075 Amendment 1: a database's volume kept after its lease ends. `retained_until` is `None`
+/// while the placement is pending; the lease-end stop sets it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VolumeRetention {
+    pub tenant: [u8; 32],
+    pub volume_name: String,
+    pub retained_until: Option<i64>,
+    /// The volume's size limit in bytes: what the retained volume takes from the provider's disk.
+    #[serde(default)]
+    pub volume_bytes: i64,
 }
 
 /// ADR-033 §3: which execution model owns a `WorkloadRecord`. Docker
@@ -561,6 +586,7 @@ pub struct LocalState {
     closing: sled::Tree,
     retired: sled::Tree,
     payouts: sled::Tree,
+    retention: sled::Tree,
     workload_lock: Mutex<()>,
 }
 
@@ -580,6 +606,7 @@ impl LocalState {
         let closing = database.open_tree(CLOSING_TREE)?;
         let retired = database.open_tree(RETIRED_TREE)?;
         let payouts = database.open_tree(PAYOUT_TREE)?;
+        let retention = database.open_tree(RETENTION_TREE)?;
         Ok(Self {
             database,
             workloads,
@@ -595,6 +622,7 @@ impl LocalState {
             closing,
             retired,
             payouts,
+            retention,
             workload_lock: Mutex::new(()),
         })
     }
@@ -1266,6 +1294,91 @@ impl LocalState {
     /// Record a lease's rotation binding at deploy (ADR-051 §4). Write-once:
     /// an existing binding that differs is refused, never replaced, so a
     /// later deploy cannot swap in another tenant's TSI key.
+    /// Records a pending database placement's volume (ADR-075 Amendment 1), before anything is
+    /// created. A later lease-end stop sets its deadline with `retain_volume_until`.
+    pub fn begin_volume_retention(
+        &self,
+        workload_id: &str,
+        entry: &VolumeRetention,
+    ) -> Result<(), LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        self.retention
+            .insert(workload_id.as_bytes(), serde_json::to_vec(entry)?)?;
+        self.retention.flush()?;
+        Ok(())
+    }
+
+    /// Sets the retention deadline of a pending entry, once. A deadline already set stays.
+    pub fn retain_volume_until(
+        &self,
+        workload_id: &str,
+        until_unix: i64,
+    ) -> Result<Option<VolumeRetention>, LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let Some(bytes) = self.retention.get(workload_id.as_bytes())? else {
+            return Ok(None);
+        };
+        let mut entry: VolumeRetention = serde_json::from_slice(&bytes)?;
+        if entry.retained_until.is_none() {
+            entry.retained_until = Some(until_unix);
+            self.retention
+                .insert(workload_id.as_bytes(), serde_json::to_vec(&entry)?)?;
+            self.retention.flush()?;
+        }
+        Ok(Some(entry))
+    }
+
+    /// The retained-volume entries, with their workload ids.
+    pub fn volume_retentions(&self) -> Result<Vec<(String, VolumeRetention)>, LocalStateError> {
+        let mut out = Vec::new();
+        for item in self.retention.iter() {
+            let (key, value) = item?;
+            let workload_id = String::from_utf8_lossy(&key).into_owned();
+            out.push((workload_id, serde_json::from_slice(&value)?));
+        }
+        Ok(out)
+    }
+
+    /// The bytes of disk the retained volumes hold: their size limits, summed for every entry that
+    /// has reached its retention deadline setting (retained, not pending).
+    pub fn retained_volume_bytes(&self) -> Result<i64, LocalStateError> {
+        let mut total: i64 = 0;
+        for (_, entry) in self.volume_retentions()? {
+            if entry.retained_until.is_some() {
+                total = total.saturating_add(entry.volume_bytes.max(0));
+            }
+        }
+        Ok(total)
+    }
+
+    /// The bytes every database volume on this Agent holds or has been promised: pending placements
+    /// and retained volumes alike. A new placement is admitted only if it fits beside them.
+    pub fn database_volume_bytes_held(&self) -> Result<i64, LocalStateError> {
+        let mut total: i64 = 0;
+        for (_, entry) in self.volume_retentions()? {
+            total = total.saturating_add(entry.volume_bytes.max(0));
+        }
+        Ok(total)
+    }
+
+    /// Drops an entry once its volume is wiped, or once its placement failed before any volume
+    /// was created.
+    pub fn end_volume_retention(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        self.retention.remove(workload_id.as_bytes())?;
+        self.retention.flush()?;
+        Ok(())
+    }
+
     pub fn store_rotation_binding(
         &self,
         lease_id: &str,
@@ -2450,4 +2563,13 @@ mod event_head_tests {
             "clearing a stop never moves or rewinds the head"
         );
     }
+}
+
+/// The prefix of a database's record id (DP10): a tenant's workload id is always a plain UUID, so
+/// no record with this prefix is one of a lease's workloads.
+pub const DATABASE_RECORD_PREFIX: &str = "pgdb-";
+
+/// Whether a local-state record belongs to a managed database rather than a workload.
+pub fn is_database_record_id(workload_id: &str) -> bool {
+    workload_id.starts_with(DATABASE_RECORD_PREFIX)
 }
