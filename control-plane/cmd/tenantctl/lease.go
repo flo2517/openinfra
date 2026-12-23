@@ -89,7 +89,7 @@ func runStop(args []string) error {
 	walletPath := flags.String("wallet", "", "the tenant's wallet seed file or keystore (the lease's consumer -- the signer)")
 	chainRPC := flags.String("chain", "", "the chain's JSON-RPC endpoint (loopback, or remote with --trust-rpc)")
 	leaseID := flags.Uint64("lease-id", 0, "the lease to stop")
-	waitSecs := flags.Int("wait-secs", 120, "how long to wait for the finalized lease to read Completed")
+	waitSecs := flags.Int("wait-secs", 120, "how long to wait for the finalized chain to show the stop")
 	trustRPC := flags.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint (ADR-062 §4 Stage A; prints a warning on every run)")
 	flags.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: tenantctl stop --wallet <seed-file> --chain <json-rpc> --lease-id <n> [--trust-rpc]")
@@ -123,8 +123,19 @@ func runStop(args []string) error {
 	if _, err := resolveSigningGenesis(ctx, client, *walletPath, *genesisOpts, os.Stderr); err != nil {
 		return err
 	}
-	if err := client.RequestCompletion(ctx, *leaseID, time.Duration(*waitSecs)*time.Second); err != nil {
+	// Said before anything is signed: Stop first waits for the lease to
+	// start, so there is time to interrupt.
+	if lease, found, err := client.Lease(ctx, *leaseID); err == nil && found && lease.State == tenantclient.LeaseStateCreated {
+		fmt.Fprintf(os.Stderr, "lease %d has not started. If it still has not after a short wait, this cancels it: within %d blocks of scheduling, cancelling burns %d units of the scheduling deposit.\n",
+			*leaseID, tenantclient.CancelFeeWindowBlocks, tenantclient.CancelFeeUnits)
+	}
+	outcome, err := client.Stop(ctx, *leaseID, time.Duration(*waitSecs)*time.Second)
+	if err != nil {
 		return err
+	}
+	if outcome == tenantclient.StopCancelled {
+		fmt.Printf("lease %d: cancelled before it started (finalized). Within %d blocks of scheduling, the base scheduling deposit is burned; later the whole deposit is returned.\n", *leaseID, tenantclient.CancelFeeWindowBlocks)
+		return nil
 	}
 	fmt.Printf("lease %d: Completed on the finalized head\n", *leaseID)
 	return nil

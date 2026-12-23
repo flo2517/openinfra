@@ -18,6 +18,7 @@ from .calls import (
     encode_schedule_workload,
 )
 from .envelope import DOMAIN_PREFIX, SCHEME_ED25519, envelope_digest, public_key_from_seed, sign_envelope
+from .metering import MeteringStatement, metering_signed_bytes
 from .salt import SALT_INFO_PREFIX, derive_spec_salt
 from .scale import compact
 
@@ -26,6 +27,7 @@ __all__ = [
     "LEASE_PALLET_INDEX",
     "LOCATOR_LEN",
     "MAX_DELIVERY_LOCATORS",
+    "MeteringStatement",
     "REQUEST_COMPLETION_CALL_INDEX",
     "SALT_INFO_PREFIX",
     "SCHEDULE_WORKLOAD_CALL_INDEX",
@@ -40,4 +42,5 @@ __all__ = [
     "envelope_digest",
     "public_key_from_seed",
     "sign_envelope",
+    "metering_signed_bytes",
 ]

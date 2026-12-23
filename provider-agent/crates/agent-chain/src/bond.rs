@@ -134,7 +134,7 @@
 //!   provider ran, and no explicit `agent-cli bond`/join placed it through
 //!   this Agent's state) leaves no marker -- finalized storage cannot
 //!   distinguish it from a fresh chain, and a later daemon would auto-bond
-//!   it. The UnbondingPeriod (14,400 blocks ≈ 12 h at 3 s blocks) makes the
+//!   it. The UnbondingPeriod (28,800 blocks ≈ 1 day at 3 s blocks) makes the
 //!   in-life race impossible (the loop's 30 s cadence observes the satisfied
 //!   state long before any release can complete); the residual is the
 //!   daemon-down-whole-window case only, and an operator wiping the state
@@ -1217,10 +1217,6 @@ mod tests {
             _start_key: Option<&[u8]>,
         ) -> Result<Vec<Vec<u8>>, ChainError> {
             Ok(Vec::new())
-        }
-
-        fn genesis_hash(&self) -> Option<[u8; 32]> {
-            Some(self.genesis)
         }
 
         async fn signing_genesis_hash(&self) -> Result<[u8; 32], ChainError> {

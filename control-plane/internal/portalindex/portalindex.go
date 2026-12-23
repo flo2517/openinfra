@@ -28,7 +28,7 @@
 //   - Chain anchors are read for the lease id but not verified against
 //     finalized chain state; that needs a chain RPC checker (ADR-039 §5).
 //   - The database-rebuild acceptance test (drop the index, rebuild, compare)
-//     is not part of this package.
+//     is in internal/portal, which writes the index.
 package portalindex
 
 import (

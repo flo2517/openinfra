@@ -528,6 +528,20 @@ func TestRoundLengthFromMetadataParsesRealRuntimeMetadata(t *testing.T) {
 	}
 }
 
+// MinQuorum is read from the same real blobs.
+func TestMinQuorumFromMetadataMatchesTheRuntime(t *testing.T) {
+	for _, version := range []uint32{14, 15, 16} {
+		blob := readTestdataFixture(t, fmt.Sprintf("metadata-v%d.bin", version))
+		got, err := constantFromMetadata(blob[5:], version, minQuorumConstantName)
+		if err != nil {
+			t.Fatalf("v%d: constantFromMetadata: %v", version, err)
+		}
+		if got != uint64(NetworkValidatorMinQuorum) {
+			t.Fatalf("v%d: MinQuorum = %d, want %d", version, got, NetworkValidatorMinQuorum)
+		}
+	}
+}
+
 func TestRoundLengthFromMetadataRejectsUnexpectedShapes(t *testing.T) {
 	cases := []struct {
 		name string

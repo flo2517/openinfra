@@ -18,7 +18,11 @@ use pallet_openinfra_lease::LeaseState;
 
 pub trait WeightInfo {
     fn schedule_workload() -> Weight;
+    /// Weight of a replica group of `n` replicas carrying `delivery_locators`
+    /// locators in total (ADR-038 Amendments 1 and 2).
+    fn schedule_replica_group(n: u32, delivery_locators: u32) -> Weight;
     fn abandon_unstarted_lease() -> Weight;
+    fn cancel_unstarted_lease() -> Weight;
     fn confirm_deployed() -> Weight;
     fn set_on_chain_scheduling() -> Weight;
     fn confirm_deployed_by_provider() -> Weight;
@@ -38,7 +42,17 @@ impl WeightInfo for () {
     fn schedule_workload() -> Weight {
         Weight::from_parts(10_000, 0)
     }
+    fn schedule_replica_group(n: u32, delivery_locators: u32) -> Weight {
+        Weight::from_parts(10_000, 0)
+            .saturating_mul(u64::from(n))
+            .saturating_add(
+                Weight::from_parts(1_000, 0).saturating_mul(u64::from(delivery_locators)),
+            )
+    }
     fn abandon_unstarted_lease() -> Weight {
+        Weight::from_parts(10_000, 0)
+    }
+    fn cancel_unstarted_lease() -> Weight {
         Weight::from_parts(10_000, 0)
     }
     fn confirm_deployed() -> Weight {
@@ -158,6 +172,11 @@ pub trait LeaseCreator<AccountId, BlockNumber> {
     /// after abandonment there is no lease left to activate). A no-op for
     /// a lease in any other state.
     fn close_unstarted_lease(lease_id: u64);
+    /// The tenant cancelled this unstarted lease (ADR-045 Amendment 7):
+    /// cleanup beyond what abandonment does, such as closing its escrow.
+    /// Required, so that no runtime cancels a lease and keeps the tenant's
+    /// money locked.
+    fn lease_cancelled(lease_id: u64);
 }
 
 /// The mirror-maintenance seam (ADR-038 §3): pallet-resource-market and
@@ -192,6 +211,7 @@ impl<T: pallet::Config> SchedulableMirror<T::AccountId> for pallet::Pallet<T> {
 mod tests;
 
 #[frame_support::pallet]
+#[allow(clippy::too_many_arguments)]
 pub mod pallet {
     use super::{
         CandidateSource, CapacityLedger, EligibilitySource, EncryptionKeySource, LeaseCreator,
@@ -203,11 +223,12 @@ pub mod pallet {
         dispatch::{DispatchResultWithPostInfo, Pays, PostDispatchInfo},
         ensure,
         pallet_prelude::*,
-        sp_runtime::traits::{SaturatedConversion, Saturating},
+        sp_runtime::traits::{SaturatedConversion, Saturating, Zero},
         traits::{
-            tokens::{fungible::MutateHold, Precision},
+            tokens::{fungible::MutateHold, Fortitude, Precision},
             ConstU32, EnsureOrigin, Get,
         },
+        Blake2_256, StorageHasher,
     };
     use frame_system::pallet_prelude::*;
 
@@ -465,7 +486,7 @@ pub mod pallet {
     /// deliberate act rather than an accident. Judgment call (named in the
     /// PR): ADR-038 §2 does not specify lease-id allocation for
     /// schedule_workload -- this is the implementation-level resolution.
-    pub const LEASE_ID_SPACE_BASE: u64 = 1u64 << 32;
+    pub const LEASE_ID_SPACE_BASE: u64 = pallet_openinfra_lease::RESERVED_ID_BASE;
 
     /// The bound on the occupied-id skip loop in lease-id allocation. The loop
     /// is bounded because runtime code may not iterate an unbounded set
@@ -525,6 +546,10 @@ pub mod pallet {
         /// unconfirmed lease's capacity may be released.
         #[pallet::constant]
         type DeploymentTimeout: Get<BlockNumberFor<Self>>;
+        /// ADR-045 Amendment 7: a tenant cancelling an unstarted lease fewer
+        /// than this many blocks after scheduling loses `SchedulingDeposit`.
+        #[pallet::constant]
+        type CancelFeeWindow: Get<BlockNumberFor<Self>>;
         /// ADR-046 §3 (issue #230): the currency the per-lease scheduling
         /// deposit is held in -- [`MutateHold`] only, never
         /// `Currency::reserve` (the ADR's words: a plain reserve would be
@@ -563,11 +588,31 @@ pub mod pallet {
         /// keep in the unconfirmed queue at once.
         #[pallet::constant]
         type MaxPendingPerConsumer: Get<u32>;
+        /// ADR-038 Amendment 1 / ADR-056 §4 Phase 1: the most replicas one
+        /// `schedule_replica_group` call may place. Also bounds the stored
+        /// group record and the group's event payload.
+        #[pallet::constant]
+        type MaxReplicasPerGroup: Get<u32>;
         type WeightInfo: WeightInfo;
     }
 
     #[pallet::pallet]
     pub struct Pallet<T>(_);
+
+    /// ADR-038 Amendment 1: the stored group record.
+    #[derive(
+        Clone, Decode, DecodeWithMemTracking, Encode, Eq, MaxEncodedLen, PartialEq, Debug, TypeInfo,
+    )]
+    #[scale_info(skip_type_params(T))]
+    pub struct ScheduledGroup<T: Config> {
+        /// Blake2-256 of every argument that follows the group commitment,
+        /// SCALE-encoded in call order. A replay must match it, so no term of
+        /// the group can change under a commitment already used. The record
+        /// is permanent, so it keeps this hash and not the deliveries.
+        pub request_hash: [u8; 32],
+        pub workload_id_hashes: BoundedVec<[u8; 32], T::MaxReplicasPerGroup>,
+        pub lease_ids: BoundedVec<u64, T::MaxReplicasPerGroup>,
+    }
 
     /// The forward idempotency index's value: the lease the chain decided
     /// for a workload_id_hash, and the consumer that submitted it. The
@@ -593,6 +638,21 @@ pub mod pallet {
     #[pallet::getter(fn scheduled_workload)]
     pub type ScheduledWorkloads<T: Config> =
         StorageMap<_, Blake2_128Concat, [u8; 32], ScheduledWorkload<T>, OptionQuery>;
+
+    /// ADR-038 Amendment 1: one record per consumer and group commitment, the
+    /// idempotency key of `schedule_replica_group`. A replay of the same
+    /// request is an Ok no-op. The consumer is part of the key, so nobody can
+    /// use up another consumer's commitment by submitting it first.
+    #[pallet::storage]
+    pub type ScheduledGroups<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        T::AccountId,
+        Blake2_128Concat,
+        [u8; 32],
+        ScheduledGroup<T>,
+        OptionQuery,
+    >;
 
     /// The reverse index: lease -> its scheduling record. One-shot per
     /// lease (abandon removes it); the forward index above is permanent
@@ -791,6 +851,14 @@ pub mod pallet {
             total_bps: u32,
             delivery: BoundedDelivery,
         },
+        /// ADR-038 Amendment 1: a replica group was placed. `lease_ids` is
+        /// in replica-index order; each replica also emitted its own
+        /// `WorkloadScheduled`.
+        ReplicaGroupScheduled {
+            who: T::AccountId,
+            group_commitment: [u8; 32],
+            lease_ids: Vec<u64>,
+        },
         /// An unconfirmed lease past DeploymentTimeout had its committed
         /// capacity released (the orchestrator's MarkFailed path is the
         /// intended caller -- ADR-038 §2).
@@ -800,6 +868,14 @@ pub mod pallet {
             cpu: u32,
             ram: u64,
             storage: u64,
+        },
+        /// The tenant cancelled a lease that had not started (ADR-045
+        /// Amendment 7). `deposit_burned` is zero after `CancelFeeWindow`.
+        LeaseCancelled {
+            lease_id: u64,
+            consumer: T::AccountId,
+            provider: T::AccountId,
+            deposit_burned: BalanceOf<T>,
         },
         /// A deployment the Agent authoritatively confirmed, reported by
         /// the trusted relayer origin. Blocks abandon_unstarted_lease for
@@ -902,6 +978,32 @@ pub mod pallet {
         /// The lease is still `Created`: the provider activates it before
         /// confirming its deployment (see ensure_lease_confirmable).
         LeaseNotStarted,
+        /// Only the tenant who scheduled the lease may cancel it.
+        NotTheLeaseConsumer,
+        /// Only a lease that is still `Created` can be cancelled: an active
+        /// one is ended with `request_completion`.
+        LeaseNotCancellable,
+        /// ADR-038 Amendment 1: fewer distinct eligible providers than
+        /// replicas. Refused whole, never a smaller group (ADR-056 Q2).
+        InsufficientDistinctProviders,
+        /// A replica group must name at least one replica.
+        EmptyReplicaGroup,
+        /// Two replicas of one group name the same workload hash.
+        DuplicateReplicaHash,
+        /// The caller already used this group commitment for a request that
+        /// differs in at least one argument.
+        GroupCommitmentTaken,
+        /// The group's lease list exceeded MaxReplicasPerGroup. Unreachable
+        /// once the input is bounded by the same constant; kept as a named
+        /// refusal rather than a panic.
+        ReplicaGroupBoundExceeded,
+        /// A tenant-signed (v2) group needs exactly one delivery per replica.
+        DeliveriesLengthMismatch,
+        /// A replica of a tenant-signed (v2) group has a delivery with no
+        /// locator, so its provider would have nowhere to fetch the spec.
+        EmptyReplicaDelivery,
+        /// A custodial (v1) group takes no delivery argument.
+        CustodialGroupTakesNoDelivery,
     }
 
     #[pallet::call]
@@ -1020,156 +1122,183 @@ pub mod pallet {
                 Error::<T>::TooManyPendingLeases
             );
 
-            // The bounded linear scan (ADR-038 §3): O(MaxSchedulableProviders)
-            // worst case, every candidate scored by the same pure function.
-            let mut best: Option<(u32, Vec<u8>, T::AccountId)> = None;
-            for provider in SchedulableProviders::<T>::get().iter() {
-                let Some(score) = Self::score_candidate(
-                    provider,
+            let (total_bps, provider) =
+                Self::select_provider(profile, &requirements, &constraints, spec_version, &[])?;
+
+            Self::commit_scheduled_lease(
+                caller,
+                workload_id_hash,
+                provider,
+                total_bps,
+                &requirements,
+                duration,
+                delivery,
+            )
+            .map(|_| ())
+        }
+
+        /// ADR-038 Amendment 1 (ADR-056 Phase 1): place a replica group, one
+        /// lease per replica, each on a DISTINCT provider. All or nothing:
+        /// fewer distinct eligible providers than replicas is refused, and no
+        /// smaller group is ever created (ADR-056 Q2). Replicas are selected
+        /// before any is committed, so a refusal writes nothing. The group
+        /// commitment is the consumer's idempotency key: a replay with the
+        /// same arguments is an Ok no-op, one with any other argument is
+        /// refused.
+        ///
+        /// A custodial (v1) group carries no `deliveries`; a tenant-signed
+        /// (v2) one carries one per replica, in replica order, none of them
+        /// empty (Amendment 2).
+        #[pallet::call_index(5)]
+        #[pallet::weight(T::WeightInfo::schedule_replica_group(
+            workload_id_hashes.len() as u32,
+            deliveries.iter().map(|d| d.len() as u32).sum()
+        ))]
+        #[allow(clippy::too_many_arguments)]
+        pub fn schedule_replica_group(
+            origin: OriginFor<T>,
+            group_commitment: [u8; 32],
+            workload_id_hashes: BoundedVec<[u8; 32], T::MaxReplicasPerGroup>,
+            deliveries: BoundedVec<BoundedDelivery, T::MaxReplicasPerGroup>,
+            profile: u8,
+            requirements: BoundedRequirements,
+            constraints: BoundedConstraints<T>,
+            duration: BlockNumberFor<T>,
+            spec_version: u8,
+        ) -> DispatchResult {
+            let caller = ensure_signed(origin)?;
+            ensure!(
+                OnChainSchedulingEnabled::<T>::get(),
+                Error::<T>::OnChainSchedulingDisabled
+            );
+            ensure!(
+                constraints.min_reputation_bps <= 10_000,
+                Error::<T>::InvalidMinReputationBps
+            );
+            ensure!(
+                spec_version == SPEC_VERSION_V1 || spec_version == SPEC_VERSION_V2,
+                Error::<T>::InvalidSpecVersion
+            );
+            // ADR-038 Amendment 2: a custodial group carries no delivery at
+            // all; a tenant-signed one carries one per replica, none empty.
+            let replicas = workload_id_hashes.len();
+            if spec_version == SPEC_VERSION_V2 {
+                ensure!(
+                    deliveries.len() == replicas,
+                    Error::<T>::DeliveriesLengthMismatch
+                );
+                ensure!(
+                    deliveries.iter().all(|delivery| !delivery.is_empty()),
+                    Error::<T>::EmptyReplicaDelivery
+                );
+            } else {
+                ensure!(
+                    deliveries.is_empty(),
+                    Error::<T>::CustodialGroupTakesNoDelivery
+                );
+            }
+            ensure!(
+                !workload_id_hashes.is_empty(),
+                Error::<T>::EmptyReplicaGroup
+            );
+            for (index, hash) in workload_id_hashes.iter().enumerate() {
+                ensure!(
+                    !workload_id_hashes[..index].contains(hash),
+                    Error::<T>::DuplicateReplicaHash
+                );
+            }
+
+            // Idempotency (ADR-038 Amendment 1): a replay of the same request
+            // is an Ok no-op. Any other request under this commitment is
+            // refused, never answered Ok with the old terms still in force.
+            let request = (
+                &workload_id_hashes,
+                &deliveries,
+                profile,
+                &requirements,
+                &constraints,
+                duration,
+                spec_version,
+            );
+            let request_hash = Blake2_256::hash(&request.encode());
+            if let Some(existing) = ScheduledGroups::<T>::get(&caller, group_commitment) {
+                ensure!(
+                    existing.request_hash == request_hash,
+                    Error::<T>::GroupCommitmentTaken
+                );
+                return Ok(());
+            }
+            for hash in workload_id_hashes.iter() {
+                ensure!(
+                    ScheduledWorkloads::<T>::get(*hash).is_none(),
+                    Error::<T>::WorkloadIdTaken
+                );
+            }
+
+            // ADR-046 §4: the whole group counts against the consumer's
+            // pending bound, checked before any scan.
+            let replica_count = u32::try_from(replicas).unwrap_or(u32::MAX);
+            let pending_count =
+                u32::try_from(PendingLeases::<T>::get(&caller).len()).unwrap_or(u32::MAX);
+            ensure!(
+                pending_count.saturating_add(replica_count) <= T::MaxPendingPerConsumer::get(),
+                Error::<T>::TooManyPendingLeases
+            );
+
+            // Selection for every replica before any commit: each replica
+            // excludes the providers already chosen for this group.
+            let mut chosen: Vec<T::AccountId> = Vec::with_capacity(workload_id_hashes.len());
+            let mut placements: Vec<(u32, T::AccountId)> =
+                Vec::with_capacity(workload_id_hashes.len());
+            for _ in 0..workload_id_hashes.len() {
+                let (total_bps, provider) = Self::select_provider(
                     profile,
                     &requirements,
                     &constraints,
                     spec_version,
-                ) else {
-                    continue;
-                };
-                // rank.go's deterministic total order: higher TotalBps wins;
-                // ties break lexicographically over the AccountId's SCALE
-                // encoding (for AccountId32 that is its byte-wise order) --
-                // not a meaningful preference by itself, but *some* total
-                // order, so two runs over the same input never disagree.
-                //
-                // Parity-contract note (ADR-038 §7, Go<->Rust): rank.go
-                // tie-breaks on the ProviderID STRING; the on-chain
-                // tie-break is over the AccountId's SCALE bytes. The parity
-                // contract must therefore use an order-preserving
-                // ProviderID encoding (the hex of the account bytes is) so
-                // both sides compare the same order.
-                let encoded = provider.encode();
-                let better = match &best {
-                    None => true,
-                    Some((best_total, best_encoded, _)) => {
-                        score > *best_total || (score == *best_total && encoded < *best_encoded)
-                    }
-                };
-                if better {
-                    best = Some((score, encoded, provider.clone()));
-                }
-            }
-            let (total_bps, _, provider) = best.ok_or(Error::<T>::NoEligibleProvider)?;
-
-            // Lease-id allocation: from the partitioned space, skipping
-            // occupied ids, bounded (blockchain/AGENTS.md: no unbounded
-            // iteration in runtime code).
-            let mut lease_id = NextLeaseId::<T>::get();
-            if lease_id < LEASE_ID_SPACE_BASE {
-                lease_id = LEASE_ID_SPACE_BASE;
-            }
-            let mut skipped = 0u64;
-            while T::LeaseCreator::lease_exists(lease_id) {
-                lease_id = lease_id
-                    .checked_add(1)
-                    .ok_or(Error::<T>::LeaseIdAllocationFailed)?;
-                skipped += 1;
-                ensure!(
-                    skipped <= LEASE_ID_SKIP_LIMIT,
-                    Error::<T>::LeaseIdAllocationFailed
-                );
+                    &chosen,
+                )
+                .map_err(|_| Error::<T>::InsufficientDistinctProviders)?;
+                chosen.push(provider.clone());
+                placements.push((total_bps, provider));
             }
 
-            // Atomicity is load-bearing (ADR-038 §2): reserve, lease
-            // creation, and both records commit in this dispatch or the
-            // whole thing reverts -- no window where the chain decided a
-            // provider whose capacity was never reserved, or a lease whose
-            // provider was never told.
-            T::CapacityLedger::reserve(
-                &provider,
-                requirements.cpu_millicores,
-                requirements.ram_mb,
-                requirements.storage_gb,
-            )?;
-            T::LeaseCreator::create_lease(
-                caller.clone(),
-                lease_id,
-                provider.clone(),
-                workload_id_hash,
-                duration,
-            )?;
-            ScheduledWorkloads::<T>::insert(
-                workload_id_hash,
-                ScheduledWorkload::<T> {
-                    lease_id,
-                    consumer: caller.clone(),
+            // Commit in replica-index order. Each commit is the same atomic
+            // unit schedule_workload uses; a failure in any of them reverts the
+            // whole dispatch.
+            let mut lease_ids: Vec<u64> = Vec::with_capacity(workload_id_hashes.len());
+            for (index, (hash, (total_bps, provider))) in
+                workload_id_hashes.iter().zip(placements).enumerate()
+            {
+                let delivery = deliveries.get(index).cloned().unwrap_or_default();
+                let lease_id = Self::commit_scheduled_lease(
+                    caller.clone(),
+                    *hash,
+                    provider,
+                    total_bps,
+                    &requirements,
+                    duration,
+                    delivery,
+                )?;
+                lease_ids.push(lease_id);
+            }
+
+            let bounded_leases: BoundedVec<u64, T::MaxReplicasPerGroup> =
+                BoundedVec::try_from(lease_ids.clone())
+                    .map_err(|_| Error::<T>::ReplicaGroupBoundExceeded)?;
+            ScheduledGroups::<T>::insert(
+                &caller,
+                group_commitment,
+                ScheduledGroup::<T> {
+                    request_hash,
+                    workload_id_hashes,
+                    lease_ids: bounded_leases,
                 },
             );
-            ScheduledLeases::<T>::insert(
-                lease_id,
-                SchedulingRecord::<T> {
-                    workload_id_hash,
-                    provider: provider.clone(),
-                    cpu: requirements.cpu_millicores,
-                    ram: requirements.ram_mb,
-                    storage: requirements.storage_gb,
-                    scheduled_at: frame_system::Pallet::<T>::block_number(),
-                },
-            );
-            // ADR-045 §4 (issue #229 slice 2): the bounded delivery
-            // argument, stored per lease -- same atomic dispatch as the
-            // decision itself (reserve + lease + records + locators
-            // commit or revert together). An EMPTY argument writes
-            // nothing: the custodial v1 shape keeps its exact pre-
-            // delivery storage footprint, and the Agent's poll surface
-            // (absence of the map entry) says "no mailbox" without a
-            // second read.
-            if !delivery.is_empty() {
-                DeliveryLocators::<T>::insert(lease_id, delivery.clone());
-            }
-
-            // ADR-046 §3 (issue #230): the per-lease scheduling deposit.
-            // Fixed part plus a per-100-bytes part (ceiling) covering
-            // the delivery argument's SCALE encoding -- an empty delivery
-            // (the custodial v1 shape) pays the fixed part only. The hold
-            // is Exact: an under-funded caller's schedule fails here (and
-            // the whole dispatch reverts with it -- atomicity is
-            // unaffected). The hold is per-(reason, account) in
-            // pallet-balances, so this ADDS to any deposit the caller
-            // already holds for other leases; SchedulingDeposits keeps
-            // the per-lease amount for the release side.
-            let mut deposit = T::SchedulingDeposit::get();
-            if !delivery.is_empty() {
-                let encoded_len =
-                    u64::try_from(delivery.using_encoded(|bytes| bytes.len())).unwrap_or(u64::MAX);
-                // Ceiling division in u64, then ONE saturating conversion
-                // into the balance type (integer-only, AGENTS.md: no
-                // float ever participates; saturating so an absurd length
-                // can never wrap the deposit).
-                let steps: BalanceOf<T> = (encoded_len.saturating_add(99) / 100).saturated_into();
-                deposit = deposit.saturating_add(
-                    T::SchedulingDepositPerHundredBytes::get().saturating_mul(steps),
-                );
-            }
-            T::Currency::hold(&HoldReason::SchedulingDeposit.into(), &caller, deposit)
-                .map_err(|_| Error::<T>::InsufficientDepositFunds)?;
-            SchedulingDeposits::<T>::insert(lease_id, deposit);
-
-            // ADR-046 §4 (issue #230): the lease enters its consumer's
-            // unconfirmed set. The cap was checked above; try_push
-            // re-establishes it here (a BoundedVec full set can only
-            // mean the bound moved mid-dispatch, which cannot happen --
-            // the refusal is the fail-closed direction regardless).
-            PendingLeases::<T>::mutate(&caller, |pending| {
-                let _ = pending.try_push(lease_id);
-            });
-
-            NextLeaseId::<T>::put(lease_id.saturating_add(1));
-
-            Self::deposit_event(Event::WorkloadScheduled {
+            Self::deposit_event(Event::ReplicaGroupScheduled {
                 who: caller,
-                workload_id_hash,
-                lease_id,
-                provider,
-                total_bps,
-                delivery,
+                group_commitment,
+                lease_ids,
             });
             Ok(())
         }
@@ -1232,20 +1361,7 @@ pub mod pallet {
                 Error::<T>::DeploymentTimeoutNotElapsed
             );
 
-            T::CapacityLedger::release(&record.provider, record.cpu, record.ram, record.storage);
-            ScheduledLeases::<T>::remove(lease_id);
-            // Abandonment ends the lease: it can no longer be activated.
-            T::LeaseCreator::close_unstarted_lease(lease_id);
-            // ADR-045 §4 (issue #229 slice 2): the delivery locators die
-            // with the workload's scheduling record. Abandonment IS an
-            // end for the workload -- and the ONLY end a record-less
-            // start ever gets: an abandoned lease stays `Created` in
-            // pallet-lease forever (the transition table has no terminal
-            // arm out of Created), so the #252 hook can never fire for
-            // it and a hook-only removal would orphan the locators
-            // permanently. Idempotent like every removal here (an
-            // unconditional kill; absent = no-op).
-            DeliveryLocators::<T>::remove(lease_id);
+            Self::release_unstarted(lease_id, &record);
             // ADR-046 §3/§4 (issue #230): the scheduling-side end of the
             // lease's life -- deposit released, pending slot freed. The
             // consumer lookup rides the record read above (the hash is
@@ -1268,6 +1384,56 @@ pub mod pallet {
                 actual_weight: None,
                 pays_fee: Pays::No,
             })
+        }
+
+        /// ADR-045 Amendment 7: the tenant ends a lease that has not started,
+        /// without waiting for `DeploymentTimeout`. Capacity, locators,
+        /// the pending slot and any funded escrow are released at once, and the lease can no longer be activated.
+        ///
+        /// Fewer than `CancelFeeWindow` blocks after scheduling,
+        /// `SchedulingDeposit` is burned from the held deposit (the per-byte
+        /// part is returned). Later the provider is late, and the whole
+        /// deposit is returned. The normal fee applies in both cases.
+        #[pallet::call_index(6)]
+        #[pallet::weight(T::WeightInfo::cancel_unstarted_lease())]
+        pub fn cancel_unstarted_lease(origin: OriginFor<T>, lease_id: u64) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            let record = ScheduledLeases::<T>::get(lease_id).ok_or(Error::<T>::UnknownLease)?;
+            ensure!(
+                Self::consumer_of_record(&record).as_ref() == Some(&who),
+                Error::<T>::NotTheLeaseConsumer
+            );
+            ensure!(
+                T::LeaseCreator::lease_state(lease_id) == Some(LeaseState::Created),
+                Error::<T>::LeaseNotCancellable
+            );
+            ensure!(
+                DeployConfirmations::<T>::get(lease_id) == BlockNumberFor::<T>::zero(),
+                Error::<T>::AlreadyDeployConfirmed
+            );
+
+            let now = frame_system::Pallet::<T>::block_number();
+            let early = now
+                < record
+                    .scheduled_at
+                    .saturating_add(T::CancelFeeWindow::get());
+
+            Self::release_unstarted(lease_id, &record);
+            T::LeaseCreator::lease_cancelled(lease_id);
+            let deposit_burned = if early {
+                Self::burn_base_deposit(&who, lease_id)?
+            } else {
+                Zero::zero()
+            };
+            Self::release_deposit(&who, lease_id);
+            Self::remove_pending(&who, lease_id);
+            Self::deposit_event(Event::LeaseCancelled {
+                lease_id,
+                consumer: who,
+                provider: record.provider,
+                deposit_burned,
+            });
+            Ok(())
         }
 
         /// The deploy-confirmed marker's relayer writer: the trusted relayer
@@ -1566,6 +1732,53 @@ pub mod pallet {
             ScheduledWorkloads::<T>::get(record.workload_id_hash).map(|workload| workload.consumer)
         }
 
+        /// Releases what an unstarted lease holds on the provider's side and
+        /// ends its term: the part abandonment and cancellation share.
+        fn release_unstarted(lease_id: u64, record: &SchedulingRecord<T>) {
+            // A lease can end (completed or expired) without ever being
+            // confirmed; pallet-lease's terminal hook released its capacity
+            // then. Only the record is left to remove.
+            if !matches!(
+                T::LeaseCreator::lease_state(lease_id),
+                Some(LeaseState::Completed | LeaseState::Expired)
+            ) {
+                T::CapacityLedger::release(
+                    &record.provider,
+                    record.cpu,
+                    record.ram,
+                    record.storage,
+                );
+            }
+            ScheduledLeases::<T>::remove(lease_id);
+            // The lease can no longer be activated.
+            T::LeaseCreator::close_unstarted_lease(lease_id);
+            // ADR-045 §4 (issue #229 slice 2): the delivery locators die with
+            // the scheduling record. This is the only end a lease that never
+            // started gets: it stays `Created`, so the terminal hook (#252)
+            // never fires for it.
+            DeliveryLocators::<T>::remove(lease_id);
+        }
+
+        /// Burns `SchedulingDeposit` from what is held for `lease_id`, and
+        /// records the rest as still held. Returns the amount burned.
+        fn burn_base_deposit(
+            consumer: &T::AccountId,
+            lease_id: u64,
+        ) -> Result<BalanceOf<T>, DispatchError> {
+            let Some(held) = SchedulingDeposits::<T>::get(lease_id) else {
+                return Ok(Zero::zero());
+            };
+            let burned = T::Currency::burn_held(
+                &HoldReason::SchedulingDeposit.into(),
+                consumer,
+                held.min(T::SchedulingDeposit::get()),
+                Precision::BestEffort,
+                Fortitude::Force,
+            )?;
+            SchedulingDeposits::<T>::insert(lease_id, held.saturating_sub(burned));
+            Ok(burned)
+        }
+
         /// Releases `lease_id`'s scheduling deposit: BestEffort unhold
         /// of the recorded amount from the consumer, then the map
         /// removal. BestEffort because the release runs on lifecycle
@@ -1637,6 +1850,197 @@ pub mod pallet {
                 });
                 Ok(())
             }
+        }
+
+        /// ADR-038 §3's bounded linear scan, factored out of
+        /// `schedule_workload` so a replica group can reuse it. Every
+        /// candidate is scored by the same pure function; `exclude` names
+        /// providers already chosen for the same group (ADR-056 §2
+        /// anti-affinity). Returns the winning total and provider.
+        fn select_provider(
+            profile: u8,
+            requirements: &BoundedRequirements,
+            constraints: &BoundedConstraints<T>,
+            spec_version: u8,
+            exclude: &[T::AccountId],
+        ) -> Result<(u32, T::AccountId), DispatchError> {
+            // The bounded linear scan (ADR-038 §3): O(MaxSchedulableProviders)
+            // worst case, every candidate scored by the same pure function.
+            let mut best: Option<(u32, Vec<u8>, T::AccountId)> = None;
+            for provider in SchedulableProviders::<T>::get().iter() {
+                if exclude.contains(provider) {
+                    continue;
+                }
+                let Some(score) = Self::score_candidate(
+                    provider,
+                    profile,
+                    requirements,
+                    constraints,
+                    spec_version,
+                ) else {
+                    continue;
+                };
+                // rank.go's deterministic total order: higher TotalBps wins;
+                // ties break lexicographically over the AccountId's SCALE
+                // encoding (for AccountId32 that is its byte-wise order) --
+                // not a meaningful preference by itself, but *some* total
+                // order, so two runs over the same input never disagree.
+                //
+                // Parity-contract note (ADR-038 §7, Go<->Rust): rank.go
+                // tie-breaks on the ProviderID STRING; the on-chain
+                // tie-break is over the AccountId's SCALE bytes. The parity
+                // contract must therefore use an order-preserving
+                // ProviderID encoding (the hex of the account bytes is) so
+                // both sides compare the same order.
+                let encoded = provider.encode();
+                let better = match &best {
+                    None => true,
+                    Some((best_total, best_encoded, _)) => {
+                        score > *best_total || (score == *best_total && encoded < *best_encoded)
+                    }
+                };
+                if better {
+                    best = Some((score, encoded, provider.clone()));
+                }
+            }
+            let (total_bps, _, provider) = best.ok_or(Error::<T>::NoEligibleProvider)?;
+            Ok((total_bps, provider))
+        }
+
+        /// The per-lease commit: reserve, lease creation, both records,
+        /// delivery locator, scheduling deposit, pending-set slot and the
+        /// lease-id counter, in the caller's dispatch. A replica group calls
+        /// this once per replica, so the group is atomic when its dispatch
+        /// is (a failing replica reverts every replica before it).
+        fn commit_scheduled_lease(
+            caller: T::AccountId,
+            workload_id_hash: [u8; 32],
+            provider: T::AccountId,
+            total_bps: u32,
+            requirements: &BoundedRequirements,
+            duration: BlockNumberFor<T>,
+            delivery: BoundedDelivery,
+        ) -> Result<u64, DispatchError> {
+            let lease_id = Self::allocate_lease_id()?;
+
+            // Atomicity is load-bearing (ADR-038 §2): reserve, lease
+            // creation, and both records commit in this dispatch or the
+            // whole thing reverts -- no window where the chain decided a
+            // provider whose capacity was never reserved, or a lease whose
+            // provider was never told.
+            T::CapacityLedger::reserve(
+                &provider,
+                requirements.cpu_millicores,
+                requirements.ram_mb,
+                requirements.storage_gb,
+            )?;
+            T::LeaseCreator::create_lease(
+                caller.clone(),
+                lease_id,
+                provider.clone(),
+                workload_id_hash,
+                duration,
+            )?;
+            ScheduledWorkloads::<T>::insert(
+                workload_id_hash,
+                ScheduledWorkload::<T> {
+                    lease_id,
+                    consumer: caller.clone(),
+                },
+            );
+            ScheduledLeases::<T>::insert(
+                lease_id,
+                SchedulingRecord::<T> {
+                    workload_id_hash,
+                    provider: provider.clone(),
+                    cpu: requirements.cpu_millicores,
+                    ram: requirements.ram_mb,
+                    storage: requirements.storage_gb,
+                    scheduled_at: frame_system::Pallet::<T>::block_number(),
+                },
+            );
+            // ADR-045 §4 (issue #229 slice 2): the bounded delivery
+            // argument, stored per lease -- same atomic dispatch as the
+            // decision itself (reserve + lease + records + locators
+            // commit or revert together). An EMPTY argument writes
+            // nothing: the custodial v1 shape keeps its exact pre-
+            // delivery storage footprint, and the Agent's poll surface
+            // (absence of the map entry) says "no mailbox" without a
+            // second read.
+            if !delivery.is_empty() {
+                DeliveryLocators::<T>::insert(lease_id, delivery.clone());
+            }
+
+            // ADR-046 §3 (issue #230): the per-lease scheduling deposit.
+            // Fixed part plus a per-100-bytes part (ceiling) covering
+            // the delivery argument's SCALE encoding -- an empty delivery
+            // (the custodial v1 shape) pays the fixed part only. The hold
+            // is Exact: an under-funded caller's schedule fails here (and
+            // the whole dispatch reverts with it -- atomicity is
+            // unaffected). The hold is per-(reason, account) in
+            // pallet-balances, so this ADDS to any deposit the caller
+            // already holds for other leases; SchedulingDeposits keeps
+            // the per-lease amount for the release side.
+            let mut deposit = T::SchedulingDeposit::get();
+            if !delivery.is_empty() {
+                let encoded_len =
+                    u64::try_from(delivery.using_encoded(|bytes| bytes.len())).unwrap_or(u64::MAX);
+                // Ceiling division in u64, then ONE saturating conversion
+                // into the balance type (integer-only, AGENTS.md: no
+                // float ever participates; saturating so an absurd length
+                // can never wrap the deposit).
+                let steps: BalanceOf<T> = (encoded_len.saturating_add(99) / 100).saturated_into();
+                deposit = deposit.saturating_add(
+                    T::SchedulingDepositPerHundredBytes::get().saturating_mul(steps),
+                );
+            }
+            T::Currency::hold(&HoldReason::SchedulingDeposit.into(), &caller, deposit)
+                .map_err(|_| Error::<T>::InsufficientDepositFunds)?;
+            SchedulingDeposits::<T>::insert(lease_id, deposit);
+
+            // ADR-046 §4 (issue #230): the lease enters its consumer's
+            // unconfirmed set. The cap was checked above; try_push
+            // re-establishes it here (a BoundedVec full set can only
+            // mean the bound moved mid-dispatch, which cannot happen --
+            // the refusal is the fail-closed direction regardless).
+            PendingLeases::<T>::mutate(&caller, |pending| {
+                let _ = pending.try_push(lease_id);
+            });
+
+            NextLeaseId::<T>::put(lease_id.saturating_add(1));
+
+            Self::deposit_event(Event::WorkloadScheduled {
+                who: caller,
+                workload_id_hash,
+                lease_id,
+                provider,
+                total_bps,
+                delivery,
+            });
+            Ok(lease_id)
+        }
+
+        /// Lease-id allocation: from the partitioned space, skipping
+        /// occupied ids, bounded (blockchain/AGENTS.md: no unbounded
+        /// iteration in runtime code). Reads `NextLeaseId`, which the commit
+        /// advances, so consecutive calls in one dispatch get distinct ids.
+        fn allocate_lease_id() -> Result<u64, DispatchError> {
+            let mut lease_id = NextLeaseId::<T>::get();
+            if lease_id < LEASE_ID_SPACE_BASE {
+                lease_id = LEASE_ID_SPACE_BASE;
+            }
+            let mut skipped = 0u64;
+            while T::LeaseCreator::lease_exists(lease_id) {
+                lease_id = lease_id
+                    .checked_add(1)
+                    .ok_or(Error::<T>::LeaseIdAllocationFailed)?;
+                skipped += 1;
+                ensure!(
+                    skipped <= LEASE_ID_SKIP_LIMIT,
+                    Error::<T>::LeaseIdAllocationFailed
+                );
+            }
+            Ok(lease_id)
         }
 
         /// One candidate's score: the exact integer port of rank.go's

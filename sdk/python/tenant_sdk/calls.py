@@ -7,6 +7,7 @@ manifest in sdk/metadata/tenant-calls.json by the tests.
 from dataclasses import dataclass, field
 from typing import List
 
+from .bounds import checked_uint
 from .scale import compact
 
 SCHEDULING_PALLET_INDEX = 19
@@ -55,14 +56,14 @@ def encode_schedule_workload(p: ScheduleParams) -> bytes:
     zone = p.zone.encode("utf-8")
     out = bytearray([SCHEDULING_PALLET_INDEX, SCHEDULE_WORKLOAD_CALL_INDEX])
     out += spec_hash
-    out += p.profile.to_bytes(1, "little")
-    out += p.cpu_millicores.to_bytes(4, "little")
-    out += p.ram_mb.to_bytes(8, "little")
-    out += p.storage_gb.to_bytes(8, "little")
+    out += checked_uint("profile", p.profile, 8).to_bytes(1, "little")
+    out += checked_uint("cpu_millicores", p.cpu_millicores, 32).to_bytes(4, "little")
+    out += checked_uint("ram_mb", p.ram_mb, 64).to_bytes(8, "little")
+    out += checked_uint("storage_gb", p.storage_gb, 64).to_bytes(8, "little")
     out += compact(len(zone)) + zone
-    out += p.min_reputation_bps.to_bytes(2, "little")
+    out += checked_uint("min_reputation_bps", p.min_reputation_bps, 16).to_bytes(2, "little")
     out += bytes([1 if p.requires_vm else 0])
-    out += p.duration_blocks.to_bytes(4, "little")
+    out += checked_uint("duration_blocks", p.duration_blocks, 32).to_bytes(4, "little")
     out += SPEC_VERSION_V2.to_bytes(1, "little")
     out += compact(len(delivery))
     for item in delivery:

@@ -14,12 +14,13 @@ func escrowFundArgs(overrides map[string]string) []string {
 		"--wallet": "/tmp/tenant.key", "--chain": "ws://127.0.0.1:9944", "--lease": "7",
 		"--provider": strings.Repeat("ab", 32), "--max-charge": "5000", "--price-cpu": "1",
 		"--price-ram": "2", "--price-storage": "3", "--price-network": "4", "--schema": "1",
+		"--cpu-millicores": "500", "--ram-mb": "256", "--storage-gb": "10", "--network-mb-per-second": "7",
 	}
 	for k, v := range overrides {
 		values[k] = v
 	}
 	var args []string
-	for _, k := range []string{"--wallet", "--chain", "--lease", "--provider", "--max-charge", "--price-cpu", "--price-ram", "--price-storage", "--price-network", "--schema"} {
+	for _, k := range []string{"--wallet", "--chain", "--lease", "--provider", "--max-charge", "--price-cpu", "--price-ram", "--price-storage", "--price-network", "--schema", "--cpu-millicores", "--ram-mb", "--storage-gb", "--network-mb-per-second"} {
 		if v := values[k]; v != "" {
 			args = append(args, k, v)
 		}
@@ -39,6 +40,9 @@ func TestParseEscrowFundReadsEveryFlag(t *testing.T) {
 	if req.price.CPUCoreSecond != 1 || req.price.RAMMBSecond != 2 || req.price.StorageGBSecond != 3 || req.price.NetworkMB != 4 {
 		t.Fatalf("price %+v", req.price)
 	}
+	if want := (blockchainbridge.OnchainUsageLimits{CPUMillicores: 500, RAMMB: 256, StorageGB: 10, NetworkMBPerSecond: 7}); req.limits != want {
+		t.Fatalf("limits %+v", req.limits)
+	}
 	if req.provider[0] != 0xab || req.provider[31] != 0xab {
 		t.Fatalf("provider not decoded: %x", req.provider)
 	}
@@ -53,6 +57,9 @@ func TestParseEscrowFundRefusesMissingAndBadFlags(t *testing.T) {
 		"schema over u16":   escrowFundArgs(map[string]string{"--schema": "70000"}),
 		"negative price":    escrowFundArgs(map[string]string{"--price-cpu": "-1"}),
 		"zero wait":         append(escrowFundArgs(nil), "--wait-secs", "0"),
+		"missing limit":     escrowFundArgs(map[string]string{"--ram-mb": ""}),
+		"cpu over u32":      escrowFundArgs(map[string]string{"--cpu-millicores": "4294967296"}),
+		"negative limit":    escrowFundArgs(map[string]string{"--network-mb-per-second": "-1"}),
 	}
 	for name, args := range cases {
 		var stderr bytes.Buffer

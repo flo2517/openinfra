@@ -231,6 +231,19 @@ pub fn verify_order(order: &SnapshotOrder, exp: &Expected<'_>) -> Result<(), Ord
     .map_err(|_| OrderError::BadSignature)
 }
 
+/// Whether the order is validly signed by `tenant_key` under ORDER_CONTEXT. Used by the reader
+/// alone: an expired order is "dead" (SO3) only when its signature verifies.
+pub fn signature_is_valid(order: &SnapshotOrder, tenant_key: &[u8]) -> bool {
+    order.tenant_public_key == tenant_key
+        && composite::verify(
+            tenant_key,
+            ORDER_CONTEXT,
+            &order.signed_message(),
+            &order.signature,
+        )
+        .is_ok()
+}
+
 /// Refuses a sequence that is not above the last one used for this lease. The
 /// sequence is strictly increasing per lease, whatever the snapshot ID.
 pub fn check_replay(ledger: &dyn ReplayLedger, order: &SnapshotOrder) -> Result<(), OrderError> {
@@ -291,5 +304,76 @@ mod wire_tests {
         let mut o = sample();
         o.dek_wrapper = vec![0; MAX_DEK_WRAPPER + 1];
         assert_eq!(decode(&encode(&o)), Err(OrderError::Malformed));
+    }
+}
+
+#[cfg(test)]
+mod shared_vector_tests {
+    //! The Go client (control-plane/pkg/tenantsnapshot/order.go) writes the
+    //! shared vector; these tests hold the Rust reader to the same bytes.
+    use super::*;
+
+    fn field<'a>(text: &'a str, name: &str) -> &'a str {
+        let key = format!("\"{name}\": \"");
+        let at = text.find(&key).expect("field") + key.len();
+        let end = text[at..].find('"').expect("end") + at;
+        &text[at..end]
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    fn arr32(s: &str) -> [u8; 32] {
+        unhex(s).try_into().expect("32 bytes")
+    }
+
+    #[test]
+    fn the_layout_matches_the_shared_order_vector() {
+        let text = include_str!("../../../../sdk/vectors/snapshot-order-layout.json");
+        let order = SnapshotOrder {
+            chain_genesis: arr32(field(text, "genesis")),
+            provider_id: arr32(field(text, "provider")),
+            lease_id: field(text, "lease_id").parse().expect("lease"),
+            volume_id: arr32(field(text, "volume_id")),
+            snapshot_id: arr32(field(text, "snapshot_id")),
+            sequence: field(text, "sequence").parse().expect("sequence"),
+            consistency: field(text, "consistency").parse().expect("consistency"),
+            expires_at_block: field(text, "expires_at_block").parse().expect("expiry"),
+            dek_wrapper: unhex(field(text, "dek_wrapper")),
+            tenant_public_key: unhex(field(text, "tenant_public_key")),
+            signature: unhex(field(text, "signature")),
+        };
+        assert_eq!(hex(&encode(&order)), field(text, "encoded_hex"));
+        assert_eq!(
+            hex(&order.signed_message()),
+            field(text, "signed_message_hex")
+        );
+        assert_eq!(
+            hex(&dek_wrap_info(
+                &order.chain_genesis,
+                order.lease_id,
+                &order.volume_id,
+                &order.snapshot_id
+            )),
+            field(text, "dek_wrap_info_hex")
+        );
+        assert_eq!(
+            hex(&crate::envelope::info(
+                &order.chain_genesis,
+                order.lease_id,
+                order.sequence
+            )),
+            field(text, "mailbox_info_hex")
+        );
+        // The vector's decoded order is the one the reader would accept.
+        assert_eq!(decode(&unhex(field(text, "encoded_hex"))).unwrap(), order);
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 }

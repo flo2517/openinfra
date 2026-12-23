@@ -288,6 +288,10 @@ type ChainValidator interface {
 	// signed message's cross-chain-replay binding (the node's own metadata,
 	// chain_getBlockHash(0), not a storage read).
 	Genesis(ctx context.Context) ([32]byte, error)
+	// FinalizedBlock returns the finalized head's block number. Orders are
+	// stamped with it on receipt and dropped once an order could no longer be
+	// live (see SnapshotOrderStore.Put).
+	FinalizedBlock(ctx context.Context) (uint64, error)
 }
 
 // RPCValidator validates against a real chain over JSON-RPC (the same
@@ -358,6 +362,23 @@ func (v *RPCValidator) Confirmed(ctx context.Context, leaseID uint64) (bool, err
 // signed message binds it, so a Put cannot be verified without it: a node
 // that cannot answer is a refused Put (fail closed, like every other chain
 // failure on the acceptance path).
+// FinalizedBlock reads the finalized head's block number.
+func (v *RPCValidator) FinalizedBlock(ctx context.Context) (uint64, error) {
+	hash, err := v.rpc.FinalizedHead(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("%w: finalized head: %v", ErrChainUnavailable, err)
+	}
+	header, err := v.rpc.HeaderAt(ctx, hash)
+	if err != nil {
+		return 0, fmt.Errorf("%w: finalized header: %v", ErrChainUnavailable, err)
+	}
+	number, err := header.BlockNumber()
+	if err != nil {
+		return 0, fmt.Errorf("%w: %v", ErrChainUnavailable, err)
+	}
+	return number, nil
+}
+
 func (v *RPCValidator) Genesis(ctx context.Context) ([32]byte, error) {
 	var genesis [32]byte
 	genesisHex, err := v.rpc.BlockHash(ctx, 0)
@@ -381,15 +402,25 @@ type Logger interface {
 
 // Server is the mailbox's HTTP surface: the two ADR-045 §4 operations.
 type Server struct {
-	store     *Store
-	secrets   *SecretUpdateStore
+	store   *Store
+	secrets *SecretUpdateStore
+	// orders is nil unless EnableSnapshotOrders was called: with the route off the
+	// snapshot order mailbox holds nothing and answers 404 like any unknown path.
+	orders *SnapshotOrderStore
+	// endpoints is nil unless EnableEndpointRecords was called (ADR-013 §2).
+	endpoints *EndpointRecordStore
 	validator ChainValidator
 	log       Logger
 }
 
 // NewServer builds the mailbox server.
 func NewServer(store *Store, validator ChainValidator, log Logger) *Server {
-	return &Server{store: store, secrets: NewSecretUpdateStore(), validator: validator, log: log}
+	return &Server{
+		store:     store,
+		secrets:   NewSecretUpdateStore(),
+		validator: validator,
+		log:       log,
+	}
 }
 
 // Handler returns the HTTP handler: PUT/GET /envelopes/{lease_id}. Any
@@ -408,6 +439,12 @@ func (s *Server) Handler() http.Handler {
 			writeError(w, http.StatusMethodNotAllowed, "mailbox supports GET and PUT on secret updates only")
 		}
 	})
+	if s.orders != nil {
+		mux.HandleFunc(snapshotOrdersPathBase, s.snapshotOrdersHandler)
+	}
+	if s.endpoints != nil {
+		mux.HandleFunc(endpointRecordsPathBase, s.endpointRecordsHandler)
+	}
 	mux.HandleFunc("/envelopes/", func(w http.ResponseWriter, r *http.Request) {
 		leaseID, err := leaseIDFromPath(r.URL.Path)
 		if err != nil {
@@ -616,7 +653,7 @@ func (s *Server) deleteIfDone(ctx context.Context, leaseID uint64) (bool, error)
 // failures are logged and skipped (the next sweep retries). Returns the
 // number deleted.
 func (s *Server) SweepOnce(ctx context.Context) int {
-	deleted := 0
+	deleted := s.sweepSnapshotOrders(ctx)
 	for _, leaseID := range s.store.LeaseIDs() {
 		didDelete, err := s.deleteIfDone(ctx, leaseID)
 		if err != nil {

@@ -24,7 +24,8 @@ var governanceErrorNames = []string{
 	"CallTooLarge", "UnknownProposal", "NotVoting", "VotingClosed",
 	"AlreadyVoted", "TooManyVotes", "NotApproved", "TimelockActive",
 	"ExecutionWindowClosed", "ThresholdNoLongerMet", "CallUndecodable",
-	"WrongCallWeight", "NotExpired", "ProposalIdOverflow",
+	"WrongCallWeight", "NotExpired", "ProposalIdOverflow", "NotAdmitted",
+	"AlreadyAdmitted", "Halted", "TooManyMembers", "StillActive",
 }
 
 // dispatchErrorNames are sp_runtime::DispatchError's variants in order.
@@ -48,10 +49,7 @@ func (f *dispatchFailure) Error() string {
 		reason = dispatchErrorNames[f.variant]
 	}
 	if f.variant == dispatchErrorModule {
-		reason = fmt.Sprintf("pallet %d error %d", f.pallet, f.code)
-		if f.pallet == governancePalletIndex && int(f.code) < len(governanceErrorNames) {
-			reason = "Governance." + governanceErrorNames[f.code]
-		}
+		reason = moduleErrorName(f.pallet, f.code)
 	}
 	return fmt.Sprintf("included in block %d and failed: %s", f.block, reason)
 }

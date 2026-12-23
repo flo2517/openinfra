@@ -1,0 +1,142 @@
+# Endpoint records: operator runbook
+
+The Agent publishes a signed record of its network endpoint (ADR-013 amendment
+§2). Validators read it from configured mailboxes. This page covers what an
+operator sets, what the record does and does not guarantee, and what to do when
+the clock or the saved state misbehaves.
+
+## Configuration
+
+Set `AGENT_ENDPOINT_MAILBOXES` to a comma-separated list of mailbox base URLs,
+together with `AGENT_TLS_CERT_FILE` (the serving certificate) and an advertised
+endpoint. Optional: `AGENT_ENDPOINT_INGRESS_KBPS` and `AGENT_ENDPOINT_EGRESS_KBPS`
+(declared bandwidth, kilobits per second).
+
+- A mailbox URL is `http://host[:port][/prefix]`. IPv6 literals go in brackets.
+  `https://` is refused: the transport is not part of the record's security.
+- Publication needs a chain (`chain_mode` on). Without one the Agent logs an
+  error and does not publish.
+- A mailbox whose name does not resolve is retried on each publication tick; it
+  does not stop the Agent from starting.
+- Each mailbox has its own schedule. After an accepted PUT (204) the next is due
+  in five minutes. After a refused or failed one it is retried after 30 s, then
+  60 s, 120 s and 240 s, and five minutes at most, so a first PUT that a mailbox
+  refuses while it reads its provider list lands within a minute or so. One
+  mailbox that is down does not hold back the others. The name is resolved inside
+  the attempt, every address it resolves to is tried in turn, and an attempt that
+  runs past 10 seconds is given up and retried after its backoff.
+- A mailbox limits PUTs to 30 per minute per source address. The source is the
+  remote address the mailbox sees: behind a reverse proxy, every Agent shares the
+  proxy's address and so one budget. Expose the mailbox directly, or set the limit
+  at the proxy. Reads and idle connections on the mailbox time out (30 s and 60 s).
+
+## The endpoint form
+
+`advertised_endpoint` is written as `https://host:port` in every configuration.
+The record carries the same address without the scheme, as `host:port` (or
+`[ipv6]:port`), with no path. The Agent converts that form when it starts. A
+value it cannot convert (`http://`, a path, a user part, a port of 0 or above
+65535, a short numeric host such as `127.1`) stops the Agent at start, when
+mailboxes are set, instead of signing an address the validator cannot dial.
+
+The validator dials only public addresses. A name is resolved once and every
+address it resolves to must be public; the dev option
+`VALIDATOR_ALLOW_PRIVATE_ENDPOINTS` exists for local stacks only.
+
+An IPv6 literal is written in its canonical text (RFC 5952: lower case,
+compressed), `[2001:db8::1]:7443`, whatever the configuration wrote. The
+validator reads only that form.
+
+The validator reads a provider's record again at most once in five minutes,
+counted from the last read that returned a valid record. Between those reads it
+uses the record it holds.
+
+## The dashboard fallback (validators)
+
+Today the validator takes a provider's address from the Control Plane dashboard
+(`GET /api/v1/agent-endpoint/{provider_id}`). That is the fallback, and it is used
+only for a provider whose signed record the validator has never held. Its
+connection is not pinned to a signed key, and it does not count for K6.
+`VALIDATOR_DASHBOARD_FALLBACK=off` turns it off. A provider with no signed record
+is then not dialed. It is scored failed only when the counted mailboxes answered 404 for it (see
+below), and it has been in the live set for more than ten minutes.
+In every other case (a mailbox down, timing out, failing, or serving a record that
+does not verify; a provider that only just became live) nothing is submitted and
+the provider is retried after a backoff. A mailbox that is unreachable must never
+turn an honest provider into a failed one. Off needs
+`VALIDATOR_ENDPOINT_MAILBOXES`, and the K6 suite runs with it off.
+
+Two rules settle a read with no record held (RR9c, RR9d, RR9e):
+
+- A record the provider itself signed that verifies but fails the endpoint rule
+  (for example a private address) is the provider's answer. It is scored failed at
+  once, with no grace period. It is not dialed, and the dashboard is not asked.
+- A "no record" verdict, or a refused verdict, needs at least two counted
+  mailboxes (one, when only one is configured). Every counted mailbox must answer
+  404 for "no record", and no counted mailbox may fail in the same read. Fewer
+  than two counted mailboxes give no verdict: nothing is scored.
+- A mailbox that has given no usable answer for ten minutes is left out of the
+  count, with an error log that names its address. Its silence blocks the verdict
+  until then, so the validator waits up to ten minutes per mailbox outage. Leaving
+  it out may shrink the count, but never below two.
+- Every read records every mailbox's outcome, including reads that end with a
+  held record, so a mailbox that serves records is not treated as silent.
+
+- A mailbox that restarted holds no records until the Agents' next PUTs (every
+  300 s). For six minutes after its start (`-endpoint-warmup`, default 6m), a GET
+  for an unknown provider answers 503, not 404, so a validator waits instead of
+  scoring a provider as having no record. `-endpoint-warmup 0` is a dev setting.
+- One configured mailbox gives no "no record" or refused verdict unless the
+  validator sets `VALIDATOR_SINGLE_MAILBOX_VERDICTS=true`, a test setting. The
+  validator warns at start when it is not set.
+
+A real network needs at least two mailboxes, and three of different operators
+are better: with two, one long outage stops "no record" verdicts until it ends
+(providers without a record go unscored by this validator meanwhile; providers
+with a held record are dialed as before). With three, one outage neither blocks
+nor decides. One configured mailbox is a test setting: its 404 decides alone, and
+a mailbox that restarted and lost its records can answer 404 for everyone.
+
+A provider the chain does not list as Verified or Active is not attempted at all.
+If the validator cannot read the live list, it keeps the last list it read
+successfully, and before any successful read it attempts no provider.
+
+## What the record guarantees
+
+The record is public and signed by the provider's identity key. It is a link,
+kept by anyone who reads it, between that key and the address the provider
+serves. A mailbox, or anyone on the path, can read it, delay it or drop it, but
+cannot change it. A mailbox can keep serving an older record that is still valid
+for up to a day, so a validator should read at least two mailboxes run by
+different parties.
+Because of that, the transport does not need to be secret. A private network or
+a tunnel between sites is still the recommended route, since it limits who can
+see and delay the records.
+
+## The clock
+
+The Agent signs each record with a `signed_at` that strictly increases, and it
+saves the last one it used. If the machine's clock steps back by more than a
+minute, the saved `signed_at` is ahead of the clock.
+
+- **How to spot it:** the Agent logs `the saved signed_at is ahead of the clock;
+  not signing until it catches up`, once per tick, and no record is published.
+  The mailbox shows no PUT from the Agent's key.
+- **What happens:** a running Agent keeps re-sending the record it already holds
+  until that record expires (a day after its `signed_at`). A restart in this
+  state has no held record, so nothing is published until the clock catches up.
+- **What to do:** correct the clock (NTP or chrony). No restart is needed; the
+  Agent resumes on its own.
+
+## Deleting the saved `signed_at` file
+
+The file is the Agent's state path with the suffix `-endpoint-signed-at`. Delete
+it only when **both** hold:
+
+1. No mailbox still holds a record with the future `signed_at`. This is true
+   after the mailboxes restart, or once that record has expired. Otherwise the
+   new record is refused as stale (409).
+2. The endpoint, the TLS key and the declared bandwidth are the same as when that
+   record was signed, or the future `signed_at` plus one day has passed.
+
+Do not delete the file unless both hold.

@@ -884,6 +884,56 @@ func TestRelayHappyPathStreamSettleFinalizes(t *testing.T) {
 	}
 }
 
+// A period put back in the queue for a retry is still paid when the lease's next
+// one arrives: the next one waits for it, and the chain takes both, in order.
+func TestRelayPaysARetriedPeriodBeforeTheNextOne(t *testing.T) {
+	config := testRelayConfig()
+	config.Backoff = time.Minute
+	rf := newRelayFixture(t, config)
+	first := rf.seedSettlement(1, settlementKindStream)
+	second := rf.seedSettlement(2, settlementKindStream)
+	evidence := uuid.NewString()
+	for _, statement := range []string{
+		`CREATE TEMP TABLE next_evidence ON COMMIT DROP AS SELECT * FROM metering_evidence;
+		 UPDATE next_evidence SET sequence = 2, evidence_id = '` + evidence + `';
+		 INSERT INTO metering_evidence SELECT * FROM next_evidence`,
+		`UPDATE escrow_settlements SET evidence_id = '` + evidence + `' WHERE settlement_id = '` + second + `'`,
+	} {
+		if _, err := rf.db.pool.Exec(rf.ctx, statement); err != nil {
+			t.Fatalf("give the second period its own evidence: %v", err)
+		}
+	}
+	rf.chain.seedEscrow("A", 42, 0, escrowStateFunded)
+	age := func(age string) {
+		if _, err := rf.db.pool.Exec(rf.ctx,
+			`UPDATE escrow_settlements SET attempts = 1, updated_at = now() - $2::interval WHERE settlement_id = $1`, first, age); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	age("0 seconds")
+	rf.runBatchAsync()()
+	if rf.chain.submissionCount() != 0 {
+		t.Fatal("the later period was submitted while the earlier one waits for its retry")
+	}
+
+	age("2 minutes")
+	for i, settlementID := range []string{first, second} {
+		wait := rf.runBatchAsync()
+		rf.waitUntil(func() bool { return rf.chain.pendingCount() > 0 }, "the next period to be submitted")
+		rf.chain.seal()
+		rf.chain.finalize(rf.chain.tipNumber())
+		wait()
+		if status, lastError, _ := rf.settlementStatus(settlementID); status != settlementStatusFinalized {
+			t.Fatalf("sequence %d: status = %s (last_error=%s), want finalized", i+1, status, pointerText(lastError))
+		}
+	}
+	escrow, _ := rf.chain.escrowState("A", 42)
+	if escrow.lastSequence != 2 || escrow.applies != 2 {
+		t.Fatalf("escrow = %+v, want both periods applied", escrow)
+	}
+}
+
 // TestRelayReplayedEvidenceIsSupersededWithoutSubmitting is the design
 // §4 Slice-1 replay case: the evidence is already accepted on-chain
 // (another relayer, or our own surviving pre-reorg inclusion), so the
@@ -960,12 +1010,15 @@ func TestRelayReorgRequeuesAndResubmitsExactlyOnce(t *testing.T) {
 	rf.chain.finalize(rf.chain.tipNumber())
 	wait()
 
-	status, _, attempts = rf.settlementStatus(settlementID)
+	status, lastError, attempts = rf.settlementStatus(settlementID)
 	if status != settlementStatusFinalized {
 		t.Fatalf("final status = %s, want finalized", status)
 	}
 	if attempts != 2 {
 		t.Fatalf("attempts = %d, want 2 (one per submission)", attempts)
+	}
+	if lastError == nil || !strings.Contains(*lastError, "an earlier attempt submitted 0x") {
+		t.Fatalf("note = %s, want the first attempt's hash kept", pointerText(lastError))
 	}
 	winning, _ := rf.chain.escrowState("B", 42)
 	if winning.lastSequence != 1 || winning.applies != 1 {
@@ -1495,6 +1548,14 @@ func TestRelayRecordsTheSubmittedHashBeforeInclusion(t *testing.T) {
 
 	wait := rf.runBatchAsync()
 	rf.waitUntil(func() bool { return rf.chain.pendingCount() > 0 }, "the relay to submit the settlement extrinsic")
+	// The pool sees the extrinsic before the relay writes its hash on the row,
+	// so wait for the row, not for the pool.
+	rf.waitUntil(func() bool {
+		var h []byte
+		err := rf.db.pool.QueryRow(rf.ctx,
+			`SELECT tx_hash FROM escrow_settlements WHERE settlement_id = $1`, settlementID).Scan(&h)
+		return err == nil && len(h) == 32
+	}, "the relay to record the submitted hash on the row")
 
 	// The extrinsic is pending before the relay writes its hash, so poll for
 	// the hash. The check is still that it is recorded before inclusion.
