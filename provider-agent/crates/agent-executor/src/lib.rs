@@ -2009,6 +2009,15 @@ pub struct ImageLayerRecords {
     pub liveness: Option<agent_core::layer_liveness::LeaseLiveness>,
 }
 
+/// Told when a workload's container runs and when the workload ends. Both calls run on the
+/// executor's save path: they must not block, and a panic in them is caught, never the executor's.
+pub trait WorkloadObserver: Send + Sync {
+    /// The workload's container is running for its lease.
+    fn running(&self, workload_id: &str, lease_id: u64, container_id: &str);
+    /// The workload has ended: stopped, failed or lost.
+    fn ended(&self, workload_id: &str);
+}
+
 pub struct DockerExecutor {
     engine: Arc<dyn ContainerEngine>,
     /// ADR-077: `None` unless the mirror is on. Then lease end removes this
@@ -2022,6 +2031,10 @@ pub struct DockerExecutor {
     /// is enabled and the inventory enumerated devices.
     gpu_devices: Vec<String>,
     operation_lock: Mutex<()>,
+    /// Told when a workload's container runs and when it ends (ADR-053). `None` = no observer.
+    observer: Option<Arc<dyn WorkloadObserver>>,
+    /// The workloads the observer was told are running, so an end is told once.
+    observed: std::sync::Mutex<HashSet<String>>,
     /// Volumes whose deletion is in progress: no deploy may mount them.
     deleting_volumes: VolumeSet,
     /// #146: per-workload usage accumulators between `usage_summary` calls.
@@ -2084,6 +2097,73 @@ impl Drop for VolumeDeletion {
 }
 
 impl DockerExecutor {
+    /// Installs the observer. Called once, before the executor serves a workload.
+    pub fn with_observer(mut self, observer: Arc<dyn WorkloadObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    /// Saves a workload record, then tells the observer about its phase. Every save of the
+    /// executor goes through here, so a new transition cannot skip the observer.
+    fn save_workload(&self, record: &WorkloadRecord) -> Result<(), LocalStateError> {
+        self.state.store_workload(record)?;
+        self.notify_observer(record);
+        Ok(())
+    }
+
+    /// Restart: each workload the state holds is told once, so a running one gets its session
+    /// back and an ended one does not.
+    pub fn resume_observer(&self) -> Result<(), LocalStateError> {
+        for record in self.state.workloads()? {
+            self.notify_observer(&record);
+        }
+        Ok(())
+    }
+
+    fn notify_observer(&self, record: &WorkloadRecord) {
+        let Some(observer) = self.observer.as_ref() else {
+            return;
+        };
+        let workload_id = record.workload_id.clone();
+        enum Told {
+            Running(u64, String),
+            Ended,
+        }
+        // The observer is called without the lock, so it may take its own locks.
+        let told = {
+            let mut observed = self.observed.lock().unwrap_or_else(|p| p.into_inner());
+            match record.phase {
+                WorkloadPhase::Running => match (
+                    record.lease_id.parse::<u64>(),
+                    record.container_id.as_deref(),
+                ) {
+                    (Ok(lease), Some(container)) if observed.insert(workload_id.clone()) => {
+                        Some(Told::Running(lease, container.to_string()))
+                    }
+                    _ => None,
+                },
+                WorkloadPhase::Stopped | WorkloadPhase::Failed | WorkloadPhase::Lost => {
+                    observed.remove(&workload_id).then_some(Told::Ended)
+                }
+                _ => None,
+            }
+        };
+        let outcome = match told {
+            Some(Told::Running(lease, container)) => {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    observer.running(&workload_id, lease, &container)
+                }))
+            }
+            Some(Told::Ended) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                observer.ended(&workload_id)
+            })),
+            None => return,
+        };
+        if outcome.is_err() {
+            warn!(%workload_id, "the workload observer panicked; the executor carries on");
+        }
+    }
+
     pub async fn connect(
         state: Arc<LocalState>,
         settings: ExecutorSettings,
@@ -2111,6 +2191,8 @@ impl DockerExecutor {
             gpu_devices: Vec::new(),
             image_layers: None,
             operation_lock: Mutex::new(()),
+            observer: None,
+            observed: std::sync::Mutex::new(HashSet::new()),
             deleting_volumes: VolumeSet::default(),
             usage_meters: Default::default(),
             sampling: Default::default(),
@@ -2137,6 +2219,8 @@ impl DockerExecutor {
             gpu_devices: Vec::new(),
             image_layers: None,
             operation_lock: Mutex::new(()),
+            observer: None,
+            observed: std::sync::Mutex::new(HashSet::new()),
             deleting_volumes: VolumeSet::default(),
             usage_meters: Default::default(),
             sampling: Default::default(),
@@ -2170,7 +2254,7 @@ impl DockerExecutor {
         // A stop is final: the Agent never starts this workload again on its
         // own (ADR-079), even if what follows fails.
         if record.verified_deploy.take().is_some() {
-            self.state.store_workload(&record)?;
+            self.save_workload(&record)?;
         }
         let Some(container_id) = record.container_id.clone() else {
             // Nothing was created (the deploy failed or never finished):
@@ -2179,18 +2263,18 @@ impl DockerExecutor {
             self.erase_secrets(workload_id);
             self.drop_workload_volumes(workload_id).await;
             record.phase = WorkloadPhase::Stopped;
-            self.state.store_workload(&record)?;
+            self.save_workload(&record)?;
             return Ok(());
         };
         // A failed workload stays failed, but what it left behind goes.
         if record.phase == WorkloadPhase::Failed {
             self.erase_secrets(workload_id);
             self.discard_container(&mut record).await;
-            self.state.store_workload(&record)?;
+            self.save_workload(&record)?;
             return Ok(());
         }
         record.phase = WorkloadPhase::Stopping;
-        self.state.store_workload(&record)?;
+        self.save_workload(&record)?;
         // Issue #17: a stopped container is also removed, or it stays on the
         // host forever. A container that no longer exists is already both.
         match self.stop_and_remove(&container_id).await {
@@ -2203,7 +2287,7 @@ impl DockerExecutor {
         self.erase_secrets(workload_id);
         self.drop_workload_volumes(workload_id).await;
         record.phase = WorkloadPhase::Stopped;
-        self.state.store_workload(&record)?;
+        self.save_workload(&record)?;
         info!(%workload_id, %container_id, "Docker confirmed workload stopped");
         Ok(())
     }
@@ -2269,7 +2353,7 @@ impl DockerExecutor {
         self.drop_workload_volumes(workload_id).await;
         record.container_id = None;
         record.phase = WorkloadPhase::Stopped;
-        self.state.store_workload(&record)?;
+        self.save_workload(&record)?;
         info!(%workload_id, "removed a workload whose lease is closed");
         Ok(())
     }
@@ -2987,7 +3071,7 @@ impl DockerExecutor {
             let Some(container_id) = record.container_id.as_deref() else {
                 if record.phase.consumes_capacity() {
                     record.phase = WorkloadPhase::Failed;
-                    self.state.store_workload(&record)?;
+                    self.save_workload(&record)?;
                 }
                 continue;
             };
@@ -3093,7 +3177,7 @@ impl DockerExecutor {
                     }
                 }
             }
-            self.state.store_workload(&record)?;
+            self.save_workload(&record)?;
         }
         // Networks whose last workload went while the Agent was not looking.
         for tenant in self.engine.tenant_networks().await? {
@@ -3381,7 +3465,7 @@ impl DockerExecutor {
                     // one is created. Its volumes stay (ADR-079 §4).
                     Err(ExecutorError::NotFound(_)) if record.phase != WorkloadPhase::Stopped => {
                         record.container_id = None;
-                        self.state.store_workload(&record)?;
+                        self.save_workload(&record)?;
                         None
                     }
                     Err(error) => return Err(error.into()),
@@ -3411,12 +3495,12 @@ impl DockerExecutor {
                         .await
                     {
                         record.phase = WorkloadPhase::Failed;
-                        self.state.store_workload(&record)?;
+                        self.save_workload(&record)?;
                         self.erase_secrets(&record.workload_id);
                         return Err(error.into());
                     }
                     record.phase = WorkloadPhase::Running;
-                    self.state.store_workload(&record)?;
+                    self.save_workload(&record)?;
                     return Ok(container_id);
                 }
                 if record.phase == WorkloadPhase::Stopped {
@@ -3439,12 +3523,12 @@ impl DockerExecutor {
             }
             if let Err(error) = self.assign_gpus(&mut record, gpu_count).await {
                 record.phase = WorkloadPhase::Failed;
-                self.state.store_workload(&record)?;
+                self.save_workload(&record)?;
                 return Err(error.into());
             }
             // Persisted before the container exists, so a crash in between
             // cannot leave a GPU container nobody accounts for.
-            self.state.store_workload(&record)?;
+            self.save_workload(&record)?;
             spec.gpu_device_ids = record.gpu_devices.clone();
         }
 
@@ -3457,7 +3541,7 @@ impl DockerExecutor {
                         .materialize(&request.workload_id, &request.secrets)
                     {
                         record.phase = WorkloadPhase::Failed;
-                        self.state.store_workload(&record)?;
+                        self.save_workload(&record)?;
                         return Err(error.into());
                     }
                 }
@@ -3482,7 +3566,7 @@ impl DockerExecutor {
                     }
                     Err(error) => {
                         record.phase = WorkloadPhase::Failed;
-                        self.state.store_workload(&record)?;
+                        self.save_workload(&record)?;
                         return Err(error.into());
                     }
                 }
@@ -3494,7 +3578,7 @@ impl DockerExecutor {
                         .await
                     {
                         record.phase = WorkloadPhase::Failed;
-                        self.state.store_workload(&record)?;
+                        self.save_workload(&record)?;
                         return Err(error.into());
                     }
                 }
@@ -3512,7 +3596,7 @@ impl DockerExecutor {
                         Ok(dir) => spec.secrets_dir = Some(dir),
                         Err(error) => {
                             record.phase = WorkloadPhase::Failed;
-                            self.state.store_workload(&record)?;
+                            self.save_workload(&record)?;
                             return Err(error.into());
                         }
                     }
@@ -3524,13 +3608,13 @@ impl DockerExecutor {
                         // A record with no container holds no GPU.
                         record.gpu_devices.clear();
                         record.phase = WorkloadPhase::Failed;
-                        self.state.store_workload(&record)?;
+                        self.save_workload(&record)?;
                         return Err(error.into());
                     }
                 };
                 record.container_id = Some(container_id.clone());
                 record.phase = WorkloadPhase::Starting;
-                if let Err(error) = self.state.store_workload(&record) {
+                if let Err(error) = self.save_workload(&record) {
                     if let Err(cleanup_error) = self.engine.remove(&container_id).await {
                         error!(%container_id, %cleanup_error, "failed to remove container after persistence failure");
                     }
@@ -3570,7 +3654,7 @@ impl DockerExecutor {
             Ok(network) => Ok(network),
             Err(error) => {
                 record.phase = WorkloadPhase::Failed;
-                self.state.store_workload(record)?;
+                self.save_workload(record)?;
                 Err(error.into())
             }
         }
@@ -3590,7 +3674,7 @@ impl DockerExecutor {
         record.phase = WorkloadPhase::Starting;
         record.rate_limited = false;
         record.security_groups_applied = false;
-        self.state.store_workload(record)?;
+        self.save_workload(record)?;
         // The workload's own named volumes: a pass that reads one holds it.
         let volume_names: Vec<&str> = record
             .volume_mounts
@@ -3605,7 +3689,7 @@ impl DockerExecutor {
         if let Err(error) = self.engine.start(container_id, mounts).await {
             self.abandon_failed_start(record).await;
             record.phase = WorkloadPhase::Failed;
-            self.state.store_workload(record)?;
+            self.save_workload(record)?;
             self.erase_secrets(&record.workload_id);
             return Err(error.into());
         }
@@ -3613,7 +3697,7 @@ impl DockerExecutor {
         if !observation.running {
             self.abandon_failed_start(record).await;
             record.phase = WorkloadPhase::Failed;
-            self.state.store_workload(record)?;
+            self.save_workload(record)?;
             self.erase_secrets(&record.workload_id);
             return Err(ExecutorError::StateConfirmation(container_id.to_string()).into());
         }
@@ -3636,12 +3720,12 @@ impl DockerExecutor {
         {
             self.abandon_failed_start(record).await;
             record.phase = WorkloadPhase::Failed;
-            self.state.store_workload(record)?;
+            self.save_workload(record)?;
             self.erase_secrets(&record.workload_id);
             return Err(error.into());
         }
         record.phase = WorkloadPhase::Running;
-        self.state.store_workload(record)?;
+        self.save_workload(record)?;
         info!(workload_id = %record.workload_id, %container_id, "Docker confirmed workload running");
         Ok(())
     }
@@ -3722,7 +3806,7 @@ impl DockerExecutor {
             ) {
                 info!(workload_id = %record.workload_id, "the container of a failed workload is gone; its slot is free");
                 record.container_id = None;
-                self.state.store_workload(&record)?;
+                self.save_workload(&record)?;
             }
         }
         Ok(())
@@ -5702,6 +5786,96 @@ mod tests {
             .deploy(request(Uuid::new_v4(), Uuid::new_v4()))
             .await
             .expect("free slot");
+    }
+
+    /// Records what the observer was told, in order.
+    #[derive(Default)]
+    struct Told(std::sync::Mutex<Vec<String>>);
+
+    impl WorkloadObserver for Told {
+        fn running(&self, workload_id: &str, lease_id: u64, container_id: &str) {
+            self.0
+                .lock()
+                .expect("told")
+                .push(format!("running {workload_id} {lease_id} {container_id}"));
+        }
+        fn ended(&self, workload_id: &str) {
+            self.0
+                .lock()
+                .expect("told")
+                .push(format!("ended {workload_id}"));
+        }
+    }
+
+    /// A request for a lease with a numeric id, as the Control Plane sends it.
+    fn numbered_request(lease: &str) -> DeployRequest {
+        let mut request = request(Uuid::new_v4(), Uuid::new_v4());
+        request.lease_id = lease.to_string();
+        request
+    }
+
+    #[tokio::test]
+    async fn a_running_container_and_its_stop_are_told_to_the_observer() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let told = Arc::new(Told::default());
+        let executor = executor(engine.clone(), directory.path(), 2).with_observer(told.clone());
+        let request = numbered_request("42");
+        let workload = request.workload_id.clone();
+        executor.deploy(request).await.expect("deploy");
+        Executor::stop(&executor, &workload).await.expect("stop");
+
+        let log = told.0.lock().expect("told").clone();
+        assert_eq!(log.len(), 2, "one running, one ended: {log:?}");
+        assert!(
+            log[0].starts_with(&format!("running {workload} 42 ")),
+            "{log:?}"
+        );
+        assert_eq!(log[1], format!("ended {workload}"));
+    }
+
+    #[tokio::test]
+    async fn a_panicking_observer_does_not_fail_the_deploy() {
+        struct Panics;
+        impl WorkloadObserver for Panics {
+            fn running(&self, _: &str, _: u64, _: &str) {
+                panic!("observer went wrong");
+            }
+            fn ended(&self, _: &str) {}
+        }
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor =
+            executor(engine.clone(), directory.path(), 1).with_observer(Arc::new(Panics));
+        executor
+            .deploy(numbered_request("43"))
+            .await
+            .expect("the deploy stands whatever the observer does");
+    }
+
+    #[tokio::test]
+    async fn a_restart_tells_only_the_running_workloads() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let first = executor(engine.clone(), directory.path(), 2);
+        let ended = numbered_request("50");
+        let ended_id = ended.workload_id.clone();
+        first.deploy(ended).await.expect("deploy");
+        Executor::stop(&first, &ended_id).await.expect("stop");
+        let running = numbered_request("51");
+        let running_id = running.workload_id.clone();
+        first.deploy(running).await.expect("deploy");
+        drop(first);
+
+        let told = Arc::new(Told::default());
+        let restarted = executor(engine.clone(), directory.path(), 2).with_observer(told.clone());
+        restarted.resume_observer().expect("resume");
+        let log = told.0.lock().expect("told").clone();
+        assert_eq!(log.len(), 1, "only the running workload is told: {log:?}");
+        assert!(
+            log[0].starts_with(&format!("running {running_id} 51 ")),
+            "{log:?}"
+        );
     }
 
     #[tokio::test]

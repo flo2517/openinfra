@@ -1814,7 +1814,6 @@ async fn handle_start(dev: bool) -> Result<()> {
     let publisher_key_path = config.security.key_path.clone();
     let publisher_state_path = config.executor.state_path.clone();
     let server = AgentGrpcServer {
-        log_sessions: None,
         config,
         event_bus,
         identity_manager,

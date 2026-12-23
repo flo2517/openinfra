@@ -444,15 +444,11 @@ pub struct BatchWriter<S: BatchStore> {
     fixed_segment: Option<[u8; 16]>,
 }
 
-/// The folder lock a writer holds while it is open. Released when it drops.
+/// The folder lock a writer holds while it is open: an exclusive flock on the lock file (SG41). The
+/// kernel releases it when the file closes, and when the process dies, so a crash leaves no lock
+/// behind. The file stays on disk; only the lock counts.
 struct StreamLock {
-    path: PathBuf,
-}
-
-impl Drop for StreamLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
+    _file: fs::File,
 }
 
 impl<S: BatchStore> BatchWriter<S> {
@@ -481,16 +477,16 @@ impl<S: BatchStore> BatchWriter<S> {
         let state = ChainState::from_json(&value)?;
         // SG41: a second writer on the same folder would start its own segments at sequence 0, which
         // a reader takes for a fork. The lock is released when this writer drops.
-        let lock_path = dir.join(LOCK_FILE);
-        fs::OpenOptions::new()
+        let lock_file = fs::OpenOptions::new()
+            .create(true)
             .write(true)
-            .create_new(true)
-            .open(&lock_path)
-            .map_err(|_| {
-                ChainError::Store("the stream folder is already open for writing".to_string())
-            })?;
+            .truncate(false)
+            .open(dir.join(LOCK_FILE))?;
+        fs2::FileExt::try_lock_exclusive(&lock_file).map_err(|_| {
+            ChainError::Store("the stream folder is already open for writing".to_string())
+        })?;
         let mut writer = Self {
-            lock: StreamLock { path: lock_path },
+            lock: StreamLock { _file: lock_file },
             store,
             dir,
             enabled,
@@ -837,6 +833,41 @@ mod tests {
 
     fn stored(store: &MemoryStore, name: &str) -> SealedBatch {
         decode_sealed(&store.get(name).unwrap().unwrap()).unwrap()
+    }
+
+    /// SG41: a process that dies while it holds the folder lock releases it, so the next writer
+    /// opens. The holder is a real child process, killed with the lock held.
+    #[test]
+    fn a_killed_holder_releases_the_folder_lock() {
+        let f = fixture();
+        create_stream(f.dir.path(), LEASE, Stream::Stdout).unwrap();
+        let lock_path = f.dir.path().join(LOCK_FILE);
+        let mut holder = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "exec 9>'{}'; flock -x 9; exec sleep 60",
+                lock_path.display()
+            ))
+            .spawn()
+            .expect("spawn the lock holder");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while open_writer(&f, MemoryStore::new(), true).is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the holder never took the lock"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        holder.kill().expect("kill the holder");
+        holder.wait().expect("reap the holder");
+        assert!(
+            open_writer(&f, MemoryStore::new(), true).is_ok(),
+            "a dead holder must not keep the folder locked"
+        );
+        assert!(
+            lock_path.exists(),
+            "the lock file stays; only the lock counts"
+        );
     }
 
     #[test]
