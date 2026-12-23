@@ -6,8 +6,8 @@ import { readProvider, listProviders } from '../src/catalogue.js';
 import { offersKey, committedKey, toHex } from '../src/storage-keys.js';
 import { hexToBytes } from '../src/scale.js';
 
-const BOUNDS = { maxCapabilitiesLen: 16, maxZoneLen: 8 };
-const OFFER_HEX = '040000001000000000000000f4010000000000000801020c65753101';
+const BOUNDS = { maxCapabilitiesLen: 16, maxZoneLen: 8, maxGpuClassLen: 8 };
+const OFFER_HEX = '040000001000000000000000f4010000000000000801020c65753101021061313030';
 const COMMIT_HEX = '0100000004000000000000006400000000000000';
 const ACCOUNT = Uint8Array.from({ length: 32 }, (_, i) => i + 1);
 

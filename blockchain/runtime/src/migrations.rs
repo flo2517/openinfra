@@ -132,6 +132,8 @@ impl UncheckedOnRuntimeUpgrade for ResourceOfferAttributesMigration {
                     capabilities,
                     zone: Default::default(),
                     virtualization_capable: false,
+                    gpu_count: 0,
+                    gpu_class: Default::default(),
                 },
             );
             migrated = migrated.saturating_add(1);
@@ -169,6 +171,99 @@ pub type MigrateResourceOfferAttributes = frame_support::migrations::VersionedMi
     0,
     1,
     ResourceOfferAttributesMigration,
+    pallet_resource_market::Pallet<crate::Runtime>,
+    <crate::Runtime as frame_system::Config>::DbWeight,
+>;
+
+// ---------------------------------------------------------------------------
+// pallet-resource-market: ADR-054 §3.4 GPU capacity fields (version 1 -> 2)
+// ---------------------------------------------------------------------------
+
+/// The version-1 shape of `ResourceOffer` (ADR-038 §4), defined here only so
+/// the migration can decode entries written before `gpu_count`/`gpu_class`
+/// were appended.
+#[derive(Decode, Encode)]
+struct ResourceOfferV1 {
+    cpu: u32,
+    ram: u64,
+    storage: u64,
+    capabilities: Vec<u8>,
+    zone: Vec<u8>,
+    virtualization_capable: bool,
+}
+
+/// Strict V1 decode: trailing bytes mean the entry already has the new shape
+/// (at least `gpu_count` and an empty `gpu_class` follow), so it is skipped
+/// and a declared GPU can never be rewritten to zero. Same defence as
+/// `StrictLegacyOffer`.
+struct StrictOfferV1(ResourceOfferV1);
+
+impl Decode for StrictOfferV1 {
+    fn decode<I: Input>(input: &mut I) -> Result<Self, codec::Error> {
+        let offer = ResourceOfferV1::decode(input)?;
+        match input.remaining_len()? {
+            Some(0) => Ok(StrictOfferV1(offer)),
+            _ => Err(codec::Error::from(
+                "strict v1 decode: trailing bytes or unknown length",
+            )),
+        }
+    }
+}
+
+/// Appends the fail-closed GPU defaults (`gpu_count = 0`, empty class) to
+/// every version-1 offer. Unchecked: the registered migration below gates it
+/// on the pallet's storage version.
+pub struct ResourceOfferGpuMigration;
+
+impl UncheckedOnRuntimeUpgrade for ResourceOfferGpuMigration {
+    fn on_runtime_upgrade() -> Weight {
+        let module = <pallet_resource_market::Pallet<crate::Runtime> as PalletInfoAccess>::name();
+        let entries: Vec<(
+            <crate::Runtime as frame_system::Config>::AccountId,
+            StrictOfferV1,
+        )> =
+            storage_key_iter::<_, _, frame_support::Blake2_128Concat>(module.as_bytes(), b"Offers")
+                .collect();
+        let mut migrated = 0u64;
+        for (account, StrictOfferV1(old)) in entries {
+            // Both bounds were enforced on every version-1 write with the
+            // same runtime constants. Skip rather than panic if storage was
+            // corrupted out of band: a panic here halts block production.
+            let (Ok(capabilities), Ok(zone)) = (
+                BoundedVec::try_from(old.capabilities),
+                BoundedVec::try_from(old.zone),
+            ) else {
+                continue;
+            };
+            pallet_resource_market::Offers::<crate::Runtime>::insert(
+                account,
+                pallet_resource_market::ResourceOffer::<crate::Runtime> {
+                    cpu: old.cpu,
+                    ram: old.ram,
+                    storage: old.storage,
+                    capabilities,
+                    zone,
+                    virtualization_capable: old.virtualization_capable,
+                    gpu_count: 0,
+                    gpu_class: Default::default(),
+                },
+            );
+            migrated = migrated.saturating_add(1);
+        }
+        let db_weight = <crate::Runtime as frame_system::Config>::DbWeight::get();
+        db_weight.reads_writes(
+            migrated.saturating_mul(2).saturating_add(1),
+            migrated.saturating_add(1),
+        )
+    }
+}
+
+/// Storage version 1 -> 2 for `pallet-resource-market`. Must run after
+/// `MigrateResourceOfferAttributes` in `SingleBlockMigrations`.
+pub type MigrateResourceOfferGpu = frame_support::migrations::VersionedMigration<
+    1,
+    2,
+    ResourceOfferGpuMigration,
     pallet_resource_market::Pallet<crate::Runtime>,
     <crate::Runtime as frame_system::Config>::DbWeight,
 >;
@@ -1099,6 +1194,8 @@ mod tests {
                 capabilities: BoundedVec::try_from(vec![1u8]).unwrap(),
                 zone: BoundedVec::try_from(zone.to_vec()).unwrap(),
                 virtualization_capable: vm,
+                gpu_count: 0,
+                gpu_class: Default::default(),
             },
         );
     }
@@ -1233,6 +1330,89 @@ mod tests {
             assert!(pallet_resource_market::Offers::<crate::Runtime>::iter()
                 .next()
                 .is_none());
+        });
+    }
+
+    /// Plants a version-1 (ADR-038 shape, no GPU fields) entry.
+    fn plant_v1_offer(acct: &AccountId32, zone: &[u8], vm: bool) {
+        use frame_support::storage::migration::put_storage_value;
+        use frame_support::StorageHasher;
+        let module = <pallet_resource_market::Pallet<crate::Runtime> as PalletInfoAccess>::name();
+        let key_scale = codec::Encode::encode(acct);
+        let key_material = frame_support::Blake2_128Concat::hash(&key_scale);
+        put_storage_value(
+            module.as_bytes(),
+            b"Offers",
+            &key_material,
+            ResourceOfferV1 {
+                cpu: 8,
+                ram: 2048,
+                storage: 1024,
+                capabilities: vec![1],
+                zone: zone.to_vec(),
+                virtualization_capable: vm,
+            },
+        );
+    }
+
+    #[test]
+    fn gpu_migration_keeps_v1_values_and_defaults_to_no_gpu() {
+        let mut ext = TestExternalities::default();
+        ext.execute_with(|| {
+            let acct = account(7);
+            plant_v1_offer(&acct, b"eu-west-1", true);
+            assert!(
+                pallet_resource_market::Offers::<crate::Runtime>::get(&acct).is_none(),
+                "a v1 entry must not decode as the new shape"
+            );
+
+            ResourceOfferGpuMigration::on_runtime_upgrade();
+
+            let offer = pallet_resource_market::Offers::<crate::Runtime>::get(&acct).unwrap();
+            assert_eq!((offer.cpu, offer.ram, offer.storage), (8, 2048, 1024));
+            assert_eq!(offer.zone, zone(b"eu-west-1"));
+            assert!(offer.virtualization_capable);
+            assert_eq!(offer.gpu_count, 0);
+            assert!(offer.gpu_class.is_empty());
+        });
+    }
+
+    #[test]
+    fn gpu_migration_never_rewrites_a_declared_gpu() {
+        let mut ext = TestExternalities::default();
+        ext.execute_with(|| {
+            let acct = account(7);
+            plant_new_offer(&acct, b"eu-west-1", true);
+            pallet_resource_market::Offers::<crate::Runtime>::mutate(&acct, |offer| {
+                let offer = offer.as_mut().unwrap();
+                offer.gpu_count = 2;
+                offer.gpu_class = BoundedVec::try_from(b"a100".to_vec()).unwrap();
+            });
+
+            ResourceOfferGpuMigration::on_runtime_upgrade();
+
+            let offer = pallet_resource_market::Offers::<crate::Runtime>::get(&acct).unwrap();
+            assert_eq!(offer.gpu_count, 2);
+            assert_eq!(offer.gpu_class.to_vec(), b"a100".to_vec());
+        });
+    }
+
+    #[test]
+    fn both_offer_migrations_chain_from_a_legacy_entry_and_stamp_version_2() {
+        let mut ext = TestExternalities::default();
+        ext.execute_with(|| {
+            let acct = account(7);
+            plant_legacy_offer(&acct, 4, 1024, 512, vec![1]);
+
+            MigrateResourceOfferAttributes::on_runtime_upgrade();
+            MigrateResourceOfferGpu::on_runtime_upgrade();
+
+            let offer = pallet_resource_market::Offers::<crate::Runtime>::get(&acct).unwrap();
+            assert_eq!(offer.cpu, 4);
+            assert_eq!(offer.gpu_count, 0);
+            let version =
+                <pallet_resource_market::Pallet<crate::Runtime> as frame_support::traits::GetStorageVersion>::on_chain_storage_version();
+            assert_eq!(version, frame_support::traits::StorageVersion::new(2));
         });
     }
 

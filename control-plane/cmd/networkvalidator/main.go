@@ -68,6 +68,9 @@ func run(args []string) error {
 	if len(args) == 0 {
 		return usageError()
 	}
+	if args[0] == "mailboxes" {
+		return printMailboxes(args[1:])
+	}
 	rpcURL := os.Getenv("SUBSTRATE_RPC_URL")
 	if rpcURL == "" {
 		return errors.New("SUBSTRATE_RPC_URL is required")
@@ -379,27 +382,15 @@ func runLoop(chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Regi
 	if allowPrivateEndpoints {
 		fmt.Println("networkvalidator: VALIDATOR_ALLOW_PRIVATE_ENDPOINTS=true: private and other non-public agent addresses are dialed (dev only)")
 	}
-	// ADR-013 amendment §3: with VALIDATOR_ENDPOINT_MAILBOXES set (a comma-separated
-	// list of https:// mailbox URLs), each Agent's endpoint comes from its signed
+	// ADR-013 amendment §3: with mailboxes, each Agent's endpoint comes from its signed
 	// record, keyed on its account. The dashboard stays the fallback for a provider
-	// that never had a record. Unset, the validator behaves as before.
+	// that never had a record. With no mailbox, the validator behaves as before.
 	var records *networkvalidator.RecordReader
-	// RR9f: https is the mailbox transport; http only for a dev run.
-	allowHTTPMailboxes := os.Getenv("VALIDATOR_ALLOW_HTTP_MAILBOXES") == "true"
-	if allowHTTPMailboxes {
-		fmt.Println("networkvalidator: VALIDATOR_ALLOW_HTTP_MAILBOXES=true: mailboxes may be plain http, and anyone on the path can answer \"no record\" for them (dev only)")
+	mailboxes, err := endpointMailboxes()
+	if err != nil {
+		return err
 	}
-	if raw := os.Getenv("VALIDATOR_ENDPOINT_MAILBOXES"); raw != "" {
-		var mailboxes []networkvalidator.Mailbox
-		needsCA := false
-		for index, item := range strings.Split(raw, ",") {
-			mailbox, err := networkvalidator.ParseMailbox(strings.TrimSpace(item), allowHTTPMailboxes)
-			if err != nil {
-				return fmt.Errorf("VALIDATOR_ENDPOINT_MAILBOXES entry %d: %w", index+1, err)
-			}
-			needsCA = needsCA || mailbox.TLS()
-			mailboxes = append(mailboxes, mailbox)
-		}
+	if len(mailboxes) > 0 {
 		genesisCtx, genesisCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		genesisHex, err := chain.BlockHash(genesisCtx, 0)
 		genesisCancel()
@@ -413,27 +404,15 @@ func runLoop(chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Regi
 		var genesis [32]byte
 		copy(genesis[:], genesisBytes)
 		records = networkvalidator.NewRecordReader(mailboxes, genesis, allowPrivateEndpoints)
-		if needsCA {
-			caFile := os.Getenv("VALIDATOR_ENDPOINT_MAILBOX_CA_FILE")
-			if caFile == "" {
-				return errors.New("VALIDATOR_ENDPOINT_MAILBOX_CA_FILE is required with https:// mailboxes: the PEM certificates that sign theirs")
-			}
-			bundle, err := os.ReadFile(caFile)
-			if err != nil {
-				return fmt.Errorf("VALIDATOR_ENDPOINT_MAILBOX_CA_FILE: %w", err)
-			}
-			if err := records.TrustMailboxCAs(bundle); err != nil {
-				return fmt.Errorf("VALIDATOR_ENDPOINT_MAILBOX_CA_FILE: %w", err)
-			}
-		}
-		// RR10b: one mailbox alone gives no verdict unless the switch is set.
+		// RR10b, HT2: one party alone gives no verdict unless the switch is set.
+		parties := networkvalidator.DistinctParties(mailboxes)
 		if os.Getenv("VALIDATOR_SINGLE_MAILBOX_VERDICTS") == "true" {
 			records.AllowSingleMailboxVerdicts()
 			fmt.Println("networkvalidator: VALIDATOR_SINGLE_MAILBOX_VERDICTS=true: one mailbox can give a \"no record\" or refused verdict (test setting)")
-		} else if len(mailboxes) == 1 {
-			fmt.Println("networkvalidator: WARNING one mailbox configured: no \"no record\" or refused verdict is given. Set VALIDATOR_SINGLE_MAILBOX_VERDICTS=true for a test setting, or configure two mailboxes")
+		} else if parties < 2 {
+			fmt.Println("networkvalidator: WARNING the mailboxes count as one (same host, same CA key or same operator): no \"no record\" or refused verdict is given. Use mailboxes of two operators, each with its own CA, or set VALIDATOR_SINGLE_MAILBOX_VERDICTS=true for a test setting")
 		}
-		fmt.Printf("networkvalidator: endpoints from signed records (%d mailboxes); the dashboard only for providers with no record\n", len(mailboxes))
+		fmt.Printf("networkvalidator: endpoints from signed records (%d mailboxes, counting as %d); the dashboard only for providers with no record\n", len(mailboxes), parties)
 	}
 
 	// VALIDATOR_DASHBOARD_FALLBACK=off: a provider with no signed record ever held is
@@ -444,7 +423,7 @@ func runLoop(chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Regi
 	case "", "on":
 	case "off":
 		if records == nil {
-			return errors.New("VALIDATOR_DASHBOARD_FALLBACK=off needs VALIDATOR_ENDPOINT_MAILBOXES: with no records, no provider could be dialed")
+			return errors.New("VALIDATOR_DASHBOARD_FALLBACK=off needs mailboxes (VALIDATOR_CHAIN_SPEC_FILE or VALIDATOR_ENDPOINT_MAILBOXES): with no records, no provider could be dialed")
 		}
 		noDashboardFallback = true
 		fmt.Println("networkvalidator: VALIDATOR_DASHBOARD_FALLBACK=off: only signed records are dialed")
@@ -487,5 +466,5 @@ func runLoop(chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Regi
 }
 
 func usageError() error {
-	return errors.New("usage: networkvalidator <register <stake> | status | request-exit | withdraw | run | dispute <provider-hex> <round> <dimension> | expire-dispute <provider-hex> <round> <dimension> | rotate-key <new-key.pem> | propose-upgrade | approve-upgrade | reject-proposal | execute-upgrade | apply-upgrade>")
+	return errors.New("usage: networkvalidator <register <stake> | status | mailboxes <chain-spec.json> | request-exit | withdraw | run | dispute <provider-hex> <round> <dimension> | expire-dispute <provider-hex> <round> <dimension> | rotate-key <new-key.pem> | propose-upgrade | approve-upgrade | reject-proposal | execute-upgrade | apply-upgrade>")
 }

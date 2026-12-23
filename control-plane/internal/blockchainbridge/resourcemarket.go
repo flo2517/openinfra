@@ -54,6 +54,11 @@ type ResourceOffer struct {
 	// indistinguishable, so an offer that never declared VM capability
 	// can never satisfy a requires-VM workload.
 	VirtualizationCapable bool
+	// GPUCount and GPUClass are ADR-054 §3.4's declared GPU capacity, set
+	// by declare_offer_gpu (preserved across an announce). Zero and empty
+	// mean no GPU. Nothing in the Control Plane reads them for placement.
+	GPUCount uint8
+	GPUClass string
 }
 
 // FinalizedOffer reads pallet-resource-market's Offers map at blockHash
@@ -78,7 +83,7 @@ func resourceMarketOfferStorageKey(provider [32]byte) string {
 	return mapStorageKey("ResourceMarket", "Offers", provider)
 }
 
-// decodeResourceOffer decodes the SIX-field on-chain ResourceOffer in the
+// decodeResourceOffer decodes the EIGHT-field on-chain ResourceOffer in the
 // field order pallet_resource_market::pallet::ResourceOffer declares:
 //
 //	cpu:                    u32 little-endian
@@ -87,6 +92,8 @@ func resourceMarketOfferStorageKey(provider [32]byte) string {
 //	capabilities:           BoundedVec<u8, _> -- compact length prefix + raw bytes
 //	zone:                   BoundedVec<u8, _> -- compact length prefix + raw bytes
 //	virtualization_capable: bool -- exactly one byte, strictly 0x00 or 0x01
+//	gpu_count:              u8
+//	gpu_class:              BoundedVec<u8, _> -- compact length prefix + raw bytes
 //
 // Issue #315: this decoder used to read the pre-ADR-038 four-field shape
 // (cpu/ram/storage/capabilities) and refused every current six-field
@@ -117,8 +124,8 @@ func decodeResourceOffer(data []byte) (ResourceOffer, error) {
 	}
 	offer.Zone = string(zone)
 	tail := data[20+capsEnd+zoneEnd:]
-	if len(tail) != 1 {
-		return ResourceOffer{}, fmt.Errorf("resource offer has %d byte(s) after its zone field; the six-field layout ends with exactly one virtualization_capable bool", len(tail))
+	if len(tail) < 2 {
+		return ResourceOffer{}, fmt.Errorf("resource offer has %d byte(s) after its zone field; the eight-field layout needs virtualization_capable, gpu_count and gpu_class", len(tail))
 	}
 	switch tail[0] {
 	case 0:
@@ -128,6 +135,15 @@ func decodeResourceOffer(data []byte) (ResourceOffer, error) {
 	default:
 		return ResourceOffer{}, fmt.Errorf("resource offer virtualization_capable is 0x%02x, not a SCALE bool (0x00 or 0x01)", tail[0])
 	}
+	offer.GPUCount = tail[1]
+	class, classEnd, err := decodeBoundedBytesField(tail[2:], "gpu_class")
+	if err != nil {
+		return ResourceOffer{}, err
+	}
+	if rest := len(tail) - 2 - classEnd; rest != 0 {
+		return ResourceOffer{}, fmt.Errorf("resource offer has %d trailing byte(s) after gpu_class", rest)
+	}
+	offer.GPUClass = string(class)
 	return offer, nil
 }
 

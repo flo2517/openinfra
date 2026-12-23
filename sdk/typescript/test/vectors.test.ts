@@ -56,6 +56,7 @@ interface Vectors {
     cpu_millicores: number;
     ram_mb: number;
     storage_gb: number;
+    gpu_count?: number;
     zone: string;
     min_reputation_bps: number;
     requires_vm: boolean;
@@ -101,6 +102,7 @@ test("schedule_workload matches the Go encoder byte for byte", () => {
       cpuMillicores: v.cpu_millicores,
       ramMB: BigInt(v.ram_mb),
       storageGB: BigInt(v.storage_gb),
+      gpuCount: v.gpu_count ?? 0,
       zone: v.zone,
       minReputationBps: v.min_reputation_bps,
       requiresVM: v.requires_vm,

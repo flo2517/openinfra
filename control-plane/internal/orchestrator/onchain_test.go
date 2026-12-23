@@ -321,3 +321,31 @@ func TestMinReputationBpsKeepsRankGoTruncation(t *testing.T) {
 		}
 	}
 }
+
+// ADR-054: the GPU count reaches the chain request.
+func TestOnChainSchedulingAsksTheChainForGPUs(t *testing.T) {
+	definition := basicDefinition()
+	definition.Requirements.GpuCount = 2
+	chain := &fakeOnChain{enabled: true, decision: blockchainbridge.ScheduledDecision{LeaseID: 1 << 32, Provider: chainAccount(1)}}
+	worker := newOnChainWorker(&recordingStore{item: schedulingItem(t, definition)}, chain)
+	if err := worker.processOne(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(chain.requests) != 1 || chain.requests[0].GPUCount != 2 {
+		t.Fatalf("requests = %+v", chain.requests)
+	}
+}
+
+// ADR-054 §2: a GPU workload is never placed off-chain, even with a provider
+// the ranker would take for CPU and RAM.
+func TestAGPUWorkloadIsNeverPlacedOffChain(t *testing.T) {
+	definition := basicDefinition()
+	definition.Requirements.GpuCount = 1
+	for name, chain := range map[string]*fakeOnChain{"no chain": nil, "flag off": {enabled: false}} {
+		store := &recordingStore{item: schedulingItem(t, definition)}
+		_ = newOnChainWorker(store, chain, goodLocalProvider()).processOne(context.Background())
+		if store.action != "retry" {
+			t.Fatalf("%s: action = %q, want retry", name, store.action)
+		}
+	}
+}

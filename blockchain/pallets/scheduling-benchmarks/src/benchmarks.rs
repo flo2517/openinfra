@@ -1049,3 +1049,76 @@ mod governance {
         assert!(pallet_governance::Proposals::<T>::get(id).is_none());
     }
 }
+
+/// `pallet-storage`'s two extrinsics (ADR-074). `set_manifest` is measured on
+/// its worst path: a first publication (the deposit hold) naming three
+/// holders (three registry reads).
+#[benchmarks]
+mod storage {
+    use crate::{Config, StorageBench as Pallet, BENCH_ENDOWMENT};
+    use alloc::vec::Vec;
+    use frame_support::BoundedVec;
+    use frame_system::RawOrigin;
+    use pallet_storage::Call;
+
+    use frame_benchmarking::v2::*;
+
+    fn holders<T: Config>(
+    ) -> BoundedVec<T::AccountId, frame_support::traits::ConstU32<{ pallet_storage::MAX_HOLDERS }>>
+    {
+        let holders: Vec<T::AccountId> = (0..pallet_storage::MAX_HOLDERS)
+            .map(|i| {
+                let holder: T::AccountId = account("holder", i, 0);
+                pallet_provider_registry::Providers::<T>::insert(
+                    &holder,
+                    pallet_provider_registry::pallet::Provider {
+                        owner: holder.clone(),
+                        public_key: [i as u8; 32],
+                        status: pallet_provider_registry::pallet::ProviderStatus::Active,
+                    },
+                );
+                holder
+            })
+            .collect();
+        holders.try_into().expect("MAX_HOLDERS fits")
+    }
+
+    #[benchmark]
+    fn set_manifest() {
+        let tenant = whitelisted_caller::<T::AccountId>();
+        T::endow_account(&tenant, BENCH_ENDOWMENT);
+        let holders = holders::<T>();
+
+        #[extrinsic_call]
+        _(
+            RawOrigin::Signed(tenant.clone()),
+            [1; 32],
+            1,
+            [2; 16],
+            [3; 32],
+            holders,
+        );
+
+        assert!(pallet_storage::Buckets::<T>::get(&tenant, [1; 32]).is_some());
+    }
+
+    #[benchmark]
+    fn remove_bucket() {
+        let tenant = whitelisted_caller::<T::AccountId>();
+        T::endow_account(&tenant, BENCH_ENDOWMENT);
+        pallet_storage::Pallet::<T>::set_manifest(
+            RawOrigin::Signed(tenant.clone()).into(),
+            [1; 32],
+            1,
+            [2; 16],
+            [3; 32],
+            holders::<T>(),
+        )
+        .expect("the setup publishes");
+
+        #[extrinsic_call]
+        _(RawOrigin::Signed(tenant.clone()), [1; 32]);
+
+        assert!(pallet_storage::Buckets::<T>::get(&tenant, [1; 32]).is_none());
+    }
+}

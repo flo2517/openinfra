@@ -43,7 +43,7 @@ func newSetupFixture(t *testing.T, version uint32) *setupFixture {
 		t.Fatal(err)
 	}
 	f.chain = &fakeChain{height: 1000, records: map[[32]byte]Record{
-		tenantclient.QueueIDHash(acct, f.queueID): {Found: true, Owner: acct, Version: version,
+		tenantclient.QueueIDHash(acct, f.queueID): {Found: true, Version: version,
 			Commitment: tenantclient.QueueCommitment(f.queueID, acct, f.replicas, ph)},
 	}}
 	f.bundle, err = NewBundle(owner, f.queueID, version, f.policy, f.replicas)
