@@ -138,6 +138,7 @@ fn upheld(provider: &interface::AccountId, round: u64) -> RuntimeCall {
         round,
         dimension: DIMENSION,
         uphold: true,
+        corrected_score_bps: Some(2_000),
     })
 }
 
@@ -192,7 +193,7 @@ fn sybil_validators_get_no_say_in_governance() {
 ///
 /// Must hold: the fifth can contest it, which withdraws the score at once; the
 /// colluders cannot rule on it; and if two thirds of governance agree, every
-/// colluder whose submission was counted is slashed.
+/// colluder is slashed and the fifth is not.
 ///
 /// Colluders holding most of a committee set its score (the accepted gap of
 /// ADR-018). The remedy is lost when they hold every seat and the provider is
@@ -236,29 +237,30 @@ fn a_colluding_committee_is_undone_by_one_honest_member() {
                 provider.clone(),
                 2,
                 DIMENSION,
-                false
+                false,
+                None
             ),
             frame::deps::sp_runtime::traits::BadOrigin
         );
 
         execute(propose(&members[0], &members, upheld(&provider, 2)));
         assert_eq!(score(&provider), 2_000);
-        // Three colluders were counted; the fourth was trimmed with the
-        // extremes and keeps its bond (ADR-018).
+        // Every colluder pays, and the one who reported the ruled score does
+        // not (ADR-018 Amendment 2).
         let slashed = MinValidatorStake::get() - ValidatorSlashAmount::get();
-        assert!(colluders[..3].iter().all(|v| stake(v) == slashed));
-        assert_eq!(stake(&colluders[3]), MinValidatorStake::get());
+        assert!(colluders.iter().all(|v| stake(v) == slashed));
+        assert_eq!(stake(honest), MinValidatorStake::get());
     });
 }
 
 /// Bribery. A provider pays four of a committee's five validators, and they ask
 /// to leave as soon as the round closes.
 ///
-/// Must hold: a counted validator cannot take its bond out while its round is
+/// Must hold: a submitter cannot take its bond out while its round is
 /// under dispute, even once unbonding has run, so the bribe is exposed to the
 /// slash.
 ///
-/// The hold applies to every counted validator, however many were paid. The
+/// The hold applies to every submitter, however many were paid. The
 /// slash needs two thirds of the members: with more than a third of them bought
 /// too, or silent, the dispute lapses, the score returns and the bond is
 /// released whole.
