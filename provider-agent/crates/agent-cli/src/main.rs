@@ -26,7 +26,7 @@ use agent_core::{
 };
 use agent_executor::DockerExecutor;
 use agent_inventory::InventoryManager;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use mtls::ValidatorAllowlist;
 use prost::Message;
@@ -138,12 +138,17 @@ enum Commands {
     /// `Verified` (by a governance proposal, ADR-049 Amendment 3) and bonded;
     /// idempotent: an already-Active provider submits nothing.
     Activate,
-    /// Print this Agent's chain account (the hex of its identity key's
-    /// public half -- the account the Control Plane registers and the
+    /// Print this Agent's chain account (the hex of the public half of its
+    /// first identity key -- the account the Control Plane registers and the
     /// provider bonds from). Purely local: no chain access, any mode. Used
     /// to answer "which account do I fund?" for the dev funding script
     /// (deployments/scripts/fund-dev-providers.sh).
     Account,
+    /// ADR-049 Amendment 6: move this provider to a new identity key. Stop the
+    /// Agent first. The account, stake, records and history stay; the old key
+    /// signs nothing any more. Needs a chain source, and an Agent that has not
+    /// joined a Control Plane.
+    RotateKey,
     /// ADR-079: the network policy that keeps workloads away from the host,
     /// its local network and cloud metadata.
     #[command(subcommand)]
@@ -254,19 +259,18 @@ async fn isolation_status() -> String {
     }
 }
 
-/// Derives the Agent's 32-byte chain account from its identity key: the
-/// chain account IS the identity key's public half (ADR-044 §1.2 -- the
-/// bridge registers the provider under it), the same derivation
-/// `handle_start` runs whenever a chain verifier exists.
+async fn own_public_key(identity: &dyn IdentityManager) -> Result<[u8; 32]> {
+    let mut key = [0; 32];
+    hex::decode_to_slice(identity.get_public_key().await?, &mut key)
+        .context("the identity public key")?;
+    Ok(key)
+}
+
+/// The Agent's 32-byte chain account: the public half of the key it was first
+/// registered under (ADR-044 §1.2). After a key rotation the identity key is
+/// another one and acts for this account (ADR-049 Amendment 6).
 async fn chain_account_from_identity(identity: &Ed25519IdentityManager) -> Result<[u8; 32]> {
-    let public_key_hex = identity.get_public_key().await?;
-    let public_key_bytes = hex::decode(&public_key_hex)?;
-    public_key_bytes.as_slice().try_into().map_err(|_| {
-        anyhow::anyhow!(
-            "identity public key is {} bytes, expected 32",
-            public_key_bytes.len()
-        )
-    })
+    Ok(identity.account().await?)
 }
 
 /// ADR-044 Amendment 1 rule 3's one-shot bond (`agent-cli bond`): works in
@@ -377,6 +381,54 @@ async fn handle_account() -> Result<()> {
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     let account = chain_account_from_identity(&identity).await?;
     println!("{}", hex::encode(account));
+    Ok(())
+}
+
+/// `agent-cli rotate-key` (ADR-049 Amendment 6). The new key is written to disk
+/// before anything is signed, and becomes the identity key once the finalized
+/// chain shows it.
+async fn handle_rotate_key() -> Result<()> {
+    let config = load_config()?;
+    // Held for the whole rotation: a running Agent has this lock, and would go
+    // on signing with the key the chain is about to refuse.
+    let state = LocalState::open(&config.executor.state_path)
+        .context("open the Agent's state: stop the Agent before rotating its key")?;
+    anyhow::ensure!(
+        config.agent.id.is_none()
+            && config.control_plane.portal_keys.is_empty()
+            && config.control_plane.portal_keys_file.is_none()
+            && state.leaf_certificate()?.is_none(),
+        "this Agent is set up with a Control Plane, which would not know the new key yet: \
+         rotation is not supported there (ADR-049 Amendment 6)"
+    );
+    let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
+    let verifier = agent_chain::build_verifier_any_mode(&config.chain).await?;
+    agent_chain::rotation::rotate_once(
+        verifier.as_ref(),
+        &identity,
+        &agent_chain::submit::SubmitTiming::default(),
+    )
+    .await?;
+    let identity = identity.adopt_next_key()?;
+    println!(
+        "Rotated: the provider account {} is now signed for by the key {}",
+        hex::encode(identity.account().await?),
+        identity.get_public_key().await?
+    );
+    // Whoever had the old key may have had this one too.
+    agent_chain::encryption::replace_key_pair(&config.chain.encryption_key_path).map_err(
+        |error| anyhow::anyhow!("the signing key rotated, but not the encryption key: {error}"),
+    )?;
+    println!(
+        "New encryption key: it is published when the Agent starts. The replaced ones stay in {} \
+         to open running leases; delete that file once they have ended, and not before the \
+         Agent has started and published the new key.",
+        agent_chain::encryption::previous_key_path(&config.chain.encryption_key_path).display()
+    );
+    println!(
+        "Not replaced: the ML-DSA seed ({}) and any TLS key file of this host.",
+        identity.mldsa_seed_path().display()
+    );
     Ok(())
 }
 
@@ -852,20 +904,18 @@ async fn handle_start(dev: bool) -> Result<()> {
     )?);
     let inventory_manager = Arc::new(InventoryManager::new());
     let local_state = Arc::new(LocalState::open(&config.executor.state_path)?);
-    // The Agent's chain account IS its identity key (ADR-044 §1.2): every
-    // provider-signed write (confirmations, and Phase B's abandonments) is
-    // signed by the same Ed25519 key the bridge registered the provider
-    // under. Derived once, whenever a verifier exists.
+    // Every provider-signed write is for this account, the one the provider
+    // was registered under; the identity key signs for it (ADR-044 §1.2,
+    // and through `act_as` once rotated). Derived once, whenever a verifier
+    // exists.
+    if identity_manager.next_key_path().exists() {
+        warn!(
+            "a key rotation is unfinished: stop the Agent and run `openinfra-agent rotate-key`. \
+             If the chain has already taken the new key, nothing this Agent signs is accepted"
+        );
+    }
     let chain_account: Option<[u8; 32]> = if chain_verifier.is_some() {
-        let public_key_hex = identity_manager.get_public_key().await?;
-        let public_key_bytes = hex::decode(&public_key_hex)?;
-        let account: [u8; 32] = public_key_bytes.as_slice().try_into().map_err(|_| {
-            anyhow::anyhow!(
-                "identity public key is {} bytes, expected 32",
-                public_key_bytes.len()
-            )
-        })?;
-        Some(account)
+        Some(identity_manager.account().await?)
     } else {
         None
     };
@@ -906,7 +956,13 @@ async fn handle_start(dev: bool) -> Result<()> {
     // ADR-044 Amendment 1 has the Agent place its OWN bond -- #306, merged,
     // implements it; this monitor watches the float, never the bond).
     if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
-        float::spawn_monitor(Arc::clone(verifier), account, config.chain.float_threshold);
+        // Fees are paid by the key that signs: the present key's account
+        // once rotated.
+        let payer = match identity_manager.acts_for().await? {
+            Some(_) => own_public_key(identity_manager.as_ref()).await?,
+            None => account,
+        };
+        float::spawn_monitor(Arc::clone(verifier), payer, config.chain.float_threshold);
     }
     // design §4.1/§4.4: the confirmation queue (single-flight per lease,
     // sequential nonces, bounded finality wait, restart rescan). Submissions
@@ -963,6 +1019,7 @@ async fn handle_start(dev: bool) -> Result<()> {
     // chain picks the provider, and a `verify`-mode Agent can be chosen for
     // a v2 workload just like a `pull` one. The PRIVATE half stays here and
     // only feeds the pull path's delivery component below.
+    let mut previous_encryption_keys = Vec::new();
     let encryption_keypair: Option<(
         agent_chain::hybridkem::PrivateKey,
         agent_chain::hybridkem::PublicKey,
@@ -977,6 +1034,9 @@ async fn handle_start(dev: bool) -> Result<()> {
                     config.chain.encryption_key_path.display()
                 )
             })?;
+            previous_encryption_keys =
+                agent_chain::encryption::load_previous_keys(&config.chain.encryption_key_path)
+                    .map_err(|error| anyhow::anyhow!("previous encryption keys file: {error}"))?;
             agent_chain::encryption::spawn_publish_loop(
                 Arc::clone(verifier),
                 identity_manager.clone(),
@@ -1348,6 +1408,37 @@ async fn handle_start(dev: bool) -> Result<()> {
     // keeps the push path as the only deploy trigger; the encryption-key
     // publication above still runs in verify mode -- eligibility is the
     // chain's decision, not the mode's).
+    // ADR-039 Amendment 1 (issue #339): attest deploy and stop outcomes on this
+    // Agent's own chain, once it has joined. Before join there is no provider id
+    // to sign for. Each attestation names a lease that is on chain, so without a
+    // chain verifier there is nothing to anchor to and nothing is attested.
+    // Off by default: the Agent sends nothing new until the flag is set.
+    let provider_events = match (
+        provider_events_enabled(),
+        config.agent.id.clone(),
+        chain_verifier.clone(),
+    ) {
+        (true, Some(provider_id), Some(verifier)) => Some(Arc::new(
+            agent_api::providerevents::ProviderEventEmitter::new(
+                identity_manager.clone(),
+                provider_id,
+                Arc::new(event_emit::ControlPlaneSubmitter {
+                    config: config.clone(),
+                    dev,
+                    state: Arc::clone(&local_state),
+                }),
+                local_state.clone(),
+                Arc::new(agent_api::providerevents::ChainLeaseAnchors::new(verifier)),
+                Arc::new(event_emit::ControlPlaneHeadSource {
+                    config: config.clone(),
+                    dev,
+                    state: Arc::clone(&local_state),
+                }),
+            ),
+        )),
+        _ => None,
+    };
+
     if config.chain.chain_mode == agent_core::ChainMode::Pull {
         if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
             let abandon_submitter = Arc::new(agent_chain::abandon::AbandonSubmitter::new(
@@ -1432,9 +1523,8 @@ async fn handle_start(dev: bool) -> Result<()> {
                                 resolver: None,
                             },
                         )
-                        .map_err(|error| {
-                            anyhow::anyhow!("operator-configured mailboxes: {error}")
-                        })?,
+                        .map_err(|error| anyhow::anyhow!("operator-configured mailboxes: {error}"))?
+                        .with_previous_keys(previous_encryption_keys.clone()),
                     ))
                 }
                 None => None,
@@ -1447,7 +1537,8 @@ async fn handle_start(dev: bool) -> Result<()> {
                         spawn_secret_sync(
                             Arc::clone(verifier),
                             sync_delivery,
-                            key,
+                            agent_chain::secret_opener::ProviderEnvelopeOpener::new(key)
+                                .with_previous(previous_encryption_keys.clone()),
                             Arc::clone(&local_state),
                             &config,
                         )?;
@@ -1471,6 +1562,7 @@ async fn handle_start(dev: bool) -> Result<()> {
                 Some(Arc::new(ExecutorLeaseActions {
                     executor: Arc::clone(&executor),
                     restarts,
+                    attestor: provider_events.clone(),
                 })),
             );
             info!(
@@ -1522,36 +1614,6 @@ async fn handle_start(dev: bool) -> Result<()> {
     let tenant_seed = identity_manager.ed25519_seed();
     // The function sweep reads finalized lease state through the same verifier.
     let function_sweep_chain = chain_verifier.clone();
-    // ADR-039 Amendment 1 (issue #339): attest deploy and stop outcomes on this
-    // Agent's own chain, once it has joined. Before join there is no provider id
-    // to sign for. Each attestation names a lease that is on chain, so without a
-    // chain verifier there is nothing to anchor to and nothing is attested.
-    // Off by default: the Agent sends nothing new until the flag is set.
-    let provider_events = match (
-        provider_events_enabled(),
-        config.agent.id.clone(),
-        chain_verifier.clone(),
-    ) {
-        (true, Some(provider_id), Some(verifier)) => Some(Arc::new(
-            agent_api::providerevents::ProviderEventEmitter::new(
-                identity_manager.clone(),
-                provider_id,
-                Arc::new(event_emit::ControlPlaneSubmitter {
-                    config: config.clone(),
-                    dev,
-                    state: Arc::clone(&local_state),
-                }),
-                local_state.clone(),
-                Arc::new(agent_api::providerevents::ChainLeaseAnchors::new(verifier)),
-                Arc::new(event_emit::ControlPlaneHeadSource {
-                    config: config.clone(),
-                    dev,
-                    state: Arc::clone(&local_state),
-                }),
-            ),
-        )),
-        _ => None,
-    };
     // The endpoint-record publisher's inputs, taken before the server state moves them.
     let publisher_chain = chain_verifier.clone();
     let publisher_endpoint = config.agent.advertised_endpoint.clone();
@@ -1820,6 +1882,11 @@ async fn handle_join(dev: bool) -> Result<()> {
     // (issue #283 class: never two handles in one process). A running Agent
     // holding the directory does not stop the join from placing the bond.
     let bond_access = open_bond_state_access(&config.executor.state_path);
+    anyhow::ensure!(
+        identity.acts_for().await?.is_none(),
+        "this Agent's key was rotated: joining a Control Plane with a rotated key is not supported \
+         yet (ADR-049 Amendment 6)"
+    );
     let public_key = hex::decode(identity.get_public_key().await?)?;
     // ADR-050 stage 1: the composite Ed25519 + ML-DSA-65 identity built on
     // the same Ed25519 key (provider id unchanged). A Control Plane that
@@ -3144,6 +3211,8 @@ struct ExecutorLeaseActions {
     executor: Arc<dyn agent_api::Executor>,
     /// `None` without a delivery component: nothing is restarted.
     restarts: Option<Arc<agent_api::specdelivery::SpecDeliveryHandler>>,
+    /// `None` unless provider-signed attestation is on: nothing is recorded.
+    attestor: Option<Arc<agent_api::providerevents::ProviderEventEmitter>>,
 }
 
 #[async_trait::async_trait]
@@ -3153,6 +3222,18 @@ impl agent_chain::pull::LeaseActions for ExecutorLeaseActions {
             .stop(workload_id)
             .await
             .map_err(|error| error.to_string())
+    }
+
+    /// Layout 2, LEASE_COMPLETED: the lease is Completed at the finalized head
+    /// and its terminal block is at or before it. Who asked is read from the
+    /// tenant's call, not claimed here.
+    fn record_lease_completed(&self, workload_id: &str, lease_id: u64) {
+        if let Some(emitter) = self.attestor.as_ref() {
+            let payload = agent_api::attestation_payload::stopped(
+                agent_api::attestation_payload::StopReason::LeaseCompleted,
+            );
+            emitter.record(workload_id, lease_id, "STOPPED", payload);
+        }
     }
 
     async fn restart_kept(&self, workload_id: &str, consumer: [u8; 32]) -> Result<bool, String> {
@@ -3185,7 +3266,7 @@ fn claim_secret_sync_start() -> bool {
 fn spawn_secret_sync(
     verifier: Arc<dyn agent_chain::verifier::ChainVerifier>,
     delivery: Arc<agent_chain::delivery::SpecDelivery>,
-    key: agent_chain::hybridkem::PrivateKey,
+    opener: agent_chain::secret_opener::ProviderEnvelopeOpener,
     local_state: Arc<agent_core::local_state::LocalState>,
     config: &agent_core::AgentConfig,
 ) -> Result<()> {
@@ -3205,7 +3286,6 @@ fn spawn_secret_sync(
     ));
     let versions = agent_core::secret_rotation::SledVersions::open(&versions_path)
         .map_err(|_| anyhow::anyhow!("secret-sync: the version store could not be opened"))?;
-    let opener = agent_chain::secret_opener::ProviderEnvelopeOpener::new(key);
     let secrets_dir = config.executor.secrets_dir.clone();
     let mailboxes = config.chain.mailboxes.clone();
     let allow_dev = config.chain.allow_non_public_locators_dev;
@@ -3391,6 +3471,7 @@ async fn main() -> Result<()> {
         Commands::Register => handle_register().await?,
         Commands::Activate => handle_activate().await?,
         Commands::Account => handle_account().await?,
+        Commands::RotateKey => handle_rotate_key().await?,
         Commands::NetworkPolicy(command) => network_policy::run(command).await?,
         Commands::Attestation(command) => handle_attestation(command)?,
         Commands::Status => error!("status is not implemented"),

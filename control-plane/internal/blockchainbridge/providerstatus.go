@@ -26,19 +26,50 @@ const (
 var errInvalidProviderRecord = errors.New("provider registry returned an invalid identity record")
 
 // decodeProviderRecord reads a finalized ProviderRegistry::Providers value for
-// account: owner (32 bytes) || public_key (32 bytes) || status (1 byte). Both
-// identity fields must equal the account (KS3); the status byte is returned as
-// stored. Every reader of this record uses this function.
-func decodeProviderRecord(account [32]byte, value []byte) (uint8, error) {
-	if len(value) != 65 {
-		return 0, errInvalidProviderRecord
-	}
-	for i := 0; i < 32; i++ {
-		if value[i] != account[i] || value[32+i] != account[i] {
-			return 0, errInvalidProviderRecord
+// account: owner (32 bytes) || public_key (32 bytes) || status (1 byte). The
+// owner must be the account and the public key the one that acts for it (KS3):
+// the account itself until it rotates, then current, the Keys::CurrentKey value
+// (ADR-049 Amendment 6; nil when there is none). Every reader of this record
+// uses this function.
+func decodeProviderRecord(account [32]byte, current, value []byte) (LiveProvider, error) {
+	provider := LiveProvider{Key: account}
+	if current != nil {
+		if len(current) != len(provider.Key) {
+			return LiveProvider{}, errInvalidProviderRecord
 		}
+		copy(provider.Key[:], current)
 	}
-	return value[64], nil
+	if len(value) != 65 || !bytes.Equal(value[:32], account[:]) || !bytes.Equal(value[32:64], provider.Key[:]) {
+		return LiveProvider{}, errInvalidProviderRecord
+	}
+	provider.Status = value[64]
+	return provider, nil
+}
+
+// currentKeyFor reads Keys::CurrentKey[account] at blockHash when the record
+// names another key than the account, and nothing otherwise: only a rotated
+// account's record does (ADR-049 Amendment 6).
+func currentKeyFor(ctx context.Context, rpc *RPCClient, account [32]byte, value []byte, blockHash string) ([]byte, error) {
+	if len(value) != 65 || bytes.Equal(value[32:64], account[:]) {
+		return nil, nil
+	}
+	current, found, err := rpc.Storage(ctx, currentKeyStorageKey(account), blockHash)
+	if err != nil || !found {
+		return nil, err
+	}
+	return current, nil
+}
+
+// LiveProvider is what a finalized read says about a registered provider.
+type LiveProvider struct {
+	Status uint8
+	// Key is the key the provider signs with: its account until it rotates.
+	Key [32]byte
+}
+
+// currentKeyStorageKey is Keys::CurrentKey[account].
+func currentKeyStorageKey(account [32]byte) string {
+	return mapStorageKey("Keys", "CurrentKey", account)
 }
 
 // providerListBatch is how many Providers records one JSON-RPC batch reads.
@@ -49,23 +80,23 @@ const providerListTimeout = 30 * time.Second
 
 // liveProvidersFromValues keeps the Verified and Active providers among
 // accounts. values[i] is the finalized Providers value for accounts[i], nil
-// when there is none. A record that fails the identity check (KS3) is skipped
+// when there is none, and currents[i] its Keys::CurrentKey. A record that fails the identity check (KS3) is skipped
 // and counted, not returned as an error: one bad record must not stop the
 // read (KS5).
-func liveProvidersFromValues(accounts [][32]byte, values [][]byte) (map[[32]byte]uint8, int) {
-	live := map[[32]byte]uint8{}
+func liveProvidersFromValues(accounts [][32]byte, currents, values [][]byte) (map[[32]byte]LiveProvider, int) {
+	live := map[[32]byte]LiveProvider{}
 	skipped := 0
 	for i, account := range accounts {
 		if values[i] == nil {
 			continue
 		}
-		status, err := decodeProviderRecord(account, values[i])
+		provider, err := decodeProviderRecord(account, currents[i], values[i])
 		if err != nil {
 			skipped++
 			continue
 		}
-		if status == ProviderStatusVerified || status == ProviderStatusActive {
-			live[account] = status
+		if provider.Status == ProviderStatusVerified || provider.Status == ProviderStatusActive {
+			live[account] = provider
 		}
 	}
 	return live, skipped
@@ -77,7 +108,7 @@ func liveProvidersFromValues(accounts [][32]byte, values [][]byte) (map[[32]byte
 // the Providers values in JSON-RPC batches of providerListBatch, so one read
 // costs a few round trips, not one per registered provider (KS6). The whole
 // read is bounded by providerListTimeout.
-func (c *RPCClient) FinalizedLiveProviders(ctx context.Context) (map[[32]byte]uint8, int, error) {
+func (c *RPCClient) FinalizedLiveProviders(ctx context.Context) (map[[32]byte]LiveProvider, int, error) {
 	ctx, cancel := context.WithTimeout(ctx, providerListTimeout)
 	defer cancel()
 	accounts, skippedKeys, err := c.FinalizedProviderAccountsCounted(ctx)
@@ -88,7 +119,7 @@ func (c *RPCClient) FinalizedLiveProviders(ctx context.Context) (map[[32]byte]ui
 	if err != nil {
 		return nil, 0, err
 	}
-	live := map[[32]byte]uint8{}
+	live := map[[32]byte]LiveProvider{}
 	skipped := skippedKeys
 	for start := 0; start < len(accounts); start += providerListBatch {
 		end := start + providerListBatch
@@ -97,16 +128,22 @@ func (c *RPCClient) FinalizedLiveProviders(ctx context.Context) (map[[32]byte]ui
 		}
 		chunk := accounts[start:end]
 		keys := make([]string, len(chunk))
+		currentKeys := make([]string, len(chunk))
 		for i, account := range chunk {
 			keys[i] = providerStorageKey(account)
+			currentKeys[i] = currentKeyStorageKey(account)
 		}
 		values, err := c.batchStorage(ctx, keys, head)
 		if err != nil {
 			return nil, 0, err
 		}
-		batchLive, batchSkipped := liveProvidersFromValues(chunk, values)
-		for account, status := range batchLive {
-			live[account] = status
+		currents, err := c.batchStorage(ctx, currentKeys, head)
+		if err != nil {
+			return nil, 0, err
+		}
+		batchLive, batchSkipped := liveProvidersFromValues(chunk, currents, values)
+		for account, provider := range batchLive {
+			live[account] = provider
 		}
 		skipped += batchSkipped
 	}

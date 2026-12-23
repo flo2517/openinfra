@@ -11,7 +11,7 @@ on:
       suites:
         description: >-
           Suite numbers to run, in order, separated by spaces. Allowed:
-          60 70 75 80 86 90 92 95 97 98. Suite 90 needs no extra setup; 60 and 70 need the
+          60 70 75 80 86 88 90 92 95 97 98. Suite 90 needs no extra setup; 60 and 70 need the
           on-chain scheduling flag, which this workflow sets for the whole run.
         required: true
         default: "60 70"
@@ -36,6 +36,9 @@ jobs:
   e2e:
     name: E2E suites on one stack
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     env:
       # Build argument of the node image (blockchain/Dockerfile). It is part of
       # the node cache key, and it must equal the value deployments/docker-compose.yml
@@ -67,7 +70,7 @@ jobs:
           REQUESTED: ${{ inputs.suites }}
         run: |
           set -euo pipefail
-          allowed="40 60 70 75 76 80 86 90 92 94 95 97 98"
+          allowed="40 60 70 75 76 80 84 86 88 90 92 94 95 97 98"
           names=()
           for token in $REQUESTED; do
             case " $allowed " in
@@ -97,16 +100,23 @@ jobs:
             control-plane/go.sum
             protocol/generated/go/go.sum
 
-      - name: Restore the node image cache (exact key)
+      - name: Restore the node image cache (exact key, else the latest on main)
         id: restore-node
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ runner.temp }}/buildx-node-cache
-          # Exact key, no restore-keys: the node is compiled from blockchain/
-          # and its build arguments only. Branches restore only: the node cache
-          # is written on main alone (node-image-cache.yml), so a branch never
-          # adds its own ~1 GB copy to the repository's 10 GB cache.
+          # The exact key is the node built from this blockchain/ tree. When a
+          # branch changed blockchain/, the restore falls back to the newest
+          # entry, which node-image-cache.yml writes on main. BuildKit matches
+          # layers by content, so the dependency layer of that entry is reused
+          # and only the workspace crates and the wasm runtime are compiled
+          # again: the final stage copies the current sources in, so a stale
+          # entry can never supply an older build. Branches restore only: the
+          # node cache is written on main alone (node-image-cache.yml), so a
+          # branch never adds its own copy to the repository's 10 GB cache.
           key: buildx-node-v1-${{ hashFiles('blockchain/**') }}-${{ env.NODE_FEATURES }}
+          restore-keys: |
+            buildx-node-v1-
 
       - name: Restore the other images' build cache
         id: restore-other
@@ -192,6 +202,9 @@ jobs:
         env:
           NAMES: ${{ steps.plan.outputs.names }}
           E2E_K9_ATTESTATION: ${{ inputs.k9_attestation && '1' || '' }}
+          # Suite 84 waits for block 540 (about 27 min of chain time) before its
+          # rows, so it needs more than the default 1800 s per suite.
+          E2E_SUITE_TIMEOUT_SECONDS: "3600"
         run: |
           set -uo pipefail
           # Every requested suite runs, even after a failure. Each run is
@@ -282,3 +295,27 @@ jobs:
       - name: Tear the stack down
         if: always()
         run: docker compose --env-file .env -f deployments/docker-compose.yml down -v || true
+
+  # The other images' cache is saved under a new key on each main change and
+  # was never pruned, so each entry stayed (about 1.6 GB). This job runs on
+  # main only, after the save in the e2e job, and keeps the newest entry. It is
+  # separate from the e2e job so that branch runs never get actions: write.
+  prune-other-cache:
+    name: Keep the newest other-images build cache
+    needs: [e2e]
+    if: github.ref == 'refs/heads/main' && needs.e2e.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Delete the older other-images build caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/prune-caches.sh buildx-cache-v2 e2e-suites.yml nightly-kill-control-plane.yml
