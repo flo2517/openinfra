@@ -55,3 +55,42 @@ func TestSubmitWithoutAFunctionFlagStillNeedsAnImage(t *testing.T) {
 		t.Fatalf("a workload still needs --image, got: %v", err)
 	}
 }
+
+// The function verbs are the existing commands under one name: a tag is refused by deploy exactly as
+// submit refuses it, and the bare group prints its usage.
+func TestFunctionDeployRefusesATagLikeSubmit(t *testing.T) {
+	err := run([]string{"function", "deploy", "--wallet", "/nonexistent/tenant-seed", "--chain", "http://127.0.0.1:1",
+		"--mailboxes", "http://127.0.0.1:1", "--function-image", "busybox:1.36", "--function-memory-mb", "128",
+		"--cpu-millicores", "500", "--ram-mb", "512", "--storage-gb", "1", "--duration-blocks", "5000"})
+	if !errors.Is(err, tenantclient.ErrInvalidFunction) {
+		t.Fatalf("deploy must refuse a tag with ErrInvalidFunction, got: %v", err)
+	}
+}
+
+func TestFunctionWithoutAVerbPrintsItsUsage(t *testing.T) {
+	err := run([]string{"function"})
+	if err == nil || !strings.Contains(err.Error(), "usage: tenantctl function") {
+		t.Fatalf("the bare group must print its usage, got: %v", err)
+	}
+}
+
+// FC2: a function commits its memory for every slot, so its RAM must cover four of them.
+func TestSubmitRefusesAFunctionWhoseRAMDoesNotCoverItsSlots(t *testing.T) {
+	digest := "busybox@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	err := run(functionSubmitArgs("--function-image", digest, "--function-memory-mb", "128", "--ram-mb", "128"))
+	if err == nil || !strings.Contains(err.Error(), "must cover the function's 4 slots") {
+		t.Fatalf("128 MB of RAM must be refused for a 128 MB function, got: %v", err)
+	}
+}
+
+func TestSubmitAcceptsAFunctionWhoseRAMCoversItsSlots(t *testing.T) {
+	digest := "busybox@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	err := run(functionSubmitArgs("--function-image", digest, "--function-memory-mb", "128", "--ram-mb", "512"))
+	if err != nil && strings.Contains(err.Error(), "slots") {
+		t.Fatalf("512 MB covers 4 slots of 128 MB, got: %v", err)
+	}
+	if err == nil || !strings.Contains(err.Error(), "wallet") {
+		t.Fatalf("a covered function must reach the wallet read, got: %v", err)
+
+	}
+}

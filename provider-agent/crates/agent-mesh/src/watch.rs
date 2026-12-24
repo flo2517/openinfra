@@ -25,11 +25,19 @@ pub(crate) struct Watch {
 }
 
 impl Watch {
-    /// What `file` lists starts its delay at `now`.
+    /// What `file` lists starts its delay at `now`. A list that cannot be
+    /// parsed is started again: a helper that did not start would remove
+    /// nothing for anyone.
     pub(crate) fn load(file: PathBuf, now: Instant) -> io::Result<Self> {
         let listed: BTreeMap<u64, String> = match std::fs::read(&file) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "mesh lease list"))?,
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+                tracing::error!(
+                    %error,
+                    file = %file.display(),
+                    "the mesh lease list is damaged: starting with an empty one"
+                );
+                BTreeMap::new()
+            }),
             Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
             Err(error) => return Err(error),
         };
@@ -47,6 +55,14 @@ impl Watch {
             leases,
             file: Some(file),
         })
+    }
+
+    /// The container that has the lease's interface, when it is another one.
+    pub(crate) fn earlier(&self, lease_id: u64, container_id: &str) -> Option<String> {
+        self.leases
+            .get(&lease_id)
+            .filter(|w| w.container_id != container_id)
+            .map(|w| w.container_id.clone())
     }
 
     /// An interface exists. Attaching again does not restart the delay: only a
@@ -124,6 +140,19 @@ mod tests {
         assert_eq!(watch.silent(start + AFTER), [(8, "b".to_string())]);
         watch.detached(8);
         assert_eq!(watch.silent(start + AFTER), []);
+    }
+
+    #[test]
+    fn a_damaged_list_is_replaced_not_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mesh-leases.json");
+        std::fs::write(&file, b"{\"7\": ").unwrap();
+        let start = Instant::now();
+        let mut watch = Watch::load(file.clone(), start).unwrap();
+        assert_eq!(watch.silent(start + AFTER), []);
+        watch.attached(8, "b", start);
+        let again = Watch::load(file, start).unwrap();
+        assert_eq!(again.silent(start + AFTER), [(8, "b".to_string())]);
     }
 
     #[test]

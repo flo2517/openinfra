@@ -479,6 +479,10 @@ const overviewRetryAfter = 3
 
 var errOverviewBusy = errors.New("overview builds are busy")
 
+// errOverviewBuildFailed is what visitors get when the build they waited for
+// ended without a result, for example because it panicked.
+var errOverviewBuildFailed = errors.New("overview build failed")
+
 type overviewBuild struct {
 	done   chan struct{}
 	result Overview
@@ -507,6 +511,11 @@ func (s *Server) buildShared(parent context.Context, pagination overviewPaginati
 		<-b.done
 		return b.result, b.err
 	}
+	// A build may have ended between the caller's cache read and this lock.
+	if result, ok := s.overviews.get(s.now(), pagination); ok {
+		set.mu.Unlock()
+		return result, nil
+	}
 	if set.running >= overviewMaxBuilds {
 		set.mu.Unlock()
 		return Overview{}, errOverviewBusy
@@ -516,25 +525,32 @@ func (s *Server) buildShared(parent context.Context, pagination overviewPaginati
 	set.running++
 	set.mu.Unlock()
 
-	// The build outlives the visitor who started it, so a visitor who hangs up
-	// cannot leave a half-built page for everyone else. It is bounded in time.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), overviewBuildTime)
-	defer cancel()
-	build := s.loadOverview
-	if s.buildOverview != nil {
-		build = s.buildOverview
-	}
-	result, err := build(ctx, pagination)
-	if err == nil && ctx.Err() == nil {
-		s.overviews.put(s.now(), pagination, result)
-	}
-
-	set.mu.Lock()
-	delete(set.inflight, pagination)
-	set.running--
-	set.mu.Unlock()
-	b.result, b.err = result, err
-	close(b.done)
+	// The build's outcome is recorded and its slot released in a defer, so a
+	// panicking build cannot leave the page in flight or the slot taken. The
+	// failure is set first, so a panic reports a failure to the visitors who wait.
+	result, err := Overview{}, errOverviewBuildFailed
+	func() {
+		defer func() {
+			set.mu.Lock()
+			delete(set.inflight, pagination)
+			set.running--
+			set.mu.Unlock()
+			b.result, b.err = result, err
+			close(b.done)
+		}()
+		// The build outlives the visitor who started it, so a visitor who hangs
+		// up cannot leave a half-built page for everyone else. It is bounded in time.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), overviewBuildTime)
+		defer cancel()
+		build := s.loadOverview
+		if s.buildOverview != nil {
+			build = s.buildOverview
+		}
+		result, err = build(ctx, pagination)
+		if err == nil && ctx.Err() == nil {
+			s.overviews.put(s.now(), pagination, result)
+		}
+	}()
 	return result, err
 }
 

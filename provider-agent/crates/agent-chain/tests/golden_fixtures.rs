@@ -293,6 +293,7 @@ fn escrow_fixtures_decode_with_the_agents_decoders() {
 #[test]
 fn closing_call_fixture_matches_the_agent() {
     let statement = Statement {
+        genesis_hash: &[0xaa; 32],
         workload_id: "workload-7",
         lease_id: "",
         sequence: 5,

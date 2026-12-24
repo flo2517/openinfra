@@ -275,6 +275,7 @@ impl VmExecutor {
             security_group_rules: None,
             security_groups_applied: false,
             verified_deploy: None,
+            chain: None,
         })
     }
 
@@ -535,6 +536,53 @@ impl VmExecutor {
         Ok(true)
     }
 
+    /// The VM form of `DockerExecutor::stop_keeping_data`: the VM is shut down
+    /// and stays defined, with its disk.
+    async fn stop_keeping_data(
+        &self,
+        workload_id: &str,
+        now_unix: i64,
+    ) -> Result<bool, ExecutorError> {
+        let _guard = self.operation_lock.lock().await;
+        let mut record = self.state.workload(workload_id)?;
+        let stops = record.phase.consumes_capacity() || record.phase == WorkloadPhase::Lost;
+        if let (true, Some(handle)) = (stops, record.vm_handle.as_deref()) {
+            match self.shut_down(handle).await {
+                Ok(()) | Err(ExecutorError::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if stops || self.state.kept_until(workload_id)?.is_none() {
+            self.state
+                .keep_until(workload_id, crate::kept_until(&record, now_unix))?;
+        }
+        if stops {
+            record.phase = WorkloadPhase::Failed;
+            self.state.store_workload(&record)?;
+            warn!(
+                %workload_id,
+                lease_id = %record.lease_id,
+                "stopped a VM of another chain; its data is kept"
+            );
+        }
+        Ok(stops)
+    }
+
+    /// What [`Self::stop_keeping_data`] left goes.
+    async fn remove_kept(&self, workload_id: &str) -> Result<(), ExecutorError> {
+        let _guard = self.operation_lock.lock().await;
+        let mut record = self.state.workload(workload_id)?;
+        if let Some(handle) = record.vm_handle.take() {
+            match self.engine.remove(&handle).await {
+                Ok(()) | Err(ExecutorError::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        record.phase = WorkloadPhase::Stopped;
+        self.state.store_workload(&record)?;
+        Ok(())
+    }
+
     async fn shut_down(&self, handle: &str) -> Result<(), ExecutorError> {
         self.engine.stop(handle).await?;
         if self.engine.inspect(handle).await?.running {
@@ -611,23 +659,61 @@ impl VmExecutor {
             if record.runtime != WorkloadRuntime::Vm {
                 continue;
             }
-            if matches!(record.phase, WorkloadPhase::Stopped | WorkloadPhase::Failed) {
+            let foreign =
+                self.state.is_from_another_chain(&record) && self.state.chain_is_confirmed()?;
+            if record.phase == WorkloadPhase::Stopped
+                || (record.phase == WorkloadPhase::Failed && !foreign)
+            {
                 continue;
             }
-            let Some(lease_end) = record.lease_end else {
+            if foreign {
+                match self.stop_keeping_data(&record.workload_id, now_unix).await {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        stopped.push(record.workload_id.clone());
+                        continue;
+                    }
+                    Err(error) => {
+                        warn!(
+                            workload_id = %record.workload_id,
+                            %error,
+                            "failed to stop a workload of another chain; will retry on the next tick"
+                        );
+                        continue;
+                    }
+                }
+            }
+            let end = if foreign {
+                self.state.kept_until(&record.workload_id)?
+            } else {
+                record
+                    .lease_end
+                    .map(|end| end.saturating_add(CLOCK_SKEW_TOLERANCE_SECS))
+            };
+            let Some(lease_end) = end.filter(|end| now_unix >= *end) else {
                 continue;
             };
-            if now_unix < lease_end.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) {
-                continue;
-            }
-            match self.stop(&record.workload_id).await {
+            let ended = if foreign {
+                self.remove_kept(&record.workload_id).await
+            } else {
+                self.stop(&record.workload_id).await
+            };
+            match ended {
                 Ok(()) => {
-                    info!(
-                        workload_id = %record.workload_id,
-                        lease_end,
-                        now_unix,
-                        "VM lease expired while disconnected or connected; stopped locally"
-                    );
+                    if foreign {
+                        warn!(
+                            workload_id = %record.workload_id,
+                            lease_id = %record.lease_id,
+                            "removed what was kept of a VM of another chain"
+                        );
+                    } else {
+                        info!(
+                            workload_id = %record.workload_id,
+                            lease_end,
+                            now_unix,
+                            "VM lease expired while disconnected or connected; stopped locally"
+                        );
+                    }
                     stopped.push(record.workload_id.clone());
                 }
                 Err(error) => {
@@ -1269,6 +1355,53 @@ mod tests {
 
         assert_eq!(stopped, vec![request.workload_id.clone()]);
         assert_eq!(engine.stopped.lock().expect("stopped lock").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_vm_of_another_chain_waits_for_the_operator_then_stops_and_is_kept() {
+        let directory = tempfile::tempdir().expect("dir");
+        let cache = directory.path().join("cache");
+        let (bytes, digest) = image_fixture();
+        let engine = Arc::new(FakeVmEngine::default());
+        let vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
+        let mut request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        request.lease_end = 3600;
+        vm_executor.deploy(request.clone()).await.expect("deploy");
+        vm_executor
+            .state
+            .settle_workload_chain(
+                &request.workload_id,
+                agent_core::local_state::RecordChain::Genesis([0xaa; 32]),
+            )
+            .expect("settle");
+        vm_executor.state.bind_chain([0xbb; 32]).expect("bind");
+        let pass = |seconds| {
+            vm_executor.enforce_lease_expiry(UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+        };
+        let removed = || engine.removed.lock().expect("removed lock").len();
+
+        assert!(pass(0).await.expect("pass").is_empty());
+        vm_executor
+            .state
+            .confirm_chain([0xbb; 32])
+            .expect("confirm");
+        assert_eq!(
+            pass(0).await.expect("pass"),
+            vec![request.workload_id.clone()]
+        );
+        assert_eq!(engine.stopped.lock().expect("stopped lock").len(), 1);
+        assert!(pass(24 * 3600 - 1).await.expect("pass").is_empty());
+        assert_eq!(removed(), 0);
+        pass(24 * 3600).await.expect("pass");
+        assert_eq!(removed(), 1);
+        assert_eq!(
+            vm_executor
+                .state
+                .workload(&request.workload_id)
+                .expect("the record is kept")
+                .phase,
+            WorkloadPhase::Stopped
+        );
     }
 
     // --- ADR-033 §5 / issue #176 point 1: rate-limit wiring into

@@ -244,6 +244,7 @@ func (s *Server) putLeaseEndpointRecord(w http.ResponseWriter, r *http.Request, 
 	}
 	switch err := s.leaseRecords.put(leaseID, rec, body, presentKey, facts.End); {
 	case err == nil:
+		s.log.Info("lease endpoint record stored", "lease_id", leaseID, "signed_at", rec.SignedAt)
 		w.WriteHeader(http.StatusNoContent)
 	case errors.Is(err, ErrLeaseRecordStale):
 		writeError(w, http.StatusConflict, err.Error())
