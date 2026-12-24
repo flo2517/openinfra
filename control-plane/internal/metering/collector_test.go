@@ -34,6 +34,23 @@ func (f *fakeLister) ListRunningWorkloads(_ context.Context, after string, limit
 	return page, nil
 }
 
+func (f *fakeLister) LookupWorkloads(_ context.Context, ids []string) ([]RunningWorkload, error) {
+	var found []RunningWorkload
+	for _, id := range ids {
+		for _, w := range f.workloads {
+			if w.WorkloadID == id {
+				found = append(found, w)
+			}
+		}
+		for _, w := range f.stopped {
+			if w.WorkloadID == id {
+				found = append(found, w)
+			}
+		}
+	}
+	return found, nil
+}
+
 func (f *fakeLister) ListFinalStatementWorkloads(_ context.Context, after string, limit int) ([]RunningWorkload, error) {
 	if f.err != nil {
 		return nil, f.err
@@ -301,12 +318,34 @@ func TestRetryIsAskedOfTheProviderTheListsNameNow(t *testing.T) {
 	collector.pending["moved"] = RunningWorkload{WorkloadID: "moved", ProviderID: "old"}
 	collector.pending["gone"] = RunningWorkload{WorkloadID: "gone", ProviderID: "old"}
 
-	work := collector.takeWork(nil, []RunningWorkload{{WorkloadID: "moved", ProviderID: "new"}})
+	work := collector.takeWork(nil, []RunningWorkload{{WorkloadID: "moved", ProviderID: "new"}}, nil)
 
 	if len(work) != 1 || work[0].WorkloadID != "moved" || work[0].ProviderID != "new" {
 		t.Fatalf("work = %+v, want the retried workload with its current provider", work)
 	}
 	if len(collector.pending) != 0 {
 		t.Fatalf("pending = %d, want every retry consumed", len(collector.pending))
+	}
+}
+
+// MU10: a retry the page no longer holds is looked up by id and still asked,
+// so a page that moves on does not drop it.
+func TestRetryOutsideThePageIsStillAsked(t *testing.T) {
+	lister := &fakeLister{workloads: []RunningWorkload{{WorkloadID: "late", ProviderID: "p-1"}}}
+	rec := &recorder{}
+	fetch := func(_ context.Context, _, workloadID string) (*agentv1.GetUsageSummaryResponse, error) {
+		rec.note(workloadID)
+		return okResponse()
+	}
+	collector := NewCollector(lister, fetch, NewService(newMemoryRepository()), 0)
+	// The page now starts after "late", so the running list cannot hold it.
+	collector.cursor = "zzz"
+	collector.pending["late"] = RunningWorkload{WorkloadID: "late", ProviderID: "p-1"}
+	if err := collector.Sweep(context.Background()); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	reads := rec.list()
+	if len(reads) != 1 || reads[0] != "late" {
+		t.Fatalf("reads %v, want the retry asked once", reads)
 	}
 }

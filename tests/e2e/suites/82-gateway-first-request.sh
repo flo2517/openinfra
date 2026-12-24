@@ -27,4 +27,4 @@ if err="$("$bin_dir/gateway" --enable 2>&1)"; then
 fi
 grep -q "needs --chain" <<<"$err" || fail "the refusal did not name the missing flags"
 
-log "suite 99: check 1 (off by default) passed; checks 2-9 are not written yet"
+log "suite 82: check 1 (off by default) passed; checks 2-9 are not written yet"

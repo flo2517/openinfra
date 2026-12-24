@@ -17,6 +17,12 @@ func TestEnvelopeBoundMatchesMailbox(t *testing.T) {
 	}
 }
 
+func TestValueBoundMatchesMailbox(t *testing.T) {
+	if MaxSecretBytes != mailbox.MaxSecretValueBytes {
+		t.Fatalf("MaxSecretBytes = %d, mailbox allows for %d", MaxSecretBytes, mailbox.MaxSecretValueBytes)
+	}
+}
+
 // BIP-39 reference vectors for 256-bit entropy (trezor/python-mnemonic
 // vectors.json, English).
 func TestPhraseBIP39Vectors(t *testing.T) {

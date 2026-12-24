@@ -18,6 +18,7 @@ import (
 // proof is checked against (GP4: the key comes from chain state, not the Agent).
 type Target struct {
 	Endpoint string
+	Port     uint16 // the port of the signed record (the join compares it with the declared port)
 	Account  [32]byte
 	Genesis  [32]byte
 	Key      []byte
@@ -62,6 +63,7 @@ var ErrNoFinalizedView = errors.New("no finalized view of this group")
 // lease that fails its proof. A failed read clears the whole group, so the
 // gateway never keeps routing on a view it cannot confirm (fail closed).
 type RouteBuilder struct {
+	head      *SharedHead
 	gw        *Gateway
 	src       RouteSource
 	prober    EndpointProber
@@ -87,6 +89,15 @@ func NewRouteBuilder(gw *Gateway, src RouteSource, prober EndpointProber, group 
 
 // Refresh rebuilds the group's routes from one finalized view.
 func (b *RouteBuilder) Refresh(ctx context.Context) error {
+	// GC10b: the chain reads of a refresh run at a pinned finalized head, from the same
+	// source as the intake (GC12). A refused head leaves the routes as they are.
+	if b.head != nil {
+		pinned, err := b.head.Pin(ctx)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrNoFinalizedView, err)
+		}
+		ctx = pinned
+	}
 	view, found, err := b.src.FinalizedView(ctx, b.group.Consumer, b.group.Commitment)
 	if err != nil {
 		// A failed read keeps the last proven routes. Their observations expire
@@ -262,3 +273,6 @@ func (b *RouteBuilder) challenge(lease uint64, t Target, view FinalizedView) (Ch
 		Address:            t.Endpoint,
 	}, nil
 }
+
+// WithHead makes every refresh read at the shared finalized head (GC10b, GC12).
+func (b *RouteBuilder) WithHead(h *SharedHead) { b.head = h }
