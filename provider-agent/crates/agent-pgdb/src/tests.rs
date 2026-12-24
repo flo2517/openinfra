@@ -842,7 +842,11 @@ mod backup_job_tests {
             job.network.as_ref().map(|n| n.name().to_string()),
             Some(granted_network().name().to_string())
         );
-        assert!(job.env.iter().any(|e| e == "PGREQUIREAUTH=scram-sha-256"));
+        assert!(job.env.iter().any(|e| e == "PGREQUIREAUTH=none"));
+        assert!(job
+            .env
+            .iter()
+            .any(|e| e == &format!("PGSSLCERT={SECRETS_MOUNT_PATH}/job.crt")));
         assert_eq!(job.disk_quota, Some(s.disk_limits));
     }
 
@@ -871,7 +875,7 @@ mod backup_job_tests {
         assert!(job
             .env
             .iter()
-            .any(|e| e == &format!("PGSSLROOTCERT={SECRETS_MOUNT_PATH}/server.crt")));
+            .any(|e| e == &format!("PGSSLROOTCERT={SECRETS_MOUNT_PATH}/database-ca.crt")));
     }
 
     #[tokio::test]
