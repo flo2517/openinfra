@@ -159,6 +159,59 @@ pub fn observe(
     )
 }
 
+/// #880 unit for storage: byte-milliseconds per GB-second, with GB = 1024^3 bytes, the
+/// MB convention one step up. ADR-078 names no GB; this unit sets the amount billed, so
+/// it is for Florian to confirm before the first real bill.
+pub const BYTE_MS_PER_GB_SECOND: u128 = 1024 * 1024 * 1024 * 1000;
+
+/// Running storage state for one workload, from the writable layer's samples.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageMeter {
+    /// Unix seconds of the last sample.
+    sampled_at: u64,
+    /// The start time of the container being measured.
+    started_at: String,
+    byte_ms_total: u128,
+    gb_floor_billed: u128,
+}
+
+/// Records one writable-layer sample and returns the whole GB-seconds this interval adds.
+/// The layer is taken to hold the size just read over the time since the previous sample,
+/// the same convention as RAM. A different start time means the container restarted: the
+/// interval bills 0 and the new reading becomes the baseline. A sample with no previous
+/// one sets the baseline.
+pub fn observe_storage(
+    previous: Option<StorageMeter>,
+    now: u64,
+    reading: &crate::WritableLayer,
+) -> (StorageMeter, u64) {
+    let Some(prev) = previous.filter(|prev| prev.started_at == reading.started_at) else {
+        return (
+            StorageMeter {
+                sampled_at: now,
+                started_at: reading.started_at.clone(),
+                byte_ms_total: 0,
+                gb_floor_billed: 0,
+            },
+            0,
+        );
+    };
+    let interval_ms = u128::from(now.saturating_sub(prev.sampled_at)) * 1000;
+    let byte_ms_total = prev.byte_ms_total + u128::from(reading.bytes) * interval_ms;
+    let gb_floor = byte_ms_total / BYTE_MS_PER_GB_SECOND;
+    let gb = interval_units("storage", gb_floor, prev.gb_floor_billed);
+    (
+        StorageMeter {
+            // A caller that waited its turn may carry an older time.
+            sampled_at: now.max(prev.sampled_at),
+            started_at: prev.started_at,
+            byte_ms_total,
+            gb_floor_billed: gb_floor,
+        },
+        gb,
+    )
+}
+
 /// The units billed for one interval: the growth of the cumulative floor. If the growth
 /// does not fit in a u64, bill 0 for the interval and log it. Never bill upward on overflow.
 fn interval_units(kind: &str, floor: u128, billed: u128) -> u64 {
@@ -293,5 +346,60 @@ mod tests {
         assert_eq!(interval_units("cpu", 10, 4), 6);
         assert_eq!(interval_units("cpu", 4, 10), 0);
         assert_eq!(interval_units("ram", u128::from(u64::MAX), 0), u64::MAX);
+    }
+
+    fn layer(bytes: u64, started_at: &str) -> crate::WritableLayer {
+        crate::WritableLayer {
+            bytes,
+            started_at: started_at.to_string(),
+        }
+    }
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn storage_first_sample_sets_baseline_and_bills_nothing() {
+        let (meter, gb) = observe_storage(None, 100, &layer(2 * GIB, "start-1"));
+        assert_eq!(gb, 0);
+        assert_eq!(meter.sampled_at, 100);
+    }
+
+    #[test]
+    fn storage_bills_gb_seconds_for_the_bytes_held() {
+        let (m1, _) = observe_storage(None, 0, &layer(0, "start-1"));
+        // 2 GiB held for 10 s, read at the end: 20 GB-seconds.
+        let (_, gb) = observe_storage(Some(m1), 10, &layer(2 * GIB, "start-1"));
+        assert_eq!(gb, 20);
+    }
+
+    #[test]
+    fn storage_restart_bills_nothing_for_its_interval() {
+        let (m1, _) = observe_storage(None, 0, &layer(GIB, "start-1"));
+        let (m2, gb) = observe_storage(Some(m1), 10, &layer(5 * GIB, "start-2"));
+        assert_eq!(gb, 0);
+        // Billing resumes from the new container's baseline.
+        let (_, gb) = observe_storage(Some(m2), 20, &layer(5 * GIB, "start-2"));
+        assert_eq!(gb, 50);
+    }
+
+    #[test]
+    fn storage_does_not_drift_across_periods() {
+        // Four periods of half a GiB for one second each: 2 GB-seconds in total, not the
+        // 0 a per-period floor would give.
+        let mut meter = observe_storage(None, 0, &layer(GIB / 2, "start-1")).0;
+        let mut billed = 0;
+        for period in 1..=4u64 {
+            let (next, gb) = observe_storage(Some(meter), period, &layer(GIB / 2, "start-1"));
+            billed += gb;
+            meter = next;
+        }
+        assert_eq!(billed, 2);
+    }
+
+    #[test]
+    fn an_empty_layer_bills_no_storage() {
+        let (m1, _) = observe_storage(None, 0, &layer(0, "start-1"));
+        let (_, gb) = observe_storage(Some(m1), 3600, &layer(0, "start-1"));
+        assert_eq!(gb, 0);
     }
 }
