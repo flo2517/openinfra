@@ -371,6 +371,27 @@ func TestTheSameCounterAndKeyWithoutCompositeMovesTheBlockOn(t *testing.T) {
 	}
 }
 
+// TestTheRollbackSucceedsWhenNobodyRotatedAndAProviderJoinedAfterTheMigration:
+// a provider that joins after 000042 has no present key stored (NULL). Its key
+// in force is its account, so the rollback must still run when nobody rotated.
+func TestTheRollbackSucceedsWhenNobodyRotatedAndAProviderJoinedAfterTheMigration(t *testing.T) {
+	ctx, open := newScratch(t)
+	pool := open()
+	insertProvider(t, ctx, pool)
+
+	runAsPsql(t, ctx, pool, rollbackSQL(t, "000042_provider_present_key.sql"))
+
+	var columns int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM information_schema.columns
+		WHERE table_name = 'providers' AND column_name = 'present_public_key'
+		AND table_schema = current_schema()`).Scan(&columns); err != nil {
+		t.Fatal(err)
+	}
+	if columns != 0 {
+		t.Fatal("the rollback refused although nobody rotated: present_public_key is still there")
+	}
+}
+
 // TestARollbackAfterARotationIsRefusedAndKeepsTheKeyInForce: the rollback must
 // stop before it drops anything once a provider has rotated. Otherwise it drops
 // the counter and the key in force, and the replaced key is back in force.

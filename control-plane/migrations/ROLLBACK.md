@@ -463,7 +463,7 @@ BEGIN;
 DO $$
 BEGIN
     IF EXISTS (SELECT 1 FROM providers
-               WHERE key_rotations <> 0 OR present_public_key IS DISTINCT FROM public_key) THEN
+               WHERE key_rotations <> 0 OR COALESCE(present_public_key, public_key) IS DISTINCT FROM public_key) THEN
         RAISE EXCEPTION 'migration 000042 rollback refused: a provider has a key in force other than its account';
     END IF;
 END
