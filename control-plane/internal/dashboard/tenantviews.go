@@ -76,6 +76,10 @@ type TenantWorkload struct {
 	// credential would cross a tenant boundary.
 	ErrorCode string `json:"error_code,omitempty"`
 	LastError string `json:"last_error,omitempty"`
+	// WaitingReason is CP5 (b): why an active deployment is held back, in words for its owner. It is set
+	// only when another of the owner's own deployments on the same provider is still pulling its image;
+	// nothing about other owners is shown.
+	WaitingReason string `json:"waiting_reason,omitempty"`
 	// Requirements is nil when the stored definition could not be
 	// decoded -- reported as an explicit null rather than a zeroed
 	// struct, so a decode failure never renders as "this workload asked
@@ -98,7 +102,14 @@ type TenantWorkloads struct {
 // deciding what it means for a tenant to see it.
 const tenantWorkloadColumns = `workload_id::text, state, image, COALESCE(provider_id,''),
 	COALESCE(lease_id::text,''), COALESCE(container_id,''), created_at, updated_at,
-	attempt_count, next_attempt_at, COALESCE(error_code,''), COALESCE(last_error,''), definition`
+	attempt_count, next_attempt_at, COALESCE(error_code,''), COALESCE(last_error,''), definition,
+	CASE WHEN COALESCE(error_code,'') = '' AND state IN ('REQUESTED','SCHEDULING','LEASE_PENDING','LEASED','DEPLOYING')
+	  AND EXISTS (SELECT 1 FROM workloads AS other
+	    WHERE other.owner_id = workloads.owner_id AND other.provider_id = workloads.provider_id
+	      AND other.workload_id <> workloads.workload_id AND other.error_code = 'AGENT_PULLING'
+	      AND other.state IN ('REQUESTED','SCHEDULING','LEASE_PENDING','LEASED','DEPLOYING'))
+	THEN 'Waiting: another of your deployments on this provider is still pulling its image. This one starts after it.'
+	ELSE '' END`
 
 // myWorkloads lists the authenticated tenant's own workloads. Every
 // query in this file filters by owner_id in SQL rather than fetching and
@@ -210,7 +221,7 @@ func scanTenantWorkload(row rowScanner) (TenantWorkload, error) {
 		&workload.WorkloadID, &workload.State, &workload.Image, &workload.ProviderID,
 		&workload.LeaseID, &workload.ContainerID, &workload.CreatedAt, &workload.UpdatedAt,
 		&workload.AttemptCount, &workload.NextRetryAt, &workload.ErrorCode, &workload.LastError,
-		&definition,
+		&definition, &workload.WaitingReason,
 	)
 	if err != nil {
 		return TenantWorkload{}, err
