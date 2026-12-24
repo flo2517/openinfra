@@ -380,17 +380,21 @@ impl agent_api::specdelivery::ImageLayersPrepare for OrdinaryImagePrepare {
                         ok = result.is_ok(),
                         "image layers: fetch and pull settled"
                     );
-                    let refused = matches!(
-                        result,
-                        Err(agent_core::function_tie::FunctionFetchError::Refused(_))
-                    );
+                    let refused = match &result {
+                        Err(agent_core::function_tie::FunctionFetchError::Refused(reason)) => {
+                            Some(reason.clone())
+                        }
+                        _ => None,
+                    };
                     if let Ok(mut guard) = records.write() {
                         guard.fetches().finish(key, &flag, result);
                     }
-                    if refused {
-                        // A refused fetch leaves nothing behind to keep (IL7).
+                    if let Some(reason) = refused {
+                        // IL11: the refusal is kept, so a later head is refused without a download.
+                        // Ending the lease alone would erase it, and the same image would download
+                        // again at each head.
                         if let Ok(mut guard) = records.write() {
-                            let ended = guard.end_lease_number(lease_id, &mirror);
+                            let ended = guard.refuse_for_good(key, reason, &mirror);
                             let in_use = guard.digests_in_use();
                             drop(guard);
                             agent_core::layer_fetch::remove_unused_blobs(
@@ -735,5 +739,90 @@ mod address_refusal_tests {
             E::Refused(reason) => assert!(reason.contains("stayed non-public after 5 tries")),
             other => panic!("expected a final refusal, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod prepare_download_tests {
+    use super::*;
+    use agent_api::specdelivery::ImageLayersPrepare;
+    use agent_core::function_tie::{FunctionFetchError, FunctionImageFetch};
+    use agent_core::lease_layers::LeaseLayers;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Counts every download and refuses it with a reason that cannot change.
+    struct RefusingFetch {
+        downloads: AtomicUsize,
+    }
+
+    impl FunctionImageFetch for RefusingFetch {
+        fn fetch_for_function(
+            &self,
+            _tenant: TenantAccount,
+            _lease: u64,
+            _manifest_digest: &str,
+        ) -> Result<(), FunctionFetchError> {
+            self.downloads.fetch_add(1, Ordering::SeqCst);
+            Err(FunctionFetchError::Refused(
+                "the manifest did not hash to its digest".to_string(),
+            ))
+        }
+    }
+
+    /// Asks `prepare` until the fetch has settled, and returns the answer it settles on.
+    async fn settle(
+        prepare: &OrdinaryImagePrepare,
+        tenant: TenantAccount,
+        lease: u64,
+        digest: &str,
+    ) -> String {
+        for _ in 0..500 {
+            match prepare.prepare(tenant, lease, digest).await {
+                Err(answer) if answer.contains("tried again") => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await
+                }
+                Err(answer) => return answer,
+                Ok(reference) => panic!("a refused image was accepted: {reference}"),
+            }
+        }
+        let last = prepare.prepare(tenant, lease, digest).await;
+        panic!("the fetch never settled; the last answer was {last:?}")
+    }
+
+    #[tokio::test]
+    async fn a_refused_deploy_is_not_downloaded_again_at_a_later_head() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fetch = Arc::new(RefusingFetch {
+            downloads: AtomicUsize::new(0),
+        });
+        let docker = bollard::Docker::connect_with_local_defaults().expect("docker client");
+        let records = Arc::new(std::sync::RwLock::new(LeaseLayers::new()));
+        let pull = agent_executor::function_target::DockerFunctionPull::new(
+            docker,
+            Arc::clone(&records),
+            "127.0.0.1:5055".to_string(),
+        );
+        let prepare = OrdinaryImagePrepare::new(
+            fetch.clone(),
+            pull,
+            records,
+            "127.0.0.1:5055".to_string(),
+            dir.path().to_path_buf(),
+        );
+        let tenant = TenantAccount::from_committed_lease([1; 32]);
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let first = settle(&prepare, tenant, 9, &digest).await;
+        assert!(first.contains("refused"), "{first}");
+        prepare.deploy_refused(tenant, 9, Some(first.clone())).await;
+        let later = prepare.prepare(tenant, 9, &digest).await;
+        assert!(
+            matches!(&later, Err(answer) if answer.contains("refused")),
+            "a later head must see the refusal, got {later:?}"
+        );
+        assert_eq!(
+            fetch.downloads.load(Ordering::SeqCst),
+            1,
+            "the same refused image was downloaded again"
+        );
     }
 }

@@ -87,6 +87,8 @@ num-bigint = "0.4"
 async-trait = "0.1"
 
 [dev-dependencies]
+# Test-only: the Docker client the pull type takes; never connected in the tests.
+bollard = "0.15"
 # Test-only: a fixed-seed identity key file for the ADR-025 §2
 # cross-language heartbeat wire-bytes fixture.
 tempfile = "3"
