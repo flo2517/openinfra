@@ -23,6 +23,35 @@ export E2E_REPO_ROOT="$repo_root"
 . "$repo_root/tests/e2e/lib/common.sh"
 
 require_stack_up blockchain-node
+
+# Refuse to run on a stack that is not an e2e stack: Florian's own stack is Compose project
+# "openinfra" and must not be touched by a suite. The project is read from the blockchain-node
+# container that publishes the RPC port this run uses. Allowed: "openinfra-e2e", or
+# "openinfra-<offset>" for a non-zero OPENINFRA_PORT_OFFSET, or the name in E2E_ALLOWED_PROJECT.
+# A CI runner (GITHUB_ACTIONS set) runs its own stack and is always allowed.
+check_e2e_project() {
+  [[ -n "${GITHUB_ACTIONS:-}" ]] && return 0
+  local rpc_port project
+  rpc_port="$(e2e_port BLOCKCHAIN_RPC_PORT 9944)"
+  project="$(docker ps --filter label=com.docker.compose.service=blockchain-node \
+    --filter "publish=$rpc_port" --format '{{.Label "com.docker.compose.project"}}' | head -n1)"
+  [[ -n "$project" ]] || fail "no blockchain-node container publishes port $rpc_port"
+  [[ "$project" == "openinfra-e2e" ]] && return 0
+  [[ "$project" == "openinfra-${OPENINFRA_PORT_OFFSET:-0}" && "${OPENINFRA_PORT_OFFSET:-0}" != 0 ]] && return 0
+  [[ -n "${E2E_ALLOWED_PROJECT:-}" && "$project" == "$E2E_ALLOWED_PROJECT" ]] && return 0
+  fail "the blockchain-node on port $rpc_port is in compose project '$project': suite 102 runs only on openinfra-e2e or openinfra-<offset>"
+}
+check_e2e_project
+
+# Host ports of this run's own processes, shifted by OPENINFRA_PORT_OFFSET (0 by default).
+off="${OPENINFRA_PORT_OFFSET:-0}"
+tls_port=$((28443 + off))
+mailbox_port=$((28083 + off))
+agent_port=$((50131 + off))
+relay_port=$((20500 + off))
+intake_port=$((28190 + off))
+gateway_port=$((28191 + off))
+gateway_sni_port=$((28192 + off))
 ensure_shared_binaries
 ensure_chainverify_tool
 
@@ -40,7 +69,7 @@ keep_run_logs() {
   return 0
 }
 register_cleanup "keep_run_logs"
-chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
+chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)}"
 (cd "$repo_root/control-plane" && go build -o "$stack_dir/tenantctl" ./cmd/tenantctl \
   && go build -o "$stack_dir/mailbox" ./cmd/mailbox \
   && go build -o "$stack_dir/gateway" ./cmd/gateway \
@@ -66,10 +95,9 @@ finalized_head_number() {
 
 peer_id="$(blockchain_node_peer_id)" || fail "cannot discover blockchain-node's p2p peer id"
 chain_spec_path="$stack_dir/chain-spec-dev.json"
-export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/30333/p2p/$peer_id" || fail "chain spec export failed"
+export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/$(e2e_port BLOCKCHAIN_P2P_PORT 30333)/p2p/$peer_id" || fail "chain spec export failed"
 
 # --- the TLS mailbox that takes the Agent's lease records (ADR-069 Amendment 3, steps 7 to 9) -----
-tls_port=28443
 certs="$stack_dir/certs"
 mkdir -p "$certs"
 openssl req -x509 -newkey ed25519 -nodes -keyout "$certs/ca.key" -out "$certs/ca.crt" -days 2 \
@@ -83,7 +111,6 @@ jq --arg url "https://127.0.0.1:${tls_port}" --rawfile ca "$certs/ca.crt" \
   && mv "$chain_spec_path.new" "$chain_spec_path" || fail "could not publish the mailbox list in the chain spec"
 
 # --- the mailbox (plain loopback http, as suite 70 uses it) ----------------
-mailbox_port=28083
 mailbox_url="http://127.0.0.1:${mailbox_port}"
 mailbox_log="$stack_dir/mailbox.log"
 ( "$stack_dir/mailbox" --chain "$chain_rpc" --listen "127.0.0.1:${mailbox_port}" --max-leases 64 --sweep-secs 10 --ingress-declarations \
@@ -103,7 +130,6 @@ done
 
 # --- the pull-mode Agent (the default mode), with a per-run zone -----------
 agent_dir="$(mktemp -d)"
-agent_port=50131
 zone="e2e-102-$(unique_suffix)"
 E2E_AGENT_PAYMENT=1 E2E_AGENT_MIN_FUNDED_SECS=1 E2E_AGENT_ZONE="$zone" \
   start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "$mailbox_url" >/dev/null \
@@ -133,7 +159,6 @@ relay_bin_dir="/tmp/e2e-102-relay-bin-$$"
 mkdir -p "$relay_bin_dir" && (cd "$repo_root/control-plane" && go build -o "$relay_bin_dir/ingressrelay" ./cmd/ingressrelay) \
   && chmod 0755 "$relay_bin_dir" "$relay_bin_dir/ingressrelay" || fail "could not build the relay"
 register_cleanup "rm -rf \"$relay_bin_dir\""
-relay_port=20500
 sed -i '/^  lease_records:/d' "$agent_dir/config.yaml"
 sed -i '/^agent:/a\  lease_records: true' "$agent_dir/config.yaml"
 grep -q "^  lease_records: true$" "$agent_dir/config.yaml" || fail "config.yaml: lease_records was not set"
@@ -236,11 +261,10 @@ SUBSTRATE_RPC_URL="$chain_rpc" "$repo_root/deployments/scripts/fund-dev-provider
 "$stack_dir/gwtool" register "$chain_rpc" "$gw_dir/gw-key.pem" "$gw_dir/transport-public.bin" "127.0.0.1:28190" \
   || fail "the gateway did not register"
 
-intake_port=28190
 gateway_log="$stack_dir/gateway.log"
 "$stack_dir/gateway" --enable --chain "$chain_rpc" --account "$gw_account" --transport-key "$gw_dir/transport.seed" \
   --consumer "$tenant_account" --commitment "$commitment" \
-  --intake "127.0.0.1:${intake_port}" --listen 127.0.0.1:28191 --sni-listen 127.0.0.1:28192 \
+  --intake "127.0.0.1:${intake_port}" --listen 127.0.0.1:${gateway_port} --sni-listen 127.0.0.1:${gateway_sni_port} \
   --mailbox "$mailbox_url" --dev-loopback --statement-pins "$stack_dir/statement-pins.json" >"$gateway_log" 2>&1 &
 gateway_pid=$!
 register_cleanup "kill $gateway_pid >/dev/null 2>&1 || true; wait $gateway_pid 2>/dev/null || true"
@@ -282,9 +306,9 @@ echo "PROOF agent: $(grep -E 'a line is set|nothing listens|lease record' "$stac
 # The plain listener routes to the live route of the group (the lease's route, no host name needed).
 body="$stack_dir/response.body"
 # The gateway routes once its next refresh reads the held record (about 10 s): wait on the 200 itself.
-route_answers_200() { [[ "$(curl -s -o "$body" -w '%{http_code}' --max-time 20 "http://127.0.0.1:28191/" || true)" == "200" ]]; }
+route_answers_200() { [[ "$(curl -s -o "$body" -w '%{http_code}' --max-time 20 "http://127.0.0.1:${gateway_port}/" || true)" == "200" ]]; }
 wait_until 90 3 "the gateway to route the request to the container" route_answers_200 || true
-code="$(curl -s -o "$body" -w '%{http_code}' --max-time 20 "http://127.0.0.1:28191/" || true)"
+code="$(curl -s -o "$body" -w '%{http_code}' --max-time 20 "http://127.0.0.1:${gateway_port}/" || true)"
 if [[ "$code" != "200" ]]; then
   tail -n 60 "$gateway_log" >&2; tail -n 40 "$stack_dir/relay.log" >&2; tail -n 60 "$agent_dir/start.log" >&2
   fail "the request through the gateway answered $code, not 200"
@@ -314,9 +338,9 @@ log "withdraw: $(grep 'gateway intake answered' <<<"$withdraw_out")"
 sleep 5
 # The gateway cuts the route once a finalized block and its refresh have seen the withdrawal (ADR-069
 # Amendment 3: within 2 finalized blocks and one refresh): wait on the refusal itself, not a fixed sleep.
-route_refused() { [[ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "http://127.0.0.1:28191/" || true)" != "200" ]]; }
+route_refused() { [[ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "http://127.0.0.1:${gateway_port}/" || true)" != "200" ]]; }
 wait_until 150 5 "the gateway to refuse the request after the withdrawal" route_refused || true
-withdrawn_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "http://127.0.0.1:28191/" || true)"
+withdrawn_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "http://127.0.0.1:${gateway_port}/" || true)"
 [[ "$withdrawn_code" != "200" ]] || fail "the request still reached the container after the withdrawal"
 log "after the withdrawal the request is refused ($withdrawn_code)"
 
