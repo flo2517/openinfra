@@ -207,6 +207,11 @@ pub trait ContainerEngine: Send + Sync {
     async fn prepare_image(&self, _image: &str) -> Result<(), ExecutorError> {
         Ok(())
     }
+    /// Whether `image` is already present under its pinned digest, so that a deploy needs no pull
+    /// and takes no pull slot (PQ3a). An engine with nothing to pull keeps this default.
+    async fn image_present(&self, _image: &str) -> bool {
+        false
+    }
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError>;
     async fn start(
         &self,
@@ -892,14 +897,26 @@ impl BollardEngine {
             from_image: image.to_string(),
             ..Default::default()
         };
+        // PQ3b: each progress event resets this; a registry that goes silent for this long is
+        // given up on, so it does not hold a pull slot for the whole deadline.
+        const IMAGE_PULL_NO_PROGRESS: Duration = Duration::from_secs(30);
         let mut stream = self.docker.create_image(Some(options), None, None);
         let pull = async {
-            while let Some(event) = stream.next().await {
-                event.map_err(|error| {
-                    ExecutorError::Engine(format!("pulling image {image}: {error}"))
-                })?;
+            loop {
+                match tokio::time::timeout(IMAGE_PULL_NO_PROGRESS, stream.next()).await {
+                    Err(_) => {
+                        return Err(ExecutorError::Engine(format!(
+                            "no progress for {IMAGE_PULL_NO_PROGRESS:?} pulling image {image}"
+                        )))
+                    }
+                    Ok(None) => return Ok(()),
+                    Ok(Some(event)) => {
+                        event.map_err(|error| {
+                            ExecutorError::Engine(format!("pulling image {image}: {error}"))
+                        })?;
+                    }
+                }
             }
-            Ok(())
         };
         tokio::time::timeout(IMAGE_PULL_TIMEOUT, pull)
             .await
@@ -1481,6 +1498,14 @@ fn container_config(spec: &ContainerSpec, mut host_config: HostConfig) -> Config
 impl ContainerEngine for BollardEngine {
     async fn prepare_image(&self, image: &str) -> Result<(), ExecutorError> {
         self.ensure_pinned_image_present(image).await
+    }
+
+    async fn image_present(&self, image: &str) -> bool {
+        // Docker answers for a pinned reference only when it holds that digest.
+        matches!(
+            tokio::time::timeout(IMAGE_INSPECT_TIMEOUT, self.docker.inspect_image(image)).await,
+            Ok(Ok(_))
+        )
     }
 
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError> {
@@ -4323,9 +4348,10 @@ impl DockerExecutor {
         request: DeployRequest,
         tenant: Option<TenantAccount>,
     ) -> Result<String> {
+        let image_held = self.image_held_locally(&request).await;
         let pull = {
             let _guard = self.operation_lock.lock().await;
-            self.reserve_before_pull(&request, tenant)?
+            self.reserve_before_pull(&request, tenant, image_held)?
         };
         self.finish_deploy(request, tenant, pull).await
     }
@@ -4376,6 +4402,16 @@ impl DockerExecutor {
         }
     }
 
+    /// Whether the request's image is already local. Asked outside `operation_lock`, so a slow
+    /// Docker answer does not hold the Agent's other operations; a request that cannot name an
+    /// image is not held and goes through the usual refusals.
+    async fn image_held_locally(&self, request: &DeployRequest) -> bool {
+        match self.deployment(request) {
+            Ok((_, spec)) => self.engine.image_present(&spec.image).await,
+            Err(_) => false,
+        }
+    }
+
     /// The checks and the reservation that open `deploy_locked`, run under the lock before a
     /// pull. When the workload has no container yet, returns the image to pull and the receiver
     /// that a Stop of the workload fires, after taking the pull's slot. A workload that cannot
@@ -4384,6 +4420,7 @@ impl DockerExecutor {
         &self,
         request: &DeployRequest,
         tenant: Option<TenantAccount>,
+        image_held: bool,
     ) -> Result<Option<(String, tokio::sync::watch::Receiver<bool>)>> {
         self.check_served_mirror_reference(request, tenant.as_ref())?;
         let (mut candidate, spec) = self.deployment(request)?;
@@ -4406,13 +4443,14 @@ impl DockerExecutor {
             ))
             .into());
         }
-        let needs_pull = self.state.workload(&workload_id).map_or(true, |record| {
-            record.container_id.is_none()
-                && !matches!(
-                    record.phase,
-                    WorkloadPhase::Stopping | WorkloadPhase::Stopped
-                )
-        });
+        let needs_pull = !image_held
+            && self.state.workload(&workload_id).map_or(true, |record| {
+                record.container_id.is_none()
+                    && !matches!(
+                        record.phase,
+                        WorkloadPhase::Stopping | WorkloadPhase::Stopped
+                    )
+            });
         if needs_pull {
             if let Some(reason) = self.pull_refusal(candidate.tenant) {
                 return Err(agent_api::BusyRefusal(reason.to_string()).into());
@@ -4427,6 +4465,10 @@ impl DockerExecutor {
                 WorkloadPhase::Stopping | WorkloadPhase::Stopped
             )
         {
+            return Ok(None);
+        }
+        if !needs_pull {
+            // The image is held, so the deploy takes no pull slot: create() finds it locally.
             return Ok(None);
         }
         // Reserving changes neither the container nor a Stopping/Stopped phase, so the pull
@@ -4507,9 +4549,10 @@ impl Executor for DockerExecutor {
     /// The place is taken under the lock here; the pull and the start are the returned future.
     async fn begin_deploy(self: Arc<Self>, req: DeployRequest) -> DeployFinish {
         let workload_id = req.workload_id.clone();
+        let image_held = self.image_held_locally(&req).await;
         let reserved = {
             let _guard = self.operation_lock.lock().await;
-            self.reserve_before_pull(&req, None)
+            self.reserve_before_pull(&req, None, image_held)
         };
         Box::pin(async move {
             let result = match reserved {
@@ -5144,6 +5187,14 @@ mod tests {
 
         async fn image_references(&self) -> Result<Vec<String>, ExecutorError> {
             Ok(self.image_refs.lock().unwrap().clone())
+        }
+
+        async fn image_present(&self, image: &str) -> bool {
+            self.image_refs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|held| held == image)
         }
 
         async fn verify_isolation(&self) -> Result<(), ExecutorError> {
@@ -5782,6 +5833,45 @@ mod tests {
         );
         assert!(!engine.pulls_started.lock().unwrap().contains(&third_image));
         for (id, _) in &pulls {
+            executor.stop(id).await.expect("the pulling workload stops");
+        }
+    }
+
+    /// PQ3a: an image already held takes no pull slot. With the tenant's pull share full, a
+    /// deployment of a held image still goes ahead, and it starts no pull.
+    #[tokio::test]
+    async fn a_held_image_takes_no_pull_slot_so_a_full_share_does_not_refuse_it() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = Arc::new(executor(engine.clone(), directory.path(), 8));
+        let mut pulls = Vec::new();
+        for digest in ['1', '2'] {
+            let req = request_with_image(Uuid::new_v4(), digest);
+            engine.hang_pulls_of(&req.image);
+            let image = req.image.clone();
+            pulls.push(req.workload_id.clone());
+            let executor = executor.clone();
+            tokio::spawn(async move {
+                let _ = executor
+                    .deploy_pulling_outside_lock(req, Some(tenant(1)))
+                    .await;
+            });
+            wait_until_pulled(&engine, &image).await;
+        }
+        let held = request_with_image(Uuid::new_v4(), '4');
+        engine.image_refs.lock().unwrap().push(held.image.clone());
+        let id = held.workload_id.clone();
+        let image = held.image.clone();
+        executor
+            .deploy_pulling_outside_lock(held, Some(tenant(1)))
+            .await
+            .expect("a held image is deployed without a pull slot");
+        assert!(
+            !engine.pulls_started.lock().unwrap().contains(&image),
+            "no pull starts for a held image"
+        );
+        assert!(executor.state.workload(&id).is_ok());
+        for id in &pulls {
             executor.stop(id).await.expect("the pulling workload stops");
         }
     }
