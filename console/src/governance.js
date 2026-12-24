@@ -17,9 +17,17 @@
 import { ScaleReader, hexToBytes } from './scale.js';
 import { twox128, blake2_128 } from './hash.js';
 import { toHex } from './storage-keys.js';
+import { VERIFIED_SPEC_VERSIONS } from './verified-runtime.js';
 
 export const GOVERNANCE = 'Governance';
-export const GOVERNANCE_SPEC = 41;
+// The pallet exists from this spec_version on. A version is read only when the shared verified
+// list (verified-runtime.js) names it too, so a later version is admitted by that list, not here.
+export const GOVERNANCE_FIRST_SPEC = 41;
+export const GOVERNANCE_SPEC = GOVERNANCE_FIRST_SPEC;
+
+export function governanceSupported(specVersion) {
+  return Number.isInteger(specVersion) && specVersion >= GOVERNANCE_FIRST_SPEC && VERIFIED_SPEC_VERSIONS.includes(specVersion);
+}
 const PAGE_SIZE = 50;
 const MAX_PAGES = 40;
 const encoder = new TextEncoder();
@@ -220,7 +228,7 @@ async function readValue(rpc, key) {
 export async function readGovernance(rpc, block) {
   const version = await rpc('state_getRuntimeVersion', []);
   const specVersion = version && version.specVersion;
-  if (specVersion !== GOVERNANCE_SPEC) return { status: 'unavailable', specVersion };
+  if (!governanceSupported(specVersion)) return { status: 'unavailable', specVersion };
 
   const sinceBytes = await readValue(rpc, mapStorageValueKey('RuntimeSince'));
   const upgraded = sinceBytes !== null;
@@ -285,5 +293,5 @@ export async function finalizedNumber(request, hash) {
 // clearsGovernance says whether rows read earlier must go: the chain is no longer spec 41, or its
 // spec is unknown (CR22). The page is outside the runtime gate, so the head check calls this.
 export function clearsGovernance(specVersion) {
-  return specVersion !== GOVERNANCE_SPEC;
+  return !governanceSupported(specVersion);
 }

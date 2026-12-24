@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
   readGovernance, governanceStage, decodeGovernanceProposal, decodeEndedProposal,
-  proposalKey, endedKey, endedCountKey, GOVERNANCE_SPEC, clearsGovernance,
+  proposalKey, endedKey, endedCountKey, GOVERNANCE_SPEC, clearsGovernance, governanceSupported,
 } from '../src/governance.js';
 import { hexToBytes } from '../src/scale.js';
 
@@ -98,4 +98,13 @@ test('the governance rows are cleared on any version but 41, and when the versio
   assert.equal(clearsGovernance(38), true);
   assert.equal(clearsGovernance(42), true);
   assert.equal(clearsGovernance(null), true);
+});
+
+// The page reads a version only when the pallet exists there and the shared verified list names it.
+test('governance is supported on the verified versions from the pallet on', () => {
+  assert.equal(governanceSupported(38), false);
+  assert.equal(governanceSupported(40), false);
+  assert.equal(governanceSupported(GOVERNANCE_SPEC), true);
+  assert.equal(governanceSupported(42), false, 'a later version is admitted only once the shared list names it');
+  assert.equal(governanceSupported(undefined), false);
 });
