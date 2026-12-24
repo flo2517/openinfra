@@ -3,7 +3,6 @@ package ingressrelay
 import (
 	"context"
 	"crypto/ed25519"
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -34,7 +33,7 @@ type wireMsg struct {
 	ContainerID   string    `json:"container_id,omitempty"`
 	ContainerAddr string    `json:"container_addr,omitempty"`
 	// The challenge answer: the gateway's expiry, the challenge message and the gateway's
-	// signature (base64 for the byte fields), and the Agent's answer.
+	// signature (hex for the byte fields), and the Agent's answer.
 	Expires uint64 `json:"expires,omitempty"`
 	Msg     string `json:"msg,omitempty"`
 	Sig     string `json:"sig,omitempty"`
@@ -288,7 +287,7 @@ func (l *link) Answer(ctx context.Context, lease uint64, gateway [32]byte, expir
 	defer l.unregister(id)
 	err := l.send(wireMsg{
 		Op: "answer", ID: id, Lease: lease, Gateway: hex.EncodeToString(gateway[:]), Expires: expires,
-		Msg: base64.StdEncoding.EncodeToString(msg), Sig: base64.StdEncoding.EncodeToString(sig),
+		Msg: hex.EncodeToString(msg), Sig: hex.EncodeToString(sig),
 	})
 	if err != nil {
 		return nil, err
@@ -298,7 +297,7 @@ func (l *link) Answer(ctx context.Context, lease uint64, gateway [32]byte, expir
 		if !m.OK || m.Answer == "" {
 			return nil, errors.New("ingressrelay: the Agent did not answer the challenge")
 		}
-		return base64.StdEncoding.DecodeString(m.Answer)
+		return hex.DecodeString(m.Answer)
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
