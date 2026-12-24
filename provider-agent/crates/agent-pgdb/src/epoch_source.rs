@@ -209,6 +209,43 @@ impl FinalizedHeight for VerifierChain {
     }
 }
 
+/// DP64: the last start attempt of a database has failed. Its record and its tenant record (the same
+/// container) become Failed, so the heartbeat does not report a database that is down as running.
+fn fail_after_last_attempt(
+    state: &agent_core::local_state::LocalState,
+    database_id: &str,
+) -> Result<(), String> {
+    use agent_core::local_state::WorkloadPhase;
+    let database = state
+        .workload(database_id)
+        .map_err(|error| format!("the record is not read: {error}"))?;
+    let mut records = vec![database.clone()];
+    if let Some(container) = database.container_id.as_deref() {
+        records.extend(
+            state
+                .workloads()
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .filter(|r| {
+                    !agent_core::local_state::is_database_record_id(&r.workload_id)
+                        && r.container_id.as_deref() == Some(container)
+                }),
+        );
+    }
+    for mut record in records {
+        if matches!(
+            record.phase,
+            WorkloadPhase::Starting | WorkloadPhase::Running
+        ) {
+            record.phase = WorkloadPhase::Failed;
+            state
+                .store_workload(&record)
+                .map_err(|error| format!("the failure is not recorded: {error}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// Attempts the start loop makes on one database before it leaves it alone.
 pub const START_ATTEMPTS: u32 = 10;
 
@@ -332,7 +369,14 @@ impl PgDatabaseAdmission {
             let _operation = self.operations.lock().await;
             let now_ms = started.elapsed().as_millis() as u64;
             if let Some((attempts, next_ms)) = memory.get(&id) {
-                if *attempts >= START_ATTEMPTS || now_ms < *next_ms {
+                if *attempts >= START_ATTEMPTS {
+                    // DP64: after the last attempt the database is Failed, not reported as running.
+                    if let Err(error) = fail_after_last_attempt(self.state.as_ref(), &id) {
+                        pass.refused.push((id.clone(), error));
+                    }
+                    continue;
+                }
+                if now_ms < *next_ms {
                     continue;
                 }
             }

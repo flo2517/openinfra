@@ -2864,6 +2864,34 @@ mod start_pass_tests {
         assert_eq!(starts(&h.engine), START_ATTEMPTS as usize);
     }
 
+    /// DP64: once the last start attempt has failed, the database is Failed, not left Starting or Running.
+    #[tokio::test]
+    async fn dp64_after_the_last_attempt_the_database_is_failed() {
+        let h = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+        });
+        let mut memory = Default::default();
+        for _ in 0..START_ATTEMPTS {
+            let pass = h
+                .admission
+                .start_pass(&mut memory, &gate_allowing(), Instant::now())
+                .await;
+            assert_eq!(pass.started.len(), 1);
+            for entry in memory.values_mut() {
+                entry.1 = 0;
+            }
+        }
+        // The next pass finds the limit reached: the database is Failed, so the heartbeat does not report it running.
+        let _ = h
+            .admission
+            .start_pass(&mut memory, &gate_allowing(), Instant::now())
+            .await;
+        let record = h.admission.state.workload(DATABASE_ID).expect("record");
+        assert_eq!(record.phase, agent_core::local_state::WorkloadPhase::Failed);
+    }
+
     /// DP37: the record is read after the operation lock is taken. A tenant's stop that lands while
     /// the loop waits for the lock wins.
     #[tokio::test]
