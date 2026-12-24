@@ -129,6 +129,11 @@ jobs:
             --landlock-rules "path=$P/root/vm1,access=rw" "path=$P/root/fw.bin,access=r" 2>&1 | head -4 || true
           python3 -I "$GITHUB_WORKSPACE/provider-agent/crates/agent-executor/vm-proof/check_probe.py" "$P/confined.jsonl" "$P/unconfined.jsonl"
 
+      - name: Per-VM uid proof, distinct uids and a shared uid
+        run: |
+          bash "$GITHUB_WORKSPACE/provider-agent/crates/agent-executor/vm-proof/run_uid_proof.sh" \
+            "$RUNNER_TEMP/uid-proof" "$GITHUB_WORKSPACE/provider-agent/crates/agent-executor/vm-proof"
+
       - name: Boot one VM with cloud-hypervisor and wait for the marker on its serial port
         run: |
           cd "$RUNNER_TEMP/vm"

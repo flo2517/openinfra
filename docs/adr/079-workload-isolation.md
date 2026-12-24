@@ -218,14 +218,36 @@ with their own addressing.
    shared isolation table (section 1) already applies to it.
 6. **Folders (VH2, VH9).** Each VM has its own folder under `/var/lib/openinfra-vm`, outside the
    Agent's state directory (`.openinfra-state`, root-only). The folder holds the VM's socket, copy,
-   seed and guard file, and is handed to the VMM account by descriptor. The slot record sits in the
-   sockets root, which the VMM cannot write. A folder under the state directory is refused.
+   seed and guard file. It is mode 0700 and owned by the VM's own uid (item 10), and the file
+   handover is by descriptor. The slot record sits in the sockets root, which no VMM can write. A
+   folder under the state directory is refused.
 7. **Confinement (VH9).** The VMM runs under Landlock: `--landlock --landlock-rules` grants read and
-   write only on its own folder, its firmware, `/dev/kvm` and `/dev/net/tun`. The Agent refuses the
-   VM backend unless the binary lists `--landlock` and the kernel's LSM list includes `landlock`. There
-   is no unconfined fallback.
+   write only on its own folder, and read only on its firmware. `/dev/kvm` and `/dev/net/tun` are
+   read and write. The Agent refuses the VM backend unless the binary lists `--landlock` and the
+   kernel's LSM list includes `landlock`. There is no unconfined fallback. Landlock is the second
+   layer: it does not restrict `connect()` to a pathname unix socket, so item 10 is what stops a VMM
+   from reaching another VM's socket.
 8. **Files (VH10).** The copy, the seed and the folder are created without following a link, and
-   their owner and mode are set through the open descriptor, never by path.
+   their owner and mode are set through the open descriptor, never by path. The API socket is mode
+   0600. The VMM listens on a socket the Agent has made owner-only; passing the socket as a
+   descriptor (`--api-socket fd=N`, which cloud-hypervisor v55 accepts) is a later hardening, not
+   part of this amendment.
+10. **Per-VM ids.** Every slot runs as its own numeric uid and gid, which are START+slot from a range
+    the operator reserves: `OPENINFRA_AGENT_VM_ID_RANGE=START-END`. There is no default. The Agent
+    refuses to start the VM backend when the range starts below 1000, includes the nobody ids, holds
+    fewer ids than the slots, or overlaps a user, a group, or a subordinate range in `/etc/passwd`,
+    `/etc/group`, `/etc/subuid` or `/etc/subgid`. A uid is used again only after its VMM is dead and its
+    folder is gone; the slot record is removed last, so the slot is not reused before then. Because
+    no two VMs share a uid, one VMM cannot signal, read, or connect to another, even though every
+    VMM is started by the root Agent.
+11. **Capabilities.** The VMM is started with no capability at all (`--inh-caps=-all`,
+    `--bounding-set=-all`) and with `no_new_privs`. Its tap is owned by its uid, so it opens the tap
+    without `CAP_NET_ADMIN`. Its access to `/dev/kvm` is the `kvm` group.
+12. **Proof.** On the boot-proof runner: (a) a Landlock probe, run confined and unconfined, shows the
+    rules refuse a write to the firmware and any open of another VM's copy, seed or folder, and the
+    same attempts succeed without Landlock; (b) a uid probe shows that with distinct uids a VM cannot
+    connect to, read from, or signal another VM, with or without Landlock, and that all three work when
+    the uids are shared.
 9. **Start and stop.** The guard is loaded before the VMM starts; a failed load, or any later failed
    step, removes what was done. Remove deletes the guard tables, the seed, the guard file, the slot
    record and the folder.

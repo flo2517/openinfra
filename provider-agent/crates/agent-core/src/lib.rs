@@ -1090,13 +1090,12 @@ pub struct ExecutorSettings {
     /// `agent_executor::vm::cloud_hypervisor::VmmSecurityPolicy`.
     #[serde(default = "default_setpriv_binary")]
     pub setpriv_binary: PathBuf,
-    /// Dedicated unprivileged user/group the VMM process runs as -- never
-    /// root, never the Agent's own uid (ADR-033 §6). The operator
-    /// provisions this account; the Agent does not create it.
-    #[serde(default = "default_vmm_account")]
-    pub vmm_user: String,
-    #[serde(default = "default_vmm_account")]
-    pub vmm_group: String,
+    /// ADR-079 amendment 1 (per-VM ids): the numeric uid and gid range the VMs run as,
+    /// written `START-END`. Slot N runs as START+N (uid and gid). Reserved by the operator
+    /// for the VMs alone: no default, the VM backend refuses to start without it, and the
+    /// range must not overlap an existing user, group, or subordinate range.
+    #[serde(default)]
+    pub vm_id_range: Option<String>,
     /// The supplementary group granting `/dev/kvm` access (conventionally
     /// `kvm` on most distributions' udev rules).
     #[serde(default = "default_vmm_kvm_group")]
@@ -1146,10 +1145,6 @@ fn default_secrets_dir() -> PathBuf {
     PathBuf::from("/run/openinfra/secrets")
 }
 
-fn default_vmm_account() -> String {
-    "openinfra-vmm".to_string()
-}
-
 fn default_vmm_kvm_group() -> String {
     "kvm".to_string()
 }
@@ -1185,8 +1180,7 @@ impl Default for ExecutorSettings {
             // see this field's own doc comment.
             vm_enabled: false,
             setpriv_binary: default_setpriv_binary(),
-            vmm_user: default_vmm_account(),
-            vmm_group: default_vmm_account(),
+            vm_id_range: None,
             vmm_kvm_group: default_vmm_kvm_group(),
         }
     }

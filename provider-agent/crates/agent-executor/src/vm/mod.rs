@@ -24,6 +24,7 @@
 pub mod cloud_hypervisor;
 pub mod disk;
 pub mod firewall;
+pub mod ids;
 pub mod image;
 pub mod network;
 pub mod seed;
@@ -164,6 +165,16 @@ impl VmExecutor {
         }
         let subnet = network::VmSubnet::parse(vm_subnet, settings.max_vm_workloads)?;
         subnet.check_no_overlap(&network::host_ipv4_networks()?)?;
+        // ADR-079 amendment 1: each slot's VM runs as its own uid and gid, from a range the
+        // operator reserved. The range must hold every slot and clash with no account on the host.
+        let id_text = settings.vm_id_range.as_deref().ok_or_else(|| {
+            ExecutorError::InvalidRequest(
+                "the VM backend is refused: OPENINFRA_AGENT_VM_ID_RANGE is not set".to_string(),
+            )
+        })?;
+        let ids = ids::IdRange::parse(id_text)?;
+        ids.check_holds(subnet.slot_capacity())?;
+        ids::check_free_on_host(&ids)?;
         let forwarding =
             std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward").unwrap_or_default();
         if !firewall::ip_forwarding_enabled(&forwarding) {
@@ -182,12 +193,14 @@ impl VmExecutor {
             PathBuf::new(),
             cloud_hypervisor::VmmSecurityPolicy {
                 setpriv_binary: settings.setpriv_binary.clone(),
-                user: settings.vmm_user.clone(),
-                group: settings.vmm_group.clone(),
                 kvm_group: settings.vmm_kvm_group.clone(),
                 seccomp: true,
             },
-            Some(cloud_hypervisor::VmNetwork { subnet, runner }),
+            Some(cloud_hypervisor::VmNetwork {
+                subnet,
+                runner,
+                ids,
+            }),
         )?);
         if settings.vm_disk_limit_bytes == 0
             || settings.vm_disk_limit_bytes > disk::MAX_VM_DISK_BYTES

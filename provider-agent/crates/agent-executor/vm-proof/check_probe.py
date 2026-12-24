@@ -7,13 +7,14 @@ import sys
 confined = {r["attempt"]: r["result"] for r in map(json.loads, open(sys.argv[1]))}
 unconfined = {r["attempt"]: r["result"] for r in map(json.loads, open(sys.argv[2]))}
 
+# Landlock v1 does not restrict connect() to a pathname unix socket, so the socket connect
+# is not expected to be denied here. It is refused by the per-VM uid, see run_uid_proof.sh.
 expect_denied = [
     "firmware_write",
     "other_copy_read",
     "other_copy_write",
     "other_seed_read",
     "other_socket_open",
-    "other_socket_connect",
     "other_folder_create",
 ]
 expect_allowed = ["own_copy_write", "own_create_file", "firmware_read"]
