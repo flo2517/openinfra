@@ -133,8 +133,8 @@ func hmacOf(key []byte, label string) []byte {
 }
 
 func TestConnectionStringNeverSkipsVerification(t *testing.T) {
-	s := ConnectionString("tenant_app", "0123.pgdb.openinfra.internal", "tenantdb", "/run/tenant/root.pem")
-	for _, want := range []string{"sslmode=verify-full", "channel_binding=disable", "sslrootcert="} {
+	s := ConnectionString("tenant_app", "0123.pgdb.openinfra.internal", "10.254.0.2", "tenantdb", "/run/tenant/root.pem")
+	for _, want := range []string{"sslmode=verify-full", "channel_binding=disable", "sslrootcert=", "hostaddr=10.254.0.2"} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("connection string lacks %q: %s", want, s)
 		}
@@ -230,3 +230,14 @@ const (
 	testID4 = "0123abcd-0000-4000-8000-000000000004"
 	testID5 = "0123abcd-0000-4000-8000-000000000005"
 )
+
+// The name in the connection string is the certificate's name; the address only travels as hostaddr.
+func TestConnectionStringKeepsTheNameAndGivesTheAddressApart(t *testing.T) {
+	s := ConnectionString("tenant", "0123.pgdb.openinfra.internal", "10.254.0.2", "app", "/root.pem")
+	if !strings.Contains(s, "@0123.pgdb.openinfra.internal:5432/") {
+		t.Fatalf("the name is not the host: %s", s)
+	}
+	if strings.Contains(s, "@10.254.0.2") {
+		t.Fatalf("the address replaced the name: %s", s)
+	}
+}
