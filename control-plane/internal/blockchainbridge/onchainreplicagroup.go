@@ -1,10 +1,12 @@
 package blockchainbridge
 
 // ADR-038 Amendment 1 (ADR-056 Phase 1): the Go mirror of pallet-scheduling's
-// schedule_replica_group call encoding. Encoding only. This bridge does not
-// submit replica groups yet: the runtime call is not on a live chain until the
-// runtime PR lands, and the submission path waits for that. The encoder is
-// pinned by a golden vector so the layout cannot drift silently.
+// schedule_replica_group call encoding. The runtime call is live (spec 36 added
+// it; main is at spec 42). This file encodes the call and reads the group record.
+// The tenant client submits groups (pkg/tenantclient's SubmitGroup, tenantctl
+// schedule-group). This Control Plane bridge does not submit groups yet
+// (ScheduleReplicaGroup is not wired into the orchestrator). The encoder is pinned
+// by a golden vector so the layout cannot drift silently.
 //
 // Call layout (pallet-scheduling's #[pallet::call_index(5)]):
 //
@@ -167,6 +169,13 @@ func ScheduledGroupStorageKey(consumer, commitment [32]byte) string {
 // encoded call without its two index bytes and the 32-byte commitment.
 func replicaGroupRequestHash(call []byte) [32]byte {
 	return blake2b.Sum256(call[2+32:])
+}
+
+// ReplicaGroupRequestHash is the request hash the pallet records for a
+// schedule_replica_group call: the record stores it, so a client can tell its
+// own placement from another request that used the same group commitment.
+func ReplicaGroupRequestHash(call []byte) [32]byte {
+	return replicaGroupRequestHash(call)
 }
 
 // decodeScheduledGroup reads a ScheduledGroup value: request_hash(32) ++
@@ -353,4 +362,11 @@ func sameGroupRequest(decision ReplicaGroupDecision, call []byte) (ReplicaGroupD
 		return ReplicaGroupDecision{}, ErrGroupCommitmentTaken
 	}
 	return decision, nil
+}
+
+// DecodeScheduledGroup reads a ScheduledGroups value at the finalized head:
+// the request hash, the replicas' workload hashes and the lease ids, in
+// replica order.
+func DecodeScheduledGroup(value []byte) (requestHash [32]byte, hashes [][32]byte, leases []uint64, err error) {
+	return decodeScheduledGroup(value)
 }
