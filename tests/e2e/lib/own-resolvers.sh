@@ -10,14 +10,18 @@
 # good.<zone> is signed. bad.<zone> is added after signing, so it has no signature in a signed
 # zone, and a validating resolver answers SERVFAIL for it. Those are the start check's two names.
 #
-# Sets: own_resolvers_dir, own_zone, own_ca_file, own_server_name, own_dot_addrs (three host:port).
+# Each resolver has its own TLS server name in its own registered domain (op-alpha.test, op-beta.test,
+# op-gamma.test), because the gateway refuses two resolvers in one registered domain (three operators).
+# All three names are on the one test certificate.
+#
+# Sets: own_resolvers_dir, own_zone, own_ca_file, own_server_names (three names), own_dot_addrs (three host:port).
 # Needs nsd, unbound, stunnel4, bind9utils (dnssec-keygen, dnssec-signzone, dnssec-dsfromkey) and openssl.
 own_resolvers_start() {
   local dir="$1" zone="$2" i addr ksk ds_line ds_rdata
   own_zone="$zone"
   own_resolvers_dir="$dir"
   own_ca_file="$dir/ca.crt"
-  own_server_name="resolver.$zone"
+  own_server_names=("ns.op-alpha.test" "ns.op-beta.test" "ns.op-gamma.test")
   own_dot_addrs=("127.0.0.1:8530" "127.0.0.2:8531" "127.0.0.3:8532")
   mkdir -p "$dir/zone" "$dir/unbound" "$dir/nsd"
 
@@ -25,9 +29,9 @@ own_resolvers_start() {
   openssl req -x509 -newkey ed25519 -nodes -keyout "$dir/ca.key" -out "$dir/ca.crt" -days 2 \
     -subj "/CN=e2e own-domain test CA" -addext "basicConstraints=critical,CA:TRUE" 2>/dev/null || return 1
   openssl req -newkey ed25519 -nodes -keyout "$dir/tls.key" -out "$dir/tls.csr" \
-    -subj "/CN=$own_server_name" 2>/dev/null || return 1
+    -subj "/CN=${own_server_names[0]}" 2>/dev/null || return 1
   openssl x509 -req -in "$dir/tls.csr" -CA "$dir/ca.crt" -CAkey "$dir/ca.key" -CAcreateserial -days 2 \
-    -extfile <(printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\n' "$own_server_name") \
+    -extfile <(printf 'subjectAltName=DNS:%s,DNS:%s,DNS:%s\nextendedKeyUsage=serverAuth\n' "${own_server_names[@]}") \
     -out "$dir/tls.crt" 2>/dev/null || return 1
 
   # The TLS front end's key and certificate in one file (stunnel wants both).

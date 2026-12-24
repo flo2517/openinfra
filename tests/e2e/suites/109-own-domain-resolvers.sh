@@ -29,23 +29,24 @@ sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nsd unbound bind9util
 
 stack_dir="$(mktemp -d)"
 register_cleanup "own_resolvers_stop; rm -rf \"$stack_dir\""
-zone="e2e109$RANDOM.test"
+zone="e2e109$RANDOM.example"
 
 own_resolvers_start "$stack_dir/res" "$zone" || fail "the local resolvers did not start (see $stack_dir/res)"
 
 check_resolver() {
-  local addr="$1" port="$2" name="$3" out
-  out="$(kdig +tls +tls-ca="$own_ca_file" +tls-hostname="$own_server_name" "@$addr" -p "$port" "$name" TXT +dnssec 2>&1)" || true
+  local addr="$1" port="$2" server="$3" name="$4" out
+  out="$(kdig +tls +tls-ca="$own_ca_file" +tls-hostname="$server" "@$addr" -p "$port" "$name" TXT +dnssec 2>&1)" || true
   printf '%s\n' "$out"
 }
 
 for i in 0 1 2; do
   addr="${own_dot_addrs[$i]%:*}"
   port="${own_dot_addrs[$i]#*:}"
-  good="$(check_resolver "$addr" "$port" "good.$zone")"
+  server="${own_server_names[$i]}"
+  good="$(check_resolver "$addr" "$port" "$server" "good.$zone")"
   grep -q 'status: NOERROR' <<<"$good" || fail "resolver $addr:$port did not answer good.$zone with NOERROR: $good"
-  grep -qE ';; flags:.* ad' <<<"$good" || fail "resolver $addr:$port did not set AD for good.$zone (it does not validate): $good"
-  bad="$(check_resolver "$addr" "$port" "bad.$zone")"
+  grep -qiE ';; flags:.* ad( |$)' <<<"$good" || fail "resolver $addr:$port did not set AD for good.$zone (it does not validate): $good"
+  bad="$(check_resolver "$addr" "$port" "$server" "bad.$zone")"
   grep -q 'status: SERVFAIL' <<<"$bad" || fail "resolver $addr:$port did not answer bad.$zone with SERVFAIL: $bad"
   log "resolver $addr:$port validates: good.$zone AD, bad.$zone SERVFAIL"
 done
