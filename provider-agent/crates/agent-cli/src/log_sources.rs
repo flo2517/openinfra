@@ -22,8 +22,7 @@ use crate::log_starter::{LogSources, StorageNode};
 
 pub struct ChainLogSources {
     verifier: Arc<dyn ChainVerifier>,
-    /// The last finalized head the background reader saw, with when it saw it (SG58). The grant
-    /// check reads this cell; it never blocks on the chain from inside a task.
+    /// The finalized head, read by a background task (SG58). `finalized` never waits on the chain.
     head: FinalizedHeadCache,
     delivery: Arc<SpecDelivery>,
     provider: [u8; 32],
@@ -90,7 +89,7 @@ impl LogSources for ChainLogSources {
     }
 
     fn finalized(&self) -> Option<(u64, [u8; 32])> {
-        // None when the reader has not seen a head for HEAD_MAX_AGE: the grant then waits (SG58).
+        // Read from the cache, never from the chain: the grant check runs inside a task (SG58).
         self.head.get().map(|head| (head.number, head.hash))
     }
 

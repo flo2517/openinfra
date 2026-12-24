@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -285,31 +286,35 @@ func TestAnOlderRuntimeIsReportedAsNotKeepingHistory(t *testing.T) {
 // A module error means another error on another runtime, so its name is used
 // only on the version the names were generated for.
 func TestErrorNamesAreUsedOnlyOnTheirOwnVersion(t *testing.T) {
+	const other = RuntimeNamesSpec + 1
+	otherSpec := fmt.Sprintf("spec %d", other)
 	if got := errorNamer(RuntimeNamesSpec)(17, 0); got != "Escrow.Paused" {
 		t.Fatalf("on spec %d the error is named %q", RuntimeNamesSpec, got)
 	}
-	got := errorNamer(43)(17, 0)
-	if got == "Escrow.Paused" || !strings.HasPrefix(got, "pallet 17 error 0") || !strings.Contains(got, "spec 43") {
-		t.Fatalf("on spec 43 the error is named %q, want the bare indices and the reason", got)
+	got := errorNamer(other)(17, 0)
+	if got == "Escrow.Paused" || !strings.HasPrefix(got, "pallet 17 error 0") || !strings.Contains(got, otherSpec) {
+		t.Fatalf("on %s the error is named %q, want the bare indices and the reason", otherSpec, got)
 	}
 	data := []byte{3, 17, 0, 0, 0, 0, 9}
-	if name, size, err := decodeDispatchErrorWith(data, errorNamer(43)); err != nil || size != 6 || !strings.HasPrefix(name, "pallet 17 error 0") {
-		t.Fatalf("dispatch error on spec 43: %q, %d, %v", name, size, err)
+	if name, size, err := decodeDispatchErrorWith(data, errorNamer(other)); err != nil || size != 6 || !strings.HasPrefix(name, "pallet 17 error 0") {
+		t.Fatalf("dispatch error on %s: %q, %d, %v", otherSpec, name, size, err)
 	}
 }
 
 // A call index means another call on another runtime, so the names are used
 // only on the version they were generated for.
 func TestCallNamesAreUsedOnlyOnTheirOwnVersion(t *testing.T) {
+	const other = RuntimeNamesSpec + 1
+	namesSpec, otherSpec := fmt.Sprintf("spec %d", RuntimeNamesSpec), fmt.Sprintf("spec %d", other)
 	index := [2]byte{0, 9}
 	if got := CallNameAt(RuntimeNamesSpec, index); got != "System.authorize_upgrade" {
 		t.Fatalf("on spec %d the call is named %q", RuntimeNamesSpec, got)
 	}
-	got := CallNameAt(43, index)
+	got := CallNameAt(other, index)
 	if got == "System.authorize_upgrade" || !strings.HasPrefix(got, "pallet 0 call 9") {
-		t.Fatalf("on spec 43 the call is named %q, want the bare indices", got)
+		t.Fatalf("on %s the call is named %q, want the bare indices", otherSpec, got)
 	}
-	if !strings.Contains(got, "spec 42") || !strings.Contains(got, "spec 43") {
-		t.Errorf("on spec 43 the reason is missing: %q", got)
+	if !strings.Contains(got, namesSpec) || !strings.Contains(got, otherSpec) {
+		t.Errorf("on %s the reason is missing: %q", otherSpec, got)
 	}
 }
