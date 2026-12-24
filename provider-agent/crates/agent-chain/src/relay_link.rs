@@ -22,8 +22,9 @@ use tracing::{info, warn};
 
 use crate::ingress_wiring::{RunningContainer, RunningContainers};
 use crate::relay_wire::{
-    answered_frame, checked_frame, envelope, parse_answer, parse_check, remove_frame, set_frame,
-    AnswerRequest, Check, RelayLine, RelayWireError, MAX_RELAY_FRAME,
+    answered_frame, checked_frame, envelope, parse_answer, parse_check, parse_statement,
+    remove_frame, set_frame, statement_frame, AnswerRequest, Check, RelayLine, RelayWireError,
+    StatementRequest, MAX_RELAY_FRAME,
 };
 
 /// How long a check waits for Docker. The relay gives up after one second; no answer in time is
@@ -79,6 +80,11 @@ pub trait ChallengeAnswerer: Send + Sync {
         msg: &[u8],
         sig: &[u8; 64],
     ) -> Option<Vec<u8>>;
+
+    /// The provider's composite key statement (statement-wire.md). None refuses. The default refuses.
+    async fn statement(&self, _lease: u64, _gateway: [u8; 32], _expires: u64) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 impl State {
@@ -376,6 +382,16 @@ impl RelayLink {
                     }
                     Err(_) => self.reply_answer(id, req.id, None),
                 },
+                Request::Statement(req) => match Arc::clone(&answering).try_acquire_owned() {
+                    Ok(permit) => {
+                        let this = self.clone();
+                        tokio::spawn(async move {
+                            this.answer_statement(id, req).await;
+                            drop(permit);
+                        });
+                    }
+                    Err(_) => self.reply_statement(id, req.id, None),
+                },
                 // Point 8: an op this Agent does not know is answered ok: false, and the link stays open.
                 Request::Unknown(request) => self.reply_answer(id, request, None),
             }
@@ -404,6 +420,32 @@ impl RelayLink {
             _ => None,
         };
         self.reply_answer(id, req.id, answer);
+    }
+
+    /// The provider's key statement for a gateway the relay verified. The Agent answers only for a
+    /// lease it runs, and within the answerer's own limits.
+    async fn answer_statement(self, id: u64, req: StatementRequest) {
+        let answerer = self.state().answerer.clone();
+        let runs = self.endpoint(req.lease).is_some();
+        let statement = match answerer {
+            Some(answerer) if runs => tokio::time::timeout(
+                ANSWER_WITHIN,
+                answerer.statement(req.lease, req.gateway, req.expires),
+            )
+            .await
+            .ok()
+            .flatten(),
+            _ => None,
+        };
+        self.reply_statement(id, req.id, statement);
+    }
+
+    /// Writes the statement reply on the link it came from, if that link is still the held one.
+    fn reply_statement(&self, link: u64, request: u64, statement: Option<Vec<u8>>) {
+        let mut state = self.state();
+        if state.link.as_ref().is_some_and(|held| held.id == link) {
+            state.send(statement_frame(request, statement.as_deref()));
+        }
     }
 
     /// Writes the answer on the link it came from, if that link is still the held one.
@@ -517,6 +559,7 @@ fn is(found: &RunningContainer, port: u16, id: &str, address: &str) -> bool {
 enum Request {
     Check(Check),
     Answer(AnswerRequest),
+    Statement(StatementRequest),
     /// An op this Agent does not know, or a malformed request, answered with its id.
     Unknown(u64),
 }
@@ -540,6 +583,10 @@ async fn next_request(from: &mut OwnedReadHalf) -> Option<Request> {
         },
         "answer" => match parse_answer(&body) {
             Some(req) => Request::Answer(req),
+            None => Request::Unknown(id),
+        },
+        "statement" => match parse_statement(&body) {
+            Some(req) => Request::Statement(req),
             None => Request::Unknown(id),
         },
         _ => Request::Unknown(id),

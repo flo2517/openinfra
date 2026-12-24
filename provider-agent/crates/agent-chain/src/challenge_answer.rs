@@ -5,7 +5,7 @@
 //! it runs now, the host:port it publishes for that lease, the expiry, the gateway's transport key
 //! as the registry holds it, the signature, the nonce, and its own limits. Only then does it sign.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -14,6 +14,7 @@ use agent_core::challenge_gate::{
 };
 use agent_core::composite::CompositeKeyPair;
 use agent_core::endpoint_proof::{self, Challenge};
+use agent_core::provider_key_statement::sign_statement;
 
 use crate::gateway_registry::read_gateway_entry;
 use crate::relay_link::ChallengeAnswerer;
@@ -28,6 +29,8 @@ pub struct GatewayChallenges {
     account: [u8; 32],
     /// The finalized chain the registry entry and head are read from. None refuses every answer.
     chain: Option<Arc<dyn ChainVerifier>>,
+    /// The statement budget (statement-wire.md, section 5). Its own lock, never held across a read.
+    statements: Mutex<StatementBudget>,
 }
 
 impl GatewayChallenges {
@@ -44,6 +47,7 @@ impl GatewayChallenges {
             genesis,
             account,
             chain,
+            statements: Mutex::new(StatementBudget::default()),
         }
     }
 
@@ -105,8 +109,65 @@ impl GatewayChallenges {
     }
 }
 
+/// Statements a gateway may be given: 10 a minute per gateway, 60 a minute in all (statement-wire.md,
+/// section 5). A request refused by the budget spends nothing.
+pub const STATEMENTS_PER_GATEWAY: usize = 10;
+pub const STATEMENTS_TOTAL: usize = 60;
+const STATEMENT_WINDOW_SECS: u64 = 60;
+/// How far ahead of this Agent's clock a statement request's expiry may be (statement-wire.md, section 1).
+pub const STATEMENT_MAX_LIFETIME_SECS: u64 = 60;
+
+/// The statement budget: a sliding window of one minute, per gateway and in all.
+#[derive(Default)]
+pub struct StatementBudget {
+    per_gateway: HashMap<[u8; 32], VecDeque<u64>>,
+    total: VecDeque<u64>,
+}
+
+fn prune(window: &mut VecDeque<u64>, now: u64) {
+    while window
+        .front()
+        .is_some_and(|at| now.saturating_sub(*at) >= STATEMENT_WINDOW_SECS)
+    {
+        window.pop_front();
+    }
+}
+
+impl StatementBudget {
+    /// Takes one statement for `gateway` at `now` (unix seconds), or refuses when either budget is spent.
+    pub fn take(&mut self, gateway: [u8; 32], now: u64) -> bool {
+        prune(&mut self.total, now);
+        let window = self.per_gateway.entry(gateway).or_default();
+        prune(window, now);
+        if window.len() >= STATEMENTS_PER_GATEWAY || self.total.len() >= STATEMENTS_TOTAL {
+            return false;
+        }
+        window.push_back(now);
+        self.total.push_back(now);
+        true
+    }
+}
+
+/// Whether a statement request's expiry is in force and not too far ahead (statement-wire.md, section 1).
+pub fn statement_expiry_ok(expires: u64, wall: u64) -> bool {
+    expires > wall && expires <= wall.saturating_add(STATEMENT_MAX_LIFETIME_SECS)
+}
+
 #[async_trait::async_trait]
 impl ChallengeAnswerer for GatewayChallenges {
+    async fn statement(&self, _lease: u64, gateway: [u8; 32], expires: u64) -> Option<Vec<u8>> {
+        // The relay has checked that this Agent runs the lease before it asks.
+        let wall = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+        if !statement_expiry_ok(expires, wall) {
+            return None;
+        }
+        let admitted = self.statements.lock().ok()?.take(gateway, wall);
+        if !admitted {
+            return None;
+        }
+        sign_statement(&self.key, &self.genesis).ok()
+    }
+
     async fn answer(
         &self,
         lease: u64,
@@ -336,5 +397,138 @@ mod tests {
         assert!(a
             .answer_with(unbonded, 100, WALL, 9, Some(HOST), [5; 32], EXP, &msg, &sig)
             .is_none());
+    }
+}
+
+#[cfg(test)]
+mod statement_tests {
+    use super::*;
+    use agent_core::composite::ParamSet;
+    use agent_core::provider_key_statement::{statement_len, verify_statement};
+    use ed25519_dalek::{Signature, SigningKey, Verifier};
+
+    const VECTOR: &str = include_str!(
+        "../../../../control-plane/internal/challengeframe/testdata/statement-wire.json"
+    );
+
+    fn vector() -> serde_json::Value {
+        serde_json::from_str(VECTOR).expect("the statement vector is JSON")
+    }
+
+    fn field(v: &serde_json::Value, name: &str) -> Vec<u8> {
+        hex::decode(v[name].as_str().expect("a hex field")).expect("hex")
+    }
+
+    #[test]
+    fn the_vector_statement_has_the_fixed_length_binds_the_genesis_and_verifies() {
+        let v = vector();
+        let statement = field(&v, "statement_hex");
+        assert_eq!(statement.len(), statement_len());
+        assert_eq!(statement.len(), 5389);
+        assert_eq!(&statement[..32], field(&v, "genesis_hex").as_slice());
+        let key =
+            CompositeKeyPair::from_seed(ParamSet::Composite65, &field(&v, "provider_seed_hex"))
+                .expect("the vector's provider seed");
+        assert_eq!(
+            verify_statement(&statement).expect("the vector verifies"),
+            key.public_key()
+        );
+    }
+
+    #[test]
+    fn the_vector_fingerprint_is_the_blake2b_of_the_composite_key() {
+        let v = vector();
+        let public = field(&v, "composite_public_hex");
+        assert_eq!(public.len(), 1984, "Ed25519 plus ML-DSA-65 public key");
+        let fingerprint = field(&v, "fingerprint_hex");
+        assert_eq!(
+            CompositeKeyPair::from_seed(ParamSet::Composite65, &field(&v, "provider_seed_hex"))
+                .unwrap()
+                .short_id()
+                .to_vec(),
+            fingerprint
+        );
+        assert_eq!(
+            agent_core::composite::short_id(&public).to_vec(),
+            fingerprint
+        );
+    }
+
+    #[test]
+    fn the_vector_reply_is_a_length_then_the_statement() {
+        let v = vector();
+        let reply = field(&v, "reply_hex");
+        assert_eq!(u16::from_be_bytes([reply[0], reply[1]]) as usize, 5389);
+        assert_eq!(&reply[2..], field(&v, "statement_hex").as_slice());
+    }
+
+    #[test]
+    fn the_vector_request_has_the_documented_layout_and_a_valid_gateway_signature() {
+        let v = vector();
+        let request = field(&v, "request_hex");
+        assert_eq!(request.len(), 113);
+        assert_eq!(request[0], 0x03);
+        assert_eq!(&request[1..33], field(&v, "gateway_account_hex").as_slice());
+        let lease = u64::from_be_bytes(request[33..41].try_into().unwrap());
+        let expires = u64::from_be_bytes(request[41..49].try_into().unwrap());
+        assert_eq!(lease, v["lease"].as_u64().unwrap());
+        assert_eq!(expires, v["expires"].as_u64().unwrap());
+        let seed: [u8; 32] = field(&v, "gateway_seed_hex").try_into().unwrap();
+        let signing = SigningKey::from_bytes(&seed);
+        assert_eq!(
+            signing.verifying_key().to_bytes().as_slice(),
+            field(&v, "gateway_account_hex").as_slice()
+        );
+        let mut message = b"openinfra/gateway-statement-auth/v1\0".to_vec();
+        message.extend_from_slice(&request[1..33]);
+        message.extend_from_slice(&request[41..49]);
+        message.extend_from_slice(&request[33..41]);
+        let signature: [u8; 64] = request[49..113].try_into().unwrap();
+        signing
+            .verifying_key()
+            .verify(&message, &Signature::from_bytes(&signature))
+            .expect("the vector's request is signed by the gateway's transport key");
+    }
+
+    #[test]
+    fn a_gateway_is_given_at_most_ten_statements_a_minute() {
+        let mut budget = StatementBudget::default();
+        let gateway = [7u8; 32];
+        for _ in 0..STATEMENTS_PER_GATEWAY {
+            assert!(budget.take(gateway, 100));
+        }
+        assert!(!budget.take(gateway, 100), "the eleventh is refused");
+        assert!(
+            budget.take([8u8; 32], 100),
+            "another gateway has its own budget"
+        );
+        assert!(budget.take(gateway, 160), "the window has passed");
+    }
+
+    #[test]
+    fn the_total_is_sixty_a_minute_across_gateways() {
+        let mut budget = StatementBudget::default();
+        let mut given = 0;
+        for i in 0..20u8 {
+            for _ in 0..STATEMENTS_PER_GATEWAY {
+                if budget.take([i; 32], 5) {
+                    given += 1;
+                }
+            }
+        }
+        assert_eq!(given, STATEMENTS_TOTAL);
+    }
+
+    #[test]
+    fn an_expiry_must_be_in_force_and_at_most_a_minute_ahead() {
+        assert!(statement_expiry_ok(130, 100));
+        assert!(
+            !statement_expiry_ok(100, 100),
+            "an expired request is refused"
+        );
+        assert!(
+            !statement_expiry_ok(161, 100),
+            "an expiry more than 60 s ahead is refused"
+        );
     }
 }

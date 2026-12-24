@@ -2480,11 +2480,14 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     match agent_core::endpoint_publisher::record_endpoint(&lease_endpoint) {
                         Err(error) => error!(%error, "lease records are NOT published: the advertised endpoint is refused"),
                         Ok(host_port) => {
-                            let seed = Ed25519IdentityManager::new(lease_key_path.clone())?.ed25519_seed();
-                            let pin = endpoint_publish::tls_key_pin(
-                                std::str::from_utf8(&certificate)
-                                    .map_err(|_| anyhow::anyhow!("the serving certificate is not PEM"))?,
-                            )?;
+                            let lease_identity = Ed25519IdentityManager::new(lease_key_path.clone())?;
+                            let seed = lease_identity.ed25519_seed();
+                            // CF17: the record names the Agent's composite key by its BLAKE2b-256 (ADR-050
+                            // short id), the key that signs the statement the gateway pins. The TLS key pin
+                            // above is the endpoint record's own key, not this one.
+                            let fingerprint = lease_identity.composite_identity()?.short_id();
+                            info!(fingerprint = %hex::encode(fingerprint), "lease record key fingerprint (BLAKE2b-256 of the composite public key)");
+                            info!(fingerprint = %hex::encode(fingerprint), "lease record key fingerprint (BLAKE2b-256 of the composite public key)");
                             let store_path = PathBuf::from(format!(
                                 "{}-lease-signed-at",
                                 lease_state_path.display()
@@ -2492,7 +2495,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                             let inputs = lease_records::Inputs {
                                 account: chain_account.unwrap_or_default(),
                                 seed,
-                                key_fingerprint: pin,
+                                key_fingerprint: fingerprint,
                                 host_port,
                                 store_path,
                             };
