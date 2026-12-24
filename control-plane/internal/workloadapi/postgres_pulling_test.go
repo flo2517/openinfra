@@ -122,3 +122,35 @@ func TestAPullingMarkerEndsWhenTheAgentNoLongerSaysPulling(t *testing.T) {
 		t.Fatalf("after the marker ends the owner's other deployment must be claimed, got %v", found)
 	}
 }
+
+// CP4: two deployments of one owner on one provider that both hold the marker must both be claimable
+// again, or neither is ever asked again. A third, unmarked deployment of that owner still waits.
+func TestTwoMarkedDeploymentsOfOneOwnerAreBothClaimableAndAThirdWaits(t *testing.T) {
+	ctx, pool := newCapacityTestPool(t)
+	owner := insertOwner(t, ctx, pool)
+	provider := uuid.NewString()
+	insertProvider(t, ctx, pool, provider)
+
+	first := placeWorkload(t, ctx, pool, owner, provider, "DEPLOYING", "AGENT_PULLING")
+	second := placeWorkload(t, ctx, pool, owner, provider, "DEPLOYING", "AGENT_PULLING")
+	third := placeWorkload(t, ctx, pool, owner, provider, "LEASED", "")
+
+	repository := workloadapi.NewPostgresRepository(pool)
+	claimed := map[string]bool{}
+	for {
+		item, err := repository.ClaimWork(ctx, "worker", time.Minute, workloadapi.ClaimScope{})
+		if errors.Is(err, workloadapi.ErrNotFound) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		claimed[item.WorkloadID] = true
+	}
+	if !claimed[first] || !claimed[second] {
+		t.Fatalf("both marked deployments must be claimable again, got %v", claimed)
+	}
+	if claimed[third] {
+		t.Fatalf("the owner's unmarked deployment must wait while two of its pulls are marked on the provider")
+	}
+}

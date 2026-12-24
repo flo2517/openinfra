@@ -56,7 +56,9 @@ func (r *PostgresRepository) ClaimWork(ctx context.Context, workerID string, lea
 		  AND (provider_id IS NULL OR provider_id = '' OR provider_id <> ALL($4::text[]))
 		  AND (state = 'STOPPING' OR NOT (
 		        COALESCE(owner_id::text, '') || '|' || COALESCE(provider_id, '') = ANY($5::text[])))
-		  AND (state = 'STOPPING' OR NOT EXISTS (
+		  -- CP4: a marked deployment is never held back by another marked one, so every marked row is
+		  -- asked again; an unmarked one still waits behind a marked one of its owner on the provider.
+		  AND (state = 'STOPPING' OR error_code = 'AGENT_PULLING' OR NOT EXISTS (
 			SELECT 1 FROM workloads AS other
 			WHERE other.owner_id = workloads.owner_id
 			  AND other.provider_id = workloads.provider_id
