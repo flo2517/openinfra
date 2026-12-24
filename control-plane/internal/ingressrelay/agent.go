@@ -21,6 +21,10 @@ import (
 // maxFrame bounds every message on the local socket (section 9a: bounded messages).
 const maxFrame = 8 * 1024
 
+// statementFrame bounds only the reply of the "statement" op: its hex is about 10.8 KB. Every
+// other message, and every write, keeps maxFrame.
+const statementFrame = 12 * 1024
+
 // wireMsg is the local protocol. The Agent sends set, remove, closeall, and the answer to a check.
 // The relay sends check. Every message is a u32 big-endian length, then JSON.
 type wireMsg struct {
@@ -38,6 +42,8 @@ type wireMsg struct {
 	Msg     string `json:"msg,omitempty"`
 	Sig     string `json:"sig,omitempty"`
 	Answer  string `json:"answer,omitempty"`
+	// The key statement reply (hex, 5389 bytes): read with statementFrame, not maxFrame.
+	Statement string `json:"statement,omitempty"`
 }
 
 type wireLine struct {
@@ -69,20 +75,31 @@ func writeFrame(w io.Writer, m wireMsg) error {
 }
 
 func readFrame(r io.Reader) (wireMsg, error) {
+	m, _, err := readFrameSized(r)
+	return m, err
+}
+
+// readFrameSized also returns the body length. A frame longer than maxFrame is read only when it is a
+// "statement" reply, judged by its op after decoding, so the bound for other ops is unchanged.
+func readFrameSized(r io.Reader) (wireMsg, uint32, error) {
 	var m wireMsg
 	var hdr [4]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		return m, err
+		return m, 0, err
 	}
 	n := binary.BigEndian.Uint32(hdr[:])
-	if n == 0 || n > maxFrame {
-		return m, errors.New("ingressrelay: bad frame length")
+	if n == 0 || n > statementFrame {
+		return m, 0, errors.New("ingressrelay: bad frame length")
 	}
 	body := make([]byte, n)
 	if _, err := io.ReadFull(r, body); err != nil {
-		return m, err
+		return m, n, err
 	}
-	return m, json.Unmarshal(body, &m)
+	err := json.Unmarshal(body, &m)
+	if n > maxFrame && m.Op != "statement" {
+		return m, n, errors.New("ingressrelay: frame too large for its op")
+	}
+	return m, n, err
 }
 
 func decodeHex32(s string) ([32]byte, error) {
@@ -182,7 +199,7 @@ func (l *link) read() {
 		l.conn.Close()
 	}()
 	for {
-		m, err := readFrame(l.conn)
+		m, _, err := readFrameSized(l.conn)
 		if err != nil {
 			return
 		}
@@ -217,7 +234,7 @@ func (l *link) read() {
 			l.relay.RemoveGateway(m.Lease, gw)
 		case "closeall":
 			l.relay.CloseAll()
-		case "checked", "answered":
+		case "checked", "answered", "statement":
 			l.pmu.Lock()
 			ch, ok := l.waiting[m.ID]
 			delete(l.waiting, m.ID)
@@ -374,4 +391,23 @@ func ReadCheck(r io.Reader) (id, lease uint64, containerID, containerAddr string
 // WriteChecked answers a check (the Agent's side).
 func WriteChecked(w io.Writer, id uint64, ok bool) error {
 	return writeFrame(w, wireMsg{Op: "checked", ID: id, OK: ok})
+}
+
+// Statement implements StatementAnswerer: the Agent returns the key statement of the lease it runs for
+// a verified gateway. A timeout, a refusal, a wrong length or a broken link is no statement.
+func (l *link) Statement(ctx context.Context, lease uint64, gateway [32]byte, expires uint64) ([]byte, error) {
+	id, ch := l.register()
+	defer l.unregister(id)
+	if err := l.send(wireMsg{Op: "statement", ID: id, Lease: lease, Gateway: hex.EncodeToString(gateway[:]), Expires: expires}); err != nil {
+		return nil, err
+	}
+	select {
+	case m := <-ch:
+		if !m.OK || m.Statement == "" {
+			return nil, errors.New("ingressrelay: the Agent did not return the statement")
+		}
+		return hex.DecodeString(m.Statement)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }

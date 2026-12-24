@@ -34,6 +34,10 @@ const ProofContext = "openinfra/gateway-endpoint-proof/v1"
 // ErrProofRefused is returned when an answer does not prove the endpoint.
 var ErrProofRefused = errors.New("endpoint ownership proof refused")
 
+// ErrBadSignature marks an answer whose composite signature does not verify. Only this error makes the
+// prober recheck a pinned key : a dial or silence does not.
+var ErrBadSignature = errors.New("the answer's signature does not verify")
+
 // Challenge is what the gateway sends and what the answer must commit to.
 type Challenge struct {
 	Nonce              [32]byte // fresh per probe, from crypto/rand
@@ -80,7 +84,7 @@ func NewChallenge(genesis, account [32]byte, lease uint64, block uint64, blockHa
 // finalized block. The key must come from that block, never from the responder.
 func Verify(finalizedKey []byte, c Challenge, answer []byte) error {
 	if err := compositesig.Verify(finalizedKey, ProofContext, c.Message(), answer); err != nil {
-		return fmt.Errorf("%w: %v", ErrProofRefused, err)
+		return fmt.Errorf("%w: %w: %v", ErrProofRefused, ErrBadSignature, err)
 	}
 	return nil
 }
