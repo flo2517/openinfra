@@ -27,6 +27,7 @@ type wireMsg struct {
 	ID            uint64    `json:"id,omitempty"`
 	OK            bool      `json:"ok,omitempty"`
 	Lease         uint64    `json:"lease,omitempty"`
+	Gateway       string    `json:"gateway,omitempty"`
 	Line          *wireLine `json:"line,omitempty"`
 	ContainerID   string    `json:"container_id,omitempty"`
 	ContainerAddr string    `json:"container_addr,omitempty"`
@@ -185,11 +186,21 @@ func (l *link) read() {
 			if err != nil {
 				return
 			}
-			if err := l.relay.SetLine(line); err != nil {
+			// A refused line ends only that line (LH33): an expired or refused line does not end the link.
+			if err := l.relay.SetLine(line); err != nil && !errors.Is(err, ErrRefused) && !errors.Is(err, ErrMalformed) {
 				return
 			}
 		case "remove":
-			l.relay.RemoveLine(m.Lease)
+			// LH25: a remove names the gateway whose line ends; without one, every line of the lease.
+			if m.Gateway == "" {
+				l.relay.RemoveLine(m.Lease)
+				break
+			}
+			gw, err := decodeHex32(m.Gateway)
+			if err != nil {
+				return
+			}
+			l.relay.RemoveGateway(m.Lease, gw)
 		case "closeall":
 			l.relay.CloseAll()
 		case "checked":
@@ -271,9 +282,9 @@ func WriteSet(w io.Writer, l Line) error {
 	return writeFrame(w, wireMsg{Op: "set", Line: &wl})
 }
 
-// WriteRemove sends one remove message (the Agent's side).
-func WriteRemove(w io.Writer, lease uint64) error {
-	return writeFrame(w, wireMsg{Op: "remove", Lease: lease})
+// WriteRemove sends one remove message for one gateway's line of a lease (the Agent's side).
+func WriteRemove(w io.Writer, lease uint64, gateway [32]byte) error {
+	return writeFrame(w, wireMsg{Op: "remove", Lease: lease, Gateway: hex.EncodeToString(gateway[:])})
 }
 
 // ReadCheck reads one check request (the Agent's side).
