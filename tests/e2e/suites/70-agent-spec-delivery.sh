@@ -477,6 +477,17 @@ PY
   new_lease="$(sed -n 's/^lease: *//p' "$new_out" | head -1)"
   [[ "$new_lease" =~ ^[0-9]+$ ]] && grep -q "delivery:.*HTTP 200" "$new_out" \
     || { cat "$new_out" >&2; fail "row E3: the new-key lease was not delivered (see $new_out)"; }
+  # The Agent asks for payment terms before it takes a lease, so the new-key lease is funded as
+  # row 1 funds its own: the same prices, a charge limit of 200, and the same wallet as the submit.
+  new_provider="$(sed -n 's/^provider: *//p' "$new_out" | head -1)"
+  [[ -n "$new_provider" ]] || fail "row E3: no provider for the new-key lease (see $new_out)"
+  "$E2E_BIN_DIR/tenantctl" escrow fund --wallet "$before_seed" --chain "$chain_rpc" \
+    --lease "$new_lease" --provider "$new_provider" --max-charge 200 \
+    --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 \
+    --schema 1 --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --network-mb-per-second 0 \
+    --yes >"$new_out.escrow" 2>&1 \
+    || { cat "$new_out.escrow" >&2; fail "row E3: tenantctl escrow fund failed for the new-key lease"; }
+  echo "row E3  the new-key lease's escrow is funded (lease $new_lease)"
   wait_until 180 3 "the Agent to deploy the spec sealed to the new key" deployed_from_spec "$new_workload" \
     || { grep -E "$new_lease" "$agent_dir/start.log" | tail -20 >&2 || true
          echo "row E3: the Agent's log, last 200 lines:" >&2; tail -n 200 "$agent_dir/start.log" >&2 || true
