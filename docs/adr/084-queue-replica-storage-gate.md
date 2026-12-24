@@ -129,3 +129,27 @@ the missing entries from healthy replicas, in order, and each replayed entry is 
 
 Open points for review: the height window length, the answer size limit, and whether a body read from a peer is counted as an
 answer or only as a source.
+
+## Amendment 3: TLS for the queue nodes (QG77, design, proposed)
+
+The queue node listens on loopback without TLS (QG77). This amendment is the design for the first real network. No code follows
+until it is accepted.
+
+Decisions:
+
+- **TLS 1.3 on both sides** (QG92). Both the node and its client require TLS 1.3. The TLS session ends in the node itself. The
+  node key is never given to a proxy or a sidecar.
+- **The replica certificate travels inside the TLS handshake** (QG93). The node's certificate chain carries the replica certificate
+  (provider-signed, naming the node key, purpose and expiry). The client checks everything before it sends a request: the chain
+  names the provider it expects, not just any member of the replica set. There is no fallback to a plain connection.
+- **No rotation counter.** The replica certificate is signed by the provider's present key. A retired key can never sign again, so a
+  certificate under it can never become valid again, and the format does not change.
+- **Renewal by the Agent** (QG94). The certificate ends after seven days at most. The Agent renews it itself, only for the node key the
+  operator chose, and never automatically after a key theft. A theft is handled by the operator.
+- **Check after connecting** (QG95). The client checks the certificate again once the connection is up, so a connection does not
+  outlive a rotation. If the chain cannot be read at that point, the client refuses.
+- **Public listening** (QG96) is a separate option, off by default, with per-caller and per-node limits and a load test before it
+  is switched on. Opening a port is the owner's decision.
+- **Curves** follow the project's list: hybrid post-quantum key exchange first, not X25519 alone (ADR-048).
+
+Open until accepted: the exact certificate fields and their encoding, and the renewal trigger.
