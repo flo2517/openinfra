@@ -83,3 +83,42 @@ var nextPlacedLeaseID atomic.Int64
 func init() {
 	nextPlacedLeaseID.Store(7_000_000_000 + time.Now().UnixNano()%1_000_000_000)
 }
+
+// CP2: the marker is not kept for ever. When the Agent no longer says "pulling" (it fails, or cannot
+// be reached), the deployment's next retry writes its own error code, and the owner's other deployment
+// on that provider is claimable again.
+func TestAPullingMarkerEndsWhenTheAgentNoLongerSaysPulling(t *testing.T) {
+	ctx, pool := newCapacityTestPool(t)
+	owner := insertOwner(t, ctx, pool)
+	provider := uuid.NewString()
+	insertProvider(t, ctx, pool, provider)
+
+	pulling := placeWorkload(t, ctx, pool, owner, provider, "DEPLOYING", "AGENT_PULLING")
+	waiting := placeWorkload(t, ctx, pool, owner, provider, "LEASED", "")
+	repository := workloadapi.NewPostgresRepository(pool)
+
+	// The pulling deployment is claimed first (it was created first); its retry needs that claim.
+	claimed, err := repository.ClaimWork(ctx, "worker", time.Minute, workloadapi.ClaimScope{})
+	if err != nil || claimed.WorkloadID != pulling {
+		t.Fatalf("the pulling deployment must be the first claim, got %v (%v)", claimed.WorkloadID, err)
+	}
+	// The Agent is unreachable: this deployment's retry records its own code, which ends the marker.
+	if err := repository.RetryLater(ctx, claimed, "AGENT_DEPLOY_FAILED", "agent unreachable", time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(10 * time.Millisecond)
+	found := map[string]bool{}
+	for {
+		item, err := repository.ClaimWork(ctx, "worker", time.Minute, workloadapi.ClaimScope{})
+		if errors.Is(err, workloadapi.ErrNotFound) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		found[item.WorkloadID] = true
+	}
+	if !found[waiting] {
+		t.Fatalf("after the marker ends the owner's other deployment must be claimed, got %v", found)
+	}
+}
