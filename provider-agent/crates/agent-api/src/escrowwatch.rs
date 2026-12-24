@@ -140,7 +140,7 @@ impl EscrowWatch {
 
     /// One look at every running workload.
     pub async fn poll(&mut self, now: Instant) {
-        let records = match self.local_state.workloads() {
+        let records = match self.local_state.chain_workloads() {
             Ok(records) => records,
             Err(error) => {
                 warn!(%error, "escrow watch: local state read failed");
@@ -149,7 +149,7 @@ impl EscrowWatch {
         };
         let running: Vec<_> = records
             .into_iter()
-            .filter(|record| record.phase.consumes_capacity())
+            .filter(|record| record.phase.consumes_capacity() && self.local_state.is_named(record))
             .collect();
         self.exhausted_since
             .retain(|id, _| running.iter().any(|record| &record.workload_id == id));

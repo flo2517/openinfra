@@ -270,6 +270,7 @@ var nonChainKeyUses = map[string]string{
 	"runAccountBalance":       "reads the account's balance from the chain; signs nothing",
 	"printAccountNotice":      "prints the account of a keystore it migrates; signs nothing",
 	"runLoginSign":            "signs a dashboard login challenge (ADR-014), not a chain message",
+	"runIngressDeclare":       "signs an ingress declaration for one gateway (ADR-069 Amendment 2), not a chain message; the genesis is a signed field the gateway checks",
 	"runObject":               "signs object-storage requests with the wallet key, not chain messages",
 	"runImages":               "signs object-storage requests with the wallet key (push-layers), not chain messages",
 	"runS3Serve":              "signs S3 requests with the wallet key, not chain messages",
