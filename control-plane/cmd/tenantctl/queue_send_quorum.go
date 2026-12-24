@@ -25,6 +25,7 @@ import (
 
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/callerauth"
+	"github.com/openinfra/network/internal/pki"
 	"github.com/openinfra/network/internal/queueentry"
 	"github.com/openinfra/network/internal/queuequorum"
 	"github.com/openinfra/network/internal/queueregistry"
@@ -121,7 +122,7 @@ func replicaCredentials(addr string) (credentials.TransportCredentials, error) {
 	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
 		return insecure.NewCredentials(), nil
 	}
-	return credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS13}), nil
+	return credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS13, CurvePreferences: pki.CurvePreferences()}), nil
 }
 
 // callerAuthInterceptor signs each replica call with the tenant's wallet key, bound to the
