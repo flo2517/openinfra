@@ -33,6 +33,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -57,6 +58,12 @@ type Key struct {
 	Rotations uint64
 	// Block is the finalized block the key in force was read at.
 	Block uint64
+	// CheckedAt is when this key in force was last stored from a chain read. It is zero for a
+	// provider that was never read.
+	CheckedAt time.Time
+	// Unknown is set when a rotation the chain shows could not be stored: the provider is then refused
+	// until a later read stores it (ADR-045 Amendment 9 §1).
+	Unknown bool
 }
 
 var (
@@ -82,18 +89,70 @@ func (s *Store) Current(ctx context.Context, account [32]byte) (Key, error) {
 	return readKey(ctx, s.pool, account, false)
 }
 
+// MarkUnknown flags account as having a key in force that the store cannot
+// vouch for. It keeps the stored key and counter, so nothing older comes back,
+// and the flag clears with the next stored read.
+//
+// The mark keeps the highest rotation and block it could not store. A stored read clears the mark only at or
+// above that pair, so an older read cannot make the replaced key good again.
+func (s *Store) MarkUnknown(ctx context.Context, account [32]byte, rotations, block uint64) error {
+	tag, err := s.pool.Exec(ctx, `UPDATE providers
+		SET key_in_force_unknown = true,
+		    key_unknown_rotations = CASE WHEN COALESCE(key_unknown_rotations, -1) < $2 OR (COALESCE(key_unknown_rotations, -1) = $2 AND COALESCE(key_unknown_block, -1) < $3) THEN $2 ELSE key_unknown_rotations END,
+		    key_unknown_block = CASE WHEN COALESCE(key_unknown_rotations, -1) < $2 OR (COALESCE(key_unknown_rotations, -1) = $2 AND COALESCE(key_unknown_block, -1) < $3) THEN $3 ELSE key_unknown_block END
+		WHERE public_key = $1`, account[:], int64(rotations), int64(block))
+	if err != nil {
+		return fmt.Errorf("keyinforce: mark key in force unknown: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrUnknownProvider
+	}
+	return nil
+}
+
+// Accounts lists the account of every provider, for the chain read.
+func (s *Store) Accounts(ctx context.Context) ([][32]byte, error) {
+	rows, err := s.pool.Query(ctx, `SELECT public_key FROM providers ORDER BY public_key`)
+	if err != nil {
+		return nil, fmt.Errorf("keyinforce: list accounts: %w", err)
+	}
+	defer rows.Close()
+	var accounts [][32]byte
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		if len(raw) != 32 {
+			return nil, errors.New("keyinforce: stored account is not 32 bytes")
+		}
+		var account [32]byte
+		copy(account[:], raw)
+		accounts = append(accounts, account)
+	}
+	return accounts, rows.Err()
+}
+
 // Apply stores key as the key in force of key.Account, in one transaction.
 // key.CompositeKeyPending is ignored: the store sets it.
 func (s *Store) Apply(ctx context.Context, key Key) error {
-	if key.Rotations > math.MaxInt64 || key.Block > math.MaxInt64 {
-		return errors.New("keyinforce: counter or block does not fit the stored bigint")
-	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if err := ApplyTx(ctx, tx, key); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
 
+// ApplyTx is Apply inside the caller's transaction. It locks the provider row itself and does not commit: the join
+// stores its provider row and this key in one transaction.
+func ApplyTx(ctx context.Context, tx pgx.Tx, key Key) error {
+	if key.Rotations > math.MaxInt64 || key.Block > math.MaxInt64 {
+		return errors.New("keyinforce: counter or block does not fit the stored bigint")
+	}
 	stored, err := readKey(ctx, tx, key.Account, true)
 	if err != nil {
 		return err
@@ -138,10 +197,7 @@ func (s *Store) Apply(ctx context.Context, key Key) error {
 		next.CompositeKeyPending = key.CompositePublicKey == nil &&
 			(stored.CompositePublicKey != nil || stored.CompositeKeyPending)
 	}
-	if err := update(ctx, tx, next); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+	return update(ctx, tx, next)
 }
 
 // queryer is the part of pgx that readKey needs, so it can run in or out of a
@@ -152,16 +208,17 @@ type queryer interface {
 
 func readKey(ctx context.Context, q queryer, account [32]byte, lock bool) (Key, error) {
 	query := `SELECT COALESCE(present_public_key, public_key), composite_public_key, composite_key_pending,
-		key_rotations, key_in_force_block
+		key_rotations, key_in_force_block, key_checked_at, key_in_force_unknown
 		FROM providers WHERE public_key = $1`
 	if lock {
 		query += ` FOR UPDATE`
 	}
 	var present, composite []byte
-	var pending bool
+	var pending, unknown bool
 	var rotations int64
 	var block *int64
-	err := q.QueryRow(ctx, query, account[:]).Scan(&present, &composite, &pending, &rotations, &block)
+	var checkedAt *time.Time
+	err := q.QueryRow(ctx, query, account[:]).Scan(&present, &composite, &pending, &rotations, &block, &checkedAt, &unknown)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Key{}, ErrUnknownProvider
 	}
@@ -173,6 +230,10 @@ func readKey(ctx context.Context, q queryer, account [32]byte, lock bool) (Key, 
 		CompositePublicKey:  composite,
 		CompositeKeyPending: pending,
 		Rotations:           uint64(rotations),
+		Unknown:             unknown,
+	}
+	if checkedAt != nil {
+		key.CheckedAt = *checkedAt
 	}
 	if len(present) != len(key.PresentKey) {
 		return Key{}, errors.New("keyinforce: stored present key is not 32 bytes")
@@ -185,9 +246,16 @@ func readKey(ctx context.Context, q queryer, account [32]byte, lock bool) (Key, 
 }
 
 func update(ctx context.Context, tx pgx.Tx, key Key) error {
+	// The read time moves only when the finalized block advances: a frozen head stays stale. The mark stays
+	// unless this read is at or above the pair it could not store.
 	_, err := tx.Exec(ctx, `UPDATE providers
 		SET present_public_key = $2, composite_public_key = $3, composite_key_pending = $4,
-		    key_rotations = $5, key_in_force_block = $6
+		    key_rotations = $5,
+		    key_checked_at = CASE WHEN $6 > COALESCE(key_in_force_block, -1) THEN now() ELSE key_checked_at END,
+		    key_in_force_block = $6,
+		    key_in_force_unknown = (key_in_force_unknown AND ($5 < COALESCE(key_unknown_rotations, 0) OR ($5 = COALESCE(key_unknown_rotations, 0) AND $6 < COALESCE(key_unknown_block, 0)))),
+		    key_unknown_rotations = CASE WHEN ($5 < COALESCE(key_unknown_rotations, 0) OR ($5 = COALESCE(key_unknown_rotations, 0) AND $6 < COALESCE(key_unknown_block, 0))) THEN key_unknown_rotations ELSE NULL END,
+		    key_unknown_block = CASE WHEN ($5 < COALESCE(key_unknown_rotations, 0) OR ($5 = COALESCE(key_unknown_rotations, 0) AND $6 < COALESCE(key_unknown_block, 0))) THEN key_unknown_block ELSE NULL END
 		WHERE public_key = $1`,
 		key.Account[:], key.PresentKey[:], key.CompositePublicKey, key.CompositeKeyPending,
 		int64(key.Rotations), int64(key.Block))

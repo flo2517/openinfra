@@ -490,6 +490,18 @@ impl PullWatcher {
                 continue;
             }
             let stop_result = if lease.state == LeaseState::Expired {
+                // Without the note, no end of term is signed: the stop goes on.
+                if let Err(error) = self
+                    .local_state
+                    .note_term_over(&record.workload_id, lease_id)
+                {
+                    warn!(
+                        lease_id,
+                        workload_id = %record.workload_id,
+                        %error,
+                        "pull watcher: the end of the term could not be noted; the workload is stopped and no signed end of term is written"
+                    );
+                }
                 stop.stop_at_term(&record.workload_id).await
             } else {
                 stop.stop_workload(&record.workload_id).await
@@ -513,9 +525,16 @@ impl PullWatcher {
                     }
                     let mut stopped_record = record.clone();
                     stopped_record.phase = WorkloadPhase::Stopped;
-                    self.local_state
-                        .store_workload(&stopped_record)
-                        .map_err(|error| error.to_string())?;
+                    // The other leases that ended must not wait for this write.
+                    if let Err(error) = self.local_state.store_workload(&stopped_record) {
+                        warn!(
+                            lease_id,
+                            workload_id = %record.workload_id,
+                            %error,
+                            "pull watcher: container stopped but its record could not be written; retrying next cycle"
+                        );
+                        continue;
+                    }
                     stopped += 1;
                     info!(
                         lease_id,
@@ -2041,6 +2060,79 @@ mod tests {
                 assert!(ended.is_empty());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_note_that_cannot_be_written_stops_no_other_stop() {
+        let fx = fixture(0x79);
+        fx.local_state.enable_term_end_marks();
+        for lease_id in [7u64, 8] {
+            let workload_id = format!("00000000-0000-4000-8000-00000000000{lease_id}");
+            reserve_local(&fx.local_state, &workload_id, lease_id);
+            let mut record = fx.local_state.workload(&workload_id).expect("record");
+            record.phase = WorkloadPhase::Running;
+            fx.local_state.store_workload(&record).expect("store");
+            fx.chain.with_lease(
+                lease_id,
+                &Lease {
+                    state: LeaseState::Expired,
+                    ..active_lease(fx.account)
+                },
+            );
+        }
+        fx.local_state.drop_tree_for_tests("terms-seen-over-v1");
+        assert!(fx.local_state.note_term_over("w", 1).is_err());
+        let stop = Arc::new(RecordingStop::default());
+        let mut watcher = fx.watcher;
+        watcher.actions = Some(Arc::clone(&stop) as Arc<dyn LeaseActions>);
+        assert_eq!(watcher.stop_finished_leases().await.expect("sweep"), 2);
+        assert_eq!(stop.at_term.lock().unwrap().len(), 2);
+    }
+
+    /// No record can be written any more once a container is stopped.
+    struct RecordsLostAtStop(Arc<LocalState>, Mutex<usize>);
+
+    #[async_trait]
+    impl LeaseActions for RecordsLostAtStop {
+        async fn stop_workload(&self, _workload_id: &str) -> Result<(), String> {
+            let mut stops = self.1.lock().unwrap();
+            if *stops == 0 {
+                self.0.drop_tree_for_tests("workloads-v1");
+            }
+            *stops += 1;
+            Ok(())
+        }
+
+        async fn stop_disputed(&self, _workload_id: &str) -> Result<(), String> {
+            unreachable!("no lease is disputed")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_record_that_cannot_be_written_stops_no_other_stop() {
+        let fx = fixture(0x7a);
+        for lease_id in [7u64, 8] {
+            let workload_id = format!("00000000-0000-4000-8000-00000000000{lease_id}");
+            reserve_local(&fx.local_state, &workload_id, lease_id);
+            let mut record = fx.local_state.workload(&workload_id).expect("record");
+            record.phase = WorkloadPhase::Running;
+            fx.local_state.store_workload(&record).expect("store");
+            fx.chain.with_lease(
+                lease_id,
+                &Lease {
+                    state: LeaseState::Expired,
+                    ..active_lease(fx.account)
+                },
+            );
+        }
+        let stop = Arc::new(RecordsLostAtStop(
+            Arc::clone(&fx.local_state),
+            Mutex::new(0),
+        ));
+        let mut watcher = fx.watcher;
+        watcher.actions = Some(Arc::clone(&stop) as Arc<dyn LeaseActions>);
+        assert_eq!(watcher.stop_finished_leases().await.expect("sweep"), 0);
+        assert_eq!(*stop.1.lock().unwrap(), 2, "both containers are stopped");
     }
 
     #[tokio::test]

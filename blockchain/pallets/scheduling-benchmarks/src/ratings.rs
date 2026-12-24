@@ -22,11 +22,13 @@ mod suite {
         Call, OpenDispute, RoundResult, RoundStatus, ScoreDimension, Submission, ValidatorHold,
         ValidatorRecord, ValidatorStatus,
     };
+    use pallet_storage::commitments::{day_of, first_round, window_of};
     use sp_runtime::traits::{SaturatedConversion, Saturating};
 
     use super::RatingsBench as Pallet;
 
-    const DIMENSION: ScoreDimension = ScoreDimension::Compute;
+    /// The dimension that also counts challenge rounds (ADR-080 §4).
+    const DIMENSION: ScoreDimension = ScoreDimension::Storage;
     /// Late enough for `close_round` to have an old round to clear.
     const ROUND: u64 = 50;
 
@@ -42,12 +44,29 @@ mod suite {
         > = set.clone().try_into().expect("the set is at the bound");
         pallet_network_validator::RoundValidators::<T>::insert(ROUND, bounded);
         pallet_network_validator::RoundSeed::<T>::insert(ROUND, T::Hash::default());
+        pallet_network_validator::RoundSeed::<T>::insert(
+            first_round(window_of(ROUND)),
+            T::Hash::default(),
+        );
         set
     }
 
+    /// A provider with a commitment, whose window of [`ROUND`] is a challenge
+    /// one and already counted a failure. Called after [`seed_set`].
     fn provider<T: Config>() -> T::AccountId {
-        let provider: T::AccountId = account("provider", 0, 0);
+        pallet_network_validator::RoundSeed::<T>::insert(
+            first_round(window_of(ROUND)),
+            T::Hash::default(),
+        );
+        let provider = (0..)
+            .map(|index| account("provider", index, 0))
+            .find(|who: &T::AccountId| {
+                pallet_storage::Nodes::<T>::mutate(who, |node| node.start(0));
+                pallet_storage::Pallet::<T>::is_challenged(who, ROUND)
+            })
+            .expect("one account in 12 is drawn");
         seed_candidate::<T>(&provider);
+        pallet_storage::Pallet::<T>::round_closed(&provider, ROUND, 0, u32::MAX);
         provider
     }
 
@@ -394,6 +413,8 @@ mod suite {
         assert!(pallet_network_validator::Rounds::<T>::contains_key((
             &provider, ROUND, DIMENSION
         )));
+        assert!(pallet_storage::Days::<T>::get(&provider, day_of(ROUND))
+            .is_some_and(|day| day.has_passed(ROUND)));
         assert!(
             !pallet_network_validator::RoundCommittee::<T>::contains_key((
                 &provider, old, DIMENSION
@@ -511,5 +532,20 @@ mod suite {
                 &provider, ROUND, DIMENSION
             ))
         );
+    }
+
+    #[benchmark]
+    fn set_service_address() {
+        let (_, member) = last_member::<T>();
+        let address: BoundedVec<_, _> = [b'a';
+            pallet_network_validator::MAX_SERVICE_ADDRESS as usize]
+            .to_vec()
+            .try_into()
+            .expect("at the bound");
+
+        #[extrinsic_call]
+        _(RawOrigin::Signed(member.clone()), address);
+
+        assert!(pallet_network_validator::ServiceAddresses::<T>::contains_key(&member));
     }
 }

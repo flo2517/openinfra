@@ -105,6 +105,8 @@ func main() {
 		err = runConfirmation(os.Args[2:])
 	case "offer":
 		err = runOffer(os.Args[2:])
+	case "storage-commitments":
+		err = runStorageCommitments(os.Args[2:])
 	case "agent-active":
 		err = runAgentActive(os.Args[2:], os.Stdin, os.Stdout)
 	default:
@@ -125,6 +127,7 @@ func usage() {
   chainverify confirmation --lease-id ID [--rpc URL] [--timeout D]
   chainverify offer --account HEX64 [--rpc URL] [--timeout D]
   chainverify agent-active --provider HEX64 < heartbeat-payload
+  chainverify storage-commitments --node HEX64 --tenant HEX64 [--rpc URL] [--timeout D]
 `)
 	os.Exit(exitUsage)
 }

@@ -19,7 +19,9 @@ mod mtls;
 mod network_mailboxes;
 mod network_policy;
 mod pki;
+mod probe_image;
 mod storage;
+mod storage_challenge;
 mod tenant_listener;
 
 use agent_api::{
@@ -40,6 +42,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use mtls::ValidatorAllowlist;
 use prost::Message;
+use sha2::{Digest, Sha256};
 use std::{
     env, fs,
     future::Future,
@@ -52,14 +55,97 @@ use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-const JOIN_DOMAIN: &[u8] = b"openinfra-join-v1\0";
+/// Join message version 2 (ADR-045 Amendment 9 §3, formats §3): the only version a Control Plane accepts.
+const JOIN_DOMAIN: &[u8] = b"openinfra-join-v2\0";
+const JOIN_VERSION: u32 = 2;
 /// ADR-050 stage 1: composite signature context of the CompleteJoin
 /// challenge; must equal providerjoin.JoinCompositeContext on the Control Plane.
-const JOIN_COMPOSITE_CONTEXT: &str = "openinfra/join/v1";
+const JOIN_COMPOSITE_CONTEXT: &str = "openinfra/join/v2";
 /// ADR-050 stage 1 (RFC 9266): the context of the join composite signature when
 /// it also covers the TLS exporter value of the connection carrying it.
 /// Mirrors providerjoin.JoinBoundCompositeContext on the Control Plane.
-const JOIN_BOUND_COMPOSITE_CONTEXT: &str = "openinfra/join-tls/v1";
+const JOIN_BOUND_COMPOSITE_CONTEXT: &str = "openinfra/join-tls/v2";
+
+/// The message both halves of a join sign (formats §3): the join domain, the chain genesis, the challenge nonce (32
+/// bytes), the account, the key in force, the counter, the join version (u32, big-endian), the digest of the composite
+/// key (of nothing when there is none), the TLS key (zeros when there is none) and the digest of the agent endpoint.
+/// Every integer is big-endian. The Control Plane builds the same bytes (providerjoin.JoinMessage).
+#[derive(Clone, Copy)]
+struct JoinMessageFields<'a> {
+    genesis: &'a [u8; 32],
+    nonce: &'a [u8],
+    account: &'a [u8; 32],
+    public_key: &'a [u8; 32],
+    rotations: u64,
+    composite_public_key: &'a [u8],
+    tls_public_key: &'a [u8],
+    agent_endpoint: &'a str,
+}
+
+fn join_message_v2(fields: JoinMessageFields<'_>) -> Result<Vec<u8>> {
+    let JoinMessageFields {
+        genesis,
+        nonce,
+        account,
+        public_key,
+        rotations,
+        composite_public_key,
+        tls_public_key,
+        agent_endpoint,
+    } = fields;
+    let nonce: [u8; 32] = nonce
+        .try_into()
+        .context("the challenge nonce is not 32 bytes: the join is refused")?;
+    let tls: [u8; 32] = if tls_public_key.is_empty() {
+        [0; 32]
+    } else {
+        tls_public_key
+            .try_into()
+            .context("the TLS public key is not 32 bytes")?
+    };
+    let mut message = Vec::with_capacity(JOIN_DOMAIN.len() + 6 * 32 + 8 + 4);
+    message.extend_from_slice(JOIN_DOMAIN);
+    message.extend_from_slice(genesis);
+    message.extend_from_slice(&nonce);
+    message.extend_from_slice(account);
+    message.extend_from_slice(public_key);
+    message.extend_from_slice(&rotations.to_be_bytes());
+    message.extend_from_slice(&JOIN_VERSION.to_be_bytes());
+    message.extend_from_slice(&Sha256::digest(composite_public_key));
+    message.extend_from_slice(&tls);
+    message.extend_from_slice(&Sha256::digest(agent_endpoint.as_bytes()));
+    Ok(message)
+}
+
+/// ADR-045 Amendment 9 §3: the counter the chain shows for the account, read with the key in force at one
+/// finalized head. The head is read before and after the two reads, so they share it; a head that moved is read again.
+/// A key in force that is not this Agent's own refuses the join: the Agent does not sign for a key the chain has replaced.
+async fn read_join_rotations(
+    verifier: &dyn agent_chain::ChainVerifier,
+    account: [u8; 32],
+    own_key: [u8; 32],
+) -> Result<u64> {
+    for _ in 0..3 {
+        let before = verifier.finalized_head().await?;
+        let present = agent_chain::rotation::present_key(verifier, &account).await?;
+        let rotations = agent_chain::rotation::rotations_of(verifier, &account).await?;
+        let after = verifier.finalized_head().await?;
+        if before.number != after.number || before.hash != after.hash {
+            continue;
+        }
+        if present != own_key {
+            return Err(JoinRefusal(
+                "this key is not the key in force of the account on the chain: the account has rotated, \
+                 so this key cannot join; the join is refused. A rotation of the last five minutes may not \
+                 be in the chain's view yet: if so, run join again after a few minutes"
+                    .to_string(),
+            )
+            .into());
+        }
+        return Ok(rotations);
+    }
+    anyhow::bail!("the finalized head kept moving while the join read the chain: retry the join")
+}
 
 /// The composite join signature, and whether it is channel-bound. Bound
 /// (`signed || exporter`, under the bound context) only when the Control Plane
@@ -1453,6 +1539,17 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     )?);
     let inventory_manager = Arc::new(InventoryManager::new());
     let local_state = Arc::new(LocalState::open(&config.executor.state_path)?);
+    // VH38: with the VM option off, nothing would stop a VM that may still run (no VM executor,
+    // no lease pass). The Agent refuses to start until those VMs are stopped under the option on.
+    if !config.executor.vm_enabled {
+        let holding = agent_executor::vm::vms_holding_capacity(&local_state)?;
+        if !holding.is_empty() {
+            anyhow::bail!(
+                "the VM option is off, but these VM workloads may still run: {}; start the Agent with the VM option on and stop them first",
+                holding.join(", ")
+            );
+        }
+    }
     if chain_verifier.is_some() {
         local_state.expect_chain();
     }
@@ -1736,6 +1833,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     inventory_offer(&config, &inventory),
                     Arc::clone(&local_state),
                     config.executor.state_path.clone(),
+                    probe_image::spawn_until_present(config.executor.isolation_probe_image.clone()),
                 ),
                 Err(error) => warn!(
                     %error,
@@ -3247,8 +3345,60 @@ async fn handle_join(dev: bool) -> Result<()> {
         }
     };
 
+    // The join reads its genesis, key in force and counter from this Agent's own chain in every chain mode; the
+    // Control Plane's answer is never a source (formats §3). The verifier is built on first use inside the loop.
+    let mut join_chain: Option<Arc<dyn agent_chain::ChainVerifier>> = None;
+    // The join always sends a TLS key (formats §3).
+    let join_tls_key = join_tls_public_key(bootstrap.as_ref())?;
+    let own_key: [u8; 32] = public_key
+        .as_slice()
+        .try_into()
+        .context("this Agent's public key is not 32 bytes")?;
+
+    // The whole join has one bound: every attempt's chain wait ends at this one deadline.
+    let join_deadline = tokio::time::Instant::now() + JOIN_CHAIN_READY_BOUND;
     let mut joined_response = None;
     for attempt in 1..=JOIN_MAX_ATTEMPTS {
+        // The genesis, key in force and counter come from this Agent's own chain, read for this attempt (formats §3). An
+        // unreachable chain is said plainly and retried on the join's backoff; it does not end the join by itself.
+        let (genesis, rotations) = match join_chain_inputs(
+            &mut join_chain,
+            &config,
+            account,
+            own_key,
+            join_deadline,
+        )
+        .await
+        {
+            Ok(values) => {
+                if bond_verifier.is_none() {
+                    bond_verifier = join_chain.clone();
+                }
+                values
+            }
+            Err(error) => {
+                if error.downcast_ref::<JoinRefusal>().is_some() {
+                    return Err(error);
+                }
+                warn!(
+                    attempt,
+                    %error,
+                    "the join cannot read this Agent's chain (genesis, key in force, counter): a join needs \
+                     a chain source, also in chain mode off; retrying on a bounded backoff"
+                );
+                if attempt == JOIN_MAX_ATTEMPTS {
+                    anyhow::bail!(
+                            "join did not complete after {JOIN_MAX_ATTEMPTS} attempts: this Agent's \
+                             chain could not be read ({error}); check that the chain node is reachable \
+                             and that the chain settings in config.yaml are right"
+                        );
+                }
+                let backoff = (JOIN_RETRY_BASE_BACKOFF * 2u32.saturating_pow(attempt as u32 - 1))
+                    .min(JOIN_RETRY_MAX_BACKOFF);
+                tokio::time::sleep(backoff).await;
+                continue;
+            }
+        };
         let mut begin_request = tonic::Request::new(controlplanev1::BeginJoinRequest {
             request_id: Uuid::new_v4().to_string(),
             public_key: public_key.clone(),
@@ -3256,16 +3406,52 @@ async fn handle_join(dev: bool) -> Result<()> {
             agent_version: config.agent.agent_version.clone(),
             agent_endpoint: config.agent.advertised_endpoint.clone(),
             composite_public_key: composite_identity.public_key(),
+            account: account.to_vec(),
+            rotations,
+            join_version: JOIN_VERSION,
         });
         begin_request.set_timeout(Duration::from_secs(10));
         let challenge = match client.begin_join(begin_request).await {
             Ok(response) => response.into_inner(),
+            Err(status) if is_passing_join_fault(&status) => {
+                warn!(attempt, %status, "join: the Control Plane asked for a retry; retrying on a bounded backoff");
+                if attempt == JOIN_MAX_ATTEMPTS {
+                    anyhow::bail!(
+                        "join did not complete after {JOIN_MAX_ATTEMPTS} attempts: the Control Plane kept asking \
+                         for a retry ({status})"
+                    );
+                }
+                let backoff = (JOIN_RETRY_BASE_BACKOFF * 2u32.saturating_pow(attempt as u32 - 1))
+                    .min(JOIN_RETRY_MAX_BACKOFF);
+                tokio::time::sleep(backoff).await;
+                continue;
+            }
             Err(status) => return Err(status.into()),
         };
+        // The genesis the Control Plane names must be this Agent's own chain's. An answer naming another chain is never used.
+        if !challenge.chain_genesis.is_empty()
+            && challenge.chain_genesis.as_slice() != genesis.as_slice()
+        {
+            return Err(JoinRefusal(format!(
+                "this Control Plane follows another chain: its genesis {} is not this Agent's {}; the join is stopped",
+                hex::encode(&challenge.chain_genesis),
+                hex::encode(genesis)
+            ))
+            .into());
+        }
 
-        let mut signed = Vec::with_capacity(JOIN_DOMAIN.len() + challenge.challenge_nonce.len());
-        signed.extend_from_slice(JOIN_DOMAIN);
-        signed.extend_from_slice(&challenge.challenge_nonce);
+        let tls_public_key = join_tls_key.to_vec();
+        let composite_public_key = composite_identity.public_key();
+        let signed = join_message_v2(JoinMessageFields {
+            genesis: &genesis,
+            nonce: &challenge.challenge_nonce,
+            account: &account,
+            public_key: &own_key,
+            rotations,
+            composite_public_key: &composite_public_key,
+            tls_public_key: &tls_public_key,
+            agent_endpoint: &config.agent.advertised_endpoint,
+        })?;
         let signature = identity.sign(&signed).await?;
         // The exporter value is read after BeginJoin, so the connection it
         // belongs to is the one that carried BeginJoin and will carry CompleteJoin.
@@ -3283,10 +3469,7 @@ async fn handle_join(dev: bool) -> Result<()> {
             composite_signature,
             tls_channel_binding,
             capabilities: Some(resource_capability(&config, &inventory)),
-            tls_public_key: bootstrap
-                .as_ref()
-                .map(|keypair| keypair.public_key_raw.to_vec())
-                .unwrap_or_default(),
+            tls_public_key: join_tls_key.to_vec(),
         });
         // Registration may span multiple manually sealed blocks before finality.
         complete_request.set_timeout(Duration::from_secs(30));
@@ -3505,6 +3688,18 @@ async fn handle_join(dev: bool) -> Result<()> {
                     .min(JOIN_RETRY_MAX_BACKOFF);
                 tokio::time::sleep(backoff).await;
             }
+            Err(status) if is_passing_join_fault(&status) => {
+                warn!(attempt, %status, "join: the Control Plane asked for a retry; retrying on a bounded backoff");
+                if attempt == JOIN_MAX_ATTEMPTS {
+                    anyhow::bail!(
+                        "join did not complete after {JOIN_MAX_ATTEMPTS} attempts: the Control Plane kept asking \
+                         for a retry ({status})"
+                    );
+                }
+                let backoff = (JOIN_RETRY_BASE_BACKOFF * 2u32.saturating_pow(attempt as u32 - 1))
+                    .min(JOIN_RETRY_MAX_BACKOFF);
+                tokio::time::sleep(backoff).await;
+            }
             Err(status) => return Err(status.into()),
         }
     }
@@ -3516,7 +3711,21 @@ async fn handle_join(dev: bool) -> Result<()> {
     if joined.status != sharedv1::NodeStatus::Active as i32 {
         anyhow::bail!("Control Plane returned non-active provider status")
     }
-    record_provider_id(std::path::Path::new("config.yaml"), &joined.provider_id)?;
+    if bootstrap.is_some() && joined.certificate_pem.is_empty() {
+        anyhow::bail!(
+            "the Control Plane issued no certificate for this enrolling Agent: it has no certificate authority \
+             (CA_KEY_FILE), so nothing was stored; ask the operator to configure the Control Plane's CA, then run join again"
+        );
+    }
+    // The answer is checked before anything is written: the id, and a certificate this Agent would store.
+    store_join_answer(
+        std::path::Path::new("config.yaml"),
+        &account,
+        &join_tls_key,
+        &joined.provider_id,
+        &joined.certificate_pem,
+        bootstrap.is_some(),
+    )?;
 
     // ADR-027 §2/§5: persist the issued leaf identity so heartbeat/start
     // use it instead of any static TLS_CERT_FILE from here on, and so the
@@ -3556,6 +3765,12 @@ async fn handle_join(dev: bool) -> Result<()> {
         info!("chain_mode off: the join publishes no offer (ADR-044 Amendment 8)");
     } else if !agent_core::pause::takes_work(&config.executor.state_path) {
         info!("paused by the operator: the join publishes no offer");
+    } else if let Err(error) = probe_image::ensure(&config.executor.isolation_probe_image).await {
+        warn!(
+            %error,
+            "the join publishes no offer: this host cannot start a workload yet; the verify/pull-mode \
+             daemon publishes it once it can"
+        );
     } else if !bond_verifier_unavailable {
         ensure_join_verifier(&config, &mut bond_verifier, &mut bond_verifier_unavailable).await;
         if let Some(verifier) = bond_verifier.as_ref() {
@@ -3589,6 +3804,18 @@ async fn handle_join(dev: bool) -> Result<()> {
 /// this amendment), never to a wrong bond -- the safe direction. The match
 /// is case-insensitive on "bond" under `FailedPrecondition`, the one
 /// CompleteJoin error class that carries it.
+/// The Control Plane's "try again" answers. They are passing faults (a head older than a stored read, a concurrent
+/// write, the registrar, places per address, a deadline), so the join retries them. Everything else stays final.
+fn is_passing_join_fault(status: &tonic::Status) -> bool {
+    matches!(
+        status.code(),
+        tonic::Code::Unavailable
+            | tonic::Code::ResourceExhausted
+            | tonic::Code::DeadlineExceeded
+            | tonic::Code::Aborted
+    )
+}
+
 fn is_activation_bond_precondition(status: &tonic::Status) -> bool {
     status.code() == tonic::Code::FailedPrecondition
         && status.message().to_ascii_lowercase().contains("bond")
@@ -3684,6 +3911,185 @@ async fn ensure_join_verifier(
                  any path -- fund the account (dev: deployments/scripts/fund-dev-providers.sh), \
                  then `openinfra-agent bond`, or run a verify/pull-mode daemon"
             );
+        }
+    }
+}
+
+/// The TLS public key the join sends (formats §3): an enrolling Agent's bootstrap key, the key of the static certificate
+/// of a TLS_CERT_FILE Agent, or, in development, a key made at start that no connection uses.
+fn join_tls_public_key(bootstrap: Option<&pki::FreshKeypair>) -> Result<[u8; 32]> {
+    if let Some(keypair) = bootstrap {
+        return Ok(keypair.public_key_raw);
+    }
+    match env::var("TLS_CERT_FILE") {
+        Ok(path) => {
+            let pem =
+                fs::read(&path).with_context(|| format!("TLS_CERT_FILE {path} cannot be read"))?;
+            let chain = mtls::load_cert_chain(&pem)?;
+            let leaf = chain
+                .first()
+                .context("TLS_CERT_FILE holds no certificate")?;
+            mtls::extract_ed25519_raw_public_key(leaf.as_ref()).context(
+                "the static certificate's key is not Ed25519: the join needs its public key",
+            )
+        }
+        Err(_) => Ok(pki::generate_leaf_keypair()?.public_key_raw),
+    }
+}
+
+/// The genesis this join signs for, and the counter the chain shows for the account, from this Agent's own chain. The
+/// verifier is built on first use, and dropped after any failure so the next attempt builds a fresh one.
+async fn join_chain_inputs(
+    slot: &mut Option<Arc<dyn agent_chain::ChainVerifier>>,
+    config: &AgentConfig,
+    account: [u8; 32],
+    own_key: [u8; 32],
+    join_deadline: tokio::time::Instant,
+) -> Result<([u8; 32], u64)> {
+    // One client serves the whole join and is kept over errors: a light client walks from genesis at each start, so a new
+    // one would begin again at zero. Only a client that could not be built is built again.
+    if slot.is_none() {
+        let built = agent_chain::build_verifier_any_mode(&config.chain)
+            .await
+            .map_err(|error| match error {
+                agent_chain::ChainError::ChainSpec(_) | agent_chain::ChainError::Source(_) => {
+                    anyhow::Error::new(JoinRefusal(format!(
+                        "this Agent's chain source cannot be built, and waiting cannot change that: {error}"
+                    )))
+                }
+                other => anyhow::Error::from(other),
+            })?;
+        *slot = Some(built);
+    }
+    let verifier = slot
+        .clone()
+        .context("the join's chain verifier was not built")?;
+    // A client that is still syncing is waited for, so a head that is still behind is never read as the present one.
+    // readiness() alone does not prove that: a client at genesis can pass it, so the finalized head's own clock must be
+    // close to this one as well. Only after the bound does the join refuse.
+    let remaining = join_deadline.saturating_duration_since(tokio::time::Instant::now());
+    wait_until_ready(
+        || {
+            join_probe(chain_caught_up(verifier.as_ref()), async {
+                verifier.readiness().await.map_err(anyhow::Error::from)
+            })
+        },
+        remaining,
+        Duration::from_secs(5),
+        chain_refusal,
+    )
+    .await?;
+    let genesis = verifier.signing_genesis_hash().await?;
+    let rotations = read_join_rotations(verifier.as_ref(), account, own_key).await?;
+    Ok((genesis, rotations))
+}
+
+/// One readiness probe of the join, in the order the refusal rule needs: the finalized head's clock first, and the
+/// readiness only after it. A version mismatch read from a head that is still behind is therefore waited for, and it is
+/// final only on a probe whose clock check passed.
+async fn join_probe<C, R>(clock: C, readiness: R) -> Result<()>
+where
+    C: std::future::Future<Output = Result<()>>,
+    R: std::future::Future<Output = Result<()>>,
+{
+    clock.await?;
+    readiness.await?;
+    Ok(())
+}
+
+/// The finalized head's `Timestamp::Now` must be no more than `JOIN_MAX_CHAIN_LAG` behind this clock. A block time that far
+/// behind means the client has not caught up, whatever its readiness says.
+async fn chain_caught_up(verifier: &dyn agent_chain::ChainVerifier) -> Result<()> {
+    let bytes = verifier
+        .read_storage_finalized(&agent_chain::codec::timestamp_now_storage_key())
+        .await?
+        .context("Timestamp::Now has no value at the finalized head")?;
+    let chain_ms = agent_chain::codec::decode_timestamp_now(&bytes)?;
+    let local_ms = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis(),
+    )?;
+    check_chain_clock(chain_ms, local_ms)
+}
+
+/// Pure form of the clock check in `chain_caught_up`: both times in milliseconds since the Unix epoch.
+fn check_chain_clock(chain_ms: u64, local_ms: u64) -> Result<()> {
+    let behind_ms = local_ms.saturating_sub(chain_ms);
+    anyhow::ensure!(
+        u128::from(behind_ms) <= JOIN_MAX_CHAIN_LAG.as_millis(),
+        "the finalized head is {} s behind this clock: the chain is still catching up",
+        behind_ms / 1000
+    );
+    Ok(())
+}
+
+/// How long one join waits for its chain to be ready (a light client's first sync takes minutes).
+const JOIN_CHAIN_READY_BOUND: Duration = Duration::from_secs(600);
+
+/// How far the finalized head's clock may trail this one before the join waits for the chain to catch up.
+const JOIN_MAX_CHAIN_LAG: Duration = Duration::from_secs(300);
+
+/// A refusal that ends the join at once, with its own words: a key the chain has replaced, or a Control Plane that follows
+/// another chain. Retrying cannot change either.
+#[derive(Debug)]
+struct JoinRefusal(String);
+
+impl std::fmt::Display for JoinRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for JoinRefusal {}
+
+/// A readiness failure that waiting cannot change ends the join at once: a runtime version this Agent was not built
+/// for, or an eclipse refusal. Other failures (no finalized head yet, a head that lags or stalls) are waited for.
+fn chain_refusal(error: &anyhow::Error) -> Option<anyhow::Error> {
+    let fatal = matches!(
+        error.downcast_ref::<agent_chain::ChainError>(),
+        Some(agent_chain::ChainError::Readiness(
+            agent_chain::verifier::ReadinessRefusal::SpecVersionMismatch { .. }
+                | agent_chain::verifier::ReadinessRefusal::TransactionVersionMismatch { .. }
+                | agent_chain::verifier::ReadinessRefusal::EclipseRisk { .. },
+        ))
+    );
+    fatal.then(|| {
+        anyhow::Error::new(JoinRefusal(format!(
+            "this Agent's chain cannot serve the join, and waiting cannot change that: {error}"
+        )))
+    })
+}
+
+/// Polls `probe` until it succeeds, every `interval`, for at most `bound`. Each failure is reported with its own words.
+async fn wait_until_ready<F, Fut, E>(
+    mut probe: F,
+    bound: Duration,
+    interval: Duration,
+    refusal: impl Fn(&E) -> Option<anyhow::Error>,
+) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<(), E>>,
+    E: std::fmt::Display,
+{
+    let deadline = tokio::time::Instant::now() + bound;
+    loop {
+        match probe().await {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                if let Some(refused) = refusal(&error) {
+                    return Err(refused);
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    anyhow::bail!(
+                        "this Agent's chain is not ready after {} s: {error}",
+                        bound.as_secs()
+                    );
+                }
+                info!(%error, "join: this Agent's chain is not ready yet; the join waits for it");
+                tokio::time::sleep(interval).await;
+            }
         }
     }
 }
@@ -4460,6 +4866,30 @@ fn record_provider_id(path: &std::path::Path, provider_id: &str) -> Result<()> {
     let mut config = parse_config(&fs::read_to_string(path)?)?;
     config.agent.id = Some(provider_id.to_string());
     persist_config_at(path, &config)
+}
+
+/// Checks a join's answer, then writes its provider id. The id must be sha256 of this account, and a certificate that the
+/// Agent would store must name that id and carry this Agent's own TLS key. A refused answer writes nothing, so config.yaml
+/// keeps what it had.
+fn store_join_answer(
+    path: &std::path::Path,
+    account: &[u8; 32],
+    tls_public_key: &[u8; 32],
+    provider_id: &str,
+    certificate_pem: &str,
+    stores_certificate: bool,
+) -> Result<()> {
+    let expected = hex::encode(Sha256::digest(account));
+    anyhow::ensure!(
+        provider_id == expected,
+        "the Control Plane answered provider id {provider_id}, but this account's provider id is {expected}: nothing was stored"
+    );
+    if stores_certificate && !certificate_pem.is_empty() {
+        pki::check_leaf_identity(certificate_pem, tls_public_key, &expected).context(
+            "the certificate the Control Plane returned is not this Agent's: nothing was stored",
+        )?;
+    }
+    record_provider_id(path, provider_id)
 }
 
 /// Whatever the umask, the Agent's own config.yaml must pass
@@ -5288,7 +5718,7 @@ mod tests {
     /// vectors are pinned to.
     #[test]
     fn join_challenge_composite_signature_uses_the_shared_context() {
-        assert_eq!(JOIN_COMPOSITE_CONTEXT, "openinfra/join/v1");
+        assert_eq!(JOIN_COMPOSITE_CONTEXT, "openinfra/join/v2");
         let directory = tempfile::tempdir().unwrap();
         let identity =
             Ed25519IdentityManager::generate(directory.path().join("identity.key")).unwrap();
@@ -5311,7 +5741,7 @@ mod tests {
     /// other case the unbound form is kept (dual-accept, mixed versions).
     #[test]
     fn join_composite_signature_binds_only_when_supported_and_known() {
-        assert_eq!(JOIN_BOUND_COMPOSITE_CONTEXT, "openinfra/join-tls/v1");
+        assert_eq!(JOIN_BOUND_COMPOSITE_CONTEXT, "openinfra/join-tls/v2");
         let directory = tempfile::tempdir().unwrap();
         let identity =
             Ed25519IdentityManager::generate(directory.path().join("identity.key")).unwrap();
@@ -6262,6 +6692,452 @@ mod image_layers_room_settings_tests {
         // The variable is read on each call; the test only asserts the default when it is unset.
         if std::env::var("OPENINFRA_AGENT_IMAGE_UNPACKED_BYTES").is_err() {
             assert_eq!(image_layers_unpacked_bytes(), 10 * 1024 * 1024 * 1024);
+        }
+    }
+}
+
+/// The chain wait and the refusal that ends a join, tested without a chain.
+#[cfg(test)]
+mod join_chain_wait {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_chain_that_is_still_syncing_is_waited_for_on_the_same_probe() {
+        let calls = std::cell::Cell::new(0u32);
+        let result = wait_until_ready(
+            || {
+                let attempt = calls.get() + 1;
+                calls.set(attempt);
+                async move {
+                    if attempt <= 3 {
+                        Err("not synced")
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+            |_: &&str| None,
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(
+            calls.get(),
+            4,
+            "one probe per attempt, the same wait throughout"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_chain_that_never_gets_ready_ends_the_wait_within_its_bound() {
+        let calls = std::cell::Cell::new(0u32);
+        let result = wait_until_ready(
+            || {
+                calls.set(calls.get() + 1);
+                async { Err::<(), _>("still behind") }
+            },
+            Duration::ZERO,
+            Duration::from_millis(1),
+            |_: &&str| None,
+        )
+        .await;
+        let error = result.expect_err("a chain that never syncs must end the wait");
+        assert!(error.to_string().contains("still behind"));
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn a_refusal_keeps_its_own_words_and_is_found_again() {
+        let error: anyhow::Error = JoinRefusal("another chain".to_string()).into();
+        assert!(error.downcast_ref::<JoinRefusal>().is_some());
+        assert_eq!(error.to_string(), "another chain");
+    }
+}
+
+/// The join message is checked against the vectors the Control Plane wrote (formats §5), not against itself.
+#[cfg(test)]
+mod a3_formats_vectors {
+    use super::*;
+
+    const VECTORS: &str = include_str!("../../../../control-plane/testdata/a3-formats.json");
+
+    fn bytes_of(value: &serde_json::Value) -> Vec<u8> {
+        hex::decode(value.as_str().expect("hex string")).expect("valid hex")
+    }
+
+    #[test]
+    fn the_join_message_matches_the_control_plane_vectors() {
+        let file: serde_json::Value = serde_json::from_str(VECTORS).expect("vectors parse");
+        assert_eq!(
+            file["join_domain"].as_str().unwrap(),
+            hex::encode(JOIN_DOMAIN)
+        );
+        assert_eq!(
+            file["composite_context"].as_str().unwrap(),
+            JOIN_COMPOSITE_CONTEXT
+        );
+        assert_eq!(
+            file["bound_composite_context"].as_str().unwrap(),
+            JOIN_BOUND_COMPOSITE_CONTEXT
+        );
+        let joins = file["joins"].as_array().expect("joins");
+        assert!(!joins.is_empty());
+        for vector in joins {
+            let genesis: [u8; 32] = bytes_of(&vector["chain_genesis"]).try_into().unwrap();
+            let account: [u8; 32] = bytes_of(&vector["account"]).try_into().unwrap();
+            let key: [u8; 32] = bytes_of(&vector["public_key"]).try_into().unwrap();
+            let nonce = bytes_of(&vector["challenge_nonce"]);
+            let composite = bytes_of(&vector["composite_public_key"]);
+            let tls = bytes_of(&vector["tls_public_key"]);
+            let endpoint = vector["agent_endpoint"].as_str().unwrap();
+            let rotations = vector["rotations"].as_u64().unwrap();
+            assert_eq!(
+                vector["join_version"].as_u64().unwrap(),
+                JOIN_VERSION as u64
+            );
+            let got = join_message_v2(JoinMessageFields {
+                genesis: &genesis,
+                nonce: &nonce,
+                account: &account,
+                public_key: &key,
+                rotations,
+                composite_public_key: &composite,
+                tls_public_key: &tls,
+                agent_endpoint: endpoint,
+            })
+            .expect("message");
+            assert_eq!(
+                hex::encode(&got),
+                vector["signed_message"].as_str().unwrap(),
+                "{}",
+                vector["name"]
+            );
+            assert_eq!(got.len(), JOIN_DOMAIN.len() + 7 * 32 + 12);
+        }
+    }
+
+    #[test]
+    fn a_challenge_nonce_that_is_not_32_bytes_is_refused_before_signing() {
+        let genesis = [0x11; 32];
+        let account = [0x33; 32];
+        for length in [0usize, 31, 33] {
+            let nonce = vec![0x22; length];
+            let refused = join_message_v2(JoinMessageFields {
+                genesis: &genesis,
+                nonce: &nonce,
+                account: &account,
+                public_key: &account,
+                rotations: 0,
+                composite_public_key: &[],
+                tls_public_key: &[],
+                agent_endpoint: "",
+            });
+            assert!(refused.is_err(), "a {length}-byte nonce was signed");
+        }
+    }
+
+    #[test]
+    fn an_absent_tls_key_signs_as_zeros() {
+        let genesis = [0x11; 32];
+        let account = [0x33; 32];
+        let nonce = [0x22; 32];
+        let fields = |tls: &'static [u8]| JoinMessageFields {
+            genesis: &genesis,
+            nonce: &nonce,
+            account: &account,
+            public_key: &account,
+            rotations: 0,
+            composite_public_key: &[],
+            tls_public_key: tls,
+            agent_endpoint: "",
+        };
+        let absent = join_message_v2(fields(&[])).unwrap();
+        let zeros = join_message_v2(fields(&[0; 32])).unwrap();
+        assert_eq!(absent, zeros);
+    }
+}
+
+#[cfg(test)]
+mod join_chain_clock {
+    use super::check_chain_clock;
+
+    const NOW_MS: u64 = 1_800_000_000_000;
+
+    #[test]
+    fn a_head_in_step_with_the_clock_passes() {
+        assert!(check_chain_clock(NOW_MS, NOW_MS).is_ok());
+        assert!(
+            check_chain_clock(NOW_MS + 10_000, NOW_MS).is_ok(),
+            "a head ahead of this clock is not behind it"
+        );
+    }
+
+    #[test]
+    fn a_head_just_inside_the_lag_passes() {
+        assert!(check_chain_clock(NOW_MS - 299_000, NOW_MS).is_ok());
+    }
+
+    #[test]
+    fn a_head_further_behind_than_the_lag_is_not_caught_up() {
+        let error = check_chain_clock(NOW_MS - 301_000, NOW_MS)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("still catching up"), "{error}");
+    }
+
+    #[test]
+    fn a_client_at_genesis_is_not_caught_up() {
+        // Timestamp::Now is 0 at genesis: the client that is "ready" at block 0 must not pass.
+        assert!(check_chain_clock(0, NOW_MS).is_err());
+    }
+}
+
+#[cfg(test)]
+mod join_answer {
+    use super::store_join_answer;
+    use sha2::{Digest, Sha256};
+
+    fn config_file(dir: &tempfile::TempDir) -> std::path::PathBuf {
+        let path = dir.path().join("config.yaml");
+        super::persist_config_at(&path, &super::AgentConfig::default()).unwrap();
+        path
+    }
+
+    fn provider_id(account: &[u8; 32]) -> String {
+        hex::encode(Sha256::digest(account))
+    }
+
+    fn certificate_for(key: &super::pki::FreshKeypair, name: &str) -> String {
+        super::pki::certificate_naming(key, name)
+    }
+
+    #[test]
+    fn a_wrong_provider_id_leaves_config_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = config_file(&dir);
+        let before = std::fs::read_to_string(&path).unwrap();
+        let account = [7u8; 32];
+        let tls = [9u8; 32];
+        let error = store_join_answer(&path, &account, &tls, &"ab".repeat(32), "", false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("nothing was stored"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn the_right_id_is_written_without_a_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = config_file(&dir);
+        let account = [7u8; 32];
+        let id = provider_id(&account);
+        store_join_answer(&path, &account, &[9u8; 32], &id, "", true).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains(&format!("id: {id}")), "{written}");
+    }
+
+    #[test]
+    fn a_certificate_for_another_key_or_name_is_not_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let account = [7u8; 32];
+        let id = provider_id(&account);
+        let own = super::pki::generate_leaf_keypair().unwrap();
+        let other = super::pki::generate_leaf_keypair().unwrap();
+
+        let wrong_name = certificate_for(&own, "not-this-provider");
+        let path = config_file(&dir);
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            store_join_answer(&path, &account, &own.public_key_raw, &id, &wrong_name, true)
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        let wrong_key = certificate_for(&other, &id);
+        assert!(
+            store_join_answer(&path, &account, &own.public_key_raw, &id, &wrong_key, true).is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        let right = certificate_for(&own, &id);
+        store_join_answer(&path, &account, &own.public_key_raw, &id, &right, true).unwrap();
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains(&format!("id: {id}")));
+    }
+}
+
+#[cfg(test)]
+mod join_chain_refusals {
+    use super::{chain_refusal, wait_until_ready, JoinRefusal};
+    use agent_chain::verifier::ReadinessRefusal;
+    use agent_chain::ChainError;
+    use std::time::Duration;
+
+    fn readiness(refusal: ReadinessRefusal) -> anyhow::Error {
+        anyhow::Error::from(ChainError::Readiness(refusal))
+    }
+
+    #[test]
+    fn a_runtime_or_eclipse_refusal_ends_the_join_and_a_sync_gap_is_waited_for() {
+        assert!(
+            chain_refusal(&readiness(ReadinessRefusal::SpecVersionMismatch {
+                expected: 1,
+                actual: 2,
+            }))
+            .is_some()
+        );
+        assert!(
+            chain_refusal(&readiness(ReadinessRefusal::TransactionVersionMismatch {
+                expected: 1,
+                actual: 2,
+            }))
+            .is_some()
+        );
+        assert!(chain_refusal(&readiness(ReadinessRefusal::EclipseRisk {
+            boot_peers: 1,
+            minimum: 2,
+            pinned: false,
+        }))
+        .is_some());
+        assert!(chain_refusal(&readiness(ReadinessRefusal::NoFinalizedHead)).is_none());
+        assert!(
+            chain_refusal(&readiness(ReadinessRefusal::FinalityLag { lag: 9, max: 3 })).is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_stops_the_wait_at_its_first_probe() {
+        let calls = std::cell::Cell::new(0u32);
+        let result = wait_until_ready(
+            || {
+                calls.set(calls.get() + 1);
+                async {
+                    Err::<(), _>(readiness(ReadinessRefusal::SpecVersionMismatch {
+                        expected: 1,
+                        actual: 2,
+                    }))
+                }
+            },
+            Duration::from_secs(600),
+            Duration::from_millis(1),
+            chain_refusal,
+        )
+        .await;
+        let error = result.expect_err("a refusal ends the wait");
+        assert!(error.downcast_ref::<JoinRefusal>().is_some(), "{error}");
+        assert_eq!(calls.get(), 1, "a refusal is never waited out");
+    }
+}
+
+#[cfg(test)]
+mod join_probe_order {
+    use super::{chain_refusal, is_passing_join_fault, join_probe, wait_until_ready, JoinRefusal};
+    use agent_chain::verifier::ReadinessRefusal;
+    use agent_chain::ChainError;
+    use anyhow::{anyhow, Result};
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    fn mismatch() -> anyhow::Error {
+        anyhow::Error::from(ChainError::Readiness(
+            ReadinessRefusal::SpecVersionMismatch {
+                expected: 1,
+                actual: 2,
+            },
+        ))
+    }
+
+    /// Runs the join's wait with one scripted probe per call: `script(n)` gives (the head's clock is current, the readiness
+    /// passes) for the n-th call. The readiness is only reached once the clock is current.
+    async fn run(script: impl Fn(u32) -> (bool, bool)) -> (Result<()>, u32) {
+        let calls = Cell::new(0u32);
+        let result = wait_until_ready(
+            || {
+                let n = calls.get();
+                calls.set(n + 1);
+                let (clock_current, readiness_passes) = script(n);
+                join_probe(
+                    async move {
+                        if clock_current {
+                            Ok(())
+                        } else {
+                            Err(anyhow!("the finalized head is 400 s behind this clock"))
+                        }
+                    },
+                    async move {
+                        if readiness_passes {
+                            Ok(())
+                        } else {
+                            Err(mismatch())
+                        }
+                    },
+                )
+            },
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+            chain_refusal,
+        )
+        .await;
+        (result, calls.get())
+    }
+
+    #[tokio::test]
+    async fn an_old_version_behind_the_clock_is_waited_for_and_the_same_client_joins() {
+        // First probe: the head is still behind, so the old version it shows is not read as final.
+        let (result, calls) = run(|n| if n == 0 { (false, false) } else { (true, true) }).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(calls, 2);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_version_at_a_current_head_ends_the_join_at_once() {
+        let (result, calls) = run(|_| (true, false)).await;
+        let error = result.expect_err("a wrong version at a current head is final");
+        assert!(error.downcast_ref::<JoinRefusal>().is_some(), "{error}");
+        assert_eq!(calls, 1);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_version_is_final_only_once_the_clock_has_passed() {
+        let (result, calls) = run(|n| {
+            if n == 0 {
+                (false, false)
+            } else {
+                (true, false)
+            }
+        })
+        .await;
+        let error = result.expect_err("the second probe's clock passed, so the version is final");
+        assert!(error.downcast_ref::<JoinRefusal>().is_some(), "{error}");
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn only_the_control_planes_try_again_answers_are_retried() {
+        for code in [
+            tonic::Code::Unavailable,
+            tonic::Code::ResourceExhausted,
+            tonic::Code::DeadlineExceeded,
+            tonic::Code::Aborted,
+        ] {
+            assert!(
+                is_passing_join_fault(&tonic::Status::new(code, "try again")),
+                "{code:?}"
+            );
+        }
+        for code in [
+            tonic::Code::InvalidArgument,
+            tonic::Code::Unauthenticated,
+            tonic::Code::PermissionDenied,
+            tonic::Code::FailedPrecondition,
+            tonic::Code::Internal,
+        ] {
+            assert!(
+                !is_passing_join_fault(&tonic::Status::new(code, "final")),
+                "{code:?}"
+            );
         }
     }
 }

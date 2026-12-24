@@ -108,7 +108,7 @@ func deployingFixture(t *testing.T, attempts int) (workloadapi.Workload, agentma
 	if err != nil {
 		t.Fatal(err)
 	}
-	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", PublicKey: make([]byte, 32)}}
+	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", Account: make([]byte, 32), PublicKey: make([]byte, 32)}}
 	item := workloadapi.Workload{WorkloadID: "workload", State: "DEPLOYING", Definition: definition, Image: "image@sha256:digest", ProviderID: "provider", LeaseID: "42", Version: 4, AttemptCount: attempts}
 	return item, provider
 }
