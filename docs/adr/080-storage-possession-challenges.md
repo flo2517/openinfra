@@ -75,8 +75,10 @@ Nodes:       node -> { number of commitments, the windows in which at least one 
 - **Terms change only between windows.** An accepted change, or an end asked by either side, applies from
   the next window. A second acceptance in the same window replaces the pending terms and keeps those in
   force. The node keeps removed blobs until the window ends.
-- **The validators and the node read the commitments as they stand at the first block of the window**, not
-  at the head.
+- **The validators and the node use the terms in force for the window**: those read at its first block, or
+  derived later in the window from `current`, `previous` and their first windows, which gives the same
+  answer. `Nodes` keeps the range of windows in force and the one before it, since a round can be closed
+  some rounds later.
 - **A proposal is bounded in time.** It can only name a registered node that is not suspended, it expires
   after `ProposalLifetime` (a runtime parameter, one day), anyone may then remove it, and the node may
   refuse it at any time.
@@ -90,7 +92,13 @@ Nodes:       node -> { number of commitments, the windows in which at least one 
 - **The history outlives the record.** A span is written when the number of leaves changes, by an
   acceptance or an end. It says since when, and at what size, this tenant's commitment was in force, which
   is what payment checks (§4). A span can be removed by anyone once it has been superseded for longer than
-  `SpanRetention` (a runtime parameter, 90 days); the current span is never removed.
+  `SpanRetention` (a runtime parameter, 90 days); the current span is never removed, unless it records an
+  end that old.
+- **Nothing stays on chain without something held for it.** A small deposit (a runtime parameter) is held
+  for each span and returned when it is removed. The tenant's proposal holds the one for the span the
+  acceptance writes and, once per commitment, the one for the span that will record the end, so that the
+  node can always end. The pair's counters go with its last span. Anyone may remove a day record (§4) older
+  than `SpanRetention`.
 
 One record hides the number and size of objects. It does publish, permanently, which tenant uses which
 node and how much.
@@ -212,7 +220,8 @@ Decided:
 rounds in a row under 5000 with at least 4 submissions, then anyone calls `record_breach`, and after the
 1 day appeal window 150 of the node's bond (minimum 1000) is burned, at most about once a day. It would not
 repay the tenant. The owner has not accepted this for stored data. **Until they do, a challenge window round
-must not count toward a breach**: `record_breach` refuses it. `Storage` rounds outside the windows keep the
+must not count toward a breach**: `record_breach` refuses it, and refuses any streak of `Storage` rounds
+older than `SpanRetention`, whose day record may be gone. `Storage` rounds outside the windows keep the
 rule they have today (ADR-036). A node with any commitment, even one of its own, has that exclusion in 1
 window in 12, not of its choosing; this is accepted.
 
@@ -295,6 +304,10 @@ For the repository owner, because each changes what is held or paid:
 4. **How long a day can be claimed**: spans are kept 90 days once superseded, so an older day cannot be
    proven and returns to the tenant.
 5. **The minimum number of active validators** by different operators before anything is paid.
+6. **A commitment ended while a deal runs.** Either side can end it alone, from the next window, and the
+   node can then lose a day it still holds the data for. To be settled in ADR-081 before payment; proposed:
+   ending the commitment of a running deal is ending the deal, with its one-day rule.
+7. **The deposit for each span.**
 
 ## Tests required
 
@@ -312,6 +325,8 @@ For the repository owner, because each changes what is held or paid:
 - the history answers, for a past window, whether a tenant's commitment of a given size was in force,
   after the record is removed;
 - a proposal expires and can be removed; the node can refuse it;
+- every span has a deposit until it is removed, and a node can end a commitment without paying one;
+- a streak older than the retention cannot be used in `record_breach`;
 - a challenge window round cannot be used in `record_breach` while §6 is open;
 - every commitment in force is sampled by every validator.
 
