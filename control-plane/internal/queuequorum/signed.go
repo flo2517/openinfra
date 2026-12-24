@@ -176,7 +176,7 @@ type asked struct {
 // whose previous call is still in flight is reported as behind (QG56, QG60). Nothing is sent when
 // the entry is not this queue's (QG58), its ciphertext does not match, the finalized keys cannot be
 // read at one head, or the head has stopped moving (QG59).
-func (p *SignedProducer) Append(ctx context.Context, e queueentry.Entry, signature, ciphertext []byte) (SignedResult, error) {
+func (p *SignedProducer) Append(ctx context.Context, e queueentry.Entry, producerPub, signature, ciphertext []byte) (SignedResult, error) {
 	res := SignedResult{Failed: map[string]error{}}
 	if err := e.Validate(); err != nil {
 		return res, err
@@ -213,16 +213,17 @@ func (p *SignedProducer) Append(ctx context.Context, e queueentry.Entry, signatu
 
 	now := p.now()
 	req := &queuev1.AppendRequest{
-		QueueId:           e.QueueID,
-		ProducerKey:       e.ProducerKey[:],
-		Sequence:          e.Sequence,
-		PrevEntryHash:     e.PrevEntryHash[:],
-		Group:             e.Group,
-		PayloadHash:       e.PayloadHash[:],
-		CiphertextHash:    e.CiphertextHash[:],
-		Deadline:          e.Deadline,
-		ProducerSignature: signature,
-		Ciphertext:        ciphertext,
+		QueueId:            e.QueueID,
+		ProducerKey:        e.ProducerKey[:],
+		Sequence:           e.Sequence,
+		PrevEntryHash:      e.PrevEntryHash[:],
+		Group:              e.Group,
+		PayloadHash:        e.PayloadHash[:],
+		CiphertextHash:     e.CiphertextHash[:],
+		Deadline:           e.Deadline,
+		CompositePublicKey: producerPub,
+		ProducerSignature:  signature,
+		Ciphertext:         ciphertext,
 	}
 	refs := make([]queuestore.ReplicaRef, 0, len(p.Replicas))
 	for _, r := range p.Replicas {

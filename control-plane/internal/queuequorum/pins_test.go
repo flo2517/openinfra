@@ -59,7 +59,7 @@ func TestAKeyThatIsNotThePinnedOneDoesNotVote(t *testing.T) {
 		t.Fatal(err)
 	}
 	p, _ := f.producer(t, true)
-	res, err := p.Append(context.Background(), f.entry, f.sig, f.ct)
+	res, err := p.Append(context.Background(), f.entry, f.pub, f.sig, f.ct)
 	if _, failed := res.Failed["a"]; !failed {
 		t.Fatalf("the replica with another key must not vote: %+v (err %v)", res, err)
 	}

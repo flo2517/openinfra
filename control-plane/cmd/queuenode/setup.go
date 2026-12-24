@@ -99,22 +99,33 @@ func openNode(s nodeSetup) (*queuenode.Node, *queuestore.Store, error) {
 	return node, store, nil
 }
 
-// initReplica creates the node key in the state directory and prints its public key.
-// The provider signs the certificate for this key offline (agent-cli replica-certificate);
-// the node never creates a key at start (QG70).
+// initReplica makes a new replica: it creates the node key in the state directory and marks the
+// store caught up, which is what lets the node sign. The provider signs the certificate for the
+// printed key offline (agent-cli replica-certificate). The node never creates a key at start (QG70).
 func initReplica(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("queuenode init-replica", flag.ContinueOnError)
-	stateDir := fs.String("state-dir", "", "the node's state directory (required); created if missing")
+	storeDir := fs.String("store-dir", "", "the queue store directory (required); created if missing")
+	stateDir := fs.String("state-dir", "", "the node's state directory, apart from --store-dir (required)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *stateDir == "" {
-		return errors.New("init-replica: --state-dir is required")
+	if *storeDir == "" || *stateDir == "" {
+		return errors.New("init-replica: --store-dir and --state-dir are required")
 	}
-	if err := os.MkdirAll(*stateDir, 0o700); err != nil {
-		return err
+	for _, d := range []string{*storeDir, *stateDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return err
+		}
 	}
-	signer, err := queuereplica.InitNodeKey(queuereplica.NodeKeyPath(*stateDir))
+	st, err := queuestore.Open(queuestore.Config{
+		Enabled: true, Dir: filepath.Clean(*storeDir), StateDir: filepath.Clean(*stateDir), Now: time.Now,
+		BlockHeight: func() uint64 { return 0 },
+	})
+	if err != nil {
+		return fmt.Errorf("init-replica: %w", err)
+	}
+	defer st.Close()
+	signer, err := queuenode.InitReplica(st, queuereplica.NodeKeyPath(*stateDir))
 	if err != nil {
 		return fmt.Errorf("init-replica: %w", err)
 	}

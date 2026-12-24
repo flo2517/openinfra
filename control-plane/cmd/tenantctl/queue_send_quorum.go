@@ -254,7 +254,7 @@ func quorumTransport(p *queuequorum.SignedProducer) func(context.Context, *queue
 		if err != nil {
 			return "", err
 		}
-		res, err := p.Append(ctx, e, req.ProducerSignature, req.Ciphertext)
+		res, err := p.Append(ctx, e, req.CompositePublicKey, req.ProducerSignature, req.Ciphertext)
 		if err != nil {
 			return "", err
 		}
