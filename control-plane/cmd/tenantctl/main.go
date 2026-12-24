@@ -519,6 +519,11 @@ func run(args []string) error {
 		fmt.Printf("lease:        %d\n", result.LeaseID)
 		fmt.Printf("provider:     %x\n", result.Provider)
 	}
+	if result.LeaseID != 0 && *connectDir != "" {
+		if err := recordConnectedLease(*connectDir, result.LeaseID, *connectAddress); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: the lease is not recorded in %s: %v\n", *connectDir, err)
+		}
+	}
 	if result.SpecHash != ([32]byte{}) {
 		fmt.Printf("spec_hash:    %x\n", result.SpecHash)
 	}
