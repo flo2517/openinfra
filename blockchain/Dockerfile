@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM rust:1.97-bookworm@sha256:705e294093973d7c10e83400393dce7b3611f8e03e55a80af7fff6d02ae1affb AS builder
+FROM rust:1.100-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS builder
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends clang libclang-dev llvm-dev cmake pkg-config libssl-dev protobuf-compiler \
@@ -53,7 +53,7 @@ RUN find /src -path /src/target -prune -o -type f -exec touch {} + \
     && bash /src/docker/check-runtime-version.sh /tmp/openinfra-node \
     && rm -rf /src/target
 
-FROM debian:bookworm-slim@sha256:abd67ffcfa541b485a3dff59865ab629aa048a6c613e639d36e7456b0b229241
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl libssl3 \
