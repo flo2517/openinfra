@@ -4802,9 +4802,6 @@ mod log_colour_tests {
         let debug = log_filter(Some("debug"));
         assert!(debug.would_enable("agent_cli", &Level::DEBUG));
     }
-#[cfg(test)]
-mod log_colour_tests {
-    use super::log_colour_enabled;
 
     #[test]
     fn colour_only_on_a_terminal_and_without_no_color() {
@@ -4831,7 +4828,6 @@ async fn main() -> Result<()> {
                 .with_filter(log_filter(rust_log.as_deref())),
         )
         .init();
-    tracing_subscriber::fmt().with_ansi(colour).init();
     // Must run before any TLS config is built (mtls::build_server_config,
     // or handle_join/handle_heartbeat's ClientTlsConfig) -- see
     // mtls::install_default_crypto_provider's doc comment for why this
@@ -5929,6 +5925,9 @@ mod replica_certificate_checks {
         assert_eq!(resolve_issued_at(Some(1_300), 1_000).unwrap(), 1_300);
         assert!(resolve_issued_at(Some(1_301), 1_000).is_err());
         assert!(resolve_issued_at(Some(1_000 + 365 * 24 * 3600), 1_000).is_err());
+    }
+}
+
 /// DP43: `Some(reason)` when this process has neither root nor CAP_CHOWN in its effective set.
 fn missing_chown_right() -> Option<&'static str> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
@@ -5944,9 +5943,6 @@ fn missing_chown_right() -> Option<&'static str> {
     }
 }
 
-/// The database admission the delivery uses when managed databases are on (see the switch above). It reads
-/// the chain through the Agent's verifier, takes the same policy and limits as the executor, and holds the
-/// executor's operation lock for the database gate.
 /// The security-group step of a managed database start: the tenant's groups, then Running (agent-pgdb
 /// `started`, executor `managed_started`).
 struct TenantGroupsHook(Arc<DockerExecutor>);
@@ -5958,6 +5954,9 @@ impl agent_pgdb::started::StartedHook for TenantGroupsHook {
     }
 }
 
+/// The database admission the delivery uses when managed databases are on (see the switch above). It reads
+/// the chain through the Agent's verifier, takes the same policy and limits as the executor, and holds the
+/// executor's operation lock for the database gate.
 #[allow(clippy::too_many_arguments)] // the admission takes the Agent's handles, one each
 async fn managed_database_admission(
     operations: Arc<tokio::sync::Mutex<()>>,
