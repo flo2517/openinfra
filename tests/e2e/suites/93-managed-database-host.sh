@@ -90,13 +90,20 @@ docker exec mdb93-pg psql -U postgres -qtAc "select v from t" | grep -qx 42 || f
 
 log "5. Restore into a fresh data volume, start it, read the row back"
 docker volume create "$vol_restore" >/dev/null
-docker run --rm -v "$vol_backup:/src" -v "$vol_restore:/dst" "$MDB_PG18_IMAGE" \
-  sh -c 'cp -a /src/. /dst/ && chmod 0700 /dst'
-docker run -d --name mdb93-restore --network none -v "$vol_restore:/var/lib/postgresql/data" \
+# The PostgreSQL 18 image keeps its data one level under the mount point (PGDATA is
+# /var/lib/postgresql/18/docker), so the volume is mounted at /var/lib/postgresql, as the Agent does.
+docker run --rm -v "$vol_backup:/src" -v "$vol_restore:/var/lib/postgresql" "$MDB_PG18_IMAGE" \
+  sh -c 'mkdir -p /var/lib/postgresql/18/docker && cp -a /src/. /var/lib/postgresql/18/docker/ && chmod 0700 /var/lib/postgresql/18/docker'
+docker run -d --name mdb93-restore --network none -v "$vol_restore:/var/lib/postgresql" \
   "$MDB_PG18_IMAGE" >/dev/null
 for _ in $(seq 60); do docker exec mdb93-restore pg_isready -q 2>/dev/null && break; sleep 1; done
 restored="$(docker exec mdb93-restore psql -U postgres -qtAc "select v from t" 2>/dev/null || true)"
-[ "$restored" = "42" ] || fail "restored row is '$restored', expected 42"
+if [ "$restored" != "42" ]; then
+  # The restored container's own output says why it did not start: print its tail, not secrets.
+  echo "[93] restored container state: $(docker inspect -f '{{.State.Status}} exit={{.State.ExitCode}}' mdb93-restore 2>/dev/null)" >&2
+  docker logs --tail 40 mdb93-restore 2>&1 | tail -n 40 >&2 || true
+  fail "restored row is '$restored', expected 42"
+fi
 
 log "6. Removal leaves no container, volume or tenant network behind"
 docker rm -f mdb93-pg mdb93-restore >/dev/null
