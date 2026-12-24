@@ -72,6 +72,7 @@ pub mod secret_round;
 pub mod source_light;
 pub mod source_operator;
 pub mod ss58;
+pub mod storage_directory;
 pub mod storage_node_key;
 pub mod submit;
 pub mod terms;
