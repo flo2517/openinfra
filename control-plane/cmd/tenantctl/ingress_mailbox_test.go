@@ -595,3 +595,22 @@ func TestTheIntakeGetsTheDeclarationAndItsAnswerIsReported(t *testing.T) {
 		t.Fatalf("refused intake error %v does not say how to recover", err)
 	}
 }
+
+// TP8: a withdrawal the mailbox took (settled) is still found by the gateway, so running the
+// withdraw again sends the stored withdrawal to the intake instead of answering nothing to withdraw.
+func TestAWithdrawalByGatewayFindsASettledOne(t *testing.T) {
+	now := uint64(1798000000)
+	empty := make([]ingressSlotView, ingressSlotCount)
+	gw := [32]byte{0x0a}
+	gwHex := hex.EncodeToString(gw[:])
+	state := ingressState{Slots: map[string]ingressSlotRecord{
+		"2": {Gateway: gwHex, Revision: 9, NotAfter: now + 60, Withdrawn: true},
+	}}
+	n, err := chooseIngressSlot(ingressSend{slot: -1, withdraw: true, gateway: gw}, state, empty, now)
+	if err != nil {
+		t.Fatalf("a settled withdrawal for the gateway was not found: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("chose slot %d, want 2", n)
+	}
+}
