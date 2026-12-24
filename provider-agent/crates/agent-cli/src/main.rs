@@ -2290,6 +2290,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                             ingress_delivery,
                             Arc::clone(&local_state),
                             key,
+                            previous_encryption_keys.clone(),
                             account,
                             ingress_glue::ChallengeSetup {
                                 composite: identity_manager.composite_identity()?,

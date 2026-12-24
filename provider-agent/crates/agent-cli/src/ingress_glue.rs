@@ -337,6 +337,7 @@ pub fn spawn(
     delivery: Arc<SpecDelivery>,
     local: Arc<LocalState>,
     key: PrivateKey,
+    previous: agent_chain::previous_keys::PreviousKeys,
     account: [u8; 32],
     challenge: ChallengeSetup,
 ) -> anyhow::Result<()> {
@@ -423,12 +424,15 @@ pub fn spawn(
                         continue;
                     }
                 }
+                // RA10 (#793): a declaration sealed before a rotation still opens with a replaced key.
+                let replaced = previous.current();
                 let input = PassInput {
                     lease,
                     provider: account,
                     now,
                     head_block: head,
                     private_key: &key,
+                    previous: replaced.as_slice(),
                     floors: &mut floors,
                     ports: &mut ports,
                     public_ip: &config.public_ip,
