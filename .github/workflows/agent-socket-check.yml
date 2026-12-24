@@ -45,6 +45,10 @@ jobs:
           "$bin" init --chain-mode off >init.log 2>&1 || { cat init.log; exit 1; }
           key="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
           sed -i "s/^  portal_keys: \[\]/  portal_keys:\n    - $key/" config.yaml
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+            -keyout agent-server.key -out agent-server.crt -days 1 -subj "/CN=localhost" >/dev/null 2>&1
+          AGENT_TLS_CERT_FILE="$home/agent-server.crt" \
+          AGENT_TLS_KEY_FILE="$home/agent-server.key" \
           OPENINFRA_AGENT_INGRESS_PORT_RANGE=20599-20599 \
           OPENINFRA_AGENT_INGRESS_PUBLIC_IP=127.0.0.1 \
           OPENINFRA_AGENT_INGRESS_RELAY_SOCKET="$folder/agent.sock" \
