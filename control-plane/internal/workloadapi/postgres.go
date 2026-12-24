@@ -1048,7 +1048,9 @@ func (r *PostgresRepository) MarkLeased(ctx context.Context, item Workload, leas
 	return tx.Commit(ctx)
 }
 
-const retryLaterSQL = `UPDATE workloads SET attempt_count=attempt_count+1, next_attempt_at=now()+$2::interval, error_code=$3, last_error=$4, updated_at=now(),version=version+1,worker_id=NULL,worker_lease_until=NULL,busy_since=NULL WHERE workload_id=$1 AND state IN ('REQUESTED','SCHEDULING','LEASE_PENDING','LEASED','DEPLOYING','STOPPING') AND version=$5 AND worker_id=$6 AND worker_lease_until>now()`
+// pull_given_up is set when the Agent gave up an image pull of this deployment: its text says "given up"
+// (CP6). Any other retry clears it.
+const retryLaterSQL = `UPDATE workloads SET attempt_count=attempt_count+1, next_attempt_at=now()+$2::interval, error_code=$3, last_error=$4, pull_given_up=($3='AGENT_DEPLOY_FAILED' AND strpos($4, 'given up') > 0), updated_at=now(),version=version+1,worker_id=NULL,worker_lease_until=NULL,busy_since=NULL WHERE workload_id=$1 AND state IN ('REQUESTED','SCHEDULING','LEASE_PENDING','LEASED','DEPLOYING','STOPPING') AND version=$5 AND worker_id=$6 AND worker_lease_until>now()`
 
 // storedTextLimit is the most characters of an error text a row keeps.
 const storedTextLimit = 512
