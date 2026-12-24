@@ -61,6 +61,9 @@ func (r *PostgresRepository) ClaimWork(ctx context.Context, workerID string, lea
 			  AND (ahead.error_code = 'AGENT_BUSY' OR ahead.pull_given_up)
 			  AND ahead.workload_id <> workloads.workload_id
 			  AND ahead.state IN ('REQUESTED','SCHEDULING','LEASE_PENDING','LEASED','DEPLOYING')
+			  -- A line member holds the line only when it is due within the busy backoff (5 s). A counted backoff can
+			  -- run for minutes, and a free place must not stay empty for that long.
+			  AND (ahead.next_attempt_at IS NULL OR ahead.next_attempt_at <= now() + interval '5 seconds')
 			  AND ` + claimRulesSQL("ahead") + `
 			  AND (ahead.pull_given_up, COALESCE(ahead.busy_since, ahead.created_at), ahead.created_at, ahead.workload_id)
 			    < (workloads.pull_given_up, COALESCE(workloads.busy_since, workloads.created_at), workloads.created_at, workloads.workload_id)))
@@ -73,7 +76,7 @@ func (r *PostgresRepository) ClaimWork(ctx context.Context, workerID string, lea
 		LIMIT 1
 	)
 	UPDATE workloads AS w
-	SET worker_id=$1, worker_lease_until=now()+$2::interval, version=w.version+1, pull_given_up=false
+	SET worker_id=$1, worker_lease_until=now()+$2::interval, version=w.version+1
 	FROM candidate
 	WHERE w.workload_id=candidate.workload_id
 	RETURNING ` + returningWorkload
@@ -116,8 +119,8 @@ func (r *PostgresRepository) RenewClaim(ctx context.Context, item Workload, leas
 // claimRulesSQL are the rules that decide whether this claim may take the row named by alias, apart from its
 // state, its timing and its worker lease: the scope's owner and provider exclusions, and CP4's owner rule.
 // CP15: the line of a provider uses the same rules, so a deployment this claim cannot take never holds the line.
-// The line ignores timing and the worker lease on purpose: a waiter in backoff keeps its place, and a
-// deployment being asked now still holds the line for the others.
+// The line ignores the worker lease on purpose: a deployment being asked now still holds the line for the others.
+// Its timing is bounded in ClaimWork.
 func claimRulesSQL(alias string) string {
 	other := alias + "_other"
 	return `(` + alias + `.owner_id IS NULL OR ` + alias + `.owner_id::text <> ALL($3::text[]))

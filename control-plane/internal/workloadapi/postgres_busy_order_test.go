@@ -3,6 +3,7 @@ package workloadapi_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -202,13 +203,14 @@ func TestAGivenUpPullWaitsInTheLineOfItsProvider(t *testing.T) {
 	}
 }
 
-// CP17: the given-up mark lasts until the deployment's next try. Claiming it for that try clears the mark,
-// so a busy wait after that try ranks by its own wait, not behind the others.
-func TestAGivenUpPullIsAtItsOwnPlaceOnTheNextTry(t *testing.T) {
+// CP17: the given-up mark lasts until a retry with another code. The next try of a given-up pull that is
+// answered busy keeps the mark, so the deployment stays behind the customers waiting for the provider.
+func TestAGivenUpPullStaysBehindAfterItsNextTryIsBusy(t *testing.T) {
 	ctx, pool := newCapacityTestPool(t)
 	provider := uuid.NewString()
 	insertProvider(t, ctx, pool, provider)
 	owner := insertOwner(t, ctx, pool)
+	customerOwner := insertOwner(t, ctx, pool)
 	given := placeWorkload(t, ctx, pool, owner, provider, "LEASED", "")
 	repository := workloadapi.NewPostgresRepository(pool)
 
@@ -222,12 +224,64 @@ func TestAGivenUpPullIsAtItsOwnPlaceOnTheNextTry(t *testing.T) {
 	if _, err := pool.Exec(ctx, `UPDATE workloads SET next_attempt_at=NULL WHERE workload_id=$1`, given); err != nil {
 		t.Fatal(err)
 	}
+	// Its next try is answered busy.
 	next, err := repository.ClaimWork(ctx, "worker", time.Minute, workloadapi.ClaimScope{})
 	if err != nil || next.WorkloadID != given {
 		t.Fatalf("the given-up deployment is asked on its next try, got %v (%v)", next.WorkloadID, err)
 	}
+	if err := repository.RetryBusy(ctx, next, "AGENT_BUSY", "the Agent's image pulls are full; try again", time.Second); err != nil {
+		t.Fatal(err)
+	}
 	var flagged bool
-	if err := pool.QueryRow(ctx, `SELECT pull_given_up FROM workloads WHERE workload_id=$1`, given).Scan(&flagged); err != nil || flagged {
-		t.Fatalf("its next try clears the given-up mark, got %v (%v)", flagged, err)
+	if err := pool.QueryRow(ctx, `SELECT pull_given_up FROM workloads WHERE workload_id=$1`, given).Scan(&flagged); err != nil || !flagged {
+		t.Fatalf("a busy answer keeps the given-up mark, got %v (%v)", flagged, err)
+	}
+	// A customer waited meanwhile.
+	customer := placeWorkload(t, ctx, pool, customerOwner, provider, "LEASED", "")
+	setBusy(t, ctx, pool, customer, time.Now().Add(-time.Second))
+	if _, err := pool.Exec(ctx, `UPDATE workloads SET next_attempt_at=NULL WHERE provider_id=$1`, provider); err != nil {
+		t.Fatal(err)
+	}
+	claimed := claimAll(t, ctx, repository)
+	if !slices.Contains(claimed, customer) || slices.Contains(claimed, given) {
+		t.Fatalf("the given-up deployment must stay behind the customer who waited, got %v (customer %s, given %s)", claimed, customer, given)
+	}
+}
+
+// CP6: a line member in a long backoff does not hold a free place. An earlier given-up pull waits ten minutes
+// for its counted backoff; a later one is due now and must be asked.
+func TestAGivenUpPullInALongBackoffDoesNotHoldAFreePlace(t *testing.T) {
+	ctx, pool := newCapacityTestPool(t)
+	provider := uuid.NewString()
+	insertProvider(t, ctx, pool, provider)
+	owner := insertOwner(t, ctx, pool)
+	other := insertOwner(t, ctx, pool)
+	repository := workloadapi.NewPostgresRepository(pool)
+	const silent = "the image pull of workload %s moved 0 bytes a second, under 262144, while others waited; the place is given up"
+
+	long := placeWorkload(t, ctx, pool, owner, provider, "LEASED", "")
+	item, err := repository.ClaimWork(ctx, "worker", time.Minute, workloadapi.ClaimScope{})
+	if err != nil || item.WorkloadID != long {
+		t.Fatalf("the first deployment must be claimable, got %v (%v)", item.WorkloadID, err)
+	}
+	if err := repository.RetryLater(ctx, item, "AGENT_DEPLOY_FAILED", fmt.Sprintf(silent, long), 10*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+
+	due := placeWorkload(t, ctx, pool, other, provider, "LEASED", "")
+	item, err = repository.ClaimWork(ctx, "worker", time.Minute, workloadapi.ClaimScope{})
+	if err != nil || item.WorkloadID != due {
+		t.Fatalf("the second deployment must be claimable, got %v (%v)", item.WorkloadID, err)
+	}
+	if err := repository.RetryLater(ctx, item, "AGENT_DEPLOY_FAILED", fmt.Sprintf(silent, due), time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE workloads SET next_attempt_at=NULL WHERE workload_id=$1`, due); err != nil {
+		t.Fatal(err)
+	}
+
+	claimed := claimAll(t, ctx, repository)
+	if !slices.Contains(claimed, due) {
+		t.Fatalf("the due deployment takes the free place while the earlier one waits ten minutes, got %v (due %s, long %s)", claimed, due, long)
 	}
 }
