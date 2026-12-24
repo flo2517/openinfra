@@ -2212,6 +2212,14 @@ pub struct DockerExecutor {
     pull_slots: tokio::sync::Semaphore,
 }
 
+/// Why a pull before the lock did not finish. A second delivery while the
+/// first pull runs is `Busy`: it must not mark the record, which the first
+/// pull's deploy still owns.
+enum PullFailure {
+    Busy(anyhow::Error),
+    Failed(anyhow::Error),
+}
+
 /// Image pulls that may run at once, across all workloads.
 const MAX_CONCURRENT_PULLS: usize = 2;
 
@@ -4358,17 +4366,19 @@ impl DockerExecutor {
     /// Phase two of a deploy, outside the lock: pulls the image. A second
     /// delivery for the same workload while one pull runs is told to try again.
     /// A stop of this workload ends its own pull at once. Pulls are limited.
-    async fn pull_outside_lock(&self, workload_id: &str, image: &str) -> Result<()> {
+    async fn pull_outside_lock(&self, workload_id: &str, image: &str) -> Result<(), PullFailure> {
         let claim = {
             let mut map = self
                 .prepares
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if map.contains_key(workload_id) {
-                return Err(ExecutorError::Engine(format!(
-                    "the image of workload {workload_id} is still being pulled; try again"
-                ))
-                .into());
+                return Err(PullFailure::Busy(
+                    ExecutorError::Engine(format!(
+                        "the image of workload {workload_id} is still being pulled; try again"
+                    ))
+                    .into(),
+                ));
             }
             let cancel = Arc::new(watch::channel(false).0);
             map.insert(workload_id.to_string(), Arc::clone(&cancel));
@@ -4390,10 +4400,10 @@ impl DockerExecutor {
             // A stop cancels first: a pull that is ready at the same moment
             // does not outlive its workload's stop.
             biased;
-            _ = stopped.wait_for(|stopped| *stopped) => Err(anyhow::anyhow!(
+            _ = stopped.wait_for(|stopped| *stopped) => Err(PullFailure::Failed(anyhow::anyhow!(
                 "workload {workload_id} was stopped while its image was pulled"
-            )),
-            result = pull => result.map_err(Into::into),
+            ))),
+            result = pull => result.map_err(|error| PullFailure::Failed(error.into())),
         }
     }
 
@@ -4428,10 +4438,14 @@ impl DockerExecutor {
         tenant: Option<TenantAccount>,
     ) -> Result<String> {
         let image = self.reserve_before_pull(&request, tenant).await?;
-        if let Err(error) = self.pull_outside_lock(&request.workload_id, &image).await {
-            let _guard = self.operation_lock.lock().await;
-            self.mark_pull_failed(&request.workload_id);
-            return Err(error);
+        match self.pull_outside_lock(&request.workload_id, &image).await {
+            Ok(()) => {}
+            Err(PullFailure::Busy(error)) => return Err(error),
+            Err(PullFailure::Failed(error)) => {
+                let _guard = self.operation_lock.lock().await;
+                self.mark_pull_failed(&request.workload_id);
+                return Err(error);
+            }
         }
         let _guard = self.operation_lock.lock().await;
         let workload_id = request.workload_id.clone();
@@ -5449,6 +5463,15 @@ mod tests {
             engine.prepared.lock().expect("prepared lock").len(),
             1,
             "no second pull"
+        );
+        let record = executor
+            .state
+            .workload(&workload.to_string())
+            .expect("the first delivery's record");
+        assert_ne!(
+            record.phase,
+            WorkloadPhase::Failed,
+            "the first pull still owns the record"
         );
         executor.stop(&workload.to_string()).await.expect("stop");
         first
