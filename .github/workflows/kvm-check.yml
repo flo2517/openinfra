@@ -1,0 +1,15 @@
+name: kvm-check
+on:
+  workflow_dispatch:
+jobs:
+  kvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Is /dev/kvm there, and can this user open it
+        run: |
+          ls -l /dev/kvm || echo "no /dev/kvm"
+          grep -c -E 'vmx|svm' /proc/cpuinfo || true
+          (test -r /dev/kvm && test -w /dev/kvm && echo "kvm read-write") || echo "kvm not usable by this user"
+          sudo -n true && echo "sudo ok"
+          docker --version || echo "no docker"
