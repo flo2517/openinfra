@@ -2,6 +2,8 @@ package ownname
 
 import (
 	"errors"
+	"sort"
+	"strings"
 	"sync"
 )
 
@@ -15,159 +17,253 @@ const (
 	KindOwn
 )
 
+// MaxNamesPerLease bounds the own-domain names one lease serves (ADR-082 Amendment 1,
+// quotas: at most 5 names per lease).
+const MaxNamesPerLease = 5
+
 var (
 	ErrTableFull   = errors.New("ownname: the name table is full")
 	ErrNameTaken   = errors.New("ownname: the name is served by another kind of route")
 	ErrNotLive     = errors.New("ownname: the lease's own route is not live")
 	ErrNoSuchEntry = errors.New("ownname: no such name")
 	ErrLeaseFull   = errors.New("ownname: the lease already serves the most names it may")
+	ErrMarkLimit   = errors.New("ownname: the table holds the most lease marks it may")
+	ErrGatewayName = errors.New("ownname: the name is under the gateway's own suffix")
 )
 
-// MaxNamesPerLease bounds the own-domain names one lease serves (ADR-082 Amendment 1,
-// quotas: at most 5 names per lease).
-const MaxNamesPerLease = 5
-
-// Entry is one own-domain name. It holds a lease, never an address: it works only
-// while that lease's own route is live.
+// Entry is one own-domain name as it is opened: the tenant, the lease that declared
+// it, and the declaration's record hash h as hex (DN19).
 type Entry struct {
 	Tenant      string
 	Lease       uint64
-	Declaration string // the declaration's record hash h, as hex (DN19)
+	Declaration string
+}
+
+// held is what the table keeps for one name. It holds leases, never an address. A
+// set of leases can share one record (DN20): they are routed together, and the name
+// closes only when the last of them ends.
+type held struct {
+	tenant string
+	decl   string
+	leases map[uint64]bool
 }
 
 // Table serves own-domain names by lease. Its callbacks are the only way it reaches
 // the outside: live says whether a lease's own route is live, and cut closes the
-// open connections of a name in the same step as the change.
+// open connections of a name in the same step as the change. Neither callback runs
+// under the table's lock (DN25), so a slow callback stalls only its own caller.
 type Table struct {
 	mu        sync.Mutex
 	limitAll  int
 	limitTen  int
+	limitMark int
+	suffix    string // the gateway's own suffix: no own-domain name may be under it
 	live      func(lease uint64) bool
 	cut       func(name string)
-	entries   map[string]Entry
-	kinds     map[string]Kind
+	names     map[string]*held
+	marks     map[string]uint64 // lease route names, each with the lease that marked it
 	perTenant map[string]int
-	perLease  map[uint64]int
+	perLease  map[uint64]int // names each lease is in
 }
 
 // NewTable returns an empty table. Nothing is served until the checks have run again
-// after a start: the table starts empty by construction.
-func NewTable(limitAll, limitPerTenant int, live func(uint64) bool, cut func(string)) *Table {
+// after a start: the table starts empty by construction. limitMarks bounds the lease
+// marks; suffix is the gateway's own suffix, without a leading dot.
+func NewTable(limitAll, limitPerTenant, limitMarks int, suffix string, live func(uint64) bool, cut func(string)) *Table {
 	return &Table{
 		limitAll:  limitAll,
 		limitTen:  limitPerTenant,
+		limitMark: limitMarks,
+		suffix:    strings.ToLower(suffix),
 		live:      live,
 		cut:       cut,
-		entries:   map[string]Entry{},
-		kinds:     map[string]Kind{},
+		names:     map[string]*held{},
+		marks:     map[string]uint64{},
 		perTenant: map[string]int{},
 		perLease:  map[uint64]int{},
 	}
 }
 
-// MarkLease records that a full name is served as a lease route. It refuses a name
-// that is an own-domain entry.
-func (t *Table) MarkLease(name string) error {
+func (t *Table) underSuffix(name string) bool {
+	return t.suffix != "" && (name == t.suffix || strings.HasSuffix(name, "."+t.suffix))
+}
+
+// MarkLease records that a lease route serves a name under the gateway's own suffix.
+// The marks are bounded, and UnmarkLease runs in LeaseDown, so a mark cannot outlive
+// its lease. A mark refuses a name that an own-domain entry holds.
+func (t *Table) MarkLease(name string, lease uint64) error {
+	if err := ValidateFullName(name); err != nil {
+		return err
+	}
+	if !t.underSuffix(name) {
+		return ErrGatewayName
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.kinds[name] == KindOwn {
+	if _, held := t.names[name]; held {
 		return ErrNameTaken
 	}
-	t.kinds[name] = KindLease
+	if l, ok := t.marks[name]; ok && l == lease {
+		return nil
+	}
+	if _, ok := t.marks[name]; !ok && len(t.marks) >= t.limitMark {
+		return ErrMarkLimit
+	}
+	t.marks[name] = lease
 	return nil
 }
 
-// Open serves name for a tenant through a lease. A full table refuses a new name
-// without touching the others. A name moved to another lease has the connections
-// of its old holder cut, never handed over.
+// Open serves name for a tenant through a lease. Only canonical names are accepted,
+// and no name under the gateway's own suffix. A full table refuses a new name without
+// touching the others. A second lease with the same record joins the name (DN20). A
+// different record for the name cuts its old holder: a name moves, it is never handed over.
 func (t *Table) Open(name string, e Entry) error {
+	if err := ValidateFullName(name); err != nil {
+		return err
+	}
+	if t.underSuffix(name) {
+		return ErrGatewayName
+	}
+	cuts, err := t.open(name, e)
+	t.runCuts(cuts)
+	return err
+}
+
+func (t *Table) open(name string, e Entry) ([]string, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if k, ok := t.kinds[name]; ok && k == KindLease {
-		return ErrNameTaken
+	if _, marked := t.marks[name]; marked {
+		return nil, ErrNameTaken
 	}
-	old, existed := t.entries[name]
-	if !existed {
-		if len(t.entries) >= t.limitAll || t.perTenant[e.Tenant] >= t.limitTen {
-			return ErrTableFull
+	h, ok := t.names[name]
+	if !ok {
+		if len(t.names) >= t.limitAll || t.perTenant[e.Tenant] >= t.limitTen {
+			return nil, ErrTableFull
 		}
 		if t.perLease[e.Lease] >= MaxNamesPerLease {
-			return ErrLeaseFull
+			return nil, ErrLeaseFull
 		}
+		t.names[name] = &held{tenant: e.Tenant, decl: e.Declaration, leases: map[uint64]bool{e.Lease: true}}
 		t.perTenant[e.Tenant]++
 		t.perLease[e.Lease]++
-		t.kinds[name] = KindOwn
-	} else {
-		if old.Tenant != e.Tenant {
-			return ErrNameTaken
-		}
-		if old.Lease != e.Lease {
-			if t.perLease[e.Lease] >= MaxNamesPerLease {
-				return ErrLeaseFull
-			}
-			t.releaseLease(old.Lease)
-			t.perLease[e.Lease]++
-		}
+		return nil, nil
 	}
-	if existed && old.Lease != e.Lease || existed && old.Declaration != e.Declaration {
-		t.cut(name)
+	if h.tenant != e.Tenant {
+		return nil, ErrNameTaken
 	}
-	t.entries[name] = e
-	return nil
+	if h.decl == e.Declaration {
+		if h.leases[e.Lease] {
+			return nil, nil
+		}
+		if t.perLease[e.Lease] >= MaxNamesPerLease {
+			return nil, ErrLeaseFull
+		}
+		h.leases[e.Lease] = true
+		t.perLease[e.Lease]++
+		return nil, nil
+	}
+	// A different record for the name: the old holder is cut, and the new one replaces it.
+	need := t.perLease[e.Lease]
+	if h.leases[e.Lease] {
+		need--
+	}
+	if need >= MaxNamesPerLease {
+		return nil, ErrLeaseFull
+	}
+	for l := range h.leases {
+		t.releaseLease(l)
+	}
+	h.decl = e.Declaration
+	h.leases = map[uint64]bool{e.Lease: true}
+	t.perLease[e.Lease]++
+	return []string{name}, nil
 }
 
-// Serve returns the lease that serves name, and only while that lease is live.
+// Serve returns a lease that serves name, and only while that lease is live.
 func (t *Table) Serve(name string) (uint64, error) {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	e, ok := t.entries[name]
+	h, ok := t.names[name]
 	if !ok {
+		t.mu.Unlock()
 		return 0, ErrNoSuchEntry
 	}
-	if !t.live(e.Lease) {
-		return 0, ErrNotLive
+	leases := make([]uint64, 0, len(h.leases))
+	for l := range h.leases {
+		leases = append(leases, l)
 	}
-	return e.Lease, nil
+	t.mu.Unlock()
+	sort.Slice(leases, func(i, j int) bool { return leases[i] < leases[j] })
+	for _, l := range leases {
+		if t.live(l) {
+			return l, nil
+		}
+	}
+	return 0, ErrNotLive
+}
+
+// Holder returns the tenant and record hash of the name's entry, for the record check
+// of an old holder (DN23).
+func (t *Table) Holder(name string) (tenant, declaration string, ok bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	h, ok := t.names[name]
+	if !ok {
+		return "", "", false
+	}
+	return h.tenant, h.decl, true
 }
 
 // CloseName is the one close by the record check (DecideName). It leaves the
 // lease's own route alone.
 func (t *Table) CloseName(name string) {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.removeLocked(name)
+	cuts := t.removeLocked(name)
+	t.mu.Unlock()
+	t.runCuts(cuts)
 }
 
-// LeaseDown closes every name served by lease, in the same step. It is called when
-// the lease ends, is revoked, or loses its pin or its key statement. The reason is
-// for the caller's log; every reason closes the same way.
+// LeaseDown ends one lease in the same step: it leaves every name it is in, and it
+// removes its lease marks. A name closes (and its connections are cut) only when no
+// lease is left in it. It returns the number of names closed. The reason is for the
+// caller's log; every reason closes the same way.
 func (t *Table) LeaseDown(lease uint64, reason string) int {
-	_ = reason
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	n := 0
-	for name, e := range t.entries {
-		if e.Lease == lease {
-			t.removeLocked(name)
-			n++
+	var cuts []string
+	for name, h := range t.names {
+		if !h.leases[lease] {
+			continue
+		}
+		delete(h.leases, lease)
+		t.releaseLease(lease)
+		if len(h.leases) == 0 {
+			cuts = append(cuts, t.removeLocked(name)...)
 		}
 	}
-	return n
+	for name, l := range t.marks {
+		if l == lease {
+			delete(t.marks, name) // UnmarkLease: a mark cannot outlive its lease
+		}
+	}
+	t.mu.Unlock()
+	t.runCuts(cuts)
+	return len(cuts)
 }
 
-func (t *Table) removeLocked(name string) {
-	e, ok := t.entries[name]
+// removeLocked deletes a name and returns the cut list for it. Callers hold t.mu.
+func (t *Table) removeLocked(name string) []string {
+	h, ok := t.names[name]
 	if !ok {
-		return
+		return nil
 	}
-	t.cut(name)
-	delete(t.entries, name)
-	delete(t.kinds, name)
-	t.perTenant[e.Tenant]--
-	if t.perTenant[e.Tenant] == 0 {
-		delete(t.perTenant, e.Tenant)
+	delete(t.names, name)
+	t.perTenant[h.tenant]--
+	if t.perTenant[h.tenant] <= 0 {
+		delete(t.perTenant, h.tenant)
 	}
-	t.releaseLease(e.Lease)
+	for l := range h.leases {
+		t.releaseLease(l)
+	}
+	return []string{name}
 }
 
 // releaseLease frees one slot of a lease's name count. Callers hold t.mu.
@@ -175,6 +271,13 @@ func (t *Table) releaseLease(lease uint64) {
 	t.perLease[lease]--
 	if t.perLease[lease] <= 0 {
 		delete(t.perLease, lease)
+	}
+}
+
+// runCuts calls cut for each name, outside the lock (DN25).
+func (t *Table) runCuts(names []string) {
+	for _, n := range names {
+		t.cut(n)
 	}
 }
 
@@ -189,5 +292,5 @@ func (t *Table) LeaseNames(lease uint64) int {
 func (t *Table) Len() int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return len(t.entries)
+	return len(t.names)
 }

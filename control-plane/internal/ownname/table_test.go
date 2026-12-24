@@ -18,7 +18,7 @@ type fixture struct {
 
 func newFixture(limitAll, limitTenant int) *fixture {
 	f := &fixture{live: map[uint64]bool{1: true, 2: true, 3: true}}
-	f.t = NewTable(limitAll, limitTenant,
+	f.t = NewTable(limitAll, limitTenant, 4, "gateway.test",
 		func(l uint64) bool { f.mu.Lock(); defer f.mu.Unlock(); return f.live[l] },
 		func(name string) { f.mu.Lock(); defer f.mu.Unlock(); f.cuts = append(f.cuts, name) })
 	return f
@@ -114,16 +114,16 @@ func TestAMoveCutsTheOldHolderNeverHandsItOver(t *testing.T) {
 
 func TestANameIsServedByOneKindOnly(t *testing.T) {
 	f := newFixture(10, 10)
-	if err := f.t.MarkLease("shop.example.com"); err != nil {
+	if err := f.t.MarkLease("shop.gateway.test", 1); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.t.Open("shop.example.com", Entry{Tenant: "a", Lease: 1, Declaration: "h1"}); !errors.Is(err, ErrNameTaken) {
-		t.Fatalf("an own-domain entry took a lease route: %v", err)
+	if err := f.t.Open("shop.gateway.test", Entry{Tenant: "a", Lease: 2, Declaration: "h1"}); !errors.Is(err, ErrGatewayName) {
+		t.Fatalf("an own-domain entry took a name under the gateway suffix: %v", err)
 	}
 	g := newFixture(10, 10)
 	_ = g.t.Open("other.example.com", Entry{Tenant: "a", Lease: 1, Declaration: "h1"})
-	if err := g.t.MarkLease("other.example.com"); !errors.Is(err, ErrNameTaken) {
-		t.Fatalf("a lease route took an own-domain name: %v", err)
+	if err := g.t.MarkLease("other.example.com", 1); !errors.Is(err, ErrGatewayName) {
+		t.Fatalf("a lease mark took a name outside the gateway suffix: %v", err)
 	}
 }
 
@@ -196,4 +196,67 @@ func TestClosingANameFreesItsLeaseSlot(t *testing.T) {
 	if err := f.t.Open("f.example.com", Entry{Tenant: "t", Lease: 1, Declaration: "h"}); err != nil {
 		t.Fatalf("a freed slot was not reusable: %v", err)
 	}
+}
+
+// DN20: two leases with the same record share the name; one ending does not cut it.
+func TestTwoLeasesOfOneRecordShareTheNameWithoutCuts(t *testing.T) {
+	f := newFixture(10, 10)
+	_ = f.t.Open("shop.example.com", Entry{Tenant: "t", Lease: 1, Declaration: "h"})
+	_ = f.t.Open("shop.example.com", Entry{Tenant: "t", Lease: 2, Declaration: "h"})
+	if n := f.t.LeaseDown(1, "ended"); n != 0 {
+		t.Fatalf("one lease ending closed %d names while another still holds the record", n)
+	}
+	if got := f.cutNames(); len(got) != 0 {
+		t.Fatalf("a lease ending cut the name: %v", got)
+	}
+	if l, err := f.t.Serve("shop.example.com"); err != nil || l != 2 {
+		t.Fatalf("serve after one lease ended: lease %d, err %v", l, err)
+	}
+	if n := f.t.LeaseDown(2, "ended"); n != 1 {
+		t.Fatalf("the last lease ending closed %d names", n)
+	}
+	if got := f.cutNames(); !reflect.DeepEqual(got, []string{"shop.example.com"}) {
+		t.Fatalf("cut %v when the last lease ended", got)
+	}
+}
+
+// DN21: marks are bounded, refuse names outside the suffix, and are removed with their lease.
+func TestMarksAreBoundedAndEndWithTheirLease(t *testing.T) {
+	f := newFixture(10, 10)
+	for i, n := range []string{"a.gateway.test", "b.gateway.test", "c.gateway.test", "d.gateway.test"} {
+		if err := f.t.MarkLease(n, uint64(i)+1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.t.MarkLease("e.gateway.test", 9); !errors.Is(err, ErrMarkLimit) {
+		t.Fatalf("a mark past the bound was accepted: %v", err)
+	}
+	f.t.LeaseDown(1, "ended")
+	if err := f.t.MarkLease("e.gateway.test", 9); err != nil {
+		t.Fatalf("a mark was not freed with its lease: %v", err)
+	}
+	if err := f.t.MarkLease("x.example.com", 9); !errors.Is(err, ErrGatewayName) {
+		t.Fatalf("a mark outside the suffix was accepted: %v", err)
+	}
+}
+
+// Names that are not canonical are refused, so SHOP.example and shop.example cannot be two entries.
+func TestNonCanonicalNamesAreRefused(t *testing.T) {
+	f := newFixture(10, 10)
+	for _, n := range []string{"SHOP.example.com", "shop.example.com.", "shop"} {
+		if err := f.t.Open(n, Entry{Tenant: "t", Lease: 1, Declaration: "h"}); err == nil {
+			t.Fatalf("a non-canonical name %q was accepted", n)
+		}
+	}
+}
+
+// DN25: a callback may read the table; no callback runs under the lock.
+func TestCallbacksRunOutsideTheLock(t *testing.T) {
+	var tbl *Table
+	tbl = NewTable(10, 10, 4, "gateway.test", func(uint64) bool { return tbl.Len() >= 0 }, func(string) { _ = tbl.Len() })
+	_ = tbl.Open("shop.example.com", Entry{Tenant: "t", Lease: 1, Declaration: "h"})
+	if _, err := tbl.Serve("shop.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	tbl.CloseName("shop.example.com")
 }

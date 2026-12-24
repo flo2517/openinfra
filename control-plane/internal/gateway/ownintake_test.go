@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -45,10 +46,10 @@ func newOwnFixture(t *testing.T) *ownFixture {
 	f.genesis = [32]byte{0x55}
 	consumer := [32]byte{}
 	copy(consumer[:], priv.PublicKey()[:32])
-	f.leases = &ownFakeLeases{facts: LeaseFacts{Active: true, Consumer: consumer}, found: true}
+	f.leases = &ownFakeLeases{facts: LeaseFacts{Active: true, Consumer: consumer, CompositeKey: priv.PublicKey()}, found: true}
 	f.cname = func(string) (bool, bool) { return false, true }
 	f.recordOK = true
-	f.table = ownname.NewTable(100, 100, func(l uint64) bool { return f.live[l] }, func(string) {})
+	f.table = ownname.NewTable(100, 100, 100, "gateway.test", func(l uint64) bool { return f.live[l] }, func(string) {})
 	return f
 }
 
@@ -220,7 +221,7 @@ func TestOwnIntakeRefusesAnOlderRevision(t *testing.T) {
 
 func TestOwnIntakeFullTableRefusesWithoutTouchingOthers(t *testing.T) {
 	f := newOwnFixture(t)
-	f.table = ownname.NewTable(1, 100, func(l uint64) bool { return f.live[l] }, func(string) {})
+	f.table = ownname.NewTable(1, 100, 100, "gateway.test", func(l uint64) bool { return f.live[l] }, func(string) {})
 	in := f.intake(t, true)
 	if code := ownPost(t, in.Handler(), f.declaration(t, "a.example.com", 7, 1)); code != http.StatusNoContent {
 		t.Fatalf("first name answered %d", code)
@@ -235,12 +236,71 @@ func TestOwnIntakeFullTableRefusesWithoutTouchingOthers(t *testing.T) {
 
 func TestOwnIntakeRefusesANameServedAsALeaseRoute(t *testing.T) {
 	f := newOwnFixture(t)
-	if err := f.table.MarkLease("shop.example.com"); err != nil {
+	if err := f.table.MarkLease("shop.gateway.test", 7); err != nil {
 		t.Fatal(err)
 	}
 	in := f.intake(t, true)
-	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusConflict {
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.gateway.test", 7, 1)); code != http.StatusConflict {
 		t.Fatalf("a name served as a lease route was taken by a name entry: %d", code)
+	}
+}
+
+// DN23: the declaration's key must be the lease's current key, not any key that signed.
+func TestOwnIntakeRequiresTheLeasesCurrentKey(t *testing.T) {
+	f := newOwnFixture(t)
+	f.leases.facts.CompositeKey = []byte(strings.Repeat("x", ownname.CompositeKeyLen))
+	in := f.intake(t, true)
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusConflict {
+		t.Fatalf("a key other than the lease's current key answered %d", code)
+	}
+}
+
+// DN23: a new holder waits for the old entry. While the old record agrees, it is refused;
+// once the old record is gone, the old entry closes and the new holder takes the name.
+func TestOwnIntakeHandsOverOnlyWhenTheOldRecordIsGone(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusNoContent {
+		t.Fatalf("first holder answered %d", code)
+	}
+	// A second tenant with its own key on the same chain.
+	other, err := compositesig.GenerateKey(compositesig.Composite65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer2 := [32]byte{}
+	copy(consumer2[:], other.PublicKey()[:32])
+	f.leases.facts = LeaseFacts{Active: true, Consumer: consumer2, CompositeKey: other.PublicKey()}
+	f.priv = other
+	holder := f.intake(t, true)
+	if code := ownPost(t, holder.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusConflict {
+		t.Fatalf("a new holder took a name whose old record still agrees: %d", code)
+	}
+	// The old record is gone and the new one agrees: the old entry closes, the new one opens.
+	newDecl := ownname.Declaration{FullName: "shop.example.com", Key: other.PublicKey(), Lease: 7, Genesis: f.genesis, Gateway: f.gateway, Port: 8443, Revision: 2, Expiry: 5000}
+	for i := range newDecl.Salt {
+		newDecl.Salt[i] = 0x9
+	}
+	newH, err := newDecl.RecordHashOf(f.genesis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := holder.cfg
+	cfg.RecordCheck = func(_ context.Context, _ string, h [32]byte) ownname.Outcome {
+		if h == newH {
+			return ownname.AgreedPresent
+		}
+		return ownname.AgreedAbsent
+	}
+	handover, err := NewOwnIntake(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := ownPost(t, handover.Handler(), f.declaration(t, "shop.example.com", 7, 2)); code != http.StatusNoContent {
+		t.Fatalf("a new holder after the old record went answered %d", code)
+	}
+	if tenant, _, _ := f.table.Holder("shop.example.com"); tenant != hex.EncodeToString(consumer2[:]) {
+		t.Fatal("the name did not pass to the new holder")
 	}
 }
 
@@ -249,7 +309,7 @@ func TestOwnIntakeRefusesANameServedAsALeaseRoute(t *testing.T) {
 func TestALeaseRouteDropClosesItsNames(t *testing.T) {
 	f := newOwnFixture(t)
 	var cut []string
-	f.table = ownname.NewTable(100, 100, func(l uint64) bool { return f.live[l] }, func(n string) { cut = append(cut, n) })
+	f.table = ownname.NewTable(100, 100, 100, "gateway.test", func(l uint64) bool { return f.live[l] }, func(n string) { cut = append(cut, n) })
 	in := f.intake(t, true)
 	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusNoContent {
 		t.Fatalf("declaration answered %d", code)

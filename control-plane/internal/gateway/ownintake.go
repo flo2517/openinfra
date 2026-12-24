@@ -18,6 +18,7 @@ package gateway
 // and opens nothing.
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -156,6 +157,13 @@ func (in *OwnIntake) serve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted) // accepted, nothing opened yet
 		return
 	}
+	// DN23: a name held by another tenant is free only when its own record is gone. The
+	// old entry's record is checked in this same round; if it still agrees, the new
+	// declaration is refused. Otherwise the old entry closes and the new one opens.
+	if code := in.handOver(ctx, d); code != 0 {
+		w.WriteHeader(code)
+		return
+	}
 	if err := in.open(d, h); err != nil {
 		switch {
 		case errors.Is(err, ownname.ErrTableFull):
@@ -186,7 +194,31 @@ func (in *OwnIntake) leaseCheck(ctx context.Context, d ownname.Declaration, numb
 		return http.StatusConflict
 	case len(d.Key) < 32 || [32]byte(d.Key[:32]) != facts.Consumer:
 		return http.StatusConflict
+	case len(facts.CompositeKey) != ownname.CompositeKeyLen || !bytes.Equal(d.Key, facts.CompositeKey):
+		// Verify alone proves only that some key signed; the key must be the lease's current one.
+		return http.StatusConflict
 	}
+	return 0
+}
+
+// handOver runs the record check of the entry that holds the name, when another tenant
+// holds it, and closes that entry when its record is gone. It returns a status code to
+// refuse with, or zero.
+func (in *OwnIntake) handOver(ctx context.Context, d ownname.Declaration) int {
+	tenant, decl, held := in.cfg.Table.Holder(d.FullName)
+	if !held || tenant == hex.EncodeToString(d.Key[:32]) {
+		return 0
+	}
+	raw, err := hex.DecodeString(decl)
+	if err != nil || len(raw) != 32 {
+		return http.StatusConflict
+	}
+	var oldH [32]byte
+	copy(oldH[:], raw)
+	if in.cfg.RecordCheck(ctx, "_openinfra."+d.FullName, oldH) == ownname.AgreedPresent {
+		return http.StatusConflict
+	}
+	in.cfg.Table.CloseName(d.FullName)
 	return 0
 }
 
