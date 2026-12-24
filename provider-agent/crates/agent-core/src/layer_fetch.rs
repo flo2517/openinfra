@@ -1234,6 +1234,9 @@ pub enum FunctionFetch {
     LeaseEnded,
     /// Refused for good, with the rule that refused it.
     Refused(String),
+    /// An object the fetch needs is on no holder. A retry, counted: after `MAX_MISSING_TRIES`
+    /// tries it is refused, naming the object.
+    Missing(String),
 }
 
 /// The digest part of a declared image: a function declares `name@sha256:<hex>`, and the layer
@@ -1342,14 +1345,19 @@ pub fn fetch_for_function_cancellable(
             );
         }
         match error {
-            LeaseImageError::Manifest(LayerFetchError::NotFound)
-            | LeaseImageError::Manifest(LayerFetchError::TimedOut)
+            LeaseImageError::Manifest(LayerFetchError::NotFound) => FunctionFetch::Missing(format!(
+                "the image manifest {manifest_digest} is on no storage node"
+            )),
+            LeaseImageError::Blob {
+                digest,
+                error: LayerFetchError::NotFound,
+            } => FunctionFetch::Missing(format!("layer {digest} is on no storage node")),
+            LeaseImageError::Manifest(LayerFetchError::TimedOut)
             | LeaseImageError::Manifest(LayerFetchError::Stalled)
             | LeaseImageError::Manifest(LayerFetchError::Io(_)) => FunctionFetch::NotYet,
             LeaseImageError::Blob {
                 error:
-                    LayerFetchError::NotFound
-                    | LayerFetchError::TimedOut
+                    LayerFetchError::TimedOut
                     | LayerFetchError::Io(_)
                     | LayerFetchError::Stalled,
                 ..
@@ -2911,6 +2919,21 @@ impl LayerFunctionFetch {
                     "image layers: the layer copy is not there yet; trying again"
                 );
                 E::NotYet("the layer copy is not there yet".to_string())
+            }
+            FunctionFetch::Missing(reason) => {
+                let tries = self
+                    .registry
+                    .write()
+                    .map(|mut guard| guard.fetches().note_missing(key))
+                    .unwrap_or(1);
+                if tries >= crate::lease_layers::MAX_MISSING_TRIES {
+                    E::Refused(format!(
+                        "{reason}: the holders were asked {tries} times and none has it"
+                    ))
+                } else {
+                    tracing::info!(lease, tries, %reason, "image layers: an object is on no holder yet; trying again");
+                    E::NotYet(reason)
+                }
             }
             FunctionFetch::LeaseEnded => E::LeaseEnded,
             FunctionFetch::Refused(reason) => E::Refused(reason),

@@ -331,6 +331,17 @@ pub const FETCH_HOLD_LIMIT: Duration = Duration::from_secs(40 * 60);
 /// After a not-yet answer, a lease's fetch waits this long before it starts again.
 pub const FETCH_BACKOFF: Duration = Duration::from_secs(5);
 
+/// Tries of a fetch whose manifest or layer is on no holder, before the deployment is refused
+/// with the digest and the holders named. A missing object can be a publish still in progress, so
+/// it is tried a few times with a growing wait, not refused at once.
+pub const MAX_MISSING_TRIES: u32 = 6;
+
+/// The wait before the next try of a fetch that found its object on no holder: five seconds after
+/// the first try, doubling each time, capped at five minutes.
+pub fn missing_wait(tries: u32) -> Duration {
+    Duration::from_secs((5u64 << tries.min(6)).min(300))
+}
+
 /// ADR-077 ID4: the background image fetches, bounded overall and per tenant, in a line that
 /// gives each tenant its turn. A fetch runs on its own task, so no delivery waits for a
 /// download. Cancelled, with its reserved bytes returned, when its lease ends. The restored
@@ -342,6 +353,8 @@ pub struct FetchSlots {
     ready: BTreeMap<LeaseKey, String>,
     refused: BTreeMap<LeaseKey, String>,
     not_before: BTreeMap<LeaseKey, Instant>,
+    /// Tries per lease whose object was on no holder (see [`MAX_MISSING_TRIES`]).
+    missing: BTreeMap<LeaseKey, u32>,
     /// RD3c: the reads abandoned for a lease, each with its helper's "finished" flag. While one
     /// is unfinished, its account starts no fetch, and the overall cap counts it.
     stuck: Vec<(LeaseKey, Arc<AtomicBool>)>,
@@ -433,13 +446,18 @@ impl FetchSlots {
         }
         match result {
             Ok(reference) => {
+                self.missing.remove(&key);
                 self.ready.insert(key, reference);
             }
             Err(FunctionFetchError::Refused(reason)) => {
                 self.refused.insert(key, reason);
             }
             Err(FunctionFetchError::NotYet(_)) => {
-                self.not_before.insert(key, Instant::now() + FETCH_BACKOFF);
+                let wait = self
+                    .missing
+                    .get(&key)
+                    .map_or(FETCH_BACKOFF, |tries| missing_wait(*tries));
+                self.not_before.insert(key, Instant::now() + wait);
             }
             Err(FunctionFetchError::LeaseEnded) => {}
         }
@@ -447,6 +465,13 @@ impl FetchSlots {
 
     /// IL11/IL12: a refusal for good decided outside a fetch (a deploy the Agent refused for
     /// good). The lease keeps no ready answer and starts nothing more.
+    /// Counts one more try of `key` whose object was on no holder; returns the tries so far.
+    pub fn note_missing(&mut self, key: LeaseKey) -> u32 {
+        let tries = self.missing.entry(key).or_insert(0);
+        *tries += 1;
+        *tries
+    }
+
     pub fn refuse(&mut self, key: LeaseKey, reason: String) {
         self.ready.remove(&key);
         self.not_before.remove(&key);
@@ -1567,5 +1592,66 @@ mod ended_leases_tests {
             "127.0.0.1:5055/old@sha256:aa".into(),
             "127.0.0.1:5055"
         ));
+    }
+}
+
+#[cfg(test)]
+mod missing_object_tests {
+    use super::*;
+
+    fn key(lease: u64) -> LeaseKey {
+        LeaseKey {
+            tenant: TenantAccount::from_committed_lease([7u8; 32]),
+            lease,
+        }
+    }
+
+    /// An object on no holder is counted per lease: the count reaches the bound on the last try,
+    /// and the bound is six, so a missing manifest is refused after six tries, not thirty-seven.
+    #[test]
+    fn a_missing_object_is_counted_up_to_the_bound() {
+        let mut slots = FetchSlots::default();
+        for expected in 1..=MAX_MISSING_TRIES {
+            assert_eq!(slots.note_missing(key(4)), expected);
+        }
+        assert_eq!(MAX_MISSING_TRIES, 6);
+        // Another lease counts on its own.
+        assert_eq!(slots.note_missing(key(5)), 1);
+    }
+
+    /// The wait grows with each try and is capped at five minutes.
+    #[test]
+    fn the_wait_for_a_missing_object_grows_and_is_capped() {
+        assert_eq!(missing_wait(0), Duration::from_secs(5));
+        assert_eq!(missing_wait(1), Duration::from_secs(10));
+        assert_eq!(missing_wait(2), Duration::from_secs(20));
+        assert!(missing_wait(3) > missing_wait(2));
+        assert_eq!(missing_wait(20), Duration::from_secs(300));
+    }
+
+    /// A NotYet fetch of a lease whose object is missing waits the growing time, not the fixed
+    /// five seconds: the hold `finish` sets is at least `missing_wait` of the count so far.
+    #[test]
+    fn a_retry_of_a_missing_object_waits_longer_than_a_plain_retry() {
+        let mut slots = FetchSlots::default();
+        let k = key(9);
+        let now = Instant::now();
+        let flag = match slots.ask(k, now) {
+            FetchAnswer::Start(flag) => flag,
+            other => panic!("expected a start, got {other:?}"),
+        };
+        for _ in 0..3 {
+            slots.note_missing(k);
+        }
+        slots.finish(
+            k,
+            &flag,
+            Err(FunctionFetchError::NotYet(
+                "the image manifest is on no storage node".into(),
+            )),
+        );
+        let hold = *slots.not_before.get(&k).expect("a hold after a retry");
+        assert!(hold.duration_since(now) >= missing_wait(3) - Duration::from_millis(50));
+        assert!(hold.duration_since(now) > FETCH_BACKOFF);
     }
 }
