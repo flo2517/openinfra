@@ -63,8 +63,8 @@ E2E_COMPOSE="${compose[*]}" \
 log "Dashboard RBAC + tenant isolation passed"
 
 # --- SubmitWorkload -> lease -> deploy -> RUNNING (issue #117) ----------
-# Deployed onto a second, disposable provider this suite joins itself
-# (start_provider_agent), not the always-on Compose provider-agent --
+# Deployed onto a second, disposable provider this suite joins itself in pull
+# (start_chain_mode_agent), not the always-on Compose provider-agent --
 # even though that agent is already ACTIVE and would save a join. This is
 # how the original pre-restructure tests/e2e/run.sh's "second provider"
 # already worked, and is kept for the same reason: it gives the suite a
@@ -84,9 +84,22 @@ log "Dashboard RBAC + tenant isolation passed"
 # matrix), but there is no reason to give this suite two live providers
 # to reason about when one, fully owned, is simpler and already proves
 # the same lease->deploy->RUNNING pipeline.
+# The deploy Agent runs in pull, as the Compose Agent does: the Control Plane
+# refuses an off-mode provider, so an off Agent here would never take the
+# deployment. It gets the same mailbox and chain spec as suite 83's pull Agent.
+chain="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
+peer_id="$(blockchain_node_peer_id)" || fail "cannot discover blockchain-node's p2p peer id"
+deploy_chain_spec="$test_dir/chain-spec-dev.json"
+export_dev_chain_spec "$deploy_chain_spec" "/ip4/127.0.0.1/tcp/30333/p2p/$peer_id" \
+  || fail "chain spec export for openinfra-dev failed"
+deploy_mailbox_port=28100
+( "$E2E_BIN_DIR/mailbox" --chain "$chain" --listen "127.0.0.1:${deploy_mailbox_port}" --max-leases 64 --sweep-secs 10 ) \
+  >"$test_dir/mailbox.log" 2>&1 &
+deploy_mailbox_pid=$!
+register_cleanup "kill $deploy_mailbox_pid >/dev/null 2>&1 || true; wait $deploy_mailbox_pid 2>/dev/null || true"
 deploy_agent_dir="$(mktemp -d)"
-deploy_provider_id="$(start_provider_agent "$deploy_agent_dir" 50098)" \
-  || fail "deploy agent failed to join/start"
+deploy_provider_id="$(E2E_AGENT_ZONE=e2e-zone-a start_chain_mode_agent "$deploy_agent_dir" 50098 "$deploy_chain_spec" "$deploy_agent_dir/agent.pid" "pull" "http://127.0.0.1:${deploy_mailbox_port}")" \
+  || fail "deploy agent failed to join/start in pull"
 
 create_user_output="$("$E2E_BIN_DIR/controlplane-admin" create-user "e2e-happy-path")"
 deploy_user_id="$(sed -n 's/^user_id: //p' <<<"$create_user_output")"
@@ -104,7 +117,7 @@ docker pull -q "$deploy_image" >/dev/null
 deploy_image_ref="$(docker inspect --format='{{index .RepoDigests 0}}' "$deploy_image")"
 
 cd "$repo_root"
-submit_output="$(OPENINFRA_API_KEY="$deploy_api_key" "$E2E_BIN_DIR/workloadctl" submit "$deploy_image_ref" 0.1 64 0 300)"
+submit_output="$(OPENINFRA_API_KEY="$deploy_api_key" "$E2E_BIN_DIR/workloadctl" submit "$deploy_image_ref" 0.1 64 0 300 --zone e2e-zone-a)"
 deploy_workload_id="$(sed -n 's/^workload_id: //p' <<<"$submit_output")"
 [[ "$deploy_workload_id" =~ ^[0-9a-f-]{36}$ ]] || fail "submit did not return a workload_id"
 grep -q "state: WORKLOAD_STATE_REQUESTED" <<<"$submit_output" || fail "submit did not report REQUESTED"
@@ -145,7 +158,61 @@ grep -q '"available":true' <<<"$onchain_output" || fail "provider onchain earnin
 grep -q '"reward_points"' <<<"$onchain_output" || fail "provider onchain response missing reward_points"
 log "Reward Points observable via $onchain_url: $onchain_output"
 
+# --- a stop is not delayed by another tenant's slow deployment ----------
+# A second tenant submits a workload whose image is served by a registry that
+# accepts the connection and never answers, so its pull hangs (about 70 s,
+# measured by hand). That attempt is still in flight when the stop starts and
+# when the stop ends. The stop must finish within 30 s, and the Control Plane's
+# log must show that attempt in flight at the stop's end, or this check proves
+# nothing.
+hang_port=28200
+python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1])))
+s.listen(128)
+conns = []
+while True:
+    c, _ = s.accept()
+    conns.append(c)
+' "$hang_port" >"$test_dir/hang-registry.log" 2>&1 &
+hang_pid=$!
+register_cleanup "kill $hang_pid >/dev/null 2>&1 || true; wait $hang_pid 2>/dev/null || true"
+for _ in $(seq 1 50); do
+  (exec 3<>"/dev/tcp/127.0.0.1/$hang_port") 2>/dev/null && break
+  sleep 0.2
+done
+# The other tenant's workload runs on a second Agent that this suite owns, in
+# its own zone: the two Agents share no lock, and each workload lands only on
+# its own Agent (a zoned workload is placed only in that zone).
+hang_agent_dir="$(mktemp -d)"
+hang_agent_provider_id="$(E2E_AGENT_ZONE=e2e-zone-b start_chain_mode_agent "$hang_agent_dir" 50099 "$deploy_chain_spec" "$hang_agent_dir/agent.pid" "pull" "http://127.0.0.1:${deploy_mailbox_port}")" \
+  || fail "second agent failed to join/start in pull"
+noisy_output="$("$E2E_BIN_DIR/controlplane-admin" create-user "e2e-happy-path-noisy")"
+noisy_user_id="$(sed -n 's/^user_id: //p' <<<"$noisy_output")"
+noisy_api_key="$(sed -n 's/^api_key: //p' <<<"$noisy_output" | awk '{print $1}')"
+[[ "$noisy_user_id" =~ ^[0-9a-f-]{36}$ ]] || fail "create-user did not return a user_id for the second tenant"
+register_cleanup "psql_exec \"DELETE FROM api_keys WHERE user_id='$noisy_user_id'; DELETE FROM users WHERE user_id='$noisy_user_id';\" >/dev/null 2>&1 || true"
+noisy_image="127.0.0.1:${hang_port}/hang@sha256:$(printf 'a%.0s' $(seq 1 64))"
+noisy_submit="$(OPENINFRA_API_KEY="$noisy_api_key" "$E2E_BIN_DIR/workloadctl" submit "$noisy_image" 0.1 64 0 300 --zone e2e-zone-b)"
+noisy_workload_id="$(sed -n 's/^workload_id: //p' <<<"$noisy_submit")"
+[[ "$noisy_workload_id" =~ ^[0-9a-f-]{36}$ ]] || fail "submit did not return a workload_id for the second tenant"
+register_cleanup "psql_exec \"DELETE FROM workloads WHERE workload_id='$noisy_workload_id';\" >/dev/null 2>&1 || true"
+register_cleanup "release_workload \"$noisy_api_key\" \"$noisy_workload_id\""
+cp_container="$(service_container_id control-plane)"
+# Wait until its attempt has started, then stop: the attempt is in flight.
+noisy_started=0
+for _ in $(seq 1 60); do
+  noisy_started="$(docker logs "$cp_container" 2>&1 | grep "deployment attempt started" | grep -c "workload_id=$noisy_workload_id" || true)"
+  [[ "$noisy_started" -ge 1 ]] && break
+  sleep 0.5
+done
+[[ "$noisy_started" -ge 1 ]] || fail "the second tenant's workload $noisy_workload_id never started a deployment attempt"
+
 # --- stop: explicit StopWorkload -> STOPPED, not just cleanup ----------
+stop_since_ns="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
+stop_started="$(date +%s)"
 OPENINFRA_API_KEY="$deploy_api_key" "$E2E_BIN_DIR/workloadctl" stop "$deploy_workload_id" >/dev/null
 stop_state=""
 for _ in $(seq 1 20); do
@@ -154,6 +221,19 @@ for _ in $(seq 1 20); do
   sleep 3
 done
 [[ "$stop_state" == "WORKLOAD_STATE_STOPPED" ]] || fail "workload $deploy_workload_id never reached STOPPED (last state: $stop_state)"
+stop_until_ns="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
+stop_elapsed=$(( $(date +%s) - stop_started ))
+(( stop_elapsed <= 30 )) || fail "stop took ${stop_elapsed}s while another tenant's deployment was failing (limit 30s)"
+# The attempt counts when it started before the stop began and had not failed
+# by the time the stop ended: a failure logged after stop_end, or none yet.
+# Timestamps are full precision (docker's RFC 3339 nanoseconds).
+noisy_overlaps="$(docker logs --timestamps "$cp_container" 2>&1 | awk -v id="workload_id=$noisy_workload_id" -v since="$stop_since_ns" -v stop_end="$stop_until_ns" '
+  index($0, id) == 0 { next }
+  /deployment attempt started/ { if (open == "") open = $1; next }
+  /will retry/ { if (open != "" && open <= since && $1 > stop_end) n++; open = ""; next }
+  END { if (open != "" && open <= since) n++; print n + 0 }')"
+[[ "$noisy_overlaps" -ge 1 ]] || fail "no attempt of the second tenant's workload was in flight across the stop ($stop_since_ns to $stop_until_ns), so the check proves nothing"
+log "Stop of $deploy_workload_id took ${stop_elapsed}s with $noisy_overlaps attempt(s) of another tenant still in flight at its end"
 # 90s: registry.k8s.io/pause has no SIGTERM handler (its entire job is to
 # sit idle), so bollard's stop_container grace period (agent-executor's
 # StopContainerOptions{t: 10}) routinely runs its full 10s before Docker
