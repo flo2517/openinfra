@@ -29,7 +29,8 @@ on:
           Allowed: 40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 93 94 95 96 97 98 99 105.
           Suites 60, 70, 86, 90, 91 and 99 need the on-chain scheduling flag, which
           this workflow sets for the whole run. Suite 90 also puts the Compose
-          Agent in pull mode. Suite 105 needs a chain of its own: give it alone.
+          Agent in pull mode. Suite 105 needs a chain of its own: give it alone,
+          and run it before a runtime change to the storage pallet.
         required: true
         default: "60 70"
         type: string
@@ -50,9 +51,11 @@ on:
           Parallel mode: groups separated by commas; suites inside a group separated by
           spaces, run in that order on the group's stack. Same allowlist as single mode. Put "pull:" in front of a group (for example "pull:90") to run that group's stack with the Compose Agent in pull mode; other groups use agent_chain_mode.
           A suite that is missing from tests/e2e/suites makes the run red. Suite 105
-          needs a group of its own: its node is built for it, and only then.
+          needs a group of its own: its node is built for it, and only then. It is
+          not in the default groups, as it would make a full run much longer: add
+          ",105" before a runtime change to the storage pallet.
         required: false
-        default: "pull:90,84,94,60,70,pull:71,40 75 87,88,89,85,76,80,86,91,92,95,97,10,20,50,96,98,99,102,103,104,105"
+        default: "pull:90,84,94,60,70,pull:71,40 75 87,88,89,85,76,80,86,91,92,95,97,10,20,50,96,98,99,102,103,104"
         type: string
       k9_attestation:
         description: >-
