@@ -1,0 +1,765 @@
+//! Where the driver's sends go (ADR-057 Amendment 8), one lane per mailbox.
+//!
+//! The driver keeps every sent copy in its spool before it submits anything. A lane belongs to one
+//! mailbox and runs its sends alone, so a slow or silent mailbox holds back only its own lane:
+//!
+//! - A store ([`Job::Store`]) first checks, lowest sequence first, which of the lease's older copies
+//!   the mailbox lacks, and sends those in order; then the new entry. An older copy the mailbox lost
+//!   is therefore sent before the new one, so nothing overtakes it.
+//! - A check ([`Job::Check`]) reads the lease's copies in order and sends the mailbox the copies from
+//!   the first one it lacks. A healthy mailbox is sent nothing it holds.
+//! - A mailbox that answers with a wait is retried after a wait that doubles per failure, up to a cap.
+//!   Its lane sends nothing else meanwhile, and no other lane waits for it.
+//!
+//! [`LocalDispatch`] runs the lanes on the caller's thread: deterministic, and what the tests use.
+//! [`MailboxDispatch`] runs each lane on its own worker thread with a bounded queue.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use agent_chain::return_channel::{PutAnswer, ReturnChannel};
+
+/// What the driver asks of a lease's mailboxes.
+pub enum Job {
+    /// The new entry must reach every mailbox of the lease. `older` are the lease's sent copies
+    /// before it, ascending; a mailbox that lacks any of them is sent those first.
+    Store {
+        lease: u64,
+        sequence: u64,
+        entry: Vec<u8>,
+        older: Vec<(u64, Vec<u8>)>,
+    },
+    /// Each mailbox of the lease is asked for the copies, in order, and sent the ones it lacks.
+    Check {
+        lease: u64,
+        copies: Vec<(u64, Vec<u8>)>,
+    },
+}
+
+/// The final outcome of a store, once every mailbox of the lease has answered it finally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stored {
+    /// Every mailbox took the entry.
+    Complete,
+    /// Some mailboxes took it and the others refused it for good.
+    Partial,
+    /// Every mailbox refused it for good.
+    Refused,
+}
+
+/// The outcome of a check, once every mailbox has answered it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Checked {
+    /// Every mailbox holds every copy.
+    Held,
+    /// Some mailbox lacked copies; its lane is sending them.
+    Missing,
+    /// No mailbox lacked a copy, but some did not answer.
+    Unknown,
+}
+
+/// A completed job, as the driver applies it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Done {
+    Stored {
+        lease: u64,
+        sequence: u64,
+        outcome: Stored,
+    },
+    Checked {
+        lease: u64,
+        outcome: Checked,
+    },
+}
+
+/// Where sends go. Neither call waits for a mailbox to answer. `submit` may run sends at once when
+/// the dispatch runs on the caller's thread.
+pub trait Dispatch {
+    fn submit(&mut self, job: Job, now: Instant);
+    fn drain(&mut self, now: Instant) -> Vec<Done>;
+}
+
+/// One mailbox of a lease. Blocking: a lane calls it off the round's thread.
+pub trait MailboxPort: Send + Sync {
+    /// Whether the mailbox took the entry, refused it for good, or is waiting.
+    fn put(&self, lease: u64, entry: &[u8]) -> PutAnswer;
+    /// The entry the mailbox holds at this sequence, if any.
+    fn held(&self, lease: u64, sequence: u64) -> Result<Option<Vec<u8>>, String>;
+}
+
+/// The mailboxes of a lease, each with the base URL its lane is named after.
+pub type Mailboxes = Vec<(String, Arc<dyn MailboxPort>)>;
+
+/// Resolves the mailboxes of a lease.
+pub trait LeaseMailboxes {
+    fn for_lease(&mut self, lease: u64) -> Result<Mailboxes, String>;
+}
+
+/// The first wait after a failed send, doubling per failure up to the cap.
+pub const LANE_WAIT_BASE: Duration = Duration::from_secs(30);
+pub const LANE_WAIT_CAP: Duration = Duration::from_secs(600);
+
+/// The most copies a lane holds waiting to be sent. A new copy beyond it is left to the next check.
+pub const LANE_QUEUE_CAP: usize = 64;
+
+/// A queued copy and the mailbox it is for.
+#[derive(Clone)]
+pub struct Item {
+    entry: Arc<Vec<u8>>,
+    port: Arc<dyn MailboxPort>,
+}
+
+/// A lane's work, as its mailbox's commands.
+enum Command {
+    Store {
+        lease: u64,
+        sequence: u64,
+        entry: Arc<Vec<u8>>,
+        older: Vec<(u64, Arc<Vec<u8>>)>,
+        port: Arc<dyn MailboxPort>,
+    },
+    Check {
+        job: u64,
+        lease: u64,
+        copies: Vec<(u64, Arc<Vec<u8>>)>,
+        port: Arc<dyn MailboxPort>,
+    },
+}
+
+/// What a lane reports: a final answer to a store, or a check's verdict. `base` names the mailbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    Put {
+        base: String,
+        lease: u64,
+        sequence: u64,
+        answer: PutAnswer,
+    },
+    Check {
+        job: u64,
+        base: String,
+        verdict: Verdict,
+    },
+}
+
+/// One mailbox's verdict on a check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Holds,
+    Lacks,
+    Unknown,
+}
+
+#[derive(Clone, Copy)]
+struct Wait {
+    attempts: u32,
+    next: Instant,
+}
+
+/// One mailbox's work. Each `step` does one unit: a command's reads, or one send. The caller decides
+/// when to step, so tests can drive the timing.
+pub struct Lane {
+    base: String,
+    commands: VecDeque<Command>,
+    lacking: BTreeMap<(u64, u64), Item>,
+    refused: BTreeSet<(u64, u64)>,
+    waits: BTreeMap<u64, Wait>,
+}
+
+impl Lane {
+    pub fn new(base: &str) -> Self {
+        Self {
+            base: base.to_owned(),
+            commands: VecDeque::new(),
+            lacking: BTreeMap::new(),
+            refused: BTreeSet::new(),
+            waits: BTreeMap::new(),
+        }
+    }
+
+    fn command(&mut self, command: Command) {
+        self.commands.push_back(command);
+    }
+
+    /// Queues a copy for sending. A copy refused for good is not queued again.
+    fn want(
+        &mut self,
+        lease: u64,
+        sequence: u64,
+        entry: Arc<Vec<u8>>,
+        port: &Arc<dyn MailboxPort>,
+    ) {
+        let key = (lease, sequence);
+        if self.refused.contains(&key) {
+            return;
+        }
+        if !self.lacking.contains_key(&key) && self.lacking.len() >= LANE_QUEUE_CAP {
+            return;
+        }
+        self.lacking.insert(
+            key,
+            Item {
+                entry,
+                port: Arc::clone(port),
+            },
+        );
+    }
+
+    /// Whether the lane has a command or a copy queued at all.
+    pub fn is_idle(&self) -> bool {
+        self.commands.is_empty() && self.lacking.is_empty()
+    }
+
+    /// How long until the lane has something to do: `None` when idle, zero when a send is due now.
+    pub fn next_due(&self, now: Instant) -> Option<Duration> {
+        if !self.commands.is_empty() {
+            return Some(Duration::ZERO);
+        }
+        if self.lacking.is_empty() {
+            return None;
+        }
+        let mut soonest: Option<Duration> = None;
+        for &(lease, _) in self.lacking.keys() {
+            let until = match self.waits.get(&lease) {
+                Some(w) => w.next.saturating_duration_since(now),
+                None => Duration::ZERO,
+            };
+            soonest = Some(soonest.map_or(until, |s| s.min(until)));
+        }
+        soonest
+    }
+
+    /// Runs one unit of work and pushes what it learned onto `out`. Returns false when there was
+    /// nothing to do.
+    pub fn step(&mut self, now: Instant, out: &mut Vec<Event>) -> bool {
+        if let Some(command) = self.commands.pop_front() {
+            self.run_command(command, out);
+            return true;
+        }
+        // The head of each lease is its lowest lacking sequence; only a head is sent, and a lease
+        // in a wait is skipped as a whole.
+        let mut last_lease = None;
+        let mut chosen = None;
+        for (&(lease, sequence), item) in &self.lacking {
+            if last_lease == Some(lease) {
+                continue;
+            }
+            last_lease = Some(lease);
+            if self.waits.get(&lease).is_none_or(|w| now >= w.next) {
+                chosen = Some((lease, sequence, item.clone()));
+                break;
+            }
+        }
+        let Some((lease, sequence, item)) = chosen else {
+            return false;
+        };
+        let answer = item.port.put(lease, &item.entry);
+        match &answer {
+            PutAnswer::Taken => {
+                self.lacking.remove(&(lease, sequence));
+                self.waits.remove(&lease);
+            }
+            PutAnswer::Refused(_) => {
+                self.lacking.remove(&(lease, sequence));
+                self.refused.insert((lease, sequence));
+                self.waits.remove(&lease);
+            }
+            PutAnswer::Later(_) => {
+                let attempts = self.waits.get(&lease).map_or(0, |w| w.attempts) + 1;
+                let factor = 1u32 << (attempts - 1).min(10);
+                let wait = LANE_WAIT_BASE.saturating_mul(factor).min(LANE_WAIT_CAP);
+                self.waits.insert(
+                    lease,
+                    Wait {
+                        attempts,
+                        next: now + wait,
+                    },
+                );
+            }
+        }
+        out.push(Event::Put {
+            base: self.base.clone(),
+            lease,
+            sequence,
+            answer,
+        });
+        true
+    }
+
+    fn run_command(&mut self, command: Command, out: &mut Vec<Event>) {
+        match command {
+            Command::Store {
+                lease,
+                sequence,
+                entry,
+                older,
+                port,
+            } => {
+                // Older copies first, from the first one this mailbox lacks.
+                let mut from = None;
+                for (copy_sequence, copy) in &older {
+                    match port.held(lease, *copy_sequence) {
+                        Ok(Some(held)) if held == **copy => {}
+                        _ => {
+                            from = Some(*copy_sequence);
+                            break;
+                        }
+                    }
+                }
+                if let Some(from) = from {
+                    for (copy_sequence, copy) in older.into_iter().filter(|(s, _)| *s >= from) {
+                        self.want(lease, copy_sequence, copy, &port);
+                    }
+                }
+                self.want(lease, sequence, entry, &port);
+            }
+            Command::Check {
+                job,
+                lease,
+                copies,
+                port,
+            } => {
+                let mut verdict = Verdict::Holds;
+                let mut from = None;
+                for (copy_sequence, copy) in &copies {
+                    match port.held(lease, *copy_sequence) {
+                        Ok(Some(held)) if held == **copy => {}
+                        Ok(_) => {
+                            verdict = Verdict::Lacks;
+                            from = Some(*copy_sequence);
+                            break;
+                        }
+                        Err(_) => {
+                            verdict = Verdict::Unknown;
+                            break;
+                        }
+                    }
+                }
+                if let Some(from) = from {
+                    for (copy_sequence, copy) in copies.into_iter().filter(|(s, _)| *s >= from) {
+                        self.want(lease, copy_sequence, copy, &port);
+                    }
+                }
+                out.push(Event::Check {
+                    job,
+                    base: self.base.clone(),
+                    verdict,
+                });
+            }
+        }
+    }
+}
+
+/// Counts what each mailbox answered, per store and per check, and reports the final outcome.
+#[derive(Default)]
+struct Tally {
+    stores: BTreeMap<(u64, u64), (usize, BTreeMap<String, bool>)>,
+    checks: BTreeMap<u64, (u64, usize, BTreeMap<String, Verdict>)>,
+    done: Vec<Done>,
+}
+
+/// The most jobs the tally follows at once. The oldest are forgotten beyond it; the next check
+/// asks the mailboxes again, so nothing is lost for good.
+const TALLY_CAP: usize = 1024;
+
+impl Tally {
+    fn expect_store(&mut self, lease: u64, sequence: u64, mailboxes: usize) {
+        if self.stores.len() >= TALLY_CAP {
+            self.stores.pop_first();
+        }
+        self.stores
+            .insert((lease, sequence), (mailboxes, BTreeMap::new()));
+    }
+
+    fn expect_check(&mut self, job: u64, lease: u64, mailboxes: usize) {
+        if self.checks.len() >= TALLY_CAP {
+            self.checks.pop_first();
+        }
+        self.checks.insert(job, (lease, mailboxes, BTreeMap::new()));
+    }
+
+    fn apply(&mut self, event: Event) {
+        match event {
+            Event::Put {
+                base,
+                lease,
+                sequence,
+                answer,
+            } => {
+                let taken = match answer {
+                    PutAnswer::Taken => true,
+                    PutAnswer::Refused(_) => false,
+                    PutAnswer::Later(_) => return,
+                };
+                let Some((expected, answers)) = self.stores.get_mut(&(lease, sequence)) else {
+                    return;
+                };
+                answers.entry(base).or_insert(taken);
+                if answers.len() < *expected {
+                    return;
+                }
+                let outcome = if answers.values().all(|t| *t) {
+                    Stored::Complete
+                } else if answers.values().all(|t| !*t) {
+                    Stored::Refused
+                } else {
+                    Stored::Partial
+                };
+                self.stores.remove(&(lease, sequence));
+                self.done.push(Done::Stored {
+                    lease,
+                    sequence,
+                    outcome,
+                });
+            }
+            Event::Check { job, base, verdict } => {
+                let Some((lease, expected, answers)) = self.checks.get_mut(&job) else {
+                    return;
+                };
+                answers.entry(base).or_insert(verdict);
+                if answers.len() < *expected {
+                    return;
+                }
+                let outcome = if answers.values().any(|v| *v == Verdict::Lacks) {
+                    Checked::Missing
+                } else if answers.values().any(|v| *v == Verdict::Unknown) {
+                    Checked::Unknown
+                } else {
+                    Checked::Held
+                };
+                let lease = *lease;
+                self.checks.remove(&job);
+                self.done.push(Done::Checked { lease, outcome });
+            }
+        }
+    }
+
+    fn take(&mut self) -> Vec<Done> {
+        std::mem::take(&mut self.done)
+    }
+}
+
+/// Runs the lanes on the caller's thread. A submit runs the lanes that are due until none is, so a
+/// test sees each send at the time it is due.
+pub struct LocalDispatch<'a> {
+    mailboxes: Box<dyn LeaseMailboxes + 'a>,
+    lanes: BTreeMap<String, Lane>,
+    tally: Tally,
+    next_job: u64,
+}
+
+impl<'a> LocalDispatch<'a> {
+    pub fn new(mailboxes: Box<dyn LeaseMailboxes + 'a>) -> Self {
+        Self {
+            mailboxes,
+            lanes: BTreeMap::new(),
+            tally: Tally::default(),
+            next_job: 0,
+        }
+    }
+
+    fn pump(&mut self, now: Instant) {
+        loop {
+            let mut ran = false;
+            let mut events = Vec::new();
+            for lane in self.lanes.values_mut() {
+                while lane.step(now, &mut events) {
+                    ran = true;
+                }
+            }
+            for event in events {
+                self.tally.apply(event);
+            }
+            if !ran {
+                break;
+            }
+        }
+    }
+}
+
+impl Dispatch for LocalDispatch<'_> {
+    fn submit(&mut self, job: Job, now: Instant) {
+        let lease = match &job {
+            Job::Store { lease, .. } | Job::Check { lease, .. } => *lease,
+        };
+        let mailboxes = match self.mailboxes.for_lease(lease) {
+            Ok(mailboxes) if !mailboxes.is_empty() => mailboxes,
+            _ => return,
+        };
+        match job {
+            Job::Store {
+                lease,
+                sequence,
+                entry,
+                older,
+            } => {
+                self.tally.expect_store(lease, sequence, mailboxes.len());
+                let entry = Arc::new(entry);
+                let older: Vec<(u64, Arc<Vec<u8>>)> =
+                    older.into_iter().map(|(s, e)| (s, Arc::new(e))).collect();
+                for (base, port) in mailboxes {
+                    self.lanes
+                        .entry(base.clone())
+                        .or_insert_with(|| Lane::new(&base))
+                        .command(Command::Store {
+                            lease,
+                            sequence,
+                            entry: Arc::clone(&entry),
+                            older: older.clone(),
+                            port,
+                        });
+                }
+            }
+            Job::Check { lease, copies } => {
+                let job = self.next_job;
+                self.next_job += 1;
+                self.tally.expect_check(job, lease, mailboxes.len());
+                let copies: Vec<(u64, Arc<Vec<u8>>)> =
+                    copies.into_iter().map(|(s, e)| (s, Arc::new(e))).collect();
+                for (base, port) in mailboxes {
+                    self.lanes
+                        .entry(base.clone())
+                        .or_insert_with(|| Lane::new(&base))
+                        .command(Command::Check {
+                            job,
+                            lease,
+                            copies: copies.clone(),
+                            port,
+                        });
+                }
+            }
+        }
+        self.pump(now);
+    }
+
+    fn drain(&mut self, now: Instant) -> Vec<Done> {
+        self.pump(now);
+        self.tally.take()
+    }
+}
+
+/// The most commands a lane's worker queues. A full queue leaves that mailbox to the next check.
+const WORKER_QUEUE_CAP: usize = 16;
+
+/// The chain's view of a lease's mailboxes, opened once per lease and kept for a while.
+pub struct ChannelMailboxes {
+    verifier: Arc<dyn agent_chain::verifier::ChainVerifier>,
+    operator: Vec<String>,
+    options: agent_chain::delivery::DeliveryOptions,
+    handle: tokio::runtime::Handle,
+    channels: BTreeMap<u64, Arc<ReturnChannel>>,
+}
+
+/// One mailbox of a lease's channel, by its index in the channel.
+struct ChannelPort {
+    channel: Arc<ReturnChannel>,
+    index: usize,
+    handle: tokio::runtime::Handle,
+}
+
+impl MailboxPort for ChannelPort {
+    fn put(&self, lease: u64, entry: &[u8]) -> PutAnswer {
+        self.handle
+            .block_on(self.channel.put_at(self.index, lease, entry))
+    }
+
+    fn held(&self, lease: u64, sequence: u64) -> Result<Option<Vec<u8>>, String> {
+        self.handle.block_on(self.channel.held_at(
+            self.index,
+            lease,
+            sequence,
+            crate::return_route::MAX_RETURN_ENTRY,
+        ))
+    }
+}
+
+impl LeaseMailboxes for ChannelMailboxes {
+    fn for_lease(&mut self, lease: u64) -> Result<Mailboxes, String> {
+        let channel = match self.channels.get(&lease) {
+            Some(channel) => Arc::clone(channel),
+            None => {
+                let opened = self
+                    .handle
+                    .block_on(ReturnChannel::open(
+                        Arc::clone(&self.verifier),
+                        &self.operator,
+                        self.options.clone(),
+                        lease,
+                    ))
+                    .map(Arc::new)?;
+                if self.channels.len() >= 4096 {
+                    self.channels.clear();
+                }
+                self.channels.insert(lease, Arc::clone(&opened));
+                opened
+            }
+        };
+        Ok(channel
+            .bases()
+            .into_iter()
+            .enumerate()
+            .map(|(index, base)| {
+                (
+                    base,
+                    Arc::new(ChannelPort {
+                        channel: Arc::clone(&channel),
+                        index,
+                        handle: self.handle.clone(),
+                    }) as Arc<dyn MailboxPort>,
+                )
+            })
+            .collect())
+    }
+}
+
+/// One mailbox's worker: owns its lane, runs it off the caller's thread, and reports each event.
+fn lane_worker(base: String, rx: Receiver<Command>, events: Sender<Event>) {
+    let mut lane = Lane::new(&base);
+    let mut out = Vec::new();
+    loop {
+        let wait = lane
+            .next_due(Instant::now())
+            .unwrap_or(Duration::from_secs(60));
+        match rx.recv_timeout(wait) {
+            Ok(command) => lane.command(command),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        while let Ok(command) = rx.try_recv() {
+            lane.command(command);
+        }
+        while lane.step(Instant::now(), &mut out) {
+            for event in out.drain(..) {
+                if events.send(event).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// The mailboxes' dispatch: one worker thread per mailbox, each with its own bounded queue.
+pub struct MailboxDispatch {
+    mailboxes: ChannelMailboxes,
+    workers: BTreeMap<String, SyncSender<Command>>,
+    events_tx: Sender<Event>,
+    events_rx: Receiver<Event>,
+    tally: Tally,
+    next_job: u64,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl MailboxDispatch {
+    /// The dispatch for the operator's mailboxes. An error when its runtime cannot start.
+    pub fn new(
+        verifier: Arc<dyn agent_chain::verifier::ChainVerifier>,
+        operator: Vec<String>,
+        options: agent_chain::delivery::DeliveryOptions,
+    ) -> Result<Self, String> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let (events_tx, events_rx) = mpsc::channel();
+        Ok(Self {
+            mailboxes: ChannelMailboxes {
+                verifier,
+                operator,
+                options,
+                handle: runtime.handle().clone(),
+                channels: BTreeMap::new(),
+            },
+            workers: BTreeMap::new(),
+            events_tx,
+            events_rx,
+            tally: Tally::default(),
+            next_job: 0,
+            _runtime: runtime,
+        })
+    }
+
+    /// Hands a command to the mailbox's worker. A full queue or a stopped worker gives an error; the
+    /// next check asks that mailbox again.
+    fn send(&mut self, base: &str, command: Command) -> Result<(), String> {
+        if !self.workers.contains_key(base) {
+            let (tx, rx) = mpsc::sync_channel(WORKER_QUEUE_CAP);
+            let events = self.events_tx.clone();
+            let name = base.to_owned();
+            std::thread::spawn(move || lane_worker(name, rx, events));
+            self.workers.insert(base.to_owned(), tx);
+        }
+        let tx = &self.workers[base];
+        match tx.try_send(command) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err("the mailbox's queue is full".to_owned()),
+            Err(TrySendError::Disconnected(_)) => Err("the mailbox's worker stopped".to_owned()),
+        }
+    }
+}
+
+impl Dispatch for MailboxDispatch {
+    fn submit(&mut self, job: Job, _now: Instant) {
+        let lease = match &job {
+            Job::Store { lease, .. } | Job::Check { lease, .. } => *lease,
+        };
+        let mailboxes = match self.mailboxes.for_lease(lease) {
+            Ok(mailboxes) if !mailboxes.is_empty() => mailboxes,
+            _ => return,
+        };
+        match job {
+            Job::Store {
+                lease,
+                sequence,
+                entry,
+                older,
+            } => {
+                self.tally.expect_store(lease, sequence, mailboxes.len());
+                let entry = Arc::new(entry);
+                let older: Vec<(u64, Arc<Vec<u8>>)> =
+                    older.into_iter().map(|(s, e)| (s, Arc::new(e))).collect();
+                for (base, port) in mailboxes {
+                    let command = Command::Store {
+                        lease,
+                        sequence,
+                        entry: Arc::clone(&entry),
+                        older: older.clone(),
+                        port,
+                    };
+                    let _ = self.send(&base, command);
+                }
+            }
+            Job::Check { lease, copies } => {
+                let job = self.next_job;
+                self.next_job += 1;
+                self.tally.expect_check(job, lease, mailboxes.len());
+                let copies: Vec<(u64, Arc<Vec<u8>>)> =
+                    copies.into_iter().map(|(s, e)| (s, Arc::new(e))).collect();
+                for (base, port) in mailboxes {
+                    let command = Command::Check {
+                        job,
+                        lease,
+                        copies: copies.clone(),
+                        port,
+                    };
+                    if let Err(_reason) = self.send(&base, command) {
+                        self.tally.apply(Event::Check {
+                            job,
+                            base,
+                            verdict: Verdict::Unknown,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn drain(&mut self, _now: Instant) -> Vec<Done> {
+        while let Ok(event) = self.events_rx.try_recv() {
+            self.tally.apply(event);
+        }
+        self.tally.take()
+    }
+}

@@ -84,6 +84,31 @@ pub fn put_timeout(len: usize) -> std::time::Duration {
     std::time::Duration::from_secs(10) + std::time::Duration::from_millis((len as u64) / 16)
 }
 
+/// The entry, judged mailbox by mailbox (see [`ReturnChannel::held`]): `Ok(Some)` only when every
+/// mailbox answered with the same bytes; `Ok(None)` when an answering mailbox lacks it or holds other
+/// bytes; an error when nothing clearly lacks it and a mailbox did not answer.
+pub fn held_combine(
+    answers: &[Result<Option<Vec<u8>>, String>],
+) -> Result<Option<Vec<u8>>, String> {
+    let answered: Vec<&Option<Vec<u8>>> = answers.iter().filter_map(|a| a.as_ref().ok()).collect();
+    let failures: Vec<&str> = answers
+        .iter()
+        .filter_map(|a| a.as_ref().err().map(String::as_str))
+        .collect();
+    if answered.iter().any(|copy| copy.is_none())
+        || answered.windows(2).any(|pair| pair[0] != pair[1])
+    {
+        return Ok(None);
+    }
+    if answered.is_empty() {
+        return Err("no mailbox answered".to_owned());
+    }
+    if !failures.is_empty() {
+        return Err(failures.join("; "));
+    }
+    Ok(answered[0].clone())
+}
+
 /// The lease's mailboxes, in the order they are tried: its on-chain locators, then the operator's
 /// configured mailboxes.
 pub struct ReturnChannel {
@@ -137,24 +162,41 @@ impl ReturnChannel {
         limit: usize,
     ) -> Result<Option<Vec<u8>>, String> {
         let path = format!("/snapshot-returns/{lease_id}/{sequence}");
-        let mut copies = Vec::with_capacity(self.candidates.len());
-        let mut failures = Vec::new();
+        let mut answers = Vec::with_capacity(self.candidates.len());
         for candidate in &self.candidates {
-            match self.read(candidate, &path, limit).await {
-                Ok(copy) => copies.push(copy),
-                Err(reason) => failures.push(reason),
-            }
+            answers.push(self.read(candidate, &path, limit).await);
         }
-        // A mailbox that answered and lacks the entry, or holds other bytes, must be sent it again.
-        let lacks_or_differs = copies.iter().any(|copy| copy.is_none())
-            || copies.iter().any(|copy| copy != &copies[0]);
-        if lacks_or_differs {
-            return Ok(None);
-        }
-        if !failures.is_empty() {
-            return Err(failures.join("; "));
-        }
-        Ok(copies.into_iter().next().flatten())
+        held_combine(&answers)
+    }
+
+    /// The number of mailboxes of the lease, in the order `put_at` and `held_at` index them.
+    pub fn mailbox_count(&self) -> usize {
+        self.candidates.len()
+    }
+
+    /// The base URL of each mailbox of the lease, in index order.
+    pub fn bases(&self) -> Vec<String> {
+        self.candidates.iter().map(|c| c.base.clone()).collect()
+    }
+
+    /// Sends the entry to the mailbox at `index` only. The caller combines the answers of all
+    /// mailboxes with [`combine`].
+    pub async fn put_at(&self, index: usize, lease_id: u64, entry: &[u8]) -> PutAnswer {
+        let path = format!("/snapshot-returns/{lease_id}");
+        self.one(&self.candidates[index], &path, entry).await
+    }
+
+    /// Reads the entry at `sequence` from the mailbox at `index` only. The caller combines the answers
+    /// of all mailboxes with [`held_combine`].
+    pub async fn held_at(
+        &self,
+        index: usize,
+        lease_id: u64,
+        sequence: u64,
+        limit: usize,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let path = format!("/snapshot-returns/{lease_id}/{sequence}");
+        self.read(&self.candidates[index], &path, limit).await
     }
 
     async fn read(
@@ -446,6 +488,22 @@ mod tests {
         assert_eq!(put_timeout(0), std::time::Duration::from_secs(10));
         assert!(put_timeout(1 << 20) >= std::time::Duration::from_secs(60));
         assert!(put_timeout(1 << 20) > put_timeout(1 << 10));
+    }
+
+    #[test]
+    fn held_combine_judges_the_answers_mailbox_by_mailbox() {
+        let some = |b: &[u8]| Ok(Some(b.to_vec()));
+        let silent = || Err("silent".to_owned());
+        assert_eq!(
+            held_combine(&[some(b"x"), some(b"x")]),
+            Ok(Some(b"x".to_vec()))
+        );
+        assert_eq!(held_combine(&[some(b"x"), Ok(None)]), Ok(None));
+        assert_eq!(held_combine(&[some(b"x"), some(b"y")]), Ok(None));
+        assert_eq!(held_combine(&[Ok(None), silent()]), Ok(None));
+        assert!(held_combine(&[some(b"x"), silent()]).is_err());
+        assert!(held_combine(&[silent()]).is_err());
+        assert!(held_combine(&[]).is_err());
     }
 
     #[test]
