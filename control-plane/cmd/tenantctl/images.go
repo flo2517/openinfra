@@ -132,6 +132,9 @@ func runImages(args []string, stdout, stderr io.Writer) error {
 	defer stop()
 	pushed := layers
 	if configLayer != nil {
+		if err := checkConfigDiffIDs(configPath, len(layers)); err != nil {
+			return err
+		}
 		pushed = append([]imagelayers.Layer{*configLayer}, layers...)
 	}
 	manifest, err := imagelayers.PushLayers(ctx, objectStoreAdapter{store: store}, pushed, nodes)
@@ -250,4 +253,26 @@ func writeCanonicalManifest(path string, pushed imagelayers.Manifest, configDige
 		return "", err
 	}
 	return "sha256:" + hex.EncodeToString(sum[:]), nil
+}
+
+// checkConfigDiffIDs refuses an image config whose rootfs.diff_ids does not name one id per
+// layer. Docker refuses such an image only on the provider, late, so the tenant is told here.
+func checkConfigDiffIDs(configPath string, layerCount int) error {
+	raw, err := os.ReadFile(configPath)
+	if err != nil {
+		return fmt.Errorf("--config: %w", err)
+	}
+	var config struct {
+		RootFS struct {
+			DiffIDs []string `json:"diff_ids"`
+		} `json:"rootfs"`
+	}
+	if err := json.Unmarshal(raw, &config); err != nil {
+		return fmt.Errorf("--config is not an image config: %w", err)
+	}
+	if len(config.RootFS.DiffIDs) != layerCount {
+		return fmt.Errorf("--config names %d rootfs.diff_ids for %d layers; Docker would refuse the image on the provider",
+			len(config.RootFS.DiffIDs), layerCount)
+	}
+	return nil
 }
