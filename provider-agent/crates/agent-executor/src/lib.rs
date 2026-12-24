@@ -259,6 +259,12 @@ pub trait ContainerEngine: Send + Sync {
         futures_util::stream::pending().boxed()
     }
     async fn remove(&self, container_id: &str) -> Result<(), ExecutorError>;
+    /// Removes a container believed never to have started, without forcing: Docker refuses while it
+    /// runs, so a start still under way keeps its container (#1307, UC1). The default forces, as `remove`
+    /// does; the Docker engine overrides it.
+    async fn remove_unless_running(&self, container_id: &str) -> Result<(), ExecutorError> {
+        self.remove(container_id).await
+    }
     /// Removes a container and leaves its volumes on the host.
     async fn remove_keeping_volumes(&self, container_id: &str) -> Result<(), ExecutorError>;
     /// Untags one image reference (ADR-077 J3). Never forced: Docker refuses while a
@@ -560,6 +566,17 @@ impl PullProgress {
             DOWNLOAD_SILENCE
         }
     }
+}
+
+/// #1298: a record killed between the create and the start of its container. It is an ordinary workload's (not a
+/// VM's, and not a database's: DP62), in a phase that comes before the start, and it names a container.
+fn unstarted_restartable(record: &WorkloadRecord) -> bool {
+    matches!(
+        record.phase,
+        WorkloadPhase::Starting | WorkloadPhase::Provisioning
+    ) && record.container_id.is_some()
+        && record.vm_handle.is_none()
+        && !agent_core::local_state::is_database_record_id(&record.workload_id)
 }
 
 /// CP16: a stall or a time limit of an image pull is named for its deployment. The Control Plane counts it as
@@ -2396,6 +2413,21 @@ impl ContainerEngine for BollardEngine {
             .map_err(container_error)
     }
 
+    async fn remove_unless_running(&self, container_id: &str) -> Result<(), ExecutorError> {
+        self.docker
+            .remove_container(
+                container_id,
+                Some(RemoveContainerOptions {
+                    force: false,
+                    // As `remove`: its anonymous volumes go with it; named ones stay.
+                    v: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .map_err(container_error)
+    }
+
     async fn remove_workload_volumes(&self, workload_id: &str) -> Result<(), ExecutorError> {
         let label = format!("{WORKLOAD_ID_LABEL}={workload_id}");
         // One that stays does not keep the others.
@@ -3978,6 +4010,18 @@ impl DockerExecutor {
         }
     }
 
+    /// #1298: whether a record's container never started, so that the Agent was killed between its create and its
+    /// start. Only an ordinary container record qualifies (see `unstarted_restartable`). Docker not answering is no.
+    async fn killed_before_start(&self, record: &WorkloadRecord) -> bool {
+        if !unstarted_restartable(record) {
+            return false;
+        }
+        let Some(container_id) = record.container_id.as_deref() else {
+            return false;
+        };
+        matches!(self.engine.never_started(container_id).await, Ok(true))
+    }
+
     /// A container that failed to start, or to stay up, while its lease runs.
     /// One that never started is empty and goes, with its own volumes. Any
     /// other is left stopped and kept with them: a retry starts it again, and a
@@ -3991,7 +4035,7 @@ impl DockerExecutor {
             Ok(true) => {
                 // Not `discard_container`: that also drops what an earlier
                 // container of this workload left.
-                match self.engine.remove(&container_id).await {
+                match self.engine.remove_unless_running(&container_id).await {
                     Ok(()) | Err(ExecutorError::NotFound(_)) => record.container_id = None,
                     Err(error) => {
                         warn!(%container_id, %error, "failed to remove a container that never started");
@@ -4508,6 +4552,16 @@ impl DockerExecutor {
                             record.phase = WorkloadPhase::Running;
                         }
                     } else {
+                        // #1298: killed between the create and the start of its container. Nothing ran, so the
+                        // empty container is removed, with its volumes kept, and the deployment is tried again.
+                        if self.killed_before_start(&record).await {
+                            self.abandon_failed_start(&mut record).await;
+                            // The container is gone, so its secrets are not needed again: erased as on
+                            // every other failure before a run (UC2). The retry sends them again.
+                            if record.container_id.is_none() {
+                                self.erase_secrets(&record.workload_id);
+                            }
+                        }
                         record.phase = WorkloadPhase::Failed;
                     }
                 }
@@ -7062,6 +7116,9 @@ mod tests {
         volume_sizes: StdMutex<Vec<Option<i64>>>,
         // Set to make start() fail.
         fail_start: std::sync::atomic::AtomicBool,
+        // #1298: set to make start() wait forever, as a kill would, and the containers whose start was entered.
+        hang_starts: std::sync::atomic::AtomicBool,
+        entered_starts: StdMutex<Vec<String>>,
         // The containers whose current interface carries rules, and a ceiling.
         ruled: StdMutex<std::collections::HashSet<String>>,
         limited: StdMutex<std::collections::HashSet<String>>,
@@ -7277,6 +7334,13 @@ mod tests {
                 return Err(ExecutorError::Engine("start failed".to_string()));
             }
             self.exists(container_id)?;
+            if is_set(&self.hang_starts) {
+                self.entered_starts
+                    .lock()
+                    .expect("entered starts lock")
+                    .push(container_id.to_string());
+                std::future::pending::<()>().await;
+            }
             // A start gives the container a new interface: nothing is on it.
             self.ruled.lock().expect("ruled lock").remove(container_id);
             self.limited
@@ -7342,6 +7406,21 @@ mod tests {
                 .get(container_id)
                 .cloned()
                 .ok_or_else(|| ExecutorError::NotFound(container_id.to_string()))
+        }
+
+        async fn remove_unless_running(&self, container_id: &str) -> Result<(), ExecutorError> {
+            let running = self
+                .observations
+                .lock()
+                .expect("observations lock")
+                .get(container_id)
+                .is_some_and(|observation| observation.running);
+            if running {
+                return Err(ExecutorError::Engine(
+                    "cannot remove a running container".to_string(),
+                ));
+            }
+            self.remove(container_id).await
         }
 
         async fn remove(&self, container_id: &str) -> Result<(), ExecutorError> {
@@ -11519,6 +11598,230 @@ mod tests {
             .await
             .expect("delete");
         assert_eq!(engine.removed_volumes.lock().expect("removed").len(), 1);
+    }
+
+    /// #1298: an Agent killed between the create and the start of a container. The deploy is cancelled while its
+    /// start is pending, as a kill would cancel it, and the Agent is started again on the same state.
+    async fn killed_between_create_and_start(
+        engine: &Arc<FakeEngine>,
+        directory: &std::path::Path,
+        req: DeployRequest,
+        secret_store: Option<SecretStore>,
+    ) -> (String, String) {
+        let workload_id = req.workload_id.clone();
+        engine
+            .hang_starts
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut built = executor(engine.clone(), directory, 1);
+        if let Some(store) = secret_store {
+            built.secret_store = store;
+        }
+        let executor = Arc::new(built);
+        let deploy = tokio::spawn({
+            let executor = executor.clone();
+            async move { executor.deploy(req).await }
+        });
+        for _ in 0..5000 {
+            if !engine
+                .entered_starts
+                .lock()
+                .expect("entered starts lock")
+                .is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let container = engine.entered_starts.lock().expect("entered starts lock")[0].clone();
+        deploy.abort();
+        let _ = deploy.await;
+        engine
+            .hang_starts
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        (workload_id, container)
+    }
+
+    #[tokio::test]
+    async fn a_container_killed_before_its_start_is_removed_and_the_deployment_is_tried_again() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let req = request(Uuid::new_v4(), Uuid::new_v4());
+        let (workload_id, unstarted) =
+            killed_between_create_and_start(&engine, directory.path(), req.clone(), None).await;
+
+        let restarted = executor(engine.clone(), directory.path(), 1);
+        restarted.recover().await.expect("recover");
+        let record = restarted.state.workload(&workload_id).expect("record");
+        assert_eq!(
+            record.phase,
+            WorkloadPhase::Failed,
+            "a never-started container is not a failure"
+        );
+        assert_eq!(
+            record.container_id, None,
+            "the empty container is removed (#1298)"
+        );
+        assert!(engine.removed.lock().expect("removed").contains(&unstarted));
+
+        restarted
+            .deploy(req)
+            .await
+            .expect("the deployment is tried again");
+        let record = restarted.state.workload(&workload_id).expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Running);
+        let started = engine.started.lock().expect("started").clone();
+        assert_eq!(
+            started.len(),
+            1,
+            "one container runs after the retry: {started:?}"
+        );
+        assert_ne!(started[0], unstarted);
+    }
+
+    /// #1307 UC1: a container whose start lands while the Agent removes it is kept. Docker refuses the removal
+    /// of a running container, so the record keeps its id and the retry does not start a second one.
+    #[tokio::test]
+    async fn a_container_whose_start_lands_during_its_removal_is_kept() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let req = request(Uuid::new_v4(), Uuid::new_v4());
+        let (workload_id, unstarted) =
+            killed_between_create_and_start(&engine, directory.path(), req, None).await;
+        engine
+            .observations
+            .lock()
+            .expect("observations lock")
+            .get_mut(&unstarted)
+            .expect("the container")
+            .running = true;
+
+        let restarted = executor(engine.clone(), directory.path(), 1);
+        let mut record = crate::routing_tests::record(&workload_id, WorkloadRuntime::Container);
+        record.phase = WorkloadPhase::Starting;
+        record.container_id = Some(unstarted.clone());
+        restarted.abandon_failed_start(&mut record).await;
+
+        assert_eq!(
+            record.container_id,
+            Some(unstarted.clone()),
+            "a running container is not removed"
+        );
+        assert!(!engine.removed.lock().expect("removed").contains(&unstarted));
+    }
+
+    /// #1307 UC2: the secrets of a container removed before its start are erased, as on every other failure
+    /// before a run. The retry sends them again.
+    #[tokio::test]
+    async fn a_container_removed_before_its_start_erases_its_secrets() {
+        let directory = tempfile::tempdir().expect("directory");
+        let secrets_root = tempfile::tempdir().expect("secrets root");
+        std::fs::set_permissions(
+            secrets_root.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .expect("owner-only secrets root");
+        let engine = Arc::new(FakeEngine::default());
+        let workload_id = Uuid::new_v4();
+        let mut req = request(workload_id, Uuid::new_v4());
+        req.secrets = vec![secret("db-password", "CANARY-VALUE-456")];
+        let (_, unstarted) = killed_between_create_and_start(
+            &engine,
+            directory.path(),
+            req.clone(),
+            Some(SecretStore::allowing_disk(secrets_root.path())),
+        )
+        .await;
+        let secrets_dir = secrets_root.path().join(workload_id.to_string());
+        assert!(
+            secrets_dir.exists(),
+            "the secrets are on disk before recovery"
+        );
+
+        let mut restarted = executor(engine.clone(), directory.path(), 1);
+        restarted.secret_store = SecretStore::allowing_disk(secrets_root.path());
+        restarted.recover().await.expect("recover");
+
+        assert!(engine.removed.lock().expect("removed").contains(&unstarted));
+        assert!(
+            !secrets_dir.exists(),
+            "the removed container's secrets are erased (UC2)"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_container_that_ran_and_stopped_while_the_agent_was_down_stays_failed() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let req = request(Uuid::new_v4(), Uuid::new_v4());
+        let workload_id = req.workload_id.clone();
+        executor(engine.clone(), directory.path(), 1)
+            .deploy(req)
+            .await
+            .expect("deploy");
+        let container = engine.started.lock().expect("started").clone();
+        engine.observations.lock().expect("observations").insert(
+            container[0].clone(),
+            ContainerObservation {
+                running: false,
+                status: "exited".to_string(),
+            },
+        );
+
+        let restarted = executor(engine.clone(), directory.path(), 1);
+        restarted.recover().await.expect("recover");
+        let record = restarted.state.workload(&workload_id).expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Failed);
+        assert_eq!(record.container_id.as_deref(), Some(container[0].as_str()));
+        assert_eq!(
+            engine.started.lock().expect("started").len(),
+            1,
+            "never started again"
+        );
+        assert!(engine.removed.lock().expect("removed").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_container_whose_start_state_docker_does_not_answer_is_not_removed() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let req = request(Uuid::new_v4(), Uuid::new_v4());
+        let (workload_id, unstarted) =
+            killed_between_create_and_start(&engine, directory.path(), req, None).await;
+        engine
+            .fail_never_started
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let restarted = executor(engine.clone(), directory.path(), 1);
+        restarted.recover().await.expect("recover");
+        let record = restarted.state.workload(&workload_id).expect("record");
+        assert_eq!(
+            record.container_id.as_deref(),
+            Some(unstarted.as_str()),
+            "in doubt, kept"
+        );
+        assert!(engine.removed.lock().expect("removed").is_empty());
+    }
+
+    #[test]
+    fn only_an_ordinary_unstarted_container_record_is_restarted_after_a_kill() {
+        let mut record = crate::routing_tests::record("w1", WorkloadRuntime::Container);
+        record.phase = WorkloadPhase::Starting;
+        record.container_id = Some("c1".to_string());
+        assert!(unstarted_restartable(&record));
+        record.phase = WorkloadPhase::Running;
+        assert!(!unstarted_restartable(&record));
+        record.phase = WorkloadPhase::Starting;
+        record.workload_id = format!("{}w1", agent_core::local_state::DATABASE_RECORD_PREFIX);
+        assert!(
+            !unstarted_restartable(&record),
+            "DP62: a database record is never this rule's"
+        );
+        record.workload_id = "w1".to_string();
+        record.vm_handle = Some("vm-1".to_string());
+        assert!(
+            !unstarted_restartable(&record),
+            "a VM record is never this rule's"
+        );
     }
 
     #[tokio::test]
