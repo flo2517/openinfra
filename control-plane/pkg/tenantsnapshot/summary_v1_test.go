@@ -2,6 +2,7 @@ package tenantsnapshot
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"testing"
@@ -151,5 +152,19 @@ func TestSummaryEncodeRefusesACutThatDecodeWouldRefuse(t *testing.T) {
 	zeroLength.StreamLen = 0
 	if _, err := zeroLength.Encode(); !errors.Is(err, ErrStreamLen) {
 		t.Fatalf("zero stream: %v", err)
+	}
+}
+
+// A chunk whose length is not the sealed size of its cut is refused by both directions.
+func TestSummaryRefusesAChunkLengthThatIsNotItsCut(t *testing.T) {
+	bad := summaryOneChunk()
+	bad.Chunks[0].CiphertextLen++
+	if _, err := bad.Encode(); !errors.Is(err, ErrSummaryEncoding) {
+		t.Fatalf("encode accepted a wrong chunk length: %v", err)
+	}
+	wire := mustHex(t, summaryOneChunkHex)
+	binary.LittleEndian.PutUint64(wire[len(wire)-8:], 2*4112+1)
+	if _, err := DecodeSummaryV1(wire); !errors.Is(err, ErrSummaryEncoding) {
+		t.Fatalf("decode accepted a wrong chunk length: %v", err)
 	}
 }
