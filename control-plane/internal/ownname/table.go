@@ -294,3 +294,34 @@ func (t *Table) Len() int {
 	defer t.mu.Unlock()
 	return len(t.names)
 }
+
+// RemoveLease takes one lease out of a name (DN33). The name is cut and closed only when no
+// lease is left in it. It reports whether the lease was in the name: a withdrawal by a lease
+// that is not in the name changes nothing.
+func (t *Table) RemoveLease(name string, lease uint64) bool {
+	t.mu.Lock()
+	cur, ok := t.names[name]
+	if !ok || !cur.leases[lease] {
+		t.mu.Unlock()
+		return false
+	}
+	delete(cur.leases, lease)
+	t.releaseLease(lease)
+	var cuts []string
+	if len(cur.leases) == 0 {
+		cuts = t.removeLocked(name)
+	} else {
+		cuts = []string{name}
+	}
+	t.mu.Unlock()
+	t.runCuts(cuts)
+	return true
+}
+
+// HoldsThrough reports whether the name is held by tenant with record decl through lease.
+func (t *Table) HoldsThrough(name, tenant, decl string, lease uint64) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	cur, ok := t.names[name]
+	return ok && cur.tenant == tenant && cur.decl == decl && cur.leases[lease]
+}
