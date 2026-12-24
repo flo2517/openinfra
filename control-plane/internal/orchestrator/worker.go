@@ -613,6 +613,9 @@ func (w *Worker) retry(ctx context.Context, item workloadapi.Workload, code stri
 	if errors.Is(cause, blockchainbridge.ErrRegistrarBusy) {
 		return w.waitBusy(ctx, item, cause, "REGISTRAR_BUSY", "the provider account's submissions")
 	}
+	if errors.Is(cause, ErrAgentPulling) {
+		return w.waitBusy(ctx, item, cause, "AGENT_PULLING", "the Agent's image pull for this deployment")
+	}
 	if errors.Is(cause, ErrAgentBusy) {
 		return w.waitBusy(ctx, item, cause, "AGENT_BUSY", "the Agent's image pulls")
 	}
@@ -640,15 +643,26 @@ func (w *Worker) retry(ctx context.Context, item workloadapi.Workload, code stri
 
 // ErrAgentBusy reports that the Agent cannot start a deployment now: its image pull limits are
 // full. The Agent sends this as ResourceExhausted, and nothing was started.
+// agentPullingMessage starts the Agent's answer while the image pull of this deployment is still
+// going on. The Agent sends it as ResourceExhausted, like a full pull limit; the message tells them apart.
+const agentPullingMessage = "the image pull for this deployment is in progress"
+
+// ErrAgentPulling reports that the Agent is still pulling this deployment's image. Nothing was
+// started and no attempt is counted: the place is freed and the deployment is asked again shortly.
+var ErrAgentPulling = errors.New("the Agent is still pulling this deployment's image")
+
 var ErrAgentBusy = errors.New("the Agent cannot start this deployment now: its image pulls are full")
 
 // agentDeployError marks a deploy the Agent refused as busy, so retry waits for it without counting
 // an attempt. An Agent that never sends ResourceExhausted for a deploy keeps today's counting.
 func agentDeployError(err error) error {
-	if status.Code(err) == codes.ResourceExhausted {
-		return fmt.Errorf("%w: %w", ErrAgentBusy, err)
+	if status.Code(err) != codes.ResourceExhausted {
+		return err
 	}
-	return err
+	if strings.HasPrefix(status.Convert(err).Message(), agentPullingMessage) {
+		return fmt.Errorf("%w: %w", ErrAgentPulling, err)
+	}
+	return fmt.Errorf("%w: %w", ErrAgentBusy, err)
 }
 
 // waitBusy retries a workload refused as busy (code names the refusal, what says what it waited
