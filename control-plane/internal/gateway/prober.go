@@ -90,6 +90,12 @@ func backoffFor(failures int) time.Duration {
 	return d
 }
 
+// HasTransport reports whether the prober has the identity it signs challenges with. A prober
+// without one refuses every probe.
+func (p *Prober) HasTransport() bool {
+	return p.transport.Key != nil
+}
+
 // SetTransport sets the identity the prober signs its challenges with. A prober without one refuses
 // to probe: an unsigned challenge is not sent.
 func (p *Prober) SetTransport(t Transport) {

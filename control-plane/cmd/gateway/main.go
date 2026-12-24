@@ -137,10 +137,25 @@ func run() error {
 		sniName:       *sniName,
 		revisionsFile: *revisionsFile,
 	}, reg, func(gw *gateway.Gateway) (gateway.EndpointProber, error) {
-		return gateway.NewProberFor(gw, now, *dev)
+		p, err := newProber(gw, now, *dev, gateway.Transport{Account: acct, Key: ed25519.NewKeyFromSeed(seed[:])})
+		if err != nil {
+			return nil, err
+		}
+		return p, nil
 	}, now)
 	if err != nil {
 		return err
 	}
 	return a.serve(ctx, logger)
+}
+
+// newProber builds the endpoint prober and gives it the gateway's transport identity. A prober
+// without one refuses every probe, so the gateway would route nothing (ADR-069 Amendment 1).
+func newProber(gw *gateway.Gateway, now func() time.Time, dev bool, transport gateway.Transport) (*gateway.Prober, error) {
+	p, err := gateway.NewProberFor(gw, now, dev)
+	if err != nil {
+		return nil, err
+	}
+	p.SetTransport(transport)
+	return p, nil
 }
