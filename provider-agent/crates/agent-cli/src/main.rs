@@ -1718,6 +1718,8 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         }
         Arc::new(executor)
     };
+    let watched_executor = Arc::clone(&docker_executor);
+    tokio::spawn(async move { watched_executor.watch_containers().await });
     // ADR-028 §3: reuses the same 15s cadence as the heartbeat loop above
     // (no new timer). Runs unconditionally, connected or not -- see
     // DockerExecutor::enforce_lease_expiry's own doc comment for why this
