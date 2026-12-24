@@ -1683,6 +1683,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         encryption_keypair
             .as_ref()
             .map(|(private, _)| private.clone()),
+        previous_encryption_keys.clone(),
     )? {
         Some(mesh) => mesh.spawn()?,
         None => mesh::take_down(&config),
