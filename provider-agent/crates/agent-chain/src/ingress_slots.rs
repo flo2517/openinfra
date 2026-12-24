@@ -718,36 +718,39 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let mut floors = SlotFloors::open(&path).unwrap();
 
-        let got = read_slot(
+        let outcome = read_slot(
             &frame,
             &consumer,
             &genesis,
             lease,
             slot,
             1_000,
+            0,
             &agent_private,
             &mut floors,
         )
         .unwrap();
+        let ReadOutcome::Declared(got) = outcome else {
+            panic!("a current declaration was read as withdrawn");
+        };
         assert_eq!(got.label, "shop");
         assert_eq!(got.lease, lease);
         assert_eq!(got.revision, revision);
         assert_eq!(got.port, 8080);
-        assert_eq!(floors.floor(lease, slot), revision);
-        // The same frame again is a replay: the floor refuses it.
-        assert_eq!(
-            read_slot(
-                &frame,
-                &consumer,
-                &genesis,
-                lease,
-                slot,
-                1_000,
-                &agent_private,
-                &mut floors,
-            ),
-            Err(SlotError::Stale)
+        assert_eq!(floors.gateway_floor(lease, &got.gateway), revision);
+        // The same copy read again (a restart) is still current: it is the gateway's newest.
+        let again = read_slot(
+            &frame,
+            &consumer,
+            &genesis,
+            lease,
+            slot,
+            1_000,
+            0,
+            &agent_private,
+            &mut floors,
         );
+        assert!(matches!(again, Ok(ReadOutcome::Declared(_))));
     }
 
     #[test]
