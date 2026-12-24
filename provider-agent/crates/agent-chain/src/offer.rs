@@ -357,6 +357,23 @@ pub async fn withdraw_once(
     one_step(verifier, identity, account, None, timing).await
 }
 
+/// [`withdraw_once`] for the operator's command. When nothing stands, an offer
+/// that the running Agent sent just before the pause may still land: this looks
+/// again after the wait that such a step gets. True if an offer was withdrawn.
+pub async fn withdraw_and_confirm(
+    verifier: &dyn ChainVerifier,
+    identity: &dyn IdentityManager,
+    account: &[u8; 32],
+    timing: &SubmitTiming,
+) -> Result<bool, OfferError> {
+    let mut outcome = withdraw_once(verifier, identity, account, timing).await?;
+    if outcome == OfferOutcome::InSync {
+        tokio::time::sleep(timing.finality_wait).await;
+        outcome = withdraw_once(verifier, identity, account, timing).await?;
+    }
+    Ok(outcome == OfferOutcome::Published(OfferPlan::Withdraw))
+}
+
 async fn one_step(
     verifier: &dyn ChainVerifier,
     identity: &dyn IdentityManager,
@@ -433,8 +450,15 @@ pub fn spawn_offer_loop(
         let timing = SubmitTiming::default();
         let mut last_quiet: Option<&'static str> = None;
         loop {
-            let paused = agent_core::pause::is_paused(&state_path);
-            if !paused && (local_state.awaits_chain() || local_state.check_new_work().is_err()) {
+            let paused = agent_core::pause::is_paused(&state_path).unwrap_or_else(|error| {
+                warn!(%error, "cannot tell whether the operator paused this Agent: nothing is published");
+                false
+            });
+            if !paused
+                && (!agent_core::pause::takes_work(&state_path)
+                    || local_state.awaits_chain()
+                    || local_state.check_new_work().is_err())
+            {
                 if last_quiet != Some("no_new_work") {
                     info!("the offer is not published while this Agent takes no new work");
                     last_quiet = Some("no_new_work");
@@ -791,6 +815,56 @@ mod tests {
         assert!(chain.submitted_extrinsics()[0].ends_with(&[0x0b, 0x01]));
         assert_eq!(withdraw().await.unwrap(), OfferOutcome::InSync);
         assert_eq!(chain.submission_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_offer_that_lands_just_after_the_pause_is_withdrawn_too() {
+        let (identity, account, _dir) = test_identity();
+        let chain = Arc::new(TestChain::new());
+        set_status(&chain, &account, 2);
+        let landing = Arc::clone(&chain);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            landing.storage.lock().unwrap().insert(
+                offers_storage_key(&account),
+                offer_bytes(&desired(), "", false),
+            );
+        });
+        lands_the_removal(&chain, account, 1);
+        let timing = fast_timing();
+        let confirm = || withdraw_and_confirm(&*chain, &*identity, &account, &timing);
+        assert!(confirm().await.unwrap());
+        assert!(chain.submitted_extrinsics()[0].ends_with(&remove_offer_call()));
+        assert!(!confirm().await.unwrap());
+        assert_eq!(chain.submission_count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_that_cannot_look_the_pause_up_signs_nothing() {
+        let (identity, account, dir) = test_identity();
+        let state = Arc::new(LocalState::open(dir.path().join("state")).unwrap());
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        for standing in [true, false] {
+            let chain = Arc::new(TestChain::new());
+            set_status(&chain, &account, 2);
+            if standing {
+                chain.storage.lock().unwrap().insert(
+                    offers_storage_key(&account),
+                    offer_bytes(&desired(), "eu", true),
+                );
+            }
+            spawn_offer_loop(
+                Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+                Arc::clone(&identity),
+                account,
+                desired(),
+                Arc::clone(&state),
+                file.join("state"),
+            );
+            tokio::time::sleep(2 * OFFER_CHECK_INTERVAL).await;
+            assert_eq!(chain.submission_count(), 0, "standing offer: {standing}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

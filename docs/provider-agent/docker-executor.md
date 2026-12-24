@@ -136,7 +136,8 @@ agent-cli resume   # offers again
 - The pause outlives a restart of the Agent and a new `join`. Only `resume` ends it.
 - Both commands work while the Agent runs, from the directory of its `config.yaml`. In Compose:
   `docker compose exec provider-agent openinfra-agent pause`.
-- `pause` says when the finalized chain no longer carries the offer. If it fails to reach the chain, the pause is
+- `pause` says when the finalized chain no longer carries the offer. If there was none, it looks again after a
+  minute, for an offer that was being sent. If it fails to reach the chain, the pause is
   saved all the same, and an Agent running in `verify` or `pull` withdraws the offer by itself. In `off`, run it again.
 - A lease can still be placed here in the moments before the withdrawal is final. It is served.
 - While paused, the Control Plane's dashboard shows no free CPU, memory or storage for this provider.

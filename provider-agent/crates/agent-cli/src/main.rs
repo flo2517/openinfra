@@ -520,7 +520,6 @@ async fn publish_offer(
 /// ADR-044 Amendment 7: the pause is recorded first, so that it holds even if
 /// the chain cannot be reached now; a running Agent then withdraws the offer.
 async fn handle_pause() -> Result<()> {
-    use agent_chain::offer::{OfferOutcome, OfferPlan};
     let config = load_config()?;
     let state_path = &config.executor.state_path;
     agent_core::pause::pause(state_path)
@@ -532,15 +531,20 @@ async fn handle_pause() -> Result<()> {
         let verifier = agent_chain::build_verifier_any_mode(&config.chain).await?;
         let timing = agent_chain::submit::SubmitTiming::default();
         anyhow::Ok(
-            agent_chain::offer::withdraw_once(verifier.as_ref(), &identity, &account, &timing)
-                .await?,
+            agent_chain::offer::withdraw_and_confirm(
+                verifier.as_ref(),
+                &identity,
+                &account,
+                &timing,
+            )
+            .await?,
         )
     };
     match withdrawn.await {
-        Ok(OfferOutcome::Published(OfferPlan::Withdraw)) => {
+        Ok(true) => {
             println!("The finalized chain no longer carries this provider's offer.")
         }
-        Ok(_) => println!("The finalized chain carries no offer of this provider."),
+        Ok(false) => println!("The finalized chain carries no offer of this provider."),
         Err(error) => anyhow::bail!(
             "the pause is saved, but the offer may still stand on the chain: {error}. An Agent \
              running in verify or pull mode withdraws it by itself; otherwise run `pause` again"
@@ -3277,7 +3281,7 @@ async fn handle_join(dev: bool) -> Result<()> {
     // join's one-shot, best effort (never fails the join), covering Agents in
     // `chain_mode: off` that run no offer loop. The daemon's loop in
     // verify/pull modes keeps the offer in sync afterwards.
-    if agent_core::pause::is_paused(&config.executor.state_path) {
+    if !agent_core::pause::takes_work(&config.executor.state_path) {
         info!("paused by the operator: the join publishes no offer");
     } else if !bond_verifier_unavailable {
         ensure_join_verifier(&config, &mut bond_verifier, &mut bond_verifier_unavailable).await;
@@ -3848,7 +3852,7 @@ fn resource_capability(
         };
     // Paused: nothing is free, so the Control Plane's scheduler places nothing
     // here either. The totals stay, and with them what already runs.
-    let paused = agent_core::pause::is_paused(&config.executor.state_path);
+    let paused = !agent_core::pause::takes_work(&config.executor.state_path);
     sharedv1::ResourceCapability {
         cpu_total: inventory.cpu_cores,
         cpu_available: if paused { 0.0 } else { inventory.cpu_cores },

@@ -24,7 +24,7 @@ The obligations, stated so that implementations don't rediscover them:
 - Modifying smoldot itself, or adding another GPL dependency anywhere, needs a new owner decision.
   This acceptance does not extend to them.
 
-**Amendment 7 (Proposed, 2026-12-24)** adds `remove_offer` to the Agent's write set, signed only while the operator
+**Amendment 7 (Accepted, 2026-12-24)** adds `remove_offer` to the Agent's write set, signed only while the operator
 has paused the Agent (see "Amendment 7" below).
 
 **Amendment 6 (Accepted, 2026-12-22)** reads the "stopped" and "failed" acknowledgement criterion as what exists
@@ -629,7 +629,9 @@ are met.
 None new. The rows already cover the three cases: suite 60 (confirm, restart), suite 70 (K5, the
 Agent removes the container of a lease the tenant completed) and the `abandon` tests in `pull.rs`.
 
-## Amendment 7 — the operator can pause the provider (Proposed, 2026-12-24)
+## Amendment 7 — the operator can pause the provider (Accepted, 2026-12-24)
+
+Accepted by the coordinator under the repository owner's delegation for technical decisions.
 
 The Agent publishes its own offer (ADR-049 §2), and an offer has no expiry. No shipped tool could take it back, so a
 provider that wanted to leave, or to stop for maintenance, kept receiving leases it would not serve.
@@ -641,8 +643,8 @@ provider that wanted to leave, or to stop for maintenance, kept receiving leases
 2. **Only on the operator's word.** `agent-cli pause` saves the pause next to the Agent's state, then withdraws the
    offer. A running Agent in `verify` or `pull` reads the pause and withdraws the offer too, so the pause holds even if
    the command could not reach the chain. The Agent never decides a pause by itself.
-3. **A pause lasts.** It outlives a restart and a new join. Only `agent-cli resume` ends it. A pause the Agent cannot
-   look up counts as a pause.
+3. **A pause lasts.** It outlives a restart and a new join. Only `agent-cli resume` ends it. When the Agent
+   cannot tell whether it is paused, it signs nothing: it neither offers nor withdraws.
 4. **Nothing else stops.** A lease placed before the withdrawal is deployed, confirmed, metered and ended as usual,
    and the pallet keeps its committed capacity. The Agent does not refuse a lease because it is paused.
 5. **The Control Plane's scheduler too.** While paused, the heartbeat reports no free CPU, memory or storage, and
