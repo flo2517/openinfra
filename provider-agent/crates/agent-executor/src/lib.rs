@@ -1982,7 +1982,6 @@ fn parse_docker_timestamp(value: &str) -> Result<SystemTime, ExecutorError> {
         })
 }
 
-/// Tells "this container does not exist" apart from other engine failures.
 /// The pause between two state reads while a start settles.
 const START_SETTLE_STEP: Duration = Duration::from_secs(1);
 
@@ -9309,6 +9308,41 @@ mod tests {
             "the volume stays held while the start call is still open"
         );
         wait_until_released(&engine, "data").await;
+    }
+
+    /// A restart holds the executor's operation lock while it awaits the start. A start
+    /// that never settles (Docker keeps the container restarting) must not keep that lock:
+    /// a stop still finishes in time.
+    #[tokio::test]
+    async fn a_start_that_never_settles_does_not_block_a_stop() {
+        let engine = docker_start_server(true, Duration::ZERO, vec!["restarting"]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let executor = DockerExecutor::with_engine(
+            Arc::new(engine),
+            open_local_state(dir.path()),
+            ExecutorSettings::default(),
+        )
+        .expect("executor");
+        let mounts = agent_core::gate::StartMounts::Volumes(&["data"]);
+        let restart = async {
+            let _operation = executor.operation_lock.lock().await;
+            executor.engine.start("c1", mounts).await
+        };
+        let stop = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::timeout(Duration::from_secs(2), Executor::stop(&executor, "w1")).await
+        };
+        // Bounded, so that a lock held through the settle fails the stop instead of hanging.
+        let restart = tokio::time::timeout(Duration::from_secs(3), restart);
+        let (restarted, stopped) = tokio::join!(restart, stop);
+        assert!(
+            matches!(restarted, Ok(Err(_))),
+            "Docker's refusal of the start was answered at once"
+        );
+        assert!(
+            stopped.is_ok(),
+            "the stop finished in time, while the start has not settled"
+        );
     }
 
     #[tokio::test]
