@@ -149,47 +149,100 @@ pub fn open_declaration(
         .map_err(|_| SlotError::Open)
 }
 
-#[derive(Deserialize)]
-struct DeclarationWire {
-    label: String,
-    suffix: String,
-    lease: u64,
-    port: u16,
-    genesis: String,
-    account: String,
-    gateway: String,
-    revision: u64,
-    expiry: u64,
-    composite_key: String,
-    signature: String,
+/// The sealed declaration payload (section 3a), one exact encoding shared with the Go side
+/// (`gateway.EncodeDeclarationPayload`): version 1; label_len and label; suffix (16); lease
+/// (u64 BE), port (u16 BE); genesis, account, gateway (32 each); revision and expiry (u64 BE);
+/// composite_key_len (u16 BE) and key; signature_len (u16 BE) and signature. Nothing may follow.
+/// Only the Composite65 key is accepted, so the largest declaration fits the frame limit.
+pub const PAYLOAD_VERSION: u8 = 1;
+const COMPOSITE65_PUBLIC_LEN: usize = 1984;
+const COMPOSITE65_SIGNATURE_LEN: usize = 3373;
+
+struct PayloadReader<'a> {
+    buf: &'a [u8],
+    off: usize,
 }
 
-fn hex_field(name: &str, value: &str) -> Result<Vec<u8>, SlotError> {
-    hex::decode(value).map_err(|_| SlotError::Declaration(format!("{name} is not hex")))
+impl<'a> PayloadReader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], SlotError> {
+        if self.buf.len() - self.off < n {
+            return Err(SlotError::Declaration("the payload is truncated".into()));
+        }
+        let out = &self.buf[self.off..self.off + n];
+        self.off += n;
+        Ok(out)
+    }
+    fn u8(&mut self) -> Result<u8, SlotError> {
+        Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> Result<u16, SlotError> {
+        Ok(u16::from_be_bytes(
+            self.take(2)?.try_into().expect("two bytes"),
+        ))
+    }
+    fn u64(&mut self) -> Result<u64, SlotError> {
+        Ok(u64::from_be_bytes(
+            self.take(8)?.try_into().expect("eight bytes"),
+        ))
+    }
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], SlotError> {
+        Ok(self.take(N)?.try_into().expect("N bytes"))
+    }
 }
 
-fn fixed<const N: usize>(name: &str, value: &str) -> Result<[u8; N], SlotError> {
-    hex_field(name, value)?
-        .try_into()
-        .map_err(|_| SlotError::Declaration(format!("{name} has the wrong length")))
-}
-
-/// Parses the opened declaration, the wire form the intake also takes (`declarationJSON`).
+/// Decodes the opened declaration in its one encoding. Anything else is refused.
 pub fn parse_declaration(plain: &[u8]) -> Result<IngressDeclaration, SlotError> {
-    let w: DeclarationWire =
-        serde_json::from_slice(plain).map_err(|e| SlotError::Declaration(e.to_string()))?;
+    if plain.len() > MAX_FRAME_BYTES {
+        return Err(SlotError::Malformed);
+    }
+    let mut r = PayloadReader { buf: plain, off: 0 };
+    if r.u8()? != PAYLOAD_VERSION {
+        return Err(SlotError::Declaration("unknown payload version".into()));
+    }
+    let label_len = r.u8()? as usize;
+    let label = std::str::from_utf8(r.take(label_len)?)
+        .map_err(|_| SlotError::Declaration("the label is not text".into()))?
+        .to_string();
+    if !agent_core::gateway_ingress::valid_label(&label) {
+        return Err(SlotError::Declaration("the label is not valid".into()));
+    }
+    let suffix = r.array::<SUFFIX_LEN>()?;
+    let lease = r.u64()?;
+    let port = r.u16()?;
+    let genesis = r.array::<32>()?;
+    let account = r.array::<32>()?;
+    let gateway = r.array::<32>()?;
+    let revision = r.u64()?;
+    let expiry = r.u64()?;
+    let key_len = r.u16()? as usize;
+    if key_len != COMPOSITE65_PUBLIC_LEN {
+        return Err(SlotError::Declaration(
+            "only the Composite65 key is accepted".into(),
+        ));
+    }
+    let composite_key = r.take(key_len)?.to_vec();
+    let sig_len = r.u16()? as usize;
+    if sig_len != COMPOSITE65_SIGNATURE_LEN {
+        return Err(SlotError::Declaration(
+            "the signature length is not Composite65's".into(),
+        ));
+    }
+    let signature = r.take(sig_len)?.to_vec();
+    if r.off != plain.len() {
+        return Err(SlotError::Declaration("bytes follow the last field".into()));
+    }
     Ok(IngressDeclaration {
-        label: w.label,
-        suffix: fixed::<SUFFIX_LEN>("suffix", &w.suffix)?,
-        lease: w.lease,
-        port: w.port,
-        genesis: fixed::<32>("genesis", &w.genesis)?,
-        account: fixed::<32>("account", &w.account)?,
-        gateway: fixed::<32>("gateway", &w.gateway)?,
-        revision: w.revision,
-        expiry: w.expiry,
-        composite_key: hex_field("composite_key", &w.composite_key)?,
-        signature: hex_field("signature", &w.signature)?,
+        label,
+        suffix,
+        lease,
+        port,
+        genesis,
+        account,
+        gateway,
+        revision,
+        expiry,
+        composite_key,
+        signature,
     })
 }
 
@@ -422,37 +475,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Documents the size finding: the JSON declaration (hex keys and signature) is larger than the
-    /// 8 KiB section 3a allows per declaration, so the sealed frame cannot fit the limit.
     #[test]
-    fn a_json_declaration_is_larger_than_the_frame_limit() {
-        let v = vector("ingress-declaration-go.json");
-        let plain = serde_json::json!({
-            "label": v["label"], "suffix": v["suffix"], "lease": v["lease"], "port": v["port"],
-            "genesis": v["genesis"], "account": v["account"], "gateway": v["gateway"],
-            "revision": v["revision"], "expiry": v["expiry"],
-            "composite_key": v["composite_key"], "signature": v["signature"],
-        })
-        .to_string();
+    fn the_payload_vector_decodes_to_the_signed_message_and_verifies() {
+        let v = vector("ingress-payload-go.json");
+        for (payload, message) in [
+            ("payload", "message"),
+            ("largest_payload", "largest_message"),
+        ] {
+            let p = hex::decode(v[payload].as_str().unwrap()).unwrap();
+            let d = parse_declaration(&p).unwrap();
+            assert_eq!(
+                d.message().unwrap(),
+                hex::decode(v[message].as_str().unwrap()).unwrap()
+            );
+            d.verify().unwrap();
+        }
+    }
+
+    #[test]
+    fn the_largest_declaration_sealed_stays_under_the_frame_limit() {
+        let v = vector("ingress-payload-go.json");
+        let p = hex::decode(v["largest_payload"].as_str().unwrap()).unwrap();
+        let (public, _private) = hybridkem::generate_keypair().unwrap();
+        let sealed = hybridkem::seal(&public, &seal_info(&[0u8; 32], 1, 0), &p).unwrap();
         assert!(
-            plain.len() > MAX_FRAME_BYTES,
-            "the hex JSON is {} bytes",
-            plain.len()
+            FRAME_HEADER_LEN + sealed.len() <= MAX_FRAME_BYTES,
+            "the sealed largest declaration is {} bytes",
+            FRAME_HEADER_LEN + sealed.len()
         );
     }
 
-    /// Ignored until the size question is decided: the frame limit (8 KiB) cannot hold the hex
-    /// JSON declaration. Run with --ignored to check the read path with a larger frame.
     #[test]
-    #[ignore = "the hex JSON declaration is over the 8 KiB frame limit; see the size finding"]
+    fn a_payload_with_extra_bytes_or_another_version_is_refused() {
+        let v = vector("ingress-payload-go.json");
+        let p = hex::decode(v["payload"].as_str().unwrap()).unwrap();
+        let mut extra = p.clone();
+        extra.push(0);
+        assert!(parse_declaration(&extra).is_err());
+        assert!(parse_declaration(&p[..p.len() - 1]).is_err());
+        let mut version = p.clone();
+        version[0] = 2;
+        assert!(parse_declaration(&version).is_err());
+    }
+
+    #[test]
     fn a_sealed_declaration_is_read_and_verified_end_to_end() {
-        let v = vector("ingress-declaration-go.json");
-        let genesis = hex32(&v, "genesis");
-        let lease = v["lease"].as_u64().unwrap();
-        let revision = v["revision"].as_u64().unwrap();
-        let expiry = v["expiry"].as_u64().unwrap();
-        let account = hex32(&v, "account");
-        let seed = hex::decode(v["seed"].as_str().unwrap()).unwrap();
+        let v = vector("ingress-payload-go.json");
+        let frame_vector = vector("ingress-declaration-go.json");
+        let account = hex32(&frame_vector, "account");
+        let seed = hex::decode(frame_vector["seed"].as_str().unwrap()).unwrap();
         let signer = SigningKey::from_bytes(&seed[..32].try_into().unwrap());
         assert_eq!(
             signer.verifying_key().to_bytes(),
@@ -460,23 +531,17 @@ mod tests {
             "the composite seed's Ed25519 half is the account key"
         );
 
-        // The declaration JSON the intake takes, sealed to a fresh Agent key.
-        let plain = serde_json::json!({
-            "label": v["label"], "suffix": v["suffix"], "lease": lease, "port": v["port"],
-            "genesis": v["genesis"], "account": v["account"], "gateway": v["gateway"],
-            "revision": revision, "expiry": expiry,
-            "composite_key": v["composite_key"], "signature": v["signature"],
-        })
-        .to_string();
+        let payload = hex::decode(v["payload"].as_str().unwrap()).unwrap();
+        let d = parse_declaration(&payload).unwrap();
         let (public, private) = hybridkem::generate_keypair().unwrap();
         let sealed =
-            hybridkem::seal(&public, &seal_info(&genesis, lease, 0), plain.as_bytes()).unwrap();
+            hybridkem::seal(&public, &seal_info(&d.genesis, d.lease, 0), &payload).unwrap();
         let frame = frame_for(
             &signer,
-            &genesis,
-            lease,
+            &d.genesis,
+            d.lease,
             0,
-            revision,
+            d.revision,
             4_000_000_000,
             &sealed,
         );
@@ -486,29 +551,27 @@ mod tests {
         let path = dir.join("floors.json");
         let _ = std::fs::remove_file(&path);
         let mut floors = SlotFloors::open(&path).unwrap();
-        let now = 1_000;
-        let d = read_slot(
+        let got = read_slot(
             &frame,
-            &account,
-            &genesis,
-            lease,
+            &d.account,
+            &d.genesis,
+            d.lease,
             0,
-            now,
+            1_000,
             &private,
             &mut floors,
         )
         .unwrap();
-        assert_eq!(d.lease, lease);
-        assert_eq!(d.revision, revision);
-        assert_eq!(floors.floor(lease, 0), revision);
+        assert_eq!(got.revision, d.revision);
+        assert_eq!(floors.floor(d.lease, 0), d.revision);
         assert_eq!(
             read_slot(
                 &frame,
-                &account,
-                &genesis,
-                lease,
+                &d.account,
+                &d.genesis,
+                d.lease,
                 0,
-                now,
+                1_000,
                 &private,
                 &mut floors
             ),
