@@ -865,3 +865,16 @@ func TestAWaitPastItsWaitLimitFailsEvenWhileDownloading(t *testing.T) {
 		t.Fatalf("within the wait limit recorded %q, want retry-busy", store.action)
 	}
 }
+
+// CP23: a stop that meets a busy line is not failed at the wait limit, however old its first refusal is.
+func TestAStopMeetingABusyLineIsNotFailedAtTheWaitLimit(t *testing.T) {
+	busy := fmt.Errorf("pull: %w", ErrAgentBusy)
+	item := workloadapi.Workload{WorkloadID: "w-3", State: "STOPPING"}
+
+	store := &recordingStore{firstRefusal: time.Now().Add(-2 * time.Hour), refused: true}
+	worker := &Worker{store: store, retryPolicy: RetryPolicy{MaxAttempts: 10, BaseBackoff: time.Second, MaxBackoff: time.Minute, BusyLimit: time.Hour, WaitLimit: 90 * time.Minute}.withDefaults()}
+	_ = worker.retry(context.Background(), item, "AGENT_BUSY", busy)
+	if store.action != "retry-busy" {
+		t.Fatalf("a stop past the wait limit recorded %q, want retry-busy", store.action)
+	}
+}
