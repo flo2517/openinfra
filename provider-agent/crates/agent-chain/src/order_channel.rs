@@ -349,7 +349,7 @@ mod tests {
     #[tokio::test]
     async fn a_damaged_body_beside_a_silent_mailbox_is_reported_with_the_silence() {
         // The damaged body is an answer, but the silent mailbox may hold the order: the caller
-        // must learn of the silence, not read the damaged body as the whole picture (MN18).
+        // must learn of the silence, not read the damaged body as the whole picture.
         let damaged = serve(BTreeMap::from([(
             "/snapshot-orders/7/3".to_owned(),
             (200, b"damaged".to_vec()),

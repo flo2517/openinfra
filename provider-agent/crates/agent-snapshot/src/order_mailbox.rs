@@ -63,7 +63,7 @@ pub const MAX_FETCHES_PER_ROUND: usize = 16;
 pub enum MailboxError {
     /// The connection, the write, the read or the timeout failed.
     Transport,
-    /// The read's overall deadline passed before the reply was complete (SO6).
+    /// The read's overall deadline passed before the reply was complete.
     DeadlineExceeded,
     /// The reply is not a 200 or 404 with an exact, bounded body.
     BadReply,
@@ -73,7 +73,7 @@ pub enum MailboxError {
 /// channel, which goes through the Agent's mailbox channel; the fixed-address reader is for tests.
 pub trait OrderFetch: Sync {
     /// The sealed envelopes held at `lease_id`/`sequence`, one per mailbox that holds one, and
-    /// whether some mailbox did not answer. The read must finish by `deadline` (SO6).
+    /// whether some mailbox did not answer. The read must finish by `deadline`.
     fn fetch(
         &self,
         lease_id: u64,
@@ -143,7 +143,7 @@ mod fixed_address {
         }
 
         /// The sealed envelope at `lease_id`/`sequence`, or `None` when there is none. The whole
-        /// read, connect included, must finish by `deadline` (SO6): a slow reply cannot hold the
+        /// read, connect included, must finish by `deadline`: a slow reply cannot hold the
         /// call past it, however it trickles.
         pub fn fetch(
             &self,
@@ -284,7 +284,7 @@ pub struct Target<'a> {
     pub lowest_held: Option<u64>,
 }
 
-/// What one position of the mailbox holds, as far as the reader can tell (SO3).
+/// What one position of the mailbox holds, as far as the reader can tell.
 #[derive(Debug, PartialEq, Eq)]
 enum Position {
     /// A valid order the caller will accept on its order checks.
@@ -307,13 +307,13 @@ pub struct Scan {
     pub advance_to: Option<u64>,
 }
 
-/// One position and its checks. A read that fails is an error (SO1); anything else is a
+/// One position and its checks. A read that fails is an error; anything else is a
 /// `Position`.
 /// Judges every envelope the mailboxes hold at a position. A valid order wins. A position that
 /// holds only expired signed orders is dead. Anything else that a mailbox holds there is skipped,
 /// so one damaged reply never hides another mailbox's good one. No envelope at all is absent.
 /// A mailbox that did not answer may hold the order, so without a valid or expired signed order
-/// the position is a transport error: the scan stops rather than passing it (MN18).
+/// the position is a transport error: the scan stops rather than passing it.
 async fn check_position<F: OrderFetch>(
     mailbox: &F,
     key: &PrivateKey,
@@ -401,7 +401,7 @@ fn judge(key: &PrivateKey, t: &Target<'_>, sequence: u64, envelope_bytes: &[u8])
 /// Scans one lease from its next sequence, spending at most `budget` fetches. Absent and
 /// skipped positions count against [`MAX_LOOKAHEAD`]; dead positions do not, so a run of
 /// expired orders can be passed, but the fetch budget still bounds them. A read that fails
-/// stops the scan with an error (SO1).
+/// stops the scan with an error.
 async fn scan<F: OrderFetch>(
     mailbox: &F,
     key: &PrivateKey,
@@ -484,7 +484,7 @@ pub async fn read_next_order<F: OrderFetch>(
 }
 
 /// One round over several leases, at most [`MAX_FETCHES_PER_ROUND`] fetches in all, and one
-/// deadline for the round (SO6). The round starts at `start` and wraps (SO5): the caller
+/// deadline for the round. The round starts at `start` and wraps: the caller
 /// advances `start` each round, so no lease is always the last one read. Each lease's result
 /// is its own; a lease that does not fit in the budget is not read this round.
 pub async fn read_round<F: OrderFetch>(
@@ -906,7 +906,7 @@ mod tests {
     #[test]
     fn a_silent_mailbox_beside_a_damaged_reply_stops_the_scan_instead_of_passing_the_position() {
         // The silent mailbox may hold the order at sequence 1. Passing that position for the
-        // damaged reply would let a later sequence run ahead of it (MN18).
+        // damaged reply would let a later sequence run ahead of it.
         let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
         let (_public, private) = provider();
         let held = Held {
