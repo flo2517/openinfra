@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,11 +27,11 @@ type fakeQueueClient struct {
 	mode     string // "sign", "unsigned", "error", "sign-other-provider", "forked", "hang"
 	provider [32]byte
 	hang     chan struct{}
-	calls    int
+	calls    atomic.Int32
 }
 
 func (f *fakeQueueClient) Append(ctx context.Context, in *queuev1.AppendRequest, _ ...grpc.CallOption) (*queuev1.AppendResponse, error) {
-	f.calls++
+	f.calls.Add(1)
 	switch f.mode {
 	case "error":
 		return nil, errors.New("node unreachable")
@@ -42,6 +43,9 @@ func (f *fakeQueueClient) Append(ctx context.Context, in *queuev1.AppendRequest,
 		case <-ctx.Done():
 		}
 		return nil, errors.New("hung")
+	case "stuck":
+		<-f.hang // ignores the caller's deadline: the call stays in flight (QG56)
+		return nil, errors.New("stuck")
 	}
 	e := queueentry.Entry{QueueID: in.QueueId, Sequence: in.Sequence, Group: in.Group,
 		PayloadHash: [32]byte(in.PayloadHash), CiphertextHash: [32]byte(in.CiphertextHash),
@@ -113,7 +117,7 @@ func newSignedFixture(t *testing.T) *signedFixture {
 		f.replicas = append(f.replicas, SignedReplica{Name: string(rune('a' + i)), Client: c, Key: nodeKey, Provider: provider,
 			Cert: f.issue(acctPriv, provider, nodeKey, time.Now().Add(-time.Minute), time.Now().Add(time.Hour))})
 	}
-	pins, err := OpenPins(t.TempDir(), false)
+	pins, err := OpenPins(t.TempDir(), f.genesis, []byte("q"), 1, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +168,7 @@ func TestSignedAppendRefusesBelowWAndNamesTheFailures(t *testing.T) {
 	if !errors.Is(err, queuestore.ErrNoQuorum) {
 		t.Fatalf("two votes cannot meet W=3: %v", err)
 	}
-	for _, want := range []string{"b: node unreachable", "forked [c]", "need 3 valid signed confirmations"} {
+	for _, want := range []string{"b: node unreachable", "forked [c]", "valid signed confirmations, need 3"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("the error must name the failures (%q): %v", want, err)
 		}
@@ -212,7 +216,7 @@ func TestSignedAppendRefusesMismatchedCiphertextBeforeSending(t *testing.T) {
 		t.Fatal("a ciphertext that does not match the entry must be refused")
 	}
 	for _, c := range f.clients {
-		if c.calls != 0 {
+		if c.calls.Load() != 0 {
 			t.Fatal("nothing may be sent when the ciphertext does not match")
 		}
 	}
@@ -279,5 +283,42 @@ func TestPresentKeyRotationStopsTheOldCertificateVoting(t *testing.T) {
 	}
 	if _, ok := res.Failed["b"]; !ok {
 		t.Fatal("a failed finalized read must not vote (QG27)")
+	}
+}
+
+func TestSignedAppendNamesOnlyVerifiedRepliesAsAcked(t *testing.T) {
+	f := newSignedFixture(t)
+	f.clients[0].mode = "unsigned" // answers without a signature (QG57)
+	p, _ := f.producer(t, true)
+	res, err := p.Append(context.Background(), f.entry, f.sig, f.ct)
+	if err != nil {
+		t.Fatalf("four honest replicas must confirm: %v", err)
+	}
+	for _, n := range res.Acked {
+		if n == "a" {
+			t.Fatalf("an unsigned reply must not be named as acknowledged: %+v", res)
+		}
+	}
+}
+
+func TestSlowReplicaIsBehindInsteadOfOvertaken(t *testing.T) {
+	f := newSignedFixture(t)
+	f.clients[4].mode = "stuck" // replica e never answers its first call
+	p, _ := f.producer(t, true)
+	p.Timeout = 200 * time.Millisecond
+	if _, err := p.Append(context.Background(), f.entry, f.sig, f.ct); err != nil {
+		t.Fatalf("the first entry must confirm without e: %v", err)
+	}
+	second := f.entry
+	second.Sequence = 2
+	res, err := p.Append(context.Background(), second, f.sig, f.ct)
+	if err != nil {
+		t.Fatalf("the second entry must confirm on a, b, c, d: %v", err)
+	}
+	_ = res
+	// e must not receive the second entry while its first call is in flight (QG56): one call only.
+	time.Sleep(400 * time.Millisecond)
+	if n := f.clients[4].calls.Load(); n != 1 {
+		t.Fatalf("replica e was sent %d entries while its first call was in flight; want 1 (QG56)", n)
 	}
 }
