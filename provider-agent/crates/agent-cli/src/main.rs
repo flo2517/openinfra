@@ -136,7 +136,8 @@ async fn read_join_rotations(
         if present != own_key {
             return Err(JoinRefusal(
                 "this key is not the key in force of the account on the chain: the account has rotated, \
-                 so this key cannot join; the join is refused"
+                 so this key cannot join; the join is refused. A rotation of the last five minutes may not \
+                 be in the chain's view yet: if so, run join again after a few minutes"
                     .to_string(),
             )
             .into());
@@ -3412,6 +3413,19 @@ async fn handle_join(dev: bool) -> Result<()> {
         begin_request.set_timeout(Duration::from_secs(10));
         let challenge = match client.begin_join(begin_request).await {
             Ok(response) => response.into_inner(),
+            Err(status) if is_passing_join_fault(&status) => {
+                warn!(attempt, %status, "join: the Control Plane asked for a retry; retrying on a bounded backoff");
+                if attempt == JOIN_MAX_ATTEMPTS {
+                    anyhow::bail!(
+                        "join did not complete after {JOIN_MAX_ATTEMPTS} attempts: the Control Plane kept asking \
+                         for a retry ({status})"
+                    );
+                }
+                let backoff = (JOIN_RETRY_BASE_BACKOFF * 2u32.saturating_pow(attempt as u32 - 1))
+                    .min(JOIN_RETRY_MAX_BACKOFF);
+                tokio::time::sleep(backoff).await;
+                continue;
+            }
             Err(status) => return Err(status.into()),
         };
         // The genesis the Control Plane names must be this Agent's own chain's. An answer naming another chain is never used.
@@ -3674,6 +3688,18 @@ async fn handle_join(dev: bool) -> Result<()> {
                     .min(JOIN_RETRY_MAX_BACKOFF);
                 tokio::time::sleep(backoff).await;
             }
+            Err(status) if is_passing_join_fault(&status) => {
+                warn!(attempt, %status, "join: the Control Plane asked for a retry; retrying on a bounded backoff");
+                if attempt == JOIN_MAX_ATTEMPTS {
+                    anyhow::bail!(
+                        "join did not complete after {JOIN_MAX_ATTEMPTS} attempts: the Control Plane kept asking \
+                         for a retry ({status})"
+                    );
+                }
+                let backoff = (JOIN_RETRY_BASE_BACKOFF * 2u32.saturating_pow(attempt as u32 - 1))
+                    .min(JOIN_RETRY_MAX_BACKOFF);
+                tokio::time::sleep(backoff).await;
+            }
             Err(status) => return Err(status.into()),
         }
     }
@@ -3778,6 +3804,18 @@ async fn handle_join(dev: bool) -> Result<()> {
 /// this amendment), never to a wrong bond -- the safe direction. The match
 /// is case-insensitive on "bond" under `FailedPrecondition`, the one
 /// CompleteJoin error class that carries it.
+/// The Control Plane's "try again" answers. They are passing faults (a head older than a stored read, a concurrent
+/// write, the registrar, places per address, a deadline), so the join retries them. Everything else stays final.
+fn is_passing_join_fault(status: &tonic::Status) -> bool {
+    matches!(
+        status.code(),
+        tonic::Code::Unavailable
+            | tonic::Code::ResourceExhausted
+            | tonic::Code::DeadlineExceeded
+            | tonic::Code::Aborted
+    )
+}
+
 fn is_activation_bond_precondition(status: &tonic::Status) -> bool {
     status.code() == tonic::Code::FailedPrecondition
         && status.message().to_ascii_lowercase().contains("bond")
@@ -3931,9 +3969,10 @@ async fn join_chain_inputs(
     // close to this one as well. Only after the bound does the join refuse.
     let remaining = join_deadline.saturating_duration_since(tokio::time::Instant::now());
     wait_until_ready(
-        || async {
-            verifier.readiness().await?;
-            chain_caught_up(verifier.as_ref()).await
+        || {
+            join_probe(chain_caught_up(verifier.as_ref()), async {
+                verifier.readiness().await.map_err(anyhow::Error::from)
+            })
         },
         remaining,
         Duration::from_secs(5),
@@ -3943,6 +3982,19 @@ async fn join_chain_inputs(
     let genesis = verifier.signing_genesis_hash().await?;
     let rotations = read_join_rotations(verifier.as_ref(), account, own_key).await?;
     Ok((genesis, rotations))
+}
+
+/// One readiness probe of the join, in the order the refusal rule needs: the finalized head's clock first, and the
+/// readiness only after it. A version mismatch read from a head that is still behind is therefore waited for, and it is
+/// final only on a probe whose clock check passed.
+async fn join_probe<C, R>(clock: C, readiness: R) -> Result<()>
+where
+    C: std::future::Future<Output = Result<()>>,
+    R: std::future::Future<Output = Result<()>>,
+{
+    clock.await?;
+    readiness.await?;
+    Ok(())
 }
 
 /// The finalized head's `Timestamp::Now` must be no more than `JOIN_MAX_CHAIN_LAG` behind this clock. A block time that far
@@ -6976,5 +7028,116 @@ mod join_chain_refusals {
         let error = result.expect_err("a refusal ends the wait");
         assert!(error.downcast_ref::<JoinRefusal>().is_some(), "{error}");
         assert_eq!(calls.get(), 1, "a refusal is never waited out");
+    }
+}
+
+#[cfg(test)]
+mod join_probe_order {
+    use super::{chain_refusal, is_passing_join_fault, join_probe, wait_until_ready, JoinRefusal};
+    use agent_chain::verifier::ReadinessRefusal;
+    use agent_chain::ChainError;
+    use anyhow::{anyhow, Result};
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    fn mismatch() -> anyhow::Error {
+        anyhow::Error::from(ChainError::Readiness(
+            ReadinessRefusal::SpecVersionMismatch {
+                expected: 1,
+                actual: 2,
+            },
+        ))
+    }
+
+    /// Runs the join's wait with one scripted probe per call: `script(n)` gives (the head's clock is current, the readiness
+    /// passes) for the n-th call. The readiness is only reached once the clock is current.
+    async fn run(script: impl Fn(u32) -> (bool, bool)) -> (Result<()>, u32) {
+        let calls = Cell::new(0u32);
+        let result = wait_until_ready(
+            || {
+                let n = calls.get();
+                calls.set(n + 1);
+                let (clock_current, readiness_passes) = script(n);
+                join_probe(
+                    async move {
+                        if clock_current {
+                            Ok(())
+                        } else {
+                            Err(anyhow!("the finalized head is 400 s behind this clock"))
+                        }
+                    },
+                    async move {
+                        if readiness_passes {
+                            Ok(())
+                        } else {
+                            Err(mismatch())
+                        }
+                    },
+                )
+            },
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+            chain_refusal,
+        )
+        .await;
+        (result, calls.get())
+    }
+
+    #[tokio::test]
+    async fn an_old_version_behind_the_clock_is_waited_for_and_the_same_client_joins() {
+        // First probe: the head is still behind, so the old version it shows is not read as final.
+        let (result, calls) = run(|n| if n == 0 { (false, false) } else { (true, true) }).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(calls, 2);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_version_at_a_current_head_ends_the_join_at_once() {
+        let (result, calls) = run(|_| (true, false)).await;
+        let error = result.expect_err("a wrong version at a current head is final");
+        assert!(error.downcast_ref::<JoinRefusal>().is_some(), "{error}");
+        assert_eq!(calls, 1);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_version_is_final_only_once_the_clock_has_passed() {
+        let (result, calls) = run(|n| {
+            if n == 0 {
+                (false, false)
+            } else {
+                (true, false)
+            }
+        })
+        .await;
+        let error = result.expect_err("the second probe's clock passed, so the version is final");
+        assert!(error.downcast_ref::<JoinRefusal>().is_some(), "{error}");
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn only_the_control_planes_try_again_answers_are_retried() {
+        for code in [
+            tonic::Code::Unavailable,
+            tonic::Code::ResourceExhausted,
+            tonic::Code::DeadlineExceeded,
+            tonic::Code::Aborted,
+        ] {
+            assert!(
+                is_passing_join_fault(&tonic::Status::new(code, "try again")),
+                "{code:?}"
+            );
+        }
+        for code in [
+            tonic::Code::InvalidArgument,
+            tonic::Code::Unauthenticated,
+            tonic::Code::PermissionDenied,
+            tonic::Code::FailedPrecondition,
+            tonic::Code::Internal,
+        ] {
+            assert!(
+                !is_passing_join_fault(&tonic::Status::new(code, "final")),
+                "{code:?}"
+            );
+        }
     }
 }
