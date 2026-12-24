@@ -201,7 +201,13 @@ func testServer(t *testing.T) (*Server, *fakeValidator, *Store, *recordingLogger
 	store := NewStore(16)
 	validator := newFakeValidator()
 	log := &recordingLogger{}
-	return NewServer(store, validator, log), validator, store, log
+	server := NewServer(store, validator, log)
+	for _, configure := range []func(int, int) error{server.ConfigureLayers, server.ConfigureLogGrants} {
+		if err := configure(defaultLayersLeases, defaultLayersPerConsumer); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return server, validator, store, log
 }
 
 // put is the signed PUT: the default test consumer signs the body for the

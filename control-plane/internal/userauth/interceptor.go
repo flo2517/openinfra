@@ -137,7 +137,7 @@ func NewStreamInterceptor(repository Repository, limiter RateLimiter) grpc.Strea
 			return handler(srv, ss)
 		}
 
-		user, err := authenticate(ctx, repository)
+		user, projectID, err := authenticateScoped(ctx, repository)
 		if err != nil {
 			slog.Warn("userauth: rejected unauthenticated stream", "method", info.FullMethod, "correlation_id", correlationID, "error", err)
 			return err
@@ -146,6 +146,13 @@ func NewStreamInterceptor(repository Repository, limiter RateLimiter) grpc.Strea
 		if !RoleSatisfies(user.Role, minimumRole) {
 			slog.Warn("userauth: rejected stream from insufficient role", "method", info.FullMethod, "correlation_id", correlationID, "role", user.Role, "required_minimum", minimumRole)
 			return status.Error(codes.PermissionDenied, "this RPC requires an operator credential")
+		}
+
+		// An operator stream is not limited to one project: a credential that
+		// carries a project scope cannot open it, whatever the user's role.
+		if projectID != nil && isOperatorRole(minimumRole) {
+			slog.Warn("userauth: rejected operator stream from a project-scoped credential", "method", info.FullMethod, "correlation_id", correlationID)
+			return status.Error(codes.PermissionDenied, "this RPC requires an operator credential that is not limited to a project")
 		}
 
 		if limiter != nil {
@@ -178,31 +185,38 @@ type wrappedServerStream struct {
 func (w wrappedServerStream) Context() context.Context { return w.ctx }
 
 func authenticate(ctx context.Context, repository Repository) (User, error) {
+	user, _, err := authenticateScoped(ctx, repository)
+	return user, err
+}
+
+// authenticateScoped is authenticate plus the presented key's project scope:
+// nil for an unscoped credential.
+func authenticateScoped(ctx context.Context, repository Repository) (User, *string, error) {
 	md, ok := metadata.FromIncomingContext(ctx)
 	if !ok {
-		return User{}, status.Error(codes.Unauthenticated, "authorization metadata is required")
+		return User{}, nil, status.Error(codes.Unauthenticated, "authorization metadata is required")
 	}
 	values := md.Get("authorization")
 	if len(values) != 1 {
-		return User{}, status.Error(codes.Unauthenticated, "exactly one authorization header is required")
+		return User{}, nil, status.Error(codes.Unauthenticated, "exactly one authorization header is required")
 	}
 	const schemePrefix = "Bearer "
 	if !strings.HasPrefix(values[0], schemePrefix) {
-		return User{}, status.Error(codes.Unauthenticated, "authorization header must use the Bearer scheme")
+		return User{}, nil, status.Error(codes.Unauthenticated, "authorization header must use the Bearer scheme")
 	}
 	raw := strings.TrimPrefix(values[0], schemePrefix)
 	if raw == "" {
-		return User{}, status.Error(codes.Unauthenticated, "bearer token must not be empty")
+		return User{}, nil, status.Error(codes.Unauthenticated, "bearer token must not be empty")
 	}
-	user, err := repository.Authenticate(ctx, HashAPIKey(raw))
+	user, projectID, err := repository.AuthenticateScoped(ctx, HashAPIKey(raw))
 	if err != nil {
 		// ErrInvalidKey and any repository-level failure are surfaced
 		// identically to the caller -- an unreachable Postgres must not
 		// look distinguishable from a wrong key to a client probing for
 		// which case it hit.
-		return User{}, status.Error(codes.Unauthenticated, "invalid or expired API key")
+		return User{}, nil, status.Error(codes.Unauthenticated, "invalid or expired API key")
 	}
-	return user, nil
+	return user, projectID, nil
 }
 
 func withCorrelationID(ctx context.Context) (context.Context, string) {
@@ -221,4 +235,9 @@ func withCorrelationID(ctx context.Context) (context.Context, string) {
 		slog.Debug("userauth: failed to echo correlation id header", "error", err)
 	}
 	return context.WithValue(ctx, correlationIDKey, id), id
+}
+
+// isOperatorRole reports whether a minimum role is an operator tier.
+func isOperatorRole(role string) bool {
+	return role == RoleOperatorReadOnly || role == RoleOperatorAdmin
 }

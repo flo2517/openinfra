@@ -123,14 +123,16 @@ for path in "${suite_paths[@]}"; do
   echo
   echo "===== running suite: $name (timeout ${suite_timeout}s) ====="
   start=$(date +%s)
-  if timeout "${suite_timeout}s" bash "$path"; then
+  # A suite still alive 5 minutes after its limit is killed: a cleanup step that
+  # hangs does not hold the runner.
+  if timeout --kill-after=300s "${suite_timeout}s" bash "$path"; then
     elapsed=$(( $(date +%s) - start ))
     echo "===== suite $name PASSED (${elapsed}s) ====="
     validator_balances "after $name"
   else
     status=$?
     elapsed=$(( $(date +%s) - start ))
-    if [[ "$status" -eq 124 ]]; then
+    if [[ "$status" -eq 124 || "$status" -eq 137 ]]; then
       echo "===== suite $name TIMED OUT after ${suite_timeout}s =====" >&2
     else
       echo "===== suite $name FAILED after ${elapsed}s (exit $status) =====" >&2

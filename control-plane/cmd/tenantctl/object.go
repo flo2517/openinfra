@@ -11,6 +11,8 @@ package main
 //	tenantctl object rm     --name N
 //	tenantctl object audit  --name N
 //	tenantctl object repair --name N --nodes ...
+//	tenantctl object repair --all --nodes ... [--every 1h [--grace 24h]] [--bucket N --wallet F]
+//	                                                check every object and restore lost copies, once or until stopped
 //	tenantctl object prune                          ask again for unconfirmed deletions
 //	tenantctl object seal                           list an index written by an earlier version and, once confirmed, authenticate it
 //	tenantctl object grant-key --key storage.key    make the ML-DSA half of the grant key and print the id the node operators list
@@ -57,6 +59,7 @@ const objectUsage = `usage: tenantctl object key    --key <file>
    or: tenantctl object rm     --index <file> --root <file> --key <file> --chain <json-rpc> --name <name>
    or: tenantctl object audit  --index <file> --key <file> --chain <json-rpc> --name <name> [--root <file>]
    or: tenantctl object repair --index <file> --root <file> --key <file> --chain <json-rpc> --nodes ... --name <name>
+   or: tenantctl object repair --all --index <file> --root <file> --key <file> --chain <json-rpc> --nodes ... [--every <duration> [--grace <duration>]] [--bucket <name> --wallet <file>]
    or: tenantctl object prune  --index <file> --root <file> --key <file> --chain <json-rpc>
    or: tenantctl object seal   --index <file> --root <file>
    or: tenantctl object grant-key --key <file>
@@ -79,6 +82,8 @@ type objectFlags struct {
 	names                                           nameList
 	ttl                                             time.Duration
 	ttlSet                                          bool
+	all                                             bool
+	every, grace                                    time.Duration
 }
 
 // nameList is --name, which `grant` takes once per object. The other commands
@@ -94,15 +99,16 @@ func (n *nameList) Set(value string) error {
 
 // objectRequired names the flags each command cannot run without.
 var objectRequired = map[string][]string{
-	"key":    {"key"},
-	"put":    {"index", "root", "key", "chain", "nodes", "name", "file"},
-	"get":    {"index", "root", "key", "chain", "name", "out"},
-	"ls":     {"index"},
-	"rm":     {"index", "root", "key", "chain", "name"},
-	"prune":  {"index", "root", "key", "chain"},
-	"seal":   {"index", "root"},
-	"audit":  {"index", "key", "chain", "name"},
-	"repair": {"index", "root", "key", "chain", "nodes", "name"},
+	"key":   {"key"},
+	"put":   {"index", "root", "key", "chain", "nodes", "name", "file"},
+	"get":   {"index", "root", "key", "chain", "name", "out"},
+	"ls":    {"index"},
+	"rm":    {"index", "root", "key", "chain", "name"},
+	"prune": {"index", "root", "key", "chain"},
+	"seal":  {"index", "root"},
+	"audit": {"index", "key", "chain", "name"},
+	// --name, or --all (checked below).
+	"repair": {"index", "root", "key", "chain", "nodes"},
 
 	"grant-key": {"key"},
 	"grant":     {"index", "root", "key", "chain", "lease", "account", "name", "out"},
@@ -152,6 +158,9 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 	flags.BoolVar(&f.discard, "discard", false, "let `pull` drop changes that were not published")
 	flags.StringVar(&f.prefix, "prefix", "", "`names`: observation/<lease>/, optionally with more of the name")
 	flags.StringVar(&f.startAfter, "start-after", "", "`names`: only names after this one")
+	flags.BoolVar(&f.all, "all", false, "`repair`: every object of the index")
+	flags.DurationVar(&f.every, "every", 0, "`repair --all`: run again after this long, until stopped")
+	flags.DurationVar(&f.grace, "grace", defaultRepairGrace, "`repair --all --every`: how long an object that still has two copies may stay short before it is copied again")
 	genesis := genesisFlags(flags)
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
@@ -175,6 +184,12 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 				"deployments/object-storage.md)", command)
 		}
 		return fmt.Errorf("missing required flag: --%s", name)
+	}
+
+	if command == "repair" {
+		if err := checkRepairFlags(flags, f); err != nil {
+			return err
+		}
 	}
 
 	if command == "keygen" {
@@ -232,7 +247,8 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		config.Key, config.Keys = key, tenantobjects.Registry{RPC: rpc}
-		if command == "publish" || command == "pull" || command == "buckets" || command == "unpublish" {
+		if command == "publish" || command == "pull" || command == "buckets" || command == "unpublish" ||
+			command == "repair" && f.bucket != "" {
 			if chain, err = bucketChainFor(ctx, endpoints[0], f, *genesis, stderr); err != nil {
 				return err
 			}
@@ -404,6 +420,9 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 			return fmt.Errorf("%d of %d holders failed the audit; `tenantctl object repair` restores the copies", failed, len(results))
 		}
 	case "repair":
+		if f.all {
+			return repairAll(ctx, store, chain, nodes, f, stdout, stderr)
+		}
 		result, err := store.Repair(ctx, f.name, nodes)
 		warn(result.Failures, "node")
 		if err != nil {

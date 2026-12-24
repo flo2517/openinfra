@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"strconv"
 	"testing"
 	"time"
 
@@ -62,7 +64,10 @@ func viewWith(number uint64, targets map[uint64]Target) FinalizedView {
 }
 
 func target(ep string, acct byte) Target {
-	return Target{Endpoint: ep, Account: [32]byte{acct}, Genesis: [32]byte{1}, Key: []byte("key")}
+	// The record's port is the port of its endpoint; the join compares it with the declared one.
+	_, p, _ := net.SplitHostPort(ep)
+	port, _ := strconv.Atoi(p)
+	return Target{Endpoint: ep, Port: uint16(port), Account: [32]byte{acct}, Genesis: [32]byte{1}, Key: []byte("key")}
 }
 
 func TestProvenLeaseIsRouted(t *testing.T) {

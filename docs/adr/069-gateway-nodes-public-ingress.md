@@ -468,3 +468,18 @@ signature costs the gateway nothing.
 3. The mailbox identifier: operators configure it; it must be the same string the gateway uses for that
    mailbox. The gateway's configured mailbox list must carry it.
 4. The 64-block window and the 120 per minute budget are proposals; set them with the runtime slot time.
+
+## Known limit: the join's bound (GC16)
+
+The join and the revision store are bounded at 4096 leases per gateway. A declaration is
+refused before anything is stored unless its lease's consumer is the one the gateway serves
+(GC16), so only that group's tenant can fill the bound. Filling it takes 4096 leases of that
+one consumer, ended ones included, because a closed decision for a known lease is kept.
+
+Lease ids are never reused (the scheduling pallet's NextLeaseId only rises, and the lease
+pallet never removes a record), so an entry is not freed when its lease ends: the revision
+floor stays, as GJ4 requires. The consequence is that a tenant with more than 4096 leases
+exhausts its own gateway's join; other tenants are not affected.
+
+This is accepted as a limit. Freeing an entry needs the caller to refuse ended leases before
+storage, which changes GR6's order (a withdrawal is recorded first) and is a separate decision.
