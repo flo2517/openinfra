@@ -16,8 +16,23 @@ import (
 )
 
 // errForkFound is returned by runRepair when the quorum holds a different entry: the command prints
-// both entries and exits non-zero, and chooses nothing.
+// both entries, exits with exitFork, and chooses nothing.
 var errForkFound = errors.New("fork found: both entries are kept on disk; nothing was chosen")
+
+// Exit codes of "queuenode repair": 0 repaired, 1 any other error, exitFork a fork found.
+const exitFork = 3
+
+const repairHelp = `queuenode repair: repair one chain once from its peers, over the signed routes.
+
+Exit codes:
+  0       repaired; the sequences held are printed
+  1       any other error (flags, chain unreadable, a sequence no quorum holds, a peer that cannot answer)
+  3       a fork: the quorum holds a different entry than this store. Both entries are kept on disk,
+          both hashes and both signatures are printed, and nothing is chosen. Resolve it with the owner.
+
+Flags are those of the node, plus --queue-id-hex, --producer-hex, --from and --to. Stop the node first:
+the command opens the same store.
+`
 
 // runRepair repairs one chain once, from the peers, over the same signed routes the node uses. The
 // node must be stopped: it opens the same store. It prints what it stored, or the fork.
@@ -27,6 +42,8 @@ var errForkFound = errors.New("fork found: both entries are kept on disk; nothin
 //	  --queue-id-hex Q --producer-hex K --from N --to M
 func runRepair(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("queuenode repair", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	fs.Usage = func() { fmt.Fprint(os.Stderr, repairHelp); fs.PrintDefaults() }
 	chainRPC := fs.String("chain-rpc", "", "the chain's JSON-RPC URL (required)")
 	pallet := fs.String("pallet", queueregistry.DefaultPallet, "the queue-registry pallet's name in the runtime")
 	storeDir := fs.String("store-dir", "", "queue store directory (required)")

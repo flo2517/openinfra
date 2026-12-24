@@ -252,6 +252,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "repair" {
 		if err := runRepair(os.Args[2:], os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, "queuenode:", err)
+			if errors.Is(err, errForkFound) {
+				os.Exit(exitFork)
+			}
 			os.Exit(1)
 		}
 		return
