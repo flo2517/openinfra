@@ -1033,16 +1033,14 @@ fn closing_requires_an_active_validator() {
 }
 
 #[test]
-fn exactly_quorum_sized_committee_trims_to_the_median() {
+fn a_quorum_of_a_larger_committee_leaves_one_submission_little_say() {
     new_test_ext().execute_with(|| {
         clear_recorded();
         enter_scoring_round();
         register_validators(6);
         let assigned = committee();
-        // With exactly MinQuorum (3) submissions the trim drops the lowest
-        // and highest, leaving the median alone -- a deliberately strong
-        // property: at minimum quorum a single dishonest validator cannot
-        // shift the result at all.
+        // Three submissions for five seats, and a score held of 0: no single
+        // submission moves it.
         for (member, score) in assigned.iter().take(3).zip([0u16, 4_200, 10_000]) {
             assert_ok!(submit(*member, ScoreDimension::Storage, score));
         }
@@ -1053,7 +1051,7 @@ fn exactly_quorum_sized_committee_trims_to_the_median() {
             ROUND,
             ScoreDimension::Storage
         ));
-        assert_eq!(recorded(), vec![(PROVIDER, ScoreDimension::Storage, 4_200)]);
+        assert_eq!(recorded(), vec![(PROVIDER, ScoreDimension::Storage, 0)]);
     });
 }
 
@@ -3153,26 +3151,66 @@ fn once_evidence_ends_a_round_closes_on_the_quorum() {
     });
 }
 
+/// ADR-011 Amendment 3: a seat that did not submit counts for the score held.
 #[test]
-fn the_score_is_the_median_submission() {
-    for (scores, expected) in [
-        (&[4_000u16, 4_000, 4_000, 10_000, 10_000][..], 4_000),
-        (&[0, 0, 7_000, 7_000, 7_000], 7_000),
-        (&[5_000, 6_000, 7_000, 8_000], 6_500),
-        (&[5_000, 6_001, 6_002, 8_000], 6_001),
-        (&[4_000, 4_000, 10_000], 4_000),
+fn the_score_is_the_median_of_the_committee() {
+    for (held, scores, expected) in [
+        // Every seat submitted: the score held has no say.
+        (0, &[4_000u16, 4_000, 4_000, 10_000, 10_000][..], 4_000),
+        (10_000, &[0, 0, 7_000, 7_000, 7_000], 7_000),
+        // Three that agree set the score with two seats silent.
+        (9_000, &[2_000, 2_000, 2_000], 2_000),
+        // Two that agree do not: it stays between the third and the one held.
+        (4_000, &[10_000, 10_000, 4_000], 4_000),
+        (5_000, &[10_000, 10_000, 4_000], 5_000),
+        (4_000, &[10_000, 10_000, 5_000], 5_000),
+        (4_000, &[10_000, 10_000, 4_000, 4_000], 4_000),
     ] {
         new_test_ext().execute_with(|| {
             clear_recorded();
+            <RecordingUpdater as crate::ReputationUpdater<u64>>::record_dimension_score(
+                &PROVIDER,
+                ScoreDimension::Compute,
+                held,
+            )
+            .expect("recorded");
             enter_scoring_round();
             register_validators(6);
             let assigned = submit_scores(scores);
             enter_closing_round();
             assert_ok!(close_compute(assigned[0]));
             assert_eq!(
-                recorded(),
-                vec![(PROVIDER, ScoreDimension::Compute, expected)],
-                "{scores:?}"
+                recorded().last(),
+                Some(&(PROVIDER, ScoreDimension::Compute, expected)),
+                "held {held}, {scores:?}"
+            );
+        });
+    }
+}
+
+/// With an even number of seats, the mean of the two middle ones, rounded down.
+#[test]
+fn an_even_committee_takes_the_mean_of_the_two_middle_scores() {
+    for (held, scores, expected) in [
+        (0, &[9_001u16, 9_000, 4_000, 4_000][..], 6_500),
+        (5_000, &[9_000, 8_000, 4_000], 6_500),
+    ] {
+        new_test_ext().execute_with(|| {
+            clear_recorded();
+            <RecordingUpdater as crate::ReputationUpdater<u64>>::record_dimension_score(
+                &PROVIDER,
+                ScoreDimension::Compute,
+                held,
+            )
+            .expect("recorded");
+            enter_scoring_round();
+            register_validators(4);
+            let assigned = submit_scores(scores);
+            enter_closing_round();
+            assert_ok!(close_compute(assigned[0]));
+            assert_eq!(
+                recorded().last(),
+                Some(&(PROVIDER, ScoreDimension::Compute, expected))
             );
         });
     }

@@ -11,8 +11,8 @@
 //!    and `pallet-reputation` to gate their submission origins).
 //! 2. **Scoring**: a deterministic committee is assigned per
 //!    (provider, round); its members submit per-dimension integer
-//!    evidence; an ended round closes with the median of its submissions
-//!    (ADR-011 Amendment 2), pushed into `pallet-reputation` through
+//!    evidence; an ended round closes with the median of its committee, a
+//!    silent seat counting for the score held (ADR-011 Amendment 3), pushed into `pallet-reputation` through
 //!    [`ReputationUpdater`], and submitters that survive trimming accrue
 //!    Reward Points through [`ValidatorRewards`]. Closed rounds can be
 //!    contested within a bounded window, which rolls the dimension back
@@ -1244,8 +1244,8 @@ pub mod pallet {
             Ok(pays_fee.into())
         }
 
-        /// Close an ended round with at least `MinQuorum` submissions, take
-        /// their median and push it into reputation. In the round right after
+        /// Close an ended round with at least `MinQuorum` submissions and
+        /// push its score into reputation (ADR-011 Amendment 3). In the round right after
         /// it, every seat of its committee must have submitted (ADR-011
         /// Amendment 2). Callable by any active validator: closing is a
         /// deterministic function of already-committed state, so it needs
@@ -1293,13 +1293,13 @@ pub mod pallet {
                 Error::<T>::RoundAwaitingSubmissions
             );
 
-            let score_bps = Self::median(&submissions);
             let accepted = Self::trimmed(&submissions);
             let committee_target = T::TargetCommitteeSize::get();
             let closed_at = frame_system::Pallet::<T>::block_number();
             // Captured before applying, so an upheld dispute restores the
             // exact prior value rather than guessing at it.
             let previous_score_bps = T::ReputationUpdater::dimension_score(&provider, dimension);
+            let score_bps = Self::score(&submissions, committee.len(), previous_score_bps);
 
             Rounds::<T>::insert(
                 (&provider, round, dimension),
@@ -1724,14 +1724,14 @@ pub mod pallet {
                 .any(|member| member == validator)
         }
 
-        /// A round's score (ADR-011 Amendment 2): the median submission; with
-        /// an even number, the mean of the two middle ones, rounded down.
-        fn median(submissions: &[Submission<T::AccountId>]) -> u16 {
+        /// A round's score (ADR-011 Amendment 3): the median of the committee,
+        /// where a seat that did not submit counts for `held`, the score the
+        /// provider has. With an even number of seats, the mean of the two
+        /// middle ones, rounded down.
+        fn score(submissions: &[Submission<T::AccountId>], seats: usize, held: u16) -> u16 {
             let mut scores: alloc::vec::Vec<u16> =
                 submissions.iter().map(|entry| entry.score_bps).collect();
-            if scores.is_empty() {
-                return 0;
-            }
+            scores.resize(seats.max(scores.len()).max(1), held);
             scores.sort_unstable();
             let middle = scores.len() / 2;
             let upper = u32::from(scores[middle]);
