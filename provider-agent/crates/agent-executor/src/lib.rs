@@ -222,6 +222,11 @@ pub trait ContainerEngine: Send + Sync {
     fn pull_bytes(&self, _image: &str) -> Option<u64> {
         Some(0)
     }
+    /// CP14: the free and total bytes of the disk that holds Docker's images. None when this Agent cannot
+    /// see that disk: its pulls then keep the time limit.
+    async fn disk_space(&self) -> Option<DiskSpace> {
+        None
+    }
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError>;
     async fn start(
         &self,
@@ -859,6 +864,8 @@ pub struct BollardEngine {
     docker: Docker,
     /// CP2b: the bytes each image pull has moved so far (removed when the pull ends).
     image_bytes: std::sync::Mutex<HashMap<String, Option<u64>>>,
+    /// CP14: Docker's root folder, once read; its disk is the one the pulls fill.
+    disk_root: std::sync::Mutex<Option<std::path::PathBuf>>,
     /// ADR-079: what the isolation probe runs.
     probe_image: String,
     rate_limiter: RateLimiter,
@@ -940,6 +947,7 @@ impl BollardEngine {
             gate,
             docker: connect_docker().map_err(|error| ExecutorError::Engine(error.to_string()))?,
             image_bytes: Default::default(),
+            disk_root: Default::default(),
             probe_image: agent_core::default_isolation_probe_image(),
             rate_limiter: RateLimiter::new(Arc::new(SystemCommandRunner)),
             // ADR-035 Consequences: reuses the same `CAP_NET_ADMIN` grant
@@ -965,6 +973,7 @@ impl BollardEngine {
             gate: agent_core::gate::Gate::new(),
             docker,
             image_bytes: Default::default(),
+            disk_root: Default::default(),
             probe_image: agent_core::default_isolation_probe_image(),
             rate_limiter: RateLimiter::new(Arc::new(SystemCommandRunner)),
             security_group_enforcer: SecurityGroupEnforcer::new(Arc::new(SystemCommandRunner)),
@@ -1061,10 +1070,7 @@ impl BollardEngine {
                             silence = progress.limit();
                             deadline = tokio::time::Instant::now() + silence;
                         }
-                        self.record_pull_bytes(
-                            image,
-                            progress.downloading().then(|| progress.total()),
-                        );
+                        self.record_pull_bytes(image, pull_report(&progress));
                         if let Some(error) = pull_size_error(image, &progress) {
                             return Err(error);
                         }
@@ -1072,12 +1078,32 @@ impl BollardEngine {
                 }
             }
         };
-        let outcome = pull.await;
+        // CP14: an Agent that cannot see Docker's disk keeps the time limit; one that can has none.
+        let outcome = if self.disk_visible() {
+            pull.await
+        } else {
+            warn!(
+                image,
+                "this Agent cannot see the disk that holds Docker's images: the pull keeps its {IMAGE_PULL_TIMEOUT_NO_DISK:?} limit"
+            );
+            match tokio::time::timeout(IMAGE_PULL_TIMEOUT_NO_DISK, pull).await {
+                Ok(result) => result,
+                Err(_) => Err(ExecutorError::Engine(format!(
+                    "timed out after {IMAGE_PULL_TIMEOUT_NO_DISK:?} pulling image {image}"
+                ))),
+            }
+        };
         self.image_bytes
             .lock()
             .expect("image bytes lock")
             .remove(image);
         outcome
+    }
+
+    /// CP14: whether the disk that holds Docker's images can be read now.
+    fn disk_visible(&self) -> bool {
+        let root = self.disk_root.lock().expect("disk root lock").clone();
+        root.and_then(|root| disk_space_at(&root)).is_some()
     }
 
     /// CP2b: the bytes of a pull so far, as its stream reports them; None while no layer downloads.
@@ -1791,6 +1817,29 @@ fn container_config(spec: &ContainerSpec, mut host_config: HostConfig) -> Config
 impl ContainerEngine for BollardEngine {
     async fn prepare_image(&self, image: &str) -> Result<(), ExecutorError> {
         self.ensure_pinned_image_present(image).await
+    }
+
+    async fn disk_space(&self) -> Option<DiskSpace> {
+        let cached = self.disk_root.lock().expect("disk root lock").clone();
+        let root = match cached {
+            Some(root) => root,
+            None => {
+                let root = self
+                    .docker
+                    .info()
+                    .await
+                    .ok()
+                    .and_then(|info| info.docker_root_dir)
+                    .map(std::path::PathBuf::from);
+                let Some(root) = root else {
+                    warn!("this Agent cannot read Docker's root folder: its disk is not checked for pulls");
+                    return None;
+                };
+                *self.disk_root.lock().expect("disk root lock") = Some(root.clone());
+                root
+            }
+        };
+        disk_space_at(&root)
     }
 
     fn pull_bytes(&self, image: &str) -> Option<u64> {
@@ -2656,6 +2705,80 @@ struct PullEntry {
     since: tokio::time::Instant,
     /// CP2: the last ask for this deployment; an ask that does not come for UNASKED_PULL_LIMIT cancels it.
     last_asked: tokio::time::Instant,
+    /// CP12: whether this pull wants a cut at its last tick (a waiter's cut, or a slow pull's).
+    wanted: bool,
+}
+
+/// CP14: the free and total bytes of a disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskSpace {
+    pub free: u64,
+    pub total: u64,
+}
+
+/// The space of the disk that holds `path`, from statvfs; None when it cannot be read.
+fn disk_space_at(path: &std::path::Path) -> Option<DiskSpace> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    let unit = stat.f_frsize as u64;
+    Some(DiskSpace {
+        free: stat.f_bavail as u64 * unit,
+        total: stat.f_blocks as u64 * unit,
+    })
+}
+
+/// CP14: the free space a disk of `total` bytes keeps.
+fn disk_floor(total: u64) -> u64 {
+    DISK_FLOOR_MIN.max(total / 100 * DISK_FLOOR_PERCENT)
+}
+
+/// CP14: the bytes a pull reports to the rate: its download while a layer downloads, and None while nothing
+/// downloads (extracting), when no rate applies. A None is not a zero.
+fn pull_report(progress: &PullProgress) -> Option<u64> {
+    progress.downloading().then(|| progress.total())
+}
+
+// The texts of an Agent's give-up. The counted ones carry the marker "given up", and the Control Plane
+// reads it (migration 000040); both sides read the shared vector protocol/testvectors/pull_given_up.json.
+fn abandoned_pull_message(workload_id: &str) -> String {
+    format!(
+        "no request came for the image pull of workload {workload_id} for {UNASKED_PULL_LIMIT:?}; the deployment is given up for now"
+    )
+}
+
+fn slow_pull_message(workload_id: &str, rate: f64) -> String {
+    format!(
+        "the image pull of workload {workload_id} moved {rate:.0} bytes a second, under {MIN_PULL_RATE}, while others waited; the place is given up"
+    )
+}
+
+fn lease_start_limit_message(workload_id: &str) -> String {
+    format!(
+        "the image pull of workload {workload_id} ran for {START_LIMIT_PULL:?}, longer than a lease may wait to start; the place is given up"
+    )
+}
+
+// The busy answers: nothing is counted, and the deployment is asked again.
+fn contended_pull_message(workload_id: &str) -> String {
+    format!(
+        "the image pull of workload {workload_id} has run for {CONTENDED_PULL_LIMIT:?} while others waited; try again"
+    )
+}
+
+fn low_disk_pull_message(workload_id: &str) -> String {
+    format!(
+        "the Docker disk for the image pull of workload {workload_id} is under its free-space floor; try again"
+    )
+}
+
+fn evicted_pull_message(workload_id: &str) -> String {
+    format!(
+        "the image pull of workload {workload_id} gave its place to a newer deployment; try again"
+    )
 }
 
 /// How a pull ends early: a Stop of its workload, or a newer deployment taking its place (PQ3c).
@@ -2669,6 +2792,10 @@ enum PullCancel {
     Abandoned,
     /// CP2b: moved under MIN_PULL_RATE while others waited, after RATE_FLOOR_AGE.
     Slow,
+    /// CP13: someone waited and the pull ran CONTENDED_PULL_LIMIT. Busy, not counted.
+    Contended,
+    /// CP14: the Docker disk is under its floor. Busy, not counted.
+    LowDisk,
 }
 
 /// Image pulls at once on this Agent, and how many of them one tenant may hold.
@@ -2690,10 +2817,21 @@ const WATCH_TICK: Duration = Duration::from_secs(5);
 const RATE_WINDOW: Duration = Duration::from_secs(30);
 const RATE_FLOOR_AGE: Duration = Duration::from_secs(60);
 const MIN_PULL_RATE: u64 = 256 * 1024;
-/// A pull that someone waits for is given up once it has run this long (the Control Plane's own
-/// BusyLimit, so a tenant never waits on a place longer than the Control Plane waits for it). With nobody
-/// waiting, a pull that keeps moving bytes has no time limit.
-const CONTENDED_PULL_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// CP13: a pull that someone waits for is ended busy ("try again", not counted) once it has run this long.
+/// The Control Plane gives up its own wait at 30 minutes, so a place is never held longer than that wait.
+const CONTENDED_PULL_LIMIT: Duration = Duration::from_secs(10 * 60);
+/// The longest a pull may run at all, with or without a waiter. The chain drops an unstarted lease
+/// DeploymentTimeout (4096 blocks) after scheduling, at least 102 minutes at the fastest legal block cadence
+/// (the runtime's own comment), so a pull past 90 minutes is lost work.
+const START_LIMIT_PULL: Duration = Duration::from_secs(90 * 60);
+/// CP12: one cut for a waiter, or for the disk, per this gap across all pulls: one waiter ends one pull,
+/// the oldest first, and the next cut waits until the waiter has had time to take the place.
+const CUT_GAP: Duration = RATE_WINDOW;
+/// CP14: the free space the Docker disk keeps: the larger of this and DISK_FLOOR_PERCENT of the disk.
+const DISK_FLOOR_MIN: u64 = 10 * 1024 * 1024 * 1024;
+const DISK_FLOOR_PERCENT: u64 = 10;
+/// CP14: the time limit of a pull on an Agent that cannot see the disk that holds Docker's images.
+const IMAGE_PULL_TIMEOUT_NO_DISK: Duration = Duration::from_secs(180);
 /// The most bytes one image pull may move (compressed, as downloaded). It is the disk bound for a pull
 /// now that no time limit is on it; extraction takes more disk than the download did.
 const MAX_PULL_BYTES: u64 = 10 * 1024 * 1024 * 1024;
@@ -2763,6 +2901,8 @@ pub struct DockerExecutor {
     pull_outcomes: std::sync::Mutex<HashMap<String, (String, tokio::time::Instant)>>,
     /// CP2b: the tenants refused a pull place, in the order they were refused.
     waiters: std::sync::Mutex<Vec<Waiter>>,
+    /// CP12: when the last cut for a waiter or for the disk was taken.
+    last_cut: std::sync::Mutex<Option<tokio::time::Instant>>,
     /// Told when a workload's container runs and when it ends (ADR-053). `None` = no observer.
     observer: Option<Arc<dyn WorkloadObserver>>,
     /// The workloads the observer was told are running, so an end is told once.
@@ -2993,6 +3133,7 @@ impl DockerExecutor {
             pulls: Default::default(),
             pull_outcomes: Default::default(),
             waiters: Default::default(),
+            last_cut: Default::default(),
             observer: None,
             observed: std::sync::Mutex::new(std::collections::HashMap::new()),
             deleting_volumes: VolumeSet::default(),
@@ -3024,6 +3165,7 @@ impl DockerExecutor {
             pulls: Default::default(),
             pull_outcomes: Default::default(),
             waiters: Default::default(),
+            last_cut: Default::default(),
             observer: None,
             observed: std::sync::Mutex::new(std::collections::HashMap::new()),
             deleting_volumes: VolumeSet::default(),
@@ -5249,24 +5391,24 @@ impl DockerExecutor {
                     } else {
                         self.fail_unstarted(&workload_id)?;
                     }
-                    return Err(ExecutorError::Engine(format!(
-                        "no request came for the image pull of workload {workload_id} for {UNASKED_PULL_LIMIT:?}; the deployment is given up for now"
-                    ))
-                    .into());
+                    return Err(ExecutorError::Engine(abandoned_pull_message(&workload_id)).into());
                 }
-                if *state.borrow() == PullCancel::Evicted {
-                    // PQ3c/PQ9: a newer deployment took this pull's place. Busy, not failed. A record
-                    // this deployment created for itself is taken back, so it holds no slot.
+                // PQ3c/PQ9, CP13, CP14: busy, not failed. A record this deployment created for itself is taken back,
+                // so it holds no slot.
+                let busy = match *state.borrow() {
+                    PullCancel::Evicted => Some(evicted_pull_message(&workload_id)),
+                    PullCancel::Contended => Some(contended_pull_message(&workload_id)),
+                    PullCancel::LowDisk => Some(low_disk_pull_message(&workload_id)),
+                    _ => None,
+                };
+                if let Some(text) = busy {
                     if created {
                         let _guard = self.operation_lock.lock().await;
                         if let Err(undo) = self.state.withdraw_unstarted(&workload_id) {
-                            warn!(workload_id = %workload_id, %undo, "the evicted deployment's record is not taken back");
+                            warn!(workload_id = %workload_id, %undo, "the busy pull's record is not taken back");
                         }
                     }
-                    return Err(agent_api::BusyRefusal(format!(
-                        "the image pull of workload {workload_id} gave its place to a newer deployment; try again"
-                    ))
-                    .into());
+                    return Err(agent_api::BusyRefusal(text).into());
                 }
                 let _guard = self.operation_lock.lock().await;
                 self.fail_unstarted(&workload_id)?;
@@ -5277,9 +5419,11 @@ impl DockerExecutor {
         self.deploy_locked(request, tenant).await
     }
 
-    /// CP2b: the watch on a running pull, at each tick. A background pull that no ask came for in
-    /// UNASKED_PULL_LIMIT is abandoned. A pull that someone waits for, past RATE_FLOOR_AGE, and that moved
-    /// under MIN_PULL_RATE over RATE_WINDOW, is given up as slow. Returns the state and the reason.
+    /// CP2b, CP12 to CP14: the watch on a running pull, at each tick. A background pull that no ask came for in
+    /// UNASKED_PULL_LIMIT is abandoned, and so is any pull past START_LIMIT_PULL. While someone waits, a pull
+    /// that has run CONTENDED_PULL_LIMIT is ended busy, and a pull that moved under MIN_PULL_RATE is given up
+    /// as slow. A disk under its floor ends the newest pull, busy. Those cuts take a turn (take_cut_turn):
+    /// one per CUT_GAP, the oldest first. Returns the state and the reason.
     fn pull_gives_up(
         &self,
         workload_id: &str,
@@ -5287,6 +5431,7 @@ impl DockerExecutor {
         background: bool,
         started: tokio::time::Instant,
         samples: &mut Vec<(tokio::time::Instant, u64)>,
+        disk: Option<DiskSpace>,
     ) -> Option<(PullCancel, String)> {
         let now = tokio::time::Instant::now();
         let last_asked = self
@@ -5296,44 +5441,83 @@ impl DockerExecutor {
             .get(workload_id)
             .map(|pull| pull.last_asked)?;
         if background && now.duration_since(last_asked) >= UNASKED_PULL_LIMIT {
-            return Some((
-                PullCancel::Abandoned,
-                format!(
-                    "no request came for the image pull of workload {workload_id} for {UNASKED_PULL_LIMIT:?}; the deployment is given up for now"
-                ),
-            ));
+            return Some((PullCancel::Abandoned, abandoned_pull_message(workload_id)));
         }
-        if self.has_waiters(now) && now.duration_since(started) >= CONTENDED_PULL_LIMIT {
-            return Some((
-                PullCancel::Slow,
-                format!(
-                    "the image pull of workload {workload_id} has run for {CONTENDED_PULL_LIMIT:?} while others waited; the place is given up"
-                ),
-            ));
+        let age = now.duration_since(started);
+        if age >= START_LIMIT_PULL {
+            return Some((PullCancel::Slow, lease_start_limit_message(workload_id)));
         }
-        let Some(bytes) = self.engine.pull_bytes(image) else {
-            // CP7: extracting, nothing downloads: no rate applies, and the samples start again after it.
-            samples.clear();
-            return None;
+        // CP7: while extracting, nothing downloads: no rate applies, and the samples start again after it.
+        // CP2b: while others wait, the rate of the last RATE_WINDOW decides.
+        let mut slow = None;
+        match self.engine.pull_bytes(image) {
+            None => samples.clear(),
+            Some(bytes) => {
+                samples.push((now, bytes));
+                samples.retain(|(at, _)| now.duration_since(*at) <= RATE_WINDOW + WATCH_TICK * 2);
+                if age >= RATE_FLOOR_AGE && self.has_waiters(now) {
+                    if let Some((since, before)) = samples
+                        .iter()
+                        .find(|(at, _)| now.duration_since(*at) >= RATE_WINDOW)
+                        .copied()
+                    {
+                        let rate = bytes.saturating_sub(before) as f64
+                            / now.duration_since(since).as_secs_f64();
+                        if rate < MIN_PULL_RATE as f64 {
+                            slow = Some(rate);
+                        }
+                    }
+                }
+            }
+        }
+        let candidate = if disk.is_some_and(|space| space.free < disk_floor(space.total)) {
+            Some((PullCancel::LowDisk, low_disk_pull_message(workload_id)))
+        } else if self.has_waiters(now) && age >= CONTENDED_PULL_LIMIT {
+            Some((PullCancel::Contended, contended_pull_message(workload_id)))
+        } else {
+            slow.map(|rate| (PullCancel::Slow, slow_pull_message(workload_id, rate)))
         };
-        samples.push((now, bytes));
-        samples.retain(|(at, _)| now.duration_since(*at) <= RATE_WINDOW + WATCH_TICK * 2);
-        if now.duration_since(started) < RATE_FLOOR_AGE || !self.has_waiters(now) {
-            return None;
+        self.mark_cut_wish(workload_id, candidate.is_some());
+        let (state, reason) = candidate?;
+        self.take_cut_turn(workload_id, state)
+            .then_some((state, reason))
+    }
+
+    /// CP12: records at each tick whether this pull wants a cut.
+    fn mark_cut_wish(&self, workload_id: &str, wished: bool) {
+        if let Some(pull) = self.pulls.lock().expect("pulls lock").get_mut(workload_id) {
+            pull.wanted = wished;
         }
-        let (since, before) = *samples
-            .iter()
-            .find(|(at, _)| now.duration_since(*at) >= RATE_WINDOW)?;
-        let rate = bytes.saturating_sub(before) as f64 / now.duration_since(since).as_secs_f64();
-        if rate < MIN_PULL_RATE as f64 {
-            return Some((
-                PullCancel::Slow,
-                format!(
-                    "the image pull of workload {workload_id} moved {rate:.0} bytes a second, under {MIN_PULL_RATE}, while others waited; the place is given up"
-                ),
-            ));
+    }
+
+    /// CP12: whether this pull may take the cut it wants now. One cut per CUT_GAP across all pulls. A disk
+    /// cut goes to the newest live pull; a waiter's cut goes to the oldest live pull that wants one.
+    fn take_cut_turn(&self, workload_id: &str, state: PullCancel) -> bool {
+        let now = tokio::time::Instant::now();
+        let mut last_cut = self.last_cut.lock().expect("last cut lock");
+        if last_cut.is_some_and(|at| now.duration_since(at) < CUT_GAP) {
+            return false;
         }
-        None
+        let pulls = self.pulls.lock().expect("pulls lock");
+        let chosen = if state == PullCancel::LowDisk {
+            pulls
+                .iter()
+                .filter(|(_, pull)| live(pull))
+                .max_by_key(|(_, pull)| pull.since)
+                .map(|(id, _)| id.as_str())
+        } else {
+            pulls
+                .iter()
+                .filter(|(_, pull)| live(pull) && pull.wanted)
+                .min_by_key(|(_, pull)| pull.since)
+                .map(|(id, _)| id.as_str())
+        };
+        if chosen == Some(workload_id) {
+            *last_cut = Some(now);
+            true
+        } else {
+            false
+        }
     }
 
     /// CP2b: sets the state a running pull is cancelled with; the pull ends at its next step.
@@ -5586,6 +5770,7 @@ impl DockerExecutor {
                 cancel,
                 since: tokio::time::Instant::now(),
                 last_asked: tokio::time::Instant::now(),
+                wanted: false,
             },
         );
         Ok(Some(PullStart {
@@ -5607,13 +5792,21 @@ impl DockerExecutor {
     ) -> Result<(), ExecutorError> {
         let started = tokio::time::Instant::now();
         let mut samples: Vec<(tokio::time::Instant, u64)> = Vec::new();
+        // CP14: before the pull starts, the disk must keep its floor and room for this pull. A short disk is busy.
+        if let Some(space) = self.engine.disk_space().await {
+            if space.free < disk_floor(space.total) + MAX_PULL_BYTES {
+                self.set_pull_state(workload_id, PullCancel::LowDisk);
+                self.pulls.lock().expect("pulls lock").remove(workload_id);
+                return Err(ExecutorError::Engine(low_disk_pull_message(workload_id)));
+            }
+        }
         let pull = self.engine.prepare_image(image);
         tokio::pin!(pull);
         let mut tick = tokio::time::interval(WATCH_TICK);
         // The first tick of an interval is immediate: it is spent here, so the watch starts after one tick.
         tick.tick().await;
         let outcome = loop {
-            tokio::select! {
+            let ticked = tokio::select! {
                 result = &mut pull => {
                     break result;
                 }
@@ -5622,13 +5815,17 @@ impl DockerExecutor {
                         "the image pull for workload {workload_id} was cancelled"
                     )));
                 }
-                _ = tick.tick() => {
-                    if let Some((state, reason)) =
-                        self.pull_gives_up(workload_id, image, background, started, &mut samples)
-                    {
-                        self.set_pull_state(workload_id, state);
-                        break Err(ExecutorError::Engine(reason));
-                    }
+                _ = tick.tick() => true,
+            };
+            // The check runs outside the select: its branches hold the cancel watch, which must not
+            // stay borrowed across this await.
+            if ticked {
+                let disk = self.engine.disk_space().await;
+                if let Some((state, reason)) =
+                    self.pull_gives_up(workload_id, image, background, started, &mut samples, disk)
+                {
+                    self.set_pull_state(workload_id, state);
+                    break Err(ExecutorError::Engine(reason));
                 }
             }
         };
@@ -6336,6 +6533,9 @@ mod tests {
         pull_started: StdMutex<HashMap<String, tokio::time::Instant>>,
         // CP2: the images whose pull is refused at once.
         failing_pulls: StdMutex<Vec<String>>,
+        // CP14: the fake disk's free and total bytes, and the images whose pull is extracting (no rate).
+        disk: StdMutex<Option<DiskSpace>>,
+        extracting: StdMutex<Vec<String>>,
         // ADR-077: image references Docker holds, removed ones, and removals it refuses.
         image_refs: StdMutex<Vec<String>>,
         removed_images: StdMutex<Vec<String>>,
@@ -6423,6 +6623,14 @@ mod tests {
                 .insert(image.to_string(), (rate, total));
         }
 
+        fn set_disk(&self, free: u64, total: u64) {
+            *self.disk.lock().unwrap() = Some(DiskSpace { free, total });
+        }
+
+        fn extracting_during_pull_of(&self, image: &str) {
+            self.extracting.lock().unwrap().push(image.to_string());
+        }
+
         fn hang_pulls_of(&self, image: &str) {
             self.hanging_pulls.lock().unwrap().push(image.to_string());
         }
@@ -6454,7 +6662,20 @@ mod tests {
 
     #[async_trait]
     impl ContainerEngine for FakeEngine {
+        async fn disk_space(&self) -> Option<DiskSpace> {
+            *self.disk.lock().unwrap()
+        }
+
         fn pull_bytes(&self, image: &str) -> Option<u64> {
+            if self
+                .extracting
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|pulled| pulled == image)
+            {
+                return None;
+            }
             let trickle = self.trickles.lock().unwrap().get(image).copied();
             let started = self.pull_started.lock().unwrap().get(image).copied();
             Some(match (trickle, started) {
@@ -7876,6 +8097,327 @@ mod tests {
         );
     }
 
+    /// CP14: a pull the Agent started with a short disk is refused busy, and nothing is pulled.
+    #[tokio::test(start_paused = true)]
+    async fn a_pull_is_not_started_when_the_docker_disk_is_under_its_floor() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 8);
+        // The floor is 10 GiB and one pull may take 10 GiB more: 15 GiB free is not enough to start.
+        engine.set_disk(15 * GIB, 100 * GIB);
+        let req = request_with_image(Uuid::new_v4(), '1');
+        let error = executor
+            .deploy_pulling_outside_lock(req.clone(), Some(tenant(1)))
+            .await
+            .expect_err("the pull is not started");
+        assert!(
+            error.downcast_ref::<agent_api::BusyRefusal>().is_some(),
+            "busy, not refused for good: {error:#}"
+        );
+        assert!(!executor.refused_for_good(&error));
+        assert!(
+            !engine.pulls_started.lock().unwrap().contains(&req.image),
+            "no pull started on a short disk"
+        );
+        engine.set_disk(25 * GIB, 100 * GIB);
+        executor
+            .deploy_pulling_outside_lock(req, Some(tenant(1)))
+            .await
+            .expect("with room on the disk the deployment starts");
+    }
+
+    /// CP14: a pull whose disk falls under the floor while it downloads is ended busy, not counted.
+    #[tokio::test(start_paused = true)]
+    async fn a_pull_is_ended_busy_when_the_docker_disk_falls_under_its_floor_during_the_download() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = Arc::new(executor(engine.clone(), directory.path(), 8));
+        engine.set_disk(25 * GIB, 100 * GIB);
+        let req = request_with_image(Uuid::new_v4(), '2');
+        engine.trickle_pulls_of(&req.image, 512 * 1024, 1024 * 1024 * 1024);
+        let image = req.image.clone();
+        let holder = {
+            let executor = executor.clone();
+            tokio::spawn(async move {
+                executor
+                    .deploy_pulling_outside_lock(req, Some(tenant(1)))
+                    .await
+            })
+        };
+        wait_until_pulled(&engine, &image).await;
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        engine.set_disk(5 * GIB, 100 * GIB);
+        let error = holder
+            .await
+            .expect("the task ends")
+            .expect_err("the pull is ended when the disk is short");
+        assert!(
+            error.downcast_ref::<agent_api::BusyRefusal>().is_some(),
+            "busy: {error:#}"
+        );
+        assert!(!executor.refused_for_good(&error));
+    }
+
+    /// CP14: a pull that is extracting has no rate to judge: while others wait, it is not cut at its first
+    /// minute (the rate of a None is not a zero).
+    #[tokio::test(start_paused = true)]
+    async fn a_pull_that_is_extracting_is_never_cut_for_its_rate() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = Arc::new(executor(engine.clone(), directory.path(), 8));
+        let mut holders = Vec::new();
+        for (digit, owner) in [('1', 1), ('2', 2), ('3', 3)] {
+            let req = request_with_image(Uuid::new_v4(), digit);
+            engine.trickle_pulls_of(&req.image, 1024, 400 * 1024);
+            engine.extracting_during_pull_of(&req.image);
+            let image = req.image.clone();
+            let executor2 = executor.clone();
+            holders.push(tokio::spawn(async move {
+                executor2
+                    .deploy_pulling_outside_lock(req, Some(tenant(owner)))
+                    .await
+            }));
+            wait_until_pulled(&engine, &image).await;
+        }
+        // A waiter keeps asking, so the places are wanted for the whole 400 s.
+        let waiter = {
+            let executor = executor.clone();
+            tokio::spawn(async move {
+                for _ in 0..100 {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    let _ = executor.pull_admission(Some(tenant(4).account()));
+                }
+            })
+        };
+        for holder in holders {
+            holder
+                .await
+                .expect("the task ends")
+                .expect("the extracting pull is not cut for its rate");
+        }
+        waiter.abort();
+    }
+
+    /// CP12: one waiter ends one slow pull, the oldest first, and never all of them at one tick. The cut is a
+    /// counted failure: it is neither busy nor refused for good.
+    #[tokio::test(start_paused = true)]
+    async fn one_waiter_ends_one_slow_pull_at_a_time_and_the_cut_is_a_counted_failure() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = Arc::new(executor(engine.clone(), directory.path(), 8));
+        let mut holders = Vec::new();
+        for (digit, owner) in [('1', 1), ('2', 2), ('3', 3)] {
+            let req = request_with_image(Uuid::new_v4(), digit);
+            engine.trickle_pulls_of(&req.image, 100 * 1024, 100 * 1024 * 1024);
+            let image = req.image.clone();
+            let executor2 = executor.clone();
+            holders.push(tokio::spawn(async move {
+                executor2
+                    .deploy_pulling_outside_lock(req, Some(tenant(owner)))
+                    .await
+            }));
+            wait_until_pulled(&engine, &image).await;
+        }
+        // One waiter asks every 5 s until it gets a place.
+        let waiter = {
+            let executor = executor.clone();
+            tokio::spawn(async move {
+                for _ in 0..200 {
+                    if executor.pull_admission(Some(tenant(4).account())).is_ok() {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                false
+            })
+        };
+        tokio::time::sleep(Duration::from_secs(150)).await;
+        let finished: Vec<usize> = (0..holders.len())
+            .filter(|&index| holders[index].is_finished())
+            .collect();
+        assert_eq!(
+            finished.len(),
+            1,
+            "one waiter ends one slow pull, not all of them: {finished:?}"
+        );
+        assert!(
+            waiter.await.expect("the waiter ends"),
+            "the waiter took the place"
+        );
+        let cut = holders
+            .remove(finished[0])
+            .await
+            .expect("the task ends")
+            .expect_err("the slow pull is given up");
+        assert!(
+            cut.downcast_ref::<agent_api::BusyRefusal>().is_none(),
+            "a slow cut is a counted failure, not busy: {cut:#}"
+        );
+        assert!(
+            !executor.refused_for_good(&cut),
+            "a slow cut is not refused for good: {cut:#}"
+        );
+        assert!(format!("{cut:#}").contains("moved"), "{cut:#}");
+    }
+
+    /// The Agent's event loop: a pull that never ends on one lease does not hold up a stop of another lease,
+    /// nor the deploy of a third.
+    #[tokio::test(start_paused = true)]
+    async fn a_pull_that_never_ends_does_not_hold_up_a_stop_or_another_deploy() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = Arc::new(executor(engine.clone(), directory.path(), 8));
+        // Lease B runs first, so there is a container to stop.
+        let running = request_with_image(Uuid::new_v4(), '5');
+        executor
+            .deploy_pulling_outside_lock(running.clone(), Some(tenant(2)))
+            .await
+            .expect("lease B deploys");
+        // Lease A's pull moves a megabyte a second for days: nothing in this test ends it.
+        let endless = request_with_image(Uuid::new_v4(), '6');
+        engine.trickle_pulls_of(&endless.image, 1024 * 1024, 1024 * 1024 * 1024 * 1024);
+        let endless_pull = {
+            let executor = executor.clone();
+            let endless = endless.clone();
+            tokio::spawn(async move {
+                executor
+                    .deploy_pulling_outside_lock(endless, Some(tenant(1)))
+                    .await
+            })
+        };
+        wait_until_pulled(&engine, &endless.image).await;
+        // The event loop: a stop of lease B is answered while A's pull runs.
+        tokio::time::timeout(Duration::from_secs(60), executor.stop(&running.workload_id))
+            .await
+            .expect("the stop is not held up by the pull")
+            .expect("the stop succeeds");
+        // A deploy of lease C is answered at once, and its own pull goes on in the background.
+        let third = request_with_image(Uuid::new_v4(), '7');
+        let mut deployed = false;
+        for _ in 0..30 {
+            let finish = tokio::time::timeout(
+                Duration::from_secs(60),
+                Arc::clone(&executor).begin_deploy(third.clone()),
+            )
+            .await
+            .expect("the deploy is answered at once");
+            match finish.await {
+                Ok(_) => {
+                    deployed = true;
+                    break;
+                }
+                Err(error) => assert!(
+                    error.downcast_ref::<agent_api::BusyRefusal>().is_some(),
+                    "{error:#}"
+                ),
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert!(deployed, "lease C deploys while lease A's pull runs");
+        assert!(
+            !endless_pull.is_finished(),
+            "lease A's pull is still running"
+        );
+        endless_pull.abort();
+    }
+
+    /// CP2b/CP14: a pull older than the start limit is given up with nobody waiting: a lease may not wait
+    /// longer than the chain allows for its start.
+    #[tokio::test(start_paused = true)]
+    async fn a_pull_older_than_the_start_limit_is_given_up_even_with_nobody_waiting() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 8);
+        let req = request_with_image(Uuid::new_v4(), '3');
+        engine.trickle_pulls_of(&req.image, 1024 * 1024, 1024 * 1024 * 1024 * 1024);
+        let started = tokio::time::Instant::now();
+        let error = executor
+            .deploy_pulling_outside_lock(req, Some(tenant(1)))
+            .await
+            .expect_err("the pull is given up at the start limit");
+        assert!(
+            format!("{error:#}").contains("longer than a lease may wait to start"),
+            "{error:#}"
+        );
+        assert!(error.downcast_ref::<agent_api::BusyRefusal>().is_none());
+        let took = started.elapsed();
+        assert!(
+            took >= START_LIMIT_PULL && took < START_LIMIT_PULL + Duration::from_secs(60),
+            "given up at the start limit: {took:?}"
+        );
+    }
+
+    /// The bytes a pull reports to the rate: an extracting layer reports none, so no rate judges it.
+    #[test]
+    fn a_layer_that_is_extracting_reports_no_bytes_to_the_rate() {
+        fn event(id: &str, status: &str, current: i64) -> bollard::models::CreateImageInfo {
+            bollard::models::CreateImageInfo {
+                id: Some(id.to_string()),
+                status: Some(status.to_string()),
+                progress_detail: Some(bollard::models::ProgressDetail {
+                    current: Some(current),
+                    total: Some(current * 2),
+                }),
+                ..Default::default()
+            }
+        }
+        let mut progress = PullProgress::default();
+        progress.observe(&event("layer", "Downloading", 100));
+        assert_eq!(pull_report(&progress), Some(100));
+        progress.observe(&event("layer", "Extracting", 0));
+        assert_eq!(
+            pull_report(&progress),
+            None,
+            "an extracting layer reports no bytes, so the rate does not judge it"
+        );
+    }
+
+    /// The Agent's give-up texts are the shared vector's: the Control Plane reads the same file and flags
+    /// the counted ones. A rewording breaks this test and the Control Plane's.
+    #[test]
+    fn the_agents_texts_are_the_shared_vector() {
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../protocol/testvectors/pull_given_up.json"
+        ))
+        .expect("the vector parses");
+        let marker = vector["marker"].as_str().expect("the marker");
+        assert_eq!(marker, "given up");
+        let texts = |key: &str| -> Vec<String> {
+            vector[key]
+                .as_array()
+                .expect(key)
+                .iter()
+                .map(|text| text.as_str().expect("a text").to_string())
+                .collect()
+        };
+        assert_eq!(
+            texts("counted"),
+            vec![
+                slow_pull_message("{workload}", 0.0),
+                abandoned_pull_message("{workload}"),
+                lease_start_limit_message("{workload}"),
+            ]
+        );
+        assert_eq!(
+            texts("busy"),
+            vec![
+                contended_pull_message("{workload}"),
+                low_disk_pull_message("{workload}"),
+                evicted_pull_message("{workload}"),
+            ]
+        );
+        assert!(
+            texts("counted").iter().all(|text| text.contains(marker)),
+            "every counted give-up carries the marker"
+        );
+        assert!(
+            texts("busy").iter().all(|text| !text.contains(marker)),
+            "a busy answer is not a give-up"
+        );
+    }
+
     /// A large honest pull that nobody waits for is not cut for its length: 1 GiB at 2 MiB a second takes
     /// 512 s, past the 240 s the Agent used to give any pull.
     #[tokio::test(start_paused = true)]
@@ -7939,19 +8481,23 @@ mod tests {
             "the waiter starts once the places are given up"
         );
         let (first, first_took) = holders.remove(0).await.expect("the task ends");
-        let error = first.expect_err("a pull someone waits for is given up at the contended limit");
+        let error = first.expect_err("a pull someone waits for is ended at the contended limit");
         assert!(
-            format!("{error:#}").contains("while others waited"),
-            "{error:#}"
+            error.downcast_ref::<agent_api::BusyRefusal>().is_some(),
+            "busy, not a failure: {error:#}"
         );
+        assert!(format!("{error:#}").contains("try again"), "{error:#}");
         assert!(
             first_took >= CONTENDED_PULL_LIMIT
                 && first_took < CONTENDED_PULL_LIMIT + Duration::from_secs(60),
-            "given up at the contended limit, not before or long after it: {first_took:?}"
+            "ended at the contended limit, not before or long after it: {first_took:?}"
         );
         for holder in holders {
             let (result, _) = holder.await.expect("the task ends");
-            assert!(result.is_err());
+            assert!(
+                result.is_ok(),
+                "a waiter served by the first cut does not end the others: {result:?}"
+            );
         }
     }
 
@@ -8162,8 +8708,10 @@ mod tests {
             }
         };
         eprintln!("CP2b chain five accounts: the sixth account started after {started:?}");
+        // CP12: the cuts are one per gap, so the sixth account waits for its turn behind the others:
+        // ten minutes is the bound (the coordinator's target for five hostile accounts).
         assert!(
-            started <= Duration::from_secs(120),
+            started <= Duration::from_secs(600),
             "the sixth account started after {started:?}"
         );
     }
