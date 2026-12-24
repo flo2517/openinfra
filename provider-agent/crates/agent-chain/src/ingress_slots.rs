@@ -518,6 +518,60 @@ mod tests {
         assert!(parse_declaration(&version).is_err());
     }
 
+    /// The declaration the tenant tool (tenantctl ingress publish) writes, opened by the Agent's
+    /// own key and read with the Agent's reader, the way the Agent reads a slot.
+    #[test]
+    fn a_declaration_the_tenant_tool_publishes_is_read_by_the_agent() {
+        let v = vector("ingress-tenant-go.json");
+        let consumer = hex32(&v, "consumer");
+        let genesis = hex32(&v, "genesis");
+        let lease = v["lease"].as_u64().unwrap();
+        let slot = v["slot"].as_u64().unwrap() as u8;
+        let revision = v["revision"].as_u64().unwrap();
+        let frame = hex::decode(v["frame"].as_str().unwrap()).unwrap();
+        let agent_private = hybridkem::PrivateKey::from_seed(
+            &hex::decode(v["agent_private"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+
+        let dir = std::env::temp_dir().join(format!("tenant-slot-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("floors.json");
+        let _ = std::fs::remove_file(&path);
+        let mut floors = SlotFloors::open(&path).unwrap();
+
+        let got = read_slot(
+            &frame,
+            &consumer,
+            &genesis,
+            lease,
+            slot,
+            1_000,
+            &agent_private,
+            &mut floors,
+        )
+        .unwrap();
+        assert_eq!(got.label, "shop");
+        assert_eq!(got.lease, lease);
+        assert_eq!(got.revision, revision);
+        assert_eq!(got.port, 8080);
+        assert_eq!(floors.floor(lease, slot), revision);
+        // The same frame again is a replay: the floor refuses it.
+        assert_eq!(
+            read_slot(
+                &frame,
+                &consumer,
+                &genesis,
+                lease,
+                slot,
+                1_000,
+                &agent_private,
+                &mut floors,
+            ),
+            Err(SlotError::Stale)
+        );
+    }
+
     #[test]
     fn a_sealed_declaration_is_read_and_verified_end_to_end() {
         let v = vector("ingress-payload-go.json");
