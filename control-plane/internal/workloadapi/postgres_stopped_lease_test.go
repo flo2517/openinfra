@@ -71,7 +71,7 @@ func TestMarkLeaseCheckedMovesADeferredStopBehindTheOthers(t *testing.T) {
 		t.Fatal("MarkLeaseChecked did not record the check on a deferred stop")
 	}
 
-	leases, err := repository.ListDeferredStopLeases(ctx, 10)
+	leases, err := repository.ListOpenLeases(ctx, 10)
 	if err != nil {
 		t.Fatal(err)
 	}

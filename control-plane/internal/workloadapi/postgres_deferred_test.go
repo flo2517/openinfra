@@ -45,7 +45,7 @@ func TestAStopDeferredByAnUnactivatedLeaseIsQueuedForTheJanitorOnly(t *testing.T
 		t.Fatalf("deferred stop: state=%s deferred=%v, want STOPPED and true", state, deferred)
 	}
 
-	leases, err := repository.ListDeferredStopLeases(ctx, 10)
+	leases, err := repository.ListOpenLeases(ctx, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +56,7 @@ func TestAStopDeferredByAnUnactivatedLeaseIsQueuedForTheJanitorOnly(t *testing.T
 	if err := repository.MarkLeaseReleased(ctx, deferredID); err != nil {
 		t.Fatal(err)
 	}
-	leases, err = repository.ListDeferredStopLeases(ctx, 10)
+	leases, err = repository.ListOpenLeases(ctx, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
