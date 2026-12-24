@@ -72,11 +72,16 @@ pub fn write_private_key(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// there.
 #[cfg(unix)]
 pub fn sync_directory_of(path: &Path) -> io::Result<()> {
-    let directory = match path.parent() {
+    File::open(folder_of(path))?.sync_all()
+}
+
+/// The folder that holds `path`: its parent, or the current folder when `path` is a bare file name. A bare
+/// name has an empty parent, and opening an empty path fails with "No such file or directory".
+pub fn folder_of(path: &Path) -> &Path {
+    match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
-    };
-    File::open(directory)?.sync_all()
+    }
 }
 
 #[cfg(not(unix))]
