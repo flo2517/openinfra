@@ -76,6 +76,8 @@ The run on public addresses, without `--private`, is the one that counts.
 
 `build` puts the binaries in `/var/tmp/openinfra-two-host-bin` (`TWO_HOST_BIN`). `check` changes
 nothing. `run` checks again, sets up both machines, runs the rows and removes everything it made.
+Build again after updating the repository: part of the setup runs from the source tree, and the
+chain it talks to is the built one.
 A whole run takes about 20 minutes once the binaries are built.
 The Agents run with `OPENINFRA_AGENT_ALLOW_UNENFORCED_DISK_QUOTA_DEV`, so a disk without quota
 support is accepted: the only workloads are the test's own web servers.
