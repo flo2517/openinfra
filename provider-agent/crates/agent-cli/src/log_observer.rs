@@ -11,8 +11,9 @@
 //! every try, so a run that ended stops retrying.
 //! SG49: the lease map, the workload map and the session registry are changed under one lock, so an
 //! end that lands between two calls is never lost.
-//! SG50: a refused start is not tried again for the same container, and its reason is logged; a new
-//! container of the lease starts its own attempt.
+//! SG50: a refused start is tried again while its container runs, with a growing delay up to
+//! `RETRY_MAX`, and stops when its run ends. Only a refusal that cannot change for this container is
+//! final. The reason is logged when it changes, not at every try.
 
 // Wired by the observation switch in a later change; until then nothing in the Agent calls it.
 #![allow(dead_code)]
@@ -25,10 +26,11 @@ use std::time::Duration;
 use agent_chain::log_session::{SessionRegistry, Ticket};
 use agent_executor::WorkloadObserver;
 
-/// SG45: a start that finds the stream folder still held (a restart inside the drain) waits this long
-/// before it tries again. The drain bound is 20 s, so `RETRY_ATTEMPTS` covers it with room to spare.
-pub const RETRY_EVERY: Duration = Duration::from_secs(1);
-pub const RETRY_ATTEMPTS: u32 = 30;
+/// The first delay before a start is tried again (SG45: a folder held by a draining session is found
+/// free within the drain bound, 20 s, after a few doublings).
+pub const RETRY_FIRST: Duration = Duration::from_secs(1);
+/// The longest delay between tries of a refused start (SG50): a few minutes.
+pub const RETRY_MAX: Duration = Duration::from_secs(180);
 
 /// One live log session of a lease. Stopping it drains what it holds (bounded) and closes it.
 pub trait LogSink: Send {
@@ -40,8 +42,12 @@ pub trait LogSink: Send {
 pub enum StartError {
     /// The stream folder is still held by a draining session (SG45): try again.
     Busy,
-    /// Any other refusal. The lease's logs are off for this container with this reason (SG46, SG50).
+    /// A refusal that may change while the container runs (the chain unreadable, no grant yet, a
+    /// node down): tried again (SG50).
     Refused(String),
+    /// A refusal that cannot change for this container (for example, a grant for another lease): not
+    /// tried again for this container.
+    Final(String),
 }
 
 /// Starts a lease's session for one container. `Ok(None)` means the lease's logs are off (the
@@ -61,7 +67,7 @@ struct Lease {
     workloads: HashSet<String>,
     /// The ticket of the session being started or running, when there is one.
     ticket: Option<Ticket>,
-    /// The container whose start was refused. It is not tried again while it runs (SG50).
+    /// The container whose start was refused for good. It is not tried again (SG50).
     refused: Option<String>,
 }
 
@@ -107,7 +113,7 @@ impl WorkloadObserver for LogObserver {
         if lease.ticket.is_some() {
             return;
         }
-        // SG50: this container's start was refused; a new container gets its own attempt.
+        // SG50: this container's start was refused for good; a new container gets its own attempt.
         if lease.refused.as_deref() == Some(container_id) {
             return;
         }
@@ -163,8 +169,10 @@ fn is_current(state: &Mutex<State>, lease_id: u64, ticket: Ticket) -> bool {
         .is_some_and(|lease| lease.ticket == Some(ticket))
 }
 
-/// Starts the lease's session for one container under its ticket and attaches it. SG45: a busy folder
-/// is retried for a bounded time. SG48: each try first checks the run is still wanted.
+/// Starts the lease's session for one container under its ticket and attaches it. A start that is
+/// refused or finds the folder busy is tried again while the container runs (SG45, SG50), with a
+/// growing delay up to `RETRY_MAX`. Each try first checks the run is still wanted (SG48). The reason
+/// is logged when it changes.
 fn start_and_attach(
     starter: &dyn SessionStarter,
     registry: &SessionRegistry<Box<dyn LogSink>>,
@@ -174,11 +182,13 @@ fn start_and_attach(
     container: &str,
 ) {
     let key = lease_id.to_string();
-    for attempt in 0..RETRY_ATTEMPTS {
+    let mut delay = RETRY_FIRST;
+    let mut last_reason: Option<String> = None;
+    loop {
         if !is_current(state, lease_id, ticket) {
             return;
         }
-        match starter.start(lease_id, container) {
+        let reason = match starter.start(lease_id, container) {
             Ok(Some(sink)) => {
                 // Attach under the state lock: an end that landed during the start hands the session back.
                 let late = {
@@ -190,40 +200,30 @@ fn start_and_attach(
                 }
                 return;
             }
-            Ok(None) => {
-                give_up(
-                    state,
-                    registry,
-                    lease_id,
-                    ticket,
-                    container,
-                    "the lease's logs are off",
-                );
-                return;
-            }
-            Err(StartError::Refused(reason)) => {
+            Ok(None) => "the lease's logs are off".to_string(),
+            Err(StartError::Refused(reason)) => reason,
+            Err(StartError::Final(reason)) => {
                 give_up(state, registry, lease_id, ticket, container, &reason);
                 return;
             }
-            Err(StartError::Busy) => {
-                if attempt + 1 < RETRY_ATTEMPTS {
-                    thread::sleep(RETRY_EVERY);
-                }
-            }
+            Err(StartError::Busy) => "the stream folder is held by a draining session".to_string(),
+        };
+        if last_reason.as_deref() != Some(reason.as_str()) {
+            tracing::warn!(
+                lease_id,
+                container_id = container,
+                reason = reason.as_str(),
+                "tenant logs not started yet; trying again while the container runs"
+            );
+            last_reason = Some(reason);
         }
+        thread::sleep(delay);
+        delay = (delay * 2).min(RETRY_MAX);
     }
-    give_up(
-        state,
-        registry,
-        lease_id,
-        ticket,
-        container,
-        "the stream folder stayed busy",
-    );
 }
 
-/// A start that will not happen gives its slot back (SG46) and remembers the container, so it is not
-/// tried again while that container runs (SG50). The reason is logged.
+/// A start that cannot change for this container gives its slot back (SG46) and is not tried again
+/// for it (SG50). The reason is logged.
 fn give_up(
     state: &Mutex<State>,
     registry: &SessionRegistry<Box<dyn LogSink>>,
@@ -246,7 +246,7 @@ fn give_up(
         lease_id,
         container_id = container,
         reason,
-        "tenant logs not started for this run"
+        "tenant logs not started for this container"
     );
 }
 
@@ -262,6 +262,8 @@ mod tests {
         Refuse,
         /// A session that counts its stops.
         Start(Arc<AtomicUsize>),
+        /// A refusal that cannot change for the container.
+        Final,
     }
 
     struct FakeStarter {
@@ -298,6 +300,9 @@ mod tests {
             match lock(&self.script).pop_front() {
                 Some(Step::Busy) => Err(StartError::Busy),
                 Some(Step::Refuse) => Err(StartError::Refused("no grant".to_string())),
+                Some(Step::Final) => {
+                    Err(StartError::Final("a grant for another lease".to_string()))
+                }
                 Some(Step::Start(stops)) => {
                     self.sessions.fetch_add(1, Ordering::SeqCst);
                     Ok(Some(Box::new(CountingSink(stops))))
@@ -398,10 +403,28 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_container_is_not_tried_again_but_a_new_one_is() {
-        // SG50: a refusal for c1 is not retried while c1 runs; a new container c2 gets its own attempt.
+    fn a_refused_start_is_tried_again_while_the_container_runs() {
+        // SG50: a refusal that may change is tried again while the container runs.
         let stops = Arc::new(AtomicUsize::new(0));
         let starter = FakeStarter::new(vec![Step::Refuse, Step::Start(Arc::clone(&stops))]);
+        let observer = LogObserver::new(starter.clone());
+        observer.running("w1", 9, "c1");
+        wait_until(|| starter.sessions.load(Ordering::SeqCst) == 1);
+        assert_eq!(
+            starter.starts.load(Ordering::SeqCst),
+            2,
+            "one refusal, then a start"
+        );
+        observer.ended("w1");
+        wait_until(|| stops.load(Ordering::SeqCst) == 1);
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_final_refusal_is_not_tried_again_for_its_container_but_a_new_one_is() {
+        // SG50: a refusal that cannot change is final for its container; a new container tries again.
+        let stops = Arc::new(AtomicUsize::new(0));
+        let starter = FakeStarter::new(vec![Step::Final, Step::Start(Arc::clone(&stops))]);
         let observer = LogObserver::new(starter.clone());
         observer.running("w1", 11, "c1");
         wait_until(|| {
@@ -418,7 +441,7 @@ mod tests {
             "same container: no second try"
         );
         observer.running("w3", 11, "c2");
-        wait_until(|| starter.starts.load(Ordering::SeqCst) == 2);
+        wait_until(|| starter.sessions.load(Ordering::SeqCst) == 1);
         assert_eq!(
             starter.starts.load(Ordering::SeqCst),
             2,
