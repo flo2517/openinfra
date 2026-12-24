@@ -1067,6 +1067,10 @@ pub struct ExecutorSettings {
     /// its own hard ceiling.
     #[serde(default = "default_vm_disk_limit_bytes")]
     pub vm_disk_limit_bytes: u64,
+    /// ADR-079 amendment 1: the subnet the VMs' /30s are cut from, one per slot. No
+    /// default: the VM backend refuses to start without it.
+    #[serde(default)]
+    pub vm_subnet: Option<String>,
     /// ADR-033 §7 / issue #168 point 4: the operator's explicit opt-in to
     /// running the VM execution backend at all, distinct from
     /// `max_vm_workloads`. The ADR is explicit that hardware capability
@@ -1174,6 +1178,7 @@ impl Default for ExecutorSettings {
             cloud_hypervisor_binary: default_cloud_hypervisor_binary(),
             vm_sockets_dir: default_vm_sockets_dir(),
             vm_disk_limit_bytes: default_vm_disk_limit_bytes(),
+            vm_subnet: None,
             // ADR-033 §7: off by default even on KVM-capable hardware --
             // see this field's own doc comment.
             vm_enabled: false,

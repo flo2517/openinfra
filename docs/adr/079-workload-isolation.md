@@ -192,3 +192,25 @@ fails. It is not moved to the shared network, where the tenant's application wou
 - **Docker `internal` networks.** They remove internet access too.
 - **Rules inside each workload's namespace.** Leaves a window at start and needs a privileged helper
   per workload.
+
+## Amendment 1: VM addresses and isolation (Proposed)
+
+Status: Proposed. Accepted by the coordinator once security has read it.
+
+Virtual machines (ADR-033) get network access too, so they follow the same isolation as containers,
+with their own addressing.
+
+1. **Subnet.** The operator sets `OPENINFRA_AGENT_VM_SUBNET` to one IPv4 network, for example
+   `10.200.0.0/24`. There is no default: the VM backend refuses to start without it. The prefix is
+   `/16` to `/28`, the network address must be given, and the subnet must hold one `/30` per VM slot
+   the Agent may run (`max_vm_workloads`). A subnet that overlaps a network the host already has
+   (its interfaces, its containers' bridges included) is refused at start.
+2. **Per VM.** Each VM takes the `/30` of its slot. Its tap is its own, with no bridge, so guests share
+   no network segment. The Agent's end of the pair is the guest's gateway, and the guest's end is its
+   address.
+3. **Firewall.** The same isolation rules containers have apply to each tap: no connection to the
+   host or to its private, link-local (cloud metadata), reserved or documentation ranges, and no
+   connection to another guest. The rules also check the source: a tap may only send from its own
+   guest address (anti-spoofing). The rules are loaded before the VM starts. If they cannot be
+   loaded, the VM does not start.
+4. **Tests.** CI checks that a guest cannot reach the host's own services or a second guest.

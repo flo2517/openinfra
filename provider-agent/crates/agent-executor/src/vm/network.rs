@@ -1,0 +1,220 @@
+//! VM addresses (ADR-079 amendment 1): the operator's `OPENINFRA_AGENT_VM_SUBNET` is split
+//! into one /30 per VM slot. Each VM gets its own tap and its own /30, so guests share no
+//! network segment: the Agent's end of the pair is the gateway, the guest's end its address.
+
+use std::net::Ipv4Addr;
+
+use crate::ExecutorError;
+
+/// Smallest and largest prefix the operator's subnet may have.
+const MIN_SUBNET_PREFIX: u8 = 16;
+const MAX_SUBNET_PREFIX: u8 = 28;
+
+/// One VM's addresses, from its own /30.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VmAddresses {
+    /// The Agent's end of the pair: the guest's gateway, on its tap.
+    pub gateway: Ipv4Addr,
+    /// The guest's address.
+    pub guest: Ipv4Addr,
+    /// The prefix of the /30 both ends sit in.
+    pub prefix: u8,
+}
+
+/// The operator's subnet, split by slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VmSubnet {
+    network: Ipv4Addr,
+    prefix: u8,
+}
+
+impl VmSubnet {
+    /// Parses `a.b.c.d/len`, requires a host-aligned network address, and checks that the
+    /// subnet holds one /30 per slot the Agent may run.
+    pub fn parse(text: &str, slots: usize) -> Result<Self, ExecutorError> {
+        let refuse =
+            |reason: String| ExecutorError::InvalidRequest(format!("VM subnet {text}: {reason}"));
+        let (address, prefix) = text
+            .split_once('/')
+            .ok_or_else(|| refuse("it is not in a.b.c.d/len form".to_string()))?;
+        let address: Ipv4Addr = address
+            .parse()
+            .map_err(|_| refuse("its address is not an IPv4 address".to_string()))?;
+        let prefix: u8 = prefix
+            .parse()
+            .map_err(|_| refuse("its prefix is not a number".to_string()))?;
+        if !(MIN_SUBNET_PREFIX..=MAX_SUBNET_PREFIX).contains(&prefix) {
+            return Err(refuse(format!(
+                "its prefix /{prefix} is outside /{MIN_SUBNET_PREFIX} to /{MAX_SUBNET_PREFIX}"
+            )));
+        }
+        let network = Ipv4Addr::from(u32::from(address) & mask(prefix));
+        if network != address {
+            return Err(refuse("its address is not the network address".to_string()));
+        }
+        let subnet = Self { network, prefix };
+        let capacity = subnet.slot_capacity();
+        if capacity < slots as u64 {
+            return Err(refuse(format!(
+                "it holds {capacity} VM slots, fewer than the {slots} the Agent may run"
+            )));
+        }
+        Ok(subnet)
+    }
+
+    /// The number of /30s the subnet holds.
+    pub fn slot_capacity(&self) -> u64 {
+        1u64 << (30 - u32::from(self.prefix))
+    }
+
+    /// The /30 of `slot`, with the gateway and the guest address.
+    pub fn addresses_for(&self, slot: u32) -> Result<VmAddresses, ExecutorError> {
+        if u64::from(slot) >= self.slot_capacity() {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "VM slot {slot} is outside the {} slots of the VM subnet",
+                self.slot_capacity()
+            )));
+        }
+        let base = u32::from(self.network) + slot * 4;
+        Ok(VmAddresses {
+            gateway: Ipv4Addr::from(base + 1),
+            guest: Ipv4Addr::from(base + 2),
+            prefix: 30,
+        })
+    }
+
+    /// Refuses a subnet that overlaps a network the host already has (its interfaces,
+    /// its containers' bridges included).
+    pub fn check_no_overlap(&self, host_networks: &[(Ipv4Addr, u8)]) -> Result<(), ExecutorError> {
+        for (address, prefix) in host_networks {
+            if overlaps(self.network, self.prefix, *address, *prefix) {
+                return Err(ExecutorError::InvalidRequest(format!(
+                    "VM subnet {}/{} overlaps the host network {address}/{prefix}",
+                    self.network, self.prefix
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn mask(prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - u32::from(prefix))
+    }
+}
+
+/// Whether two IPv4 networks share an address.
+pub fn overlaps(a: Ipv4Addr, a_prefix: u8, b: Ipv4Addr, b_prefix: u8) -> bool {
+    let shorter = a_prefix.min(b_prefix);
+    (u32::from(a) & mask(shorter)) == (u32::from(b) & mask(shorter))
+}
+
+/// The IPv4 networks of this host's interfaces, read with getifaddrs.
+pub fn host_ipv4_networks() -> Result<Vec<(Ipv4Addr, u8)>, ExecutorError> {
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills `head` with a list we free below with freeifaddrs.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return Err(ExecutorError::Engine(format!(
+            "listing the host's interfaces: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let mut networks = Vec::new();
+    let mut entry = head;
+    while !entry.is_null() {
+        // SAFETY: each entry stays valid until freeifaddrs; the fields read here are plain data.
+        let ifa = unsafe { &*entry };
+        if !ifa.ifa_addr.is_null() && !ifa.ifa_netmask.is_null() {
+            let family = unsafe { (*ifa.ifa_addr).sa_family } as i32;
+            if family == libc::AF_INET {
+                let address = unsafe {
+                    (*(ifa.ifa_addr as *const libc::sockaddr_in))
+                        .sin_addr
+                        .s_addr
+                };
+                let netmask = unsafe {
+                    (*(ifa.ifa_netmask as *const libc::sockaddr_in))
+                        .sin_addr
+                        .s_addr
+                };
+                let address = Ipv4Addr::from(u32::from_be(address));
+                let prefix = u32::from_be(netmask).count_ones() as u8;
+                networks.push((Ipv4Addr::from(u32::from(address) & mask(prefix)), prefix));
+            }
+        }
+        entry = ifa.ifa_next;
+    }
+    // SAFETY: `head` came from getifaddrs and is freed exactly once.
+    unsafe { libc::freeifaddrs(head) };
+    Ok(networks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_slot_gets_its_own_slash_30_with_a_gateway_and_a_guest() {
+        let subnet = VmSubnet::parse("10.200.0.0/24", 64).expect("subnet");
+        assert_eq!(subnet.slot_capacity(), 64);
+        let first = subnet.addresses_for(0).expect("slot 0");
+        assert_eq!(first.gateway, Ipv4Addr::new(10, 200, 0, 1));
+        assert_eq!(first.guest, Ipv4Addr::new(10, 200, 0, 2));
+        assert_eq!(first.prefix, 30);
+        let second = subnet.addresses_for(1).expect("slot 1");
+        assert_eq!(second.gateway, Ipv4Addr::new(10, 200, 0, 5));
+        assert_eq!(second.guest, Ipv4Addr::new(10, 200, 0, 6));
+        assert!(
+            subnet.addresses_for(64).is_err(),
+            "slot 64 is outside a /24"
+        );
+    }
+
+    #[test]
+    fn a_subnet_too_small_for_the_slots_is_refused() {
+        assert!(
+            VmSubnet::parse("10.200.0.0/28", 5).is_err(),
+            "a /28 holds four /30s"
+        );
+        assert!(VmSubnet::parse("10.200.0.0/28", 4).is_ok());
+    }
+
+    #[test]
+    fn a_subnet_must_be_a_network_address_and_a_sane_prefix() {
+        assert!(
+            VmSubnet::parse("10.200.0.5/24", 1).is_err(),
+            "host bits set"
+        );
+        assert!(
+            VmSubnet::parse("10.200.0.0/8", 1).is_err(),
+            "/8 is too large"
+        );
+        assert!(
+            VmSubnet::parse("10.200.0.0/30", 1).is_err(),
+            "/30 is too small"
+        );
+        assert!(VmSubnet::parse("not-a-subnet", 1).is_err());
+    }
+
+    #[test]
+    fn a_subnet_overlapping_a_host_network_is_refused() {
+        let subnet = VmSubnet::parse("172.20.0.0/16", 4).expect("subnet");
+        assert!(subnet
+            .check_no_overlap(&[(Ipv4Addr::new(172, 20, 5, 0), 24)])
+            .is_err());
+        assert!(subnet
+            .check_no_overlap(&[(Ipv4Addr::new(10, 0, 0, 0), 8)])
+            .is_ok());
+    }
+
+    #[test]
+    fn the_host_networks_include_the_loopback() {
+        let networks = host_ipv4_networks().expect("interfaces");
+        assert!(networks
+            .iter()
+            .any(|(address, prefix)| *address == Ipv4Addr::new(127, 0, 0, 0) && *prefix == 8));
+    }
+}

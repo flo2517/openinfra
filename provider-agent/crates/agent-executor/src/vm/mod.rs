@@ -24,6 +24,7 @@
 pub mod cloud_hypervisor;
 pub mod disk;
 pub mod image;
+pub mod network;
 pub mod seed;
 pub mod tap;
 
