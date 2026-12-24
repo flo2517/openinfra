@@ -4,6 +4,8 @@ The local Compose stack runs the Provider Agent as a near-unprivileged service: 
 
 **Key file permissions.** The Agent creates `identity.key`, `identity.key.mldsa` and `encryption.key` with mode `0600`, and refuses to load any of them if the group or others have any access to it. The error names the file and the command that fixes it (`chmod 600 <file>`). This matters when you copy or restore a key: a plain copy, a Kubernetes secret mount at its default mode, or a Windows drive mounted in WSL without metadata shows a wider mode.
 
+**State directory permissions.** The Agent sets the directory at `executor.state_path` to mode `0700` every time it opens it, and does not start if it cannot: that directory also holds its TLS private key. Give the Agent a directory of its own there, not one shared with other programs.
+
 The Agent listens on `127.0.0.1:50052` at the host boundary and advertises `https://provider-agent:50052` inside the Compose network. It starts only after the Control Plane and Docker proxy are healthy. Its healthcheck verifies persistent initialization and the local gRPC listener; application RPCs remain protected by mandatory mTLS.
 
 ## Which Portals the Agent obeys

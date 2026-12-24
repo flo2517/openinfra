@@ -78,6 +78,8 @@ pub enum LocalStateError {
     CorruptRotationKey,
     #[error("a different rotation binding is already stored for lease {0}")]
     RotationBindingConflict(String),
+    #[error("the state directory {path} cannot be made private to its owner (0700): {error}")]
+    PrivateDirectory { path: String, error: String },
     #[error("local state storage failed: {0}")]
     Storage(#[from] sled::Error),
     #[error("stored heartbeat sequence is corrupt")]
@@ -682,6 +684,13 @@ pub struct LocalState {
 
 impl LocalState {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LocalStateError> {
+        // The store holds the Agent's TLS private key (ADR-027 §5).
+        crate::keyfile::ensure_private_directory(path.as_ref()).map_err(|error| {
+            LocalStateError::PrivateDirectory {
+                path: path.as_ref().display().to_string(),
+                error: error.to_string(),
+            }
+        })?;
         let database = sled::open(path)?;
         let workloads = database.open_tree(WORKLOAD_TREE)?;
         let metering = database.open_tree(METERING_TREE)?;
@@ -2232,6 +2241,24 @@ mod tests {
         releaser.join().expect("releaser thread");
         // The waited-out open yields a fully usable store.
         assert_eq!(state.next_heartbeat_sequence().expect("sequence"), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_older_state_directory_becomes_private_and_keeps_its_content() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = tempfile::tempdir().expect("temporary directory");
+        let path = base.path().join("state");
+        {
+            let state = open_local_state(&path);
+            assert_eq!(state.next_heartbeat_sequence().expect("first sequence"), 1);
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let state = open_local_state(&path);
+        assert_eq!(state.next_heartbeat_sequence().expect("second sequence"), 2);
+        let mode = std::fs::metadata(&path).expect("metadata").permissions();
+        assert_eq!(mode.mode() & 0o7777, 0o700);
     }
 
     #[test]

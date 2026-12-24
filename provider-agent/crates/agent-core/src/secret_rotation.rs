@@ -261,6 +261,7 @@ impl SledVersions {
     /// directory at `path`. The directory is separate from the workload state
     /// so that secret versions never share a file with values.
     pub fn open(path: &Path) -> Result<Self, Failed> {
+        crate::keyfile::ensure_private_directory(path).map_err(|_| Failed)?;
         let db = sled::open(path).map_err(|_| Failed)?;
         let tree = db.open_tree("secret_versions").map_err(|_| Failed)?;
         Ok(Self {

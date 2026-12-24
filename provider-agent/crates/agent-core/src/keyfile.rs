@@ -84,6 +84,31 @@ pub fn sync_directory_of(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Creates the directory, or tightens an existing one, so that only its owner
+/// can enter it (0700). It fails when the mode cannot be changed: the caller
+/// is about to keep private data there.
+#[cfg(unix)]
+pub fn ensure_private_directory(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+        _ => {}
+    }
+    if fs::metadata(path)?.permissions().mode() & 0o7777 == 0o700 {
+        return Ok(());
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(not(unix))]
+pub fn ensure_private_directory(path: &Path) -> io::Result<()> {
+    fs::create_dir_all(path)
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -132,5 +157,25 @@ mod tests {
             read_private_key(&link),
             Err(KeyFileError::Exposed { mode: 0o644, .. })
         ));
+    }
+
+    #[test]
+    fn a_private_directory_is_created_or_tightened() {
+        let base = tempfile::tempdir().unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+
+        let created = base.path().join("parent/state");
+        ensure_private_directory(&created).unwrap();
+        assert_eq!(mode(&created), 0o700);
+
+        for before in [0o755, 0o770, 0o2775, 0o600] {
+            fs::set_permissions(&created, fs::Permissions::from_mode(before)).unwrap();
+            ensure_private_directory(&created).unwrap();
+            assert_eq!(mode(&created), 0o700, "from {before:o}");
+        }
+
+        let file = base.path().join("file");
+        fs::write(&file, b"kept").unwrap();
+        assert!(ensure_private_directory(&file.join("state")).is_err());
     }
 }
