@@ -250,5 +250,22 @@ with their own addressing.
     connect to, read from, or signal another VM, with or without Landlock, and that all three work when
     the uids are shared.
 9. **Start and stop.** The guard is loaded before the VMM starts; a failed load, or any later failed
-   step, removes what was done. Remove deletes the guard tables, the seed, the guard file, the slot
-   record and the folder.
+   step, removes what was done. Remove deletes the guard tables, the seed, the guard file, the serial
+   log, the copy, the API socket and its lock (cloud-hypervisor writes `<socket>.lock`, which a killed
+   VMM does not remove), the slot record and the folder. A folder that still holds a file keeps its
+   slot record, so the uid is not reused.
+13. **VM config on the command line (cloud-hypervisor v55).** The VMM is started with its CPU, memory,
+    disk, seed, network, serial and firmware settings as command-line arguments. The Agent sends no
+    `vm.create`: v55 creates the VM at start-up from the command line, and a later `vm.create` is refused
+    with "VM is already created". The Agent then sends `vm.boot` only when the VM is not running. The
+    firmware is `OPENINFRA_AGENT_VM_FIRMWARE`, a file the Agent checks at start; v55 requires `--firmware`
+    or `--kernel` on the command line. The API is served under `/api/v1/`. The serial output goes to
+    `api.serial.log` in the VM's folder, so a failed boot can be read without a console.
+14. **Agent-path proof.** On the boot-proof runner, the Agent itself deploys a guest image (cloud-init on,
+    an HTTP server on port 8080 and an isolation probe). The proof checks that the guest answers HTTP,
+    that stop leaves nothing behind (no VMM, tap, guard table, folder or slot record), that a second start
+    reuses the freed slot and answers again, and that the isolation probe reports the host's port 9099
+    blocked and no other guest reachable on port 8080. The image copy must keep cloud-init on: a base
+    image with cloud-init disabled gives a guest with no address.
+    The `--api-socket` option of cloud-hypervisor takes `path=` or `fd=`; this amendment uses `path=`
+    (item 8).
