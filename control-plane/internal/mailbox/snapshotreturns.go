@@ -47,6 +47,12 @@ const (
 	// SnapshotReturnsPerLease is how many records a lease keeps (Amendment 8, rule 4).
 	SnapshotReturnsPerLease = 3
 
+	// DefaultSnapshotReturnBytesPerProvider is how many record bytes one provider may hold in all,
+	// and DefaultSnapshotReturnBytesTotal how many the whole route may hold. Both sit inside the
+	// mailbox's shared byte budget.
+	DefaultSnapshotReturnBytesPerProvider = 16 << 20
+	DefaultSnapshotReturnBytesTotal       = 128 << 20
+
 	// DefaultSnapshotReturnLeasesPerProvider is how many leases one provider may hold places for at
 	// once, unless the operator sets another number. The shared byte budget is the real limit; this
 	// stops one provider from taking every place in the store.
@@ -75,6 +81,8 @@ var (
 	ErrReturnLeaseBytes     = errors.New("mailbox: the return would exceed the lease's byte budget")
 	ErrReturnProviderLeases = errors.New("mailbox: the provider already holds its share of return leases")
 	ErrReturnNotStarted     = errors.New("mailbox: the lease has not started; a return for it is refused")
+	ErrReturnProviderBytes  = errors.New("mailbox: the provider's return records would exceed its byte share")
+	ErrReturnStoreBytes     = errors.New("mailbox: the return records would exceed the route's byte total")
 )
 
 // snapshotReturn is a decoded record: its fixed bytes, its signature and, when inline, its sealed bytes.
@@ -181,14 +189,20 @@ type SnapshotReturnStore struct {
 	leases         map[uint64]*snapshotReturnLease
 	maxLeases      int
 	maxPerProvider int
+	// maxBytesPerProvider and maxBytesTotal bound the record bytes one provider may hold, and the
+	// bytes the whole store may hold.
+	maxBytesPerProvider int
+	maxBytesTotal       int
 }
 
 // NewSnapshotReturnStore builds an empty store.
 func NewSnapshotReturnStore(maxLeases int) *SnapshotReturnStore {
 	return &SnapshotReturnStore{
-		leases:         make(map[uint64]*snapshotReturnLease),
-		maxLeases:      maxLeases,
-		maxPerProvider: DefaultSnapshotReturnLeasesPerProvider,
+		leases:              make(map[uint64]*snapshotReturnLease),
+		maxLeases:           maxLeases,
+		maxPerProvider:      DefaultSnapshotReturnLeasesPerProvider,
+		maxBytesPerProvider: DefaultSnapshotReturnBytesPerProvider,
+		maxBytesTotal:       DefaultSnapshotReturnBytesTotal,
 	}
 }
 
@@ -227,6 +241,20 @@ func (s *SnapshotReturnStore) Put(lease, sequence uint64, raw []byte, provider [
 	if sequence == 0 || sequence <= highest {
 		return ErrReturnSequenceReused
 	}
+	// Every refusal is decided before the lease is created, so a refused first record takes no place.
+	held := 0
+	if ok {
+		held = l.bytes
+	}
+	if held+len(raw) > MaxSnapshotReturnBytesPerLease {
+		return ErrReturnLeaseBytes
+	}
+	if s.bytesLocked()+len(raw) > s.maxBytesTotal {
+		return ErrReturnStoreBytes
+	}
+	if s.providerBytesLocked(provider)+len(raw) > s.maxBytesPerProvider {
+		return ErrReturnProviderBytes
+	}
 	if !ok {
 		if s.providerLeasesLocked(provider) >= s.maxPerProvider {
 			return ErrReturnProviderLeases
@@ -236,9 +264,6 @@ func (s *SnapshotReturnStore) Put(lease, sequence uint64, raw []byte, provider [
 		}
 		l = &snapshotReturnLease{provider: provider, end: end}
 		s.leases[lease] = l
-	}
-	if l.bytes+len(raw) > MaxSnapshotReturnBytesPerLease {
-		return ErrReturnLeaseBytes
 	}
 	l.entries = append(l.entries, snapshotReturnEntry{sequence: sequence, raw: append([]byte(nil), raw...)})
 	l.bytes += len(raw)
@@ -301,9 +326,25 @@ func (s *SnapshotReturnStore) providerLeasesLocked(provider [32]byte) int {
 func (s *SnapshotReturnStore) Bytes() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.bytesLocked()
+}
+
+// bytesLocked is what the whole store holds (lock held).
+func (s *SnapshotReturnStore) bytesLocked() int {
 	total := 0
 	for _, l := range s.leases {
 		total += l.bytes
+	}
+	return total
+}
+
+// providerBytesLocked is what one provider's leases hold (lock held).
+func (s *SnapshotReturnStore) providerBytesLocked(provider [32]byte) int {
+	total := 0
+	for _, l := range s.leases {
+		if l.provider == provider {
+			total += l.bytes
+		}
 	}
 	return total
 }
@@ -439,7 +480,7 @@ func (s *Server) putSnapshotReturn(w http.ResponseWriter, r *http.Request, rest 
 		writeError(w, http.StatusGone, err.Error())
 	case ErrReturnSequenceReused, ErrReturnLeaseEnd:
 		writeError(w, http.StatusConflict, err.Error())
-	case ErrReturnLeaseBytes, ErrReturnProviderLeases:
+	case ErrReturnLeaseBytes, ErrReturnProviderLeases, ErrReturnProviderBytes:
 		writeError(w, http.StatusTooManyRequests, err.Error())
 	default:
 		writeError(w, http.StatusInsufficientStorage, err.Error())

@@ -392,3 +392,53 @@ func TestTheRouteTotalDefaultsToFourThousandNinetySix(t *testing.T) {
 		t.Fatalf("a quarter of the total = %d, below the default per-provider %d", got, DefaultSnapshotReturnLeasesPerProvider)
 	}
 }
+
+func TestTheByteSharesAndTotalAreTheDefaults(t *testing.T) {
+	if DefaultSnapshotReturnBytesPerProvider != 16<<20 || DefaultSnapshotReturnBytesTotal != 128<<20 {
+		t.Fatalf("byte limits = %d per provider and %d in all, want 16 MiB and 128 MiB",
+			DefaultSnapshotReturnBytesPerProvider, DefaultSnapshotReturnBytesTotal)
+	}
+	store := NewSnapshotReturnStore(8)
+	if store.maxBytesPerProvider != DefaultSnapshotReturnBytesPerProvider || store.maxBytesTotal != DefaultSnapshotReturnBytesTotal {
+		t.Fatal("a new store must take the default byte limits")
+	}
+}
+
+func TestOneProviderIsHeldToItsByteShare(t *testing.T) {
+	store := NewSnapshotReturnStore(8)
+	store.maxBytesPerProvider = 10
+	greedy := [32]byte{0x01}
+	other := [32]byte{0x02}
+	if err := store.Put(1, 1, make([]byte, 6), greedy, 500, 1000); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(2, 1, make([]byte, 6), greedy, 500, 1000); err != ErrReturnProviderBytes {
+		t.Fatalf("a provider past its byte share = %v, want ErrReturnProviderBytes", err)
+	}
+	if err := store.Put(3, 1, make([]byte, 6), other, 500, 1000); err != nil {
+		t.Fatalf("another provider within its share = %v, want nil", err)
+	}
+}
+
+func TestTheRouteTotalBytesAreBounded(t *testing.T) {
+	store := NewSnapshotReturnStore(8)
+	store.maxBytesTotal = 10
+	if err := store.Put(1, 1, make([]byte, 6), [32]byte{0x01}, 500, 1000); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(2, 1, make([]byte, 6), [32]byte{0x02}, 500, 1000); err != ErrReturnStoreBytes {
+		t.Fatalf("the route past its byte total = %v, want ErrReturnStoreBytes", err)
+	}
+}
+
+func TestARecordRefusedForBytesTakesNoPlace(t *testing.T) {
+	// The refused first record must not leave an empty lease holding one of the few places.
+	store := NewSnapshotReturnStore(1)
+	store.maxBytesTotal = 4
+	if err := store.Put(7, 1, make([]byte, 5), [32]byte{0x01}, 500, 1000); err != ErrReturnStoreBytes {
+		t.Fatalf("an oversize first record = %v, want ErrReturnStoreBytes", err)
+	}
+	if err := store.Put(8, 1, make([]byte, 2), [32]byte{0x02}, 500, 1000); err != nil {
+		t.Fatalf("the place after a refused record = %v, want nil", err)
+	}
+}
