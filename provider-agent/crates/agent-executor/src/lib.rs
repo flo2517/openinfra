@@ -12049,6 +12049,7 @@ mod il4_reference_tests {
     }
 }
 
+#[cfg(test)]
 mod passwd_uid_tests {
     use super::passwd_uid;
 
