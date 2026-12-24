@@ -1091,6 +1091,34 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     )?);
     let inventory_manager = Arc::new(InventoryManager::new());
     let local_state = Arc::new(LocalState::open(&config.executor.state_path)?);
+    // ADR-075 Amendment 2: the epoch timer reads the finalized epoch of every managed database this
+    // Agent holds. Behind OPENINFRA_AGENT_MANAGED_DATABASES, off by default: with the switch off nothing
+    // is read.
+    if let Some(verifier) = chain_verifier.clone() {
+        let switch = agent_pgdb::epoch_source::managed_databases_switch(
+            std::env::var(agent_pgdb::epoch_source::MANAGED_DATABASES_ENV)
+                .ok()
+                .as_deref(),
+        );
+        if switch {
+            match verifier.signing_genesis_hash().await {
+                Ok(genesis) => {
+                    let _timer = agent_pgdb::epoch_source::start_epoch_timer(
+                        true,
+                        verifier,
+                        genesis,
+                        Arc::new(agent_pgdb::epoch_source::EpochBoard::new()),
+                        local_state.clone(),
+                        std::time::Duration::from_secs(5),
+                    );
+                    info!("the managed database epoch timer is on");
+                }
+                Err(error) => {
+                    warn!(%error, "the managed database epoch timer could not read the genesis hash")
+                }
+            }
+        }
+    }
     // Every provider-signed write is for this account, the one the provider
     // was registered under; the identity key signs for it (ADR-044 §1.2,
     // and through `act_as` once rotated). Derived once, whenever a verifier
@@ -3370,6 +3398,7 @@ async fn workload_bandwidth_usage(
     agent_executor::collect_workload_bandwidth(state, &engine)
         .await
         .into_iter()
+        .filter(|(workload_id, _)| !agent_core::local_state::is_database_record_id(workload_id))
         .filter_map(|(workload_id, reading)| {
             let window_started_at = match reading
                 .window_started_at
@@ -3419,6 +3448,9 @@ fn workload_status_summary(state: &LocalState) -> Vec<controlplanev1::WorkloadSt
     };
     workloads
         .into_iter()
+        // DP13/DP10: a managed database's record is not a tenant workload; the Control Plane has no
+        // workload of that id, so it is left out of the heartbeat instead of confusing its view.
+        .filter(|record| !agent_core::local_state::is_database_record_id(&record.workload_id))
         .map(|record| controlplanev1::WorkloadStatusSummary {
             workload_id: record.workload_id,
             phase: map_workload_phase(record.phase) as i32,
@@ -3444,6 +3476,10 @@ fn map_workload_phase(
         WorkloadPhase::Stopped => Wire::Stopped,
         WorkloadPhase::Failed => Wire::Failed,
         WorkloadPhase::Lost => Wire::Lost,
+        // A retained database volume is an ended database: the Control Plane sees it as stopped.
+        WorkloadPhase::Retained => Wire::Stopped,
+        // DP26: a database the write gate paused is not running; the Control Plane sees it as stopped.
+        WorkloadPhase::Fenced => Wire::Stopped,
     }
 }
 

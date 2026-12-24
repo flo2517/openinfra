@@ -759,7 +759,11 @@ type DatabaseBlock struct {
 	// means a fresh volume. A non-empty value is refused by the Agent until the reuse path is
 	// accepted. Today the refusal comes from the database gate (field 19 is refused by default and
 	// no admission is wired); the explicit refusal of this field is kept for when that gate lifts.
-	ReuseLeaseId  string `protobuf:"bytes,12,opt,name=reuse_lease_id,json=reuseLeaseId,proto3" json:"reuse_lease_id,omitempty"`
+	ReuseLeaseId string `protobuf:"bytes,12,opt,name=reuse_lease_id,json=reuseLeaseId,proto3" json:"reuse_lease_id,omitempty"`
+	// ADR-075 Amendment 2: the tenant's random 32-byte group id, drawn once when the group is created
+	// and kept by the tenant. The resource id of the database's epoch record is derived from it.
+	// Empty, short or all-zero is refused. Covered by the lease's commitment through the signed spec.
+	GroupId       []byte `protobuf:"bytes,13,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -876,6 +880,13 @@ func (x *DatabaseBlock) GetReuseLeaseId() string {
 		return x.ReuseLeaseId
 	}
 	return ""
+}
+
+func (x *DatabaseBlock) GetGroupId() []byte {
+	if x != nil {
+		return x.GroupId
+	}
+	return nil
 }
 
 // The layers of one image, named by the digest of its manifest. The manifest
@@ -2537,7 +2548,7 @@ const file_openinfra_agent_v1_agent_proto_rawDesc = "" +
 	"\fimage_layers\x18\x11 \x01(\v2\x1f.openinfra.agent.v1.ImageLayersR\vimageLayers\x12<\n" +
 	"\bfunction\x18\x12 \x01(\v2 .openinfra.agent.v1.FunctionSpecR\bfunction\x12=\n" +
 	"\bdatabase\x18\x13 \x01(\v2!.openinfra.agent.v1.DatabaseBlockR\bdatabase\x12*\n" +
-	"\x11tenant_public_key\x18\x14 \x01(\fR\x0ftenantPublicKey\"\xf2\x02\n" +
+	"\x11tenant_public_key\x18\x14 \x01(\fR\x0ftenantPublicKey\"\x8d\x03\n" +
 	"\rDatabaseBlock\x12\x16\n" +
 	"\x06engine\x18\x01 \x01(\tR\x06engine\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\rR\aversion\x12\x14\n" +
@@ -2553,7 +2564,8 @@ const file_openinfra_agent_v1_agent_proto_rawDesc = "" +
 	" \x01(\tR\bdatabase\x12\x1d\n" +
 	"\n" +
 	"server_key\x18\v \x01(\fR\tserverKey\x12$\n" +
-	"\x0ereuse_lease_id\x18\f \x01(\tR\freuseLeaseId\"6\n" +
+	"\x0ereuse_lease_id\x18\f \x01(\tR\freuseLeaseId\x12\x19\n" +
+	"\bgroup_id\x18\r \x01(\fR\agroupId\"6\n" +
 	"\vImageLayers\x12'\n" +
 	"\x0fmanifest_digest\x18\x01 \x01(\tR\x0emanifestDigest\"v\n" +
 	"\fFunctionSpec\x12!\n" +
