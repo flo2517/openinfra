@@ -7,7 +7,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 )
+
+// pinMu serialises every read, check and write of a pin file in this process. Without it, parallel
+// first sights each read an empty file and the last rename loses the others' pins, so a later change of a
+// lost pin would be a first sight and go unlogged.
+var pinMu sync.Mutex
 
 // pinVersion is the pin file's format. Each pin is keyed by genesis and provider account.
 // Version 2 renamed the provider field to provider_account_hex, so a version 1 file is
@@ -42,6 +48,8 @@ type pinFile struct {
 // case the new key replaces that pin. The pin protects what follows first contact: trust
 // in the ML-DSA half on first contact rests on the Ed25519 half alone (ADR-053 Amendment 4).
 func CheckPin(path string, genesis [32]byte, provider []byte, pub []byte, acceptChange bool) error {
+	pinMu.Lock()
+	defer pinMu.Unlock()
 	current := hex.EncodeToString(pub)
 	genesisHex := hex.EncodeToString(genesis[:])
 	providerHex := hex.EncodeToString(provider)
