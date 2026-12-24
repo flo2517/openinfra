@@ -31,6 +31,9 @@ import (
 // read once per ProviderListInterval, 30 PUTs per minute per source, records in
 // memory and expired after a day.
 //
+// A source gets 120 reads a minute. A missing record is a 404 only once the
+// account could have been taken, under its present key, for the warm-up.
+//
 // A list answers pages of at most MaxStoragePage records in account order, with
 // `next` while there are more, so that it is never cut short silently, and with
 // `complete` false while this mailbox has not been able to take records for the
@@ -43,6 +46,8 @@ const (
 	MaxStorageRecords = 4096
 	// MaxStoragePage bounds one page of the list.
 	MaxStoragePage = 256
+	// maxStorageReadsPerSourcePerMinute is the per-source GET budget.
+	maxStorageReadsPerSourcePerMinute = 120
 )
 
 var (
@@ -78,8 +83,12 @@ type StorageRecordStore struct {
 	providersAt  time.Time
 	// usableSince is when the list last became usable after not being so.
 	usableSince time.Time
-	warmup      time.Duration
-	puts        *sourceLimiter
+	// keySince is, per account, since when a usable list has had it live under
+	// the key it has now.
+	keySince map[[32]byte]time.Time
+	warmup   time.Duration
+	puts     *sourceLimiter
+	reads    *sourceLimiter
 }
 
 // NewStorageRecordStore returns an empty store for one chain. It refuses every
@@ -91,7 +100,9 @@ func NewStorageRecordStore(chainGenesis [32]byte) *StorageRecordStore {
 		clock:        time.Now,
 		records:      map[[32]byte]storageEntry{},
 		providers:    map[[32]byte]StorageProvider{},
+		keySince:     map[[32]byte]time.Time{},
 		puts:         newSourceLimiter(maxPutsPerSourcePerMinute),
+		reads:        newSourceLimiter(maxStorageReadsPerSourcePerMinute),
 	}
 }
 
@@ -130,10 +141,21 @@ func (s *StorageRecordStore) RefreshProviders(src StorageProviderSource) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.listUsableLocked() {
-		s.usableSince = s.clock()
+	now, usable := s.clock(), s.listUsableLocked()
+	if !usable {
+		s.usableSince = now
 	}
-	s.providers, s.providersAt = providers, s.clock()
+	keySince := make(map[[32]byte]time.Time, len(providers))
+	for account, provider := range providers {
+		if !statusLive(provider.Status) {
+			continue
+		}
+		keySince[account] = now
+		if before := s.providers[account]; usable && statusLive(before.Status) && before.Key == provider.Key {
+			keySince[account] = s.keySince[account]
+		}
+	}
+	s.providers, s.providersAt, s.keySince = providers, now, keySince
 	return nil
 }
 
@@ -240,7 +262,8 @@ func (s *StorageRecordStore) Get(account [32]byte) (wire []byte, absent bool) {
 	if held, ok := s.records[account]; ok && s.servableLocked(account, held, s.now()) {
 		return bytes.Clone(held.wire), false
 	}
-	return nil, s.completeLocked()
+	since, live := s.keySince[account]
+	return nil, s.completeLocked() && (s.warmup <= 0 || (live && s.clock().Sub(since) >= s.warmup))
 }
 
 // StorageRecordPage is one page of the list.
@@ -303,6 +326,10 @@ func (s *Server) storageListHandler(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "the list of storage records supports GET only")
 		return
 	}
+	if !s.storage.reads.allow(sourceOf(r), s.storage.clock()) {
+		writeError(w, http.StatusTooManyRequests, "too many reads from this source")
+		return
+	}
 	var after *[32]byte
 	if text := r.URL.Query().Get("after"); text != "" {
 		account, ok := parseAccount(text)
@@ -338,6 +365,10 @@ func (s *Server) storageRecordHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
+		if !s.storage.reads.allow(sourceOf(r), s.storage.clock()) {
+			writeError(w, http.StatusTooManyRequests, "too many reads from this source")
+			return
+		}
 		wire, absent := s.storage.Get(account)
 		switch {
 		case wire != nil:

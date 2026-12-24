@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -78,6 +79,9 @@ func newCloseFixture(t *testing.T, count int) (*fakeChain, roundKey, []closeVali
 			pending: map[roundKey]*pendingClose{key: {evidencedAt: time.Now().Add(-time.Minute)}},
 		}
 		chain.evidenceBy = append(chain.evidenceBy, registrar.Account())
+	}
+	for _, validator := range validators {
+		validator.pending[key].committee = slices.Clone(chain.evidenceBy)
 	}
 	return chain, key, validators
 }
@@ -242,4 +246,28 @@ func submissionsOf(validators [][32]byte) []blockchainbridge.Submission {
 		submissions[i].Validator = validator
 	}
 	return submissions
+}
+
+func TestAnIncompleteRoundClosesOnlyOnceEvidenceHasEnded(t *testing.T) {
+	chain, key, validators := newCloseFixture(t, 3)
+	for _, validator := range validators {
+		validator.pending[key].committee = append(validator.pending[key].committee, fill32(0x0F))
+	}
+
+	for block := uint64(4300); block < 4400; block++ {
+		for _, validator := range validators {
+			validator.attempt(block)
+		}
+	}
+	if got := countCloseCalls(chain); got != 0 {
+		t.Fatalf("close_round called %d times while a seat is still awaited, want 0", got)
+	}
+	for block := uint64(4400); block < 4500; block++ {
+		for _, validator := range validators {
+			validator.attempt(block)
+		}
+	}
+	if got := countCloseCalls(chain); got != 1 {
+		t.Errorf("close_round called %d times, want 1", got)
+	}
 }

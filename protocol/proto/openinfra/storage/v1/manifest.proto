@@ -16,6 +16,16 @@ message BucketManifest {
   bytes bucket_id = 3;
   uint64 sequence = 4;
   repeated BucketManifestEntry entries = 5;
+  // The holders whose address was taken from a storage record (ADR-068
+  // Amendment 3), so that no record that is not newer replaces it.
+  repeated RecordedHolder recorded = 6;
+}
+
+message RecordedHolder {
+  // As in BucketManifestEntry.holders.
+  string holder = 1;
+  // The record's signed_at, in Unix seconds.
+  uint64 signed_at = 2;
 }
 
 message BucketManifestEntry {

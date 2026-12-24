@@ -469,6 +469,23 @@ signature costs the gateway nothing.
    mailbox. The gateway's configured mailbox list must carry it.
 4. The 64-block window and the 120 per minute budget are proposals; set them with the runtime slot time.
 
+## Amendment 4 (Accepted 2026-12-23, decided by the coordinator under Florian's delegation): a gateway changes its endpoint or key in place
+
+A gateway that moved to another address or replaced its transport key had to leave the registry and
+register again. In between it did not exist for the readers of the registry.
+
+- `update(endpoint, transport_key)` (`pallet-gateway`, `call_index` 3) replaces both values of a
+  registered gateway, signed by its account. An empty endpoint is refused.
+- No money moves: the bond stays the one held at registration, even if governance changed the amount
+  for new registrations since.
+- Everything proven for the old values ends with them. The ownership proof of Amendment 1 is made
+  again for the new endpoint and key, and a request signed with the old key fails from the finalized
+  block of the change.
+- Two gateways can still name the same endpoint or key; readers go by account.
+
+Tests required: only a registered gateway updates, its bond does not move, the new values are the
+ones read, and leaving still returns exactly the bond held.
+
 ## Known limit: the join's bound (GC16)
 
 The join and the revision store are bounded at 4096 leases per gateway. A declaration is
