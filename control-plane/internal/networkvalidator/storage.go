@@ -33,7 +33,7 @@ const (
 	// dayRounds is the runtime's DAY_ROUNDS.
 	dayRounds       = 288
 	removalsPerPass = 16
-	catchUpDays     = 7
+	dayPagesPerPass = 16
 )
 
 // StorageChallenger holds the blob challenges under way. It is nil unless the
@@ -48,10 +48,12 @@ type StorageChallenger struct {
 	// first is the first finalized block the loop saw. A round already
 	// running then may have been settled before a restart.
 	first uint64
-	// sweptRound is the last round day records were looked at in, and
-	// sweptDay one plus the last day that left none to remove.
+	// sweptRound is the last round day records were looked at in, sweptDay one
+	// plus the last day they were all looked at, and sweepAfter where the look
+	// at them goes on.
 	sweptRound uint64
 	sweptDay   uint64
+	sweepAfter string
 }
 
 type storageRound struct {
@@ -216,7 +218,7 @@ func (s *StorageChallenger) settle(ctx context.Context, cfg LoopConfig, self [32
 }
 
 // sweep removes this validator's share of the day records past their
-// retention, a few each round.
+// retention, a few each round, reading the records a page at a time.
 func (s *StorageChallenger) sweep(ctx context.Context, cfg LoopConfig, head string, self [32]byte, active [][32]byte, round uint64) {
 	today := round / dayRounds
 	seat := slices.Index(active, self)
@@ -231,34 +233,40 @@ func (s *StorageChallenger) sweep(ctx context.Context, cfg LoopConfig, head stri
 		}
 		return
 	}
-	days, err := cfg.Chain.StorageDaysAt(ctx, head)
-	if err != nil {
-		cfg.Logger.Warn("networkvalidator: could not list storage days", "error", err)
-		return
-	}
-	mine := daysToRemove(days, today-retention, seat, len(active))
-	if len(mine) == 0 {
-		s.sweptDay = today + 1
-		return
-	}
-	for _, record := range mine[:min(len(mine), removalsPerPass)] {
-		if err := cfg.Registrar.RemoveStorageDay(ctx, record); err != nil {
-			cfg.Logger.Warn("networkvalidator: remove_day", "provider_id", providerIDHex(record.Node), "day", record.Day, "error", err)
+	removed := 0
+	for range dayPagesPerPass {
+		days, next, err := cfg.Chain.StorageDaysPageAt(ctx, head, s.sweepAfter)
+		if err != nil {
+			cfg.Logger.Warn("networkvalidator: could not list storage days", "error", err)
+			return
+		}
+		for _, record := range daysToRemove(days, today-retention, today, seat, len(active)) {
+			// The rest of this page is for the next round.
+			if removed == removalsPerPass {
+				return
+			}
+			if err := cfg.Registrar.RemoveStorageDay(ctx, record); err != nil {
+				cfg.Logger.Warn("networkvalidator: remove_day", "provider_id", providerIDHex(record.Node), "day", record.Day, "error", err)
+				return
+			}
+			removed++
+		}
+		s.sweepAfter = next
+		if next == "" {
+			s.sweptDay = today + 1
 			return
 		}
 	}
 }
 
 // daysToRemove are the records before firstKept that fall to the validator in
-// seat of seats.
-func daysToRemove(days []blockchainbridge.StorageDay, firstKept uint64, seat, seats int) []blockchainbridge.StorageDay {
+// seat of seats today. Each record falls to one validator, and to the next one
+// the day after, so that one that is away only delays it.
+func daysToRemove(days []blockchainbridge.StorageDay, firstKept, today uint64, seat, seats int) []blockchainbridge.StorageDay {
 	var mine []blockchainbridge.StorageDay
 	for _, record := range days {
-		if record.Day >= firstKept {
-			continue
-		}
-		share := (binary.LittleEndian.Uint64(record.Node[:8]) + record.Day) % uint64(seats)
-		if share == uint64(seat) || firstKept-record.Day > catchUpDays {
+		share := (binary.LittleEndian.Uint64(record.Node[:8]) + record.Day + today) % uint64(seats)
+		if record.Day < firstKept && share == uint64(seat) {
 			mine = append(mine, record)
 		}
 	}

@@ -176,25 +176,28 @@ type StorageDay struct {
 	Day  uint64
 }
 
-// StorageDaysAt lists the day records pallet-storage keeps at head.
-func (c *RPCClient) StorageDaysAt(ctx context.Context, head string) ([]StorageDay, error) {
+// StorageDaysPageAt returns one page of the day records pallet-storage keeps at
+// head, starting after the page that gave after, or at the first one if after
+// is empty. next is empty after the last page. There is one record per node and
+// day, so they are read a page at a time.
+func (c *RPCClient) StorageDaysPageAt(ctx context.Context, head, after string) (days []StorageDay, next string, err error) {
 	prefix := append(Twox128([]byte("BucketStorage")), Twox128([]byte("Days"))...)
-	keys, err := c.KeysWithPrefix(ctx, "0x"+hex.EncodeToString(prefix), head)
+	keys, next, err := c.keysPage(ctx, "0x"+hex.EncodeToString(prefix), after, head)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	days := make([]StorageDay, 0, len(keys))
+	days = make([]StorageDay, 0, len(keys))
 	for _, key := range keys {
 		// blake2_128(node), the node, twox64(day), the day.
 		if len(key) != len(prefix)+16+32+8+8 {
-			return nil, errors.New("blockchainbridge: a day key of an unexpected length")
+			return nil, "", errors.New("blockchainbridge: a day key of an unexpected length")
 		}
 		days = append(days, StorageDay{
 			Node: [32]byte(key[len(prefix)+16:]),
 			Day:  binary.LittleEndian.Uint64(key[len(key)-8:]),
 		})
 	}
-	return days, nil
+	return days, next, nil
 }
 
 // RemoveStorageDay removes a day record past its retention. Anyone may.

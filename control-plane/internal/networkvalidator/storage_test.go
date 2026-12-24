@@ -157,24 +157,27 @@ func TestOldStorageDaysAreSharedOut(t *testing.T) {
 	for day := uint64(80); day < 102; day++ {
 		days = append(days, blockchainbridge.StorageDay{Node: [32]byte{1}, Day: day})
 	}
-	// The first kept day is 100: 80 to 99 are past their retention, and the
-	// ones more than a week past are every validator's.
-	taken := map[uint64]int{}
-	for seat := range 3 {
-		for _, record := range daysToRemove(days, 100, seat, 3) {
-			taken[record.Day]++
+	// The first kept day is 100: each record before it falls to one validator,
+	// and to another one the next day.
+	holder := func(today uint64) map[uint64]int {
+		taken := map[uint64]int{}
+		for seat := range 3 {
+			for _, record := range daysToRemove(days, 100, today, seat, 3) {
+				if _, twice := taken[record.Day]; twice {
+					t.Fatalf("day %d falls to two validators", record.Day)
+				}
+				taken[record.Day] = seat
+			}
 		}
+		return taken
 	}
-	for day := uint64(80); day < 102; day++ {
-		want := 0
-		switch {
-		case day < 93:
-			want = 3
-		case day < 100:
-			want = 1
-		}
-		if taken[day] != want {
-			t.Fatalf("day %d falls to %d validators, want %d", day, taken[day], want)
+	first, second := holder(190), holder(191)
+	if len(first) != 20 || len(second) != 20 {
+		t.Fatalf("%d and %d records taken, want 20", len(first), len(second))
+	}
+	for day, seat := range first {
+		if day >= 100 || second[day] != (seat+1)%3 {
+			t.Fatalf("day %d: seat %d then %d", day, seat, second[day])
 		}
 	}
 }
