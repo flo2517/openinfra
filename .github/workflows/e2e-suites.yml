@@ -194,6 +194,37 @@ jobs:
           lsmod | grep -q "^wireguard " || { echo "::error::WireGuard did not load: suites 90 and 99 need the module"; exit 1; }
           echo "WireGuard loaded"
 
+      # Suite 93 needs the disk quota (XFS with project quotas). A second Docker daemon on the runner
+      # takes its own bridges and rules into the host's firewall and breaks the stack's network (the
+      # second daemon removed the first's bridge forwarding rules). So for a run with such a suite, the
+      # runner's one daemon is replaced by this one, whose data root is the quota mount. It starts before
+      # any image is loaded or restored, so nothing is lost, and before the stack comes up.
+      - name: Start the one Docker daemon on the quota mount (suite 93)
+        if: contains(steps.plan.outputs.names, '93-')
+        run: |
+          set -euo pipefail
+          dir="$(mktemp -d)"
+          truncate -s 4G "$dir/xfs.img"
+          sudo mkfs.xfs -q -f "$dir/xfs.img"
+          mkdir -p "$dir/mnt" "$dir/exec"
+          sudo mount -o loop,pquota "$dir/xfs.img" "$dir/mnt" \
+            || { echo "::error::the XFS image cannot be mounted with project quotas"; exit 1; }
+          sudo mkdir -p "$dir/mnt/data"
+          sudo systemctl stop docker.service docker.socket
+          sudo dockerd --data-root "$dir/mnt/data" --exec-root "$dir/exec" \
+            --pidfile "$dir/dockerd.pid" >"$dir/dockerd.log" 2>&1 &
+          for _ in $(seq 1 60); do docker info >/dev/null 2>&1 && break; sleep 1; done
+          root="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || true)"
+          if [ "$root" != "$dir/mnt/data" ]; then
+            echo "::error::the one Docker daemon is not on the quota mount (root: ${root:-none}); see the daemon log"
+            sudo tail -n 40 "$dir/dockerd.log" || true
+            exit 1
+          fi
+          findmnt -no OPTIONS "$dir/mnt" | grep -q pquota \
+            || { echo "::error::the quota mount has no pquota option"; exit 1; }
+          echo "OPENINFRA_QUOTA_DAEMON=1" >> "$GITHUB_ENV"
+          echo "The one Docker daemon runs on the quota mount ($dir/mnt/data)"
+
       - name: Set up Go
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
@@ -379,6 +410,19 @@ jobs:
       # tail of every suite log, and of the Control Plane, Agent, network
       # validator and chain containers. Hex keys and secret-looking values are
       # masked before they reach the job log.
+      # On any failure: the network and the database's state, so the next failure shows its cause.
+      - name: Network, firewall and database state (on failure)
+        if: failure()
+        run: |
+          echo "--- iptables (filter)"; sudo iptables -S 2>&1 | head -200 || true
+          echo "--- nftables"; sudo nft list ruleset 2>&1 | head -200 || true
+          echo "--- docker networks"; docker network ls 2>&1 || true
+          echo "--- containers"; docker ps -a --format '{{.Names}} {{.Status}} {{.Networks}}' 2>&1 || true
+          for c in $(docker ps -a --format '{{.Names}}' | grep -E 'postgres|redis|control-plane' || true); do
+            echo "--- logs of $c (last 60 lines)"
+            docker logs --tail 60 "$c" 2>&1 | cut -c1-300 || true
+          done
+
       - name: Show the failure details (tails only, masked)
         if: failure()
         run: |

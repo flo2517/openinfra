@@ -9,6 +9,18 @@
 MDB_QUOTA_DIR=""
 
 mdb_quota_docker_start() {
+  # The job's one daemon is already on the quota mount: the workflow started it before the stack
+  # (its step checks the data root and pquota). A second daemon here would break the stack's network.
+  if [ "${OPENINFRA_QUOTA_DAEMON:-}" = "1" ]; then
+    local root
+    root="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || true)"
+    if [ -z "$root" ]; then
+      echo "[quota-docker] the job's Docker daemon does not answer" >&2
+      return 1
+    fi
+    echo "[quota-docker] the job's one daemon, data root $root on the quota mount"
+    return 0
+  fi
   MDB_QUOTA_DIR="$(mktemp -d)"
   local dir="$MDB_QUOTA_DIR"
   local image="$dir/xfs.img" mnt="$dir/mnt" sock="$dir/docker.sock"
