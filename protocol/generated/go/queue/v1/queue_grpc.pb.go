@@ -50,9 +50,9 @@ type QueueServiceClient interface {
 	// ADR-084 amendment 1: the node's replica certificate, read-only.
 	ReplicaCertificate(ctx context.Context, in *ReplicaCertificateRequest, opts ...grpc.CallOption) (*ReplicaCertificateResponse, error)
 	// QG56: a healthy replica's signed answer that it holds one entry (no body), for a repair.
-	// Callers: the queue's producer or a provider of its replica set, signed (ADR-084 §3).
+	// Callers: a provider of the queue's replica set only, signed by its account key (ADR-084 Amendment 2).
 	RepairAnswer(ctx context.Context, in *RepairAnswerRequest, opts ...grpc.CallOption) (*RepairAnswerResponse, error)
-	// QG56: bodies of a run of entries for a repair, bounded by count and bytes. Same callers.
+	// QG56: bodies of a run of entries for a repair, bounded by count and bytes. Same callers as RepairAnswer.
 	RepairRead(ctx context.Context, in *RepairReadRequest, opts ...grpc.CallOption) (*RepairReadResponse, error)
 }
 
@@ -169,9 +169,9 @@ type QueueServiceServer interface {
 	// ADR-084 amendment 1: the node's replica certificate, read-only.
 	ReplicaCertificate(context.Context, *ReplicaCertificateRequest) (*ReplicaCertificateResponse, error)
 	// QG56: a healthy replica's signed answer that it holds one entry (no body), for a repair.
-	// Callers: the queue's producer or a provider of its replica set, signed (ADR-084 §3).
+	// Callers: a provider of the queue's replica set only, signed by its account key (ADR-084 Amendment 2).
 	RepairAnswer(context.Context, *RepairAnswerRequest) (*RepairAnswerResponse, error)
-	// QG56: bodies of a run of entries for a repair, bounded by count and bytes. Same callers.
+	// QG56: bodies of a run of entries for a repair, bounded by count and bytes. Same callers as RepairAnswer.
 	RepairRead(context.Context, *RepairReadRequest) (*RepairReadResponse, error)
 	mustEmbedUnimplementedQueueServiceServer()
 }
