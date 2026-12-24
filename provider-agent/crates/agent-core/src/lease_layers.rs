@@ -928,14 +928,56 @@ impl LeaseLayers {
 
     /// IL21: keeps the blobs a try of `key` brought, for its next try. A lease that already ended
     /// keeps none.
-    pub fn keep_verified(&mut self, key: LeaseKey, digests: &[Digest]) {
+    /// IL25: one kept set per tenant. A later try of another lease of the same tenant replaces the
+    /// earlier set, and the blobs of the replaced set are returned for the caller to remove when
+    /// no lease needs them.
+    pub fn keep_verified(&mut self, key: LeaseKey, digests: &[Digest]) -> Vec<Digest> {
         if self.ended_since(key.lease, 0) {
-            return;
+            return Vec::new();
+        }
+        let others: Vec<LeaseKey> = self
+            .kept
+            .keys()
+            .filter(|other| other.tenant == key.tenant && **other != key)
+            .copied()
+            .collect();
+        let mut replaced = Vec::new();
+        for other in others {
+            if let Some(set) = self.kept.remove(&other) {
+                replaced.extend(set);
+            }
         }
         self.kept
             .entry(key)
             .or_default()
             .extend(digests.iter().cloned());
+        replaced
+    }
+
+    /// IL23: whether a try of `key` kept this blob for its next try. Only the lease's own set
+    /// counts: a file another lease or tenant left in the folder is not kept for this one.
+    pub fn holds_kept(&self, key: LeaseKey, digest: &Digest) -> bool {
+        self.kept.get(&key).is_some_and(|set| set.contains(digest))
+    }
+
+    /// IL25: gives back the kept sets of the leases other than `except` whose blobs no fetch is
+    /// using now. Returns the blobs given back, for the caller to remove when no lease needs them.
+    pub fn evict_idle_kept(&mut self, except: Option<LeaseKey>) -> Vec<Digest> {
+        let idle: Vec<LeaseKey> = self
+            .kept
+            .iter()
+            .filter(|(key, set)| {
+                Some(**key) != except && !set.iter().any(|d| self.fetching.contains_key(d))
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        let mut given = Vec::new();
+        for key in idle {
+            if let Some(set) = self.kept.remove(&key) {
+                given.extend(set);
+            }
+        }
+        given
     }
 
     /// IL21: the lease's blobs are covered now (accepted), so nothing is kept for it.
