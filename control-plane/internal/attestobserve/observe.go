@@ -350,7 +350,7 @@ func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt
 				reasons = append(reasons, result.StopReasonCheck)
 			}
 		default:
-			result.StopReasonCheck = "not verified: no check for this reason in v3.0"
+			result.StopReasonCheck = unverifiedStopReason(result.StopReason)
 			reasons = append(reasons, result.StopReasonCheck)
 		}
 		if result.WhoAsked != "consumer-signed" {
@@ -366,6 +366,23 @@ func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt
 		result.Verdict = VerdictNotVerified
 	}
 	return result, nil
+}
+
+// unverifiedStopReason says, for a stop reason K9 cannot yet check, why it is not verified. A stop reason the
+// provider states is never proof of a fault by itself (#800): PROVIDER_STATEMENT and PROVIDER_FAULT have no chain
+// evidence in v3.0, so they stay not verified whatever the Agent wrote. The chain keeps no cancelled or abandoned
+// lease state, and a governance ruling reads as the lease's own end, so those two have no evidence source yet.
+func unverifiedStopReason(reason string) string {
+	switch reason {
+	case "PROVIDER_STATEMENT", "PROVIDER_FAULT":
+		return "not verified: a provider's own statement is never proof of a fault, and no chain evidence exists for " + reason + " in v3.0"
+	case "ABANDONED":
+		return "not verified: the chain keeps no abandoned-lease state at the anchor, so there is no evidence to read in v3.0"
+	case "GOVERNANCE":
+		return "not verified: a governance ruling reads as the lease's own end state, so there is no evidence telling it apart in v3.0"
+	default:
+		return "not verified: no check for this reason in v3.0"
+	}
 }
 
 // completedAtAnchor: K9 passes LEASE_COMPLETED when the lease is Completed at
