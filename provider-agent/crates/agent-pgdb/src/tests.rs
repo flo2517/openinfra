@@ -15,6 +15,9 @@ struct FakeEngine {
     report_running: std::sync::atomic::AtomicBool,
     /// Makes `start` refuse (as the group step does when it cannot apply the groups).
     start_fails: std::sync::atomic::AtomicBool,
+    /// Docker does not answer `inspect` (silent), or the container is gone (not found).
+    inspect_silent: std::sync::atomic::AtomicBool,
+    inspect_missing: std::sync::atomic::AtomicBool,
     created: Mutex<Vec<ContainerSpec>>,
     calls: Mutex<Vec<String>>,
     fail_volume: bool,
@@ -31,6 +34,9 @@ struct CountingHook {
 
 #[async_trait]
 impl crate::started::StartedHook for CountingHook {
+    async fn starting(&self, _id: &str) -> Result<(), String> {
+        Ok(())
+    }
     async fn started(&self, _id: &str) -> Result<(), String> {
         self.starts
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -101,6 +107,18 @@ impl ContainerEngine for FakeEngine {
         Ok(())
     }
     async fn inspect(&self, _id: &str) -> Result<ContainerObservation, ExecutorError> {
+        if self
+            .inspect_silent
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(ExecutorError::Engine("no answer".into()));
+        }
+        if self
+            .inspect_missing
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(ExecutorError::NotFound(_id.to_string()));
+        }
         Ok(ContainerObservation {
             running: self
                 .report_running
@@ -1693,6 +1711,162 @@ mod caller_tests {
     }
 
     /// The gate's restart of a database it stopped goes through the group step before it returns.
+    /// DP74: a paused database whose Docker does not answer is not restarted, and no attempt is counted.
+    #[tokio::test]
+    async fn dp74_a_silent_docker_during_a_pause_is_no_restart_attempt() {
+        let engine = FakeEngine::default();
+        let st = store("caller-dp74-silent");
+        let mine = Epoch(Ok(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 10,
+        }));
+        let a = policy_on();
+        let state = fresh_state();
+        let p = DatabasePath {
+            state,
+            ..path(true, &mine, &a)
+        };
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed");
+        let db_id = state
+            .workloads()
+            .expect("records")
+            .into_iter()
+            .find(|r| agent_core::local_state::is_database_record_id(&r.workload_id))
+            .expect("database")
+            .workload_id;
+        let mut memory = HashMap::new();
+        recheck_write_gate(&engine, &p, 2, &mut memory)
+            .await
+            .expect("ok");
+        let down = Epoch(Err(()));
+        let q = DatabasePath {
+            epochs: &down,
+            state,
+            ..path(true, &down, &a)
+        };
+        recheck_write_gate(&engine, &q, 10_003, &mut memory)
+            .await
+            .expect("stop");
+        engine
+            .start_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        engine
+            .inspect_silent
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        for step in 0..12u64 {
+            let next = Epoch(Ok(Observation {
+                epoch: 3,
+                writer: "agent-a".into(),
+                finalized_height: 11 + step,
+            }));
+            let rn = DatabasePath {
+                epochs: &next,
+                state,
+                ..path(true, &next, &a)
+            };
+            let _ = recheck_write_gate(&engine, &rn, 20_000 + step * 100_000, &mut memory).await;
+        }
+        let starts = engine
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.as_str() == "start")
+            .count();
+        assert_eq!(starts, 0, "a silent Docker is not an attempt to start");
+        assert_eq!(memory[db_id.as_str()].restart_attempts, 0);
+        assert_eq!(
+            state.workload(db_id.as_str()).expect("record").phase,
+            WorkloadPhase::Fenced,
+            "the paused database is still paused while Docker is silent"
+        );
+    }
+
+    /// The gone rule (DP64's rest): a paused database whose container was removed is Failed at its next pass.
+    #[tokio::test]
+    async fn a_paused_database_whose_container_is_gone_is_failed_at_once() {
+        let engine = FakeEngine::default();
+        let st = store("caller-gone");
+        let mine = Epoch(Ok(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 10,
+        }));
+        let a = policy_on();
+        let state = fresh_state();
+        let p = DatabasePath {
+            state,
+            ..path(true, &mine, &a)
+        };
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        place(
+            &engine,
+            &st,
+            &p,
+            Some(&block()),
+            "lease-1",
+            LEASE_END,
+            [0x33u8; 32],
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed");
+        let mut memory = HashMap::new();
+        recheck_write_gate(&engine, &p, 2, &mut memory)
+            .await
+            .expect("ok");
+        let down = Epoch(Err(()));
+        let q = DatabasePath {
+            epochs: &down,
+            state,
+            ..path(true, &down, &a)
+        };
+        recheck_write_gate(&engine, &q, 10_003, &mut memory)
+            .await
+            .expect("stop");
+        engine
+            .inspect_missing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let next = Epoch(Ok(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 11,
+        }));
+        let rn = DatabasePath {
+            epochs: &next,
+            state,
+            ..path(true, &next, &a)
+        };
+        let _ = recheck_write_gate(&engine, &rn, 20_000, &mut memory).await;
+        let db_id = state
+            .workloads()
+            .expect("records")
+            .into_iter()
+            .find(|r| agent_core::local_state::is_database_record_id(&r.workload_id))
+            .expect("database")
+            .workload_id;
+        assert_eq!(
+            state.workload(db_id.as_str()).expect("record").phase,
+            WorkloadPhase::Failed,
+            "a container that is gone is Failed at once, not left Starting"
+        );
+    }
+
     /// DP66: a paused database whose restart keeps failing is restarted only as often as the start loop
     /// allows: START_ATTEMPTS tries, then the gate leaves it.
     #[tokio::test]
@@ -3011,6 +3185,39 @@ mod start_pass_tests {
         assert_eq!(
             memory[DATABASE_ID].0, 0,
             "after ten minutes up the count is back at zero"
+        );
+    }
+
+    /// DP73: a paused database that had reached the start limit is not ended by the start loop: a pause is the
+    /// gate's, so its record stays Fenced.
+    #[tokio::test]
+    async fn dp73_a_pause_at_the_limit_is_not_ended_by_the_start_loop() {
+        let h = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+        });
+        let mut memory = Default::default();
+        for _ in 0..START_ATTEMPTS {
+            h.admission
+                .start_pass(&mut memory, &gate_allowing(), Instant::now())
+                .await;
+            for entry in memory.values_mut() {
+                entry.1 = 0;
+            }
+        }
+        // The gate pauses it: the record is Fenced and its container is down.
+        let mut record = h.admission.state.workload(DATABASE_ID).expect("record");
+        record.phase = agent_core::local_state::WorkloadPhase::Fenced;
+        h.admission.state.store_workload(&record).expect("store");
+        h.admission
+            .start_pass(&mut memory, &gate_allowing(), Instant::now())
+            .await;
+        let record = h.admission.state.workload(DATABASE_ID).expect("record");
+        assert_eq!(
+            record.phase,
+            agent_core::local_state::WorkloadPhase::Fenced,
+            "the start loop ended a paused database"
         );
     }
 

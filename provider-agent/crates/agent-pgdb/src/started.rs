@@ -22,6 +22,8 @@ use agent_executor::{
 /// stopped it (its data stays).
 #[async_trait::async_trait]
 pub trait StartedHook: Send + Sync {
+    /// Before the start: the groups are owed again, whatever Docker answers next. An error starts nothing.
+    async fn starting(&self, container_id: &str) -> Result<(), String>;
     async fn started(&self, container_id: &str) -> Result<(), String>;
 }
 
@@ -57,6 +59,9 @@ impl ContainerEngine for GuardedEngine {
         };
         // Any failure after the call to start (Docker may have started the container) stops it again, so a
         // container is never left running without its groups (DP55).
+        hook.starting(container_id).await.map_err(|reason| {
+            ExecutorError::Engine(format!("the start is not recorded: {reason}"))
+        })?;
         let confirmed = match self.inner.start(container_id, mounts).await {
             Err(error) => Err(error),
             Ok(()) => match self.inner.inspect(container_id).await {
@@ -254,10 +259,19 @@ mod tests {
     struct Hook {
         log: Arc<Recording>,
         fail: bool,
+        owe_fails: bool,
     }
 
     #[async_trait::async_trait]
     impl StartedHook for Hook {
+        async fn starting(&self, _id: &str) -> Result<(), String> {
+            self.log.calls.lock().unwrap().push("owe".into());
+            if self.owe_fails {
+                Err("the owed groups are not recorded".into())
+            } else {
+                Ok(())
+            }
+        }
         async fn started(&self, _id: &str) -> Result<(), String> {
             self.log.calls.lock().unwrap().push("groups".into());
             if self.fail {
@@ -282,6 +296,7 @@ mod tests {
             Arc::new(Hook {
                 log: Arc::clone(log),
                 fail,
+                owe_fails: false,
             }) as Arc<dyn StartedHook>
         });
         GuardedEngine::new(Arc::clone(log) as Arc<dyn ContainerEngine>, hook)
@@ -300,7 +315,7 @@ mod tests {
         let log = Arc::new(Recording::default());
         let engine = guarded(&log, Some(false));
         engine.start("c", StartMounts::NoVolumes).await.unwrap();
-        assert_eq!(log.calls(), ["start", "inspect", "groups"]);
+        assert_eq!(log.calls(), ["owe", "start", "inspect", "groups"]);
     }
 
     #[tokio::test]
@@ -308,7 +323,35 @@ mod tests {
         let log = Arc::new(Recording::default());
         let engine = guarded(&log, Some(true));
         assert!(engine.start("c", StartMounts::NoVolumes).await.is_err());
-        assert_eq!(log.calls(), ["start", "inspect", "groups", "stop"]);
+        assert_eq!(log.calls(), ["owe", "start", "inspect", "groups", "stop"]);
+    }
+
+    /// DP71: the groups are owed before the container starts, so a start that Docker cannot answer for runs
+    /// with a record that says its groups are owed.
+    #[tokio::test]
+    async fn dp71_the_owed_groups_are_recorded_before_the_container_starts() {
+        let log = Arc::new(Recording::default());
+        let engine = guarded(&log, Some(false));
+        engine.start("c", StartMounts::NoVolumes).await.unwrap();
+        assert_eq!(log.calls(), ["owe", "start", "inspect", "groups"]);
+    }
+
+    /// DP71: a start whose groups are not owed on record starts nothing.
+    #[tokio::test]
+    async fn dp71_an_owed_step_that_fails_starts_nothing() {
+        let log = Arc::new(Recording::default());
+        let hook: Arc<dyn StartedHook> = Arc::new(Hook {
+            log: Arc::clone(&log),
+            fail: false,
+            owe_fails: true,
+        });
+        let engine = GuardedEngine::new(Arc::clone(&log) as Arc<dyn ContainerEngine>, Some(hook));
+        assert!(engine.start("c", StartMounts::NoVolumes).await.is_err());
+        assert_eq!(
+            log.calls(),
+            ["owe"],
+            "the container was started without its owed record"
+        );
     }
 
     /// DP55: an inspect that fails after the start leaves the container stopped, with no groups.

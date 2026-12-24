@@ -6594,6 +6594,21 @@ impl DockerExecutor {
     /// the tenant record Failed: the start loop does not start it again, and the container is stopped
     /// with its data kept.
     pub async fn managed_started(&self, container_id: &str) -> Result<(), String> {
+        let mut record = self.owe_managed_groups(container_id)?;
+        if let Err(error) = self
+            .apply_security_groups_or_fail(&mut record, container_id)
+            .await
+        {
+            let _ = self.save_workload(&record);
+            return Err(error.to_string());
+        }
+        record.phase = WorkloadPhase::Running;
+        self.save_workload(&record)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Records, before a managed database's container starts, that its groups are owed: Starting, not applied.
+    pub fn owe_managed_groups(&self, container_id: &str) -> Result<WorkloadRecord, String> {
         let mut record = self
             .state
             .workloads()
@@ -6617,20 +6632,7 @@ impl DockerExecutor {
         record.security_groups_applied = false;
         self.save_workload(&record)
             .map_err(|error| error.to_string())?;
-        if let Err(error) = self
-            .apply_security_groups_or_fail(&mut record, container_id)
-            .await
-        {
-            // DP61c / DP70: the record stays Starting; the start loop tries again with its groups, and
-            // stop_unenforced stops the container if it still runs without them.
-            record.phase = WorkloadPhase::Starting;
-            let _ = self.save_workload(&record);
-            return Err(error.to_string());
-        }
-        record.phase = WorkloadPhase::Running;
-        self.save_workload(&record)
-            .map_err(|error| error.to_string())?;
-        Ok(())
+        Ok(record)
     }
 }
 

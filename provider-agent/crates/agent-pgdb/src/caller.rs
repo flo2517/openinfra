@@ -564,9 +564,25 @@ pub async fn recheck_write_gate(
                 };
                 // DP66: the restarts of a paused database have the start loop's count and delays; after the
                 // limit the gate leaves it to its owner.
-                if state.restart_attempts >= crate::epoch_source::START_ATTEMPTS
-                    || now_ms < state.next_restart_ms
-                {
+                if now_ms < state.next_restart_ms {
+                    continue;
+                }
+                // Docker that does not answer is not an attempt.
+                let gone = match engine.inspect(&container).await {
+                    Ok(_) => false,
+                    Err(agent_executor::ExecutorError::NotFound(_)) => true,
+                    Err(_) => continue,
+                };
+                if gone || state.restart_attempts >= crate::epoch_source::START_ATTEMPTS {
+                    // The pause is over and the database cannot come back: Failed, like the start loop's limit.
+                    record.phase = WorkloadPhase::Starting;
+                    if path.state.store_workload(&record).is_ok() {
+                        let _ = path.state.clear_gate_stop(&record.workload_id);
+                        let _ = crate::epoch_source::fail_after_last_attempt(
+                            path.state,
+                            &record.workload_id,
+                        );
+                    }
                     continue;
                 }
                 let volume = database_volume_name(&record.workload_id);
