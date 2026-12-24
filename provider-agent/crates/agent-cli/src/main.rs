@@ -1453,6 +1453,17 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     )?);
     let inventory_manager = Arc::new(InventoryManager::new());
     let local_state = Arc::new(LocalState::open(&config.executor.state_path)?);
+    // VH38: with the VM option off, nothing would stop a VM that may still run (no VM executor,
+    // no lease pass). The Agent refuses to start until those VMs are stopped under the option on.
+    if !config.executor.vm_enabled {
+        let holding = agent_executor::vm::vms_holding_capacity(&local_state)?;
+        if !holding.is_empty() {
+            anyhow::bail!(
+                "the VM option is off, but these VM workloads may still run: {}; start the Agent with the VM option on and stop them first",
+                holding.join(", ")
+            );
+        }
+    }
     if chain_verifier.is_some() {
         local_state.expect_chain();
     }
