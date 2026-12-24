@@ -426,27 +426,52 @@ pub fn filesystem_space(path: &Path) -> std::io::Result<(u64, u64)> {
     ))
 }
 
-/// The room check before a download (ID2, FN13): the free space must hold what the downloads
-/// already reserved, this image's compressed bytes, its unpacked cap, and the disk floor. The
-/// unpacked size is not declared, so the cap stands for it. Refused with the numbers.
-pub fn check_unpacked_room(
+/// The refusal text of a walk that unpacks past its budget. The walk names it so the caller can tell
+/// the disk's room (retry later) from the setting (final for the image).
+pub const UNPACKED_LIMIT_REFUSAL: &str = "the layers unpack to more than the unpacked limit";
+
+/// What one pull may do with the disk, decided before its download (ADR-077, FN13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PullRoom {
+    /// The pull runs and unpacks up to `limit`. `by_setting` is true when the setting is the smaller
+    /// of the two; false when the room left on the disk is.
+    Allowed { limit: u64, by_setting: bool },
+    /// The disk has less than the image's compressed bytes above the floor and the other pulls'
+    /// holds. A retry may pass later, once the others finish.
+    NoRoom { reason: String },
+}
+
+/// The room one pull has: the free space less the disk floor and what other pulls hold (downloads
+/// and unpacked limits), less its own compressed bytes. The pull may unpack to the smaller of that
+/// room and the setting, so a small image is not refused for a setting it does not reach. It is
+/// refused before the download only when the room is smaller than its compressed bytes.
+pub fn pull_room(
     free: u64,
     floor: u64,
-    downloading: u64,
+    held: u64,
     compressed: u64,
-    unpacked_cap: u64,
-) -> Result<(), String> {
-    let need = downloading
-        .checked_add(compressed)
-        .and_then(|sum| sum.checked_add(unpacked_cap))
-        .and_then(|sum| sum.checked_add(floor))
-        .ok_or_else(|| "the image's room total overflows".to_string())?;
-    if free < need {
-        return Err(format!(
-            "the free space of {free} bytes does not hold the image: {need} bytes are needed (downloads in progress {downloading}, compressed {compressed}, unpacked up to {unpacked_cap}, disk floor {floor})"
-        ));
+    unpacked_setting: u64,
+) -> PullRoom {
+    let above_floor = free.saturating_sub(floor).saturating_sub(held);
+    if above_floor < compressed {
+        return PullRoom::NoRoom {
+            reason: format!(
+                "the disk has {above_floor} bytes above its floor of {floor} and the {held} bytes other pulls hold; this image needs its {compressed} compressed bytes"
+            ),
+        };
     }
-    Ok(())
+    let room = above_floor - compressed;
+    if room < unpacked_setting {
+        PullRoom::Allowed {
+            limit: room,
+            by_setting: false,
+        }
+    } else {
+        PullRoom::Allowed {
+            limit: unpacked_setting,
+            by_setting: true,
+        }
+    }
 }
 
 /// Bounds for one lease's image (ADR-077). Every value is checked before the blobs are
@@ -501,6 +526,8 @@ struct Reservation {
     brought: Vec<ImageDigest>,
     accepted: std::cell::Cell<bool>,
     held_bytes: u64,
+    /// The unpacked limit this pull reserved while it runs (see `LeaseLayers::reserve_unpacking`).
+    held_unpacking: u64,
     /// The lease the fetch is for (IL21): a fetch that is not accepted keeps the blobs it brought
     /// for that lease, so the next try does not download them again.
     owner: Option<LeaseKey>,
@@ -520,6 +547,7 @@ impl Reservation {
             digests,
             accepted: std::cell::Cell::new(false),
             held_bytes: 0,
+            held_unpacking: 0,
             owner: None,
             keep: false,
         }
@@ -557,6 +585,11 @@ impl Reservation {
     /// Notes the bytes this fetch reserved, so the drop gives them back.
     fn hold_download(&mut self, bytes: u64) {
         self.held_bytes = bytes;
+    }
+
+    /// The unpacked limit of this pull, held until the pull ends (given back on drop).
+    fn hold_unpacking(&mut self, bytes: u64) {
+        self.held_unpacking = bytes;
     }
 }
 
@@ -628,6 +661,9 @@ impl Drop for Reservation {
         };
         if self.held_bytes > 0 {
             guard.release_download(self.held_bytes);
+        }
+        if self.held_unpacking > 0 {
+            guard.release_unpacking(self.held_unpacking);
         }
         guard.release_fetch(&self.digests);
         match (self.accepted.get(), self.owner) {
@@ -854,14 +890,22 @@ fn fetch_image_blobs_into(
     // floor. The folder's own bytes are already out of the free space.
     let (free, _) =
         filesystem_space(dest_dir).map_err(|error| LeaseImageError::Read(error.to_string()))?;
-    check_unpacked_room(
+    let held = guard
+        .downloading_bytes()
+        .saturating_add(guard.unpacking_bytes());
+    let (unpack_limit, unpack_by_setting) = match pull_room(
         free,
         limits.disk_floor_bytes,
-        guard.downloading_bytes(),
+        held,
         needed,
         limits.unpacked_bytes,
-    )
-    .map_err(LeaseImageError::DiskFull)?;
+    ) {
+        PullRoom::NoRoom { reason } => return Err(LeaseImageError::DiskFull(reason)),
+        PullRoom::Allowed { limit, by_setting } => (limit, by_setting),
+    };
+    // The pull's unpacked limit is held while it runs, so another pull at once counts it as taken.
+    guard.reserve_unpacking(unpack_limit);
+    reservation.hold_unpacking(unpack_limit);
     let stored = stored_bytes(dest_dir);
     let mut attempt = guard.reserve_download(needed, stored, limit);
     if attempt.is_err() {
@@ -914,12 +958,19 @@ fn fetch_image_blobs_into(
     let deadline = Some(Instant::now() + limits.deadline);
     for blob in manifest.blobs.iter().skip(1) {
         let path = dest_dir.join(blob.as_str().trim_start_matches("sha256:"));
-        let budget = limits.unpacked_bytes.saturating_sub(unpacked);
+        let budget = unpack_limit.saturating_sub(unpacked);
         let entries_left = limits.max_entries.saturating_sub(entries_used);
         match unpacked_layer_of(&path, budget, cancel, deadline, entries_left) {
             Ok((size, entries)) => {
                 unpacked = unpacked.saturating_add(size);
                 entries_used = entries_used.saturating_add(entries);
+            }
+            // The room on the disk stopped the unpacking: a retry may pass later. The setting stopped
+            // it: final for this image. A malformed layer is final.
+            Err(CountError::Refused(reason))
+                if reason == UNPACKED_LIMIT_REFUSAL && !unpack_by_setting =>
+            {
+                return Err(LeaseImageError::DiskFull(reason.to_string()))
             }
             Err(CountError::Refused(reason)) => return Err(LeaseImageError::Limit(reason)),
             Err(CountError::Read(error)) => return Err(LeaseImageError::Read(error)),
@@ -4583,24 +4634,91 @@ mod unpacked_room_tests {
     }
 
     #[test]
-    fn an_image_with_room_for_its_unpacked_cap_and_the_floor_passes() {
-        assert!(check_unpacked_room(30 * GIB, 2 * GIB, 0, GIB, 10 * GIB).is_ok());
+    fn a_small_image_is_not_refused_for_a_setting_it_does_not_reach() {
+        // 1 GiB free, a 50 MB image: the room left is the limit, not the 10 GiB setting.
+        let room = pull_room(GIB, 0, 0, 50 * 1024 * 1024, 10 * GIB);
+        assert_eq!(
+            room,
+            PullRoom::Allowed {
+                limit: GIB - 50 * 1024 * 1024,
+                by_setting: false
+            }
+        );
     }
 
     #[test]
-    fn one_byte_short_is_refused_with_the_numbers() {
-        let need = 2 * GIB + GIB + 10 * GIB + 3;
-        let error =
-            check_unpacked_room(need - 1, 2 * GIB, 3, GIB, 10 * GIB).expect_err("one byte short");
-        assert!(error.contains(&need.to_string()), "{error}");
-        assert!(error.contains("disk floor"), "{error}");
+    fn the_setting_is_the_limit_when_the_room_is_larger() {
+        assert_eq!(
+            pull_room(40 * GIB, 2 * GIB, 0, GIB, 10 * GIB),
+            PullRoom::Allowed {
+                limit: 10 * GIB,
+                by_setting: true
+            }
+        );
     }
 
     #[test]
-    fn downloads_already_reserved_are_counted_against_the_room() {
-        // Free space that would pass alone fails once another pull has reserved 5 GiB.
-        assert!(check_unpacked_room(14 * GIB, 0, 0, 0, 10 * GIB).is_ok());
-        assert!(check_unpacked_room(14 * GIB, 0, 5 * GIB, 0, 10 * GIB).is_err());
+    fn a_pull_is_refused_before_the_download_only_below_its_compressed_bytes() {
+        // Exactly the compressed bytes above the floor: the pull runs, with no room to unpack.
+        assert!(matches!(
+            pull_room(GIB + 2 * GIB, 2 * GIB, 0, GIB, 10 * GIB),
+            PullRoom::Allowed {
+                limit: 0,
+                by_setting: false
+            }
+        ));
+        // One byte less: refused, and the reason names the numbers.
+        match pull_room(GIB + 2 * GIB - 1, 2 * GIB, 0, GIB, 10 * GIB) {
+            PullRoom::NoRoom { reason } => assert!(reason.contains(&GIB.to_string()), "{reason}"),
+            other => panic!("expected no room, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn two_pulls_at_once_count_each_others_held_limits() {
+        // Two pulls on one disk: the second sees the first's unpacked limit as taken, and gets its
+        // room back when the first ends, whatever way it ends.
+        let registry = Arc::new(RwLock::new(LeaseLayers::new()));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let free = 12 * GIB;
+        let room = |registry: &Arc<RwLock<LeaseLayers>>| {
+            let guard = registry.read().expect("registry");
+            let held = guard.downloading_bytes() + guard.unpacking_bytes();
+            pull_room(free, 2 * GIB, held, GIB, 10 * GIB)
+        };
+        let PullRoom::Allowed { limit: first, .. } = room(&registry) else {
+            panic!("the first pull has room")
+        };
+        let mut a = Reservation::new(registry.clone(), dir.path().to_path_buf(), vec![]);
+        registry.write().expect("registry").reserve_unpacking(first);
+        a.hold_unpacking(first);
+
+        let PullRoom::Allowed { limit: second, .. } = room(&registry) else {
+            panic!("the second pull has room")
+        };
+        assert!(
+            second < first,
+            "the second pull counts the first's limit: {second} vs {first}"
+        );
+        {
+            let mut b = Reservation::new(registry.clone(), dir.path().to_path_buf(), vec![]);
+            registry
+                .write()
+                .expect("registry")
+                .reserve_unpacking(second);
+            b.hold_unpacking(second);
+        }
+        // The second pull has ended: its limit is given back and the room is the same as the first pull's own.
+        assert_eq!(registry.read().expect("registry").unpacking_bytes(), first);
+        drop(a);
+        assert_eq!(registry.read().expect("registry").unpacking_bytes(), 0);
+        assert_eq!(
+            room(&registry),
+            PullRoom::Allowed {
+                limit: first,
+                by_setting: false
+            }
+        );
     }
 
     #[test]

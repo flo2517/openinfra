@@ -297,6 +297,9 @@ pub struct LeaseLayers {
     /// Declared bytes of the downloads in progress (ID2): counted against the disk limit
     /// while they run, so two downloads cannot both pass the check.
     downloading_bytes: u64,
+    /// Unpacked limits of the pulls running now (the room each one may unpack to). Counted as held
+    /// by the room check, so two pulls at once cannot each count the same free room.
+    unpacking_bytes: u64,
     /// ADR-077 ID4: the background fetches of the delivery path (one per lease at a time).
     fetches: FetchSlots,
 }
@@ -894,6 +897,22 @@ impl LeaseLayers {
     /// Declared bytes of the downloads in progress (ID2).
     pub fn downloading_bytes(&self) -> u64 {
         self.downloading_bytes
+    }
+
+    /// The unpacked limits of the pulls running now (see `reserve_unpacking`).
+    pub fn unpacking_bytes(&self) -> u64 {
+        self.unpacking_bytes
+    }
+
+    /// Reserves the unpacked limit one pull may run to, while it runs. Given back with
+    /// `release_unpacking` when the pull ends, however it ends.
+    pub fn reserve_unpacking(&mut self, bytes: u64) {
+        self.unpacking_bytes = self.unpacking_bytes.saturating_add(bytes);
+    }
+
+    /// Gives back an unpacked limit reserved by `reserve_unpacking`.
+    pub fn release_unpacking(&mut self, bytes: u64) {
+        self.unpacking_bytes = self.unpacking_bytes.saturating_sub(bytes);
     }
 
     /// Counts these digests as in use while a fetch needs them.
