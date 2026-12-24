@@ -135,7 +135,7 @@ impl PartialSettler {
         }
         self.verifier.readiness().await?;
         let genesis = self.verifier.signing_genesis_hash().await?;
-        for record in self.local_state.workloads()? {
+        for record in self.local_state.chain_workloads()? {
             if record.phase != WorkloadPhase::Running {
                 continue;
             }
@@ -329,6 +329,7 @@ mod tests {
                     security_group_rules: None,
                     security_groups_applied: false,
                     verified_deploy: None,
+                    chain: None,
                     tenant: None,
                     tenant_network: false,
                     tenant_key: None,

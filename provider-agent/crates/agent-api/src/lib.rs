@@ -1736,6 +1736,14 @@ async fn run_predeploy_verification(
         // redeploy.
         return Err(PreDeployRefusal::ConfirmationWithoutLocalRecord);
     }
+    if !records
+        .iter()
+        .any(|record| record.workload_id == req.workload_id)
+    {
+        local_state
+            .check_new_work()
+            .map_err(|error| PreDeployRefusal::ChainReadiness(error.to_string()))?;
+    }
     // Local uniqueness: at most one workload per lease. A push whose
     // workload_id differs from the record already bound to this lease_id is
     // forgery or state corruption; a push with the SAME workload_id is the
@@ -3189,6 +3197,7 @@ mod tests {
             security_group_rules: None,
             security_groups_applied: false,
             verified_deploy: None,
+            chain: None,
         }
     }
 

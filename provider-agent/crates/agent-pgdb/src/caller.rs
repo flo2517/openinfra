@@ -602,6 +602,7 @@ fn database_record(
         tenant_key: None,
         volume_uuid: None,
         verified_deploy: None,
+        chain: None,
         runtime: WorkloadRuntime::Container,
         phase: WorkloadPhase::Provisioning,
         egress_mbps: 0,
