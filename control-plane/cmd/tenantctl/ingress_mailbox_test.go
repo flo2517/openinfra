@@ -432,3 +432,38 @@ func TestTenantVectorIsCommitted(t *testing.T) {
 		t.Fatalf("the committed declaration is not valid: %v", err)
 	}
 }
+
+// TestWithdrawFindsTheGatewaysSlotAndNeedsOne: a withdrawal names a slot or a gateway this tool
+// declared, and a withdrawn record is not withdrawn twice.
+func TestWithdrawFindsTheGatewaysSlotAndNeedsOne(t *testing.T) {
+	gw := [32]byte{0x67}
+	state := ingressState{Slots: map[string]ingressSlotRecord{
+		"1": {Gateway: hex.EncodeToString(gw[:]), Revision: 4},
+		"3": {Gateway: hex.EncodeToString(gw[:]), Revision: 5, Withdrawn: true},
+	}}
+	views := make([]ingressSlotView, ingressSlotCount)
+	if got, err := chooseIngressSlot(ingressSend{withdraw: true, slot: -1, gateway: gw}, state, views); err != nil || got != 1 {
+		t.Fatalf("withdraw by gateway: got %d, %v", got, err)
+	}
+	if _, err := chooseIngressSlot(ingressSend{withdraw: true, slot: -1}, state, views); err == nil {
+		t.Fatal("a withdrawal with neither a slot nor a gateway was accepted")
+	}
+	other := [32]byte{0x99}
+	if _, err := chooseIngressSlot(ingressSend{withdraw: true, slot: -1, gateway: other}, state, views); err == nil {
+		t.Fatal("a withdrawal for a gateway with no declaration was accepted")
+	}
+}
+
+// TestDeclareAndWithdrawAreTheMailboxCommands: the tenant's commands route to the slots, and
+// the gateway intake keeps its own names until the gateway stops reading it.
+func TestDeclareAndWithdrawAreTheMailboxCommands(t *testing.T) {
+	if err := runIngress([]string{"declare"}); err == nil || !strings.Contains(err.Error(), "--wallet") {
+		t.Fatalf("declare did not route to the mailbox publish: %v", err)
+	}
+	if err := runIngress([]string{"withdraw"}); err == nil || !strings.Contains(err.Error(), "--slot") {
+		t.Fatalf("withdraw did not route to the mailbox unpublish: %v", err)
+	}
+	if err := runIngress([]string{"show"}); err == nil || !strings.Contains(err.Error(), "--mailbox") {
+		t.Fatalf("show without --file did not route to the slots: %v", err)
+	}
+}

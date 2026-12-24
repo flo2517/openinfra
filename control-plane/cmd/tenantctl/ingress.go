@@ -38,23 +38,29 @@ type ingressFile struct {
 
 func runIngress(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: tenantctl ingress declare|show|withdraw|publish|slots|unpublish ...")
+		return errors.New("usage: tenantctl ingress declare|show|withdraw ...")
 	}
 	switch args[0] {
+	// The tenant's commands go through the lease's mailbox slots (ADR-069 Amendment 5, 3a).
 	case "declare":
-		return runIngressDeclare(args[1:], false)
+		return runIngressPublish(args[1:])
 	case "withdraw":
-		return runIngressDeclare(args[1:], true)
+		return runIngressUnpublish(args[1:])
 	case "show":
-		return runIngressShow(args[1:])
+		return runIngressShowCommand(args[1:])
 	case "publish":
 		return runIngressPublish(args[1:])
 	case "slots":
 		return runIngressSlots(args[1:])
 	case "unpublish":
 		return runIngressUnpublish(args[1:])
+	// The gateway intake path (ADR-069 Amendment 2), kept until the gateway stops reading it.
+	case "intake-declare":
+		return runIngressDeclare(args[1:], false)
+	case "intake-withdraw":
+		return runIngressDeclare(args[1:], true)
 	}
-	return fmt.Errorf("unknown ingress subcommand %q (declare, show, withdraw, publish, slots or unpublish)", args[0])
+	return fmt.Errorf("unknown ingress subcommand %q (declare, show, withdraw; slots, publish and unpublish for debugging)", args[0])
 }
 
 // runIngressDeclare signs a declaration and posts it to the gateway's intake. A withdrawal
