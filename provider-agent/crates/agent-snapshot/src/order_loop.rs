@@ -96,6 +96,11 @@ impl HeadTracker {
         }
     }
 
+    /// The highest finalized head read so far, if any.
+    pub fn number(&self) -> Option<u64> {
+        self.number
+    }
+
     /// Whether the head is fresh: its number advanced within `round_period` of `now`.
     /// A head never seen is not fresh.
     pub fn is_fresh(&self, now: Instant, round_period: Duration) -> bool {

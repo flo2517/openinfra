@@ -388,7 +388,7 @@ fn judge(key: &PrivateKey, t: &Target<'_>, sequence: u64, envelope_bytes: &[u8])
     if decoded.consistency != order::CONSISTENCY_CRASH {
         return Position::Skip;
     }
-    // SO4: the pass opens the wrapper after the interval is spent; an order whose wrapper the
+    // the pass opens the wrapper after the interval is spent; an order whose wrapper the
     // provider cannot open is skipped here instead.
     // SR4: the DEK opened for this check is wiped at once; the pass opens its own copy later.
     match run::unwrap_dek(key, &decoded) {
@@ -1132,7 +1132,7 @@ mod tests {
 
     #[test]
     fn a_reply_that_trickles_in_cannot_hold_the_read_past_its_deadline() {
-        // SO6: one byte every 150 ms never times out a per-read timeout, but the deadline binds.
+        // one byte every 150 ms never times out a per-read timeout, but the deadline binds.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         thread::spawn(move || {
@@ -1195,7 +1195,7 @@ mod tests {
 
     #[test]
     fn an_order_whose_wrapper_the_provider_cannot_open_is_skipped() {
-        // SO4: the wrapper is sealed to another key, so the pass could not open it. The reader
+        // the wrapper is sealed to another key, so the pass could not open it. The reader
         // skips it, and the next sequence is read.
         let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
         let (public, private) = provider();
@@ -1252,7 +1252,7 @@ mod tests {
 
     #[test]
     fn a_run_of_expired_orders_from_the_start_advances_the_ledger_past_them() {
-        // SO3: positions 1 and 2 are validly signed and expired, 3 is live.
+        // positions 1 and 2 are validly signed and expired, 3 is live.
         let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
         let (public, private) = provider();
         let (addr, _r) = server(vec![
@@ -1439,7 +1439,7 @@ mod tests {
 
     #[test]
     fn an_unreadable_position_stops_the_lease_and_advances_nothing() {
-        // SO1 with SO3: a bad reply at 1 stops the scan; a dead entry above it is not reached.
+        // a bad reply at 1 stops the scan; a dead entry above it is not reached.
         let tenant = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
         let (public, private) = provider();
         let (addr, requests) = server(vec![
