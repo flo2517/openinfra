@@ -1315,37 +1315,64 @@ pub fn fetch_for_function_cancellable(
         cancel,
         Some(key),
     )
-    .map_err(|error| match error {
-        LeaseImageError::Manifest(LayerFetchError::NotFound)
-        | LeaseImageError::Manifest(LayerFetchError::TimedOut)
-        | LeaseImageError::Manifest(LayerFetchError::Stalled)
-        | LeaseImageError::Manifest(LayerFetchError::Io(_)) => FunctionFetch::NotYet,
-        LeaseImageError::Blob {
-            error:
+    .map_err(|error| {
+        // A retry is not a refusal, but its cause must not be lost: log it here, where the
+        // error still has its detail (the outcome carries no reason).
+        let retry = matches!(
+            &error,
+            LeaseImageError::Manifest(
                 LayerFetchError::NotFound
-                | LayerFetchError::TimedOut
-                | LayerFetchError::Io(_)
-                | LayerFetchError::Stalled,
-            ..
-        } => FunctionFetch::NotYet,
-        LeaseImageError::Blob {
-            error: LayerFetchError::Cancelled,
-            ..
-        } => FunctionFetch::LeaseEnded,
-        LeaseImageError::Manifest(error) => {
-            FunctionFetch::Refused(format!("the manifest was refused: {error:?}"))
+                    | LayerFetchError::TimedOut
+                    | LayerFetchError::Stalled
+                    | LayerFetchError::Io(_)
+            ) | LeaseImageError::Blob {
+                error: LayerFetchError::NotFound
+                    | LayerFetchError::TimedOut
+                    | LayerFetchError::Io(_)
+                    | LayerFetchError::Stalled,
+                ..
+            } | LeaseImageError::Read(_)
+                | LeaseImageError::DiskFull(_)
+        );
+        if retry {
+            tracing::info!(
+                lease = key.lease,
+                cause = ?error,
+                "image layers: a fetch try failed; trying again"
+            );
         }
-        LeaseImageError::Blob { digest, error } => {
-            FunctionFetch::Refused(format!("layer {digest} was refused: {error:?}"))
+        match error {
+            LeaseImageError::Manifest(LayerFetchError::NotFound)
+            | LeaseImageError::Manifest(LayerFetchError::TimedOut)
+            | LeaseImageError::Manifest(LayerFetchError::Stalled)
+            | LeaseImageError::Manifest(LayerFetchError::Io(_)) => FunctionFetch::NotYet,
+            LeaseImageError::Blob {
+                error:
+                    LayerFetchError::NotFound
+                    | LayerFetchError::TimedOut
+                    | LayerFetchError::Io(_)
+                    | LayerFetchError::Stalled,
+                ..
+            } => FunctionFetch::NotYet,
+            LeaseImageError::Blob {
+                error: LayerFetchError::Cancelled,
+                ..
+            } => FunctionFetch::LeaseEnded,
+            LeaseImageError::Manifest(error) => {
+                FunctionFetch::Refused(format!("the manifest was refused: {error:?}"))
+            }
+            LeaseImageError::Blob { digest, error } => {
+                FunctionFetch::Refused(format!("layer {digest} was refused: {error:?}"))
+            }
+            LeaseImageError::Accept(error) => {
+                FunctionFetch::Refused(format!("the manifest was refused: {error:?}"))
+            }
+            LeaseImageError::Read(_) => FunctionFetch::NotYet,
+            LeaseImageError::Limit(rule) => FunctionFetch::Refused(rule.to_string()),
+            LeaseImageError::DiskLimit(reason) => FunctionFetch::Refused(reason),
+            LeaseImageError::DiskFull(_) => FunctionFetch::NotYet,
+            LeaseImageError::LeaseEnded => FunctionFetch::LeaseEnded,
         }
-        LeaseImageError::Accept(error) => {
-            FunctionFetch::Refused(format!("the manifest was refused: {error:?}"))
-        }
-        LeaseImageError::Read(_) => FunctionFetch::NotYet,
-        LeaseImageError::Limit(rule) => FunctionFetch::Refused(rule.to_string()),
-        LeaseImageError::DiskLimit(reason) => FunctionFetch::Refused(reason),
-        LeaseImageError::DiskFull(_) => FunctionFetch::NotYet,
-        LeaseImageError::LeaseEnded => FunctionFetch::LeaseEnded,
     })?;
     // IW6: the finalized read happens just before the lock, with no lock held. Under the
     // lock only local state is checked: did this lease end since `since`?
