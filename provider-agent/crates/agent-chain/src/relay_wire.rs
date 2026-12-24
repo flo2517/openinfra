@@ -5,7 +5,7 @@
 //! names the lease and the gateway whose line ends (LH25). The relay refuses a line with no
 //! expiry or no container port, so this writer refuses them too, before anything is sent.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// One route the Agent gives the relay: where the container listens and which gateway may use it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +119,42 @@ pub fn remove_frame(lease: u64, gateway: &[u8; 32]) -> Result<Vec<u8>, RelayWire
         gateway: hex::encode(gateway),
     };
     frame(&serde_json::to_vec(&message).expect("a remove message always serialises"))
+}
+
+/// The relay's question before it passes a connection on (section 9b).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Check {
+    op: String,
+    pub id: u64,
+    // The relay leaves out a zero.
+    #[serde(default)]
+    pub lease: u64,
+    pub container_id: String,
+    pub container_addr: String,
+}
+
+/// The JSON of one frame from the relay, which only sends checks.
+pub fn parse_check(json: &[u8]) -> Option<Check> {
+    let check: Check = serde_json::from_slice(json).ok()?;
+    (check.op == "check").then_some(check)
+}
+
+#[derive(Serialize)]
+struct CheckedMessage {
+    op: &'static str,
+    id: u64,
+    ok: bool,
+}
+
+/// The frame that answers a check.
+pub fn checked_frame(id: u64, ok: bool) -> Vec<u8> {
+    let message = CheckedMessage {
+        op: "checked",
+        id,
+        ok,
+    };
+    frame(&serde_json::to_vec(&message).expect("an answer always serialises"))
+        .expect("an answer is far under the frame limit")
 }
 
 #[cfg(test)]
@@ -236,5 +272,10 @@ mod shared_vector_tests {
             v["remove_frame_hex"].as_str().unwrap(),
             "the remove frame is the relay's byte for byte"
         );
+
+        let check = hex::decode(v["check_frame_hex"].as_str().unwrap()).unwrap();
+        let check = parse_check(&check[4..]).expect("the relay's check is read");
+        assert_eq!((check.id, check.lease), (1, 9));
+        assert_eq!(check.container_addr, v["container"].as_str().unwrap());
     }
 }

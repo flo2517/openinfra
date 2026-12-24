@@ -407,8 +407,12 @@ impl SlotFloors {
 
     /// Drops the floors of a lease that ended, and saves.
     pub fn forget_lease(&mut self, lease_id: u64) -> Result<(), SlotError> {
+        let before = (self.slots.len(), self.gateways.len());
         self.slots.retain(|(lease, _), _| *lease != lease_id);
         self.gateways.retain(|(lease, _), _| *lease != lease_id);
+        if before == (self.slots.len(), self.gateways.len()) {
+            return Ok(());
+        }
         self.save()
     }
 
@@ -522,6 +526,8 @@ pub fn read_slot(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use agent_core::composite::{CompositeKeyPair, ParamSet};
+    use agent_core::gateway_ingress::{suffix_of, INGRESS_CONTEXT};
     use ed25519_dalek::{Signer, SigningKey};
 
     fn vector(name: &str) -> serde_json::Value {
@@ -673,6 +679,86 @@ pub(crate) mod tests {
             &signer, &d.genesis, d.lease, 0, d.revision, not_after, &sealed,
         );
         (d, frame, private)
+    }
+
+    /// A tenant with a key of its own, for the tests that need more declarations than the signed
+    /// vector holds. It declares for lease 7.
+    pub(crate) struct Tenant {
+        key: CompositeKeyPair,
+        frame_key: SigningKey,
+        public: hybridkem::PublicKey,
+        pub(crate) private: PrivateKey,
+        pub(crate) genesis: [u8; 32],
+    }
+
+    impl Tenant {
+        pub(crate) fn new() -> Self {
+            let key = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+            let frame_key = SigningKey::from_bytes(key.seed()[..32].try_into().unwrap());
+            let (public, private) = hybridkem::generate_keypair().unwrap();
+            Self {
+                key,
+                frame_key,
+                public,
+                private,
+                genesis: [6; 32],
+            }
+        }
+
+        pub(crate) fn account(&self) -> [u8; 32] {
+            self.frame_key.verifying_key().to_bytes()
+        }
+
+        pub(crate) fn frame(
+            &self,
+            slot: u8,
+            revision: u64,
+            gateway: [u8; 32],
+            port: u16,
+        ) -> Vec<u8> {
+            let composite_key = self.key.public_key();
+            let mut d = IngressDeclaration {
+                label: "web".into(),
+                suffix: suffix_of(&composite_key, "web"),
+                lease: 7,
+                port,
+                genesis: self.genesis,
+                account: self.account(),
+                gateway,
+                revision,
+                expiry: 1_000_000,
+                composite_key,
+                signature: Vec::new(),
+            };
+            let message = d.message().unwrap();
+            d.signature = self.key.sign(INGRESS_CONTEXT, &message).unwrap();
+            let mut payload = vec![PAYLOAD_VERSION, 3];
+            payload.extend_from_slice(b"web");
+            payload.extend_from_slice(&d.suffix);
+            payload.extend_from_slice(&d.lease.to_be_bytes());
+            payload.extend_from_slice(&d.port.to_be_bytes());
+            for part in [&d.genesis, &d.account, &d.gateway] {
+                payload.extend_from_slice(part);
+            }
+            payload.extend_from_slice(&d.revision.to_be_bytes());
+            payload.extend_from_slice(&d.expiry.to_be_bytes());
+            for part in [&d.composite_key, &d.signature] {
+                payload.extend_from_slice(&u16::try_from(part.len()).unwrap().to_be_bytes());
+                payload.extend_from_slice(part);
+            }
+            let sealed =
+                hybridkem::seal(&self.public, &seal_info(&self.genesis, 7, slot), &payload)
+                    .unwrap();
+            frame_for(
+                &self.frame_key,
+                &self.genesis,
+                7,
+                slot,
+                revision,
+                4_000_000_000,
+                &sealed,
+            )
+        }
     }
 
     #[test]

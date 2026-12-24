@@ -1,0 +1,714 @@
+//! The Agent's end of the link to the ingress relay (ADR-069 Amendment 5, section 9).
+//!
+//! The Agent listens on a Unix socket and the relay dials it: one relay at a time, of the
+//! configured user (`SO_PEERCRED`). The link stays open. A new one is given the whole table,
+//! then each change. Each "check" of the relay is answered from what runs at that moment, and a
+//! lease whose container is no longer the one its lines name is closed.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{mpsc, Semaphore};
+use tokio::task::AbortHandle;
+use tracing::{info, warn};
+
+use crate::ingress_wiring::{RunningContainer, RunningContainers};
+use crate::relay_wire::{
+    checked_frame, parse_check, remove_frame, set_frame, Check, RelayLine, RelayWireError,
+    MAX_RELAY_FRAME,
+};
+
+/// How long a check waits for Docker. The relay gives up after one second; no answer in time is
+/// a refusal.
+pub const CHECK_WITHIN: Duration = Duration::from_millis(800);
+/// How often the containers behind the lines are looked at.
+pub const WATCH_EVERY: Duration = Duration::from_secs(2);
+/// The longest wait for Docker in that look.
+const WATCH_WITHIN: Duration = Duration::from_secs(5);
+/// A relay that takes longer than this to read a frame has lost its link.
+const WRITE_WITHIN: Duration = Duration::from_secs(2);
+/// Changes waiting to be written, on top of the table a new link is given. A relay this far behind
+/// has lost its link.
+const QUEUE: usize = 1024;
+/// Checks answered at once. One more is refused.
+const CHECKS_AT_ONCE: usize = 64;
+
+type Key = (u64, [u8; 32]);
+
+struct Link {
+    id: u64,
+    frames: mpsc::Sender<Vec<u8>>,
+    reader: AbortHandle,
+    writer: AbortHandle,
+}
+
+#[derive(Default)]
+struct State {
+    lines: BTreeMap<Key, RelayLine>,
+    link: Option<Link>,
+    links_taken: u64,
+    /// The chain view is too old to serve from: the table stays empty.
+    closed: bool,
+}
+
+impl State {
+    /// Queues a frame for the relay. A link that cannot take it is dropped: the relay then
+    /// closes everything, and the next one is given the whole table.
+    fn send(&mut self, frame: Vec<u8>) {
+        let full = self
+            .link
+            .as_ref()
+            .is_some_and(|link| link.frames.try_send(frame).is_err());
+        if full {
+            self.drop_link();
+        }
+    }
+
+    fn drop_link(&mut self) {
+        if let Some(link) = self.link.take() {
+            // Nothing still queued is sent: a relay that missed a frame must not go on serving, and
+            // it closes everything once both halves of the socket are gone.
+            link.reader.abort();
+            link.writer.abort();
+        }
+    }
+
+    fn remove(&mut self, key: Key) {
+        if self.lines.remove(&key).is_some() {
+            if let Ok(frame) = remove_frame(key.0, &key.1) {
+                self.send(frame);
+            }
+        }
+    }
+}
+
+struct Inner {
+    state: Mutex<State>,
+    containers: Arc<dyn RunningContainers>,
+}
+
+/// The table of relay lines, and the link it is sent over.
+#[derive(Clone)]
+pub struct RelayLink {
+    inner: Arc<Inner>,
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+        })
+}
+
+/// Binds the socket in a folder that only the Agent and the folder's group can enter, the group
+/// only to pass through (0710). The relay runs as its own user in that group: the socket takes the
+/// folder's group and mode 0660, and who connects is checked by user. A missing folder is made; a
+/// socket left by an earlier run is replaced.
+fn bind(path: &Path) -> io::Result<UnixListener> {
+    let refuse = |why: &str| io::Error::new(io::ErrorKind::PermissionDenied, why.to_owned());
+    let folder = path
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .ok_or_else(|| refuse("the relay socket needs a folder of its own"))?;
+    match std::fs::DirBuilder::new().mode(0o710).create(folder) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+        _ => {}
+    }
+    let found = std::fs::symlink_metadata(folder)?;
+    if !found.is_dir() || found.permissions().mode() & 0o067 != 0 {
+        return Err(refuse(
+            "the relay socket's folder must be a folder of mode 0710 or closer",
+        ));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(old) if old.file_type().is_socket() => std::fs::remove_file(path)?,
+        Ok(_) => {
+            return Err(refuse(
+                "something that is not a socket is at the relay path",
+            ))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let listener = UnixListener::bind(path)?;
+    // The folder is ours: the socket just made has our user.
+    if std::fs::metadata(path)?.uid() != found.uid() {
+        return Err(refuse("the relay socket's folder is another user's"));
+    }
+    std::os::unix::fs::chown(path, None, Some(found.gid())).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "the socket cannot take its folder's group (the Agent's user must belong to it): \
+                 {error}"
+            ),
+        )
+    })?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
+    Ok(listener)
+}
+
+impl RelayLink {
+    /// Listens on `path` for the relay of user `relay_uid`. Needs a Tokio runtime.
+    pub fn listen(
+        path: &Path,
+        relay_uid: u32,
+        containers: Arc<dyn RunningContainers>,
+    ) -> io::Result<Self> {
+        let listener = bind(path)?;
+        let link = Self {
+            inner: Arc::new(Inner {
+                state: Mutex::default(),
+                containers,
+            }),
+        };
+        tokio::spawn(link.clone().accept(listener, relay_uid));
+        tokio::spawn(link.clone().watch());
+        Ok(link)
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sets or replaces one line. Nothing is sent for a line already held.
+    pub fn set(&self, line: RelayLine) -> Result<(), RelayWireError> {
+        let frame = set_frame(&line)?;
+        let key = (line.lease, line.gateway);
+        let mut state = self.state();
+        if !state.closed && state.lines.get(&key) != Some(&line) {
+            state.lines.insert(key, line);
+            state.send(frame);
+        }
+        Ok(())
+    }
+
+    /// Ends one gateway's line of a lease.
+    pub fn remove(&self, lease: u64, gateway: [u8; 32]) {
+        self.state().remove((lease, gateway));
+    }
+
+    /// Ends every line of a lease.
+    pub fn remove_lease(&self, lease: u64) {
+        let mut state = self.state();
+        let keys: Vec<Key> = state
+            .lines
+            .range((lease, [0; 32])..=(lease, [u8::MAX; 32]))
+            .map(|(key, _)| *key)
+            .collect();
+        for key in keys {
+            state.remove(key);
+        }
+    }
+
+    /// Closes every line and takes no new one while `closed` (ADR-069 Amendment 5, section 6:
+    /// the chain view is too old). The next pass after it opens again brings the lines back.
+    pub fn set_closed(&self, closed: bool) {
+        let mut state = self.state();
+        state.closed = closed;
+        if closed {
+            let keys: Vec<Key> = state.lines.keys().copied().collect();
+            for key in keys {
+                state.remove(key);
+            }
+        }
+    }
+
+    /// The leases that have a line.
+    pub fn leases(&self) -> BTreeSet<u64> {
+        self.state().lines.keys().map(|(lease, _)| *lease).collect()
+    }
+
+    pub fn connected(&self) -> bool {
+        self.state().link.is_some()
+    }
+
+    /// Where the relay serves the lease: the published `host:port` and the container port, once
+    /// a relay holds a line of it.
+    pub fn endpoint(&self, lease: u64) -> Option<(String, u16)> {
+        let state = self.state();
+        state.link.as_ref()?;
+        let time = now();
+        state
+            .lines
+            .range((lease, [0; 32])..=(lease, [u8::MAX; 32]))
+            .find(|(_, line)| line.expires > time)
+            .map(|(_, line)| (line.host_port.clone(), line.container_port))
+    }
+
+    async fn accept(self, listener: UnixListener, relay_uid: u32) {
+        loop {
+            let stream = match listener.accept().await {
+                Ok((stream, _)) => stream,
+                Err(error) => {
+                    warn!(%error, "ingress: the relay socket cannot accept");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            };
+            match stream.peer_cred() {
+                Ok(peer) if peer.uid() == relay_uid => self.attach(stream),
+                Ok(peer) => warn!(
+                    uid = peer.uid(),
+                    "ingress: a caller that is not the relay's user is refused"
+                ),
+                Err(error) => warn!(%error, "ingress: a caller of unknown user is refused"),
+            }
+        }
+    }
+
+    fn attach(&self, stream: UnixStream) {
+        let (read, write) = stream.into_split();
+        let mut state = self.state();
+        let (frames, waiting) = mpsc::channel(state.lines.len() + QUEUE);
+        if state.link.is_some() {
+            warn!("ingress: a second relay is refused while the first is connected");
+            return;
+        }
+        state.links_taken += 1;
+        let id = state.links_taken;
+        // Queued under the lock: no change can come before the table it changes.
+        let time = now();
+        for line in state.lines.values().filter(|line| line.expires > time) {
+            if let Ok(frame) = set_frame(line) {
+                if frames.try_send(frame).is_err() {
+                    warn!("ingress: the table is too large for the relay's queue");
+                    return;
+                }
+            }
+        }
+        let writer = tokio::spawn(self.clone().write(id, write, waiting)).abort_handle();
+        let reader = tokio::spawn(self.clone().read(id, read)).abort_handle();
+        state.link = Some(Link {
+            id,
+            frames,
+            reader,
+            writer,
+        });
+        info!("ingress: the relay is connected");
+    }
+
+    /// The link `id` has ended, if it is still the current one.
+    fn lost(&self, id: u64) {
+        let mut state = self.state();
+        if state.link.as_ref().is_some_and(|link| link.id == id) {
+            state.drop_link();
+            info!("ingress: the relay's link ended");
+        }
+    }
+
+    async fn write(self, id: u64, mut to: OwnedWriteHalf, mut frames: mpsc::Receiver<Vec<u8>>) {
+        while let Some(frame) = frames.recv().await {
+            // A frame written in part would shift all that follows: the link ends.
+            if !matches!(
+                tokio::time::timeout(WRITE_WITHIN, to.write_all(&frame)).await,
+                Ok(Ok(()))
+            ) {
+                self.lost(id);
+                return;
+            }
+        }
+    }
+
+    async fn read(self, id: u64, mut from: OwnedReadHalf) {
+        let answering = Arc::new(Semaphore::new(CHECKS_AT_ONCE));
+        loop {
+            let Some(check) = next_check(&mut from).await else {
+                break;
+            };
+            match Arc::clone(&answering).try_acquire_owned() {
+                Ok(permit) => {
+                    let this = self.clone();
+                    tokio::spawn(async move {
+                        this.answer(id, check).await;
+                        drop(permit);
+                    });
+                }
+                Err(_) => self.reply(id, check.id, false),
+            }
+        }
+        self.lost(id);
+    }
+
+    async fn answer(self, id: u64, check: Check) {
+        let ok = tokio::time::timeout(CHECK_WITHIN, self.still_serves(&check))
+            .await
+            .unwrap_or(false);
+        self.reply(id, check.id, ok);
+    }
+
+    fn reply(&self, link: u64, check: u64, ok: bool) {
+        let mut state = self.state();
+        if state.link.as_ref().is_some_and(|held| held.id == link) {
+            state.send(checked_frame(check, ok));
+        }
+    }
+
+    /// Whether the lease's line names that container and address, and it still runs there.
+    async fn still_serves(&self, check: &Check) -> bool {
+        let port = self
+            .state()
+            .lines
+            .values()
+            .find(|line| {
+                line.lease == check.lease
+                    && line.container_id == check.container_id
+                    && line.container == check.container_addr
+            })
+            .map(|line| line.container_port);
+        let Some(port) = port else {
+            return false;
+        };
+        matches!(
+            self.inner.containers.running(check.lease).await,
+            Ok(Some(found)) if is(&found, port, &check.container_id, &check.container_addr)
+        )
+    }
+
+    async fn watch(self) {
+        let mut tick = tokio::time::interval(WATCH_EVERY);
+        loop {
+            tick.tick().await;
+            self.close_stopped().await;
+        }
+    }
+
+    /// Ends the lines whose container is no longer the lease's running one. A read that fails
+    /// ends nothing: the check before each connection still refuses.
+    async fn close_stopped(&self) {
+        let leases: BTreeSet<u64> = self.state().lines.keys().map(|key| key.0).collect();
+        for lease in leases {
+            let read = self.inner.containers.running(lease);
+            let found = match tokio::time::timeout(WATCH_WITHIN, read).await {
+                Ok(Ok(found)) => found,
+                Ok(Err(error)) => {
+                    warn!(lease, %error, "ingress: cannot tell what runs the lease");
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            let mut state = self.state();
+            let stale: Vec<Key> = state
+                .lines
+                .iter()
+                .filter(|((of, _), line)| {
+                    *of == lease
+                        && !found.as_ref().is_some_and(|found| {
+                            is(
+                                found,
+                                line.container_port,
+                                &line.container_id,
+                                &line.container,
+                            )
+                        })
+                })
+                .map(|(key, _)| *key)
+                .collect();
+            for key in stale {
+                info!(
+                    lease,
+                    "ingress: the lease's container stopped; its line ends"
+                );
+                state.remove(key);
+            }
+        }
+    }
+}
+
+/// Whether `found` is the container `id`, listening at `address` on `port`.
+fn is(found: &RunningContainer, port: u16, id: &str, address: &str) -> bool {
+    found.id == id
+        && found
+            .address
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| address.parse() == Ok(SocketAddr::new(ip, port)))
+}
+
+/// The relay's next check, or `None` once the link is of no more use.
+async fn next_check(from: &mut OwnedReadHalf) -> Option<Check> {
+    let mut length = [0; 4];
+    from.read_exact(&mut length).await.ok()?;
+    let length = usize::try_from(u32::from_be_bytes(length)).ok()?;
+    if length == 0 || length > MAX_RELAY_FRAME {
+        return None;
+    }
+    let mut body = vec![0; length];
+    from.read_exact(&mut body).await.ok()?;
+    parse_check(&body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::relay_wire::RelayLine;
+
+    /// What runs, set by the test. `None`: the read fails.
+    #[derive(Default)]
+    struct Runs(Mutex<Option<Option<RunningContainer>>>);
+
+    impl Runs {
+        fn set(&self, runs: Option<Option<RunningContainer>>) {
+            *self.0.lock().unwrap() = runs;
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RunningContainers for Runs {
+        async fn running(&self, _lease: u64) -> Result<Option<RunningContainer>, String> {
+            let runs = self.0.lock().unwrap().clone();
+            runs.ok_or_else(|| "no Docker".to_owned())
+        }
+    }
+
+    fn container() -> RunningContainer {
+        RunningContainer {
+            name: "w".into(),
+            id: "c-9".into(),
+            address: "10.88.0.5".into(),
+        }
+    }
+
+    fn line(lease: u64, gateway: u8) -> RelayLine {
+        RelayLine {
+            lease,
+            host_port: "203.0.113.7:20443".into(),
+            container: "10.88.0.5:8080".into(),
+            container_id: "c-9".into(),
+            container_port: 8080,
+            genesis: [1; 32],
+            provider: [2; 32],
+            gateway: [gateway; 32],
+            gateway_key: [4; 32],
+            digest: [5; 32],
+            expires: now() + 3600,
+        }
+    }
+
+    struct Setup {
+        link: RelayLink,
+        runs: Arc<Runs>,
+        path: std::path::PathBuf,
+        _folder: tempfile::TempDir,
+    }
+
+    fn me() -> u32 {
+        std::fs::metadata("/proc/self").unwrap().uid()
+    }
+
+    fn setup(relay_uid: u32) -> Setup {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("ingress").join("relay.sock");
+        let runs = Arc::new(Runs::default());
+        runs.set(Some(Some(container())));
+        let containers = Arc::clone(&runs) as Arc<dyn RunningContainers>;
+        let link = RelayLink::listen(&path, relay_uid, containers).unwrap();
+        Setup {
+            link,
+            runs,
+            path,
+            _folder: folder,
+        }
+    }
+
+    async fn dial(setup: &Setup) -> UnixStream {
+        let stream = UnixStream::connect(&setup.path).await.unwrap();
+        for _ in 0..200 {
+            if setup.link.connected() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        stream
+    }
+
+    /// The next frame's JSON, or `None` when the Agent closed the link.
+    async fn frame(from: &mut UnixStream) -> Option<serde_json::Value> {
+        let read = async {
+            let mut length = [0; 4];
+            from.read_exact(&mut length).await.ok()?;
+            let mut body = vec![0; u32::from_be_bytes(length) as usize];
+            from.read_exact(&mut body).await.ok()?;
+            serde_json::from_slice(&body).ok()
+        };
+        tokio::time::timeout(Duration::from_secs(10), read)
+            .await
+            .expect("a frame or the end")
+    }
+
+    async fn ask(relay: &mut UnixStream, id: u64, address: &str) -> bool {
+        let body = serde_json::json!({
+            "op": "check", "id": id, "lease": 9, "container_id": "c-9", "container_addr": address,
+        })
+        .to_string();
+        let mut bytes = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
+        bytes.extend_from_slice(body.as_bytes());
+        relay.write_all(&bytes).await.unwrap();
+        let answer = frame(relay).await.expect("an answer");
+        assert_eq!(
+            (answer["op"].as_str(), answer["id"].as_u64()),
+            (Some("checked"), Some(id))
+        );
+        answer["ok"].as_bool().unwrap()
+    }
+
+    /// A relay that stops reading loses its link, and nothing queued for it is written after.
+    #[tokio::test]
+    async fn a_link_that_ends_sends_nothing_more() {
+        let setup = setup(me());
+        let mut relay = dial(&setup).await;
+        let lines = u64::try_from(QUEUE).unwrap() + 1;
+        for lease in 0..lines {
+            setup.link.set(line(lease, 7)).unwrap();
+        }
+        assert!(!setup.link.connected(), "the queue overflowed");
+        let mut read = 0;
+        while frame(&mut relay).await.is_some() {
+            read += 1;
+        }
+        assert!(read < QUEUE, "{read} frames were still written");
+
+        // The next relay is given the whole table, however large.
+        let mut relay = dial(&setup).await;
+        for _ in 0..lines {
+            assert_eq!(frame(&mut relay).await.unwrap()["op"], "set");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_closed_table_ends_every_line_and_takes_none() {
+        let setup = setup(me());
+        setup.link.set(line(9, 7)).unwrap();
+        let mut relay = dial(&setup).await;
+        assert_eq!(frame(&mut relay).await.unwrap()["op"], "set");
+        assert_eq!(setup.link.leases(), BTreeSet::from([9]));
+
+        setup.link.set_closed(true);
+        assert_eq!(frame(&mut relay).await.unwrap()["op"], "remove");
+        setup.link.set(line(9, 7)).unwrap();
+        assert!(setup.link.leases().is_empty());
+        assert_eq!(setup.link.endpoint(9), None);
+
+        setup.link.set_closed(false);
+        setup.link.set(line(9, 7)).unwrap();
+        assert_eq!(frame(&mut relay).await.unwrap()["op"], "set");
+    }
+
+    #[tokio::test]
+    async fn a_new_link_gets_the_whole_table_then_only_changes() {
+        let setup = setup(me());
+        setup.link.set(line(9, 7)).unwrap();
+        setup.link.set(line(9, 8)).unwrap();
+        assert_eq!(setup.link.endpoint(9), None, "no relay holds it yet");
+
+        let mut relay = dial(&setup).await;
+        for _ in 0..2 {
+            assert_eq!(frame(&mut relay).await.unwrap()["op"], "set");
+        }
+        assert_eq!(
+            setup.link.endpoint(9),
+            Some(("203.0.113.7:20443".to_owned(), 8080))
+        );
+        // A line already held is not sent again: the next frame is the removal.
+        setup.link.set(line(9, 7)).unwrap();
+        setup.link.remove(9, [7; 32]);
+        let next = frame(&mut relay).await.unwrap();
+        assert_eq!(next["op"], "remove");
+        assert_eq!(next["gateway"], hex::encode([7u8; 32]));
+
+        // The relay goes; the next one is given what is held now.
+        drop(relay);
+        for _ in 0..200 {
+            if !setup.link.connected() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(setup.link.endpoint(9), None);
+        let mut again = dial(&setup).await;
+        let only = frame(&mut again).await.unwrap();
+        assert_eq!(only["line"]["gateway"], hex::encode([8u8; 32]));
+    }
+
+    #[tokio::test]
+    async fn a_second_relay_is_refused_and_another_user_too() {
+        let setup = setup(me());
+        setup.link.set(line(9, 7)).unwrap();
+        let mut first = dial(&setup).await;
+        frame(&mut first).await.unwrap();
+        let mut second = UnixStream::connect(&setup.path).await.unwrap();
+        assert_eq!(frame(&mut second).await, None);
+        setup.link.remove_lease(9);
+        assert_eq!(frame(&mut first).await.unwrap()["op"], "remove");
+
+        let other = self::setup(me() + 1);
+        other.link.set(line(9, 7)).unwrap();
+        let mut stranger = UnixStream::connect(&other.path).await.unwrap();
+        assert_eq!(frame(&mut stranger).await, None);
+        assert!(!other.link.connected());
+    }
+
+    #[tokio::test]
+    async fn a_check_is_answered_from_what_runs_now() {
+        let setup = setup(me());
+        setup.link.set(line(9, 7)).unwrap();
+        let mut relay = dial(&setup).await;
+        frame(&mut relay).await.unwrap();
+        assert!(ask(&mut relay, 1, "10.88.0.5:8080").await);
+        assert!(
+            !ask(&mut relay, 2, "10.88.0.6:8080").await,
+            "not the line's"
+        );
+        setup.runs.set(None);
+        assert!(!ask(&mut relay, 3, "10.88.0.5:8080").await, "a failed read");
+    }
+
+    #[tokio::test]
+    async fn a_stopped_container_ends_its_lines() {
+        let setup = setup(me());
+        setup.link.set(line(9, 7)).unwrap();
+        let mut relay = dial(&setup).await;
+        frame(&mut relay).await.unwrap();
+        // A failed read keeps the line.
+        setup.runs.set(None);
+        setup.link.close_stopped().await;
+        assert!(setup.link.endpoint(9).is_some());
+        setup.runs.set(Some(None));
+        assert_eq!(frame(&mut relay).await.unwrap()["op"], "remove");
+        assert_eq!(setup.link.endpoint(9), None);
+    }
+
+    #[tokio::test]
+    async fn the_folder_and_the_socket_are_for_the_relays_group_and_no_one_else() {
+        let setup = setup(me());
+        let folder = std::fs::metadata(setup.path.parent().unwrap()).unwrap();
+        let socket = std::fs::metadata(&setup.path).unwrap();
+        assert_eq!(folder.permissions().mode() & 0o777, 0o710);
+        assert_eq!(socket.permissions().mode() & 0o777, 0o660);
+        assert_eq!(socket.gid(), folder.gid());
+    }
+
+    #[tokio::test]
+    async fn a_folder_others_can_enter_is_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        for mode in [0o755, 0o750, 0o770, 0o711] {
+            std::fs::set_permissions(folder.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+            let runs = Arc::new(Runs::default());
+            assert!(
+                RelayLink::listen(&folder.path().join("relay.sock"), me(), runs).is_err(),
+                "{mode:o}"
+            );
+        }
+    }
+}
