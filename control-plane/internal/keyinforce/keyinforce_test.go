@@ -106,6 +106,30 @@ func rollbackSQL(t *testing.T, migration string) string {
 	return sql
 }
 
+// runAsPsql runs a rollback script the way `psql -f` does without
+// ON_ERROR_STOP: one statement at a time on one connection, and it goes on
+// after an error. A rollback that is safe only because it stops must fail here.
+func runAsPsql(t *testing.T, ctx context.Context, pool *pgxpool.Pool, script string) {
+	t.Helper()
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	var buf strings.Builder
+	for _, line := range strings.Split(script, "\n") {
+		if buf.Len() == 0 && (strings.TrimSpace(line) == "" || strings.HasPrefix(strings.TrimSpace(line), "--")) {
+			continue
+		}
+		buf.WriteString(line)
+		buf.WriteString("\n")
+		if strings.Count(buf.String(), "$$")%2 == 0 && strings.HasSuffix(strings.TrimSpace(line), ";") {
+			_, _ = conn.Exec(ctx, buf.String()) // psql carries on after an error
+			buf.Reset()
+		}
+	}
+}
+
 // TestBackfillFillsExistingProvidersAndRerunChangesNothing takes a database
 // that already has providers, back to the schema before 000042, and applies
 // the migration's own file to it. The rows get their key in force from their
@@ -115,9 +139,7 @@ func TestBackfillFillsExistingProvidersAndRerunChangesNothing(t *testing.T) {
 	pool := open()
 	account := insertProvider(t, ctx, pool)
 
-	if _, err := pool.Exec(ctx, rollbackSQL(t, "000042_provider_present_key.sql")); err != nil {
-		t.Fatalf("rolling 000042 back: %v", err)
-	}
+	runAsPsql(t, ctx, pool, rollbackSQL(t, "000042_provider_present_key.sql"))
 	if _, err := pool.Exec(ctx, `INSERT INTO providers (provider_id, public_key, protocol_version, agent_version, capabilities, status, registered_at)
 		VALUES ('legacy', $1, '1', '0.1.0', '\x', 2, now())`, randomBytes(t, 32)); err != nil {
 		t.Fatal(err)
@@ -236,9 +258,11 @@ func TestAnOlderBlockWithTheSameCounterIsRefused(t *testing.T) {
 	}
 }
 
-// TestARotationWithoutTheCompositeKeyIsRefused: a provider with a composite key
-// cannot rotate to a key that has none, which would drop the ML-DSA half.
-func TestARotationWithoutTheCompositeKeyIsRefused(t *testing.T) {
+// TestARotationReadBeforeItsCompositeKeyIsPendingUntilItArrives: the chain
+// gives the key and the counter; the composite key comes later. The new key
+// must be the key in force at once, marked pending, and the old key must not
+// come back. Only the matching composite key completes it.
+func TestARotationReadBeforeItsCompositeKeyIsPendingUntilItArrives(t *testing.T) {
 	ctx, open := newScratch(t)
 	pool := open()
 	account := insertProvider(t, ctx, pool)
@@ -248,8 +272,138 @@ func TestARotationWithoutTheCompositeKeyIsRefused(t *testing.T) {
 	}
 	next := rotated(t, account, 2, 200)
 	next.CompositePublicKey = nil
-	if err := store.Apply(ctx, next); !errors.Is(err, keyinforce.ErrCompositeMissing) {
-		t.Fatalf("rotation without composite: %v, want ErrCompositeMissing", err)
+	if err := store.Apply(ctx, next); err != nil {
+		t.Fatalf("rotation read before its composite key: %v", err)
+	}
+	got, err := store.Current(ctx, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.PresentKey != next.PresentKey || got.Rotations != 2 || got.CompositePublicKey != nil {
+		t.Fatalf("pending rotation: key in force %x counter %d composite %v, want the new key at counter 2 without a composite", got.PresentKey, got.Rotations, got.CompositePublicKey != nil)
+	}
+	var pending bool
+	if err := pool.QueryRow(ctx, `SELECT composite_key_pending FROM providers WHERE public_key = $1`, account[:]).Scan(&pending); err != nil {
+		t.Fatal(err)
+	}
+	if !pending {
+		t.Fatal("a rotation without its composite key is not marked pending")
+	}
+	// The same key, now with its composite key, completes the rotation.
+	next.CompositePublicKey = append(next.PresentKey[:], randomBytes(t, 1952)...)
+	if err := store.Apply(ctx, next); err != nil {
+		t.Fatalf("completing the rotation with its composite key: %v", err)
+	}
+	got, err = store.Current(ctx, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got.CompositePublicKey) != string(next.CompositePublicKey) {
+		t.Fatal("the composite key that arrived is not stored")
+	}
+	if err := pool.QueryRow(ctx, `SELECT composite_key_pending FROM providers WHERE public_key = $1`, account[:]).Scan(&pending); err != nil {
+		t.Fatal(err)
+	}
+	if pending {
+		t.Fatal("the rotation is still pending after its composite key arrived")
+	}
+}
+
+// TestAHigherCounterAtAnOlderBlockIsRefused: the chain's counter only goes up
+// with the block it was read at, so a higher counter at an older block is a
+// reader that is behind or lying.
+func TestAHigherCounterAtAnOlderBlockIsRefused(t *testing.T) {
+	ctx, open := newScratch(t)
+	pool := open()
+	account := insertProvider(t, ctx, pool)
+	store := keyinforce.New(pool)
+	if err := store.Apply(ctx, rotated(t, account, 1, 500)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Apply(ctx, rotated(t, account, 2, 400)); !errors.Is(err, keyinforce.ErrOlderBlock) {
+		t.Fatalf("higher counter at an older block: %v, want ErrOlderBlock", err)
+	}
+}
+
+// TestTwoAccountsCannotShareAKeyInForce: a key in force names one provider.
+func TestTwoAccountsCannotShareAKeyInForce(t *testing.T) {
+	ctx, open := newScratch(t)
+	pool := open()
+	first := insertProvider(t, ctx, pool)
+	second := insertProvider(t, ctx, pool)
+	store := keyinforce.New(pool)
+	shared := rotated(t, first, 1, 100)
+	if err := store.Apply(ctx, shared); err != nil {
+		t.Fatal(err)
+	}
+	other := rotated(t, second, 1, 100)
+	other.PresentKey = shared.PresentKey
+	other.CompositePublicKey = shared.CompositePublicKey
+	if err := store.Apply(ctx, other); err == nil {
+		t.Fatal("two providers were given the same key in force")
+	}
+}
+
+// TestTheSameCounterAndKeyWithoutCompositeMovesTheBlockOn: a reader that has
+// the counter and key but not the composite key must still be able to move the
+// block on, or the head-age rule would refuse an honest provider.
+func TestTheSameCounterAndKeyWithoutCompositeMovesTheBlockOn(t *testing.T) {
+	ctx, open := newScratch(t)
+	pool := open()
+	account := insertProvider(t, ctx, pool)
+	store := keyinforce.New(pool)
+	first := rotated(t, account, 1, 100)
+	if err := store.Apply(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	later := first
+	later.CompositePublicKey = nil
+	later.Block = 150
+	if err := store.Apply(ctx, later); err != nil {
+		t.Fatalf("same counter and key without composite at a later block: %v", err)
+	}
+	got, err := store.Current(ctx, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Block != 150 || string(got.CompositePublicKey) != string(first.CompositePublicKey) {
+		t.Fatalf("block %d or composite changed by a read without one: want block 150 and the stored composite", got.Block)
+	}
+}
+
+// TestARollbackAfterARotationIsRefusedAndKeepsTheKeyInForce: the rollback must
+// stop before it drops anything once a provider has rotated. Otherwise it drops
+// the counter and the key in force, and the replaced key is back in force.
+func TestARollbackAfterARotationIsRefusedAndKeepsTheKeyInForce(t *testing.T) {
+	ctx, open := newScratch(t)
+	pool := open()
+	withComposite := insertProvider(t, ctx, pool)
+	withoutComposite := insertProvider(t, ctx, pool)
+	store := keyinforce.New(pool)
+	rotatedWith := rotated(t, withComposite, 2, 300)
+	if err := store.Apply(ctx, rotatedWith); err != nil {
+		t.Fatal(err)
+	}
+	rotatedWithout := rotated(t, withoutComposite, 1, 200)
+	rotatedWithout.CompositePublicKey = nil
+	if err := store.Apply(ctx, rotatedWithout); err != nil {
+		t.Fatal(err)
+	}
+
+	runAsPsql(t, ctx, pool, rollbackSQL(t, "000042_provider_present_key.sql"))
+
+	for _, c := range []struct {
+		name    string
+		account [32]byte
+		want    keyinforce.Key
+	}{{"with composite key", withComposite, rotatedWith}, {"without composite key", withoutComposite, rotatedWithout}} {
+		got, err := store.Current(ctx, c.account)
+		if err != nil {
+			t.Fatalf("%s: the rollback dropped the key-in-force columns: %v", c.name, err)
+		}
+		if got.PresentKey != c.want.PresentKey || got.Rotations != c.want.Rotations {
+			t.Fatalf("%s: rollback changed the key in force: got %x at counter %d, want %x at %d", c.name, got.PresentKey, got.Rotations, c.want.PresentKey, c.want.Rotations)
+		}
 	}
 }
 

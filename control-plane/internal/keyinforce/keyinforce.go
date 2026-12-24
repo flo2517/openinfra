@@ -11,9 +11,16 @@
 //     because the counter is in Postgres, not in memory;
 //   - the same counter with another key, or another composite key, is refused:
 //     the key in force changes only when the counter goes up;
-//   - within one counter, a block older than the stored one is refused;
+//   - a block older than the stored one is refused, for the same counter or a
+//     higher one: the counter goes up only with the block it was read at;
+//   - a read of the same counter and key without the composite key may move the
+//     block on, but it does not change the composite key;
+//   - a rotation read before its composite key is known is stored at once, marked
+//     composite_key_pending, and completed by the matching composite key; a
+//     pending provider is refused by every reader that needs the composite key;
 //   - the key in force and its composite key change in one statement, so the
-//     composite CHECK (migration 000042) refuses a half-applied rotation.
+//     composite CHECK (migration 000042) refuses a half-applied rotation, and a
+//     unique index refuses two providers with the same key in force.
 //
 // Nothing calls Apply yet. The chain reader that feeds it, and the signature
 // checks that read the key in force, come in slices A2 and A3. Until then every
@@ -28,6 +35,7 @@ import (
 	"math"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -39,8 +47,12 @@ type Key struct {
 	// until the first rotation is stored.
 	PresentKey [32]byte
 	// CompositePublicKey is the Ed25519 + ML-DSA-65 key that starts with
-	// PresentKey, or nil when the provider has none.
+	// PresentKey, or nil when the provider has none (or it is pending).
 	CompositePublicKey []byte
+	// CompositeKeyPending is set by the store, never by a caller of Apply: the
+	// rotation to PresentKey was read without its composite key, which a
+	// provider that had one must bring before it is accepted again.
+	CompositeKeyPending bool
 	// Rotations is the chain's Keys::Rotations counter for Account.
 	Rotations uint64
 	// Block is the finalized block the key in force was read at.
@@ -48,11 +60,11 @@ type Key struct {
 }
 
 var (
-	ErrUnknownProvider  = errors.New("keyinforce: no provider has this account")
-	ErrSmallerCounter   = errors.New("keyinforce: the rotation counter is smaller than the stored one")
-	ErrSameCounter      = errors.New("keyinforce: the stored rotation counter already names a different key")
-	ErrOlderBlock       = errors.New("keyinforce: the block is older than the stored read for this counter")
-	ErrCompositeMissing = errors.New("keyinforce: a rotation must bring the composite key the provider has")
+	ErrUnknownProvider = errors.New("keyinforce: no provider has this account")
+	ErrSmallerCounter  = errors.New("keyinforce: the rotation counter is smaller than the stored one")
+	ErrSameCounter     = errors.New("keyinforce: the stored rotation counter already names a different key")
+	ErrOlderBlock      = errors.New("keyinforce: the block is older than the stored read")
+	ErrKeyInUse        = errors.New("keyinforce: another provider already has this key in force")
 )
 
 // Store reads and writes the key in force in Postgres.
@@ -71,6 +83,7 @@ func (s *Store) Current(ctx context.Context, account [32]byte) (Key, error) {
 }
 
 // Apply stores key as the key in force of key.Account, in one transaction.
+// key.CompositeKeyPending is ignored: the store sets it.
 func (s *Store) Apply(ctx context.Context, key Key) error {
 	if key.Rotations > math.MaxInt64 || key.Block > math.MaxInt64 {
 		return errors.New("keyinforce: counter or block does not fit the stored bigint")
@@ -85,29 +98,48 @@ func (s *Store) Apply(ctx context.Context, key Key) error {
 	if err != nil {
 		return err
 	}
+	next := Key{
+		Account:            key.Account,
+		PresentKey:         key.PresentKey,
+		CompositePublicKey: key.CompositePublicKey,
+		Rotations:          key.Rotations,
+		Block:              key.Block,
+	}
 	switch {
 	case key.Rotations < stored.Rotations:
 		return ErrSmallerCounter
 	case key.Rotations == stored.Rotations:
-		if key.PresentKey != stored.PresentKey || !bytes.Equal(key.CompositePublicKey, stored.CompositePublicKey) {
+		if key.PresentKey != stored.PresentKey {
 			return ErrSameCounter
 		}
 		if key.Block < stored.Block {
 			return ErrOlderBlock
 		}
-		if key.Block == stored.Block {
-			return nil
-		}
-		if err := update(ctx, tx, key); err != nil {
-			return err
+		// The composite key is only compared when this read has one, so a
+		// reader without it can still move the block on.
+		next.CompositePublicKey = stored.CompositePublicKey
+		next.CompositeKeyPending = stored.CompositeKeyPending
+		if key.CompositePublicKey != nil {
+			if stored.CompositePublicKey != nil && !bytes.Equal(key.CompositePublicKey, stored.CompositePublicKey) {
+				return ErrSameCounter
+			}
+			if stored.CompositePublicKey == nil && !stored.CompositeKeyPending {
+				return ErrSameCounter
+			}
+			next.CompositePublicKey = key.CompositePublicKey
+			next.CompositeKeyPending = false
 		}
 	default:
-		if stored.CompositePublicKey != nil && key.CompositePublicKey == nil {
-			return ErrCompositeMissing
+		if key.Block < stored.Block {
+			return ErrOlderBlock
 		}
-		if err := update(ctx, tx, key); err != nil {
-			return err
-		}
+		// A rotation read without its composite key is pending when the provider
+		// had one, or was already pending: it is not accepted as Ed25519 alone.
+		next.CompositeKeyPending = key.CompositePublicKey == nil &&
+			(stored.CompositePublicKey != nil || stored.CompositeKeyPending)
+	}
+	if err := update(ctx, tx, next); err != nil {
+		return err
 	}
 	return tx.Commit(ctx)
 }
@@ -119,22 +151,29 @@ type queryer interface {
 }
 
 func readKey(ctx context.Context, q queryer, account [32]byte, lock bool) (Key, error) {
-	query := `SELECT COALESCE(present_public_key, public_key), composite_public_key, key_rotations, key_in_force_block
+	query := `SELECT COALESCE(present_public_key, public_key), composite_public_key, composite_key_pending,
+		key_rotations, key_in_force_block
 		FROM providers WHERE public_key = $1`
 	if lock {
 		query += ` FOR UPDATE`
 	}
 	var present, composite []byte
+	var pending bool
 	var rotations int64
 	var block *int64
-	err := q.QueryRow(ctx, query, account[:]).Scan(&present, &composite, &rotations, &block)
+	err := q.QueryRow(ctx, query, account[:]).Scan(&present, &composite, &pending, &rotations, &block)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Key{}, ErrUnknownProvider
 	}
 	if err != nil {
 		return Key{}, fmt.Errorf("keyinforce: read key in force: %w", err)
 	}
-	key := Key{Account: account, CompositePublicKey: composite, Rotations: uint64(rotations)}
+	key := Key{
+		Account:             account,
+		CompositePublicKey:  composite,
+		CompositeKeyPending: pending,
+		Rotations:           uint64(rotations),
+	}
 	if len(present) != len(key.PresentKey) {
 		return Key{}, errors.New("keyinforce: stored present key is not 32 bytes")
 	}
@@ -147,9 +186,15 @@ func readKey(ctx context.Context, q queryer, account [32]byte, lock bool) (Key, 
 
 func update(ctx context.Context, tx pgx.Tx, key Key) error {
 	_, err := tx.Exec(ctx, `UPDATE providers
-		SET present_public_key = $2, composite_public_key = $3, key_rotations = $4, key_in_force_block = $5
+		SET present_public_key = $2, composite_public_key = $3, composite_key_pending = $4,
+		    key_rotations = $5, key_in_force_block = $6
 		WHERE public_key = $1`,
-		key.Account[:], key.PresentKey[:], key.CompositePublicKey, int64(key.Rotations), int64(key.Block))
+		key.Account[:], key.PresentKey[:], key.CompositePublicKey, key.CompositeKeyPending,
+		int64(key.Rotations), int64(key.Block))
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+		return ErrKeyInUse
+	}
 	if err != nil {
 		return fmt.Errorf("keyinforce: store key in force: %w", err)
 	}
