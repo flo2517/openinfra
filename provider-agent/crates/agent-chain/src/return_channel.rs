@@ -78,6 +78,12 @@ pub fn combine(answers: &[PutAnswer]) -> ReturnOutcome {
     ReturnOutcome::Later(reason)
 }
 
+/// How long one return PUT may take: a fixed allowance plus time for the entry's bytes at a floor
+/// of 16 KiB a second, so a slow uplink still delivers a large entry.
+pub fn put_timeout(len: usize) -> std::time::Duration {
+    std::time::Duration::from_secs(10) + std::time::Duration::from_millis((len as u64) / 16)
+}
+
 /// The lease's mailboxes, in the order they are tried: its on-chain locators, then the operator's
 /// configured mailboxes.
 pub struct ReturnChannel {
@@ -117,9 +123,10 @@ impl ReturnChannel {
         combine(&answers)
     }
 
-    /// The entry the lease's mailboxes hold at `sequence`, read through the same policy as a put. The
-    /// first body held is returned; `None` when every mailbox answered 404. A mailbox that did not
-    /// answer and no body held is an error, so a silent mailbox is never read as holding no entry.
+    /// The entry at `sequence`, when every mailbox of the lease holds the same entry. One mailbox
+    /// holding it is not enough: a mailbox that restarted or lost it must be sent it again, so a
+    /// mailbox that answers 404, or holds different bytes, makes the entry not held everywhere
+    /// (`None`). A mailbox that did not answer is an error, never a sign that the entry is absent.
     /// Each body is bounded by `limit` while it streams.
     pub async fn held(
         &self,
@@ -128,21 +135,27 @@ impl ReturnChannel {
         limit: usize,
     ) -> Result<Option<Vec<u8>>, String> {
         let path = format!("/snapshot-returns/{lease_id}/{sequence}");
-        let mut found = None;
+        let mut copies = Vec::with_capacity(self.candidates.len());
         let mut failures = Vec::new();
         for candidate in &self.candidates {
             match self.read(candidate, &path, limit).await {
-                Ok(Some(body)) => {
-                    found.get_or_insert(body);
-                }
-                Ok(None) => {}
+                Ok(copy) => copies.push(copy),
                 Err(reason) => failures.push(reason),
             }
         }
-        if found.is_some() || failures.is_empty() {
-            return Ok(found);
+        if !failures.is_empty() {
+            return Err(failures.join("; "));
         }
-        Err(failures.join("; "))
+        match copies.first().cloned().flatten() {
+            Some(entry)
+                if copies
+                    .iter()
+                    .all(|copy| copy.as_deref() == Some(entry.as_slice())) =>
+            {
+                Ok(Some(entry))
+            }
+            _ => Ok(None),
+        }
     }
 
     async fn read(
@@ -181,7 +194,10 @@ impl ReturnChannel {
             Ok(request) => request,
             Err(reason) => return PutAnswer::Later(reason),
         };
-        let response = match request.body(entry.to_vec()).send().await {
+        let request = request
+            .body(entry.to_vec())
+            .timeout(put_timeout(entry.len()));
+        let response = match request.send().await {
             Ok(response) => response,
             Err(error) => return PutAnswer::Later(format!("mailbox unreachable: {error}")),
         };
@@ -398,6 +414,39 @@ mod tests {
         let (base, _) = serve(table);
         let channel = channel(std::slice::from_ref(&base));
         assert!(rt().block_on(channel.held(7, 3, 16)).is_err());
+    }
+
+    #[test]
+    fn held_needs_every_mailbox_to_hold_the_same_entry() {
+        let mut both = BTreeMap::new();
+        both.insert(
+            "GET /snapshot-returns/7/3".to_owned(),
+            (200, b"same".to_vec()),
+        );
+        let (first, _) = serve(both.clone());
+        let (second, _) = serve(both);
+        let (empty, _) = serve(BTreeMap::new());
+        let (other, _) = serve(BTreeMap::from([(
+            "GET /snapshot-returns/7/3".to_owned(),
+            (200, b"different".to_vec()),
+        )]));
+        let all = channel(&[first.clone(), second]);
+        assert_eq!(
+            rt().block_on(all.held(7, 3, 1024)).unwrap(),
+            Some(b"same".to_vec())
+        );
+        // A mailbox without the entry (it restarted) means the entry is not held everywhere.
+        let partial = channel(&[first.clone(), empty]);
+        assert_eq!(rt().block_on(partial.held(7, 3, 1024)).unwrap(), None);
+        let disagree = channel(&[first, other]);
+        assert_eq!(rt().block_on(disagree.held(7, 3, 1024)).unwrap(), None);
+    }
+
+    #[test]
+    fn the_put_timeout_grows_with_the_entry() {
+        assert_eq!(put_timeout(0), std::time::Duration::from_secs(10));
+        assert!(put_timeout(1 << 20) >= std::time::Duration::from_secs(60));
+        assert!(put_timeout(1 << 20) > put_timeout(1 << 10));
     }
 
     #[test]
