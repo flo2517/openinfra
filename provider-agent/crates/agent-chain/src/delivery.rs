@@ -172,6 +172,46 @@ impl VerifiedSpec {
     }
 }
 
+/// Why the deploy hook refused a verified spec (PQ18). The kind decides the next try.
+///
+/// - `Later` is a "come back soon": the Agent is busy, the escrow is not funded yet, or the image
+///   layers are still being fetched. Nothing failed, so the lease is tried again after the short
+///   fixed wait [`RETRY_FIRST`], and that wait does not grow.
+/// - `Failed` is a deploy that went wrong. Each one doubles the wait before the next try (PQ15).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeployRefusal {
+    Later(String),
+    Failed(String),
+}
+
+impl DeployRefusal {
+    /// The reason, for the log.
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::Later(reason) | Self::Failed(reason) => reason,
+        }
+    }
+}
+
+impl std::fmt::Display for DeployRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.reason())
+    }
+}
+
+/// A plain reason is a failed deploy: every refusal that is not marked "later" counts as one.
+impl From<String> for DeployRefusal {
+    fn from(reason: String) -> Self {
+        Self::Failed(reason)
+    }
+}
+
+impl From<DeployRefusal> for String {
+    fn from(refusal: DeployRefusal) -> Self {
+        refusal.reason().to_string()
+    }
+}
+
 /// The deploy hook: implemented above this crate (agent-api's
 /// `specdelivery`), because deploying needs the executor, the proto types
 /// and the confirmation queue -- none of which belong in the chain-access
@@ -180,7 +220,7 @@ impl VerifiedSpec {
 #[async_trait]
 pub trait VerifiedSpecHandler: Send + Sync {
     /// Handles one fully verified spec delivery.
-    async fn on_verified_spec(&self, verified: VerifiedSpec) -> Result<(), String>;
+    async fn on_verified_spec(&self, verified: VerifiedSpec) -> Result<(), DeployRefusal>;
     /// The lease is being abandoned at its DeploymentTimeout, so nothing will deploy it (IL7).
     /// A handler gives back what it kept for the lease. The default keeps nothing.
     async fn on_abandoned(&self, _lease_id: u64) {}
@@ -659,7 +699,16 @@ impl SpecDelivery {
                     Ok(()) => {
                         retries.remove(&lease_id);
                     }
-                    Err(_) => {
+                    // PQ18: a "come back soon" keeps the failure count and waits the short fixed
+                    // time, so a busy Agent or an unfunded escrow is not left waiting for minutes.
+                    Err(DeployRefusal::Later(_)) => {
+                        let failures = retries.get(&lease_id).map_or(0, |(count, _)| *count);
+                        retries.insert(
+                            lease_id,
+                            (failures, tokio::time::Instant::now() + RETRY_FIRST),
+                        );
+                    }
+                    Err(DeployRefusal::Failed(_)) => {
                         let failures = retries.get(&lease_id).map_or(0, |(count, _)| *count) + 1;
                         let delay = RETRY_FIRST
                             .checked_mul(2u32.saturating_pow(failures - 1))
@@ -673,7 +722,13 @@ impl SpecDelivery {
             drop(hold);
             match result {
                 Ok(()) => info!(lease_id, "pull watcher: deploy task ended"),
-                Err(reason) => warn!(
+                Err(DeployRefusal::Later(reason)) => info!(
+                    lease_id,
+                    %reason,
+                    "pull watcher: deploy not yet possible (come back soon); the lease is tried \
+                     again shortly"
+                ),
+                Err(DeployRefusal::Failed(reason)) => warn!(
                     lease_id,
                     %reason,
                     "pull watcher: deploy hook refused; the lease stays tracked and is tried again \
@@ -2027,7 +2082,7 @@ mod tests {
 
     #[async_trait]
     impl VerifiedSpecHandler for RecordingHandler {
-        async fn on_verified_spec(&self, verified: VerifiedSpec) -> Result<(), String> {
+        async fn on_verified_spec(&self, verified: VerifiedSpec) -> Result<(), DeployRefusal> {
             self.specs.lock().unwrap().push(verified);
             Ok(())
         }
@@ -2041,7 +2096,7 @@ mod tests {
 
     #[async_trait]
     impl VerifiedSpecHandler for SlowHandler {
-        async fn on_verified_spec(&self, _verified: VerifiedSpec) -> Result<(), String> {
+        async fn on_verified_spec(&self, _verified: VerifiedSpec) -> Result<(), DeployRefusal> {
             tokio::time::pause();
             tokio::time::sleep(DELIVERY_ATTEMPT_TIMEOUT * 3).await;
             self.finished

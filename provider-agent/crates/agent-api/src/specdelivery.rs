@@ -52,7 +52,7 @@
 
 use std::sync::Arc;
 
-use agent_chain::delivery::{VerifiedSpec, VerifiedSpecHandler};
+use agent_chain::delivery::{DeployRefusal, VerifiedSpec, VerifiedSpecHandler};
 use agent_chain::submit::ConfirmationSubmitter;
 use agent_chain::verifier::ChainVerifier;
 use agent_core::local_state::{LocalState, VerifiedDeploy};
@@ -127,6 +127,17 @@ pub async fn decide_database_block(
 /// DP8: the database's CPU and memory, added to the workload's own, must fit the on-chain
 /// commitment. Figures round up, so a partial unit counts as a whole one. The storage figure is
 /// checked against the commitment's storage too.
+/// PQ18: the executor's refusal of a deploy. A busy Agent (`BusyRefusal`) is a "come back soon";
+/// every other refusal is a failed deploy.
+fn executor_refusal(error: &anyhow::Error) -> DeployRefusal {
+    let reason = format!("executor refused the deploy: {error}");
+    if error.downcast_ref::<crate::BusyRefusal>().is_some() {
+        DeployRefusal::Later(reason)
+    } else {
+        DeployRefusal::Failed(reason)
+    }
+}
+
 fn check_database_within_commitment(
     block: &crate::proto::DatabaseBlock,
     workload: Option<&ResourceLimits>,
@@ -245,7 +256,7 @@ pub trait ImageLayersPrepare: Send + Sync {
         tenant: agent_core::TenantAccount,
         lease_id: u64,
         manifest_digest: &str,
-    ) -> Result<String, String>;
+    ) -> Result<String, DeployRefusal>;
     /// The deploy of a prepared lease was refused. `Some` is a refusal for good: the layers are
     /// given back. `None` is a try later: the prepared layers are kept, so the next try does not
     /// download again (IL11).
@@ -412,7 +423,7 @@ impl SpecDeliveryHandler {
         lease_id: u64,
         workload_id: Option<&str>,
         asked: &agent_chain::payout::Limits,
-    ) -> Result<(), String> {
+    ) -> Result<(), DeployRefusal> {
         // A lease whose money ran out is not started again. What this Agent
         // already measured counts. A chain that cannot be read refuses
         // nothing here.
@@ -427,18 +438,21 @@ impl SpecDeliveryHandler {
             let exhausted =
                 agent_chain::terms::exhausted(&*self.verifier, lease_id, account, &measured).await;
             if matches!(exhausted, Ok(true)) {
-                return Err(format!(
+                return Err(DeployRefusal::from(format!(
                     "lease {lease_id} is not started, its escrow can pay nothing more"
-                ));
+                )));
             }
         }
         let Some((settings, account)) = self.payment.as_ref() else {
             return Ok(());
         };
+        // PQ18: an escrow that is not funded yet is a "come back soon": the money may arrive.
         agent_chain::terms::check(&*self.verifier, settings, lease_id, account, asked)
             .await
             .map_err(|refusal| {
-                format!("lease {lease_id} is not started, its escrow is refused: {refusal}")
+                DeployRefusal::Later(format!(
+                    "lease {lease_id} is not started, its escrow is refused: {refusal}"
+                ))
             })
     }
 
@@ -619,7 +633,7 @@ impl SpecDeliveryHandler {
 
 #[async_trait]
 impl VerifiedSpecHandler for SpecDeliveryHandler {
-    async fn on_verified_spec(&self, verified: VerifiedSpec) -> Result<(), String> {
+    async fn on_verified_spec(&self, verified: VerifiedSpec) -> Result<(), DeployRefusal> {
         let tenant = verified.tenant();
         let VerifiedSpec {
             lease_id,
@@ -634,12 +648,12 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         // -- The pinned serialization: salt(32) ‖ payload. A shorter input
         // cannot carry the salt -- a refusal, never a guess.
         if spec_bytes.len() < SPEC_SALT_LEN {
-            return Err(format!(
+            return Err(DeployRefusal::from(format!(
                 "spec_bytes are {} bytes, below the {}-byte salt prefix: the serialization \
                  is not the pinned salt ‖ payload form",
                 spec_bytes.len(),
                 SPEC_SALT_LEN
-            ));
+            )));
         }
         let mut request = DeployRequest::decode(&spec_bytes[SPEC_SALT_LEN..]).map_err(|error| {
             format!(
@@ -661,7 +675,8 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                     chain_now_ms,
                     head_number,
                 )
-                .await;
+                .await
+                .map_err(DeployRefusal::from);
         }
 
         // -- ADR-077 (field 17): an ordinary deploy's image comes from the lease's layers. The
@@ -674,15 +689,15 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                 .image
                 .ends_with(&format!("@{}", block.manifest_digest))
             {
-                return Err(
+                return Err(DeployRefusal::from(
                     "the spec's image is not pinned to the digest of its image layers".to_string(),
-                );
+                ));
             }
             if self.image_layers.is_none() {
-                return Err(
+                return Err(DeployRefusal::from(
                     "the spec carries image layers (field 17), and this Agent's image layers source is off"
                         .to_string(),
-                );
+                ));
             }
         }
 
@@ -732,11 +747,11 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         // -- The chain fills the lease-sourced fields (module doc): the
         // spec body's own lease_id/lease_end are overwritten, never trusted.
         if request.workload_id.is_empty() {
-            return Err(
+            return Err(DeployRefusal::from(
                 "the spec carries no workload_id: one lease binds one named workload, and \
                  an empty id would collide across leases in the local state"
-                    .into(),
-            );
+                    .to_string(),
+            ));
         }
         request.lease_id = lease_id.to_string();
         request.lease_end = Some(estimates_lease_end(chain_now_ms, head_number, lease.end));
@@ -755,11 +770,11 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                     .await
                     .map_err(|error| format!("chain read failed: {error}"))?;
                 if limits.gpu_count > i32::from(reserved) {
-                    return Err(format!(
+                    return Err(DeployRefusal::from(format!(
                         "limits.gpu_count {} exceeds the on-chain reservation of {reserved} \
                          GPU(s) for lease {lease_id}",
                         limits.gpu_count
-                    ));
+                    )));
                 }
             }
         }
@@ -795,18 +810,18 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                 .iter()
                 .any(|record| record.phase.consumes_capacity())
         {
-            return Err(format!(
+            return Err(DeployRefusal::from(format!(
                 "lease {lease_id} is confirmed on chain but no local record of it is visible \
                  (lost state or a foreign confirmation): refusing a second deploy"
-            ));
+            )));
         }
         for record in &records {
             if record.workload_id != request.workload_id {
-                return Err(format!(
+                return Err(DeployRefusal::from(format!(
                     "lease {lease_id} is already bound to workload {} on this Agent: one \
                      lease <-> one workload",
                     record.workload_id
-                ));
+                )));
             }
         }
 
@@ -845,7 +860,7 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             self.executor
                 .check_deploy(&request)
                 .await
-                .map_err(|error| format!("executor refused the deploy: {error}"))?;
+                .map_err(|error| executor_refusal(&error))?;
         }
         let prepared = match request.image_layers.as_ref() {
             Some(block) => {
@@ -947,12 +962,12 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                 // DP14: a database placed for this spec is undone when the workload's deploy fails.
                 if let (Some(admission), true) = (self.database.as_deref(), database_created_here) {
                     if let Err(undo) = admission.withdraw(&database_lease).await {
-                        return Err(format!(
+                        return Err(DeployRefusal::from(format!(
                             "executor refused the deploy: {error}; the database could not be withdrawn: {undo}"
-                        ));
+                        )));
                     }
                 }
-                return Err(format!("executor refused the deploy: {error}"));
+                return Err(executor_refusal(&error));
             }
         };
         info!(
@@ -1493,7 +1508,10 @@ mod tests {
             .restart_kept("tenant-wl-1", [0x22; 32])
             .await
             .expect_err("refused");
-        assert!(refusal.contains("its escrow is refused"), "{refusal}");
+        assert!(
+            refusal.to_string().contains("its escrow is refused"),
+            "{refusal}"
+        );
         assert_eq!(executor.0.lock().unwrap().len(), 1);
     }
 
@@ -1520,7 +1538,10 @@ mod tests {
             .on_verified_spec(verified(spec_bytes("tenant-wl-1", 1.0, 256)))
             .await
             .expect_err("refused");
-        assert!(refusal.contains("its escrow is refused"), "{refusal}");
+        assert!(
+            refusal.to_string().contains("its escrow is refused"),
+            "{refusal}"
+        );
         assert!(executor.deploys.lock().unwrap().is_empty());
     }
 
@@ -2212,7 +2233,7 @@ mod tests {
             .on_verified_spec(verified_on(2, function_spec(&pinned('b'), 128, 0)))
             .await
             .expect_err("the second is over the count cap");
-        assert!(err.contains("cap of 1"), "{err}");
+        assert!(err.to_string().contains("cap of 1"), "{err}");
         assert_eq!(
             registry.registered.lock().unwrap().len(),
             1,
@@ -2244,12 +2265,15 @@ mod tests {
             .on_verified_spec(verified_on(2, function_spec(&pinned('b'), 128, 0)))
             .await
             .expect_err("1024 + 512 is over 1200 MB");
-        assert!(err.contains("over its cap of 1200"), "{err}");
+        assert!(err.to_string().contains("over its cap of 1200"), "{err}");
         let alone = handler
             .on_verified_spec(verified_on(3, function_spec(&pinned('c'), 400, 0)))
             .await
             .expect_err("one function over the total cap is refused by itself");
-        assert!(alone.contains("over its cap of 1200"), "{alone}");
+        assert!(
+            alone.to_string().contains("over its cap of 1200"),
+            "{alone}"
+        );
         assert_eq!(registry.registered.lock().unwrap().len(), 1);
     }
 
@@ -2274,7 +2298,7 @@ mod tests {
             .on_verified_spec(short)
             .await
             .expect_err("256 MB x 4 slots is over a 512 MB commitment");
-        assert!(err.contains("x 4 slots"), "{err}");
+        assert!(err.to_string().contains("x 4 slots"), "{err}");
         assert!(registry.registered.lock().unwrap().is_empty());
     }
 
@@ -2292,7 +2316,7 @@ mod tests {
             .on_verified_spec(verified_on(1, function_spec(&pinned('a'), 128, 0)))
             .await
             .expect_err("no caps: refused");
-        assert!(err.contains("need both"), "{err}");
+        assert!(err.to_string().contains("need both"), "{err}");
         assert!(registry.registered.lock().unwrap().is_empty());
     }
 
@@ -2342,7 +2366,7 @@ mod tests {
             .on_verified_spec(verified(function_spec(&pinned('f'), 256, 0)))
             .await
             .expect_err("a confirmed lease with no stored function is refused");
-        assert!(err.contains("no stored function"), "{err}");
+        assert!(err.to_string().contains("no stored function"), "{err}");
         assert!(registry.registered.lock().unwrap().is_empty());
     }
 
@@ -2394,7 +2418,7 @@ mod tests {
 
     /// ADR-077 field 17: a fixed answer from the layers, and the digests it was asked for.
     struct PrepareDouble {
-        answer: Result<String, String>,
+        answer: Result<String, DeployRefusal>,
         asked: std::sync::Mutex<Vec<String>>,
         released: std::sync::Mutex<Vec<(u64, bool)>>,
         abandoned: std::sync::Mutex<Vec<u64>>,
@@ -2407,7 +2431,7 @@ mod tests {
             _tenant: agent_core::TenantAccount,
             _lease_id: u64,
             manifest_digest: &str,
-        ) -> Result<String, String> {
+        ) -> Result<String, DeployRefusal> {
             self.asked.lock().unwrap().push(manifest_digest.to_string());
             self.answer.clone()
         }
@@ -2490,7 +2514,7 @@ mod tests {
             )))
             .await
             .expect_err("the source is off");
-        assert!(refused.contains("source is off"), "{refused}");
+        assert!(refused.to_string().contains("source is off"), "{refused}");
         assert!(executor.deploys.lock().unwrap().is_empty());
     }
 
@@ -2517,7 +2541,7 @@ mod tests {
             )))
             .await
             .expect_err("the digests differ");
-        assert!(refused.contains("not pinned"), "{refused}");
+        assert!(refused.to_string().contains("not pinned"), "{refused}");
         assert!(prepare.asked.lock().unwrap().is_empty());
         assert!(executor.deploys.lock().unwrap().is_empty());
     }
@@ -2530,7 +2554,9 @@ mod tests {
         });
         let (handler, _dir) = handler(Arc::clone(&executor), 0);
         let prepare = Arc::new(PrepareDouble {
-            answer: Err("the image layers are not here yet, tried again".to_string()),
+            answer: Err(DeployRefusal::Later(
+                "the image layers are not here yet, tried again".to_string(),
+            )),
             asked: std::sync::Mutex::new(Vec::new()),
             released: std::sync::Mutex::new(Vec::new()),
             abandoned: std::sync::Mutex::new(Vec::new()),
@@ -2544,7 +2570,7 @@ mod tests {
             )))
             .await
             .expect_err("not yet");
-        assert!(refused.contains("not here yet"), "{refused}");
+        assert!(refused.to_string().contains("not here yet"), "{refused}");
         assert!(executor.deploys.lock().unwrap().is_empty());
     }
 
@@ -2671,8 +2697,11 @@ mod tests {
             }])))
             .await
             .expect_err("a bad name must refuse");
-        assert!(error.contains("secrets are refused"), "got: {error}");
-        assert!(!error.contains("CANARY-VALUE-123"));
+        assert!(
+            error.to_string().contains("secrets are refused"),
+            "got: {error}"
+        );
+        assert!(!error.to_string().contains("CANARY-VALUE-123"));
         assert!(executor.deploys.lock().unwrap().is_empty());
 
         // A valid set is handed to the executor with the request.
@@ -2739,13 +2768,13 @@ mod tests {
             .on_verified_spec(verified(spec_bytes("tenant-wl-2", 3.0, 256)))
             .await
             .expect_err("over-commitment must refuse");
-        assert!(error.contains("millicores"), "got: {error}");
+        assert!(error.to_string().contains("millicores"), "got: {error}");
         // RAM over the committed record.
         let error = handler
             .on_verified_spec(verified(spec_bytes("tenant-wl-2", 1.0, 1024)))
             .await
             .expect_err("over-commitment must refuse");
-        assert!(error.contains("memory_mb"), "got: {error}");
+        assert!(error.to_string().contains("memory_mb"), "got: {error}");
         // At the bound: accepted (the boundary must not refuse legitimate
         // deploys -- check 3's own liveness note, mirrored).
         handler
@@ -2766,7 +2795,10 @@ mod tests {
             .on_verified_spec(verified(spec_bytes("tenant-wl-4", 1.0, 256)))
             .await
             .expect_err("a foreign confirmation must refuse");
-        assert!(error.contains("confirmed on chain"), "got: {error}");
+        assert!(
+            error.to_string().contains("confirmed on chain"),
+            "got: {error}"
+        );
         assert!(executor.deploys.lock().unwrap().is_empty());
     }
 
@@ -2783,7 +2815,7 @@ mod tests {
             .on_verified_spec(verified(vec![0xa5; 10]))
             .await
             .expect_err("short spec must refuse");
-        assert!(error.contains("salt prefix"), "got: {error}");
+        assert!(error.to_string().contains("salt prefix"), "got: {error}");
         // Salt + garbage payload: not a DeployRequest.
         let mut bad = vec![0xa5u8; SPEC_SALT_LEN];
         bad.extend_from_slice(&[0xff, 0xff, 0xff, 0xff]);
@@ -2791,7 +2823,7 @@ mod tests {
             .on_verified_spec(verified(bad))
             .await
             .expect_err("garbage payload must refuse");
-        assert!(error.contains("DeployRequest"), "got: {error}");
+        assert!(error.to_string().contains("DeployRequest"), "got: {error}");
         // A payload with no workload_id.
         let request = DeployRequest {
             image: "x".to_string(),
@@ -2803,7 +2835,7 @@ mod tests {
             .on_verified_spec(verified(no_id))
             .await
             .expect_err("no workload_id must refuse");
-        assert!(error.contains("workload_id"), "got: {error}");
+        assert!(error.to_string().contains("workload_id"), "got: {error}");
         assert!(executor.deploys.lock().unwrap().is_empty());
     }
 
@@ -2839,12 +2871,18 @@ mod tenant_key_tests {
         let pair = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
         let other = [9u8; 32];
         let err = verify_tenant_key(&pair.public_key(), &other).unwrap_err();
-        assert!(err.contains("not the lease consumer account"), "{err}");
+        assert!(
+            err.to_string().contains("not the lease consumer account"),
+            "{err}"
+        );
     }
 
     #[test]
     fn a_key_of_the_wrong_length_is_refused() {
         let err = verify_tenant_key(&[1u8; 40], &[0u8; 32]).unwrap_err();
-        assert!(err.contains("not a composite public key"), "{err}");
+        assert!(
+            err.to_string().contains("not a composite public key"),
+            "{err}"
+        );
     }
 }
