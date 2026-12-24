@@ -168,6 +168,12 @@ enum Commands {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Withdraws this provider's offer: no new work is placed here until
+    /// `resume`, also after a restart. Workloads already placed run on. Works
+    /// with the Agent running or stopped, in any chain mode.
+    Pause,
+    /// Ends a pause: the provider offers its capacity again.
+    Resume,
     Doctor,
     Status,
     /// ADR-044 Amendment 1 rule 3: place this provider's on-chain bond
@@ -511,6 +517,92 @@ async fn handle_activate() -> Result<()> {
              (`openinfra-agent register`, `openinfra-agent bond`)"
         )),
     }
+}
+
+/// Announces the offer, then declares its attributes and GPUs, for a caller that
+/// runs no offer loop. True once the finalized chain carries all of it.
+async fn publish_offer(
+    verifier: &dyn agent_chain::ChainVerifier,
+    identity: &Ed25519IdentityManager,
+    account: &[u8; 32],
+    desired: &agent_chain::offer::DesiredOffer,
+) -> Result<bool, agent_chain::offer::OfferError> {
+    use agent_chain::offer::OfferOutcome;
+    let timing = agent_chain::submit::SubmitTiming::default();
+    // Three steps at most, then a confirming read.
+    for _ in 0..4 {
+        match agent_chain::offer::offer_once(verifier, identity, account, desired, &timing).await? {
+            OfferOutcome::Published(step) => info!(?step, "offer step landed (ADR-049 §2)"),
+            outcome => {
+                info!(?outcome, "nothing more to publish");
+                return Ok(outcome == OfferOutcome::InSync);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// ADR-044 Amendment 7: the pause is recorded first, so that it holds even if
+/// the chain cannot be reached now; a running Agent then withdraws the offer.
+async fn handle_pause() -> Result<()> {
+    let config = load_config()?;
+    let state_path = &config.executor.state_path;
+    agent_core::pause::pause(state_path)
+        .map_err(|error| anyhow::anyhow!("nothing is paused, the pause was not saved: {error}"))?;
+    println!("Paused: this Agent offers nothing until `resume`, also after a restart. Workloads already placed run on.");
+    let withdrawn = async {
+        let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
+        let account = chain_account_from_identity(&identity).await?;
+        let verifier = agent_chain::build_verifier_any_mode(&config.chain).await?;
+        let timing = agent_chain::submit::SubmitTiming::default();
+        anyhow::Ok(
+            agent_chain::offer::withdraw_and_confirm(
+                verifier.as_ref(),
+                &identity,
+                &account,
+                &timing,
+            )
+            .await?,
+        )
+    };
+    match withdrawn.await {
+        Ok(true) => {
+            println!("The finalized chain no longer carries this provider's offer.")
+        }
+        Ok(false) => println!("The finalized chain carries no offer of this provider."),
+        Err(error) => anyhow::bail!(
+            "the pause is saved, but the offer may still stand on the chain: {error}. An Agent \
+             running in verify or pull mode withdraws it by itself; otherwise run `pause` again"
+        ),
+    }
+    Ok(())
+}
+
+/// Ends a pause. In `verify` and `pull` the Agent's own loop offers again, since
+/// only it knows whether it takes new work; `off` runs no loop, so the offer is
+/// published here, as at the join.
+async fn handle_resume() -> Result<()> {
+    let config = load_config()?;
+    agent_core::pause::resume(&config.executor.state_path)
+        .map_err(|error| anyhow::anyhow!("still paused, the pause was not removed: {error}"))?;
+    if config.chain.chain_mode != agent_core::ChainMode::Off {
+        println!("Resumed: a running Agent offers its capacity again within a minute, a stopped one when it starts.");
+        return Ok(());
+    }
+    println!("Resumed: this Agent takes new work again.");
+    let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
+    let account = chain_account_from_identity(&identity).await?;
+    let inventory = storage::host_inventory(&InventoryManager::new(), &config)?;
+    let desired = inventory_offer(&config, &inventory);
+    let verifier = agent_chain::build_verifier_any_mode(&config.chain).await?;
+    match publish_offer(verifier.as_ref(), &identity, &account, &desired).await {
+        Ok(true) => println!("The finalized chain carries this provider's offer."),
+        Ok(false) => {
+            println!("No offer yet: the finalized chain does not show this provider Active.")
+        }
+        Err(error) => anyhow::bail!("the offer was not published: {error}; run `resume` again"),
+    }
+    Ok(())
 }
 
 /// The `host:port` the storage record carries. An address that no tenant would
@@ -1539,6 +1631,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     account,
                     inventory_offer(&config, &inventory),
                     Arc::clone(&local_state),
+                    config.executor.state_path.clone(),
                 ),
                 Err(error) => warn!(
                     %error,
@@ -3294,38 +3387,19 @@ async fn handle_join(dev: bool) -> Result<()> {
     // join's one-shot, best effort (never fails the join), covering Agents in
     // `chain_mode: off` that run no offer loop. The daemon's loop in
     // verify/pull modes keeps the offer in sync afterwards.
-    if !bond_verifier_unavailable {
+    if !agent_core::pause::takes_work(&config.executor.state_path) {
+        info!("paused by the operator: the join publishes no offer");
+    } else if !bond_verifier_unavailable {
         ensure_join_verifier(&config, &mut bond_verifier, &mut bond_verifier_unavailable).await;
         if let Some(verifier) = bond_verifier.as_ref() {
             let desired = inventory_offer(&config, &inventory);
-            // announce, then declare attributes, then a confirming read.
-            for _ in 0..3 {
-                match agent_chain::offer::offer_once(
-                    &**verifier,
-                    &identity,
-                    &account,
-                    &desired,
-                    &agent_chain::submit::SubmitTiming::default(),
-                )
-                .await
-                {
-                    Ok(agent_chain::offer::OfferOutcome::Published(step)) => {
-                        info!(?step, "join offer step landed (ADR-049 §2)");
-                    }
-                    Ok(outcome) => {
-                        info!(?outcome, "join offer step: nothing more to publish");
-                        break;
-                    }
-                    Err(error) => {
-                        warn!(
-                            %error,
-                            "DEGRADED: the join's offer step did not publish this \
-                             provider's on-chain offer; a verify/pull-mode daemon \
-                             publishes it, or re-run join"
-                        );
-                        break;
-                    }
-                }
+            if let Err(error) = publish_offer(&**verifier, &identity, &account, &desired).await {
+                warn!(
+                    %error,
+                    "DEGRADED: the join's offer step did not publish this \
+                     provider's on-chain offer; a verify/pull-mode daemon \
+                     publishes it, or re-run join"
+                );
             }
         }
     }
@@ -3949,13 +4023,24 @@ fn resource_capability(
         } else {
             None
         };
+    // Paused: nothing is free, so the Control Plane's scheduler places nothing
+    // here either. The totals stay, and with them what already runs.
+    let paused = !agent_core::pause::takes_work(&config.executor.state_path);
     sharedv1::ResourceCapability {
         cpu_total: inventory.cpu_cores,
-        cpu_available: inventory.cpu_cores,
+        cpu_available: if paused { 0.0 } else { inventory.cpu_cores },
         ram_total_mb: inventory.total_memory_mb,
-        ram_available_mb: inventory.available_memory_mb,
+        ram_available_mb: if paused {
+            0
+        } else {
+            inventory.available_memory_mb
+        },
         storage_total_gb: inventory.total_storage_gb,
-        storage_available_gb: inventory.available_storage_gb,
+        storage_available_gb: if paused {
+            0
+        } else {
+            inventory.available_storage_gb
+        },
         bandwidth,
         zone: config.agent.zone.clone(),
         // ADR-033 §7: sourced straight from the same fail-closed
@@ -4791,6 +4876,8 @@ async fn main() -> Result<()> {
             .await?
         }
         Commands::ConfirmChain { genesis_hex } => handle_confirm_chain(&genesis_hex)?,
+        Commands::Pause => handle_pause().await?,
+        Commands::Resume => handle_resume().await?,
         Commands::Start { lease_records } => handle_start(cli.dev, lease_records).await?,
         Commands::Join => handle_join(cli.dev).await?,
         Commands::Heartbeat => handle_heartbeat(cli.dev).await?,
@@ -5308,6 +5395,43 @@ mod tests {
         assert_eq!(config.executor.max_egress_mbps, 100);
         assert!(config.executor.vm_enabled);
         assert_eq!(config.executor.max_vm_workloads, 2);
+    }
+
+    #[test]
+    fn a_paused_agent_reports_nothing_free_and_keeps_its_totals() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut config = AgentConfig::default();
+        config.executor.state_path = dir.path().join("state");
+        let inventory = agent_inventory::SystemResources {
+            cpu_cores: 8.0,
+            total_memory_mb: 16_000,
+            available_memory_mb: 12_000,
+            total_storage_gb: 100,
+            available_storage_gb: 40,
+            virtualization_capable: false,
+            gpu: Default::default(),
+        };
+        let free = |config: &AgentConfig| {
+            let reported = resource_capability(config, &inventory);
+            assert_eq!(
+                (
+                    reported.cpu_total,
+                    reported.ram_total_mb,
+                    reported.storage_total_gb
+                ),
+                (8.0, 16_000, 100)
+            );
+            (
+                reported.cpu_available,
+                reported.ram_available_mb,
+                reported.storage_available_gb,
+            )
+        };
+        assert_eq!(free(&config), (8.0, 12_000, 40));
+        agent_core::pause::pause(&config.executor.state_path).expect("pause");
+        assert_eq!(free(&config), (0.0, 0, 0));
+        agent_core::pause::resume(&config.executor.state_path).expect("resume");
+        assert_eq!(free(&config), (8.0, 12_000, 40));
     }
 
     #[test]

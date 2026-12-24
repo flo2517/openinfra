@@ -79,49 +79,15 @@
 #   3. The full stack (make dev-up) -- require_stack_up fails fast like
 #      every suite here.
 #
-# CHAIN-STATE REQUIREMENT (issue #320, filed from #314's review of #281's
-# fresh-stack runs): THIS SUITE REQUIRES A FRESH CHAIN -- or at least a
-# chain no previous suite-70 run has left an on-chain offer on. It is stated
-# here as a requirement on the operator, NOT gated in the script: no tool in
-# the repo enumerates pallet-resource-market's Offers (chainverify reads one
-# named account's offer; nothing lists them all), so a tainted chain is not
-# detectable from inside the suite. On a reused chain the result is a coin
-# toss on account ordering: row 1 can burn its whole budget on a previous
-# run's dead Agent (the submission scheduled there, the envelope never
-# opened), or pass anyway when the tie-break happens to favor the live one.
-# A fresh chain (make dev-clean + make dev-up) is the only reliable starting
-# point -- which is why issue #320 records that the evidence run requires
-# one today.
-#
-# Why the requirement exists -- the disposable Agent's on-chain offer
-# outlives the suite. Since ADR-049 §2 (issue #337) the Agent publishes its
-# own offer (announce_offer, signed with its key, in verify/pull mode) and
-# nothing else ever withdraws it: the Control Plane's root-gated
-# remove_offer_for is retired, and withdrawing (remove_offer) is an operator
-# decision outside the Agent's write set. The dead Agent never runs again, so
-# its offer stays. The pallet has no offer expiry. So every
-# run leaves its dead Agent's account behind as a fully eligible v2 scheduling
-# candidate (the offer is the candidate fact; the published encryption key is
-# inert without it), and the NEXT run's submission can be scheduled to THAT
-# dead Agent instead of the current run's -- seen live through the
-# lexicographic tie-break (#281's runs). Confirmed on the dev chain
-# 2026-12-10: the previous run's Agent -- long dead, its Postgres row gone --
-# still read OFFER_PRESENT via `chainverify offer`.
-#
-# The rejected alternative (named, issue #320's first option): withdraw the
-# offer at exit, from this suite's teardown (the register_cleanup stack it
-# already uses for the Agent, the mailbox and the Control Plane). The pallet
-# call exists and IS self-service -- `remove_offer`, provider-signed
-# (blockchain/pallets/resource-market/src/lib.rs) -- but nothing reachable
-# from this suite can submit it: agent-cli has no such command (its on-chain
-# write set is bounded by ADR-044 §2 to confirm_deployed_by_provider and a
-# failure report on leases naming the provider; any other Agent chain write
-# needs a further ADR), controlplane-admin has no offer command (its
-# revoke-provider is a direct Postgres write, never a chain write), and
-# chainverify is read-only. A one-shot offer-withdrawal command
-# for the Agent's own key (plus the ADR amendment covering it) is the real
-# follow-up; until it lands, a teardown step here would be a withdrawal that
-# silently cannot run -- this documented requirement is the honest fix.
+# CHAIN STATE (issue #320): the disposable Agent's offer must not outlive the
+# suite. The pallet has no offer expiry, so a dead Agent's offer would stay a
+# fully eligible candidate, and a later run's submission could be scheduled to
+# it (seen live, #281's runs). start_chain_mode_agent registers the withdrawal
+# (`agent-cli pause`, ADR-044 Amendment 7) for every suite that uses it. A run
+# killed before its cleanup, or one from before that command existed, still
+# leaves its offer: start again from a fresh chain then (make dev-clean +
+# make dev-up). The per-run zone below also keeps this suite's own submission
+# away from such an offer.
 #
 # KEY ROTATION RUN (E2E_SUITE70_ROTATE_KEY=1, run by suite 71): the Agent
 # never joins the Control Plane, changes its signing key with `agent-cli

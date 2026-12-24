@@ -39,9 +39,9 @@ workloads of another chain that are not over, it stops nothing, takes no new wor
 ANOTHER CHAIN` every ten minutes with the genesis it is on.
 
 While the question is open the Agent does not publish or renew its offer. An offer already on that chain
-stays there, because withdrawing one (`remove_offer`) is not among the calls the Agent may sign: leases may
-still be scheduled to it, are not started, and time out, which costs this provider some of its score. So
-answer soon.
+stays there: leases may still be scheduled to it, are not started, and time out, which costs this provider
+some of its score. So answer soon, or run `agent-cli pause` to withdraw the offer meanwhile (see
+[Pause a provider](#pause-a-provider)).
 
 - **The chain spec is wrong.** Put the right file back and restart the Agent. The workloads never stopped.
 - **The chain really changed.** With the Agent running, name the new chain:
@@ -141,3 +141,23 @@ from_each_other` is different: it sets an explicit `Cmd` on two disposable probe
 bollard (not through `deploy()`), so it instead needs an image with BusyBox's `nc` applet, via its
 own `OPENINFRA_TEST_DOCKER_NETWORK_TOOLS_IMAGE` var -- one image cannot satisfy both requirements at
 once.
+
+## Pause a provider
+
+To take no new work, for example before maintenance or before leaving:
+
+```bash
+agent-cli pause    # withdraws the offer
+agent-cli resume   # offers again
+```
+
+- Workloads already placed here run on until their lease ends. Wait for them before you stop the host.
+- The pause outlives a restart of the Agent and a new `join`. Only `resume` ends it.
+- Both commands work while the Agent runs, from the directory of its `config.yaml`. In Compose:
+  `docker compose exec provider-agent openinfra-agent pause`.
+- `pause` says when the finalized chain no longer carries the offer. If there was none, it looks again after a
+  minute, for an offer that was being sent. If it fails to reach the chain, the pause is
+  saved all the same, and an Agent running in `verify` or `pull` withdraws the offer by itself. In `off`, run it again.
+- A lease can still be placed here in the moments before the withdrawal is final. It is served.
+- While paused, the Control Plane's dashboard shows no free CPU, memory or storage for this provider.
+- Withdrawing and offering again cost transaction fees.
