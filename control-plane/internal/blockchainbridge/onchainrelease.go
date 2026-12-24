@@ -182,7 +182,7 @@ func (r *Registrar) ReleaseUnstartedLease(ctx context.Context, leaseID uint64) (
 	if err != nil {
 		return ReleaseResult{}, fmt.Errorf("decode genesis hash: %w", err)
 	}
-	nonce, err := r.finalizedAccountNonce(ctx)
+	nonce, err := r.pendingAccountNonce(ctx)
 	if err != nil {
 		return ReleaseResult{}, err
 	}

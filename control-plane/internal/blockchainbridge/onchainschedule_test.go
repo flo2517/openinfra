@@ -186,6 +186,8 @@ func (f *fakeScheduleChain) handler(t *testing.T) http.HandlerFunc {
 			reply(fmt.Sprintf("%q", fakeScheduleHead))
 		case "state_getRuntimeVersion":
 			reply(fmt.Sprintf(`{"specVersion":%d,"transactionVersion":%d}`, supportedSpecVersion, supportedTransactionVersion))
+		case "system_accountNextIndex":
+			reply("0")
 		case "state_getStorage":
 			var key string
 			_ = json.Unmarshal(req.Params[0], &key)
