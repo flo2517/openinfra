@@ -79,6 +79,13 @@ const (
 	defaultPushBudget = 45 * time.Second
 )
 
+// defaultRPCURL is the node's loopback JSON-RPC address: 9944 plus
+// OPENINFRA_PORT_OFFSET (default 0), so one offset moves the tool with the stack.
+func defaultRPCURL() string {
+	offset, _ := strconv.Atoi(os.Getenv("OPENINFRA_PORT_OFFSET"))
+	return fmt.Sprintf("http://127.0.0.1:%d", 9944+offset)
+}
+
 func main() {
 	if len(os.Args) < 2 {
 		usage()
@@ -203,7 +210,7 @@ func runDeployPush(args []string) error {
 func runConfirmation(args []string) error {
 	fs := flag.NewFlagSet("confirmation", flag.ContinueOnError)
 	leaseID := fs.String("lease-id", "", "the lease whose DeployConfirmations entry to read")
-	rpc := fs.String("rpc", "http://127.0.0.1:9944", "the chain node's JSON-RPC endpoint (loopback; test-side reference read)")
+	rpc := fs.String("rpc", defaultRPCURL(), "the chain node's JSON-RPC endpoint (loopback; test-side reference read)")
 	timeout := fs.Duration("timeout", 30*time.Second, "per-RPC deadline")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -291,7 +298,7 @@ func runConfirmation(args []string) error {
 func runOffer(args []string) error {
 	fs := flag.NewFlagSet("offer", flag.ContinueOnError)
 	accountFlag := fs.String("account", "", "the provider's 64-hex chain account whose Offers entry to read")
-	rpc := fs.String("rpc", "http://127.0.0.1:9944", "the chain node's JSON-RPC endpoint (loopback; test-side reference read)")
+	rpc := fs.String("rpc", defaultRPCURL(), "the chain node's JSON-RPC endpoint (loopback; test-side reference read)")
 	timeout := fs.Duration("timeout", 30*time.Second, "per-RPC deadline")
 	if err := fs.Parse(args); err != nil {
 		return err

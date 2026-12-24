@@ -3,6 +3,7 @@ pub mod container_stats;
 pub mod function_target;
 pub mod gpu_assignment;
 pub mod isolation;
+mod lease_containers;
 pub mod observation_logs;
 mod rate_limit;
 pub mod secret_store;
@@ -31,6 +32,7 @@ use bollard::network::{CreateNetworkOptions, ListNetworksOptions};
 use bollard::Docker;
 use futures_util::StreamExt;
 use gpu_assignment::{GpuAssignmentError, GpuAssignments};
+pub use lease_containers::LeaseContainers;
 pub use rate_limit::{CommandRunner, RateLimiter, SystemCommandRunner};
 pub use secret_store::{SecretStore, SECRETS_MOUNT_PATH};
 pub use security_group::SecurityGroupEnforcer;
@@ -225,6 +227,11 @@ pub trait ContainerEngine: Send + Sync {
     /// CP14: the free and total bytes of the disk that holds Docker's images. None when this Agent cannot
     /// see that disk: its pulls then keep the time limit.
     async fn disk_space(&self) -> Option<DiskSpace> {
+        None
+    }
+    /// IL35: the folder of Docker's data root, the disk its unpacked layers go to. None when this
+    /// engine cannot say.
+    async fn docker_root(&self) -> Option<std::path::PathBuf> {
         None
     }
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError>;
@@ -555,25 +562,34 @@ impl PullProgress {
     }
 }
 
-/// CP16: the Agent's stall and time-limit texts name the workload and say the place is given up, so the Control
-/// Plane counts them as given up. The engine's own texts name the image; this one names the deployment.
+/// CP16: a stall or a time limit of an image pull is named for its deployment. The Control Plane counts it as
+/// given up, as one try of ten. The engine's own error names the image; this one names the deployment.
 fn named_give_up(workload_id: &str, error: ExecutorError) -> ExecutorError {
-    if let ExecutorError::Engine(text) = &error {
-        if let Some(named) = stall_named(workload_id, text) {
-            return ExecutorError::Engine(named);
+    match error {
+        ExecutorError::PullStalled { silence, .. } => {
+            ExecutorError::Engine(stalled_pull_message(workload_id, &silence))
         }
+        ExecutorError::PullTimedOut { limit, .. } => {
+            ExecutorError::Engine(timed_out_pull_message(workload_id, &limit))
+        }
+        other => other,
     }
-    error
 }
 
-fn stall_named(workload_id: &str, text: &str) -> Option<String> {
-    if let Some(rest) = text.strip_prefix("no progress for ") {
-        let silence = rest.split(' ').next()?;
-        return Some(stalled_pull_message(workload_id, silence));
+/// CP29: only two ends cannot get better on this provider, so only they are final: an image too large for it
+/// (CP28 (c), InvalidRequest, never smaller) and a pull too long for its lease to start. Every other end is one
+/// counted try of ten: a slow, too-long or abandoned pull, or a stall, can come from other tenants or a passing fault.
+fn final_end(state: &PullCancel, error: &ExecutorError) -> bool {
+    matches!(state, PullCancel::StartLimit) || matches!(error, ExecutorError::InvalidRequest(_))
+}
+
+/// What a refused pull tells the Control Plane. Only a final end sets gave_up, through GaveUpRefusal.
+fn pull_refusal(state: &PullCancel, error: ExecutorError) -> anyhow::Error {
+    if final_end(state, &error) {
+        agent_api::GaveUpRefusal(error.to_string()).into()
+    } else {
+        error.into()
     }
-    let rest = text.strip_prefix("timed out after ")?;
-    let limit = rest.split(' ').next()?;
-    Some(timed_out_pull_message(workload_id, limit))
 }
 
 fn stalled_pull_message(workload_id: &str, silence: &str) -> String {
@@ -629,9 +645,10 @@ where
     );
     match tokio::time::timeout(IMAGE_PULL_TIMEOUT_NO_DISK, pull).await {
         Ok(result) => result,
-        Err(_) => Err(ExecutorError::Engine(format!(
-            "timed out after {IMAGE_PULL_TIMEOUT_NO_DISK:?} pulling image {image}"
-        ))),
+        Err(_) => Err(ExecutorError::PullTimedOut {
+            limit: format!("{IMAGE_PULL_TIMEOUT_NO_DISK:?}"),
+            text: format!("timed out after {IMAGE_PULL_TIMEOUT_NO_DISK:?} pulling image {image}"),
+        }),
     }
 }
 
@@ -1152,10 +1169,13 @@ impl BollardEngine {
                             last_status = %progress.last_status,
                             "image pull made no progress; failing it"
                         );
-                        return Err(ExecutorError::Engine(format!(
-                            "no progress for {silence:?} pulling image {image} (last status: {})",
-                            progress.last_status
-                        )));
+                        return Err(ExecutorError::PullStalled {
+                            silence: format!("{silence:?}"),
+                            text: format!(
+                                "no progress for {silence:?} pulling image {image} (last status: {})",
+                                progress.last_status
+                            ),
+                        });
                     }
                     Ok(None) => return Ok(()),
                     Ok(Some(event)) => {
@@ -1907,30 +1927,32 @@ impl ContainerEngine for BollardEngine {
     }
 
     async fn disk_space(&self) -> Option<DiskSpace> {
-        let cached = self.disk_root.lock().expect("disk root lock").clone();
-        let root = match cached {
-            Some(root) => root,
-            None => {
-                let root = self
-                    .docker
-                    .info()
-                    .await
-                    .ok()
-                    .and_then(|info| info.docker_root_dir)
-                    .map(std::path::PathBuf::from);
-                let Some(root) = root else {
-                    DISK_UNREADABLE_WARNING.call_once(|| warn!("this Agent cannot read Docker's root folder: its disk is not checked for pulls, so pulls are bounded by time only; mount Docker's root folder into this Agent to check it"));
-                    return None;
-                };
-                *self.disk_root.lock().expect("disk root lock") = Some(root.clone());
-                root
-            }
-        };
+        let root = self.docker_root().await?;
         let space = disk_space_at(&root);
         if space.is_none() {
             DISK_UNREADABLE_WARNING.call_once(|| warn!(root = %root.display(), "this Agent cannot read the free space of Docker's root folder: its disk is not checked for pulls, so pulls are bounded by time only; mount Docker's root folder into this Agent to check it"));
         }
         space
+    }
+
+    async fn docker_root(&self) -> Option<std::path::PathBuf> {
+        let cached = self.disk_root.lock().expect("disk root lock").clone();
+        if let Some(root) = cached {
+            return Some(root);
+        }
+        let root = self
+            .docker
+            .info()
+            .await
+            .ok()
+            .and_then(|info| info.docker_root_dir)
+            .map(std::path::PathBuf::from);
+        let Some(root) = root else {
+            DISK_UNREADABLE_WARNING.call_once(|| warn!("this Agent cannot read Docker's root folder: its disk is not checked for pulls, so pulls are bounded by time only; mount Docker's root folder into this Agent to check it"));
+            return None;
+        };
+        *self.disk_root.lock().expect("disk root lock") = Some(root.clone());
+        Some(root)
     }
 
     fn pull_bytes(&self, image: &str) -> Option<u64> {
@@ -2719,6 +2741,12 @@ pub enum ExecutorError {
     InvalidRequest(String),
     #[error("container engine failed: {0}")]
     Engine(String),
+    /// CP16: an image pull made no progress for `silence`. Named for its deployment; one counted try of ten.
+    #[error("{text}")]
+    PullStalled { silence: String, text: String },
+    /// CP16: an image pull ran past its time limit. Named for its deployment; one counted try of ten.
+    #[error("{text}")]
+    PullTimedOut { limit: String, text: String },
     /// The engine has no container or VM for this handle.
     #[error("no such container or VM: {0}")]
     NotFound(String),
@@ -2752,6 +2780,20 @@ pub struct ImageLayerRecords {
     /// ADR-077 LS3/LS8: the finalized-lease liveness answer the function fetch and the sweep
     /// read. `None` when the Agent has no chain source.
     pub liveness: Option<agent_core::layer_liveness::LeaseLiveness>,
+}
+
+/// An ordinary pull's hold on Docker's disk, given back when the pull ends (IL34).
+struct DockerRoomHold {
+    records: Arc<std::sync::RwLock<agent_core::lease_layers::LeaseLayers>>,
+    bytes: u64,
+}
+
+impl Drop for DockerRoomHold {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.records.write() {
+            guard.release_docker(self.bytes);
+        }
+    }
 }
 
 /// Told when a workload's container runs and when the workload ends. Both calls run on the
@@ -2857,7 +2899,7 @@ const DISK_FLOOR_HARD_MIN: u64 = 2 * 1024 * 1024 * 1024;
 
 /// The free space a disk of `total` bytes keeps: the provider's OPENINFRA_AGENT_DISK_FLOOR when set (bytes, never
 /// under DISK_FLOOR_HARD_MIN), otherwise the default of `disk_floor`.
-fn disk_floor_for(setting: Option<u64>, total: u64) -> u64 {
+pub fn disk_floor_for(setting: Option<u64>, total: u64) -> u64 {
     match setting {
         Some(bytes) => bytes.max(DISK_FLOOR_HARD_MIN),
         None => disk_floor(total),
@@ -2865,7 +2907,7 @@ fn disk_floor_for(setting: Option<u64>, total: u64) -> u64 {
 }
 
 /// A positive number of bytes from OPENINFRA_AGENT_DISK_FLOOR; anything else keeps the default.
-fn disk_floor_setting() -> Option<u64> {
+pub fn disk_floor_setting() -> Option<u64> {
     std::env::var("OPENINFRA_AGENT_DISK_FLOOR")
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
@@ -2937,6 +2979,8 @@ enum PullCancel {
     Abandoned,
     /// CP2b: moved under MIN_PULL_RATE while others waited, after RATE_FLOOR_AGE.
     Slow,
+    /// START_LIMIT_PULL: the pull ran longer than a lease may wait to start.
+    StartLimit,
     /// CP13: someone waited and the pull ran CONTENDED_PULL_LIMIT. Busy, not counted.
     Contended,
     /// CP14: the Docker disk is under its floor. Busy, not counted.
@@ -3508,6 +3552,21 @@ impl DockerExecutor {
     pub fn with_image_layers(mut self, layers: ImageLayerRecords) -> Self {
         self.image_layers = Some(layers);
         self
+    }
+
+    /// IL35: tells the layer room where Docker unpacks, so its room is checked on that disk.
+    pub async fn publish_docker_root(&self) {
+        let Some(layers) = self.image_layers.as_ref() else {
+            return;
+        };
+        match self.engine.docker_root().await {
+            Some(root) => {
+                if let Ok(mut guard) = layers.records.write() {
+                    guard.set_docker_root(root);
+                }
+            }
+            None => warn!("image layers: Docker's data root is unknown; its room is checked on the layer folder's disk"),
+        }
     }
 
     /// The pinned parts of an image: a registry name pinned by digest, or a reference under this
@@ -5586,7 +5645,7 @@ impl DockerExecutor {
                 }
                 let _guard = self.operation_lock.lock().await;
                 self.fail_unstarted(&workload_id)?;
-                return Err(error.into());
+                return Err(pull_refusal(&state.borrow(), error));
             }
         }
         let _guard = self.operation_lock.lock().await;
@@ -5619,7 +5678,10 @@ impl DockerExecutor {
         }
         let age = now.duration_since(started);
         if age >= START_LIMIT_PULL {
-            return Some((PullCancel::Slow, lease_start_limit_message(workload_id)));
+            return Some((
+                PullCancel::StartLimit,
+                lease_start_limit_message(workload_id),
+            ));
         }
         // CP7: while extracting, nothing downloads: no rate applies, and the samples start again after it.
         // CP2b: while others wait, the rate of the last RATE_WINDOW decides.
@@ -6106,10 +6168,36 @@ impl DockerExecutor {
         let started = tokio::time::Instant::now();
         let mut samples: Vec<(tokio::time::Instant, u64)> = Vec::new();
         // CP14: before the pull starts, the disk must keep its floor and room for this pull. A short disk is busy.
+        // IL34: the layers' holds on the disk count too, and this pull holds its own size while it
+        // runs, so a layer fetch and an ordinary pull cannot both count the same free room.
+        let layer_records = self
+            .image_layers
+            .as_ref()
+            .map(|layers| Arc::clone(&layers.records));
+        let mut room_hold: Option<DockerRoomHold> = None;
         if let Some(space) = self.engine.disk_space().await {
-            if space.free
-                < disk_floor_for(self.disk_floor_setting, space.total) + self.max_pull_bytes
-            {
+            let floor = disk_floor_for(self.disk_floor_setting, space.total);
+            let short = |held: u64| space.free < floor + self.max_pull_bytes + held;
+            let refused = match layer_records.as_ref() {
+                Some(records) => {
+                    let mut guard = records.write().expect("image layers records lock");
+                    let held = guard
+                        .downloading_bytes()
+                        .saturating_add(guard.docker_held());
+                    if short(held) {
+                        true
+                    } else {
+                        guard.reserve_docker(self.max_pull_bytes);
+                        room_hold = Some(DockerRoomHold {
+                            records: Arc::clone(records),
+                            bytes: self.max_pull_bytes,
+                        });
+                        false
+                    }
+                }
+                None => short(0),
+            };
+            if refused {
                 if !DISK_REFUSAL_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     warn!(workload_id = %workload_id, free = space.free, largest_pull = self.max_pull_bytes, "this Agent refuses image pulls: its Docker disk has less free space than the floor plus the largest pull; the provider sets OPENINFRA_AGENT_DISK_FLOOR and OPENINFRA_AGENT_MAX_IMAGE_PULL_BYTES");
                 }
@@ -6118,6 +6206,8 @@ impl DockerExecutor {
                 return Err(ExecutorError::Engine(low_disk_pull_message(workload_id)));
             }
         }
+        // Given back when this pull ends, however it ends (the hold is dropped on every path below).
+        let _room_hold = room_hold;
         DISK_REFUSAL_LOGGED.store(false, std::sync::atomic::Ordering::Relaxed);
         let pull = self.engine.prepare_image(image);
         tokio::pin!(pull);
@@ -6280,10 +6370,13 @@ impl Executor for DockerExecutor {
     }
 
     fn refused_for_good(&self, error: &anyhow::Error) -> bool {
-        matches!(
-            error.downcast_ref::<ExecutorError>(),
-            Some(ExecutorError::InvalidRequest(_))
-        )
+        // CP31: a final pull end (an image too large, a start limit) is GaveUpRefusal on the pull path, and it is
+        // refused for good on the mailbox path as well.
+        error.is::<agent_api::GaveUpRefusal>()
+            || matches!(
+                error.downcast_ref::<ExecutorError>(),
+                Some(ExecutorError::InvalidRequest(_))
+            )
     }
 
     async fn deploy(&self, request: DeployRequest) -> Result<String> {
@@ -8422,6 +8515,45 @@ mod tests {
         );
     }
 
+    /// IL34: a layer fetch's hold on Docker's disk counts against an ordinary pull's room too. With
+    /// 25 GiB free the pull would start (floor 10 GiB, one pull 10 GiB), but 8 GiB held by a layer
+    /// fetch leaves it short: busy, and nothing is pulled.
+    #[tokio::test(start_paused = true)]
+    async fn a_layer_hold_on_docker_disk_makes_an_ordinary_pull_wait() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let records = Arc::new(std::sync::RwLock::new(
+            agent_core::lease_layers::LeaseLayers::new(),
+        ));
+        let executor =
+            executor(engine.clone(), directory.path(), 8).with_image_layers(ImageLayerRecords {
+                records: Arc::clone(&records),
+                mirror: "127.0.0.1:5055".to_string(),
+                blob_dir: directory.path().join("blobs"),
+                disk_limit_bytes: 1 << 40,
+                liveness: None,
+            });
+        engine.set_disk(25 * GIB, 100 * GIB);
+        records.write().unwrap().reserve_docker(8 * GIB);
+        let req = request_with_image(Uuid::new_v4(), '2');
+        let error = executor
+            .deploy_pulling_outside_lock(req.clone(), Some(tenant(1)))
+            .await
+            .expect_err("the pull waits for the layers' hold");
+        assert!(
+            error.downcast_ref::<agent_api::BusyRefusal>().is_some(),
+            "busy, not refused for good: {error:#}"
+        );
+        assert!(
+            !engine.pulls_started.lock().unwrap().contains(&req.image),
+            "no pull started while the layers hold the disk"
+        );
+        // Given back: the same pull starts (its own hold ends with it).
+        records.write().unwrap().release_docker(8 * GIB);
+        assert_eq!(records.read().unwrap().docker_held(), 0);
+    }
+
     /// CP14: a pull the Agent started with a short disk is refused busy, and nothing is pulled.
     #[tokio::test(start_paused = true)]
     async fn a_pull_is_not_started_when_the_docker_disk_is_under_its_floor() {
@@ -8781,29 +8913,130 @@ mod tests {
     /// is left as it is.
     #[test]
     fn a_stall_and_a_time_limit_are_named_for_the_deployment_as_given_up() {
-        let stall = ExecutorError::Engine(
-            "no progress for 30s pulling image registry.example/app:1 (last status: Downloading)"
-                .to_string(),
-        );
+        let stall = ExecutorError::PullStalled {
+            silence: "30s".to_string(),
+            text: "no progress for 30s pulling image registry.example/app:1 (last status: Downloading)".to_string(),
+        };
         match named_give_up("w1", stall) {
-            ExecutorError::Engine(text) => {
-                assert_eq!(text, stalled_pull_message("w1", "30s"));
-                assert!(text.contains("given up"), "{text}");
-            }
-            other => panic!("a stall stays an engine error: {other:?}"),
+            ExecutorError::Engine(text) => assert_eq!(text, stalled_pull_message("w1", "30s")),
+            other => panic!("a stall is a counted end: {other:?}"),
         }
-        let limit = ExecutorError::Engine(
-            "timed out after 180s pulling image registry.example/app:1".to_string(),
-        );
+        let limit = ExecutorError::PullTimedOut {
+            limit: "180s".to_string(),
+            text: "timed out after 180s pulling image registry.example/app:1".to_string(),
+        };
         match named_give_up("w1", limit) {
             ExecutorError::Engine(text) => assert_eq!(text, timed_out_pull_message("w1", "180s")),
-            other => panic!("a time limit stays an engine error: {other:?}"),
+            other => panic!("a time limit is a counted end: {other:?}"),
         }
         let other = ExecutorError::Engine("pulling image x: connection reset".to_string());
         match named_give_up("w1", other) {
             ExecutorError::Engine(text) => assert_eq!(text, "pulling image x: connection reset"),
             other => panic!("unchanged: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_refused_pull_reaches_the_control_plane_as_final_only_when_its_end_is() {
+        // CP28 (c): an image too large is final on the Agent's answer, from its first try.
+        let too_large = pull_refusal(
+            &PullCancel::Running,
+            ExecutorError::InvalidRequest(
+                "pulling image x needs more than 10 GiB; never smaller".to_string(),
+            ),
+        );
+        assert!(too_large.is::<agent_api::GaveUpRefusal>());
+        // A start limit is final too.
+        let start = pull_refusal(
+            &PullCancel::StartLimit,
+            ExecutorError::Engine("ran too long".to_string()),
+        );
+        assert!(start.is::<agent_api::GaveUpRefusal>());
+        // CP29: the others stay one counted try of ten: the answer is a plain refusal.
+        for (state, error) in [
+            (PullCancel::Slow, ExecutorError::Engine("slow".to_string())),
+            (
+                PullCancel::TooLong,
+                ExecutorError::Engine("too long".to_string()),
+            ),
+            (
+                PullCancel::Abandoned,
+                ExecutorError::Engine("abandoned".to_string()),
+            ),
+            (
+                PullCancel::Running,
+                ExecutorError::Engine(stalled_pull_message("w", "30s")),
+            ),
+        ] {
+            assert!(
+                !pull_refusal(&state, error).is::<agent_api::GaveUpRefusal>(),
+                "{state:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_image_too_large_stays_refused_for_good_on_the_mailbox_path() {
+        // CP31: the pull path answers an image too large as GaveUpRefusal (CP28 (c)). The mailbox path asks the
+        // executor's refused_for_good for that same error, and it must still be refused for good there.
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let docker = Arc::new(executor(engine.clone(), directory.path(), 8));
+        let too_large = pull_refusal(
+            &PullCancel::Running,
+            ExecutorError::InvalidRequest(
+                "pulling image x needs more than 10 GiB; the image is too large for this Agent, and the same image is never smaller".to_string(),
+            ),
+        );
+        assert!(
+            docker.refused_for_good(&too_large),
+            "CP31: an image too large must be refused for good on the mailbox path"
+        );
+        let start = pull_refusal(
+            &PullCancel::StartLimit,
+            ExecutorError::Engine("ran too long to start".to_string()),
+        );
+        assert!(
+            docker.refused_for_good(&start),
+            "a start limit is final on the mailbox path too"
+        );
+        // The counted ends that stay one try of ten are not refused for good.
+        let slow = pull_refusal(&PullCancel::Slow, ExecutorError::Engine("slow".to_string()));
+        assert!(!docker.refused_for_good(&slow));
+    }
+
+    #[test]
+    fn only_a_size_refusal_or_a_start_limit_is_a_final_end() {
+        // CP29: every other counted end is one counted try of ten, as before. Others can cause it, or a passing fault.
+        assert!(!final_end(
+            &PullCancel::Slow,
+            &ExecutorError::Engine("slow".to_string())
+        ));
+        assert!(!final_end(
+            &PullCancel::TooLong,
+            &ExecutorError::Engine("too long".to_string())
+        ));
+        assert!(!final_end(
+            &PullCancel::Abandoned,
+            &ExecutorError::Engine("abandoned".to_string())
+        ));
+        assert!(!final_end(
+            &PullCancel::Running,
+            &ExecutorError::Engine("a stall".to_string())
+        ));
+        assert!(!final_end(
+            &PullCancel::Running,
+            &ExecutorError::Engine("the place is given up".to_string())
+        ));
+        // CP28 (c): an image too large is final from the first try, and so is a pull too long for its lease to start.
+        assert!(final_end(
+            &PullCancel::Running,
+            &ExecutorError::InvalidRequest("too large".to_string())
+        ));
+        assert!(final_end(
+            &PullCancel::StartLimit,
+            &ExecutorError::Engine("too long to start".to_string())
+        ));
     }
 
     /// CP14 (4): the Docker measurements, run only on a real Docker in CI (.github/workflows/agent-pull-measure.yml).
@@ -8990,7 +9223,7 @@ mod tests {
         };
         let cut = bounded_pull(false, "image", slow()).await;
         match cut {
-            Err(ExecutorError::Engine(text)) => {
+            Err(ExecutorError::PullTimedOut { text, .. }) => {
                 assert!(text.contains("timed out after 180s"), "{text}")
             }
             other => panic!("a pull of 200 s is cut at 180 s without the disk: {other:?}"),
@@ -9664,6 +9897,8 @@ mod tests {
             ("agent-cli/src/main.rs", 1),
             // The definition.
             ("agent-core/src/tenant.rs", 1),
+            // The name of the network a record says its container is on.
+            ("agent-executor/src/lease_containers.rs", 1),
             ("agent-executor/src/lib.rs", 4),
             ("agent-executor/src/tenant_network.rs", 1),
         ];

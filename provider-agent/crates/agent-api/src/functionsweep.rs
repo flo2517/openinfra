@@ -461,7 +461,8 @@ pub async fn recover_ties(
             continue;
         }
         match fetch.fetch_for_function(tenant, lease_id, &entry.declaration.image_digest) {
-            Ok(()) => match pull
+            // IL34: the fetch's hold (its room on Docker's disk and its blobs) lives until the pull ends.
+            Ok(_hold) => match pull
                 .pull(tenant, lease_id, &entry.declaration.image_digest)
                 .await
             {
@@ -750,9 +751,13 @@ mod recovery_tests {
             tenant: TenantAccount,
             lease: u64,
             _manifest_digest: &str,
-        ) -> Result<(), FunctionFetchError> {
+        ) -> Result<agent_core::function_tie::PullHold, FunctionFetchError> {
             self.asked.lock().unwrap().push((tenant, lease));
-            self.outcome.lock().unwrap().clone()
+            self.outcome
+                .lock()
+                .unwrap()
+                .clone()
+                .map(|()| agent_core::function_tie::PullHold::none())
         }
     }
 

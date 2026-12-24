@@ -85,7 +85,7 @@ set -euo pipefail
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 
 GO=${GO:-go}
-SUBSTRATE_RPC_URL=${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}
+SUBSTRATE_RPC_URL=${SUBSTRATE_RPC_URL:-http://127.0.0.1:${BLOCKCHAIN_RPC_PORT:-9944}}
 # Mirrors the runtime's MinProviderStake (blockchain/runtime/src/lib.rs) --
 # the same mirror discipline control-plane's registrar.go applies to its own
 # copy: the runtime's gate remains authoritative, a stale mirror here can
