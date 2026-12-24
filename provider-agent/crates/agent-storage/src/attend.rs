@@ -258,11 +258,11 @@ impl Responder {
                 Ok(Kept::Yes { removed }) => tracing::info!(
                     removed,
                     "the storage answer records are at storage.answers_max_bytes: \
-                     the oldest ones made room"
+                     the oldest leaves made room"
                 ),
                 Ok(Kept::NoRoom) => tracing::warn!(
                     "a storage answer is larger than a validator's share of \
-                     storage.answers_max_bytes: it was not recorded for a dispute"
+                     storage.answers_max_bytes: its leaves were not kept"
                 ),
                 Ok(Kept::TooMany) => {
                     return Err(AttendError::Refused(

@@ -201,10 +201,13 @@ stops when the Control Plane does. So the connection goes the other way.
   5 validators writes about 120 records a day of 200 samples each, about 100 MB a day and 400 MB at rest.
   Samples grow with the number of commitments, 13 each, so the Agent's limit of 64 makes it about 400 MB a
   day and 1.6 GB at rest, and validators that change their challenge could multiply either by up to 8.
-  The records are outside the storage quota and have **a cap in bytes set by the operator**, 2 GiB by
-  default. Each validator with a record has the same share of it, a fifth at most, and only its own oldest
-  records make room for its new one, so that one that misbehaves never pushes out another's. The node goes
-  on answering. A record larger than a share is not written, and a warning says so.
+  The records are outside the storage quota. **The leaves have a cap in bytes set by the operator**, 2 GiB
+  by default. Each validator with a record has the same share of it, a fifth at most, and the oldest leaves
+  of its own records make room for its new ones. When more validators hold records, the shares shrink.
+  **What the two sides signed is never removed for room** (about 1 KB a challenge, at most 8 per validator
+  and round): a validator cannot push out the evidence against itself, and the node can make the leaves
+  again while it keeps the blob. From the third challenge of one validator in a round on, no leaves are
+  kept. The node goes on answering. Leaves larger than a share are not written, and a warning says so.
 - A node that has not connected 60 seconds after the round's first block is finalized scores 0 with that
   validator.
 
