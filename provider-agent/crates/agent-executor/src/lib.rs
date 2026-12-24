@@ -47,7 +47,7 @@ use tenant_network::name_of as tenant_network_name;
 pub use tenant_network::policy_for_tests;
 pub use tenant_network::{TenantNetwork, TenantNetworkGrant, TenantNetworkPolicy};
 use thiserror::Error;
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -208,6 +208,12 @@ pub trait ContainerEngine: Send + Sync {
         mounts: agent_core::gate::StartMounts<'_>,
     ) -> Result<(), ExecutorError>;
     async fn stop(&self, container_id: &str) -> Result<(), ExecutorError>;
+    /// Makes `image` present under its pinned digest, ahead of the deploy's
+    /// lock. Called outside the operation lock; `create` checks it again
+    /// under the lock. The default does nothing.
+    async fn prepare_image(&self, _image: &str) -> Result<(), ExecutorError> {
+        Ok(())
+    }
     async fn inspect(&self, container_id: &str) -> Result<ContainerObservation, ExecutorError>;
     /// Whether the container surely never started, so that nothing was written
     /// to it. `false` when in doubt, which keeps its data (ADR-079 §4).
@@ -1473,6 +1479,10 @@ fn container_config(spec: &ContainerSpec, mut host_config: HostConfig) -> Config
 
 #[async_trait]
 impl ContainerEngine for BollardEngine {
+    async fn prepare_image(&self, image: &str) -> Result<(), ExecutorError> {
+        self.ensure_pinned_image_present(image).await
+    }
+
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError> {
         // ADR-052 Stage 0 (issue #345): the image must be present locally
         // under the pinned digest before the container is created. This
@@ -2195,6 +2205,31 @@ pub struct DockerExecutor {
     /// Failed CPU and memory samples in a row, by workload.
     unmeasured_samples: std::sync::Mutex<HashMap<String, u32>>,
     tenant_policy: TenantNetworkPolicy,
+    /// Image pulls running before the operation lock, by workload. A stop
+    /// fires its workload's entry, which ends that pull and no other.
+    prepares: std::sync::Mutex<HashMap<String, Arc<watch::Sender<bool>>>>,
+}
+
+/// Holds one workload's place in `prepares` while its pull runs.
+struct PrepareClaim<'a> {
+    prepares: &'a std::sync::Mutex<HashMap<String, Arc<watch::Sender<bool>>>>,
+    workload_id: String,
+    cancel: Arc<watch::Sender<bool>>,
+}
+
+impl Drop for PrepareClaim<'_> {
+    fn drop(&mut self) {
+        let mut map = self
+            .prepares
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map
+            .get(&self.workload_id)
+            .is_some_and(|held| Arc::ptr_eq(held, &self.cancel))
+        {
+            map.remove(&self.workload_id);
+        }
+    }
 }
 
 /// From this many failed samples in a row, a workload is reported as unpaid.
@@ -2348,6 +2383,7 @@ impl DockerExecutor {
             gpu_devices: Vec::new(),
             image_layers: None,
             operation_lock: std::sync::Arc::new(Mutex::new(())),
+            prepares: std::sync::Mutex::new(HashMap::new()),
             observer: None,
             observed: std::sync::Mutex::new(HashSet::new()),
             deleting_volumes: VolumeSet::default(),
@@ -2376,6 +2412,7 @@ impl DockerExecutor {
             gpu_devices: Vec::new(),
             image_layers: None,
             operation_lock: std::sync::Arc::new(Mutex::new(())),
+            prepares: std::sync::Mutex::new(HashMap::new()),
             observer: None,
             observed: std::sync::Mutex::new(HashSet::new()),
             deleting_volumes: VolumeSet::default(),
@@ -4276,11 +4313,63 @@ impl DockerExecutor {
         }
     }
 
+    /// Pulls the workload's image before the operation lock, so a slow pull
+    /// does not hold up every other stop. A stop of this workload ends the
+    /// pull at once and the deploy fails. Any other pull failure is left for
+    /// `create`, under the lock, which pulls again and reports it as before.
+    async fn prepare_image_outside_lock(&self, request: &DeployRequest) -> Result<()> {
+        let Ok((_, spec)) = self.deployment(request) else {
+            // A refused request is refused under the lock, as before.
+            return Ok(());
+        };
+        let claim = {
+            let mut map = self
+                .prepares
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if map.contains_key(&request.workload_id) {
+                return Ok(());
+            }
+            let cancel = Arc::new(watch::channel(false).0);
+            map.insert(request.workload_id.clone(), Arc::clone(&cancel));
+            PrepareClaim {
+                prepares: &self.prepares,
+                workload_id: request.workload_id.clone(),
+                cancel,
+            }
+        };
+        let mut stopped = claim.cancel.subscribe();
+        tokio::select! {
+            result = self.engine.prepare_image(&spec.image) => {
+                if let Err(error) = result {
+                    tracing::warn!(%error, workload_id = %request.workload_id, "image pull before the lock failed; create will retry under it");
+                }
+                Ok(())
+            }
+            _ = stopped.wait_for(|stopped| *stopped) => Err(anyhow::anyhow!(
+                "workload {} was stopped while its image was pulled",
+                request.workload_id
+            )),
+        }
+    }
+
+    /// Fires a stop's cancel for this workload's pull, if one is running.
+    fn cancel_prepare(&self, workload_id: &str) {
+        let map = self
+            .prepares
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cancel) = map.get(workload_id) {
+            let _ = cancel.send_replace(true);
+        }
+    }
+
     async fn deploy_and_tidy(
         &self,
         request: DeployRequest,
         tenant: Option<TenantAccount>,
     ) -> Result<String> {
+        self.prepare_image_outside_lock(&request).await?;
         let _guard = self.operation_lock.lock().await;
         let workload_id = request.workload_id.clone();
         let result = self.deploy_locked(request, tenant).await;
@@ -4337,6 +4426,7 @@ impl Executor for DockerExecutor {
     }
 
     async fn stop(&self, workload_id: &str) -> Result<()> {
+        self.cancel_prepare(workload_id);
         let _guard = self.operation_lock.lock().await;
         let result = self.stop_locked(workload_id).await;
         // KC16: the network and the image layers are released only once the stop has finished. A
@@ -4769,6 +4859,9 @@ mod tests {
 
     #[derive(Default)]
     struct FakeEngine {
+        /// When set, `prepare_image` never returns (a pull that only a stop ends).
+        hold_prepare: StdMutex<bool>,
+        prepared: StdMutex<Vec<String>>,
         // ADR-077: image references Docker holds, removed ones, and removals it refuses.
         image_refs: StdMutex<Vec<String>>,
         removed_images: StdMutex<Vec<String>>,
@@ -4924,6 +5017,17 @@ mod tests {
                 .iter()
                 .copied()
                 .collect())
+        }
+
+        async fn prepare_image(&self, image: &str) -> Result<(), ExecutorError> {
+            self.prepared
+                .lock()
+                .expect("prepared lock")
+                .push(image.to_string());
+            if *self.hold_prepare.lock().expect("hold lock") {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
         }
 
         async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError> {
@@ -5198,6 +5302,49 @@ mod tests {
             seconds: 4_102_444_800, // 2100-01-01T00:00:00Z
             nanos: 0,
         }
+    }
+
+    /// A pull before the lock ends when its own workload is stopped, and no
+    /// container is created for it. Another workload's stop is not held by it.
+    #[tokio::test]
+    async fn a_stop_ends_only_its_own_pull_before_the_lock() {
+        let directory = tempfile::tempdir().expect("dir");
+        let engine = Arc::new(FakeEngine {
+            hold_prepare: StdMutex::new(true),
+            ..Default::default()
+        });
+        let executor = Arc::new(executor(engine.clone(), directory.path(), 4));
+        let workload = Uuid::new_v4();
+        let deploy = tokio::spawn({
+            let executor = Arc::clone(&executor);
+            let request = request(workload, Uuid::new_v4());
+            async move { executor.deploy(request).await }
+        });
+        for _ in 0..200 {
+            if !engine.prepared.lock().expect("prepared lock").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            executor.stop(&Uuid::new_v4().to_string()),
+        )
+        .await
+        .expect("another workload's stop is not held by the pull")
+        .expect("stop");
+
+        tokio::time::timeout(Duration::from_secs(2), executor.stop(&workload.to_string()))
+            .await
+            .expect("the stop of the pulling workload is not held")
+            .expect("stop");
+        let outcome = tokio::time::timeout(Duration::from_secs(2), deploy)
+            .await
+            .expect("the cancelled deploy ends")
+            .expect("join");
+        assert!(outcome.is_err(), "the cancelled deploy fails");
+        assert!(engine.created.lock().expect("created lock").is_empty());
     }
 
     fn request(workload_id: Uuid, lease_id: Uuid) -> DeployRequest {
