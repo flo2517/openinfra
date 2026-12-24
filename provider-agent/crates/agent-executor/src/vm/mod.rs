@@ -719,7 +719,7 @@ impl VmExecutor {
     fn handle_is_ours(&self, workload_id: &str, handle: &str) -> Result<bool, ExecutorError> {
         Ok(self
             .name_held_by(handle)?
-            .map_or(true, |held| held == format!("openinfra-{workload_id}")))
+            .is_none_or(|held| held == format!("openinfra-{workload_id}")))
     }
 
     /// VH21: the one check before a recorded handle is removed, for every path that removes one. A
