@@ -376,9 +376,9 @@ Tests.
 - Agent, stored state: never earlier, never past the limit, also after a restart, and not undone by an older copy of the record.
 - Agent, signed entry: written for a stop after the end block; not written for one before it, nor in doubt.
 
-## Amendment 2 — the end of a term is signed only when the chain had shown it before the stop (Proposed, 2026-12-24)
+## Amendment 2 — the end of a term is signed only when the chain had shown it before the stop (Accepted 2026-12-24, decided by the coordinator under the repository owner's delegation for technical decisions)
 
-Status: Proposed. Changes one condition of Amendment 1 ("What the signed log says") and nothing that stops a workload.
+Status: Accepted, decided by the coordinator under the repository owner's delegation for technical decisions, 2026-12-24. Changes one condition of Amendment 1 ("What the signed log says") and nothing that stops a workload.
 
 Context. The stop at the end of a term follows the Agent's clock (§3). Amendment 1 signs `LEASE_ENDED` when the time of the stop, on that clock, is past the time of the end block, on the chain's. A clock that runs ahead by more than the 2 minutes of tolerance stops the workload early and gives the stop a late time, both by the same amount, so the comparison cannot see it.
 
@@ -387,7 +387,7 @@ Decision.
 2. **A normal stop always has the note.** The stop comes 2 minutes after the estimated end and the chain is read every minute.
 3. **A stop without the note writes nothing**, and the Agent logs a warning that says so. This happens when the chain cannot be read around the end of the lease, when the clock is ahead, and at the limit of Amendment 1 point 4.
 4. **A restart changes nothing.** The note is on disk, so an Agent restarted between seeing the end and stopping the workload still marks the stop.
-5. **The reader blames nobody for a missing entry.** For a lease whose term is over and whose log has no stop entry, `observe` says `not known`, that this shows no fault of the provider or of the tenant, and keeps `not verified` as its verdict. That includes a lease completed after its end block, which was refused before as a cut log. A lease completed at or before its end block with no stop entry is still refused.
+5. **The reader blames nobody for a missing entry, and clears nobody.** For a lease whose term is over and whose log has no stop entry, `observe` says `not known` and keeps `not verified` as its verdict. A file whose last entries were removed reads the same, so the reader says to ask for the log from another copy. This proves no fault of the provider or of the tenant, rules none out, and does not say when the workload stopped. That includes a lease completed after its end block, which was refused before as a cut log. A lease completed at or before its end block with no stop entry is still refused.
 6. **The chain's time and head are read once for each look**, then each lease. A slow node with many workloads then delays the last estimate less.
 
 What stays. A clock that runs ahead still stops the workload early: §3 lets the clock decide, with 2 minutes of tolerance, so that an Agent with no chain stops on time. The tenant is not billed for time that did not run, and the log claims nothing. The Control Plane already refuses heartbeats from a clock more than 2 minutes off.
@@ -395,4 +395,4 @@ What stays. A clock that runs ahead still stops the workload early: §3 lets the
 Tests.
 - Agent, on the virtual clock of Amendment 1: a clock one hour ahead stops the workload at block 40 of 1200 and marks nothing; stops after the end block are marked; an unreadable chain, a chain that stands still and the limit mark nothing.
 - Agent, stored state: no mark without the note, nor with the note of another lease or workload; the note survives a restart between the end and the stop.
-- Reader: active and expired leases past their end, and a lease completed after it, read `not known`; a lease completed before its end is refused; a lease still running reads as before.
+- Reader: active and expired leases past their end, and a lease completed after it, read `not known`; a lease completed before its end is refused; a lease still running reads as before. A log cut before its signed STOPPED entry reads `not known` too.

@@ -448,7 +448,8 @@ func endedAtAnchor(export blockchainbridge.TenantExport) (bool, error) {
 // term is over (ADR-028 Amendment 2).
 const TermEndNotKnown = "not known: the lease's term is over and the log has no stop entry. " +
 	"The Agent writes none when it had not seen the end block before it stopped the workload, for example when it could not read the chain. " +
-	"This shows no fault of the provider or of the tenant, and not when the workload stopped"
+	"A file whose last entries were removed reads the same, so ask for the log from another copy. " +
+	"This proves no fault of the provider or of the tenant, rules none out, and does not say when the workload stopped"
 
 // termOverAtHead: the lease started, and its term is over at the export's
 // finalized head. A lease completed at or before its end does not count: its

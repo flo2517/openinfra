@@ -1056,7 +1056,7 @@ Decision.
 
 What a pass means. The chain says the term was over at the anchor. It does not prove when the container stopped, nor that it ran until the end: a provider that stopped early and waited for the end block before signing would pass too. `observe` prints that in the result of the check itself, next to the verdict. This limit exists for every stop reason (Amendment 3 point 3).
 
-Where a hole stays. A lease completed between its end and the entry (the chain was not read for a long time, or the escrow was closed first) gets no entry at all: `LEASE_COMPLETED` is written only for a container that the pull watcher stopped itself. `observe` reads it as `not known`, with no fault of either party (ADR-028 Amendment 2). A lease completed after the entry was queued and before it was signed gets its entry, and reads `not verified`. When the Control Plane also asks for the stop, its own entry may come first, and the reader shows the first one.
+Where a hole stays. A lease completed between its end and the entry (the chain was not read for a long time, or the escrow was closed first) gets no entry at all: `LEASE_COMPLETED` is written only for a container that the pull watcher stopped itself. `observe` reads it as `not known`, which proves no fault of either party and rules none out (ADR-028 Amendment 2). A lease completed after the entry was queued and before it was signed gets its entry, and reads `not verified`. When the Control Plane also asks for the stop, its own entry may come first, and the reader shows the first one.
 
 Upgrade. Update the readers before the Agents. An older reader accepts the entry and says `not verified`; nothing is refused. A workload that ended before the upgrade has no mark and gets no entry.
 

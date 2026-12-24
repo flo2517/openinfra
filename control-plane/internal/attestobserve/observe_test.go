@@ -396,6 +396,33 @@ func TestATermThatEndedWithNoStopEntryIsNotKnown(t *testing.T) {
 	}
 }
 
+// A file cut before its signed STOPPED entry can't be told from one that never had it, so the reading must say so.
+func TestALogCutBeforeItsStopEntryReadsAsNotKnown(t *testing.T) {
+	p := newSigner(t)
+	whole := chainOf(p, testLease, anchorHash,
+		[2]string{"RUNNING", verifiedRunningJSON},
+		[2]string{"STOPPED", `{"layout":2,"state":"STOPPED","stop_reason":"LEASE_ENDED"}`})
+	export := goodExport(p.PublicKey())
+	export.State, export.HeadState, export.End, export.Answer = "expired", "expired", "50", "not-verified"
+	export.TerminalBlock, export.HeadTerminalBlock = "none", "none"
+	got, err := Observe(whole, export, opts(p.PublicKey()))
+	if err != nil || got.StopReason != "LEASE_ENDED" {
+		t.Fatalf("the whole log must show its stop: %+v, %v", got, err)
+	}
+	got, err = Observe(whole[:1], export, opts(p.PublicKey()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.StopReasonCheck != TermEndNotKnown || got.Verdict != VerdictNotVerified {
+		t.Fatalf("check %q, verdict %s", got.StopReasonCheck, got.Verdict)
+	}
+	for _, want := range []string{"last entries were removed reads the same", "rules none out"} {
+		if !strings.Contains(got.StopReasonCheck, want) {
+			t.Errorf("the reading must say %q: %s", want, got.StopReasonCheck)
+		}
+	}
+}
+
 func TestAnExportOfAnotherLastEntryIsRefused(t *testing.T) {
 	p := newSigner(t)
 	entries := chainOf(p, testLease, anchorHash, [2]string{"RUNNING", runningJSON})
