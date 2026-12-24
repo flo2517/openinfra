@@ -592,7 +592,11 @@ func (w *Worker) retry(ctx context.Context, item workloadapi.Workload, code stri
 		}
 		return terminal
 	}
-	if err := w.store.RetryLater(ctx, item, code, cause.Error(), w.backoffFor(attempt)); err != nil {
+	delay := w.backoffFor(attempt)
+	// Logged here, not only by the caller: a stop or deploy that keeps failing
+	// must show its code and its next try, without any secret in the message.
+	slog.Warn("workload step will retry", "workload_id", item.WorkloadID, "state", item.State, "error_code", code, "attempt", attempt, "retry_in", delay.String(), "error", cause)
+	if err := w.store.RetryLater(ctx, item, code, cause.Error(), delay); err != nil {
 		return err
 	}
 	return cause
