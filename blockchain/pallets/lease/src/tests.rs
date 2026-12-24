@@ -899,3 +899,55 @@ fn request_completion_takes_a_started_lease_once() {
         );
     });
 }
+
+/// ADR-045 Amendment 10: every ending says why and when, once.
+#[test]
+fn an_ended_lease_says_why_and_when() {
+    use crate::{EndReason, LeaseEnds};
+    let end = |lease_id| LeaseEnds::<Test>::get(lease_id).map(|end| (end.reason, end.at));
+    new_test_ext().execute_with(|| {
+        for lease_id in 1..=7 {
+            assert_ok!(Lease::create_lease(
+                RuntimeOrigin::signed(1),
+                lease_id,
+                2,
+                [3; 32],
+                20
+            ));
+        }
+        for lease_id in 1..=5 {
+            assert_ok!(set_state(lease_id, LeaseState::Active));
+        }
+        for lease_id in [2, 5] {
+            assert_ok!(set_state(lease_id, LeaseState::Disputed));
+        }
+        assert!((1..=7).all(|lease_id| end(lease_id).is_none()));
+
+        System::set_block_number(12);
+        assert_ok!(Lease::request_completion(RuntimeOrigin::signed(1), 1));
+        assert_ok!(set_state(2, LeaseState::Completed));
+        Lease::complete_on_closing(3);
+        Lease::close_unstarted(6, EndReason::CancelledBeforeStart);
+        assert_eq!(end(1), Some((EndReason::TenantStopped, 12)));
+        assert_eq!(end(2), Some((EndReason::GovernanceRuling, 12)));
+        assert_eq!(end(3), Some((EndReason::ProviderClosed, 12)));
+        assert_eq!(end(6), Some((EndReason::CancelledBeforeStart, 12)));
+
+        System::set_block_number(18);
+        Lease::close_unstarted(7, EndReason::AbandonedBeforeStart);
+        assert_eq!(end(7), Some((EndReason::AbandonedBeforeStart, 18)));
+
+        System::set_block_number(30);
+        assert_ok!(Lease::expire_lease(RuntimeOrigin::signed(50), 4));
+        assert_eq!(end(4), Some((EndReason::TermOver, 30)));
+        // The tenant that gives up its dispute stops the lease itself.
+        assert_ok!(Lease::request_completion(RuntimeOrigin::signed(1), 5));
+        assert_eq!(end(5), Some((EndReason::TenantStopped, 30)));
+
+        // A second ending changes nothing.
+        Lease::complete_on_closing(1);
+        Lease::close_unstarted(6, EndReason::AbandonedBeforeStart);
+        assert_eq!(end(1), Some((EndReason::TenantStopped, 12)));
+        assert_eq!(end(6), Some((EndReason::CancelledBeforeStart, 12)));
+    });
+}
