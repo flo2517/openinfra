@@ -57,3 +57,5 @@ deployments/testnet/material/
 
 # Logs of a two-machine mesh test run (tests/two-host/k8.sh)
 two-host-logs-*/
+__pycache__/
+*.pyc
