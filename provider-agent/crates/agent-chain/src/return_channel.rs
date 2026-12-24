@@ -123,11 +123,13 @@ impl ReturnChannel {
         combine(&answers)
     }
 
-    /// The entry at `sequence`, when every mailbox of the lease holds the same entry. One mailbox
-    /// holding it is not enough: a mailbox that restarted or lost it must be sent it again, so a
-    /// mailbox that answers 404, or holds different bytes, makes the entry not held everywhere
-    /// (`None`). A mailbox that did not answer is an error, never a sign that the entry is absent.
-    /// Each body is bounded by `limit` while it streams.
+    /// The entry at `sequence`, judged mailbox by mailbox. Each answering mailbox either holds the
+    /// entry or lacks it, and the entry is held (`Some`) only when every mailbox holds the same bytes.
+    /// Any answering mailbox that lacks it, or holds other bytes, gives `None`: that mailbox must be
+    /// sent the entry again, whatever the silent mailboxes do. A silent mailbox never counts as holding
+    /// the entry, nor as lacking it. With no answering mailbox that lacks it, a silent one makes the
+    /// answer an error, because it is then unknown whether every mailbox holds it. Each body is
+    /// bounded by `limit` while it streams.
     pub async fn held(
         &self,
         lease_id: u64,
@@ -143,19 +145,16 @@ impl ReturnChannel {
                 Err(reason) => failures.push(reason),
             }
         }
+        // A mailbox that answered and lacks the entry, or holds other bytes, must be sent it again.
+        let lacks_or_differs = copies.iter().any(|copy| copy.is_none())
+            || copies.iter().any(|copy| copy != &copies[0]);
+        if lacks_or_differs {
+            return Ok(None);
+        }
         if !failures.is_empty() {
             return Err(failures.join("; "));
         }
-        match copies.first().cloned().flatten() {
-            Some(entry)
-                if copies
-                    .iter()
-                    .all(|copy| copy.as_deref() == Some(entry.as_slice())) =>
-            {
-                Ok(Some(entry))
-            }
-            _ => Ok(None),
-        }
+        Ok(copies.into_iter().next().flatten())
     }
 
     async fn read(
@@ -450,6 +449,33 @@ mod tests {
     }
 
     #[test]
+    fn a_mailbox_that_lacks_the_entry_gets_it_again_even_with_a_silent_one() {
+        let (lacking, _) = serve(BTreeMap::new());
+        let dead = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        let channel = channel(&[lacking, dead]);
+        assert_eq!(rt().block_on(channel.held(7, 3, 1024)).unwrap(), None);
+    }
+
+    #[test]
+    fn a_silent_mailbox_beside_one_that_holds_the_entry_is_unknown() {
+        let mut table = BTreeMap::new();
+        table.insert(
+            "GET /snapshot-returns/7/3".to_owned(),
+            (200, b"same".to_vec()),
+        );
+        let (holding, _) = serve(table);
+        let dead = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        let channel = channel(&[holding, dead]);
+        assert!(rt().block_on(channel.held(7, 3, 1024)).is_err());
+    }
+
+    #[test]
     fn a_silent_mailbox_is_not_read_as_holding_no_entry() {
         let dead = {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -457,6 +483,8 @@ mod tests {
         };
         let (open, _) = serve(BTreeMap::new());
         let channel = channel(&[dead, open]);
-        assert!(rt().block_on(channel.held(7, 3, 1024)).is_err());
+        // The answering mailbox lacks the entry, so it is sent again. The silent one is not read
+        // as holding it.
+        assert_eq!(rt().block_on(channel.held(7, 3, 1024)).unwrap(), None);
     }
 }
