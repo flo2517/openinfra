@@ -53,3 +53,28 @@ func TestRegistrarLockIsFreeWhileAnAdmissionWaitsForFinality(t *testing.T) {
 		t.Fatal("the lease never finalized, so the call must end with an error")
 	}
 }
+
+// NL5: a transaction the node refused is not in the pool, so the next call signs a new one instead of
+// joining a transaction that does not exist.
+func TestRefusedSubmissionIsNotJoined(t *testing.T) {
+	provider, hash := providerAccount(0x13), [32]byte{5, 5, 5}
+	const leaseID = 80
+	chain := &fakeScheduleChain{storage: map[string][]byte{}, refuse: 1}
+	registrar := newLeaseTestRegistrar(t, chain)
+	chain.onSubmit = func(c *fakeScheduleChain) {
+		c.mu.Lock()
+		c.storage[leaseStorageKey(leaseID)] = leaseStorageRecord(provider, registrar.account, hash, leaseStateCreated)
+		c.mu.Unlock()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := registrar.EnsureLeaseCreated(ctx, leaseID, provider, hash, leaseTestDuration); err == nil {
+		t.Fatal("the refused submission must return its error")
+	}
+	if _, err := registrar.EnsureLeaseCreated(ctx, leaseID, provider, hash, leaseTestDuration); err != nil {
+		t.Fatalf("after a refusal the next call must submit again and succeed: %v", err)
+	}
+	if n := len(chain.submitted); n != 2 {
+		t.Fatalf("submitted %d extrinsics, want 2 (the refused one and its replacement)", n)
+	}
+}

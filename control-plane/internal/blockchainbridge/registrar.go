@@ -953,24 +953,34 @@ func (r *Registrar) submitSigned(ctx context.Context, call []byte, nonce uint64,
 // included after that, so a call may be submitted again.
 type inflightSubmission struct {
 	hash     [32]byte
+	nonce    uint64
 	deadline uint64
 }
 
 // submitOnce submits call under key unless an earlier submission under key can still be included.
 // A call whose key is in flight is joined: nothing is signed, and the caller waits for the first
-// transaction's finality. Once that transaction's era has passed without it being final, the key is
-// free again. The caller holds r.mu, so two callers cannot both sign for one key. joined reports
-// that an earlier transaction was joined.
+// transaction's finality. An entry is dropped when its era has ended, when the account's finalized
+// nonce has passed it (the transaction was included, or another took its nonce), or when the node
+// refused it outright (NL5: a refused transaction does not exist, so nothing is joined). The caller
+// holds r.mu, so two callers cannot both sign for one key. joined reports that an earlier transaction
+// was joined.
 func (r *Registrar) submitOnce(ctx context.Context, key string, call []byte, version RuntimeVersion, genesis [32]byte) (bool, error) {
 	anchor, err := r.finalizedEraAnchor(ctx)
 	if err != nil {
 		return false, err
 	}
-	if prev, ok := r.inflight[key]; ok {
-		if anchor.Number < prev.deadline {
-			return true, nil
+	finalized, err := r.finalizedAccountNonce(ctx)
+	if err != nil {
+		return false, err
+	}
+	// Finished entries are removed here, so the map holds only what can still be included (NL6).
+	for k, e := range r.inflight {
+		if anchor.Number >= e.deadline || finalized > e.nonce {
+			delete(r.inflight, k)
 		}
-		delete(r.inflight, key)
+	}
+	if _, ok := r.inflight[key]; ok {
+		return true, nil
 	}
 	if r.inflight == nil {
 		r.inflight = make(map[string]inflightSubmission)
@@ -982,10 +992,15 @@ func (r *Registrar) submitOnce(ctx context.Context, key string, call []byte, ver
 	deadline := anchor.Number + mortalEraPeriod
 	// Recorded as soon as a transaction is signed, before it is sent: a send that is cut short may
 	// still have reached the pool, and the next caller must then join it rather than sign another.
-	record := func(hash [32]byte) {
-		r.inflight[key] = inflightSubmission{hash: hash, deadline: deadline}
+	record := func(hash [32]byte, sent uint64) {
+		r.inflight[key] = inflightSubmission{hash: hash, nonce: sent, deadline: deadline}
 	}
 	if _, err := r.submitSignedAt(ctx, call, nonce, version, genesis, anchor, record); err != nil {
+		// NL5: the node refused the transaction, so it is not in the pool and must not be joined.
+		// A timeout or a lost connection keeps the record: the transaction may still be there.
+		if isSubmitRejection(err) {
+			delete(r.inflight, key)
+		}
 		return false, err
 	}
 	return false, nil
@@ -995,14 +1010,14 @@ func (r *Registrar) submitOnce(ctx context.Context, key string, call []byte, ver
 // too low", not 1012's "Temporarily banned") means another transaction took the slot: the pending
 // nonce is read again and the call signed at tip 0, up to maxNonceRetries times (CP-21, NL1). record,
 // when set, is told each signed transaction's hash before it is sent.
-func (r *Registrar) submitSignedAt(ctx context.Context, call []byte, nonce uint64, version RuntimeVersion, genesis [32]byte, anchor EraAnchor, record func([32]byte)) ([32]byte, error) {
+func (r *Registrar) submitSignedAt(ctx context.Context, call []byte, nonce uint64, version RuntimeVersion, genesis [32]byte, anchor EraAnchor, record func([32]byte, uint64)) ([32]byte, error) {
 	for attempt := 0; ; attempt++ {
 		extrinsic, hash, err := r.signCall(call, nonce, 0, version, genesis, anchor)
 		if err != nil {
 			return [32]byte{}, err
 		}
 		if record != nil {
-			record(hash)
+			record(hash, nonce)
 		}
 		submitted, err := r.rpc.SubmitExtrinsic(ctx, "0x"+hex.EncodeToString(extrinsic))
 		if err == nil {
