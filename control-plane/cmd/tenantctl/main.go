@@ -337,9 +337,9 @@ func run(args []string) error {
 		return err
 	}
 	var database *tenantclient.DatabaseInputs
-	// A database's resources are its own block's (DP8 adds them to the workload's): the workload itself
-	// keeps the smallest limits the spec accepts, and the lease covers both.
-	specCPU, specRAM := float32(*cpuMillicores)/1000.0, int64(0)
+	// With a database block the managed container is the lease's only container, so the lease's limits
+	// are the database's own limits.
+	specCPU := float32(*cpuMillicores) / 1000.0
 	if *databaseDir != "" {
 		// The keys are read from the directory they were written to, before anything is sent.
 		if function != nil || len(secrets) > 0 {
@@ -352,7 +352,6 @@ func run(args []string) error {
 		if *storageGB > 1<<20 || *ramMB > 1<<40>>20 {
 			return errors.New("--storage-gb or --ram-mb is out of range for a database")
 		}
-		specCPU, specRAM = 0.001, 1
 		database = &tenantclient.DatabaseInputs{
 			Image:        *image,
 			StorageBytes: *storageGB << 30,
@@ -447,9 +446,6 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	if database == nil {
-		specRAM = ramV
-	}
 	egress, err := checkedInt("--egress-mbps", int64(*egressMbps), 0, 1<<31-1)
 	if err != nil {
 		return err
@@ -466,7 +462,7 @@ func run(args []string) error {
 			Function:        function,
 			Database:        database,
 			CPUCores:        specCPU,
-			MemoryMB:        specRAM,
+			MemoryMB:        ramV,
 			EgressMbps:      int32(egress),
 			GPUCount:        int32(gpus),
 			Runtime:         agentv1.Runtime_RUNTIME_CONTAINER,
