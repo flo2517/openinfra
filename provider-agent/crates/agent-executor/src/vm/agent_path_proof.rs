@@ -24,6 +24,12 @@ const SERVED: &str = "OPENINFRA-GUEST-OK";
 const ISOLATION_MARKER: &str = "OPENINFRA-ISOLATION";
 const BOOT_TIMEOUT: Duration = Duration::from_secs(420);
 
+/// The folder and tap key of the VM for workload `id`: the executor names the VM
+/// `openinfra-<id>`, and keys its folder by that name's tap name.
+fn key_of(id: &str) -> String {
+    vm_key(&format!("openinfra-{id}"))
+}
+
 fn required(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"))
 }
@@ -84,7 +90,7 @@ fn wait_until(what: &str, timeout: Duration, mut check: impl FnMut() -> bool) {
 
 /// The slot the executor recorded for `name` (its uid is START+slot).
 fn slot_of(sockets: &Path, name: &str) -> u32 {
-    std::fs::read_to_string(sockets.join(format!("{}.slot", vm_key(name))))
+    std::fs::read_to_string(sockets.join(format!("{}.slot", key_of(name))))
         .expect("the slot record")
         .trim()
         .parse()
@@ -107,7 +113,7 @@ fn succeeds(program: &str, args: &[&str]) -> bool {
 /// firewall tables of its slot. An empty list is the required answer.
 fn traces_left(sockets: &Path, name: &str, slot: u32, tap: &str) -> Vec<String> {
     let mut left = Vec::new();
-    let key = vm_key(name);
+    let key = key_of(name);
     let socket = sockets.join(&key).join(API_SOCKET_FILE);
     if succeeds("pgrep", &["-f", &socket.to_string_lossy()]) {
         left.push(format!("a cloud-hypervisor process still runs for {name}"));
@@ -190,7 +196,7 @@ async fn deploy_serve_stop_restart_and_isolation() {
     eprintln!("proof: {first} served on slot {first_slot} at {first_guest}");
 
     // 2. Stop. Nothing is left behind.
-    let first_tap = super::tap::tap_device_name(first);
+    let first_tap = key_of(first);
     executor.stop(first).await.expect("stop");
     let left = traces_left(&sockets, first, first_slot, &first_tap);
     assert!(left.is_empty(), "after stop: {left:?}");
@@ -218,7 +224,7 @@ async fn deploy_serve_stop_restart_and_isolation() {
         .await
         .expect("third deploy");
     let third_slot = slot_of(&sockets, third);
-    let serial = sockets.join(vm_key(third)).join("api.serial.log");
+    let serial = sockets.join(key_of(third)).join("api.serial.log");
     wait_until("the isolation probe's result", BOOT_TIMEOUT, || {
         isolation_line(&serial).is_some()
     });
@@ -237,12 +243,7 @@ async fn deploy_serve_stop_restart_and_isolation() {
     let mut traces = Vec::new();
     for (name, slot) in [(second, second_slot), (third, third_slot)] {
         executor.stop(name).await.expect("stop");
-        traces.extend(traces_left(
-            &sockets,
-            name,
-            slot,
-            &super::tap::tap_device_name(name),
-        ));
+        traces.extend(traces_left(&sockets, name, slot, &key_of(name)));
     }
     assert!(traces.is_empty(), "after stopping all: {traces:?}");
     eprintln!("proof: nothing left after stopping all three");
