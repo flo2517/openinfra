@@ -1158,6 +1158,68 @@ mod tests {
         );
     }
 
+    /// The mailboxes named for a lease, which a test can change between rounds.
+    struct Changing(Arc<Mutex<Set>>);
+
+    impl LeaseMailboxes for Changing {
+        fn for_lease(&mut self, lease: u64) -> Result<Vec<(String, Arc<dyn MailboxPort>)>, String> {
+            self.0.lock().unwrap().for_lease(lease)
+        }
+    }
+
+    /// One mailbox refuses the copy and another does not answer it. The second then leaves the list.
+    /// The refusal alone must not make the copy refused for good: the copy stays on disk.
+    fn a_refusal_beside_a_silent_mailbox_that_leaves_keeps_the_copy(refuser_first: bool) {
+        let refuses = Arc::new(Mailbox::default());
+        refuses.refuse_all.store(true, Ordering::SeqCst);
+        let silent = Arc::new(Mailbox::default());
+        silent.set_off(true);
+        let both = if refuser_first {
+            named(&[("r", &refuses), ("s", &silent)])
+        } else {
+            named(&[("s", &silent), ("r", &refuses)])
+        };
+        let names = Arc::new(Mutex::new(both));
+        let spool = MemSpool::default();
+        let runner = Fake::ok();
+        let key = key();
+        let t0 = Instant::now();
+        let dispatch: Option<Box<dyn Dispatch + '_>> = Some(Box::new(LocalDispatch::new(
+            Box::new(Changing(Arc::clone(&names))),
+        )));
+        let mut d = driver(&spool, &runner, &key, dispatch, Duration::ZERO, t0);
+        tick(&mut d, 10, t0, &[(TENANT_A, LEASE)]);
+        let sent = spool.sent().unwrap();
+        assert_eq!(sent.len(), 1, "the copy is sent and kept");
+        let bytes = spool.load_sent(LEASE, sent[0].1).unwrap();
+
+        // The next pass is submitted, so the lease's list is read again and the silent mailbox is dropped.
+        *names.lock().unwrap() = named(&[("r", &refuses)]);
+        tick(
+            &mut d,
+            11,
+            t0 + Duration::from_secs(60),
+            &[(TENANT_A, LEASE)],
+        );
+        // The outcomes of that submit are read at the next round.
+        tick(&mut d, 12, t0 + Duration::from_secs(120), &[]);
+        assert_eq!(
+            spool.load_sent(LEASE, sent[0].1).unwrap(),
+            bytes,
+            "a refusal alone does not forget the copy"
+        );
+    }
+
+    #[test]
+    fn a_refusal_beside_a_silent_mailbox_keeps_the_copy_refuser_named_first() {
+        a_refusal_beside_a_silent_mailbox_that_leaves_keeps_the_copy(true);
+    }
+
+    #[test]
+    fn a_refusal_beside_a_silent_mailbox_keeps_the_copy_silent_named_first() {
+        a_refusal_beside_a_silent_mailbox_that_leaves_keeps_the_copy(false);
+    }
+
     #[test]
     fn tenants_take_turns_and_each_lease_is_served_in_its_turn() {
         let m = Arc::new(Mailbox::default());

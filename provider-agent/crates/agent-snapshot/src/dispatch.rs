@@ -456,6 +456,9 @@ struct Pending<T> {
     /// The mailboxes this job was sent to, by name. Only these are waited for.
     expected: BTreeSet<String>,
     answers: BTreeMap<String, T>,
+    /// Set once a mailbox is taken off the wait list. The mailboxes not asked may hold the entry, so
+    /// a refusal of the rest is not a refusal for good.
+    partial: bool,
 }
 
 #[derive(Default)]
@@ -479,6 +482,7 @@ impl Tally {
             Pending {
                 expected: bases.iter().cloned().collect(),
                 answers: BTreeMap::new(),
+                partial: false,
             },
         );
     }
@@ -494,6 +498,7 @@ impl Tally {
                 Pending {
                     expected: bases.iter().cloned().collect(),
                     answers: BTreeMap::new(),
+                    partial: false,
                 },
             ),
         );
@@ -533,7 +538,9 @@ impl Tally {
     /// copy missing there and sends it again. Other jobs still wait for that mailbox.
     fn unsend_store(&mut self, lease: u64, sequence: u64, base: &str) {
         if let Some(pending) = self.stores.get_mut(&(lease, sequence)) {
-            pending.expected.remove(base);
+            if pending.expected.remove(base) {
+                pending.partial = true;
+            }
             pending.answers.remove(base);
         }
         self.finish_ready();
@@ -542,14 +549,14 @@ impl Tally {
     /// A mailbox the lease no longer names is no longer waited for by its pending jobs.
     fn drop_base(&mut self, lease: u64, base: &str) {
         for ((l, _), pending) in self.stores.iter_mut() {
-            if *l == lease {
-                pending.expected.remove(base);
+            if *l == lease && pending.expected.remove(base) {
+                pending.partial = true;
                 pending.answers.remove(base);
             }
         }
         for (l, pending) in self.checks.values_mut() {
-            if *l == lease {
-                pending.expected.remove(base);
+            if *l == lease && pending.expected.remove(base) {
+                pending.partial = true;
                 pending.answers.remove(base);
             }
         }
@@ -570,6 +577,11 @@ impl Tally {
                 continue;
             };
             if pending.expected.is_empty() {
+                continue;
+            }
+            // Not every mailbox the entry went to was asked, so a refusal of those asked does not mean
+            // the entry is refused everywhere. The sent copy stays, and no outcome is reported.
+            if pending.partial && pending.answers.values().all(|taken| !*taken) {
                 continue;
             }
             let outcome = if pending.answers.values().all(|taken| *taken) {
@@ -837,7 +849,14 @@ fn lane_worker(base: String, rx: Receiver<Command>, events: Sender<Event>, idle:
             }
             Err(RecvTimeoutError::Timeout) => {
                 if lane.is_idle() && last.elapsed() >= idle {
-                    return;
+                    // A command queued while the wait ended is taken before the worker ends.
+                    match rx.try_recv() {
+                        Ok(command) => {
+                            lane.command(command);
+                            last = Instant::now();
+                        }
+                        Err(_) => return,
+                    }
                 }
             }
             Err(RecvTimeoutError::Disconnected) => return,
@@ -943,30 +962,66 @@ impl MailboxDispatch {
     /// Hands a command to the mailbox's worker. A full queue or a stopped worker gives an error; the
     /// next check asks that mailbox again.
     fn send(&mut self, base: &str, command: Command) -> Result<(), String> {
-        if !self.workers.contains_key(base) {
-            if self.live.load(Ordering::SeqCst) >= MAX_LANE_WORKERS {
-                return Err("too many mailboxes are being served at once".to_owned());
-            }
-            let (tx, rx) = mpsc::sync_channel(WORKER_QUEUE_CAP);
-            let events = self.events_tx.clone();
-            let name = base.to_owned();
-            let guard = WorkerGuard(Arc::clone(&self.live));
-            self.live.fetch_add(1, Ordering::SeqCst);
-            std::thread::spawn(move || {
-                let _guard = guard;
-                lane_worker(name, rx, events, LANE_IDLE);
-            });
-            self.workers.insert(base.to_owned(), tx);
-        }
-        match self.workers[base].try_send(command) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => Err("the mailbox's queue is full".to_owned()),
-            Err(TrySendError::Disconnected(_)) => {
-                self.workers.remove(base);
-                Err("the mailbox's worker stopped".to_owned())
-            }
-        }
+        send_to_lane(
+            &mut self.workers,
+            &self.live,
+            &self.events_tx,
+            LANE_IDLE,
+            base,
+            command,
+        )
     }
+}
+
+/// The sender of a mailbox's lane, starting its worker when there is none. A worker that ended after
+/// its idle time has no sender left, so the next call starts a new one.
+fn lane_for<'w>(
+    workers: &'w mut BTreeMap<String, SyncSender<Command>>,
+    live: &Arc<AtomicUsize>,
+    events: &Sender<Event>,
+    idle: Duration,
+    base: &str,
+) -> Result<&'w SyncSender<Command>, String> {
+    if !workers.contains_key(base) {
+        if live.load(Ordering::SeqCst) >= MAX_LANE_WORKERS {
+            return Err("too many mailboxes are being served at once".to_owned());
+        }
+        let (tx, rx) = mpsc::sync_channel(WORKER_QUEUE_CAP);
+        let events = events.clone();
+        let name = base.to_owned();
+        let guard = WorkerGuard(Arc::clone(live));
+        live.fetch_add(1, Ordering::SeqCst);
+        std::thread::spawn(move || {
+            let _guard = guard;
+            lane_worker(name, rx, events, idle);
+        });
+        workers.insert(base.to_owned(), tx);
+    }
+    Ok(workers.get(base).expect("the lane was just made"))
+}
+
+/// Hands a command to a mailbox's lane. A full queue fails this command only. A worker that ended
+/// while idle takes no more commands, so the command is taken back and given to a new worker: it is
+/// not lost, and the next check is not needed for it.
+fn send_to_lane(
+    workers: &mut BTreeMap<String, SyncSender<Command>>,
+    live: &Arc<AtomicUsize>,
+    events: &Sender<Event>,
+    idle: Duration,
+    base: &str,
+    command: Command,
+) -> Result<(), String> {
+    let command = match lane_for(workers, live, events, idle, base)?.try_send(command) {
+        Ok(()) => return Ok(()),
+        Err(TrySendError::Full(_)) => return Err("the mailbox's queue is full".to_owned()),
+        Err(TrySendError::Disconnected(command)) => {
+            workers.remove(base);
+            command
+        }
+    };
+    lane_for(workers, live, events, idle, base)?
+        .try_send(command)
+        .map_err(|_| "the mailbox's worker stopped".to_owned())
 }
 
 impl Dispatch for MailboxDispatch {
@@ -1378,6 +1433,93 @@ mod tests {
 
     /// A lane worker with nothing to do ends after its idle period, and a worker that has ended does
     /// not take commands any more, so the dispatch starts a new one for the next command.
+    #[test]
+    fn a_command_sent_after_an_idle_worker_ended_starts_a_new_one() {
+        let (events_tx, _events_rx) = mpsc::channel();
+        let live = Arc::new(AtomicUsize::new(0));
+        let mut workers = BTreeMap::new();
+        let idle = Duration::from_millis(30);
+        send_to_lane(
+            &mut workers,
+            &live,
+            &events_tx,
+            idle,
+            "m",
+            Command::Forget { lease: 1 },
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(live.load(Ordering::SeqCst), 0, "the idle worker has ended");
+        let sent = send_to_lane(
+            &mut workers,
+            &live,
+            &events_tx,
+            idle,
+            "m",
+            Command::Forget { lease: 2 },
+        );
+        assert_eq!(
+            sent,
+            Ok(()),
+            "the command must not be lost to the ended worker"
+        );
+        assert_eq!(
+            live.load(Ordering::SeqCst),
+            1,
+            "a new worker serves the lane"
+        );
+    }
+
+    #[test]
+    fn a_refusal_is_not_a_refusal_for_good_while_a_mailbox_was_never_asked() {
+        let mut tally = Tally::default();
+        tally.expect_store(1, 1, &["a".to_owned(), "b".to_owned()]);
+        tally.apply(Event::Put {
+            base: "a".into(),
+            lease: 1,
+            sequence: 1,
+            answer: PutAnswer::Refused(410),
+        });
+        tally.unsend_store(1, 1, "b");
+        assert!(tally.take().is_empty(), "unsent: nothing is reported");
+
+        let mut tally = Tally::default();
+        tally.expect_store(1, 1, &["a".to_owned(), "b".to_owned()]);
+        tally.apply(Event::Put {
+            base: "a".into(),
+            lease: 1,
+            sequence: 1,
+            answer: PutAnswer::Refused(410),
+        });
+        tally.drop_base(1, "b");
+        assert!(
+            tally.take().is_empty(),
+            "dropped from the list: nothing is reported"
+        );
+    }
+
+    #[test]
+    fn a_refusal_by_every_mailbox_asked_is_still_a_refusal_for_good() {
+        let mut tally = Tally::default();
+        tally.expect_store(1, 1, &["a".to_owned(), "b".to_owned()]);
+        for base in ["a", "b"] {
+            tally.apply(Event::Put {
+                base: base.into(),
+                lease: 1,
+                sequence: 1,
+                answer: PutAnswer::Refused(410),
+            });
+        }
+        assert_eq!(
+            tally.take(),
+            vec![Done::Stored {
+                lease: 1,
+                sequence: 1,
+                outcome: Stored::Refused,
+            }]
+        );
+    }
+
     #[test]
     fn an_idle_lane_worker_ends() {
         let (events_tx, _events_rx) = mpsc::channel();
