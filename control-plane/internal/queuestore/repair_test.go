@@ -129,7 +129,7 @@ func TestRepairRejectsAnswerOutsideTheWindow(t *testing.T) {
 		t.Fatal("stale answer accepted")
 	}
 	c := f.check(0, nil)
-	if err := checkAnswer(c, membersOf(c), stale, new([32]byte), new(bool)); !errors.Is(err, ErrRepairWindow) {
+	if err := checkAnswer(c, membersOf(c), stale); !errors.Is(err, ErrRepairWindow) {
 		t.Fatalf("stale answer error = %v, want ErrRepairWindow", err)
 	}
 	// Exactly at the window edge still counts.
@@ -260,4 +260,33 @@ func membersOf(c RepairCheck) map[[32]byte]map[[32]byte]bool {
 		m[r.Key][r.Provider] = true
 	}
 	return m
+}
+
+// QG80: a lying replica's valid answer for another hash must not block the honest quorum.
+func TestRepairLyingAnswerDoesNotBlockTheQuorum(t *testing.T) {
+	f := newRepairFixture(t)
+	h := f.entryHash(t)
+	var other [32]byte
+	rand.Read(other[:])
+	answers := []RepairAnswer{f.answer(t, 4, other, 1000), f.answer(t, 1, h, 1000), f.answer(t, 2, h, 1000), f.answer(t, 3, h, 1000)}
+	if _, err := CheckRepairEntry(f.check(0, answers)); err != nil {
+		t.Fatalf("honest quorum blocked by a lying answer: %v", err)
+	}
+}
+
+// QG81: two providers that list the same node key make one vote, not two.
+func TestRepairCountsOneVotePerNodeKey(t *testing.T) {
+	f := newRepairFixture(t)
+	h := f.entryHash(t)
+	// Node key of replica 1 is also listed under provider 4.
+	f.set = append(f.set, ReplicaRef{Key: f.provs[1], Provider: f.provs[4]})
+	a := f.answer(t, 1, h, 1000)
+	b := a
+	b.Provider = f.provs[4]
+	msg := RepairAnswerMessage(f.genesis, b.Provider, f.queueID, f.challenge, h, 7, 1000)
+	b.Signature = ed25519.Sign(f.keys[1], msg)
+	answers := []RepairAnswer{a, b, f.answer(t, 2, h, 1000)}
+	if _, err := CheckRepairEntry(f.check(0, answers)); err == nil {
+		t.Fatal("one node key counted as two votes")
+	}
 }

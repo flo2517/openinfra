@@ -70,7 +70,9 @@ func (n *Node) doRepairAnswer(msg []byte, caller callerauth.Request) (proto.Mess
 	if _, err := n.repairCaller(b.QueueId, b.ReplicaSet, caller.Account); err != nil {
 		return nil, err
 	}
-	if n.cfg.Signer == nil || n.cfg.Certificate == nil || !n.cfg.Store.CaughtUp() {
+	// QG85: an expired certificate answers nothing, as it confirms nothing.
+	if n.cfg.Signer == nil || n.cfg.Certificate == nil || !n.cfg.Store.CaughtUp() ||
+		uint64(n.cfg.Now().Unix()) >= n.cfg.Certificate.NotAfter {
 		return &queuev1.RepairAnswerResponse{Found: false}, nil
 	}
 	var pk, challenge [32]byte
