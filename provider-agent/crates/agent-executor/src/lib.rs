@@ -1578,8 +1578,14 @@ impl ContainerEngine for BollardEngine {
                     let _ = answer.send(Ok(()));
                 }
                 Err(error) => {
+                    // A refusal from Docker means the start did not begin. Any other failure
+                    // leaves it unknown whether Docker has begun the start.
+                    let transport_failure = !matches!(
+                        error,
+                        bollard::errors::Error::DockerResponseServerError { .. }
+                    );
                     let _ = answer.send(Err(ExecutorError::Engine(error.to_string())));
-                    settle_state(&docker, &id).await;
+                    settle_state(&docker, &id, transport_failure).await;
                 }
             }
         });
@@ -1999,23 +2005,39 @@ fn state_settles(running: Option<bool>, status: Option<&ContainerStateStatusEnum
         )
 }
 
+/// Reads of "created" that must agree before a start that failed in transport settles.
+/// Docker may still be starting the container after the connection dropped, so one
+/// "created" read is not enough: six reads in a row, one second apart.
+const CREATED_CONFIRM_READS: u64 = 6;
+
 /// Reads the container's state until it settles. A container that no longer exists
 /// is settled. There is no deadline: a container that may still run must not have
-/// its volumes read, so the volumes stay held until Docker answers.
-async fn settle_state(docker: &Docker, container_id: &str) {
+/// its volumes read, so the volumes stay held until Docker answers. After a transport
+/// failure, "created" settles only once it has been read `CREATED_CONFIRM_READS` times
+/// in a row.
+async fn settle_state(docker: &Docker, container_id: &str, transport_failure: bool) {
     let mut reads: u64 = 0;
+    let mut created_reads: u64 = 0;
     loop {
         match docker.inspect_container(container_id, None).await {
             Ok(response) => {
                 let state = response.state.unwrap_or_default();
-                if state_settles(state.running, state.status.as_ref()) {
-                    return;
+                if matches!(state.status, Some(ContainerStateStatusEnum::CREATED)) {
+                    created_reads += 1;
+                    if !transport_failure || created_reads >= CREATED_CONFIRM_READS {
+                        return;
+                    }
+                } else {
+                    created_reads = 0;
+                    if state_settles(state.running, state.status.as_ref()) {
+                        return;
+                    }
                 }
             }
             Err(bollard::errors::Error::DockerResponseServerError {
                 status_code: 404, ..
             }) => return,
-            Err(_) => {}
+            Err(_) => created_reads = 0,
         }
         reads += 1;
         if reads.is_multiple_of(60) {
@@ -9182,8 +9204,30 @@ mod tests {
     /// state. The first inspect is the network check, which finds the container on no
     /// network; each later inspect answers the next of `states`, and the last one
     /// repeats.
+    /// How the fake Docker answers a start.
+    #[derive(Clone, Copy)]
+    enum StartAnswer {
+        Accepted,
+        Refused,
+        /// The connection closes without an answer.
+        Dropped,
+    }
+
     async fn docker_start_server(
         start_fails: bool,
+        start_delay: Duration,
+        states: Vec<&'static str>,
+    ) -> BollardEngine {
+        let start = if start_fails {
+            StartAnswer::Refused
+        } else {
+            StartAnswer::Accepted
+        };
+        docker_start_server_answering(start, start_delay, states).await
+    }
+
+    async fn docker_start_server_answering(
+        start: StartAnswer,
         start_delay: Duration,
         states: Vec<&'static str>,
     ) -> BollardEngine {
@@ -9206,14 +9250,19 @@ mod tests {
                 }
                 let request = String::from_utf8_lossy(&request).into_owned();
                 let line = request.lines().next().unwrap_or_default().to_owned();
-                let answer = if line.starts_with("POST") && line.contains("/start") {
+                let answer: Option<String> = if line.starts_with("POST") && line.contains("/start")
+                {
                     tokio::time::sleep(start_delay).await;
-                    if start_fails {
-                        let body = "{\"message\":\"boom\"}";
-                        format!("HTTP/1.1 500 Internal Server Error\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len())
-                    } else {
-                        "HTTP/1.1 204 No Content\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
-                            .to_string()
+                    match start {
+                        StartAnswer::Refused => {
+                            let body = "{\"message\":\"boom\"}";
+                            Some(format!("HTTP/1.1 500 Internal Server Error\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len()))
+                        }
+                        StartAnswer::Accepted => Some(
+                            "HTTP/1.1 204 No Content\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
+                                .to_string(),
+                        ),
+                        StartAnswer::Dropped => None,
                     }
                 } else if line.starts_with("GET") && line.contains("/json") {
                     inspects += 1;
@@ -9228,12 +9277,13 @@ mod tests {
                         "HostConfig": { "NetworkMode": "none" }
                     })
                     .to_string();
-                    format!("HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len())
+                    Some(format!("HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len()))
                 } else {
-                    "HTTP/1.1 404 Not Found\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{}"
-                        .to_string()
+                    Some("HTTP/1.1 404 Not Found\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{}".to_string())
                 };
-                stream.write_all(answer.as_bytes()).await.expect("write");
+                if let Some(answer) = answer {
+                    stream.write_all(answer.as_bytes()).await.expect("write");
+                }
             }
         });
         let mut engine = BollardEngine::connect().expect("engine");
@@ -9280,6 +9330,44 @@ mod tests {
         assert!(
             engine.gate.hold_volume("data").is_err(),
             "still held at 1.5 s, while the container is restarting"
+        );
+        wait_until_released(&engine, "data").await;
+    }
+
+    /// A start refused by Docker settles at once when Docker reads the container as
+    /// created: a refusal is an answer, so the volumes are released.
+    #[tokio::test]
+    async fn a_refused_start_that_reads_created_releases_its_volumes_at_once() {
+        let engine = docker_start_server(true, Duration::ZERO, vec!["created"]).await;
+        let mounts = agent_core::gate::StartMounts::Volumes(&["data"]);
+        assert!(
+            engine.start("c1", mounts).await.is_err(),
+            "Docker refused the start"
+        );
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(
+            engine.gate.hold_volume("data").is_ok(),
+            "a refused start reading created is settled at once"
+        );
+    }
+
+    /// A start whose connection drops has an unknown outcome: Docker may still be
+    /// starting the container. A single "created" read does not settle it; the volumes
+    /// stay held until "created" has been read for about five seconds.
+    #[tokio::test]
+    async fn a_start_whose_connection_drops_holds_its_volumes_until_created_is_confirmed() {
+        let engine =
+            docker_start_server_answering(StartAnswer::Dropped, Duration::ZERO, vec!["created"])
+                .await;
+        let mounts = agent_core::gate::StartMounts::Volumes(&["data"]);
+        assert!(
+            engine.start("c1", mounts).await.is_err(),
+            "the connection dropped"
+        );
+        tokio::time::sleep(Duration::from_millis(2000)).await;
+        assert!(
+            engine.gate.hold_volume("data").is_err(),
+            "still held at 2 s: a created container may still be starting"
         );
         wait_until_released(&engine, "data").await;
     }
