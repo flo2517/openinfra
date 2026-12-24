@@ -9,6 +9,11 @@ use std::path::{Path, PathBuf};
 #[async_trait]
 pub trait IdentityManager: Send + Sync {
     async fn get_public_key(&self) -> Result<String, IdentityError>;
+    /// The public keys this identity held before its current one, each once.
+    /// Their signatures on earlier entries still verify (RA11, #793). None by default.
+    async fn retired_public_keys(&self) -> Result<Vec<[u8; 32]>, IdentityError> {
+        Ok(Vec::new())
+    }
     async fn sign(&self, message: &[u8]) -> Result<Vec<u8>, IdentityError>;
     async fn verify(
         &self,
@@ -178,6 +183,8 @@ impl Ed25519IdentityManager {
             Some(identity) => identity,
             None => self.signing_key.verifying_key().to_bytes(),
         };
+        // The key being replaced stays known: the entries it signed still verify (RA11).
+        self.record_retired(&self.signing_key.verifying_key().to_bytes())?;
         // Written first: stopped between the two steps, the old key still
         // reads its own account and the next run finishes the rotation.
         let account_path = self.account_path();
@@ -190,6 +197,60 @@ impl Ed25519IdentityManager {
         // Left behind, it would only describe a key that is no longer "next".
         let _ = std::fs::remove_file(self.next_deadline_path());
         Self::new(self.key_path)
+    }
+
+    fn history_path(&self) -> PathBuf {
+        with_suffix(&self.key_path, ".history")
+    }
+
+    /// The public keys this identity held before its current one, oldest first, each once.
+    pub fn retired_keys(&self) -> Result<Vec<[u8; 32]>, IdentityError> {
+        let text = match std::fs::read_to_string(self.history_path()) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(_) => return Err(IdentityError::KeyGenFailure),
+        };
+        // A line that does not parse (a write cut short by a power loss) is skipped: a key lost that way
+        // parks the heads it signed, and never blocks the Agent (RA21, #793).
+        let mut keys: Vec<[u8; 32]> = Vec::new();
+        for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+            let mut key = [0; 32];
+            if hex::decode_to_slice(line, &mut key).is_err() {
+                continue;
+            }
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        Ok(keys)
+    }
+
+    /// Adds a key to the history, durably. The whole file is written to a new file and renamed over the old
+    /// one, so a power loss leaves either the old history or the new one (RA21, #793). A key already there
+    /// is not added twice.
+    fn record_retired(&self, key: &[u8; 32]) -> Result<(), IdentityError> {
+        let mut keys = self.retired_keys()?;
+        if keys.contains(key) {
+            return Ok(());
+        }
+        keys.push(*key);
+        let mut text = String::new();
+        for key in &keys {
+            text.push_str(&hex::encode(key));
+            text.push('\n');
+        }
+        let path = self.history_path();
+        let staging = with_suffix(&path, ".new");
+        {
+            use std::io::Write;
+            let mut file =
+                std::fs::File::create(&staging).map_err(|_| IdentityError::KeyGenFailure)?;
+            file.write_all(text.as_bytes())
+                .and_then(|()| file.sync_all())
+                .map_err(|_| IdentityError::KeyGenFailure)?;
+        }
+        std::fs::rename(&staging, &path).map_err(|_| IdentityError::KeyGenFailure)?;
+        keyfile::sync_directory_of(&path).map_err(|_| IdentityError::KeyGenFailure)
     }
 
     pub fn mldsa_seed_path(&self) -> PathBuf {
@@ -289,6 +350,9 @@ fn load_error(error: KeyFileError) -> IdentityError {
 
 #[async_trait]
 impl IdentityManager for Ed25519IdentityManager {
+    async fn retired_public_keys(&self) -> Result<Vec<[u8; 32]>, IdentityError> {
+        self.retired_keys()
+    }
     async fn get_public_key(&self) -> Result<String, IdentityError> {
         let verifying_key = VerifyingKey::from(&self.signing_key);
         Ok(hex::encode(verifying_key.to_bytes()))
@@ -348,6 +412,35 @@ impl IdentityManager for Ed25519IdentityManager {
 mod tests {
     use super::*;
     use std::fs;
+
+    /// RA21 (#793): a power loss while the history is written leaves a half line. The rotation still goes
+    /// through, the replaced key stays known, and the half line is skipped.
+    #[tokio::test]
+    async fn a_cut_short_history_line_does_not_block_a_rotation() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let key_path = directory.path().join("identity.key");
+        let identity = Ed25519IdentityManager::generate(key_path.clone()).expect("generate");
+        let old = identity.get_public_key().await.expect("key");
+        let next = identity.generate_next_key(100).expect("next");
+        let mut history = key_path.clone().into_os_string();
+        history.push(".history");
+        std::fs::write(std::path::PathBuf::from(history), "abcd").expect("half line");
+
+        let adopted = identity
+            .adopt_next_key()
+            .expect("the rotation goes through");
+        assert_eq!(
+            adopted.get_public_key().await.expect("key"),
+            hex::encode(next.public_key())
+        );
+        assert!(
+            adopted
+                .retired_keys()
+                .expect("history")
+                .contains(&hex::decode(old).unwrap().try_into().unwrap()),
+            "the replaced key stays known"
+        );
+    }
 
     #[tokio::test]
     async fn generated_identity_signs_and_verifies() {
