@@ -229,7 +229,26 @@ func writeNew(path string, data []byte, mode fs.FileMode) error {
 		_ = file.Close()
 		return fmt.Errorf("tenantdbkeys: %s: %w", filepath.Base(path), err)
 	}
+	// DK2: the bytes are on disk before the file is reported written, so a power cut cannot leave an
+	// empty password or key behind a submit that went out.
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		return fmt.Errorf("tenantdbkeys: %s: %w", filepath.Base(path), err)
+	}
 	return file.Close()
+}
+
+// syncDir makes the directory entries of dir durable (DK2): the names of the files written into it.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("tenantdbkeys: directory: %w", err)
+	}
+	if err := d.Sync(); err != nil {
+		_ = d.Close()
+		return fmt.Errorf("tenantdbkeys: directory: %w", err)
+	}
+	return d.Close()
 }
 
 // VerifyPin checks that the server certificate's SPKI hashes to pin (the signed block's server_key).

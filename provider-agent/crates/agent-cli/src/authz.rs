@@ -33,13 +33,14 @@ use tracing::{error, info, warn};
 /// Kept in step with agent.proto by the `portal_rpcs_match_the_proto` test.
 /// Any other service on the router, and any unlisted method, is refused for a
 /// Portal: the table is the fail-closed boundary, not the set of registered services.
-const PORTAL_RPCS: [&str; 11] = [
+const PORTAL_RPCS: [&str; 12] = [
     "/openinfra.agent.v1.ProviderAgentService/GetAgentInfo",
     "/openinfra.agent.v1.ProviderAgentService/HealthCheck",
     "/openinfra.agent.v1.ProviderAgentService/GetInventory",
     "/openinfra.agent.v1.ProviderAgentService/SolveChallenge",
     "/openinfra.agent.v1.ProviderAgentService/Deploy",
     "/openinfra.agent.v1.ProviderAgentService/Stop",
+    "/openinfra.agent.v1.ProviderAgentService/StopKeepingData",
     "/openinfra.agent.v1.ProviderAgentService/GetWorkloadStatus",
     "/openinfra.agent.v1.ProviderAgentService/StreamMetrics",
     "/openinfra.agent.v1.ProviderAgentService/MeasureBandwidth",
@@ -879,6 +880,21 @@ mod tests {
                 assert_eq!(call(&channel, &rpc).await, Code::Unimplemented, "{rpc}");
             }
         }
+    }
+
+    /// What a Portal relies on when it calls a newer RPC: this Agent refuses it
+    /// before any handler, and never takes it for another one.
+    #[tokio::test]
+    async fn a_portal_is_refused_an_rpc_this_agent_does_not_know() {
+        let portal = client("portal", None);
+        let agent = start_agent(
+            PortalKeys::from_iter([portal.raw_key]).into(),
+            ValidatorAllowlist::new(),
+        )
+        .await;
+        let channel = channel(&agent, Some(&portal));
+        let rpc = format!("/{SERVICE}/StopSomeNewWay");
+        assert_eq!(call(&channel, &rpc).await, Code::PermissionDenied);
     }
 
     #[tokio::test]

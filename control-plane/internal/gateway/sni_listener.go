@@ -391,7 +391,7 @@ func (l *SNIListener) handle(client net.Conn) {
 	defer l.release(sc)
 	_ = client.SetReadDeadline(time.Now().Add(gw.cfg.MaxLifetime))
 
-	target, err := gw.pick()
+	lease, target, err := gw.pickTarget()
 	if err != nil {
 		return
 	}
@@ -400,11 +400,17 @@ func (l *SNIListener) handle(client net.Conn) {
 		return
 	}
 	dialer := net.Dialer{Timeout: gw.cfg.DialTimeout, Control: dialControl(gw.cfg.AllowLoopbackEndpoints, own)}
-	backend, err := dialer.Dial("tcp", target)
+	backend, err := dialer.Dial("tcp", target.Endpoint)
 	if err != nil {
 		return
 	}
 	defer backend.Close()
+	// The signed opening comes before the ClientHello is forwarded (Amendment 5, section 3).
+	if target.ContainerPort != 0 {
+		if err := performOpening(backend, gw.cfg.TransportKey, gw.cfg.GatewayAccount, target.Genesis, lease, target); err != nil {
+			return
+		}
+	}
 	if !l.attach(sc, backend) {
 		return // withdrawn during the dial
 	}

@@ -79,6 +79,10 @@ pub enum PauseError {
     OtherWriter,
     #[error("container {0} mounts the volume for another workload, or for none; the pass is refused and pauses nothing")]
     OtherWorkload(String),
+    #[error("container {0} started to mount the volume after the pauses; the pass is refused and publishes nothing")]
+    WriterAppeared(String),
+    #[error("a container start on volume {0} has not answered yet; the pass is refused and pauses nothing")]
+    StartInFlight(String),
     #[error("the read needed longer than the {0:?} pause ceiling, so the pass failed and publishes nothing; this volume needs a longer ceiling than the Agent allows")]
     CeilingExceeded(Duration),
     #[error("container {0} is paused for a snapshot pass, or mounts a volume that one reads, and cannot be started or resumed until the pass ends")]
@@ -267,31 +271,31 @@ pub fn read_in_one_moment<T, E: Display>(
     if record.exists() {
         return Err(PauseError::RecordExists(record.path.clone()));
     }
+    // The volume is held by name before the writers are listed, in every
+    // branch, so no container can start on it between the list and the read. It is
+    // released when this function returns.
+    // Refused while a start on the volume has not answered Docker yet.
+    gate.hold_volume(volume_name)
+        .map_err(|e| PauseError::StartInFlight(e.0))?;
+    let _volume_hold = VolumeHold {
+        gate,
+        volume: volume_name,
+    };
     let mounts = rt.mounts(volume).map_err(PauseError::Runtime)?;
-    if mounts.iter().any(|m| !m.agent_owned) {
-        return Err(PauseError::OtherWriter);
-    }
-    // The tenant match: every writer must be the volume's own workload.
-    if let Some(m) = mounts
-        .iter()
-        .find(|m| m.workload_id.as_deref() != Some(workload_id))
-    {
-        return Err(PauseError::OtherWorkload(m.container.clone()));
-    }
-    let mut unique = BTreeSet::new();
-    for m in &mounts {
-        unique.insert(m.container.clone());
-    }
+    // The tenant match and the Agent-owned check: every writer is the volume's own
+    // workload, run by this Agent.
+    let writers = writers_of(&mounts, workload_id)?;
     // A container paused before the pass counts as stopped: the pass does not
     // record it, does not pause it, and does not resume it.
     let mut ids = Vec::new();
-    for id in unique {
-        if !rt.is_paused(&id).map_err(PauseError::Runtime)? {
-            ids.push(id);
+    for id in &writers {
+        if !rt.is_paused(id).map_err(PauseError::Runtime)? {
+            ids.push(id.clone());
         }
     }
 
     if ids.is_empty() {
+        confirm_writers(rt, volume, workload_id, &writers)?;
         flush.flush(volume).map_err(PauseError::Flush)?;
         return read().map_err(|e| PauseError::Read(e.to_string()));
     }
@@ -327,7 +331,8 @@ pub fn read_in_one_moment<T, E: Display>(
                 gate.release_all(ids_ref, volume_name);
             }
         });
-        let body = pause_then_read(rt, flush, volume, &ids, &expired, read);
+        let recheck = || confirm_writers(rt, volume, workload_id, &writers);
+        let body = pause_then_read(rt, flush, volume, &ids, &expired, &recheck, read);
         drop(cancel);
         body
     });
@@ -381,6 +386,7 @@ fn pause_then_read<T, E: Display>(
     volume: &Path,
     ids: &[String],
     expired: &AtomicBool,
+    recheck: &dyn Fn() -> Result<(), PauseError>,
     read: impl FnOnce() -> Result<T, E>,
 ) -> Result<Result<T, E>, PauseError> {
     for id in ids {
@@ -400,6 +406,8 @@ fn pause_then_read<T, E: Display>(
             "the ceiling passed during a pause call".into(),
         ));
     }
+    // The writers are listed again once the pauses are in, before the flush.
+    recheck()?;
     flush.flush(volume).map_err(PauseError::Flush)?;
     if expired.load(Ordering::SeqCst) {
         return Err(PauseError::Runtime(
@@ -444,6 +452,52 @@ impl Drop for ResumeOnDrop<'_> {
     }
 }
 
+/// Holds the volume by name until dropped. Taken before the writers are
+/// listed, so a container that replaces a removed one cannot start on the volume
+/// while the pass reads it, on every path. The containers are held separately, by
+/// `Gate::hold`, once they are paused.
+struct VolumeHold<'a> {
+    gate: &'a Gate,
+    volume: &'a str,
+}
+
+impl Drop for VolumeHold<'_> {
+    fn drop(&mut self) {
+        self.gate.release_all(&[], self.volume);
+    }
+}
+
+/// The containers that write the volume. Refused when one is not run by this Agent
+/// or is not the volume's own workload.
+fn writers_of(mounts: &[Mount], workload_id: &str) -> Result<BTreeSet<String>, PauseError> {
+    if mounts.iter().any(|m| !m.agent_owned) {
+        return Err(PauseError::OtherWriter);
+    }
+    if let Some(m) = mounts
+        .iter()
+        .find(|m| m.workload_id.as_deref() != Some(workload_id))
+    {
+        return Err(PauseError::OtherWorkload(m.container.clone()));
+    }
+    Ok(mounts.iter().map(|m| m.container.clone()).collect())
+}
+
+/// Lists the writers again and refuses the pass when one is not among the known
+/// ones: a container that started on the volume after the first list.
+fn confirm_writers(
+    rt: &dyn Runtime,
+    volume: &Path,
+    workload_id: &str,
+    known: &BTreeSet<String>,
+) -> Result<(), PauseError> {
+    let now = rt.mounts(volume).map_err(PauseError::Runtime)?;
+    let current = writers_of(&now, workload_id)?;
+    match current.iter().find(|c| !known.contains(*c)) {
+        Some(c) => Err(PauseError::WriterAppeared(c.clone())),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,6 +514,12 @@ mod tests {
         pause_delay: Duration,
         pause_calls: Mutex<Vec<String>>,
         not_owned: Mutex<BTreeSet<String>>,
+        /// What the list returns once a container has been paused, when set.
+        mounts_after_pause: Mutex<Option<Vec<Mount>>>,
+        /// When set, each list records whether a start on the volume is refused
+        /// at that moment.
+        list_probe: Mutex<Option<(Gate, String)>>,
+        probe_seen: Mutex<Vec<bool>>,
     }
 
     impl Fake {
@@ -494,6 +554,15 @@ mod tests {
 
     impl Runtime for Fake {
         fn mounts(&self, _: &Path) -> Result<Vec<Mount>, String> {
+            if let Some((gate, volume)) = self.list_probe.lock().unwrap().as_ref() {
+                let refused = gate.check_start("new", &[volume.as_str()]).is_err();
+                self.probe_seen.lock().unwrap().push(refused);
+            }
+            if !self.pause_calls.lock().unwrap().is_empty() {
+                if let Some(later) = self.mounts_after_pause.lock().unwrap().clone() {
+                    return Ok(later);
+                }
+            }
             Ok(self.mounts.clone())
         }
         fn agent_owned(&self, c: &str) -> Result<bool, String> {
@@ -637,6 +706,153 @@ mod tests {
             "the refused pass paused nothing"
         );
         assert!(!record.exists(), "the refused pass wrote no record");
+    }
+
+    fn one_volume<'a>(volume: &'a Path) -> VolumeRef<'a> {
+        VolumeRef {
+            name: "vol",
+            path: volume,
+            workload_id: "w1",
+        }
+    }
+
+    #[test]
+    fn a_writer_that_starts_after_the_pauses_refuses_the_pass() {
+        // A container that replaces a removed one can appear on the volume
+        // after the first list. The pass must notice it before the read.
+        let (_d, record, volume) = setup();
+        let gate = Gate::new();
+        let rt = Fake::with(&["db"], &[]);
+        *rt.mounts_after_pause.lock().unwrap() = Some(vec![
+            Mount {
+                container: "db".into(),
+                agent_owned: true,
+                workload_id: Some("w1".into()),
+            },
+            Mount {
+                container: "new".into(),
+                agent_owned: true,
+                workload_id: Some("w1".into()),
+            },
+        ]);
+        let flush = FlushSeen {
+            rt: rt.clone(),
+            all_paused: AtomicBool::new(false),
+        };
+        let read_ran = AtomicBool::new(false);
+        let err = read_in_one_moment(
+            rt.as_ref(),
+            &flush,
+            &gate,
+            &record,
+            one_volume(&volume),
+            Duration::from_secs(5),
+            || {
+                read_ran.store(true, Ordering::SeqCst);
+                Ok::<_, String>(())
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, PauseError::WriterAppeared(ref c) if c == "new"),
+            "{err:?}"
+        );
+        assert!(!read_ran.load(Ordering::SeqCst), "the read did not run");
+        assert!(rt.paused_now().is_empty(), "db was resumed");
+        assert!(!record.exists(), "the record was cleared");
+        assert!(
+            gate.check_start("new", &["vol"]).is_ok(),
+            "the volume hold was released when the pass ended"
+        );
+    }
+
+    #[test]
+    fn the_volume_is_held_while_its_writers_are_listed() {
+        // The hold is taken before the first list, and again for the list after
+        // the pauses. A start on the volume is refused at both moments.
+        let (_d, record, volume) = setup();
+        let gate = Gate::new();
+        let rt = Fake::with(&["db"], &[]);
+        *rt.list_probe.lock().unwrap() = Some((gate.clone(), "vol".to_string()));
+        let flush = FlushSeen {
+            rt: rt.clone(),
+            all_paused: AtomicBool::new(false),
+        };
+        read_in_one_moment(
+            rt.as_ref(),
+            &flush,
+            &gate,
+            &record,
+            one_volume(&volume),
+            Duration::from_secs(5),
+            || Ok::<_, String>(()),
+        )
+        .unwrap();
+        assert_eq!(*rt.probe_seen.lock().unwrap(), vec![true, true]);
+        assert!(
+            gate.check_start("new", &["vol"]).is_ok(),
+            "released when the pass ended"
+        );
+
+        // With every writer already paused, nothing is paused or recorded, and the
+        // one list before the read is still taken under the hold.
+        let (_d2, record2, volume2) = setup();
+        let paused = Fake::with(&["db"], &["db"]);
+        *paused.list_probe.lock().unwrap() = Some((gate.clone(), "vol".to_string()));
+        let flush2 = FlushSeen {
+            rt: paused.clone(),
+            all_paused: AtomicBool::new(false),
+        };
+        read_in_one_moment(
+            paused.as_ref(),
+            &flush2,
+            &gate,
+            &record2,
+            one_volume(&volume2),
+            Duration::from_secs(5),
+            || Ok::<_, String>(()),
+        )
+        .unwrap();
+        assert_eq!(*paused.probe_seen.lock().unwrap(), vec![true, true]);
+        assert!(paused.pause_calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_start_in_flight_refuses_the_pass_and_pauses_nothing() {
+        // A start past its check, not yet answered by Docker, must stop the pass
+        // before it pauses or reads anything.
+        let (_d, record, volume) = setup();
+        let gate = Gate::new();
+        let rt = Fake::with(&["db"], &[]);
+        let _start = gate.begin_start("new", &["vol"]).unwrap();
+        let flush = FlushSeen {
+            rt: rt.clone(),
+            all_paused: AtomicBool::new(false),
+        };
+        let read_ran = AtomicBool::new(false);
+        let err = read_in_one_moment(
+            rt.as_ref(),
+            &flush,
+            &gate,
+            &record,
+            one_volume(&volume),
+            Duration::from_secs(5),
+            || {
+                read_ran.store(true, Ordering::SeqCst);
+                Ok::<_, String>(())
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, PauseError::StartInFlight(ref v) if v == "vol"),
+            "{err:?}"
+        );
+        assert!(!read_ran.load(Ordering::SeqCst), "the read did not run");
+        assert!(
+            rt.pause_calls.lock().unwrap().is_empty(),
+            "nothing was paused"
+        );
+        assert!(!record.exists(), "no record was written");
     }
 
     #[test]

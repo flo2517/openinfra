@@ -23,13 +23,17 @@ mdb_require_digest() {
   }
 }
 
-# Writes past a quota-bound container's limit and expects the write to fail.
+# Writes past a quota-bound container's limit and expects the write to fail. The create must succeed: a
+# refused create (this daemon cannot enforce the quota) is a failed check, not a passed one. The exit code
+# is dd's own, so a write the quota stops gives a non-zero code.
 mdb_expect_quota_enforced() {
-  local image="$1" limit="$2" name="$3"
-  docker create --name "$name" --storage-opt "size=$limit" "$image" \
-    sh -c 'dd if=/dev/zero of=/var/tmp/fill bs=1M count=2048 2>/dev/null; echo $?' >/dev/null
+  local image="$1" limit="$2" name="$3" code
+  if ! docker create --name "$name" --storage-opt "size=$limit" "$image" \
+    sh -c 'dd if=/dev/zero of=/var/tmp/fill bs=1M count=2048 2>/dev/null' >/dev/null; then
+    docker rm -f "$name" >/dev/null 2>&1 || true
+    return 1
+  fi
   docker start "$name" >/dev/null 2>&1 || true
-  local code
   code="$(docker wait "$name")"
   docker rm -f "$name" >/dev/null 2>&1 || true
   [ "$code" != "0" ]

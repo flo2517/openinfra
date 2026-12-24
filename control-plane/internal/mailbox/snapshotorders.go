@@ -39,12 +39,22 @@ const (
 	// the highest one the lease has seen, so a writer cannot skip ahead to park
 	// entries far away.
 	MaxSnapshotOrderSequenceGap = 16
-	// DefaultMaxSnapshotLeases bounds how many leases hold orders at once.
+	// DefaultMaxSnapshotLeases bounds how many leases hold orders at once. Only
+	// leases that hold an entry count: a record that keeps only its highest
+	// sequence does not.
 	DefaultMaxSnapshotLeases = 256
+	// MaxSnapshotLeasesPerConsumer bounds the lease records one consumer key may
+	// hold at once, so a single consumer cannot take the whole store.
+	MaxSnapshotLeasesPerConsumer = 16
 
 	// snapshotOrderLifetimeBlocks is the longest an order can stay live after
 	// the head it was sealed at: 12 hours at 3 s blocks (ADR-057, the client's cap).
 	snapshotOrderLifetimeBlocks uint64 = 12 * 3600 / 3
+
+	// snapshotOrderMarginBlocks keeps an entry this many blocks past its lifetime,
+	// so a mailbox whose node lags the head the tenant pinned never drops an order
+	// that is still live.
+	snapshotOrderMarginBlocks uint64 = 100
 
 	snapshotOrderPutPrefix = "openinfra-snapshot-order-put-v1\x00"
 )
@@ -60,12 +70,17 @@ var (
 	ErrOrderLeaseBytes = errors.New("mailbox: the order would exceed the lease's byte budget")
 	// ErrOrderStoreFull: too many leases hold orders.
 	ErrOrderStoreFull = errors.New("mailbox: the order store is full")
+	// ErrOrderConsumerLeases: this consumer already has its maximum of lease records.
+	ErrOrderConsumerLeases = errors.New("mailbox: this consumer already holds its maximum number of leases' orders")
 	// ErrOrderSequenceReused: the sequence is at or below the highest this lease has
 	// ever accepted and no entry is held there. A sequence carries one order forever:
 	// once its entry is dropped it is not reused.
 	ErrOrderSequenceReused = errors.New("mailbox: the sequence is at or below one this lease has already used")
 	// ErrOrderSequenceZero: sequence 0 is never an order (the Agent's first is 1).
 	ErrOrderSequenceZero = errors.New("mailbox: sequence 0 is not an order")
+	// ErrOrderHighestNotRecorded: the sequence could not be written to the durable
+	// record, so the order is not taken.
+	ErrOrderHighestNotRecorded = errors.New("mailbox: the sequence could not be recorded; the order is not taken")
 )
 
 // snapshotOrderEntry is one held order and the finalized block it arrived at.
@@ -75,9 +90,10 @@ type snapshotOrderEntry struct {
 }
 
 type snapshotOrderLease struct {
-	entries map[uint64]snapshotOrderEntry
-	highest uint64
-	bytes   int
+	consumer [32]byte
+	entries  map[uint64]snapshotOrderEntry
+	highest  uint64
+	bytes    int
 }
 
 // SnapshotOrderStore holds sealed orders in memory, bounded per lease and in
@@ -87,6 +103,9 @@ type SnapshotOrderStore struct {
 	mu        sync.Mutex
 	leases    map[uint64]*snapshotOrderLease
 	maxLeases int
+	// highest is the durable record of each lease's highest sequence and consumer,
+	// written and synced before a PUT answers 200. Nil for a store kept in memory only.
+	highest *highestRecord
 }
 
 // NewSnapshotOrderStore builds an empty store holding orders for at most maxLeases leases.
@@ -106,15 +125,16 @@ func NewSnapshotOrderStore(maxLeases int) *SnapshotOrderStore {
 // conflict; a sequence at or below the highest ever accepted, with no entry
 // held, is refused even though its entry is gone. Returns created=false for
 // the identical resend.
-func (s *SnapshotOrderStore) Put(leaseID, sequence uint64, envelope []byte, head uint64) (bool, error) {
+func (s *SnapshotOrderStore) Put(leaseID uint64, consumer [32]byte, sequence uint64, envelope []byte, head uint64) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if sequence == 0 {
 		return false, ErrOrderSequenceZero
 	}
+	// Every lease is pruned first, so the count of leases that hold entries is current.
+	s.pruneAllLocked(head)
 	lease, ok := s.leases[leaseID]
 	if ok {
-		pruneLocked(lease, head)
 		if held, taken := lease.entries[sequence]; taken {
 			if bytes.Equal(held.envelope, envelope) {
 				return false, nil
@@ -134,14 +154,29 @@ func (s *SnapshotOrderStore) Put(leaseID, sequence uint64, envelope []byte, head
 			return false, ErrOrderLeaseBytes
 		}
 	} else {
-		if len(s.leases) >= s.maxLeases {
-			return false, ErrOrderStoreFull
-		}
 		// A new lease starts with a highest of 0, so only sequences up to the gap are accepted.
 		if sequence > MaxSnapshotOrderSequenceGap {
 			return false, ErrOrderSequenceTooFar
 		}
-		lease = &snapshotOrderLease{entries: make(map[uint64]snapshotOrderEntry)}
+		if s.recordsOfLocked(consumer) >= MaxSnapshotLeasesPerConsumer {
+			return false, ErrOrderConsumerLeases
+		}
+	}
+	// A lease that holds no entry yet takes one of the store's slots.
+	if !ok || len(lease.entries) == 0 {
+		if s.holdingLeasesLocked() >= s.maxLeases {
+			return false, ErrOrderStoreFull
+		}
+	}
+	// A sequence above the highest raises the durable record. It is written and
+	// synced before anything changes, so a failed write takes nothing.
+	if !ok || sequence > lease.highest {
+		if err := s.highest.record(leaseID, consumer, sequence); err != nil {
+			return false, ErrOrderHighestNotRecorded
+		}
+	}
+	if !ok {
+		lease = &snapshotOrderLease{consumer: consumer, entries: make(map[uint64]snapshotOrderEntry)}
 		s.leases[leaseID] = lease
 	}
 	lease.entries[sequence] = snapshotOrderEntry{envelope: append([]byte(nil), envelope...), received: head}
@@ -156,11 +191,40 @@ func (s *SnapshotOrderStore) Put(leaseID, sequence uint64, envelope []byte, head
 // The highest sequence is kept on the lease record, so it never moves back.
 func pruneLocked(lease *snapshotOrderLease, head uint64) {
 	for sequence, entry := range lease.entries {
-		if head >= entry.received && head-entry.received >= snapshotOrderLifetimeBlocks {
+		if head >= entry.received && head-entry.received >= snapshotOrderLifetimeBlocks+snapshotOrderMarginBlocks {
 			lease.bytes -= len(entry.envelope)
 			delete(lease.entries, sequence)
 		}
 	}
+}
+
+// pruneAllLocked drops expired entries of every lease at head.
+func (s *SnapshotOrderStore) pruneAllLocked(head uint64) {
+	for _, lease := range s.leases {
+		pruneLocked(lease, head)
+	}
+}
+
+// recordsOfLocked counts the lease records one consumer holds, with or without entries.
+func (s *SnapshotOrderStore) recordsOfLocked(consumer [32]byte) int {
+	n := 0
+	for _, lease := range s.leases {
+		if lease.consumer == consumer {
+			n++
+		}
+	}
+	return n
+}
+
+// holdingLeasesLocked counts the leases that hold at least one entry.
+func (s *SnapshotOrderStore) holdingLeasesLocked() int {
+	n := 0
+	for _, lease := range s.leases {
+		if len(lease.entries) > 0 {
+			n++
+		}
+	}
+	return n
 }
 
 // PruneAll drops expired entries of every lease at head. A lease record stays
@@ -169,9 +233,7 @@ func pruneLocked(lease *snapshotOrderLease, head uint64) {
 func (s *SnapshotOrderStore) PruneAll(head uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, lease := range s.leases {
-		pruneLocked(lease, head)
-	}
+	s.pruneAllLocked(head)
 }
 
 // Get returns the order held at (lease, sequence).
@@ -209,11 +271,25 @@ func (s *SnapshotOrderStore) Lowest(leaseID uint64) (uint64, bool) {
 	return low, true
 }
 
-// DeleteLease drops every order held for a lease.
-func (s *SnapshotOrderStore) DeleteLease(leaseID uint64) {
+// DeleteLease drops a lease's orders and its record. The durable record is
+// rewritten without the lease; if that fails, the lease is kept and the error
+// returned, so the next sweep tries again.
+func (s *SnapshotOrderStore) DeleteLease(leaseID uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.highest != nil {
+		kept := make(map[uint64]*snapshotOrderLease, len(s.leases))
+		for id, lease := range s.leases {
+			if id != leaseID {
+				kept[id] = lease
+			}
+		}
+		if err := s.highest.rewrite(kept); err != nil {
+			return err
+		}
+	}
 	delete(s.leases, leaseID)
+	return nil
 }
 
 // LeaseIDs lists the leases that hold orders.
@@ -339,6 +415,13 @@ func (s *Server) putSnapshotOrder(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "mailbox: lease is not Active; snapshot orders are refused")
 		return
 	}
+	if over, err := leaseOver(r.Context(), s.validator, facts); err != nil {
+		writeError(w, http.StatusServiceUnavailable, "mailbox: the finalized chain is unavailable; refusing")
+		return
+	} else if over {
+		writeError(w, http.StatusConflict, "mailbox: lease has ended; snapshot orders are refused")
+		return
+	}
 	genesis, err := s.validator.Genesis(r.Context())
 	if err != nil {
 		s.log.Warn("snapshot order PUT validation failed (genesis unavailable); refusing", "lease_id", leaseID)
@@ -355,8 +438,13 @@ func (s *Server) putSnapshotOrder(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "mailbox: the finalized head is unavailable; refusing")
 		return
 	}
+	// Orders are taken only before the lease's end: at or past it, the Agent refuses them.
+	if head >= uint64(facts.End) {
+		writeError(w, http.StatusConflict, "mailbox: the lease has ended; snapshot orders are refused")
+		return
+	}
 	err = s.admit(len(body), func() error {
-		_, err := s.orders.Put(leaseID, sequence, body, head)
+		_, err := s.orders.Put(leaseID, facts.Consumer, sequence, body, head)
 		return err
 	})
 	if err != nil {
@@ -369,7 +457,7 @@ func (s *Server) putSnapshotOrder(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusUnprocessableEntity, err.Error())
 		case ErrOrderSequenceReused:
 			writeError(w, http.StatusConflict, err.Error())
-		case ErrOrderLeaseFull, ErrOrderLeaseBytes:
+		case ErrOrderLeaseFull, ErrOrderLeaseBytes, ErrOrderConsumerLeases:
 			writeError(w, http.StatusTooManyRequests, err.Error())
 		default:
 			writeError(w, http.StatusInsufficientStorage, err.Error())
@@ -412,7 +500,7 @@ func (s *Server) getSnapshotOrder(w http.ResponseWriter, r *http.Request) {
 // EnableSnapshotOrders turns the snapshot order route on, with a store that
 // holds orders for at most maxLeases leases. Off by default: until it is
 // enabled the path answers 404 and nothing is stored.
-func (s *Server) EnableSnapshotOrders(maxLeases int) {
+func (s *Server) enableSnapshotOrdersInMemory(maxLeases int) {
 	s.orders = NewSnapshotOrderStore(maxLeases)
 }
 
@@ -424,10 +512,11 @@ func (s *Server) sweepSnapshotOrders(ctx context.Context, chain ChainValidator) 
 		return 0
 	}
 	before := len(s.orders.LeaseIDs())
-	if head, err := chain.FinalizedBlock(ctx); err == nil {
+	head, headErr := chain.FinalizedBlock(ctx)
+	if headErr == nil {
 		s.orders.PruneAll(head)
 	} else {
-		s.log.Warn("sweep: finalized head unavailable; expired orders kept until the next sweep", "err", err)
+		s.log.Warn("sweep: finalized head unavailable; expired orders kept until the next sweep", "err", headErr)
 	}
 	dropped := 0
 	for _, leaseID := range s.orders.LeaseIDs() {
@@ -436,8 +525,23 @@ func (s *Server) sweepSnapshotOrders(ctx context.Context, chain ChainValidator) 
 			s.log.Warn("sweep: snapshot order check failed; retrying on the next sweep", "lease_id", leaseID, "err", err)
 			continue
 		}
-		if !exists || facts.State != LeaseStateActive {
-			s.orders.DeleteLease(leaseID)
+		// A lease whose end is past the finalized head is over, as one that is not Active is.
+		ended := headErr == nil && head >= uint64(facts.End)
+		if !exists || facts.State != LeaseStateActive || ended {
+			if err := s.orders.DeleteLease(leaseID); err != nil {
+				s.log.Warn("sweep: snapshot order record not dropped; retrying on the next sweep", "lease_id", leaseID, "err", err)
+			}
+			continue
+		}
+		over, err := leaseOver(ctx, chain, facts)
+		if err != nil {
+			s.log.Warn("sweep: snapshot order end check failed; retrying on the next sweep", "lease_id", leaseID, "err", err)
+			continue
+		}
+		if over {
+			if err := s.orders.DeleteLease(leaseID); err != nil {
+				s.log.Warn("sweep: snapshot order record not dropped; retrying on the next sweep", "lease_id", leaseID, "err", err)
+			}
 		}
 	}
 	dropped += before - len(s.orders.LeaseIDs())

@@ -77,6 +77,8 @@ func (n *transferNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			},
 			"justifications": nil,
 		}
+	case "system_accountNextIndex":
+		answer["result"] = uint64(0)
 	case "state_getStorage":
 		if request.Params[0] != accountStorageKey([32]byte{9}) {
 			answer["result"] = nil // the signer's account: nonce 0

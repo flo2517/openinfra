@@ -61,6 +61,8 @@ func (f *fakeNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		} else {
 			reply(nil)
 		}
+	case "system_accountNextIndex":
+		reply(uint64(0))
 	case "state_getStorage":
 		if f.failStorage {
 			fail("storage unavailable")

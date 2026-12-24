@@ -52,6 +52,9 @@ const METERING_TOTALS_TREE: &str = "metering-totals-v1";
 const CLOSING_TREE: &str = "closing-statements-v1";
 /// Workloads that must never run again: their lease is being closed.
 const RETIRED_TREE: &str = "retired-workloads-v1";
+/// Workloads the Control Plane gave up on: no deployment may start them, not
+/// even one that was waiting. Key = workload id, with or without a record.
+const GIVEN_UP_TREE: &str = "given-up-workloads-v1";
 // ADR-029 Amendment 1: the Agent's own record of the release_payout calls it
 // sent, so a restart neither re-sends one that may still land nor resets the
 // fee budget. Keys are scoped to the chain's genesis.
@@ -85,6 +88,8 @@ pub enum LocalStateError {
     CorruptRotationKey,
     #[error("a different rotation binding is already stored for lease {0}")]
     RotationBindingConflict(String),
+    #[error("the state directory {path} cannot be made private to its owner (0700): {error}")]
+    PrivateDirectory { path: String, error: String },
     #[error("local state storage failed: {0}")]
     Storage(#[from] sled::Error),
     #[error("stored heartbeat sequence is corrupt")]
@@ -107,6 +112,8 @@ pub enum LocalStateError {
     WorkloadNotFound(String),
     #[error("workload {0} is closed and cannot run again")]
     WorkloadRetired(String),
+    #[error("workload {0} was given up on and cannot run again")]
+    WorkloadGivenUp(String),
     #[error("workload {0} already exists with another specification")]
     WorkloadConflict(String),
     #[error("maximum active workload count ({0}) reached")]
@@ -685,6 +692,7 @@ pub struct LocalState {
     metering_totals: sled::Tree,
     closing: sled::Tree,
     retired: sled::Tree,
+    given_up: sled::Tree,
     payouts: sled::Tree,
     adopted: sled::Tree,
     kept: sled::Tree,
@@ -704,6 +712,13 @@ fn commitment_key(record: &WorkloadRecord) -> String {
 
 impl LocalState {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LocalStateError> {
+        // The store holds the Agent's TLS private key (ADR-027 §5).
+        crate::keyfile::ensure_private_directory(path.as_ref()).map_err(|error| {
+            LocalStateError::PrivateDirectory {
+                path: path.as_ref().display().to_string(),
+                error: error.to_string(),
+            }
+        })?;
         let database = sled::open(path)?;
         let workloads = database.open_tree(WORKLOAD_TREE)?;
         let metering = database.open_tree(METERING_TREE)?;
@@ -717,6 +732,7 @@ impl LocalState {
         let metering_totals = database.open_tree(METERING_TOTALS_TREE)?;
         let closing = database.open_tree(CLOSING_TREE)?;
         let retired = database.open_tree(RETIRED_TREE)?;
+        let given_up = database.open_tree(GIVEN_UP_TREE)?;
         let payouts = database.open_tree(PAYOUT_TREE)?;
         let adopted = database.open_tree(ADOPTED_TREE)?;
         let kept = database.open_tree(KEPT_TREE)?;
@@ -740,6 +756,7 @@ impl LocalState {
             metering_totals,
             closing,
             retired,
+            given_up,
             payouts,
             adopted,
             kept,
@@ -1459,6 +1476,26 @@ impl LocalState {
     /// Makes the workload final: it is refused from now on by
     /// [`Self::reserve_workload`], whatever its phase. Persisted before the
     /// caller removes anything or sends the lease's closing call.
+    /// Takes back the record a deployment created for itself, when that deployment gave up its image
+    /// pull before any container or VM existed (PQ9), so the record holds no slot. A record with a
+    /// container or a VM is never removed here. Returns whether a record was removed.
+    pub fn withdraw_unstarted(&self, workload_id: &str) -> Result<bool, LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let Some(encoded) = self.workloads.get(workload_id.as_bytes())? else {
+            return Ok(false);
+        };
+        let record: WorkloadRecord = serde_json::from_slice(&encoded)?;
+        if record.container_id.is_some() || record.vm_handle.is_some() {
+            return Ok(false);
+        }
+        self.workloads.remove(workload_id.as_bytes())?;
+        self.workloads.flush()?;
+        Ok(true)
+    }
+
     pub fn retire_workload(&self, workload_id: &str) -> Result<(), LocalStateError> {
         let _guard = self
             .workload_lock
@@ -1471,6 +1508,23 @@ impl LocalState {
 
     pub fn is_retired(&self, workload_id: &str) -> Result<bool, LocalStateError> {
         Ok(self.retired.contains_key(workload_id.as_bytes())?)
+    }
+
+    /// Refuses every later [`Self::reserve_workload`] of this workload, also
+    /// when it has no record yet. Both take the same lock, so once this returns
+    /// a workload without a record never gets one.
+    pub fn give_up_workload(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        self.given_up.insert(workload_id.as_bytes(), &[1u8])?;
+        self.given_up.flush()?;
+        Ok(())
+    }
+
+    pub fn is_given_up(&self, workload_id: &str) -> Result<bool, LocalStateError> {
+        Ok(self.given_up.contains_key(workload_id.as_bytes())?)
     }
 
     /// Forgets a wait that has not sent anything yet: the workload runs again.
@@ -1705,6 +1759,11 @@ impl LocalState {
             .map_err(|_| LocalStateError::LockPoisoned)?;
         if self.is_retired(&candidate.workload_id)? {
             return Err(LocalStateError::WorkloadRetired(
+                candidate.workload_id.clone(),
+            ));
+        }
+        if self.is_given_up(&candidate.workload_id)? {
+            return Err(LocalStateError::WorkloadGivenUp(
                 candidate.workload_id.clone(),
             ));
         }
@@ -2088,6 +2147,65 @@ impl LocalState {
         Ok(())
     }
 
+    /// ADR-075 Amendment 1, the tenant's stop: every managed database of `lease_id` that is still starting
+    /// or running keeps its volume for the retention period and becomes Retained. Each step is recorded
+    /// before the next: the retention first, then the phase. A Retained database is never started again by
+    /// the start loop, and its data stays. Returns the databases it retained.
+    pub fn retain_databases_of_lease(
+        &self,
+        lease_id: &str,
+        until_unix: i64,
+    ) -> Result<Vec<String>, LocalStateError> {
+        let ids: Vec<String> = self
+            .workloads()?
+            .into_iter()
+            .filter(|record| {
+                is_database_record_id(&record.workload_id)
+                    && record.lease_id == lease_id
+                    && matches!(
+                        record.phase,
+                        WorkloadPhase::Starting | WorkloadPhase::Running
+                    )
+            })
+            .map(|record| record.workload_id)
+            .collect();
+        for id in &ids {
+            // A database without a retention entry is not stopped: its data has no retention to keep it.
+            if self.retain_volume_until(id, until_unix)?.is_none() {
+                return Err(LocalStateError::WorkloadConflict(format!(
+                    "{id} has no volume retention: it is not stopped"
+                )));
+            }
+            let mut record = self.workload(id)?;
+            record.phase = WorkloadPhase::Retained;
+            self.store_workload(&record)?;
+        }
+        Ok(ids)
+    }
+
+    /// ADR-058: names the managed database's container as the workload's own container, so the lease's
+    /// consumers find the container that runs. The workload is Starting with that container from now on.
+    pub fn attach_database_container(
+        &self,
+        workload_id: &str,
+        container_id: &str,
+    ) -> Result<(), LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let Some(encoded) = self.workloads.get(workload_id.as_bytes())? else {
+            return Err(LocalStateError::WorkloadNotFound(workload_id.to_string()));
+        };
+        let mut record: WorkloadRecord = serde_json::from_slice(&encoded)?;
+        record.container_id = Some(container_id.to_string());
+        record.phase = WorkloadPhase::Starting;
+        self.workloads
+            .insert(workload_id.as_bytes(), serde_json::to_vec(&record)?)?;
+        self.workloads.flush()?;
+        Ok(())
+    }
+
     pub fn workloads(&self) -> Result<Vec<WorkloadRecord>, LocalStateError> {
         self.workloads
             .iter()
@@ -2376,6 +2494,24 @@ mod tests {
         releaser.join().expect("releaser thread");
         // The waited-out open yields a fully usable store.
         assert_eq!(state.next_heartbeat_sequence().expect("sequence"), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_older_state_directory_becomes_private_and_keeps_its_content() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = tempfile::tempdir().expect("temporary directory");
+        let path = base.path().join("state");
+        {
+            let state = open_local_state(&path);
+            assert_eq!(state.next_heartbeat_sequence().expect("first sequence"), 1);
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let state = open_local_state(&path);
+        assert_eq!(state.next_heartbeat_sequence().expect("second sequence"), 2);
+        let mode = std::fs::metadata(&path).expect("metadata").permissions();
+        assert_eq!(mode.mode() & 0o7777, 0o700);
     }
 
     #[test]
@@ -2975,6 +3111,98 @@ mod tests {
         let state = LocalState::open_bounded(&path).expect("reopen again");
         assert!(state.functions().expect("read").is_empty());
     }
+
+    /// ADR-058 / ADR-075 Amendment 1: a tenant's stop retains the lease's managed databases (data kept,
+    /// Retained, retention set) and leaves every other record alone. A Retained database is not running, so
+    /// the start loop starts only Starting or Running records.
+    #[test]
+    fn a_tenant_stop_retains_the_databases_of_its_lease_only() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let state = LocalState::open(directory.path()).expect("open state");
+        let record = |id: &str, lease: &str, phase: WorkloadPhase| WorkloadRecord {
+            chain: None,
+            tenant: None,
+            volume_uuid: None,
+            tenant_key: None,
+            tenant_network: false,
+            gpu_devices: Vec::new(),
+            workload_id: id.to_string(),
+            lease_id: lease.to_string(),
+            image: "example:tag".to_string(),
+            spec_hash: [1; 32],
+            container_id: Some(format!("c-{id}")),
+            vm_handle: None,
+            runtime: WorkloadRuntime::Container,
+            phase,
+            egress_mbps: 0,
+            rate_limited: false,
+            lease_end: Some(1_700_000_000),
+            volume_mounts: Vec::new(),
+            security_group_rules: None,
+            security_groups_applied: false,
+            verified_deploy: None,
+        };
+        let db = "pgdb-6f1d2c3e-0000-4000-8000-000000000002";
+        let other_db = "pgdb-6f1d2c3e-0000-4000-8000-000000000003";
+        state
+            .reserve_workload(&record(db, "7", WorkloadPhase::Starting), 10)
+            .expect("reserve");
+        state
+            .store_workload(&record(db, "7", WorkloadPhase::Running))
+            .expect("store");
+        state
+            .reserve_workload(&record(other_db, "8", WorkloadPhase::Running), 10)
+            .expect("reserve");
+        state
+            .reserve_workload(&record("tenant", "7", WorkloadPhase::Running), 10)
+            .expect("reserve");
+
+        for id in [db, other_db] {
+            state
+                .begin_volume_retention(
+                    id,
+                    &VolumeRetention {
+                        tenant: [9; 32],
+                        volume_name: format!("vol-{id}"),
+                        retained_until: None,
+                        volume_bytes: 1,
+                    },
+                )
+                .expect("retention");
+        }
+        let retained = state.retain_databases_of_lease("7", 42).expect("retain");
+        assert_eq!(retained, vec![db.to_string()]);
+        assert_eq!(
+            state.workload(db).expect("db").phase,
+            WorkloadPhase::Retained
+        );
+        assert_eq!(
+            state.workload(other_db).expect("other").phase,
+            WorkloadPhase::Running
+        );
+        assert_eq!(
+            state.workload("tenant").expect("tenant").phase,
+            WorkloadPhase::Running
+        );
+        let until = |id: &str| {
+            state
+                .volume_retentions()
+                .expect("retentions")
+                .into_iter()
+                .find(|(key, _)| key == id)
+                .and_then(|(_, retention)| retention.retained_until)
+        };
+        assert_eq!(
+            until(db),
+            Some(42),
+            "the database's volume is retained until the deadline"
+        );
+        assert_eq!(
+            until(other_db),
+            None,
+            "another lease's database keeps its own retention"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3384,6 +3612,23 @@ mod event_head_tests {
 pub const DATABASE_RECORD_PREFIX: &str = "pgdb-";
 
 /// Whether a local-state record belongs to a managed database rather than a workload.
+/// DP44: the secret folder that holds a managed database's CA key. It is named from the database's
+/// workload uuid (as text), so the executor can erase it at the lease's end without agent-pgdb.
+/// agent-pgdb's `database_ca_secret_key` returns this same name (its test checks it).
+pub fn database_ca_folder(workload_uuid: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("openinfra-database-ca:{workload_uuid}").as_bytes());
+    let h: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "pgdb-{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
+}
+
 pub fn is_database_record_id(workload_id: &str) -> bool {
     workload_id.starts_with(DATABASE_RECORD_PREFIX)
 }

@@ -35,10 +35,11 @@ on:
         type: string
       agent_chain_mode:
         description: >-
-          Chain mode of the Compose Provider Agent (ADR-044 Amendment 2). Run
-          60 70 80 90 with pull to meet the amendment's exit criteria.
+          Chain mode of the Compose Provider Agent (ADR-044 Amendment 2). pull
+          is the default, as for make dev-up. off never activates a lease, so
+          the Control Plane fails its workloads on it (LEASE_NOT_ACTIVE).
         required: false
-        default: "off"
+        default: "pull"
         type: choice
         options:
           - "off"
@@ -171,7 +172,7 @@ jobs:
           [[ ${#names[@]} -gt 0 ]] || { echo "e2e-suites: no suites requested" >&2; exit 1; }
           onchain=false
           for n in "${names[@]}"; do
-            case "$n" in 60-*|70-*|86-*|90-*|91-*|99-*) onchain=true ;; esac
+            case "$n" in 60-*|70-*|86-*|90-*|91-*|98-*|99-*) onchain=true ;; esac
           done
           # Suite 90 places its K9 workload on the Compose Agent, and the chain can
           # only choose an Agent with an offer: pull mode publishes one.
@@ -506,7 +507,7 @@ jobs:
           done
           onchain=false
           for n in "${names[@]}"; do
-            case "$n" in 60-*|70-*|86-*|90-*|91-*|99-*) onchain=true ;; esac
+            case "$n" in 60-*|70-*|86-*|90-*|91-*|98-*|99-*) onchain=true ;; esac
           done
           # Suite 90 places its K9 workload on the Compose Agent, and the chain can
           # only choose an Agent with an offer: pull mode publishes one.

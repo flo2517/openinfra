@@ -100,6 +100,19 @@ DROP INDEX IF EXISTS workloads_failed_onchain_lease_idx;
 ALTER TABLE workloads DROP COLUMN IF EXISTS lease_released_at;
 ```
 
+## 000037_busy_wait.sql
+```sql
+ALTER TABLE workloads DROP COLUMN IF EXISTS busy_since;
+```
+
+## 000038_keep_data_stop.sql
+```sql
+DROP INDEX IF EXISTS workloads_keep_data_stop_idx;
+ALTER TABLE workloads DROP COLUMN IF EXISTS keep_data_stop_due_at;
+```
+A stop that no Agent has answered yet is forgotten: that container runs until its
+tenant's stop or its lease's end.
+
 ## 000035_lease_release_checked.sql
 ```sql
 ALTER TABLE workloads DROP COLUMN IF EXISTS lease_checked_at;
@@ -417,4 +430,10 @@ DROP TABLE IF EXISTS schema_migrations;
 ## 000031_api_key_subject_scope.sql
 ```sql
 ALTER TABLE api_keys DROP COLUMN IF EXISTS subject_scope;
+```
+
+## 000036_stop_deferred_lease.sql
+
+```sql
+ALTER TABLE workloads DROP COLUMN IF EXISTS lease_close_deferred;
 ```

@@ -1,6 +1,6 @@
 //! The Docker side of the one-moment read (ADR-057 Amendment 6): finds the
 //! containers that mount a volume, and pauses and resumes them. It starts none:
-//! the start path asks [`Gate::check_start`], then the executor's engine, which
+//! the start path asks [`Gate::begin_start`], then the executor's engine, which
 //! checks the network policy (ADR-079).
 //!
 //! Only running or paused containers can write, so only those are considered. A
@@ -194,7 +194,11 @@ impl Runtime for DockerRuntime {
         let mut out = Vec::new();
         for summary in list {
             let Some(id) = summary.id else { continue };
-            let info = self.inspect(&id)?;
+            let info = match self.inspect(&id) {
+                // Removed since the list was read, so it cannot write any more.
+                Err(e) if e == CONTAINER_GONE => continue,
+                info => info?,
+            };
             let running = info.state.as_ref().and_then(|s| s.running).unwrap_or(false);
             let paused = info.state.as_ref().and_then(|s| s.paused).unwrap_or(false);
             if !running && !paused {
@@ -248,6 +252,52 @@ impl Runtime for DockerRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A daemon that lists one container and answers every other request with
+    /// `status`.
+    fn daemon_listing_one_container(status: &'static str) -> DockerRuntime {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut request = Vec::new();
+                while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                    let mut chunk = [0u8; 1024];
+                    let read = stream.read(&mut chunk).unwrap();
+                    assert!(read > 0, "request cut short");
+                    request.extend_from_slice(&chunk[..read]);
+                }
+                let request = String::from_utf8_lossy(&request);
+                let (status, body) = if request.contains("/containers/json") {
+                    ("200 OK", r#"[{"Id":"removed-meanwhile"}]"#)
+                } else {
+                    (status, r#"{"message":"no"}"#)
+                };
+                let length = body.len();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {length}\r\n\r\n{body}"
+                )
+                .unwrap();
+            }
+        });
+        let mut rt = DockerRuntime::connect(Gate::new()).unwrap();
+        rt.docker = Docker::connect_with_http(&address, 5, bollard::API_DEFAULT_VERSION).unwrap();
+        rt
+    }
+
+    /// Any container of the machine may be removed while a pass reads the list.
+    #[test]
+    fn a_container_removed_while_the_list_is_read_is_not_a_writer() {
+        let volume = Path::new("/var/lib/docker/volumes/v/_data");
+        let rt = daemon_listing_one_container("404 Not Found");
+        assert!(rt.mounts(volume).unwrap().is_empty());
+        // Any other error still stops the pass: the container may be a writer.
+        let rt = daemon_listing_one_container("500 Internal Server Error");
+        assert!(rt.mounts(volume).is_err());
+    }
 
     /// PZ9: the recovery timer does nothing while a pass runs in this process, so a
     /// running pass's record and containers are left to the pass.

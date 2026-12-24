@@ -50,6 +50,8 @@ func fateChain(t *testing.T, body []string, nonce uint32, events []byte) *RPCCli
 				"header":     map[string]any{"number": "0x3", "parentHash": hashAt(2)},
 				"extrinsics": extrinsics,
 			}}
+		case "system_accountNextIndex":
+			result = uint64(0)
 		case "state_getStorage":
 			if req.Params[0] == systemEventsStorageKey() {
 				result = "0x" + hex.EncodeToString(events)

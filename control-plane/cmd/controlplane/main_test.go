@@ -25,6 +25,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/redis/go-redis/v9"
+
 	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/pki"
 )
@@ -237,6 +239,35 @@ func TestLoadFrontendReleaseCompositeKey(t *testing.T) {
 			}
 			if (len(got) > 0) != tc.wantKey {
 				t.Fatalf("key returned = %v, want %v", len(got) > 0, tc.wantKey)
+			}
+		})
+	}
+}
+
+func TestRedisAwayFromLoopbackNeedsAPassword(t *testing.T) {
+	for _, tc := range []struct {
+		url, dev string
+		wantErr  bool
+	}{
+		{"redis://redis:6379/0", "", true},
+		{"rediss://cache.example.test:6380", "", true},
+		{"redis://user@redis:6379", "", true},
+		{"redis://10.0.0.4:6379", "false", true},
+		{"redis://redis:6379/0", "true", false},
+		{"redis://:secret@redis:6379/0", "", false},
+		{"redis://127.0.0.1:6379", "", false},
+		{"redis://localhost:6379", "", false},
+		{"redis://[::1]:6379", "", false},
+		{"unix:///run/redis.sock", "", false},
+	} {
+		t.Run(tc.url+" dev="+tc.dev, func(t *testing.T) {
+			t.Setenv("OPENINFRA_DEV_REDIS_INSECURE", tc.dev)
+			options, err := redis.ParseURL(tc.url)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := checkRedisAuthentication(options); (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, want an error: %v", err, tc.wantErr)
 			}
 		})
 	}

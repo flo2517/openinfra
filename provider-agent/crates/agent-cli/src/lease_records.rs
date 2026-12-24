@@ -74,6 +74,33 @@ pub struct Inputs {
     pub store_path: PathBuf,
 }
 
+/// The container port C of each lease that has an accepted declaration, written by the ingress
+/// pass. The publisher signs version 2 for those leases and version 1 for the rest.
+static CONTAINER_PORTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, u16>>> =
+    std::sync::OnceLock::new();
+
+fn container_ports() -> std::sync::MutexGuard<'static, std::collections::HashMap<u64, u16>> {
+    CONTAINER_PORTS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Records C for a lease with an accepted declaration.
+pub fn set_container_port(lease: u64, port: u16) {
+    container_ports().insert(lease, port);
+}
+
+/// Forgets a lease's C once it has no accepted declaration left.
+pub fn clear_container_port(lease: u64) {
+    container_ports().remove(&lease);
+}
+
+/// The container port the publisher signs for a lease; zero means version 1.
+pub fn container_port_of(lease: u64) -> u16 {
+    container_ports().get(&lease).copied().unwrap_or(0)
+}
+
 /// The port of a record endpoint (`host:port` or `[v6]:port`). The record's port must be the
 /// endpoint's port, so it is read from the same string that is signed.
 pub fn port_of(host_port: &str) -> Result<u16> {
@@ -111,6 +138,7 @@ pub fn live_specs(
                 return None;
             }
             Some(LeaseSpec {
+                container_port: 0,
                 lease_id: *lease_id,
                 provider: account,
                 genesis,
@@ -184,6 +212,13 @@ async fn run(
                 &inputs.host_port,
                 port,
             )
+        });
+        // ADR-069 Amendment 5: a lease with an accepted declaration is signed as version 2 with C.
+        let leases = leases.map(|mut specs| {
+            for spec in &mut specs {
+                spec.container_port = container_port_of(spec.lease_id);
+            }
+            specs
         });
         let seed = inputs.seed;
         let mailboxes = settings.mailboxes.clone();

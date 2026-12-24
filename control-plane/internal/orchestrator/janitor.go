@@ -11,7 +11,14 @@ package orchestrator
 // before that (~30 min), so the release cannot happen in the failing step: a
 // small periodic janitor sweeps the FAILED rows instead.
 //
-// Nothing here is privileged -- any account can call abandon -- so the
+// It also ends the lease of a workload whose end the Agent announced in a
+// heartbeat. A stop the tenant asked for goes through the worker, which ends
+// the lease itself; without this sweep the other one would stay Active, with
+// its capacity, until its term. A lease with an escrow is left to its term. So
+// is the lease of a workload that failed, unless the tenant asked for its stop:
+// ending it would delete the tenant's volumes.
+//
+// Releasing is not privileged -- any account can call abandon -- so the
 // janitor is a convenience of this Control Plane, not an authority; a third
 // party (or the provider's own Agent, ADR-044) releasing first just makes
 // the sweep find the record already gone.
@@ -26,9 +33,9 @@ import (
 	"github.com/openinfra/network/internal/workloadapi"
 )
 
-// FailedLeaseStore is the janitor's view of the workload store.
-type FailedLeaseStore interface {
-	ListFailedOnChainLeases(ctx context.Context, limit int) ([]workloadapi.FailedLease, error)
+// OpenLeaseStore is the janitor's view of the workload store.
+type OpenLeaseStore interface {
+	ListOpenLeases(ctx context.Context, limit int) ([]workloadapi.OpenLease, error)
 	MarkLeaseReleased(ctx context.Context, workloadID string) error
 	// MarkLeaseChecked records that a sweep looked at the lease without finishing with it, so the
 	// next sweep starts with the leases checked longest ago.
@@ -38,6 +45,7 @@ type FailedLeaseStore interface {
 // LeaseReleaser is the janitor's view of the bridge.
 type LeaseReleaser interface {
 	ReleaseUnstartedLease(ctx context.Context, leaseID uint64) (blockchainbridge.ReleaseResult, error)
+	EndStoppedLease(ctx context.Context, leaseID uint64, keepToTerm bool) (blockchainbridge.LeaseEnd, error)
 }
 
 const (
@@ -53,16 +61,16 @@ const (
 	DefaultJanitorInterval = time.Minute
 )
 
-// LeaseJanitor releases the on-chain capacity of FAILED workloads.
+// LeaseJanitor ends on chain what workloads that no longer run left open.
 type LeaseJanitor struct {
-	store    FailedLeaseStore
+	store    OpenLeaseStore
 	releaser LeaseReleaser
 	interval time.Duration
 }
 
 // NewLeaseJanitor builds a janitor; a non-positive interval uses
 // DefaultJanitorInterval.
-func NewLeaseJanitor(store FailedLeaseStore, releaser LeaseReleaser, interval time.Duration) *LeaseJanitor {
+func NewLeaseJanitor(store OpenLeaseStore, releaser LeaseReleaser, interval time.Duration) *LeaseJanitor {
 	if interval <= 0 {
 		interval = DefaultJanitorInterval
 	}
@@ -96,7 +104,7 @@ func (j *LeaseJanitor) markChecked(ctx context.Context, workloadID string) {
 // (released, already gone, deployment confirmed) marks the workload done.
 // One lease's failure never blocks the rest of the batch.
 func (j *LeaseJanitor) Sweep(ctx context.Context) error {
-	leases, err := j.store.ListFailedOnChainLeases(ctx, janitorBatch)
+	leases, err := j.store.ListOpenLeases(ctx, janitorBatch)
 	if err != nil {
 		return err
 	}
@@ -104,23 +112,49 @@ func (j *LeaseJanitor) Sweep(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		releaseCtx, cancel := context.WithTimeout(ctx, janitorReleaseTimeout)
-		result, err := j.releaser.ReleaseUnstartedLease(releaseCtx, lease.LeaseID)
-		cancel()
+		outcome, done, err := j.close(ctx, lease)
 		if err != nil {
 			slog.Warn("on-chain lease release failed; will retry on a later sweep", "workload_id", lease.WorkloadID, "lease_id", lease.LeaseID, "error", err)
 			j.markChecked(ctx, lease.WorkloadID)
 			continue
 		}
-		if !result.Outcome.Done() {
-			slog.Debug("on-chain lease not yet releasable", "workload_id", lease.WorkloadID, "lease_id", lease.LeaseID, "blocks_remaining", result.BlocksRemaining)
+		if !done {
 			j.markChecked(ctx, lease.WorkloadID)
 			continue
 		}
-		slog.Info("on-chain lease handled", "workload_id", lease.WorkloadID, "lease_id", lease.LeaseID, "outcome", result.Outcome.String())
+		slog.Info("on-chain lease handled", "workload_id", lease.WorkloadID, "lease_id", lease.LeaseID, "outcome", outcome)
 		if err := j.store.MarkLeaseReleased(ctx, lease.WorkloadID); err != nil {
 			slog.Error("could not record the lease release; it will be re-checked", "workload_id", lease.WorkloadID, "lease_id", lease.LeaseID, "error", err)
 		}
 	}
 	return nil
+}
+
+// close does what one lease still needs. Only a lease the chain itself
+// allocated holds a reservation that can be released before it starts.
+func (j *LeaseJanitor) close(ctx context.Context, lease workloadapi.OpenLease) (outcome string, done bool, err error) {
+	if lease.LeaseID >= workloadapi.OnChainLeaseFirstID {
+		releaseCtx, cancel := context.WithTimeout(ctx, janitorReleaseTimeout)
+		result, err := j.releaser.ReleaseUnstartedLease(releaseCtx, lease.LeaseID)
+		cancel()
+		if err != nil {
+			return "", false, err
+		}
+		switch result.Outcome {
+		case blockchainbridge.ReleaseNotYetDue:
+			slog.Debug("on-chain lease not yet releasable", "workload_id", lease.WorkloadID, "lease_id", lease.LeaseID, "blocks_remaining", result.BlocksRemaining)
+			return "", false, nil
+		case blockchainbridge.ReleaseReleased:
+			return result.Outcome.String(), true, nil
+		}
+	}
+	endCtx, cancel := context.WithTimeout(ctx, janitorReleaseTimeout)
+	defer cancel()
+	end, endErr := j.releaser.EndStoppedLease(endCtx, lease.LeaseID, lease.KeepToTerm)
+	if endErr != nil {
+		return "", false, endErr
+	}
+	// A lease kept to its term, or one that can still be activated, stays open.
+	done = end != blockchainbridge.LeaseKept && end != blockchainbridge.LeaseWaitsForEnd
+	return end.String(), done, nil
 }
