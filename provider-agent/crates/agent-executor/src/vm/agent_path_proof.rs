@@ -17,6 +17,7 @@ use super::cloud_hypervisor::{vm_key, API_SOCKET_FILE};
 use super::*;
 use agent_api::{AgentEvent, AgentGrpcServer};
 use agent_core::AgentConfig;
+use tracing::warn;
 
 /// The port the guest's HTTP server listens on (the image's `openinfra-serve` unit).
 const GUEST_PORT: u16 = 8080;
@@ -556,7 +557,9 @@ async fn agent_process_for_the_proof() {
         path: PathBuf::from(required("OPENINFRA_VM_PROOF_IMAGE")),
         sha256,
     });
-    let executor: Arc<dyn Executor> = Arc::new(executor);
+    let executor = Arc::new(executor);
+    let vm_for_lease = Arc::clone(&executor);
+    let executor: Arc<dyn Executor> = executor;
 
     let (event_bus, mut events) = tokio::sync::mpsc::channel(100);
     let loop_executor = Arc::clone(&executor);
@@ -581,6 +584,24 @@ async fn agent_process_for_the_proof() {
                 }
                 _ => {}
             }
+        }
+    });
+
+    // The lease pass of agent-cli's main, as it runs every 15 seconds: the lost VMs are looked at
+    // again, then the VMs past their lease_end are stopped (a copy: see the proof's report).
+    let lease_executor = Arc::clone(&vm_for_lease);
+    tokio::spawn(async move {
+        loop {
+            if let Err(error) = lease_executor.recheck_lost().await {
+                warn!(%error, "could not look again at the lost VMs");
+            }
+            if let Err(error) = lease_executor
+                .enforce_lease_expiry(std::time::SystemTime::now())
+                .await
+            {
+                warn!(%error, "VM lease-expiry enforcement pass failed");
+            }
+            tokio::time::sleep(Duration::from_secs(15)).await;
         }
     });
 
@@ -830,4 +851,76 @@ async fn the_agent_process_serves_a_vm_over_grpc_through_kill_and_term() {
     third.terminate();
     drop(client);
     drop(client2);
+}
+
+/// Step 2 of the VM proof, (d): a VM whose lease ends is stopped by the Agent's own lease pass,
+/// and nothing is left behind. The Agent is a real process (as in the test above).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, KVM, cloud-hypervisor, firmware, an isolation table and the proof image: run by the boot-proof workflow"]
+async fn a_vm_is_stopped_when_its_lease_ends() {
+    let sockets = PathBuf::from(required("OPENINFRA_VM_PROOF_SOCKETS_DIR"));
+    let subnet_text = required("OPENINFRA_AGENT_VM_SUBNET");
+    let subnet = network::VmSubnet::parse(&subnet_text, 2).expect("the subnet");
+    let sha256 = required("OPENINFRA_VM_PROOF_IMAGE_SHA256");
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let address = free_loopback_address();
+    let id = "5f0c2a10-0000-4000-8000-00000000000f";
+
+    let mut agent = AgentProcess::start(address, state_dir.path());
+    let mut client = agent_client(address).await;
+    // Long enough for the VM to boot and be reached, short enough for the proof.
+    let lease_end = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs() as i64
+        + 150;
+    let response = client
+        .deploy(agent_api::proto::DeployRequest {
+            workload_id: id.to_string(),
+            lease_id: id.to_string(),
+            limits: Some(agent_api::proto::ResourceLimits {
+                cpu_cores: 1.0,
+                memory_mb: 512,
+                ..Default::default()
+            }),
+            lease_end: Some(prost_types::Timestamp {
+                seconds: lease_end,
+                nanos: 0,
+            }),
+            runtime: agent_api::proto::Runtime::Vm as i32,
+            vm: Some(agent_api::proto::VmSpec {
+                vm_image_url: "https://images.invalid/proof.qcow2".to_string(),
+                vm_image_sha256: sha256,
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("the deploy RPC")
+        .into_inner();
+    assert!(
+        response.success,
+        "the deploy was refused: {}",
+        response.error
+    );
+    let slot = slot_of(&sockets, id);
+    let guest = SocketAddr::from((guest_address(&subnet, slot), GUEST_PORT));
+    wait_until("the guest's HTTP answer", BOOT_TIMEOUT, || {
+        http_get(guest).is_some_and(|body| body.contains(SERVED))
+    });
+    let vmm = vmm_pid(&sockets, id).expect("the VMM process");
+    eprintln!("proof: VMM {vmm} serves; its lease ends in about two minutes");
+
+    // The lease pass stops it once lease_end has passed. Nothing is left behind.
+    wait_until(
+        "the lease pass stops the VM and leaves nothing",
+        BOOT_TIMEOUT,
+        || {
+            vmm_pid(&sockets, id).is_none()
+                && traces_left(&sockets, id, slot, &key_of(id)).is_empty()
+        },
+    );
+    assert!(!http_get(guest).is_some_and(|body| body.contains(SERVED)));
+    eprintln!("proof: the lease ended; VMM {vmm} is gone and nothing is left behind");
+    agent.terminate();
+    drop(client);
 }
