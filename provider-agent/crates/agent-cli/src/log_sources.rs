@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_chain::delivery::{DeliveryOptions, SpecDelivery};
+use agent_chain::finalized_cache::{FinalizedHeadCache, HEAD_MAX_AGE, HEAD_REFRESH};
 use agent_chain::log_grant_part::LogGrantPart;
 use agent_chain::storage_directory::dial_targets;
 use agent_chain::storage_mailboxes::list_storage_nodes;
@@ -21,6 +22,9 @@ use crate::log_starter::{LogSources, StorageNode};
 
 pub struct ChainLogSources {
     verifier: Arc<dyn ChainVerifier>,
+    /// The last finalized head the background reader saw, with when it saw it (SG58). The grant
+    /// check reads this cell; it never blocks on the chain from inside a task.
+    head: FinalizedHeadCache,
     delivery: Arc<SpecDelivery>,
     provider: [u8; 32],
     runtime: tokio::runtime::Handle,
@@ -38,8 +42,11 @@ impl ChainLogSources {
         operator: Vec<String>,
         options: DeliveryOptions,
     ) -> Self {
+        let head =
+            FinalizedHeadCache::start(Arc::clone(&verifier), &runtime, HEAD_REFRESH, HEAD_MAX_AGE);
         Self {
             verifier,
+            head,
             delivery,
             provider,
             runtime,
@@ -83,10 +90,8 @@ impl LogSources for ChainLogSources {
     }
 
     fn finalized(&self) -> Option<(u64, [u8; 32])> {
-        self.runtime
-            .block_on(self.verifier.finalized_head())
-            .ok()
-            .map(|head| (head.number, head.hash))
+        // None when the reader has not seen a head for HEAD_MAX_AGE: the grant then waits (SG58).
+        self.head.get().map(|head| (head.number, head.hash))
     }
 
     fn genesis(&self) -> Result<[u8; 32], String> {

@@ -1,0 +1,99 @@
+//! The finalized head, kept for readers that run inside a runtime (SG58, ADR-068 Amendment 2).
+//!
+//! `block_on` inside a runtime task panics, so a reader that needs the finalized height from a task
+//! cannot ask the chain there. This cache is filled by one background task that reads the head every
+//! `refresh`. [`FinalizedHeadCache::get`] only reads the last value, and answers `None` once that value
+//! is older than `max_age`: a stale height is never trusted, the grant waits instead.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::verifier::{ChainVerifier, FinalizedHead};
+
+/// How often the background task reads the finalized head.
+pub const HEAD_REFRESH: Duration = Duration::from_secs(3);
+/// The newest head older than this is not trusted.
+pub const HEAD_MAX_AGE: Duration = Duration::from_secs(30);
+
+pub struct FinalizedHeadCache {
+    head: Arc<Mutex<Option<(FinalizedHead, Instant)>>>,
+    max_age: Duration,
+}
+
+impl FinalizedHeadCache {
+    /// Starts the background reader on `runtime`. The first read happens at once.
+    pub fn start(
+        verifier: Arc<dyn ChainVerifier>,
+        runtime: &tokio::runtime::Handle,
+        refresh: Duration,
+        max_age: Duration,
+    ) -> Self {
+        let head = Arc::new(Mutex::new(None));
+        let cell = Arc::clone(&head);
+        runtime.spawn(async move {
+            loop {
+                if let Ok(finalized) = verifier.finalized_head().await {
+                    if let Ok(mut slot) = cell.lock() {
+                        *slot = Some((finalized, Instant::now()));
+                    }
+                }
+                tokio::time::sleep(refresh).await;
+            }
+        });
+        Self { head, max_age }
+    }
+
+    /// The last finalized head, or `None` when none was read or the last one is too old.
+    /// Never waits on the chain, so it is safe to call from a task.
+    pub fn get(&self) -> Option<FinalizedHead> {
+        let slot = self.head.lock().ok()?;
+        let (head, seen) = slot.as_ref()?;
+        (seen.elapsed() <= self.max_age).then_some(*head)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::TestChain;
+
+    fn wait_for(cache: &FinalizedHeadCache) -> Option<FinalizedHead> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(head) = cache.get() {
+                return Some(head);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        None
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_task_reads_the_head_without_blocking_on_the_chain() {
+        let chain = Arc::new(TestChain::new());
+        let handle = tokio::runtime::Handle::current();
+        let cache = FinalizedHeadCache::start(chain, &handle, HEAD_REFRESH, HEAD_MAX_AGE);
+        // Called from inside a runtime task, as the granted writer calls it: must not panic.
+        let read = tokio::spawn(async move { wait_for(&cache) })
+            .await
+            .expect("the task completes");
+        let head = read.expect("the background reader filled the cache");
+        assert_eq!(head.number, 100);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_head_older_than_max_age_is_not_trusted() {
+        let chain = Arc::new(TestChain::new());
+        let handle = tokio::runtime::Handle::current();
+        // One read at the start, then the reader sleeps an hour: the value goes stale.
+        let cache = FinalizedHeadCache::start(
+            chain,
+            &handle,
+            Duration::from_secs(3600),
+            Duration::from_millis(50),
+        );
+        assert!(wait_for(&cache).is_some(), "the first read lands");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(cache.get().is_none(), "a stale head answers None");
+    }
+}
