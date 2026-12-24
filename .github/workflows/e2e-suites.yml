@@ -66,8 +66,12 @@ permissions:
   contents: read
 
 # One run at a time per branch; a queued run waits rather than sharing the stack.
+# GitHub keeps one running and one waiting run per group, and a new run replaces the
+# waiting one. The group therefore includes the requested suites: two runs on the same
+# ref with different suites run side by side, and only runs asking for the same suites
+# queue behind each other.
 concurrency:
-  group: e2e-suites-${{ github.ref }}
+  group: e2e-suites-${{ github.ref }}-${{ inputs.mode }}-${{ inputs.suites }}-${{ inputs.groups }}
   cancel-in-progress: false
 
 jobs:
