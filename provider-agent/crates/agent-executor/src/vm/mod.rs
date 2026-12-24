@@ -1215,6 +1215,9 @@ mod tests {
         let settings = ExecutorSettings {
             max_vm_workloads,
             vm_image_cache_dir: cache_dir,
+            // A folder of the test's own: the default lies outside the state directory and
+            // cannot be created by a non-root test run.
+            vm_sockets_dir: path.join("vm-sockets"),
             // Above the fixture's 1 MiB virtual size, and small enough to fit this host's free disk.
             vm_disk_limit_bytes: 1 << 30,
             ..Default::default()
