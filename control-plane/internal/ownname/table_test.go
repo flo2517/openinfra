@@ -1,0 +1,155 @@
+package ownname
+
+import (
+	"errors"
+	"reflect"
+	"sort"
+	"sync"
+	"testing"
+)
+
+// fixture is a table with a set of live leases and a record of the names cut.
+type fixture struct {
+	mu   sync.Mutex
+	live map[uint64]bool
+	cuts []string
+	t    *Table
+}
+
+func newFixture(limitAll, limitTenant int) *fixture {
+	f := &fixture{live: map[uint64]bool{1: true, 2: true, 3: true}}
+	f.t = NewTable(limitAll, limitTenant,
+		func(l uint64) bool { f.mu.Lock(); defer f.mu.Unlock(); return f.live[l] },
+		func(name string) { f.mu.Lock(); defer f.mu.Unlock(); f.cuts = append(f.cuts, name) })
+	return f
+}
+
+func (f *fixture) cutNames() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := append([]string(nil), f.cuts...)
+	sort.Strings(out)
+	return out
+}
+
+func TestRestartStartsEmpty(t *testing.T) {
+	f := newFixture(10, 10)
+	if _, err := f.t.Serve("shop.example.com"); !errors.Is(err, ErrNoSuchEntry) {
+		t.Fatalf("a fresh table served a name: %v", err)
+	}
+}
+
+func TestOpenAndServeWhileTheLeaseIsLive(t *testing.T) {
+	f := newFixture(10, 10)
+	if err := f.t.Open("shop.example.com", Entry{Tenant: "a", Lease: 1, Declaration: "h1"}); err != nil {
+		t.Fatal(err)
+	}
+	if l, err := f.t.Serve("shop.example.com"); err != nil || l != 1 {
+		t.Fatalf("serve: lease %d, err %v", l, err)
+	}
+}
+
+func TestTheNameStopsWhenItsLeaseIsNotLive(t *testing.T) {
+	f := newFixture(10, 10)
+	_ = f.t.Open("shop.example.com", Entry{Tenant: "a", Lease: 1, Declaration: "h1"})
+	f.mu.Lock()
+	f.live[1] = false
+	f.mu.Unlock()
+	if _, err := f.t.Serve("shop.example.com"); !errors.Is(err, ErrNotLive) {
+		t.Fatalf("a name served by a dead lease: %v", err)
+	}
+}
+
+// The four ways a lease stops: each closes its names at once, with the connections cut.
+func TestEachLeaseEndingCutsItsNames(t *testing.T) {
+	for _, reason := range []string{"ended", "revoked", "pin lost", "key statement lost"} {
+		t.Run(reason, func(t *testing.T) {
+			f := newFixture(10, 10)
+			_ = f.t.Open("a.example.com", Entry{Tenant: "t", Lease: 1, Declaration: "h1"})
+			_ = f.t.Open("b.example.com", Entry{Tenant: "t", Lease: 2, Declaration: "h2"})
+			if n := f.t.LeaseDown(1, reason); n != 1 {
+				t.Fatalf("closed %d names, want 1", n)
+			}
+			if got := f.cutNames(); !reflect.DeepEqual(got, []string{"a.example.com"}) {
+				t.Fatalf("cut %v, want only the name of the ended lease", got)
+			}
+			if _, err := f.t.Serve("a.example.com"); err == nil {
+				t.Fatal("the name still serves after its lease ended")
+			}
+			if _, err := f.t.Serve("b.example.com"); err != nil {
+				t.Fatal("another lease's name was closed too")
+			}
+		})
+	}
+}
+
+func TestClosingANameLeavesTheLeaseAlone(t *testing.T) {
+	f := newFixture(10, 10)
+	_ = f.t.Open("shop.example.com", Entry{Tenant: "a", Lease: 1, Declaration: "h1"})
+	f.t.CloseName("shop.example.com")
+	if got := f.cutNames(); !reflect.DeepEqual(got, []string{"shop.example.com"}) {
+		t.Fatalf("cut %v", got)
+	}
+	f.mu.Lock()
+	stillLive := f.live[1]
+	f.mu.Unlock()
+	if !stillLive {
+		t.Fatal("the lease was touched by a name close")
+	}
+}
+
+func TestAMoveCutsTheOldHolderNeverHandsItOver(t *testing.T) {
+	f := newFixture(10, 10)
+	_ = f.t.Open("shop.example.com", Entry{Tenant: "a", Lease: 1, Declaration: "h1"})
+	if err := f.t.Open("shop.example.com", Entry{Tenant: "a", Lease: 2, Declaration: "h2"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.cutNames(); !reflect.DeepEqual(got, []string{"shop.example.com"}) {
+		t.Fatalf("a move did not cut the old holder: %v", got)
+	}
+	if l, _ := f.t.Serve("shop.example.com"); l != 2 {
+		t.Fatalf("the name serves lease %d, want 2", l)
+	}
+}
+
+func TestANameIsServedByOneKindOnly(t *testing.T) {
+	f := newFixture(10, 10)
+	if err := f.t.MarkLease("shop.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.t.Open("shop.example.com", Entry{Tenant: "a", Lease: 1, Declaration: "h1"}); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("an own-domain entry took a lease route: %v", err)
+	}
+	g := newFixture(10, 10)
+	_ = g.t.Open("other.example.com", Entry{Tenant: "a", Lease: 1, Declaration: "h1"})
+	if err := g.t.MarkLease("other.example.com"); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("a lease route took an own-domain name: %v", err)
+	}
+}
+
+func TestAFullTableRefusesNewNamesAndKeepsTheOthers(t *testing.T) {
+	f := newFixture(2, 10)
+	_ = f.t.Open("a.example.com", Entry{Tenant: "a", Lease: 1, Declaration: "h1"})
+	_ = f.t.Open("b.example.com", Entry{Tenant: "b", Lease: 2, Declaration: "h2"})
+	if err := f.t.Open("c.example.com", Entry{Tenant: "c", Lease: 3, Declaration: "h3"}); !errors.Is(err, ErrTableFull) {
+		t.Fatalf("a full table accepted a new name: %v", err)
+	}
+	if got := f.cutNames(); len(got) != 0 {
+		t.Fatalf("a refusal cut other names: %v", got)
+	}
+	if _, err := f.t.Serve("a.example.com"); err != nil {
+		t.Fatal("an existing name stopped serving when the table refused a new one")
+	}
+}
+
+func TestThePerTenantLimitHoldsAndIsFreedOnClose(t *testing.T) {
+	f := newFixture(10, 1)
+	_ = f.t.Open("a.example.com", Entry{Tenant: "t", Lease: 1, Declaration: "h1"})
+	if err := f.t.Open("b.example.com", Entry{Tenant: "t", Lease: 2, Declaration: "h2"}); !errors.Is(err, ErrTableFull) {
+		t.Fatalf("the tenant went over its limit: %v", err)
+	}
+	f.t.CloseName("a.example.com")
+	if err := f.t.Open("b.example.com", Entry{Tenant: "t", Lease: 2, Declaration: "h2"}); err != nil {
+		t.Fatalf("a freed slot was not reusable: %v", err)
+	}
+}
