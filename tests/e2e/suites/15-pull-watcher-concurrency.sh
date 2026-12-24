@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# Suite 15: PQ4 on the real Agent. With on-chain scheduling and the Compose Agent in pull mode, two
-# tenants' leases reach that Agent through its pull watcher. The first tenant's image is served by a
-# registry that accepts the connection and never answers, so its pull hangs (the Agent gives it up
-# after 30 s without progress). The second tenant's image is already on the host, so its deployment
-# needs no pull. The second must reach RUNNING while the first is still deploying. The watcher's old
-# serial pass could not do that: a hanging pull held every later lease until it gave up.
+# Suite 15: PQ4, PQ13 and PQ15 on the real Agent, with on-chain scheduling and the Compose Agent in
+# pull mode, so every lease reaches the Agent through its pull watcher.
+#
+#   PQ13  Two tenants each submit two images served by a registry that accepts the connection and
+#         never answers: four pulls hang and hold the Agent's four pull slots. A third tenant's
+#         image is already on the host, so its deployment needs no pull. It must reach RUNNING while
+#         the four hanging leases are still deploying. Four tasks would leave it waiting for a task.
+#   PQ4   The same proof, in its serial form: the old watcher held every later lease behind a hang.
+#   PQ15  A hanging lease gives up after 30 s without progress, its record is Failed, and the lease
+#         is tried again (the registry sees a new connection), not left tracked forever.
 #
 # Needs the Compose stack started with:
 #   AGENT_CHAIN_MODE=pull OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED=true make dev-up
@@ -50,19 +54,18 @@ for _ in $(seq 1 50); do
 done
 
 new_tenant() {
-  local out
+  local out uid key
   out="$("$E2E_BIN_DIR/controlplane-admin" create-user "$1")"
-  local uid key
   uid="$(sed -n 's/^user_id: //p' <<<"$out")"
   key="$(sed -n 's/^api_key: //p' <<<"$out" | awk '{print $1}')"
   [[ "$uid" =~ ^[0-9a-f-]{36}$ ]] || fail "create-user $1 returned no user_id"
   register_cleanup "psql_exec \"DELETE FROM api_keys WHERE user_id='$uid'; DELETE FROM users WHERE user_id='$uid';\" >/dev/null 2>&1 || true"
-  printf '%s %s\n' "$uid" "$key"
+  printf '%s\n' "$key"
 }
-read -r _slow_user slow_key <<<"$(new_tenant "e2e-pq4-slow")"
-read -r _fast_user fast_key <<<"$(new_tenant "e2e-pq4-fast")"
+slow_key_1="$(new_tenant "e2e-pq13-slow-1")"
+slow_key_2="$(new_tenant "e2e-pq13-slow-2")"
+fast_key="$(new_tenant "e2e-pq13-fast")"
 
-slow_image="127.0.0.1:${hang_port}/hang@sha256:$(printf 'b%.0s' $(seq 1 64))"
 fast_image="registry.k8s.io/pause:3.9"
 docker pull -q "$fast_image" >/dev/null
 fast_image_ref="$(docker inspect --format='{{index .RepoDigests 0}}' "$fast_image")"
@@ -71,43 +74,56 @@ state_of() {
   OPENINFRA_API_KEY="$1" "$E2E_BIN_DIR/workloadctl" get "$2" 2>/dev/null | sed -n 's/^state: WORKLOAD_STATE_//p'
 }
 
-slow_out="$(OPENINFRA_API_KEY="$slow_key" "$E2E_BIN_DIR/workloadctl" submit "$slow_image" 0.1 64 0 300)"
-slow_id="$(sed -n 's/^workload_id: //p' <<<"$slow_out")"
-[[ "$slow_id" =~ ^[0-9a-f-]{36}$ ]] || fail "submit of the slow image returned no workload_id"
-register_cleanup "release_workload \"$slow_key\" \"$slow_id\""
+submit_slow() {
+  local key="$1" digit="$2" out wid
+  out="$(OPENINFRA_API_KEY="$key" "$E2E_BIN_DIR/workloadctl" submit "127.0.0.1:${hang_port}/hang@sha256:$(printf "$digit%.0s" $(seq 1 64))" 0.1 64 0 300)"
+  wid="$(sed -n 's/^workload_id: //p' <<<"$out")"
+  [[ "$wid" =~ ^[0-9a-f-]{36}$ ]] || fail "submit of a slow image returned no workload_id"
+  register_cleanup "release_workload \"$key\" \"$wid\""
+  printf '%s\n' "$wid"
+}
+slow_ids=()
+slow_ids+=("$(submit_slow "$slow_key_1" b)")
+slow_ids+=("$(submit_slow "$slow_key_1" c)")
+slow_ids+=("$(submit_slow "$slow_key_2" d)")
+slow_ids+=("$(submit_slow "$slow_key_2" e)")
 
-# The first lease is in flight once the Agent's pull has reached the hanging registry.
-wait_until 120 2 "the slow image's pull to reach the hanging registry" \
-  bash -c "grep -q accepted '$hang_log'" \
-  || fail "the slow image's pull never reached the registry (see $hang_log)"
-log "tenant A's pull is hanging: the registry has accepted a connection"
+# The four pulls are in flight once the registry has accepted four connections.
+wait_until 180 2 "the four slow pulls to reach the hanging registry" \
+  bash -c "[[ \$(grep -c accepted '$hang_log') -ge 4 ]]" \
+  || fail "fewer than four slow pulls reached the registry (see $hang_log)"
+log "PQ13: four slow pulls hang on the Agent (the registry has accepted four connections)"
 
 fast_out="$(OPENINFRA_API_KEY="$fast_key" "$E2E_BIN_DIR/workloadctl" submit "$fast_image_ref" 0.1 64 0 300)"
 fast_id="$(sed -n 's/^workload_id: //p' <<<"$fast_out")"
 [[ "$fast_id" =~ ^[0-9a-f-]{36}$ ]] || fail "submit of the fast image returned no workload_id"
 register_cleanup "release_workload \"$fast_key\" \"$fast_id\""
 
-# The second lease must reach RUNNING while the first is still deploying. If the first has
-# failed by then, the second ran only after the first gave up: the serial pass this suite proves
-# against.
-second_running=0
+# PQ13/PQ4: the third tenant's lease must reach RUNNING while the four hanging leases still deploy.
+fast_state=""
 for _ in $(seq 1 60); do
   fast_state="$(state_of "$fast_key" "$fast_id")"
-  slow_state="$(state_of "$slow_key" "$slow_id")"
   if [[ "$fast_state" == "RUNNING" ]]; then
-    second_running=1
     break
   fi
-  if [[ "$slow_state" == "FAILED" || "$slow_state" == "STOPPED" ]]; then
-    fail "tenant A's workload ended ($slow_state) before tenant B's reached RUNNING (B is $fast_state): the second lease waited for the first"
-  fi
+  for wid in "${slow_ids[@]}"; do
+    case "$(state_of "$slow_key_1" "$wid")$(state_of "$slow_key_2" "$wid")" in
+      *FAILED*|*STOPPED*)
+        fail "a hanging lease ended before the third tenant's reached RUNNING (third tenant: $fast_state): the second lease waited for the first" ;;
+    esac
+  done
   sleep 2
 done
-[[ "$second_running" == "1" ]] || fail "tenant B's workload never reached RUNNING while A's pull hung (B: $fast_state, A: $slow_state)"
-slow_state="$(state_of "$slow_key" "$slow_id")"
-[[ "$slow_state" != "FAILED" && "$slow_state" != "STOPPED" ]] \
-  || fail "tenant A's workload was already $slow_state when B ran"
-log "PQ4 proof: tenant B's workload is RUNNING while tenant A's pull still hangs (A: $slow_state)"
+[[ "$fast_state" == "RUNNING" ]] || fail "the third tenant's workload never reached RUNNING while four pulls hung (state: $fast_state)"
+log "PQ13/PQ4 proof: the third tenant's workload is RUNNING while the four hanging pulls still deploy"
+
+# PQ15: a pull that gives up leaves its record Failed without a container; the lease is tried again,
+# so the registry sees a new connection after the first ones end.
+accepted_now="$(grep -c accepted "$hang_log")"
+wait_until 240 3 "a hanging lease to be tried again after its pull gave up" \
+  bash -c "[[ \$(grep -c accepted '$hang_log') -gt $accepted_now ]]" \
+  || fail "no hanging lease was tried again after its pull gave up (the lease stayed tracked, PQ15); see $hang_log"
+log "PQ15 proof: a hanging lease was tried again after its pull gave up (connections: $(grep -c accepted "$hang_log"))"
 
 release_workload "$fast_key" "$fast_id"
 log "suite 15-pull-watcher-concurrency PASSED"

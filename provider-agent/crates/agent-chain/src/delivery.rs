@@ -204,6 +204,8 @@ pub enum DeliveryOutcome {
     /// A deploy of this lease is already in a task, or every task slot is taken: nothing is
     /// fetched or handed off this cycle.
     InFlight,
+    /// The lease's last deploy failed and its wait is not over (PQ15): nothing is fetched this cycle.
+    Backoff,
     /// A named refusal: NO candidate delivered a matching spec and at least
     /// one produced a mismatching envelope (the reason lists every
     /// candidate's failure), the lease's chain state is terminal/disputed,
@@ -466,11 +468,34 @@ pub struct SpecDelivery {
     deploying: Arc<StdMutex<HashSet<u64>>>,
     /// PQ4: the deploy tasks at once. A hand-off without a free slot waits for a later cycle.
     slots: Arc<tokio::sync::Semaphore>,
+    /// PQ15: leases whose last deploy failed, with the number of failures and the time of the next try.
+    retry_after: Arc<StdMutex<std::collections::HashMap<u64, (u32, tokio::time::Instant)>>>,
 }
 
 /// PQ4: deploy tasks the watcher runs at once. The Agent's own pull limit (4 pulls) bounds the
 /// pulls inside them; this bounds the tasks themselves.
-pub const DELIVERY_TASKS: usize = 4;
+pub const DELIVERY_TASKS: usize = 8;
+
+/// PQ15: the wait before a lease whose deploy failed is tried again: 5 s, doubling, at most 5 min.
+pub(crate) const RETRY_FIRST: Duration = Duration::from_secs(5);
+const RETRY_MAX: Duration = Duration::from_secs(300);
+
+/// PQ13/PQ4: a deploy task's hold on its lease and its slot. Dropping it, even by a panic, frees the
+/// slot first and then takes the lease out of flight, so a settled lease can always take a slot.
+struct InFlight {
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    deploying: Arc<StdMutex<HashSet<u64>>>,
+    lease_id: u64,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        drop(self.permit.take());
+        if let Ok(mut deploying) = self.deploying.lock() {
+            deploying.remove(&self.lease_id);
+        }
+    }
+}
 
 /// What one sealed-part fetch found: a valid part, none held, or held parts that do not open or
 /// parse for this lease.
@@ -558,6 +583,7 @@ impl SpecDelivery {
             handler,
             deploying: Arc::new(StdMutex::new(HashSet::new())),
             slots: Arc::new(tokio::sync::Semaphore::new(DELIVERY_TASKS)),
+            retry_after: Arc::new(StdMutex::new(std::collections::HashMap::new())),
         })
     }
 
@@ -577,6 +603,16 @@ impl SpecDelivery {
         // PQ4: a lease whose deploy is in a task is not looked at again until that task ends.
         if self.is_deploying(lease_id) {
             return Ok(DeliveryOutcome::InFlight);
+        }
+        // PQ15: a lease whose last deploy failed waits for its next try.
+        let waiting = self
+            .retry_after
+            .lock()
+            .expect("retry lock")
+            .get(&lease_id)
+            .is_some_and(|(_, next)| tokio::time::Instant::now() < *next);
+        if waiting {
+            return Ok(DeliveryOutcome::Backoff);
         }
         let Ok(permit) = Arc::clone(&self.slots).try_acquire_owned() else {
             return Ok(DeliveryOutcome::InFlight);
@@ -609,20 +645,39 @@ impl SpecDelivery {
             .expect("deploying lock")
             .insert(lease_id);
         let handler = Arc::clone(&self.handler);
-        let deploying = Arc::clone(&self.deploying);
+        let retry_after = Arc::clone(&self.retry_after);
+        let hold = InFlight {
+            permit: Some(permit),
+            deploying: Arc::clone(&self.deploying),
+            lease_id,
+        };
         tokio::spawn(async move {
             let result = handler.on_verified_spec(verified).await;
-            // The slot is free before the lease is no longer in flight, so a lease that is settled
-            // can always take one.
-            drop(permit);
-            deploying.lock().expect("deploying lock").remove(&lease_id);
+            {
+                let mut retries = retry_after.lock().expect("retry lock");
+                match &result {
+                    Ok(()) => {
+                        retries.remove(&lease_id);
+                    }
+                    Err(_) => {
+                        let failures = retries.get(&lease_id).map_or(0, |(count, _)| *count) + 1;
+                        let delay = RETRY_FIRST
+                            .checked_mul(2u32.saturating_pow(failures - 1))
+                            .unwrap_or(RETRY_MAX)
+                            .min(RETRY_MAX);
+                        retries.insert(lease_id, (failures, tokio::time::Instant::now() + delay));
+                    }
+                }
+            }
+            // The hold goes last: the slot is free and the lease is out of flight together.
+            drop(hold);
             match result {
                 Ok(()) => info!(lease_id, "pull watcher: deploy task ended"),
                 Err(reason) => warn!(
                     lease_id,
                     %reason,
                     "pull watcher: deploy hook refused; the lease stays tracked and is tried again \
-                     on a later cycle"
+                     on a later cycle, after a wait that grows with each failure"
                 ),
             }
         });

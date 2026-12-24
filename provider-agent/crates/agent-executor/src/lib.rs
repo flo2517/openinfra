@@ -491,7 +491,8 @@ impl PullProgress {
             self.downloading.insert(id, now);
             return now > previous;
         }
-        if status.starts_with("Waiting") {
+        if status.starts_with("Waiting") || status.starts_with("Retrying") {
+            // PQ16: a layer that waits or retries is still downloading, and writes no progress.
             self.downloading.entry(id).or_insert(0);
             return false;
         }
@@ -1034,6 +1035,49 @@ impl BollardEngine {
     /// digest is absent, then requires the local image's `RepoDigests` to
     /// contain that digest. A local image that matches by name but not by
     /// digest is refused, never used.
+    /// PQ5b: the create step only checks that the pinned image is local under its digest, and never
+    /// pulls. A missing image is refused; the pull belongs to `prepare_image`, outside the lock.
+    async fn ensure_pinned_image_local(&self, image: &str) -> Result<(), ExecutorError> {
+        let (_, digest) = pinned_image_parts(image)
+            .or_else(|| {
+                self.mirror
+                    .as_deref()
+                    .and_then(|mirror| pinned_mirror_parts(image, mirror))
+            })
+            .ok_or_else(|| {
+                ExecutorError::InvalidRequest(
+                    "image must be pinned as name@sha256:<64 lowercase hex>".to_string(),
+                )
+            })?;
+        let local = match tokio::time::timeout(IMAGE_INSPECT_TIMEOUT, self.docker.inspect_image(image))
+            .await
+            .map_err(|_| ExecutorError::Engine("image inspect timed out".to_string()))?
+        {
+            Ok(local) => local,
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => {
+                return Err(ExecutorError::Engine(format!(
+                    "image {image} is not present locally; the deployment is refused rather than pulled under the lock"
+                )))
+            }
+            Err(error) => return Err(ExecutorError::Engine(error.to_string())),
+        };
+        let expected = format!("@sha256:{digest}");
+        if local
+            .repo_digests
+            .unwrap_or_default()
+            .iter()
+            .any(|repo_digest| repo_digest.ends_with(&expected))
+        {
+            Ok(())
+        } else {
+            Err(ExecutorError::Engine(format!(
+                "local image for {image} does not carry the pinned digest; refusing to create"
+            )))
+        }
+    }
+
     async fn ensure_pinned_image_present(&self, image: &str) -> Result<(), ExecutorError> {
         let (_, digest) = pinned_image_parts(image)
             .or_else(|| {
@@ -1711,7 +1755,7 @@ impl ContainerEngine for BollardEngine {
         // create no longer triggers a pull by whatever reference the spec
         // names. Pulls now happen only here, by `name@sha256:<digest>`,
         // and Docker verifies layer content against that digest on pull.
-        self.ensure_pinned_image_present(&spec.image).await?;
+        self.ensure_pinned_image_local(&spec.image).await?;
         // Issue #174: must exist before create_container below references
         // it by name via HostConfig.network_mode -- Docker rejects
         // creation against an unknown network name outright, so this is
