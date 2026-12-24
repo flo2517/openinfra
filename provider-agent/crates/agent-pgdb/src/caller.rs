@@ -327,11 +327,18 @@ pub async fn place_with_material(
             match engine.remove_volume_securely(&spec.volume_name).await {
                 Ok(()) => {
                     let _ = path.state.end_volume_retention(&key);
+                    // DP87: the volume is gone, so the creation marker goes with it.
+                    let _ = path.state.forget_container_created(&key);
                 }
                 Err(_) => {
                     let until =
                         path.wall_unix + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS;
-                    let _ = path.state.retain_volume_until(&key, until);
+                    let _ = path.state.end_database_retention(
+                        &key,
+                        Some(tenant.account()),
+                        true,
+                        until,
+                    );
                 }
             }
             let _ = path.state.release_database_groups_of(&key);
@@ -375,15 +382,24 @@ pub async fn withdraw(
             .unwrap_or(true),
     };
     if let Some(container) = record.container_id.clone() {
-        engine.stop(&container).await.map_err(|error| {
-            PgError::Refused(format!("the database could not be stopped: {error}"))
-        })?;
+        // DP90: a container that is already gone is stopped and removed already; the withdrawal goes on.
+        match engine.stop(&container).await {
+            Ok(()) | Err(agent_executor::ExecutorError::NotFound(_)) => {}
+            Err(error) => {
+                return Err(PgError::Refused(format!(
+                    "the database could not be stopped: {error}"
+                )))
+            }
+        }
         // DP21: a stopped container still holds its volume; it goes now, or the volume is never removable.
-        engine.remove(&container).await.map_err(|error| {
-            PgError::Refused(format!(
-                "the database container could not be removed: {error}"
-            ))
-        })?;
+        match engine.remove(&container).await {
+            Ok(()) | Err(agent_executor::ExecutorError::NotFound(_)) => {}
+            Err(error) => {
+                return Err(PgError::Refused(format!(
+                    "the database container could not be removed: {error}"
+                )))
+            }
+        }
     }
     // One function ends every database's retention (agent-core). A database that never started gets no
     // retention period; one that ran gets the full period, counted from now on the host and the chain.
@@ -643,6 +659,8 @@ pub async fn recheck_write_gate(
                     continue;
                 }
                 state.restart_attempts = 0;
+                // DP89: the start forgets the database's old end; its next end writes a new deadline.
+                let _ = path.state.clear_volume_end(&record.workload_id);
                 // DP27: only a database that is still paused is started and recorded as running.
                 if phase_now(path.state, &record.workload_id) != Some(WorkloadPhase::Fenced) {
                     continue;
