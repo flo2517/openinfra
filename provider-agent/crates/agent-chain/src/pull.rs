@@ -2993,7 +2993,7 @@ mod tests {
         async fn on_verified_spec(
             &self,
             _verified: crate::delivery::VerifiedSpec,
-        ) -> Result<(), String> {
+        ) -> Result<(), crate::delivery::DeployRefusal> {
             Ok(())
         }
         async fn on_abandoned(&self, lease_id: u64) {
