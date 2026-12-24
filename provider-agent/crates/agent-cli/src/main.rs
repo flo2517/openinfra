@@ -3328,11 +3328,11 @@ async fn handle_join(dev: bool) -> Result<()> {
         }
     };
 
-    // The join takes its genesis, key in force and counter from the Agent's own chain, in every chain mode, through one
-    // connection for the whole join, as the bond step does. The Control Plane's answer is never a source (formats §3).
-    let join_chain = agent_chain::build_verifier_any_mode(&config.chain)
-        .await
-        .context("the join needs this Agent's chain for its genesis, key and counter")?;
+    // The join reads its genesis, key in force and counter from this Agent's own chain in every chain mode; the
+    // Control Plane's answer is never a source (formats §3). The verifier is built on first use inside the loop.
+    let mut join_chain: Option<Arc<dyn agent_chain::ChainVerifier>> = None;
+    // The join always sends a TLS key (formats §3).
+    let join_tls_key = join_tls_public_key(bootstrap.as_ref())?;
     let own_key: [u8; 32] = public_key
         .as_slice()
         .try_into()
@@ -3340,8 +3340,37 @@ async fn handle_join(dev: bool) -> Result<()> {
 
     let mut joined_response = None;
     for attempt in 1..=JOIN_MAX_ATTEMPTS {
-        // The key in force and the counter, read at one finalized head for this attempt (ADR-045 Amendment 9 §3).
-        let rotations = read_join_rotations(join_chain.as_ref(), account, own_key).await?;
+        // The genesis, key in force and counter come from this Agent's own chain, read for this attempt (formats §3). An
+        // unreachable chain is said plainly and retried on the join's backoff; it does not end the join by itself.
+        let (genesis, rotations) = match join_chain_inputs(
+            &mut join_chain,
+            &config,
+            account,
+            own_key,
+        )
+        .await
+        {
+            Ok(values) => values,
+            Err(error) => {
+                warn!(
+                    attempt,
+                    %error,
+                    "the join cannot read this Agent's chain (genesis, key in force, counter); \
+                     retrying on a bounded backoff"
+                );
+                if attempt == JOIN_MAX_ATTEMPTS {
+                    anyhow::bail!(
+                            "join did not complete after {JOIN_MAX_ATTEMPTS} attempts: this Agent's \
+                             chain could not be read ({error}); check that the chain node is reachable \
+                             and that the chain settings in config.yaml are right"
+                        );
+                }
+                let backoff = (JOIN_RETRY_BASE_BACKOFF * 2u32.saturating_pow(attempt as u32 - 1))
+                    .min(JOIN_RETRY_MAX_BACKOFF);
+                tokio::time::sleep(backoff).await;
+                continue;
+            }
+        };
         let mut begin_request = tonic::Request::new(controlplanev1::BeginJoinRequest {
             request_id: Uuid::new_v4().to_string(),
             public_key: public_key.clone(),
@@ -3359,12 +3388,7 @@ async fn handle_join(dev: bool) -> Result<()> {
             Err(status) => return Err(status.into()),
         };
 
-        // The genesis is this Agent's own chain's: an answer that names another one does not change what is signed.
-        let genesis = join_chain.signing_genesis_hash().await?;
-        let tls_public_key: Vec<u8> = bootstrap
-            .as_ref()
-            .map(|keypair| keypair.public_key_raw.to_vec())
-            .unwrap_or_default();
+        let tls_public_key = join_tls_key.to_vec();
         let composite_public_key = composite_identity.public_key();
         let signed = join_message_v2(JoinMessageFields {
             genesis: &genesis,
@@ -3393,10 +3417,7 @@ async fn handle_join(dev: bool) -> Result<()> {
             composite_signature,
             tls_channel_binding,
             capabilities: Some(resource_capability(&config, &inventory)),
-            tls_public_key: bootstrap
-                .as_ref()
-                .map(|keypair| keypair.public_key_raw.to_vec())
-                .unwrap_or_default(),
+            tls_public_key: join_tls_key.to_vec(),
         });
         // Registration may span multiple manually sealed blocks before finality.
         complete_request.set_timeout(Duration::from_secs(30));
@@ -3796,6 +3817,54 @@ async fn ensure_join_verifier(
             );
         }
     }
+}
+
+/// The TLS public key the join sends (formats §3): an enrolling Agent's bootstrap key, the key of the static certificate
+/// of a TLS_CERT_FILE Agent, or, in development, a key made at start that no connection uses.
+fn join_tls_public_key(bootstrap: Option<&pki::FreshKeypair>) -> Result<[u8; 32]> {
+    if let Some(keypair) = bootstrap {
+        return Ok(keypair.public_key_raw);
+    }
+    match env::var("TLS_CERT_FILE") {
+        Ok(path) => {
+            let pem =
+                fs::read(&path).with_context(|| format!("TLS_CERT_FILE {path} cannot be read"))?;
+            let chain = mtls::load_cert_chain(&pem)?;
+            let leaf = chain
+                .first()
+                .context("TLS_CERT_FILE holds no certificate")?;
+            mtls::extract_ed25519_raw_public_key(leaf.as_ref()).context(
+                "the static certificate's key is not Ed25519: the join needs its public key",
+            )
+        }
+        Err(_) => Ok(pki::generate_leaf_keypair()?.public_key_raw),
+    }
+}
+
+/// The genesis this join signs for, and the counter the chain shows for the account, from this Agent's own chain. The
+/// verifier is built on first use, and dropped after any failure so the next attempt builds a fresh one.
+async fn join_chain_inputs(
+    slot: &mut Option<Arc<dyn agent_chain::ChainVerifier>>,
+    config: &AgentConfig,
+    account: [u8; 32],
+    own_key: [u8; 32],
+) -> Result<([u8; 32], u64)> {
+    if slot.is_none() {
+        *slot = Some(agent_chain::build_verifier_any_mode(&config.chain).await?);
+    }
+    let verifier = slot
+        .clone()
+        .context("the join's chain verifier was not built")?;
+    let outcome = async {
+        let genesis = verifier.signing_genesis_hash().await?;
+        let rotations = read_join_rotations(verifier.as_ref(), account, own_key).await?;
+        Ok::<_, anyhow::Error>((genesis, rotations))
+    }
+    .await;
+    if outcome.is_err() {
+        *slot = None;
+    }
+    outcome
 }
 
 /// ADR-053 Amendment 4: signs the provider's key statement with the local
