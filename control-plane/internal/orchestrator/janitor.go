@@ -30,6 +30,9 @@ import (
 type FailedLeaseStore interface {
 	ListFailedOnChainLeases(ctx context.Context, limit int) ([]workloadapi.FailedLease, error)
 	MarkLeaseReleased(ctx context.Context, workloadID string) error
+	// MarkLeaseChecked records that a sweep looked at the lease without finishing with it, so the
+	// next sweep starts with the leases checked longest ago (CP-23).
+	MarkLeaseChecked(ctx context.Context, workloadID string) error
 }
 
 // LeaseReleaser is the janitor's view of the bridge.
@@ -82,6 +85,12 @@ func (j *LeaseJanitor) Run(ctx context.Context) {
 	}
 }
 
+func (j *LeaseJanitor) markChecked(ctx context.Context, workloadID string) {
+	if err := j.store.MarkLeaseChecked(ctx, workloadID); err != nil {
+		slog.Warn("could not record the lease check; the order of the next sweep is unchanged", "workload_id", workloadID, "error", err)
+	}
+}
+
 // Sweep handles one batch. A lease that is not yet due, or whose release did
 // not finalize, is left for a later sweep; only a finished outcome
 // (released, already gone, deployment confirmed) marks the workload done.
@@ -100,10 +109,12 @@ func (j *LeaseJanitor) Sweep(ctx context.Context) error {
 		cancel()
 		if err != nil {
 			slog.Warn("on-chain lease release failed; will retry on a later sweep", "workload_id", lease.WorkloadID, "lease_id", lease.LeaseID, "error", err)
+			j.markChecked(ctx, lease.WorkloadID)
 			continue
 		}
 		if !result.Outcome.Done() {
 			slog.Debug("on-chain lease not yet releasable", "workload_id", lease.WorkloadID, "lease_id", lease.LeaseID, "blocks_remaining", result.BlocksRemaining)
+			j.markChecked(ctx, lease.WorkloadID)
 			continue
 		}
 		slog.Info("on-chain lease handled", "workload_id", lease.WorkloadID, "lease_id", lease.LeaseID, "outcome", result.Outcome.String())
