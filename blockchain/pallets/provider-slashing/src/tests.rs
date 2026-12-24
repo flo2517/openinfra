@@ -90,6 +90,7 @@ fn eligible_round(closed_at: u64) -> RoundView<u64> {
         submissions: 4,
         committee_target: 5,
         closed_at,
+        counts_toward_breach: true,
     }
 }
 
@@ -324,6 +325,35 @@ fn record_breach_fails_if_confidence_is_below_the_slash_threshold() {
             ProviderSlashing::record_breach(RuntimeOrigin::signed(9), PROVIDER, DIM, 1),
             crate::Error::<Test>::RoundNotEligible
         );
+    });
+}
+
+/// ADR-080 §6: one such round breaks the streak.
+#[test]
+fn record_breach_fails_for_a_round_that_does_not_count() {
+    new_test_ext().execute_with(|| {
+        set_eligible_streak(1, 10, 1);
+        System::set_block_number(1 + DISPUTE_WINDOW);
+        set_round(
+            1,
+            12,
+            DIM,
+            RoundView {
+                counts_toward_breach: false,
+                ..eligible_round(1)
+            },
+        );
+        assert_noop!(
+            ProviderSlashing::record_breach(RuntimeOrigin::signed(99), 1, DIM, 10),
+            crate::Error::<Test>::RoundNotEligible
+        );
+        set_round(1, 12, DIM, eligible_round(1));
+        assert_ok!(ProviderSlashing::record_breach(
+            RuntimeOrigin::signed(99),
+            1,
+            DIM,
+            10
+        ));
     });
 }
 

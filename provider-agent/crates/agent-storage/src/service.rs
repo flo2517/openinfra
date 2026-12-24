@@ -15,6 +15,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::books::{BookError, Books, Claim};
+use crate::commitments::{RecordError, Records, MAX_COMMITTED_BLOBS};
 use crate::grant::{self, Allowances, GrantError, Granted};
 use crate::lease::{Gate, LeaseError, Leases};
 use crate::limit::{PerKey, Place};
@@ -27,6 +28,7 @@ use crate::storagev1::{
     ChallengeBlobResponse, DeleteBlobRequest, DeleteBlobResponse, GetBlobHeader, GetBlobRequest,
     GetBlobResponse, ListNamedBlobsRequest, ListNamedBlobsResponse, NamedBlob, PutBlobRequest,
     PutBlobResponse, PutGrantedBlobRequest, PutGrantedBlobResponse, ReadGrant,
+    RecordCommitmentRequest, RecordCommitmentResponse,
 };
 use crate::store::{Store, StoreError, TenantKey};
 use crate::write::{self, WriteError};
@@ -99,6 +101,8 @@ pub struct Service {
     /// Calls made under a grant take half the node's at most.
     reader_streams: Arc<Semaphore>,
     calls_of_reader: Arc<PerKey<TenantKey>>,
+    /// One commitment list at a time for a tenant: each reads all its blobs.
+    recording: Arc<PerKey<TenantKey>>,
     allowances: Arc<Allowances>,
     /// The lease of every grant is checked here.
     leases: Arc<Gate>,
@@ -109,6 +113,8 @@ pub struct Service {
     /// When each tenant key last listed its names.
     listed: Arc<Mutex<Listings>>,
     timeouts: Timeouts,
+    /// Set on a node that answers storage challenges.
+    commitments: Option<Arc<Records>>,
 }
 
 impl Service {
@@ -129,9 +135,11 @@ impl Service {
             tenant_streams: PerKey::new(per_tenant),
             reader_streams: Arc::new(Semaphore::new((max_streams / 2).max(1))),
             calls_of_reader: PerKey::new(MAX_CALLS_PER_READER),
+            recording: PerKey::new(1),
             allowances: Arc::default(),
             leases: Arc::default(),
             timeouts,
+            commitments: None,
         }
     }
 
@@ -147,6 +155,12 @@ impl Service {
     /// the node takes none.
     pub fn writing_as(mut self, account: [u8; 32]) -> Self {
         self.account = Some(account);
+        self
+    }
+
+    /// Takes the blob lists of storage commitments (ADR-080).
+    pub fn with_commitments(mut self, records: Arc<Records>) -> Self {
+        self.commitments = Some(records);
         self
     }
 
@@ -542,6 +556,7 @@ fn status(error: StoreError) -> Status {
         | StoreError::NodeQuota
         | StoreError::TooManyNames => Status::resource_exhausted(message),
         StoreError::NotFound => Status::not_found(message),
+        StoreError::Committed => Status::failed_precondition(message),
         StoreError::NoSuchLeaf => Status::out_of_range(message),
         StoreError::Corrupt => Status::data_loss(message),
         StoreError::Io(source) => {
@@ -701,6 +716,46 @@ impl StorageNodeService for Service {
         .await
         .map_err(|_| Status::deadline_exceeded("the upload took too long"))?
         .map(Response::new)
+    }
+
+    async fn record_commitment(
+        &self,
+        request: Request<RecordCommitmentRequest>,
+    ) -> Result<Response<RecordCommitmentResponse>, Status> {
+        let tenant = self.tenant(&request)?;
+        let _permit = self.permit(tenant)?;
+        let records = self
+            .commitments
+            .as_ref()
+            .ok_or_else(|| Status::failed_precondition("this node answers no storage challenge"))?;
+        let _alone = self
+            .recording
+            .take(tenant)
+            .ok_or_else(|| Status::resource_exhausted("a list is being recorded already"))?;
+        let ids = request.into_inner().blob_ids;
+        if ids.len() > MAX_COMMITTED_BLOBS {
+            return Err(Status::invalid_argument(RecordError::BlobList.to_string()));
+        }
+        let blobs = ids
+            .iter()
+            .map(|id| hash(id))
+            .collect::<Result<Vec<_>, _>>()?;
+        let commitment =
+            tokio::time::timeout(self.timeouts.upload, records.record(&tenant, &blobs))
+                .await
+                .map_err(|_| Status::deadline_exceeded("reading the blobs took too long"))?
+                .map_err(|error| match error {
+                    RecordError::Store(error) => status(error),
+                    RecordError::BlobList => Status::invalid_argument(error.to_string()),
+                    error => {
+                        tracing::warn!(%error, "could not record a commitment list");
+                        Status::internal("the list could not be recorded")
+                    }
+                })?;
+        Ok(Response::new(RecordCommitmentResponse {
+            root_hash: commitment.root.to_vec(),
+            leaf_count: commitment.leaves,
+        }))
     }
 
     async fn list_named_blobs(

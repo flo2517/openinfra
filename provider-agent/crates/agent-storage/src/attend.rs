@@ -10,8 +10,8 @@
 //!
 //! Nothing calls this yet: the duty of a round comes from the chain.
 
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -33,10 +33,11 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint, Uri};
 use tonic::Code;
 
+use crate::answers::{self, Kept};
 use crate::challenge::{
     answer_statement, challenge_statement, deadline, tls_statement, Challenge, Commitment, Sums,
 };
-use crate::merkle::{self, Hash};
+use crate::merkle::Hash;
 use crate::server::node_certificate;
 use crate::storagev1::storage_challenge_service_client::StorageChallengeServiceClient;
 use crate::storagev1::{
@@ -110,6 +111,8 @@ pub struct Responder {
     store: Arc<Store>,
     /// Only for a test network.
     allow_private_addresses: bool,
+    /// Where the answered challenges are recorded, for a dispute.
+    answers: Option<answers::Answers>,
 }
 
 impl Responder {
@@ -124,7 +127,16 @@ impl Responder {
             public_key,
             store,
             allow_private_addresses,
+            answers: None,
         }
+    }
+
+    /// Records each challenge answered, and the answer, under `dir`, in
+    /// `max_bytes` at most.
+    #[must_use]
+    pub fn keeping(mut self, dir: PathBuf, max_bytes: u64) -> Self {
+        self.answers = Some(answers::Answers::new(dir, max_bytes));
+        self
     }
 
     /// Answers one validator: one connection at a time, with a growing wait
@@ -218,12 +230,53 @@ impl Responder {
             .ok_or_else(|| AttendError::Refused("nothing is committed".into()))?;
         let answers = self.prove(duty, &samples).await?;
         let mut leaves = Sha256::new();
-        for answer in answers {
+        for answer in &answers {
             leaves.update(&answer.leaf);
+        }
+        let leaves: Hash = leaves.finalize().into();
+        let signed = answer_statement(&statement, &message.signature, &leaves);
+        let signature = self.identity.sign_tls(&signed).to_vec();
+        // Recorded before anything is sent: a validator that cuts the answer
+        // short must not leave the node with nothing to show. An answer is
+        // worth more than its record: a failed write does not hold it back.
+        if let Some(kept) = &self.answers {
+            let sent: Vec<u8> = answers
+                .iter()
+                .flat_map(prost::Message::encode_length_delimited_to_vec)
+                .collect();
+            let record = answers::Answer {
+                round: duty.round,
+                validator: validator.account,
+                challenge: &statement,
+                validator_signature: &message.signature,
+                leaves,
+                node_signature: &signature,
+                sent: &sent,
+            };
+            match kept.keep(&record) {
+                Ok(Kept::Yes { removed: 0 }) => {}
+                Ok(Kept::Yes { removed }) => tracing::info!(
+                    removed,
+                    "the storage answer records are at storage.answers_max_bytes: \
+                     the oldest leaves made room"
+                ),
+                Ok(Kept::NoRoom) => tracing::warn!(
+                    "a storage answer is larger than a validator's share of \
+                     storage.answers_max_bytes: its leaves were not kept"
+                ),
+                Ok(Kept::TooMany) => {
+                    return Err(AttendError::Refused(
+                        "too many different challenges in one round".into(),
+                    ))
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "the storage answer was not recorded for a dispute");
+                }
+            }
+        }
+        for answer in answers {
             send(&requests, Part::Answer(answer)).await?;
         }
-        let signed = answer_statement(&statement, &message.signature, &leaves.finalize().into());
-        let signature = self.identity.sign_tls(&signed).to_vec();
         send(&requests, Part::Signature(AnswerSignature { signature })).await?;
         drop(requests);
         // The stream ends well only for an answer the validator takes.
@@ -234,62 +287,41 @@ impl Responder {
         }
     }
 
-    /// The proofs of the samples, in their order. A blob's leaf hashes are read
-    /// once, whatever the number of its samples.
+    /// The proofs of the samples, in their order.
     async fn prove(
         &self,
         duty: &Duty,
         samples: &[(usize, u64)],
     ) -> Result<Vec<ChallengeAnswer>, AttendError> {
-        // (commitment, blob) -> the samples that fall in the blob.
-        let mut wanted = BTreeMap::new();
-        for (at, &(commitment, leaf)) in samples.iter().enumerate() {
-            let place = duty.held[commitment]
+        let mut answers = Vec::with_capacity(samples.len());
+        for &(commitment, leaf) in samples {
+            let held = &duty.held[commitment];
+            let place = held
                 .sums
                 .locate(leaf)
                 .ok_or_else(|| AttendError::Refused("a sample past the commitment".into()))?;
-            wanted
-                .entry((commitment, place.blob))
-                .or_insert_with(Vec::new)
-                .push((at, place));
-        }
-        let mut answers = vec![None; samples.len()];
-        for ((commitment, blob), places) in wanted {
-            let held = &duty.held[commitment];
-            let entry = held.sums.entries()[blob];
-            let leaves = self
+            let entry = held.sums.entries()[place.blob];
+            let (leaf, path) = self
                 .store
-                .challenge_leaves(&held.owner, &entry.blob_id, Some(&entry.root))
+                .challenge_sample(&held.owner, &entry.blob_id, &entry.root, place.local)
                 .await
                 .map_err(lost)?;
-            for (at, place) in places {
-                let leaf = self
-                    .store
-                    .read_challenge_leaf(&held.owner, &entry.blob_id, place.local)
-                    .await
-                    .map_err(lost)?;
-                let path = usize::try_from(place.local)
-                    .ok()
-                    .and_then(|local| merkle::path(&leaves, local))
-                    .ok_or_else(|| AttendError::Refused("a leaf past its blob".into()))?;
-                answers[at] = Some(ChallengeAnswer {
-                    leaf,
-                    blob_path: path.iter().map(|hash| hash.to_vec()).collect(),
-                    blob_leaves: entry.leaves,
-                    path: place
-                        .path
-                        .iter()
-                        .map(|step| CommitmentStep {
-                            hash: step.hash.to_vec(),
-                            leaves: step.leaves,
-                            left: step.left,
-                        })
-                        .collect(),
-                });
-            }
+            answers.push(ChallengeAnswer {
+                leaf,
+                blob_path: path.iter().map(|hash| hash.to_vec()).collect(),
+                blob_leaves: entry.leaves,
+                path: place
+                    .path
+                    .iter()
+                    .map(|step| CommitmentStep {
+                        hash: step.hash.to_vec(),
+                        leaves: step.leaves,
+                        left: step.left,
+                    })
+                    .collect(),
+            });
         }
-        // Every sample was filed under one blob above.
-        Ok(answers.into_iter().flatten().collect())
+        Ok(answers)
     }
 
     /// Connects to `address` and returns the stream with the key the other side
