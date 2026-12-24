@@ -13,6 +13,7 @@
 pub mod archive;
 pub mod caller;
 pub mod discovery;
+pub mod dispatch;
 pub mod docker;
 pub mod driver;
 pub mod envelope;
