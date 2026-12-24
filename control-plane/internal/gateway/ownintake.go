@@ -215,11 +215,15 @@ func (in *OwnIntake) handOver(ctx context.Context, d ownname.Declaration) int {
 	}
 	var oldH [32]byte
 	copy(oldH[:], raw)
-	if in.cfg.RecordCheck(ctx, "_openinfra."+d.FullName, oldH) == ownname.AgreedPresent {
+	// DN26: only an agreed absence closes the old holder. Unknown (a DNS failure, or fewer
+	// than two resolvers answering) keeps the holder, so a plain failure cannot take a name.
+	switch in.cfg.RecordCheck(ctx, "_openinfra."+d.FullName, oldH) {
+	case ownname.AgreedAbsent:
+		in.cfg.Table.CloseName(d.FullName)
+		return 0
+	default:
 		return http.StatusConflict
 	}
-	in.cfg.Table.CloseName(d.FullName)
-	return 0
 }
 
 // revisionCheck refuses a revision below the highest one applied for (lease, name).

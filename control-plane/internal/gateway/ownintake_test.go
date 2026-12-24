@@ -324,3 +324,45 @@ func TestALeaseRouteDropClosesItsNames(t *testing.T) {
 		t.Fatalf("the name's connections were not cut: %v", cut)
 	}
 }
+
+// DN26: a plain DNS failure during a change of owner does not take the name from its holder.
+func TestOwnIntakeAFailedCheckDoesNotTakeTheName(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusNoContent {
+		t.Fatalf("first holder answered %d", code)
+	}
+	other, err := compositesig.GenerateKey(compositesig.Composite65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer2 := [32]byte{}
+	copy(consumer2[:], other.PublicKey()[:32])
+	f.leases.facts = LeaseFacts{Active: true, Consumer: consumer2, CompositeKey: other.PublicKey()}
+	f.priv = other
+	newDecl := ownname.Declaration{FullName: "shop.example.com", Key: other.PublicKey(), Lease: 7, Genesis: f.genesis, Gateway: f.gateway, Port: 8443, Revision: 2, Expiry: 5000}
+	for i := range newDecl.Salt {
+		newDecl.Salt[i] = 0x9
+	}
+	newH, err := newDecl.RecordHashOf(f.genesis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := in.cfg
+	cfg.RecordCheck = func(_ context.Context, _ string, h [32]byte) ownname.Outcome {
+		if h == newH {
+			return ownname.AgreedPresent // the new record agrees; the old one cannot be checked
+		}
+		return ownname.Unknown
+	}
+	unknown, err := NewOwnIntake(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := ownPost(t, unknown.Handler(), f.declaration(t, "shop.example.com", 7, 2)); code != http.StatusConflict {
+		t.Fatalf("a failed check let a new holder in: %d", code)
+	}
+	if tenant, _, ok := f.table.Holder("shop.example.com"); !ok || tenant == hex.EncodeToString(consumer2[:]) {
+		t.Fatal("a failed check took the name from its holder")
+	}
+}
