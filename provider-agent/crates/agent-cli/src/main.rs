@@ -5644,6 +5644,7 @@ impl agent_pgdb::started::StartedHook for TenantGroupsHook {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // the admission takes the Agent's handles, one each
 async fn managed_database_admission(
     operations: Arc<tokio::sync::Mutex<()>>,
     executor: Arc<DockerExecutor>,
