@@ -374,6 +374,12 @@ pub async fn withdraw(
             .end_volume_retention(&id)
             .map_err(|error| PgError::Refused(format!("the retention is not recorded: {error}")))?;
     }
+    // BR17: the CA key goes with the database, at its withdraw.
+    store
+        .erase(&crate::ca::database_ca_secret_key(database_key(
+            tenant, lease_id,
+        )))
+        .map_err(|error| PgError::Refused(format!("the CA could not be erased: {error}")))?;
     store.erase(&id).map_err(|error| {
         PgError::Refused(format!("the database secrets could not be erased: {error}"))
     })?;

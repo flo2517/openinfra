@@ -578,6 +578,7 @@ async fn create_database(
         Err(error) => {
             // A failed provision leaves no secret on disk: the container never existed.
             let _ = store.erase(&database_secret_key(spec.workload_id));
+            let _ = store.erase(&ca::database_ca_secret_key(spec.workload_id));
             Err(error)
         }
     }
@@ -612,6 +613,10 @@ pub async fn stop(
     engine.remove(&instance.container_id).await?;
     store
         .erase(&database_secret_key(instance.workload_id))
+        .map_err(PgError::Engine)?;
+    // BR17: the CA key leaves the memory mount with the container; a start makes a new CA (BR14).
+    store
+        .erase(&ca::database_ca_secret_key(instance.workload_id))
         .map_err(PgError::Engine)?;
     Ok(())
 }

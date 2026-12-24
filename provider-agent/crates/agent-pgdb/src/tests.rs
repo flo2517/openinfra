@@ -784,9 +784,16 @@ async fn real_path_create_attach_remove() {
     let placement = Placement {
         grant: grant_for(tenant, true).expect("grant"),
     };
-    let inst = provision(&engine, &store("real"), &s, "pw-real-path", &placement)
-        .await
-        .unwrap();
+    let inst = provision_with_material(
+        &engine,
+        &store("real"),
+        &s,
+        "pw-real-path",
+        &placement,
+        &real_tenant_files("pw-real-path"),
+    )
+    .await
+    .unwrap();
     let out = std::process::Command::new("docker")
         .args([
             "inspect",
@@ -2237,6 +2244,30 @@ async fn place(
         &tenant_files(),
     )
     .await
+}
+
+/// The tenant's three files, real ones: a self-signed Ed25519 certificate and its key (PKCS#8 v1), and the
+/// SCRAM verifier of the password. A real server reads them, so the real-path test uses these.
+fn real_tenant_files(password: &str) -> Vec<SecretFile> {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("key");
+    let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("params");
+    params.is_ca = rcgen::IsCa::NoCa;
+    let cert = params.self_signed(&key).expect("cert");
+    let verifier = crate::rotate::scram_verifier(password, &[7u8; 16], 4096).expect("verifier");
+    vec![
+        SecretFile {
+            name: crate::SERVER_CERT_NAME.to_string(),
+            value: cert.pem().into_bytes(),
+        },
+        SecretFile {
+            name: crate::SERVER_KEY_NAME.to_string(),
+            value: crate::ca::pkcs8_v1_pem(&key).expect("key pem").into_bytes(),
+        },
+        SecretFile {
+            name: crate::SCRAM_VERIFIER_NAME.to_string(),
+            value: verifier.into_bytes(),
+        },
+    ]
 }
 
 /// The tenant's three files, as the sealed spec carries them.
