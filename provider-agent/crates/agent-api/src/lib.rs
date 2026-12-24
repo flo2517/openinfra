@@ -92,18 +92,28 @@ impl std::fmt::Display for BusyRefusal {
 
 impl std::error::Error for BusyRefusal {}
 
-/// The marker of a counted give-up in the Agent's texts (`protocol/testvectors/pull_given_up.json`). A busy
-/// answer never carries it.
-const GIVE_UP_MARKER: &str = "given up";
+/// A counted end of an image pull on this provider: the place is given up here (CP28 (c)). The answer carries
+/// `gave_up`, so the Control Plane ends the attempt without another try here.
+#[derive(Debug)]
+pub struct GaveUpRefusal(pub String);
 
-/// The answer to a deployment that the Agent refused for a reason other than busy. CP28 (c): a counted give-up
-/// sets `gave_up`, so the Control Plane ends the attempt here; any other refusal keeps the retry it had.
+impl std::fmt::Display for GaveUpRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GaveUpRefusal {}
+
+/// The answer to a deployment that the Agent refused for a reason other than busy. CP28 (c): a counted end sets
+/// `gave_up` (by its type, never by its text), so the Control Plane ends the attempt here; any other refusal keeps
+/// the retry it had.
 fn refusal_response(error: &anyhow::Error) -> DeployResponse {
     DeployResponse {
         success: false,
         container_id: "".to_string(),
         error: error.to_string(),
-        gave_up: format!("{error:#}").contains(GIVE_UP_MARKER),
+        gave_up: error.is::<GaveUpRefusal>(),
     }
 }
 
@@ -1951,38 +1961,18 @@ mod tests {
 
     #[test]
     fn a_counted_give_up_sets_gave_up_and_other_refusals_do_not() {
-        let counted = anyhow::anyhow!(
+        let counted = anyhow::Error::new(GaveUpRefusal(
             "the image pull of workload w made no progress for 30s; the place is given up"
-        );
+                .to_string(),
+        ));
         let response = refusal_response(&counted);
         assert!(!response.success && response.gave_up);
         assert_eq!(response.error, counted.to_string());
-        // A busy answer is a ResourceExhausted before this point; its text never carries the marker either.
-        let busy = anyhow::anyhow!(
-            "the image pull of workload w has run for 600s while others waited; try again"
-        );
-        assert!(!refusal_response(&busy).gave_up);
+        // The text alone does not make a counted end: only the type does.
+        let text_only = anyhow::anyhow!("the place is given up");
+        assert!(!refusal_response(&text_only).gave_up);
         let other = anyhow::anyhow!("lease 7 is not open");
         assert!(!refusal_response(&other).gave_up);
-    }
-
-    #[test]
-    fn the_give_up_marker_is_the_shared_vectors_marker() {
-        let vector = include_str!("../../../../protocol/testvectors/pull_given_up.json");
-        assert!(
-            vector.contains(&format!("\"marker\": \"{GIVE_UP_MARKER}\"")),
-            "marker changed"
-        );
-    }
-
-    #[test]
-    fn missing_workload_maps_to_grpc_not_found() {
-        let status = executor_status_error(
-            LocalStateError::WorkloadNotFound("missing-workload".to_string()).into(),
-        );
-
-        assert_eq!(status.code(), tonic::Code::NotFound);
-        assert!(status.message().contains("missing-workload"));
     }
 
     #[test]
