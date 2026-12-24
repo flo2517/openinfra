@@ -55,3 +55,23 @@ func TestSubmitWithoutAFunctionFlagStillNeedsAnImage(t *testing.T) {
 		t.Fatalf("a workload still needs --image, got: %v", err)
 	}
 }
+
+// FC2: a function commits its memory for every slot, so its RAM must cover four of them.
+func TestSubmitRefusesAFunctionWhoseRAMDoesNotCoverItsSlots(t *testing.T) {
+	digest := "busybox@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	err := run(functionSubmitArgs("--function-image", digest, "--function-memory-mb", "128", "--ram-mb", "128"))
+	if err == nil || !strings.Contains(err.Error(), "must cover the function's 4 slots") {
+		t.Fatalf("128 MB of RAM must be refused for a 128 MB function, got: %v", err)
+	}
+}
+
+func TestSubmitAcceptsAFunctionWhoseRAMCoversItsSlots(t *testing.T) {
+	digest := "busybox@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	err := run(functionSubmitArgs("--function-image", digest, "--function-memory-mb", "128", "--ram-mb", "512"))
+	if err != nil && strings.Contains(err.Error(), "slots") {
+		t.Fatalf("512 MB covers 4 slots of 128 MB, got: %v", err)
+	}
+	if err == nil || !strings.Contains(err.Error(), "wallet") {
+		t.Fatalf("a covered function must reach the wallet read, got: %v", err)
+	}
+}
