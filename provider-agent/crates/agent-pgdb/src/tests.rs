@@ -2660,6 +2660,7 @@ mod start_pass_tests {
             egress_mbps: 0,
             rate_limited: false,
             lease_end: Some(1_700_000_000),
+            first_lease_end: None,
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,

@@ -4649,6 +4649,7 @@ impl DockerExecutor {
                 egress_mbps: limits.egress_mbps,
                 rate_limited: false,
                 lease_end: Some(lease_end_unix),
+                first_lease_end: None,
                 volume_mounts: volume_mounts.clone(),
                 security_group_rules: security_group_rules.clone(),
                 security_groups_applied: false,
@@ -13615,6 +13616,7 @@ mod tests {
             egress_mbps: 0,
             rate_limited: false,
             lease_end: None,
+            first_lease_end: None,
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
@@ -15079,6 +15081,15 @@ mod tests {
         );
     }
 
+    /// The workloads marked at the end of their term, with their leases.
+    pub(crate) fn marks_of(state: &LocalState) -> Vec<(String, u64)> {
+        let marks = state.term_ends().expect("marks");
+        marks
+            .into_iter()
+            .map(|(id, lease, _)| (id, lease))
+            .collect()
+    }
+
     /// ADR-039 Amendment 7: only a container that runs when the sweep stops it stopped because
     /// the term ended. One that crashed before, seen or not yet seen by the Agent, did not.
     #[tokio::test]
@@ -15132,11 +15143,7 @@ mod tests {
             } else {
                 vec![]
             };
-            assert_eq!(
-                executor.state.term_ends().expect("marks"),
-                expected,
-                "{case}"
-            );
+            assert_eq!(marks_of(&executor.state), expected, "{case}");
         }
     }
 
@@ -15354,6 +15361,188 @@ mod tests {
             .expect("workload record");
         assert_eq!(record.phase, WorkloadPhase::Running);
         assert!(engine.stopped.lock().expect("stopped lock").is_empty());
+    }
+
+    /// A chain at a settable time: one lease, and blocks of a fixed length up to
+    /// the one it stops at.
+    struct SlowChain {
+        lease: agent_chain::codec::Lease,
+        block_ms: u64,
+        stops_at: u64,
+        readable: bool,
+        elapsed_ms: std::sync::atomic::AtomicU64,
+    }
+
+    const CHAIN_START: u64 = 1_700_000_000;
+
+    impl SlowChain {
+        fn head(&self) -> u64 {
+            (self.elapsed_ms.load(std::sync::atomic::Ordering::Relaxed) / self.block_ms)
+                .min(self.stops_at)
+        }
+    }
+
+    #[async_trait]
+    impl agent_chain::verifier::ChainVerifier for SlowChain {
+        fn source_name(&self) -> &'static str {
+            "slow"
+        }
+
+        fn expected_runtime_version(&self) -> agent_chain::verifier::ExpectedRuntimeVersion {
+            unreachable!("not read here")
+        }
+
+        fn max_finality_lag(&self) -> u64 {
+            unreachable!("not read here")
+        }
+
+        fn max_finality_stale(&self) -> std::time::Duration {
+            unreachable!("not read here")
+        }
+
+        async fn finalized_head(
+            &self,
+        ) -> Result<agent_chain::verifier::FinalizedHead, agent_chain::verifier::ChainError>
+        {
+            Ok(agent_chain::verifier::FinalizedHead {
+                hash: [7; 32],
+                number: self.head(),
+            })
+        }
+
+        async fn runtime_version(
+            &self,
+        ) -> Result<agent_chain::verifier::RuntimeVersionInfo, agent_chain::verifier::ChainError>
+        {
+            unreachable!("not read here")
+        }
+
+        async fn lag_status(
+            &self,
+        ) -> Result<agent_chain::verifier::LagStatus, agent_chain::verifier::ChainError> {
+            unreachable!("not read here")
+        }
+
+        async fn read_storage_finalized(
+            &self,
+            key: &[u8],
+        ) -> Result<Option<Vec<u8>>, agent_chain::verifier::ChainError> {
+            if !self.readable {
+                return Err(agent_chain::verifier::ChainError::Decode(
+                    agent_chain::codec::CodecError::Truncated("unreadable".to_string()),
+                ));
+            }
+            Ok(if key == agent_chain::codec::leases_storage_key(7) {
+                Some(self.lease.encode())
+            } else {
+                assert_eq!(key, agent_chain::codec::timestamp_now_storage_key());
+                let now = CHAIN_START * 1_000 + self.head() * self.block_ms;
+                Some(now.to_le_bytes().to_vec())
+            })
+        }
+
+        async fn read_storage_keys_paged(
+            &self,
+            _prefix: &[u8],
+            _count: u32,
+            _start_key: Option<&[u8]>,
+        ) -> Result<Vec<Vec<u8>>, agent_chain::verifier::ChainError> {
+            unreachable!("not read here")
+        }
+
+        async fn signing_genesis_hash(
+            &self,
+        ) -> Result<[u8; 32], agent_chain::verifier::ChainError> {
+            unreachable!("not read here")
+        }
+
+        async fn account_nonce(
+            &self,
+            _account: &[u8; 32],
+        ) -> Result<u64, agent_chain::verifier::ChainError> {
+            unreachable!("not read here")
+        }
+
+        async fn submit_extrinsic(
+            &self,
+            _extrinsic: &[u8],
+        ) -> Result<(), agent_chain::verifier::ChainError> {
+            unreachable!("nothing is signed here")
+        }
+    }
+
+    /// ADR-028 Amendment 1. A term of 1200 blocks, one hour as planned, passes on
+    /// a virtual clock with the two loops of the Agent. Each case gives the
+    /// second and the block at which the container stops.
+    #[tokio::test]
+    async fn a_container_runs_to_its_leases_end_block_when_blocks_are_slow() {
+        use agent_chain::codec::LeaseState::{Active, Created, Disputed};
+        const NEVER: u64 = u64::MAX;
+        let ours = [0x11; 32];
+        for (case, block_ms, stops_at, readable, provider, state, second, block) in [
+            ("as planned", 3_000, NEVER, true, ours, Active, 3_720, 1_240),
+            // The rule of ADR-028 §3 alone: 270 blocks are lost.
+            ("unreadable", 4_000, NEVER, false, ours, Active, 3_720, 930),
+            ("slow", 4_000, NEVER, true, ours, Active, 4_905, 1_226),
+            ("disputed", 4_000, NEVER, true, ours, Disputed, 4_905, 1_226),
+            // Block 600 came at 2400 s, with 600 blocks left at 3 s each.
+            ("stalled", 4_000, 600, true, ours, Active, 4_320, 600),
+            // Twice the planned term, and the two minutes.
+            ("very slow", 9_000, NEVER, true, ours, Active, 7_320, 813),
+            ("fast", 2_000, NEVER, true, ours, Active, 3_720, 1_860),
+            ("another's", 4_000, NEVER, true, [9; 32], Active, 3_720, 930),
+            ("not started", 4_000, NEVER, true, ours, Created, 3_720, 930),
+        ] {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let executor = executor(engine.clone(), directory.path(), 1);
+            let mut request = request(Uuid::new_v4(), Uuid::new_v4());
+            request.lease_id = "7".to_string();
+            request.lease_end = Some(prost_types::Timestamp {
+                seconds: CHAIN_START as i64 + 3_600,
+                nanos: 0,
+            });
+            executor.deploy(request).await.expect("deploy");
+            let chain = Arc::new(SlowChain {
+                lease: agent_chain::codec::Lease {
+                    provider,
+                    consumer: [0x22; 32],
+                    resource_hash: [0x33; 32],
+                    start: 0,
+                    end: 1_200,
+                    state,
+                },
+                block_ms,
+                stops_at,
+                readable,
+                elapsed_ms: Default::default(),
+            });
+            let clock = agent_api::leaseclock::LeaseClock::new(
+                Arc::clone(&chain) as Arc<dyn agent_chain::verifier::ChainVerifier>,
+                Arc::clone(&executor.state),
+                ours,
+            );
+            let mut stopped_at = None;
+            for elapsed in (0..20_000).step_by(15) {
+                chain
+                    .elapsed_ms
+                    .store(elapsed * 1_000, std::sync::atomic::Ordering::Relaxed);
+                if elapsed % 60 == 0 {
+                    clock.poll().await;
+                }
+                let now = UNIX_EPOCH + std::time::Duration::from_secs(CHAIN_START + elapsed);
+                if !executor
+                    .enforce_lease_expiry(now)
+                    .await
+                    .expect("sweep")
+                    .is_empty()
+                {
+                    stopped_at = Some((elapsed, chain.head()));
+                    break;
+                }
+            }
+            assert_eq!(stopped_at, Some((second, block)), "{case}");
+        }
     }
 
     #[tokio::test]
@@ -17775,6 +17964,7 @@ mod routing_tests {
             egress_mbps: 0,
             rate_limited: false,
             lease_end: Some(4_102_444_800),
+            first_lease_end: None,
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
