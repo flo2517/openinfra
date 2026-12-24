@@ -617,6 +617,18 @@ fn unstarted_restartable(record: &WorkloadRecord) -> bool {
         && !agent_core::local_state::is_database_record_id(&record.workload_id)
 }
 
+/// The error says whose image it is: a tenant whose deployment fails on it never named it.
+fn named_probe_pull(error: ExecutorError) -> ExecutorError {
+    match error {
+        ExecutorError::Engine(text)
+        | ExecutorError::PullStalled { text, .. }
+        | ExecutorError::PullTimedOut { text, .. } => ExecutorError::Engine(format!(
+            "the image of the Agent's own isolation probe is missing on this host: {text}"
+        )),
+        other => other,
+    }
+}
+
 /// CP16: a stall or a time limit of an image pull is named for its deployment. The Control Plane counts it as
 /// given up, as one try of ten. The engine's own error names the image; this one names the deployment.
 fn named_give_up(workload_id: &str, error: ExecutorError) -> ExecutorError {
@@ -1203,16 +1215,10 @@ impl BollardEngine {
         }
     }
 
-    /// The error says whose image it is: a tenant whose deployment fails on it never named it.
     async fn pull_probe_image(&self) -> Result<(), ExecutorError> {
         self.pull_image(&self.probe_image)
             .await
-            .map_err(|error| match error {
-                ExecutorError::Engine(text) => ExecutorError::Engine(format!(
-                    "the image of the Agent's own isolation probe is missing on this host: {text}"
-                )),
-                other => other,
-            })
+            .map_err(named_probe_pull)
     }
 
     /// Issue #154: pulls `image` (any reference bollard's `from_image`
@@ -9597,6 +9603,28 @@ mod tests {
 
     /// CP16: an engine stall or time limit comes out named for the deployment and as given up; any other text
     /// is left as it is.
+    #[test]
+    fn every_failed_pull_of_the_probe_image_says_it_is_the_agents_own() {
+        let failures = [
+            ExecutorError::Engine("toomanyrequests".to_string()),
+            ExecutorError::PullStalled {
+                silence: "30s".to_string(),
+                text: "no progress for 30s".to_string(),
+            },
+            ExecutorError::PullTimedOut {
+                limit: "180s".to_string(),
+                text: "timed out after 180s".to_string(),
+            },
+        ];
+        for failure in failures {
+            let reason = failure.to_string();
+            let named = named_probe_pull(failure).to_string();
+            assert!(named.contains("the Agent's own isolation probe"), "{named}");
+            let detail = reason.rsplit(": ").next().unwrap_or(&reason);
+            assert!(named.contains(detail), "{named} lost {reason}");
+        }
+    }
+
     #[test]
     fn a_stall_and_a_time_limit_are_named_for_the_deployment_as_given_up() {
         let stall = ExecutorError::PullStalled {
