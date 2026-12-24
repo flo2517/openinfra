@@ -1,4 +1,5 @@
 use super::*;
+use crate::cadence::{Cadence, HEAD_POLL};
 use crate::protocol::Peer;
 use std::sync::{Arc, Mutex};
 
@@ -1084,4 +1085,73 @@ async fn one_lease_that_cannot_be_read_does_not_hold_up_another() {
         matches!(reports[&OTHER], Report::Meshed { .. }),
         "{reports:?}"
     );
+}
+
+/// ADR-065 §6, with passes as the Agent makes them: how long after the block
+/// that revokes `OTHER` is finalized its peer leaves the interface. With
+/// `slow_pass_for`, another member's membership is never answered, and the
+/// block lands that long after a pass waiting on it began. That member stays.
+async fn removal_after_a_head(slow_pass_for: Option<Duration>) -> Duration {
+    const THIRD: u64 = 3;
+    let world = World::new();
+    let mut controller = world.controller(51820..=51829);
+    connected(&world, &mut controller).await;
+    world.fake.peer(THIRD, 2, 3, 1);
+    world.pass(&mut controller).await;
+    assert_eq!(on_interface(&world), [1, 2]);
+
+    let mut cadence = Cadence::start(world.fake.clone(), Duration::from_secs(3600));
+    let passes = tokio::spawn(async move {
+        let leases = [local(OWN)];
+        loop {
+            cadence.next().await;
+            let now = Now {
+                monotonic: Instant::now(),
+                unix: 10_000,
+            };
+            controller.reconcile(&leases, now).await;
+        }
+    });
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    if let Some(running) = slow_pass_for {
+        world.fake.with(|s| {
+            s.hung = Some(THIRD);
+            s.head += 1;
+        });
+        // The head is seen at the next poll.
+        tokio::time::sleep(HEAD_POLL + running).await;
+    }
+    let finalized = tokio::time::Instant::now();
+    world.fake.with(|s| {
+        s.head += 1;
+        s.memberships.remove(&OTHER);
+    });
+    while on_interface(&world).contains(&1) {
+        assert!(
+            finalized.elapsed() < Duration::from_secs(60),
+            "never removed"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let taken = finalized.elapsed();
+    assert_eq!(on_interface(&world), [2], "the other member stays");
+    passes.abort();
+    taken
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_revoked_peer_is_removed_at_the_next_head() {
+    let taken = removal_after_a_head(None).await;
+    assert!(taken <= HEAD_POLL + Duration::from_millis(100), "{taken:?}");
+}
+
+/// The head lands while a pass waits for a read that takes all the time a pass
+/// has: it waits for that pass, then has its own. The read that never comes
+/// back holds up no removal that the other reads show.
+#[tokio::test(start_paused = true)]
+async fn a_head_during_a_slow_pass_still_removes_within_ten_seconds() {
+    for running in [100, 1_500, 3_900] {
+        let taken = removal_after_a_head(Some(Duration::from_millis(running))).await;
+        assert!(taken <= Duration::from_secs(10), "{running}: {taken:?}");
+    }
 }
