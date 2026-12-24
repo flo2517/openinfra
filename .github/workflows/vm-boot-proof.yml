@@ -1,6 +1,10 @@
 name: VM boot proof (manual)
 on:
   workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/vm-boot-proof.yml"
+      - "provider-agent/crates/agent-executor/src/vm/**"
 permissions:
   contents: read
 jobs:
@@ -26,11 +30,12 @@ jobs:
       - name: Fetch the Ubuntu minimal cloud image and check it against its SHA256SUMS
         run: |
           cd "$RUNNER_TEMP/vm"
-          base=https://cloud-images.ubuntu.com/minimal/releases/noble/release
+          base=https://cloud-images.ubuntu.com/minimal/releases/noble/release-20261211
           img=ubuntu-24.04-minimal-cloudimg-amd64.img
           curl -fsSL -o SHA256SUMS "$base/SHA256SUMS"
           curl -fsSL -o "$img" "$base/$img"
           grep " \*\?$img\$" SHA256SUMS | sha256sum -c -
+          echo "998917f30f02a11770923b651ee0b8526b54096b375981b4b3d1fbf232e59b60  $img" | sha256sum -c -
           qemu-img info "$img" | tee image-info.txt
           grep -q 'file format: qcow2' image-info.txt
       - name: Put a boot marker service into the image
