@@ -6,19 +6,19 @@
 #
 #   row 1  LEASE_END: a short lease runs to the end of its term. The notice names
 #          the lease's own end block; it is read before that block is finalized,
-#          and the container stops only after it. The Agent writes no STOPPED entry
-#          for this end (ADR-039 Amendment 6, point 5), so the order is proven
-#          against the container itself. A STOPPED entry in the log, if there is
-#          one, must come after the notice.
+#          and the container stops only after it. The signed STOPPED entry
+#          (LEASE_ENDED, ADR-039 Amendment 7) comes after the NOTICE, and
+#          observe verifies it against the lease's own end.
 #   row 2  ESCROW_EXHAUSTED: a lease whose small escrow is used up. The notice names
 #          a time; it is read before that time, the container stops only after it,
 #          and the signed STOPPED entry (PROVIDER_STATEMENT) comes after the NOTICE.
 #
 # Each row prints how long before the stop the notice was readable.
 #
-# `observe` answers "not-verified" on both logs, as it should: it has no check for
-# these ends yet, and no tenant asked for the stop. The rows use what it does check:
-# the hash chain, and that the lease's provider signed every entry.
+# `observe` answers "not-verified" on a log that still runs and on row 2's, as it
+# should: it has no check for that end, and no tenant asked for the stop. The rows
+# use what it does check: the hash chain, and that the lease's provider signed every
+# entry.
 #
 # Needs the full stack (make dev-up) with on-chain scheduling on, like suite 70.
 set -euo pipefail
@@ -188,11 +188,13 @@ wait_until 900 2 "row 1: the container to stop" stopped "$row1_workload" \
 row1_stop_at="$(date +%s)"
 row1_stop_block="$(finalized_block)" || fail "row 1: could not read the finalized head"
 ((row1_stop_block >= row1_end)) || fail "row 1: the container stopped at block $row1_stop_block, before the announced block $row1_end"
-observe_log "$row1_workload" "$row1_lease" >"$test_dir/observe.err" 2>&1 \
-  || { explain "$row1_workload"; fail "row 1: observe refused the log after the stop"; }
-observed "$row1_workload" "($(notice_filter LEASE_END) | .[0].sequence) as \$notice | $first_stop as \$stop | \$stop == null or \$notice < \$stop" >/dev/null \
-  || fail "row 1: a STOPPED entry comes before the notice"
-echo "row 1  LEASE_END notice before the stop: PASS (lease $row1_lease: read at block $row1_read_block, planned block $row1_planned, container stopped by block $row1_stop_block, $((row1_stop_at - row1_read_at)) s after the notice was read; STOPPED entry in the log: $(observed "$row1_workload" '.stop_reason // "none"'))"
+wait_until 180 3 "row 1: the STOPPED entry" stop_read "$row1_workload" "$row1_lease" \
+  || { explain "$row1_workload"; fail "row 1: no signed STOPPED entry in the log"; }
+observed "$row1_workload" '.stop_reason == "LEASE_ENDED" and .verdict == "verified"' >/dev/null \
+  || { explain "$row1_workload"; fail "row 1: observe does not verify the end of the term"; }
+observed "$row1_workload" "($(notice_filter LEASE_END) | .[0].sequence) < $first_stop" >/dev/null \
+  || fail "row 1: the STOPPED entry does not come after the notice"
+echo "row 1  LEASE_END notice before the stop: PASS (lease $row1_lease: read at block $row1_read_block, planned block $row1_planned, container stopped by block $row1_stop_block, $((row1_stop_at - row1_read_at)) s after the notice was read; NOTICE at $(observed "$row1_workload" "$(notice_filter LEASE_END) | .[0].sequence"), STOPPED LEASE_ENDED at $(observed "$row1_workload" "$first_stop"), verified by observe)"
 
 # --- row 2: the lease's escrow runs out ---------------------------------------
 row2_workload="$(uuidgen)"

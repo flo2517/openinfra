@@ -53,7 +53,7 @@ func (g *groupChain) handler(t *testing.T) http.HandlerFunc {
 				result = "0x" + strings.Repeat("07", 32)
 			}
 		case "state_getRuntimeVersion":
-			result = map[string]any{"specVersion": 42, "transactionVersion": 27}
+			result = map[string]any{"specVersion": 43, "transactionVersion": 27}
 		case "system_accountNextIndex":
 			result = 0
 		case "state_getStorage":

@@ -30,7 +30,7 @@ const (
 var Limits = []string{
 	"later entries may be missing from this file: it shows the log as it was when it was taken",
 	"RUNNING anchors are not checked against the chain",
-	"the time of the stop is not proved: only that the lease was completed at the anchor",
+	"the time of the stop is not proved: only that the lease was completed, or its term over, at the anchor",
 	"the tenant calls are read by the exporter, not checked here",
 	"the detailed log cannot be read elsewhere while the Control Plane that holds it is down",
 }
@@ -298,12 +298,13 @@ func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt
 	switch export.HeadState {
 	case "completed":
 		if stop < 0 {
-			return Result{}, fmt.Errorf("attestobserve: the lease completed by block %s but the log has no STOPPED entry: the file is cut or incomplete", export.HeadNumber)
+			return Result{}, fmt.Errorf("attestobserve: the lease completed by block %s but the log has no STOPPED entry: the file is cut or incomplete, or the lease was completed after its term ended and before the Agent could write that end", export.HeadNumber)
 		}
 	case "expired", "disputed":
-		// The Agent writes no stop for these ends, so the log cannot show one.
+		// A dispute gets no stop entry. The end of a term gets one from an Agent that knows ADR-039
+		// Amendment 7, once it has read that end.
 		if stop < 0 {
-			reasons = append(reasons, fmt.Sprintf("the lease is %s at block %s and the Agent writes no stop entry for that end", export.HeadState, export.HeadNumber))
+			reasons = append(reasons, fmt.Sprintf("the lease is %s at block %s and the log has no stop entry for it", export.HeadState, export.HeadNumber))
 		}
 	}
 	// A disputed lease can still end, so it is never final: not verified.
@@ -349,11 +350,25 @@ func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt
 				result.StopReasonCheck = "not verified: the lease is not completed at the anchor"
 				reasons = append(reasons, result.StopReasonCheck)
 			}
+		case "LEASE_ENDED":
+			passes, err := endedAtAnchor(export)
+			if err != nil {
+				return Result{}, err
+			}
+			if passes {
+				// The limit stands beside the result: it is the one way a false entry passes.
+				result.StopReasonCheck = "passes: the lease's term was over at the anchor; this does not prove that the container ran until then"
+				// Nobody asks for the end of a term, so this is no reason against the verdict.
+				result.WhoAsked = TermEnded
+			} else {
+				result.StopReasonCheck = "not verified: the lease's term was not over at the anchor, or the lease was completed or never started"
+				reasons = append(reasons, result.StopReasonCheck)
+			}
 		default:
 			result.StopReasonCheck = unverifiedStopReason(result.StopReason)
 			reasons = append(reasons, result.StopReasonCheck)
 		}
-		if result.WhoAsked != "consumer-signed" {
+		if result.WhoAsked != "consumer-signed" && result.WhoAsked != TermEnded {
 			reasons = append(reasons, "who asked: "+result.WhoAsked+", not the tenant's own signed request")
 		}
 	} else {
@@ -404,6 +419,29 @@ func completedAtAnchor(export blockchainbridge.TenantExport) (bool, error) {
 	}
 	return terminal <= anchorNumber, nil
 }
+
+// endedAtAnchor: K9 passes LEASE_ENDED when the lease's end is at or before the
+// anchor's number and the lease started and was not completed (ADR-039 Amendment
+// 7, point 6). A completed lease has its own reason, so the two never both pass.
+func endedAtAnchor(export blockchainbridge.TenantExport) (bool, error) {
+	switch export.State {
+	case "active", "expired", "disputed":
+	default:
+		return false, nil
+	}
+	end, err := strconv.ParseUint(export.End, 10, 64)
+	if err != nil {
+		return false, errors.New("attestobserve: the export's lease end is not a number")
+	}
+	anchorNumber, err := strconv.ParseUint(export.AnchorNumber, 10, 64)
+	if err != nil {
+		return false, errors.New("attestobserve: the export's anchor number is not a number")
+	}
+	return end <= anchorNumber, nil
+}
+
+// TermEnded is who_asked for a lease whose term ended.
+const TermEnded = "nobody: the term ended"
 
 // whoScheduled names who signed the lease's scheduling call, as the export read
 // it in the scheduling block: "consumer-signed" is exactly one version 2 call

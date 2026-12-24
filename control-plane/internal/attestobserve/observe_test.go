@@ -318,6 +318,53 @@ func TestAnExpiredLeaseIsNotVerifiedNotCut(t *testing.T) {
 	}
 }
 
+// ADR-039 Amendment 7, point 6: the chain decides, never the label.
+func TestTheEndOfATermIsCheckedAgainstTheLeasesEnd(t *testing.T) {
+	p := newSigner(t)
+	entries := chainOf(p, testLease, anchorHash, [2]string{"RUNNING", verifiedRunningJSON},
+		[2]string{"STOPPED", `{"layout":2,"state":"STOPPED","stop_reason":"LEASE_ENDED"}`})
+	for _, tc := range []struct {
+		name, state, end string
+		passes, verified bool
+	}{
+		{"active at its end", "active", "100", true, true},
+		{"expired", "expired", "50", true, true},
+		{"one block early", "active", "101", false, false},
+		{"completed", "completed", "50", false, false},
+		{"never started", "created", "50", false, false},
+		{"disputed, so not final", "disputed", "50", true, false},
+	} {
+		export := goodExport(p.PublicKey())
+		export.State, export.HeadState, export.End = tc.state, tc.state, tc.end
+		export.Answer = "not-verified"
+		if tc.state != "completed" {
+			export.TerminalBlock, export.HeadTerminalBlock = "none", "none"
+		}
+		got, err := Observe(entries, export, opts(p.PublicKey()))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if strings.HasPrefix(got.StopReasonCheck, "passes") != tc.passes || (got.Verdict == VerdictVerified) != tc.verified {
+			t.Errorf("%s: check %q, verdict %s, reasons %v", tc.name, got.StopReasonCheck, got.Verdict, got.Reasons)
+		}
+		if tc.passes && (got.WhoAsked != TermEnded || !strings.Contains(got.StopReasonCheck, "does not prove")) {
+			t.Errorf("%s: who asked %q, check %q", tc.name, got.WhoAsked, got.StopReasonCheck)
+		}
+	}
+	// The other conditions still hold: a term the tenant did not schedule is not verified.
+	export := goodExport(p.PublicKey())
+	export.State, export.HeadState, export.End = "active", "active", "50"
+	export.TerminalBlock, export.HeadTerminalBlock = "none", "none"
+	export.Scope, export.Answer = "custodial", "not-verified"
+	got, err := Observe(entries, export, opts(p.PublicKey()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Verdict == VerdictVerified {
+		t.Fatalf("a custodial lease must not be verified: %+v", got)
+	}
+}
+
 func TestAnExportOfAnotherLastEntryIsRefused(t *testing.T) {
 	p := newSigner(t)
 	entries := chainOf(p, testLease, anchorHash, [2]string{"RUNNING", runningJSON})

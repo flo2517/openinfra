@@ -3604,6 +3604,55 @@ impl DockerExecutor {
         })
     }
 
+    /// The stop of a workload, then the release of its network and layers. `at_term`: because its
+    /// lease's term is over.
+    async fn stop_and_release(&self, workload_id: &str, at_term: bool) -> Result<()> {
+        // A pull of this workload runs outside the lock, so it is cancelled before the lock is taken.
+        self.cancel_pull(workload_id);
+        let _guard = self.operation_lock.lock().await;
+        // A pull that started after the first cancel (PQ5 a) is cancelled here, under the lock.
+        self.cancel_pull(workload_id);
+        if at_term {
+            self.mark_term_end(workload_id).await;
+        }
+        let result = self.stop_locked(workload_id).await;
+        // KC16: the network and the image layers are released only once the stop has finished. A
+        // failed stop may leave the container running, so its network and its layers stay until a
+        // later pass finishes the stop. KC16b: a stop that answered Ok but could not remove the
+        // container (the record still names it) is not finished either.
+        if result.is_ok() && self.stop_finished(workload_id) {
+            if let Some(account) = self.tenant_of_workload(workload_id) {
+                self.release_tenant_network(account).await;
+            }
+            // ADR-077: stop is the lease end, from the Stop RPC and from lease expiry alike.
+            self.release_image_layers(workload_id).await;
+        }
+        result
+    }
+
+    /// ADR-039 Amendment 7: marks a workload stopped at its term's end, only when Docker says its
+    /// container runs now. One that crashed or was stopped before did not stop because the term
+    /// ended, and in doubt nothing is marked. A managed database's own record is never marked.
+    async fn mark_term_end(&self, workload_id: &str) {
+        let Ok(record) = self.state.workload(workload_id) else {
+            return;
+        };
+        if record.phase != WorkloadPhase::Running
+            || agent_core::local_state::is_database_record_id(workload_id)
+        {
+            return;
+        }
+        let Some(container_id) = record.container_id.as_deref() else {
+            return;
+        };
+        if !matches!(self.engine.inspect(container_id).await, Ok(seen) if seen.running) {
+            return;
+        }
+        if let Err(error) = self.state.mark_term_end(&record) {
+            warn!(%workload_id, %error, "the end of the term is not marked: this stop gets no signed entry");
+        }
+    }
+
     /// Stop with the operation lock already held. `stop` adds the ADR-077 lease-end hook.
     async fn stop_locked(&self, workload_id: &str) -> Result<()> {
         // ADR-028 §4: Stop is idempotent for a workload_id already
@@ -4718,6 +4767,7 @@ impl DockerExecutor {
                 egress_mbps: limits.egress_mbps,
                 rate_limited: false,
                 lease_end: Some(lease_end_unix),
+                first_lease_end: None,
                 volume_mounts: volume_mounts.clone(),
                 security_group_rules: security_group_rules.clone(),
                 security_groups_applied: false,
@@ -5206,7 +5256,12 @@ impl DockerExecutor {
             let Some(lease_end) = end.filter(|end| now_unix >= *end) else {
                 continue;
             };
-            match Executor::stop(self, &record.workload_id).await {
+            let ended = if foreign {
+                Executor::stop(self, &record.workload_id).await
+            } else {
+                self.stop_at_term(&record.workload_id).await
+            };
+            match ended {
                 Ok(()) => {
                     if foreign {
                         warn!(
@@ -6857,24 +6912,11 @@ impl Executor for DockerExecutor {
     }
 
     async fn stop(&self, workload_id: &str) -> Result<()> {
-        // A pull of this workload runs outside the lock, so it is cancelled before the lock is taken.
-        self.cancel_pull(workload_id);
-        let _guard = self.operation_lock.lock().await;
-        // A pull that started after the first cancel (PQ5 a) is cancelled here, under the lock.
-        self.cancel_pull(workload_id);
-        let result = self.stop_locked(workload_id).await;
-        // KC16: the network and the image layers are released only once the stop has finished. A
-        // failed stop may leave the container running, so its network and its layers stay until a
-        // later pass finishes the stop. KC16b: a stop that answered Ok but could not remove the
-        // container (the record still names it) is not finished either.
-        if result.is_ok() && self.stop_finished(workload_id) {
-            if let Some(account) = self.tenant_of_workload(workload_id) {
-                self.release_tenant_network(account).await;
-            }
-            // ADR-077: stop is the lease end, from the Stop RPC and from lease expiry alike.
-            self.release_image_layers(workload_id).await;
-        }
-        result
+        self.stop_and_release(workload_id, false).await
+    }
+
+    async fn stop_at_term(&self, workload_id: &str) -> Result<()> {
+        self.stop_and_release(workload_id, true).await
     }
 
     async fn stop_keeping_volumes(&self, workload_id: &str) -> Result<bool> {
@@ -7272,6 +7314,11 @@ impl Executor for RoutingExecutor {
     async fn stop(&self, workload_id: &str) -> Result<()> {
         let runtime = self.runtime_of(workload_id);
         self.executor_for(runtime)?.stop(workload_id).await
+    }
+
+    async fn stop_at_term(&self, workload_id: &str) -> Result<()> {
+        let runtime = self.runtime_of(workload_id);
+        self.executor_for(runtime)?.stop_at_term(workload_id).await
     }
 
     async fn stop_keeping_volumes(&self, workload_id: &str) -> Result<bool> {
@@ -14206,6 +14253,7 @@ mod tests {
             egress_mbps: 0,
             rate_limited: false,
             lease_end: None,
+            first_lease_end: None,
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
@@ -15994,6 +16042,88 @@ mod tests {
         );
     }
 
+    /// The workloads marked at the end of their term, with their leases.
+    pub(crate) fn marks_of(state: &LocalState) -> Vec<(String, u64)> {
+        let marks = state.term_ends().expect("marks");
+        marks
+            .into_iter()
+            .map(|(id, lease, _)| (id, lease))
+            .collect()
+    }
+
+    /// ADR-039 Amendment 7: only a container that runs when the sweep stops it stopped because
+    /// the term ended. One that crashed before, seen or not yet seen by the Agent, did not.
+    #[tokio::test]
+    async fn only_a_running_workload_is_marked_at_the_end_of_its_term() {
+        for (case, marked) in [
+            ("runs", true),
+            ("crashed", false),
+            ("failed", false),
+            ("off", false),
+        ] {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let executor = executor(engine.clone(), directory.path(), 1);
+            if case != "off" {
+                executor.state.enable_term_end_marks();
+            }
+            let mut request = request(Uuid::new_v4(), Uuid::new_v4());
+            request.lease_end = Some(prost_types::Timestamp {
+                seconds: 1_700_000_000,
+                nanos: 0,
+            });
+            let workload_id = request.workload_id.clone();
+            executor.deploy(request).await.expect("deploy");
+            let mut record = executor.state.workload(&workload_id).expect("record");
+            record.lease_id = "7".to_string();
+            if case == "crashed" || case == "failed" {
+                engine.observations.lock().unwrap().insert(
+                    record.container_id.clone().expect("container"),
+                    ContainerObservation {
+                        running: false,
+                        status: "exited".to_string(),
+                    },
+                );
+            }
+            if case == "failed" {
+                record.phase = WorkloadPhase::Failed;
+            }
+            executor.state.store_workload(&record).expect("store");
+            let at = |seconds| UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+            executor
+                .enforce_lease_expiry(at(1_700_000_100))
+                .await
+                .expect("before");
+            assert!(executor.state.term_ends().expect("marks").is_empty());
+            executor
+                .enforce_lease_expiry(at(1_700_000_500))
+                .await
+                .expect("after");
+            let expected = if marked {
+                vec![(workload_id, 7)]
+            } else {
+                vec![]
+            };
+            assert_eq!(marks_of(&executor.state), expected, "{case}");
+        }
+    }
+
+    /// A stop for another reason is not the end of the term.
+    #[tokio::test]
+    async fn an_ordinary_stop_leaves_no_term_end_mark() {
+        let directory = tempfile::tempdir().expect("directory");
+        let executor = executor(Arc::new(FakeEngine::default()), directory.path(), 1);
+        executor.state.enable_term_end_marks();
+        let request = request(Uuid::new_v4(), Uuid::new_v4());
+        let workload_id = request.workload_id.clone();
+        executor.deploy(request).await.expect("deploy");
+        let mut record = executor.state.workload(&workload_id).expect("record");
+        record.lease_id = "7".to_string();
+        executor.state.store_workload(&record).expect("store");
+        Executor::stop(&executor, &workload_id).await.expect("stop");
+        assert!(executor.state.term_ends().expect("marks").is_empty());
+    }
+
     const PASS: std::time::SystemTime = std::time::UNIX_EPOCH;
 
     /// The wrong chain spec, then the right one again: nothing was stopped,
@@ -16192,6 +16322,188 @@ mod tests {
             .expect("workload record");
         assert_eq!(record.phase, WorkloadPhase::Running);
         assert!(engine.stopped.lock().expect("stopped lock").is_empty());
+    }
+
+    /// A chain at a settable time: one lease, and blocks of a fixed length up to
+    /// the one it stops at.
+    struct SlowChain {
+        lease: agent_chain::codec::Lease,
+        block_ms: u64,
+        stops_at: u64,
+        readable: bool,
+        elapsed_ms: std::sync::atomic::AtomicU64,
+    }
+
+    const CHAIN_START: u64 = 1_700_000_000;
+
+    impl SlowChain {
+        fn head(&self) -> u64 {
+            (self.elapsed_ms.load(std::sync::atomic::Ordering::Relaxed) / self.block_ms)
+                .min(self.stops_at)
+        }
+    }
+
+    #[async_trait]
+    impl agent_chain::verifier::ChainVerifier for SlowChain {
+        fn source_name(&self) -> &'static str {
+            "slow"
+        }
+
+        fn expected_runtime_version(&self) -> agent_chain::verifier::ExpectedRuntimeVersion {
+            unreachable!("not read here")
+        }
+
+        fn max_finality_lag(&self) -> u64 {
+            unreachable!("not read here")
+        }
+
+        fn max_finality_stale(&self) -> std::time::Duration {
+            unreachable!("not read here")
+        }
+
+        async fn finalized_head(
+            &self,
+        ) -> Result<agent_chain::verifier::FinalizedHead, agent_chain::verifier::ChainError>
+        {
+            Ok(agent_chain::verifier::FinalizedHead {
+                hash: [7; 32],
+                number: self.head(),
+            })
+        }
+
+        async fn runtime_version(
+            &self,
+        ) -> Result<agent_chain::verifier::RuntimeVersionInfo, agent_chain::verifier::ChainError>
+        {
+            unreachable!("not read here")
+        }
+
+        async fn lag_status(
+            &self,
+        ) -> Result<agent_chain::verifier::LagStatus, agent_chain::verifier::ChainError> {
+            unreachable!("not read here")
+        }
+
+        async fn read_storage_finalized(
+            &self,
+            key: &[u8],
+        ) -> Result<Option<Vec<u8>>, agent_chain::verifier::ChainError> {
+            if !self.readable {
+                return Err(agent_chain::verifier::ChainError::Decode(
+                    agent_chain::codec::CodecError::Truncated("unreadable".to_string()),
+                ));
+            }
+            Ok(if key == agent_chain::codec::leases_storage_key(7) {
+                Some(self.lease.encode())
+            } else {
+                assert_eq!(key, agent_chain::codec::timestamp_now_storage_key());
+                let now = CHAIN_START * 1_000 + self.head() * self.block_ms;
+                Some(now.to_le_bytes().to_vec())
+            })
+        }
+
+        async fn read_storage_keys_paged(
+            &self,
+            _prefix: &[u8],
+            _count: u32,
+            _start_key: Option<&[u8]>,
+        ) -> Result<Vec<Vec<u8>>, agent_chain::verifier::ChainError> {
+            unreachable!("not read here")
+        }
+
+        async fn signing_genesis_hash(
+            &self,
+        ) -> Result<[u8; 32], agent_chain::verifier::ChainError> {
+            unreachable!("not read here")
+        }
+
+        async fn account_nonce(
+            &self,
+            _account: &[u8; 32],
+        ) -> Result<u64, agent_chain::verifier::ChainError> {
+            unreachable!("not read here")
+        }
+
+        async fn submit_extrinsic(
+            &self,
+            _extrinsic: &[u8],
+        ) -> Result<(), agent_chain::verifier::ChainError> {
+            unreachable!("nothing is signed here")
+        }
+    }
+
+    /// ADR-028 Amendment 1. A term of 1200 blocks, one hour as planned, passes on
+    /// a virtual clock with the two loops of the Agent. Each case gives the
+    /// second and the block at which the container stops.
+    #[tokio::test]
+    async fn a_container_runs_to_its_leases_end_block_when_blocks_are_slow() {
+        use agent_chain::codec::LeaseState::{Active, Created, Disputed};
+        const NEVER: u64 = u64::MAX;
+        let ours = [0x11; 32];
+        for (case, block_ms, stops_at, readable, provider, state, second, block) in [
+            ("as planned", 3_000, NEVER, true, ours, Active, 3_720, 1_240),
+            // The rule of ADR-028 §3 alone: 270 blocks are lost.
+            ("unreadable", 4_000, NEVER, false, ours, Active, 3_720, 930),
+            ("slow", 4_000, NEVER, true, ours, Active, 4_905, 1_226),
+            ("disputed", 4_000, NEVER, true, ours, Disputed, 4_905, 1_226),
+            // Block 600 came at 2400 s, with 600 blocks left at 3 s each.
+            ("stalled", 4_000, 600, true, ours, Active, 4_320, 600),
+            // Twice the planned term, and the two minutes.
+            ("very slow", 9_000, NEVER, true, ours, Active, 7_320, 813),
+            ("fast", 2_000, NEVER, true, ours, Active, 3_720, 1_860),
+            ("another's", 4_000, NEVER, true, [9; 32], Active, 3_720, 930),
+            ("not started", 4_000, NEVER, true, ours, Created, 3_720, 930),
+        ] {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let executor = executor(engine.clone(), directory.path(), 1);
+            let mut request = request(Uuid::new_v4(), Uuid::new_v4());
+            request.lease_id = "7".to_string();
+            request.lease_end = Some(prost_types::Timestamp {
+                seconds: CHAIN_START as i64 + 3_600,
+                nanos: 0,
+            });
+            executor.deploy(request).await.expect("deploy");
+            let chain = Arc::new(SlowChain {
+                lease: agent_chain::codec::Lease {
+                    provider,
+                    consumer: [0x22; 32],
+                    resource_hash: [0x33; 32],
+                    start: 0,
+                    end: 1_200,
+                    state,
+                },
+                block_ms,
+                stops_at,
+                readable,
+                elapsed_ms: Default::default(),
+            });
+            let clock = agent_api::leaseclock::LeaseClock::new(
+                Arc::clone(&chain) as Arc<dyn agent_chain::verifier::ChainVerifier>,
+                Arc::clone(&executor.state),
+                ours,
+            );
+            let mut stopped_at = None;
+            for elapsed in (0..20_000).step_by(15) {
+                chain
+                    .elapsed_ms
+                    .store(elapsed * 1_000, std::sync::atomic::Ordering::Relaxed);
+                if elapsed % 60 == 0 {
+                    clock.poll().await;
+                }
+                let now = UNIX_EPOCH + std::time::Duration::from_secs(CHAIN_START + elapsed);
+                if !executor
+                    .enforce_lease_expiry(now)
+                    .await
+                    .expect("sweep")
+                    .is_empty()
+                {
+                    stopped_at = Some((elapsed, chain.head()));
+                    break;
+                }
+            }
+            assert_eq!(stopped_at, Some((second, block)), "{case}");
+        }
     }
 
     #[tokio::test]
@@ -18613,6 +18925,7 @@ mod routing_tests {
             egress_mbps: 0,
             rate_limited: false,
             lease_end: Some(4_102_444_800),
+            first_lease_end: None,
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,

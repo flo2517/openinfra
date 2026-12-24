@@ -1683,6 +1683,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         encryption_keypair
             .as_ref()
             .map(|(private, _)| private.clone()),
+        previous_encryption_keys.clone(),
     )? {
         Some(mesh) => mesh.spawn()?,
         None => mesh::take_down(&config),
@@ -1902,6 +1903,14 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             executor_settings.allow_unenforced_disk_quota_dev = false;
         }
     }
+    // ADR-039 Amendment 7: the executor marks what it stops at the end of a term only when
+    // something below writes the signed entry.
+    if provider_events_enabled()
+        && config.agent.id.is_some()
+        && config.chain.chain_mode != agent_core::ChainMode::Off
+    {
+        local_state.enable_term_end_marks();
+    }
     let docker_executor = {
         let executor = DockerExecutor::connect_with_gate_and_mirror(
             Arc::clone(&local_state),
@@ -2106,6 +2115,35 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         )),
         _ => None,
     };
+
+    // ADR-028 Amendment 1: a lease's end is estimated again while its chain can be read.
+    if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
+        tokio::spawn(
+            agent_api::leaseclock::LeaseClock::new(
+                Arc::clone(verifier),
+                Arc::clone(&local_state),
+                account,
+            )
+            .run(),
+        );
+    }
+
+    // ADR-039 Amendment 7: the signed stop of a workload whose term ended.
+    if let (Some(verifier), Some(account), Some(emitter)) = (
+        chain_verifier.as_ref(),
+        chain_account,
+        provider_events.as_ref(),
+    ) {
+        tokio::spawn(
+            agent_api::termend::TermEndWriter::new(
+                Arc::clone(verifier),
+                Arc::clone(&local_state),
+                account,
+                Arc::clone(emitter) as Arc<dyn agent_api::termend::TermEndSink>,
+            )
+            .run(),
+        );
+    }
 
     // ADR-029 Amendment 2 §3: warn, then stop, a workload whose escrow can pay
     // nothing more. The warning is also a signed NOTICE when attestation is on
@@ -4623,6 +4661,13 @@ impl agent_chain::pull::LeaseActions for ExecutorLeaseActions {
     async fn stop_workload(&self, workload_id: &str) -> Result<(), String> {
         self.executor
             .stop(workload_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn stop_at_term(&self, workload_id: &str) -> Result<(), String> {
+        self.executor
+            .stop_at_term(workload_id)
             .await
             .map_err(|error| error.to_string())
     }

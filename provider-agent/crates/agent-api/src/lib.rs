@@ -35,11 +35,13 @@ pub mod attestation_payload;
 pub mod escrowwatch;
 pub mod functions;
 pub mod functionsweep;
+pub mod leaseclock;
 pub mod providerevents;
 pub mod secrets;
 pub mod specdelivery;
 pub mod tenant_call;
 pub mod tenant_envelope;
+pub mod termend;
 
 pub use openinfra::agent::v1 as proto;
 
@@ -295,6 +297,12 @@ pub trait Executor: Send + Sync {
         Ok(false)
     }
     async fn stop(&self, workload_id: &str) -> anyhow::Result<()>;
+    /// `stop` for a lease whose term is over. A workload that runs is first
+    /// marked, so that its signed STOPPED entry is written once the finalized
+    /// chain shows the end (ADR-039 Amendment 7). The default marks nothing.
+    async fn stop_at_term(&self, workload_id: &str) -> anyhow::Result<()> {
+        self.stop(workload_id).await
+    }
     async fn get_status(&self, workload_id: &str) -> anyhow::Result<WorkloadStatus>;
     /// `now`/`max_period_seconds` are passed down rather than read
     /// internally so the caller (agent-api's `get_usage_summary` RPC
@@ -3585,7 +3593,11 @@ mod tests {
         }
     }
 
-    fn workload_record(workload_id: &str, lease_id: &str, phase: WorkloadPhase) -> WorkloadRecord {
+    pub(crate) fn workload_record(
+        workload_id: &str,
+        lease_id: &str,
+        phase: WorkloadPhase,
+    ) -> WorkloadRecord {
         WorkloadRecord {
             tenant: None,
             tenant_network: false,
@@ -3605,6 +3617,7 @@ mod tests {
             egress_mbps: 0,
             rate_limited: false,
             lease_end: Some(17_000_003_600),
+            first_lease_end: None,
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
@@ -5136,6 +5149,93 @@ mod tests {
             stopped[0].2,
             r#"{"layout":2,"state":"STOPPED","stop_reason":"PROVIDER_STATEMENT"}"#
         );
+    }
+
+    /// Queues as the emitter does.
+    struct TermEndQueue(Arc<LocalState>);
+
+    impl termend::TermEndSink for TermEndQueue {
+        fn term_ended(&self, workload_id: &str, _lease_id: u64) -> anyhow::Result<()> {
+            self.0.queue_term_end(workload_id, b"entry")?;
+            Ok(())
+        }
+    }
+
+    /// ADR-039 Amendment 7. The mock's finalized head is block 100.
+    #[tokio::test]
+    async fn the_end_of_a_term_is_written_once_the_finalized_chain_shows_it() {
+        use LeaseState::{Active, Completed, Created, Disputed, Expired};
+        let provider = [0x11; 32];
+        // What the chain says, by how many seconds its last block follows the
+        // stop, then the entries written and the marks left.
+        for (case, lease, after, entries, marks) in [
+            ("active", Some((provider, Active, 100)), -5, 1, 0),
+            ("expired", Some((provider, Expired, 100)), -5, 1, 0),
+            ("disputed", Some((provider, Disputed, 100)), -5, 1, 0),
+            // 10 blocks past the end are 27 seconds at least, and maybe more.
+            ("ended before", Some((provider, Active, 90)), 25, 1, 0),
+            ("in doubt", Some((provider, Active, 90)), 29, 0, 0),
+            ("stopped early", Some((provider, Active, 100)), 60, 0, 0),
+            ("one block early", Some((provider, Active, 101)), -5, 0, 1),
+            ("unreadable", None, -5, 0, 1),
+            ("completed", Some((provider, Completed, 100)), -5, 0, 0),
+            ("never started", Some((provider, Created, 100)), -5, 0, 0),
+            (
+                "another provider's",
+                Some(([0x12; 32], Active, 100)),
+                -5,
+                0,
+                0,
+            ),
+        ] {
+            let chain = Arc::new(MockChain::new());
+            let bytes = lease.map_or(vec![1], |(provider, state, end)| {
+                Lease {
+                    provider,
+                    consumer: [0x22; 32],
+                    resource_hash: [0x33; 32],
+                    start: 1,
+                    end,
+                    state,
+                }
+                .encode()
+            });
+            chain
+                .storage
+                .lock()
+                .unwrap()
+                .insert(codec::leases_storage_key(7), bytes);
+            let stop = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            chain.storage.lock().unwrap().insert(
+                codec::timestamp_now_storage_key(),
+                (((stop + after) * 1_000) as u64).to_le_bytes().to_vec(),
+            );
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = Arc::new(LocalState::open(dir.path().join("s")).expect("local state"));
+            state.enable_term_end_marks();
+            let mut record = workload_record("workload-7", "7", WorkloadPhase::Running);
+            state.reserve_workload(&record, 4).expect("reserve");
+            state.mark_term_end(&record).expect("mark");
+            let writer = termend::TermEndWriter::new(
+                Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+                Arc::clone(&state),
+                provider,
+                Arc::new(TermEndQueue(Arc::clone(&state))),
+            );
+            let written = || state.pending_attestations().unwrap().len();
+            writer.poll().await;
+            assert_eq!(written(), 0, "{case}: the stop has not finished");
+            assert_eq!(state.term_ends().unwrap().len(), 1, "{case}");
+            record.phase = WorkloadPhase::Stopped;
+            state.store_workload(&record).expect("store");
+            writer.poll().await;
+            writer.poll().await;
+            assert_eq!(written(), entries, "{case}");
+            assert_eq!(state.term_ends().unwrap().len(), marks, "{case}");
+        }
     }
 
     /// A stop that fails is not written: the entry would claim a stop that
