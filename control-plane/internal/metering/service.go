@@ -164,7 +164,7 @@ type Repository interface {
 	// comments for what this PR does and does not implement.
 	InsertDispute(ctx context.Context, dispute Dispute) (Dispute, error)
 	GetDispute(ctx context.Context, disputeID string) (Dispute, error)
-	ResolveDispute(ctx context.Context, disputeID string, outcome DisputeStatus, actorID string) (Dispute, error)
+	ResolveDispute(ctx context.Context, disputeID string, outcome DisputeStatus, actorID string, record ResolutionRecorder) (Dispute, error)
 	ListDisputesForInvoiceLine(ctx context.Context, invoiceLineID string) ([]Dispute, error)
 	InvoiceLineExists(ctx context.Context, invoiceLineID string) (bool, error)
 }
@@ -522,11 +522,11 @@ func (s *Service) RaiseDispute(ctx context.Context, invoiceLineID string, raised
 // ResolveDispute records how an open dispute was decided. The outcome is
 // stored only: moving money on the outcome is the on-chain resolve_dispute
 // path, which this method does not reach.
-func (s *Service) ResolveDispute(ctx context.Context, disputeID string, outcome DisputeStatus, actorID string) (Dispute, error) {
+func (s *Service) ResolveDispute(ctx context.Context, disputeID string, outcome DisputeStatus, actorID string, record ResolutionRecorder) (Dispute, error) {
 	if outcome != DisputeStatusResolvedPayProvider && outcome != DisputeStatusResolvedRefundPayer {
 		return Dispute{}, ErrInvalidDisputeOutcome
 	}
-	return s.repository.ResolveDispute(ctx, disputeID, outcome, actorID)
+	return s.repository.ResolveDispute(ctx, disputeID, outcome, actorID, record)
 }
 
 // ListDisputes returns every dispute ever raised against

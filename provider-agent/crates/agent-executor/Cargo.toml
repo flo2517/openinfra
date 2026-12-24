@@ -43,6 +43,10 @@ serde_json = "1.0"
 # to avoid a new native TLS library dependency in the Agent's build.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 
+[features]
+# Test helpers for other crates (policy_for_tests); no production build enables it.
+test-support = []
+
 [dev-dependencies]
 tempfile = "3"
 # ADR-028 §3: only tests build DeployRequest.lease_end literals directly;

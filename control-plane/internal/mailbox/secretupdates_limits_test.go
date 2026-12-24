@@ -2,6 +2,7 @@ package mailbox
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"net/http"
 	"testing"
@@ -85,7 +86,7 @@ func TestSecretUpdatePutPastNotAfterIsRefused(t *testing.T) {
 func TestSecretUpdateStoreBoundsLeases(t *testing.T) {
 	st := NewSecretUpdateStore()
 	for lease := uint64(0); lease < 5000; lease++ {
-		if err := st.Put(lease, sec(1), 1, 1000, tsiStub(), []byte("x")); err != nil {
+		if err := st.Put(lease, owner(lease), sec(1), 1, 1000, tsiStub(), []byte("x")); err != nil {
 			return
 		}
 	}
@@ -97,8 +98,8 @@ func TestSecretUpdateStoreBoundsBytes(t *testing.T) {
 	st := NewSecretUpdateStore()
 	body := make([]byte, MaxSecretUpdateBytes)
 	for i := 0; i < 1024; i++ {
-		lease, secret := uint64(i/MaxSecretsPerLease), sec(byte(i%MaxSecretsPerLease))
-		if err := st.Put(lease, secret, 1, 1000, tsiStub(), body); err != nil {
+		lease := uint64(i)
+		if err := st.Put(lease, owner(lease), sec(1), 1, 1000, tsiStub(), body); err != nil {
 			return
 		}
 	}
@@ -109,9 +110,9 @@ func TestSecretUpdateStoreBoundsBytes(t *testing.T) {
 // refused Put changes nothing.
 func TestSecretUpdateStoreAccountsForBytes(t *testing.T) {
 	entry := len(tsiStub()) + 100
-	st := newSecretUpdateStore(2, 2*entry)
+	st := newSecretUpdateStore(2, 2*entry, DefaultMaxSecretBytesPerConsumer)
 	put := func(lease, version, notAfter uint64, size int) error {
-		return st.Put(lease, sec(1), version, notAfter, tsiStub(), make([]byte, size))
+		return st.Put(lease, owner(lease), sec(1), version, notAfter, tsiStub(), make([]byte, size))
 	}
 	for lease := uint64(1); lease <= 2; lease++ {
 		if err := put(lease, 1, 1000, 100); err != nil {
@@ -145,7 +146,7 @@ func TestSecretUpdateStoreAccountsForBytes(t *testing.T) {
 
 func TestSecretUpdatePutOnFullStoreIsRefused(t *testing.T) {
 	server, validator, _, _ := testServer(t)
-	if err := server.ConfigureSecretUpdates(1, DefaultMaxSecretBytes); err != nil {
+	if err := server.ConfigureSecretUpdates(1, DefaultMaxSecretBytes, DefaultMaxSecretBytesPerConsumer); err != nil {
 		t.Fatal(err)
 	}
 	h := server.Handler()
@@ -157,4 +158,11 @@ func TestSecretUpdatePutOnFullStoreIsRefused(t *testing.T) {
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("PUT status = %d, want 503", rec.Code)
 	}
+}
+
+// owner gives each lease of a store test its own consumer account.
+func owner[T ~int | ~uint64](lease T) [32]byte {
+	var account [32]byte
+	binary.LittleEndian.PutUint64(account[:], uint64(lease))
+	return account
 }
