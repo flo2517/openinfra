@@ -4218,9 +4218,34 @@ fn log_colour_enabled(stdout_is_terminal: bool, no_color_set: bool) -> bool {
     stdout_is_terminal && !no_color_set
 }
 
+/// The log filter: `RUST_LOG` when it is set and valid, INFO otherwise. This is what
+/// `tracing_subscriber::fmt::init()` does without the env-filter feature, which the
+/// Agent does not enable; the coloured builder above would otherwise drop `RUST_LOG`.
+fn log_filter(rust_log: Option<&str>) -> tracing_subscriber::filter::Targets {
+    use std::str::FromStr;
+    use tracing_subscriber::filter::Targets;
+    match rust_log {
+        Some(value) => Targets::from_str(value).unwrap_or_else(|error| {
+            eprintln!("Ignoring `RUST_LOG={value:?}`: {error}");
+            Targets::new().with_default(tracing::Level::INFO)
+        }),
+        None => Targets::new().with_default(tracing::Level::INFO),
+    }
+}
+
 #[cfg(test)]
 mod log_colour_tests {
-    use super::log_colour_enabled;
+    use super::{log_colour_enabled, log_filter};
+    use tracing::Level;
+
+    #[test]
+    fn log_filter_follows_rust_log_and_defaults_to_info() {
+        let unset = log_filter(None);
+        assert!(unset.would_enable("agent_cli", &Level::INFO));
+        assert!(!unset.would_enable("agent_cli", &Level::DEBUG));
+        let debug = log_filter(Some("debug"));
+        assert!(debug.would_enable("agent_cli", &Level::DEBUG));
+    }
 
     #[test]
     fn colour_only_on_a_terminal_and_without_no_color() {
@@ -4238,7 +4263,15 @@ async fn main() -> Result<()> {
         std::io::IsTerminal::is_terminal(&std::io::stdout()),
         no_color,
     );
-    tracing_subscriber::fmt().with_ansi(colour).init();
+    use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _, Layer as _};
+    let rust_log = std::env::var("RUST_LOG").ok();
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(colour)
+                .with_filter(log_filter(rust_log.as_deref())),
+        )
+        .init();
     // Must run before any TLS config is built (mtls::build_server_config,
     // or handle_join/handle_heartbeat's ClientTlsConfig) -- see
     // mtls::install_default_crypto_provider's doc comment for why this
