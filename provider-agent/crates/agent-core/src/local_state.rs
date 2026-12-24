@@ -63,6 +63,16 @@ const RUNNING_SINCE_TREE: &str = "running-since-v1";
 /// Workloads the Control Plane gave up on: no deployment may start them, not
 /// even one that was waiting. Key = workload id, with or without a record.
 const GIVEN_UP_TREE: &str = "given-up-workloads-v1";
+/// VH37: the key of the VM settings record in the database.
+const VM_SETTINGS_KEY: &[u8] = b"vm_settings";
+
+/// VH37: the VM settings a VM's uid, address and folder come from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmSettingsRecord {
+    pub id_range: Option<String>,
+    pub subnet: Option<String>,
+    pub sockets_dir: String,
+}
 // ADR-029 Amendment 1: the Agent's own record of the release_payout calls it
 // sent, so a restart neither re-sends one that may still land nor resets the
 // fee budget. Keys are scoped to the chain's genesis.
@@ -1609,6 +1619,24 @@ impl LocalState {
         self.workloads.remove(workload_id.as_bytes())?;
         self.workloads.flush()?;
         Ok(true)
+    }
+
+    /// VH37: the VM settings the VMs were started under (the uid range, the subnet and the sockets
+    /// folder). A VM's uid, address and folder come from them, so a change while a VM is not
+    /// stopped is refused at start.
+    pub fn vm_settings(&self) -> Result<Option<VmSettingsRecord>, LocalStateError> {
+        match self.database.get(VM_SETTINGS_KEY)? {
+            Some(encoded) => Ok(Some(serde_json::from_slice(&encoded)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// VH37: records the VM settings this Agent starts its VMs under.
+    pub fn store_vm_settings(&self, record: &VmSettingsRecord) -> Result<(), LocalStateError> {
+        self.database
+            .insert(VM_SETTINGS_KEY, serde_json::to_vec(record)?)?;
+        self.database.flush()?;
+        Ok(())
     }
 
     pub fn retire_workload(&self, workload_id: &str) -> Result<(), LocalStateError> {
