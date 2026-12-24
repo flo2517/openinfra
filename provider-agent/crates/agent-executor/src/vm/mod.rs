@@ -43,9 +43,9 @@ use image::ImageFetcher;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1383,6 +1383,27 @@ impl Executor for VmExecutor {
 
 #[cfg(test)]
 mod agent_path_proof;
+
+/// The Agent's lease pass for its VMs, as it runs every 15 seconds: the lost VMs are looked at
+/// again, then the VMs past their lease_end are stopped. Shared by agent-cli and the VM proof.
+pub async fn run_lease_passes(vm: Arc<VmExecutor>) {
+    loop {
+        // Before the lease pass, which then sees what runs.
+        if let Err(error) = vm.recheck_lost().await {
+            error!(%error, "could not look again at the lost VMs");
+        }
+        match vm.enforce_lease_expiry(SystemTime::now()).await {
+            Ok(stopped) if !stopped.is_empty() => {
+                info!(?stopped, "stopped VM workloads past their lease_end");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                error!(%error, "VM lease-expiry enforcement pass failed");
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(15)).await;
+    }
+}
 
 #[cfg(test)]
 mod tests {

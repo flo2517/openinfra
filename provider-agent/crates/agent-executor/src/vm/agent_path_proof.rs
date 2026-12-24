@@ -15,9 +15,8 @@ use std::time::{Duration, Instant};
 
 use super::cloud_hypervisor::{vm_key, API_SOCKET_FILE};
 use super::*;
-use agent_api::{AgentEvent, AgentGrpcServer};
+use agent_api::AgentGrpcServer;
 use agent_core::AgentConfig;
-use tracing::warn;
 
 /// The port the guest's HTTP server listens on (the image's `openinfra-serve` unit).
 const GUEST_PORT: u16 = 8080;
@@ -561,49 +560,10 @@ async fn agent_process_for_the_proof() {
     let vm_for_lease = Arc::clone(&executor);
     let executor: Arc<dyn Executor> = executor;
 
-    let (event_bus, mut events) = tokio::sync::mpsc::channel(100);
-    let loop_executor = Arc::clone(&executor);
-    tokio::spawn(async move {
-        while let Some(event) = events.recv().await {
-            match event {
-                AgentEvent::CmdDeploy { request, responder } => {
-                    let finish = Arc::clone(&loop_executor).begin_deploy(request).await;
-                    tokio::spawn(async move {
-                        let _ = responder.send(finish.await);
-                    });
-                }
-                AgentEvent::CmdStop {
-                    workload_id,
-                    responder,
-                } => {
-                    let result = loop_executor
-                        .stop(&workload_id)
-                        .await
-                        .map_err(|e| e.to_string());
-                    let _ = responder.send(result);
-                }
-                _ => {}
-            }
-        }
-    });
-
-    // The lease pass of agent-cli's main, as it runs every 15 seconds: the lost VMs are looked at
-    // again, then the VMs past their lease_end are stopped (a copy: see the proof's report).
-    let lease_executor = Arc::clone(&vm_for_lease);
-    tokio::spawn(async move {
-        loop {
-            if let Err(error) = lease_executor.recheck_lost().await {
-                warn!(%error, "could not look again at the lost VMs");
-            }
-            if let Err(error) = lease_executor
-                .enforce_lease_expiry(std::time::SystemTime::now())
-                .await
-            {
-                warn!(%error, "VM lease-expiry enforcement pass failed");
-            }
-            tokio::time::sleep(Duration::from_secs(15)).await;
-        }
-    });
+    let (event_bus, events) = tokio::sync::mpsc::channel(100);
+    tokio::spawn(agent_api::dispatch_events(Arc::clone(&executor), events));
+    // The lease pass: the same function agent-cli runs.
+    tokio::spawn(run_lease_passes(Arc::clone(&vm_for_lease)));
 
     let identity_dir = tempfile::tempdir().expect("identity dir");
     let identity = agent_core::identity::Ed25519IdentityManager::generate(

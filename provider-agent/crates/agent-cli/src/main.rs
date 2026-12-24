@@ -22,7 +22,7 @@ mod tenant_listener;
 use agent_api::{
     openinfra::{controlplane::v1 as controlplanev1, shared::v1 as sharedv1},
     proto::provider_agent_service_server::ProviderAgentServiceServer,
-    AgentEvent, AgentGrpcServer, Executor,
+    AgentGrpcServer, Executor,
 };
 use agent_core::{
     disconnect::DisconnectState,
@@ -1867,28 +1867,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             )
             .await?,
         );
-        let lease_expiry_vm = Arc::clone(&vm);
-        tokio::spawn(async move {
-            loop {
-                // Before the lease pass, which then sees what runs.
-                if let Err(error) = lease_expiry_vm.recheck_lost().await {
-                    error!(%error, "could not look again at the lost VMs");
-                }
-                match lease_expiry_vm
-                    .enforce_lease_expiry(std::time::SystemTime::now())
-                    .await
-                {
-                    Ok(stopped) if !stopped.is_empty() => {
-                        info!(?stopped, "stopped VM workloads past their lease_end");
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        error!(%error, "VM lease-expiry enforcement pass failed");
-                    }
-                }
-                tokio::time::sleep(Duration::from_secs(15)).await;
-            }
-        });
+        tokio::spawn(agent_executor::vm::run_lease_passes(Arc::clone(&vm)));
         Some(vm)
     } else {
         None
@@ -2277,35 +2256,8 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             );
         }
     }
-    let (event_bus, mut events) = tokio::sync::mpsc::channel(100);
-    let event_executor = Arc::clone(&executor);
-
-    tokio::spawn(async move {
-        while let Some(event) = events.recv().await {
-            match event {
-                AgentEvent::CmdDeploy { request, responder } => {
-                    // The deployment's place is taken before the next event is handled, so a stop
-                    // behind it finds the workload. Its pull and start run in their own task, so a
-                    // slow pull does not hold up the events behind it (PQ1).
-                    let finish = Arc::clone(&event_executor).begin_deploy(request).await;
-                    tokio::spawn(async move {
-                        let _ = responder.send(finish.await);
-                    });
-                }
-                AgentEvent::CmdStop {
-                    workload_id,
-                    responder,
-                } => {
-                    let result = event_executor
-                        .stop(&workload_id)
-                        .await
-                        .map_err(|e| e.to_string());
-                    let _ = responder.send(result);
-                }
-                _ => {}
-            }
-        }
-    });
+    let (event_bus, events) = tokio::sync::mpsc::channel(100);
+    tokio::spawn(agent_api::dispatch_events(Arc::clone(&executor), events));
 
     // ADR-068: the storage node, on its own port with its own TLS policy,
     // in dev mode too. A node that cannot start stops the Agent's start.

@@ -181,6 +181,31 @@ pub enum AgentEvent {
     },
 }
 
+/// The Agent's event dispatch: deploys and stops, as the gRPC handler asks for them. A deploy's
+/// place is taken before the next event is handled, so a stop behind it finds the workload; its
+/// pull and start run in their own task, so a slow pull does not hold up the events behind it
+/// (PQ1). Shared by agent-cli and the VM proof.
+pub async fn dispatch_events(executor: Arc<dyn Executor>, mut events: mpsc::Receiver<AgentEvent>) {
+    while let Some(event) = events.recv().await {
+        match event {
+            AgentEvent::CmdDeploy { request, responder } => {
+                let finish = Arc::clone(&executor).begin_deploy(request).await;
+                tokio::spawn(async move {
+                    let _ = responder.send(finish.await);
+                });
+            }
+            AgentEvent::CmdStop {
+                workload_id,
+                responder,
+            } => {
+                let result = executor.stop(&workload_id).await.map_err(|e| e.to_string());
+                let _ = responder.send(result);
+            }
+            _ => {}
+        }
+    }
+}
+
 pub struct WorkloadStatus {
     pub state: i32,
     pub details: String,
