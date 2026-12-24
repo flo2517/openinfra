@@ -527,6 +527,7 @@ impl PullWatcher {
         if head.number <= self.lock_state().last_scanned {
             return Ok(outcome);
         }
+        self.sweep_kept_layers().await;
 
         // -- Bounded enumeration of both maps (awaits; no state lock held).
         let (scheduled_keys, scheduled_truncated) =
@@ -967,6 +968,27 @@ impl PullWatcher {
                  Control Plane's own ledger owns that side (ADR-044 §4's off-chain clause)"
             );
             outcome.newly_awaiting_spec += 1;
+        }
+    }
+
+    /// IL7b: a lease whose layers the delivery kept, and that ended without a ScheduledLeases
+    /// record this watcher saw (cancelled by its tenant, or abandoned by someone else), gives them
+    /// back. Only a lease that is gone or completed or expired counts: a disputed one stays reserved.
+    async fn sweep_kept_layers(&self) {
+        let Some(delivery) = self.delivery.clone() else {
+            return;
+        };
+        for lease_id in delivery.kept_leases().await {
+            let ended = match self.verifier.read_lease(lease_id).await {
+                Ok(None) => true,
+                Ok(Some(lease)) => {
+                    matches!(lease.state, LeaseState::Completed | LeaseState::Expired)
+                }
+                Err(_) => false,
+            };
+            if ended {
+                self.release_kept_layers(lease_id);
+            }
         }
     }
 

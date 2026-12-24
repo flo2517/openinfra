@@ -247,6 +247,10 @@ pub trait ImageLayersPrepare: Send + Sync {
     );
     /// The lease is abandoned or ended with nothing deployed: its layers are given back (IL7, IL7b).
     async fn abandoned(&self, lease_id: u64);
+    /// The leases this prepare holds layers for (IL7b). The default holds none.
+    async fn kept_leases(&self) -> Vec<u64> {
+        Vec::new()
+    }
 }
 
 /// Records a workload's RUNNING state (ADR-039 Amendment 1). The attestation
@@ -926,6 +930,13 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         // network, and a value set after the first start would move the workload
         // on the next restart. It is set by the tenant-aware deploy, before a start.
         Ok(())
+    }
+
+    async fn kept_leases(&self) -> Vec<u64> {
+        match self.image_layers.as_ref() {
+            Some(prepare) => prepare.kept_leases().await,
+            None => Vec::new(),
+        }
     }
 
     async fn on_abandoned(&self, lease_id: u64) {

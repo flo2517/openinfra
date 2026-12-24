@@ -552,6 +552,15 @@ impl LeaseLayers {
         self.fetches.cancel_lease(lease);
     }
 
+    /// IL11: a refusal for good ends the lease's layers and keeps the refusal. The end cancels the
+    /// lease's fetch slots, and that would erase a refusal recorded before it, so the refusal is
+    /// recorded after the end.
+    pub fn refuse_for_good(&mut self, key: LeaseKey, reason: String, mirror: &str) -> EndedLease {
+        let ended = self.end_lease_number(key.lease, mirror);
+        self.fetches.refuse(key, reason);
+        ended
+    }
+
     /// The background fetches of the delivery path (ID4).
     pub fn fetches(&mut self) -> &mut FetchSlots {
         &mut self.fetches
@@ -838,6 +847,32 @@ mod tests {
             tenant: TenantAccount::from_committed_lease([7u8; 32]),
             lease,
         }
+    }
+
+    /// IL11: a refusal for good is kept after its lease ends. Recorded before the end, the end
+    /// erases it (the order the deploy path had), so this goes through `refuse_for_good`.
+    #[test]
+    fn il11_a_refusal_for_good_survives_the_end_of_its_lease() {
+        let mut layers = LeaseLayers::new();
+        layers.refuse_for_good(key(21), "refused for good".to_string(), "127.0.0.1:5055");
+        assert!(matches!(
+            layers.fetches().ask(key(21), Instant::now()),
+            FetchAnswer::Refused(reason) if reason == "refused for good"
+        ));
+    }
+
+    /// IL11, the lost order: a refusal recorded before the lease ends does not survive the end.
+    #[test]
+    fn il11_a_refusal_recorded_before_the_end_is_lost() {
+        let mut layers = LeaseLayers::new();
+        layers
+            .fetches()
+            .refuse(key(22), "refused for good".to_string());
+        layers.end_lease_number(22, "127.0.0.1:5055");
+        assert!(!matches!(
+            layers.fetches().ask(key(22), Instant::now()),
+            FetchAnswer::Refused(_)
+        ));
     }
 
     fn blob(n: u8) -> (Digest, Vec<u8>) {
