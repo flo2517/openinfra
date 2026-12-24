@@ -115,18 +115,8 @@ type Refusal struct {
 
 func refusedText(reason string) string {
 	switch reason {
-	case "LAYERS_OFF":
-		return "image layers are off on this provider"
-	case "IMAGE_REFUSED":
-		return "the image did not match the digest or signature in the spec"
 	case "IMAGE_TOO_LARGE":
 		return "the image is larger than this provider accepts"
-	case "NO_ROOM":
-		return "the image can never fit above this provider's disk floor"
-	case "DATABASE_REFUSED":
-		return "the database block was refused"
-	case "SECRET_REFUSED":
-		return "the secrets block was refused"
 	default:
 		return "refused for another reason"
 	}

@@ -650,6 +650,22 @@ fn final_end(state: &PullCancel, error: &ExecutorError) -> bool {
     matches!(state, PullCancel::StartLimit) || matches!(error, ExecutorError::InvalidRequest(_))
 }
 
+/// ADR-039 Amendment 9: the closed reason of a final end. An image too large is `IMAGE_TOO_LARGE`, a start
+/// limit is `OTHER`. Every counted end has no reason: it is one try of ten, not a refusal.
+fn final_reason(
+    state: &PullCancel,
+    error: &ExecutorError,
+) -> Option<agent_api::attestation_payload::RefusalReason> {
+    use agent_api::attestation_payload::RefusalReason;
+    if matches!(error, ExecutorError::InvalidRequest(_)) {
+        Some(RefusalReason::ImageTooLarge)
+    } else if matches!(state, PullCancel::StartLimit) {
+        Some(RefusalReason::Other)
+    } else {
+        None
+    }
+}
+
 /// What a refused pull tells the Control Plane. Only a final end sets gave_up, through GaveUpRefusal.
 fn pull_refusal(state: &PullCancel, error: ExecutorError) -> anyhow::Error {
     if final_end(state, &error) {
@@ -3369,6 +3385,8 @@ fn evict(pulls: &HashMap<String, PullEntry>, victim: &str) {
 }
 
 pub struct DockerExecutor {
+    /// ADR-039 Amendment 9: set once by the Agent's wiring. `None` writes no REFUSED entry.
+    refusal_sink: std::sync::OnceLock<Arc<dyn agent_api::providerevents::RefusalSink>>,
     engine: Arc<dyn ContainerEngine>,
     /// ADR-077: `None` unless the mirror is on. Then lease end removes this
     /// lease's references, and start-up removes stale ones.
@@ -3619,6 +3637,7 @@ impl DockerExecutor {
         engine.report_version().await;
         engine.report_volume_access().await;
         let executor = Self {
+            refusal_sink: Default::default(),
             engine: Arc::new(engine),
             state,
             tenant_policy: TenantNetworkPolicy::from_settings(&settings)?,
@@ -3656,6 +3675,7 @@ impl DockerExecutor {
     ) -> Result<Self, ExecutorError> {
         Self::validate_settings(&settings)?;
         Ok(Self {
+            refusal_sink: Default::default(),
             engine,
             state,
             tenant_policy: TenantNetworkPolicy::from_settings(&settings)?,
@@ -6331,7 +6351,11 @@ impl DockerExecutor {
                     return Err(agent_api::BusyRefusal(text).into());
                 }
                 let _guard = self.operation_lock.lock().await;
-                self.fail_unstarted(&workload_id)?;
+                let reason = final_reason(&state.borrow(), &error);
+                match reason {
+                    Some(reason) => self.refuse_unstarted(&workload_id, reason)?,
+                    None => self.fail_unstarted(&workload_id)?,
+                }
                 return Err(pull_refusal(&state.borrow(), error));
             }
         }
@@ -6962,6 +6986,47 @@ impl DockerExecutor {
             }
         }
         Ok(())
+    }
+
+    /// ADR-039 Amendment 9: the Agent's refusal sink. Set once, after the emitter exists.
+    pub fn set_refusal_sink(&self, sink: Arc<dyn agent_api::providerevents::RefusalSink>) {
+        let _ = self.refusal_sink.set(sink);
+    }
+
+    /// ADR-039 Amendment 9: the final refusal of a lease that has not started. With a sink set, the
+    /// refusal and its signed REFUSED entry are written in one step, once per lease, and the entry is
+    /// handed to the worker. Without one, or when the entry cannot be built, the workload is failed as before.
+    fn refuse_unstarted(
+        &self,
+        workload_id: &str,
+        reason: agent_api::attestation_payload::RefusalReason,
+    ) -> Result<()> {
+        let Some(sink) = self.refusal_sink.get() else {
+            return self.fail_unstarted(workload_id);
+        };
+        let lease_id = match self
+            .state
+            .workload(workload_id)
+            .ok()
+            .and_then(|record| record.lease_id.parse::<u64>().ok())
+        {
+            Some(lease_id) => lease_id,
+            None => return self.fail_unstarted(workload_id),
+        };
+        let entry = match sink.entry(workload_id, lease_id, reason) {
+            Ok(entry) => entry,
+            Err(error) => {
+                warn!(workload_id, %error, "the refusal entry could not be built; the lease is failed without it");
+                return self.fail_unstarted(workload_id);
+            }
+        };
+        match self.state.refuse_unstarted(workload_id, lease_id, &entry)? {
+            Some(id) => {
+                sink.queued(id, workload_id, lease_id, reason);
+                Ok(())
+            }
+            None => self.fail_unstarted(workload_id),
+        }
     }
 
     fn tenant_of_workload(&self, workload_id: &str) -> Option<[u8; 32]> {
@@ -7638,6 +7703,8 @@ mod tests {
         pull_started: StdMutex<HashMap<String, tokio::time::Instant>>,
         // CP2: the images whose pull is refused at once.
         failing_pulls: StdMutex<Vec<String>>,
+        // The images whose pull is refused as too large: an InvalidRequest, a final end.
+        too_large_pulls: StdMutex<Vec<String>>,
         // CP14: the fake disk's free and total bytes, and the images whose pull is extracting (no rate).
         disk: StdMutex<Option<DiskSpace>>,
         extracting: StdMutex<Vec<String>>,
@@ -7725,6 +7792,10 @@ mod tests {
             self.failing_pulls.lock().unwrap().push(image.to_string());
         }
 
+        fn refuse_pulls_too_large(&self, image: &str) {
+            self.too_large_pulls.lock().unwrap().push(image.to_string());
+        }
+
         fn trickle_pulls_of(&self, image: &str, rate: u64, total: u64) {
             self.trickles
                 .lock()
@@ -7804,6 +7875,17 @@ mod tests {
                     .unwrap()
                     .insert(image.to_string(), tokio::time::Instant::now());
                 tokio::time::sleep(Duration::from_millis(total * 1000 / rate)).await;
+            }
+            if self
+                .too_large_pulls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|large| large == image)
+            {
+                return Err(ExecutorError::InvalidRequest(format!(
+                    "pulling image {image} needs more than 10 GiB; the image is too large for this Agent, and the same image is never smaller"
+                )));
             }
             if self
                 .failing_pulls
@@ -10433,6 +10515,285 @@ mod tests {
         );
     }
 
+    /// ADR-039 Amendment 9: a sink that records what the executor hands over.
+    #[derive(Default)]
+    struct RecordingRefusals {
+        queued: StdMutex<
+            Vec<(
+                u64,
+                String,
+                u64,
+                agent_api::attestation_payload::RefusalReason,
+            )>,
+        >,
+        fail_entry: bool,
+    }
+
+    impl agent_api::providerevents::RefusalSink for RecordingRefusals {
+        fn entry(
+            &self,
+            workload_id: &str,
+            lease_id: u64,
+            reason: agent_api::attestation_payload::RefusalReason,
+        ) -> anyhow::Result<Vec<u8>> {
+            if self.fail_entry {
+                anyhow::bail!("no signer (test)");
+            }
+            Ok(format!("REFUSED {workload_id} {lease_id} {}", reason.as_str()).into_bytes())
+        }
+
+        fn queued(
+            &self,
+            id: u64,
+            workload_id: &str,
+            lease_id: u64,
+            reason: agent_api::attestation_payload::RefusalReason,
+        ) {
+            self.queued
+                .lock()
+                .unwrap()
+                .push((id, workload_id.to_string(), lease_id, reason));
+        }
+    }
+
+    /// A deploy for lease 7, so the refusal entry has a numeric lease.
+    fn refusal_request() -> DeployRequest {
+        let mut req = request_with_image(Uuid::new_v4(), '3');
+        req.lease_id = "7".to_string();
+        req
+    }
+
+    #[tokio::test]
+    async fn an_image_too_large_is_refused_once_with_its_entry_queued() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let sink = Arc::new(RecordingRefusals::default());
+        let executor = executor(engine.clone(), directory.path(), 8);
+        executor.set_refusal_sink(sink.clone());
+        let req = refusal_request();
+        let workload = req.workload_id.clone();
+        engine.refuse_pulls_too_large(&req.image);
+
+        let error = executor
+            .deploy_pulling_outside_lock(req.clone(), Some(tenant(1)))
+            .await
+            .expect_err("the image is too large");
+        assert!(error.downcast_ref::<agent_api::GaveUpRefusal>().is_some());
+        let state = executor.state.clone();
+        assert_eq!(
+            state.workload(&workload).unwrap().phase,
+            agent_core::local_state::WorkloadPhase::Failed
+        );
+        assert_eq!(state.lease_refused(&workload).unwrap(), Some(7));
+        let pending = state.pending_attestations().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].1,
+            format!("REFUSED {workload} 7 IMAGE_TOO_LARGE").into_bytes()
+        );
+        {
+            let queued = sink.queued.lock().unwrap();
+            assert_eq!(queued.len(), 1);
+            assert_eq!(queued[0].0, pending[0].0);
+            assert_eq!(
+                queued[0].3,
+                agent_api::attestation_payload::RefusalReason::ImageTooLarge
+            );
+        }
+
+        // A retried delivery for the same lease writes nothing more.
+        let _ = executor
+            .deploy_pulling_outside_lock(req, Some(tenant(1)))
+            .await;
+        assert_eq!(state.pending_attestations().unwrap().len(), 1);
+        assert_eq!(sink.queued.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_limit_is_refused_with_the_reason_other() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let sink = Arc::new(RecordingRefusals::default());
+        let executor = executor(engine.clone(), directory.path(), 8);
+        executor.set_refusal_sink(sink.clone());
+        let req = refusal_request();
+        let workload = req.workload_id.clone();
+        engine.trickle_pulls_of(&req.image, 1024 * 1024, 1024 * 1024 * 1024 * 1024);
+
+        executor
+            .deploy_pulling_outside_lock(req, Some(tenant(1)))
+            .await
+            .expect_err("the pull is given up at the start limit");
+        let state = executor.state.clone();
+        assert_eq!(state.lease_refused(&workload).unwrap(), Some(7));
+        let pending = state.pending_attestations().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].1,
+            format!("REFUSED {workload} 7 OTHER").into_bytes()
+        );
+        assert_eq!(
+            sink.queued.lock().unwrap()[0].3,
+            agent_api::attestation_payload::RefusalReason::Other
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_not_accepted_before_a_restart_is_sent_again_and_not_written_twice() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let req = refusal_request();
+        let workload = req.workload_id.clone();
+        engine.refuse_pulls_too_large(&req.image);
+        {
+            // Crash after the entry was queued, before the Control Plane accepted it.
+            let executor = executor(engine.clone(), directory.path(), 8);
+            executor.set_refusal_sink(Arc::new(RecordingRefusals::default()));
+            let _ = executor
+                .deploy_pulling_outside_lock(req.clone(), Some(tenant(1)))
+                .await;
+        }
+        // Restarted: the pending entry is still there, and it is what the worker sends again.
+        let state = open_local_state(directory.path());
+        assert_eq!(state.lease_refused(&workload).unwrap(), Some(7));
+        assert_eq!(state.pending_attestations().unwrap().len(), 1);
+        // The same delivery, sent again after the restart, writes nothing more.
+        let restarted = DockerExecutor::with_engine(
+            engine.clone(),
+            state.clone(),
+            ExecutorSettings {
+                max_workloads: 8,
+                ..Default::default()
+            },
+        )
+        .expect("executor");
+        let sink = Arc::new(RecordingRefusals::default());
+        restarted.set_refusal_sink(sink.clone());
+        let _ = restarted
+            .deploy_pulling_outside_lock(req, Some(tenant(1)))
+            .await;
+        assert_eq!(
+            state.pending_attestations().unwrap().len(),
+            1,
+            "one entry, not two"
+        );
+        assert!(sink.queued.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_accepted_refusal_is_not_written_again_after_a_restart() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let req = refusal_request();
+        engine.refuse_pulls_too_large(&req.image);
+        {
+            let executor = executor(engine.clone(), directory.path(), 8);
+            executor.set_refusal_sink(Arc::new(RecordingRefusals::default()));
+            let _ = executor
+                .deploy_pulling_outside_lock(req.clone(), Some(tenant(1)))
+                .await;
+            // The Control Plane accepted the entry: the worker removes it.
+            let state = executor.state.clone();
+            for (id, _) in state.pending_attestations().unwrap() {
+                state.remove_pending_attestation(id).unwrap();
+            }
+        }
+        let state = open_local_state(directory.path());
+        let restarted = DockerExecutor::with_engine(
+            engine.clone(),
+            state.clone(),
+            ExecutorSettings {
+                max_workloads: 8,
+                ..Default::default()
+            },
+        )
+        .expect("executor");
+        let sink = Arc::new(RecordingRefusals::default());
+        restarted.set_refusal_sink(sink.clone());
+        let _ = restarted
+            .deploy_pulling_outside_lock(req, Some(tenant(1)))
+            .await;
+        assert!(state.pending_attestations().unwrap().is_empty());
+        assert!(sink.queued.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refusal_whose_entry_cannot_be_built_still_fails_the_lease_without_a_mark() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let sink = Arc::new(RecordingRefusals {
+            fail_entry: true,
+            ..Default::default()
+        });
+        let executor = executor(engine.clone(), directory.path(), 8);
+        executor.set_refusal_sink(sink.clone());
+        let req = refusal_request();
+        let workload = req.workload_id.clone();
+        engine.refuse_pulls_too_large(&req.image);
+        let error = executor
+            .deploy_pulling_outside_lock(req, Some(tenant(1)))
+            .await
+            .expect_err("still refused");
+        assert!(error.downcast_ref::<agent_api::GaveUpRefusal>().is_some());
+        let state = executor.state.clone();
+        assert_eq!(
+            state.workload(&workload).unwrap().phase,
+            agent_core::local_state::WorkloadPhase::Failed
+        );
+        assert_eq!(state.lease_refused(&workload).unwrap(), None);
+        assert!(state.pending_attestations().unwrap().is_empty());
+        assert!(sink.queued.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn without_a_sink_or_for_a_counted_end_no_refusal_is_written() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 8);
+        let req = refusal_request();
+        let workload = req.workload_id.clone();
+        engine.refuse_pulls_too_large(&req.image);
+        let _ = executor
+            .deploy_pulling_outside_lock(req, Some(tenant(1)))
+            .await;
+        let state = executor.state.clone();
+        assert_eq!(
+            state.workload(&workload).unwrap().phase,
+            agent_core::local_state::WorkloadPhase::Failed
+        );
+        assert_eq!(
+            state.lease_refused(&workload).unwrap(),
+            None,
+            "no sink, no mark"
+        );
+        assert!(state.pending_attestations().unwrap().is_empty());
+
+        // A counted end is one try of ten, not a refusal: nothing is written for it.
+        let sink = Arc::new(RecordingRefusals::default());
+        let counted_dir = tempfile::tempdir().expect("directory");
+        let counted_engine = Arc::new(FakeEngine::default());
+        let counted = executor_with_sink(counted_engine.clone(), counted_dir.path(), sink.clone());
+        let req = refusal_request();
+        let workload = req.workload_id.clone();
+        counted_engine.fail_pulls_of(&req.image);
+        let _ = counted
+            .deploy_pulling_outside_lock(req, Some(tenant(1)))
+            .await;
+        assert_eq!(counted.state.lease_refused(&workload).unwrap(), None);
+        assert!(counted.state.pending_attestations().unwrap().is_empty());
+        assert!(sink.queued.lock().unwrap().is_empty());
+    }
+
+    fn executor_with_sink(
+        engine: Arc<FakeEngine>,
+        path: &std::path::Path,
+        sink: Arc<RecordingRefusals>,
+    ) -> DockerExecutor {
+        let executor = executor(engine, path, 8);
+        executor.set_refusal_sink(sink);
+        executor
+    }
+
     fn tenant(byte: u8) -> TenantAccount {
         TenantAccount::from_committed_lease([byte; 32])
     }
@@ -12000,6 +12361,7 @@ mod tests {
             workloads.push((workload_id, container));
         }
         let real = Arc::new(DockerExecutor {
+            refusal_sink: Default::default(),
             engine: Arc::new(engine),
             ..fake
         });
@@ -17525,6 +17887,7 @@ mod tests {
         fake.deploy(workload).await.expect("record");
         let engine = docker_28_stats_server(vec![Some(1), Some(1_001), None, Some(1_031)]).await;
         let executor = DockerExecutor {
+            refusal_sink: Default::default(),
             engine: Arc::new(engine),
             ..fake
         };
@@ -17651,6 +18014,7 @@ mod tests {
         record.container_id = Some(container.clone());
         fake.state.store_workload(&record).expect("store");
         let real = DockerExecutor {
+            refusal_sink: Default::default(),
             engine: Arc::new(engine),
             ..fake
         };

@@ -17,17 +17,18 @@ func activeExport(p testSigner) blockchainbridge.TenantExport {
 	return export
 }
 
-const refusedJSON = `{"layout":2,"reason":"NO_ROOM","state":"REFUSED"}`
+const refusedJSON = `{"layout":2,"reason":"OTHER","state":"REFUSED"}`
 
 // A REFUSED entry is decoded only in its canonical form, with a known reason.
 func TestARefusedEntryIsDecodedOnlyWhenCanonical(t *testing.T) {
 	p, err := DecodePayload([]byte(refusedJSON))
-	if err != nil || p.State != "REFUSED" || p.RefusedReason != "NO_ROOM" {
+	if err != nil || p.State != "REFUSED" || p.RefusedReason != "OTHER" {
 		t.Fatalf("canonical REFUSED: %+v %v", p, err)
 	}
 	for _, raw := range []string{
 		`{"layout":2,"reason":"SOMETHING_NEW","state":"REFUSED"}`,
-		`{"layout":2,"reason":"NO_ROOM","state":"REFUSED","path":"/var/lib"}`,
+		`{"layout":2,"reason":"NO_ROOM","state":"REFUSED"}`,
+		`{"layout":2,"reason":"OTHER","state":"REFUSED","path":"/var/lib"}`,
 		`{"layout":2,"state":"REFUSED"}`,
 	} {
 		if _, err := DecodePayload([]byte(raw)); err == nil {
@@ -56,14 +57,14 @@ func TestARefusedLeaseWithNoRunningReadsAsRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.State != "REFUSED" || got.Refusal == nil || got.Refusal.Reason != "NO_ROOM" || got.Refusal.Sequence != 1 {
-		t.Fatalf("want REFUSED with NO_ROOM: %+v", got)
+	if got.State != "REFUSED" || got.Refusal == nil || got.Refusal.Reason != "OTHER" || got.Refusal.Sequence != 1 {
+		t.Fatalf("want REFUSED with OTHER: %+v", got)
 	}
 	if got.Verdict == VerdictVerified {
 		t.Fatalf("a refused lease is not verified")
 	}
 	joined := strings.Join(got.Reasons, "; ")
-	if !strings.Contains(joined, "refused the lease (NO_ROOM)") || strings.Contains(joined, "no RUNNING entry") {
+	if !strings.Contains(joined, "refused the lease (OTHER)") || strings.Contains(joined, "no RUNNING entry") {
 		t.Fatalf("the reason must name the refusal: %q", joined)
 	}
 }
@@ -102,7 +103,7 @@ func TestARefusalDoesNotDropTheRestOfTheLog(t *testing.T) {
 // A log that is not readable gives no refusal, and the error is returned, never a "not refused".
 func TestAnUnreadableRefusalGivesNoVerdict(t *testing.T) {
 	p := newSigner(t)
-	entries := chainOf(p, testLease, anchorHash, [2]string{"REFUSED", `{"layout":2,"reason":"NO_ROOM","state":"REFUSED","x":1}`})
+	entries := chainOf(p, testLease, anchorHash, [2]string{"REFUSED", `{"layout":2,"reason":"OTHER","state":"REFUSED","x":1}`})
 	if _, err := Observe(entries, activeExport(p), opts(p.PublicKey())); err == nil {
 		t.Fatalf("an entry that is not canonical must be an error, not a reading")
 	}

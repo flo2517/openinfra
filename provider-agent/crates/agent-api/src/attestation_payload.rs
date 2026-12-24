@@ -136,36 +136,21 @@ pub fn lease_end_notice(planned_stop_block: u64) -> Vec<u8> {
     .into_bytes()
 }
 
-/// Why a lease was refused before it started (ADR-039 Amendment 9). Written in a
-/// REFUSED entry, once per lease, only for a final refusal. A closed list: a
-/// reader that does not know a code still reads the entry as a refusal.
+/// Why a lease was refused before it started (ADR-039 Amendment 9). Written in a REFUSED entry, once per
+/// lease, only for a final refusal. A closed list with a writer for each code: a code is added here only
+/// when a final refusal writes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefusalReason {
-    /// Image layers are off on this Agent, so the spec cannot be run here.
-    LayersOff,
-    /// The image digest or signature did not match what the spec names.
-    ImageRefused,
-    /// The image is larger than this Agent can ever accept.
+    /// The image is larger than this Agent can ever accept (CP28 (c)).
     ImageTooLarge,
-    /// The image can never fit above the disk floor on this Agent.
-    NoRoom,
-    /// The database block was refused.
-    DatabaseRefused,
-    /// The secrets block was refused.
-    SecretRefused,
-    /// Any other final refusal.
+    /// The lease's start limit passed before the image was ready.
     Other,
 }
 
 impl RefusalReason {
     pub fn as_str(self) -> &'static str {
         match self {
-            RefusalReason::LayersOff => "LAYERS_OFF",
-            RefusalReason::ImageRefused => "IMAGE_REFUSED",
             RefusalReason::ImageTooLarge => "IMAGE_TOO_LARGE",
-            RefusalReason::NoRoom => "NO_ROOM",
-            RefusalReason::DatabaseRefused => "DATABASE_REFUSED",
-            RefusalReason::SecretRefused => "SECRET_REFUSED",
             RefusalReason::Other => "OTHER",
         }
     }
@@ -268,7 +253,7 @@ mod vector_tests {
             String::from_utf8(stopped(StopReason::Abandoned)).unwrap(),
             String::from_utf8(notice(NoticeCause::EscrowExhausted, 1_700_000_000)).unwrap(),
             String::from_utf8(lease_end_notice(123_456)).unwrap(),
-            String::from_utf8(refused(RefusalReason::NoRoom)).unwrap(),
+            String::from_utf8(refused(RefusalReason::Other)).unwrap(),
         ];
         assert_eq!(want, got.iter().map(|s| s.as_str()).collect::<Vec<_>>());
     }

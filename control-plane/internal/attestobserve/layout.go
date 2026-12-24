@@ -28,11 +28,11 @@ type Payload struct {
 	RefusedReason    string // REFUSED: a code from RefusedReasons
 }
 
-// RefusedReasons is the closed list of REFUSED reason codes (ADR-039 Amendment 9).
-// A code outside it is not a canonical entry.
+// RefusedReasons is the closed list of REFUSED reason codes (ADR-039 Amendment 9). A code is added
+// only with its writer. A code outside the list is not a canonical entry.
 var RefusedReasons = map[string]bool{
-	"LAYERS_OFF": true, "IMAGE_REFUSED": true, "IMAGE_TOO_LARGE": true, "NO_ROOM": true,
-	"DATABASE_REFUSED": true, "SECRET_REFUSED": true, "OTHER": true,
+	"IMAGE_TOO_LARGE": true,
+	"OTHER":           true,
 }
 
 // ErrPayload is returned for any payload that is not exactly one layout 2 value.
