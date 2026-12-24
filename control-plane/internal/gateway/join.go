@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"sync"
 )
 
@@ -129,9 +130,18 @@ func (j *Joined) FinalizedView(ctx context.Context, consumer, commitment [32]byt
 	kept := make(map[uint64]Target, len(view.Targets))
 	for lease, t := range view.Targets {
 		r, ok := j.declared.routes[lease]
-		// No record in the view (no verified, live record at this head) opens nothing; a
-		// record on another port than the declared one opens nothing (ADR-069 Amendment 3).
-		if !ok || !r.open || r.expiry <= view.Number || r.port != t.Port {
+		// No record in the view (no verified, live record at this head) opens nothing.
+		if !ok || !r.open || r.expiry <= view.Number {
+			continue
+		}
+		// A version 1 record names no container: it opens nothing. The declared port C
+		// must be the record's container_port (ADR-069 Amendment 5 §4).
+		if t.ContainerPort == 0 {
+			log.Printf("gateway: lease %d has no route: its endpoint record names no container port (version 1)", lease)
+			continue
+		}
+		if r.port != t.ContainerPort {
+			log.Printf("gateway: lease %d has no route: its record's container port %d is not the declared port %d", lease, t.ContainerPort, r.port)
 			continue
 		}
 		kept[lease] = t

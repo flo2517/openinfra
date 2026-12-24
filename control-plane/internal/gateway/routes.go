@@ -18,10 +18,20 @@ import (
 // proof is checked against (GP4: the key comes from chain state, not the Agent).
 type Target struct {
 	Endpoint string
-	Port     uint16 // the port of the signed record (the join compares it with the declared port)
-	Account  [32]byte
-	Genesis  [32]byte
-	Key      []byte
+	Port     uint16 // P: the host port the Agent published for the lease (the record's port)
+	// ContainerPort is C, the record's container_port (version 2). Zero for a version 1
+	// record, which names no container and so routes to nothing (ADR-069 Amendment 5 §4).
+	ContainerPort uint16
+	Account       [32]byte
+	Genesis       [32]byte
+	Key           []byte
+}
+
+// TargetOf takes the address of a verified record: the endpoint the gateway dials (host_port),
+// P and C, and the provider's account and the genesis the record was checked against. The
+// composite key comes from the chain, never from the record, so the caller fills Key.
+func TargetOf(r LeaseRecord) Target {
+	return Target{Endpoint: r.HostPort, Port: r.Port, ContainerPort: r.ContainerPort, Account: r.Provider, Genesis: r.Genesis}
 }
 
 // FinalizedView is what the chain says about one group at one finalized block.

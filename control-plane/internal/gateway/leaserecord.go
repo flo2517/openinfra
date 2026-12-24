@@ -13,12 +13,17 @@ package gateway
 //	genesis       32
 //	lease_id      u64
 //	provider      32
-//	port          u16
+//	port          u16 (P, the host port the Agent published for the lease)
+//	container_port u16 (C, version 2 only: the container port the tenant declared)
 //	key_fingerprint 32
 //	signed_at     u64 unix seconds
 //	lifetime      u32 seconds, at most MaxLeaseRecordLifetime
 //	host_port_len u32, at most MaxLeaseHostPort
 //	host_port     ASCII "literal-IP:port"
+//
+// Version 2 (ADR-069 Amendment 5 §4) adds container_port after port, and its version byte is 2.
+// A record with no container port is version 1; a version 1 record routes to nothing, because
+// the gateway routes only to a container whose port the tenant declared.
 //
 // The wire form is the signed bytes followed by a 64-byte Ed25519 signature over them.
 
@@ -35,10 +40,11 @@ import (
 const (
 	leaseRecordDomain        = "openinfra/ingress-endpoint/v1\x00"
 	leaseRecordVersion       = 1
+	leaseRecordVersion2      = 2
 	MaxLeaseRecordLifetime   = 3600
 	MaxLeaseHostPort         = 64
 	leaseRecordFutureSkew    = 60 // seconds a signed_at may lead the reader's clock
-	leaseRecordSignedMaxSize = 217
+	leaseRecordSignedMaxSize = 219
 	leaseRecordWireMaxSize   = leaseRecordSignedMaxSize + ed25519.SignatureSize
 )
 
@@ -52,6 +58,7 @@ type LeaseRecord struct {
 	LeaseID        uint64
 	Provider       [32]byte
 	Port           uint16
+	ContainerPort  uint16 // version 2 only; 0 means version 1 (no container port)
 	KeyFingerprint [32]byte
 	SignedAt       uint64
 	Lifetime       uint32
@@ -62,11 +69,18 @@ type LeaseRecord struct {
 func (r LeaseRecord) SignedBytes() []byte {
 	b := make([]byte, 0, leaseRecordSignedMaxSize)
 	b = append(b, leaseRecordDomain...)
-	b = append(b, leaseRecordVersion)
+	if r.ContainerPort != 0 {
+		b = append(b, leaseRecordVersion2)
+	} else {
+		b = append(b, leaseRecordVersion)
+	}
 	b = append(b, r.Genesis[:]...)
 	b = binary.LittleEndian.AppendUint64(b, r.LeaseID)
 	b = append(b, r.Provider[:]...)
 	b = binary.LittleEndian.AppendUint16(b, r.Port)
+	if r.ContainerPort != 0 {
+		b = binary.LittleEndian.AppendUint16(b, r.ContainerPort)
+	}
 	b = append(b, r.KeyFingerprint[:]...)
 	b = binary.LittleEndian.AppendUint64(b, r.SignedAt)
 	b = binary.LittleEndian.AppendUint32(b, r.Lifetime)
@@ -170,9 +184,10 @@ func parseSigned(b []byte) (LeaseRecord, []byte, error) {
 		return out, true
 	}
 	v, ok := take(1)
-	if !ok || v[0] != leaseRecordVersion {
+	if !ok || (v[0] != leaseRecordVersion && v[0] != leaseRecordVersion2) {
 		return r, nil, ErrLeaseRecord
 	}
+	version := v[0]
 	f, ok := take(32)
 	if !ok {
 		return r, nil, ErrLeaseRecord
@@ -193,6 +208,16 @@ func parseSigned(b []byte) (LeaseRecord, []byte, error) {
 		return r, nil, ErrLeaseRecord
 	}
 	r.Port = binary.LittleEndian.Uint16(f)
+	if version == leaseRecordVersion2 {
+		f, ok = take(2)
+		if !ok {
+			return r, nil, ErrLeaseRecord
+		}
+		r.ContainerPort = binary.LittleEndian.Uint16(f)
+		if r.ContainerPort == 0 {
+			return r, nil, ErrLeaseRecord // version 2 always names a container port
+		}
+	}
 	f, ok = take(32)
 	if !ok {
 		return r, nil, ErrLeaseRecord
