@@ -101,7 +101,7 @@ func TestSweepReadsEachLeaseOnce(t *testing.T) {
 	if err := server.logGrants.Put(5, []byte("frame"), ^uint64(0), testConsumerAccount()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := server.orders.Put(5, 1, []byte("order"), 0); err != nil {
+	if _, err := server.orders.Put(5, testConsumerAccount(), 1, []byte("order"), 0); err != nil {
 		t.Fatal(err)
 	}
 	validator.stateReads = 0
