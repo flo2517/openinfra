@@ -187,6 +187,28 @@ impl<T> EpochChain for T where
 {
 }
 
+/// The Agent's chain verifier, read as the admission's chain: the same source the delivery reads.
+pub struct VerifierChain(pub std::sync::Arc<dyn agent_chain::verifier::ChainVerifier>);
+
+#[async_trait::async_trait]
+impl agent_chain::epoch_reader::FinalizedStorage for VerifierChain {
+    async fn read_storage_finalized(&self, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        agent_chain::verifier::ChainVerifier::read_storage_finalized(self.0.as_ref(), key)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[async_trait::async_trait]
+impl FinalizedHeight for VerifierChain {
+    async fn finalized_number(&self) -> Result<u64, String> {
+        agent_chain::verifier::ChainVerifier::finalized_head(self.0.as_ref())
+            .await
+            .map(|head| head.number)
+            .map_err(|e| e.to_string())
+    }
+}
+
 /// The production database admission (ADR-075, Amendments 1 and 2). It creates a database through
 /// `place` and removes it through `withdraw`. It refuses without an epoch source, and it creates
 /// nothing while `enabled` is false: `place` refuses a block when the flag is off (ADR-058).
