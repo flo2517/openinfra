@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"sync"
@@ -161,6 +162,7 @@ func (in *Intake) serve(w http.ResponseWriter, r *http.Request) {
 		// GI4: a chain read that failed is not a refusal of the declaration.
 		w.WriteHeader(http.StatusServiceUnavailable)
 	case err != nil:
+		log.Printf("gateway: intake refused a declaration for lease %d: %s", d.Lease, dec.Reason)
 		w.WriteHeader(http.StatusConflict)
 	case dec.Open:
 		w.WriteHeader(http.StatusNoContent)

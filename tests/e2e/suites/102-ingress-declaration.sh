@@ -10,10 +10,8 @@
 #   5. the tenant withdraws it (a later revision whose expiry is the finalized head);
 #   6. another wallet is not the lease's consumer: its declaration for the same lease is refused.
 #
-# Steps 7 to 9 (the HTTP request through the gateway, its checks, and the request after the withdrawal,
-# which must be refused) are written but gated by SUITE_102_REQUEST=1. They stay off until the Agent's
-# side of the last hop (the Agent's listening side and its per-line relay, ADR-069 Amendment 5) is on
-# the stack, so a plain run stops after step 6 and says so.
+# Steps 7 to 9 run the HTTP request through the gateway, its checks, and the request after the
+# withdrawal, which must be refused. Every refusal is recognised by its own cause, not by "not 200".
 #
 # Units: a declaration's expiry is a block number. The relay line the Agent receives carries its
 # not_after in Unix seconds, which is a different number; do not pass the block number there.
@@ -338,20 +336,37 @@ log "withdraw: $(grep 'gateway intake answered' <<<"$withdraw_out")"
 sleep 5
 # The gateway cuts the route once a finalized block and its refresh have seen the withdrawal (ADR-069
 # Amendment 3: within 2 finalized blocks and one refresh): wait on the refusal itself, not a fixed sleep.
-route_refused() { [[ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "http://127.0.0.1:${gateway_port}/" || true)" != "200" ]]; }
-wait_until 150 5 "the gateway to refuse the request after the withdrawal" route_refused || true
+# The gateway's own answer for a lease with no route: it closes the connection without an HTTP answer
+# (curl prints 000) and logs "no routable replica". Both are checked, and the process must still be
+# alive, so a gateway that died cannot pass as a refusal.
+no_route_count() { grep -c 'connection closed, no routable replica' "$gateway_log" 2>/dev/null || true; }
+no_route_before="$(no_route_count)"
+route_no_route() {
+  curl -s -o /dev/null --max-time 20 "http://127.0.0.1:${gateway_port}/" || true
+  [[ "$(no_route_count)" -gt "$no_route_before" ]]
+}
+wait_until 150 5 "the gateway to log no route after the withdrawal" route_no_route \
+  || fail "the gateway did not log 'no routable replica' after the withdrawal"
 withdrawn_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "http://127.0.0.1:${gateway_port}/" || true)"
-[[ "$withdrawn_code" != "200" ]] || fail "the request still reached the container after the withdrawal"
-log "after the withdrawal the request is refused ($withdrawn_code)"
+[[ "$withdrawn_code" == "000" ]] || fail "after the withdrawal the gateway answered $withdrawn_code, not a closed connection (000)"
+kill -0 "$gateway_pid" 2>/dev/null || fail "the gateway process is not alive after the withdrawal"
+log "after the withdrawal the gateway closed the connection (000), logged no route, and is alive"
 
 # --- step 6: another wallet is not the lease's consumer ---------------------
 other_seed="$stack_dir/other.key"
 head -c 32 /dev/urandom >"$other_seed" && chmod 600 "$other_seed"
 other_state="$stack_dir/other-state.json"
+other_refusals_before="$(grep -c "intake refused a declaration for lease $lease: the key is not the lease's consumer" "$gateway_log" || true)"
 other_out="$(ingress declare --wallet "$other_seed" --chain "$chain_rpc" --mailbox "$mailbox_url" \
   --intake "$intake_url" --lease "$lease" --state "$other_state" --genesis "$genesis" \
   --gateway "$gw_account" --label shop --port 8080 --expiry "$expiry")" \
   && fail "a declaration by another wallet was accepted: $other_out"
-log "a declaration by another wallet for lease $lease: refused"
+# The refusal must be the consumer check: the intake answers 409 and logs that reason for this lease.
+grep -q "gateway intake answered 409" <<<"$other_out" \
+  || fail "a declaration by another wallet was not refused by the intake with 409: $other_out"
+other_refusals_after="$(grep -c "intake refused a declaration for lease $lease: the key is not the lease's consumer" "$gateway_log" || true)"
+[[ "$other_refusals_after" -gt "$other_refusals_before" ]] \
+  || fail "the gateway did not log the consumer refusal for lease $lease"
+log "a declaration by another wallet for lease $lease: refused by the consumer check (409)"
 
 log "suite 102: steps 1 to 9 passed on lease $lease"
