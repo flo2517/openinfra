@@ -109,10 +109,15 @@ docker run --rm --network host --ipc=host --user "$(id -u):$(id -g)" -e HOME=/tm
 # The real dashboard (served by the Control Plane, not a release tree): load it
 # once so the worker installs and takes control, cut the network, reload.
 offline_dir="$repo_root/tests/e2e/lib/offline-check"
+# The cache name lives in the dashboard's sw.js; the check reads it from there,
+# so a version bump in the worker cannot leave the check looking for the old one.
+sw_file="$repo_root/control-plane/internal/dashboard/assets/sw.js"
+cache_name=$(sed -n "s/^const CACHE_NAME = '\([^']*\)';.*/\1/p" "$sw_file" | head -1)
+[[ -n "$cache_name" ]] || fail "sw.js has no CACHE_NAME constant for the offline check (ADR-037 §10)"
 docker run --rm --network host --ipc=host --user "$(id -u):$(id -g)" -e HOME=/tmp \
   -v "$offline_dir:/pkg:ro" "$csp_image" \
-  sh -c 'cp -r /pkg /tmp/check && cd /tmp/check && npm install --ignore-scripts --no-audit --no-fund playwright-core@1.63.0 >/tmp/npm.log 2>&1 || { cat /tmp/npm.log; exit 3; }; exec node check.mjs "$1"' _ \
-  "http://${control_plane_http}/dashboard/" \
+  sh -c 'cp -r /pkg /tmp/check && cd /tmp/check && npm install --ignore-scripts --no-audit --no-fund playwright-core@1.63.0 >/tmp/npm.log 2>&1 || { cat /tmp/npm.log; exit 3; }; exec node check.mjs "$1" "$2"' _ \
+  "http://${control_plane_http}/dashboard/" "$cache_name" \
   || fail "the dashboard did not load offline from its service-worker cache (ADR-037 §10)"
 log "§10: the dashboard shell loads offline from its service-worker cache"
 
