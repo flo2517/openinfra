@@ -451,6 +451,8 @@ const PHASE_SILENCE: std::time::Duration = std::time::Duration::from_secs(120);
 struct PullProgress {
     // Bytes so far per layer, for the layers that have not completed.
     downloading: HashMap<String, i64>,
+    // The last status Docker sent, kept so a silent pull names what it was doing when it stopped.
+    last_status: String,
 }
 
 impl PullProgress {
@@ -458,6 +460,7 @@ impl PullProgress {
     fn observe(&mut self, info: &bollard::models::CreateImageInfo) -> bool {
         let id = info.id.clone().unwrap_or_default();
         let status = info.status.as_deref().unwrap_or("");
+        self.last_status = status.to_string();
         if status.starts_with("Downloading") || status.starts_with("Pulling fs layer") {
             let current = info
                 .progress_detail
@@ -951,14 +954,24 @@ impl BollardEngine {
         let pull = async {
             let mut progress = PullProgress::default();
             // The first event is bounded too: the manifest fetch is a download.
-            let mut deadline = tokio::time::Instant::now() + DOWNLOAD_SILENCE;
+            // The silence in force for the current deadline. It is the limit that expires, so the
+            // error names it, not the limit a later status would give.
+            let mut silence = DOWNLOAD_SILENCE;
+            let mut deadline = tokio::time::Instant::now() + silence;
             loop {
                 match tokio::time::timeout_at(deadline, stream.next()).await {
                     Err(_) => {
+                        // Logged so a native run shows which status the silent pull last sent.
+                        warn!(
+                            image,
+                            ?silence,
+                            last_status = %progress.last_status,
+                            "image pull made no progress; failing it"
+                        );
                         return Err(ExecutorError::Engine(format!(
-                            "no progress for {:?} pulling image {image}",
-                            progress.limit()
-                        )))
+                            "no progress for {silence:?} pulling image {image} (last status: {})",
+                            progress.last_status
+                        )));
                     }
                     Ok(None) => return Ok(()),
                     Ok(Some(event)) => {
@@ -966,7 +979,8 @@ impl BollardEngine {
                             ExecutorError::Engine(format!("pulling image {image}: {error}"))
                         })?;
                         if progress.observe(&info) {
-                            deadline = tokio::time::Instant::now() + progress.limit();
+                            silence = progress.limit();
+                            deadline = tokio::time::Instant::now() + silence;
                         }
                     }
                 }
