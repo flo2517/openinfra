@@ -7,7 +7,8 @@ use agent_api::proto::DatabaseBlock;
 use agent_core::epoch_fence::{EpochFence, Observation};
 use agent_core::local_state::Reservation;
 use agent_core::local_state::{
-    LocalState, VolumeMount, VolumeRetention, WorkloadPhase, WorkloadRecord, WorkloadRuntime,
+    LocalState, VerifiedDeploy, VolumeMount, VolumeRetention, WorkloadPhase, WorkloadRecord,
+    WorkloadRuntime,
 };
 use agent_core::tenant::TenantAccount;
 use agent_executor::{ContainerEngine, DiskQuota, SecretStore, TenantNetworkPolicy};
@@ -166,6 +167,7 @@ pub async fn place(
     block: Option<&DatabaseBlock>,
     lease_id: &str,
     lease_end: i64,
+    resource_hash: [u8; 32],
     tenant: TenantAccount,
     now_ms: u64,
 ) -> Result<Option<(PgInstance, EpochFence<String>)>, PgError> {
@@ -216,7 +218,7 @@ pub async fn place(
                 .into(),
         ));
     }
-    let record = database_record(block, &spec, lease_id, lease_end, &tenant);
+    let record = database_record(block, &spec, lease_id, lease_end, resource_hash, &tenant);
     // ADR-075 Amendment 2: one database per (tenant, group id) on this Agent. Checked before anything is
     // reserved; claimed below, just before the container is created.
     let group = agent_chain::epoch_reader::check_group_id(&block.group_id)
@@ -576,9 +578,11 @@ fn database_record(
     spec: &PgSpec,
     lease_id: &str,
     lease_end: i64,
+    resource_hash: [u8; 32],
     tenant: &TenantAccount,
 ) -> WorkloadRecord {
     use sha2::{Digest, Sha256};
+    // The local fingerprint of the block. It is not the chain's commitment, which is `resource_hash`.
     let mut h = Sha256::new();
     h.update(block.image.as_bytes());
     h.update(block.username.as_bytes());
@@ -588,20 +592,28 @@ fn database_record(
     h.update(block.nano_cpus.to_be_bytes());
     h.update(block.pids_limit.to_be_bytes());
     h.update(&block.server_key);
-    let mut spec_hash = [0u8; 32];
-    spec_hash.copy_from_slice(&h.finalize());
+    let mut block_fingerprint = [0u8; 32];
+    block_fingerprint.copy_from_slice(&h.finalize());
     WorkloadRecord {
         workload_id: crate::database_secret_key(spec.workload_id),
         tenant: Some(tenant.account()),
         lease_id: lease_id.to_string(),
         image: block.image.clone(),
-        spec_hash,
+        spec_hash: block_fingerprint,
         container_id: None,
         vm_handle: None,
         tenant_network: false,
         tenant_key: None,
         volume_uuid: None,
-        verified_deploy: None,
+        // The finalized lease's commitment, as a workload's verified deploy has it: the chain sweep
+        // compares it with the lease. The figures are the block's own, rounded up.
+        verified_deploy: Some(VerifiedDeploy {
+            commitment: resource_hash,
+            cpu_millicores: (block.nano_cpus.max(0) as u64).div_ceil(1_000_000) as u32,
+            ram_mb: (block.memory_bytes.max(0) as u64).div_ceil(1 << 20),
+            storage_gb: block.storage_bytes.div_ceil(1 << 30),
+            network_mb_per_second: 0,
+        }),
         chain: None,
         runtime: WorkloadRuntime::Container,
         phase: WorkloadPhase::Provisioning,

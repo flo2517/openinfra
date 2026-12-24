@@ -266,6 +266,7 @@ impl agent_api::specdelivery::DatabaseAdmission for PgDatabaseAdmission {
             Some(block),
             &lease.lease_id,
             lease.lease_end_unix,
+            lease.resource_hash,
             lease.tenant,
             now_ms,
         )

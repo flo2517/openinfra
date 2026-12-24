@@ -72,6 +72,9 @@ pub struct VerifiedDatabaseLease {
     pub lease_id: String,
     pub tenant: TenantAccount,
     pub lease_end_unix: i64,
+    /// The finalized lease's resource hash: the commitment of the whole signed spec, database block
+    /// included. The database record keeps it, as a workload's verified deploy does.
+    pub resource_hash: [u8; 32],
 }
 
 #[async_trait]
@@ -819,6 +822,7 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             lease_id: lease_id.to_string(),
             tenant,
             lease_end_unix: request.lease_end.as_ref().map(|t| t.seconds).unwrap_or(0),
+            resource_hash: lease.resource_hash,
         };
         if let Some(block) = request.database.as_ref() {
             check_database_within_commitment(block, request.limits.as_ref(), &scheduled, lease_id)?;
