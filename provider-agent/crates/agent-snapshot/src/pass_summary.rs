@@ -13,7 +13,8 @@
 //! content_root[32] | pass_salt[32] | u8 consistency (1 CRASH, 2 QUIESCED) | u8 reserved=0 |
 //! u32 chunk_count | chunk_count × (u32 index | ciphertext_digest[32] | u64 ciphertext_len)`
 
-use crate::seal::{ChunkInfo, BLOCKS_PER_CHUNK, BLOCK_SIZE};
+use crate::order::SnapshotOrder;
+use crate::seal::{self, ChunkInfo, BLOCKS_PER_CHUNK, BLOCK_SIZE};
 
 /// The summary's magic. Not the manifest's: a summary is never read as a manifest.
 pub const SUMMARY_MAGIC: &[u8; 8] = b"OISNAPSM";
@@ -79,6 +80,31 @@ impl<'a> Cursor<'a> {
 }
 
 impl PassSummary {
+    /// The summary of a finished pass (ADR-057 Amendment 9). Every pass pauses the workload that mounts
+    /// the volume, so the consistency it achieves is CRASH. An order that asks for another consistency
+    /// is refused, and the tenant refuses a summary whose consistency differs from its order.
+    pub fn of_pass(order: &SnapshotOrder, pass: &seal::Summary) -> Result<Self, SummaryError> {
+        if order.consistency != CONSISTENCY_CRASH {
+            return Err(SummaryError(
+                "the pass achieves CRASH consistency only; the order asks for another",
+            ));
+        }
+        let summary = PassSummary {
+            snapshot_id: order.snapshot_id,
+            chain_genesis: order.chain_genesis,
+            lease_id: order.lease_id,
+            order_sequence: order.sequence,
+            volume_id: order.volume_id,
+            stream_len: pass.stream_len,
+            content_root: pass.content_root,
+            pass_salt: pass.pass_salt,
+            consistency: CONSISTENCY_CRASH,
+            chunks: pass.chunks.clone(),
+        };
+        summary.check()?;
+        Ok(summary)
+    }
+
     /// The canonical bytes. Refuses exactly what [`PassSummary::decode`] refuses.
     pub fn encode(&self) -> Result<Vec<u8>, SummaryError> {
         self.check()?;
@@ -313,5 +339,72 @@ mod tests {
         let mut bad_consistency = one_chunk();
         bad_consistency.consistency = 3;
         assert!(bad_consistency.encode().is_err());
+    }
+}
+
+#[cfg(test)]
+mod of_pass_tests {
+    use super::*;
+    use crate::order::SnapshotOrder;
+    use crate::seal::Summary;
+
+    fn order(consistency: u8) -> SnapshotOrder {
+        SnapshotOrder {
+            chain_genesis: [0x41; 32],
+            provider_id: [0x42; 32],
+            lease_id: 4,
+            volume_id: [0x61; 32],
+            snapshot_id: [0x22; 32],
+            sequence: 1,
+            consistency,
+            expires_at_block: 100,
+            dek_wrapper: vec![1],
+            tenant_public_key: vec![2],
+            signature: vec![3],
+        }
+    }
+
+    fn pass() -> Summary {
+        Summary {
+            stream_len: 5000,
+            content_root: [0x71; 32],
+            pass_salt: [0x33; 32],
+            chunks: vec![ChunkInfo {
+                index: 0,
+                digest: [0x81; 32],
+                len: 2 * 4112,
+            }],
+        }
+    }
+
+    /// The summary takes its identity from the order and its facts from the pass, and it
+    /// is the one-chunk vector's content.
+    #[test]
+    fn a_finished_pass_becomes_the_summary_of_its_order() {
+        let summary = PassSummary::of_pass(&order(CONSISTENCY_CRASH), &pass()).unwrap();
+        assert_eq!(summary.snapshot_id, [0x22; 32]);
+        assert_eq!(summary.chain_genesis, [0x41; 32]);
+        assert_eq!(summary.lease_id, 4);
+        assert_eq!(summary.order_sequence, 1);
+        assert_eq!(summary.volume_id, [0x61; 32]);
+        assert_eq!(summary.pass_salt, [0x33; 32]);
+        assert_eq!(summary.consistency, CONSISTENCY_CRASH);
+        let bytes = summary.encode().unwrap();
+        assert_eq!(PassSummary::decode(&bytes).unwrap(), summary);
+    }
+
+    /// No pass achieves QUIESCED, so an order that asks for it is refused rather than
+    /// answered with a CRASH summary in its place.
+    #[test]
+    fn an_order_for_another_consistency_is_refused() {
+        assert!(PassSummary::of_pass(&order(CONSISTENCY_QUIESCED), &pass()).is_err());
+    }
+
+    /// A pass whose chunk list is not the canonical cut of its stream does not become a summary.
+    #[test]
+    fn a_pass_with_a_chunk_cut_the_layout_refuses_does_not_become_a_summary() {
+        let mut bad = pass();
+        bad.chunks.clear();
+        assert!(PassSummary::of_pass(&order(CONSISTENCY_CRASH), &bad).is_err());
     }
 }
