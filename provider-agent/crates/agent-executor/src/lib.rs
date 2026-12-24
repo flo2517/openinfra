@@ -570,6 +570,16 @@ impl PullProgress {
 
 /// #1298: a record killed between the create and the start of its container. It is an ordinary workload's (not a
 /// VM's, and not a database's: DP62), in a phase that comes before the start, and it names a container.
+/// ADR-075 Amendment 1: the retention deadline of a database's volume, set by its stop or its close: now plus
+/// the retention period.
+fn retention_deadline() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+        .saturating_add(agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS)
+}
+
 fn unstarted_restartable(record: &WorkloadRecord) -> bool {
     matches!(
         record.phase,
@@ -3581,6 +3591,55 @@ impl DockerExecutor {
         })
     }
 
+    /// The stop of a workload, then the release of its network and layers. `at_term`: because its
+    /// lease's term is over.
+    async fn stop_and_release(&self, workload_id: &str, at_term: bool) -> Result<()> {
+        // A pull of this workload runs outside the lock, so it is cancelled before the lock is taken.
+        self.cancel_pull(workload_id);
+        let _guard = self.operation_lock.lock().await;
+        // A pull that started after the first cancel (PQ5 a) is cancelled here, under the lock.
+        self.cancel_pull(workload_id);
+        if at_term {
+            self.mark_term_end(workload_id).await;
+        }
+        let result = self.stop_locked(workload_id).await;
+        // KC16: the network and the image layers are released only once the stop has finished. A
+        // failed stop may leave the container running, so its network and its layers stay until a
+        // later pass finishes the stop. KC16b: a stop that answered Ok but could not remove the
+        // container (the record still names it) is not finished either.
+        if result.is_ok() && self.stop_finished(workload_id) {
+            if let Some(account) = self.tenant_of_workload(workload_id) {
+                self.release_tenant_network(account).await;
+            }
+            // ADR-077: stop is the lease end, from the Stop RPC and from lease expiry alike.
+            self.release_image_layers(workload_id).await;
+        }
+        result
+    }
+
+    /// ADR-039 Amendment 7: marks a workload stopped at its term's end, only when Docker says its
+    /// container runs now. One that crashed or was stopped before did not stop because the term
+    /// ended, and in doubt nothing is marked. A managed database's own record is never marked.
+    async fn mark_term_end(&self, workload_id: &str) {
+        let Ok(record) = self.state.workload(workload_id) else {
+            return;
+        };
+        if record.phase != WorkloadPhase::Running
+            || agent_core::local_state::is_database_record_id(workload_id)
+        {
+            return;
+        }
+        let Some(container_id) = record.container_id.as_deref() else {
+            return;
+        };
+        if !matches!(self.engine.inspect(container_id).await, Ok(seen) if seen.running) {
+            return;
+        }
+        if let Err(error) = self.state.mark_term_end(&record) {
+            warn!(%workload_id, %error, "the end of the term is not marked: this stop gets no signed entry");
+        }
+    }
+
     /// Stop with the operation lock already held. `stop` adds the ADR-077 lease-end hook.
     async fn stop_locked(&self, workload_id: &str) -> Result<()> {
         // ADR-028 §4: Stop is idempotent for a workload_id already
@@ -3600,7 +3659,14 @@ impl DockerExecutor {
             ))
             .into());
         }
-        if record.phase == WorkloadPhase::Stopped || record.phase == WorkloadPhase::Retained {
+        if record.phase == WorkloadPhase::Stopped {
+            return Ok(());
+        }
+        if record.phase == WorkloadPhase::Retained {
+            // DP58: a retained database has no stop of its own to run; its keys go once its container is gone.
+            if agent_core::local_state::is_database_record_id(workload_id) {
+                self.erase_retained_database_keys(&record).await?;
+            }
             return Ok(());
         }
         // A stop is final: the Agent never starts this workload again on its
@@ -3631,13 +3697,15 @@ impl DockerExecutor {
         // ADR-058: a tenant's stop of a lease that holds managed databases retains each database before its
         // container goes: the data stays, and the start loop cannot bring the database back, even if the
         // Agent stops before the container does.
+        let mut retained_databases = Vec::new();
         if !agent_core::local_state::is_database_record_id(workload_id) {
             let until = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|duration| duration.as_secs() as i64)
                 .unwrap_or(0)
                 .saturating_add(agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS);
-            self.state
+            retained_databases = self
+                .state
                 .retain_databases_of_lease(&record.lease_id, until)?;
         }
         record.phase = WorkloadPhase::Stopping;
@@ -3652,6 +3720,11 @@ impl DockerExecutor {
         // them is gone (idempotent: a workload without secrets has no
         // directory).
         self.erase_secrets(workload_id);
+        // DP58: the retained databases shared this container; once it is gone their keys go too.
+        for database_id in &retained_databases {
+            let database = self.state.workload(database_id)?;
+            self.erase_retained_database_keys(&database).await?;
+        }
         // ADR-075 Amendment 1: a database keeps its volume for the retention period. The deadline is
         // recorded first, so a crash after this point still leaves the record to be finished on the
         // next pass; only then is the volume left alone.
@@ -3679,6 +3752,21 @@ impl DockerExecutor {
         };
         self.save_workload(&record)?;
         info!(%workload_id, %container_id, "Docker confirmed workload stopped");
+        Ok(())
+    }
+
+    /// DP58: a retained database keeps its keys only while its container runs. Once the container is
+    /// gone (or was never named), its keys and its gate mark go; its data stays for the retention period.
+    async fn erase_retained_database_keys(&self, record: &WorkloadRecord) -> Result<()> {
+        if let Some(container_id) = record.container_id.as_deref() {
+            match self.engine.inspect(container_id).await {
+                Ok(seen) if seen.running => return Ok(()),
+                Ok(_) | Err(ExecutorError::NotFound(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        self.erase_secrets(&record.workload_id);
+        self.state.clear_gate_stop(&record.workload_id)?;
         Ok(())
     }
 
@@ -3733,6 +3821,16 @@ impl DockerExecutor {
         {
             return Ok(());
         }
+        // Item 5: a database that ever ran keeps its data until its retention deadline, also when its lease
+        // closes; only one that never started may lose its volume at the close.
+        let ran = match record.container_id.as_deref() {
+            Some(container_id) => !self
+                .engine
+                .never_started(container_id)
+                .await
+                .unwrap_or(false),
+            None => false,
+        };
         if let Some(container_id) = record.container_id.as_deref() {
             match self.engine.remove(container_id).await {
                 Ok(()) | Err(ExecutorError::NotFound(_)) => {}
@@ -3740,7 +3838,15 @@ impl DockerExecutor {
             }
         }
         self.erase_secrets(workload_id);
-        self.drop_workload_volumes(workload_id).await?;
+        let kept = ran
+            && agent_core::local_state::is_database_record_id(workload_id)
+            && self
+                .state
+                .retain_volume_until(workload_id, retention_deadline())?
+                .is_some();
+        if !kept {
+            self.drop_workload_volumes(workload_id).await?;
+        }
         record.container_id = None;
         record.phase = WorkloadPhase::Stopped;
         self.save_workload(&record)?;
@@ -4653,6 +4759,15 @@ impl DockerExecutor {
             if record.phase == WorkloadPhase::Stopping {
                 continue;
             }
+            // DP58: a retained database whose container is gone loses its keys at recovery too.
+            if agent_core::local_state::is_database_record_id(&record.workload_id)
+                && record.phase == WorkloadPhase::Retained
+            {
+                if let Err(error) = self.erase_retained_database_keys(&record).await {
+                    warn!(workload_id = %record.workload_id, %error, "a retained database's keys are not erased yet");
+                }
+                continue;
+            }
             // DP61: a tenant record whose container is a managed database's gets its security groups back on an
             // Agent restart, as the database's start does (DP61b: the Agent may have stopped between its start
             // and its groups, so Starting counts too). A container that is down or cannot be read is left to the
@@ -4685,16 +4800,10 @@ impl DockerExecutor {
                         record.phase = WorkloadPhase::Running;
                     }
                     Err(error) => {
-                        let still_running = matches!(
-                            self.engine.inspect(&container_id).await,
-                            Ok(observation) if observation.running
-                        );
-                        warn!(workload_id = %record.workload_id, %error, still_running, "a managed database's groups are not back after a restart");
-                        record.phase = if still_running {
-                            WorkloadPhase::Failed
-                        } else {
-                            WorkloadPhase::Starting
-                        };
+                        // DP70: the record stays Starting whether or not Docker answers: stop_unenforced stops a
+                        // container that still runs without its groups, and the start loop starts it again with them.
+                        warn!(workload_id = %record.workload_id, %error, "a managed database's groups are not back after a restart");
+                        record.phase = WorkloadPhase::Starting;
                     }
                 }
                 self.save_workload(&record)?;
@@ -5085,7 +5194,12 @@ impl DockerExecutor {
             let Some(lease_end) = end.filter(|end| now_unix >= *end) else {
                 continue;
             };
-            match Executor::stop(self, &record.workload_id).await {
+            let ended = if foreign {
+                Executor::stop(self, &record.workload_id).await
+            } else {
+                self.stop_at_term(&record.workload_id).await
+            };
+            match ended {
                 Ok(()) => {
                     if foreign {
                         warn!(
@@ -5744,8 +5858,11 @@ impl DockerExecutor {
     /// again.
     async fn finish_stops(&self) -> Result<()> {
         for record in self.state.workloads()? {
+            // DP58: a retained database is finished here too, once its container is gone.
+            let retained_database = record.phase == WorkloadPhase::Retained
+                && agent_core::local_state::is_database_record_id(&record.workload_id);
             if record.runtime != WorkloadRuntime::Container
-                || record.phase != WorkloadPhase::Stopping
+                || (record.phase != WorkloadPhase::Stopping && !retained_database)
             {
                 continue;
             }
@@ -5785,8 +5902,19 @@ impl DockerExecutor {
     /// then be neither stopped nor removed, is stopped here (ADR-079 §4).
     async fn stop_unenforced(&self) -> Result<()> {
         let _guard = self.operation_lock.lock().await;
+        let database_containers = self.database_container_ids()?;
         for record in self.state.workloads()? {
-            if !runs_without_its_rules(&record) {
+            // DP70: a tenant record that is Starting, its groups not applied, on a database's container.
+            let starting_without_rules = record.runtime == WorkloadRuntime::Container
+                && record.phase == WorkloadPhase::Starting
+                && record.security_group_rules.is_some()
+                && !record.security_groups_applied
+                && !agent_core::local_state::is_database_record_id(&record.workload_id)
+                && record
+                    .container_id
+                    .as_ref()
+                    .is_some_and(|c| database_containers.contains(c));
+            if !runs_without_its_rules(&record) && !starting_without_rules {
                 continue;
             }
             let Some(container_id) = record.container_id.as_deref() else {
@@ -6589,6 +6717,21 @@ impl DockerExecutor {
     /// the tenant record Failed: the start loop does not start it again, and the container is stopped
     /// with its data kept.
     pub async fn managed_started(&self, container_id: &str) -> Result<(), String> {
+        let mut record = self.owe_managed_groups(container_id)?;
+        if let Err(error) = self
+            .apply_security_groups_or_fail(&mut record, container_id)
+            .await
+        {
+            let _ = self.save_workload(&record);
+            return Err(error.to_string());
+        }
+        record.phase = WorkloadPhase::Running;
+        self.save_workload(&record)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Records, before a managed database's container starts, that its groups are owed: Starting, not applied.
+    pub fn owe_managed_groups(&self, container_id: &str) -> Result<WorkloadRecord, String> {
         let mut record = self
             .state
             .workloads()
@@ -6612,28 +6755,7 @@ impl DockerExecutor {
         record.security_groups_applied = false;
         self.save_workload(&record)
             .map_err(|error| error.to_string())?;
-        if let Err(error) = self
-            .apply_security_groups_or_fail(&mut record, container_id)
-            .await
-        {
-            // DP61c: the container was stopped, so nothing runs without its groups; the record stays Starting and
-            // the start loop tries again with its groups. Failed only when the container still runs.
-            let still_running = matches!(
-                self.engine.inspect(container_id).await,
-                Ok(observation) if observation.running
-            );
-            record.phase = if still_running {
-                WorkloadPhase::Failed
-            } else {
-                WorkloadPhase::Starting
-            };
-            let _ = self.save_workload(&record);
-            return Err(error.to_string());
-        }
-        record.phase = WorkloadPhase::Running;
-        self.save_workload(&record)
-            .map_err(|error| error.to_string())?;
-        Ok(())
+        Ok(record)
     }
 }
 
@@ -6720,24 +6842,11 @@ impl Executor for DockerExecutor {
     }
 
     async fn stop(&self, workload_id: &str) -> Result<()> {
-        // A pull of this workload runs outside the lock, so it is cancelled before the lock is taken.
-        self.cancel_pull(workload_id);
-        let _guard = self.operation_lock.lock().await;
-        // A pull that started after the first cancel (PQ5 a) is cancelled here, under the lock.
-        self.cancel_pull(workload_id);
-        let result = self.stop_locked(workload_id).await;
-        // KC16: the network and the image layers are released only once the stop has finished. A
-        // failed stop may leave the container running, so its network and its layers stay until a
-        // later pass finishes the stop. KC16b: a stop that answered Ok but could not remove the
-        // container (the record still names it) is not finished either.
-        if result.is_ok() && self.stop_finished(workload_id) {
-            if let Some(account) = self.tenant_of_workload(workload_id) {
-                self.release_tenant_network(account).await;
-            }
-            // ADR-077: stop is the lease end, from the Stop RPC and from lease expiry alike.
-            self.release_image_layers(workload_id).await;
-        }
-        result
+        self.stop_and_release(workload_id, false).await
+    }
+
+    async fn stop_at_term(&self, workload_id: &str) -> Result<()> {
+        self.stop_and_release(workload_id, true).await
     }
 
     async fn stop_keeping_volumes(&self, workload_id: &str) -> Result<bool> {
@@ -7135,6 +7244,11 @@ impl Executor for RoutingExecutor {
     async fn stop(&self, workload_id: &str) -> Result<()> {
         let runtime = self.runtime_of(workload_id);
         self.executor_for(runtime)?.stop(workload_id).await
+    }
+
+    async fn stop_at_term(&self, workload_id: &str) -> Result<()> {
+        let runtime = self.runtime_of(workload_id);
+        self.executor_for(runtime)?.stop_at_term(workload_id).await
     }
 
     async fn stop_keeping_volumes(&self, workload_id: &str) -> Result<bool> {
@@ -10087,6 +10201,357 @@ mod tests {
         assert!(
             root.path().join(&neighbour).join("file").exists(),
             "a neighbour's folder was erased"
+        );
+    }
+
+    /// DP58 setup: a tenant container with a managed database's record sharing it, the database's keys on
+    /// disk, and a retention entry (as a placement makes). Returns (tenant id, database id, container id, executor).
+    async fn tenant_with_a_database_sharing_its_container(
+        secrets: &std::path::Path,
+        directory: &std::path::Path,
+        engine: Arc<FakeEngine>,
+    ) -> (String, String, String, DockerExecutor) {
+        let settings = ExecutorSettings {
+            secrets_dir: secrets.to_path_buf(),
+            max_workloads: 2,
+            ..Default::default()
+        };
+        let executor =
+            DockerExecutor::with_engine(engine.clone(), open_local_state(directory), settings)
+                .expect("executor");
+        let tenant = request(Uuid::new_v4(), Uuid::new_v4());
+        let container_id = executor.deploy(tenant.clone()).await.expect("deploy");
+        let mut database = executor
+            .state
+            .workload(&tenant.workload_id)
+            .expect("record");
+        let database_uuid = Uuid::new_v4();
+        database.workload_id = format!(
+            "{}{database_uuid}",
+            agent_core::local_state::DATABASE_RECORD_PREFIX
+        );
+        executor
+            .state
+            .reserve_workload(&database, 10)
+            .expect("reserve");
+        executor.state.store_workload(&database).expect("store");
+        executor
+            .state
+            .begin_volume_retention(
+                &database.workload_id,
+                &agent_core::local_state::VolumeRetention {
+                    tenant: [0; 32],
+                    volume_name: format!("vol-{database_uuid}"),
+                    retained_until: None,
+                    volume_bytes: 0,
+                },
+            )
+            .expect("retention");
+        let ca = agent_core::local_state::database_ca_folder(&database_uuid.to_string());
+        for folder in [database.workload_id.as_str(), ca.as_str()] {
+            let dir = secrets.join(folder);
+            std::fs::create_dir_all(&dir).expect("folder");
+            std::fs::write(dir.join("key"), b"secret").expect("key");
+        }
+        observe(&engine, &container_id, true);
+        (
+            tenant.workload_id.clone(),
+            database.workload_id.clone(),
+            container_id,
+            executor,
+        )
+    }
+
+    fn database_keys_gone(secrets: &std::path::Path, database_id: &str) -> bool {
+        let uuid = database_id
+            .strip_prefix(agent_core::local_state::DATABASE_RECORD_PREFIX)
+            .unwrap_or(database_id);
+        !secrets.join(database_id).exists()
+            && !secrets
+                .join(agent_core::local_state::database_ca_folder(uuid))
+                .exists()
+    }
+
+    fn retained_until(executor: &DockerExecutor, database_id: &str) -> Option<i64> {
+        executor
+            .state
+            .volume_retentions()
+            .expect("retentions")
+            .into_iter()
+            .find(|(id, _)| id == database_id)
+            .and_then(|(_, entry)| entry.retained_until)
+    }
+
+    /// DP58 item 1: a tenant's stop keeps its database's volume and erases the database's keys.
+    #[tokio::test]
+    async fn dp58_a_tenant_stop_erases_the_retained_databases_keys() {
+        let directory = tempfile::tempdir().expect("directory");
+        let secrets = tempfile::tempdir().expect("secrets");
+        let engine = Arc::new(FakeEngine::default());
+        let (tenant, database, container, executor) = tenant_with_a_database_sharing_its_container(
+            secrets.path(),
+            directory.path(),
+            engine.clone(),
+        )
+        .await;
+
+        executor.stop(&tenant).await.expect("tenant stop");
+
+        assert!(
+            database_keys_gone(secrets.path(), &database),
+            "the database's keys stay after the tenant's stop"
+        );
+        assert_eq!(
+            executor.state.workload(&database).expect("db").phase,
+            WorkloadPhase::Retained
+        );
+        assert!(
+            retained_until(&executor, &database).is_some(),
+            "the volume has no retention deadline"
+        );
+        assert!(engine.stopped.lock().expect("stopped").contains(&container));
+    }
+
+    /// DP67: a paused database (Fenced) is retained by its tenant's stop like a running one: its keys go, its
+    /// volume is kept for the retention period.
+    #[tokio::test]
+    async fn dp67_a_paused_database_is_retained_by_the_tenants_stop() {
+        let directory = tempfile::tempdir().expect("directory");
+        let secrets = tempfile::tempdir().expect("secrets");
+        let engine = Arc::new(FakeEngine::default());
+        let (tenant, database, _container, executor) =
+            tenant_with_a_database_sharing_its_container(
+                secrets.path(),
+                directory.path(),
+                engine.clone(),
+            )
+            .await;
+        let mut db = executor.state.workload(&database).expect("db");
+        db.phase = WorkloadPhase::Fenced;
+        executor.state.store_workload(&db).expect("store");
+
+        executor.stop(&tenant).await.expect("tenant stop");
+
+        assert_eq!(
+            executor.state.workload(&database).expect("db").phase,
+            WorkloadPhase::Retained
+        );
+        assert!(
+            database_keys_gone(secrets.path(), &database),
+            "a paused database's keys stay"
+        );
+        assert!(
+            retained_until(&executor, &database).is_some(),
+            "a paused database's volume has no deadline"
+        );
+    }
+
+    /// DP58 item 2: a lease's end erases the database's keys and keeps its volume.
+    #[tokio::test]
+    async fn dp58_a_lease_end_erases_the_retained_databases_keys() {
+        let directory = tempfile::tempdir().expect("directory");
+        let secrets = tempfile::tempdir().expect("secrets");
+        let engine = Arc::new(FakeEngine::default());
+        let (tenant, database, _container, executor) =
+            tenant_with_a_database_sharing_its_container(
+                secrets.path(),
+                directory.path(),
+                engine.clone(),
+            )
+            .await;
+        let lease_end = executor
+            .state
+            .workload(&tenant)
+            .expect("record")
+            .lease_end
+            .expect("lease end");
+        let after = std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs((lease_end + 3_600).max(0) as u64);
+
+        let stopped = executor
+            .enforce_lease_expiry(after)
+            .await
+            .expect("lease expiry");
+
+        assert!(
+            stopped.contains(&tenant),
+            "the tenant's lease is not ended: {stopped:?}"
+        );
+        assert!(
+            database_keys_gone(secrets.path(), &database),
+            "the database's keys stay after the lease's end"
+        );
+        assert!(retained_until(&executor, &database).is_some());
+    }
+
+    /// DP58 item 4: a database retained, whose container is gone when the Agent recovers, loses its keys.
+    #[tokio::test]
+    async fn dp58_recovery_erases_a_retained_databases_keys_once_its_container_is_gone() {
+        let directory = tempfile::tempdir().expect("directory");
+        let secrets = tempfile::tempdir().expect("secrets");
+        let engine = Arc::new(FakeEngine::default());
+        let (tenant, database, container, executor) = tenant_with_a_database_sharing_its_container(
+            secrets.path(),
+            directory.path(),
+            engine.clone(),
+        )
+        .await;
+        executor.stop(&tenant).await.expect("tenant stop");
+        // The container is gone, though the Agent did not see that before it restarted.
+        observe(&engine, &container, false);
+        let mut db = executor.state.workload(&database).expect("db");
+        db.container_id = Some(container.clone());
+        executor.state.store_workload(&db).expect("store");
+        // Recreate the keys that the stop erased, to show that recovery is what erases them.
+        let uuid = database
+            .strip_prefix(agent_core::local_state::DATABASE_RECORD_PREFIX)
+            .unwrap_or(&database)
+            .to_string();
+        for folder in [
+            database.clone(),
+            agent_core::local_state::database_ca_folder(&uuid),
+        ] {
+            let dir = secrets.path().join(folder);
+            std::fs::create_dir_all(&dir).expect("folder");
+            std::fs::write(dir.join("key"), b"secret").expect("key");
+        }
+
+        executor.recover().await.expect("recover");
+
+        assert!(
+            database_keys_gone(secrets.path(), &database),
+            "recovery left the keys of a retained database"
+        );
+    }
+
+    /// DP58 item 6: a stop that the Agent did not finish (its container could not be removed) keeps the keys
+    /// while the container runs; the pass after the restart finishes it and erases them.
+    #[tokio::test]
+    async fn dp58_a_restart_in_the_middle_of_a_stop_erases_the_keys_on_the_next_pass() {
+        let directory = tempfile::tempdir().expect("directory");
+        let secrets = tempfile::tempdir().expect("secrets");
+        let engine = Arc::new(FakeEngine::default());
+        let (tenant, database, _container, executor) =
+            tenant_with_a_database_sharing_its_container(
+                secrets.path(),
+                directory.path(),
+                engine.clone(),
+            )
+            .await;
+        engine
+            .fail_stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        assert!(
+            executor.stop(&tenant).await.is_err(),
+            "the stop fails while the container cannot be stopped"
+        );
+        assert!(
+            !database_keys_gone(secrets.path(), &database),
+            "the keys went while the container still runs"
+        );
+
+        // The Agent restarts: the engine answers again, recovery runs, then the pass finishes the stop.
+        engine
+            .fail_stop
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        executor.recover().await.expect("recover");
+        executor.finish_stops().await.expect("finish stops");
+
+        assert!(
+            database_keys_gone(secrets.path(), &database),
+            "the next pass left the keys"
+        );
+        assert_eq!(
+            executor.state.workload(&tenant).expect("tenant").phase,
+            WorkloadPhase::Stopped
+        );
+    }
+
+    /// Item 5: a database that ran keeps its volume until its retention deadline when its retired lease is
+    /// closed; its keys go at the stop.
+    #[tokio::test]
+    async fn item5_a_database_that_ran_keeps_its_volume_when_its_lease_closes() {
+        let directory = tempfile::tempdir().expect("directory");
+        let secrets = tempfile::tempdir().expect("secrets");
+        let engine = Arc::new(FakeEngine::default());
+        let (_tenant, database, _container, executor) =
+            tenant_with_a_database_sharing_its_container(
+                secrets.path(),
+                directory.path(),
+                engine.clone(),
+            )
+            .await;
+        let mut db = executor.state.workload(&database).expect("db");
+        db.phase = WorkloadPhase::Failed;
+        executor.state.store_workload(&db).expect("store");
+
+        executor.retire(&database).await.expect("retire");
+        executor
+            .remove_retired(&database)
+            .await
+            .expect("remove retired");
+
+        assert!(
+            retained_until(&executor, &database).is_some(),
+            "a database that ran lost its volume at the close"
+        );
+    }
+
+    /// DP58: a database that a tenant's stop or a lease's end has retained keeps its keys only until
+    /// its container is gone. Its stop has no container left to wait for, so its keys go then.
+    #[tokio::test]
+    async fn a_retained_database_without_its_container_loses_its_keys_on_the_next_stop() {
+        let root = tempfile::tempdir().expect("secrets root");
+        let directory = tempfile::tempdir().expect("directory");
+        let settings = ExecutorSettings {
+            secrets_dir: root.path().to_path_buf(),
+            max_workloads: 2,
+            ..Default::default()
+        };
+        let engine = Arc::new(FakeEngine::default());
+        let executor = DockerExecutor::with_engine(
+            engine.clone(),
+            open_local_state(directory.path()),
+            settings,
+        )
+        .expect("executor");
+
+        let database = Uuid::new_v4();
+        let database_id = format!(
+            "{}{database}",
+            agent_core::local_state::DATABASE_RECORD_PREFIX
+        );
+        let ca = agent_core::local_state::database_ca_folder(&database.to_string());
+        for folder in [database_id.as_str(), ca.as_str()] {
+            let dir = root.path().join(folder);
+            std::fs::create_dir_all(&dir).expect("folder");
+            std::fs::write(dir.join("key"), b"secret").expect("key");
+        }
+        let deployed = request(Uuid::new_v4(), Uuid::new_v4());
+        executor.deploy(deployed.clone()).await.expect("deploy");
+        let mut record = executor
+            .state
+            .workload(&deployed.workload_id)
+            .expect("record");
+        record.workload_id = database_id.clone();
+        record.phase = WorkloadPhase::Retained;
+        record.container_id = None;
+        executor
+            .state
+            .reserve_workload(&record, 2)
+            .expect("reserve");
+        executor.state.store_workload(&record).expect("store");
+
+        executor.stop(&database_id).await.expect("stop");
+
+        assert!(
+            !root.path().join(&database_id).exists(),
+            "the retained database's key stays after its container is gone"
+        );
+        assert!(
+            !root.path().join(&ca).exists(),
+            "the retained database's CA key stays after its container is gone"
         );
     }
 
@@ -14827,6 +15292,77 @@ mod tests {
         assert!(engine.stopped.lock().expect("stopped").is_empty());
     }
 
+    /// DP61d / DP70: when Docker stops answering while the groups are set, the record stays Starting, so the
+    /// database is not ended for good; once Docker answers, the container that runs without its groups is stopped.
+    #[tokio::test]
+    async fn dp61d_silent_docker_while_the_groups_fail_keeps_the_record_starting_then_stops_the_container(
+    ) {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = request_with_security_context(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Some(agent_api::proto::PortSecurityContext {
+                rules: vec![proto_rule("ingress", "tcp", 443, 443, "0.0.0.0/0")],
+            }),
+        );
+        let container_id = executor.deploy(request.clone()).await.expect("deploy");
+        // A database record on the container, so the tenant record counts as a database's.
+        let mut database = executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        database.workload_id = format!("pgdb-{}", Uuid::new_v4());
+        executor
+            .state
+            .reserve_workload(&database, 10)
+            .expect("reserve");
+        executor.state.store_workload(&database).expect("store");
+        observe(&engine, &container_id, true);
+        engine
+            .security_group_failures
+            .lock()
+            .expect("lock")
+            .insert(container_id.clone(), "nft refused".to_string());
+        engine
+            .fail_inspect
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut record = executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        record.phase = WorkloadPhase::Starting;
+        executor.state.store_workload(&record).expect("store");
+
+        assert!(executor.managed_started(&container_id).await.is_err());
+
+        let record = executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        assert_eq!(
+            record.phase,
+            WorkloadPhase::Starting,
+            "a silent Docker must not end the database"
+        );
+
+        // Docker answers again, and the container runs without its groups: it is stopped.
+        engine
+            .fail_inspect
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        engine.security_group_failures.lock().expect("lock").clear();
+        executor.stop_unenforced().await.expect("stop unenforced");
+        assert!(
+            engine
+                .stopped
+                .lock()
+                .expect("stopped")
+                .contains(&container_id),
+            "the container that runs without its groups is not stopped"
+        );
+    }
+
     /// DP61b: an Agent killed between the database's start and its groups leaves the tenant record Starting
     /// with its container running. The restart applies the groups and makes it Running.
     #[tokio::test]
@@ -15295,6 +15831,83 @@ mod tests {
             1,
             "the container must actually have been stopped"
         );
+    }
+
+    /// ADR-039 Amendment 7: only a container that runs when the sweep stops it stopped because
+    /// the term ended. One that crashed before, seen or not yet seen by the Agent, did not.
+    #[tokio::test]
+    async fn only_a_running_workload_is_marked_at_the_end_of_its_term() {
+        for (case, marked) in [
+            ("runs", true),
+            ("crashed", false),
+            ("failed", false),
+            ("off", false),
+        ] {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let executor = executor(engine.clone(), directory.path(), 1);
+            if case != "off" {
+                executor.state.enable_term_end_marks();
+            }
+            let mut request = request(Uuid::new_v4(), Uuid::new_v4());
+            request.lease_end = Some(prost_types::Timestamp {
+                seconds: 1_700_000_000,
+                nanos: 0,
+            });
+            let workload_id = request.workload_id.clone();
+            executor.deploy(request).await.expect("deploy");
+            let mut record = executor.state.workload(&workload_id).expect("record");
+            record.lease_id = "7".to_string();
+            if case == "crashed" || case == "failed" {
+                engine.observations.lock().unwrap().insert(
+                    record.container_id.clone().expect("container"),
+                    ContainerObservation {
+                        running: false,
+                        status: "exited".to_string(),
+                    },
+                );
+            }
+            if case == "failed" {
+                record.phase = WorkloadPhase::Failed;
+            }
+            executor.state.store_workload(&record).expect("store");
+            let at = |seconds| UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+            executor
+                .enforce_lease_expiry(at(1_700_000_100))
+                .await
+                .expect("before");
+            assert!(executor.state.term_ends().expect("marks").is_empty());
+            executor
+                .enforce_lease_expiry(at(1_700_000_500))
+                .await
+                .expect("after");
+            let expected = if marked {
+                vec![(workload_id, 7)]
+            } else {
+                vec![]
+            };
+            assert_eq!(
+                executor.state.term_ends().expect("marks"),
+                expected,
+                "{case}"
+            );
+        }
+    }
+
+    /// A stop for another reason is not the end of the term.
+    #[tokio::test]
+    async fn an_ordinary_stop_leaves_no_term_end_mark() {
+        let directory = tempfile::tempdir().expect("directory");
+        let executor = executor(Arc::new(FakeEngine::default()), directory.path(), 1);
+        executor.state.enable_term_end_marks();
+        let request = request(Uuid::new_v4(), Uuid::new_v4());
+        let workload_id = request.workload_id.clone();
+        executor.deploy(request).await.expect("deploy");
+        let mut record = executor.state.workload(&workload_id).expect("record");
+        record.lease_id = "7".to_string();
+        executor.state.store_workload(&record).expect("store");
+        Executor::stop(&executor, &workload_id).await.expect("stop");
+        assert!(executor.state.term_ends().expect("marks").is_empty());
     }
 
     const PASS: std::time::SystemTime = std::time::UNIX_EPOCH;

@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
+use sled::transaction::{ConflictableTransactionError, TransactionError};
+use sled::Transactional;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 use thiserror::Error;
 
@@ -35,6 +38,9 @@ const LEGACY_BOND_SATISFIED_KEY: &[u8] = b"bond_satisfied_observed";
 const WORKLOAD_TREE: &str = "workloads-v1";
 const EVENT_HEAD_TREE: &str = "event_heads";
 const PENDING_ATTESTATION_TREE: &str = "pending_attestations";
+/// ADR-039 Amendment 7: running workloads the Agent stopped at the end of their
+/// term, whose signed STOPPED entry is not queued yet. Workload id -> lease id.
+const TERM_END_TREE: &str = "term-ends-v1";
 const EVENT_OUTBOX_TREE: &str = "event_outbox";
 const EVENT_REFUSED_TREE: &str = "event_refused";
 const METERING_TREE: &str = "metering-cursors-v1";
@@ -694,6 +700,9 @@ pub struct LocalState {
     event_outbox: sled::Tree,
     event_refused: sled::Tree,
     pending_attestations: sled::Tree,
+    term_ends: sled::Tree,
+    /// Off unless something writes the entries the marks ask for.
+    marks_term_ends: AtomicBool,
     metering_totals: sled::Tree,
     closing: sled::Tree,
     retired: sled::Tree,
@@ -736,6 +745,7 @@ impl LocalState {
         let event_outbox = database.open_tree(EVENT_OUTBOX_TREE)?;
         let event_refused = database.open_tree(EVENT_REFUSED_TREE)?;
         let pending_attestations = database.open_tree(PENDING_ATTESTATION_TREE)?;
+        let term_ends = database.open_tree(TERM_END_TREE)?;
         let metering_totals = database.open_tree(METERING_TOTALS_TREE)?;
         let closing = database.open_tree(CLOSING_TREE)?;
         let retired = database.open_tree(RETIRED_TREE)?;
@@ -761,6 +771,8 @@ impl LocalState {
             event_outbox,
             event_refused,
             pending_attestations,
+            term_ends,
+            marks_term_ends: AtomicBool::new(false),
             metering_totals,
             closing,
             retired,
@@ -1277,6 +1289,75 @@ impl LocalState {
         self.pending_attestations.remove(id.to_be_bytes())?;
         self.database.flush()?;
         Ok(())
+    }
+
+    /// From here on, a workload stopped at the end of its term is marked.
+    pub fn enable_term_end_marks(&self) {
+        self.marks_term_ends.store(true, Ordering::Relaxed);
+    }
+
+    /// ADR-039 Amendment 7: this running workload is about to be stopped because
+    /// its term is over. Nothing is marked when no entry would be written, nor
+    /// for a lease number the chain does not use.
+    pub fn mark_term_end(&self, record: &WorkloadRecord) -> Result<(), LocalStateError> {
+        let Ok(lease_id) = record.lease_id.parse::<u64>() else {
+            return Ok(());
+        };
+        if !self.marks_term_ends.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.term_ends
+            .insert(record.workload_id.as_bytes(), &lease_id.to_be_bytes())?;
+        self.database.flush()?;
+        Ok(())
+    }
+
+    /// The marked workloads, with their leases.
+    pub fn term_ends(&self) -> Result<Vec<(String, u64)>, LocalStateError> {
+        let mut out = Vec::new();
+        for item in self.term_ends.iter() {
+            let (key, value) = item?;
+            let lease_id: [u8; 8] = value
+                .as_ref()
+                .try_into()
+                .map_err(|_| LocalStateError::CorruptEventHead("term end mark".to_string()))?;
+            out.push((
+                String::from_utf8_lossy(&key).into_owned(),
+                u64::from_be_bytes(lease_id),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Drops a mark whose lease did not end by its term.
+    pub fn clear_term_end(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        self.term_ends.remove(workload_id.as_bytes())?;
+        self.database.flush()?;
+        Ok(())
+    }
+
+    /// Turns a mark into a pending attestation in one transaction, so a crash
+    /// leaves one or the other, never both. `None` when there is no mark.
+    pub fn queue_term_end(
+        &self,
+        workload_id: &str,
+        record: &[u8],
+    ) -> Result<Option<u64>, LocalStateError> {
+        let id = self.database.generate_id()?;
+        let queued = (&self.term_ends, &self.pending_attestations)
+            .transaction(|(marks, pending)| {
+                if marks.remove(workload_id.as_bytes())?.is_none() {
+                    return Ok(false);
+                }
+                pending.insert(&id.to_be_bytes(), record)?;
+                Ok::<_, ConflictableTransactionError<std::convert::Infallible>>(true)
+            })
+            .map_err(|error| match error {
+                TransactionError::Storage(error) => LocalStateError::Storage(error),
+                TransactionError::Abort(never) => match never {},
+            })?;
+        self.database.flush()?;
+        Ok(queued.then_some(id))
     }
 
     /// Every pending attestation, oldest first.
@@ -2217,8 +2298,9 @@ impl LocalState {
                 is_database_record_id(&record.workload_id)
                     && record.lease_id == lease_id
                     && matches!(
+                        // DP67: a paused database (Fenced) is retained too; its container is already stopped.
                         record.phase,
-                        WorkloadPhase::Starting | WorkloadPhase::Running
+                        WorkloadPhase::Starting | WorkloadPhase::Running | WorkloadPhase::Fenced
                     )
             })
             .map(|record| record.workload_id)
@@ -3269,6 +3351,10 @@ mod tests {
                 )
                 .expect("retention");
         }
+        // DP67: the database is paused by the gate (Fenced) when its tenant's stop comes; it is retained too.
+        let mut paused = state.workload(db).expect("db");
+        paused.phase = WorkloadPhase::Fenced;
+        state.store_workload(&paused).expect("store");
         let retained = state.retain_databases_of_lease("7", 42).expect("retain");
         assert_eq!(retained, vec![db.to_string()]);
         assert_eq!(
@@ -3501,6 +3587,39 @@ mod event_head_tests {
 
     const OLD_CHAIN: [u8; 32] = [0xaa; 32];
     const NEW_CHAIN: [u8; 32] = [0xbb; 32];
+
+    #[test]
+    fn a_term_end_mark_becomes_one_pending_entry_also_after_a_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state");
+        {
+            let state = LocalState::open(&path).expect("open");
+            state.mark_term_end(&leased("w1", "7")).unwrap();
+            assert!(
+                state.term_ends().unwrap().is_empty(),
+                "no one writes entries"
+            );
+            state.enable_term_end_marks();
+            state
+                .mark_term_end(&leased("w1", "not-a-chain-lease"))
+                .unwrap();
+            assert!(state.term_ends().unwrap().is_empty());
+            state.mark_term_end(&leased("w1", "7")).unwrap();
+        }
+        let state = LocalState::open_bounded(&path).expect("reopen");
+        assert_eq!(state.term_ends().unwrap(), [("w1".to_string(), 7)]);
+        let id = state
+            .queue_term_end("w1", b"entry")
+            .unwrap()
+            .expect("queued");
+        assert_eq!(
+            state.pending_attestations().unwrap(),
+            [(id, b"entry".to_vec())]
+        );
+        assert!(state.term_ends().unwrap().is_empty());
+        assert_eq!(state.queue_term_end("w1", b"entry").unwrap(), None);
+        assert_eq!(state.pending_attestations().unwrap().len(), 1);
+    }
 
     fn leased(workload_id: &str, lease_id: &str) -> WorkloadRecord {
         WorkloadRecord {

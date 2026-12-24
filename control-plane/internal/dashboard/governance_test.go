@@ -217,15 +217,16 @@ func TestAnUnreadableChainAndAnOlderRuntimeGetDifferentReasons(t *testing.T) {
 // On a chain at another version the page shows the bare numbers, not a name
 // from the table built for the runtime this build knows.
 func TestTheGovernanceViewDoesNotNameCallsOnAnotherVersion(t *testing.T) {
+	const other = blockchainbridge.RuntimeNamesSpec + 1
 	view := newGovernanceView(blockchainbridge.GovernanceHistory{
 		Block:       500,
-		SpecVersion: 43,
+		SpecVersion: other,
 		Ended: []blockchainbridge.EndedGovernanceProposal{{
 			ID: 3, CallIndex: [2]byte{0, 9}, Outcome: blockchainbridge.GovernanceFailed,
 		}},
 	}, time.Unix(0, 0))
 	got := view.Ended[0].Call
 	if got == "System.authorize_upgrade" || !strings.HasPrefix(got, "pallet 0 call 9") {
-		t.Fatalf("on spec 43 the call is named %q", got)
+		t.Fatalf("on spec %d the call is named %q", other, got)
 	}
 }
