@@ -834,8 +834,13 @@ impl PullWatcher {
         let takes_work = self.local_state.check_new_work().is_ok();
         if let Some(delivery) = self.delivery.as_ref().filter(|_| takes_work) {
             match delivery.try_deliver(lease_id).await {
-                Ok(DeliveryOutcome::Handled) => {
+                Ok(DeliveryOutcome::Handed) => {
+                    // PQ4: the deploy runs in its own task; the lease is settled when that task ends.
                     outcome.specs_delivered += 1;
+                    return Ok(());
+                }
+                Ok(DeliveryOutcome::InFlight) => {
+                    // A deploy of this lease is in its task, or every task slot is taken.
                     return Ok(());
                 }
                 Ok(DeliveryOutcome::Refused(reason)) => {
@@ -2443,6 +2448,21 @@ mod tests {
         spec
     }
 
+    /// PQ4: waits until the deploy task of `lease_id` has ended, so the hook has run.
+    async fn until_settled(watcher: &PullWatcher, lease_id: u64) {
+        for _ in 0..500 {
+            let deploying = watcher
+                .delivery
+                .as_ref()
+                .is_some_and(|delivery| delivery.is_deploying(lease_id));
+            if !deploying {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the deploy task of lease {lease_id} did not end");
+    }
+
     #[tokio::test]
     async fn a_delivered_and_verified_spec_deploys_through_the_hook() {
         let spec = delivery_spec_bytes();
@@ -2466,6 +2486,7 @@ mod tests {
             "a delivered lease is never abandoned"
         );
 
+        until_settled(&fx.watcher, 7).await;
         let specs = fx.handler.specs.lock().unwrap();
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].lease_id, 7);
@@ -2581,12 +2602,10 @@ mod tests {
             .fail
             .store(true, std::sync::atomic::Ordering::SeqCst);
 
+        // PQ4: the spec is handed to the deploy task; the refusal is the task's, logged there.
         let outcome = fx.watcher.scan_once().await.expect("scan");
-        assert_eq!(
-            outcome.specs_delivered, 0,
-            "a refused hook is not a delivery"
-        );
-        assert_eq!(outcome.delivery_refused, 1);
+        assert_eq!(outcome.specs_delivered, 1, "handed to the hook");
+        until_settled(&fx.watcher, 7).await;
         assert!(fx.handler.specs.lock().unwrap().is_empty());
 
         // The hook recovering makes the next cycle deliver (the refusal is
@@ -2599,6 +2618,7 @@ mod tests {
             .store(101, std::sync::atomic::Ordering::SeqCst);
         let outcome = fx.watcher.scan_once().await.expect("scan");
         assert_eq!(outcome.specs_delivered, 1, "the next cycle delivers");
+        until_settled(&fx.watcher, 7).await;
         assert_eq!(fx.handler.specs.lock().unwrap().len(), 1);
     }
 
@@ -2663,6 +2683,7 @@ mod tests {
             outcome.delivery_refused, 0,
             "a mismatch at one candidate is not a refusal"
         );
+        until_settled(&fx.watcher, 7).await;
         let specs = fx.handler.specs.lock().unwrap();
         assert_eq!(specs.len(), 1);
         assert_eq!(
@@ -2691,6 +2712,7 @@ mod tests {
             outcome.specs_delivered, 1,
             "the 410 at mailbox 1 must not suppress mailbox 2's correct envelope"
         );
+        until_settled(&fx.watcher, 7).await;
         let specs = fx.handler.specs.lock().unwrap();
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].spec_bytes, spec);

@@ -446,22 +446,53 @@ fn volume_mount_path(requested: &str) -> Result<String, ExecutorError> {
 /// digit first).
 /// IP1: the longest wait for an image inspect.
 const IMAGE_INSPECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// PQ12: how long the presence check may take before a deployment goes the pull path.
+const IMAGE_HELD_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// How long a pull may stay silent after an event with this status (PQ3b). Downloads report
-/// progress often, so a silent download is a stalled registry. Verifying and extracting, and
-/// anything else, may be quiet for longer. The first event is bounded too: the manifest fetch.
+/// PQ3b/PQ11: how long a pull may stay silent. Only progress counts: a download is progress when the
+/// summed bytes of its layers rise, since Docker's containerd store writes a "Downloading" event on
+/// every tick even when no byte came. Any other phase event is progress. While a layer is still
+/// downloading the limit is DOWNLOAD_SILENCE; after that, PHASE_SILENCE.
 const DOWNLOAD_SILENCE: std::time::Duration = std::time::Duration::from_secs(30);
 const PHASE_SILENCE: std::time::Duration = std::time::Duration::from_secs(120);
 
-fn silence_limit_after(status: Option<&str>) -> std::time::Duration {
-    match status {
-        None => DOWNLOAD_SILENCE,
-        Some(status)
-            if status.starts_with("Pulling fs layer") || status.starts_with("Downloading") =>
-        {
+#[derive(Default)]
+struct PullProgress {
+    // Bytes so far per layer, for the layers that have not completed.
+    downloading: HashMap<String, i64>,
+}
+
+impl PullProgress {
+    /// Records one pull event. Returns whether it is progress, which restarts the silence limit.
+    fn observe(&mut self, info: &bollard::models::CreateImageInfo) -> bool {
+        let id = info.id.clone().unwrap_or_default();
+        let status = info.status.as_deref().unwrap_or("");
+        if status.starts_with("Downloading") || status.starts_with("Pulling fs layer") {
+            let current = info
+                .progress_detail
+                .as_ref()
+                .and_then(|detail| detail.current)
+                .unwrap_or(0);
+            let previous = self.downloading.get(&id).copied().unwrap_or(0);
+            let now = previous.max(current);
+            self.downloading.insert(id, now);
+            return now > previous;
+        }
+        if status.starts_with("Waiting") {
+            self.downloading.entry(id).or_insert(0);
+            return false;
+        }
+        self.downloading.remove(&id);
+        true
+    }
+
+    /// The silence this pull may have now.
+    fn limit(&self) -> std::time::Duration {
+        if self.downloading.is_empty() {
+            PHASE_SILENCE
+        } else {
             DOWNLOAD_SILENCE
         }
-        Some(_) => PHASE_SILENCE,
     }
 }
 
@@ -951,17 +982,17 @@ impl BollardEngine {
             from_image: image.to_string(),
             ..Default::default()
         };
-        // PQ3b: a registry that goes silent while the layers download is given up on after
-        // DOWNLOAD_SILENCE. Verifying and extracting may be quiet for much longer on a slow disk,
-        // so the limit after those events is PHASE_SILENCE. Each event sets the limit for the next.
         let mut stream = self.docker.create_image(Some(options), None, None);
         let pull = async {
-            let mut limit = silence_limit_after(None);
+            let mut progress = PullProgress::default();
+            // The first event is bounded too: the manifest fetch is a download.
+            let mut deadline = tokio::time::Instant::now() + DOWNLOAD_SILENCE;
             loop {
-                match tokio::time::timeout(limit, stream.next()).await {
+                match tokio::time::timeout_at(deadline, stream.next()).await {
                     Err(_) => {
                         return Err(ExecutorError::Engine(format!(
-                            "no progress for {limit:?} pulling image {image}"
+                            "no progress for {:?} pulling image {image}",
+                            progress.limit()
                         )))
                     }
                     Ok(None) => return Ok(()),
@@ -969,7 +1000,9 @@ impl BollardEngine {
                         let info = event.map_err(|error| {
                             ExecutorError::Engine(format!("pulling image {image}: {error}"))
                         })?;
-                        limit = silence_limit_after(info.status.as_deref());
+                        if progress.observe(&info) {
+                            deadline = tokio::time::Instant::now() + progress.limit();
+                        }
                     }
                 }
             }
@@ -1557,9 +1590,10 @@ impl ContainerEngine for BollardEngine {
     }
 
     async fn image_present(&self, image: &str) -> bool {
-        // Docker answers for a pinned reference only when it holds that digest.
+        // Docker answers for a pinned reference only when it holds that digest. No answer in time
+        // is "not held" (PQ12): the deployment then takes the pull path.
         matches!(
-            tokio::time::timeout(IMAGE_INSPECT_TIMEOUT, self.docker.inspect_image(image)).await,
+            tokio::time::timeout(IMAGE_HELD_CHECK_TIMEOUT, self.docker.inspect_image(image)).await,
             Ok(Ok(_))
         )
     }
@@ -2270,6 +2304,14 @@ pub trait WorkloadObserver: Send + Sync {
     fn ended(&self, workload_id: &str);
 }
 
+/// The pull a deployment starts after its reservation: its image, the receiver that a Stop or an
+/// eviction fires, and whether the reservation created the record (PQ9).
+struct PullStart {
+    image: String,
+    cancelled: tokio::sync::watch::Receiver<PullCancel>,
+    created: bool,
+}
+
 /// An image pull in progress, outside `operation_lock` (see `deploy_pulling_outside_lock`).
 struct PullEntry {
     tenant: Option<[u8; 32]>,
@@ -2297,26 +2339,22 @@ fn live(pull: &PullEntry) -> bool {
     *pull.cancel.borrow() == PullCancel::Running
 }
 
-/// PQ3c: when every pull slot is taken, the oldest pull of the tenant holding the most pulls gives
-/// its place to a newcomer of another tenant holding fewer. Only a pull older than PULL_EVICT_AGE is
-/// given up. Returns whether a place was freed.
-fn give_place_to_newcomer(
-    pulls: &mut HashMap<String, PullEntry>,
-    newcomer: Option<[u8; 32]>,
-) -> bool {
+/// PQ3c/PQ10: when every pull slot is taken, the oldest pull of the tenant holding the most pulls
+/// may give its place to a newcomer of a tenant holding fewer. The victim's tenant must hold two or
+/// more pulls, so a tenant's only pull is never evicted, and only a pull older than PULL_EVICT_AGE
+/// is given up. Returns the victim's workload id, without evicting anything.
+fn pick_victim(pulls: &HashMap<String, PullEntry>, newcomer: Option<[u8; 32]>) -> Option<String> {
     let mut counts: HashMap<Option<[u8; 32]>, usize> = HashMap::new();
     for pull in pulls.values().filter(|pull| live(pull)) {
         *counts.entry(pull.tenant).or_default() += 1;
     }
     let newcomer_count = counts.get(&newcomer).copied().unwrap_or(0);
-    let Some(largest) = counts.values().copied().max() else {
-        return false;
-    };
-    if largest <= newcomer_count {
-        return false;
+    let largest = counts.values().copied().max()?;
+    if largest < 2 || largest <= newcomer_count {
+        return None;
     }
     let now = tokio::time::Instant::now();
-    let victim = pulls
+    pulls
         .iter()
         .filter(|(_, pull)| {
             live(pull)
@@ -2324,15 +2362,13 @@ fn give_place_to_newcomer(
                 && now.duration_since(pull.since) >= PULL_EVICT_AGE
         })
         .min_by_key(|(_, pull)| pull.since)
-        .map(|(id, _)| id.clone());
-    match victim {
-        Some(id) => {
-            if let Some(pull) = pulls.get(&id) {
-                let _ = pull.cancel.send_replace(PullCancel::Evicted);
-            }
-            true
-        }
-        None => false,
+        .map(|(id, _)| id.clone())
+}
+
+/// Gives a victim's place to a newcomer (PQ9): called only once the newcomer holds its reservation.
+fn evict(pulls: &HashMap<String, PullEntry>, victim: &str) {
+    if let Some(pull) = pulls.get(victim) {
+        let _ = pull.cancel.send_replace(PullCancel::Evicted);
     }
 }
 
@@ -4727,18 +4763,29 @@ impl DockerExecutor {
         &self,
         request: DeployRequest,
         tenant: Option<TenantAccount>,
-        pull: Option<(String, tokio::sync::watch::Receiver<PullCancel>)>,
+        pull: Option<PullStart>,
     ) -> Result<String> {
         let workload_id = request.workload_id.clone();
-        if let Some((image, cancelled)) = pull {
+        if let Some(PullStart {
+            image,
+            cancelled,
+            created,
+        }) = pull
+        {
             let state = cancelled.clone();
             if let Err(error) = self
                 .pull_outside_lock(&workload_id, &image, cancelled)
                 .await
             {
                 if *state.borrow() == PullCancel::Evicted {
-                    // PQ3c: a newer deployment took this pull's place. Busy, not failed: the record
-                    // stays as it is and the Control Plane retries this deployment later.
+                    // PQ3c/PQ9: a newer deployment took this pull's place. Busy, not failed. A record
+                    // this deployment created for itself is taken back, so it holds no slot.
+                    if created {
+                        let _guard = self.operation_lock.lock().await;
+                        if let Err(undo) = self.state.withdraw_unstarted(&workload_id) {
+                            warn!(workload_id = %workload_id, %undo, "the evicted deployment's record is not taken back");
+                        }
+                    }
                     return Err(agent_api::BusyRefusal(format!(
                         "the image pull of workload {workload_id} gave its place to a newer deployment; try again"
                     ))
@@ -4762,26 +4809,25 @@ impl DockerExecutor {
         }
     }
 
-    /// The reason a new pull cannot start now under the Agent's pull limits, or None when it can.
-    /// When the Agent's pulls are all taken, a newcomer may take the place of an old pull (PQ3c).
-    fn pull_refusal(&self, tenant: Option<[u8; 32]>) -> Option<&'static str> {
-        let mut pulls = self.pulls.lock().expect("pulls lock");
+    /// Whether a new pull may start now under the Agent's pull limits: Ok(None) when a slot is free,
+    /// Ok(Some(victim)) when the victim gives its place once the newcomer holds its reservation (PQ9),
+    /// and a refusal otherwise.
+    fn pull_admission(&self, tenant: Option<[u8; 32]>) -> Result<Option<String>, &'static str> {
+        let pulls = self.pulls.lock().expect("pulls lock");
         if pulls
             .values()
             .filter(|pull| pull.tenant == tenant && live(pull))
             .count()
             >= MAX_PULLS_PER_TENANT
         {
-            return Some("this tenant has its share of image pulls in progress; retry later");
+            return Err("this tenant has its share of image pulls in progress; retry later");
         }
         if pulls.values().filter(|pull| live(pull)).count() < MAX_PULLS_IN_FLIGHT {
-            return None;
+            return Ok(None);
         }
-        if give_place_to_newcomer(&mut pulls, tenant) {
-            None
-        } else {
-            Some("this Agent has as many image pulls in progress as it allows; retry later")
-        }
+        pick_victim(&pulls, tenant)
+            .map(Some)
+            .ok_or("this Agent has as many image pulls in progress as it allows; retry later")
     }
 
     /// Whether the request's image is already local. Asked outside `operation_lock`, so a slow
@@ -4803,7 +4849,7 @@ impl DockerExecutor {
         request: &DeployRequest,
         tenant: Option<TenantAccount>,
         image_held: bool,
-    ) -> Result<Option<(String, tokio::sync::watch::Receiver<PullCancel>)>> {
+    ) -> Result<Option<PullStart>> {
         self.check_served_mirror_reference(request, tenant.as_ref())?;
         let (mut candidate, spec) = self.deployment(request)?;
         candidate.tenant = tenant.map(|tenant| tenant.account());
@@ -4833,12 +4879,16 @@ impl DockerExecutor {
                         WorkloadPhase::Stopping | WorkloadPhase::Stopped
                     )
             });
-        if needs_pull {
-            if let Some(reason) = self.pull_refusal(candidate.tenant) {
-                return Err(agent_api::BusyRefusal(reason.to_string()).into());
+        let victim = if needs_pull {
+            match self.pull_admission(candidate.tenant) {
+                Ok(victim) => victim,
+                Err(reason) => return Err(agent_api::BusyRefusal(reason.to_string()).into()),
             }
-        }
-        self.state
+        } else {
+            None
+        };
+        let reservation = self
+            .state
             .reserve_workload(&candidate, self.settings.max_workloads)?;
         let record = self.state.workload(&workload_id)?;
         if record.container_id.is_some()
@@ -4853,10 +4903,14 @@ impl DockerExecutor {
             // The image is held, so the deploy takes no pull slot: create() finds it locally.
             return Ok(None);
         }
-        // Reserving changes neither the container nor a Stopping/Stopped phase, so the pull
-        // checked above is the one taken here. Only pulls finishing can free a slot meanwhile.
+        // PQ9: the victim gives its place only now that this deployment holds its reservation, and
+        // in the same lock as the insertion below.
+        let mut pulls = self.pulls.lock().expect("pulls lock");
+        if let Some(victim) = victim.as_deref() {
+            evict(&pulls, victim);
+        }
         let (cancel, cancelled) = tokio::sync::watch::channel(PullCancel::Running);
-        self.pulls.lock().expect("pulls lock").insert(
+        pulls.insert(
             workload_id.clone(),
             PullEntry {
                 tenant: candidate.tenant,
@@ -4864,7 +4918,11 @@ impl DockerExecutor {
                 since: tokio::time::Instant::now(),
             },
         );
-        Ok(Some((spec.image, cancelled)))
+        Ok(Some(PullStart {
+            image: spec.image,
+            cancelled,
+            created: matches!(reservation, Reservation::New),
+        }))
     }
 
     /// One image pull, outside `operation_lock`: bounded by its deadline, cancelled by a Stop of
@@ -6288,14 +6346,10 @@ mod tests {
             refused.downcast_ref::<agent_api::BusyRefusal>().is_some(),
             "the victim is refused as busy"
         );
-        let victim_record = executor
-            .state
-            .workload(&victim_id)
-            .expect("the victim keeps its record");
-        assert_ne!(
-            victim_record.phase,
-            WorkloadPhase::Failed,
-            "the victim is not failed"
+        // PQ9: the record the victim created for itself is taken back, so it holds no slot.
+        assert!(
+            executor.state.workload(&victim_id).is_err(),
+            "the victim's own record is taken back"
         );
         executor
             .stop(&newcomer_id)
@@ -6338,24 +6392,87 @@ mod tests {
         }
     }
 
+    fn progress_event(
+        id: &str,
+        status: &str,
+        current: Option<i64>,
+    ) -> bollard::models::CreateImageInfo {
+        bollard::models::CreateImageInfo {
+            id: Some(id.to_string()),
+            status: Some(status.to_string()),
+            progress_detail: current.map(|current| bollard::models::ProgressDetail {
+                current: Some(current),
+                total: None,
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// PQ3b/PQ11: only a rise of the downloaded bytes is progress while a layer downloads; a
+    /// download with no bytes is silent, and the limit is the download's until every layer is done.
     #[test]
-    fn a_silent_download_is_given_up_sooner_than_a_verify_or_extract() {
-        assert_eq!(silence_limit_after(None), DOWNLOAD_SILENCE);
-        assert_eq!(
-            silence_limit_after(Some("Pulling fs layer")),
-            DOWNLOAD_SILENCE
+    fn a_download_with_no_bytes_is_silent_and_a_finished_phase_is_not() {
+        let mut progress = PullProgress::default();
+        assert!(!progress.observe(&progress_event("a", "Pulling fs layer", None)));
+        assert_eq!(progress.limit(), DOWNLOAD_SILENCE);
+        assert!(progress.observe(&progress_event("a", "Downloading", Some(512))));
+        assert!(
+            !progress.observe(&progress_event("a", "Downloading", Some(512))),
+            "the same bytes again are silence, though the event comes"
         );
-        assert_eq!(silence_limit_after(Some("Downloading")), DOWNLOAD_SILENCE);
-        assert_eq!(
-            silence_limit_after(Some("Verifying Checksum")),
-            PHASE_SILENCE
+        assert!(progress.observe(&progress_event("a", "Downloading", Some(1024))));
+        // One layer completes; the other still downloads, so the download limit holds.
+        assert!(progress.observe(&progress_event("a", "Download complete", None)));
+        assert!(
+            !progress.observe(&progress_event("b", "Pulling fs layer", None)),
+            "a new layer with no bytes is not progress"
         );
+        assert_eq!(progress.limit(), DOWNLOAD_SILENCE);
+        assert!(progress.observe(&progress_event("b", "Pull complete", None)));
         assert_eq!(
-            silence_limit_after(Some("Download complete")),
-            PHASE_SILENCE
+            progress.limit(),
+            PHASE_SILENCE,
+            "nothing downloads any more"
         );
-        assert_eq!(silence_limit_after(Some("Extracting")), PHASE_SILENCE);
-        assert_eq!(silence_limit_after(Some("Waiting")), PHASE_SILENCE);
+        assert!(progress.observe(&progress_event("", "Digest: sha256:0", None)));
+    }
+
+    /// PQ10: a tenant's only pull is never evicted. With four tenants holding one pull each, a fifth
+    /// tenant is refused as busy and nothing is cancelled.
+    #[tokio::test]
+    async fn four_tenants_with_one_pull_each_are_never_evicted_for_a_fifth() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = Arc::new(executor(engine.clone(), directory.path(), 8));
+        let mut ids = Vec::new();
+        for (digest, owner) in [('1', 1), ('2', 2), ('3', 3), ('4', 4)] {
+            let req = request_with_image(Uuid::new_v4(), digest);
+            engine.hang_pulls_of(&req.image);
+            let image = req.image.clone();
+            ids.push(req.workload_id.clone());
+            let executor2 = executor.clone();
+            tokio::spawn(async move {
+                let _ = executor2
+                    .deploy_pulling_outside_lock(req, Some(tenant(owner)))
+                    .await;
+            });
+            wait_until_pulled(&engine, &image).await;
+        }
+        for pull in executor.pulls.lock().unwrap().values_mut() {
+            pull.since -= PULL_EVICT_AGE + Duration::from_secs(1);
+        }
+        let fifth = request_with_image(Uuid::new_v4(), '5');
+        let refused = executor
+            .deploy_pulling_outside_lock(fifth, Some(tenant(5)))
+            .await
+            .expect_err("the fifth tenant waits");
+        assert!(refused.downcast_ref::<agent_api::BusyRefusal>().is_some());
+        for pull in executor.pulls.lock().unwrap().values() {
+            assert!(live(pull), "no pull was evicted");
+        }
+        for id in &ids {
+            executor.stop(id).await.expect("the pulling workload stops");
+        }
     }
 
     #[tokio::test]

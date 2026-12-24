@@ -436,21 +436,38 @@ Rules this sets:
 
 Clarifications the limits do not cover:
 
-- A pull that goes silent is given up after 30 s without progress while the layers download, and
-  after 120 s of silence while Docker verifies or extracts (PQ3b); the 240 s deadline still bounds
-  the whole pull. A silent registry therefore holds its slot for at most 30 s of download silence.
-- When all 4 slots are taken, a newcomer takes the place of the oldest pull older than 60 s of the
-  tenant holding the most pulls, if that tenant holds more than the newcomer does (PQ3c). The evicted
-  workload is refused as busy, not failed, and keeps its record; the Control Plane retries it. A
-  newcomer whose tenant has its share full is refused, and no pull is evicted for it.
+- A pull that makes no progress is given up. Progress is a rise of the downloaded bytes of the layers
+  while any layer downloads: 30 s without one is the limit (PQ3b, PQ11). After the last layer has
+  left the download phase, Docker's verify and extract get 120 s of silence. The 240 s deadline still
+  bounds the whole pull. The 30 s rule was read in Docker's source for the containerd image store and
+  in the classic store's event rule; it is not yet measured on every image store (open point below).
+- When all 4 slots are taken, a newcomer may take the place of the oldest pull older than 60 s of the
+  tenant holding the most pulls, if that tenant holds at least two and more than the newcomer does
+  (PQ3c, PQ10). A tenant's only pull is never evicted. The place is given only once the newcomer holds
+  its own reservation (PQ9). The evicted deployment is refused as busy, not failed; if it created its
+  record, that record is taken back so it holds no slot, and the Control Plane retries it later.
 - A deployment whose image is already present under its pinned digest starts no pull and takes no
-  slot (PQ3a). The presence check runs outside the lock; a later deletion of the image is caught by
-  the create step, which still pulls under the lock (PQ5b, to be closed).
+  slot (PQ3a). The presence check runs outside the lock, and gives up after 2 s: no answer counts as
+  not held (PQ12). A deleted image is caught by the create step, which still pulls under the lock
+  (PQ5b, to be closed).
 - The tenant key is the tenant account for a deployment that carries one. A deployment without a
   tenant, which includes every deployment that reaches the Agent over gRPC in this version, uses the
   same key: all gRPC deployments share one share of 2 pulls, and the Control Plane is their only
-  caller on that path. A per-owner key over gRPC is not in this amendment.
-- Pulls by the pull watcher (ADR-044) are still handled one lease at a time (PQ4, its own change).
+  caller on that path.
+- The pull watcher (ADR-044) hands each verified spec to a deploy task, bounded at 4 tasks at once.
+  A lease is in a task from the hand-off until the task ends, so it is never handed off twice. A
+  task that ends in a refusal leaves its lease to be tried on a later cycle (PQ4).
+
+Open points, before a real network:
+
+- Progress on every Docker image store. The 30 s rule was read in Docker's source for the containerd
+  image store and the classic store's event rule, but not run against a real registry on each store.
+  Until it is measured, the 30 s is a reading, not a guarantee.
+- One deployment per owner and Agent over gRPC. Today all gRPC deployments share one share of 2. With
+  several owners deployed that way, one slow registry can hold the share and make every other owner
+  wait. Either the Control Plane keeps at most one deployment per owner in its pull phase on each
+  Agent, or gRPC deployment is refused to more than one owner on a real network (pull mode only).
+  The choice is not made in this amendment.
 
 Tests (in `agent-executor`, `agent-api`, and the Control Plane's orchestrator): a Stop finishes while
 another tenant's pull hangs; a Stop cancels its own pull and the later deployment is refused, with
@@ -461,7 +478,6 @@ behind it is not held; the Deploy RPC answers a busy refusal with `ResourceExhau
 Plane waits for a busy refusal without counting an attempt, and a busy-refused workload deploys once a
 slot is free.
 
-Not done here: a queue of pulls waiting for a slot, and a deploy of a pull watcher's lease running in
-its own task (PQ4). A pull refused by a limit is waited for by the
+Not done here: a queue of pulls waiting for a slot. A pull refused by a limit is waited for by the
 Control Plane through the busy wait this amendment adds (`AGENT_BUSY`, bounded by the same limit as
 the registrar's busy wait).
