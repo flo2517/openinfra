@@ -2471,6 +2471,41 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                 }
                 None => None,
             };
+            // ADR-053 OW1b: with the switch on, the log sources read grants and the directory through the
+            // spec's delivery, and the observer goes into the slot the executor was given.
+            if let (true, Some(verifier), Some(account)) =
+                (log_switch, chain_verifier.as_ref(), chain_account)
+            {
+                let Some(delivery) = delivery.clone() else {
+                    anyhow::bail!(
+                        "tenant logs: no delivery to read grants with (the start check should have refused this)"
+                    );
+                };
+                let sources = Arc::new(log_sources::ChainLogSources::new(
+                    Arc::clone(verifier),
+                    delivery,
+                    account,
+                    tokio::runtime::Handle::current(),
+                    config.chain.mailboxes.clone(),
+                    agent_chain::delivery::DeliveryOptions {
+                        allow_non_public_locators_dev: config.chain.allow_non_public_locators_dev,
+                        resolver: None,
+                        operator_ca: config.chain.mailbox_ca_bundles()?,
+                    },
+                ));
+                let observer = log_wiring::build_observer(
+                    sources,
+                    bollard::Docker::connect_with_local_defaults()?,
+                    Arc::new(identity_manager.composite_identity()?),
+                    identity_manager.ed25519_seed(),
+                    account,
+                    config.executor.state_path.with_file_name("tenant-logs"),
+                    tokio::runtime::Handle::current(),
+                );
+                log_late.set(Arc::new(observer));
+            }
+            log_wiring::ensure_observer(log_switch, log_late.is_set())
+                .map_err(|reason| anyhow::anyhow!(reason))?;
             layer_delivery = delivery.clone();
             if let Some(factory) = image_layer_factory(
                 layer_delivery.clone(),

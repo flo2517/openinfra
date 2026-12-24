@@ -4,7 +4,17 @@
 
 use std::sync::{Arc, OnceLock};
 
+use std::path::PathBuf;
+use std::time::Duration;
+
+use agent_chain::granted_store::Backoff;
+use agent_chain::observation_pipeline::{PipelineConfig, PipelineSlots, MAX_PIPELINES};
+use agent_core::composite::CompositeKeyPair;
 use agent_executor::WorkloadObserver;
+use bollard::Docker;
+
+use crate::log_observer::LogObserver;
+use crate::log_starter::{LogSources, LogStarter, StarterConfig};
 
 /// The environment variable that turns tenant log capture on.
 pub const SWITCH_VAR: &str = "OPENINFRA_TENANT_LOGS_ENABLED";
@@ -19,10 +29,13 @@ pub struct LateObserver {
 
 impl LateObserver {
     /// Installs the real observer. Called once, when the log sources are built.
-    // The sources are built in the next step of this work; until then nothing calls it.
-    #[allow(dead_code)]
     pub fn set(&self, observer: Arc<dyn WorkloadObserver>) -> bool {
         self.inner.set(observer).is_ok()
+    }
+
+    /// Whether the real observer is installed.
+    pub fn is_set(&self) -> bool {
+        self.inner.get().is_some()
     }
 }
 
@@ -37,6 +50,51 @@ impl WorkloadObserver for LateObserver {
         if let Some(inner) = self.inner.get() {
             inner.ended(workload_id);
         }
+    }
+}
+
+/// The observer that starts a lease's log session for each container, over the given sources. The
+/// pipeline limit is the executor's own (MAX_PIPELINES), so a lease never starts more than the process
+/// may run. The pipeline's queue and batch sizes are the starter's defaults for one stream.
+pub fn build_observer(
+    sources: Arc<dyn LogSources>,
+    docker: Docker,
+    signer: Arc<CompositeKeyPair>,
+    ed25519_seed: [u8; 32],
+    agent: [u8; 32],
+    base_dir: PathBuf,
+    runtime: tokio::runtime::Handle,
+) -> LogObserver {
+    let starter = LogStarter::new(
+        sources,
+        docker,
+        Arc::new(PipelineSlots::new(MAX_PIPELINES)),
+        StarterConfig {
+            agent,
+            ed25519_seed,
+            signer,
+            base_dir,
+            pipeline: PipelineConfig {
+                queue_capacity: 1024,
+                batch_records: 256,
+                flush_interval: Duration::from_secs(1),
+            },
+            backoff: Backoff::default(),
+        },
+        runtime,
+    );
+    LogObserver::new(Arc::new(starter))
+}
+
+/// With the switch on, the observer must be installed once the start is done. A switch that is on
+/// with no observer would log nothing, so that is a refusal to start, not a silent state.
+pub fn ensure_observer(enabled: bool, installed: bool) -> Result<(), String> {
+    if enabled && !installed {
+        Err(format!(
+            "{SWITCH_VAR} is on, but the log observer was not installed: the Agent would log nothing. Refusing to start."
+        ))
+    } else {
+        Ok(())
     }
 }
 
@@ -135,6 +193,18 @@ mod tests {
         fn ended(&self, _workload_id: &str) {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
+    }
+
+    #[test]
+    fn a_switch_on_with_no_observer_refuses_the_start() {
+        assert!(
+            ensure_observer(false, false).is_ok(),
+            "off: nothing to install"
+        );
+        assert!(ensure_observer(true, true).is_ok());
+        let error = ensure_observer(true, false).unwrap_err();
+        assert!(error.contains("OPENINFRA_TENANT_LOGS_ENABLED"));
+        assert!(error.contains("Refusing to start"));
     }
 
     #[test]
