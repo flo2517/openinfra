@@ -10,12 +10,13 @@ import { encodeScheduleWorkload } from '@openinfra/tenant-sdk/browser';
 import { preview } from './src/deploy-preview.js';
 import { readLease, remainingBlocks } from './src/lease.js';
 import { visibleText } from './src/visible-text.js';
-import { pinFinalized } from './src/finalized-rpc.js';
+import { pinFinalized, withHash } from './src/finalized-rpc.js';
 import { readNetwork } from './src/mesh.js';
 import { readBucket } from './src/bucket.js';
 import { readQueue, queueIdHashOf } from './src/queue.js';
 import { gpuLabel } from './src/gpu-label.js';
 import { createReadGuard } from './src/read-guard.js';
+import { readGovernance, finalizedNumber, clearsGovernance } from './src/governance.js';
 import { meshRowCells } from './src/mesh-row.js';
 import { checkRuntime } from './src/verified-runtime.js';
 import { createRuntimeGate } from './src/runtime-gate.js';
@@ -166,6 +167,7 @@ async function main() {
   wireMeshView(connection, gate);
   wireBucketView(connection, gate);
   wireQueueView(connection, gate);
+  const governance = wireGovernanceView(connection);
   wireDeployPreview(gate);
 
   // CR13: each check gets a number; an answer older than the last one applied is dropped,
@@ -179,6 +181,8 @@ async function main() {
       if (seq < appliedSeq) return;
       appliedSeq = seq;
       gate.update(runtime);
+      // CR22: the governance page is outside the gate; rows read on spec 41 go once the chain moves on.
+      if (clearsGovernance(runtime.specVersion)) governance.clear();
       if (!runtime.verified) {
         catalogueStatus.textContent = `Runtime non vérifié (spec_version ${runtime.specVersion}) : aucun chiffre affiché.`;
         document.getElementById('lease-status').textContent = `Runtime non vérifié (spec_version ${runtime.specVersion}) : aucun bail affiché.`;
@@ -189,6 +193,7 @@ async function main() {
       if (seq < appliedSeq) return;
       appliedSeq = seq;
       gate.update(null);
+      governance.clear();
       catalogueStatus.textContent = 'Version du runtime inconnue : ' + visibleText(error.message);
     }
   };
@@ -469,6 +474,106 @@ function wireQueueView(connection, gate) {
       status.textContent = 'Forme de donnée inconnue ou lecture impossible : ' + visibleText(error.message);
     }
   });
+}
+
+// wireGovernanceView shows the live and the ended proposals of pallet Governance, read at
+// the finalized block. Spec 41 only: any other runtime says the history is not available,
+// and nothing is read from it. Read-only, textContent only (ADR-063).
+const GOVERNANCE_STAGE = {
+  timelocked: 'en attente (délai)',
+  executable: 'exécutable',
+  closed: 'close (expirée)',
+  outdated: 'périmée (avant la mise à jour)',
+  'voting-or-closed': 'en vote ou close (durée du vote non lue)',
+};
+const GOVERNANCE_OUTCOME = {
+  executed: 'exécutée',
+  failed: 'échouée',
+  expired: 'expirée',
+  outdated: 'périmée',
+};
+
+function governanceRow(cells) {
+  const tr = document.createElement('tr');
+  for (const cell of cells) {
+    const td = document.createElement('td');
+    td.textContent = String(cell);
+    tr.appendChild(td);
+  }
+  return tr;
+}
+
+function wireGovernanceView(connection) {
+  const form = document.getElementById('governance-form');
+  const status = document.getElementById('governance-status');
+  const liveBody = document.getElementById('governance-live');
+  const endedBody = document.getElementById('governance-ended');
+  const endedTotal = document.getElementById('governance-ended-total');
+  const guard = createReadGuard();
+  form.querySelector('button').disabled = false;
+  const clear = () => {
+    liveBody.replaceChildren();
+    endedBody.replaceChildren();
+    endedTotal.textContent = '';
+  };
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const mine = guard.begin();
+    clear();
+    status.textContent = 'Lecture en cours…';
+    try {
+      // One finalized hash for the whole page: the block number and every read describe it.
+      const request = (method, params) => connection.request(method, params);
+      const hash = await request('chain_getFinalizedHead', []);
+      if (typeof hash !== 'string' || !/^0x[0-9a-f]{64}$/.test(hash)) throw new Error('hash finalisé invalide');
+      const rpc = (method, params) => request(method, withHash(method, params, hash));
+      const block = await finalizedNumber(request, hash);
+      if (!guard.isLatest(mine)) return;
+      const history = await readGovernance(rpc, block);
+      if (!guard.isLatest(mine)) return;
+      if (history.status === 'unavailable') {
+        status.textContent = `Historique de gouvernance non disponible : ce runtime (spec_version ${visibleText(String(history.specVersion))}) ne porte pas ce pallet. Il n’est lu que sur le spec 41.`;
+        return;
+      }
+      for (const p of history.live) {
+        liveBody.appendChild(governanceRow([
+          p.id,
+          GOVERNANCE_STAGE[p.stage] ?? p.stage,
+          p.votes.length,
+          visibleText(p.proposer),
+          visibleText(p.call),
+          p.createdAt,
+          p.approved ? p.executableAt : '—',
+          p.approved ? p.expiresAt : '—',
+        ]));
+      }
+      for (const e of history.ended) {
+        endedBody.appendChild(governanceRow([
+          e.proposalId,
+          GOVERNANCE_OUTCOME[e.outcome] ?? e.outcome,
+          visibleText(e.error) || '—',
+          e.asRoot ? 'oui' : 'non',
+          e.approvals,
+          e.rejections,
+          e.endedAt,
+        ]));
+      }
+      endedTotal.textContent = `Propositions closes au total : ${history.endedTotal}` +
+        (history.truncated ? ' (liste tronquée : trop de propositions à lire)' : '');
+      status.textContent = `Lu au bloc finalisé ${block}. Les erreurs de module sont données en indices (pallet, erreur), faute de métadonnées.`;
+    } catch (error) {
+      if (!guard.isLatest(mine)) return;
+      status.textContent = 'Forme de donnée inconnue ou lecture impossible : ' + visibleText(error.message);
+    }
+  });
+  return {
+    clear: () => {
+      const hadRows = liveBody.childElementCount + endedBody.childElementCount > 0;
+      guard.begin();
+      clear();
+      if (hadRows) status.textContent = 'Lecture effacée : le runtime a changé. Relancer la lecture (spec 41 seulement).';
+    },
+  };
 }
 
 // Deploy preview: validates the form, encodes the call with the SDK's browser encoder,
