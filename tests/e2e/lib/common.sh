@@ -1035,6 +1035,12 @@ start_chain_mode_agent() {
     # never starts an agent on the wrong mode.
     sed -i "s/^  chain_mode: off$/  chain_mode: ${mode}/" config.yaml
     sed -i "s|^  chain_spec_path: ''$|  chain_spec_path: '${chain_spec_path}'|" config.yaml
+    # The dev opt-in for loopback mailbox locators (chain.allow_non_public_locators_dev, default
+    # false, never for production), set only by a suite that names it (suite 101, as suite 76 does).
+    if [[ "${E2E_AGENT_ALLOW_NON_PUBLIC_LOCATORS:-}" == "1" ]]; then
+      sed -i '/^chain:/a\  allow_non_public_locators_dev: true' config.yaml
+      grep -q "^  allow_non_public_locators_dev: true$" config.yaml || { echo "config.yaml: the dev locator opt-in was not written" >&2; exit 1; }
+    fi
     grep -q "^  chain_mode: ${mode}$" config.yaml || { echo "config.yaml: chain_mode was not flipped to ${mode}" >&2; exit 1; }
     if [[ -n "${E2E_AGENT_PAYMENT:-}" ]]; then
       # [chain.payment] (ADR-029 Amendment 2): the Agent starts a lease only

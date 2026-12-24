@@ -142,7 +142,7 @@ agent_port=50290
 zone_101="e2e-101-$(date +%s)-$RANDOM"
 export OPENINFRA_AGENT_IMAGE_LAYERS_STORAGE=true
 export OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR_BIND=127.0.0.1:5055
-provider_id="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_MIN_FUNDED_SECS=1 E2E_AGENT_ZONE="$zone_101" \
+provider_id="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_MIN_FUNDED_SECS=1 E2E_AGENT_ZONE="$zone_101" E2E_AGENT_ALLOW_NON_PUBLIC_LOCATORS=1 \
   start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" \
   "http://127.0.0.1:${mailbox_port}")" || fail "pull agent failed to join/start"
 wait_until 120 2 "the pull Agent's encryption key" \
