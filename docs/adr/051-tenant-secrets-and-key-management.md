@@ -382,3 +382,49 @@ digest = sha256("openinfra-secret-update-consumer-v1\0" || genesis || lease_id |
 ```
 
 The lease consumer signs this digest with the ADR-045 Amendment 1 wallet scheme. It covers the TSI signature, so a valid PUT cannot be resent with another TSI signature and displace the tenant's update. The mailbox checks it; the Agent does not need it. The digest names no mailbox, so one signed update can be posted to several mailboxes (see the handler's doc comment in `control-plane/internal/mailbox/secretupdates_http.go`).
+
+## Amendment 1 (Proposed): an encrypted copy of secrets on the provider's disk
+
+**Status: Proposed.** Not in force. It changes section 5 (Erasure), which the repository owner accepted on 2026-12-18. It needs the owner's decision before any code that writes a secret to disk is merged. Security reads it first.
+
+### Why
+
+Section 5 says that the Agent's secret values "live only in the tmpfs mount ... never go to sled, to logs or to a file on the disk". A host reboot empties tmpfs. Today a container with secrets does not come back after a reboot: its restart starts the old container, whose secret directory is gone, and Docker refuses to start it. Nothing re-delivers the secrets: the mailbox deletes an envelope at lease confirmation, holds envelopes in memory only, and a provider key rotation makes old envelopes unreadable (ADR-045 sections 4 and 6). So after a reboot the workload cannot run with its secrets.
+
+### Who chooses, and off by default
+
+- The tenant chooses per workload, in the signed spec. The default is off: a workload without the choice keeps section 5 exactly as written, so the promise stays true for everyone who does not ask.
+- Managed databases (ADR-058, field 19) use the same choice, in their block, and the same rules.
+
+### What the disk means
+
+Whoever takes the provider's disk, or a copy of it, can read the secrets, because the key is on the same disk. The encryption mainly makes erasing easier: destroying the key and the copy erases the values. It does not protect them from someone who has the whole disk.
+
+### The rules
+
+1. **RB1, binding.** The copy is bound to the workload id, the lease, the chain's genesis and the hash of the signed spec. It is checked at restore; a copy under another binding is refused.
+2. **RB2, erasure.** Copy and key are erased before a clean stop is confirmed, and at the lease's end.
+3. **RB3, rotation.** A rotation rewrites the copy first, then the tmpfs. A reboot in between finds the new copy.
+4. **RB4, restore.** A restore happens only once the finalized lease is seen active on the chain.
+5. **RB5, backups.** The key folder stays out of backups and snapshots. Backups and snapshots copy volumes only.
+
+Rules 1 to 5 apply to both cases.
+
+### The two cases
+
+- **Ordinary workloads** (sealed spec with `secrets`): an encrypted copy, one per workload, written at deploy and restored into tmpfs at start, when the tenant has chosen it.
+- **Managed databases** (ADR-058, field 19): the same mechanism. Specified in DP16 section 6 and implemented in the draft PR claude/db-dp16-copy.
+
+### What stays the same
+
+- The values are never in logs, in sled, or in a state record.
+- The mailbox still deletes envelopes at lease confirmation.
+- Rotation (section 4) still writes to tmpfs. A workload that chose a copy gets it rewritten first, under RB3.
+
+### Alternative rejected: no copy, re-fetch the spec after a reboot
+
+It needs the mailbox to keep the envelope after confirmation, which breaks ADR-045 section 4, and it still fails after a provider key rotation. Rejected for now.
+
+### Decision needed
+
+Whether a tenant may choose, per workload, an encrypted copy of its secrets on the provider's disk, under rules RB1 to RB5 and with the disk statement above, so that a container survives a host reboot. If the answer is no, the ordinary restart says "secrets not on this host; redeploy", and the database start loop waits.
