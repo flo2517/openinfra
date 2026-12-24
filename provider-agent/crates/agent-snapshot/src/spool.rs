@@ -42,6 +42,18 @@ impl FileSpool {
 /// The directory of the sent copies, inside the spool directory.
 const SENT_DIR: &str = "sent";
 
+/// A sent copy's file starts with the finalized head it was sent at, little-endian.
+const SENT_HEAD_LEN: usize = 8;
+
+fn read_sent_head(path: &Path) -> Result<u64, String> {
+    use std::io::Read;
+    let mut head = [0u8; SENT_HEAD_LEN];
+    fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut head))
+        .map_err(|e| e.to_string())?;
+    Ok(u64::from_le_bytes(head))
+}
+
 /// Writes `bytes` to `path` through a temporary file, renamed into place once synced, and syncs
 /// the directory that holds it. `what` names the entry in the error.
 fn write_atomic(path: &Path, bytes: &[u8], what: &str) -> Result<(), String> {
@@ -121,7 +133,7 @@ impl ReturnSpool for FileSpool {
         )
     }
 
-    fn sent(&self) -> Result<Vec<(u64, u64)>, String> {
+    fn sent(&self) -> Result<Vec<(u64, u64, u64)>, String> {
         let entries =
             fs::read_dir(self.sent_dir()).map_err(|e| format!("the sent return entries: {e}"))?;
         let mut sent = Vec::new();
@@ -136,8 +148,14 @@ impl ReturnSpool for FileSpool {
                 .and_then(|(lease, sequence)| {
                     Some((lease.parse::<u64>().ok()?, sequence.parse::<u64>().ok()?))
                 });
-            if let Some(key) = key {
-                sent.push(key);
+            let Some((lease, sequence)) = key else {
+                continue;
+            };
+            match read_sent_head(&entry.path()) {
+                Ok(sent_at) => sent.push((lease, sequence, sent_at)),
+                Err(e) => {
+                    tracing::warn!(lease, sequence, error = %e, "a sent return entry has no readable head; it is not listed")
+                }
             }
         }
         sent.sort_unstable();
@@ -146,7 +164,10 @@ impl ReturnSpool for FileSpool {
 
     fn load_sent(&self, lease_id: u64, sequence: u64) -> Result<Option<Vec<u8>>, String> {
         match fs::read(self.sent_path(lease_id, sequence)) {
-            Ok(bytes) => Ok(Some(bytes)),
+            Ok(bytes) if bytes.len() >= SENT_HEAD_LEN => Ok(Some(bytes[SENT_HEAD_LEN..].to_vec())),
+            Ok(_) => Err(format!(
+                "the sent return entry for lease {lease_id} sequence {sequence} is too short"
+            )),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(format!(
                 "the sent return entry for lease {lease_id} sequence {sequence}: {e}"
@@ -154,10 +175,19 @@ impl ReturnSpool for FileSpool {
         }
     }
 
-    fn store_sent(&self, lease_id: u64, sequence: u64, entry: &[u8]) -> Result<(), String> {
+    fn store_sent(
+        &self,
+        lease_id: u64,
+        sequence: u64,
+        sent_at: u64,
+        entry: &[u8],
+    ) -> Result<(), String> {
+        let mut bytes = Vec::with_capacity(SENT_HEAD_LEN + entry.len());
+        bytes.extend_from_slice(&sent_at.to_le_bytes());
+        bytes.extend_from_slice(entry);
         write_atomic(
             &self.sent_path(lease_id, sequence),
-            entry,
+            &bytes,
             &format!("the sent return entry for lease {lease_id} sequence {sequence}"),
         )
     }
@@ -244,12 +274,12 @@ mod tests {
     fn a_sent_copy_survives_reopening_and_is_listed_until_forgotten() {
         let dir = Dir::new("sent");
         let spool = FileSpool::open(&dir.0).unwrap();
-        spool.store_sent(4, 9, b"taken once").unwrap();
-        spool.store_sent(4, 10, b"taken again").unwrap();
+        spool.store_sent(4, 9, 100, b"taken once").unwrap();
+        spool.store_sent(4, 10, 101, b"taken again").unwrap();
         // A sent copy is not a held entry: the lease is not listed as held.
         assert!(spool.leases().unwrap().is_empty());
         let reopened = FileSpool::open(&dir.0).unwrap();
-        assert_eq!(reopened.sent().unwrap(), vec![(4, 9), (4, 10)]);
+        assert_eq!(reopened.sent().unwrap(), vec![(4, 9, 100), (4, 10, 101)]);
         assert_eq!(
             reopened.load_sent(4, 9).unwrap(),
             Some(b"taken once".to_vec())
@@ -257,7 +287,7 @@ mod tests {
         reopened.forget_sent(4, 9).unwrap();
         reopened.forget_sent(4, 9).unwrap();
         assert_eq!(reopened.load_sent(4, 9).unwrap(), None);
-        assert_eq!(reopened.sent().unwrap(), vec![(4, 10)]);
+        assert_eq!(reopened.sent().unwrap(), vec![(4, 10, 101)]);
     }
 
     #[test]
