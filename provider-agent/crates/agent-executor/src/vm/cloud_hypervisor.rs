@@ -2293,22 +2293,26 @@ mod tests {
     }
 
     // VH13: a second workload whose key a live VM holds is refused, and the live VM's records stay.
+    // The reservation is tested alone: a full create hands the folder to the VM's uid, which needs root.
     #[tokio::test]
     async fn a_key_held_by_another_workload_is_refused_and_its_records_are_kept() {
         let (first_name, second_name) = colliding_names();
         let (engine, _transport, _tap_backend, _runner) = engine_with_networking_fakes();
         let engine = with_a_network(engine);
+        let network = engine.network.clone().expect("network");
         let mut first = spec();
         first.name = first_name.clone();
         let mut second = spec();
-        second.name = second_name;
-        engine.create(&first).await.expect("first create");
+        second.name = second_name.clone();
+        engine
+            .reserve_slot(&network, &first, &engine.socket_path(&first_name))
+            .expect("first reservation");
 
         let root = engine.sockets_dir.clone();
         let key = vm_key(&first_name);
         let slot_before =
             std::fs::read_to_string(super::super::network::slot_file(&root, &key)).expect("slot");
-        let refused = engine.create(&second).await;
+        let refused = engine.reserve_slot(&network, &second, &engine.socket_path(&second_name));
         assert!(
             matches!(refused, Err(ExecutorError::InvalidRequest(_))),
             "{refused:?}"
@@ -2324,12 +2328,18 @@ mod tests {
     }
 
     // VH14: a VMM that will not delete (here it answers an error) is killed anyway, and the
-    // remove still completes, so its slot and lease are not held for ever.
+    // remove still completes, so its slot and lease are not held for ever. The slot is reserved
+    // alone, as above, so no folder is handed to the VM's uid.
     #[tokio::test]
     async fn a_vmm_that_will_not_delete_is_still_removed_and_its_slot_freed() {
         let (engine, transport, _tap_backend, _runner) = engine_with_networking_fakes();
         let engine = with_a_network(engine);
-        let handle = engine.create(&spec()).await.expect("create");
+        let network = engine.network.clone().expect("network");
+        let workload = spec();
+        engine
+            .reserve_slot(&network, &workload, &engine.socket_path(&workload.name))
+            .expect("reservation");
+        let handle = vm_key(&workload.name);
         transport.respond("/vm.delete", 500, b"busy".to_vec());
         engine
             .remove(&handle)
