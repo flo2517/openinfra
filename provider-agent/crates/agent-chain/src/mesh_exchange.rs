@@ -26,6 +26,7 @@ use tracing::{debug, warn};
 use crate::delivery::non_public_address_reason;
 use crate::hybridkem::{PrivateKey, PublicKey};
 use crate::peer_record::{self, Direction, LIFETIME_BLOCKS};
+use crate::previous_keys::PreviousKeys;
 use agent_mesh::controller::BlockHash;
 use agent_mesh::helper::usable_address;
 
@@ -135,6 +136,8 @@ struct OwnedTurn {
 struct Inner<I, D, M> {
     identity: I,
     decryption_key: PrivateKey,
+    /// The keys this Agent replaced: a record sealed to one of them is still read (RA10, #793).
+    previous: PreviousKeys,
     directory: D,
     mailbox: M,
     /// The address advertised, from the Agent's configuration.
@@ -172,6 +175,15 @@ where
     D: PeerDirectory + 'static,
     M: PeerMailbox + 'static,
 {
+    /// The keys this exchange replaced. A peer record sealed to one of them is still read, so a rotation
+    /// does not stop the mesh for the leases that were sealed before it (RA10, #793).
+    pub fn with_previous_keys(mut self, previous: PreviousKeys) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("the exchange is not shared before it starts")
+            .previous = previous;
+        self
+    }
+
     /// `refuse_address` is the Agent's rule for addresses that are not public
     /// (ADR-065 §3); an advertised address it refuses is an error.
     pub fn open(
@@ -207,6 +219,7 @@ where
             inner: Arc::new(Inner {
                 identity,
                 decryption_key,
+                previous: PreviousKeys::default(),
                 directory,
                 mailbox,
                 address,
@@ -225,6 +238,26 @@ where
     D: PeerDirectory,
     M: PeerMailbox,
 {
+    /// Opens a peer record with the current key, then with each key this exchange replaced. Only a record
+    /// that does not open under a key moves on to the next one. Returns the key that opened it (RA10, #793).
+    fn open_under_any_key(
+        &self,
+        bytes: &[u8],
+        direction: &peer_record::Direction,
+        sender_provider: &[u8; 32],
+        finalized_block: u64,
+    ) -> Result<(peer_record::Opened, PrivateKey), peer_record::Refusal> {
+        let previous = self.previous.current();
+        for key in std::iter::once(&self.decryption_key).chain(previous.iter()) {
+            match peer_record::open(bytes, direction, sender_provider, finalized_block, key) {
+                Ok(opened) => return Ok((opened, key.clone())),
+                Err(peer_record::Refusal::Sealed) => continue,
+                Err(refusal) => return Err(refusal),
+            }
+        }
+        Err(peer_record::Refusal::Sealed)
+    }
+
     fn slots(&self) -> MutexGuard<'_, BTreeMap<u64, Slot>> {
         self.slots.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -473,14 +506,12 @@ where
             Some((bytes, peer))
         });
         for (bytes, peer) in from_members.take(MAX_FETCHED) {
-            let opened = peer_record::open(
+            let (opened, key) = match self.open_under_any_key(
                 bytes,
                 &peer.inward,
                 &peer.provider.signer,
                 turn.head.number,
-                &self.decryption_key,
-            );
-            let opened = match opened {
+            ) {
                 Ok(opened) => opened,
                 Err(refusal) => {
                     debug!(lease_id = turn.lease_id, %refusal, "peer record refused");
@@ -491,9 +522,7 @@ where
             // one's never does.
             let preshared_key = if peer.member.slot < turn.slot {
                 opened.encapsulation.and_then(|encapsulation| {
-                    peer.inward
-                        .decapsulate_psk(&self.decryption_key, &encapsulation)
-                        .ok()
+                    peer.inward.decapsulate_psk(&key, &encapsulation).ok()
                 })
             } else if opened.encapsulation.is_none() {
                 state
@@ -691,6 +720,63 @@ mod tests {
                 .map(|(_, record)| record.clone())
                 .collect())
         }
+    }
+
+    /// RA10 (#793): a peer record sealed to the encryption key this Agent replaced is still read, and a record
+    /// sealed to a key it never held is refused.
+    #[tokio::test]
+    async fn a_record_sealed_before_a_key_rotation_is_read_with_the_replaced_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = Ed25519IdentityManager::generate(dir.path().join("identity.key")).unwrap();
+        let sender: [u8; 32] = hex::decode(identity.get_public_key().await.unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let direction = || Direction {
+            genesis: [1; 32],
+            consumer: [2; 32],
+            network_tag: [3; 32],
+            sender_lease_id: 1,
+            recipient_lease_id: 2,
+            sender_key: sender,
+            recipient_key: [4; 32],
+        };
+        let (old_public, old_private) = hybridkem::generate_keypair().unwrap();
+        let (_, new_private) = hybridkem::generate_keypair().unwrap();
+        let (never_public, _) = hybridkem::generate_keypair().unwrap();
+        let sealed_to_old =
+            peer_record::seal(&identity, &direction(), 1, 500, &old_public, None, None)
+                .await
+                .unwrap();
+        let sealed_to_never =
+            peer_record::seal(&identity, &direction(), 1, 500, &never_public, None, None)
+                .await
+                .unwrap();
+        let world = World::default();
+        let exchange = MeshExchange::open(
+            identity,
+            new_private,
+            world.clone(),
+            world.clone(),
+            None,
+            address_rule(false),
+            dir.path().join("exchange.json"),
+        )
+        .unwrap()
+        .with_previous_keys(PreviousKeys::new(vec![old_private]));
+
+        let (opened, _) = exchange
+            .inner
+            .open_under_any_key(&sealed_to_old, &direction(), &sender, 100)
+            .expect("the replaced key opens the record");
+        assert_eq!(opened.sequence, 1);
+        assert!(
+            exchange
+                .inner
+                .open_under_any_key(&sealed_to_never, &direction(), &sender, 100)
+                .is_err(),
+            "a key the Agent never held does not open it"
+        );
     }
 
     type Tested = MeshExchange<Ed25519IdentityManager, World, World>;

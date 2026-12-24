@@ -63,6 +63,10 @@
 //! be disputed, or is under dispute, its stake cannot be withdrawn
 //! ([`ValidatorHolds`]).
 //!
+//! **A suspension follows the account** (ADR-018 Amendment 1). A suspended
+//! validator may leave with its bond; if it registers again it is still
+//! suspended, until governance reinstates it ([`CarriedSuspensions`]).
+//!
 //! **Reputation follows the highest-numbered closed round** of a (provider,
 //! dimension), tracked in [`LatestClosedRound`]: closing or settling an
 //! older round never overwrites a newer round's score.
@@ -123,6 +127,16 @@ pub use pallet::*;
 /// deployment knob, and a runtime misconfiguring it to 0 would silently
 /// disable closing entirely.
 pub const ROUND_CLOSE_WINDOW_ROUNDS: u64 = 3;
+
+/// Rounds a [`RoundSeed`] outlives the closing window of its own round. The
+/// seed of a storage challenge window's first round decides who is challenged
+/// in it, and is read until the window's third round can no longer close
+/// (ADR-080 §3).
+pub const SEED_EXTRA_ROUNDS: u64 = 2;
+
+/// Longest service address a validator may record, in bytes: a host name and
+/// port.
+pub const MAX_SERVICE_ADDRESS: u32 = 128;
 
 /// A component of a provider's reputation vector that validators score
 /// independently. Mapped by the runtime onto `pallet-reputation`'s own
@@ -209,6 +223,26 @@ impl<AccountId> ValidatorDeparture<AccountId> for () {
     }
 }
 
+/// Told what `Storage` rounds come to, so that a node's challenge rounds can be
+/// counted per day (ADR-080 §4). `pallet-storage` decides which rounds those
+/// are.
+pub trait StorageRounds<AccountId> {
+    fn closed(provider: &AccountId, round: u64, score_bps: u16, submissions: u32);
+
+    /// A dispute was opened on a closed round.
+    fn disputed(provider: &AccountId, round: u64);
+
+    /// The dispute is over, by a ruling or for lack of one. `overturned`: it
+    /// was upheld.
+    fn settled(provider: &AccountId, round: u64, overturned: bool);
+}
+
+impl<AccountId> StorageRounds<AccountId> for () {
+    fn closed(_: &AccountId, _: u64, _: u16, _: u32) {}
+    fn disputed(_: &AccountId, _: u64) {}
+    fn settled(_: &AccountId, _: u64, _: bool) {}
+}
+
 /// Narrow interface for pallets that only need to know whether an account is
 /// currently an active, bonded Network Validator (e.g. an origin check on
 /// availability/reputation submission calls).
@@ -255,6 +289,7 @@ pub trait WeightInfo {
     fn resolve_dispute() -> Weight;
     fn expire_dispute() -> Weight;
     fn clear_round() -> Weight;
+    fn set_service_address() -> Weight;
 }
 
 impl WeightInfo for () {
@@ -289,6 +324,9 @@ impl WeightInfo for () {
         Weight::from_parts(10_000, 0)
     }
     fn clear_round() -> Weight {
+        Weight::from_parts(10_000, 0)
+    }
+    fn set_service_address() -> Weight {
         Weight::from_parts(10_000, 0)
     }
 }
@@ -333,6 +371,7 @@ pub mod pallet {
         /// `pallet-provider-registry::Pallet::has_open_bond`.
         type ProviderBondInspector: pallet_provider_registry::ProviderBondInspector<Self::AccountId>;
         type ProviderInspector: ProviderInspector<Self::AccountId>;
+        type StorageRounds: StorageRounds<Self::AccountId>;
         #[pallet::constant]
         type MinStake: Get<BalanceOf<Self>>;
         #[pallet::constant]
@@ -444,6 +483,14 @@ pub mod pallet {
         ValidatorRecord<BalanceOf<T>, BlockNumberFor<T>>,
         OptionQuery,
     >;
+
+    /// Accounts whose suspension has to outlast their [`Validators`] record
+    /// (ADR-018 Amendment 1): each asked to exit while suspended, or was
+    /// suspended while exiting. [`Pallet::register_validator`] turns the entry
+    /// back into the `Suspended` status, and [`Pallet::reinstate`] ends it.
+    #[pallet::storage]
+    pub type CarriedSuspensions<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, (), OptionQuery>;
 
     /// Enumerable set of currently-`Active` validators, kept in step with
     /// [`Validators`] on every status transition. `Validators` is a
@@ -572,11 +619,12 @@ pub mod pallet {
     /// **Lifetime (the bound).** A seed for round `r` is needed while
     /// round `r` can still take evidence (rounds `r` and `r + 1`, the
     /// one-round grace) or still be closed (rounds `r + 1` through
-    /// `r + ROUND_CLOSE_WINDOW_ROUNDS`). The hook prunes it at the first
-    /// block of round `r + ROUND_CLOSE_WINDOW_ROUNDS + 1` -- once the
-    /// closing window has passed -- so the map holds exactly
-    /// `ROUND_CLOSE_WINDOW_ROUNDS + 1` entries in steady state: one
-    /// insert and one removal per round, no unbounded growth.
+    /// `r + ROUND_CLOSE_WINDOW_ROUNDS`), and, when `r` is the first of a
+    /// storage challenge window, while the window's later rounds can: up to
+    /// [`SEED_EXTRA_ROUNDS`] more. The hook prunes it at the first block
+    /// after that, so the map holds exactly `ROUND_CLOSE_WINDOW_ROUNDS +
+    /// SEED_EXTRA_ROUNDS + 1` entries in steady state: one insert and one
+    /// removal per round, no unbounded growth.
     ///
     /// **Absent = the pre-§2 draw.** [`Pallet::committee`] falls back to
     /// the original `blake2_256((provider, round, nth))` selection for a
@@ -593,9 +641,10 @@ pub mod pallet {
         StorageMap<_, Twox64Concat, u64, <T as frame_system::Config>::Hash, OptionQuery>;
 
     /// The active set as it stood at each round's first block: the list
-    /// [`Pallet::committee`] draws from. Written and pruned together with
-    /// [`RoundSeed`], so it holds at most `ROUND_CLOSE_WINDOW_ROUNDS + 1`
-    /// entries, each bounded by `MaxValidators`. A round with no entry
+    /// [`Pallet::committee`] draws from. Written together with [`RoundSeed`]
+    /// and pruned once the round's closing window has passed, so it holds at
+    /// most `ROUND_CLOSE_WINDOW_ROUNDS + 1` entries, each bounded by
+    /// `MaxValidators`. A round with no entry
     /// (round 0, whose first block is genesis) draws from the live set.
     #[pallet::storage]
     pub type RoundValidators<T: Config> =
@@ -695,6 +744,18 @@ pub mod pallet {
         OptionQuery,
     >;
 
+    /// Where storage nodes reach a validator to be challenged: the host name
+    /// and port of a public service, as the validator typed it (ADR-080 §5).
+    /// Readers must refuse an address that is not public.
+    #[pallet::storage]
+    pub type ServiceAddresses<T: Config> = StorageMap<
+        _,
+        Blake2_128Concat,
+        T::AccountId,
+        BoundedVec<u8, ConstU32<MAX_SERVICE_ADDRESS>>,
+        OptionQuery,
+    >;
+
     /// ADR-047 §2 (issue #231): the per-round seed writer.
     ///
     /// At the first block of each round (`block_number % RoundLength ==
@@ -729,16 +790,19 @@ pub mod pallet {
             // Taken before any extrinsic of this block runs: the round's
             // candidates are fixed from here on.
             RoundValidators::<T>::insert(round, ActiveValidatorSet::<T>::get());
-            // Prune the seed whose closing window has passed: round
+            // Prune the set whose closing window has passed: round
             // `round` is starting, so round `round - (k + 1)` can no
             // longer be closed (close_round admits at most k =
             // ROUND_CLOSE_WINDOW_ROUNDS rounds past a round's end) and
-            // its seed is dead weight. checked_sub: rounds 0..=k have
-            // nothing to prune yet. One removal per round pairs with
-            // the one insert above, keeping the map bounded.
+            // its set is dead weight. A seed goes SEED_EXTRA_ROUNDS later.
+            // checked_sub: the first rounds have nothing to prune yet. One
+            // removal per round pairs with each insert above, keeping both
+            // maps bounded.
             if let Some(expired) = round.checked_sub(ROUND_CLOSE_WINDOW_ROUNDS + 1) {
-                RoundSeed::<T>::remove(expired);
                 RoundValidators::<T>::remove(expired);
+                if let Some(expired) = expired.checked_sub(SEED_EXTRA_ROUNDS) {
+                    RoundSeed::<T>::remove(expired);
+                }
             }
             // Weight (owner review, 2026-12-10): the boundary work is
             // charged, not free. TWO reads (ParentHash and the active set)
@@ -823,6 +887,10 @@ pub mod pallet {
             provider: T::AccountId,
             round: u64,
             dimension: ScoreDimension,
+        },
+        /// Where storage nodes reach the validator changed, or was removed.
+        ServiceAddressSet {
+            validator: T::AccountId,
         },
         /// What a round no longer needed was removed from storage.
         RoundCleared {
@@ -946,7 +1014,9 @@ pub mod pallet {
         /// Register the caller as a Network Validator, reserving `stake`
         /// from its free balance. Fails below `MinStake` or if already
         /// registered -- re-registration after exit requires
-        /// `withdraw_unbonded` to have cleared the previous record first.
+        /// `withdraw_unbonded` to have cleared the previous record first. An
+        /// account that left while suspended registers as `Suspended`, until
+        /// [`Pallet::reinstate`].
         #[pallet::call_index(0)]
         #[pallet::weight(T::WeightInfo::register_validator())]
         pub fn register_validator(origin: OriginFor<T>, stake: BalanceOf<T>) -> DispatchResult {
@@ -972,28 +1042,39 @@ pub mod pallet {
                 !T::ProviderBondInspector::has_open_bond(&who),
                 Error::<T>::CallerIsBondedProvider
             );
-            Self::join_active_set(&who)?;
+            let suspended = CarriedSuspensions::<T>::take(&who).is_some();
+            if !suspended {
+                Self::join_active_set(&who)?;
+            }
             T::Currency::reserve(&who, stake).map_err(|_| Error::<T>::InsufficientFreeBalance)?;
             let now = frame_system::Pallet::<T>::block_number();
             Validators::<T>::insert(
                 &who,
                 ValidatorRecord {
-                    status: ValidatorStatus::Active,
+                    status: if suspended {
+                        ValidatorStatus::Suspended
+                    } else {
+                        ValidatorStatus::Active
+                    },
                     stake,
                     registered_at: now,
                 },
             );
             Self::deposit_event(Event::ValidatorRegistered {
-                validator: who,
+                validator: who.clone(),
                 stake,
             });
+            if suspended {
+                Self::deposit_event(Event::ValidatorSuspended { validator: who });
+            }
             Ok(())
         }
 
         /// Begin unbonding. The stake stays reserved (and the validator
         /// stays ineligible for new committee assignments -- enforced by
         /// callers checking `is_active`, which is false while `Exiting`)
-        /// until `UnbondingPeriod` has elapsed.
+        /// until `UnbondingPeriod` has elapsed. A suspended validator may
+        /// leave too; its suspension stays with the account.
         #[pallet::call_index(1)]
         #[pallet::weight(T::WeightInfo::request_exit().saturating_add(T::Departure::weight()))]
         pub fn request_exit(origin: OriginFor<T>) -> DispatchResult {
@@ -1007,6 +1088,9 @@ pub mod pallet {
                         !matches!(record.status, ValidatorStatus::Exiting { .. }),
                         Error::<T>::AlreadyExiting
                     );
+                    if matches!(record.status, ValidatorStatus::Suspended) {
+                        CarriedSuspensions::<T>::insert(&who, ());
+                    }
                     let now = frame_system::Pallet::<T>::block_number();
                     let available_at = now
                         .checked_add(&T::UnbondingPeriod::get())
@@ -1017,6 +1101,7 @@ pub mod pallet {
             )?;
             // An exiting validator takes no new committee assignments.
             Self::leave_active_set(&who);
+            ServiceAddresses::<T>::remove(&who);
             T::Departure::on_exit(&who);
             Self::deposit_event(Event::ValidatorExitRequested {
                 validator: who,
@@ -1060,18 +1145,24 @@ pub mod pallet {
         }
 
         /// Force-suspend a validator (dispute resolution / detected
-        /// misbehavior). `SuspensionOrigin`-gated; not self-service.
+        /// misbehavior). `SuspensionOrigin`-gated; not self-service. One that
+        /// is already exiting still leaves, and is suspended if it registers
+        /// again.
         #[pallet::call_index(3)]
         #[pallet::weight(T::WeightInfo::suspend())]
         pub fn suspend(origin: OriginFor<T>, validator: T::AccountId) -> DispatchResult {
             T::SuspensionOrigin::ensure_origin(origin)?;
             Validators::<T>::try_mutate(&validator, |maybe_record| -> DispatchResult {
                 let record = maybe_record.as_mut().ok_or(Error::<T>::NotRegistered)?;
-                ensure!(
-                    matches!(record.status, ValidatorStatus::Active),
-                    Error::<T>::NotActive
-                );
-                record.status = ValidatorStatus::Suspended;
+                match record.status {
+                    ValidatorStatus::Active => record.status = ValidatorStatus::Suspended,
+                    ValidatorStatus::Exiting { .. }
+                        if !CarriedSuspensions::<T>::contains_key(&validator) =>
+                    {
+                        CarriedSuspensions::<T>::insert(&validator, ())
+                    }
+                    _ => return Err(Error::<T>::NotActive.into()),
+                }
                 Ok(())
             })?;
             Self::leave_active_set(&validator);
@@ -1079,22 +1170,24 @@ pub mod pallet {
             Ok(())
         }
 
-        /// Reinstate a previously suspended validator.
-        /// `SuspensionOrigin`-gated.
+        /// Reinstate a previously suspended validator, or end the suspension of
+        /// one that is exiting or has left. `SuspensionOrigin`-gated.
         #[pallet::call_index(4)]
         #[pallet::weight(T::WeightInfo::reinstate())]
         pub fn reinstate(origin: OriginFor<T>, validator: T::AccountId) -> DispatchResult {
             T::SuspensionOrigin::ensure_origin(origin)?;
-            Validators::<T>::try_mutate(&validator, |maybe_record| -> DispatchResult {
-                let record = maybe_record.as_mut().ok_or(Error::<T>::NotRegistered)?;
-                ensure!(
-                    matches!(record.status, ValidatorStatus::Suspended),
-                    Error::<T>::NotSuspended
-                );
-                record.status = ValidatorStatus::Active;
-                Ok(())
-            })?;
-            Self::join_active_set(&validator)?;
+            if CarriedSuspensions::<T>::take(&validator).is_none() {
+                Validators::<T>::try_mutate(&validator, |maybe_record| -> DispatchResult {
+                    let record = maybe_record.as_mut().ok_or(Error::<T>::NotRegistered)?;
+                    ensure!(
+                        matches!(record.status, ValidatorStatus::Suspended),
+                        Error::<T>::NotSuspended
+                    );
+                    record.status = ValidatorStatus::Active;
+                    Ok(())
+                })?;
+                Self::join_active_set(&validator)?;
+            }
             Self::deposit_event(Event::ValidatorReinstated { validator });
             Ok(())
         }
@@ -1283,6 +1376,9 @@ pub mod pallet {
                         .collect::<alloc::vec::Vec<_>>(),
                 ),
             );
+            if dimension == ScoreDimension::Storage {
+                T::StorageRounds::closed(&provider, round, score_bps, count);
+            }
             // Raw submissions are no longer needed once the aggregate is
             // committed; the off-chain evidence remains addressable by
             // each submission's payload_hash in the emitted events.
@@ -1351,8 +1447,11 @@ pub mod pallet {
             ensure!(now <= deadline, Error::<T>::DisputeWindowClosed);
             // Rounds closed before committees were stored are recomputed. A
             // suspended validator is stopped: its old seat gives it nothing.
-            let suspended = Validators::<T>::get(&who)
-                .is_some_and(|record| matches!(record.status, ValidatorStatus::Suspended));
+            let suspended = Validators::<T>::get(&who).is_some_and(|record| match record.status {
+                ValidatorStatus::Active => false,
+                ValidatorStatus::Suspended => true,
+                ValidatorStatus::Exiting { .. } => CarriedSuspensions::<T>::contains_key(&who),
+            });
             ensure!(!suspended, Error::<T>::NotEntitledToDispute);
             let entitled = who == provider
                 || match RoundCommittee::<T>::get((&provider, round, dimension)) {
@@ -1395,6 +1494,9 @@ pub mod pallet {
                     dimension,
                     result.previous_score_bps,
                 )?;
+            }
+            if dimension == ScoreDimension::Storage {
+                T::StorageRounds::disputed(&provider, round);
             }
             result.status = RoundStatus::Disputed;
             Rounds::<T>::insert((&provider, round, dimension), result);
@@ -1489,6 +1591,31 @@ pub mod pallet {
                 round,
                 dimension,
             });
+            Ok(())
+        }
+
+        /// Records where storage nodes reach the calling validator, replacing
+        /// what was there. An empty address removes it, and so does
+        /// [`Pallet::request_exit`]. It must be a public service, never a
+        /// person's or a home address: what is written here stays readable.
+        #[pallet::call_index(11)]
+        #[pallet::weight(T::WeightInfo::set_service_address())]
+        pub fn set_service_address(
+            origin: OriginFor<T>,
+            address: BoundedVec<u8, ConstU32<MAX_SERVICE_ADDRESS>>,
+        ) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            let record = Validators::<T>::get(&who).ok_or(Error::<T>::NotRegistered)?;
+            ensure!(
+                !matches!(record.status, ValidatorStatus::Exiting { .. }),
+                Error::<T>::AlreadyExiting
+            );
+            if address.is_empty() {
+                ServiceAddresses::<T>::remove(&who);
+            } else {
+                ServiceAddresses::<T>::insert(&who, address);
+            }
+            Self::deposit_event(Event::ServiceAddressSet { validator: who });
             Ok(())
         }
     }
@@ -1751,6 +1878,10 @@ pub mod pallet {
                 }
             }
 
+            if dimension == ScoreDimension::Storage {
+                T::StorageRounds::settled(&provider, round, uphold);
+            }
+
             if let Some(dispute) = dispute {
                 if matches!(ruling, Ruling::Rejected) {
                     let (burned, _) = T::Currency::slash_reserved(&dispute.disputer, dispute.bond);
@@ -1823,6 +1954,10 @@ pub mod pallet {
                     record.stake.is_zero() && matches!(record.status, ValidatorStatus::Active);
                 if force_suspended {
                     record.status = ValidatorStatus::Suspended;
+                } else if record.stake.is_zero()
+                    && matches!(record.status, ValidatorStatus::Exiting { .. })
+                {
+                    CarriedSuspensions::<T>::insert(validator, ());
                 }
                 Validators::<T>::insert(validator, record);
                 if force_suspended {

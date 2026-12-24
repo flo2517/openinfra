@@ -30,7 +30,7 @@ const (
 var Limits = []string{
 	"later entries may be missing from this file: it shows the log as it was when it was taken",
 	"RUNNING anchors are not checked against the chain",
-	"the time of the stop is not proved: only that the lease was completed at the anchor",
+	"the time of the stop is not proved: only that the lease was completed, or its term over, at the anchor",
 	"the tenant calls are read by the exporter, not checked here",
 	"the detailed log cannot be read elsewhere while the Control Plane that holds it is down",
 }
@@ -295,15 +295,17 @@ func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt
 	}
 
 	// The lease's state at the finalized head decides whether the log is cut.
+	overWithoutEntry := stop < 0 && termOverAtHead(export)
 	switch export.HeadState {
 	case "completed":
-		if stop < 0 {
-			return Result{}, fmt.Errorf("attestobserve: the lease completed by block %s but the log has no STOPPED entry: the file is cut or incomplete", export.HeadNumber)
+		if stop < 0 && !overWithoutEntry {
+			return Result{}, fmt.Errorf("attestobserve: the lease completed by block %s, no later than its term's end, but the log has no STOPPED entry: the file is cut or incomplete", export.HeadNumber)
 		}
 	case "expired", "disputed":
-		// The Agent writes no stop for these ends, so the log cannot show one.
+		// A dispute gets no stop entry. The end of a term gets one from an Agent that knows ADR-039
+		// Amendment 7, once it has read that end.
 		if stop < 0 {
-			reasons = append(reasons, fmt.Sprintf("the lease is %s at block %s and the Agent writes no stop entry for that end", export.HeadState, export.HeadNumber))
+			reasons = append(reasons, fmt.Sprintf("the lease is %s at block %s and the log has no stop entry for it", export.HeadState, export.HeadNumber))
 		}
 	}
 	// A disputed lease can still end, so it is never final: not verified.
@@ -349,13 +351,30 @@ func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt
 				result.StopReasonCheck = "not verified: the lease is not completed at the anchor"
 				reasons = append(reasons, result.StopReasonCheck)
 			}
+		case "LEASE_ENDED":
+			passes, err := endedAtAnchor(export)
+			if err != nil {
+				return Result{}, err
+			}
+			if passes {
+				// The limit stands beside the result: it is the one way a false entry passes.
+				result.StopReasonCheck = "passes: the lease's term was over at the anchor; this does not prove that the container ran until then"
+				// Nobody asks for the end of a term, so this is no reason against the verdict.
+				result.WhoAsked = TermEnded
+			} else {
+				result.StopReasonCheck = "not verified: the lease's term was not over at the anchor, or the lease was completed or never started"
+				reasons = append(reasons, result.StopReasonCheck)
+			}
 		default:
-			result.StopReasonCheck = "not verified: no check for this reason in v3.0"
+			result.StopReasonCheck = unverifiedStopReason(result.StopReason)
 			reasons = append(reasons, result.StopReasonCheck)
 		}
-		if result.WhoAsked != "consumer-signed" {
+		if result.WhoAsked != "consumer-signed" && result.WhoAsked != TermEnded {
 			reasons = append(reasons, "who asked: "+result.WhoAsked+", not the tenant's own signed request")
 		}
+	} else if overWithoutEntry {
+		result.StopReasonCheck = TermEndNotKnown
+		reasons = append(reasons, result.StopReasonCheck)
 	} else {
 		reasons = append(reasons, "the log has no STOPPED entry, so no stop reason is shown")
 	}
@@ -366,6 +385,23 @@ func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt
 		result.Verdict = VerdictNotVerified
 	}
 	return result, nil
+}
+
+// unverifiedStopReason says, for a stop reason K9 cannot yet check, why it is not verified. A stop reason the
+// provider states is never proof of a fault by itself (#800): PROVIDER_STATEMENT and PROVIDER_FAULT have no chain
+// evidence in v3.0, so they stay not verified whatever the Agent wrote. The chain keeps no cancelled or abandoned
+// lease state, and a governance ruling reads as the lease's own end, so those two have no evidence source yet.
+func unverifiedStopReason(reason string) string {
+	switch reason {
+	case "PROVIDER_STATEMENT", "PROVIDER_FAULT":
+		return "not verified: a provider's own statement is never proof of a fault, and no chain evidence exists for " + reason + " in v3.0"
+	case "ABANDONED":
+		return "not verified: the chain keeps no abandoned-lease state at the anchor, so there is no evidence to read in v3.0"
+	case "GOVERNANCE":
+		return "not verified: a governance ruling reads as the lease's own end state, so there is no evidence telling it apart in v3.0"
+	default:
+		return "not verified: no check for this reason in v3.0"
+	}
 }
 
 // completedAtAnchor: K9 passes LEASE_COMPLETED when the lease is Completed at
@@ -387,6 +423,55 @@ func completedAtAnchor(export blockchainbridge.TenantExport) (bool, error) {
 	}
 	return terminal <= anchorNumber, nil
 }
+
+// endedAtAnchor: K9 passes LEASE_ENDED when the lease's end is at or before the
+// anchor's number and the lease started and was not completed (ADR-039 Amendment
+// 7, point 6). A completed lease has its own reason, so the two never both pass.
+func endedAtAnchor(export blockchainbridge.TenantExport) (bool, error) {
+	switch export.State {
+	case "active", "expired", "disputed":
+	default:
+		return false, nil
+	}
+	end, err := strconv.ParseUint(export.End, 10, 64)
+	if err != nil {
+		return false, errors.New("attestobserve: the export's lease end is not a number")
+	}
+	anchorNumber, err := strconv.ParseUint(export.AnchorNumber, 10, 64)
+	if err != nil {
+		return false, errors.New("attestobserve: the export's anchor number is not a number")
+	}
+	return end <= anchorNumber, nil
+}
+
+// TermEndNotKnown is the reading of a log with no stop entry for a lease whose
+// term is over (ADR-028 Amendment 2).
+const TermEndNotKnown = "not known: the lease's term is over and the log has no stop entry. " +
+	"The Agent writes none when it had not seen the end block before it stopped the workload, for example when it could not read the chain. " +
+	"A file whose last entries were removed reads the same, so ask for the log from another copy. " +
+	"This proves no fault of the provider or of the tenant, rules none out, and does not say when the workload stopped"
+
+// termOverAtHead: the lease started, and its term is over at the export's
+// finalized head. A lease completed at or before its end does not count: its
+// stop has its own entry, and a log without it is cut.
+func termOverAtHead(export blockchainbridge.TenantExport) bool {
+	end, err := strconv.ParseUint(export.End, 10, 64)
+	if err != nil {
+		return false
+	}
+	switch export.HeadState {
+	case "active", "expired", "disputed":
+		head, err := strconv.ParseUint(export.HeadNumber, 10, 64)
+		return err == nil && head >= end
+	case "completed":
+		terminal, err := strconv.ParseUint(export.HeadTerminalBlock, 10, 64)
+		return err == nil && terminal > end
+	}
+	return false
+}
+
+// TermEnded is who_asked for a lease whose term ended.
+const TermEnded = "nobody: the term ended"
 
 // whoScheduled names who signed the lease's scheduling call, as the export read
 // it in the scheduling block: "consumer-signed" is exactly one version 2 call

@@ -593,6 +593,30 @@ withdraw_agent_offer() {
   fi
 }
 
+# set_agent_chain_source <work_dir> <source> -- sets the chain source of an `agent-cli init`'d config.yaml. A join reads
+# its own chain in every chain mode, so each Agent a suite joins needs one. Only operator_node is wired here: the dev node
+# on loopback, the source every bonded-join suite uses. Fails at once, with the reason, when no source is given or when the
+# source is not one this helper knows, and leaves config.yaml unchanged in both cases. chain_mode is not touched.
+set_agent_chain_source() {
+  local work_dir="$1" source="${2:-}"
+  if [[ -z "$source" ]]; then
+    log "set_agent_chain_source: no chain source given for $work_dir: a join reads the Agent's own chain in every chain mode, so pass operator_node"
+    return 1
+  fi
+  if [[ "$source" != "operator_node" ]]; then
+    log "set_agent_chain_source: unknown chain source '$source' for $work_dir (only operator_node is wired here)"
+    return 1
+  fi
+  local substrate_rpc_url="${SUBSTRATE_RPC_URL:-http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)}"
+  (
+    cd "$work_dir" || exit 1
+    sed -i "s/^  source: light_client$/  source: operator_node/" config.yaml
+    sed -i "s|^  operator_node_endpoint: ''$|  operator_node_endpoint: '$substrate_rpc_url'|" config.yaml
+    grep -q "^  source: operator_node$" config.yaml || { echo "config.yaml: chain source was not flipped" >&2; exit 1; }
+    grep -q "^  operator_node_endpoint: '$substrate_rpc_url'$" config.yaml || { echo "config.yaml: operator endpoint was not set" >&2; exit 1; }
+  ) || { log "could not point the agent in $work_dir at the dev node"; return 1; }
+}
+
 # prepare_agent_for_bonded_join <work_dir> <label> -- points an `agent-cli
 # init`'d work dir's chain source at the dev node (operator_node, loopback) and
 # funds the Agent's account via the explicit dev script, so the join flow can
@@ -604,13 +628,7 @@ withdraw_agent_offer() {
 prepare_agent_for_bonded_join() {
   local work_dir="$1" label="$2"
   local substrate_rpc_url="${SUBSTRATE_RPC_URL:-http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)}"
-  (
-    cd "$work_dir" || exit 1
-    sed -i "s/^  source: light_client$/  source: operator_node/" config.yaml
-    sed -i "s|^  operator_node_endpoint: ''$|  operator_node_endpoint: '$substrate_rpc_url'|" config.yaml
-    grep -q "^  source: operator_node$" config.yaml || { echo "config.yaml: chain source was not flipped" >&2; exit 1; }
-    grep -q "^  operator_node_endpoint: '$substrate_rpc_url'$" config.yaml || { echo "config.yaml: operator endpoint was not set" >&2; exit 1; }
-  ) || { log "could not point the agent in $work_dir at the dev node"; return 1; }
+  set_agent_chain_source "$work_dir" operator_node || return 1
   local agent_account fund_output
   agent_account="$(cd "$work_dir" && "$E2E_BIN_DIR/agent-cli" account)" || {
     log "agent-cli account failed for $work_dir"
@@ -730,6 +748,14 @@ start_provider_agent() {
     sed -i "s/^  chain_mode: off$/  chain_mode: ${E2E_AGENT_CHAIN_MODE}/" "$work_dir/config.yaml"
     grep -q "^  chain_mode: ${E2E_AGENT_CHAIN_MODE}$" "$work_dir/config.yaml" \
       || { log "config.yaml: chain_mode was not set to ${E2E_AGENT_CHAIN_MODE}"; return 1; }
+  fi
+
+  # A suite whose daemon has to know the chain is a test network (suite 105: it
+  # then dials validators on private addresses) gives its chain spec here.
+  if [[ -n "${E2E_AGENT_CHAIN_SPEC:-}" ]]; then
+    sed -i "s|^  chain_spec_path: .*|  chain_spec_path: ${E2E_AGENT_CHAIN_SPEC}|" "$work_dir/config.yaml"
+    grep -q "^  chain_spec_path: ${E2E_AGENT_CHAIN_SPEC}$" "$work_dir/config.yaml" \
+      || { log "config.yaml: chain_spec_path was not set"; return 1; }
   fi
 
   eval "$(agent_server_tls_env)"
@@ -1001,6 +1027,40 @@ export_dev_chain_spec() {
     --out "$out"
 }
 
+# probe_from_public_registry <config.yaml> -- points the Agent's isolation probe (ADR-079) at the
+# busybox 1.37.0 digest, from a registry that serves it now. The probe runs before every start and
+# asks the registry only when the image is not on the host yet. Every anonymous registry has a pull
+# limit that a shared runner reaches: Docker Hub in run 51621686390, public.ecr.aws in run 51644727038
+# (suite 60: six refused pulls, so no container and no confirmation). So the image is brought to the
+# host here, from the first of three registries that gives it. The digest is the same in all three.
+# Docker finds an image by its name too, so the name must be one that the Agent's own engine holds:
+# suite 99's Agents have an engine each, with no way to a registry once they run.
+probe_from_public_registry() {
+  local config="$1" digest="sha256:5cec3fc171c87218698e85a52af7087de727372aae264a787b8112901a5b0092"
+  local repository image="" output
+  local engine=(docker)
+  [[ -z "${E2E_AGENT_DOCKER_HOST:-}" ]] || engine=(docker -H "$E2E_AGENT_DOCKER_HOST")
+  for repository in public.ecr.aws/docker/library/busybox mirror.gcr.io/library/busybox docker.io/library/busybox; do
+    if "${engine[@]}" image inspect "$repository@$digest" >/dev/null 2>&1; then image="$repository@$digest"; break; fi
+  done
+  if [[ -z "$image" ]]; then
+    for repository in public.ecr.aws/docker/library/busybox mirror.gcr.io/library/busybox docker.io/library/busybox; do
+      if output="$("${engine[@]}" pull -q "$repository@$digest" 2>&1)"; then image="$repository@$digest"; break; fi
+      echo "isolation probe image: $repository refused the pull: $(tail -n 1 <<<"$output")" >&2
+    done
+  fi
+  [[ -n "$image" ]] || { echo "isolation probe image: no registry gave it (not a product fault)" >&2; return 1; }
+  sed -i "s#^  isolation_probe_image: .*#  isolation_probe_image: ${image}#" "$config"
+  grep -q "^  isolation_probe_image: ${image}\$" "$config" || { echo "config.yaml: isolation_probe_image was not set" >&2; return 1; }
+}
+
+# registry_refusal <workload_id> -- the Control Plane's last line that says a registry's pull limit
+# refused this workload's deployment. Empty when there is none.
+registry_refusal() {
+  "${compose[@]}" logs --no-color --tail 2000 control-plane 2>/dev/null \
+    | grep -F "toomanyrequests" | grep -F "$1" | tail -n 1 || true
+}
+
 # start_chain_verify_agent <work_dir> <listen_port> <chain_spec_path> <pid_file>
 # start_provider_agent's shape, with the Phase A chain verification switched
 # on: the agent-cli init config's chain section is flipped to
@@ -1099,7 +1159,15 @@ start_chain_mode_agent() {
     # never starts an agent on the wrong mode.
     sed -i "s/^  chain_mode: off$/  chain_mode: ${mode}/" config.yaml
     sed -i "s|^  chain_spec_path: ''$|  chain_spec_path: '${chain_spec_path}'|" config.yaml
+    # The dev opt-in for loopback mailbox locators (chain.allow_non_public_locators_dev, default
+    # false, never for production), set only by a suite that names it (suite 101, as suite 76 does).
+    if [[ "${E2E_AGENT_ALLOW_NON_PUBLIC_LOCATORS:-}" == "1" ]]; then
+      sed -i '/^  allow_non_public_locators_dev:/d' config.yaml
+      sed -i '/^chain:/a\  allow_non_public_locators_dev: true' config.yaml
+      grep -q "^  allow_non_public_locators_dev: true$" config.yaml || { echo "config.yaml: the dev locator opt-in was not written" >&2; exit 1; }
+    fi
     grep -q "^  chain_mode: ${mode}$" config.yaml || { echo "config.yaml: chain_mode was not flipped to ${mode}" >&2; exit 1; }
+    probe_from_public_registry config.yaml || exit 1
     if [[ -n "${E2E_AGENT_PAYMENT:-}" ]]; then
       # [chain.payment] (ADR-029 Amendment 2): the Agent starts a lease only
       # once its escrow is funded on these terms. Opt-in: a suite that sets it
@@ -1121,6 +1189,12 @@ start_chain_mode_agent() {
         '  close_escrow_wait_secs: 30' '    min_funded_secs: 1'; do
         grep -qx "$setting" config.yaml || { echo "config.yaml: '$setting' was not set" >&2; exit 1; }
       done
+    fi
+    if [[ -n "${E2E_AGENT_EXHAUSTED_STOP_SECS:-}" ]]; then
+      # The wait between the notice and the stop of a workload whose escrow can
+      # pay nothing more (one hour by default).
+      sed -i "s/^  exhausted_stop_secs: .*/  exhausted_stop_secs: ${E2E_AGENT_EXHAUSTED_STOP_SECS}/" config.yaml
+      grep -qx "  exhausted_stop_secs: ${E2E_AGENT_EXHAUSTED_STOP_SECS}" config.yaml || { echo "config.yaml: exhausted_stop_secs was not set" >&2; exit 1; }
     fi
     if [[ -n "${E2E_AGENT_ZONE:-}" ]]; then
       # Optional placement zone (ADR-026): the Agent declares it in its join

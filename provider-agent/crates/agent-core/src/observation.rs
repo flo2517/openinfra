@@ -16,6 +16,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::sync::Arc;
 
 /// Container output stream, as ADR-053 §4 names them, plus the tenant metrics
 /// stream (ADR-053 §5-§6) so metric samples and alarm events share the same
@@ -62,6 +63,48 @@ pub struct GapRecord {
     pub last_sequence: u64,
     pub dropped_records: u64,
     pub dropped_bytes: u64,
+}
+
+/// `dropped_records` marker meaning "an unknown number of lines were lost" (SG52). It is the one
+/// value no count takes: a counted gap is capped at [`MAX_KNOWN_DROPPED`]. The reader prints the
+/// time range, never a number, for it. Rust and Go share the value (vectors in both test suites).
+pub const UNKNOWN_DROPPED: u64 = u64::MAX;
+
+/// The largest real count a gap can carry: one below [`UNKNOWN_DROPPED`].
+pub const MAX_KNOWN_DROPPED: u64 = UNKNOWN_DROPPED - 1;
+
+impl GapRecord {
+    /// A gap over `first..=last` whose number of lost lines is not known.
+    pub fn unknown(stream: Stream, first_sequence: u64, last_sequence: u64) -> Self {
+        Self {
+            stream,
+            first_sequence,
+            last_sequence,
+            dropped_records: UNKNOWN_DROPPED,
+            dropped_bytes: 0,
+        }
+    }
+
+    /// Whether the number of lost lines is not known.
+    pub fn is_unknown(&self) -> bool {
+        self.dropped_records == UNKNOWN_DROPPED
+    }
+}
+
+/// The time Docker stamped on a container log line (SG52), as whole seconds since the Unix epoch and
+/// nanoseconds. Lines compare in time order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DockerTime {
+    pub seconds: i64,
+    pub nanos: u32,
+}
+
+/// A container log line's Docker time with the container it came from (SG52). Positions are kept
+/// per container, so a restart resumes each container from its own last sealed line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineStamp {
+    pub container: Arc<str>,
+    pub time: DockerTime,
 }
 
 /// Fixed caps for one lease buffer (ADR-053 §8).
@@ -249,8 +292,10 @@ impl LeaseBuffer {
             .filter(|gap| gap.last_sequence.checked_add(1) == Some(sequence))
         {
             gap.last_sequence = sequence;
-            gap.dropped_records += 1;
-            gap.dropped_bytes += bytes;
+            if !gap.is_unknown() {
+                gap.dropped_records = (gap.dropped_records + 1).min(MAX_KNOWN_DROPPED);
+            }
+            gap.dropped_bytes = gap.dropped_bytes.saturating_add(bytes);
             return;
         }
         self.gaps.push(GapRecord {
@@ -492,5 +537,31 @@ mod tests {
                 missing_last: 0
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod unknown_gap_tests {
+    use super::*;
+
+    #[test]
+    fn an_unknown_gap_stays_unknown_when_more_drops_join_it() {
+        let mut gap = GapRecord::unknown(Stream::Stdout, 4, 4);
+        gap.last_sequence = 5;
+        assert!(gap.is_unknown());
+        assert_eq!(gap.dropped_records, UNKNOWN_DROPPED);
+    }
+
+    #[test]
+    fn the_sentinel_is_one_above_every_count() {
+        assert_eq!(MAX_KNOWN_DROPPED + 1, UNKNOWN_DROPPED);
+        let known = GapRecord {
+            stream: Stream::Stdout,
+            first_sequence: 0,
+            last_sequence: 0,
+            dropped_records: MAX_KNOWN_DROPPED,
+            dropped_bytes: 0,
+        };
+        assert!(!known.is_unknown());
     }
 }

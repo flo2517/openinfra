@@ -200,7 +200,7 @@ func run() error {
 		// ADR-027 §4: every RPC, not only the ones the TLS handshake
 		// already gated -- an already-open connection's very next call
 		// after revocation must be rejected too.
-		interceptors = append([]grpc.UnaryServerInterceptor{pki.UnaryServerInterceptor(ca, revocationChecker)}, interceptors...)
+		interceptors = append([]grpc.UnaryServerInterceptor{pki.UnaryServerInterceptor(ca, revocationChecker, providerjoin.NewPostgresRepository(pool))}, interceptors...)
 	}
 	// ADR-039 §10's SubscribeEvents is this server's first streaming RPC,
 	// and the unary chain above does not apply to streams: wire the same
@@ -212,7 +212,7 @@ func run() error {
 	// identity alone cannot read any subject's event history.
 	streamInterceptors := []grpc.StreamServerInterceptor{userauth.NewStreamInterceptor(userRepository, limiter)}
 	if ca != nil {
-		streamInterceptors = append([]grpc.StreamServerInterceptor{pki.StreamServerInterceptor(ca, revocationChecker)}, streamInterceptors...)
+		streamInterceptors = append([]grpc.StreamServerInterceptor{pki.StreamServerInterceptor(ca, revocationChecker, providerjoin.NewPostgresRepository(pool))}, streamInterceptors...)
 	}
 	options = append(options,
 		grpc.MaxRecvMsgSize(1<<20), // 1 MiB: bounds a WorkloadDefinition/image payload far above any legitimate size
@@ -299,6 +299,13 @@ func run() error {
 	}
 	providerRepository := providerjoin.NewPostgresRepository(pool)
 	service := providerjoin.NewService(providerRepository, providerjoin.NewRedisHeartbeatStore(redisClient), registrar)
+	service.SetChainGenesis(genesisHash)
+	service.SetJoinChain(chainClient)
+	// ADR-045 Amendment 9 §1: the key in force comes from the chain at one finalized block, kept current by a sync
+	// that also serves the one read a refused signature may cause.
+	if err := startKeyInForceSync(ctx, pool, chainClient, service); err != nil {
+		return err
+	}
 	service.SetWorkloadService(workloadService)
 	service.SetEventExporter(eventLogRepository)
 	// ADR-039 §3 / issue #339: accept Provider Agent-signed event entries.

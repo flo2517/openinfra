@@ -212,6 +212,35 @@ parameter_types! {
     pub const MaxOpenDisputesPerAccount: u32 = 3;
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum Told {
+    Closed(u64, u64, u16, u32),
+    Disputed(u64, u64),
+    Settled(u64, u64, bool),
+}
+
+thread_local! {
+    static STORAGE_ROUNDS: std::cell::RefCell<Vec<Told>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn tell(what: Told) {
+    STORAGE_ROUNDS.with(|calls| calls.borrow_mut().push(what));
+}
+
+pub struct RecordingStorageRounds;
+impl crate::StorageRounds<u64> for RecordingStorageRounds {
+    fn closed(provider: &u64, round: u64, score_bps: u16, submissions: u32) {
+        tell(Told::Closed(*provider, round, score_bps, submissions));
+    }
+    fn disputed(provider: &u64, round: u64) {
+        tell(Told::Disputed(*provider, round));
+    }
+    fn settled(provider: &u64, round: u64, overturned: bool) {
+        tell(Told::Settled(*provider, round, overturned));
+    }
+}
+
 impl crate::Config for Test {
     type Currency = Balances;
     type SuspensionOrigin = frame_system::EnsureRoot<u64>;
@@ -220,6 +249,7 @@ impl crate::Config for Test {
     type EscrowInspector = TestEscrowInspector;
     type ProviderBondInspector = TestProviderBondInspector;
     type ProviderInspector = TestProviderInspector;
+    type StorageRounds = RecordingStorageRounds;
     type MinStake = MinStake;
     type UnbondingPeriod = UnbondingPeriod;
     type MaxSubmissionsPerRound = MaxSubmissionsPerRound;
@@ -463,19 +493,120 @@ fn suspend_and_reinstate_require_the_suspension_origin() {
     });
 }
 
+fn status(who: u64) -> Option<crate::ValidatorStatus<u64>> {
+    crate::Validators::<Test>::get(who).map(|record| record.status)
+}
+
+/// Waits out the unbonding period of `who`, which is exiting, and withdraws.
+fn leave(who: u64) {
+    System::set_block_number(System::block_number() + UnbondingPeriod::get());
+    assert_ok!(NetworkValidator::withdraw_unbonded(RuntimeOrigin::signed(
+        who
+    )));
+}
+
+/// ADR-018 Amendment 1: a suspended validator leaves with its bond and, if it
+/// comes back, is still suspended until governance reinstates it.
 #[test]
-fn suspended_validator_cannot_exit_or_withdraw_around_suspension() {
+fn a_suspension_follows_an_account_that_leaves_and_returns() {
     new_test_ext().execute_with(|| {
-        assert_ok!(NetworkValidator::register_validator(
-            RuntimeOrigin::signed(1),
-            100
-        ));
+        System::set_block_number(1);
+        let signed = RuntimeOrigin::signed(1);
+        assert_ok!(NetworkValidator::register_validator(signed.clone(), 100));
         assert_ok!(NetworkValidator::suspend(RuntimeOrigin::root(), 1));
-        // Suspended validators can still request exit (to leave the set for
-        // good) -- suspension blocks new committee work, not unbonding.
-        assert_ok!(NetworkValidator::request_exit(RuntimeOrigin::signed(1)));
-        assert!(!NetworkValidator::is_active(&1));
+
+        // Twice: it survives any number of departures.
+        for _ in 0..2 {
+            assert_ok!(NetworkValidator::request_exit(signed.clone()));
+            leave(1);
+            assert_eq!(Balances::reserved_balance(1), 0);
+            assert_eq!(status(1), None);
+
+            assert_ok!(NetworkValidator::register_validator(signed.clone(), 100));
+            assert_eq!(status(1), Some(crate::ValidatorStatus::Suspended));
+            assert!(!NetworkValidator::is_active(&1));
+            assert!(crate::ActiveValidatorSet::<Test>::get().is_empty());
+            // The status says it from here on.
+            assert_eq!(crate::CarriedSuspensions::<Test>::iter().count(), 0);
+            System::assert_last_event(crate::Event::ValidatorSuspended { validator: 1 }.into());
+        }
+
+        assert_ok!(NetworkValidator::reinstate(RuntimeOrigin::root(), 1));
+        assert!(NetworkValidator::is_active(&1));
+        assert_ok!(NetworkValidator::request_exit(signed.clone()));
+        leave(1);
+        assert_ok!(NetworkValidator::register_validator(signed, 100));
+        assert!(NetworkValidator::is_active(&1));
     });
+}
+
+/// A registration that is refused leaves the suspension in place.
+#[test]
+fn a_refused_registration_does_not_end_a_suspension() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        let signed = RuntimeOrigin::signed(1);
+        assert_ok!(NetworkValidator::register_validator(signed.clone(), 100));
+        assert_ok!(NetworkValidator::suspend(RuntimeOrigin::root(), 1));
+        assert_ok!(NetworkValidator::request_exit(signed.clone()));
+        leave(1);
+        assert_noop!(
+            NetworkValidator::register_validator(signed, 1_000_000),
+            crate::Error::<Test>::InsufficientFreeBalance
+        );
+    });
+}
+
+/// Asking to leave first does not avoid a suspension, and changes nothing about
+/// the exit under way.
+#[test]
+fn an_exiting_validator_can_be_suspended() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        let signed = RuntimeOrigin::signed(1);
+        assert_ok!(NetworkValidator::register_validator(signed.clone(), 100));
+        assert_ok!(NetworkValidator::request_exit(signed.clone()));
+        let exiting = status(1);
+        assert_ok!(NetworkValidator::suspend(RuntimeOrigin::root(), 1));
+        assert_eq!(status(1), exiting);
+        assert_noop!(
+            NetworkValidator::suspend(RuntimeOrigin::root(), 1),
+            crate::Error::<Test>::NotActive
+        );
+        leave(1);
+        assert_ok!(NetworkValidator::register_validator(signed, 100));
+        assert_eq!(status(1), Some(crate::ValidatorStatus::Suspended));
+    });
+}
+
+/// Governance can end the suspension of an account that is exiting or gone.
+#[test]
+fn reinstating_reaches_an_account_that_left() {
+    for gone in [false, true] {
+        new_test_ext().execute_with(|| {
+            System::set_block_number(1);
+            let signed = RuntimeOrigin::signed(1);
+            assert_ok!(NetworkValidator::register_validator(signed.clone(), 100));
+            assert_ok!(NetworkValidator::suspend(RuntimeOrigin::root(), 1));
+            assert_ok!(NetworkValidator::request_exit(signed.clone()));
+            if gone {
+                leave(1);
+            }
+            let before = status(1);
+            assert_noop!(
+                NetworkValidator::reinstate(RuntimeOrigin::signed(2), 1),
+                DispatchError::BadOrigin
+            );
+            assert_ok!(NetworkValidator::reinstate(RuntimeOrigin::root(), 1));
+            assert_eq!(status(1), before);
+            assert!(crate::ActiveValidatorSet::<Test>::get().is_empty());
+            if !gone {
+                leave(1);
+            }
+            assert_ok!(NetworkValidator::register_validator(signed, 100));
+            assert!(NetworkValidator::is_active(&1));
+        });
+    }
 }
 
 #[test]
@@ -1386,6 +1517,19 @@ fn a_suspended_committee_member_can_neither_attest_nor_dispute() {
             ),
             crate::Error::<Test>::NotEntitledToDispute
         );
+        // Leaving does not give the right back.
+        assert_ok!(NetworkValidator::request_exit(RuntimeOrigin::signed(
+            assigned[1]
+        )));
+        assert_noop!(
+            NetworkValidator::dispute_round(
+                RuntimeOrigin::signed(assigned[1]),
+                PROVIDER,
+                ROUND,
+                ScoreDimension::Network
+            ),
+            crate::Error::<Test>::NotEntitledToDispute
+        );
     });
 }
 
@@ -1692,6 +1836,59 @@ fn a_slash_that_exhausts_stake_force_suspends_the_validator() {
     });
 }
 
+/// The same rule for a validator that is already leaving when its bond runs out.
+#[test]
+fn a_slash_that_exhausts_the_stake_of_an_exiting_validator_is_remembered() {
+    new_test_ext().execute_with(|| {
+        clear_recorded();
+        register_validators(6);
+        enter_scoring_round();
+        for member in committee() {
+            assert_ok!(submit(member, ScoreDimension::Compute, 9_000));
+        }
+        enter_closing_round();
+        assert_ok!(NetworkValidator::close_round(
+            RuntimeOrigin::signed(committee()[0]),
+            PROVIDER,
+            ROUND,
+            ScoreDimension::Compute
+        ));
+        let counted =
+            crate::RoundSubmitters::<Test>::get((&PROVIDER, ROUND, ScoreDimension::Compute));
+        for validator in &counted {
+            crate::Validators::<Test>::mutate(validator, |record| {
+                record.as_mut().unwrap().stake = SlashAmount::get();
+            });
+        }
+        let (leaving, staying) = (counted[0], counted[1]);
+        assert_ok!(NetworkValidator::request_exit(RuntimeOrigin::signed(
+            leaving
+        )));
+        assert_ok!(NetworkValidator::dispute_round(
+            RuntimeOrigin::signed(PROVIDER),
+            PROVIDER,
+            ROUND,
+            ScoreDimension::Compute
+        ));
+        assert_ok!(NetworkValidator::resolve_dispute(
+            RuntimeOrigin::root(),
+            PROVIDER,
+            ROUND,
+            ScoreDimension::Compute,
+            true
+        ));
+        assert_eq!(status(staying), Some(crate::ValidatorStatus::Suspended));
+        assert!(matches!(
+            status(leaving),
+            Some(crate::ValidatorStatus::Exiting { .. })
+        ));
+        assert_eq!(
+            crate::CarriedSuspensions::<Test>::iter_keys().collect::<Vec<_>>(),
+            vec![leaving]
+        );
+    });
+}
+
 #[test]
 fn resolving_requires_governance_and_an_actual_dispute() {
     new_test_ext().execute_with(|| {
@@ -1925,13 +2122,12 @@ fn round_seed_pruning_is_bounded_one_seed_per_round() {
     new_test_ext().execute_with(|| {
         // Drive 15 consecutive round boundaries. After the hook runs
         // for round r, the map holds exactly the seeds of rounds
-        // max(1, r - ROUND_CLOSE_WINDOW_ROUNDS)..=r: the seed of round
-        // r - ROUND_CLOSE_WINDOW_ROUNDS - 1 is pruned once its closing
-        // window has passed. One insert and one removal per round --
-        // no unbounded growth.
+        // max(1, r - ROUND_CLOSE_WINDOW_ROUNDS - SEED_EXTRA_ROUNDS)..=r.
+        // One insert and one removal per round -- no unbounded growth.
+        let kept = crate::ROUND_CLOSE_WINDOW_ROUNDS + crate::SEED_EXTRA_ROUNDS;
         for round in 1..=15u64 {
             run_on_initialize(round * RoundLength::get(), [round as u8; 32]);
-            let oldest_survivor = round.saturating_sub(crate::ROUND_CLOSE_WINDOW_ROUNDS);
+            let oldest_survivor = round.saturating_sub(kept);
             for probe in 0..=round {
                 let present = pallet_network_validator::RoundSeed::<Test>::get(probe).is_some();
                 if probe >= oldest_survivor && probe >= 1 {
@@ -1944,10 +2140,13 @@ fn round_seed_pruning_is_bounded_one_seed_per_round() {
                 }
             }
         }
-        // The bound itself: exactly ROUND_CLOSE_WINDOW_ROUNDS + 1
-        // entries in steady state.
+        // The bounds themselves, in steady state.
         assert_eq!(
             pallet_network_validator::RoundSeed::<Test>::iter().count(),
+            (kept + 1) as usize
+        );
+        assert_eq!(
+            pallet_network_validator::RoundValidators::<Test>::iter().count(),
             (crate::ROUND_CLOSE_WINDOW_ROUNDS + 1) as usize
         );
     });
@@ -2687,6 +2886,7 @@ mod zero_round_length {
         type EscrowInspector = super::TestEscrowInspector;
         type ProviderBondInspector = super::TestProviderBondInspector;
         type ProviderInspector = super::TestProviderInspector;
+        type StorageRounds = ();
         type MinStake = MinStake;
         type UnbondingPeriod = UnbondingPeriod;
         type MaxSubmissionsPerRound = super::MaxSubmissionsPerRound;
@@ -2931,4 +3131,125 @@ fn the_score_is_the_median_submission() {
             );
         });
     }
+}
+
+// ---------------------------------------------------------------------
+// Storage challenges (ADR-080).
+// ---------------------------------------------------------------------
+
+/// What was told since the last call.
+fn storage_rounds() -> Vec<Told> {
+    STORAGE_ROUNDS.with(|calls| std::mem::take(&mut *calls.borrow_mut()))
+}
+
+#[test]
+fn storage_rounds_are_reported_from_closing_to_settlement() {
+    // Upheld, rejected, and not ruled in time.
+    for ruling in [Some(true), Some(false), None] {
+        new_test_ext().execute_with(|| {
+            register_validators(6);
+            storage_rounds();
+            close_round_at(ScoreDimension::Storage, 4_000);
+            assert_eq!(storage_rounds(), [Told::Closed(PROVIDER, ROUND, 4_000, 3)]);
+            assert_ok!(NetworkValidator::dispute_round(
+                RuntimeOrigin::signed(PROVIDER),
+                PROVIDER,
+                ROUND,
+                ScoreDimension::Storage
+            ));
+            assert_eq!(storage_rounds(), [Told::Disputed(PROVIDER, ROUND)]);
+            assert_ok!(match ruling {
+                Some(uphold) => NetworkValidator::resolve_dispute(
+                    RuntimeOrigin::root(),
+                    PROVIDER,
+                    ROUND,
+                    ScoreDimension::Storage,
+                    uphold
+                ),
+                None => {
+                    System::set_block_number(
+                        System::block_number() + DisputeResolutionPeriod::get(),
+                    );
+                    NetworkValidator::expire_dispute(
+                        RuntimeOrigin::signed(77),
+                        PROVIDER,
+                        ROUND,
+                        ScoreDimension::Storage,
+                    )
+                }
+            });
+            assert_eq!(
+                storage_rounds(),
+                [Told::Settled(PROVIDER, ROUND, ruling == Some(true))]
+            );
+        });
+    }
+}
+
+#[test]
+fn rounds_of_other_dimensions_are_not_reported_as_storage() {
+    new_test_ext().execute_with(|| {
+        register_validators(6);
+        storage_rounds();
+        close_round_at(ScoreDimension::Compute, 4_000);
+        assert_ok!(NetworkValidator::dispute_round(
+            RuntimeOrigin::signed(PROVIDER),
+            PROVIDER,
+            ROUND,
+            ScoreDimension::Compute
+        ));
+        assert_ok!(NetworkValidator::resolve_dispute(
+            RuntimeOrigin::root(),
+            PROVIDER,
+            ROUND,
+            ScoreDimension::Compute,
+            true
+        ));
+        assert_eq!(storage_rounds(), []);
+    });
+}
+
+fn set_address(who: u64, address: &[u8]) -> sp_runtime::DispatchResult {
+    NetworkValidator::set_service_address(
+        RuntimeOrigin::signed(who),
+        address.to_vec().try_into().expect("within the bound"),
+    )
+}
+
+#[test]
+fn a_validators_service_address_is_its_own_and_goes_when_it_leaves() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        let [one, two] = register_validators(2)[..] else {
+            panic!("two validators");
+        };
+        let address = |who: u64| crate::ServiceAddresses::<Test>::get(who).map(Vec::from);
+        let first = b"validator.example.org:9443".to_vec();
+
+        assert_ok!(set_address(one, &first));
+        assert_ok!(set_address(
+            two,
+            &[b'a'; crate::MAX_SERVICE_ADDRESS as usize]
+        ));
+        assert_eq!(address(one), Some(first));
+        System::assert_last_event(crate::Event::ServiceAddressSet { validator: two }.into());
+
+        assert_ok!(set_address(two, b""));
+        assert_eq!(address(two), None);
+
+        // A suspended validator keeps it; one that leaves does not.
+        assert_ok!(NetworkValidator::suspend(RuntimeOrigin::root(), one));
+        assert!(address(one).is_some());
+        assert_ok!(NetworkValidator::reinstate(RuntimeOrigin::root(), one));
+        assert_ok!(NetworkValidator::request_exit(RuntimeOrigin::signed(one)));
+        assert_eq!(address(one), None);
+        assert_noop!(
+            set_address(one, b"v:1"),
+            crate::Error::<Test>::AlreadyExiting
+        );
+        assert_noop!(
+            set_address(PROVIDER, b"v:1"),
+            crate::Error::<Test>::NotRegistered
+        );
+    });
 }
