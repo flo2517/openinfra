@@ -90,6 +90,9 @@ type Config struct {
 	Key ed25519.PrivateKey
 	// Now is the clock; nil is time.Now.
 	Now func() time.Time
+	// OnFull is told each time the listener turned a connection away for lack
+	// of room, which the operator should know. It must not block.
+	OnFull func()
 }
 
 // Validator holds the challenges of the rounds in progress.
@@ -168,6 +171,9 @@ func (v *Validator) SetKey(key ed25519.PrivateKey) error {
 }
 
 func (v *Validator) turnedAway() {
+	if v.cfg.OnFull != nil {
+		v.cfg.OnFull()
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	at := v.cfg.Now()

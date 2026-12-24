@@ -21,6 +21,8 @@ const (
 	maxPending = 1024
 	// maxPendingPerSource bounds those of one IPv4 address or IPv6 /64.
 	maxPendingPerSource = 4
+	// maxKnownSources bounds the memory of the sources seen before.
+	maxKnownSources = 4096
 	// handshakeTimeout is how long a connection has to prove who it is.
 	handshakeTimeout = 3 * time.Second
 )
@@ -37,11 +39,14 @@ type gate struct {
 	pending int
 	sources map[netip.Prefix]int
 	nodes   map[[32]byte]*guest
+	// known are the sources that have completed a handshake before: a quarter
+	// of the places is kept for them.
+	known map[netip.Prefix]bool
 }
 
 func newGate(inner net.Listener, max, perSource int, full func()) *gate {
 	return &gate{Listener: inner, max: max, perSource: perSource, full: full,
-		sources: map[netip.Prefix]int{}, nodes: map[[32]byte]*guest{}}
+		sources: map[netip.Prefix]int{}, nodes: map[[32]byte]*guest{}, known: map[netip.Prefix]bool{}}
 }
 
 // guest is one accepted connection.
@@ -97,7 +102,11 @@ func (g *gate) Accept() (net.Conn, error) {
 		}
 		sources := sourcesOf(conn.RemoteAddr())
 		g.mu.Lock()
-		full := g.pending >= g.max
+		bound := g.max
+		if !g.known[sources[0]] {
+			bound -= g.max / 4
+		}
+		full := g.pending >= bound
 		if !full && g.roomFor(sources) {
 			g.pending++
 			for _, source := range sources {
@@ -133,6 +142,10 @@ func (g *gate) leave(c *guest) {
 func (g *gate) admit(c *guest, key [32]byte) {
 	g.mu.Lock()
 	g.leave(c)
+	// Only a key the registry lists reaches here, so strangers add nothing.
+	if len(g.known) < maxKnownSources {
+		g.known[c.sources[0]] = true
+	}
 	older := g.nodes[key]
 	g.nodes[key], c.key = c, &key
 	g.mu.Unlock()

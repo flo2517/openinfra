@@ -76,6 +76,9 @@ type LoopConfig struct {
 	UnscoredRetryInterval time.Duration
 
 	Logger *slog.Logger
+
+	// Storage is the blob challenge of ADR-080; nil leaves it off.
+	Storage *StorageChallenger
 }
 
 func (cfg *LoopConfig) applyDefaults() {
@@ -245,12 +248,28 @@ func tick(ctx context.Context, cfg LoopConfig, self [32]byte, done map[roundKey]
 		assignments = AssignedWork(self, providers, round, candidates, cfg.TargetCommitteeSize, roundSeed, done)
 	}
 	for _, key := range assignments {
+		if cfg.Storage != nil && key.dimension == blockchainbridge.DimensionStorage {
+			claimed, err := cfg.Storage.claim(ctx, cfg, head, blockNumber, key, func() [][32]byte {
+				return blockchainbridge.Committee(key.provider, key.round, candidates, cfg.TargetCommitteeSize, roundSeed)
+			})
+			if err != nil {
+				// What the round is cannot be told: nothing is submitted for it yet.
+				cfg.Logger.Warn("networkvalidator: could not read the storage challenge", "error", err)
+				continue
+			}
+			if claimed {
+				continue
+			}
+		}
 		challengeAndSubmit(ctx, cfg, self, key, ls, done, pending, lastUnscored)
 		if state := pending[key]; state != nil && state.committee == nil {
 			state.committee = blockchainbridge.Committee(key.provider, key.round, candidates, cfg.TargetCommitteeSize, roundSeed)
 		}
 	}
 
+	if cfg.Storage != nil {
+		cfg.Storage.settle(ctx, cfg, self, round, done, pending)
+	}
 	attemptPendingCloses(ctx, cfg, self, pending, blockNumber)
 	return nil
 }
