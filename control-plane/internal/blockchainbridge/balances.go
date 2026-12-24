@@ -29,7 +29,7 @@ const multiAddressIdTag = 0
 // stake out of the caller's own free balance, but a freshly generated
 // Network Validator signing key starts with zero balance. The dev chain
 // endows two accounts at genesis (blockchain/node/src/chain_spec.rs):
-// the Control Plane's bridge/sudo account and -- since issue #312 -- a
+// the Control Plane's bridge account and -- since issue #312 -- a
 // dedicated funder account holding exactly this funding float, so the
 // dev funding tooling runs this method with a Registrar built from the
 // FUNDER key, never the bridge key (sharing it made the funding

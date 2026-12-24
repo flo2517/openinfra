@@ -506,3 +506,31 @@ The provider runs the database process, so the provider can read the data of a r
 - A database is not offered to tenants before suite 93 has passed, quota included.
 - Not yet proven: the enforced disk quota on the real image; a crash between rotation steps 2 and 3 on a real server; backup and restore on PostgreSQL 18 beyond suite 93.
 - Decided here: option A for the server key; immediate session end on rotation; a dedicated backup role with one `pg_hba` line.
+
+## Amendment 4: the backup role (section 7.4)
+
+Status: Proposed. Security reads this before any code for it is written.
+
+Problem (review DP24). Section 7.4 creates the backup role for each job. The admin role is set to NOLOGIN at init, so the Agent cannot log in to create a role later. A job-scoped password would also need a secret written for every backup. The job also did not check the server's certificate, and `-X stream` cannot write a tar to stdout.
+
+Decision.
+1. At init, the same SQL that creates the tenant role creates `openinfra_backup`: `LOGIN REPLICATION NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`, with no password. A password is never set, so no password login can succeed.
+2. The access file gets one more line, and it accepts only a client certificate: `hostssl replication openinfra_backup 0.0.0.0/0 cert clientcert=verify-full`. The database line is `replication`, so a normal connection by this role to any database is refused.
+3. A job certificate is made for one job and valid for ten minutes. The leaf key is generated in memory by the Agent for that job and is mounted read-only in the job's secrets mount. It is never written to the Agent's disk. The job's CN is `openinfra_backup`.
+4. The signing CA is made at provision, one per database. Its key stays on the Agent, in the Agent's local state with mode 0600. Only its certificate is mounted into the database (as its client CA). No container receives the CA key. A leaf from one database's CA is refused by another database.
+5. The job's server check uses `PGSSLMODE=verify-full` with the database's own CA as the trust root (`PGSSLROOTCERT`). The server certificate is signed by that CA, so the server certificate itself is not a usable root (tested: "certificate verify failed"). The job sets `PGREQUIREAUTH=none`, not `scram-sha-256`: a certificate login sends no password request, so the scram requirement refuses every connection (tested).
+6. No database exists yet, so no database lacks the role. A database created without the role is recreated, not migrated. The maintenance step for a database that already exists is not designed, and the feature is not opened to real tenants until it is.
+
+What the answers are (the coordinator's three questions).
+- Who signs the certificate: the Agent, with the per-database CA key that stays on the Agent. Where the key lives: the Agent's local state, 0600, never in a container and never in an environment variable.
+- Can the role read or write tenant tables through a normal connection: no. The only line that accepts it is `replication`, and a replication connection cannot run queries against a tenant database. It can read all the data through a base backup, which is the purpose of the job. That is the same exposure as section 6, and the backup is sealed on the tenant side before it leaves.
+- Databases created without the role: refused by the job until the maintenance step adds the role and the CA (item 6). No backup is taken from them in the meantime, and the Agent does not pretend otherwise.
+
+Rejected alternative. Keep the admin's login window open for the job, so the job creates its own role. This reopens the admin login that init closed, for every backup, and a crash in that window leaves a login-capable admin. Rejected.
+
+Tested with tests/e2e/checks/backup-role-cert-check.sh, which starts its own server with this amendment's access line, makes its own authorities, runs every case and removes everything. Run whole on PostgreSQL 16.x (host) and 18.7 (the pinned image digest): all nine cases pass on both.
+- A valid certificate from the database's CA takes a base backup with `-X fetch` to stdout (48 MB tar).
+- Refused: no client certificate; an expired certificate; a certificate from another database's authority; a valid certificate with `PGREQUIREAUTH=scram-sha-256`; a normal connection to the tenant database with a valid certificate (`pg_hba` has no line for it); a server checked against another database's CA.
+- `-X stream` with a tar on stdout: "cannot stream write-ahead logs in tar mode to stdout" (confirms DP24).
+
+Not yet tested: the ten-minute validity (the test certificates last days, so only "expired" is tested), and the job's own run with the code's configuration. These are the first tests of the code that follows.

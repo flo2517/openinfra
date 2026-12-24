@@ -1300,6 +1300,25 @@ impl crate::specdelivery::RunningAttestor for ProviderEventEmitter {
     fn record_running(&self, workload_id: &str, lease_id: u64, payload: Vec<u8>) {
         self.record(workload_id, lease_id, "RUNNING", payload);
     }
+
+    fn record_notice(&self, workload_id: &str, lease_id: u64, payload: Vec<u8>) {
+        self.record(workload_id, lease_id, "NOTICE", payload);
+    }
+}
+
+impl agent_chain::abandon::AbandonedSink for ProviderEventEmitter {
+    /// ADR-039 Amendment 6: the lease did not start in time, so its subject is
+    /// the scheduling record's commitment, written as `0x` and lowercase hex.
+    /// The observer finds it from the tenant's spec (attestobserve.AbandonedSubject).
+    fn abandoned(&self, lease_id: u64, workload_id_hash: [u8; 32]) {
+        let subject = format!("0x{}", hex::encode(workload_id_hash));
+        self.record(
+            &subject,
+            lease_id,
+            "STOPPED",
+            crate::attestation_payload::stopped(crate::attestation_payload::StopReason::Abandoned),
+        );
+    }
 }
 
 #[cfg(test)]

@@ -246,8 +246,14 @@ impl VersionStore for MemoryVersions {
 /// number"). It holds only the last applied version per (lease, secret), 8 bytes
 /// little-endian, and nothing else: never a value or a name. `persist` flushes
 /// before returning, so a version the Agent reports applied survives a restart.
+///
+/// An entry is kept under its chain's genesis, then its lease: lease numbers
+/// start again on a new chain, and an old version must not refuse a new
+/// tenant's updates.
 pub struct SledVersions {
     tree: sled::Tree,
+    /// Every read and write fails until it is known.
+    genesis: Option<[u8; 32]>,
 }
 
 impl SledVersions {
@@ -257,21 +263,53 @@ impl SledVersions {
     pub fn open(path: &Path) -> Result<Self, Failed> {
         let db = sled::open(path).map_err(|_| Failed)?;
         let tree = db.open_tree("secret_versions").map_err(|_| Failed)?;
-        Ok(Self { tree })
+        Ok(Self {
+            tree,
+            genesis: None,
+        })
     }
 
-    fn key(lease_id: u64, secret_id: &[u8; 32]) -> [u8; 40] {
-        let mut k = [0u8; 40];
-        k[..8].copy_from_slice(&lease_id.to_le_bytes());
-        k[8..].copy_from_slice(secret_id);
-        k
+    /// The store on the chain with this genesis.
+    pub fn on_chain(self, genesis: [u8; 32]) -> Self {
+        Self {
+            genesis: Some(genesis),
+            ..self
+        }
+    }
+
+    fn lease_prefix(&self, lease_id: u64) -> Result<Vec<u8>, Failed> {
+        let genesis = self.genesis.ok_or(Failed)?;
+        Ok([genesis.as_slice(), &lease_id.to_le_bytes()].concat())
+    }
+
+    fn key(&self, lease_id: u64, secret_id: &[u8; 32]) -> Result<Vec<u8>, Failed> {
+        Ok([self.lease_prefix(lease_id)?.as_slice(), secret_id].concat())
     }
 }
 
 impl SledVersions {
+    /// Takes over the entries of a lease written before the genesis was in the
+    /// key. The caller has proven that the lease's records are this chain's.
+    pub fn adopt_lease(&self, lease_id: u64) -> Result<(), Failed> {
+        let genesis = self.genesis.ok_or(Failed)?;
+        for entry in self.tree.scan_prefix(lease_id.to_le_bytes()) {
+            let (key, value) = entry.map_err(|_| Failed)?;
+            // Lease and secret id, with no genesis.
+            let Ok(old) = <[u8; 40]>::try_from(key.as_ref()) else {
+                continue;
+            };
+            let new = [genesis.as_slice(), &old].concat();
+            if !self.tree.contains_key(&new).map_err(|_| Failed)? {
+                self.tree.insert(new, value).map_err(|_| Failed)?;
+            }
+        }
+        self.tree.flush().map_err(|_| Failed)?;
+        Ok(())
+    }
+
     /// Drop every version entry of a lease once the lease has ended (SU6).
     pub fn remove_lease(&self, lease_id: u64) -> Result<(), Failed> {
-        for entry in self.tree.scan_prefix(lease_id.to_le_bytes()) {
+        for entry in self.tree.scan_prefix(self.lease_prefix(lease_id)?) {
             let (key, _) = entry.map_err(|_| Failed)?;
             self.tree.remove(key).map_err(|_| Failed)?;
         }
@@ -283,7 +321,7 @@ impl VersionStore for SledVersions {
     fn record(&self, lease_id: u64, secret_id: &[u8; 32]) -> Result<VersionRecord, Failed> {
         match self
             .tree
-            .get(Self::key(lease_id, secret_id))
+            .get(self.key(lease_id, secret_id)?)
             .map_err(|_| Failed)?
         {
             None => Ok(VersionRecord {
@@ -317,7 +355,7 @@ impl VersionStore for SledVersions {
         bytes[..8].copy_from_slice(&record.version.to_le_bytes());
         bytes[8] = u8::from(record.written);
         self.tree
-            .insert(Self::key(lease_id, secret_id), &bytes[..])
+            .insert(self.key(lease_id, secret_id)?, &bytes[..])
             .map_err(|_| Failed)?;
         self.tree.flush().map_err(|_| Failed)?;
         Ok(())
@@ -540,11 +578,11 @@ mod tests {
     fn a_malformed_version_record_is_an_error_not_zero() {
         // SU1: a stored record of the wrong length is refused by the sled store.
         let dir = tmpdir("malformed");
-        let versions = SledVersions::open(&dir).unwrap();
+        let versions = SledVersions::open(&dir).unwrap().on_chain([0xaa; 32]);
         let id = [9u8; 32];
         versions
             .tree
-            .insert(SledVersions::key(LEASE, &id), &[1u8, 2, 3][..])
+            .insert(versions.key(LEASE, &id).unwrap(), &[1u8, 2, 3][..])
             .unwrap();
         assert_eq!(versions.last_applied(LEASE, &id), Err(Failed));
         // A record that was never written is a legitimate zero.
@@ -1016,7 +1054,7 @@ mod tests {
         let mount = FileMount { root: root.clone() };
         let v2 = signed(&k, 2, 1000, b"v2");
         {
-            let versions = SledVersions::open(&db_dir).unwrap();
+            let versions = SledVersions::open(&db_dir).unwrap().on_chain([0xaa; 32]);
             accept_update(
                 &ctx(&pk, 900),
                 &versions,
@@ -1028,7 +1066,7 @@ mod tests {
             .unwrap();
         }
         // The Agent restarts: the sled database is closed and opened again.
-        let versions = SledVersions::open(&db_dir).unwrap();
+        let versions = SledVersions::open(&db_dir).unwrap().on_chain([0xaa; 32]);
         assert_eq!(versions.last_applied(LEASE, &v2.secret_id), Ok(2));
         let replay = signed(&k, 2, 1000, b"replayed");
         assert_eq!(
@@ -1140,10 +1178,60 @@ mod tests {
     }
 
     #[test]
+    fn versions_of_one_chain_say_nothing_on_another() {
+        const OLD: [u8; 32] = [0xaa; 32];
+        const NEW: [u8; 32] = [0xbb; 32];
+        let dir = tempfile::tempdir().unwrap();
+        let secret = [5u8; 32];
+        let versions = SledVersions::open(&dir.path().join("v")).unwrap();
+        assert_eq!(
+            versions.last_applied(7, &secret),
+            Err(Failed),
+            "no chain known: no answer, not zero"
+        );
+        let versions = versions.on_chain(OLD);
+        versions.persist(7, &secret, 4).unwrap();
+
+        let versions = versions.on_chain(NEW);
+        assert_eq!(versions.last_applied(7, &secret), Ok(0));
+        versions.persist(7, &secret, 1).unwrap();
+        versions.remove_lease(7).unwrap();
+
+        let versions = versions.on_chain(OLD);
+        assert_eq!(versions.last_applied(7, &secret), Ok(4), "kept");
+    }
+
+    #[test]
+    fn versions_from_before_the_genesis_count_once_their_lease_is_adopted() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = [5u8; 32];
+        let versions = SledVersions::open(&dir.path().join("v"))
+            .unwrap()
+            .on_chain([0xaa; 32]);
+        let mut old_value = 4u64.to_le_bytes().to_vec();
+        old_value.push(1);
+        for lease in [7u64, 8] {
+            let old_key = [lease.to_le_bytes().as_slice(), &secret].concat();
+            versions.tree.insert(old_key, old_value.clone()).unwrap();
+        }
+        assert_eq!(versions.last_applied(7, &secret), Ok(0));
+        versions.adopt_lease(7).unwrap();
+        assert_eq!(versions.last_applied(7, &secret), Ok(4));
+        assert_eq!(versions.last_applied(8, &secret), Ok(0));
+
+        // Adopting again never takes a version back.
+        versions.persist(7, &secret, 6).unwrap();
+        versions.adopt_lease(7).unwrap();
+        assert_eq!(versions.last_applied(7, &secret), Ok(6));
+    }
+
+    #[test]
     fn a_removed_lease_leaves_no_version_entries_and_others_stay() {
         // SU6: an ended lease's version records go; another lease's records stay.
         let dir = tempfile::tempdir().unwrap();
-        let versions = SledVersions::open(&dir.path().join("v")).unwrap();
+        let versions = SledVersions::open(&dir.path().join("v"))
+            .unwrap()
+            .on_chain([0xaa; 32]);
         let secret = [5u8; 32];
         versions.persist(7, &secret, 4).unwrap();
         versions.persist(8, &secret, 6).unwrap();

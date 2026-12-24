@@ -43,6 +43,8 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tenant_network::name_of as tenant_network_name;
+#[cfg(any(test, feature = "test-support"))]
+pub use tenant_network::policy_for_tests;
 pub use tenant_network::{TenantNetwork, TenantNetworkGrant, TenantNetworkPolicy};
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -2021,7 +2023,8 @@ pub struct DockerExecutor {
     /// ADR-054: the GPU refs this Agent may assign. Empty unless passthrough
     /// is enabled and the inventory enumerated devices.
     gpu_devices: Vec<String>,
-    operation_lock: Mutex<()>,
+    /// Shared with the database write gate (DP27): one lock orders every stop, start and gate step.
+    operation_lock: std::sync::Arc<Mutex<()>>,
     /// Volumes whose deletion is in progress: no deploy may mount them.
     deleting_volumes: VolumeSet,
     /// #146: per-workload usage accumulators between `usage_summary` calls.
@@ -2110,7 +2113,7 @@ impl DockerExecutor {
             settings,
             gpu_devices: Vec::new(),
             image_layers: None,
-            operation_lock: Mutex::new(()),
+            operation_lock: std::sync::Arc::new(Mutex::new(())),
             deleting_volumes: VolumeSet::default(),
             usage_meters: Default::default(),
             sampling: Default::default(),
@@ -2136,7 +2139,7 @@ impl DockerExecutor {
             settings,
             gpu_devices: Vec::new(),
             image_layers: None,
-            operation_lock: Mutex::new(()),
+            operation_lock: std::sync::Arc::new(Mutex::new(())),
             deleting_volumes: VolumeSet::default(),
             usage_meters: Default::default(),
             sampling: Default::default(),
@@ -2164,7 +2167,7 @@ impl DockerExecutor {
             ))
             .into());
         }
-        if record.phase == WorkloadPhase::Stopped {
+        if record.phase == WorkloadPhase::Stopped || record.phase == WorkloadPhase::Retained {
             return Ok(());
         }
         // A stop is final: the Agent never starts this workload again on its
@@ -2178,6 +2181,7 @@ impl DockerExecutor {
             // that no longer exists may have left.
             self.erase_secrets(workload_id);
             self.drop_workload_volumes(workload_id).await;
+            self.state.clear_gate_stop(workload_id)?;
             record.phase = WorkloadPhase::Stopped;
             self.state.store_workload(&record)?;
             return Ok(());
@@ -2201,8 +2205,31 @@ impl DockerExecutor {
         // them is gone (idempotent: a workload without secrets has no
         // directory).
         self.erase_secrets(workload_id);
-        self.drop_workload_volumes(workload_id).await;
-        record.phase = WorkloadPhase::Stopped;
+        // ADR-075 Amendment 1: a database keeps its volume for the retention period. The deadline is
+        // recorded first, so a crash after this point still leaves the record to be finished on the
+        // next pass; only then is the volume left alone.
+        let retained = agent_core::local_state::is_database_record_id(workload_id)
+            && self
+                .state
+                .retain_volume_until(
+                    workload_id,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|duration| duration.as_secs() as i64)
+                        .unwrap_or(0)
+                        .saturating_add(agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS),
+                )?
+                .is_some();
+        if !retained {
+            self.drop_workload_volumes(workload_id).await;
+        }
+        // DP26: a tenant's stop or the lease's end is final and overrides a gate pause: the gate's mark goes.
+        self.state.clear_gate_stop(workload_id)?;
+        record.phase = if retained {
+            WorkloadPhase::Retained
+        } else {
+            WorkloadPhase::Stopped
+        };
         self.state.store_workload(&record)?;
         info!(%workload_id, %container_id, "Docker confirmed workload stopped");
         Ok(())
@@ -2295,6 +2322,10 @@ impl DockerExecutor {
                 return;
             }
         };
+        // The lease of that number here is somebody else's.
+        if self.state.is_from_another_chain(&record) {
+            return;
+        }
         let Ok(lease) = record.lease_id.parse::<u64>() else {
             return;
         };
@@ -2950,6 +2981,7 @@ impl DockerExecutor {
                 security_group_rules: security_group_rules.clone(),
                 security_groups_applied: false,
                 verified_deploy: None,
+                chain: None,
                 gpu_devices: Vec::new(),
             },
             ContainerSpec {
@@ -2982,6 +3014,14 @@ impl DockerExecutor {
             // A stop that has not finished stays a stop: the lease pass
             // completes it (ADR-079).
             if record.phase == WorkloadPhase::Stopping {
+                continue;
+            }
+            // DP34: a write-gate pause stays a pause: the gate starts it again on its own, from its
+            // kept mark. A retained volume stays retained: its deadline is not renewed by a restart.
+            if matches!(
+                record.phase,
+                WorkloadPhase::Fenced | WorkloadPhase::Retained
+            ) {
                 continue;
             }
             let Some(container_id) = record.container_id.as_deref() else {
@@ -3146,25 +3186,60 @@ impl DockerExecutor {
         for record in self.state.workloads()? {
             // A failed workload is stopped too: its container, or one that
             // went before it, may have left data (ADR-079 §4).
+            // A retained database is over: only its volume waits.
             if record.runtime != WorkloadRuntime::Container
-                || record.phase == WorkloadPhase::Stopped
+                || matches!(
+                    record.phase,
+                    WorkloadPhase::Stopped | WorkloadPhase::Retained
+                )
             {
                 continue;
             }
-            let Some(lease_end) = record.lease_end else {
+            let foreign =
+                self.state.is_from_another_chain(&record) && self.state.chain_is_confirmed()?;
+            if foreign {
+                match self.stop_keeping_data(&record.workload_id, now_unix).await {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        stopped.push(record.workload_id.clone());
+                        continue;
+                    }
+                    Err(error) => {
+                        warn!(
+                            workload_id = %record.workload_id,
+                            %error,
+                            "failed to stop a workload of another chain; will retry on the next tick"
+                        );
+                        continue;
+                    }
+                }
+            }
+            let end = if foreign {
+                self.state.kept_until(&record.workload_id)?
+            } else {
+                record
+                    .lease_end
+                    .map(|end| end.saturating_add(CLOCK_SKEW_TOLERANCE_SECS))
+            };
+            let Some(lease_end) = end.filter(|end| now_unix >= *end) else {
                 continue;
             };
-            if now_unix < lease_end.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) {
-                continue;
-            }
             match Executor::stop(self, &record.workload_id).await {
                 Ok(()) => {
-                    info!(
-                        workload_id = %record.workload_id,
-                        lease_end,
-                        now_unix,
-                        "lease expired while disconnected or connected; stopped the workload locally"
-                    );
+                    if foreign {
+                        warn!(
+                            workload_id = %record.workload_id,
+                            lease_id = %record.lease_id,
+                            "removed what was kept of a workload of another chain"
+                        );
+                    } else {
+                        info!(
+                            workload_id = %record.workload_id,
+                            lease_end,
+                            now_unix,
+                            "lease expired while disconnected or connected; stopped the workload locally"
+                        );
+                    }
                     stopped.push(record.workload_id.clone());
                 }
                 Err(error) => {
@@ -3178,6 +3253,46 @@ impl DockerExecutor {
         }
         self.finish_stops().await?;
         Ok(stopped)
+    }
+
+    /// Stops a workload of another chain and leaves its container, volumes and
+    /// secrets for [`crate::kept_until`]. On its own chain again, it can be
+    /// started like any failed workload. Returns whether it was stopped now.
+    async fn stop_keeping_data(&self, workload_id: &str, now_unix: i64) -> Result<bool> {
+        let _guard = self.operation_lock.lock().await;
+        let mut record = self.state.workload(workload_id)?;
+        let stops = record.phase.consumes_capacity() || record.phase == WorkloadPhase::Lost;
+        // A stop that was under way goes on.
+        if record.phase == WorkloadPhase::Stopping {
+            return Ok(false);
+        }
+        if let (true, Some(container_id)) = (stops, record.container_id.as_deref()) {
+            match self.engine.stop(container_id).await {
+                Ok(()) => {
+                    if self.engine.inspect(container_id).await?.running {
+                        return Err(
+                            ExecutorError::StateConfirmation(container_id.to_string()).into()
+                        );
+                    }
+                }
+                Err(ExecutorError::NotFound(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if stops || self.state.kept_until(workload_id)?.is_none() {
+            let until = crate::kept_until(&record, now_unix);
+            self.state.keep_until(workload_id, until)?;
+        }
+        if stops {
+            record.phase = WorkloadPhase::Failed;
+            self.state.store_workload(&record)?;
+            warn!(
+                %workload_id,
+                lease_id = %record.lease_id,
+                "stopped a workload of another chain; its data is kept"
+            );
+        }
+        Ok(stops)
     }
 
     fn map_observation(observation: &ContainerObservation) -> State {
@@ -3194,6 +3309,16 @@ impl DockerExecutor {
             }
         }
     }
+}
+
+/// How long the data of a stopped workload of another chain is kept: to its
+/// lease's end, and at least a day, so that an operator who confirmed the wrong
+/// chain can go back. A record with no lease end is kept for good.
+pub(crate) fn kept_until(record: &WorkloadRecord, now_unix: i64) -> i64 {
+    const AT_LEAST_SECS: i64 = 24 * 3600;
+    record.lease_end.map_or(i64::MAX, |end| {
+        end.max(now_unix.saturating_add(AT_LEAST_SECS))
+    })
 }
 
 /// ADR-025 §2: reads bandwidth for every locally-known workload the
@@ -3816,6 +3941,14 @@ impl DockerExecutor {
 
     fn tenant_of_workload(&self, workload_id: &str) -> Option<[u8; 32]> {
         tenant_on_its_network(&self.state.workload(workload_id).ok()?)
+    }
+}
+
+impl DockerExecutor {
+    /// DP27: the operation lock, for the database write gate. A gate step takes it, so a tenant's stop
+    /// or a lease end cannot interleave with the gate's read and write of the same record.
+    pub fn operation_lock(&self) -> std::sync::Arc<Mutex<()>> {
+        std::sync::Arc::clone(&self.operation_lock)
     }
 }
 
@@ -5994,6 +6127,33 @@ mod tests {
             .expect("delete");
     }
 
+    /// DP34: a gate pause and a retained volume survive an Agent restart with their phase.
+    #[tokio::test]
+    async fn recovery_keeps_a_gate_pause_and_a_retained_volume() {
+        for paused_as in [WorkloadPhase::Fenced, WorkloadPhase::Retained] {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let request = volume_request("/data");
+            {
+                let executor = executor(engine.clone(), directory.path(), 1);
+                executor.deploy(request.clone()).await.expect("deploy");
+                let mut record = executor
+                    .state
+                    .workload(&request.workload_id)
+                    .expect("record");
+                engine.observations.lock().expect("observations").clear();
+                record.phase = paused_as;
+                executor.state.store_workload(&record).expect("store");
+            }
+            let restarted = executor(engine.clone(), directory.path(), 1);
+            restarted.recover().await.expect("recover");
+            assert_eq!(phase(&restarted, &request.workload_id), paused_as);
+            Executor::delete_volume(&restarted, &request.volumes[0].volume_id)
+                .await
+                .ok();
+        }
+    }
+
     #[tokio::test]
     async fn a_volume_being_deleted_cannot_be_mounted() {
         let directory = tempfile::tempdir().expect("directory");
@@ -7223,6 +7383,7 @@ mod tests {
             security_group_rules: None,
             security_groups_applied: false,
             verified_deploy: None,
+            chain: None,
         };
         // reserve_workload (not store_workload -- that requires an
         // existing row) is deploy()'s own first step: reserve the
@@ -8593,6 +8754,172 @@ mod tests {
         );
     }
 
+    const PASS: std::time::SystemTime = std::time::UNIX_EPOCH;
+
+    /// The wrong chain spec, then the right one again: nothing was stopped,
+    /// nothing is lost, and no new lease was taken meanwhile.
+    #[tokio::test]
+    async fn a_visit_to_the_wrong_chain_stops_nothing_and_takes_no_work() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let paid = request(Uuid::new_v4(), Uuid::new_v4());
+        {
+            let executor = executor(engine.clone(), directory.path(), 4);
+            executor.state.bind_chain([0xaa; 32]).expect("bind");
+            executor.deploy(paid.clone()).await.expect("deploy");
+        }
+        {
+            let executor = executor(engine.clone(), directory.path(), 4);
+            executor.state.expect_chain();
+            assert!(executor
+                .enforce_lease_expiry(PASS)
+                .await
+                .expect("pass")
+                .is_empty());
+            executor.state.bind_chain([0xbb; 32]).expect("bind");
+            assert!(executor
+                .enforce_lease_expiry(PASS)
+                .await
+                .expect("pass")
+                .is_empty());
+            executor
+                .deploy(request(Uuid::new_v4(), Uuid::new_v4()))
+                .await
+                .expect_err("no new work before the operator's word");
+            assert!(executor.state.confirm_chain([0xcc; 32]).is_err());
+            assert!(executor
+                .enforce_lease_expiry(PASS)
+                .await
+                .expect("pass")
+                .is_empty());
+        }
+        let executor = executor(engine.clone(), directory.path(), 4);
+        executor.state.bind_chain([0xaa; 32]).expect("bind");
+        assert!(engine.stopped.lock().expect("stopped lock").is_empty());
+        let record = executor.state.workload(&paid.workload_id).expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Running);
+        assert_eq!(
+            executor
+                .state
+                .workloads_for_lease(&paid.lease_id)
+                .expect("scan")
+                .len(),
+            1
+        );
+        executor
+            .deploy(request(Uuid::new_v4(), Uuid::new_v4()))
+            .await
+            .expect("new work again");
+    }
+
+    /// The chain really started over: once confirmed, the old container stops
+    /// but stays with its data, and the same lease number deploys.
+    #[tokio::test]
+    async fn a_confirmed_change_of_chain_stops_the_old_workload_and_keeps_its_data() {
+        const DAY: u64 = 24 * 3600;
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let lease = Uuid::new_v4();
+        let mut old = request(Uuid::new_v4(), lease);
+        // Ends within the hour: the data stays a full day all the same.
+        old.lease_end = Some(prost_types::Timestamp {
+            seconds: 3600,
+            nanos: 0,
+        });
+        {
+            let executor = executor(engine.clone(), directory.path(), 1);
+            executor.state.bind_chain([0xaa; 32]).expect("bind");
+            executor.deploy(old.clone()).await.expect("deploy");
+        }
+        let removed = || engine.removed.lock().expect("removed lock").len();
+        {
+            let executor = executor(engine.clone(), directory.path(), 1);
+            executor.state.bind_chain([0xbb; 32]).expect("bind");
+            executor.state.confirm_chain([0xbb; 32]).expect("confirm");
+            assert_eq!(
+                executor.enforce_lease_expiry(PASS).await.expect("pass"),
+                vec![old.workload_id.clone()]
+            );
+            assert_eq!(engine.stopped.lock().expect("stopped lock").len(), 1);
+
+            let new = request(Uuid::new_v4(), lease);
+            executor
+                .deploy(new.clone())
+                .await
+                .expect("the same lease number, and the only slot, are free");
+            let bound = executor
+                .state
+                .workloads_for_lease(&new.lease_id)
+                .expect("scan");
+            assert_eq!(bound.len(), 1);
+            assert_eq!(bound[0].workload_id, new.workload_id);
+
+            // A day is not over yet.
+            let almost = PASS + std::time::Duration::from_secs(DAY - 1);
+            assert!(executor
+                .enforce_lease_expiry(almost)
+                .await
+                .expect("pass")
+                .is_empty());
+            let kept = executor.state.workload(&old.workload_id).expect("record");
+            assert_eq!(kept.phase, WorkloadPhase::Failed);
+            assert!(kept.container_id.is_some());
+            assert_eq!(removed(), 0, "the container and its data are still there");
+        }
+        let executor = executor(engine.clone(), directory.path(), 1);
+        executor.state.bind_chain([0xbb; 32]).expect("bind");
+        let after = PASS + std::time::Duration::from_secs(DAY);
+        executor.enforce_lease_expiry(after).await.expect("pass");
+        executor.enforce_lease_expiry(after).await.expect("pass");
+        assert_eq!(removed(), 1);
+        assert_eq!(
+            executor
+                .state
+                .workload(&old.workload_id)
+                .expect("the record is kept")
+                .phase,
+            WorkloadPhase::Stopped
+        );
+    }
+
+    /// Confirmed by mistake: back on the right chain, the workload starts again
+    /// from the container it had.
+    #[tokio::test]
+    async fn a_workload_stopped_by_a_wrong_confirmation_starts_again_on_its_chain() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let paid = request(Uuid::new_v4(), Uuid::new_v4());
+        let container = {
+            let executor = executor(engine.clone(), directory.path(), 1);
+            executor.state.bind_chain([0xaa; 32]).expect("bind");
+            executor.deploy(paid.clone()).await.expect("deploy")
+        };
+        {
+            let executor = executor(engine.clone(), directory.path(), 1);
+            executor.state.bind_chain([0xbb; 32]).expect("bind");
+            executor.state.confirm_chain([0xbb; 32]).expect("confirm");
+            executor.enforce_lease_expiry(PASS).await.expect("pass");
+        }
+        {
+            let executor = executor(engine.clone(), directory.path(), 1);
+            executor.state.bind_chain([0xaa; 32]).expect("bind");
+            assert_eq!(
+                executor.deploy(paid.clone()).await.expect("start again"),
+                container
+            );
+            assert!(engine.removed.lock().expect("removed lock").is_empty());
+        }
+        // The earlier confirmation is spent: the same mistake asks again.
+        let executor = executor(engine.clone(), directory.path(), 1);
+        executor.state.bind_chain([0xbb; 32]).expect("bind");
+        assert!(executor.state.check_new_work().is_err());
+        assert!(executor
+            .enforce_lease_expiry(PASS)
+            .await
+            .expect("pass")
+            .is_empty());
+    }
+
     #[tokio::test]
     async fn enforce_lease_expiry_leaves_a_workload_within_the_clock_skew_tolerance_running() {
         let directory = tempfile::tempdir().expect("directory");
@@ -8955,6 +9282,59 @@ mod tests {
         println!("measured: {third:?}");
         assert!(third.cpu_core_seconds > 0, "no CPU time measured");
         assert!(third.ram_mb_seconds > 0, "no memory measured");
+    }
+
+    /// DP9: a record's secrets are wiped when its lease ends, not only on an explicit stop. The
+    /// lease-end sweep reaches a database's record the same way as a workload's, so this covers
+    /// the database's wipe too.
+    #[tokio::test]
+    async fn lease_end_stops_the_container_and_wipes_its_secrets() {
+        let directory = tempfile::tempdir().expect("directory");
+        let secrets_root = tempfile::tempdir().expect("secrets root");
+        std::fs::set_permissions(
+            secrets_root.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .expect("owner-only secrets root");
+        let engine = Arc::new(FakeEngine::default());
+        let mut executor = executor(engine.clone(), directory.path(), 2);
+        executor.secret_store = SecretStore::allowing_disk(secrets_root.path());
+        let workload_id = Uuid::new_v4();
+        let mut request = request(workload_id, Uuid::new_v4());
+        request.secrets = vec![secret("db-password", "CANARY-LEASE-END")];
+        executor.deploy(request).await.expect("deploy with secrets");
+        let secrets_dir = {
+            let created = engine.created.lock().expect("created lock");
+            created[0]
+                .secrets_dir
+                .clone()
+                .expect("the secret directory is mounted")
+        };
+        assert!(secrets_dir.exists());
+        let lease_end = executor
+            .state
+            .workload(&workload_id.to_string())
+            .expect("record")
+            .lease_end
+            .expect("lease_end persisted");
+
+        let after = std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs((lease_end + 3_600).max(0) as u64);
+        let stopped = executor
+            .enforce_lease_expiry(after)
+            .await
+            .expect("enforce_lease_expiry");
+
+        assert_eq!(stopped, vec![workload_id.to_string()]);
+        assert!(
+            !secrets_dir.exists(),
+            "the secret directory must be wiped at lease end"
+        );
+        let record = executor
+            .state
+            .workload(&workload_id.to_string())
+            .expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Stopped);
     }
 
     #[tokio::test]
@@ -10468,6 +10848,7 @@ mod routing_tests {
             security_group_rules: None,
             security_groups_applied: false,
             verified_deploy: None,
+            chain: None,
         }
     }
 
@@ -10757,6 +11138,8 @@ mod image_pinning_tests {
             };
             for (index, _) in text.match_indices("@sha256:") {
                 let head = &text[..index];
+                // `${VAR:-repo}@sha256:...` is a default value: the name starts after its `:-`.
+                let head = head.rsplit(":-").next().unwrap_or(head);
                 let start = head
                     .rfind(|c: char| !(c.is_ascii_alphanumeric() || "._/:-".contains(c)))
                     .map_or(0, |at| at + 1);
