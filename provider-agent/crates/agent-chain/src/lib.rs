@@ -49,6 +49,7 @@ pub mod gateway_registry;
 pub mod granted_store;
 pub mod hybridkem;
 pub mod image_layers_part;
+pub mod ingress_slots;
 pub mod log_grant_part;
 pub mod log_session;
 pub mod mesh_chain;
