@@ -32,7 +32,19 @@ use crate::endpoint_proof::Challenge;
 
 /// Domain tag of the gateway's authentication signature. It differs from the
 /// ownership-proof context, so one signature cannot be used as the other.
-pub const CHALLENGE_AUTH_DOMAIN: &[u8] = b"openinfra/gateway-challenge-auth/v1\0";
+pub const CHALLENGE_AUTH_DOMAIN: &[u8] = b"openinfra/gateway-challenge-auth/v2\0";
+
+/// Longest life a challenge may claim, in seconds (ADR-069 challenge framing).
+pub const MAX_CHALLENGE_LIFETIME_SECS: u64 = 60;
+
+/// A gateway's signature over one challenge: who signs, with which transport key, until when.
+#[derive(Debug, Clone, Copy)]
+pub struct SignedChallenge {
+    pub gateway_account: [u8; 32],
+    pub transport_key: [u8; 32],
+    pub expires: u64,
+    pub signature: [u8; 64],
+}
 
 /// How old a challenge's finalized block may be, in blocks, before it is refused.
 /// Proposed value: 100 blocks (about 5 minutes at 3 s slots). Nonces are kept for
@@ -73,6 +85,10 @@ pub enum GateError {
     BeforeStartup,
     #[error("the gateway is not registered")]
     Unregistered,
+    #[error("the challenge has expired")]
+    Expired,
+    #[error("the challenge claims a life longer than the maximum")]
+    ExpiryTooFar,
     #[error("the gateway's signature does not verify")]
     BadSignature,
     #[error("the challenge nonce was seen while it is fresh")]
@@ -86,11 +102,15 @@ pub enum GateError {
 /// The bytes a gateway signs to authenticate a challenge.
 pub fn auth_message(
     gateway_account: &[u8; 32],
+    transport_key: &[u8; 32],
+    expires: u64,
     challenge: &Challenge,
 ) -> Result<Vec<u8>, crate::endpoint_proof::ProofError> {
-    let mut m = Vec::with_capacity(CHALLENGE_AUTH_DOMAIN.len() + 32 + 200);
+    let mut m = Vec::with_capacity(CHALLENGE_AUTH_DOMAIN.len() + 32 + 32 + 8 + 210);
     m.extend_from_slice(CHALLENGE_AUTH_DOMAIN);
     m.extend_from_slice(gateway_account);
+    m.extend_from_slice(transport_key);
+    m.extend_from_slice(&expires.to_be_bytes());
     m.extend_from_slice(&challenge.message()?);
     Ok(m)
 }
@@ -161,12 +181,13 @@ impl ChallengeGate {
     pub fn admit(
         &mut self,
         entry: Option<GatewayEntry>,
-        gateway_account: &[u8; 32],
+        signed: SignedChallenge,
         challenge: &Challenge,
-        signature: &[u8; 64],
         head: u64,
+        wall_unix: u64,
         now: Instant,
     ) -> Result<(), GateError> {
+        let gateway_account = &signed.gateway_account;
         // Step 1: the challenge must be for this Agent. Nothing is charged.
         let id = &self.identity;
         if challenge.genesis != id.genesis
@@ -195,6 +216,15 @@ impl ChallengeGate {
         let floor = head.saturating_sub(self.max_age_blocks);
         self.seen_nonces.retain(|_, block| *block >= floor);
 
+        // Step 2b: the claimed life. The expiry is checked against the wall clock and
+        // may be at most MAX_CHALLENGE_LIFETIME_SECS ahead.
+        if signed.expires < wall_unix {
+            return Err(GateError::Expired);
+        }
+        if signed.expires > wall_unix.saturating_add(MAX_CHALLENGE_LIFETIME_SECS) {
+            return Err(GateError::ExpiryTooFar);
+        }
+
         // Step 3: the registry entry and the signature. No charge yet.
         let entry = match entry {
             Some(e) if e.bond > 0 => e,
@@ -202,8 +232,18 @@ impl ChallengeGate {
         };
         let vk =
             VerifyingKey::from_bytes(&entry.transport_key).map_err(|_| GateError::BadSignature)?;
-        let msg = auth_message(gateway_account, challenge).map_err(|_| GateError::BadSignature)?;
-        vk.verify(&msg, &Signature::from_bytes(signature))
+        // The transport key the signature names must be the one the registry holds.
+        if signed.transport_key != entry.transport_key {
+            return Err(GateError::BadSignature);
+        }
+        let msg = auth_message(
+            gateway_account,
+            &signed.transport_key,
+            signed.expires,
+            challenge,
+        )
+        .map_err(|_| GateError::BadSignature)?;
+        vk.verify(&msg, &Signature::from_bytes(&signed.signature))
             .map_err(|_| GateError::BadSignature)?;
 
         // Step 4: replay.
@@ -266,8 +306,24 @@ mod tests {
         ([seed; 32], sk)
     }
 
+    /// The lifetime every test challenge claims, and a wall clock that keeps it in range.
+    const EXP: u64 = 1_800_000_000;
+    const WALL: u64 = 1_799_999_990;
+
     fn sign(sk: &SigningKey, account: &[u8; 32], c: &Challenge) -> [u8; 64] {
-        sk.sign(&auth_message(account, c).unwrap()).to_bytes()
+        let tk = sk.verifying_key().to_bytes();
+        sk.sign(&auth_message(account, &tk, EXP, c).unwrap())
+            .to_bytes()
+    }
+
+    /// The signed form of a test gateway's `sig` over the challenge.
+    fn signed(gw: &([u8; 32], SigningKey), sig: &[u8; 64]) -> SignedChallenge {
+        SignedChallenge {
+            gateway_account: gw.0,
+            transport_key: gw.1.verifying_key().to_bytes(),
+            expires: EXP,
+            signature: *sig,
+        }
     }
 
     fn identity() -> AgentIdentity {
@@ -297,7 +353,7 @@ mod tests {
         let c = challenge(1);
         let sig = sign(&gw.1, &gw.0, &c);
         assert_eq!(
-            g.admit(entry(&gw), &gw.0, &c, &sig, 100, Instant::now()),
+            g.admit(entry(&gw), signed(&gw, &sig), &c, 100, WALL, Instant::now()),
             Ok(())
         );
     }
@@ -309,7 +365,7 @@ mod tests {
         let c = challenge(1);
         let sig = sign(&gw.1, &gw.0, &c);
         assert_eq!(
-            g.admit(None, &gw.0, &c, &sig, 100, Instant::now()),
+            g.admit(None, signed(&gw, &sig), &c, 100, WALL, Instant::now()),
             Err(GateError::Unregistered)
         );
     }
@@ -322,7 +378,7 @@ mod tests {
         let c = challenge(1);
         let sig = sign(&other.1, &gw.0, &c);
         assert_eq!(
-            g.admit(entry(&gw), &gw.0, &c, &sig, 100, Instant::now()),
+            g.admit(entry(&gw), signed(&gw, &sig), &c, 100, WALL, Instant::now()),
             Err(GateError::BadSignature)
         );
     }
@@ -335,7 +391,14 @@ mod tests {
         let sig = sign(&gw.1, &gw.0, &c);
         let other = challenge(2);
         assert_eq!(
-            g.admit(entry(&gw), &gw.0, &other, &sig, 100, Instant::now()),
+            g.admit(
+                entry(&gw),
+                signed(&gw, &sig),
+                &other,
+                100,
+                WALL,
+                Instant::now()
+            ),
             Err(GateError::BadSignature)
         );
     }
@@ -347,9 +410,12 @@ mod tests {
         let c = challenge(1);
         let sig = sign(&gw.1, &gw.0, &c);
         let t0 = Instant::now();
-        assert_eq!(g.admit(entry(&gw), &gw.0, &c, &sig, 100, t0), Ok(()));
         assert_eq!(
-            g.admit(entry(&gw), &gw.0, &c, &sig, 100, t0),
+            g.admit(entry(&gw), signed(&gw, &sig), &c, 100, WALL, t0),
+            Ok(())
+        );
+        assert_eq!(
+            g.admit(entry(&gw), signed(&gw, &sig), &c, 100, WALL, t0),
             Err(GateError::Replay)
         );
     }
@@ -363,19 +429,40 @@ mod tests {
         for n in 1..=2u8 {
             let c = challenge(n);
             assert_eq!(
-                g.admit(entry(&a), &a.0, &c, &sign(&a.1, &a.0, &c), 100, t0),
+                g.admit(
+                    entry(&a),
+                    signed(&a, &sign(&a.1, &a.0, &c)),
+                    &c,
+                    100,
+                    WALL,
+                    t0
+                ),
                 Ok(())
             );
         }
         let c3 = challenge(3);
         assert_eq!(
-            g.admit(entry(&a), &a.0, &c3, &sign(&a.1, &a.0, &c3), 100, t0),
+            g.admit(
+                entry(&a),
+                signed(&a, &sign(&a.1, &a.0, &c3)),
+                &c3,
+                100,
+                WALL,
+                t0
+            ),
             Err(GateError::OverBudget)
         );
         // The other registered gateway is not affected.
         let cb = challenge(4);
         assert_eq!(
-            g.admit(entry(&b), &b.0, &cb, &sign(&b.1, &b.0, &cb), 100, t0),
+            g.admit(
+                entry(&b),
+                signed(&b, &sign(&b.1, &b.0, &cb)),
+                &cb,
+                100,
+                WALL,
+                t0
+            ),
             Ok(())
         );
     }
@@ -387,13 +474,27 @@ mod tests {
         let t0 = Instant::now();
         let c1 = challenge(1);
         assert_eq!(
-            g.admit(entry(&a), &a.0, &c1, &sign(&a.1, &a.0, &c1), 100, t0),
+            g.admit(
+                entry(&a),
+                signed(&a, &sign(&a.1, &a.0, &c1)),
+                &c1,
+                100,
+                WALL,
+                t0
+            ),
             Ok(())
         );
         let c2 = challenge(2);
         let later = t0 + Duration::from_secs(61);
         assert_eq!(
-            g.admit(entry(&a), &a.0, &c2, &sign(&a.1, &a.0, &c2), 100, later),
+            g.admit(
+                entry(&a),
+                signed(&a, &sign(&a.1, &a.0, &c2)),
+                &c2,
+                100,
+                WALL,
+                later
+            ),
             Ok(())
         );
     }
@@ -430,10 +531,15 @@ mod tests {
         };
         let account = hex32(&s("account"));
         let vk = ed25519_dalek::VerifyingKey::from_bytes(&hex32(&s("public"))).unwrap();
-        assert_eq!(auth_message(&account, &c).unwrap(), hexvec(&s("message")));
+        let expires = v["expires"].as_u64().unwrap();
+        let tk = vk.to_bytes();
+        assert_eq!(
+            auth_message(&account, &tk, expires, &c).unwrap(),
+            hexvec(&s("message"))
+        );
         let sig: [u8; 64] = hexvec(&s("signature")).try_into().unwrap();
         vk.verify_strict(
-            &auth_message(&account, &c).unwrap(),
+            &auth_message(&account, &tk, expires, &c).unwrap(),
             &Signature::from_bytes(&sig),
         )
         .expect("the Go vector verifies in Rust");
@@ -460,7 +566,9 @@ mod tests {
             address: s("address"),
         };
         let account = hex32(&s("account"));
-        let sig = sk.sign(&auth_message(&account, &c).unwrap());
+        let expires = v["expires"].as_u64().unwrap();
+        let tk = sk.verifying_key().to_bytes();
+        let sig = sk.sign(&auth_message(&account, &tk, expires, &c).unwrap());
         assert_eq!(sig.to_bytes().to_vec(), hexvec(&s("signature")));
     }
 
@@ -471,12 +579,26 @@ mod tests {
         let t0 = Instant::now();
         let c = challenge(1);
         assert_eq!(
-            g.admit(entry(&gw), &gw.0, &c, &sign(&gw.1, &gw.0, &c), 100, t0),
+            g.admit(
+                entry(&gw),
+                signed(&gw, &sign(&gw.1, &gw.0, &c)),
+                &c,
+                100,
+                WALL,
+                t0
+            ),
             Ok(())
         );
         let c2 = challenge(2);
         assert_eq!(
-            g.admit(None, &gw.0, &c2, &sign(&gw.1, &gw.0, &c2), 100, t0),
+            g.admit(
+                None,
+                signed(&gw, &sign(&gw.1, &gw.0, &c2)),
+                &c2,
+                100,
+                WALL,
+                t0
+            ),
             Err(GateError::Unregistered)
         );
     }
@@ -493,10 +615,10 @@ mod tests {
         assert_eq!(
             g.admit(
                 unbonded,
-                &gw.0,
+                signed(&gw, &sign(&gw.1, &gw.0, &c)),
                 &c,
-                &sign(&gw.1, &gw.0, &c),
                 100,
+                WALL,
                 Instant::now()
             ),
             Err(GateError::Unregistered)
@@ -524,7 +646,7 @@ mod tests {
         let sig = sign(&gw.1, &gw.0, &for_other);
         for _ in 0..50 {
             assert_eq!(
-                victim.admit(entry(&gw), &gw.0, &for_other, &sig, 100, t0),
+                victim.admit(entry(&gw), signed(&gw, &sig), &for_other, 100, WALL, t0),
                 Err(GateError::NotForThisAgent)
             );
         }
@@ -535,7 +657,7 @@ mod tests {
         };
         let sig_mine = sign(&gw.1, &gw.0, &mine);
         assert_eq!(
-            victim.admit(entry(&gw), &gw.0, &mine, &sig_mine, 100, t0),
+            victim.admit(entry(&gw), signed(&gw, &sig_mine), &mine, 100, WALL, t0),
             Ok(())
         );
     }
@@ -552,10 +674,10 @@ mod tests {
         assert_eq!(
             g.admit(
                 entry(&gw),
-                &gw.0,
+                signed(&gw, &sign(&gw.1, &gw.0, &other_lease)),
                 &other_lease,
-                &sign(&gw.1, &gw.0, &other_lease),
                 10,
+                WALL,
                 t0
             ),
             Err(GateError::NotForThisAgent)
@@ -567,17 +689,24 @@ mod tests {
         assert_eq!(
             g.admit(
                 entry(&gw),
-                &gw.0,
+                signed(&gw, &sign(&gw.1, &gw.0, &other_genesis)),
                 &other_genesis,
-                &sign(&gw.1, &gw.0, &other_genesis),
                 10,
+                WALL,
                 t0
             ),
             Err(GateError::NotForThisAgent)
         );
         let c = challenge(5);
         assert_eq!(
-            g.admit(entry(&gw), &gw.0, &c, &sign(&gw.1, &gw.0, &c), 100, t0),
+            g.admit(
+                entry(&gw),
+                signed(&gw, &sign(&gw.1, &gw.0, &c)),
+                &c,
+                100,
+                WALL,
+                t0
+            ),
             Ok(())
         );
     }
@@ -593,14 +722,17 @@ mod tests {
             ..challenge(8)
         };
         let sig = sign(&gw.1, &gw.0, &ahead);
-        assert_eq!(g.admit(entry(&gw), &gw.0, &ahead, &sig, 100, t0), Ok(()));
+        assert_eq!(
+            g.admit(entry(&gw), signed(&gw, &sig), &ahead, 100, WALL, t0),
+            Ok(())
+        );
         let beyond = Challenge {
             finalized_block: 100 + DEFAULT_FUTURE_SKEW_BLOCKS + 1,
             ..challenge(9)
         };
         let sig2 = sign(&gw.1, &gw.0, &beyond);
         assert_eq!(
-            g.admit(entry(&gw), &gw.0, &beyond, &sig2, 100, t0),
+            g.admit(entry(&gw), signed(&gw, &sig2), &beyond, 100, WALL, t0),
             Err(GateError::Stale)
         );
     }
@@ -615,10 +747,10 @@ mod tests {
         assert_eq!(
             g.admit(
                 entry(&gw),
-                &gw.0,
+                signed(&gw, &sig),
                 &c,
-                &sig,
                 100 + DEFAULT_MAX_AGE_BLOCKS + 1,
+                WALL,
                 t0
             ),
             Err(GateError::Stale)
@@ -631,7 +763,7 @@ mod tests {
         // A fresh gate: the highest head seen is only 10 here.
         let mut fresh = gate(10);
         assert_eq!(
-            fresh.admit(entry(&gw), &gw.0, &far_future, &sig_f, 100, t0),
+            fresh.admit(entry(&gw), signed(&gw, &sig_f), &far_future, 100, WALL, t0),
             Err(GateError::Stale)
         );
     }
@@ -645,18 +777,21 @@ mod tests {
         let t0 = Instant::now();
         let c = challenge(7);
         let sig = sign(&gw.1, &gw.0, &c);
-        assert_eq!(g.admit(entry(&gw), &gw.0, &c, &sig, 100, t0), Ok(()));
         assert_eq!(
-            g.admit(entry(&gw), &gw.0, &c, &sig, 50, t0),
+            g.admit(entry(&gw), signed(&gw, &sig), &c, 100, WALL, t0),
+            Ok(())
+        );
+        assert_eq!(
+            g.admit(entry(&gw), signed(&gw, &sig), &c, 50, WALL, t0),
             Err(GateError::Replay)
         );
         assert_eq!(
             g.admit(
                 entry(&gw),
-                &gw.0,
+                signed(&gw, &sig),
                 &c,
-                &sig,
                 100 + DEFAULT_MAX_AGE_BLOCKS + 1,
+                WALL,
                 t0
             ),
             Err(GateError::Stale)
@@ -679,20 +814,34 @@ mod tests {
         for n in 10..20u8 {
             let c = challenge(n);
             assert_eq!(
-                g.admit(None, &a.0, &c, &sign(&a.1, &a.0, &c), 100, t0),
+                g.admit(None, signed(&a, &sign(&a.1, &a.0, &c)), &c, 100, WALL, t0),
                 Err(GateError::Unregistered)
             );
         }
         for n in 1..=2u8 {
             let c = challenge(n);
             assert_eq!(
-                g.admit(entry(&a), &a.0, &c, &sign(&a.1, &a.0, &c), 100, t0),
+                g.admit(
+                    entry(&a),
+                    signed(&a, &sign(&a.1, &a.0, &c)),
+                    &c,
+                    100,
+                    WALL,
+                    t0
+                ),
                 Ok(())
             );
         }
         let c3 = challenge(3);
         assert_eq!(
-            g.admit(entry(&a), &a.0, &c3, &sign(&a.1, &a.0, &c3), 100, t0),
+            g.admit(
+                entry(&a),
+                signed(&a, &sign(&a.1, &a.0, &c3)),
+                &c3,
+                100,
+                WALL,
+                t0
+            ),
             Err(GateError::OverTotal)
         );
     }
@@ -709,10 +858,13 @@ mod tests {
             ..challenge(11)
         };
         let sig = sign(&gw.1, &gw.0, &c);
-        assert_eq!(g.admit(entry(&gw), &gw.0, &c, &sig, 50, t0), Ok(()));
+        assert_eq!(
+            g.admit(entry(&gw), signed(&gw, &sig), &c, 50, WALL, t0),
+            Ok(())
+        );
         // A stale read reports head 10. The nonce must still be remembered.
         assert_eq!(
-            g.admit(entry(&gw), &gw.0, &c, &sig, 100, t0),
+            g.admit(entry(&gw), signed(&gw, &sig), &c, 100, WALL, t0),
             Err(GateError::Replay)
         );
     }
@@ -731,7 +883,7 @@ mod tests {
         let sig = sign(&gw.1, &gw.0, &ahead);
         let mut before = gate(10);
         assert_eq!(
-            before.admit(entry(&gw), &gw.0, &ahead, &sig, 50, t0),
+            before.admit(entry(&gw), signed(&gw, &sig), &ahead, 50, WALL, t0),
             Ok(())
         );
 
@@ -745,7 +897,7 @@ mod tests {
             Duration::from_secs(60),
         );
         assert_eq!(
-            after.admit(entry(&gw), &gw.0, &ahead, &sig, 50, t0),
+            after.admit(entry(&gw), signed(&gw, &sig), &ahead, 50, WALL, t0),
             Err(GateError::BeforeStartup),
             "the replay after a restart must be refused"
         );
@@ -755,7 +907,7 @@ mod tests {
         };
         let sig_p = sign(&gw.1, &gw.0, &past);
         assert_eq!(
-            after.admit(entry(&gw), &gw.0, &past, &sig_p, 60, t0),
+            after.admit(entry(&gw), signed(&gw, &sig_p), &past, 60, WALL, t0),
             Ok(())
         );
     }
