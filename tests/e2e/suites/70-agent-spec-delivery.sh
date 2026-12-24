@@ -276,6 +276,12 @@ deployed_from_spec() {
   grep "pull-path deploy succeeded from a verified tenant-signed spec" "$agent_dir/start.log" | grep -qF "$1"
 }
 
+# The alpine digest is used by rows 2 and E3, in both runs, so it is taken here,
+# before either row branch. Taken only inside the rotation run, it was unbound
+# for row 2 of a normal run (set -u), which failed the suite at line 875.
+docker pull -q docker.io/library/alpine:3.20 >/dev/null
+alpine_ref="$(docker inspect --format='{{index .RepoDigests 0}}' docker.io/library/alpine:3.20)"
+
 if [[ -n "$rotate_key" ]]; then
   # The offer is two calls (the second declares the zone): wait for both.
   wait_until 120 2 "the Agent's whole offer (start.log)" \
@@ -366,10 +372,6 @@ PY
   before_container() { [[ "$(docker ps --filter "name=openinfra-${before_workload}" --format '{{.ID}}' | wc -l)" == "1" ]]; }
   before_container || fail "rotation: no running container for lease $before_lease"
   echo "row E1  spec sealed to the replaced encryption key: PASS (lease $before_lease, opened after the rotation, container running)"
-
-  # Row E3 uses the alpine image too, so its digest is taken before the row.
-  docker pull -q docker.io/library/alpine:3.20 >/dev/null
-  alpine_ref="$(docker inspect --format='{{index .RepoDigests 0}}' docker.io/library/alpine:3.20)"
 
   # Row E3 (ADR-045 test 9, erasure): once the replaced seed is erased, a spec
   # sealed to it is refused, and a spec sealed to the new key still opens. The
