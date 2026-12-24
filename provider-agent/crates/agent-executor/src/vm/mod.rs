@@ -140,6 +140,8 @@ impl VmExecutor {
         state: Arc<LocalState>,
         settings: ExecutorSettings,
     ) -> Result<Self, ExecutorError> {
+        // VH2: hands each VM's files to the VMM account, which only root can do.
+        check_agent_privilege(unsafe_effective_uid())?;
         let engine = Arc::new(cloud_hypervisor::CloudHypervisorEngine::connect(
             settings.cloud_hypervisor_binary.clone(),
             settings.vm_sockets_dir.clone(),
@@ -1830,5 +1832,41 @@ mod tests {
             completed.state,
             agent_api::proto::get_workload_status_response::State::Completed as i32
         );
+    }
+}
+
+/// The effective user id of this process.
+fn unsafe_effective_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// VH2: the VM backend hands each VM's files to the VMM account, which only root can do.
+/// A non-root Agent refuses to start the backend and says which right is missing.
+pub(crate) fn check_agent_privilege(effective_uid: u32) -> Result<(), ExecutorError> {
+    if effective_uid != 0 {
+        return Err(ExecutorError::Engine(format!(
+            "the VM backend is refused: the Agent runs as uid {effective_uid}, and it needs root \
+             to hand VM files to the VMM account (VH2); run the Agent as root or leave \
+             OPENINFRA_AGENT_VM_ENABLED off"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod privilege_tests {
+    use super::*;
+
+    /// VH2: a non-root Agent refuses the VM backend and the message names the missing right.
+    #[test]
+    fn a_non_root_agent_refuses_the_vm_backend_and_names_the_right() {
+        let error = check_agent_privilege(1001).expect_err("non-root is refused");
+        let ExecutorError::Engine(message) = error else {
+            panic!("expected an engine refusal, got {error:?}");
+        };
+        assert!(message.contains("needs root"), "{message}");
+        assert!(message.contains("uid 1001"), "{message}");
+        assert!(check_agent_privilege(0).is_ok());
     }
 }

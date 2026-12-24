@@ -228,8 +228,9 @@ fn volume_descriptor(
     s[8..40].fill(b' ');
     if escape.is_some() {
         // Joliet volume identifiers are UCS-2 (UTF-16BE), space-filled.
-        for pair in s[40..72].chunks_exact_mut(2) {
-            pair.copy_from_slice(&[0x00, b' ']);
+        for offset in (40..72).step_by(2) {
+            s[offset] = 0x00;
+            s[offset + 1] = b' ';
         }
         for (index, unit) in LABEL.encode_utf16().enumerate() {
             s[40 + index * 2..42 + index * 2].copy_from_slice(&unit.to_be_bytes());
