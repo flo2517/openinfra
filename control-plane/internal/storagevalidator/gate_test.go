@@ -2,6 +2,7 @@ package storagevalidator
 
 import (
 	"net"
+	"net/netip"
 	"testing"
 )
 
@@ -54,5 +55,26 @@ func TestPlacesAreKeptForSourcesSeenBefore(t *testing.T) {
 	conn, err = g.Accept()
 	if err != nil || conn.RemoteAddr().String() != "192.0.2.1:1000" || refused != 1 {
 		t.Fatalf("%v %v, %d refused", conn.RemoteAddr(), err, refused)
+	}
+}
+
+func TestTheSourceSeenLongestAgoMakesRoom(t *testing.T) {
+	g := newGate(nil, 8, 4, func() {})
+	source := func(i int) netip.Prefix {
+		return netip.PrefixFrom(netip.AddrFrom4([4]byte{10, byte(i >> 16), byte(i >> 8), byte(i)}), 32)
+	}
+	for i := range maxKnownSources {
+		g.remember(source(i))
+	}
+	// Seen again, the first one is no longer the oldest.
+	g.remember(source(0))
+	g.remember(source(maxKnownSources))
+	if _, known := g.known[source(1)]; known || len(g.known) != maxKnownSources {
+		t.Fatalf("%d sources, the oldest kept: %v", len(g.known), known)
+	}
+	for _, kept := range []int{0, 2, maxKnownSources} {
+		if _, known := g.known[source(kept)]; !known {
+			t.Fatalf("source %d was dropped", kept)
+		}
 	}
 }

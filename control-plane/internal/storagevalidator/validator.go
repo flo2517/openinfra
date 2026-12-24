@@ -159,6 +159,16 @@ func New(cfg Config) (*Validator, error) {
 	}, nil
 }
 
+// Account is the account the validator challenges as.
+func (v *Validator) Account() Hash { return v.cfg.Account }
+
+// PublicKey is the public half of the key it signs with.
+func (v *Validator) PublicKey() Hash {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return Hash(v.cfg.Key[ed25519.SeedSize:])
+}
+
 // SetKey takes the account's new current key.
 func (v *Validator) SetKey(key ed25519.PrivateKey) error {
 	if len(key) != ed25519.PrivateKeySize {

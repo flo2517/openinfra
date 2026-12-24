@@ -40,13 +40,14 @@ type gate struct {
 	sources map[netip.Prefix]int
 	nodes   map[[32]byte]*guest
 	// known are the sources that have completed a handshake before: a quarter
-	// of the places is kept for them.
-	known map[netip.Prefix]bool
+	// of the places is kept for them. Each has the admission that saw it last.
+	known    map[netip.Prefix]uint64
+	admitted uint64
 }
 
 func newGate(inner net.Listener, max, perSource int, full func()) *gate {
 	return &gate{Listener: inner, max: max, perSource: perSource, full: full,
-		sources: map[netip.Prefix]int{}, nodes: map[[32]byte]*guest{}, known: map[netip.Prefix]bool{}}
+		sources: map[netip.Prefix]int{}, nodes: map[[32]byte]*guest{}, known: map[netip.Prefix]uint64{}}
 }
 
 // guest is one accepted connection.
@@ -103,7 +104,7 @@ func (g *gate) Accept() (net.Conn, error) {
 		sources := sourcesOf(conn.RemoteAddr())
 		g.mu.Lock()
 		bound := g.max
-		if !g.known[sources[0]] {
+		if _, seen := g.known[sources[0]]; !seen {
 			bound -= g.max / 4
 		}
 		full := g.pending >= bound
@@ -143,15 +144,30 @@ func (g *gate) admit(c *guest, key [32]byte) {
 	g.mu.Lock()
 	g.leave(c)
 	// Only a key the registry lists reaches here, so strangers add nothing.
-	if len(g.known) < maxKnownSources {
-		g.known[c.sources[0]] = true
-	}
+	g.remember(c.sources[0])
 	older := g.nodes[key]
 	g.nodes[key], c.key = c, &key
 	g.mu.Unlock()
 	if older != nil {
 		_ = older.Close()
 	}
+}
+
+// remember keeps a source as known, in place of the one seen longest ago when
+// there is no room. g.mu is held.
+func (g *gate) remember(source netip.Prefix) {
+	if _, seen := g.known[source]; !seen && len(g.known) >= maxKnownSources {
+		var oldest netip.Prefix
+		at := g.admitted + 1
+		for known, last := range g.known {
+			if last < at {
+				oldest, at = known, last
+			}
+		}
+		delete(g.known, oldest)
+	}
+	g.admitted++
+	g.known[source] = g.admitted
 }
 
 func (c *guest) Close() error {

@@ -15,6 +15,12 @@ import (
 
 const setServiceAddressCallIndex = 11
 
+// pallet-storage's runtime index and its remove_day call.
+const (
+	bucketStoragePalletIndex = 23
+	removeDayCallIndex       = 10
+)
+
 // maxServiceAddress is pallet-network-validator's MAX_SERVICE_ADDRESS.
 const maxServiceAddress = 128
 
@@ -162,6 +168,39 @@ func (c *RPCClient) ServiceAddressAt(ctx context.Context, head string, validator
 		return "", false, errors.New("blockchainbridge: a service address of an unexpected length")
 	}
 	return string(value[at:]), true, nil
+}
+
+// StorageDay names one node's record of one day of challenges.
+type StorageDay struct {
+	Node [32]byte
+	Day  uint64
+}
+
+// StorageDaysAt lists the day records pallet-storage keeps at head.
+func (c *RPCClient) StorageDaysAt(ctx context.Context, head string) ([]StorageDay, error) {
+	prefix := append(Twox128([]byte("BucketStorage")), Twox128([]byte("Days"))...)
+	keys, err := c.KeysWithPrefix(ctx, "0x"+hex.EncodeToString(prefix), head)
+	if err != nil {
+		return nil, err
+	}
+	days := make([]StorageDay, 0, len(keys))
+	for _, key := range keys {
+		// blake2_128(node), the node, twox64(day), the day.
+		if len(key) != len(prefix)+16+32+8+8 {
+			return nil, errors.New("blockchainbridge: a day key of an unexpected length")
+		}
+		days = append(days, StorageDay{
+			Node: [32]byte(key[len(prefix)+16:]),
+			Day:  binary.LittleEndian.Uint64(key[len(key)-8:]),
+		})
+	}
+	return days, nil
+}
+
+// RemoveStorageDay removes a day record past its retention. Anyone may.
+func (r *Registrar) RemoveStorageDay(ctx context.Context, record StorageDay) error {
+	call := append([]byte{bucketStoragePalletIndex, removeDayCallIndex}, record.Node[:]...)
+	return r.SubmitDirectPending(ctx, binary.LittleEndian.AppendUint64(call, record.Day))
 }
 
 // SetServiceAddress records where storage nodes reach this validator. What is

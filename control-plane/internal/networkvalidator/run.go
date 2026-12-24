@@ -188,6 +188,9 @@ func tick(ctx context.Context, cfg LoopConfig, self [32]byte, done map[roundKey]
 		return err
 	}
 	round := cfg.RoundLength.Round(blockNumber)
+	if cfg.Storage != nil {
+		cfg.Storage.observe(blockNumber)
+	}
 
 	// ADR-047 Amendment 3: the round's candidates are those of its first
 	// block, not the set as it is now.
@@ -269,6 +272,7 @@ func tick(ctx context.Context, cfg LoopConfig, self [32]byte, done map[roundKey]
 
 	if cfg.Storage != nil {
 		cfg.Storage.settle(ctx, cfg, self, round, done, pending)
+		cfg.Storage.sweep(ctx, cfg, head, self, active, round)
 	}
 	attemptPendingCloses(ctx, cfg, self, pending, blockNumber)
 	return nil

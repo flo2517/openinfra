@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -33,6 +34,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint, Uri};
 use tonic::Code;
 
+use crate::answers;
 use crate::challenge::{
     answer_statement, challenge_statement, deadline, tls_statement, Challenge, Commitment, Sums,
 };
@@ -110,6 +112,8 @@ pub struct Responder {
     store: Arc<Store>,
     /// Only for a test network.
     allow_private_addresses: bool,
+    /// Where the answered challenges are recorded, for a dispute.
+    answers: Option<PathBuf>,
 }
 
 impl Responder {
@@ -124,7 +128,15 @@ impl Responder {
             public_key,
             store,
             allow_private_addresses,
+            answers: None,
         }
+    }
+
+    /// Records each challenge answered, and the answer, under `dir`.
+    #[must_use]
+    pub fn keeping(mut self, dir: PathBuf) -> Self {
+        self.answers = Some(dir);
+        self
     }
 
     /// Answers one validator: one connection at a time, with a growing wait
@@ -222,8 +234,24 @@ impl Responder {
             leaves.update(&answer.leaf);
             send(&requests, Part::Answer(answer)).await?;
         }
-        let signed = answer_statement(&statement, &message.signature, &leaves.finalize().into());
+        let leaves: Hash = leaves.finalize().into();
+        let signed = answer_statement(&statement, &message.signature, &leaves);
         let signature = self.identity.sign_tls(&signed).to_vec();
+        // Written before the validator can count it. An answer is worth more
+        // than its record: a failed write does not hold it back.
+        if let Some(dir) = &self.answers {
+            let answer = answers::Answer {
+                round: duty.round,
+                validator: validator.account,
+                challenge: &statement,
+                validator_signature: &message.signature,
+                leaves,
+                node_signature: &signature,
+            };
+            if let Err(error) = answers::keep(dir, &answer) {
+                tracing::warn!(%error, "the storage answer was not recorded for a dispute");
+            }
+        }
         send(&requests, Part::Signature(AnswerSignature { signature })).await?;
         drop(requests);
         // The stream ends well only for an answer the validator takes.

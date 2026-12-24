@@ -248,12 +248,15 @@ pub(crate) async fn start(
                 let records = Records::open(&path.join("commitments"), Arc::clone(&store))
                     .context("opening the storage commitment records")?;
                 crate::storage_challenge::spawn(
-                    Arc::new(Responder::new(
-                        Arc::clone(identity),
-                        public_key,
-                        Arc::clone(&store),
-                        test_network,
-                    )),
+                    Arc::new(
+                        Responder::new(
+                            Arc::clone(identity),
+                            public_key,
+                            Arc::clone(&store),
+                            test_network,
+                        )
+                        .keeping(path.join("answers")),
+                    ),
                     Arc::clone(&records),
                     Arc::clone(chain),
                     Arc::clone(identity) as Arc<dyn IdentityManager>,

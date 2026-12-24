@@ -7,6 +7,7 @@ package networkvalidator
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"slices"
@@ -22,12 +23,35 @@ import (
 // first seen later would be scored for a validator's lateness.
 const openedWithin = 5
 
+// readTries is how many ticks a round's challenge is read again after a
+// failure. Past them nothing is submitted for the round.
+const readTries = 5
+
+// The day records past their retention are removed by the validators, which
+// share them out; one a week late is anyone's (nobody is paid for it).
+const (
+	// dayRounds is the runtime's DAY_ROUNDS.
+	dayRounds       = 288
+	removalsPerPass = 16
+	catchUpDays     = 7
+)
+
 // StorageChallenger holds the blob challenges under way. It is nil unless the
 // operator turned the challenge on.
 type StorageChallenger struct {
 	Validator *storagevalidator.Validator
 
+	// rounds keeps what was decided for each node and round, so that the
+	// chain is read once and no node is expected twice.
 	rounds map[storageRound]*storageExpected
+	failed map[storageRound]int
+	// first is the first finalized block the loop saw. A round already
+	// running then may have been settled before a restart.
+	first uint64
+	// sweptRound is the last round day records were looked at in, and
+	// sweptDay one plus the last day that left none to remove.
+	sweptRound uint64
+	sweptDay   uint64
 }
 
 type storageRound struct {
@@ -36,6 +60,8 @@ type storageRound struct {
 }
 
 type storageExpected struct {
+	// synthetic says the blob challenge does not answer for the round.
+	synthetic bool
 	// committee is the round's seats for the node.
 	committee [][32]byte
 	// outcome is set once the validator settled the node.
@@ -44,7 +70,15 @@ type storageExpected struct {
 
 // NewStorageChallenger wraps a validator whose listener the caller serves.
 func NewStorageChallenger(v *storagevalidator.Validator) *StorageChallenger {
-	return &StorageChallenger{Validator: v, rounds: map[storageRound]*storageExpected{}}
+	return &StorageChallenger{Validator: v, rounds: map[storageRound]*storageExpected{},
+		failed: map[storageRound]int{}}
+}
+
+// observe takes the finalized block of a tick.
+func (s *StorageChallenger) observe(blockNumber uint64) {
+	if s.first == 0 {
+		s.first = blockNumber
+	}
 }
 
 // claim reports whether the blob challenge answers for this Storage
@@ -52,38 +86,67 @@ func NewStorageChallenger(v *storagevalidator.Validator) *StorageChallenger {
 // block of the round, blockNumber its number.
 func (s *StorageChallenger) claim(ctx context.Context, cfg LoopConfig, head string, blockNumber uint64, key roundKey, committee func() [][32]byte) (bool, error) {
 	id := storageRound{key.provider, key.round}
-	if _, held := s.rounds[id]; held {
-		return true, nil
+	if held, ok := s.rounds[id]; ok {
+		return !held.synthetic, nil
 	}
+	decided, err := s.decide(ctx, cfg, head, blockNumber, key, committee)
+	if err != nil {
+		if s.failed[id]++; s.failed[id] < readTries {
+			return false, err
+		}
+		cfg.Logger.Warn("networkvalidator: the storage challenge could not be read; nothing submitted for the round",
+			"provider_id", providerIDHex(key.provider), "round", key.round, "error", err)
+		decided = &storageExpected{}
+	}
+	delete(s.failed, id)
+	s.rounds[id] = decided
+	return !decided.synthetic, nil
+}
+
+// decide reads what one round asks of this validator for one node. A record
+// with no committee has nothing to submit.
+func (s *StorageChallenger) decide(ctx context.Context, cfg LoopConfig, head string, blockNumber uint64, key roundKey, committee func() [][32]byte) (*storageExpected, error) {
+	synthetic := &storageExpected{synthetic: true}
 	window := key.round / storagechallenge.WindowRounds
 	seed, err := cfg.Chain.RoundSeedAt(ctx, head, window*storagechallenge.WindowRounds)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	if seed == nil || !storagechallenge.Drawn(key.provider, window, *seed) {
-		return false, nil
+		return synthetic, nil
 	}
 	commitments, err := cfg.Chain.StorageCommitmentsAt(ctx, head, key.provider, window)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	if len(commitments) == 0 {
-		return false, nil
+		return synthetic, nil
 	}
 	// Too late to expect the node: nothing is submitted for the round.
-	if blockNumber-key.round*cfg.RoundLength.blocks() >= openedWithin {
-		return true, nil
+	start := key.round * cfg.RoundLength.blocks()
+	if blockNumber-start >= openedWithin || start <= s.first {
+		return &storageExpected{}, nil
+	}
+	// Nodes check signatures against the account's current key.
+	current, err := cfg.Chain.CurrentKeyAt(ctx, head, s.Validator.Account())
+	if err != nil {
+		return nil, err
+	}
+	if current != s.Validator.PublicKey() {
+		cfg.Logger.Warn("networkvalidator: this account's key was rotated: restart with the current key; no storage challenge is made",
+			"provider_id", providerIDHex(key.provider), "round", key.round)
+		return &storageExpected{}, nil
 	}
 	roundSeed, err := cfg.Chain.RoundSeedAt(ctx, head, key.round)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	if roundSeed == nil {
-		return false, errors.New("networkvalidator: the round has no seed")
+		return nil, errors.New("networkvalidator: the round has no seed")
 	}
 	nodeKey, err := cfg.Chain.CurrentKeyAt(ctx, head, key.provider)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	assignment := storagevalidator.Assignment{
 		Round: key.round, Seed: *roundSeed, Node: key.provider,
@@ -96,12 +159,11 @@ func (s *StorageChallenger) claim(ctx context.Context, cfg LoopConfig, head stri
 		})
 	}
 	if err := s.Validator.Expect(assignment); err != nil {
-		return false, err
+		return nil, err
 	}
-	s.rounds[id] = &storageExpected{committee: committee()}
 	cfg.Logger.Info("networkvalidator: storage challenge expected", "provider_id", providerIDHex(key.provider),
 		"round", key.round, "commitments", len(commitments))
-	return true, nil
+	return &storageExpected{committee: committee()}, nil
 }
 
 // settle takes what the validator settled and submits it. An outcome stays
@@ -115,6 +177,11 @@ func (s *StorageChallenger) settle(ctx context.Context, cfg LoopConfig, self [32
 		id := storageRound{outcome.Node, outcome.Round}
 		if expected, held := s.rounds[id]; held {
 			expected.outcome = &outcome
+		}
+	}
+	for id := range s.failed {
+		if round > id.round {
+			delete(s.failed, id)
 		}
 	}
 	for id, expected := range s.rounds {
@@ -146,4 +213,54 @@ func (s *StorageChallenger) settle(ctx context.Context, cfg LoopConfig, self [32
 		done[key] = true
 		pending[key] = &pendingClose{evidencedAt: time.Now(), committee: expected.committee}
 	}
+}
+
+// sweep removes this validator's share of the day records past their
+// retention, a few each round.
+func (s *StorageChallenger) sweep(ctx context.Context, cfg LoopConfig, head string, self [32]byte, active [][32]byte, round uint64) {
+	today := round / dayRounds
+	seat := slices.Index(active, self)
+	if seat < 0 || round == s.sweptRound || s.sweptDay == today+1 {
+		return
+	}
+	s.sweptRound = round
+	retention, err := cfg.Chain.IntegerConstant(ctx, "BucketStorage", "RetentionDays")
+	if err != nil || today <= retention {
+		if err != nil {
+			cfg.Logger.Warn("networkvalidator: could not read the retention of storage days", "error", err)
+		}
+		return
+	}
+	days, err := cfg.Chain.StorageDaysAt(ctx, head)
+	if err != nil {
+		cfg.Logger.Warn("networkvalidator: could not list storage days", "error", err)
+		return
+	}
+	mine := daysToRemove(days, today-retention, seat, len(active))
+	if len(mine) == 0 {
+		s.sweptDay = today + 1
+		return
+	}
+	for _, record := range mine[:min(len(mine), removalsPerPass)] {
+		if err := cfg.Registrar.RemoveStorageDay(ctx, record); err != nil {
+			cfg.Logger.Warn("networkvalidator: remove_day", "provider_id", providerIDHex(record.Node), "day", record.Day, "error", err)
+			return
+		}
+	}
+}
+
+// daysToRemove are the records before firstKept that fall to the validator in
+// seat of seats.
+func daysToRemove(days []blockchainbridge.StorageDay, firstKept uint64, seat, seats int) []blockchainbridge.StorageDay {
+	var mine []blockchainbridge.StorageDay
+	for _, record := range days {
+		if record.Day >= firstKept {
+			continue
+		}
+		share := (binary.LittleEndian.Uint64(record.Node[:8]) + record.Day) % uint64(seats)
+		if share == uint64(seat) || firstKept-record.Day > catchUpDays {
+			mine = append(mine, record)
+		}
+	}
+	return mine
 }
