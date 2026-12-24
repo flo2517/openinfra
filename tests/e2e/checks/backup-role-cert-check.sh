@@ -8,6 +8,10 @@
 # Exit status 0 only when every case gives its expected result.
 set -uo pipefail
 BIN="$1"; PORT="$2"
+# BR11 and item 6: the tenant's connection string disables channel binding. With an Ed25519 server
+# certificate libpq cannot compute the digest it needs, so every client in this check uses the string the
+# tenant gets (verify-full with the tenant's root, channel_binding=disable).
+export PGCHANNELBINDING=disable
 W="$(mktemp -d)"
 cleanup(){ runuser -u postgres -- "$BIN/pg_ctl" -D "$W/data" -m immediate stop >/dev/null 2>&1 || true; rm -rf "$W"; }
 trap cleanup EXIT
@@ -19,15 +23,17 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout "$W/ca.key" -out "$W/ca.crt" -
 openssl req -x509 -newkey rsa:2048 -nodes -keyout "$W/other.key" -out "$W/other.crt" -days 2 -subj "/CN=other-ca" 2>/dev/null
 # The server certificate, signed by the database's own authority, for localhost.
 openssl req -newkey rsa:2048 -nodes -keyout "$W/srv.key" -out "$W/srv.csr" -subj "/CN=localhost" 2>/dev/null
+# BR11: the tenant's server certificate is self-signed, Ed25519 (item 6), and is the only root the job and the tenant's clients accept.
+openssl req -x509 -newkey ed25519 -nodes -keyout "$W/tsrv.key" -out "$W/tsrv.crt" -days 2 -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" -addext "basicConstraints=critical,CA:FALSE" -addext "keyUsage=critical,digitalSignature" -addext "extendedKeyUsage=serverAuth" 2>/dev/null
 printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\n' > "$W/san.ext"
 openssl x509 -req -in "$W/srv.csr" -CA "$W/ca.crt" -CAkey "$W/ca.key" -CAcreateserial -out "$W/srv.crt" -days 2 -extfile "$W/san.ext" 2>/dev/null
 leaf(){ openssl req -newkey rsa:2048 -nodes -keyout "$W/$1.key" -out "$W/$1.csr" -subj "/CN=openinfra_backup" 2>/dev/null
   openssl x509 -req -in "$W/$1.csr" -CA "$2" -CAkey "$3" -CAcreateserial -out "$W/$1.crt" -days "$4" 2>/dev/null; chmod 600 "$W/$1.key"; }
 leaf valid "$W/ca.crt" "$W/ca.key" 1; leaf expired "$W/ca.crt" "$W/ca.key" 0; leaf foreign "$W/other.crt" "$W/other.key" 1
 # The server side reads its files as the postgres user.
-chown -R postgres "$W"; chmod 600 "$W/srv.key"; chmod 644 "$W/srv.crt" "$W/ca.crt"
+chown -R postgres "$W"; chmod 600 "$W/srv.key" "$W/tsrv.key"; chmod 644 "$W/srv.crt" "$W/ca.crt" "$W/tsrv.crt"
 runuser -u postgres -- "$BIN/initdb" -D "$W/data" -U openinfra_admin --auth=scram-sha-256 --pwfile="$W/pw" >"$W/initdb.log" 2>&1 || { echo "initdb failed, see $W/initdb.log"; cat "$W/initdb.log"; exit 1; }
-cp "$W/srv.crt" "$W/data/server.crt"; cp "$W/srv.key" "$W/data/server.key"; cp "$W/ca.crt" "$W/data/client-ca.crt"
+cp "$W/tsrv.crt" "$W/data/server.crt"; cp "$W/tsrv.key" "$W/data/server.key"; cp "$W/ca.crt" "$W/data/client-ca.crt"
 chown postgres "$W/data/server.crt" "$W/data/server.key" "$W/data/client-ca.crt"; chmod 600 "$W/data/server.key"
 cat >> "$W/data/postgresql.conf" <<CONF
 listen_addresses = '127.0.0.1'
@@ -51,7 +57,7 @@ ADM=(env PGPASSWORD="$ADMIN_PW" "$BIN/psql" -h 127.0.0.1 -p "$PORT" -U openinfra
 # The amendment's access file: the backup role by certificate on the replication line only; everything else refused.
 printf 'local all all reject\nhostssl replication openinfra_backup 127.0.0.1/32 cert clientcert=verify-full\nhost all all all reject\n' > "$W/hba.conf"
 runuser -u postgres -- "$BIN/pg_ctl" -D "$W/data" -w reload >/dev/null
-C="host=127.0.0.1 port=$PORT dbname=replication user=openinfra_backup sslmode=verify-full sslrootcert=$W/ca.crt"
+C="host=127.0.0.1 port=$PORT dbname=replication user=openinfra_backup sslmode=verify-full sslrootcert=$W/tsrv.crt"
 fails=0
 expect(){ want=$1; name=$2; shift 2; "$@" >"$W/out.tar" 2>"$W/err"; rc=$?
   if { [ "$want" = ok ] && [ $rc -eq 0 ] && [ -s "$W/out.tar" ]; } || { [ "$want" = refused ] && [ $rc -ne 0 ]; }; then echo "PASS $name"; else echo "FAIL $name (rc=$rc): $(tail -1 "$W/err")"; fails=$((fails+1)); fi; }
@@ -69,8 +75,10 @@ expect refused "no client certificate" "$BIN/pg_basebackup" -d "$C require_auth=
 expect refused "expired certificate" "$BIN/pg_basebackup" -d "$C sslcert=$W/expired.crt sslkey=$W/expired.key require_auth=none" -D - -Ft -X fetch -w
 expect refused "another authority's certificate" "$BIN/pg_basebackup" -d "$C sslcert=$W/foreign.crt sslkey=$W/foreign.key require_auth=none" -D - -Ft -X fetch -w
 expect refused "scram requirement with a certificate login" "$BIN/pg_basebackup" -d "$C sslcert=$W/valid.crt sslkey=$W/valid.key require_auth=scram-sha-256" -D - -Ft -X fetch -w
-expect refused "server certificate as the trust root" "$BIN/pg_basebackup" -d "host=127.0.0.1 port=$PORT dbname=replication user=openinfra_backup sslmode=verify-full sslrootcert=$W/srv.crt sslcert=$W/valid.crt sslkey=$W/valid.key require_auth=none" -D - -Ft -X fetch -w
+expect refused "a certificate signed by an authority, as a root the server does not present" "$BIN/pg_basebackup" -d "host=127.0.0.1 port=$PORT dbname=replication user=openinfra_backup sslmode=verify-full sslrootcert=$W/srv.crt sslcert=$W/valid.crt sslkey=$W/valid.key require_auth=none" -D - -Ft -X fetch -w
 expect refused "another database's authority as the trust root" "$BIN/pg_basebackup" -d "host=127.0.0.1 port=$PORT dbname=replication user=openinfra_backup sslmode=verify-full sslrootcert=$W/other.crt sslcert=$W/valid.crt sslkey=$W/valid.key require_auth=none" -D - -Ft -X fetch -w
 expect refused "-X stream with a tar on stdout" "$BIN/pg_basebackup" -d "$C sslcert=$W/valid.crt sslkey=$W/valid.key require_auth=none" -D - -Ft -X stream -w
 expect refused "normal connection to tenantdb with a valid certificate" env PGSSLMODE=verify-full PGSSLROOTCERT="$W/ca.crt" PGSSLCERT="$W/valid.crt" PGSSLKEY="$W/valid.key" "$BIN/psql" "host=127.0.0.1 port=$PORT dbname=tenantdb user=openinfra_backup" -Atc "select 1"
+# The access file the server runs with has no trust line: a trust line would skip the password (BR-check).
+if grep -q "trust" "$W/hba.conf"; then echo "FAIL the access file has a trust line"; fails=$((fails+1)); else echo "PASS the access file has no trust line"; fi
 if [ $fails -eq 0 ]; then echo "all cases passed"; else echo "$fails case(s) failed"; exit 1; fi
