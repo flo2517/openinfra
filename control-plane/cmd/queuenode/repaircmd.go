@@ -69,6 +69,13 @@ func runRepair(args []string, out io.Writer) error {
 		*certFile == "" || *queueHex == "" || *producerHex == "" || *to == 0 || len(bundles) == 0 || len(peers) == 0 {
 		return errors.New("missing required flags for repair (see the usage in the command's comment)")
 	}
+	// QG102: both directories must already exist. A mistyped path would otherwise open a new, empty store
+	// beside a state directory that holds a caught-up marker, and that marks the replica lost for good.
+	for _, dir := range []string{*storeDir, *stateDir} {
+		if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+			return fmt.Errorf("repair: %s must be an existing directory: refusing rather than creating a store", dir)
+		}
+	}
 	lock, err := lockStateDir(*stateDir)
 	if err != nil {
 		return err
