@@ -511,9 +511,10 @@ services:
       # IL45: the development floor is the minimum (2 GiB), so a small dev disk still runs; a real provider keeps its own floor.
       OPENINFRA_AGENT_DISK_FLOOR: "2147483648"
       # ADR-044 Amendment 2: the image default is pull and needs a chain spec; the dev stack
-      # has no chain spec at its first start, so it asks for the explicit rollback and
+      # joins from the chain spec that make dev-up exports, so it starts with the explicit rollback and
       # make dev-up moves the config to AGENT_CHAIN_MODE (default pull) after activation.
       OPENINFRA_AGENT_CHAIN_MODE: "off"
+      OPENINFRA_AGENT_CHAIN_SPEC_PATH: /run/openinfra-chain/chain-spec-agent.json
       OPENINFRA_CONTROL_PLANE_ENDPOINT: https://control-plane:50051
       OPENINFRA_AGENT_MAX_WORKLOADS: ${PROVIDER_AGENT_MAX_WORKLOADS:-8}
       OPENINFRA_AGENT_MAX_CPU_CORES: ${PROVIDER_AGENT_MAX_CPU_CORES:-8.0}
@@ -547,6 +548,7 @@ services:
       - ./local/certs/agent-server.crt:/run/openinfra-tls/agent-server.crt:ro
       - ./local/certs/agent-server.key:/run/openinfra-tls/agent-server.key:ro
       - ./local/certs/portal-public.hex:/run/openinfra-tls/portal-public.hex:ro
+      - ./local/chain:/run/openinfra-chain:ro
     networks:
       - default
       - docker-executor
@@ -586,9 +588,10 @@ services:
       # IL45: the development floor is the minimum (2 GiB), so a small dev disk still runs; a real provider keeps its own floor.
       OPENINFRA_AGENT_DISK_FLOOR: "2147483648"
       # ADR-044 Amendment 2: the image default is pull and needs a chain spec; the dev stack
-      # has no chain spec at its first start, so it asks for the explicit rollback and
+      # joins from the chain spec that make dev-up exports, so it starts with the explicit rollback and
       # make dev-up moves the config to AGENT_CHAIN_MODE (default pull) after activation.
       OPENINFRA_AGENT_CHAIN_MODE: "off"
+      OPENINFRA_AGENT_CHAIN_SPEC_PATH: /run/openinfra-chain/chain-spec-agent.json
       OPENINFRA_CONTROL_PLANE_ENDPOINT: https://control-plane:50051
       OPENINFRA_AGENT_MAX_WORKLOADS: ${PROVIDER_AGENT_MAX_WORKLOADS:-8}
       OPENINFRA_AGENT_MAX_CPU_CORES: ${PROVIDER_AGENT_MAX_CPU_CORES:-8.0}
@@ -622,6 +625,7 @@ services:
       - ./local/certs/agent-server.crt:/run/openinfra-tls/agent-server.crt:ro
       - ./local/certs/agent-server.key:/run/openinfra-tls/agent-server.key:ro
       - ./local/certs/portal-public.hex:/run/openinfra-tls/portal-public.hex:ro
+      - ./local/chain:/run/openinfra-chain:ro
     networks:
       - default
       - docker-executor

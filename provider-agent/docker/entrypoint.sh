@@ -71,8 +71,7 @@ EOF
   # which run in chain_mode verify or pull and need a chain spec file, so the default
   # is pull and it needs OPENINFRA_AGENT_CHAIN_SPEC_PATH (a mounted chain spec file).
   # OPENINFRA_AGENT_CHAIN_MODE=verify picks verify. OPENINFRA_AGENT_CHAIN_MODE=off is the
-  # rollback: the provider is not paid. A join reads the Agent's own chain in every mode
-  #, so an off Agent still needs OPENINFRA_AGENT_CHAIN_SPEC_PATH to join: with the
+  # rollback: the provider is not paid. A join reads the Agent's own chain in every mode, so an off Agent still needs OPENINFRA_AGENT_CHAIN_SPEC_PATH to join: with the
   # spec it writes chain_mode off and joins, without it the join cannot read a chain.
   # make dev-up exports the spec before the Agent's first config is written.
   chain_spec_path=${OPENINFRA_AGENT_CHAIN_SPEC_PATH:-}
