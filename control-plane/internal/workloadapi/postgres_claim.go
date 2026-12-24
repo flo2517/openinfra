@@ -55,9 +55,10 @@ func (r *PostgresRepository) ClaimWork(ctx context.Context, workerID string, lea
 		  AND ` + claimRulesSQL("workloads") + `
 		  -- CP6, CP15, CP16: the line for one provider is the deployments waiting with AGENT_BUSY and the ones whose
 		  -- pull was given up. Only the first of the line that could be claimed is asked; a given-up pull goes last.
-		  AND ((COALESCE(error_code, '') <> 'AGENT_BUSY' AND NOT pull_given_up) OR NOT EXISTS (
+		  AND (NOT (state <> 'STOPPING' AND COALESCE(error_code, '') <> 'AGENT_PULLING' AND (COALESCE(error_code, '') = 'AGENT_BUSY' OR pull_given_up)) OR NOT EXISTS (
 			SELECT 1 FROM workloads AS ahead
 			WHERE ahead.provider_id = workloads.provider_id
+			  AND COALESCE(ahead.error_code, '') <> 'AGENT_PULLING'
 			  AND (ahead.error_code = 'AGENT_BUSY' OR ahead.pull_given_up)
 			  AND ahead.workload_id <> workloads.workload_id
 			  AND ahead.state IN ('REQUESTED','SCHEDULING','LEASE_PENDING','LEASED','DEPLOYING')
