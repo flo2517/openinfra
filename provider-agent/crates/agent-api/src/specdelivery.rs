@@ -667,16 +667,16 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         // database block (field 19). Refused before any branch below, so the layers are never looked
         // at for such a spec, and no fetch or deploy can start from it.
         if request.image_layers.is_some() && request.function.is_some() {
-            return Err(
+            return Err(DeployRefusal::from(
                 "the spec carries image layers (field 17) and a function block (field 18): this mix is refused"
                     .to_string(),
-            );
+            ));
         }
         if request.image_layers.is_some() && request.database.is_some() {
-            return Err(
+            return Err(DeployRefusal::from(
                 "the spec carries image layers (field 17) and a database block (field 19): this mix is refused"
                     .to_string(),
-            );
+            ));
         }
 
         // -- ADR-045 Amendment 5: a spec with a function block is a function, never
@@ -2569,8 +2569,11 @@ mod tests {
             .on_verified_spec(verified(mixed_layers_spec(&digest, true, false)))
             .await
             .expect_err("the mix is refused");
-        assert!(refused.contains("this mix is refused"), "{refused}");
-        assert!(refused.contains("field 18"), "{refused}");
+        assert!(
+            refused.reason().contains("this mix is refused"),
+            "{refused}"
+        );
+        assert!(refused.reason().contains("field 18"), "{refused}");
         assert!(
             prepare.asked.lock().unwrap().is_empty(),
             "the layers are not read"
@@ -2597,8 +2600,11 @@ mod tests {
             .on_verified_spec(verified(mixed_layers_spec(&digest, false, true)))
             .await
             .expect_err("the mix is refused");
-        assert!(refused.contains("this mix is refused"), "{refused}");
-        assert!(refused.contains("field 19"), "{refused}");
+        assert!(
+            refused.reason().contains("this mix is refused"),
+            "{refused}"
+        );
+        assert!(refused.reason().contains("field 19"), "{refused}");
         assert!(
             prepare.asked.lock().unwrap().is_empty(),
             "the layers are not read"
