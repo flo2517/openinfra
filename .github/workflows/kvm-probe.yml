@@ -25,3 +25,10 @@ jobs:
           sudo usermod -aG kvm "$USER" || true
           ls -la /dev/kvm || echo "still no /dev/kvm"
           sg kvm -c 'test -r /dev/kvm && test -w /dev/kvm && echo "open for read and write: yes" || echo "open for read and write: no"'
+      - name: Can cloud-hypervisor and its firmware be had here
+        run: |
+          apt-cache policy cloud-hypervisor 2>/dev/null | head -3 || true
+          ls /usr/share/cloud-hypervisor 2>/dev/null || echo "no /usr/share/cloud-hypervisor"
+          curl -sI https://github.com/cloud-hypervisor/cloud-hypervisor/releases/latest | head -1 || true
+          which setpriv cloud-hypervisor || true
+          uname -m
