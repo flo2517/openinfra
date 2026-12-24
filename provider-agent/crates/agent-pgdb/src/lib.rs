@@ -323,6 +323,9 @@ pub struct PgInstance {
 /// The key a database's record, secret directory and backup are named by (DP10): the prefix
 /// `pgdb-` and the database's UUID. A tenant's workload id is always a plain UUID, so the two spaces
 /// cannot meet.
+/// The prefix of a database's secret keys; the copy accepts the same form.
+pub(crate) const DATABASE_RECORD_PREFIX_FOR_COPY: &str = "pgdb-";
+
 pub fn database_secret_key(workload: Uuid) -> String {
     format!("pgdb-{workload}")
 }
@@ -449,6 +452,8 @@ impl Placement {
 pub async fn provision(
     engine: &dyn ContainerEngine,
     store: &SecretStore,
+    copy: &CopyStore,
+    binding: &CopyBinding,
     spec: &PgSpec,
     password: &str,
     placement: &Placement,
@@ -456,13 +461,15 @@ pub async fn provision(
     validate_image(&spec.image)?;
     validate_ident("username", &spec.username)?;
     validate_ident("database", &spec.database)?;
-    create_database(engine, store, spec, password, placement).await
+    create_database(engine, store, copy, binding, spec, password, placement).await
 }
 
 /// The container step of `provision`.
 async fn create_database(
     engine: &dyn ContainerEngine,
     store: &SecretStore,
+    copy: &CopyStore,
+    binding: &CopyBinding,
     spec: &PgSpec,
     password: &str,
     placement: &Placement,
@@ -499,6 +506,14 @@ async fn create_database(
             ],
         )
         .map_err(PgError::Engine)?;
+    // The encrypted copy goes to disk before the container exists, so a reboot after this point can
+    // restore the database with the same password (DP16 section 6). The CA is left out: a start makes it again.
+    let written = read_mount_files(&secrets_dir)
+        .and_then(|files| copy.write_copy(&spec.workload_id.to_string(), binding, &files));
+    if let Err(error) = written {
+        let _ = store.erase(&database_secret_key(spec.workload_id));
+        return Err(error);
+    }
     let outcome: Result<String, PgError> = async {
         engine
             .ensure_volume(&spec.volume_name, Some(spec.disk_limits.volume_bytes))
@@ -517,9 +532,30 @@ async fn create_database(
         Err(error) => {
             // A failed provision leaves no secret on disk: the container never existed.
             let _ = store.erase(&database_secret_key(spec.workload_id));
+            let _ = copy.erase(&spec.workload_id.to_string());
+            let _ = store.erase(&ca::database_ca_secret_key(spec.workload_id));
             Err(error)
         }
     }
+}
+
+/// The database's own mount, as the copy holds it: every file but the CA certificate.
+fn read_mount_files(dir: &std::path::Path) -> Result<Vec<(String, Vec<u8>)>, PgError> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)
+        .map_err(|_| PgError::Refused("the database's mount cannot be read".into()))?
+    {
+        let entry =
+            entry.map_err(|_| PgError::Refused("the database's mount cannot be read".into()))?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == rules::DATABASE_CA_NAME {
+            continue;
+        }
+        let value = std::fs::read(entry.path())
+            .map_err(|_| PgError::Refused("the database's mount cannot be read".into()))?;
+        files.push((name, value));
+    }
+    Ok(files)
 }
 
 /// Start only when the fence allows writes now. A refused fence never reaches the engine.
@@ -552,6 +588,10 @@ pub async fn stop(
     store
         .erase(&database_secret_key(instance.workload_id))
         .map_err(PgError::Engine)?;
+    // BR17: the CA key leaves the memory mount with the container; a start makes a new CA (BR14).
+    store
+        .erase(&ca::database_ca_secret_key(instance.workload_id))
+        .map_err(PgError::Engine)?;
     Ok(())
 }
 
@@ -564,10 +604,12 @@ pub async fn backup(_instance: &PgInstance) -> Result<(), PgError> {
 
 pub mod backup;
 pub mod caller;
+pub mod copy;
 pub mod epoch_source;
 pub mod rotate;
 pub mod rules;
 /// The access file, the init SQL and the server command live only in `rules` (the reviewed copy, ADR-058 amendment 4, BR1).
+pub use copy::{CopyBinding, CopyStore};
 pub use rules::{check_start_files, hba_conf, init_sql, server_command};
 
 pub mod ca;

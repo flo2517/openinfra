@@ -47,6 +47,38 @@ fn write_new(path: &Path, bytes: &[u8], mode: u32) -> Result<(), PgError> {
 }
 
 /// Makes a new CA as PEM: the key (PKCS#8) and the certificate.
+/// An Ed25519 key as PKCS#8 PEM version 1, the form OpenSSL 3.0 and PostgreSQL read (BR16). rcgen writes
+/// version 2, which carries the public key; the seed is the same in both.
+pub fn pkcs8_v1_pem(key: &rcgen::KeyPair) -> Result<String, PgError> {
+    use base64::Engine;
+    const PREFIX_V2: [u8; 16] = [
+        0x30, 0x51, 0x02, 0x01, 0x01, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x20,
+    ];
+    const PREFIX_V1: [u8; 16] = [
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x20,
+    ];
+    let der = key.serialize_der();
+    if der.len() < 48 || der[..16] != PREFIX_V2 {
+        return Err(refused(
+            "the key is not an Ed25519 key in the expected form",
+        ));
+    }
+    let mut v1 = PREFIX_V1.to_vec();
+    v1.extend_from_slice(&der[16..48]);
+    let body = base64::engine::general_purpose::STANDARD.encode(&v1);
+    let wrapped: Vec<String> = body
+        .as_bytes()
+        .chunks(64)
+        .map(|c| String::from_utf8_lossy(c).to_string())
+        .collect();
+    Ok(format!(
+        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+        wrapped.join("\n")
+    ))
+}
+
 pub fn generate_ca(now: OffsetDateTime) -> Result<(String, String), PgError> {
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519)
         .map_err(|_| refused("the key cannot be made"))?;
@@ -65,7 +97,7 @@ pub fn generate_ca(now: OffsetDateTime) -> Result<(String, String), PgError> {
     let cert = params
         .self_signed(&key)
         .map_err(|_| refused("the certificate cannot be made"))?;
-    Ok((key.serialize_pem(), cert.pem()))
+    Ok((pkcs8_v1_pem(&key)?, cert.pem()))
 }
 
 /// Makes a new CA in `dir`. Refused when either file already exists, so a restart cannot silently
@@ -90,7 +122,16 @@ pub fn ensure_ca_on_mount(
     let dir = store.dir_for(ca_key);
     let key_there = dir.join(CA_KEY_NAME).is_file();
     let cert_there = dir.join(CA_CERT_NAME).is_file();
-    match (key_there, cert_there) {
+    let expired = key_there
+        && cert_there
+        && std::fs::read_to_string(dir.join(CA_CERT_NAME))
+            .map(|pem| ca_expired(&pem, now))
+            .unwrap_or(true);
+    if expired {
+        // BR18: an expired CA is not served; it is made again, and the database takes the new one at start.
+        store.erase(ca_key).map_err(PgError::Engine)?;
+    }
+    match (key_there && !expired, cert_there && !expired) {
         (true, true) => std::fs::read_to_string(dir.join(CA_CERT_NAME))
             .map_err(|_| refused("the certificate cannot be read")),
         (false, false) => {
@@ -115,6 +156,21 @@ pub fn ensure_ca_on_mount(
         _ => Err(refused(
             "one of the CA files is missing: nothing is started",
         )),
+    }
+}
+
+/// Whether the CA certificate has passed its end of validity (BR18).
+fn ca_expired(pem: &str, now: OffsetDateTime) -> bool {
+    let Ok(certs) = rustls_pemfile::certs(&mut pem.as_bytes()).collect::<Result<Vec<_>, _>>()
+    else {
+        return true;
+    };
+    let Some(der) = certs.first() else {
+        return true;
+    };
+    match x509_parser::parse_x509_certificate(der.as_ref()) {
+        Ok((_, cert)) => cert.validity().not_after.timestamp() <= now.unix_timestamp(),
+        Err(_) => true,
     }
 }
 
@@ -176,7 +232,7 @@ pub fn issue_job_leaf_pem(
     let cert = params
         .signed_by(&leaf_key, &issuer, &ca_key)
         .map_err(|_| refused("the job certificate cannot be signed"))?;
-    Ok((cert.pem(), leaf_key.serialize_pem()))
+    Ok((cert.pem(), pkcs8_v1_pem(&leaf_key)?))
 }
 
 #[cfg(test)]
@@ -386,60 +442,153 @@ mod mount_tests {
 /// server files come from the tenant's sealed envelope, which the Agent does not hold again.
 pub fn prepare_start(
     store: &SecretStore,
+    copy: &crate::CopyStore,
+    binding: &crate::CopyBinding,
     workload: Uuid,
     now: OffsetDateTime,
 ) -> Result<(), PgError> {
     let db = crate::database_secret_key(workload);
-    if !store.dir_for(&db).is_dir() {
-        return Err(refused(
-            "the database's secret mount is gone: nothing is started",
-        ));
-    }
     let ca_cert = ensure_ca_on_mount(store, &database_ca_secret_key(workload), now)?;
-    let target = store.dir_for(&db).join(crate::rules::DATABASE_CA_NAME);
-    // Written over the old one: the database's mount is the only place the server reads it from.
-    std::fs::write(&target, ca_cert.as_bytes())
-        .map_err(|_| refused("the CA certificate cannot be written"))?;
+    if !store.dir_for(&db).is_dir() {
+        // After a reboot the memory mount is empty: it is restored from the encrypted copy (DP16 section 6),
+        // with the same password and files, and the current CA certificate as a new file. A copy that does
+        // not open is refused; nothing is started.
+        let files = copy.read_copy(&workload.to_string(), binding)?;
+        let mut secrets: Vec<SecretFile> = files
+            .into_iter()
+            .filter(|(name, _)| name != crate::rules::DATABASE_CA_NAME)
+            .map(|(name, value)| SecretFile { name, value })
+            .collect();
+        secrets.push(SecretFile {
+            name: crate::rules::DATABASE_CA_NAME.to_string(),
+            value: ca_cert.clone().into_bytes(),
+        });
+        store.materialize(&db, &secrets).map_err(PgError::Engine)?;
+    } else {
+        // The mount is there: its CA certificate is replaced through the store's rotate, which is the
+        // only write the store allows onto its read-only files (BR14), and only when the CA changed.
+        let current =
+            std::fs::read_to_string(store.dir_for(&db).join(crate::rules::DATABASE_CA_NAME)).ok();
+        if current.as_deref() != Some(ca_cert.as_str()) {
+            store
+                .rotate(&db, crate::rules::DATABASE_CA_NAME, ca_cert.as_bytes())
+                .map_err(PgError::Engine)?;
+        }
+    }
     crate::check_start_files(&store.dir_for(&db))
 }
 
 #[cfg(test)]
 mod restart_tests {
     use super::*;
+    use crate::CopyBinding;
+
+    fn binding(lease: &str) -> CopyBinding {
+        CopyBinding {
+            lease_id: lease.into(),
+            genesis: [9u8; 32],
+            volume_name: "openinfra-pg-data".into(),
+        }
+    }
+
+    fn database_files() -> Vec<(String, Vec<u8>)> {
+        vec![
+            (crate::PASSWORD_SECRET_NAME.to_string(), b"pw".to_vec()),
+            (crate::HBA_FILE_NAME.to_string(), b"hba".to_vec()),
+            (crate::SERVER_CERT_NAME.to_string(), b"cert".to_vec()),
+            (crate::SERVER_KEY_NAME.to_string(), b"key".to_vec()),
+            (crate::SCRAM_VERIFIER_NAME.to_string(), b"verifier".to_vec()),
+        ]
+    }
 
     #[test]
-    fn a_restart_writes_the_current_ca_into_the_database_mount_and_refuses_a_lost_one() {
+    fn a_reboot_restores_the_mount_from_the_copy_with_the_same_password_and_refuses_another_lease()
+    {
         let base = std::path::PathBuf::from("/dev/shm")
             .join(format!("pgdb-ca-restart-{}", Uuid::new_v4()));
-        let store = SecretStore::new(base);
+        let copy_base = std::env::temp_dir().join(format!("pgdb-ca-copies-{}", Uuid::new_v4()));
+        let store = SecretStore::new(base.clone());
+        let copies = crate::CopyStore::new(copy_base.clone());
         let workload = Uuid::new_v4();
         let db = crate::database_secret_key(workload);
         let now = OffsetDateTime::now_utc();
-        // The store base is made 0700, as the Agent makes it: a 0755 base is refused by the store.
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(store.dir_for(&db))
-            .expect("db dir");
-        // The database's own mount, with the files the start needs (the tenant's envelope), before a restart.
-        for (name, body) in [
-            (crate::PASSWORD_SECRET_NAME, &b"pw"[..]),
-            (crate::HBA_FILE_NAME, b"hba"),
-            (crate::SERVER_CERT_NAME, b"cert"),
-            (crate::SERVER_KEY_NAME, b"key"),
-        ] {
-            std::fs::write(store.dir_for(&db).join(name), body).expect("file");
-        }
-        // The memory mount was lost: the CA is made again and written into the database's mount.
-        prepare_start(&store, workload, now).expect("restart");
-        let written =
-            std::fs::read_to_string(store.dir_for(&db).join(crate::rules::DATABASE_CA_NAME))
-                .expect("ca");
-        assert!(written.contains("BEGIN CERTIFICATE"));
-        // A database whose mount is gone is refused, never started with a new password.
-        let _ = std::fs::remove_dir_all(store.dir_for(&db));
-        assert!(prepare_start(&store, workload, now).is_err());
-        let _ = std::fs::remove_dir_all(store.dir_for(&database_ca_secret_key(workload)));
+        copies
+            .write_copy(
+                &workload.to_string(),
+                &binding("lease-1"),
+                &database_files(),
+            )
+            .expect("copy");
+        // A reboot empties the memory mount: only the encrypted copy is left.
+        assert!(!store.dir_for(&db).exists());
+        prepare_start(&store, &copies, &binding("lease-1"), workload, now).expect("restart");
+        let dir = store.dir_for(&db);
+        assert_eq!(
+            std::fs::read(dir.join(crate::PASSWORD_SECRET_NAME)).unwrap(),
+            b"pw"
+        );
+        let ca = std::fs::read_to_string(dir.join(crate::rules::DATABASE_CA_NAME)).unwrap();
+        assert!(ca.contains("BEGIN CERTIFICATE"));
+        // Another lease's binding is refused and nothing is written to the mount.
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(prepare_start(&store, &copies, &binding("lease-2"), workload, now).is_err());
+        assert!(!dir.exists());
+        // With the copy erased (the volume went), a lost mount is refused too.
+        copies.erase(&workload.to_string()).unwrap();
+        assert!(prepare_start(&store, &copies, &binding("lease-1"), workload, now).is_err());
+        let _ = std::fs::remove_dir_all(base);
+        let _ = std::fs::remove_dir_all(copy_base);
+    }
+}
+
+#[cfg(test)]
+mod key_and_expiry_tests {
+    use super::*;
+
+    #[test]
+    fn the_ca_key_is_pkcs8_version_one_and_loads() {
+        let (key_pem, _) = generate_ca(OffsetDateTime::now_utc()).expect("ca");
+        let body: String = key_pem
+            .lines()
+            .filter(|l| !l.starts_with("-----"))
+            .collect();
+        use base64::Engine;
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(body)
+            .expect("base64");
+        // SEQUENCE { INTEGER 0 (version 1), AlgorithmIdentifier Ed25519, OCTET STRING { OCTET STRING seed } }
+        assert_eq!(&der[..5], &[0x30, 0x2e, 0x02, 0x01, 0x00]);
+        assert_eq!(der.len(), 48);
+        assert!(rcgen::KeyPair::from_pem(&key_pem).is_ok());
+    }
+
+    #[test]
+    fn an_expired_ca_is_replaced_at_start_and_never_served() {
+        let base = std::path::PathBuf::from("/dev/shm")
+            .join(format!("pgdb-ca-expired-{}", Uuid::new_v4()));
+        let store = SecretStore::new(base.clone());
+        let ca_key = database_ca_secret_key(Uuid::new_v4());
+        // A CA made three years ago has expired now (its life is at most two years, BR14).
+        let old = OffsetDateTime::now_utc() - Duration::days(3 * 365);
+        let (key_pem, cert_pem) = generate_ca(old).expect("old ca");
+        store
+            .materialize(
+                &ca_key,
+                &[
+                    SecretFile {
+                        name: CA_KEY_NAME.to_string(),
+                        value: key_pem.into_bytes(),
+                    },
+                    SecretFile {
+                        name: CA_CERT_NAME.to_string(),
+                        value: cert_pem.clone().into_bytes(),
+                    },
+                ],
+            )
+            .expect("mount");
+        let served = ensure_ca_on_mount(&store, &ca_key, OffsetDateTime::now_utc()).expect("start");
+        assert_ne!(served, cert_pem);
+        assert!(!ca_expired(&served, OffsetDateTime::now_utc()));
+        let _ = std::fs::remove_dir_all(base);
     }
 }

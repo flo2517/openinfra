@@ -22,6 +22,10 @@ pub trait EpochReader: Send + Sync {
 /// What the caller needs from the Agent: the flag, the container layer limit, the fence's
 /// staleness bound, the epoch reader and the tenant placement decision.
 pub struct DatabasePath<'a> {
+    /// The chain's genesis hash; part of the binding of a database's encrypted copy.
+    pub genesis: [u8; 32],
+    /// DP16 section 6: the encrypted copies of the databases' secrets, on disk.
+    pub copy: crate::CopyStore,
     /// This Agent's own account, from its identity key. The write gate compares the chain's
     /// designated writer with this value, never with the writer the record names (DP5).
     pub me: String,
@@ -267,7 +271,16 @@ pub async fn place(
                 .into(),
         ));
     }
-    match provision(engine, store, &spec, &password, &placement).await {
+    let binding = crate::CopyBinding {
+        lease_id: lease_id.to_string(),
+        genesis: path.genesis,
+        volume_name: spec.volume_name.clone(),
+    };
+    match provision(
+        engine, store, &path.copy, &binding, &spec, &password, &placement,
+    )
+    .await
+    {
         Ok(instance) => {
             let mut record = record;
             record.container_id = Some(instance.container_id.clone());
@@ -341,6 +354,14 @@ pub async fn withdraw(
             .map_err(|error| {
                 PgError::Refused(format!("the database volume could not be removed: {error}"))
             })?;
+        store
+            .erase(&crate::ca::database_ca_secret_key(database_key(
+                tenant, lease_id,
+            )))
+            .map_err(|error| PgError::Refused(format!("the CA could not be erased: {error}")))?;
+        path.copy.erase(&id).map_err(|error| {
+            PgError::Refused(format!("the database's copy could not be erased: {error}"))
+        })?;
         path.state
             .end_volume_retention(&id)
             .map_err(|error| PgError::Refused(format!("the retention is not recorded: {error}")))?;
