@@ -38,6 +38,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -153,6 +154,20 @@ type ownDecl struct {
 	KeyChanged int64 `json:"key_changed,omitempty"`
 }
 
+// dkey is the key of one declaration: one entry per name and lease (DN36). Two leases may
+// serve one name; each entry is checked and closed on its own.
+func dkey(name string, lease uint64) string { return name + "\x00" + strconv.FormatUint(lease, 10) }
+
+// hasEntryLocked reports whether any entry of name is still recorded. The caller holds mu.
+func (in *OwnIntake) hasEntryLocked(name string) bool {
+	for _, d := range in.decls {
+		if d.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
 // KeyChangeGrace is how long a name already open stays served after its account's present
 // key changes, while its lease runs (DN40): the customer can sign again with the new key.
 const KeyChangeGrace = 24 * time.Hour
@@ -202,10 +217,10 @@ func (in *OwnIntake) LeaseEnded(lease uint64) int {
 	defer in.decideMu.Unlock()
 	in.mu.Lock()
 	var gone []string
-	for name, d := range in.decls {
+	for key, d := range in.decls {
 		if d.Lease == lease {
-			delete(in.decls, name)
-			gone = append(gone, name)
+			delete(in.decls, key)
+			gone = append(gone, d.Name)
 		}
 	}
 	for k, r := range in.revisions {
@@ -215,8 +230,17 @@ func (in *OwnIntake) LeaseEnded(lease uint64) int {
 	}
 	in.saveLocked()
 	in.mu.Unlock()
-	// DN36: a name whose entry went is not served without its checks, whichever lease still holds it.
+	// DN36: the other leases of a name keep it. A name with no entry left is closed here, so it is
+	// never served without its checks.
+	in.mu.Lock()
+	var closeNow []string
 	for _, name := range gone {
+		if !in.hasEntryLocked(name) {
+			closeNow = append(closeNow, name)
+		}
+	}
+	in.mu.Unlock()
+	for _, name := range closeNow {
 		in.cfg.Table.CloseName(name)
 	}
 	return in.cfg.Table.LeaseDown(lease, "the lease ended on the finalized chain")
@@ -228,9 +252,9 @@ func (in *OwnIntake) LeaseEnded(lease uint64) int {
 func (in *OwnIntake) restore() {
 	in.mu.Lock()
 	defer in.mu.Unlock()
-	for name, d := range in.decls {
+	for _, d := range in.decls {
 		if d.State.Routed != "" && d.State.Routed == d.H {
-			_ = in.cfg.Table.Open(name, ownname.Entry{Tenant: d.Account, Lease: d.Lease, Declaration: d.H})
+			_ = in.cfg.Table.Open(d.Name, ownname.Entry{Tenant: d.Account, Lease: d.Lease, Declaration: d.H})
 		}
 	}
 }
@@ -533,7 +557,7 @@ func (in *OwnIntake) revisionCheck(d ownname.Declaration, digest, account string
 func (in *OwnIntake) boundsCheck(d ownname.Declaration, account [32]byte) int {
 	in.mu.Lock()
 	defer in.mu.Unlock()
-	if _, ok := in.decls[d.FullName]; ok {
+	if _, ok := in.decls[dkey(d.FullName, d.Lease)]; ok {
 		return 0
 	}
 	if len(in.decls) >= maxOwnDecls {
@@ -573,9 +597,7 @@ func (in *OwnIntake) withdraw(d ownname.Declaration, account [32]byte, h [32]byt
 	}
 	in.cfg.Table.RemoveLease(d.FullName, d.Lease)
 	in.mu.Lock()
-	if dd, ok := in.decls[d.FullName]; ok && dd.Lease == d.Lease {
-		delete(in.decls, d.FullName)
-	}
+	delete(in.decls, dkey(d.FullName, d.Lease)) // only this lease's entry: another lease keeps the name (DN36)
 	in.mu.Unlock()
 	in.recordFloor(d, digest, rec, acc)
 }
@@ -587,7 +609,7 @@ func (in *OwnIntake) record(d ownname.Declaration, account [32]byte, h [32]byte,
 	defer in.mu.Unlock()
 	in.revisions[revKey(d.Lease, d.FullName)] = ownRev{Revision: d.Revision, Digest: digest, Lease: d.Lease, Record: hex.EncodeToString(h[:]), Account: hex.EncodeToString(account[:])}
 	next := ownname.DecideName(ownname.NameState{}, now, []ownname.Decl{{ID: hex.EncodeToString(h[:]), Outcome: ownname.AgreedPresent}})
-	in.decls[d.FullName] = ownDecl{
+	in.decls[dkey(d.FullName, d.Lease)] = ownDecl{
 		Name:    d.FullName,
 		Lease:   d.Lease,
 		Account: hex.EncodeToString(account[:]),
@@ -622,14 +644,14 @@ func (in *OwnIntake) Sweep(ctx context.Context) {
 	}
 	ctx = WithFinalizedHead(ctx, hash)
 	in.mu.Lock()
-	names := make([]string, 0, len(in.decls))
+	keys := make([]string, 0, len(in.decls))
 	leases := map[uint64]bool{}
-	for n, d := range in.decls {
-		names = append(names, n)
+	for k, d := range in.decls {
+		keys = append(keys, k)
 		leases[d.Lease] = true
 	}
 	in.mu.Unlock()
-	sort.Strings(names)
+	sort.Strings(keys)
 	// A lease the finalized chain clearly says is over ends its names and its route. An
 	// unreadable or unknown lease closes nothing here.
 	ids := make([]uint64, 0, len(leases))
@@ -648,33 +670,40 @@ func (in *OwnIntake) Sweep(ctx context.Context) {
 			in.LeaseEnded(lease)
 		}
 	}
-	for _, n := range names {
-		in.sweepOne(ctx, n, number)
+	for _, k := range keys {
+		in.sweepOne(ctx, k, number)
 	}
 }
 
-func (in *OwnIntake) sweepOne(ctx context.Context, name string, number uint64) {
+func (in *OwnIntake) sweepOne(ctx context.Context, key string, number uint64) {
 	in.mu.Lock()
-	d, ok := in.decls[name]
+	d, ok := in.decls[key]
 	in.mu.Unlock()
 	if !ok {
 		return
 	}
+	name := d.Name
 	end := func() {
-		// DN37: end only the declaration that was read, under the decision lock, so a
-		// withdrawal or hand-over that came in during the lookup is not undone.
+		// DN37: end only the entry that was read, under the decision lock, so a withdrawal or
+		// hand-over that came in during the lookup is not undone. DN36: only this lease's entry
+		// goes; the name is closed only when no entry of it is left.
 		in.decideMu.Lock()
 		defer in.decideMu.Unlock()
 		in.mu.Lock()
-		cur, ok := in.decls[name]
+		cur, ok := in.decls[key]
 		if !ok || cur.H != d.H {
 			in.mu.Unlock()
 			return
 		}
-		delete(in.decls, name)
+		delete(in.decls, key)
 		in.saveLocked()
+		others := in.hasEntryLocked(name)
 		in.mu.Unlock()
-		in.cfg.Table.CloseName(name)
+		if others {
+			in.cfg.Table.RemoveLease(name, d.Lease)
+		} else {
+			in.cfg.Table.CloseName(name)
+		}
 	}
 	if d.Expiry <= number {
 		end()
@@ -701,10 +730,10 @@ func (in *OwnIntake) sweepOne(ctx context.Context, name string, number uint64) {
 		now := in.now().Unix()
 		since := now
 		in.mu.Lock()
-		if cur, ok := in.decls[name]; ok && cur.H == d.H {
+		if cur, ok := in.decls[key]; ok && cur.H == d.H {
 			if cur.KeyChanged == 0 {
 				cur.KeyChanged = now
-				in.decls[name] = cur
+				in.decls[key] = cur
 				in.saveLocked()
 			}
 			since = cur.KeyChanged
@@ -716,9 +745,9 @@ func (in *OwnIntake) sweepOne(ctx context.Context, name string, number uint64) {
 		return
 	}
 	in.mu.Lock()
-	if cur, ok := in.decls[name]; ok && cur.H == d.H && cur.KeyChanged != 0 {
+	if cur, ok := in.decls[key]; ok && cur.H == d.H && cur.KeyChanged != 0 {
 		cur.KeyChanged = 0
-		in.decls[name] = cur
+		in.decls[key] = cur
 		in.saveLocked()
 	}
 	in.mu.Unlock()
@@ -741,7 +770,7 @@ func (in *OwnIntake) sweepOne(ctx context.Context, name string, number uint64) {
 	in.decideMu.Lock()
 	defer in.decideMu.Unlock()
 	in.mu.Lock()
-	_, still := in.decls[name]
+	_, still := in.decls[key]
 	in.mu.Unlock()
 	if !still {
 		return // the lease ended while the lookup ran: nothing is opened (DN29)
@@ -754,9 +783,9 @@ func (in *OwnIntake) sweepOne(ctx context.Context, name string, number uint64) {
 		_ = in.cfg.Table.Open(name, ownname.Entry{Tenant: d.Account, Lease: d.Lease, Declaration: d.H})
 	}
 	in.mu.Lock()
-	if cur, ok := in.decls[name]; ok && cur.H == d.H {
+	if cur, ok := in.decls[key]; ok && cur.H == d.H {
 		cur.State = next
-		in.decls[name] = cur
+		in.decls[key] = cur
 		in.saveLocked()
 	}
 	in.mu.Unlock()
@@ -856,6 +885,16 @@ func (in *OwnIntake) load() {
 		in.revisions = st.Revisions
 	}
 	if st.Decls != nil {
-		in.decls = st.Decls
+		// A state saved before one entry per lease is keyed by name: each entry is re-keyed (DN36).
+		in.decls = make(map[string]ownDecl, len(st.Decls))
+		for k, d := range st.Decls {
+			if d.Name == "" {
+				d.Name = k
+			}
+			if !strings.Contains(k, "\x00") {
+				k = dkey(d.Name, d.Lease)
+			}
+			in.decls[k] = d
+		}
 	}
 }

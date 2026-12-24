@@ -835,3 +835,24 @@ func TestOwnIntakeLookupBudgetPerAccount(t *testing.T) {
 		t.Fatalf("lookup past the budget answered %v", codes)
 	}
 }
+
+// DN36: two leases of one account can serve one name. Each lease's entry ends on its own: the
+// name stays served while one entry is open, and closes when the last one ends.
+func TestOwnIntakeTwoLeasesOnOneNameEndSeparately(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusNoContent {
+		t.Fatalf("lease 7 answered %d", code)
+	}
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 8, 1)); code != http.StatusNoContent {
+		t.Fatalf("lease 8 answered %d", code)
+	}
+	in.LeaseEnded(8)
+	if _, _, ok := f.table.Holder("shop.example.com"); !ok {
+		t.Fatal("the name closed when only one of its two leases ended")
+	}
+	in.LeaseEnded(7)
+	if _, _, ok := f.table.Holder("shop.example.com"); ok {
+		t.Fatal("the name stayed open after its last lease ended")
+	}
+}
