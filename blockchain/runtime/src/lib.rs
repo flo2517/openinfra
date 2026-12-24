@@ -2514,12 +2514,13 @@ impl pallet_network_validator::EscrowPayerInspector<interface::AccountId>
 pub struct NetworkValidatorWeightInfo;
 impl pallet_network_validator::WeightInfo for NetworkValidatorWeightInfo {
     fn register_validator() -> Weight {
-        measured(91_820_000, 9_408, 9, 5)
+        measured(126_000_000, 9_408, 10, 5)
     }
 
-    // Walks the governance electorate (`may_leave`, ADR-049 Amendment 4).
+    // Walks the governance electorate (`may_leave`, ADR-049 Amendment 4). One
+    // write above the measured six: the suspension a leaving validator keeps.
     fn request_exit() -> Weight {
-        measured(1_407_000_000, 24_237, 264, 6)
+        measured(1_590_000_000, 24_237, 264, 7)
     }
 
     fn withdraw_unbonded() -> Weight {
@@ -2527,11 +2528,11 @@ impl pallet_network_validator::WeightInfo for NetworkValidatorWeightInfo {
     }
 
     fn suspend() -> Weight {
-        measured(80_440_000, 9_319, 6, 4)
+        measured(90_000_000, 9_319, 6, 4)
     }
 
     fn reinstate() -> Weight {
-        measured(62_830_000, 9_287, 6, 4)
+        measured(101_000_000, 9_287, 7, 4)
     }
 
     fn submit_evidence() -> Weight {
@@ -2542,12 +2543,15 @@ impl pallet_network_validator::WeightInfo for NetworkValidatorWeightInfo {
         measured(620_000_000, 14_978, 75, 70)
     }
 
+    // One read above the measured 47, for a caller that is exiting.
     fn dispute_round() -> Weight {
-        measured(363_800_000, 19_013, 47, 39)
+        measured(459_000_000, 19_013, 48, 39)
     }
 
+    // One write per counted validator (30) above the measured 104: each may be
+    // exiting and lose the last of its bond.
     fn resolve_dispute() -> Weight {
-        measured(1_529_000_000, 27_631, 109, 104)
+        measured(1_993_000_000, 27_631, 109, 134)
     }
 
     fn expire_dispute() -> Weight {
