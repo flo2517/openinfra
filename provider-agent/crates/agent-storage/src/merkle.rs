@@ -33,7 +33,7 @@ pub fn leaf_count(size: u64) -> u64 {
 
 /// The largest power of two smaller than `n` (RFC 6962's split point). `n` is
 /// at least 2.
-fn split(n: usize) -> usize {
+pub(crate) fn split(n: usize) -> usize {
     1 << (usize::BITS - 1 - (n - 1).leading_zeros())
 }
 
@@ -70,18 +70,25 @@ pub fn path(leaves: &[Hash], index: usize) -> Option<Vec<Hash>> {
     Some(below)
 }
 
-/// Checks that `leaf` is leaf `index` of the `count`-leaf tree named `id`
-/// (RFC 9162 §2.1.3.2). The client supplies `count` from its own index, never
-/// from the node.
+/// Checks that `leaf` is leaf `index` of the `count`-leaf tree named `id`. The
+/// client supplies `count` from its own index, never from the node.
 pub fn verify(id: &Hash, leaf: &[u8], index: u64, count: u64, path: &[Hash]) -> bool {
+    root_from_path(leaf, index, count, path).as_ref() == Some(id)
+}
+
+/// The root of the `count`-leaf tree in which `leaf` is leaf `index` and `path`
+/// its inclusion path (RFC 9162 §2.1.3.2). `None` for a path that is not the
+/// shape of that place in such a tree. `count` comes from whoever checks, or
+/// from something the root commits to.
+pub fn root_from_path(leaf: &[u8], index: u64, count: u64, path: &[Hash]) -> Option<Hash> {
     if index >= count {
-        return false;
+        return None;
     }
     let (mut position, mut last) = (index, count - 1);
     let mut hash = leaf_hash(leaf);
     for sibling in path {
         if last == 0 {
-            return false;
+            return None;
         }
         if position & 1 == 1 || position == last {
             hash = node_hash(sibling, &hash);
@@ -95,7 +102,7 @@ pub fn verify(id: &Hash, leaf: &[u8], index: u64, count: u64, path: &[Hash]) -> 
         position >>= 1;
         last >>= 1;
     }
-    last == 0 && &hash == id
+    (last == 0).then_some(hash)
 }
 
 #[cfg(test)]

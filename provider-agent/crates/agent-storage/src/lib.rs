@@ -18,6 +18,7 @@
 //! grant.
 
 mod books;
+pub mod challenge;
 pub mod client;
 pub mod grant;
 pub mod lease;
