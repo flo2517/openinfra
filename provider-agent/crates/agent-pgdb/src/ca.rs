@@ -7,10 +7,13 @@
 //! Everything here is Ed25519 (item 6).
 
 use crate::{rules::BACKUP_ROLE, PgError};
+use agent_api::proto::SecretFile;
+use agent_executor::SecretStore;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
 
 /// The CA's key, in the Agent's own mount. Never in the database's container.
 pub const CA_KEY_NAME: &str = "database-ca.key";
@@ -43,9 +46,8 @@ fn write_new(path: &Path, bytes: &[u8], mode: u32) -> Result<(), PgError> {
         .map_err(|e| refused(&format!("{} cannot be written: {e}", path.display())))
 }
 
-/// Makes a new CA in `dir` (the Agent's memory mount). Refused when either file already exists, so a
-/// restart cannot silently replace a CA that is in use.
-pub fn create_ca(dir: &Path, now: OffsetDateTime) -> Result<(), PgError> {
+/// Makes a new CA as PEM: the key (PKCS#8) and the certificate.
+pub fn generate_ca(now: OffsetDateTime) -> Result<(String, String), PgError> {
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519)
         .map_err(|_| refused("the key cannot be made"))?;
     let mut params = rcgen::CertificateParams::new(Vec::<String>::new())
@@ -63,15 +65,57 @@ pub fn create_ca(dir: &Path, now: OffsetDateTime) -> Result<(), PgError> {
     let cert = params
         .self_signed(&key)
         .map_err(|_| refused("the certificate cannot be made"))?;
-    // The key first: a CA certificate without its key would be useless, and a key without a
-    // certificate is refused by the next start.
-    write_new(
-        &dir.join(CA_KEY_NAME),
-        key.serialize_pem().as_bytes(),
-        0o600,
-    )?;
-    write_new(&dir.join(CA_CERT_NAME), cert.pem().as_bytes(), 0o644)?;
+    Ok((key.serialize_pem(), cert.pem()))
+}
+
+/// Makes a new CA in `dir`. Refused when either file already exists, so a restart cannot silently
+/// replace a CA that is in use. The key is written first: a key without a certificate is refused by
+/// the next start, a certificate without its key is useless.
+pub fn create_ca(dir: &Path, now: OffsetDateTime) -> Result<(), PgError> {
+    let (key_pem, cert_pem) = generate_ca(now)?;
+    write_new(&dir.join(CA_KEY_NAME), key_pem.as_bytes(), 0o600)?;
+    write_new(&dir.join(CA_CERT_NAME), cert_pem.as_bytes(), 0o644)?;
     Ok(())
+}
+
+/// The CA on the Agent's memory mount, for a database. Returns the CA certificate, which the database's
+/// own mount receives for `ssl_ca_file`. The CA key is stored under its own key, so the database's
+/// container never has it (BR12). After a restart that lost the mount, neither file is there and a new
+/// CA is made (BR14). One file without the other is refused: that is not a state the Agent makes.
+pub fn ensure_ca_on_mount(
+    store: &SecretStore,
+    ca_key: &str,
+    now: OffsetDateTime,
+) -> Result<String, PgError> {
+    let dir = store.dir_for(ca_key);
+    let key_there = dir.join(CA_KEY_NAME).is_file();
+    let cert_there = dir.join(CA_CERT_NAME).is_file();
+    match (key_there, cert_there) {
+        (true, true) => std::fs::read_to_string(dir.join(CA_CERT_NAME))
+            .map_err(|_| refused("the certificate cannot be read")),
+        (false, false) => {
+            let (key_pem, cert_pem) = generate_ca(now)?;
+            store
+                .materialize(
+                    ca_key,
+                    &[
+                        SecretFile {
+                            name: CA_KEY_NAME.to_string(),
+                            value: key_pem.into_bytes(),
+                        },
+                        SecretFile {
+                            name: CA_CERT_NAME.to_string(),
+                            value: cert_pem.clone().into_bytes(),
+                        },
+                    ],
+                )
+                .map_err(|_| refused("the memory mount cannot hold it"))?;
+            Ok(cert_pem)
+        }
+        _ => Err(refused(
+            "one of the CA files is missing: nothing is started",
+        )),
+    }
 }
 
 /// Issues the backup job's client certificate under the CA in `dir`. Returns the certificate and its
@@ -81,6 +125,15 @@ pub fn issue_job_leaf(dir: &Path, now: OffsetDateTime) -> Result<(String, String
         .map_err(|_| refused("the key is missing"))?;
     let ca_cert_pem = std::fs::read_to_string(dir.join(CA_CERT_NAME))
         .map_err(|_| refused("the certificate is missing"))?;
+    issue_job_leaf_pem(&ca_key_pem, &ca_cert_pem, now)
+}
+
+/// The job's certificate under a CA given as PEM (the form the memory mount holds).
+pub fn issue_job_leaf_pem(
+    ca_key_pem: &str,
+    ca_cert_pem: &str,
+    now: OffsetDateTime,
+) -> Result<(String, String), PgError> {
     let ca_key =
         rcgen::KeyPair::from_pem(&ca_key_pem).map_err(|_| refused("the key does not load"))?;
     // The issuer is rebuilt from the CA certificate on disk: the same name, constraints, usages and
@@ -208,5 +261,121 @@ mod tests {
         let span = ca.validity().not_after.timestamp() - ca.validity().not_before.timestamp();
         assert!(span <= (CA_LIFETIME_DAYS + 1) * 86_400);
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// The store key of a database's CA. Its own key: the database's own mount never holds the CA key.
+pub fn database_ca_secret_key(workload: Uuid) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("openinfra-database-ca:{workload}").as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    format!("pgdb-{}", Uuid::from_bytes(bytes))
+}
+
+/// The backup job's secrets: its client certificate and key, and the tenant's server certificate as
+/// its trust root (BR11). The CA key is not among them, and the job's directory is a memory mount that
+/// the caller erases when the job ends. Returns the store key for that erase.
+pub fn materialize_job_secrets(
+    store: &SecretStore,
+    database_key: &str,
+    ca_key: &str,
+    now: OffsetDateTime,
+) -> Result<String, PgError> {
+    let ca_dir = store.dir_for(ca_key);
+    let ca_key_pem = std::fs::read_to_string(ca_dir.join(CA_KEY_NAME))
+        .map_err(|_| refused("the CA key is missing"))?;
+    let ca_cert_pem = std::fs::read_to_string(ca_dir.join(CA_CERT_NAME))
+        .map_err(|_| refused("the CA certificate is missing"))?;
+    let (job_cert, job_key) = issue_job_leaf_pem(&ca_key_pem, &ca_cert_pem, now)?;
+    let server_cert = std::fs::read(store.dir_for(database_key).join(crate::SERVER_CERT_NAME))
+        .map_err(|_| refused("the tenant's server certificate is missing"))?;
+    let job = format!("pgdb-{}", Uuid::new_v4());
+    store
+        .materialize(
+            &job,
+            &[
+                SecretFile {
+                    name: crate::backup::JOB_CERT_NAME.to_string(),
+                    value: job_cert.into_bytes(),
+                },
+                SecretFile {
+                    name: crate::backup::JOB_KEY_NAME.to_string(),
+                    value: job_key.into_bytes(),
+                },
+                SecretFile {
+                    name: crate::SERVER_CERT_NAME.to_string(),
+                    value: server_cert,
+                },
+            ],
+        )
+        .map_err(|_| refused("the job's memory mount cannot hold it"))?;
+    Ok(job)
+}
+
+#[cfg(test)]
+mod mount_tests {
+    use super::*;
+
+    fn store() -> SecretStore {
+        let base =
+            std::path::PathBuf::from("/dev/shm").join(format!("pgdb-ca-mount-{}", Uuid::new_v4()));
+        SecretStore::new(base)
+    }
+
+    #[test]
+    fn a_restart_that_lost_the_ca_makes_a_new_one_and_a_partial_one_is_refused() {
+        let store = store();
+        let ca = database_ca_secret_key(Uuid::new_v4());
+        let now = OffsetDateTime::now_utc();
+        let first = ensure_ca_on_mount(&store, &ca, now).expect("first CA");
+        assert_eq!(
+            ensure_ca_on_mount(&store, &ca, now).expect("same CA"),
+            first
+        );
+        // The memory mount is gone after a restart: neither file is there, so a new CA is made.
+        let _ = std::fs::remove_dir_all(store.dir_for(&ca));
+        let second = ensure_ca_on_mount(&store, &ca, now).expect("new CA");
+        assert_ne!(second, first);
+        // One file without the other is refused.
+        std::fs::remove_file(store.dir_for(&ca).join(CA_CERT_NAME)).expect("remove");
+        assert!(ensure_ca_on_mount(&store, &ca, now).is_err());
+        let _ = std::fs::remove_dir_all(store.dir_for(&ca));
+    }
+
+    #[test]
+    fn the_job_gets_its_certificate_and_the_server_certificate_but_never_the_ca_key() {
+        let store = store();
+        let workload = Uuid::new_v4();
+        let db = crate::database_secret_key(workload);
+        let ca = database_ca_secret_key(workload);
+        let now = OffsetDateTime::now_utc();
+        ensure_ca_on_mount(&store, &ca, now).expect("CA");
+        store
+            .materialize(
+                &db,
+                &[SecretFile {
+                    name: crate::SERVER_CERT_NAME.to_string(),
+                    value: b"tenant cert".to_vec(),
+                }],
+            )
+            .expect("database mount");
+        let job = materialize_job_secrets(&store, &db, &ca, now).expect("job");
+        let dir = store.dir_for(&job);
+        assert!(dir.join(crate::backup::JOB_CERT_NAME).is_file());
+        assert!(dir.join(crate::backup::JOB_KEY_NAME).is_file());
+        assert_eq!(
+            std::fs::read(dir.join(crate::SERVER_CERT_NAME)).expect("server"),
+            b"tenant cert"
+        );
+        assert!(
+            !dir.join(CA_KEY_NAME).exists(),
+            "the job never holds the CA key"
+        );
+        // The database's own mount never holds the CA key either.
+        assert!(!store.dir_for(&db).join(CA_KEY_NAME).exists());
+        let _ = std::fs::remove_dir_all(store.dir_for(&job));
+        let _ = std::fs::remove_dir_all(store.dir_for(&ca));
+        let _ = std::fs::remove_dir_all(store.dir_for(&db));
     }
 }

@@ -477,13 +477,26 @@ async fn create_database(
     engine.verify_isolation().await?;
     engine.verify_disk_quota().await?;
     let network = engine.ensure_tenant_network(&placement.grant).await?;
+    // ADR-058 amendment 4 (BR12, BR14): the CA lives on the Agent's own mount, under its own key. The
+    // database's mount receives only the CA certificate, for `ssl_ca_file`.
+    let ca_cert = ca::ensure_ca_on_mount(
+        store,
+        &ca::database_ca_secret_key(spec.workload_id),
+        time::OffsetDateTime::now_utc(),
+    )?;
     let secrets_dir = store
         .materialize(
             &database_secret_key(spec.workload_id),
-            &[SecretFile {
-                name: PASSWORD_SECRET_NAME.to_string(),
-                value: password.as_bytes().to_vec(),
-            }],
+            &[
+                SecretFile {
+                    name: PASSWORD_SECRET_NAME.to_string(),
+                    value: password.as_bytes().to_vec(),
+                },
+                SecretFile {
+                    name: rules::DATABASE_CA_NAME.to_string(),
+                    value: ca_cert.into_bytes(),
+                },
+            ],
         )
         .map_err(PgError::Engine)?;
     let outcome: Result<String, PgError> = async {
