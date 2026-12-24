@@ -826,6 +826,6 @@ mod shared_cases {
             assert_eq!(got, f[3], "{} {}", f[0], f[1]);
             n += 1;
         }
-        assert_eq!(n, 80);
+        assert_eq!(n, 81);
     }
 }
