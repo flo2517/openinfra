@@ -95,15 +95,31 @@ submit_output="$(OPENINFRA_API_KEY="$api_key" "$E2E_BIN_DIR/workloadctl" submit 
 workload_id="$(sed -n 's/^workload_id: //p' <<<"$submit_output")"
 [[ "$workload_id" =~ ^[0-9a-f-]{36}$ ]] || fail "submit did not return a workload_id"
 
-# The lease the workload was given, and its RUNNING state.
+# The lease the workload was given, and its RUNNING state: the API's own state name, exactly. The
+# loop stops early when the Agent rejects the deploy (AGENT_DEPLOY_FAILED), and says why.
 lease_id=""
+state=""
+error_code=""
 for _ in $(seq 60); do
   out="$(OPENINFRA_API_KEY="$api_key" "$E2E_BIN_DIR/workloadctl" get "$workload_id" 2>/dev/null || true)"
   lease_id="$(sed -n 's/^lease_id: //p' <<<"$out")"
-  if [[ "$(sed -n 's/^state: //p' <<<"$out")" == *RUNNING* && "$lease_id" =~ ^[0-9]+$ ]]; then break; fi
+  state="$(sed -n 's/^state: //p' <<<"$out")"
+  error_code="$(sed -n 's/^error_code: //p' <<<"$out")"
+  if [[ "$state" == "WORKLOAD_STATE_RUNNING" && "$lease_id" =~ ^[0-9]+$ ]]; then break; fi
+  if [[ "$error_code" == "AGENT_DEPLOY_FAILED" ]]; then
+    # The Control Plane's own log has the Agent's error text; the workload API does not.
+    refusal="$("${compose[@]}" logs --no-color --tail 2000 control-plane 2>/dev/null | grep -F "toomanyrequests" | tail -n 1 || true)"
+    if [[ -n "$refusal" ]]; then
+      fail "the registry refused the Agent's image pull (an anonymous pull rate limit, not a product fault): the workload $workload_id stays $state with AGENT_DEPLOY_FAILED on lease $lease_id; last Control Plane line: $refusal"
+    fi
+    fail "the Agent rejected the deployment of workload $workload_id (state $state, error_code AGENT_DEPLOY_FAILED, lease ${lease_id:-none}); the Control Plane log has the Agent's error"
+  fi
   sleep 5
 done
-[[ "$lease_id" =~ ^[0-9]+$ ]] || { tail -n 60 "$agent_log" >&2; fail "the workload never reached RUNNING with a lease"; }
+if [[ "$state" != "WORKLOAD_STATE_RUNNING" || ! "$lease_id" =~ ^[0-9]+$ ]]; then
+  tail -n 60 "$agent_log" >&2
+  fail "the workload did not reach RUNNING with a lease within 300 s (last state: ${state:-none}, lease: ${lease_id:-none}, error_code: ${error_code:-none})"
+fi
 log "workload $workload_id is RUNNING on lease $lease_id"
 
 # Check 2: the Agent signs the lease's record and the mailbox stores it.
