@@ -455,3 +455,22 @@ ALTER TABLE workloads DROP COLUMN IF EXISTS pull_given_up;
 ```sql
 ALTER TABLE workloads DROP COLUMN IF EXISTS first_refusal_at;
 ```
+
+## 000042_provider_present_key.sql
+
+```sql
+ALTER TABLE providers DROP CONSTRAINT IF EXISTS providers_composite_key_in_force_check;
+ALTER TABLE providers
+    ADD CONSTRAINT providers_composite_public_key_check CHECK (composite_public_key IS NULL OR (
+        octet_length(composite_public_key) = 1984
+        AND substring(composite_public_key from 1 for 32) = public_key
+    ));
+ALTER TABLE providers DROP COLUMN IF EXISTS key_in_force_block;
+ALTER TABLE providers DROP COLUMN IF EXISTS key_rotations;
+ALTER TABLE providers DROP COLUMN IF EXISTS present_public_key;
+```
+Precondition: the restored CHECK fails if any provider has been rotated (its
+composite key's first 32 bytes then differ from its public key). Roll back only
+while no provider's key in force differs from its account. Otherwise the
+rotation counter and the key in force are lost, and the composite key cannot
+be restored to the account's key without re-joining.
