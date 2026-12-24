@@ -6296,10 +6296,13 @@ impl Executor for DockerExecutor {
     }
 
     fn refused_for_good(&self, error: &anyhow::Error) -> bool {
-        matches!(
-            error.downcast_ref::<ExecutorError>(),
-            Some(ExecutorError::InvalidRequest(_))
-        )
+        // CP31: a final pull end (an image too large, a start limit) is GaveUpRefusal on the pull path, and it is
+        // refused for good on the mailbox path as well.
+        error.is::<agent_api::GaveUpRefusal>()
+            || matches!(
+                error.downcast_ref::<ExecutorError>(),
+                Some(ExecutorError::InvalidRequest(_))
+            )
     }
 
     async fn deploy(&self, request: DeployRequest) -> Result<String> {
@@ -8857,6 +8860,36 @@ mod tests {
                 "{state:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn an_image_too_large_stays_refused_for_good_on_the_mailbox_path() {
+        // CP31: the pull path answers an image too large as GaveUpRefusal (CP28 (c)). The mailbox path asks the
+        // executor's refused_for_good for that same error, and it must still be refused for good there.
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let docker = Arc::new(executor(engine.clone(), directory.path(), 8));
+        let too_large = pull_refusal(
+            &PullCancel::Running,
+            ExecutorError::InvalidRequest(
+                "pulling image x needs more than 10 GiB; the image is too large for this Agent, and the same image is never smaller".to_string(),
+            ),
+        );
+        assert!(
+            docker.refused_for_good(&too_large),
+            "CP31: an image too large must be refused for good on the mailbox path"
+        );
+        let start = pull_refusal(
+            &PullCancel::StartLimit,
+            ExecutorError::Engine("ran too long to start".to_string()),
+        );
+        assert!(
+            docker.refused_for_good(&start),
+            "a start limit is final on the mailbox path too"
+        );
+        // The counted ends that stay one try of ten are not refused for good.
+        let slow = pull_refusal(&PullCancel::Slow, ExecutorError::Engine("slow".to_string()));
+        assert!(!docker.refused_for_good(&slow));
     }
 
     #[test]
