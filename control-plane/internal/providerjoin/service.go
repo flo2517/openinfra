@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/openinfra/network/internal/dialtarget"
 	"log/slog"
 	"math"
@@ -161,6 +162,11 @@ type Repository interface {
 	// stored, if there is one, whatever its state.
 	ChallengeByBeginRequest(ctx context.Context, requestID string) (Challenge, bool, error)
 	GetChallenge(context.Context, string) (Challenge, error)
+	// ChargeChainRead counts one chain read against a challenge. It reports false, and counts nothing, once max
+	// reads are used.
+	ChargeChainRead(ctx context.Context, challengeID string, max int) (bool, error)
+	// HighestKeyBlock returns the highest block at which a stored provider's key was read, or 0 when none is stored.
+	HighestKeyBlock(context.Context) (uint64, error)
 	// CompleteJoin and ActivateProvider return ErrProviderRevoked, and change
 	// nothing, for a revoked provider.
 	CompleteJoin(context.Context, Completion) (Completion, error)
@@ -282,14 +288,14 @@ func (s *Service) identityWithRefresh(ctx context.Context, providerID string, ve
 	if verify(identity.PublicKey) {
 		return identity, true, nil
 	}
-	// Only an ACTIVE provider causes a chain read (RA46): a provider that is not active is refused without one.
+	// Only an ACTIVE provider causes a chain read: a provider that is not active is refused without one.
 	if s.keyRefresher == nil || len(identity.Account) != 32 || identity.Status != sharedv1.NodeStatus_NODE_STATUS_ACTIVE {
 		return identity, false, nil
 	}
 	var account [32]byte
 	copy(account[:], identity.Account)
 	// The stored identity is read again whenever the refresher gave no error, even when it stored no new read (a waiter
-	// that shared one, or a read too soon): the stored state is the answer (RA62).
+	// that shared one, or a read too soon): the stored state is the answer.
 	if _, err := s.keyRefresher.Refresh(ctx, account); err != nil {
 		return identity, false, nil
 	}
@@ -392,7 +398,14 @@ func (s *Service) SetAllowInternalAgentEndpoints(allowed bool) { s.allowInternal
 // challenge at a time, so these are far above normal use.
 const maxPendingChallenges = 1024
 
+// maxChainReadsPerChallenge caps the chain reads one challenge may cause.
+const maxChainReadsPerChallenge = 3
+
 func (s *Service) BeginJoin(ctx context.Context, request *controlplanev1.BeginJoinRequest) (*controlplanev1.BeginJoinResponse, error) {
+	if request != nil && request.JoinVersion != joinVersion {
+		// An old Agent is told to update before any other field is checked, as a refusal of its version.
+		return nil, status.Error(codes.FailedPrecondition, fmt.Sprintf("update the Agent to join version %d", joinVersion))
+	}
 	if err := validateBeginJoin(request, s.allowInternalEndpoints); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -713,6 +726,10 @@ func (s *Service) CompleteJoin(ctx context.Context, request *controlplanev1.Comp
 	if len(request.TlsPublicKey) != 0 && len(request.TlsPublicKey) != 32 {
 		return nil, status.Error(codes.InvalidArgument, "tls_public_key must be 32 bytes or empty")
 	}
+	if len(request.TlsPublicKey) == 32 && bytes.Equal(request.TlsPublicKey, make([]byte, 32)) {
+		// 32 zero bytes sign the same message as "no TLS key", and that key is a point of small order.
+		return nil, status.Error(codes.InvalidArgument, "tls_public_key must not be all zeros")
+	}
 	// The signed message names the chain, the account, the key, the counter, the composite key, the TLS key and the
 	// endpoint (formats §3), so the signature cannot be moved to another network, account or key.
 	signed := JoinMessage(s.chainGenesis, challenge, request.TlsPublicKey)
@@ -753,11 +770,31 @@ func (s *Service) CompleteJoin(ctx context.Context, request *controlplanev1.Comp
 	}
 	// Both signatures verified: one read of the finalized chain, then the chain's rules (ADR-045 Amendment 9 §3). The
 	// read comes before the stored answer of a retried join, so a key replaced within the challenge's life is refused.
+	// A challenge pays for a bounded number of chain reads, so a signed challenge cannot be used to load the chain.
+	withinLimit, err := s.repository.ChargeChainRead(ctx, challenge.ChallengeID, maxChainReadsPerChallenge)
+	if err != nil {
+		return nil, repositoryError(err)
+	}
+	if !withinLimit {
+		return nil, status.Error(codes.ResourceExhausted, "this challenge has used its chain reads: begin the join again")
+	}
 	state, err := s.readJoinChain(ctx, challenge.Account, challenge.PublicKey)
 	if err != nil {
 		return nil, err
 	}
+	// A head older than a key read already stored for any provider is stale, so it is refused before the rules.
+	highest, err := s.repository.HighestKeyBlock(ctx)
+	if err != nil {
+		return nil, repositoryError(err)
+	}
+	if state.Block < highest {
+		return nil, status.Error(codes.Unavailable, "the chain head is older than a key read already stored: retry the join")
+	}
 	if err := checkChainJoin(state, challenge.Account, challenge.PublicKey, challenge.Rotations); err != nil {
+		// A definite refusal by the chain's rules uses the challenge up, so it cannot be tried again.
+		if _, deleteErr := s.repository.DeleteChallenge(ctx, challenge.ChallengeID); deleteErr != nil {
+			return nil, repositoryError(deleteErr)
+		}
 		return nil, err
 	}
 	capabilities, err := proto.Marshal(request.Capabilities)
@@ -785,8 +822,9 @@ func (s *Service) CompleteJoin(ctx context.Context, request *controlplanev1.Comp
 		if s.registrar == nil {
 			return nil, status.Error(codes.Unavailable, "blockchain registrar is unavailable")
 		}
-		var publicKey [ed25519.PublicKeySize]byte
-		copy(publicKey[:], challenge.PublicKey)
+		// The chain knows the provider by its account, not by the key in force, so the registration names the account.
+		var identity [ed25519.PublicKeySize]byte
+		copy(identity[:], challenge.Account)
 		// Logged before the attempt, not only after a failure: every join
 		// attempt must leave a trace. The dev-stack bug this replaces made
 		// retries after the first failure completely invisible (no log, no
@@ -794,7 +832,7 @@ func (s *Service) CompleteJoin(ctx context.Context, request *controlplanev1.Comp
 		// attempt-start line plus the outbox row's state is what makes a
 		// retry loop diagnosable.
 		slog.Info("provider blockchain registration started", "provider_id", completed.ProviderID)
-		extrinsicHash, blockHash, blockNumber, registerErr := s.registrar.EnsureActive(ctx, publicKey)
+		extrinsicHash, blockHash, blockNumber, registerErr := s.registrar.EnsureActive(ctx, identity)
 		if registerErr != nil {
 			slog.Error("provider blockchain registration failed", "provider_id", completed.ProviderID, "error", registerErr)
 			if errors.Is(registerErr, blockchainbridge.ErrActivationBondRequired) {
@@ -1082,6 +1120,9 @@ func validateBeginJoin(request *controlplanev1.BeginJoinRequest, allowInternal b
 	if request.JoinVersion != joinVersion {
 		return fmt.Errorf("update the Agent to join version %d", joinVersion)
 	}
+	if request.Rotations > math.MaxUint32 {
+		return errors.New("rotations must fit in 32 bits: the chain counts rotations as u32")
+	}
 	if err := validateCompositePublicKey(request.PublicKey, request.CompositePublicKey); err != nil {
 		return err
 	}
@@ -1228,6 +1269,15 @@ func completeRequestHash(request *controlplanev1.CompleteJoinRequest, capabiliti
 }
 
 func repositoryError(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "40001":
+			return status.Error(codes.Unavailable, "the join conflicted with a concurrent write: retry the join")
+		case "23505":
+			return status.Error(codes.FailedPrecondition, "the join conflicts with a stored record: begin the join again")
+		}
+	}
 	switch {
 	case errors.Is(err, ErrConflict), errors.Is(err, ErrChallengeConsumed):
 		return status.Error(codes.AlreadyExists, err.Error())

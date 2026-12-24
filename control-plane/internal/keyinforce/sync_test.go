@@ -79,7 +79,7 @@ func TestASmallerCounterFromAReaderIsRefusedAndTheStoredStateStays(t *testing.T)
 	}
 }
 
-// TestARotationThatCannotBeStoredMarksTheProviderUnknown is RA39: the chain shows a newer counter at an older
+// TestARotationThatCannotBeStoredMarksTheProviderUnknown: the chain shows a newer counter at an older
 // block, which the store refuses. The provider becomes unknown, and the replaced key stays out of force.
 func TestARotationThatCannotBeStoredMarksTheProviderUnknown(t *testing.T) {
 	ctx, open := newScratch(t)
@@ -153,7 +153,7 @@ func TestRefreshIsLimitedPerProvider(t *testing.T) {
 	}
 }
 
-// TestAReplacedKeyIsRefusedWhenTheNewKeyIsAlreadyInTheTable is RA39: another provider already holds the new key, so the
+// TestAReplacedKeyIsRefusedWhenTheNewKeyIsAlreadyInTheTable: another provider already holds the new key, so the
 // rotation cannot be stored. The provider is marked unknown, and its replaced key stays refused.
 func TestAReplacedKeyIsRefusedWhenTheNewKeyIsAlreadyInTheTable(t *testing.T) {
 	ctx, open := newScratch(t)
@@ -178,7 +178,7 @@ func TestAReplacedKeyIsRefusedWhenTheNewKeyIsAlreadyInTheTable(t *testing.T) {
 	}
 }
 
-// TestAnOlderReadDoesNotClearTheMark is RA43: a read at a smaller counter than the one the mark holds must not clear it,
+// TestAnOlderReadDoesNotClearTheMark: a read at a smaller counter than the one the mark holds must not clear it,
 // or the replaced key would be accepted again.
 func TestAnOlderReadDoesNotClearTheMark(t *testing.T) {
 	ctx, open := newScratch(t)
@@ -202,7 +202,7 @@ func TestAnOlderReadDoesNotClearTheMark(t *testing.T) {
 	}
 }
 
-// TestAFrozenHeadDoesNotMakeAKeyFresh is RA44: a read at the block already stored moves no freshness.
+// TestAFrozenHeadDoesNotMakeAKeyFresh: a read at the block already stored moves no freshness.
 func TestAFrozenHeadDoesNotMakeAKeyFresh(t *testing.T) {
 	ctx, open := newScratch(t)
 	pool := open()
@@ -252,7 +252,7 @@ func (g *gatedReader) ReadKeysInForce(ctx context.Context, accounts [][32]byte) 
 	return nil, nil
 }
 
-// TestASlowReadDoesNotHoldUpOtherRefreshes is RA46: one slow chain read must not hold up another account's refresh,
+// TestASlowReadDoesNotHoldUpOtherRefreshes: one slow chain read must not hold up another account's refresh,
 // and a caller waiting on the slow read gives up at its own deadline.
 func TestASlowReadDoesNotHoldUpOtherRefreshes(t *testing.T) {
 	slow := [32]byte{1}
@@ -283,7 +283,7 @@ func TestASlowReadDoesNotHoldUpOtherRefreshes(t *testing.T) {
 	<-done
 }
 
-// TestAFirstCallerLeavingDoesNotFailTheOthersWaiting is RA53: the read belongs to the refresh, not to its first caller.
+// TestAFirstCallerLeavingDoesNotFailTheOthersWaiting: the read belongs to the refresh, not to its first caller.
 func TestAFirstCallerLeavingDoesNotFailTheOthersWaiting(t *testing.T) {
 	slow := [32]byte{3}
 	reader := &gatedReader{blocked: map[[32]byte]bool{slow: true}, release: make(chan struct{})}
@@ -309,7 +309,7 @@ func TestAFirstCallerLeavingDoesNotFailTheOthersWaiting(t *testing.T) {
 	}
 }
 
-// TestAnAccountWithoutASlotKeepsItsTurn is RA54: when the shared read slots are full past the deadline, the account that
+// TestAnAccountWithoutASlotKeepsItsTurn: when the shared read slots are full past the deadline, the account that
 // got none may ask again at once, and is not held back by the refresh interval.
 func TestAnAccountWithoutASlotKeepsItsTurn(t *testing.T) {
 	old := 5 * time.Second

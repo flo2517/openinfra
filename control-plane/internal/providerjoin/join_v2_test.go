@@ -147,7 +147,7 @@ func TestCompleteJoinRefusesWhatTheChainDoesNotAllow(t *testing.T) {
 }
 
 // A key replaced on the chain after the challenge is issued: the retry of the same request is refused, not answered
-// from the stored completion (RA57: the chain is read before the stored answer).
+// from the stored completion.
 func TestARetryAfterTheKeyWasReplacedOnTheChainIsRefused(t *testing.T) {
 	account, private := newTestKey(t)
 	chain := &fixedJoinChain{state: blockchainbridge.JoinChainState{Block: 7}}

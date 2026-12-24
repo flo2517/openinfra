@@ -42,8 +42,9 @@ func beginWith(t *testing.T, record JoinRecord, mutate func(*controlplanev1.Begi
 
 func TestBeginJoinRefusesJoinVersionOne(t *testing.T) {
 	err := beginWith(t, JoinRecord{}, func(r *controlplanev1.BeginJoinRequest) { r.JoinVersion = 1 })
-	if status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("join version 1: code = %s (%v), want InvalidArgument", status.Code(err), err)
+	// A refusal of the Agent's version, with the text that tells the operator what to do.
+	if status.Code(err) != codes.FailedPrecondition || status.Convert(err).Message() != "update the Agent to join version 2" {
+		t.Fatalf("join version 1: code = %s (%v), want FailedPrecondition naming join version 2", status.Code(err), err)
 	}
 }
 

@@ -42,7 +42,7 @@ func TestARotatedProviderIsRefusedAtTheRepository(t *testing.T) {
 	}
 }
 
-// A join stores the read it made, so a new provider is fresh at once (RA47). A read older than the age is refused.
+// A join stores the read it made, so a new provider is fresh at once. A read older than the age is refused.
 func TestAJoinIsFreshAndAnOldReadIsRefused(t *testing.T) {
 	ctx, pool := newTestPool(t)
 	repo := providerjoin.NewPostgresRepository(pool)

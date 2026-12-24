@@ -118,7 +118,7 @@ func TestARotatedJoinStoresTheAccountAndTheKeyInForce(t *testing.T) {
 }
 
 // A rotation leaves the account pending: its join completes only with its new composite key, and that key is final
-// for the counter (RA50, RA58). A join without one is refused and stores nothing.
+// for the counter. A join without one is refused and stores nothing.
 func TestAPendingAccountCompletesOnlyWithItsCompositeKey(t *testing.T) {
 	ctx, pool := newTestPool(t)
 	repo := providerjoin.NewPostgresRepository(pool)
@@ -164,7 +164,7 @@ func TestAPendingAccountCompletesOnlyWithItsCompositeKey(t *testing.T) {
 }
 
 // A key the chain puts in force for this account while the store already holds it for another provider is a clear
-// refusal, not an internal error (RA37).
+// refusal, not an internal error.
 func TestAJoinWhoseKeyIsHeldByAnotherProviderIsRefusedClearly(t *testing.T) {
 	ctx, pool := newTestPool(t)
 	repo := providerjoin.NewPostgresRepository(pool)

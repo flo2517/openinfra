@@ -510,5 +510,6 @@ BEGIN;
 ALTER TABLE provider_join_challenges DROP COLUMN IF EXISTS join_version;
 ALTER TABLE provider_join_challenges DROP COLUMN IF EXISTS rotations;
 ALTER TABLE provider_join_challenges DROP COLUMN IF EXISTS account;
+ALTER TABLE provider_join_challenges DROP COLUMN IF EXISTS chain_reads;
 COMMIT;
 ```

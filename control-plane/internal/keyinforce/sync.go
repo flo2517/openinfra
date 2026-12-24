@@ -24,7 +24,7 @@ type Reader interface {
 // Syncer stores what the chain shows (ADR-045 Amendment 9 §1). The chain is the source: nothing here trusts a
 // message from the Agent that it has rotated. A read that is behind the stored state is refused and the stored
 // state stays. A newer rotation that cannot be stored marks its provider unknown, so the replaced key is refused
-// too (RA39).
+// too.
 type Syncer struct {
 	store      *Store
 	reader     Reader
@@ -35,7 +35,7 @@ type Syncer struct {
 	mu          sync.Mutex
 	lastRefresh map[[32]byte]time.Time
 	inflight    map[[32]byte]*refreshCall
-	// slots limits how many chain reads for refreshes run at once (RA46).
+	// slots limits how many chain reads for refreshes run at once.
 	slots chan struct{}
 }
 
@@ -43,10 +43,10 @@ type Syncer struct {
 const maxConcurrentRefresh = 4
 
 // refreshReadTimeout bounds one refresh read (a variable so a test can shorten it). The read is owned by the refresh, not by the caller that asked for it, so the
-// caller's deadline or cancellation cannot fail the others waiting on the same account (RA53).
+// caller's deadline or cancellation cannot fail the others waiting on the same account.
 var refreshReadTimeout = 5 * time.Second
 
-// refreshCall is one refresh read that others may wait on (single flight, RA46).
+// refreshCall is one refresh read that others may wait on.
 type refreshCall struct {
 	done chan struct{}
 	err  error
@@ -87,7 +87,7 @@ func (y *Syncer) SyncOnce(ctx context.Context) error {
 // Refresh reads one account again, at most once per minRefresh. It is the one extra read a signature by a key
 // the Control Plane does not hold causes before it is refused. It reports whether a read was made.
 //
-// The chain read runs without the lock, so one slow read cannot hold up the others (RA46). A caller that arrives while
+// The chain read runs without the lock, so one slow read cannot hold up the others. A caller that arrives while
 // a read for its account is in flight waits for that read, and gives up when its own context ends.
 func (y *Syncer) Refresh(ctx context.Context, account [32]byte) (bool, error) {
 	y.mu.Lock()
@@ -118,7 +118,7 @@ func (y *Syncer) Refresh(ctx context.Context, account [32]byte) (bool, error) {
 		y.mu.Lock()
 		delete(y.inflight, account)
 		if errors.Is(call.err, errNoSlot) {
-			// An account that got no slot keeps its turn (RA54): it may ask again at once.
+			// An account that got no slot keeps its turn: it may ask again at once.
 			delete(y.lastRefresh, account)
 		}
 		y.mu.Unlock()
@@ -196,7 +196,7 @@ func (y *Syncer) apply(ctx context.Context, read Read) {
 		y.logger.Warn("key in force: a read behind the stored block is refused; the stored state stays", "block", read.Block, "stored", stored.Block)
 		return
 	}
-	// A rotation the chain shows that cannot be stored (RA39). The provider is refused, including under its
+	// A rotation the chain shows that cannot be stored. The provider is refused, including under its
 	// replaced key, until a read is stored. The operator is told here and in the refusals.
 	if markErr := y.store.MarkUnknown(ctx, read.Account, read.Rotations, read.Block); markErr != nil {
 		y.logger.Error("key in force: mark unknown failed", "error", markErr)

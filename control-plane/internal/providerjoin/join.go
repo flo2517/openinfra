@@ -84,7 +84,7 @@ func checkChainJoin(state blockchainbridge.JoinChainState, account, publicKey []
 }
 
 // readJoinChain makes the one finalized read a join needs. At most maxConcurrentJoinReads run at once, and each has its
-// own deadline from the moment it holds a slot, so a slow node cannot hold every join up (RA46, RA53, RA62).
+// own deadline from the moment it holds a slot, so a slow node cannot hold every join up.
 func (s *Service) readJoinChain(ctx context.Context, account, publicKey []byte) (blockchainbridge.JoinChainState, error) {
 	if s.joinChain == nil {
 		return blockchainbridge.JoinChainState{}, status.Error(codes.Unavailable, "the finalized chain is not configured: joins are not accepted")

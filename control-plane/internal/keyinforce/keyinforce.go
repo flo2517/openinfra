@@ -93,7 +93,7 @@ func (s *Store) Current(ctx context.Context, account [32]byte) (Key, error) {
 // vouch for. It keeps the stored key and counter, so nothing older comes back,
 // and the flag clears with the next stored read.
 //
-// The mark keeps the highest rotation and block it could not store (RA43). A stored read clears the mark only at or
+// The mark keeps the highest rotation and block it could not store. A stored read clears the mark only at or
 // above that pair, so an older read cannot make the replaced key good again.
 func (s *Store) MarkUnknown(ctx context.Context, account [32]byte, rotations, block uint64) error {
 	tag, err := s.pool.Exec(ctx, `UPDATE providers
@@ -246,8 +246,8 @@ func readKey(ctx context.Context, q queryer, account [32]byte, lock bool) (Key, 
 }
 
 func update(ctx context.Context, tx pgx.Tx, key Key) error {
-	// The read time moves only when the finalized block advances (RA44): a frozen head stays stale. The mark stays
-	// unless this read is at or above the pair it could not store (RA43).
+	// The read time moves only when the finalized block advances: a frozen head stays stale. The mark stays
+	// unless this read is at or above the pair it could not store.
 	_, err := tx.Exec(ctx, `UPDATE providers
 		SET present_public_key = $2, composite_public_key = $3, composite_key_pending = $4,
 		    key_rotations = $5,

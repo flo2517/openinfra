@@ -62,7 +62,7 @@ func signedHeartbeat(private ed25519.PrivateKey, providerID string, sequence uin
 	return &controlplanev1.ReportHeartbeatRequest{Payload: payload, Signature: ed25519.Sign(private, append([]byte(heartbeatDomain), payloadBytes...))}, nil
 }
 
-// TestASignatureByTheReplacedKeyIsRefusedAfterARotation is RA39: the Control Plane stores the key in force, the chain
+// TestASignatureByTheReplacedKeyIsRefusedAfterARotation: the Control Plane stores the key in force, the chain
 // rotates it, and the new key's heartbeat causes one chain read and is accepted. After that the replaced key is
 // refused, even though the Control Plane still holds the provider's account.
 func TestASignatureByTheReplacedKeyIsRefusedAfterARotation(t *testing.T) {

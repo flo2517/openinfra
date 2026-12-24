@@ -11,8 +11,8 @@ a message that tells the operator to update the Agent. No Agent can choose an ol
   counts it up by itself.
 - A restored disk with an old key is refused: the chain says the key is replaced, and the Agent stops and says so. A restored disk
   with the current key and an old counter is harmless, because the chain's value is used.
-- An Agent that follows no chain (chain mode off) may be told the counter in the join response. It signs the join with that value,
-  and only the join. It publishes no statement and no record from it. A wrong value only gets it refused.
+- An Agent that follows no chain (chain mode off) always sends 0 as its counter. It joins only an account that has never rotated,
+  and the join response carries no counter.
 - Accounts are the identity. Provider id = sha256(account). The key in force is the account's present key on the chain.
 - Records and statements have a finite life. An endpoint record expires one day after it is signed.
 
@@ -111,7 +111,7 @@ Where the chain is read, and what is checked:
   clear refusal, never as an internal error.
 - join_version 1, or none, is refused everywhere, with the message "update the Agent to join version 2".
 
-## 4. Certificates (RA27, the Control Plane decision)
+## 4. Certificates
 
 The Control Plane stores, in its database, the account and the rotation counter each client certificate was issued under, next to the
 certificate's serial number. On every RPC that presents a certificate, the certificate's counter must equal the provider's current

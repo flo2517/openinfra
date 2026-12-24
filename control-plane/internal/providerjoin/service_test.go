@@ -23,10 +23,27 @@ import (
 )
 
 type memoryRepository struct {
-	byBeginID  map[string]Challenge
-	byID       map[string]Challenge
-	completion map[string]Completion
-	revoked    map[string]bool
+	byBeginID    map[string]Challenge
+	byID         map[string]Challenge
+	completion   map[string]Completion
+	revoked      map[string]bool
+	chainReads   map[string]int
+	highestBlock uint64
+}
+
+func (r *memoryRepository) ChargeChainRead(_ context.Context, challengeID string, max int) (bool, error) {
+	if r.chainReads == nil {
+		r.chainReads = map[string]int{}
+	}
+	if r.chainReads[challengeID] >= max {
+		return false, nil
+	}
+	r.chainReads[challengeID]++
+	return true, nil
+}
+
+func (r *memoryRepository) HighestKeyBlock(context.Context) (uint64, error) {
+	return r.highestBlock, nil
 }
 
 func (r *memoryRepository) ProviderIdentity(_ context.Context, providerID string) (ProviderIdentity, error) {
@@ -62,12 +79,14 @@ func (r *memoryRepository) ActivateProvider(_ context.Context, providerID string
 }
 
 type memoryRegistrar struct {
-	err   error
-	calls int
+	err        error
+	calls      int
+	identities [][ed25519.PublicKeySize]byte
 }
 
-func (r *memoryRegistrar) EnsureActive(_ context.Context, _ [ed25519.PublicKeySize]byte) ([]byte, []byte, uint64, error) {
+func (r *memoryRegistrar) EnsureActive(_ context.Context, identity [ed25519.PublicKeySize]byte) ([]byte, []byte, uint64, error) {
 	r.calls++
+	r.identities = append(r.identities, identity)
 	return nil, nil, 1, r.err
 }
 

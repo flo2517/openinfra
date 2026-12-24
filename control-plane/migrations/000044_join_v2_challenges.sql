@@ -5,4 +5,5 @@
 ALTER TABLE provider_join_challenges
     ADD COLUMN IF NOT EXISTS account bytea CHECK (account IS NULL OR octet_length(account) = 32),
     ADD COLUMN IF NOT EXISTS rotations bigint CHECK (rotations IS NULL OR rotations >= 0),
-    ADD COLUMN IF NOT EXISTS join_version integer;
+    ADD COLUMN IF NOT EXISTS join_version integer,
+    ADD COLUMN IF NOT EXISTS chain_reads integer NOT NULL DEFAULT 0 CHECK (chain_reads >= 0);

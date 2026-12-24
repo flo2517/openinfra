@@ -227,7 +227,7 @@ func (r *PostgresRepository) CompleteJoin(ctx context.Context, completion Comple
 	}
 	// The provider row is keyed by sha256(account) and holds the account in public_key (ADR-045 Amendment 9 §1). A
 	// revoked provider changes nothing. The row is created or refreshed here; its key in force is stored by keyinforce's
-	// rules in this transaction, from the finalized read CompleteJoin made before it (RA47, RA48).
+	// rules in this transaction, from the finalized read CompleteJoin made before it.
 	var registeredStatus int16
 	err = tx.QueryRow(ctx, `
 		SELECT status FROM providers WHERE provider_id = $1 FOR UPDATE`,
@@ -278,9 +278,9 @@ func (r *PostgresRepository) CompleteJoin(ctx context.Context, completion Comple
 	}
 
 	// ADR-050 and ADR-045 Amendment 9 §3, composite key. A pending account completes with its composite key, which is
-	// its first since the rotation (RA50). The first composite key of a counter is final until the next rotation: a
+	// its first since the rotation. The first composite key of a counter is final until the next rotation: a
 	// different one is refused. A join without one keeps the registered key, and a pending account refuses to join
-	// without one, so it can never fall back to Ed25519 alone (RA58).
+	// without one, so it can never fall back to Ed25519 alone.
 	var storedComposite []byte
 	var pending bool
 	err = tx.QueryRow(ctx, `
@@ -560,4 +560,28 @@ func nilIfEmpty(b []byte) []byte {
 		return nil
 	}
 	return b
+}
+
+// ChargeChainRead counts one chain read against a challenge. It counts nothing, and reports false, once max reads are used.
+func (r *PostgresRepository) ChargeChainRead(ctx context.Context, challengeID string, max int) (bool, error) {
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE provider_join_challenges
+		SET chain_reads = chain_reads + 1
+		WHERE challenge_id = $1 AND chain_reads < $2`, challengeID, max)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// HighestKeyBlock returns the highest block at which a stored provider's key was read, or 0 when none is stored.
+func (r *PostgresRepository) HighestKeyBlock(ctx context.Context) (uint64, error) {
+	var block *int64
+	if err := r.pool.QueryRow(ctx, `SELECT MAX(key_in_force_block) FROM providers`).Scan(&block); err != nil {
+		return 0, err
+	}
+	if block == nil || *block < 0 {
+		return 0, nil
+	}
+	return uint64(*block), nil
 }

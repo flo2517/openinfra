@@ -7,7 +7,7 @@ import (
 )
 
 // maxAgeNanos is the age after which a stored read of a key in force is refused, for every reader in the process.
-// One value, so no reader can apply a different rule (RA45). Zero leaves the age unchecked.
+// One value, so no reader can apply a different rule. Zero leaves the age unchecked.
 var maxAgeNanos atomic.Int64
 
 // SetMaxAge sets the process-wide maximum age of a stored read of a key in force. It is set once at startup.

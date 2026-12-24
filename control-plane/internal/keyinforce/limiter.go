@@ -6,7 +6,7 @@ import (
 )
 
 // Limiter bounds the chain reads that run at once, and gives each read its own deadline from the moment it holds a
-// slot (ADR-045 Amendment 9; RA46, RA53, RA62). A caller that leaves does not stop the read, which ends on its own
+// slot. A caller that leaves does not stop the read, which ends on its own
 // deadline, so a caller's deadline can never cut a read that another caller waits for.
 type Limiter struct {
 	slots   chan struct{}
