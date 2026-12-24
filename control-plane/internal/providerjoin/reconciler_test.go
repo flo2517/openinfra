@@ -59,6 +59,17 @@ func (s *fakeChainStore) DueChainRegistrations(_ context.Context, limit int) ([]
 	return due, nil
 }
 
+func (s *fakeChainStore) RecordChainRegistrationBusy(_ context.Context, providerID string, attemptErr error, nextAttemptAt time.Time) error {
+	row, ok := s.rows[providerID]
+	if !ok {
+		return ErrProviderNotFound
+	}
+	row.lastError = attemptErr.Error()
+	row.state = "RETRY"
+	row.nextAttempt = nextAttemptAt
+	return nil
+}
+
 func (s *fakeChainStore) RecordChainRegistrationFailure(_ context.Context, providerID string, attemptErr error, nextAttemptAt time.Time, terminal bool) error {
 	row, ok := s.rows[providerID]
 	if !ok {
@@ -501,5 +512,33 @@ func TestDefaultReconcilerConfigBoundsAttemptTimeout(t *testing.T) {
 	zero := ReconcilerConfig{}
 	if got := zero.withDefaults().AttemptTimeout; got != DefaultReconcilerConfig().AttemptTimeout {
 		t.Fatalf("withDefaults AttemptTimeout = %v, want the default %v", got, DefaultReconcilerConfig().AttemptTimeout)
+	}
+}
+
+// NL7: a busy refusal sent nothing, so it must not count as a failed attempt. Even at
+// the attempt limit it reschedules the registration and never marks it FAILED.
+func TestReconcileBusyRefusalIsNotAFailedAttempt(t *testing.T) {
+	store := newFakeChainStore()
+	store.addReady("provider-1", testPublicKey(1))
+	store.rows["provider-1"].attemptCount = 9
+	registrar := newFakeRegistrar(func(int) ([]byte, []byte, uint64, error) {
+		return nil, nil, 0, fmt.Errorf("submit: %w", blockchainbridge.ErrRegistrarBusy)
+	})
+	cfg := DefaultReconcilerConfig()
+	cfg.MaxAttempts = 10
+	cfg.BaseBackoff = time.Millisecond
+	reconciler := NewReconciler(store, store, registrar, cfg)
+
+	reconciler.ReconcileOnce(context.Background())
+
+	row := store.rows["provider-1"]
+	if row.attemptCount != 9 {
+		t.Fatalf("busy refusal changed attempt_count to %d, want 9", row.attemptCount)
+	}
+	if row.state != "RETRY" {
+		t.Fatalf("busy refusal left state %q, want RETRY (never FAILED)", row.state)
+	}
+	if row.nextAttempt.IsZero() {
+		t.Fatal("busy refusal did not schedule the next attempt")
 	}
 }
