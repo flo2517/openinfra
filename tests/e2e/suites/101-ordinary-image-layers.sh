@@ -179,6 +179,9 @@ lease="$(sed -n 's/^lease: *//p' "$submit_out" | head -1)"
 log "the workload is submitted on lease $lease with its image layers named"
 
 # --- the layers part: the tenant seals the grant to the Agent and publishes it -----------------
+# The storage key needs its ML-DSA companion before a signing call (as suite 95 does).
+"$tenantctl" object grant-key --key "$work/storage.key" >/dev/null 2>&1 \
+  || fail "tenantctl object grant-key failed"
 "$tenantctl" images publish-part --wallet "$tenant_seed" --key "$work/storage.key" \
   --index "$work/index.json" --root "$work/root.seed" --chain "$chain_rpc" --lease "$lease" \
   --list "$work/layers.json" --nodes "$node_list" --mailbox "http://127.0.0.1:${mailbox_port}" \
