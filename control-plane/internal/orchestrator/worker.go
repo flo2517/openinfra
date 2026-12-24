@@ -21,6 +21,8 @@ import (
 	"github.com/openinfra/network/internal/workloadapi"
 	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
 	sharedv1 "github.com/openinfra/network/protocol/generated/go/shared/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -55,7 +57,7 @@ type PersistentStore interface {
 	MarkLeased(ctx context.Context, item workloadapi.Workload, leaseID uint64, blockHash [32]byte) error
 	RetryLater(context.Context, workloadapi.Workload, string, string, time.Duration) error
 	// RetryBusy reschedules a workload whose provider account's submission line was
-	// full. It does not count an attempt (see waitForRegistrar).
+	// full. It does not count an attempt (see waitBusy).
 	RetryBusy(context.Context, workloadapi.Workload, string, time.Duration) error
 	// BusyWaitSince reports when the workload's current registrar wait began.
 	BusyWaitSince(context.Context, string) (time.Time, bool, error)
@@ -498,7 +500,7 @@ func (w *Worker) processItem(ctx context.Context, item workloadapi.Workload) err
 		slog.Info("workload deployment attempt started", "workload_id", item.WorkloadID, "attempt", item.AttemptCount+1)
 		containerID, err := w.dispatcher.DeployAndConfirm(deployCtx, provider.RegisteredProvider, request)
 		if err != nil {
-			return w.retry(ctx, item, "AGENT_DEPLOY_FAILED", err)
+			return w.retry(ctx, item, "AGENT_DEPLOY_FAILED", agentDeployError(err))
 		}
 		// An Agent chooses this text. One of an unusual form is retried here,
 		// so it is never written to a row that would refuse it.
@@ -607,7 +609,10 @@ func (w *Worker) processItem(ctx context.Context, item workloadapi.Workload) err
 // increment the persisted attempt_count by exactly one.
 func (w *Worker) retry(ctx context.Context, item workloadapi.Workload, code string, cause error) error {
 	if errors.Is(cause, blockchainbridge.ErrRegistrarBusy) {
-		return w.waitForRegistrar(ctx, item, cause)
+		return w.waitBusy(ctx, item, cause, "REGISTRAR_BUSY", "the provider account's submissions")
+	}
+	if errors.Is(cause, ErrAgentBusy) {
+		return w.waitBusy(ctx, item, cause, "AGENT_BUSY", "the Agent's image pulls")
 	}
 	attempt := item.AttemptCount + 1
 	if attempt >= w.retryPolicy.MaxAttempts {
@@ -631,18 +636,31 @@ func (w *Worker) retry(ctx context.Context, item workloadapi.Workload, code stri
 	return recordedOutcome{cause}
 }
 
-// waitForRegistrar retries a workload whose provider account's submission line was full.
-// A busy refusal sent nothing, so it is not counted as an attempt and cannot exhaust
-// MaxAttempts. The wait is bounded: BusyLimit after its first refusal the workload is
-// marked FAILED with REGISTRAR_BUSY_TIMEOUT, so a tenant never waits forever.
-func (w *Worker) waitForRegistrar(ctx context.Context, item workloadapi.Workload, cause error) error {
+// ErrAgentBusy reports that the Agent cannot start a deployment now: its image pull limits are
+// full. The Agent sends this as ResourceExhausted, and nothing was started.
+var ErrAgentBusy = errors.New("the Agent cannot start this deployment now: its image pulls are full")
+
+// agentDeployError marks a deploy the Agent refused as busy, so retry waits for it without counting
+// an attempt. An Agent that never sends ResourceExhausted for a deploy keeps today's counting.
+func agentDeployError(err error) error {
+	if status.Code(err) == codes.ResourceExhausted {
+		return fmt.Errorf("%w: %w", ErrAgentBusy, err)
+	}
+	return err
+}
+
+// waitBusy retries a workload refused as busy (code names the refusal, what says what it waited
+// for). A busy refusal sent nothing, so it is not counted as an attempt and cannot exhaust
+// MaxAttempts. The wait is bounded: BusyLimit after its first refusal the workload is marked FAILED
+// with code+"_TIMEOUT", so a tenant never waits forever.
+func (w *Worker) waitBusy(ctx context.Context, item workloadapi.Workload, cause error, code, what string) error {
 	since, waiting, err := w.store.BusyWaitSince(ctx, item.WorkloadID)
 	if err != nil {
 		return err
 	}
 	if waiting && time.Since(since) >= w.retryPolicy.BusyLimit {
-		terminal := fmt.Errorf("giving up after waiting %s for the provider account's submissions (REGISTRAR_BUSY): %w", w.retryPolicy.BusyLimit, cause)
-		if err := w.store.MarkFailed(ctx, item, "REGISTRAR_BUSY_TIMEOUT", terminal.Error()); err != nil {
+		terminal := fmt.Errorf("giving up after waiting %s for %s (%s): %w", w.retryPolicy.BusyLimit, what, code, cause)
+		if err := w.store.MarkFailed(ctx, item, code+"_TIMEOUT", terminal.Error()); err != nil {
 			return err
 		}
 		return terminal

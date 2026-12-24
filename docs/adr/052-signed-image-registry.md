@@ -415,19 +415,39 @@ The order of operations for a deploy is now:
    workload stopped during the pull is refused as already stopped, and a workload whose record
    changed is refused rather than created. The digest check is the same one `create` always made.
 
+The Agent's event loop takes the place of a deployment (step 1, `Executor::begin_deploy`) and then
+hands steps 2 to 4 to a task of their own, so it takes its next event before the pull ends. A failed
+deploy releases its tenant's network under the lock, as before.
+
 Rules this sets:
 
 - A pull holds its reservation, so a second workload cannot take the Agent's last place while
   the first one's image comes in.
-- A Stop does not wait for a pull. It cancels its own workload's pull and then takes the lock.
+- A Stop does not wait for a pull. It cancels its own workload's pull and then takes the lock. This
+  holds for the Stop RPC and for stops the event loop takes after a deployment's place is taken
+  (step 1). A stop of a workload whose place is not yet taken finds nothing to cancel: its deploy
+  has not reserved, so nothing is pulled for it either.
 - Two deployments of one workload never run at once: the second is refused while the first is in
   flight.
 - A failed pull closes the record as `Failed` unless a Stop closed it first.
+
+Clarifications the limits do not cover:
+
+- The limits are not a defence against a silent registry. A pull that never answers holds its slot
+  until its 240 s deadline. Four such pulls on one Agent refuse every other deployment there until
+  then. A per-owner progress timeout and an eviction rule are not in this amendment; they belong to a
+  follow-up before a real network.
+- A deployment that needs no pull (its image is already on the host) still takes a slot when the
+  Agent checks it. Looking for the image first is a follow-up.
+- The tenant key is the tenant account for a deployment that carries one. A deployment without a
+  tenant, which includes every deployment that reaches the Agent over gRPC in this version, uses the
+  same key: they share one share of 2 pulls for the Agent.
 
 Tests (in `agent-executor`): a Stop finishes while another tenant's pull hangs; a Stop cancels its
 own pull and the later deployment is refused, with nothing created; a second workload cannot
 overbook the Agent while a pull holds its place, and the refused one never pulls; a second
 deployment of a workload with a pull in flight is refused without touching the first.
 
-Not done here: a queue of pulls waiting for a slot. A pull refused by a limit is retried by the
-Control Plane.
+Not done here: a queue of pulls waiting for a slot. A pull refused by a limit is sent back as busy
+(ResourceExhausted) and waited for by the Control Plane without counting an attempt, in the follow-up
+that reuses the registrar busy wait.

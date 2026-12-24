@@ -1,0 +1,55 @@
+package orchestrator
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/openinfra/network/internal/workloadapi"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// An Agent refusal sent as ResourceExhausted is waited for without counting an attempt: a
+// workload refused more than MaxAttempts times is still not FAILED.
+func TestAgentBusyRefusalIsRescheduledWithoutCountingAnAttempt(t *testing.T) {
+	item := workloadapi.Workload{WorkloadID: "w-agent-busy", AttemptCount: 9}
+	store := &recordingStore{}
+	worker := &Worker{store: store, retryPolicy: RetryPolicy{MaxAttempts: 10, BaseBackoff: time.Second, MaxBackoff: time.Minute, BusyLimit: time.Hour}.withDefaults()}
+	for i := 0; i < 12; i++ {
+		refusal := agentDeployError(status.Error(codes.ResourceExhausted, "this Agent has as many image pulls in progress as it allows; retry later"))
+		if err := worker.retry(context.Background(), item, "AGENT_DEPLOY_FAILED", refusal); !errors.Is(err, ErrAgentBusy) {
+			t.Fatalf("refusal %d returned %v, want the busy cause", i, err)
+		}
+		if store.action != "retry-busy" {
+			t.Fatalf("refusal %d recorded %q, want retry-busy (no MarkFailed, no RetryLater)", i, store.action)
+		}
+	}
+}
+
+// A busy wait past its limit fails the workload, with the Agent's own code.
+func TestAgentBusyWaitPastItsLimitFailsTheWorkload(t *testing.T) {
+	item := workloadapi.Workload{WorkloadID: "w-agent-busy-limit", AttemptCount: 0}
+	refusal := agentDeployError(status.Error(codes.ResourceExhausted, "busy"))
+	store := &recordingStore{busySince: time.Now().Add(-2 * time.Hour), busyWaiting: true}
+	worker := &Worker{store: store, retryPolicy: RetryPolicy{MaxAttempts: 10, BaseBackoff: time.Second, MaxBackoff: time.Minute, BusyLimit: time.Hour}.withDefaults()}
+	if err := worker.retry(context.Background(), item, "AGENT_DEPLOY_FAILED", refusal); err == nil {
+		t.Fatal("a wait past its limit returned nil")
+	}
+	if store.action != "mark-failed" {
+		t.Fatalf("a wait past its limit recorded %q, want mark-failed", store.action)
+	}
+}
+
+// Any other Agent deploy error keeps counting as an attempt, as before.
+func TestOtherAgentDeployErrorsStillCountAsAttempts(t *testing.T) {
+	for _, err := range []error{
+		status.Error(codes.Internal, "Executor error: boom"),
+		errors.New("deploy workload on Agent: connection reset"),
+	} {
+		if got := agentDeployError(err); errors.Is(got, ErrAgentBusy) {
+			t.Fatalf("%v was classified as busy", err)
+		}
+	}
+}

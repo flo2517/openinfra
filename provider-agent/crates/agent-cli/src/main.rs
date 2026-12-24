@@ -2088,11 +2088,14 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         while let Some(event) = events.recv().await {
             match event {
                 AgentEvent::CmdDeploy { request, responder } => {
-                    let result = event_executor
-                        .deploy(request)
-                        .await
-                        .map_err(|e| e.to_string());
-                    let _ = responder.send(result);
+                    // The deployment's place is taken before the next event is handled, so a stop
+                    // behind it finds the workload. Its pull and start run in their own task, so a
+                    // slow pull does not hold up the events behind it (PQ1).
+                    let finish = Arc::clone(&event_executor).begin_deploy(request).await;
+                    tokio::spawn(async move {
+                        let result = finish.await.map_err(|e| e.to_string());
+                        let _ = responder.send(result);
+                    });
                 }
                 AgentEvent::CmdStop {
                     workload_id,

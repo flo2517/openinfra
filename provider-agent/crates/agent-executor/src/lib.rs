@@ -12,7 +12,7 @@ pub mod usage_meter;
 pub mod vm;
 
 use agent_api::proto::{get_workload_status_response::State, DeployRequest};
-use agent_api::{Executor, UsageSample, WorkloadStatus};
+use agent_api::{DeployFinish, Executor, UsageSample, WorkloadStatus};
 use agent_core::local_state::{
     LocalState, LocalStateError, Reservation, SecurityGroupDirection, SecurityGroupProtocol,
     SecurityGroupRule, UsageTotals, VolumeMount, WorkloadPhase, WorkloadRecord, WorkloadRuntime,
@@ -2197,7 +2197,7 @@ pub struct DockerExecutor {
     gpu_devices: Vec<String>,
     /// Shared with the database write gate (DP27): one lock orders every stop, start and gate step.
     operation_lock: std::sync::Arc<Mutex<()>>,
-    /// Pulls in progress, by workload. Filled and emptied under `operation_lock`.
+    /// Pulls in progress, by workload. Filled under `operation_lock`; each pull removes itself when it ends.
     pulls: std::sync::Mutex<HashMap<String, PullEntry>>,
     /// Told when a workload's container runs and when it ends (ADR-053). `None` = no observer.
     observer: Option<Arc<dyn WorkloadObserver>>,
@@ -4307,11 +4307,8 @@ impl DockerExecutor {
     ) -> Result<String> {
         let workload_id = request.workload_id.clone();
         let result = self.deploy_pulling_outside_lock(request, tenant).await;
-        // A deploy that failed may have left a network nothing is on.
         if result.is_err() {
-            if let Some(account) = self.tenant_of_workload(&workload_id) {
-                self.release_tenant_network(account).await;
-            }
+            self.release_after_failure(&workload_id).await;
         }
         result
     }
@@ -4326,11 +4323,22 @@ impl DockerExecutor {
         request: DeployRequest,
         tenant: Option<TenantAccount>,
     ) -> Result<String> {
-        let workload_id = request.workload_id.clone();
         let pull = {
             let _guard = self.operation_lock.lock().await;
             self.reserve_before_pull(&request, tenant)?
         };
+        self.finish_deploy(request, tenant, pull).await
+    }
+
+    /// The rest of a deploy whose place is taken: the pull (outside the lock), then the deploy under
+    /// the lock, with its re-checks.
+    async fn finish_deploy(
+        &self,
+        request: DeployRequest,
+        tenant: Option<TenantAccount>,
+        pull: Option<(String, tokio::sync::watch::Receiver<bool>)>,
+    ) -> Result<String> {
+        let workload_id = request.workload_id.clone();
         if let Some((image, cancelled)) = pull {
             if let Err(error) = self
                 .pull_outside_lock(&workload_id, &image, cancelled)
@@ -4345,9 +4353,33 @@ impl DockerExecutor {
         self.deploy_locked(request, tenant).await
     }
 
+    /// A deploy that failed may have left a network nothing is on. Released under the lock (PQ2): a
+    /// deploy of the same tenant may be between its network placement and its container's start.
+    async fn release_after_failure(&self, workload_id: &str) {
+        let _guard = self.operation_lock.lock().await;
+        if let Some(account) = self.tenant_of_workload(workload_id) {
+            self.release_tenant_network(account).await;
+        }
+    }
+
+    /// The reason a new pull cannot start now under the Agent's pull limits, or None when it can.
+    fn pull_refusal(&self, tenant: Option<[u8; 32]>) -> Option<&'static str> {
+        let pulls = self.pulls.lock().expect("pulls lock");
+        if pulls.len() >= MAX_PULLS_IN_FLIGHT {
+            Some("this Agent has as many image pulls in progress as it allows; retry later")
+        } else if pulls.values().filter(|pull| pull.tenant == tenant).count()
+            >= MAX_PULLS_PER_TENANT
+        {
+            Some("this tenant has its share of image pulls in progress; retry later")
+        } else {
+            None
+        }
+    }
+
     /// The checks and the reservation that open `deploy_locked`, run under the lock before a
     /// pull. When the workload has no container yet, returns the image to pull and the receiver
-    /// that a Stop of the workload fires, after taking the pull's slot.
+    /// that a Stop of the workload fires, after taking the pull's slot. A workload that cannot
+    /// pull now is refused as busy before anything is reserved or written.
     fn reserve_before_pull(
         &self,
         request: &DeployRequest,
@@ -4372,6 +4404,18 @@ impl DockerExecutor {
             ))
             .into());
         }
+        let needs_pull = self.state.workload(&workload_id).map_or(true, |record| {
+            record.container_id.is_none()
+                && !matches!(
+                    record.phase,
+                    WorkloadPhase::Stopping | WorkloadPhase::Stopped
+                )
+        });
+        if needs_pull {
+            if let Some(reason) = self.pull_refusal(candidate.tenant) {
+                return Err(agent_api::BusyRefusal(reason.to_string()).into());
+            }
+        }
         self.state
             .reserve_workload(&candidate, self.settings.max_workloads)?;
         let record = self.state.workload(&workload_id)?;
@@ -4383,33 +4427,16 @@ impl DockerExecutor {
         {
             return Ok(None);
         }
+        // Reserving changes neither the container nor a Stopping/Stopped phase, so the pull
+        // checked above is the one taken here. Only pulls finishing can free a slot meanwhile.
         let (cancel, cancelled) = tokio::sync::watch::channel(false);
-        let refusal = {
-            let mut pulls = self.pulls.lock().expect("pulls lock");
-            let tenant_pulls = pulls
-                .values()
-                .filter(|pull| pull.tenant == candidate.tenant)
-                .count();
-            if pulls.len() >= MAX_PULLS_IN_FLIGHT {
-                Some("this Agent has as many image pulls in progress as it allows; retry later")
-            } else if tenant_pulls >= MAX_PULLS_PER_TENANT {
-                Some("this tenant has its share of image pulls in progress; retry later")
-            } else {
-                pulls.insert(
-                    workload_id.clone(),
-                    PullEntry {
-                        tenant: candidate.tenant,
-                        cancel,
-                    },
-                );
-                None
-            }
-        };
-        if let Some(reason) = refusal {
-            // The reservation is kept by a record that is closed as failed: a retry starts over.
-            self.fail_unstarted(&workload_id)?;
-            return Err(ExecutorError::Engine(reason.to_string()).into());
-        }
+        self.pulls.lock().expect("pulls lock").insert(
+            workload_id.clone(),
+            PullEntry {
+                tenant: candidate.tenant,
+                cancel,
+            },
+        );
         Ok(Some((spec.image, cancelled)))
     }
 
@@ -4475,6 +4502,25 @@ impl DockerExecutor {
 
 #[async_trait]
 impl Executor for DockerExecutor {
+    /// The place is taken under the lock here; the pull and the start are the returned future.
+    async fn begin_deploy(self: Arc<Self>, req: DeployRequest) -> DeployFinish {
+        let workload_id = req.workload_id.clone();
+        let reserved = {
+            let _guard = self.operation_lock.lock().await;
+            self.reserve_before_pull(&req, None)
+        };
+        Box::pin(async move {
+            let result = match reserved {
+                Ok(pull) => self.finish_deploy(req, None, pull).await,
+                Err(error) => Err(error),
+            };
+            if result.is_err() {
+                self.release_after_failure(&workload_id).await;
+            }
+            result
+        })
+    }
+
     async fn check_deploy(&self, req: &DeployRequest) -> anyhow::Result<()> {
         self.deployment(req).map(|_| ()).map_err(Into::into)
     }
@@ -4507,6 +4553,8 @@ impl Executor for DockerExecutor {
         // A pull of this workload runs outside the lock, so it is cancelled before the lock is taken.
         self.cancel_pull(workload_id);
         let _guard = self.operation_lock.lock().await;
+        // A pull that started after the first cancel (PQ5 a) is cancelled here, under the lock.
+        self.cancel_pull(workload_id);
         let result = self.stop_locked(workload_id).await;
         // KC16: the network and the image layers are released only once the stop has finished. A
         // failed stop may leave the container running, so its network and its layers stay until a
@@ -4845,6 +4893,21 @@ impl RoutingExecutor {
 
 #[async_trait]
 impl Executor for RoutingExecutor {
+    async fn begin_deploy(self: Arc<Self>, req: DeployRequest) -> DeployFinish {
+        match agent_api::proto::Runtime::try_from(req.runtime) {
+            Ok(agent_api::proto::Runtime::Vm) => match self.vm.clone() {
+                Some(vm) => vm.begin_deploy(req).await,
+                None => {
+                    let refused: DeployFinish = Box::pin(async {
+                        Err::<String, anyhow::Error>(ExecutorError::VmDisabled.into())
+                    });
+                    refused
+                }
+            },
+            _ => self.docker.clone().begin_deploy(req).await,
+        }
+    }
+
     async fn check_deploy(&self, req: &DeployRequest) -> anyhow::Result<()> {
         match agent_api::proto::Runtime::try_from(req.runtime) {
             Ok(agent_api::proto::Runtime::Vm) => Ok(()),
@@ -5615,12 +5678,17 @@ mod tests {
             }
         });
         wait_until_pulled(&engine, &first_image).await;
-        let second_req = request_with_image(Uuid::new_v4(), 'e');
+        let second = Uuid::new_v4();
+        let second_req = request_with_image(second, 'e');
         let second_image = second_req.image.clone();
         assert!(executor
             .deploy_pulling_outside_lock(second_req, Some(tenant(2)))
             .await
             .is_err());
+        assert!(
+            executor.state.workload(&second.to_string()).is_err(),
+            "a refused workload leaves no record"
+        );
         assert!(
             !engine.pulls_started.lock().unwrap().contains(&second_image),
             "the refused workload never pulls"
@@ -5670,6 +5738,77 @@ mod tests {
             .await
             .expect("the workload stops");
         assert!(deploy.await.expect("deploy task").is_err());
+    }
+
+    /// A tenant with its share of pulls in flight is refused as busy, typed as Busy, and leaves no
+    /// record; once one of its pulls ends, the same request goes through.
+    #[tokio::test]
+    async fn a_tenant_over_its_pull_share_is_refused_as_busy_and_leaves_no_record() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = Arc::new(executor(engine.clone(), directory.path(), 8));
+        let mut pulls = Vec::new();
+        for digest in ['1', '2'] {
+            let req = request_with_image(Uuid::new_v4(), digest);
+            engine.hang_pulls_of(&req.image);
+            let image = req.image.clone();
+            let id = req.workload_id.clone();
+            pulls.push((id, image.clone()));
+            let executor = executor.clone();
+            tokio::spawn(async move {
+                let _ = executor
+                    .deploy_pulling_outside_lock(req, Some(tenant(1)))
+                    .await;
+            });
+            wait_until_pulled(&engine, &image).await;
+        }
+        let third = Uuid::new_v4();
+        let third_req = request_with_image(third, '3');
+        let third_image = third_req.image.clone();
+        let refused = executor
+            .deploy_pulling_outside_lock(third_req, Some(tenant(1)))
+            .await
+            .expect_err("the tenant's share is full");
+        assert!(
+            refused.downcast_ref::<agent_api::BusyRefusal>().is_some(),
+            "the refusal is typed Busy"
+        );
+        assert!(
+            executor.state.workload(&third.to_string()).is_err(),
+            "a busy refusal leaves no record"
+        );
+        assert!(!engine.pulls_started.lock().unwrap().contains(&third_image));
+        for (id, _) in &pulls {
+            executor.stop(id).await.expect("the pulling workload stops");
+        }
+    }
+
+    /// The place is taken before the pull: `begin_deploy` returns while the pull hangs, so the event
+    /// loop that awaits it can take a stop behind it, and the stop is not held by the pull (PQ1).
+    #[tokio::test]
+    async fn a_deployment_takes_its_place_before_its_pull_so_the_next_event_is_not_held() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = Arc::new(executor(engine.clone(), directory.path(), 4));
+        let id = Uuid::new_v4();
+        let req = request_with_image(id, '7');
+        let image = req.image.clone();
+        engine.hang_pulls_of(&image);
+        let finish =
+            tokio::time::timeout(Duration::from_secs(5), executor.clone().begin_deploy(req))
+                .await
+                .expect("the place is taken without waiting for the pull");
+        let deploy = tokio::spawn(finish);
+        wait_until_pulled(&engine, &image).await;
+        tokio::time::timeout(Duration::from_secs(5), executor.stop(&id.to_string()))
+            .await
+            .expect("a stop is not held by the pull")
+            .expect("the stop succeeds");
+        assert!(deploy.await.expect("deploy task").is_err());
+        assert!(
+            engine.created.lock().unwrap().is_empty(),
+            "nothing was created"
+        );
     }
 
     fn tenant(byte: u8) -> TenantAccount {

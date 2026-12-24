@@ -70,12 +70,30 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 use tracing::{error, info, warn};
 
+/// A deployment the Agent cannot start now (its image pull limits are full). Nothing was reserved,
+/// written or sent to Docker, so the same request can be sent again as it is.
+#[derive(Debug)]
+pub struct BusyRefusal(pub String);
+
+impl std::fmt::Display for BusyRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BusyRefusal {}
+
 fn executor_status_error(error: anyhow::Error) -> Status {
     if matches!(
         error.downcast_ref::<LocalStateError>(),
         Some(LocalStateError::WorkloadNotFound(_))
     ) {
         return Status::not_found(error.to_string());
+    }
+    // A deployment the Agent cannot start now is sent as ResourceExhausted, so the Control Plane
+    // can wait for it without counting an attempt.
+    if let Some(BusyRefusal(reason)) = error.downcast_ref::<BusyRefusal>() {
+        return Status::resource_exhausted(reason.clone());
     }
     Status::internal(format!("Executor error: {error:?}"))
 }
@@ -187,8 +205,22 @@ pub struct UsageSample {
     pub final_statement: bool,
 }
 
+/// The rest of a deployment whose place has been taken (see `Executor::begin_deploy`).
+pub type DeployFinish =
+    std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<String>> + Send>>;
+
 #[async_trait]
 pub trait Executor: Send + Sync {
+    /// Takes the deployment's place, then returns the rest of it, so the caller can take its next
+    /// event before a slow step (an image pull) finishes. A caller that waits for this before it
+    /// handles the next event keeps the order of one workload's events. The default takes no place
+    /// early: the whole deploy is the returned future.
+    async fn begin_deploy(self: Arc<Self>, req: DeployRequest) -> DeployFinish
+    where
+        Self: 'static,
+    {
+        Box::pin(async move { self.deploy(req).await })
+    }
     async fn deploy(&self, req: DeployRequest) -> anyhow::Result<String>;
     /// `deploy` for a request whose tenant the Agent verified itself
     /// (`VerifiedSpec::tenant`). The default ignores the tenant, so the
@@ -5208,5 +5240,24 @@ mod image_signature_carrier_tests {
             verify_image_signature(&carried.publisher_public_key, &digest, &carried.signature),
             Ok(())
         );
+    }
+}
+
+#[cfg(test)]
+mod busy_refusal_status_tests {
+    use super::*;
+
+    #[test]
+    fn a_busy_refusal_is_sent_as_resource_exhausted() {
+        let status = executor_status_error(anyhow::Error::new(BusyRefusal(
+            "this Agent has as many image pulls in progress as it allows; retry later".to_string(),
+        )));
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+    }
+
+    #[test]
+    fn other_executor_errors_stay_internal() {
+        let status = executor_status_error(anyhow::anyhow!("boom"));
+        assert_eq!(status.code(), tonic::Code::Internal);
     }
 }
