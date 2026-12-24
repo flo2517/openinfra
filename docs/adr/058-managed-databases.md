@@ -539,3 +539,26 @@ Accepted limit. Whoever takes the leaf within its life can copy the whole databa
 Tested (PostgreSQL 16.x and 18.7, tests/e2e/checks/backup-role-cert-check.sh, which starts its own server, makes its own authorities and runs each case): a valid certificate takes a base backup with -X fetch; no certificate, an expired one, another authority's, the scram requirement, the server certificate as root, -X stream, and a normal tenant connection are refused.
 
 Not yet tested, and required before code merges (BR6): the algorithms of item 6; the ten-minute validity (accepted, then refused after); the two purpose cases of item 3; a tenant role named openinfra_backup refused by both checks; a session still open after the job ends; a replication connection by the tenant's role refused.
+
+## Amendment 5: the private network connection (Proposed)
+
+Status: Proposed. Decided by the coordinator under the owner's delegation only as far as the design goes; it changes no reachability rule, and the access from outside a provider's network stays with the owner.
+
+What ADRs 058, 065 and 075 already say, which this amendment keeps:
+- Section 3 (Reachability): reachable only from the tenant's own workloads, on a network that belongs to that tenant alone; no port published to the host; the Agent reports the database as "private, same provider network only".
+- ADR-065 section 1: a network is a set of leases the tenant signs in with `join_network`; a lease in no network has no tunnel; a lease gets a slot when it joins; a terminal lease leaves through the existing hook.
+- Section 4 (server key) and section 5 (failover, fencing): unchanged. The server key stays the same across failover, so client trust does not change.
+- ADR-058 "Out of scope": endpoint naming and DNS stay with ADR-012 section 5 and ADR-020.
+
+Decision:
+1. The first way in is the tenant's private network. The database lease joins a tenant network with `join_network`, as any other lease does, and the customer's own containers in that network connect to it there. The TLS and the credentials are made on the tenant's side, as section 4 and the tenant tooling already do. No published port, no public address, no new opening.
+2. `tenantctl` prints the connection string from the helper `tenantdbkeys.ConnectionString`, with the database's private address on the network. The helper exists and has no caller today; this decision gives it one.
+3. Access from outside the network, such as a customer's laptop, is not decided here. It needs the owner's decision, and no path to it is built.
+4. Failover. A client does not get a new address from DNS. The group's writer is named by the finalized epoch record (section 5). The tenant's client reads that record and connects to the mesh address of the writer's lease, and it must check that the server certificate still matches the pinned server key (section 4). A client that cannot read a finalized record refuses to connect, rather than guessing a primary.
+
+Security notes, for the reviewer:
+- Membership is the tenant's signature only. The provider cannot join a lease to a network for the tenant.
+- The address is taken from the finalized record, never from a provider's claim.
+- A lease that leaves its network loses its tunnel and its key (ADR-065 section 2); a database that is retained with its volume is not reachable after its lease leaves.
+
+Not built: the join call for the database lease, the connection string output, the failover read. Each needs its own PR after this amendment is accepted.
