@@ -1459,6 +1459,26 @@ impl LocalState {
     /// Makes the workload final: it is refused from now on by
     /// [`Self::reserve_workload`], whatever its phase. Persisted before the
     /// caller removes anything or sends the lease's closing call.
+    /// Takes back the record a deployment created for itself, when that deployment gave up its image
+    /// pull before any container or VM existed (PQ9), so the record holds no slot. A record with a
+    /// container or a VM is never removed here. Returns whether a record was removed.
+    pub fn withdraw_unstarted(&self, workload_id: &str) -> Result<bool, LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let Some(encoded) = self.workloads.get(workload_id.as_bytes())? else {
+            return Ok(false);
+        };
+        let record: WorkloadRecord = serde_json::from_slice(&encoded)?;
+        if record.container_id.is_some() || record.vm_handle.is_some() {
+            return Ok(false);
+        }
+        self.workloads.remove(workload_id.as_bytes())?;
+        self.workloads.flush()?;
+        Ok(true)
+    }
+
     pub fn retire_workload(&self, workload_id: &str) -> Result<(), LocalStateError> {
         let _guard = self
             .workload_lock
