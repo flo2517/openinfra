@@ -164,7 +164,7 @@ impl VmExecutor {
             )));
         }
         let subnet = network::VmSubnet::parse(vm_subnet, settings.max_vm_workloads)?;
-        subnet.check_no_overlap(&network::host_ipv4_networks()?)?;
+        subnet.check_no_overlap(&network::host_ipv4_networks_outside_own_taps(&subnet)?)?;
         // ADR-079 amendment 1: each slot's VM runs as its own uid and gid, from a range the
         // operator reserved. The range must hold every slot and clash with no account on the host.
         let id_text = settings.vm_id_range.as_deref().ok_or_else(|| {
@@ -199,22 +199,25 @@ impl VmExecutor {
             Arc::new(crate::rate_limit::SystemCommandRunner);
         firewall::check_isolation_loaded(runner.as_ref())?;
         cloud_hypervisor::check_landlock_support(&settings.cloud_hypervisor_binary).await?;
-        let engine = Arc::new(cloud_hypervisor::CloudHypervisorEngine::connect(
-            settings.cloud_hypervisor_binary.clone(),
-            settings.vm_sockets_dir.clone(),
-            firmware.clone(),
-            cloud_hypervisor::VmmSecurityPolicy {
-                setpriv_binary: settings.setpriv_binary.clone(),
-                kvm_group: settings.vmm_kvm_group.clone(),
-                seccomp: true,
-                firmware: firmware.clone(),
-            },
-            Some(cloud_hypervisor::VmNetwork {
-                subnet,
-                runner,
-                ids,
-            }),
-        )?);
+        let engine = Arc::new(
+            cloud_hypervisor::CloudHypervisorEngine::connect(
+                settings.cloud_hypervisor_binary.clone(),
+                settings.vm_sockets_dir.clone(),
+                firmware.clone(),
+                cloud_hypervisor::VmmSecurityPolicy {
+                    setpriv_binary: settings.setpriv_binary.clone(),
+                    kvm_group: settings.vmm_kvm_group.clone(),
+                    seccomp: true,
+                    firmware: firmware.clone(),
+                },
+                Some(cloud_hypervisor::VmNetwork {
+                    subnet,
+                    runner,
+                    ids,
+                }),
+            )?
+            .with_serial_log(settings.vm_serial_log),
+        );
         if settings.vm_disk_limit_bytes == 0
             || settings.vm_disk_limit_bytes > disk::MAX_VM_DISK_BYTES
         {

@@ -211,6 +211,7 @@ jobs:
             OPENINFRA_AGENT_VM_SUBNET=10.200.0.0/24 \
             OPENINFRA_AGENT_VM_ID_RANGE=1500000000-1500000063 \
             OPENINFRA_AGENT_VM_FIRMWARE=/opt/openinfra-proof/hypervisor-fw \
+            OPENINFRA_AGENT_VM_SERIAL_LOG=1 \
             OPENINFRA_VM_PROOF_CLOUD_HYPERVISOR=/opt/openinfra-proof/cloud-hypervisor \
             OPENINFRA_VM_PROOF_IMAGE="$RUNNER_TEMP/vm/agent-image.img" \
             OPENINFRA_VM_PROOF_IMAGE_SHA256="$sha" \

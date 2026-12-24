@@ -562,6 +562,9 @@ pub struct CloudHypervisorEngine {
     /// `Path::new("/")` for the Docker path; a field here (not a
     /// constant) only because this engine's tests need to override it.
     sys_root: PathBuf,
+    /// VH11: the VMM writes the guest's serial console to a file only when the operator turns it on
+    /// (the Agent-path proof does). Off, the console is discarded, so a guest cannot fill the disk.
+    serial_log: bool,
 }
 
 impl CloudHypervisorEngine {
@@ -618,7 +621,24 @@ impl CloudHypervisorEngine {
             tap_backend,
             rate_limiter,
             sys_root,
+            serial_log: false,
         }
+    }
+
+    /// Writes the guest's serial output to `api.serial.log` in its folder (VH11): an operator's
+    /// debug setting, not on by default, because the file has no size limit.
+    pub fn with_serial_log(mut self, on: bool) -> Self {
+        self.serial_log = on;
+        self
+    }
+
+    /// WK10: the handle the engine hands out is the VM's key (`oinfra` and eight hex digits),
+    /// never a host path. The API socket is found from it here.
+    fn socket_for_handle(&self, handle: &str) -> Result<PathBuf, ExecutorError> {
+        if !is_vm_key(handle) {
+            return Err(ExecutorError::NotFound(handle.to_string()));
+        }
+        Ok(self.sockets_dir.join(handle).join(API_SOCKET_FILE))
     }
 
     /// A socket folder no other test shares, so one test's VM copies never collide with
@@ -951,7 +971,11 @@ impl CloudHypervisorEngine {
             "--net".to_string(),
             format!("tap={tap_name}"),
             "--serial".to_string(),
-            format!("file={}", serial_log.display()),
+            if self.serial_log {
+                format!("file={}", serial_log.display())
+            } else {
+                "off".to_string()
+            },
             "--console".to_string(),
             "off".to_string(),
         ]);
@@ -959,7 +983,7 @@ impl CloudHypervisorEngine {
             .spawner
             .spawn(&self.binary, socket_path, owner, &vm_args, &extra_paths)
             .await?;
-        let handle = socket_path.to_string_lossy().to_string();
+        let handle = vm_handle_of(socket_path);
         self.taps.lock().await.insert(
             handle.clone(),
             TapAttachment {
@@ -1007,6 +1031,73 @@ pub(crate) const API_SOCKET_FILE: &str = "api.sock";
 /// limit on a Unix socket path, and unique per workload.
 pub(crate) fn vm_key(name: &str) -> String {
     super::tap::tap_device_name(name)
+}
+
+/// VH12: the processes that run as `uid`, the VM's own uid. A zombie is not running.
+fn processes_running_as(uid: u32) -> Vec<i32> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
+            let status = std::fs::read_to_string(entry.path().join("status")).ok()?;
+            let mut owner = None;
+            let mut zombie = false;
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("Uid:") {
+                    owner = rest.split_whitespace().next()?.parse::<u32>().ok();
+                }
+                if let Some(rest) = line.strip_prefix("State:") {
+                    zombie = rest.trim_start().starts_with('Z');
+                }
+            }
+            (owner == Some(uid) && !zombie).then_some(pid)
+        })
+        .collect()
+}
+
+/// VH12: SIGKILLs every process of `uid` and waits until none is left. One that will not go is an
+/// error: the caller then keeps the slot record, so the uid is not handed to another VM.
+async fn kill_processes_of_uid(uid: u32) -> Result<(), ExecutorError> {
+    for _ in 0..50 {
+        let pids = processes_running_as(uid);
+        if pids.is_empty() {
+            return Ok(());
+        }
+        for pid in pids {
+            // SAFETY: kill(2) with a pid read from /proc and SIGKILL; it touches no memory.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let left = processes_running_as(uid);
+    if left.is_empty() {
+        Ok(())
+    } else {
+        Err(ExecutorError::Engine(format!(
+            "processes {left:?} still run as uid {uid} after SIGKILL; the slot is kept"
+        )))
+    }
+}
+
+/// WK10: whether `handle` has the shape of a VM key: `oinfra` and eight lowercase hex digits.
+pub(crate) fn is_vm_key(handle: &str) -> bool {
+    handle.len() == 14
+        && handle.starts_with(crate::isolation::BRIDGE_PREFIX)
+        && handle[6..]
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// WK10: the handle of a VM is its folder's name, its key.
+fn vm_handle_of(socket_path: &Path) -> String {
+    socket_path
+        .parent()
+        .and_then(Path::file_name)
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default()
 }
 
 /// The VM's own copy of its image, beside its API socket (`<name>.sock`
@@ -1070,7 +1161,8 @@ impl VmEngine for CloudHypervisorEngine {
     }
 
     async fn start(&self, handle: &str) -> Result<(), ExecutorError> {
-        let transport = (self.transport_factory)(PathBuf::from(handle));
+        let socket = self.socket_for_handle(handle)?;
+        let transport = (self.transport_factory)(socket.clone());
         // The VM boots as its process starts (see `create_after_tap`), so it may be running already.
         let (info_status, info) = transport.request(Method::GET, "/vm.info", None).await?;
         if info_status == 200 {
@@ -1098,11 +1190,12 @@ impl VmEngine for CloudHypervisorEngine {
     }
 
     async fn stop(&self, handle: &str) -> Result<(), ExecutorError> {
-        let transport = (self.transport_factory)(PathBuf::from(handle));
+        let socket = self.socket_for_handle(handle)?;
+        let transport = (self.transport_factory)(socket.clone());
         let (status, response) = transport
             .request(Method::PUT, "/vm.shutdown", None)
             .await
-            .map_err(|error| unreachable_vmm(handle, error))?;
+            .map_err(|error| unreachable_vmm(&socket.to_string_lossy(), error))?;
         if status != 204 {
             return Err(ExecutorError::Engine(format!(
                 "cloud-hypervisor vm.shutdown returned HTTP {status}: {}",
@@ -1113,11 +1206,12 @@ impl VmEngine for CloudHypervisorEngine {
     }
 
     async fn inspect(&self, handle: &str) -> Result<VmObservation, ExecutorError> {
-        let transport = (self.transport_factory)(PathBuf::from(handle));
+        let socket = self.socket_for_handle(handle)?;
+        let transport = (self.transport_factory)(socket.clone());
         let (status, response) = transport
             .request(Method::GET, "/vm.info", None)
             .await
-            .map_err(|error| unreachable_vmm(handle, error))?;
+            .map_err(|error| unreachable_vmm(&socket.to_string_lossy(), error))?;
         if status != 200 {
             return Err(ExecutorError::Engine(format!(
                 "cloud-hypervisor vm.info returned HTTP {status}"
@@ -1141,11 +1235,12 @@ impl VmEngine for CloudHypervisorEngine {
     }
 
     async fn remove(&self, handle: &str) -> Result<(), ExecutorError> {
-        let transport = (self.transport_factory)(PathBuf::from(handle));
+        let socket = self.socket_for_handle(handle)?;
+        let transport = (self.transport_factory)(socket.clone());
         let (status, response) = match transport.request(Method::PUT, "/vm.delete", None).await {
             Ok(answer) => answer,
             // No VMM left to ask: go on and clean up what it left behind.
-            Err(error) => match unreachable_vmm(handle, error) {
+            Err(error) => match unreachable_vmm(&socket.to_string_lossy(), error) {
                 ExecutorError::NotFound(_) => (404, Vec::new()),
                 other => return Err(other),
             },
@@ -1165,25 +1260,40 @@ impl VmEngine for CloudHypervisorEngine {
                 warn!(%handle, %error, "failed to kill cloud-hypervisor process after vm.delete");
             }
         }
-        if let Err(error) = std::fs::remove_file(handle) {
+        // VH12: a restarted Agent has no record of the VMM it started, and a VMM can outlive the
+        // Agent or its record. The slot's uid is exclusive to the slot, so every process running
+        // as it is this VM's: stop them all before the slot, and so the uid, is given back.
+        if self.network.is_some() {
+            if let Ok(text) =
+                std::fs::read_to_string(super::network::slot_file(&self.sockets_dir, handle))
+            {
+                if let Ok(slot) = text.trim().parse::<u32>() {
+                    if let Some((uid, _)) = self.owner_for(Some(slot))? {
+                        kill_processes_of_uid(uid).await?;
+                    }
+                }
+            }
+        }
+        if let Err(error) = std::fs::remove_file(&socket) {
             if error.kind() != std::io::ErrorKind::NotFound {
                 warn!(%handle, %error, "failed to remove cloud-hypervisor API socket file");
             }
         }
-        remove_disk_copy(Path::new(handle));
+        remove_disk_copy(&socket);
         // ADR-079 amendment 1: the guard, seed, slot and folder go with the VMM. The slot,
         // and with it the uid, is freed only once the folder is gone.
-        self.teardown_guest(Path::new(handle)).await;
+        self.teardown_guest(&socket).await;
         // ADR-033 §5: tap teardown happens last, only after the VM itself
         // is confirmed gone -- mirrors vm.delete's own idempotency, since
         // a retried remove() for an already-torn-down VM must not error
         // just because the tap (or the map entry recording it) is
         // already gone; a missing map entry here is not itself an error,
         // it just means there is nothing left to detach.
-        if let Some(attachment) = self.taps.lock().await.remove(handle) {
-            if let Err(error) = self.tap_backend.detach(&attachment.name) {
-                warn!(%handle, tap_name = %attachment.name, %error, "failed to remove tap device after vm.delete");
-            }
+        // VH12: the tap is detached by its name, which is the handle, so a tap whose map entry an
+        // earlier Agent kept is removed too.
+        self.taps.lock().await.remove(handle);
+        if let Err(error) = self.tap_backend.detach(handle) {
+            warn!(%handle, %error, "failed to remove tap device after vm.delete");
         }
         Ok(())
     }
@@ -1672,7 +1782,8 @@ mod tests {
             }),
         );
         let handle = engine.create(&spec()).await.expect("create");
-        assert!(handle.ends_with(API_SOCKET_FILE));
+        // WK10: the handle is the VM's key, never a path.
+        assert!(is_vm_key(&handle), "handle {handle}");
         // cloud-hypervisor v55 creates the VM from its own command line, so no vm.create is sent.
         assert!(transport.calls.lock().expect("calls").is_empty());
 
@@ -1689,7 +1800,9 @@ mod tests {
             Some(format!("size={}", 1024 * MIB))
         );
         // The VM boots its own copy of the image, never the shared one.
-        let copy = PathBuf::from(&handle).with_extension("disk.qcow2");
+        let copy = engine
+            .socket_path(&spec().name)
+            .with_extension("disk.qcow2");
         assert!(args
             .iter()
             .any(|arg| arg.starts_with(&format!("path={},", copy.display()))));
@@ -1703,7 +1816,8 @@ mod tests {
             ))
         );
         assert_eq!(value_after("--console").as_deref(), Some("off"));
-        assert!(value_after("--serial").is_some_and(|value| value.starts_with("file=")));
+        // VH11: the serial console is discarded unless the operator turns it on.
+        assert_eq!(value_after("--serial").as_deref(), Some("off"));
     }
 
     /// Each VM boots its own copy of the image, so a guest cannot change
@@ -1960,10 +2074,11 @@ mod tests {
             .await
             .expect("second remove must also succeed");
 
-        // Only the first remove() found a tracked tap to detach; the
-        // second found none, which is not an error (see tap_for_handle's
-        // doc comment / remove()'s own comment).
-        assert_eq!(tap_backend.detached.lock().expect("lock").len(), 1);
+        // VH12: every remove() detaches the tap by its name, which is the handle. A tap that is
+        // already gone is not an error for the backend, so the second call detaches the same name.
+        let tap_name = crate::vm::tap::tap_device_name(&spec().name);
+        let detached = tap_backend.detached.lock().expect("lock").clone();
+        assert_eq!(detached, vec![tap_name.clone(), tap_name]);
     }
 
     #[tokio::test]
@@ -2114,5 +2229,28 @@ mod tests {
         assert_eq!(status, 200);
         let value: serde_json::Value = serde_json::from_slice(&body).expect("json body");
         assert_eq!(value["state"], "Running");
+    }
+}
+
+#[cfg(test)]
+mod handle_and_uid_tests {
+    use super::*;
+
+    #[test]
+    fn a_handle_is_a_vm_key_and_never_a_path() {
+        assert!(is_vm_key("oinfra1a2b3c4d"));
+        assert!(!is_vm_key("/var/lib/openinfra-vm/oinfra1a2b3c4d/api.sock"));
+        assert!(!is_vm_key("oinfra1A2B3C4D"));
+        assert!(!is_vm_key("oinfra1a2b3c4"));
+        assert!(!is_vm_key("oinfra1a2b3c4d/"));
+        assert!(!is_vm_key("oinfra1a2b3c4g"));
+    }
+
+    #[test]
+    fn the_processes_of_a_uid_include_this_one_and_no_other_uid() {
+        // SAFETY: getuid(2) takes no arguments and cannot fail.
+        let own = unsafe { libc::getuid() };
+        assert!(processes_running_as(own).contains(&(std::process::id() as i32)));
+        assert!(!processes_running_as(u32::MAX - 1).contains(&(std::process::id() as i32)));
     }
 }
