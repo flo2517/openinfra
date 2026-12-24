@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -681,6 +682,8 @@ type recordingStore struct {
 	retryCode           string
 	mutated             workloadapi.Workload
 	onChain             onChainAssignment
+	busySince           time.Time
+	busyWaiting         bool
 }
 
 type onChainAssignment struct {
@@ -718,6 +721,13 @@ func (s *recordingStore) RetryLater(_ context.Context, item workloadapi.Workload
 	s.retryCode = code
 	s.record("retry", item)
 	return nil
+}
+func (s *recordingStore) RetryBusy(_ context.Context, item workloadapi.Workload, _ string, _ time.Duration) error {
+	s.record("retry-busy", item)
+	return nil
+}
+func (s *recordingStore) BusyWaitSince(_ context.Context, _ string) (time.Time, bool, error) {
+	return s.busySince, s.busyWaiting, nil
 }
 func (s *recordingStore) MarkFailed(_ context.Context, item workloadapi.Workload, _, _ string) error {
 	s.record("mark-failed", item)
@@ -801,3 +811,28 @@ type stubOverlay struct{}
 
 func (stubOverlay) Attach(context.Context, string, string, string, time.Time) error { return nil }
 func (stubOverlay) Revoke(context.Context, string) error                            { return nil }
+
+// A busy refusal sent nothing: it is rescheduled without counting an attempt, and it
+// fails the workload only once its overall wait limit has passed.
+func TestBusyRefusalIsRescheduledWithoutCountingAnAttempt(t *testing.T) {
+	busy := fmt.Errorf("submit: %w", blockchainbridge.ErrRegistrarBusy)
+	item := workloadapi.Workload{WorkloadID: "w-1", AttemptCount: 9}
+
+	store := &recordingStore{}
+	worker := &Worker{store: store, retryPolicy: RetryPolicy{MaxAttempts: 10, BaseBackoff: time.Second, MaxBackoff: time.Minute, BusyLimit: time.Hour}.withDefaults()}
+	if err := worker.retry(context.Background(), item, "LEASE_NOT_FINALIZED", busy); !errors.Is(err, blockchainbridge.ErrRegistrarBusy) {
+		t.Fatalf("busy retry returned %v, want the busy cause", err)
+	}
+	if store.action != "retry-busy" {
+		t.Fatalf("busy refusal recorded %q, want retry-busy (no MarkFailed, no RetryLater)", store.action)
+	}
+
+	store = &recordingStore{busySince: time.Now().Add(-2 * time.Hour), busyWaiting: true}
+	worker = &Worker{store: store, retryPolicy: RetryPolicy{MaxAttempts: 10, BaseBackoff: time.Second, MaxBackoff: time.Minute, BusyLimit: time.Hour}.withDefaults()}
+	if err := worker.retry(context.Background(), item, "LEASE_NOT_FINALIZED", busy); err == nil {
+		t.Fatal("a wait past its limit returned nil")
+	}
+	if store.action != "mark-failed" {
+		t.Fatalf("a wait past its limit recorded %q, want mark-failed", store.action)
+	}
+}

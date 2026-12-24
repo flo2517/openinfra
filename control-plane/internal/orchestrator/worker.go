@@ -54,6 +54,11 @@ type PersistentStore interface {
 	// does not move it.
 	MarkLeased(ctx context.Context, item workloadapi.Workload, leaseID uint64, blockHash [32]byte) error
 	RetryLater(context.Context, workloadapi.Workload, string, string, time.Duration) error
+	// RetryBusy reschedules a workload whose provider account's submission line was
+	// full. It does not count an attempt (see waitForRegistrar).
+	RetryBusy(context.Context, workloadapi.Workload, string, time.Duration) error
+	// BusyWaitSince reports when the workload's current registrar wait began.
+	BusyWaitSince(context.Context, string) (time.Time, bool, error)
 	// MarkFailed is retry's terminal counterpart, used once RetryPolicy's
 	// MaxAttempts is reached: see PostgresRepository.MarkFailed's doc
 	// comment (issue #138).
@@ -218,6 +223,9 @@ type RetryPolicy struct {
 	MaxAttempts int
 	BaseBackoff time.Duration
 	MaxBackoff  time.Duration
+	// BusyLimit bounds one wait for the provider account's submission line, from its
+	// first busy refusal. Past it the workload fails instead of waiting forever.
+	BusyLimit time.Duration
 }
 
 // DefaultRetryPolicy matches providerjoin.DefaultReconcilerConfig's retry
@@ -226,7 +234,7 @@ type RetryPolicy struct {
 // ~30 minutes of doubling backoff (5s, 10s, ..., capped at 10m) across 10
 // attempts before a workload is declared FAILED.
 func DefaultRetryPolicy() RetryPolicy {
-	return RetryPolicy{MaxAttempts: 10, BaseBackoff: 5 * time.Second, MaxBackoff: 10 * time.Minute}
+	return RetryPolicy{MaxAttempts: 10, BaseBackoff: 5 * time.Second, MaxBackoff: 10 * time.Minute, BusyLimit: 30 * time.Minute}
 }
 
 func (p RetryPolicy) withDefaults() RetryPolicy {
@@ -236,6 +244,9 @@ func (p RetryPolicy) withDefaults() RetryPolicy {
 	}
 	if p.BaseBackoff <= 0 {
 		p.BaseBackoff = defaults.BaseBackoff
+	}
+	if p.BusyLimit <= 0 {
+		p.BusyLimit = defaults.BusyLimit
 	}
 	if p.MaxBackoff <= 0 {
 		p.MaxBackoff = defaults.MaxBackoff
@@ -596,6 +607,9 @@ func (w *Worker) processItem(ctx context.Context, item workloadapi.Workload) err
 // consistently with RetryLater/MarkFailed, which each independently
 // increment the persisted attempt_count by exactly one.
 func (w *Worker) retry(ctx context.Context, item workloadapi.Workload, code string, cause error) error {
+	if errors.Is(cause, blockchainbridge.ErrRegistrarBusy) {
+		return w.waitForRegistrar(ctx, item, cause)
+	}
 	attempt := item.AttemptCount + 1
 	if attempt >= w.retryPolicy.MaxAttempts {
 		terminal := fmt.Errorf("giving up after %d attempts (%s): %w", attempt, code, cause)
@@ -616,6 +630,28 @@ func (w *Worker) retry(ctx context.Context, item workloadapi.Workload, code stri
 		return fmt.Errorf("%w: %w", errOutcomeNotRecorded, err)
 	}
 	return recordedOutcome{cause}
+}
+
+// waitForRegistrar retries a workload whose provider account's submission line was full.
+// A busy refusal sent nothing, so it is not counted as an attempt and cannot exhaust
+// MaxAttempts. The wait is bounded: BusyLimit after its first refusal the workload is
+// marked FAILED with REGISTRAR_BUSY_TIMEOUT, so a tenant never waits forever.
+func (w *Worker) waitForRegistrar(ctx context.Context, item workloadapi.Workload, cause error) error {
+	since, waiting, err := w.store.BusyWaitSince(ctx, item.WorkloadID)
+	if err != nil {
+		return err
+	}
+	if waiting && time.Since(since) >= w.retryPolicy.BusyLimit {
+		terminal := fmt.Errorf("giving up after waiting %s for the provider account's submissions (REGISTRAR_BUSY): %w", w.retryPolicy.BusyLimit, cause)
+		if err := w.store.MarkFailed(ctx, item, "REGISTRAR_BUSY_TIMEOUT", terminal.Error()); err != nil {
+			return err
+		}
+		return terminal
+	}
+	if err := w.store.RetryBusy(ctx, item, cause.Error(), w.retryPolicy.BaseBackoff); err != nil {
+		return err
+	}
+	return cause
 }
 
 // backoffFor returns w.retryPolicy.BaseBackoff doubled per additional
