@@ -72,6 +72,8 @@ func run() error {
 	var ownDot, ownDoH multi
 	flags.Var(&ownDot, "own-dot", "with --own-domain: a resolver as addr:port@server-name, DNS over TLS (repeatable)")
 	flags.Var(&ownDoH, "own-doh", "with --own-domain: a resolver as an https URL, DNS over HTTPS (repeatable)")
+	var ownOperator multi
+	flags.Var(&ownOperator, "own-operator", "with --own-domain: the operator of a resolver host not in the built-in list, as host=name (repeatable; DN50)")
 	ownCheckBad := flags.String("own-check-bad", "", "with --own-domain: a name signed badly on purpose; every resolver must answer SERVFAIL")
 	ownCheckGood := flags.String("own-check-good", "", "with --own-domain: a correctly signed name; every resolver must answer with AD")
 	ownState := flags.String("own-state", "", "with --own-domain: the own-domain state file (empty keeps it in memory)")
@@ -136,7 +138,7 @@ func run() error {
 	}
 	var ownResolverList []ownname.Querier
 	if *ownDomain {
-		if ownResolverList, err = ownResolvers(ownDot, ownDoH); err != nil {
+		if ownResolverList, err = ownResolvers(ownDot, ownDoH, ownOperator); err != nil {
 			return err
 		}
 		if *ownCheckBad == "" || *ownCheckGood == "" {

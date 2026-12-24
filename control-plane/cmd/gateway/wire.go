@@ -218,20 +218,48 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 }
 
 // serve runs the app until ctx ends or one of its parts stops with an error.
+// ownStartRetry is how long the own-domain intake waits before the start check runs again (DN51).
+const ownStartRetry = 30 * time.Second
+
+// ownGate runs the own-domain start check in the background and calls begin once it passes (DN51).
+// A failing check never stops the rest of the gateway: the own-domain intake waits and tries again.
+func ownGate(ctx context.Context, logger *slog.Logger, start func(context.Context) error, retry time.Duration, begin func()) {
+	go func() {
+		for {
+			err := start(ctx)
+			if err == nil {
+				begin()
+				return
+			}
+			logger.Error("gateway: own-domain checks did not start; the own-domain intake waits and tries again", "error", err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(retry):
+			}
+		}
+	}()
+}
+
 func (a *app) serve(ctx context.Context, logger *slog.Logger) error {
 	defer a.revisions.Close()
-	if a.ownStart != nil {
-		if err := a.ownStart(ctx); err != nil {
-			return err // the own-domain checks do not start with a resolver that fails the start check
-		}
+	startOwn := func() {
+		go func() {
+			if err := http.Serve(a.ownLn, a.own.Handler()); err != nil && !errors.Is(err, context.Canceled) {
+				logger.Error("gateway: own-domain intake stopped", "error", err)
+			}
+		}()
+		go a.own.Run(ctx)
+	}
+	if a.own != nil && a.ownStart != nil {
+		ownGate(ctx, logger, a.ownStart, ownStartRetry, startOwn)
 	}
 	errs := make(chan error, 4)
 	go func() { errs <- a.intake.Serve(ctx, a.intakeLn) }()
 	go func() { errs <- a.gw.Serve(ctx) }()
 	go func() { errs <- a.builder.Run(ctx, gateway.DefaultRefreshInterval, randFloat) }()
-	if a.own != nil {
-		go func() { errs <- http.Serve(a.ownLn, a.own.Handler()) }()
-		go a.own.Run(ctx)
+	if a.own != nil && a.ownStart == nil {
+		startOwn()
 	}
 	if a.sni != nil {
 		go func() { errs <- a.sni.Serve(ctx) }()
