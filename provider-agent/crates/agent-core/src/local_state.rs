@@ -4197,3 +4197,64 @@ fn unix_now() -> u64 {
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or(0)
 }
+
+#[cfg(test)]
+mod end_retention_tests {
+    use super::*;
+
+    /// Item (no tenant known): an end with no retention entry and no tenant writes nothing, so the volume has
+    /// no entry and the sweep keeps it; the caller is told by the return value.
+    #[test]
+    fn an_end_with_no_tenant_and_no_entry_writes_nothing() {
+        let dir = std::env::temp_dir().join(format!("end-retention-{}", uuid_like()));
+        let state = LocalState::open(&dir).expect("state");
+        let id = "pgdb-00000000-0000-0000-0000-000000000001";
+        let made = state
+            .end_database_retention(id, None, true, 1_000)
+            .expect("end");
+        assert!(!made, "an end with no tenant reported a retention it could not write");
+        assert!(state
+            .volume_retentions()
+            .expect("read")
+            .iter()
+            .all(|(entry_id, _)| entry_id != id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A later end cannot shorten a retention: the first deadline and the longest chain period stay.
+    #[test]
+    fn a_later_end_keeps_the_first_deadline_and_the_longest_period() {
+        let dir = std::env::temp_dir().join(format!("end-retention-{}", uuid_like()));
+        let state = LocalState::open(&dir).expect("state");
+        let id = "pgdb-00000000-0000-0000-0000-000000000002";
+        assert!(state
+            .end_database_retention(id, Some([3u8; 32]), true, 5_000)
+            .expect("first end"));
+        assert!(state
+            .end_database_retention(id, None, false, 1_000)
+            .expect("second end"));
+        let (_, entry) = state
+            .volume_retentions()
+            .expect("read")
+            .into_iter()
+            .find(|(entry_id, _)| entry_id == id)
+            .expect("entry");
+        assert_eq!(entry.retained_until, Some(5_000));
+        assert_eq!(
+            entry.chain_period_secs,
+            DATABASE_VOLUME_RETENTION_SECS,
+            "a later never-ran end shortened the retention"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn uuid_like() -> String {
+        format!(
+            "{:?}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        )
+    }
+}

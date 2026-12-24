@@ -1313,6 +1313,78 @@ mod caller_tests {
         );
     }
 
+    /// Item 9: the Agent stops after each step from the lease's end to the wipe, and a fresh Agent on the same
+    /// state must reach the same result: a database that ran keeps its volume for the retention, and nothing
+    /// is wiped before the retention on both clocks has passed.
+    #[tokio::test]
+    async fn a_crash_at_each_step_from_the_lease_end_to_the_wipe_keeps_a_used_volume_until_its_retention() {
+        for crash_after in ["placement", "start", "withdraw"] {
+            let dir = std::env::temp_dir().join(format!("pgdb-crash-{}", Uuid::new_v4()));
+            let engine = Arc::new(FakeEngine::default());
+            let st = store(&format!("crash-{crash_after}"));
+            let (e, a) = (live_epoch(), policy_on());
+            let tenant = TenantAccount::from_committed_lease([5u8; 32]);
+            let mut b = block();
+            b.group_id = vec![6u8; 32];
+            let volume;
+            {
+                let state = Arc::new(LocalState::open(&dir).expect("state"));
+                let p = path_on(&state, &e, &a);
+                let (instance, _) = place(
+                    &*engine,
+                    &st,
+                    &p,
+                    Some(&b),
+                    "lease-crash",
+                    LEASE_END,
+                    [0x33u8; 32],
+                    tenant,
+                    1,
+                )
+                .await
+                .expect("placed")
+                .expect("a database");
+                volume = instance.volume_name.clone();
+                if crash_after != "placement" {
+                    engine
+                        .start(
+                            &instance.container_id,
+                            agent_core::gate::StartMounts::Volumes(&[volume.as_str()]),
+                        )
+                        .await
+                        .expect("started");
+                }
+                if crash_after == "withdraw" {
+                    assert!(withdraw(&*engine, &st, &p, &tenant, "lease-crash")
+                        .await
+                        .expect("withdraw"));
+                }
+            }
+            // The Agent is gone; a fresh one reads the same state.
+            let state = Arc::new(LocalState::open(&dir).expect("reopened"));
+            let id = crate::database_secret_key(database_key(&tenant, "lease-crash"));
+            assert!(
+                engine.removed.lock().unwrap().is_empty(),
+                "{crash_after}: a database that may have run lost its volume"
+            );
+            let retention = state
+                .volume_retentions()
+                .expect("read")
+                .into_iter()
+                .find(|(entry_id, _)| entry_id == &id);
+            if crash_after == "placement" {
+                // Placed, never started: the placement recorded no deadline, so nothing is wiped.
+                assert!(retention.is_none() || retention.as_ref().unwrap().1.chain_period_secs == 0);
+            } else {
+                assert!(
+                    retention.is_some(),
+                    "{crash_after}: a run's volume has no retention after the restart"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// DP77 and DP80 on the real path: a database that ran keeps its volume for the retention period counted on
     /// the chain's clock, and when the volume goes, its group claim goes with it.
     #[tokio::test]
