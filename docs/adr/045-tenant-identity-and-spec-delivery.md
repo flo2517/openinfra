@@ -876,6 +876,9 @@ The caller pays the normal fee. Nothing is burned: nobody else's capacity was he
 No storage changes and there is no migration. A lease whose `end` passed by itself needs no closing: it can no
 longer be activated, and its escrow is refundable after the window.
 
+An Agent in `pull` mode stops the container of a closed lease by itself. In `verify` and `off` nothing watches the
+lease: without a stop from the Control Plane the container runs until the end planned in its deploy request.
+
 ### Tests
 
 The consumer closes at once, anyone else only from the timeout on. Refused for a scheduled id, an `Active`,
