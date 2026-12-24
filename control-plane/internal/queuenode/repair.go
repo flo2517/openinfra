@@ -62,8 +62,9 @@ func (l *repairLimits) allow(now time.Time, caller [32]byte) bool {
 // replica set must be the one the admission committed to, and the caller must be one of its
 // providers. The producer's own caller identity is not checked here yet (open point).
 func (n *Node) repairCaller(queueID []byte, replicaSet [][]byte, certRaw []byte, req callerauth.Request) (*queueregistry.Admitted, error) {
-	// QG83 and QG91, in this order: membership from memory, then the caller limit, then the replay record,
-	// and only then any chain read. A stranger is refused before it spends a limit or fills the replay log.
+	// QG83, QG91 and QG98, in this order: membership from memory and the node-key match, then the chain
+	// read that verifies the certificate, and only then the caller limit and the replay record. A request
+	// that does not verify spends neither.
 	if n.cfg.Admissions == nil {
 		return nil, status.Error(codes.PermissionDenied, "no queue admission is configured")
 	}
@@ -101,12 +102,6 @@ func (n *Node) repairCaller(queueID []byte, replicaSet [][]byte, certRaw []byte,
 	if req.Account != cert.NodeKey {
 		return nil, status.Error(codes.PermissionDenied, "request is not signed by the certificate's node key")
 	}
-	if !n.repairLimit.allow(n.cfg.Now(), req.Account) {
-		return nil, status.Error(codes.ResourceExhausted, "repair requests are rate limited")
-	}
-	if err := n.replay.take(replayKey(req), req.ExpiresAt, uint64(n.cfg.Now().Unix())); err != nil {
-		return nil, status.Error(codes.PermissionDenied, err.Error())
-	}
 	// The chain read: the certificate must verify under the provider's present key at the finalized head.
 	if n.cfg.PresentKey == nil {
 		return nil, status.Error(codes.FailedPrecondition, "no present-key reader: repair refused")
@@ -116,6 +111,14 @@ func (n *Node) repairCaller(queueID []byte, replicaSet [][]byte, certRaw []byte,
 		return nil, status.Error(codes.Unavailable, "the provider's present key cannot be read; refusing")
 	}
 	if err := queuereplica.Verify(cert, n.cfg.Genesis, cert.Provider, key, n.cfg.Now()); err != nil {
+		return nil, status.Error(codes.PermissionDenied, err.Error())
+	}
+	// QG98: only a certificate that verifies counts against the limit and fills the replay log, so a
+	// forged certificate that names a member cannot use up the repair limit for the real replicas.
+	if !n.repairLimit.allow(n.cfg.Now(), req.Account) {
+		return nil, status.Error(codes.ResourceExhausted, "repair requests are rate limited")
+	}
+	if err := n.replay.take(replayKey(req), req.ExpiresAt, uint64(n.cfg.Now().Unix())); err != nil {
 		return nil, status.Error(codes.PermissionDenied, err.Error())
 	}
 	if err := a.Current(n.cfg.Registry); err != nil {

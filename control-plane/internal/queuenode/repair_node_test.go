@@ -232,3 +232,32 @@ func repairCertFor(t *testing.T, f *fixture, providerKey ed25519.PrivateKey, acc
 	}
 	return priv, raw
 }
+
+// QG98: a stranger's forged certificate names a real member as its provider, with the stranger's
+// own node key, signed by the stranger. Membership and the node-key match pass, but the certificate
+// does not verify, so the request must not spend the node's repair limit: a real replica still answers.
+func TestForgedCertificatesCannotUseUpTheRepairLimit(t *testing.T) {
+	f, set, _ := repairFixture(t)
+	_, strangerKey, _ := ed25519.GenerateKey(rand.Reader)
+	pub, nodePriv, _ := ed25519.GenerateKey(rand.Reader)
+	c := queuereplica.Certificate{Genesis: f.genesis, Provider: f.account, Purpose: queuereplica.Purpose,
+		IssuedAt: uint64(f.now.Add(-time.Minute).Unix()), NotAfter: uint64(f.now.Add(time.Hour).Unix())}
+	copy(c.NodeKey[:], pub)
+	copy(c.Signature[:], ed25519.Sign(strangerKey, queuereplica.Message(c)))
+	forged, err := queuereplica.MarshalCertificate(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var challenge [32]byte
+	for i := 0; i < repairPerCallerPerMinute+50; i++ {
+		var resp queuev1.RepairAnswerResponse
+		req := f.answerReq(1, challenge, set)
+		req.ReplicaCertificate = forged
+		err := f.signed(t, PathRepairAnswer, req, &resp, nodePriv, 8)
+		wantCode(t, err, codes.PermissionDenied, "forged certificate")
+	}
+	var resp queuev1.RepairAnswerResponse
+	if err := f.signed(t, PathRepairAnswer, f.answerReq(1, challenge, set), &resp, f.repairKey, 7); err != nil || !resp.Found {
+		t.Fatalf("a real replica was blocked by forged certificates: found=%v err=%v", resp.Found, err)
+	}
+}
