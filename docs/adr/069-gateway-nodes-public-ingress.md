@@ -330,12 +330,12 @@ Closing, and when:
 
 - The lease is not Active, or its end has passed (chain): the route is refused at the next refresh, and open connections are closed. The bound is two finalized blocks plus one refresh, as ADR-069 §4 requires.
 - A newer valid record gives another address: open connections are closed at the next refresh.
-- The chain view is too old: more than 20 blocks behind the finalized head, or the finalized head has not advanced for 60 s. No new connection, and open connections are closed at that limit. A gateway kept from the chain cannot tell how far behind it is, so both halves are needed; without this, it would keep a revoked route open.
+- The chain view is too old: the finalized view is more than 90 s old by the gateway's clock (60 s, which is 20 blocks at 3 s, plus a 30 s allowance for clock and finality), or the finalized head has not advanced for 60 s. No new connection, and open connections are closed at that limit. The view's age is the chain's own time (Timestamp.Now at the pinned head) measured against the gateway's clock, so a gateway needs a synchronised clock. A view dated more than 30 s after the gateway's clock also closes the routes. A gateway whose clock is wrong by more than 30 s fails closed in both directions: it refuses tenants until its clock is corrected rather than route what the chain would not. The log names the rule that closed the routes and the measured age or offset. Both halves are needed: a gateway kept from the chain cannot tell how far behind it is, and without this it would keep a revoked route open.
 - The provider's present key changed: no new connection until a record under the new key is held. Open connections are closed if none is held within 300 s.
 - A challenge fails on a refresh: the route is refused and open connections are closed.
 - The fingerprint changes for a lease: that lease's connections are closed, a new challenge is started, and the change is logged.
 
-During a mailbox outage the held address keeps serving open connections and their challenges, and opens nothing new. A mailbox outage closes nothing. The record is only the address; the chain and the challenge decide access, so open connections keep running while the lease is Active and the challenge holds. A mailbox that hides or delays a record can stop new connections after at most an hour (the lifetime), and cannot redirect traffic.
+During a mailbox outage the held address keeps serving open connections and their challenges, and opens nothing new. A mailbox outage closes nothing while the held record is still valid. A record is valid for 3600 s from its signed_at; once it lapses the gateway has no proof left, so the lease's route and its open connections close. A mailbox outage longer than the time left on the last record received therefore closes the lease. The Agent renews at 2400 s of a record's age, leaving 1200 s of margin (see Amendment 3, "Who publishes, and when"). The record is only the address; the chain and the challenge decide access, so open connections keep running while the lease is Active and the challenge holds. A mailbox that hides or delays a record can stop new connections after at most an hour (the lifetime), and cannot redirect traffic.
 
 ## Strength of the fingerprint
 
@@ -370,8 +370,8 @@ No pallet storage, no lease hook, no spec bump for the address. Needed from the 
 - A held record is refused when the present key no longer matches.
 - A record past its lifetime, or a lease past its end, opens no route.
 - A port that differs from the declaration's port is refused.
-- A failed challenge on refresh closes open connections; a mailbox outage closes none.
-- A chain view more than 20 blocks behind closes open connections and admits no new one.
+- A failed challenge on refresh closes open connections; a mailbox outage closes none while the record is valid; a lapsed record closes its lease and the lease's connections.
+- A chain view older than 90 s by the gateway's clock, or dated more than 30 s after it, closes open connections and admits no new one. The gateway's clock must be synchronised (for example by NTP).
 - A changed fingerprint closes the lease's connections and starts a new challenge.
 - An unproven address receives no more challenges than the rate bound allows.
 
