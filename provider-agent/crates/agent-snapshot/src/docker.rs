@@ -194,7 +194,13 @@ impl Runtime for DockerRuntime {
         let mut out = Vec::new();
         for summary in list {
             let Some(id) = summary.id else { continue };
-            let info = self.inspect(&id)?;
+            // A container the daemon removed after the listing cannot write: skip it,
+            // rather than failing the pass over a container that is no longer there.
+            let info = match self.inspect(&id) {
+                Ok(info) => info,
+                Err(e) if e == CONTAINER_GONE => continue,
+                Err(e) => return Err(e),
+            };
             let running = info.state.as_ref().and_then(|s| s.running).unwrap_or(false);
             let paused = info.state.as_ref().and_then(|s| s.paused).unwrap_or(false);
             if !running && !paused {
