@@ -674,9 +674,12 @@ impl VmExecutor {
     /// VH21: the name the key's name file holds, if any. A file that cannot be read is an error,
     /// not "nothing here": a VMM may still run under that key.
     fn name_held_by(&self, key: &str) -> Result<Option<String>, ExecutorError> {
-        // Only a VM key has a name record; any other handle (a test double's path) holds nothing.
+        // A recorded handle is always a VM key, since the engine makes only keys. Anything else is a
+        // damaged record: it is an error, so no path goes on past it as if its VM were not there.
         if !cloud_hypervisor::is_vm_key(key) {
-            return Ok(None);
+            return Err(ExecutorError::Engine(format!(
+                "the recorded VM handle {key} is not a VM key"
+            )));
         }
         match std::fs::read_to_string(cloud_hypervisor::name_file(
             &self.settings.vm_sockets_dir,
@@ -840,7 +843,13 @@ impl VmExecutor {
             if record.runtime != WorkloadRuntime::Vm || record.phase == WorkloadPhase::Stopped {
                 continue;
             }
-            self.disown_stale_handle(&mut record)?;
+            if let Err(error) = self.disown_stale_handle(&mut record) {
+                // A damaged record must not stop the Agent from starting (VH22): it stays Stopping.
+                warn!(workload_id = %record.workload_id, %error, "a recorded VM handle is damaged; it is left for a later pass");
+                record.phase = WorkloadPhase::Stopping;
+                self.state.store_workload(&record)?;
+                continue;
+            }
             let Some(handle) = record.vm_handle.clone() else {
                 // An Agent killed between spawn and record can leave a VMM with no handle. Its VM is
                 // removed by the name its key holds (VH19), so it does not run past its lease.
@@ -1210,7 +1219,8 @@ mod tests {
                 .push(spec.clone());
             let mut next_id = self.next_id.lock().expect("next id lock");
             *next_id += 1;
-            let handle = format!("/tmp/fake-vm-{next_id}.sock", next_id = *next_id);
+            // A key in the real form, so the test double takes the same path as the engine.
+            let handle = format!("oinfra{next_id:08x}", next_id = *next_id);
             self.observations.lock().expect("observations lock").insert(
                 handle.clone(),
                 VmObservation {
@@ -1857,6 +1867,36 @@ mod tests {
         );
     }
 
+    // A recorded handle that is not a VM key is damaged: stop is an error and no VM is touched.
+    #[tokio::test]
+    async fn stop_refuses_a_damaged_recorded_key_and_touches_no_vm() {
+        let directory = tempfile::tempdir().expect("directory");
+        let cache = tempfile::tempdir().expect("cache");
+        let engine = Arc::new(FakeVmEngine::default());
+        let (bytes, digest) = image_fixture();
+        let vm_executor = executor(
+            engine.clone(),
+            directory.path(),
+            bytes,
+            4,
+            cache.path().to_path_buf(),
+        );
+        let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        vm_executor.deploy(request.clone()).await.expect("deploy");
+        let mut record = vm_executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        record.vm_handle = Some("/etc/damaged".to_string());
+        vm_executor.state.store_workload(&record).expect("store");
+        engine.stopped.lock().expect("stopped").clear();
+        engine.removed.lock().expect("removed").clear();
+
+        assert!(vm_executor.stop(&request.workload_id).await.is_err());
+        assert!(engine.stopped.lock().expect("stopped").is_empty());
+        assert!(engine.removed.lock().expect("removed").is_empty());
+    }
+
     // An Agent killed between spawn and record leaves a VMM with no handle. recover() removes it by
     // the name its key holds, so the VMM does not run past its lease, and closes the record.
     // A VM whose data stays, whose shutdown fails: its VMM is killed, and nothing it left (folder,
@@ -2139,7 +2179,7 @@ mod tests {
             .lock()
             .expect("rate limit failures lock")
             .insert(
-                "/tmp/fake-vm-1.sock".to_string(),
+                "oinfra00000001".to_string(),
                 "tc: RTNETLINK answers: Permission denied".to_string(),
             );
         let vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
@@ -2151,7 +2191,7 @@ mod tests {
             .await
             .expect("deploy must succeed despite the tc failure");
 
-        assert_eq!(handle, "/tmp/fake-vm-1.sock");
+        assert_eq!(handle, "oinfra00000001");
         let record = vm_executor
             .state
             .workload(&request.workload_id)
@@ -2174,7 +2214,7 @@ mod tests {
             .lock()
             .expect("rate limit failures lock")
             .insert(
-                "/tmp/fake-vm-1.sock".to_string(),
+                "oinfra00000001".to_string(),
                 "tc: RTNETLINK answers: Permission denied".to_string(),
             );
         let mut request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
@@ -2208,7 +2248,7 @@ mod tests {
             .rate_limit_failures
             .lock()
             .expect("rate limit failures lock")
-            .remove("/tmp/fake-vm-1.sock");
+            .remove("oinfra00000001");
         let recovered = executor(engine.clone(), directory.path(), bytes, 4, cache);
         recovered.recover().await.expect("recover");
 
