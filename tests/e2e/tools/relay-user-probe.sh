@@ -30,13 +30,23 @@ c, _ = s.accept()
 c.sendall(b"agent-says-hello\n")
 c.close()
 '
-relay_run_agent "$relay_user" python3 -c "$agent_py" "$sock" &
+agent_log="$(mktemp)"
+relay_run_agent "$relay_user" python3 -c "$agent_py" "$sock" >"$agent_log" 2>&1 &
 agent_pid=$!
-for _ in $(seq 1 50); do
+for _ in $(seq 1 150); do
   [[ -S "$sock" ]] && break
   sleep 0.2
 done
-[[ -S "$sock" ]] || { echo "PROBE FAIL: the Agent did not open its socket" >&2; exit 1; }
+if [[ ! -S "$sock" ]]; then
+  echo "PROBE FAIL: the Agent did not open its socket" >&2
+  echo "--- caller: $(id)" >&2
+  echo "--- folder: $(ls -ld "$dir" 2>&1)" >&2
+  echo "--- group $relay_user: $(getent group "$relay_user" 2>&1)" >&2
+  echo "--- agent process: $(ps -o pid,user,group,args -p "$agent_pid" 2>&1 || true)" >&2
+  echo "--- agent output:" >&2
+  cat "$agent_log" >&2 || true
+  exit 1
+fi
 
 got="$(relay_as "$relay_user" python3 -c \
   'import socket, sys
