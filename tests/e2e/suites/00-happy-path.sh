@@ -98,7 +98,7 @@ deploy_mailbox_port=28100
 deploy_mailbox_pid=$!
 register_cleanup "kill $deploy_mailbox_pid >/dev/null 2>&1 || true; wait $deploy_mailbox_pid 2>/dev/null || true"
 deploy_agent_dir="$(mktemp -d)"
-deploy_provider_id="$(start_chain_mode_agent "$deploy_agent_dir" 50098 "$deploy_chain_spec" "$deploy_agent_dir/agent.pid" "pull" "http://127.0.0.1:${deploy_mailbox_port}")" \
+deploy_provider_id="$(E2E_AGENT_ZONE=e2e-zone-a start_chain_mode_agent "$deploy_agent_dir" 50098 "$deploy_chain_spec" "$deploy_agent_dir/agent.pid" "pull" "http://127.0.0.1:${deploy_mailbox_port}")" \
   || fail "deploy agent failed to join/start in pull"
 
 create_user_output="$("$E2E_BIN_DIR/controlplane-admin" create-user "e2e-happy-path")"
@@ -117,7 +117,7 @@ docker pull -q "$deploy_image" >/dev/null
 deploy_image_ref="$(docker inspect --format='{{index .RepoDigests 0}}' "$deploy_image")"
 
 cd "$repo_root"
-submit_output="$(OPENINFRA_API_KEY="$deploy_api_key" "$E2E_BIN_DIR/workloadctl" submit "$deploy_image_ref" 0.1 64 0 300)"
+submit_output="$(OPENINFRA_API_KEY="$deploy_api_key" "$E2E_BIN_DIR/workloadctl" submit "$deploy_image_ref" 0.1 64 0 300 --zone e2e-zone-a)"
 deploy_workload_id="$(sed -n 's/^workload_id: //p' <<<"$submit_output")"
 [[ "$deploy_workload_id" =~ ^[0-9a-f-]{36}$ ]] || fail "submit did not return a workload_id"
 grep -q "state: WORKLOAD_STATE_REQUESTED" <<<"$submit_output" || fail "submit did not report REQUESTED"
@@ -183,13 +183,19 @@ for _ in $(seq 1 50); do
   (exec 3<>"/dev/tcp/127.0.0.1/$hang_port") 2>/dev/null && break
   sleep 0.2
 done
+# The other tenant's workload runs on a second Agent that this suite owns, in
+# its own zone: the two Agents share no lock, and each workload lands only on
+# its own Agent (a zoned workload is placed only in that zone).
+hang_agent_dir="$(mktemp -d)"
+hang_agent_provider_id="$(E2E_AGENT_ZONE=e2e-zone-b start_chain_mode_agent "$hang_agent_dir" 50099 "$deploy_chain_spec" "$hang_agent_dir/agent.pid" "pull" "http://127.0.0.1:${deploy_mailbox_port}")" \
+  || fail "second agent failed to join/start in pull"
 noisy_output="$("$E2E_BIN_DIR/controlplane-admin" create-user "e2e-happy-path-noisy")"
 noisy_user_id="$(sed -n 's/^user_id: //p' <<<"$noisy_output")"
 noisy_api_key="$(sed -n 's/^api_key: //p' <<<"$noisy_output" | awk '{print $1}')"
 [[ "$noisy_user_id" =~ ^[0-9a-f-]{36}$ ]] || fail "create-user did not return a user_id for the second tenant"
 register_cleanup "psql_exec \"DELETE FROM api_keys WHERE user_id='$noisy_user_id'; DELETE FROM users WHERE user_id='$noisy_user_id';\" >/dev/null 2>&1 || true"
 noisy_image="127.0.0.1:${hang_port}/hang@sha256:$(printf 'a%.0s' $(seq 1 64))"
-noisy_submit="$(OPENINFRA_API_KEY="$noisy_api_key" "$E2E_BIN_DIR/workloadctl" submit "$noisy_image" 0.1 64 0 300)"
+noisy_submit="$(OPENINFRA_API_KEY="$noisy_api_key" "$E2E_BIN_DIR/workloadctl" submit "$noisy_image" 0.1 64 0 300 --zone e2e-zone-b)"
 noisy_workload_id="$(sed -n 's/^workload_id: //p' <<<"$noisy_submit")"
 [[ "$noisy_workload_id" =~ ^[0-9a-f-]{36}$ ]] || fail "submit did not return a workload_id for the second tenant"
 register_cleanup "psql_exec \"DELETE FROM workloads WHERE workload_id='$noisy_workload_id';\" >/dev/null 2>&1 || true"
