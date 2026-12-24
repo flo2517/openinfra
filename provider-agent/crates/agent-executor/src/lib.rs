@@ -4192,6 +4192,28 @@ impl DockerExecutor {
         }
     }
 
+    /// Forgets the last readings of a workload about to start: the time it was
+    /// stopped lies between them and the next one, and is not billed. A sample
+    /// under way ends first, or it would put its reading back.
+    async fn new_usage_baseline(&self, workload_id: &str) {
+        let sampling = Arc::clone(
+            self.sampling
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entry(workload_id.to_string())
+                .or_default(),
+        );
+        let _one_at_a_time = sampling.lock().await;
+        self.usage_meters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(workload_id);
+        self.network_meters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(workload_id);
+    }
+
     /// Starts an existing container and reports success only once Docker says
     /// it runs, under its rate limit and security rules.
     async fn start_and_confirm(
@@ -4207,6 +4229,7 @@ impl DockerExecutor {
         record.rate_limited = false;
         record.security_groups_applied = false;
         self.save_workload(record)?;
+        self.new_usage_baseline(&record.workload_id).await;
         // The workload's own named volumes: a pass that reads one holds it.
         let volume_names: Vec<&str> = record
             .volume_mounts
@@ -8584,6 +8607,63 @@ mod tests {
             .await
             .expect("sample");
         assert_eq!(sample.network_egress_mb, 6);
+    }
+
+    /// Stopped after one minute, started again three minutes later: the reading
+    /// at five minutes does not bill the time in between.
+    #[tokio::test]
+    async fn the_time_a_crashed_workload_was_stopped_is_not_billed() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = tenant_executor(engine.clone(), directory.path());
+        let request = new_request();
+        let workload_id = request.workload_id.clone();
+        let id = executor
+            .deploy_for_tenant(request, tenant(1))
+            .await
+            .expect("deploy");
+        executor
+            .state
+            .set_verified_deploy(&workload_id, &id, verified())
+            .expect("commitment");
+        let read = |cpu_seconds: u64| {
+            *engine.usage_reading.lock().expect("usage reading lock") = Some(ContainerUsage {
+                cpu_total_ns: cpu_seconds * 1_000_000_000,
+                memory_bytes: Some(512 * 1024 * 1024),
+            });
+        };
+        let now = 1_700_000_000;
+        let used = |sample: Result<UsageSample>| {
+            let sample = sample.expect("sample");
+            (sample.cpu_core_seconds, sample.ram_mb_seconds)
+        };
+        read(10);
+        assert_eq!(
+            used(executor.usage_summary(&workload_id, now, 3600).await),
+            (0, 0)
+        );
+
+        set_exited(&engine, &id);
+        assert_eq!(
+            executor.note_exits(Some(&id)).await.expect("check"),
+            std::slice::from_ref(&workload_id)
+        );
+        assert!(executor
+            .restart_kept(&workload_id, tenant(1).account())
+            .await
+            .expect("restart"));
+
+        // Its counter started from zero and is already past the last reading.
+        read(20);
+        assert_eq!(
+            used(executor.usage_summary(&workload_id, now + 300, 3600).await),
+            (0, 0)
+        );
+        read(25);
+        assert_eq!(
+            used(executor.usage_summary(&workload_id, now + 360, 3600).await),
+            (5, 512 * 60)
+        );
     }
 
     /// What a container used before the Agent restarted is already in the stored
