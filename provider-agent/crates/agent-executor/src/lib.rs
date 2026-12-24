@@ -2580,6 +2580,8 @@ struct PullEntry {
     tenant: Option<[u8; 32]>,
     cancel: tokio::sync::watch::Sender<PullCancel>,
     since: tokio::time::Instant,
+    /// CP2: the last ask for this deployment; an ask that does not come for UNASKED_PULL_LIMIT cancels it.
+    last_asked: tokio::time::Instant,
 }
 
 /// How a pull ends early: a Stop of its workload, or a newer deployment taking its place (PQ3c).
@@ -2589,6 +2591,8 @@ enum PullCancel {
     Running,
     Stopped,
     Evicted,
+    /// CP2: no ask came for UNASKED_PULL_LIMIT.
+    Abandoned,
 }
 
 /// Image pulls at once on this Agent, and how many of them one tenant may hold.
@@ -2596,6 +2600,15 @@ const MAX_PULLS_IN_FLIGHT: usize = 4;
 const MAX_PULLS_PER_TENANT: usize = 2;
 /// A pull at least this old can give its place to a newcomer when the Agent's pulls are full (PQ3c).
 const PULL_EVICT_AGE: Duration = Duration::from_secs(60);
+/// CP2: the answer to an ask while this deployment's image is still pulling. The Control Plane matches
+/// this text (agentPullingMessage, ErrAgentPulling): the two must stay in step.
+pub const PULLING_MESSAGE: &str = "the image pull for this deployment is in progress";
+/// CP2: a background pull that no ask has come for this long is cancelled; its record is withdrawn when
+/// this deployment created it. A failed background pull is kept for the next ask, for PULL_OUTCOME_TTL.
+const UNASKED_PULL_LIMIT: Duration = Duration::from_secs(90);
+const UNASKED_CHECK: Duration = Duration::from_secs(5);
+const PULL_OUTCOME_TTL: Duration = Duration::from_secs(600);
+const MAX_PULL_OUTCOMES: usize = 64;
 
 /// Whether a pull still holds its place (it has not been evicted).
 fn live(pull: &PullEntry) -> bool {
@@ -2651,6 +2664,8 @@ pub struct DockerExecutor {
     operation_lock: std::sync::Arc<Mutex<()>>,
     /// Pulls in progress, by workload. Filled under `operation_lock`; each pull removes itself when it ends.
     pulls: std::sync::Mutex<HashMap<String, PullEntry>>,
+    /// CP2: the failure of a background pull, for the next ask of the same deployment (kept once).
+    pull_outcomes: std::sync::Mutex<HashMap<String, (String, tokio::time::Instant)>>,
     /// Told when a workload's container runs and when it ends (ADR-053). `None` = no observer.
     observer: Option<Arc<dyn WorkloadObserver>>,
     /// The workloads the observer was told are running, so an end is told once.
@@ -2879,6 +2894,7 @@ impl DockerExecutor {
             image_layers: None,
             operation_lock: std::sync::Arc::new(Mutex::new(())),
             pulls: Default::default(),
+            pull_outcomes: Default::default(),
             observer: None,
             observed: std::sync::Mutex::new(std::collections::HashMap::new()),
             deleting_volumes: VolumeSet::default(),
@@ -2908,6 +2924,7 @@ impl DockerExecutor {
             image_layers: None,
             operation_lock: std::sync::Arc::new(Mutex::new(())),
             pulls: Default::default(),
+            pull_outcomes: Default::default(),
             observer: None,
             observed: std::sync::Mutex::new(std::collections::HashMap::new()),
             deleting_volumes: VolumeSet::default(),
@@ -5121,6 +5138,22 @@ impl DockerExecutor {
                 .pull_outside_lock(&workload_id, &image, cancelled)
                 .await
             {
+                if *state.borrow() == PullCancel::Abandoned {
+                    // CP2: no ask came for UNASKED_PULL_LIMIT. A record this deployment created is taken
+                    // back, so it holds nothing; any other record is failed, and its failure is kept for the next ask.
+                    let _guard = self.operation_lock.lock().await;
+                    if created {
+                        if let Err(undo) = self.state.withdraw_unstarted(&workload_id) {
+                            warn!(workload_id = %workload_id, %undo, "the abandoned pull's record is not taken back");
+                        }
+                    } else {
+                        self.fail_unstarted(&workload_id)?;
+                    }
+                    return Err(ExecutorError::Engine(format!(
+                        "no request came for the image pull of workload {workload_id} for {UNASKED_PULL_LIMIT:?}; the deployment is given up for now"
+                    ))
+                    .into());
+                }
                 if *state.borrow() == PullCancel::Evicted {
                     // PQ3c/PQ9: a newer deployment took this pull's place. Busy, not failed. A record
                     // this deployment created for itself is taken back, so it holds no slot.
@@ -5142,6 +5175,78 @@ impl DockerExecutor {
         }
         let _guard = self.operation_lock.lock().await;
         self.deploy_locked(request, tenant).await
+    }
+
+    /// CP2: the pull and the deploy of a deployment whose pulling answer already went out. A failure
+    /// is kept for the next ask, unless the deployment was stopped or its record is gone.
+    fn spawn_pull_deploy(self: &Arc<Self>, req: DeployRequest, pull: PullStart) {
+        let executor = Arc::clone(self);
+        let workload_id = req.workload_id.clone();
+        let watcher = Arc::clone(self);
+        let watched = workload_id.clone();
+        tokio::spawn(async move { watcher.cancel_unasked_pull(&watched).await });
+        tokio::spawn(async move {
+            let result = executor.finish_deploy(req, None, Some(pull)).await;
+            if let Err(error) = &result {
+                if !error.is::<agent_api::BusyRefusal>() && executor.record_wanted(&workload_id) {
+                    executor.keep_pull_outcome(&workload_id, format!("{error:#}"));
+                }
+                executor.release_after_failure(&workload_id).await;
+            }
+        });
+    }
+
+    /// CP2: cancels a pull that no ask has come for, once it is UNASKED_PULL_LIMIT old without one.
+    async fn cancel_unasked_pull(&self, workload_id: &str) {
+        loop {
+            tokio::time::sleep(UNASKED_CHECK).await;
+            let pulls = self.pulls.lock().expect("pulls lock");
+            match pulls.get(workload_id) {
+                None => return,
+                Some(pull) if pull.last_asked.elapsed() >= UNASKED_PULL_LIMIT => {
+                    let _ = pull.cancel.send_replace(PullCancel::Abandoned);
+                    return;
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    /// CP2: whether a deployment's record still wants a start: it is there, and it is not being stopped.
+    fn record_wanted(&self, workload_id: &str) -> bool {
+        self.state.workload(workload_id).is_ok_and(|record| {
+            !matches!(
+                record.phase,
+                WorkloadPhase::Stopping | WorkloadPhase::Stopped
+            )
+        })
+    }
+
+    /// CP2: keeps a background pull's failure for the next ask of its deployment (at most MAX_PULL_OUTCOMES).
+    fn keep_pull_outcome(&self, workload_id: &str, reason: String) {
+        let now = tokio::time::Instant::now();
+        let mut outcomes = self.pull_outcomes.lock().expect("pull outcomes lock");
+        outcomes.retain(|_, (_, at)| now.duration_since(*at) < PULL_OUTCOME_TTL);
+        if outcomes.len() >= MAX_PULL_OUTCOMES {
+            let oldest = outcomes
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(id, _)| id.clone());
+            if let Some(oldest) = oldest {
+                outcomes.remove(&oldest);
+            }
+        }
+        outcomes.insert(workload_id.to_string(), (reason, now));
+    }
+
+    /// CP2: the kept failure of a deployment's background pull, handed out once.
+    fn take_pull_outcome(&self, workload_id: &str) -> Option<String> {
+        let (reason, at) = self
+            .pull_outcomes
+            .lock()
+            .expect("pull outcomes lock")
+            .remove(workload_id)?;
+        (tokio::time::Instant::now().duration_since(at) < PULL_OUTCOME_TTL).then_some(reason)
     }
 
     /// A deploy that failed may have left a network nothing is on. Released under the lock (PQ2): a
@@ -5202,18 +5307,11 @@ impl DockerExecutor {
         let workload_id = candidate.workload_id.clone();
         // One deployment of a workload at a time. A refusal here does not touch the record, which
         // belongs to the deployment in flight.
-        if self
-            .pulls
-            .lock()
-            .expect("pulls lock")
-            .contains_key(&workload_id)
-        {
-            // Busy, not failed: the deployment in flight owns the record, and the Control Plane waits
-            // for this one without counting an attempt.
-            return Err(agent_api::BusyRefusal(format!(
-                "workload {workload_id} is already being deployed; try again"
-            ))
-            .into());
+        if let Some(pull) = self.pulls.lock().expect("pulls lock").get_mut(&workload_id) {
+            // CP2: busy, not failed: the deployment in flight owns the record and its pull. The ask is
+            // noted, so the pull is not taken for unasked.
+            pull.last_asked = tokio::time::Instant::now();
+            return Err(agent_api::BusyRefusal(PULLING_MESSAGE.to_string()).into());
         }
         let needs_pull = !image_held
             && self.state.workload(&workload_id).map_or(true, |record| {
@@ -5260,6 +5358,7 @@ impl DockerExecutor {
                 tenant: candidate.tenant,
                 cancel,
                 since: tokio::time::Instant::now(),
+                last_asked: tokio::time::Instant::now(),
             },
         );
         Ok(Some(PullStart {
@@ -5379,21 +5478,35 @@ impl Executor for DockerExecutor {
     /// The place is taken under the lock here; the pull and the start are the returned future.
     async fn begin_deploy(self: Arc<Self>, req: DeployRequest) -> DeployFinish {
         let workload_id = req.workload_id.clone();
+        // CP2: the failure of an earlier background pull goes to this ask, once. It is an attempt.
+        if let Some(reason) = self.take_pull_outcome(&workload_id) {
+            return Box::pin(
+                async move { Err(anyhow::Error::from(ExecutorError::Engine(reason))) },
+            );
+        }
         let image_held = self.image_held_locally(&req).await;
         let reserved = {
             let _guard = self.operation_lock.lock().await;
             self.reserve_before_pull(&req, None, image_held)
         };
-        Box::pin(async move {
-            let result = match reserved {
-                Ok(pull) => self.finish_deploy(req, None, pull).await,
-                Err(error) => Err(error),
-            };
-            if result.is_err() {
-                self.release_after_failure(&workload_id).await;
+        match reserved {
+            // CP2: a deploy that needs its pull answers at once; the pull and the deploy go on in the
+            // background, and the next ask finds them (the pulling answer, or the kept outcome).
+            Ok(Some(pull)) => {
+                self.spawn_pull_deploy(req, pull);
+                Box::pin(async { Err(agent_api::BusyRefusal(PULLING_MESSAGE.to_string()).into()) })
             }
-            result
-        })
+            reserved => Box::pin(async move {
+                let result = match reserved {
+                    Ok(pull) => self.finish_deploy(req, None, pull).await,
+                    Err(error) => Err(error),
+                };
+                if result.is_err() {
+                    self.release_after_failure(&workload_id).await;
+                }
+                result
+            }),
+        }
     }
 
     async fn check_deploy(&self, req: &DeployRequest) -> anyhow::Result<()> {
@@ -5974,6 +6087,8 @@ mod tests {
         // The image pulls in order, and the images whose pull never answers.
         pulls_started: StdMutex<Vec<String>>,
         hanging_pulls: StdMutex<Vec<String>>,
+        // CP2: the images whose pull is refused at once.
+        failing_pulls: StdMutex<Vec<String>>,
         // ADR-077: image references Docker holds, removed ones, and removals it refuses.
         image_refs: StdMutex<Vec<String>>,
         removed_images: StdMutex<Vec<String>>,
@@ -6050,6 +6165,10 @@ mod tests {
 
     impl FakeEngine {
         /// Makes the pull of `image` never answer, like a registry that accepts the connection and goes silent.
+        fn fail_pulls_of(&self, image: &str) {
+            self.failing_pulls.lock().unwrap().push(image.to_string());
+        }
+
         fn hang_pulls_of(&self, image: &str) {
             self.hanging_pulls.lock().unwrap().push(image.to_string());
         }
@@ -6083,6 +6202,15 @@ mod tests {
     impl ContainerEngine for FakeEngine {
         async fn prepare_image(&self, image: &str) -> Result<(), ExecutorError> {
             self.pulls_started.lock().unwrap().push(image.to_string());
+            if self
+                .failing_pulls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|failing| failing == image)
+            {
+                return Err(ExecutorError::Engine("pull refused (test)".to_string()));
+            }
             if self
                 .hanging_pulls
                 .lock()
@@ -7006,6 +7134,127 @@ mod tests {
             .expect("a stop is not held by the pull")
             .expect("the stop succeeds");
         assert!(deploy.await.expect("deploy task").is_err());
+        assert!(
+            engine.created.lock().unwrap().is_empty(),
+            "nothing was created"
+        );
+    }
+
+    /// CP2: the answer to a deploy that needs its pull is the pulling answer, given at once.
+    fn assert_pulling(answer: Result<String>) {
+        let error = answer.expect_err("a deploy whose pull is running is answered, not started");
+        let busy = error
+            .downcast_ref::<agent_api::BusyRefusal>()
+            .expect("a busy refusal");
+        assert_eq!(busy.0, PULLING_MESSAGE, "{error}");
+    }
+
+    /// CP2: a deploy that needs its pull is answered at once, and the next ask is still pulling.
+    #[tokio::test]
+    async fn a_deploy_that_needs_a_pull_is_answered_at_once_and_its_asks_are_still_pulling() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = Arc::new(executor(engine.clone(), directory.path(), 4));
+        let id = Uuid::new_v4();
+        let req = request_with_image(id, '8');
+        let image = req.image.clone();
+        engine.hang_pulls_of(&image);
+
+        let finish = tokio::time::timeout(
+            Duration::from_secs(5),
+            executor.clone().begin_deploy(req.clone()),
+        )
+        .await
+        .expect("the answer is not held by the pull");
+        assert_pulling(finish.await);
+        wait_until_pulled(&engine, &image).await;
+
+        let finish =
+            tokio::time::timeout(Duration::from_secs(5), executor.clone().begin_deploy(req))
+                .await
+                .expect("the next ask is answered at once too");
+        assert_pulling(finish.await);
+        // A stop ends the background pull, so the test leaves nothing running.
+        executor
+            .stop(&id.to_string())
+            .await
+            .expect("the stop succeeds");
+    }
+
+    /// CP2: the failure of a background pull goes to the next ask, once, and that ask is a failure, not a busy answer.
+    #[tokio::test]
+    async fn a_failed_background_pull_is_the_next_asks_answer_once() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = Arc::new(executor(engine.clone(), directory.path(), 4));
+        let id = Uuid::new_v4();
+        let req = request_with_image(id, '9');
+        engine.fail_pulls_of(&req.image);
+
+        assert_pulling(executor.clone().begin_deploy(req.clone()).await.await);
+        for _ in 0..200 {
+            if !executor.pull_outcomes.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let failure = executor
+            .clone()
+            .begin_deploy(req.clone())
+            .await
+            .await
+            .expect_err("the kept failure answers the ask");
+        assert!(
+            failure.downcast_ref::<agent_api::BusyRefusal>().is_none(),
+            "a failure, not a busy answer: {failure}"
+        );
+        assert!(failure.to_string().contains("pull refused"), "{failure}");
+        assert!(
+            executor.pull_outcomes.lock().unwrap().is_empty(),
+            "the failure is handed out once"
+        );
+    }
+
+    /// CP2: a pull that no ask comes for is cancelled after UNASKED_PULL_LIMIT, and the record this
+    /// deployment created is withdrawn. Asks in time keep it.
+    #[tokio::test(start_paused = true)]
+    async fn an_unasked_pull_is_cancelled_and_its_own_record_is_withdrawn() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = Arc::new(executor(engine.clone(), directory.path(), 4));
+        let id = Uuid::new_v4();
+        let req = request_with_image(id, 'a');
+        engine.hang_pulls_of(&req.image);
+
+        assert_pulling(executor.clone().begin_deploy(req.clone()).await.await);
+
+        // Asks in time keep the pull: each one is within the limit. The pull's own deadline is 240 s, so
+        // the asks end early enough for the cancel (90 s after the last ask) to come before it.
+        for _ in 0..2 {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert_pulling(executor.clone().begin_deploy(req.clone()).await.await);
+        }
+        assert_eq!(
+            executor.pulls.lock().unwrap().len(),
+            1,
+            "asked in time: still pulling"
+        );
+
+        // Then no ask for longer than the limit: the pull is cancelled.
+        tokio::time::sleep(UNASKED_PULL_LIMIT + Duration::from_secs(10)).await;
+        assert!(
+            executor.pulls.lock().unwrap().is_empty(),
+            "the unasked pull gave its place back"
+        );
+        let left = executor.state.workload(&id.to_string());
+        assert!(
+            left.is_err(),
+            "the record this deployment created is withdrawn: phase {:?}, container {:?}, vm {:?}",
+            left.as_ref().map(|r| r.phase).ok(),
+            left.as_ref().map(|r| r.container_id.clone()).ok(),
+            left.as_ref().map(|r| r.vm_handle.is_some()).ok()
+        );
         assert!(
             engine.created.lock().unwrap().is_empty(),
             "nothing was created"
