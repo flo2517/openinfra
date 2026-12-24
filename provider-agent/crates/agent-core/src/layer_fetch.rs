@@ -407,8 +407,40 @@ pub const DEFAULT_UNPACKED_CAP_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 /// floor of the provider's setting. The caller sets it from the executor's floor; 0 means none.
 pub const NO_DISK_FLOOR: u64 = 0;
 
+/// A test thread's own disk of 1 GiB, half of it taken by other data. The real disk is shared:
+/// another test that frees or takes a few MiB would change the room.
+#[cfg(test)]
+struct TestDisk;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DISK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+impl TestDisk {
+    const TOTAL: u64 = 1024 * 1024 * 1024;
+
+    fn new() -> Self {
+        TEST_DISK.set(true);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestDisk {
+    fn drop(&mut self) {
+        TEST_DISK.set(false);
+    }
+}
+
 /// Free and total bytes of the filesystem holding `path`.
 pub fn filesystem_space(path: &Path) -> std::io::Result<(u64, u64)> {
+    #[cfg(test)]
+    if TEST_DISK.get() {
+        let free = (TestDisk::TOTAL / 2).saturating_sub(stored_bytes(path));
+        return Ok((free, TestDisk::TOTAL));
+    }
     use std::os::unix::ffi::OsStrExt;
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has a NUL byte")
@@ -5017,6 +5049,7 @@ mod unpacked_room_tests {
     #[test]
     fn a_second_image_waits_while_the_first_pulls_and_fits_when_it_ends() {
         // IL34: the first image's hold lives through its pull, so the second sees the room taken.
+        let _disk = TestDisk::new();
         let dir = tempfile::tempdir().unwrap();
         let (digest, store) = image_with_layers(&[file_layer(&vec![0u8; MIB as usize])]);
         let (free, _) = filesystem_space(dir.path()).unwrap();
@@ -5107,6 +5140,7 @@ mod unpacked_room_tests {
         // IL37: the first image's download is refused for the room on Docker's disk, a retry, so
         // its blobs are kept and idle. The second image needs that room: the idle blobs are given
         // back, on the same disk, and it fits.
+        let _disk = TestDisk::new();
         let dir = tempfile::tempdir().unwrap();
         let registry = Arc::new(RwLock::new(LeaseLayers::new()));
         let (first_digest, first_store) =
@@ -5209,6 +5243,7 @@ mod unpacked_room_tests {
     fn the_idle_sets_are_given_back_before_a_download_is_refused_for_the_folder() {
         // IL37 (rest): the 8 MiB idle set of another lease goes before a 2 MiB download is refused
         // for want of room in the folder. The second image then gets through.
+        let _disk = TestDisk::new();
         let dir = tempfile::tempdir().unwrap();
         let registry = Arc::new(RwLock::new(LeaseLayers::new()));
         let (first_digest, first_store) =
