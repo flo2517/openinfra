@@ -132,7 +132,7 @@ jobs:
       - name: Per-VM uid proof, distinct uids and a shared uid
         run: |
           bash "$GITHUB_WORKSPACE/provider-agent/crates/agent-executor/vm-proof/run_uid_proof.sh" \
-            "$RUNNER_TEMP/uid-proof" "$GITHUB_WORKSPACE/provider-agent/crates/agent-executor/vm-proof"
+            "/tmp/uid-proof" "$GITHUB_WORKSPACE/provider-agent/crates/agent-executor/vm-proof"
 
       - name: Boot one VM with cloud-hypervisor and wait for the marker on its serial port
         run: |

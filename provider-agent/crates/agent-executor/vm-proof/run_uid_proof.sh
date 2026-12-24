@@ -3,9 +3,16 @@
 # Runs the victim and the attacker as the VMs' ids, in three cases, then checks them.
 set -eu
 P="$1"
-V="$2"
 UID_A=200000
 UID_B=200001
+
+# PROOF_DIR must sit outside any home directory: the VMs' ids have to reach it and the scripts
+# in it, and a home directory is usually closed to other users.
+sudo rm -rf "$P"
+mkdir -p "$P"
+cp -r "$2" "$P/scripts"
+chmod -R a+rX "$P"
+V="$P/scripts"
 
 # Lay out two VM folders, each 0700 and owned by its uid, with a copy in each.
 setup() {
