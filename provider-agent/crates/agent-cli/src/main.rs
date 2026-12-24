@@ -14,6 +14,7 @@ mod log_grant;
 mod log_observer;
 mod log_sources;
 mod log_starter;
+mod log_wiring;
 mod mesh;
 mod mtls;
 mod network_mailboxes;
