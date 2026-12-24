@@ -5861,6 +5861,7 @@ async fn managed_database_admission(
         max_workloads: settings.max_workloads,
         // At most one volume's worth of the cap for each workload slot; a volume beyond it is refused.
         disk_capacity_bytes: settings.max_volume_disk_mb * MIB * settings.max_workloads as i64,
+        lease_chain: Some(Arc::clone(verifier)),
     });
     // DP43: the write gate runs over the databases every few seconds, on the shared board. A failed
     // pass is logged and the next one runs; one failing database does not end the pass (DP15).
@@ -5868,8 +5869,18 @@ async fn managed_database_admission(
     tokio::spawn(async move {
         let started = std::time::Instant::now();
         let mut memory = agent_pgdb::caller::GateMemory::new();
+        let mut start_memory = agent_pgdb::epoch_source::StartMemory::new();
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            // The start loop (DP43): restarts a database whose container stopped on its own, after the
+            // lease check on the finalized chain. A refusal is logged with its reason.
+            let pass = gate_admission.start_pass(&mut start_memory, started).await;
+            for id in &pass.started {
+                info!(workload = %id, "the start loop started a managed database again");
+            }
+            for (id, reason) in &pass.refused {
+                warn!(workload = %id, %reason, "the start loop started nothing");
+            }
             let now_ms = started.elapsed().as_millis() as u64;
             match gate_admission.gate_pass(&mut memory, now_ms).await {
                 Ok(pass) => {
