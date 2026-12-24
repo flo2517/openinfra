@@ -447,3 +447,149 @@ mod ly11a_tests {
         }
     }
 }
+
+/// The most blob files one start removes (the start sweep): a bound, so a large directory is
+/// cleared over several starts and never delays the start.
+pub const START_SWEEP_LIMIT: usize = 4096;
+
+/// Every `sha256:<64 lower hex>` in the bytes of a manifest. Conservative: any digest it names is
+/// kept, even one that only looks like a reference.
+fn digests_named_in(bytes: &[u8]) -> Vec<String> {
+    const PREFIX: &[u8] = b"sha256:";
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i + PREFIX.len() + 64 <= bytes.len() {
+        if &bytes[i..i + PREFIX.len()] == PREFIX {
+            let hex = &bytes[i + PREFIX.len()..i + PREFIX.len() + 64];
+            if hex
+                .iter()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+            {
+                found.push(format!("sha256:{}", String::from_utf8_lossy(hex)));
+                i += PREFIX.len() + 64;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+/// The blob files at start that no workload record's image needs. A record's image needs its
+/// manifest and every digest the manifest names when it is a reference under the mirror. An image
+/// that the mirror does not serve needs nothing here. `None` when a needed manifest cannot be read:
+/// then nothing is removed, since what it names is unknown.
+pub fn unused_blob_files(
+    dir: &std::path::Path,
+    image_refs: &[String],
+    mirror: &str,
+    limit: usize,
+) -> Option<Vec<std::path::PathBuf>> {
+    let prefix = format!("{mirror}/");
+    let mut in_use: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for image in image_refs.iter().filter(|image| image.starts_with(&prefix)) {
+        let (_, manifest) = image.rsplit_once('@')?;
+        let hex = manifest.strip_prefix("sha256:")?;
+        let bytes = std::fs::read(dir.join(hex)).ok()?;
+        in_use.insert(manifest.to_string());
+        in_use.extend(digests_named_in(&bytes));
+    }
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()? {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name().to_string_lossy().to_string();
+        let is_blob = name.len() == 64
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !is_blob || in_use.contains(&format!("sha256:{name}")) {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        out.push(entry.path());
+        if out.len() >= limit {
+            break;
+        }
+    }
+    Some(out)
+}
+
+/// Removes the unused blob files at start (see [`unused_blob_files`]). The image of every workload
+/// record counts, whatever its phase and whichever chain it was made on, so a kept workload of
+/// another chain keeps its layers. Returns how many files went.
+pub fn sweep_unused_at_start(
+    dir: &std::path::Path,
+    state: &agent_core::local_state::LocalState,
+    mirror: &str,
+) -> usize {
+    let Ok(records) = state.workloads() else {
+        tracing::warn!(
+            "image layers: the start sweep is skipped, the workload records are unreadable"
+        );
+        return 0;
+    };
+    let images: Vec<String> = records.into_iter().map(|record| record.image).collect();
+    let Some(files) = unused_blob_files(dir, &images, mirror, START_SWEEP_LIMIT) else {
+        tracing::warn!("image layers: the start sweep is skipped, a needed manifest is unreadable");
+        return 0;
+    };
+    let mut removed = 0;
+    for file in files {
+        if std::fs::remove_file(&file).is_ok() {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        tracing::info!(removed, "image layers: unused blob files removed at start");
+    }
+    removed
+}
+
+#[cfg(test)]
+mod start_sweep_tests {
+    use super::*;
+
+    fn hex(byte: char) -> String {
+        std::iter::repeat_n(byte, 64).collect()
+    }
+
+    #[test]
+    fn a_file_the_mirror_image_needs_is_kept_and_an_unused_one_is_removed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layer = hex('b');
+        let unused = hex('c');
+        let manifest = hex('a');
+        // The manifest names the layer; the unused file is named by nothing.
+        std::fs::write(
+            dir.path().join(&manifest),
+            format!("{{\"layers\":[{{\"digest\":\"sha256:{layer}\"}}]}}"),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(&layer), b"layer").unwrap();
+        std::fs::write(dir.path().join(&unused), b"unused").unwrap();
+        let images = vec![format!("127.0.0.1:5055/app@sha256:{manifest}")];
+        let files = unused_blob_files(dir.path(), &images, "127.0.0.1:5055", 10).expect("readable");
+        assert_eq!(files, vec![dir.path().join(&unused)]);
+    }
+
+    #[test]
+    fn an_unreadable_needed_manifest_removes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let unused = hex('c');
+        std::fs::write(dir.path().join(&unused), b"unused").unwrap();
+        let images = vec![format!("127.0.0.1:5055/app@sha256:{}", hex('a'))];
+        assert!(unused_blob_files(dir.path(), &images, "127.0.0.1:5055", 10).is_none());
+    }
+
+    #[test]
+    fn the_sweep_is_bounded_per_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for byte in ['c', 'd', 'e'] {
+            std::fs::write(dir.path().join(hex(byte)), b"x").unwrap();
+        }
+        let files = unused_blob_files(dir.path(), &[], "127.0.0.1:5055", 2).expect("readable");
+        assert_eq!(files.len(), 2);
+    }
+}
