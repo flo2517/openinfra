@@ -4700,6 +4700,15 @@ impl DockerExecutor {
             return Ok(false);
         }
         self.refuse_volumes_being_deleted(&record.volume_mounts)?;
+        // A host reboot empties the secret mount, and nothing re-delivers the secrets (ADR-051 section 5). A
+        // workload that had secrets is not started without them: the start would bind a missing directory.
+        let had_secrets = self
+            .state
+            .rotation_binding(&record.lease_id)?
+            .is_some_and(|binding| !binding.secret_names.is_empty());
+        if had_secrets && !self.secret_store.dir_for(workload_id).is_dir() {
+            anyhow::bail!("secrets not on this host after a restart; redeploy the workload");
+        }
         self.place_on_network(&mut record).await?;
         if !record.gpu_devices.is_empty() {
             let count = record.gpu_devices.len();
@@ -8997,6 +9006,53 @@ mod tests {
                 .expect("lookup"),
             None
         );
+    }
+
+    /// A host reboot empties the secret mount. A workload that had secrets is refused with a clear
+    /// message, and nothing is started.
+    #[tokio::test]
+    async fn a_restart_after_a_reboot_says_the_secrets_are_gone_and_starts_nothing() {
+        let directory = tempfile::tempdir().expect("directory");
+        let secrets_root = tempfile::tempdir().expect("secrets root");
+        std::fs::set_permissions(
+            secrets_root.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .expect("owner-only secrets root");
+        let engine = Arc::new(FakeEngine::default());
+        let mut executor = tenant_executor(engine.clone(), directory.path());
+        executor.secret_store = SecretStore::allowing_disk(secrets_root.path());
+        let mut request = ruled_request();
+        request.secrets = vec![secret("db-password", "CANARY-VALUE-REBOOT")];
+        let (workload_id, _id) = a_failed_tenant_workload(&engine, &executor, request).await;
+        let lease = executor
+            .state
+            .workload(&workload_id)
+            .expect("record")
+            .lease_id;
+        executor
+            .state
+            .store_rotation_binding(
+                &lease,
+                &agent_core::local_state::RotationBinding {
+                    tsi_public_key: vec![1u8; 32],
+                    secret_names: vec!["db-password".to_string()],
+                    commitment: None,
+                },
+            )
+            .expect("binding");
+        // The reboot: the memory mount is gone.
+        std::fs::remove_dir_all(executor.secret_store.dir_for(&workload_id)).expect("mount gone");
+        let starts = engine.started.lock().expect("started").len();
+        let error = executor
+            .restart_kept(&workload_id, tenant(1).account())
+            .await
+            .expect_err("refused without its secrets");
+        assert!(error
+            .to_string()
+            .contains("secrets not on this host after a restart"));
+        assert_eq!(engine.started.lock().expect("started").len(), starts);
+        assert_eq!(phase(&executor, &workload_id), WorkloadPhase::Failed);
     }
 
     #[tokio::test]
