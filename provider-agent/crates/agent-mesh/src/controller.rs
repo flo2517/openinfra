@@ -308,7 +308,7 @@ async fn view<C: MeshChain>(
     head: Head,
     lease_id: u64,
     deadline: tokio::time::Instant,
-) -> Result<Seen, Unread> {
+) -> Result<Seen, Box<Unread>> {
     let read = network(chain, head, lease_id, deadline).await?;
     within(deadline, chain.head())
         .await
@@ -327,7 +327,7 @@ async fn network<C: MeshChain>(
     head: Head,
     lease_id: u64,
     deadline: tokio::time::Instant,
-) -> Result<Seen, Unread> {
+) -> Result<Seen, Box<Unread>> {
     let at = head.hash;
     let now = head.number.saturating_add(head.finality_lag);
     let own = within(deadline, chain.membership(at, lease_id))
@@ -352,11 +352,11 @@ async fn network<C: MeshChain>(
     let (state, slots) = match (state, slots) {
         (Ok(state), Ok(slots)) => (state, slots),
         (Err(error), _) | (_, Err(error)) => {
-            return Err(Unread {
+            return Err(Box::new(Unread {
                 error,
                 own: Some(own),
                 ruled,
-            })
+            }))
         }
     };
     let ended = !state.is_some_and(|l| l.open);
@@ -411,11 +411,11 @@ async fn network<C: MeshChain>(
         }
     }
     match failure {
-        Some(error) => Err(Unread {
+        Some(error) => Err(Box::new(Unread {
             error,
             own: Some(own),
             ruled,
-        }),
+        })),
         None => Ok((head, Some((own, ended, read)))),
     }
 }
@@ -579,10 +579,10 @@ impl<C: MeshChain + 'static, R: PeerRecords, H: MeshHelper> Controller<C, R, H> 
                     });
                     continue;
                 }
-                (Some(_), Err(error)) => Some(Err(Unread {
+                (Some(_), Err(error)) => Some(Err(Box::new(Unread {
                     error: error.clone(),
                     ..Unread::default()
-                })),
+                }))),
             };
             let report = self.one(lease, head.as_ref().ok(), view, now).await;
             reports.insert(lease.lease_id, report.unwrap_or_else(Report::Failed));
@@ -618,7 +618,7 @@ impl<C: MeshChain + 'static, R: PeerRecords, H: MeshHelper> Controller<C, R, H> 
         &mut self,
         lease: &LocalLease,
         head: Option<&Head>,
-        view: Option<Result<Seen, Unread>>,
+        view: Option<Result<Seen, Box<Unread>>>,
         now: Now,
     ) -> Result<Report, String> {
         let lease_id = lease.lease_id;
