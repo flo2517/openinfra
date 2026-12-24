@@ -321,6 +321,16 @@ workload_state_is() {
   [[ "$(workload_state "$1")" == "$2" ]]
 }
 
+# agent_active_workloads <provider_id> -- the ids of the workloads that hold a
+# place on this provider's Agent, by the Agent's own record: what it counts
+# against its maximum. Read from its last heartbeat, so up to 15 s old. Fails
+# when there is no heartbeat. Needs ensure_chainverify_tool.
+agent_active_workloads() {
+  # redis-cli ends the value with a newline that is not part of it.
+  redis_exec --raw HGET "openinfra:heartbeat:$1" payload | head -c -1 \
+    | "$E2E_BIN_DIR/chainverify" agent-active --provider "$1"
+}
+
 # release_workload <api_key> <wid> -- the cleanup for a workload a suite
 # submitted. It asks the Control Plane to stop the workload, the same path a
 # tenant takes (`workloadctl stop`), so the Provider Agent sees the stop and
@@ -691,8 +701,8 @@ start_provider_agent() {
   # it (ADR-044 Amendment 1 rule 5: the Control Plane never funds a provider).
   # Same recipe as suite 80: the operator-node source on loopback (no
   # light-client sync for a one-shot bond) plus the explicit dev funding script.
-  # chain_mode stays `off`: the daemon this suite starts builds no chain
-  # connection, so the suite's behaviour is otherwise unchanged. Without this the
+  # chain_mode stays `off` unless the suite sets E2E_AGENT_CHAIN_MODE (below): the
+  # daemon then builds no chain connection. Without this the
   # join ends on the bond precondition forever (bonded stake 0) -- the break
   # these suites have had since the bond gate (#303) made unbonded joins
   # impossible.
@@ -712,8 +722,10 @@ start_provider_agent() {
   register_cleanup "redis_exec DEL \"openinfra:heartbeat:$provider_id\" >/dev/null 2>&1 || true"
   register_cleanup "psql_exec \"DELETE FROM provider_chain_registrations WHERE provider_id='$provider_id'; DELETE FROM provider_join_completions WHERE provider_id='$provider_id'; DELETE FROM provider_join_challenges WHERE provider_id='$provider_id'; DELETE FROM providers WHERE provider_id='$provider_id';\" >/dev/null 2>&1 || true"
 
-  # A suite whose daemon must read the chain (95: the storage node checks a read
-  # grant's lease there) sets E2E_AGENT_CHAIN_MODE for that agent.
+  # A suite whose daemon must use the chain sets E2E_AGENT_CHAIN_MODE for that agent:
+  # 95 (the storage node checks a read grant's lease there), and every suite whose
+  # workloads may run on it (10, 20, 50), since only the provider's own Agent can
+  # activate a lease and an Agent in off never does (LEASE_NOT_ACTIVE).
   if [[ -n "${E2E_AGENT_CHAIN_MODE:-}" ]]; then
     sed -i "s/^  chain_mode: off$/  chain_mode: ${E2E_AGENT_CHAIN_MODE}/" "$work_dir/config.yaml"
     grep -q "^  chain_mode: ${E2E_AGENT_CHAIN_MODE}$" "$work_dir/config.yaml" \
@@ -743,8 +755,7 @@ start_provider_agent() {
   echo "$provider_id"
 }
 
-# start_extra_controlplane_worker <work_dir> <grpc_port> <http_port>
-#   [database_url_override] --
+# start_extra_controlplane_worker <work_dir> <grpc_port> <http_port> --
 # runs a second (third, ...) `controlplane` process against the same
 # Postgres/Redis/Substrate the Compose control-plane service already uses,
 # the same way a horizontally-scaled deployment would: each instance gets
@@ -755,15 +766,10 @@ start_provider_agent() {
 # suite -- it exists purely to prove concurrent claiming is safe, so its
 # own gRPC/HTTP ports are never dialed.
 #
-# database_url_override (optional, 4th arg): when set, used as this one
-# instance's DATABASE_URL instead of the normal compose-network
-# connection string -- 20-chaos-injection.sh's torn-connection scenario
-# passes a connection string through the "chaos"-profile toxiproxy proxy
-# (deployments/docker-compose.yml) so this specific worker's Postgres
-# traffic, and only this worker's, can have a real TCP RST injected into
-# it mid-flight without touching the default stack's own control-plane.
+# It runs on the host, so it cannot reach an Agent by its advertised name: a
+# suite whose extra worker must deploy uses start_compose_controlplane_worker.
 start_extra_controlplane_worker() {
-  local work_dir="$1" grpc_port="$2" http_port="$3" database_url_override="${4:-}"
+  local work_dir="$1" grpc_port="$2" http_port="$3"
   mkdir -p "$work_dir"
   register_cleanup "rm -rf \"$work_dir\""
   # See start_provider_agent's comment on why this is `exec`'d: without
@@ -771,9 +777,6 @@ start_extra_controlplane_worker() {
   # controlplane itself, and `kill $!` would leak it as an orphan.
   (
     export DATABASE_URL REDIS_URL SUBSTRATE_RPC_URL
-    if [[ -n "$database_url_override" ]]; then
-      export DATABASE_URL="$database_url_override"
-    fi
     export SUBSTRATE_SIGNER_KEY_FILE="$repo_root/deployments/local/certs/bridge-key.pem"
     export CONTROL_PLANE_GRPC_ADDR="127.0.0.1:${grpc_port}"
     export CONTROL_PLANE_HTTP_ADDR="127.0.0.1:${http_port}"
@@ -801,6 +804,40 @@ start_extra_controlplane_worker() {
     || { log "extra control-plane worker in $work_dir never became ready:"; cat "$work_dir/controlplane.log" >&2 || true; return 1; }
 
   echo "$worker_pid"
+}
+
+# start_compose_controlplane_worker <work_dir> [database_url_override] --
+# start_extra_controlplane_worker's counterpart for a worker that must reach
+# the Agents: a one-off container of the Compose control-plane service, on the
+# stack's own network and without its published ports. A worker started on the
+# host resolves neither host.docker.internal (a CI runner has no such name) nor
+# the Compose Agent's provider-agent name, so every deployment it claimed failed
+# (run 51587570086). Echoes the container id.
+start_compose_controlplane_worker() {
+  local work_dir="$1" database_url_override="${2:-}" container_id
+  local -a env_args=()
+  [[ -z "$database_url_override" ]] || env_args=(-e "DATABASE_URL=$database_url_override")
+  mkdir -p "$work_dir"
+  register_cleanup "rm -rf \"$work_dir\""
+  container_id="$("${compose[@]}" run -d --no-deps "${env_args[@]}" control-plane 2>"$work_dir/run.err" | tail -1)"
+  if [[ ! "$container_id" =~ ^[0-9a-f]{12,64}$ ]]; then
+    log "extra control-plane worker did not start: $container_id $(cat "$work_dir/run.err")"
+    return 1
+  fi
+  register_cleanup "docker rm -f $container_id >/dev/null 2>&1 || true"
+  # Its logs are read by save_failure_diagnostics, as every control-plane container's.
+  wait_until 30 1 "extra control-plane worker $container_id ready" \
+    controlplane_worker_listens "$container_id" \
+    || { log "extra control-plane worker $container_id never became ready:"; docker logs "$container_id" >&2 || true; return 1; }
+  echo "$container_id"
+}
+
+controlplane_worker_listens() {
+  docker logs "$1" 2>&1 | grep "Control Plane gRPC listening" >/dev/null
+}
+
+container_running() {
+  [[ "$(docker inspect --format '{{.State.Running}}' "$1" 2>/dev/null)" == "true" ]]
 }
 
 # --- issue #228 Phase A chain-verification helpers (suite 60) ---------------
@@ -964,6 +1001,16 @@ export_dev_chain_spec() {
     --out "$out"
 }
 
+# probe_from_public_registry <config.yaml> -- points the Agent's isolation probe (ADR-079) at the
+# busybox 1.37.0 digest on public.ecr.aws. The probe asks the registry only when the image is not on
+# the host yet (create first, pull on 404), and the default is on Docker Hub, whose anonymous pull
+# limit a shared runner reaches (run 51621686390). The same digest is served by public.ecr.aws.
+probe_from_public_registry() {
+  local config="$1" image="public.ecr.aws/docker/library/busybox@sha256:5cec3fc171c87218698e85a52af7087de727372aae264a787b8112901a5b0092"
+  sed -i "s#^  isolation_probe_image: .*#  isolation_probe_image: ${image}#" "$config"
+  grep -q "^  isolation_probe_image: ${image}\$" "$config" || { echo "config.yaml: isolation_probe_image was not set" >&2; return 1; }
+}
+
 # start_chain_verify_agent <work_dir> <listen_port> <chain_spec_path> <pid_file>
 # start_provider_agent's shape, with the Phase A chain verification switched
 # on: the agent-cli init config's chain section is flipped to
@@ -1062,7 +1109,15 @@ start_chain_mode_agent() {
     # never starts an agent on the wrong mode.
     sed -i "s/^  chain_mode: off$/  chain_mode: ${mode}/" config.yaml
     sed -i "s|^  chain_spec_path: ''$|  chain_spec_path: '${chain_spec_path}'|" config.yaml
+    # The dev opt-in for loopback mailbox locators (chain.allow_non_public_locators_dev, default
+    # false, never for production), set only by a suite that names it (suite 101, as suite 76 does).
+    if [[ "${E2E_AGENT_ALLOW_NON_PUBLIC_LOCATORS:-}" == "1" ]]; then
+      sed -i '/^  allow_non_public_locators_dev:/d' config.yaml
+      sed -i '/^chain:/a\  allow_non_public_locators_dev: true' config.yaml
+      grep -q "^  allow_non_public_locators_dev: true$" config.yaml || { echo "config.yaml: the dev locator opt-in was not written" >&2; exit 1; }
+    fi
     grep -q "^  chain_mode: ${mode}$" config.yaml || { echo "config.yaml: chain_mode was not flipped to ${mode}" >&2; exit 1; }
+    probe_from_public_registry config.yaml || exit 1
     if [[ -n "${E2E_AGENT_PAYMENT:-}" ]]; then
       # [chain.payment] (ADR-029 Amendment 2): the Agent starts a lease only
       # once its escrow is funded on these terms. Opt-in: a suite that sets it
@@ -1084,6 +1139,12 @@ start_chain_mode_agent() {
         '  close_escrow_wait_secs: 30' '    min_funded_secs: 1'; do
         grep -qx "$setting" config.yaml || { echo "config.yaml: '$setting' was not set" >&2; exit 1; }
       done
+    fi
+    if [[ -n "${E2E_AGENT_EXHAUSTED_STOP_SECS:-}" ]]; then
+      # The wait between the notice and the stop of a workload whose escrow can
+      # pay nothing more (one hour by default).
+      sed -i "s/^  exhausted_stop_secs: .*/  exhausted_stop_secs: ${E2E_AGENT_EXHAUSTED_STOP_SECS}/" config.yaml
+      grep -qx "  exhausted_stop_secs: ${E2E_AGENT_EXHAUSTED_STOP_SECS}" config.yaml || { echo "config.yaml: exhausted_stop_secs was not set" >&2; exit 1; }
     fi
     if [[ -n "${E2E_AGENT_ZONE:-}" ]]; then
       # Optional placement zone (ADR-026): the Agent declares it in its join

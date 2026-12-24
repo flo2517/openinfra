@@ -831,3 +831,118 @@ mailbox, and only the pull path opens it.
 
 - Test 6 reads: "superseded by Amendment 5; the pull-path tests above cover the property".
 - Rollback (ADR-012 §7) is unchanged: the push path keeps its v1 behaviour until it is removed.
+
+## Amendment 9 — rotating the Agent's keys: the key the Control Plane follows, and the end rule (Proposed, 2026-12-24)
+
+Status: Accepted on security's review of 2026-12-24. It replaces the earlier draft of this amendment of the same date and
+changes no existing entry. Each slice below is built and read on its own.
+
+**Context.** An Agent holds three keys that a rotation can change: the Ed25519 identity key that signs its account
+on chain (ADR-049 Amendment 6, `agent-cli rotate-key`), the X25519 / X-Wing encryption key that tenants seal specs
+to (§3), and the ML-DSA-65 seed of the composite signature (ADR-050). `rotate-key` rotates the first two on a
+standalone Agent. It refuses an Agent that has a Control Plane. This amendment does not change the TLS key of the
+Agent's connection (ADR-027).
+
+**1. The key the Control Plane follows.** The provider's account and the key that signs for it in force are two
+values. The account identifies the provider: its id is derived from the account. The key in force is the account's
+present key on chain (`Keys::CurrentKey`, or the account itself before any rotation).
+- The Control Plane stores, in one transaction, the account, the key in force, the composite public key, the
+  rotation counter (`Keys.Rotations`) and the finalized block it read them at. It reads them at one finalized block.
+- The counter tells an older key from a newer one: two keys alone do not. A read that shows a smaller counter is
+  refused, also after a restart of the Control Plane. A node behind the chain gives an older state, and the counter
+  refuses it. The Control Plane never falls back to an older state: without a finalized head younger than the age
+  set in its configuration, it refuses.
+- Only the key in force signs. Every signature of this provider that the Control Plane checks is checked against the
+  key in force: heartbeats, lease renewal, metering statements, event-log entries, the direct connection of a lease,
+  and the join. A signature by any other key is refused in each of these places. A client certificate issued under
+  the key before the rotation is refused from the read of the new key on.
+- There is no overlap window. A window would only serve a thief: the Agent is stopped while it rotates, and it signs
+  with the new key only once the chain shows that key finalized. No signature is accepted under two keys at once.
+- A signature by a key the Control Plane does not hold causes one new read of the chain before the refusal, limited
+  per provider. The refusal can be retried, and the Agent's running containers go on.
+- The chain is the source. The Control Plane learns a rotation only from finalized state, and the Agent sends no
+  "I rotated" message that the Control Plane must trust.
+- How long a stolen replaced key still works: until finality of the rotation plus one scan interval of the Control
+  Plane.
+
+**2. ML-DSA seed and the announcement.** A rotation replaces the Ed25519 identity key and the ML-DSA seed in the same
+command, under one marker. The composite public key is the Ed25519 half and the ML-DSA half together (ADR-050). The
+provider statement carries the genesis, the Ed25519 and the ML-DSA public keys. It does not carry the encryption key:
+the encryption key is published on chain by `set_encryption_key`. No TLS key is changed by this amendment.
+
+**3. The order of the steps.** Each step is repeatable after a crash.
+1. The next identity key is written to disk, unused. Nothing is signed with it yet.
+2. The rotation is submitted on chain, signed by the key then in force (`rotate_once`).
+3. The marker file is written, and the Agent adopts the next identity key only when the finalized chain shows it. If
+   the chain does not show it by the call's deadline, a start stops waiting and goes on with the key in force, and
+   the files stay. `rotate-key` then makes a new key.
+4. Under the marker, the encryption key and the ML-DSA seed are replaced (the replaced encryption key is kept under §5;
+   the replaced ML-DSA seed goes at once). The marker records which parts of this step are done, so that a restart does
+   not make another encryption key or keep another replaced seed. Then the new encryption key is published on chain, and
+   the new provider statement is published. Both are signed by the key in force.
+5. The marker is removed last.
+
+A crash at any step is finished by the next start, or by the next `rotate-key`. `rotate-key` finishes a pending
+rotation and ends there, without a second rotation.
+
+**Mode.** `rotate-key` is accepted for an Agent with a Control Plane only when its chain mode is `pull` or `verify`.
+An Agent in `off` does not write to the chain, so it cannot land a rotation: `rotate-key` says so and refuses.
+
+**4. What each reader does after a rotation.**
+- The event log: the Agent continues a head signed by a key it held before, when the signature verifies under that
+  key, and only when the head is its local head or its own outbox entry. An entry that was accepted but whose answer was
+  lost is not sent again. An entry that was not accepted is signed again with the key in force, under a fresh chain
+  anchor, except a snapshot, which keeps its own.
+- The K9 reader, which checks the provider's attestations at an anchor: it accepts an entry signed by the key in force
+  at the entry's anchor block, or by a key that came into force after it. An entry signed by a key replaced at or before
+  its anchor block is refused.
+- Typed keys (attestation verification and the function call): each key a call names is checked against the key in
+  force at the call's block.
+- Composite pins (the gateway and `--pin` for tenants' logs): a pin holds the composite public key in force. After the
+  rotation the pin of the old composite key is no longer accepted, and the pinning party pins the new one.
+- Logs stored before the rotation verify under the old composite key only, which is kept as public data. Logs stored
+  after it are signed under the new composite key.
+- Metering evidence signed under the old key and not yet settled must be signed again under the key in force before it
+  is settled. Otherwise it is not paid.
+
+**5. Erasure: the end rule for the old keys.**
+- The replaced identity seed and the replaced ML-DSA seed are erased as soon as the new ones are adopted. Nothing needs
+  them. Their public keys stay in the history of §4.
+- The replaced encryption seed is erased when both hold: (1) the new encryption key is finalized on chain, and (2)
+  every lease of this provider created at or before that block has ended. A lease has ended when it is Completed or
+  Expired, or is no longer on chain. A Disputed lease has not ended.
+- The Agent reads the leases itself, all of them, at one finalized block, because the chain has no list of leases by
+  provider. A read that is cut short erases nothing, and is repeated.
+- Each replaced seed has its own block: after two rotations there are two blocks, and each seed follows its own rule.
+- Erased means the file and the running Agent's memory.
+- A new lease sealed to an erased key, by a tenant who read that key earlier, is refused, and the tenant seals again.
+- The same rule applies after a theft. A thief who has the encryption seed could read the leases sealed to it, and
+  erasing it earlier would only break leases.
+
+**6. What stays impossible, and the limits.**
+- A rotation does not undo what a stolen key signed before it. Until the old key is no longer in force, whoever holds
+  it can still sign for the provider.
+- A thief who holds the identity key before the rotation can rotate first and shut the owner out (ADR-049 Amendment 6).
+- What was sealed to a stolen encryption key can be read by the thief. Tenants of running leases must change their
+  secrets.
+- A planned rotation does not strand a running lease. Leases sealed to the old encryption key stay readable until §5
+  erases it, and that erasure is intended.
+- The Control Plane does not adopt a key that the chain does not show, and a rotation does not extend its trust.
+
+**Slices.** Each is its own PR with its own tests.
+- A. The Control Plane: the counter and the key in force stored together, the refusals of §1 in each place (including the
+  client certificates), and the late-read rule.
+- B. The Agent: the steps of §3, the marker, the finish at the next start, the previous keys for the ingress and mesh
+  readers, the history of §4, and `rotate-key` behind a Control Plane in `pull` or `verify` only.
+- C. The erasure of §5, and the ML-DSA seed and the statement of step 4.
+
+**Tests.**
+- An old-key signature is refused at every place of §1, after the read of the key in force.
+- A restart of the Control Plane keeps the counter, and a smaller counter is refused.
+- A late read, or a head older than the age in configuration, refuses and does not fall back.
+- A client certificate issued before the rotation is refused from the read of the new key on.
+- A join with the old key is refused, and a join with the new key is accepted.
+- A kill after each step of §3: the next start finishes, or starts on the key in force past the deadline.
+- A running lease with a secret update, a route, a mesh and an event log, across the rotation.
+- The encryption seed is erased by the rule of §5 and not before, including a read that is cut short, and ADR-045 test 9
+  passes after the erasure.

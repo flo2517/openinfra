@@ -61,6 +61,7 @@ pub mod metering;
 pub mod observation_chain;
 pub mod observation_head;
 pub mod observation_pipeline;
+pub mod observation_positions;
 pub mod observation_seal;
 pub mod offer;
 pub mod order_channel;
@@ -399,9 +400,10 @@ pub async fn build_verifier(
 ///
 /// The `off` promise is untouched by this: the DAEMON's chain machinery
 /// still goes through [`build_verifier`], which builds nothing in `off` mode
-/// (required test 9 / ADR-044 §8's release-N posture). This function is only
-/// ever called by the operator's explicit one-shot commands -- an action the
-/// operator initiated, not a daemon reflex -- and it fails closed on any
+/// (required test 9 / ADR-044 §8's release-N posture). This function is
+/// called by the operator's explicit one-shot commands, and by a daemon that
+/// starts in `off` for one thing: to withdraw the offer left on the chain
+/// ([`offer::withdraw_left_offer`], ADR-044 Amendment 8). It fails closed on any
 /// source the mode-gated path would have refused (an unconfigured or remote
 /// source is a loud config error here too).
 pub async fn build_verifier_any_mode(

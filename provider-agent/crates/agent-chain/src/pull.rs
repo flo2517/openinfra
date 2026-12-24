@@ -259,6 +259,12 @@ enum LocalRecordState {
 pub trait LeaseActions: Send + Sync {
     async fn stop_workload(&self, workload_id: &str) -> Result<(), String>;
 
+    /// Stops a workload whose lease expired: its term ended (ADR-039 Amendment 7).
+    /// Default: a stop like any other.
+    async fn stop_at_term(&self, workload_id: &str) -> Result<(), String> {
+        self.stop_workload(workload_id).await
+    }
+
     /// Stops a workload whose lease is disputed. Its container and its volumes
     /// stay until the lease's end or the tenant's stop (ADR-044 Amendment 6).
     async fn stop_disputed(&self, workload_id: &str) -> Result<(), String>;
@@ -483,7 +489,12 @@ impl PullWatcher {
             if !ended {
                 continue;
             }
-            match stop.stop_workload(&record.workload_id).await {
+            let stop_result = if lease.state == LeaseState::Expired {
+                stop.stop_at_term(&record.workload_id).await
+            } else {
+                stop.stop_workload(&record.workload_id).await
+            };
+            match stop_result {
                 Ok(()) => {
                     // Recorded after the stop. The executor stores Stopped before
                     // this point and the watcher does not revisit Stopped records,
@@ -1409,6 +1420,7 @@ mod tests {
                     egress_mbps: 0,
                     rate_limited: false,
                     lease_end: Some(17_000_003_600),
+                    first_lease_end: None,
                     volume_mounts: Vec::new(),
                     security_group_rules: None,
                     security_groups_applied: false,
@@ -1627,6 +1639,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingStop {
         stopped: Mutex<Vec<String>>,
+        at_term: Mutex<Vec<String>>,
         disputed: Mutex<Vec<String>>,
         restarted: Mutex<Vec<(String, [u8; 32])>>,
         ended: Mutex<Vec<(String, u64)>>,
@@ -1637,6 +1650,11 @@ mod tests {
         async fn stop_workload(&self, workload_id: &str) -> Result<(), String> {
             self.stopped.lock().unwrap().push(workload_id.to_string());
             Ok(())
+        }
+
+        async fn stop_at_term(&self, workload_id: &str) -> Result<(), String> {
+            self.at_term.lock().unwrap().push(workload_id.to_string());
+            self.stop_workload(workload_id).await
         }
 
         async fn stop_disputed(&self, workload_id: &str) -> Result<(), String> {
@@ -1862,6 +1880,7 @@ mod tests {
                         egress_mbps: 0,
                         rate_limited: false,
                         lease_end: Some(17_000_003_600),
+                        first_lease_end: None,
                         volume_mounts: Vec::new(),
                         security_group_rules: None,
                         security_groups_applied: false,
@@ -1948,6 +1967,7 @@ mod tests {
                         egress_mbps: 0,
                         rate_limited: false,
                         lease_end: Some(17_000_003_600),
+                        first_lease_end: None,
                         volume_mounts: Vec::new(),
                         security_group_rules: None,
                         security_groups_applied: false,
@@ -2010,6 +2030,11 @@ mod tests {
                     WorkloadPhase::Stopped
                 );
                 assert_eq!(second, 0, "a stopped record is not stopped again");
+                assert_eq!(
+                    stop.at_term.lock().unwrap().len(),
+                    usize::from(state == LeaseState::Expired),
+                    "{state:?} lease: only an expired one stops because its term ended"
+                );
             } else {
                 assert_eq!(first, 0, "{state:?} lease keeps its container");
                 assert!(stopped.is_empty());

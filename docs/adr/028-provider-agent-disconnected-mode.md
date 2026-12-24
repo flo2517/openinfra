@@ -336,3 +336,42 @@ Refs #16. Related: ADR-012 §2/§6 (honest-gap framing, gate-check discipline), 
 discipline precedent), ADR-025 §2/§3 (heartbeat-extension and `#[serde(default)]` precedents),
 ADR-027 (mTLS PKI hardening — an unrenewed expired certificate is one path into the disconnected
 state this ADR governs; the two proposals compose but are independently mergeable).
+
+## Amendment 1 — the end of a lease is estimated again while the chain can be read (Accepted 2026-12-24, decided by the coordinator under the repository owner's delegation for technical decisions)
+
+Status: Accepted, decided by the coordinator under the repository owner's delegation for technical decisions, 2026-12-24. Changes §3 for a workload whose lease is on the chain. An Agent that cannot read the chain keeps §3 as it is.
+
+Context. The end of a lease is a block. §3 stops the workload on the Agent's clock, at a time estimated once, when the workload starts, with 3 seconds for each remaining block, plus 2 minutes. When blocks come slower, that time comes before the end block, and the tenant loses the last part of its term. A test shows it: with blocks of 4 seconds, a lease of 1200 blocks is stopped at block 930. On a lease of 90 days, blocks 1% slower than planned cost about 21 hours.
+
+Decision.
+1. **A new estimate every minute.** For each workload that is not over, the Agent reads the finalized head, the chain's own time at that head (`Timestamp::Now`) and the lease. When the lease names this provider and is Active or Disputed, the end is estimated again: that time plus 3 seconds for each block left. This applies to containers and VMs, in `chain_mode` verify and pull. ADR-044 §2 already lists the lease; `Timestamp::Now` is the value the Agent already reads when it starts a delivered workload, and this amendment also allows it here.
+2. **Only later, never earlier.** An estimate earlier than the stored one is ignored. The chain takes at most one block in each slot of 3 seconds, so the end block cannot come earlier than estimated by more than one slot, and an earlier estimate comes from an old reading. The tenant has read a notice that names the end block, and no move brings the stop forward.
+3. **A chain that answers but stands still.** An estimate depends on the finalized head alone, not on when it is read. A head that does not move gives the same time again, so nothing is extended: the workload stops 2 minutes after the last estimate, as when the chain cannot be read. If the head moves again before that, so does the estimate.
+4. **A limit in every case.** The end is never moved further than one planned term after the first estimate (the lease's blocks at 3 seconds each). A workload therefore runs at most about twice its planned term plus the 2 minutes, whatever the chain or the node that answers says. Blocks more than twice as slow as planned, on average, still cost the tenant the last part. The Agent logs a warning then.
+5. **Kept on disk.** The first estimate and the current one are stored with the workload, so a restart neither loses the move nor starts the limit again.
+
+What the signed log says.
+- The `LEASE_END` notice (ADR-039 Amendment 5) names the end block. An estimate that moves does not change that block, so no second notice is written.
+- The `LEASE_ENDED` entry (ADR-039 Amendment 7) is now signed only when the container surely ran until the end block. The Agent keeps the time of the stop with its mark. At a finalized head past the end, the end block is at least 3 seconds old for each block since but one; when the stop is not after that moment, the entry is not written and the mark is dropped. So a container stopped too early (points 3 and 4, or a chain that could not be read) gets no `LEASE_ENDED`, and its log has no STOPPED entry. `observe` does not change: it never shows a verified end of term for such a stop, since there is no entry to verify.
+- In doubt, nothing is signed. When the chain is read only long after the stop, and its blocks were slow in between, a stop that was on time can also stay without an entry.
+- This binds an honest Agent. A provider that lies about its own stop is not caught by it: what a pass means stays as Amendment 7 says.
+
+Who pays for the longer time.
+- **The tenant, at the same prices, and never more than its escrow holds.** The Agent measures the workload until it stops, and its statements carry that use as before. The chain bounds what it bills by the lease's limits over the chain seconds since funding, up to the end block, not by the planned length of the term. So the time that slow blocks add before the end block is billed like the rest, and use after the end block is not.
+- **An escrow sized for the planned time runs out before the end block.** `max_charge` is fixed when the escrow is funded, and the chain has no call that adds to it. With blocks of 4 seconds, the use a term can bill is a third more than planned. The rule for an exhausted escrow then applies as it stands: a notice, the provider's wait (`chain.exhausted_stop_secs`), and the stop. Nobody pays for that wait, as today.
+- **The provider bears the longer time where nothing pays it today:** a lease with no escrow, or a wait set to `0`. Point 4 limits it to one more planned term.
+- This amendment changes no price, no limit and no rule on the chain.
+
+Limits.
+- A chain that stands still, or cannot be read, for long enough near the end of a lease still ends the workload before its end block. This is §3's choice: with no chain, the clock decides.
+- The Control Plane's overlay network ends at its own estimate, made at deployment. It is not changed here.
+- A delivered function (ADR-061) ends at its first estimate. It is not changed here.
+- The end moves for the data that a failed or disputed workload keeps, too: it is kept until the lease's end.
+- A workload that started before the upgrade is estimated again like any other. An older Agent ignores the first estimate and keeps the current one.
+
+Cost. Each minute, one read of the lease, one of the time and one of the head for each workload, and one flushed write when the end moves.
+
+Tests.
+- Agent, on a virtual clock with a term of 1200 blocks: blocks of 3 seconds stop it as before; blocks of 4 seconds stop it after its end block; an unreadable chain, a Created lease and another provider's lease keep the first estimate; a chain that stands still at block 600 stops it 2 minutes after the last estimate; blocks of 9 seconds stop it at the limit; blocks of 2 seconds never stop it earlier.
+- Agent, stored state: never earlier, never past the limit, also after a restart, and not undone by an older copy of the record.
+- Agent, signed entry: written for a stop after the end block; not written for one before it, nor in doubt.
