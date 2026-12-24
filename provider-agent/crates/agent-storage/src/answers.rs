@@ -77,8 +77,12 @@ pub fn keep(dir: &Path, answer: &Answer<'_>) -> io::Result<bool> {
 
 fn write(path: &Path, data: &[u8]) -> io::Result<()> {
     let temporary = path.with_extension("tmp");
-    std::fs::write(&temporary, data)?;
-    std::fs::rename(temporary, path)
+    let written = std::fs::write(&temporary, data).and_then(|()| std::fs::rename(&temporary, path));
+    if written.is_err() {
+        // What a full disk left half written takes room for nothing.
+        let _ = std::fs::remove_file(temporary);
+    }
+    written
 }
 
 /// Removes the records written more than [`KEPT_FOR`] before `now`.

@@ -195,6 +195,14 @@ stops when the Control Plane does. So the connection goes the other way.
   The submission's `payload_hash` covers both, so a pass without the node's signature is a provable lie, and
   a node holds a signed challenge and its own answer to show in a dispute. The time stays the validator's
   word.
+- **What the record costs a node.** It is written before the first leaf is sent, with the leaves and their
+  proofs, one per signed challenge and at most 8 per validator and round, and kept 4 days: a dispute window
+  and the time governance has to rule come to about 2 days and 6 hours. A node drawn once in 12 windows by
+  5 validators writes about 120 records a day of 200 samples each, about 100 MB a day and 400 MB at rest.
+  Samples grow with the number of commitments, 13 each, so 256 of them make it about 1.6 GB a day, and
+  validators that change their challenge could multiply either by up to 8. The records are outside the
+  storage quota and **there is no cap in bytes**: on a full disk the write fails, a warning is logged and
+  the node still answers, without a record.
 - A node that has not connected 60 seconds after the round's first block is finalized scores 0 with that
   validator.
 
