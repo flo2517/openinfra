@@ -2592,6 +2592,37 @@ mod start_pass_tests {
         assert_eq!(starts(&h.engine), 1);
     }
 
+    /// DP54: a database of another chain is not started, and not written to by the gate, until the
+    /// operator confirms the change.
+    #[tokio::test]
+    async fn dp54_a_database_of_another_chain_is_not_started_until_confirmed() {
+        let h = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+        });
+        h.state
+            .bind_chain([1u8; 32])
+            .expect("bind the chain this Agent serves");
+        h.state
+            .settle_workload_chain(
+                DATABASE_ID,
+                agent_core::local_state::RecordChain::Genesis([9u8; 32]),
+            )
+            .expect("name the record's chain");
+
+        let pass = h
+            .admission
+            .start_pass(&mut Default::default(), &gate_allowing(), Instant::now())
+            .await;
+        assert!(pass.started.is_empty());
+        assert_eq!(starts(&h.engine), 0);
+        assert!(pass
+            .refused
+            .iter()
+            .any(|(id, r)| id == DATABASE_ID && r.contains("another chain")));
+    }
+
     /// DP50: a refused lease waits a minute before the next look; a failed read starts nothing.
     #[tokio::test]
     async fn dp50_a_refused_lease_waits_a_minute_and_a_failed_read_starts_nothing() {

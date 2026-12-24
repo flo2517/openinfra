@@ -339,6 +339,15 @@ impl PgDatabaseAdmission {
             let Ok(record) = self.state.workload(&id) else {
                 continue;
             };
+            // DP54: a database of another chain is not started until the operator confirms the change.
+            if self.state.is_from_another_chain(&record) {
+                pass.refused.push((
+                    id.clone(),
+                    "its lease is of another chain: not started until the operator confirms the change"
+                        .to_string(),
+                ));
+                continue;
+            }
             if !matches!(
                 record.phase,
                 agent_core::local_state::WorkloadPhase::Starting
