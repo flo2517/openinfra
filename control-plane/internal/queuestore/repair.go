@@ -90,34 +90,41 @@ func CheckRepairEntry(c RepairCheck) (AcceptedRepair, error) {
 		}
 		members[r.Key][r.Provider] = true
 	}
-	agreed := make(map[[32]byte]bool) // providers counted
-	var entryHash [32]byte
-	haveHash := false
-	var providers [][32]byte
-	var firstErr error
+	// QG80: every valid answer is a vote for its hash. A lying replica can only add a vote for a
+	// hash of its own; it cannot block the vote the honest answers make for the body's hash.
+	// QG81: one vote per node key (and per provider), as for a send.
+	type votes struct {
+		keys      map[[32]byte]bool
+		providers map[[32]byte]bool
+	}
+	byHash := map[[32]byte]*votes{}
 	for _, a := range c.Answers {
-		if err := checkAnswer(c, members, a, &entryHash, &haveHash); err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
+		if err := checkAnswer(c, members, a); err != nil {
 			continue
 		}
-		if agreed[a.Provider] {
+		v := byHash[a.EntryHash]
+		if v == nil {
+			v = &votes{keys: map[[32]byte]bool{}, providers: map[[32]byte]bool{}}
+			byHash[a.EntryHash] = v
+		}
+		if v.keys[a.Key] || v.providers[a.Provider] {
 			continue
 		}
-		agreed[a.Provider] = true
-		providers = append(providers, a.Provider)
+		v.keys[a.Key] = true
+		v.providers[a.Provider] = true
 	}
-	if len(providers) < c.W {
-		return AcceptedRepair{}, fmt.Errorf("repair: %d of %d answers counted (need %d): %v", len(providers), len(c.Answers), c.W, firstErr)
-	}
-	// The body must be the entry the answers agree on.
+	// The body must be the entry the quorum agreed on.
 	h, err := queueentry.EntryHash(c.Entry)
 	if err != nil {
 		return AcceptedRepair{}, err
 	}
-	if h != entryHash {
-		return AcceptedRepair{}, errors.New("repair: body does not match the agreed entry hash")
+	v := byHash[h]
+	if v == nil || len(v.providers) < c.W {
+		n := 0
+		if v != nil {
+			n = len(v.providers)
+		}
+		return AcceptedRepair{}, fmt.Errorf("repair: %d distinct providers vote for the body's hash (need %d)", n, c.W)
 	}
 	if sha256.Sum256(c.Ciphertext) != c.Entry.CiphertextHash {
 		return AcceptedRepair{}, errors.New("repair: ciphertext does not match ciphertext_hash")
@@ -125,12 +132,16 @@ func CheckRepairEntry(c RepairCheck) (AcceptedRepair, error) {
 	if err := c.VerifyBody(c.Entry, c.Signature, c.Ciphertext); err != nil {
 		return AcceptedRepair{}, fmt.Errorf("repair: producer signature: %w", err)
 	}
+	providers := make([][32]byte, 0, len(v.providers))
+	for p := range v.providers {
+		providers = append(providers, p)
+	}
 	return AcceptedRepair{Entry: c.Entry, EntryHash: h, Signature: c.Signature, Ciphertext: c.Ciphertext, Providers: providers}, nil
 }
 
 // checkAnswer verifies one answer; it sets the agreed hash from the first valid answer and rejects
 // any later one that disagrees.
-func checkAnswer(c RepairCheck, members map[[32]byte]map[[32]byte]bool, a RepairAnswer, entryHash *[32]byte, haveHash *bool) error {
+func checkAnswer(c RepairCheck, members map[[32]byte]map[[32]byte]bool, a RepairAnswer) error {
 	if a.Provider == c.Self {
 		return errors.New("answer from this replica's own provider")
 	}
@@ -145,11 +156,6 @@ func checkAnswer(c RepairCheck, members map[[32]byte]map[[32]byte]bool, a Repair
 		a.Signature) {
 		return errors.New("answer signature does not verify for this challenge")
 	}
-	if *haveHash && a.EntryHash != *entryHash {
-		return errors.New("answers disagree on the entry hash")
-	}
-	*entryHash = a.EntryHash
-	*haveHash = true
 	return nil
 }
 

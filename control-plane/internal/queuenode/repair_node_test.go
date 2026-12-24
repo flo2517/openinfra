@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc/codes"
 
@@ -170,4 +171,39 @@ func TestRepairReadReturnsTheRunWithItsLimits(t *testing.T) {
 func producerShort(f *fixture) []byte {
 	id := f.producer.ShortID()
 	return id[:]
+}
+
+// QG85: once the certificate has ended, the node answers nothing.
+func TestRepairAnswerStopsWhenTheCertificateEnds(t *testing.T) {
+	f, set, _ := repairFixture(t)
+	var challenge [32]byte
+	var before queuev1.RepairAnswerResponse
+	if err := f.signed(t, PathRepairAnswer, f.answerReq(1, challenge, set), &before, f.caller, 7); err != nil || !before.Found {
+		t.Fatalf("before expiry: found=%v err=%v", before.Found, err)
+	}
+	f.now = f.now.Add(2 * time.Hour)
+	var after queuev1.RepairAnswerResponse
+	if err := f.signed(t, PathRepairAnswer, f.answerReq(1, challenge, set), &after, f.caller, 7); err != nil {
+		t.Fatalf("after expiry: %v", err)
+	}
+	if after.Found {
+		t.Fatal("an expired certificate still answered")
+	}
+}
+
+// QG91: a stranger's requests are refused on membership before they spend the caller limit, so
+// they cannot block a real replica.
+func TestStrangersCannotUseUpTheRepairLimit(t *testing.T) {
+	f, set, _ := repairFixture(t)
+	_, outsider, _ := ed25519.GenerateKey(rand.Reader)
+	var challenge [32]byte
+	for i := 0; i < repairPerCallerPerMinute+50; i++ {
+		var resp queuev1.RepairAnswerResponse
+		err := f.signed(t, PathRepairAnswer, f.answerReq(1, challenge, set), &resp, outsider, 8)
+		wantCode(t, err, codes.PermissionDenied, "stranger")
+	}
+	var resp queuev1.RepairAnswerResponse
+	if err := f.signed(t, PathRepairAnswer, f.answerReq(1, challenge, set), &resp, f.caller, 7); err != nil || !resp.Found {
+		t.Fatalf("a real replica was blocked after strangers: found=%v err=%v", resp.Found, err)
+	}
 }

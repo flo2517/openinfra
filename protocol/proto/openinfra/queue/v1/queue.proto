@@ -20,9 +20,9 @@ service QueueService {
   // ADR-084 amendment 1: the node's replica certificate, read-only.
   rpc ReplicaCertificate(ReplicaCertificateRequest) returns (ReplicaCertificateResponse);
   // QG56: a healthy replica's signed answer that it holds one entry (no body), for a repair.
-  // Callers: the queue's producer or a provider of its replica set, signed (ADR-084 §3).
+  // Callers: a provider of the queue's replica set only, signed by its account key (ADR-084 Amendment 2).
   rpc RepairAnswer(RepairAnswerRequest) returns (RepairAnswerResponse);
-  // QG56: bodies of a run of entries for a repair, bounded by count and bytes. Same callers.
+  // QG56: bodies of a run of entries for a repair, bounded by count and bytes. Same callers as RepairAnswer.
   rpc RepairRead(RepairReadRequest) returns (RepairReadResponse);
 }
 
