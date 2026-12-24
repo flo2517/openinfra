@@ -199,6 +199,9 @@ pub struct ContainerUsage {
     pub memory_bytes: Option<u64>,
 }
 
+/// See [`ContainerEngine::exits`].
+pub type ContainerExits = futures_util::stream::BoxStream<'static, Result<String, ExecutorError>>;
+
 #[async_trait]
 pub trait ContainerEngine: Send + Sync {
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError>;
@@ -218,6 +221,12 @@ pub trait ContainerEngine: Send + Sync {
     /// this host has been up. One that went down with the host did not.
     async fn exited_cleanly(&self, _container_id: &str) -> Result<bool, ExecutorError> {
         Ok(false)
+    }
+    /// The ids of containers as they stop, for whatever reason. The stream may
+    /// end or miss some: [`DockerExecutor::watch_containers`] also looks on its
+    /// own. The default never yields.
+    fn exits(&self) -> ContainerExits {
+        futures_util::stream::pending().boxed()
     }
     async fn remove(&self, container_id: &str) -> Result<(), ExecutorError>;
     /// Removes a container and leaves its volumes on the host.
@@ -1784,6 +1793,23 @@ impl ContainerEngine for BollardEngine {
         })
     }
 
+    fn exits(&self) -> ContainerExits {
+        let options = bollard::system::EventsOptions::<String> {
+            filters: HashMap::from([
+                ("type".to_string(), vec!["container".to_string()]),
+                ("event".to_string(), vec!["die".to_string()]),
+            ]),
+            ..Default::default()
+        };
+        self.docker
+            .events(Some(options))
+            .map(|event| match event {
+                Ok(event) => Ok(event.actor.and_then(|actor| actor.id).unwrap_or_default()),
+                Err(error) => Err(ExecutorError::Engine(error.to_string())),
+            })
+            .boxed()
+    }
+
     async fn remove_keeping_volumes(&self, container_id: &str) -> Result<(), ExecutorError> {
         self.docker
             .remove_container(
@@ -2199,6 +2225,21 @@ pub struct DockerExecutor {
 
 /// From this many failed samples in a row, a workload is reported as unpaid.
 const UNMEASURED_SAMPLES_ALERT: u32 = 3;
+/// How often every running workload's container is checked. With the 15 s
+/// heartbeat, a stop that Docker's events missed is reported within a minute.
+const EXIT_CHECK_INTERVAL: Duration = Duration::from_secs(20);
+
+/// The container that must be running, when the record says that it does.
+fn watched_container(record: &WorkloadRecord) -> Option<&str> {
+    if record.runtime != WorkloadRuntime::Container
+        || record.phase != WorkloadPhase::Running
+        || agent_core::local_state::is_database_record_id(&record.workload_id)
+    {
+        return None;
+    }
+    record.container_id.as_deref()
+}
+
 /// The report is repeated every this many failed samples (one a minute while
 /// the workload's escrow is watched).
 const UNMEASURED_SAMPLES_REPEAT: u32 = 30;
@@ -3501,6 +3542,102 @@ impl DockerExecutor {
         Ok(())
     }
 
+    /// Notices the containers that stop by themselves: at once through Docker's
+    /// events, and on every [`EXIT_CHECK_INTERVAL`] whatever the events said.
+    /// Never returns.
+    pub async fn watch_containers(&self) {
+        let mut tick = tokio::time::interval(EXIT_CHECK_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut exits: Option<ContainerExits> = None;
+        loop {
+            let next_exit = async {
+                match exits.as_mut() {
+                    Some(exits) => exits.next().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let exited = tokio::select! {
+                _ = tick.tick() => {
+                    // Opened before the check, so nothing stops unseen between them.
+                    if exits.is_none() {
+                        exits = Some(self.engine.exits());
+                    }
+                    None
+                }
+                exit = next_exit => match exit {
+                    Some(Ok(container_id)) => Some(container_id),
+                    ended => {
+                        if let Some(Err(error)) = ended {
+                            warn!(%error, "Docker's event stream failed; it is opened again on the next check");
+                        }
+                        exits = None;
+                        continue;
+                    }
+                },
+            };
+            if let Err(error) = self.note_exits(exited.as_deref()).await {
+                error!(%error, "could not check for containers that stopped by themselves");
+            }
+        }
+    }
+
+    /// Marks the workloads that are recorded as running and whose container is
+    /// not: `Failed` when it stopped, `Lost` when it is gone, as
+    /// [`Self::recover`] does. The next heartbeat reports them, and the pull
+    /// watcher may start a failed one again. `container_id` limits the check to
+    /// one container. Database records are left to the database's own caller.
+    /// Returns the workloads marked.
+    async fn note_exits(&self, container_id: Option<&str>) -> Result<Vec<String>> {
+        let mut marked = Vec::new();
+        for seen in self.state.workloads()? {
+            let Some(container) = watched_container(&seen) else {
+                continue;
+            };
+            if container_id.is_some_and(|only| only != container)
+                || self.phase_without_container(container).await.is_none()
+            {
+                continue;
+            }
+            // Checked again under the lock: a stop, or a new start, may have
+            // been under way.
+            let _guard = self.operation_lock.lock().await;
+            let mut record = match self.state.workload(&seen.workload_id) {
+                Ok(record) => record,
+                Err(LocalStateError::WorkloadNotFound(_)) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let Some(container) = watched_container(&record) else {
+                continue;
+            };
+            let Some(phase) = self.phase_without_container(container).await else {
+                continue;
+            };
+            warn!(workload_id = %record.workload_id, container_id = %container, ?phase, "a workload's container stopped by itself");
+            record.phase = phase;
+            self.save_workload(&record)?;
+            if phase == WorkloadPhase::Lost {
+                if let Some(account) = tenant_on_its_network(&record) {
+                    self.release_tenant_network(account).await;
+                }
+            }
+            marked.push(record.workload_id);
+        }
+        Ok(marked)
+    }
+
+    /// `None` while the container runs, or when Docker gives no answer.
+    async fn phase_without_container(&self, container_id: &str) -> Option<WorkloadPhase> {
+        match self.engine.inspect(container_id).await {
+            Ok(observation) if observation.running => None,
+            Ok(_) => Some(WorkloadPhase::Failed),
+            Err(ExecutorError::NotFound(_)) => Some(WorkloadPhase::Lost),
+            Err(error) => {
+                warn!(%container_id, %error, "cannot tell whether a container still runs; will retry");
+                None
+            }
+        }
+    }
+
     /// ADR-028 §3: local, deterministic lease-expiry enforcement, bounded
     /// strictly by each workload's own `lease_end` -- not by any separate,
     /// arbitrary "how long can the Agent stay disconnected" timeout (the
@@ -3608,6 +3745,55 @@ impl DockerExecutor {
         Ok(stopped)
     }
 
+    /// Stops a container and confirms it. One that no longer exists is stopped.
+    async fn stop_and_leave(&self, container_id: &str) -> Result<(), ExecutorError> {
+        match self.engine.stop(container_id).await {
+            Ok(()) if self.engine.inspect(container_id).await?.running => {
+                Err(ExecutorError::StateConfirmation(container_id.to_string()))
+            }
+            Ok(()) | Err(ExecutorError::NotFound(_)) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// For a disputed lease (ADR-044 Amendment 6) and for `StopKeepingData`.
+    /// The workload is left as a failed one that nothing
+    /// starts again: its container and volumes go with [`Self::stop_locked`],
+    /// at the tenant's stop or the lease's end, or with the closing.
+    async fn stop_keeping_volumes_locked(&self, workload_id: &str) -> Result<()> {
+        let mut record = self.state.workload(workload_id)?;
+        // Over already, or a stop is under way.
+        if !record.phase.consumes_capacity() || record.phase == WorkloadPhase::Stopping {
+            return Ok(());
+        }
+        if agent_core::local_state::is_database_record_id(workload_id) {
+            // Its volume outlives the stop (ADR-075 Amendment 1). The retention
+            // counts from the lease's end, not from now.
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_secs() as i64);
+            self.state.retain_volume_until(
+                workload_id,
+                record
+                    .lease_end
+                    .map_or(now, |end| end.max(now))
+                    .saturating_add(agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS),
+            )?;
+            return self.stop_locked(workload_id).await;
+        }
+        if record.verified_deploy.take().is_some() {
+            self.save_workload(&record)?;
+        }
+        if let Some(container_id) = record.container_id.as_deref() {
+            self.stop_and_leave(container_id).await?;
+        }
+        self.erase_secrets(workload_id);
+        record.phase = WorkloadPhase::Failed;
+        self.save_workload(&record)?;
+        info!(%workload_id, "stopped a workload for good; its data is kept");
+        Ok(())
+    }
+
     /// Stops a workload of another chain and leaves its container, volumes and
     /// secrets for [`crate::kept_until`]. On its own chain again, it can be
     /// started like any failed workload. Returns whether it was stopped now.
@@ -3620,17 +3806,7 @@ impl DockerExecutor {
             return Ok(false);
         }
         if let (true, Some(container_id)) = (stops, record.container_id.as_deref()) {
-            match self.engine.stop(container_id).await {
-                Ok(()) => {
-                    if self.engine.inspect(container_id).await?.running {
-                        return Err(
-                            ExecutorError::StateConfirmation(container_id.to_string()).into()
-                        );
-                    }
-                }
-                Err(ExecutorError::NotFound(_)) => {}
-                Err(error) => return Err(error.into()),
-            }
+            self.stop_and_leave(container_id).await?;
         }
         if stops || self.state.kept_until(workload_id)?.is_none() {
             let until = crate::kept_until(&record, now_unix);
@@ -4353,6 +4529,11 @@ impl Executor for DockerExecutor {
         result
     }
 
+    async fn stop_keeping_volumes(&self, workload_id: &str) -> Result<()> {
+        let _guard = self.operation_lock.lock().await;
+        self.stop_keeping_volumes_locked(workload_id).await
+    }
+
     async fn retire(&self, workload_id: &str) -> Result<bool> {
         let _guard = self.operation_lock.lock().await;
         self.retire_locked(workload_id).await
@@ -4717,6 +4898,13 @@ impl Executor for RoutingExecutor {
     async fn stop(&self, workload_id: &str) -> Result<()> {
         let runtime = self.runtime_of(workload_id);
         self.executor_for(runtime)?.stop(workload_id).await
+    }
+
+    async fn stop_keeping_volumes(&self, workload_id: &str) -> Result<()> {
+        let runtime = self.runtime_of(workload_id);
+        self.executor_for(runtime)?
+            .stop_keeping_volumes(workload_id)
+            .await
     }
 
     async fn retire(&self, workload_id: &str) -> Result<bool> {
@@ -5920,6 +6108,213 @@ mod tests {
         workload_id
     }
 
+    fn observe(engine: &FakeEngine, container_id: &str, running: bool) {
+        engine.observations.lock().expect("lock").insert(
+            container_id.to_string(),
+            ContainerObservation {
+                running,
+                status: if running { "running" } else { "exited" }.to_string(),
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn a_container_that_stops_by_itself_fails_its_workload() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 3);
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let request = request(Uuid::new_v4(), Uuid::new_v4());
+            let workload = request.workload_id.clone();
+            ids.push((workload, executor.deploy(request).await.expect("deploy")));
+        }
+        let phase = |index: usize| {
+            executor
+                .state
+                .workload(&ids[index].0)
+                .expect("record")
+                .phase
+        };
+        assert!(executor.note_exits(None).await.expect("check").is_empty());
+
+        // No answer from Docker proves nothing.
+        observe(&engine, &ids[0].1, false);
+        set(&engine.fail_inspect, true);
+        assert!(executor.note_exits(None).await.expect("check").is_empty());
+        set(&engine.fail_inspect, false);
+
+        // An event is about its own container only.
+        engine.observations.lock().expect("lock").remove(&ids[1].1);
+        let marked = executor.note_exits(Some(&ids[0].1)).await.expect("check");
+        assert_eq!(marked, [ids[0].0.clone()]);
+        assert_eq!(phase(0), WorkloadPhase::Failed);
+        assert_eq!(phase(1), WorkloadPhase::Running);
+
+        // The periodic check finds what no event told.
+        let marked = executor.note_exits(None).await.expect("check");
+        assert_eq!(marked, [ids[1].0.clone()]);
+        assert_eq!(phase(1), WorkloadPhase::Lost);
+        assert_eq!(phase(2), WorkloadPhase::Running);
+        assert!(executor.note_exits(None).await.expect("check").is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_a_running_workload_can_be_found_stopped() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 2);
+        let request = request(Uuid::new_v4(), Uuid::new_v4());
+        let container_id = executor.deploy(request.clone()).await.expect("deploy");
+        observe(&engine, &container_id, false);
+        let running = executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        for phase in [
+            WorkloadPhase::Starting,
+            WorkloadPhase::Stopping,
+            WorkloadPhase::Stopped,
+            WorkloadPhase::Fenced,
+            WorkloadPhase::Retained,
+        ] {
+            let mut record = running.clone();
+            record.phase = phase;
+            executor.state.store_workload(&record).expect("store");
+            assert!(executor.note_exits(None).await.expect("check").is_empty());
+            let after = executor
+                .state
+                .workload(&request.workload_id)
+                .expect("record");
+            assert_eq!(after.phase, phase);
+        }
+        // A database's record has its own caller.
+        let mut database = running;
+        database.workload_id = format!("{}1", agent_core::local_state::DATABASE_RECORD_PREFIX);
+        executor
+            .state
+            .reserve_workload(&database, 2)
+            .expect("reserve");
+        assert!(executor.note_exits(None).await.expect("check").is_empty());
+    }
+
+    /// The stop holds the lock: once it is over, the exit it caused is not a failure.
+    #[tokio::test]
+    async fn a_stop_under_way_is_not_taken_for_an_exit() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = Arc::new(executor(engine.clone(), directory.path(), 1));
+        let request = request(Uuid::new_v4(), Uuid::new_v4());
+        let container_id = executor.deploy(request.clone()).await.expect("deploy");
+        observe(&engine, &container_id, false);
+
+        let lock = executor.operation_lock();
+        let guard = lock.lock().await;
+        let check = tokio::spawn({
+            let executor = Arc::clone(&executor);
+            async move { executor.note_exits(None).await.expect("check") }
+        });
+        tokio::task::yield_now().await;
+        let mut record = executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        record.phase = WorkloadPhase::Stopping;
+        executor.state.store_workload(&record).expect("store");
+        drop(guard);
+        assert!(check.await.expect("join").is_empty());
+    }
+
+    /// Against a real daemon: a container is killed and the workload fails at
+    /// once, through the events; another is removed with its event stream cut,
+    /// and the periodic check finds it.
+    #[tokio::test]
+    async fn docker_integration_notices_a_container_that_stops_by_itself() {
+        let Ok(image) = std::env::var("OPENINFRA_TEST_DOCKER_IMAGE") else {
+            return;
+        };
+        let engine = BollardEngine::connect().expect("connect Docker");
+        let docker = engine.docker.clone();
+        let directory = tempfile::tempdir().expect("directory");
+        let fake = executor(Arc::new(FakeEngine::default()), directory.path(), 2);
+        let mut workloads = Vec::new();
+        for command in ["sleep 600", "sleep 600"] {
+            let config = bollard::container::Config {
+                image: Some(image.clone()),
+                cmd: Some(["sh", "-c", command].map(String::from).to_vec()),
+                ..Default::default()
+            };
+            let container = docker
+                .create_container::<String, String>(None, config)
+                .await
+                .expect("create")
+                .id;
+            docker
+                .start_container::<String>(&container, None)
+                .await
+                .expect("start");
+            // The record comes from a fake deployment, so that the test does not
+            // need the host's network policy.
+            let request = request(Uuid::new_v4(), Uuid::new_v4());
+            let workload_id = request.workload_id.clone();
+            fake.deploy(request).await.expect("record");
+            let mut record = fake.state.workload(&workload_id).expect("record");
+            record.container_id = Some(container.clone());
+            fake.state.store_workload(&record).expect("store");
+            workloads.push((workload_id, container));
+        }
+        let real = Arc::new(DockerExecutor {
+            engine: Arc::new(engine),
+            ..fake
+        });
+        let phase = |index: usize| {
+            real.state
+                .workload(&workloads[index].0)
+                .expect("record")
+                .phase
+        };
+        let watch = tokio::spawn({
+            let real = Arc::clone(&real);
+            async move { real.watch_containers().await }
+        });
+        // The first check opens the event stream.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let before = (phase(0), phase(1));
+
+        docker
+            .kill_container::<String>(&workloads[0].1, None)
+            .await
+            .expect("kill");
+        let killed = std::time::Instant::now();
+        while phase(0) == WorkloadPhase::Running && killed.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let noticed = killed.elapsed();
+        let after_kill = (phase(0), phase(1));
+        watch.abort();
+
+        let force = || {
+            Some(RemoveContainerOptions {
+                force: true,
+                ..Default::default()
+            })
+        };
+        for (_, container) in &workloads {
+            docker
+                .remove_container(container, force())
+                .await
+                .expect("remove");
+        }
+        let marked = real.note_exits(None).await.expect("check");
+
+        assert_eq!(before, (WorkloadPhase::Running, WorkloadPhase::Running));
+        assert_eq!(after_kill, (WorkloadPhase::Failed, WorkloadPhase::Running));
+        assert!(noticed < Duration::from_secs(10), "{noticed:?}");
+        println!("noticed after {noticed:?}");
+        assert_eq!(marked, [workloads[1].0.clone()]);
+        assert_eq!(phase(1), WorkloadPhase::Lost);
+    }
+
     fn dropped_volumes(engine: &FakeEngine) -> Vec<String> {
         engine.dropped_volumes.lock().expect("lock").clone()
     }
@@ -7093,6 +7488,54 @@ mod tests {
         assert_eq!(dropped_volumes(&engine), std::slice::from_ref(&workload_id));
         let record = executor.state.workload(&workload_id).expect("record");
         assert!(record.container_id.is_none() && !record.holds_slot());
+    }
+
+    /// A dispute stops the container for good. What it wrote goes only with the
+    /// tenant's stop or the lease's end.
+    #[tokio::test]
+    async fn a_disputed_workload_is_stopped_and_keeps_its_volumes() {
+        for tenant_stops in [true, false] {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let executor = executor(engine.clone(), directory.path(), 1);
+            let lease_end = 1_700_000_000i64;
+            let mut request = new_request();
+            request.lease_end = Some(prost_types::Timestamp {
+                seconds: lease_end,
+                nanos: 0,
+            });
+            let workload_id = request.workload_id.clone();
+            let id = executor.deploy(request).await.expect("deploy");
+
+            executor
+                .stop_keeping_volumes(&workload_id)
+                .await
+                .expect("stopped");
+            executor
+                .stop_keeping_volumes(&workload_id)
+                .await
+                .expect("again");
+            executor
+                .enforce_lease_expiry(UNIX_EPOCH + Duration::from_secs(lease_end as u64 - 1))
+                .await
+                .expect("expiry pass");
+            assert!(!engine.inspect(&id).await.expect("kept").running);
+            assert!(removed(&engine).is_empty() && dropped_volumes(&engine).is_empty());
+            let record = executor.state.workload(&workload_id).expect("record");
+            assert_eq!(record.phase, WorkloadPhase::Failed);
+            assert!(record.verified_deploy.is_none(), "never started again");
+
+            if tenant_stops {
+                executor.stop(&workload_id).await.expect("stop");
+            } else {
+                executor
+                    .enforce_lease_expiry(UNIX_EPOCH + Duration::from_secs(lease_end as u64 + 121))
+                    .await
+                    .expect("expiry pass");
+            }
+            assert_eq!(removed(&engine), [id]);
+            assert_eq!(dropped_volumes(&engine), [workload_id]);
+        }
     }
 
     fn ruled_request() -> DeployRequest {

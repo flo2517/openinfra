@@ -1693,6 +1693,8 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         }
         Arc::new(executor)
     };
+    let watched_executor = Arc::clone(&docker_executor);
+    tokio::spawn(async move { watched_executor.watch_containers().await });
     // ADR-028 §3: reuses the same 15s cadence as the heartbeat loop above
     // (no new timer). Runs unconditionally, connected or not -- see
     // DockerExecutor::enforce_lease_expiry's own doc comment for why this
@@ -4221,6 +4223,13 @@ impl agent_chain::pull::LeaseActions for ExecutorLeaseActions {
     async fn stop_workload(&self, workload_id: &str) -> Result<(), String> {
         self.executor
             .stop(workload_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn stop_disputed(&self, workload_id: &str) -> Result<(), String> {
+        self.executor
+            .stop_keeping_volumes(workload_id)
             .await
             .map_err(|error| error.to_string())
     }
