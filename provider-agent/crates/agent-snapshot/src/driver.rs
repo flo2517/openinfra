@@ -878,7 +878,8 @@ mod tests {
     }
 
     /// Scenario: a mailbox that restarts loses its copies, and the next entry must
-    /// not overtake them. The mailbox receives 1, 2, 3, 4 in that order, and nothing is refused.
+    /// not overtake them. The mailbox receives the three newest copies, 2, 3, 4, in that order,
+    /// and nothing is refused. Copy 1 has left the driver's window of three, so the lane drops it too.
     #[test]
     fn a_restarted_mailbox_gets_its_copies_lowest_first_before_a_new_entry() {
         let m = Arc::new(Mailbox::default());
@@ -908,10 +909,10 @@ mod tests {
         assert_eq!(tick(&mut d, 13, now, &[(TENANT_A, LEASE)]), Some(LEASE));
         assert_eq!(
             m.attempts(),
-            vec![1, 2, 3, 4],
+            vec![2, 3, 4],
             "copies in order, no refusal, no overtaking"
         );
-        assert_eq!(m.taken(), vec![1, 2, 3, 4]);
+        assert_eq!(m.taken(), vec![2, 3, 4]);
     }
 
     /// Scenario: a healthy mailbox takes each entry once; a mailbox that never answers
