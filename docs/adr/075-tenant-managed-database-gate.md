@@ -122,3 +122,34 @@ until the code of items 1 to 7 and their tests are on main.
    the cap and the capacity (item 4), so a failed deployment cannot block a tenant for a week.
 
 Consequences: the first code stage for a database ships with items 1 to 7 and their tests.
+
+## Amendment 2 — the resource id of a database group (Accepted, decided by the coordinator under the owner's delegation, 2026-12-23)
+
+The epoch record of ADR-076 is keyed by `(tenant account, resource_id)`. This amendment says how the
+`resource_id` of a managed database is made, so that the Agent and the tenant derive the same value.
+
+1. **Group id.** The tenant's client draws a random 32-byte group id once, when the group is created, and
+   keeps it. It goes into the database block of the signed spec (a new field of `DatabaseBlock`), which the
+   lease's commitment covers. An empty, short, long or all-zero group id is refused.
+2. **Why not the lease or the definition.** The id must stay the same when the database moves to another
+   provider under a new lease, or when its settings change. Otherwise the old writer would never be fenced off.
+3. **Derivation.** `resource_id = blake2b-256("openinfra/managed-database/resource/v1" || genesis hash || group_id)`,
+   a full 32 bytes, so it fits `ResourceId` of `pallet-epoch` without cutting.
+4. **Owner.** The account in the lookup is the tenant that owns the lease, read from the finalized chain, never
+   from the request.
+5. **One per Agent.** Two databases on one Agent with the same tenant and group id: the second is refused.
+6. **Shared vectors.** `protocol/testdata/managed-database-resource-vectors.json`. The Rust (`agent-chain`
+   `epoch_reader`) and Go (`control-plane/internal/tenantdbkeys`) functions both test against it.
+
+ADR-076 does not define how a resource id is made, so this amendment contradicts nothing there.
+The protocol field and the timer that reads the record are not in this amendment; they follow in code.
+
+### Amendment 2, note: the same provider still keeps the old volume
+
+When a database's lease ends, its volume is kept for the retention period (Amendment 1), and its group id
+stays claimed on that provider. Until that volume is removed, a new lease on the same provider for the same
+(tenant, group id) is refused: the Agent does not reattach a retained volume (the reuse path is not accepted,
+ADR-075 Amendment 1). The wipe that removes a retained volume when its deadline passes is not written yet
+(DP22), so today the claim is held until the wipe exists. When the wipe is written, it must release the
+claim in the same step that removes the volume. Until then, a tenant that wants a new database on the same
+provider takes a new group id, and the refusal says why.

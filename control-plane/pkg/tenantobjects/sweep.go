@@ -53,6 +53,9 @@ type shortObject struct {
 	// due is when an object with a quorum may next be repaired.
 	due    time.Time
 	failed bool
+	// doubted are the holders whose word that the copy was gone proved wrong:
+	// their saying it again waits, another holder's does not.
+	doubted []string
 }
 
 // SweepAction is what a pass did about an object short of copies.
@@ -95,6 +98,30 @@ type SweepReport struct {
 	Short   []SweepResult
 	// Aside are the accounts this pass stopped sending copies to.
 	Aside [][32]byte
+	// Moved are the holders found at a new address and recorded there.
+	Moved []SweepMove
+	// changes are the pass's writes of the index, in order.
+	changes []indexChange
+}
+
+// SweepMove is one object's holder recorded at a new address.
+type SweepMove struct {
+	Name string
+	Move
+}
+
+// indexChange is one write of the index, by the digests of its objects before
+// and after. owed is what a publication has to record: a repair, not a move.
+type indexChange struct {
+	before, after []byte
+	owed          bool
+}
+
+func (r *SweepReport) moved(name string, moves ...Move) {
+	for _, move := range moves {
+		r.Moved = append(r.Moved, SweepMove{name, move})
+		r.changes = append(r.changes, indexChange{before: move.Unmoved, after: move.Moved})
+	}
 }
 
 // Pass audits each object once, one random leaf per holder, and repairs those
@@ -154,26 +181,42 @@ func (w *Sweeper) Pass(ctx context.Context) (SweepReport, error) {
 		accounts := map[[32]byte]bool{}
 		// gone: the holders that answered that their copy is gone or wrong.
 		var gone []string
+		// astray are the looks at a new address that came to nothing.
+		var astray []NodeFailure
 		for _, holder := range entry.Holders {
 			address, err := ParseNodeAddress(holder)
-			if err != nil || unreachable[holder] != nil {
+			if err != nil {
 				continue
 			}
-			err = w.Store.challenge(ctx, holder, id, entry.Size)
+			if err = unreachable[holder]; err == nil {
+				err = w.Store.challenge(ctx, holder, id, entry.Size)
+			}
 			if err == nil {
 				accounts[address.Account] = true
 				continue
 			}
 			code := status.Code(err)
-			silent := code == codes.Unavailable || code == codes.DeadlineExceeded
-			if sent := (sentCopy{key, address.Account}); !silent && w.wrote[sent] {
+			if silent(err) {
+				unreachable[holder] = err
+				if w.Store.locator == nil {
+					continue
+				}
+				// A node that moved is found at once: each copy proves itself.
+				move, followErr := w.Store.follow(ctx, object.Name, id, entry.Size, holder)
+				switch {
+				case followErr != nil:
+					astray = append(astray, NodeFailure{Node: holder, Err: followErr})
+				case move != nil:
+					report.moved(object.Name, *move)
+					accounts[address.Account] = true
+				}
+				continue
+			}
+			if sent := (sentCopy{key, address.Account}); w.wrote[sent] {
 				delete(w.wrote, sent)
 				strike(address.Account)
 			}
-			switch {
-			case silent:
-				unreachable[holder] = err
-			case code == codes.NotFound || code == codes.DataLoss || errors.Is(err, ErrCorrupt):
+			if code == codes.NotFound || code == codes.DataLoss || errors.Is(err, ErrCorrupt) {
 				gone = append(gone, holder)
 			}
 		}
@@ -184,13 +227,14 @@ func (w *Sweeper) Pass(ctx context.Context) (SweepReport, error) {
 			continue
 		}
 
-		result := SweepResult{Name: object.Name, Answering: len(accounts)}
+		result := SweepResult{Name: object.Name, Answering: len(accounts), Failures: astray}
 		state, known := w.short[key]
 		if !known {
 			state.due = clock().Add(w.Grace)
 		}
 		// What is gone does not come back: only silence is worth waiting for.
-		if len(gone) > 0 && !state.failed {
+		news := slices.ContainsFunc(gone, func(holder string) bool { return !slices.Contains(state.doubted, holder) })
+		if news && (!state.failed || len(state.doubted) > 0) {
 			state.due = clock()
 		}
 		if left := state.due.Sub(clock()); len(accounts) >= WriteQuorum && left > 0 {
@@ -202,6 +246,10 @@ func (w *Sweeper) Pass(ctx context.Context) (SweepReport, error) {
 		repaired, err := w.Store.repair(ctx, object.Name, w.Nodes, aside)
 		result.Failures = repaired.Failures
 		result.IndexBefore, result.IndexAfter = repaired.Before, repaired.After
+		report.moved(object.Name, repaired.Moved...)
+		if repaired.Before != nil {
+			report.changes = append(report.changes, indexChange{repaired.Before, repaired.After, true})
+		}
 		for _, holder := range repaired.Written {
 			if address, err := ParseNodeAddress(holder); err == nil {
 				w.wrote[sentCopy{key, address.Account}] = true
@@ -226,7 +274,7 @@ func (w *Sweeper) Pass(ctx context.Context) (SweepReport, error) {
 			}
 			// Said once more, it waits the grace before the next full read.
 			if len(result.Doubted) > 0 {
-				seen[key] = shortObject{due: clock().Add(w.Grace), failed: true}
+				seen[key] = shortObject{due: clock().Add(w.Grace), failed: true, doubted: result.Doubted}
 			}
 		default:
 			result.Action = SweepRepaired

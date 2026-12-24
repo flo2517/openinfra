@@ -227,7 +227,7 @@ By default a tenant must be told your node's address. With `storage.advertised_a
 **What you publish is public for good.** Anyone who knows your provider account can read the address, and can keep it for ever: turning the setting off stops new records, and the last one expires after a day, but nobody who read it forgets it. Do not set it to a home address you do not want tied to your account. It is separate from `agent.advertised_endpoint`: setting one does not set the other.
 
 - It needs `chain_mode: verify` or `pull` and mailboxes; without them the Agent logs an error and publishes nothing.
-- Tenants' tools refuse private and local addresses, so publish one they can reach from outside.
+- Tenants' tools refuse private and local addresses, so the Agent does not start with one. A test network sets `storage.allow_private_address: true`.
 - Being found does not admit anyone: the node still serves only the tenants of its list.
 - A new address, or a rotated key, takes effect at the next restart. A mailbox takes the record once it has read your key from the chain.
 

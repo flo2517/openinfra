@@ -126,6 +126,9 @@ func printSweep(report tenantobjects.SweepReport, stdout, stderr io.Writer) (rep
 		fmt.Fprintf(stderr, "tenantctl: warning: node %x, in %d passes, no longer had copies written to it or said it had lost copies it then served whole: until the command starts again, nothing more is sent to it and its copies are not counted\n",
 			account, tenantobjects.AsideAfter)
 	}
+	for _, move := range report.Moved {
+		fmt.Fprintf(stdout, "moved\t%q\t%s -> %s\n", move.Name, move.From, move.To)
+	}
 	for _, result := range report.Short {
 		for _, failure := range result.Failures {
 			fmt.Fprintf(stderr, "tenantctl: warning: %q: node: %v\n", result.Name, failure)

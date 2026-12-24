@@ -138,7 +138,7 @@ validators.
 Decided:
 
 - **The day is not paid** (ADR-081).
-- The round's `Storage` score is the trimmed mean: it falls under 5000 when at least 3 validators fail. It
+- The round's `Storage` score is the median: it falls under 5000 when at least 3 validators fail. It
   lowers the provider's reputation, which the scheduler reads for compute too.
 - The provider disputes a round with `dispute_round`, under the existing rule (bond of 100, returned if no
   ruling comes in time; this is in the queued runtime stack, not yet on main).

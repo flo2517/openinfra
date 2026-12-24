@@ -215,8 +215,10 @@ impl FinalityTracker {
 /// for a lease (ADR-054). It signs none of the calls of pallet-storage (ADR-074),
 /// pallet-queue-registry (ADR-073), pallet-epoch (ADR-076) or pallet-gateway
 /// (ADR-069).
-pub const EXPECTED_SPEC_VERSION: u32 = 38;
-pub const EXPECTED_TRANSACTION_VERSION: u32 = 25;
+/// 38/25 -> 39/26: the validators' clear_round and the gateway's update. No call
+/// this Agent signs changes.
+pub const EXPECTED_SPEC_VERSION: u32 = 39;
+pub const EXPECTED_TRANSACTION_VERSION: u32 = 26;
 
 /// The runtime version pair an Agent build was compiled for (see
 /// [`EXPECTED_SPEC_VERSION`]/[`EXPECTED_TRANSACTION_VERSION`]): what a source

@@ -145,8 +145,26 @@ func TestTheStorageListIsPagedAndSaysWhenItMayBeShort(t *testing.T) {
 	if err != nil || !last.Complete || last.Next != "" || len(last.Records) != 1 || last.Records[0] != hex.EncodeToString(wires[2]) {
 		t.Fatalf("got %+v, %v", last, err)
 	}
-	if _, absent := s.Get([32]byte{9}); !absent {
+	// A verdict is per account: one just listed, or just given a new key, has
+	// none yet; one that is not listed has none at all.
+	if _, absent := s.Get([32]byte{9}); absent {
+		t.Fatal("an account that is not listed got a verdict")
+	}
+	listed[[32]byte{8}] = StorageProvider{Status: ProviderStatusActive, Key: [32]byte{8}}
+	pass(time.Minute)
+	if _, absent := s.Get([32]byte{8}); absent {
+		t.Fatal("a provider listed a minute ago got a verdict")
+	}
+	for range 6 {
+		pass(time.Minute)
+	}
+	if _, absent := s.Get([32]byte{8}); !absent {
 		t.Fatal("a missing record is no verdict after the warm-up")
+	}
+	listed[[32]byte{8}] = StorageProvider{Status: ProviderStatusActive, Key: [32]byte{7}}
+	pass(time.Minute)
+	if _, absent := s.Get([32]byte{8}); absent {
+		t.Fatal("a key just rotated to got a verdict")
 	}
 	// An outage makes the list unusable, and the one after it starts again.
 	s.mu.Lock()
@@ -205,6 +223,15 @@ func TestStorageRecordRoutes(t *testing.T) {
 	} {
 		if code, _ := call(handler, request[0], request[1], string(wire)); code != want {
 			t.Errorf("%v: %d, want %d", request, code, want)
+		}
+	}
+	// Reads are limited per source too.
+	for range maxStorageReadsPerSourcePerMinute {
+		call(handler, http.MethodGet, path, "")
+	}
+	for _, read := range []string{path, "/storage-records"} {
+		if code, _ := call(handler, http.MethodGet, read, ""); code != http.StatusTooManyRequests {
+			t.Fatalf("%s past the budget: %d", read, code)
 		}
 	}
 	// The budget is per source: 30 PUTs a minute.
