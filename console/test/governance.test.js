@@ -57,7 +57,7 @@ test('ended proposals are newest first, with outcomes and the total', async () =
   assert.equal(ended[1].rejections, 2);
 });
 
-test('any spec other than 41 says the history is not available', async () => {
+test('a spec below 41 says the history is not available', async () => {
   const history = await readGovernance(fakeRpc(38), 10000);
   assert.deepEqual(history, { status: 'unavailable', specVersion: 38 });
 });
@@ -92,11 +92,12 @@ test('storage keys match the reference keys', () => {
   assert.ok(vectors[endedCountKey(true)]);
 });
 
-// CR22: rows read on spec 41 go as soon as the chain is any other version, or its version is unknown.
-test('the governance rows are cleared on any version but 41, and when the version is unknown', () => {
+// CR22: rows read on a verified version go as soon as the chain is a version the page does not read, or unknown.
+test('the governance rows are cleared on any version the page does not read, and when the version is unknown', () => {
   assert.equal(clearsGovernance(GOVERNANCE_SPEC), false);
+  assert.equal(clearsGovernance(42), false);
   assert.equal(clearsGovernance(38), true);
-  assert.equal(clearsGovernance(42), true);
+  assert.equal(clearsGovernance(43), true, 'an unverified version is not read');
   assert.equal(clearsGovernance(null), true);
 });
 
@@ -105,6 +106,7 @@ test('governance is supported on the verified versions from the pallet on', () =
   assert.equal(governanceSupported(38), false);
   assert.equal(governanceSupported(40), false);
   assert.equal(governanceSupported(GOVERNANCE_SPEC), true);
-  assert.equal(governanceSupported(42), false, 'a later version is admitted only once the shared list names it');
+  assert.equal(governanceSupported(42), true);
+  assert.equal(governanceSupported(43), false, 'a later version is admitted only once the shared list names it');
   assert.equal(governanceSupported(undefined), false);
 });
