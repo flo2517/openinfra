@@ -187,6 +187,8 @@ func (c *bondTestChain) dispatch(method string, params []json.RawMessage) (any, 
 			"stateRoot":      bondTestHeadHash,
 			"extrinsicsRoot": bondTestHeadHash,
 		}, nil
+	case "system_accountNextIndex":
+		return uint64(0), nil
 	case "state_getStorage":
 		if len(params) != 2 {
 			return nil, fmt.Errorf("state_getStorage expects 2 params, got %d", len(params))
