@@ -285,6 +285,9 @@ const maxPendingChallengesPerSource = 16
 type openEntry struct {
 	challengeID string
 	expiry      time.Time
+	// stored is set once the challenge is in the table. A reservation that is not stored yet is
+	// never a victim: its delete would find nothing, and the begin would then be stored untracked (JN6).
+	stored bool
 }
 
 // SetTrustedProxies sets the proxies whose X-Forwarded-For lines name the caller (see clientaddr).
@@ -365,9 +368,13 @@ func (s *Service) BeginJoin(ctx context.Context, request *controlplanev1.BeginJo
 		}
 		return nil, repositoryError(err)
 	}
-	if !replay && stored.ChallengeID != challengeID {
-		// The stored challenge is not new: give back the slot reserved for it.
-		s.releaseSource(source, challengeID, now)
+	if !replay {
+		if stored.ChallengeID != challengeID {
+			// The stored challenge is not new: give back the slot reserved for it.
+			s.releaseSource(source, challengeID, now)
+		} else {
+			s.markStored(source, challengeID)
+		}
 	}
 	return &controlplanev1.BeginJoinResponse{
 		ChallengeId:    stored.ChallengeID,
@@ -420,6 +427,22 @@ func (s *Service) reserveSource(source, challengeID string, expiry, now time.Tim
 	}
 	s.openBySource[source] = append(s.openBySource[source], openEntry{challengeID: challengeID, expiry: expiry})
 	return true
+}
+
+// markStored marks the reservation of challengeID as stored, so it may now be evicted.
+func (s *Service) markStored(source, challengeID string) {
+	if source == "" {
+		return
+	}
+	s.sourceMu.Lock()
+	defer s.sourceMu.Unlock()
+	open := s.openBySource[source]
+	for i := range open {
+		if open[i].challengeID == challengeID {
+			open[i].stored = true
+			return
+		}
+	}
 }
 
 // releaseSource drops the entry for challengeID from source, for a challenge that was not stored
@@ -507,7 +530,7 @@ func (s *Service) pickVictim(now time.Time, skipID string) (string, string) {
 		open := s.pruneSourceLocked(source, now)
 		others := open[:0:0]
 		for _, e := range open {
-			if e.challengeID != skipID {
+			if e.challengeID != skipID && e.stored {
 				others = append(others, e)
 			}
 		}

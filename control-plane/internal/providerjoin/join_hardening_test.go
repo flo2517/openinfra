@@ -356,3 +356,20 @@ func TestParallelBeginsFromOneAddressRespectTheSourceCap(t *testing.T) {
 		t.Fatalf("accepted %d parallel begins from one address, want exactly %d", accepted, maxPendingChallengesPerSource)
 	}
 }
+
+// JN6: a reservation that is not stored yet is never picked as an eviction victim, because its
+// delete would find nothing and the begin would be stored untracked.
+func TestUnstoredReservationIsNeverAnEvictionVictim(t *testing.T) {
+	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	if !service.reserveSource("203.0.113.20", "reserved-not-stored", now.Add(time.Minute), now) {
+		t.Fatal("reservation refused on an empty source")
+	}
+	if _, id := service.pickVictim(now, ""); id != "" {
+		t.Fatalf("an unstored reservation was picked as victim: %q", id)
+	}
+	service.markStored("203.0.113.20", "reserved-not-stored")
+	if _, id := service.pickVictim(now, ""); id != "reserved-not-stored" {
+		t.Fatalf("a stored reservation must be evictable, got %q", id)
+	}
+}
