@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use agent_chain::return_channel::{PutAnswer, ReturnChannel};
 
+use crate::driver::SENT_PER_LEASE;
 use crate::return_record;
 
 /// The largest body a held-entry read accepts. The mailbox refuses a return above 1 MiB, so a
@@ -241,6 +242,35 @@ impl Lane {
                 port: Arc::clone(port),
             },
         );
+        self.trim(lease);
+    }
+
+    /// Keeps only the newest copies of a lease. The driver keeps no more than [`SENT_PER_LEASE`] per
+    /// lease, so an older copy waiting here is one the lane would not be asked for again. This bounds the
+    /// lane's memory whatever a mailbox does.
+    fn trim(&mut self, lease: u64) {
+        let waiting: Vec<u64> = self
+            .lacking
+            .range((lease, 0)..=(lease, u64::MAX))
+            .map(|(&(_, sequence), _)| sequence)
+            .collect();
+        for sequence in waiting
+            .iter()
+            .take(waiting.len().saturating_sub(SENT_PER_LEASE))
+        {
+            self.lacking.remove(&(lease, *sequence));
+        }
+        let refused: Vec<u64> = self
+            .refused
+            .range((lease, 0)..=(lease, u64::MAX))
+            .map(|&(_, sequence)| sequence)
+            .collect();
+        for sequence in refused
+            .iter()
+            .take(refused.len().saturating_sub(SENT_PER_LEASE))
+        {
+            self.refused.remove(&(lease, *sequence));
+        }
     }
 
     /// Drops everything queued for a lease whose copies are all forgotten.
@@ -398,11 +428,38 @@ impl Lane {
     }
 }
 
-/// Counts what each mailbox answered, per store and per check, and reports the final outcome.
+/// The mailboxes each lease was last submitted to. A mailbox that a lease no longer names leaves its lane
+/// for that lease, so a mailbox the tenant removed is not tried any more.
+#[derive(Default)]
+struct Serving(BTreeMap<u64, BTreeSet<String>>);
+
+impl Serving {
+    /// Records the lease's current mailboxes, and returns those it had and no longer has.
+    fn update(&mut self, lease: u64, bases: &[String]) -> Vec<String> {
+        let now: BTreeSet<String> = bases.iter().cloned().collect();
+        let removed = match self.0.get(&lease) {
+            Some(before) => before.difference(&now).cloned().collect(),
+            None => Vec::new(),
+        };
+        self.0.insert(lease, now);
+        removed
+    }
+
+    fn forget(&mut self, lease: u64) {
+        self.0.remove(&lease);
+    }
+}
+
+/// What each mailbox has answered for one job, and how many mailboxes the job waits for.
+struct Pending<T> {
+    expected: usize,
+    answers: BTreeMap<String, T>,
+}
+
 #[derive(Default)]
 struct Tally {
-    stores: BTreeMap<(u64, u64), (usize, BTreeMap<String, bool>)>,
-    checks: BTreeMap<u64, (u64, usize, BTreeMap<String, Verdict>)>,
+    stores: BTreeMap<(u64, u64), Pending<bool>>,
+    checks: BTreeMap<u64, (u64, Pending<Verdict>)>,
     done: Vec<Done>,
 }
 
@@ -415,15 +472,29 @@ impl Tally {
         if self.stores.len() >= TALLY_CAP {
             self.stores.pop_first();
         }
-        self.stores
-            .insert((lease, sequence), (mailboxes, BTreeMap::new()));
+        self.stores.insert(
+            (lease, sequence),
+            Pending {
+                expected: mailboxes,
+                answers: BTreeMap::new(),
+            },
+        );
     }
 
     fn expect_check(&mut self, job: u64, lease: u64, mailboxes: usize) {
         if self.checks.len() >= TALLY_CAP {
             self.checks.pop_first();
         }
-        self.checks.insert(job, (lease, mailboxes, BTreeMap::new()));
+        self.checks.insert(
+            job,
+            (
+                lease,
+                Pending {
+                    expected: mailboxes,
+                    answers: BTreeMap::new(),
+                },
+            ),
+        );
     }
 
     fn apply(&mut self, event: Event) {
@@ -439,53 +510,93 @@ impl Tally {
                     PutAnswer::Refused(_) => false,
                     PutAnswer::Later(_) => return,
                 };
-                let Some((expected, answers)) = self.stores.get_mut(&(lease, sequence)) else {
-                    return;
-                };
-                answers.entry(base).or_insert(taken);
-                if answers.len() < *expected {
-                    return;
+                if let Some(pending) = self.stores.get_mut(&(lease, sequence)) {
+                    pending.answers.entry(base).or_insert(taken);
                 }
-                let outcome = if answers.values().all(|t| *t) {
-                    Stored::Complete
-                } else if answers.values().all(|t| !*t) {
-                    Stored::Refused
-                } else {
-                    Stored::Partial
-                };
-                self.stores.remove(&(lease, sequence));
-                self.done.push(Done::Stored {
-                    lease,
-                    sequence,
-                    outcome,
-                });
             }
             Event::Check { job, base, verdict } => {
-                let Some((lease, expected, answers)) = self.checks.get_mut(&job) else {
-                    return;
-                };
-                answers.entry(base).or_insert(verdict);
-                if answers.len() < *expected {
-                    return;
+                if let Some((_, pending)) = self.checks.get_mut(&job) {
+                    pending.answers.entry(base).or_insert(verdict);
                 }
-                let outcome = if answers.values().any(|v| *v == Verdict::Lacks) {
-                    Checked::Missing
-                } else if answers.values().any(|v| *v == Verdict::Unknown) {
-                    Checked::Unknown
-                } else {
-                    Checked::Held
-                };
-                let lease = *lease;
-                self.checks.remove(&job);
-                self.done.push(Done::Checked { lease, outcome });
             }
+        }
+        self.finish_ready();
+    }
+
+    /// A mailbox the lease no longer names is no longer waited for by its pending jobs.
+    fn drop_base(&mut self, lease: u64, base: &str) {
+        for ((l, _), pending) in self.stores.iter_mut() {
+            if *l == lease {
+                pending.expected = pending.expected.saturating_sub(1);
+                pending.answers.remove(base);
+            }
+        }
+        for (l, pending) in self.checks.values_mut() {
+            if *l == lease {
+                pending.expected = pending.expected.saturating_sub(1);
+                pending.answers.remove(base);
+            }
+        }
+        self.finish_ready();
+    }
+
+    /// Reports every job that has all the answers it waits for. A job that waits for no mailbox at all
+    /// is dropped without a report.
+    fn finish_ready(&mut self) {
+        let stores: Vec<(u64, u64)> = self
+            .stores
+            .iter()
+            .filter(|(_, p)| p.answers.len() >= p.expected)
+            .map(|(key, _)| *key)
+            .collect();
+        for (lease, sequence) in stores {
+            let Some(pending) = self.stores.remove(&(lease, sequence)) else {
+                continue;
+            };
+            if pending.expected == 0 {
+                continue;
+            }
+            let outcome = if pending.answers.values().all(|taken| *taken) {
+                Stored::Complete
+            } else if pending.answers.values().all(|taken| !*taken) {
+                Stored::Refused
+            } else {
+                Stored::Partial
+            };
+            self.done.push(Done::Stored {
+                lease,
+                sequence,
+                outcome,
+            });
+        }
+        let checks: Vec<u64> = self
+            .checks
+            .iter()
+            .filter(|(_, (_, p))| p.answers.len() >= p.expected)
+            .map(|(job, _)| *job)
+            .collect();
+        for job in checks {
+            let Some((lease, pending)) = self.checks.remove(&job) else {
+                continue;
+            };
+            if pending.expected == 0 {
+                continue;
+            }
+            let outcome = if pending.answers.values().any(|v| *v == Verdict::Lacks) {
+                Checked::Missing
+            } else if pending.answers.values().any(|v| *v == Verdict::Unknown) {
+                Checked::Unknown
+            } else {
+                Checked::Held
+            };
+            self.done.push(Done::Checked { lease, outcome });
         }
     }
 
     /// Drops the jobs of a lease that is forgotten; a job the lanes never answer is left to the cap.
     fn forget_lease(&mut self, lease: u64) {
         self.stores.retain(|(l, _), _| *l != lease);
-        self.checks.retain(|_, (l, _, _)| *l != lease);
+        self.checks.retain(|_, (l, _)| *l != lease);
     }
 
     fn take(&mut self) -> Vec<Done> {
@@ -499,6 +610,7 @@ pub struct LocalDispatch<'a> {
     mailboxes: Box<dyn LeaseMailboxes + 'a>,
     lanes: BTreeMap<String, Lane>,
     tally: Tally,
+    serving: Serving,
     next_job: u64,
 }
 
@@ -508,6 +620,7 @@ impl<'a> LocalDispatch<'a> {
             mailboxes,
             lanes: BTreeMap::new(),
             tally: Tally::default(),
+            serving: Serving::default(),
             next_job: 0,
         }
     }
@@ -536,10 +649,20 @@ impl Dispatch for LocalDispatch<'_> {
         let lease = match &job {
             Job::Store { lease, .. } | Job::Check { lease, .. } => *lease,
         };
-        let mailboxes = match self.mailboxes.for_lease(lease) {
-            Ok(mailboxes) if !mailboxes.is_empty() => mailboxes,
-            _ => return,
+        let Ok(mailboxes) = self.mailboxes.for_lease(lease) else {
+            return;
         };
+        let bases: Vec<String> = mailboxes.iter().map(|(base, _)| base.clone()).collect();
+        for base in self.serving.update(lease, &bases) {
+            if let Some(lane) = self.lanes.get_mut(&base) {
+                lane.command(Command::Forget { lease });
+            }
+            self.tally.drop_base(lease, &base);
+        }
+        if mailboxes.is_empty() {
+            self.pump(now);
+            return;
+        }
         match job {
             Job::Store {
                 lease,
@@ -588,6 +711,7 @@ impl Dispatch for LocalDispatch<'_> {
 
     fn forget(&mut self, lease: u64, now: Instant) {
         self.tally.forget_lease(lease);
+        self.serving.forget(lease);
         for lane in self.lanes.values_mut() {
             lane.command(Command::Forget { lease });
         }
@@ -603,13 +727,17 @@ impl Dispatch for LocalDispatch<'_> {
 /// The most commands a lane's worker queues. A full queue leaves that mailbox to the next check.
 const WORKER_QUEUE_CAP: usize = 16;
 
-/// The chain's view of a lease's mailboxes, opened once per lease and kept for a while.
+/// A lease's mailboxes are read from the chain again after this long, so a mailbox the tenant removed
+/// leaves the lanes.
+const CHANNEL_TTL: Duration = Duration::from_secs(60);
+
+/// The chain's view of a lease's mailboxes, opened once per lease and read again after [`CHANNEL_TTL`].
 pub struct ChannelMailboxes {
     verifier: Arc<dyn agent_chain::verifier::ChainVerifier>,
     operator: Vec<String>,
     options: agent_chain::delivery::DeliveryOptions,
     handle: tokio::runtime::Handle,
-    channels: BTreeMap<u64, Arc<ReturnChannel>>,
+    channels: BTreeMap<u64, (Arc<ReturnChannel>, Instant)>,
 }
 
 /// One mailbox of a lease's channel, by its index in the channel.
@@ -635,8 +763,13 @@ impl MailboxPort for ChannelPort {
 
 impl LeaseMailboxes for ChannelMailboxes {
     fn for_lease(&mut self, lease: u64) -> Result<Mailboxes, String> {
-        let channel = match self.channels.get(&lease) {
-            Some(channel) => Arc::clone(channel),
+        let fresh = self
+            .channels
+            .get(&lease)
+            .filter(|(_, opened)| opened.elapsed() < CHANNEL_TTL)
+            .map(|(channel, _)| Arc::clone(channel));
+        let channel = match fresh {
+            Some(channel) => channel,
             None => {
                 let opened = self
                     .handle
@@ -650,7 +783,8 @@ impl LeaseMailboxes for ChannelMailboxes {
                 if self.channels.len() >= 4096 {
                     self.channels.clear();
                 }
-                self.channels.insert(lease, Arc::clone(&opened));
+                self.channels
+                    .insert(lease, (Arc::clone(&opened), Instant::now()));
                 opened
             }
         };
@@ -705,6 +839,7 @@ pub struct MailboxDispatch {
     events_tx: Sender<Event>,
     events_rx: Receiver<Event>,
     tally: Tally,
+    serving: Serving,
     next_job: u64,
     _runtime: tokio::runtime::Runtime,
 }
@@ -734,6 +869,7 @@ impl MailboxDispatch {
             events_tx,
             events_rx,
             tally: Tally::default(),
+            serving: Serving::default(),
             next_job: 0,
             _runtime: runtime,
         })
@@ -763,10 +899,19 @@ impl Dispatch for MailboxDispatch {
         let lease = match &job {
             Job::Store { lease, .. } | Job::Check { lease, .. } => *lease,
         };
-        let mailboxes = match self.mailboxes.for_lease(lease) {
-            Ok(mailboxes) if !mailboxes.is_empty() => mailboxes,
-            _ => return,
+        let Ok(mailboxes) = self.mailboxes.for_lease(lease) else {
+            return;
         };
+        let bases: Vec<String> = mailboxes.iter().map(|(base, _)| base.clone()).collect();
+        for base in self.serving.update(lease, &bases) {
+            if let Some(tx) = self.workers.get(&base) {
+                let _ = tx.try_send(Command::Forget { lease });
+            }
+            self.tally.drop_base(lease, &base);
+        }
+        if mailboxes.is_empty() {
+            return;
+        }
         match job {
             Job::Store {
                 lease,
@@ -816,6 +961,7 @@ impl Dispatch for MailboxDispatch {
 
     fn forget(&mut self, lease: u64, _now: Instant) {
         self.tally.forget_lease(lease);
+        self.serving.forget(lease);
         // A full queue drops this forget; the lane keeps its copies until the next forget of the lease.
         for tx in self.workers.values() {
             let _ = tx.try_send(Command::Forget { lease });
@@ -834,6 +980,7 @@ impl Dispatch for MailboxDispatch {
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+    use std::sync::Mutex;
 
     /// A mailbox that answers wait for lease 1 and taken for every other lease.
     struct StuckOnLeaseOne;
@@ -890,6 +1037,120 @@ mod tests {
                 }
             )),
             "the other lease's copy was never sent: {out:?}"
+        );
+    }
+
+    /// A mailbox that takes every copy, or never answers.
+    enum Behaviour {
+        Taken,
+        Silent,
+    }
+
+    impl MailboxPort for Behaviour {
+        fn put(&self, _lease: u64, _entry: &[u8]) -> PutAnswer {
+            match self {
+                Behaviour::Taken => PutAnswer::Taken,
+                Behaviour::Silent => PutAnswer::Later("silent".into()),
+            }
+        }
+
+        fn held(&self, _lease: u64, _sequence: u64) -> Result<Option<Vec<u8>>, String> {
+            Ok(None)
+        }
+    }
+
+    /// A tenant's list of mailboxes that the test can change.
+    struct Listed(Arc<Mutex<Mailboxes>>);
+
+    impl LeaseMailboxes for Listed {
+        fn for_lease(&mut self, _lease: u64) -> Result<Mailboxes, String> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+    }
+
+    /// A silent mailbox keeps no more than the three newest copies of a lease. Older copies are not
+    /// held in memory without limit, so 300 passes with no answer leave three.
+    #[test]
+    fn a_silent_mailbox_keeps_only_the_three_newest_copies_per_lease() {
+        let port: Arc<dyn MailboxPort> = Arc::new(Behaviour::Silent);
+        let mut lane = Lane::new("m");
+        for sequence in 1..=300u64 {
+            lane.command(Command::Store {
+                lease: 1,
+                sequence,
+                entry: Arc::new(vec![sequence as u8]),
+                older: Vec::new(),
+                port: Arc::clone(&port),
+            });
+        }
+        let now = Instant::now();
+        let mut out = Vec::new();
+        for _ in 0..5000 {
+            if !lane.step(now, &mut out) {
+                break;
+            }
+        }
+        let kept: Vec<u64> = lane
+            .lacking
+            .range((1, 0)..=(1, u64::MAX))
+            .map(|(&(_, sequence), _)| sequence)
+            .collect();
+        assert_eq!(kept, vec![298, 299, 300]);
+    }
+
+    /// A mailbox the tenant removes from a lease leaves that lease's work in its lane, and a copy that
+    /// was waiting on it completes on the mailboxes that remain.
+    #[test]
+    fn a_mailbox_removed_from_a_lease_leaves_the_lanes_and_the_pending_copy_completes() {
+        let taken: Arc<dyn MailboxPort> = Arc::new(Behaviour::Taken);
+        let silent: Arc<dyn MailboxPort> = Arc::new(Behaviour::Silent);
+        let listed = Arc::new(Mutex::new(vec![
+            ("a".to_string(), Arc::clone(&taken)),
+            ("b".to_string(), Arc::clone(&silent)),
+        ]));
+        let mut dispatch = LocalDispatch::new(Box::new(Listed(Arc::clone(&listed))));
+        let now = Instant::now();
+        dispatch.submit(
+            Job::Store {
+                lease: 1,
+                sequence: 1,
+                entry: vec![1],
+                older: Vec::new(),
+            },
+            now,
+        );
+        assert!(dispatch.lanes["b"].lacking.contains_key(&(1, 1)));
+        assert!(dispatch.drain(now).is_empty(), "b has not answered yet");
+
+        listed.lock().unwrap().retain(|(base, _)| base != "b");
+        dispatch.submit(
+            Job::Store {
+                lease: 1,
+                sequence: 2,
+                entry: vec![2],
+                older: Vec::new(),
+            },
+            now,
+        );
+        assert!(
+            dispatch.lanes["b"]
+                .lacking
+                .range((1, 0)..=(1, u64::MAX))
+                .next()
+                .is_none(),
+            "b still holds copies of a lease it no longer serves"
+        );
+        let done = dispatch.drain(now);
+        assert!(
+            done.iter().any(|d| matches!(
+                d,
+                Done::Stored {
+                    lease: 1,
+                    sequence: 1,
+                    outcome: Stored::Complete,
+                }
+            )),
+            "the copy waiting on b never completed: {done:?}"
         );
     }
 
