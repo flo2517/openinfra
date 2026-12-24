@@ -477,8 +477,10 @@ async fn the_vmm_is_confined_and_survives_an_agent_restart() {
         uid_start + slot
     );
 
-    // The Agent goes away without stopping anything, as after a kill. The VMM keeps running.
-    drop(executor);
+    // The Agent goes away without stopping anything, as after a SIGKILL. A drop would run the
+    // kill-on-drop of the VMM's child handle, which a SIGKILL never does, so the executor is
+    // forgotten instead: no destructor runs, and the VMM keeps running.
+    std::mem::forget(executor);
     assert_eq!(
         vmm_pid(&sockets, id),
         Some(pid),
