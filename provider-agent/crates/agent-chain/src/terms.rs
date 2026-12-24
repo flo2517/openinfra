@@ -178,11 +178,30 @@ pub async fn check(
         .await
         .map_err(unreadable)?
         .ok_or_else(|| TermsRefusal::Unreadable("the lease is not in finalized state".into()))?;
-    let escrow = verifier
-        .read_storage_finalized(&escrow_storage_key(lease_id))
+    let escrow_key = escrow_storage_key(lease_id);
+    let raw_escrow = verifier
+        .read_storage_finalized(&escrow_key)
         .await
-        .map_err(unreadable)?
-        .ok_or(TermsRefusal::NoEscrow)?;
+        .map_err(unreadable)?;
+    let Some(escrow) = raw_escrow else {
+        // The only path to "no escrow": the finalized read of the escrow key
+        // returned nothing. Name the key and the block read at, so an operator
+        // can compare them with the chain.
+        let head = verifier.finalized_head().await.ok();
+        tracing::warn!(
+            lease_id,
+            key = %hex::encode(&escrow_key),
+            head_number = head.as_ref().map(|h| h.number),
+            head_hash = head.as_ref().map(|h| format!("0x{}", hex::encode(h.hash))),
+            "terms: the finalized escrow read returned no bytes"
+        );
+        return Err(TermsRefusal::NoEscrow);
+    };
+    tracing::debug!(
+        lease_id,
+        bytes = escrow.len(),
+        "terms: the escrow bytes were read"
+    );
     let terms = decode_funded_terms(&escrow)
         .map_err(|error| TermsRefusal::Unreadable(error.to_string()))?;
     let limits = verifier
