@@ -17,8 +17,28 @@ import (
 // internal host and internal hosts are not allowed.
 var ErrInternal = errors.New("address is internal and internal addresses are not allowed")
 
+// internalPrefixes are the ranges a provider must not be dialed at. The IPv6 entries include the
+// translation and tunnel prefixes that can carry traffic to an internal IPv4 address (CP-31).
+var internalPrefixes = mustPrefixes(
+	"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "240.0.0.0/4",
+	"::/96", "64:ff9b::/96", "64:ff9b:1::/48", "2002::/16", "fec0::/10",
+)
+
+func mustPrefixes(cidrs ...string) []*net.IPNet {
+	out := make([]*net.IPNet, 0, len(cidrs))
+	for _, c := range cidrs {
+		_, n, err := net.ParseCIDR(c)
+		if err != nil {
+			panic(err)
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
 // IsInternal reports whether ip is an address a provider must not be dialed at from the
-// Control Plane: loopback, unspecified, multicast, link-local, private, or carrier-internal.
+// Control Plane: loopback, unspecified, multicast, link-local, private, carrier-internal, or inside a
+// reserved or translation range.
 func IsInternal(ip net.IP) bool {
 	if ip4 := ip.To4(); ip4 != nil {
 		ip = ip4
@@ -26,8 +46,12 @@ func IsInternal(ip net.IP) bool {
 	if ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsPrivate() {
 		return true
 	}
-	// Shared address space (RFC 6598) is carrier-internal, not public.
-	return ip.To4() != nil && ip.To4()[0] == 100 && ip.To4()[1]&0xc0 == 64
+	for _, n := range internalPrefixes {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // Resolve returns the "ip:port" to dial for hostport. An IP literal is checked as given. A name is
