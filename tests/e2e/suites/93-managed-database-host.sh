@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Suite 93: managed database, host level (ADR-058, issue #350).
+#
+# This suite does NOT go through the control plane. It drives the Docker host and
+# the Agent's own test binaries directly, so it proves the container path (quota,
+# tenant network, real image, backup, restore, removal) without the stack. The
+# stack version comes later, once the database block reaches the Agent by delivery
+# (serverless thread), and it can reuse tests/e2e/lib/managed-db.sh.
+#
+# Needs: a runner with sudo (it mounts an XFS image as Docker's data root), the
+# pinned PostgreSQL 18 image by digest in MDB_PG18_IMAGE, and the TLS check script
+# tests/e2e/checks/pg18-hybrid-check-v2.sh.
+set -euo pipefail
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+# shellcheck source=tests/e2e/lib/managed-db.sh
+. "$repo_root/tests/e2e/lib/managed-db.sh"
+
+# The pinned PostgreSQL 18 digest (the same one the real-image check uses); MDB_PG18_IMAGE may override it.
+MDB_PG18_IMAGE="${MDB_PG18_IMAGE:-postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579}"
+export MDB_PG18_IMAGE
+mdb_require_digest "$MDB_PG18_IMAGE"
+work="$(mktemp -d)"
+net="mdb93-tenant"
+vol_backup="mdb93-backup"
+vol_restore="mdb93-restore-data"
+cleanup() {
+  docker rm -f mdb93-pg mdb93-restore mdb93-quota >/dev/null 2>&1 || true
+  docker volume rm "$vol_backup" "$vol_restore" >/dev/null 2>&1 || true
+  docker network rm "$net" >/dev/null 2>&1 || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
+
+log() { echo "[93] $*"; }
+fail() { echo "[93] FAIL: $*" >&2; exit 1; }
+
+log "1. Enforced quota on the pinned image: writing past the limit must fail"
+docker pull "$MDB_PG18_IMAGE" >/dev/null
+mdb_expect_quota_enforced "$MDB_PG18_IMAGE" 512m "mdb93-quota" || fail "write past quota succeeded"
+
+log "2. Hybrid TLS group on the PostgreSQL 18 server (plain X25519 refused)"
+bash "$repo_root/tests/e2e/checks/pg18-hybrid-check-v2.sh" "$MDB_PG18_IMAGE" || fail "hybrid TLS check"
+
+log "3. Placement refusals, then the real create, attach and remove path"
+(cd "$repo_root/provider-agent" && cargo test --workspace -- placement refused) >/dev/null || fail "placement refusals"
+(cd "$repo_root/provider-agent" && OPENINFRA_PGDB_TEST_IMAGE="$MDB_PG18_IMAGE" \
+  cargo test --workspace -- --ignored real_path) >/dev/null || fail "real path create, attach, remove"
+
+log "4. Source database on the tenant network, then a consistent base backup"
+docker network create "$net" >/dev/null
+(umask 077 && printf '%s' "superuser-secret" >"$work/pw")
+docker run -d --name mdb93-pg --network "$net" -e POSTGRES_PASSWORD_FILE=/run/pw \
+  -v "$work/pw:/run/pw:ro" "$MDB_PG18_IMAGE" >/dev/null
+for _ in $(seq 60); do docker exec mdb93-pg pg_isready -q && break; sleep 1; done
+docker exec mdb93-pg psql -U postgres -q -c "create table t(v int); insert into t values (42);"
+docker exec mdb93-pg psql -U postgres -q -c "create role backup_job replication login password 'job-secret';"
+docker exec mdb93-pg sh -c "echo 'host replication backup_job all scram-sha-256' >> \"\$PGDATA/pg_hba.conf\" && psql -U postgres -qc 'select pg_reload_conf();'"
+docker volume create "$vol_backup" >/dev/null
+docker run --rm --network "$net" -e PGPASSWORD=job-secret -v "$vol_backup:/backup" "$MDB_PG18_IMAGE" \
+  pg_basebackup -h mdb93-pg -p 5432 -U backup_job -D /backup -X stream -c fast -w
+docker exec mdb93-pg psql -U postgres -q -c "drop role backup_job;"
+docker exec mdb93-pg psql -U postgres -qtAc "select v from t" | grep -qx 42 || fail "source row missing"
+
+log "5. Restore into a fresh data volume, start it, read the row back"
+docker volume create "$vol_restore" >/dev/null
+docker run --rm -v "$vol_backup:/src" -v "$vol_restore:/dst" "$MDB_PG18_IMAGE" \
+  sh -c 'cp -a /src/. /dst/ && chmod 0700 /dst'
+docker run -d --name mdb93-restore --network none -v "$vol_restore:/var/lib/postgresql/data" \
+  "$MDB_PG18_IMAGE" >/dev/null
+for _ in $(seq 60); do docker exec mdb93-restore pg_isready -q 2>/dev/null && break; sleep 1; done
+restored="$(docker exec mdb93-restore psql -U postgres -qtAc "select v from t" 2>/dev/null || true)"
+[ "$restored" = "42" ] || fail "restored row is '$restored', expected 42"
+
+log "6. Removal leaves no container, volume or tenant network behind"
+docker rm -f mdb93-pg mdb93-restore >/dev/null
+docker volume rm "$vol_backup" "$vol_restore" >/dev/null
+docker network rm "$net" >/dev/null
+! docker inspect mdb93-pg >/dev/null 2>&1 || fail "source container still present"
+
+log "PASS: quota, hybrid TLS, placement, real path, backup, restore and removal."

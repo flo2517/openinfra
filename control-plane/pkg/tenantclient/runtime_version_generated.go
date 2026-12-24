@@ -4,6 +4,6 @@ package tenantclient
 
 // The runtime's declared versions (ADR-062 §5). Every call is encoded against this pair only.
 const (
-	SupportedSpecVersion        = 38
-	SupportedTransactionVersion = 25
+	SupportedSpecVersion        = 39
+	SupportedTransactionVersion = 26
 )
