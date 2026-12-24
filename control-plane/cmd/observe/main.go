@@ -27,10 +27,29 @@ import (
 	"github.com/openinfra/network/internal/portalindex"
 )
 
-// Exit status: 0 verified, 3 not verified (the result is still printed), 1 refused.
-const exitNotVerified = 3
+// Exit status: 0 verified, 3 not verified, 4 the lease never started and its
+// abandonment is verified (the result is printed for all three), 1 refused.
+const (
+	exitNotVerified  = 3
+	exitNeverStarted = 4
+)
 
-var errNotVerified = errors.New("not verified")
+var (
+	errNotVerified  = errors.New("not verified")
+	errNeverStarted = errors.New("never started")
+)
+
+// verdictError is nil only for the verdict of a workload that ran.
+func verdictError(verdict string) error {
+	switch verdict {
+	case attestobserve.VerdictVerified:
+		return nil
+	case attestobserve.VerdictNeverStarted:
+		return errNeverStarted
+	default:
+		return errNotVerified
+	}
+}
 
 func main() {
 	err := run(os.Args[1:], os.Stdout)
@@ -38,6 +57,8 @@ func main() {
 	case err == nil:
 	case errors.Is(err, errNotVerified):
 		os.Exit(exitNotVerified)
+	case errors.Is(err, errNeverStarted):
+		os.Exit(exitNeverStarted)
 	default:
 		fmt.Fprintln(os.Stderr, "observe:", err)
 		os.Exit(1)
@@ -133,8 +154,5 @@ func runAttested(logPath, exportPath, provider, genesis, subject string, stdout 
 	if err := encoder.Encode(result); err != nil {
 		return err
 	}
-	if result.Verdict != attestobserve.VerdictVerified {
-		return errNotVerified
-	}
-	return nil
+	return verdictError(result.Verdict)
 }

@@ -21,10 +21,12 @@ const Format = "openinfra-observe-attested/4"
 const TenantCallsSource = "read by the exporter, not checked here"
 
 // Verdicts. A result is verified only when every check passes; any other
-// result lists its reasons.
+// result lists its reasons. VerdictNeverStarted is its own word: every check
+// passes, and nothing ran.
 const (
-	VerdictVerified    = "verified"
-	VerdictNotVerified = "not verified"
+	VerdictVerified     = "verified"
+	VerdictNeverStarted = "never started: the abandonment is verified, no workload ran"
+	VerdictNotVerified  = "not verified"
 )
 
 // Limits is what the result cannot establish, printed with every result.
@@ -284,12 +286,17 @@ func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt
 			return Result{}, fmt.Errorf("attestobserve: entry %d: its spec commitment is not the lease's resource hash", entries[i].Sequence)
 		}
 	}
-	if lastRunning < 0 && neverStarted(payloads, export, opt.Subject) {
+	neverRan := neverStarted(payloads, export, opt.Subject)
+	switch {
+	case neverRan:
 		// Nothing was deployed under this lease, so no RUNNING entry is missing.
-	} else if lastRunning < 0 {
+	case lastRunning < 0:
 		reasons = append(reasons, "the log has no RUNNING entry: the deploy is not attested")
-	} else if payloads[lastRunning].CommitmentStatus != "verified" {
+	case payloads[lastRunning].CommitmentStatus != "verified":
 		reasons = append(reasons, "the RUNNING entry's commitment is not verified")
+	}
+	if lastRunning >= 0 && endedBeforeStart(export) {
+		reasons = append(reasons, "the log says RUNNING, but the chain says that the lease ended before it started")
 	}
 	stop := -1
 	for i := lastRunning + 1; i < len(payloads); i++ {
@@ -411,6 +418,9 @@ func Observe(entries []eventlog.Entry, export blockchainbridge.TenantExport, opt
 
 	result.Reasons = reasons
 	result.Verdict = VerdictVerified
+	if neverRan {
+		result.Verdict = VerdictNeverStarted
+	}
 	if len(reasons) > 0 {
 		result.Verdict = VerdictNotVerified
 	}
@@ -520,14 +530,22 @@ func endRecordedAtAnchor(export blockchainbridge.TenantExport, want tenantcall.E
 	return end <= anchorNumber, nil
 }
 
-// neverStarted: the chain says that the lease ended before its start, the log
-// says ABANDONED, and its subject is the lease's own spec (Amendment 6).
+// endedBeforeStart: the chain says, by the finalized head, that the lease was
+// cancelled or abandoned before its start.
+func endedBeforeStart(export blockchainbridge.TenantExport) bool {
+	return export.HeadEndReason == tenantcall.EndCancelledBeforeStart.String() ||
+		export.HeadEndReason == tenantcall.EndAbandonedBeforeStart.String()
+}
+
+// neverStarted: the chain says that the lease was abandoned before its start,
+// the log's only state is ABANDONED (a NOTICE or a RUNNING claims a workload),
+// and its subject is the lease's own spec (Amendment 6).
 func neverStarted(payloads []Payload, export blockchainbridge.TenantExport, subject string) bool {
 	if !strings.HasSuffix(subject, ":"+strings.ToLower(export.ResourceHash)) {
 		return false
 	}
 	for _, p := range payloads {
-		if p.State == "STOPPED" && p.StopReason != "ABANDONED" {
+		if p.State != "" && p.StopReason != "ABANDONED" {
 			return false
 		}
 	}

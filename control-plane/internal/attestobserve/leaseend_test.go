@@ -36,8 +36,8 @@ func TestAnAbandonedLeaseIsVerifiedByTheChain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Verdict != VerdictVerified || got.WhoAsked != NotStartedInTime || got.LeaseEnd != "abandoned-before-start at block 90" {
-		t.Fatalf("want verified, nobody asked: %+v", got)
+	if got.Verdict != VerdictNeverStarted || got.Verdict == VerdictVerified || got.WhoAsked != NotStartedInTime || got.LeaseEnd != "abandoned-before-start at block 90" {
+		t.Fatalf("want never started, nobody asked: %+v", got)
 	}
 }
 
@@ -102,6 +102,42 @@ func TestAnEndThatDiffersAtTheHeadIsRefused(t *testing.T) {
 		change(&export)
 		if _, err := Observe(entries, export, opts(p.PublicKey())); err == nil {
 			t.Fatalf("%s must be refused", name)
+		}
+	}
+}
+
+// A provider that claims a workload for a lease the chain never saw start is
+// not verified, under the spec's subject or the workload's, whatever else the
+// log says.
+func TestAClaimedRunOfALeaseThatNeverStartedIsNotVerified(t *testing.T) {
+	const notice = `{"cause":"LEASE_END","layout":2,"planned_stop_block":500,"state":"NOTICE"}`
+	for name, steps := range map[string][][2]string{
+		"running, then abandoned":  {{"RUNNING", verifiedRunningJSON}, {"STOPPED", abandonedJSON}},
+		"abandoned, then running":  {{"STOPPED", abandonedJSON}, {"RUNNING", verifiedRunningJSON}},
+		"running, then completed":  {{"RUNNING", verifiedRunningJSON}, {"STOPPED", stoppedJSON}},
+		"running only":             {{"RUNNING", verifiedRunningJSON}},
+		"a notice, then abandoned": {{"NOTICE", notice}, {"STOPPED", abandonedJSON}},
+	} {
+		for _, subject := range []string{specSubject, testSubject} {
+			for _, reason := range []string{"abandoned-before-start", "cancelled-before-start"} {
+				p := newSigner(t)
+				_, export, opt := abandoned(p, subject)
+				ended(&export, "created", reason, "90")
+				var entries []eventlog.Entry
+				prev := eventlog.ZeroHash
+				for i, s := range steps {
+					e := eventlog.Sign(p, eventlog.SubjectProviderAttested, []byte(subject), uint64(i+1), prev,
+						s[0], []byte(s[1]), &eventlog.ChainAnchor{LeaseID: testLease, BlockHash: anchorHash})
+					entries, prev = append(entries, e), e.EventID
+				}
+				got, err := Observe(entries, export, opt)
+				if err != nil {
+					t.Fatalf("%s: %v", name, err)
+				}
+				if got.Verdict != VerdictNotVerified {
+					t.Fatalf("%s (%s, %s): want not verified, got %+v", name, subject, reason, got)
+				}
+			}
 		}
 	}
 }
