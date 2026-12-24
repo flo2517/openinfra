@@ -3905,8 +3905,16 @@ async fn join_chain_inputs(
         .clone()
         .context("the join's chain verifier was not built")?;
     // A client that is still syncing is waited for, so a head that is still behind is never read as the present one.
+    // readiness() alone does not prove that: a client at genesis can pass it, so the finalized head's own clock must be
+    // close to this one as well. Only after the bound does the join refuse.
     wait_until_ready(
-        || verifier.readiness(),
+        || async {
+            verifier
+                .readiness()
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            chain_caught_up(verifier.as_ref()).await
+        },
         JOIN_CHAIN_READY_BOUND,
         Duration::from_secs(5),
     )
@@ -3916,8 +3924,38 @@ async fn join_chain_inputs(
     Ok((genesis, rotations))
 }
 
+/// The finalized head's `Timestamp::Now` must be no more than `JOIN_MAX_CHAIN_LAG` behind this clock. A block time that far
+/// behind means the client has not caught up, whatever its readiness says.
+async fn chain_caught_up(verifier: &dyn agent_chain::ChainVerifier) -> Result<()> {
+    let bytes = verifier
+        .read_storage_finalized(&agent_chain::codec::timestamp_now_storage_key())
+        .await?
+        .context("Timestamp::Now has no value at the finalized head")?;
+    let chain_ms = agent_chain::codec::decode_timestamp_now(&bytes)?;
+    let local_ms = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis(),
+    )?;
+    check_chain_clock(chain_ms, local_ms)
+}
+
+/// Pure form of the clock check in `chain_caught_up`: both times in milliseconds since the Unix epoch.
+fn check_chain_clock(chain_ms: u64, local_ms: u64) -> Result<()> {
+    let behind_ms = local_ms.saturating_sub(chain_ms);
+    anyhow::ensure!(
+        u128::from(behind_ms) <= JOIN_MAX_CHAIN_LAG.as_millis(),
+        "the finalized head is {} s behind this clock: the chain is still catching up",
+        behind_ms / 1000
+    );
+    Ok(())
+}
+
 /// How long one join waits for its chain to be ready (a light client's first sync takes minutes).
 const JOIN_CHAIN_READY_BOUND: Duration = Duration::from_secs(600);
+
+/// How far the finalized head's clock may trail this one before the join waits for the chain to catch up (RA73).
+const JOIN_MAX_CHAIN_LAG: Duration = Duration::from_secs(300);
 
 /// A refusal that ends the join at once, with its own words: a key the chain has replaced, or a Control Plane that follows
 /// another chain. Retrying cannot change either.
@@ -6696,5 +6734,40 @@ mod a3_formats_vectors {
         let absent = join_message_v2(fields(&[])).unwrap();
         let zeros = join_message_v2(fields(&[0; 32])).unwrap();
         assert_eq!(absent, zeros);
+    }
+}
+
+#[cfg(test)]
+mod join_chain_clock {
+    use super::check_chain_clock;
+
+    const NOW_MS: u64 = 1_800_000_000_000;
+
+    #[test]
+    fn a_head_in_step_with_the_clock_passes() {
+        assert!(check_chain_clock(NOW_MS, NOW_MS).is_ok());
+        assert!(
+            check_chain_clock(NOW_MS + 10_000, NOW_MS).is_ok(),
+            "a head ahead of this clock is not behind it"
+        );
+    }
+
+    #[test]
+    fn a_head_just_inside_the_lag_passes() {
+        assert!(check_chain_clock(NOW_MS - 299_000, NOW_MS).is_ok());
+    }
+
+    #[test]
+    fn a_head_further_behind_than_the_lag_is_not_caught_up() {
+        let error = check_chain_clock(NOW_MS - 301_000, NOW_MS)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("still catching up"), "{error}");
+    }
+
+    #[test]
+    fn a_client_at_genesis_is_not_caught_up() {
+        // Timestamp::Now is 0 at genesis: the client that is "ready" at block 0 must not pass.
+        assert!(check_chain_clock(0, NOW_MS).is_err());
     }
 }
