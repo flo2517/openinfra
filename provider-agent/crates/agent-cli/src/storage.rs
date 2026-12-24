@@ -14,6 +14,7 @@ use agent_core::{
 use agent_inventory::{InventoryManager, SystemResources};
 use agent_storage::{
     attend::Responder,
+    commitments::Records,
     lease::{Leases, Seen},
     server::{serve, tls_config},
     service::{Service, Timeouts},
@@ -235,13 +236,17 @@ pub(crate) async fn start(
         .with_context(|| format!("opening the storage directory {}", path.display()))?;
     // `start` runs once per process; a second store would keep its own count.
     let _ = RUNNING.set(Arc::clone(&store));
+    let mut commitments = None;
     if config.storage.challenges {
         match &chain {
             Some(chain) => {
+                let min_leaves = crate::storage_challenge::minimum_leaves(&config.storage)?;
                 // Private validator addresses are dialled only on a test
                 // network, as the chain spec says it is one.
                 let test_network = agent_chain::configured_chain_spec(&config.chain)?
                     .is_some_and(|spec| spec.development);
+                let records = Records::open(&path.join("commitments"), Arc::clone(&store))
+                    .context("opening the storage commitment records")?;
                 crate::storage_challenge::spawn(
                     Arc::new(Responder::new(
                         Arc::clone(identity),
@@ -249,13 +254,15 @@ pub(crate) async fn start(
                         Arc::clone(&store),
                         test_network,
                     )),
-                    Arc::clone(&store),
+                    Arc::clone(&records),
                     Arc::clone(chain),
+                    Arc::clone(identity) as Arc<dyn IdentityManager>,
                     identity.account().await.context("the provider account")?,
                     tenant_accounts,
-                    path.join("commitments"),
+                    min_leaves,
                     config.storage.challenge_round_blocks,
                 )?;
+                commitments = Some(records);
             }
             None => warn!(
                 "storage.challenges is on but chain.chain_mode is off: no challenge is answered"
@@ -276,6 +283,9 @@ pub(crate) async fn start(
     }
     if let Some(chain) = chain {
         service = service.with_leases(Arc::new(ChainLeases(chain)));
+    }
+    if let Some(records) = commitments {
+        service = service.with_commitments(records);
     }
     if writes {
         // A grant names the node by its account, which a rotation keeps.

@@ -73,6 +73,8 @@ const objectUsage = `usage: tenantctl object key    --key <file>
    or: tenantctl object pull      --index <file> --root <file> --key <file> --chain <json-rpc> --nodes ... --bucket <name> (--account <hex> | --wallet <file>) [--discard]
    or: tenantctl object buckets   --root <file> --key <file> --chain <json-rpc> --nodes ... (--account <hex> | --wallet <file>)
    or: tenantctl object unpublish --index <file> --root <file> --key <file> --chain <json-rpc> --wallet <file> [--genesis <hex>]
+   or: tenantctl object commit    --index <file> --root <file> --key <file> --chain <json-rpc> --nodes ... --wallet <file> --max-deposit <units>
+   or: tenantctl object uncommit  --key <file> --chain <json-rpc> --nodes ... --wallet <file>
    or: tenantctl object status    --index <file> [--root <file>]
    or: tenantctl object names   --key <file> --chain <json-rpc> --nodes ... --prefix observation/<lease>/ [--start-after <name>]
    or: tenantctl object rm-name --key <file> --chain <json-rpc> --nodes ... --name <name> [--name <name>]...`
@@ -92,6 +94,7 @@ type objectFlags struct {
 
 	mailboxes, mailboxCA, chainSpec string
 	allowHTTP, allowPrivate         bool
+	maxDeposit                      string
 }
 
 // nameList is --name, which `grant` takes once per object. The other commands
@@ -121,6 +124,9 @@ var objectRequired = map[string][]string{
 
 	"grant-key": {"key"},
 	"grant":     {"index", "root", "key", "chain", "lease", "account", "name", "out"},
+	// ADR-080.
+	"commit":   {"index", "root", "key", "chain", "nodes", "wallet", "max-deposit"},
+	"uncommit": {"key", "chain", "nodes", "wallet"},
 	// ADR-074.
 	"keygen":    {"root", "out"},
 	"publish":   {"index", "root", "key", "chain", "nodes", "bucket", "wallet"},
@@ -171,6 +177,7 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 	flags.BoolVar(&f.reencrypt, "reencrypt", false, "`repair`: give each holder of an older object a ciphertext of its own")
 	flags.DurationVar(&f.every, "every", 0, "`repair --all`: run again after this long, until stopped")
 	flags.DurationVar(&f.grace, "grace", defaultRepairGrace, "`repair --all --every`: how long an object that still has two copies may stay short before it is copied again")
+	flags.StringVar(&f.maxDeposit, "max-deposit", "", "`commit`: the most units one node's commitment may hold from the wallet")
 	f.directoryFlags(flags)
 	genesis := genesisFlags(flags)
 	if err := flags.Parse(args[1:]); err != nil {
@@ -263,6 +270,7 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 		config.Key, config.Keys = key, tenantobjects.Registry{RPC: rpc}
 		config.AllowPrivateAddresses = f.allowPrivate
 		if command == "publish" || command == "pull" || command == "buckets" || command == "unpublish" ||
+			command == "commit" || command == "uncommit" ||
 			command == "repair" && f.bucket != "" {
 			if chain, err = bucketChainFor(ctx, endpoints[0], f, *genesis, stderr); err != nil {
 				return err
@@ -442,6 +450,10 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 		if failed > 0 {
 			return fmt.Errorf("%d of %d holders failed the audit; `tenantctl object repair` restores the copies", failed, len(results))
 		}
+	case "commit":
+		return commitObjects(ctx, store, chain, nodes, f, stdout)
+	case "uncommit":
+		return uncommitObjects(ctx, chain, nodes, stdout)
 	case "nodes":
 		return findNodes(ctx, store, directory, f.allowPrivate, stdout, stderr)
 	case "repair":

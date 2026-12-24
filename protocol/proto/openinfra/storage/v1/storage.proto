@@ -33,6 +33,23 @@ service StorageNodeService {
   // Lists the caller's named blobs under a prefix, in byte order of the names.
   // It returns no contents, and cannot prove that nothing was left out.
   rpc ListNamedBlobs(ListNamedBlobsRequest) returns (ListNamedBlobsResponse);
+  // ADR-080 §2: keeps the list of the caller's blobs that a commitment covers,
+  // and returns the terms the node computes from its own disk. The tenant
+  // proposes exactly those on chain; the node accepts them there. Recording is
+  // not accepting.
+  rpc RecordCommitment(RecordCommitmentRequest) returns (RecordCommitmentResponse);
+}
+
+message RecordCommitmentRequest {
+  // Each 32 bytes, none twice, at least one.
+  repeated bytes blob_ids = 1;
+}
+
+message RecordCommitmentResponse {
+  // The root of the commitment tree, 32 bytes.
+  bytes root_hash = 1;
+  // Its number of 4 KiB challenge leaves.
+  uint64 leaf_count = 2;
 }
 
 message PutBlobHeader {

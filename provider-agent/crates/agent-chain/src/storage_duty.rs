@@ -2,8 +2,15 @@
 //! challenged in a window, on what, and by whom. Everything is read at the
 //! verified finalized head.
 
+use agent_core::identity::IdentityManager;
+
 use crate::codec::{blake2_128, blake2_256, map_storage_key, twox128};
+use crate::submit::sign_and_submit;
 use crate::verifier::{ChainError, ChainVerifier};
+
+/// pallet-storage's index, and `accept_commitment`'s call index.
+const STORAGE_PALLET_INDEX: u8 = 23;
+const ACCEPT_COMMITMENT_CALL_INDEX: u8 = 6;
 
 /// Rounds in a window, and one window out of how many is a challenge, on
 /// average: pallet-storage's `WINDOW_ROUNDS` and `CHALLENGE_ONE_IN`.
@@ -19,6 +26,15 @@ const DRAW_LABEL: &[u8] = b"openinfra-storage-window-v1";
 pub struct Terms {
     pub root: [u8; 32],
     pub leaves: u64,
+}
+
+/// What a tenant proposes to a node, not yet accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Proposal {
+    pub sequence: u64,
+    pub terms: Terms,
+    /// The last block it can be accepted in.
+    pub expires_at: u32,
 }
 
 /// A validator of a round's committee, as the node reaches it.
@@ -70,8 +86,8 @@ pub fn committee(
     out
 }
 
-fn commitment_key(node: &[u8; 32], tenant: &[u8; 32]) -> Vec<u8> {
-    let mut key = map_storage_key("BucketStorage", "Commitments", node);
+fn pair_key(item: &str, node: &[u8; 32], tenant: &[u8; 32]) -> Vec<u8> {
+    let mut key = map_storage_key("BucketStorage", item, node);
     key.extend_from_slice(&blake2_128(tenant));
     key.extend_from_slice(tenant);
     key
@@ -149,12 +165,89 @@ pub async fn commitment_in_force<V: ChainVerifier + ?Sized>(
     window: u64,
 ) -> Result<Option<Terms>, ChainError> {
     match chain
-        .read_storage_finalized(&commitment_key(node, tenant))
+        .read_storage_finalized(&pair_key("Commitments", node, tenant))
         .await?
     {
         None => Ok(None),
         Some(value) => terms_in_force(&value, window),
     }
+}
+
+/// A `Proposal`: sequence, root, leaf count, two deposits and the expiry.
+fn proposal_of(value: &[u8]) -> Result<Proposal, ChainError> {
+    let value: &[u8; 8 + 32 + 8 + 8 + 8 + 4] =
+        value.try_into().map_err(|_| decode("a proposal"))?;
+    let number = |at: usize| {
+        let mut raw = [0; 8];
+        raw.copy_from_slice(&value[at..at + 8]);
+        u64::from_le_bytes(raw)
+    };
+    let mut root = [0; 32];
+    root.copy_from_slice(&value[8..40]);
+    let mut expires_at = [0; 4];
+    expires_at.copy_from_slice(&value[64..68]);
+    Ok(Proposal {
+        sequence: number(0),
+        terms: Terms {
+            root,
+            leaves: number(40),
+        },
+        expires_at: u32::from_le_bytes(expires_at),
+    })
+}
+
+/// The pending proposal of `tenant` to `node`.
+pub async fn proposal<V: ChainVerifier + ?Sized>(
+    chain: &V,
+    node: &[u8; 32],
+    tenant: &[u8; 32],
+) -> Result<Option<Proposal>, ChainError> {
+    chain
+        .read_storage_finalized(&pair_key("Proposals", node, tenant))
+        .await?
+        .map(|value| proposal_of(&value))
+        .transpose()
+}
+
+/// The roots the node still has to answer for on a commitment: those in force
+/// in `window` or later.
+pub async fn roots_in_use<V: ChainVerifier + ?Sized>(
+    chain: &V,
+    node: &[u8; 32],
+    tenant: &[u8; 32],
+    window: u64,
+) -> Result<Vec<[u8; 32]>, ChainError> {
+    let Some(value) = chain
+        .read_storage_finalized(&pair_key("Commitments", node, tenant))
+        .await?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut roots = Vec::new();
+    // Terms replaced in this window stay in force until the next one.
+    for window in [window, window + 1] {
+        roots.extend(terms_in_force(&value, window)?.map(|terms| terms.root));
+    }
+    Ok(roots)
+}
+
+/// Accepts a proposal, naming the three values the node checked.
+pub async fn accept_commitment(
+    chain: &dyn ChainVerifier,
+    identity: &dyn IdentityManager,
+    node: &[u8; 32],
+    tenant: &[u8; 32],
+    proposal: &Proposal,
+) -> Result<(), ChainError> {
+    let call = [
+        &[STORAGE_PALLET_INDEX, ACCEPT_COMMITMENT_CALL_INDEX][..],
+        tenant,
+        &proposal.sequence.to_le_bytes(),
+        &proposal.terms.root,
+        &proposal.terms.leaves.to_le_bytes(),
+    ]
+    .concat();
+    sign_and_submit(chain, identity, node, &call).await
 }
 
 /// The seed drawn at a round's first block, while the chain keeps it.
@@ -238,6 +331,30 @@ mod tests {
             .filter(|window| drawn(&[0x11; 32], *window, &[0x22; 32]))
             .collect();
         assert_eq!(windows, [4, 8, 37, 57, 80]);
+    }
+
+    #[test]
+    fn a_proposal_decodes_as_the_pallet_encodes_it() {
+        let value = [
+            &7u64.to_le_bytes()[..],
+            &[9; 32],
+            &20u64.to_le_bytes(),
+            &10u64.to_le_bytes(),
+            &1u64.to_le_bytes(),
+            &500u32.to_le_bytes(),
+        ]
+        .concat();
+        let proposal = proposal_of(&value).unwrap();
+        assert_eq!(
+            (
+                proposal.sequence,
+                proposal.terms.leaves,
+                proposal.expires_at
+            ),
+            (7, 20, 500)
+        );
+        assert_eq!(proposal.terms.root, [9; 32]);
+        assert!(proposal_of(&value[1..]).is_err());
     }
 
     #[test]

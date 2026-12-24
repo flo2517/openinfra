@@ -55,14 +55,26 @@ type Blob struct {
 
 // NewBlob is the tree of the sealed bytes of the blob named id.
 func NewBlob(id Hash, data []byte) (Blob, error) {
-	if len(data) == 0 {
+	return BlobFromLeaves(id, LeafHashes(data))
+}
+
+// LeafHashes are the challenge leaves of the bytes that come next in a blob.
+// Every call but a blob's last must pass a multiple of LeafSize.
+func LeafHashes(data []byte) []Hash {
+	var leaves []Hash
+	for leaf := range slices.Chunk(data, LeafSize) {
+		leaves = append(leaves, merkletree.Leaf(leaf))
+	}
+	return leaves
+}
+
+// BlobFromLeaves is the tree of the blob named id, from all its challenge
+// leaves in order.
+func BlobFromLeaves(id Hash, leaves []Hash) (Blob, error) {
+	if len(leaves) == 0 {
 		return Blob{}, errors.New("storagechallenge: an empty blob")
 	}
-	blob := Blob{ID: id}
-	for leaf := range slices.Chunk(data, LeafSize) {
-		blob.leaves = append(blob.leaves, merkletree.Leaf(leaf))
-	}
-	return blob, nil
+	return Blob{ID: id, leaves: leaves}, nil
 }
 
 // Root is the blob's challenge root.

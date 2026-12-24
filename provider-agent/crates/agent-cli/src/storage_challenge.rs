@@ -1,36 +1,40 @@
-//! The node's side of the storage challenge (ADR-080): in a challenge window
-//! it reads its duty from the chain and answers the validators of its
-//! committee. Off unless `storage.challenges` is set.
-//!
-//! What a commitment is made of is read from
-//! `<storage directory>/commitments/<tenant account>.json`: the blob ids of the
-//! terms the node accepted, `{"blobs": ["<hex>", …]}`. Nothing writes that
-//! file yet: offering and accepting a commitment is not built.
+//! The node's side of the storage challenge (ADR-080): it accepts the
+//! commitments its tenants propose, and in a challenge window reads its duty
+//! from the chain and answers the validators of its committee. Off unless
+//! `storage.challenges` is set.
 
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use agent_chain::storage_duty::{self, Terms, WINDOW_ROUNDS};
 use agent_chain::verifier::ChainVerifier;
+use agent_core::identity::IdentityManager;
 use agent_core::StorageSettings;
 use agent_storage::attend::{Duty, Held, Responder, Validator};
-use agent_storage::challenge::{Entry, Sums};
-use agent_storage::merkle;
-use agent_storage::store::{Store, TenantKey};
+use agent_storage::challenge::{Sums, LEAF_BYTES};
+use agent_storage::commitments::{RecordError, Records};
+use agent_storage::store::TenantKey;
 use anyhow::{bail, Context, Result};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// How often the finalized head is looked at.
 const LOOK_EVERY: Duration = Duration::from_secs(3);
-/// The most blobs one commitment record may list.
-const MAX_BLOBS: usize = 1 << 16;
+/// The most tenants one node holds commitments for (ADR-080 §2).
+const MAX_TENANTS: usize = 64;
 
 /// A tenant whose commitments the node answers for.
 #[derive(Debug, Clone)]
 pub(crate) struct Tenant {
     account: [u8; 32],
     owner: TenantKey,
+}
+
+/// The fewest challenge leaves a commitment of this node may have.
+pub(crate) fn minimum_leaves(settings: &StorageSettings) -> Result<u64> {
+    let bytes = settings
+        .commitment_min_bytes
+        .context("storage.challenges is on: set storage.commitment_min_bytes")?;
+    Ok(bytes.div_ceil(LEAF_BYTES as u64).max(1))
 }
 
 /// The listed tenants that have a chain account, ordered by it.
@@ -54,6 +58,9 @@ pub(crate) fn tenant_accounts(settings: &StorageSettings) -> Result<Vec<Tenant>>
             });
         }
     }
+    if tenants.len() > MAX_TENANTS {
+        bail!("storage.tenants: at most {MAX_TENANTS} tenants may have an account");
+    }
     tenants.sort_by_key(|tenant| tenant.account);
     if tenants
         .windows(2)
@@ -64,42 +71,16 @@ pub(crate) fn tenant_accounts(settings: &StorageSettings) -> Result<Vec<Tenant>>
     Ok(tenants)
 }
 
-/// The blob tree of a tenant's commitment, which must give the terms the chain
+/// The tree of a tenant's commitment, which must give the terms the chain
 /// holds.
-async fn sums(store: &Store, records: &Path, tenant: &Tenant, terms: &Terms) -> Result<Sums> {
-    let path = records.join(format!("{}.json", hex::encode(tenant.account)));
-    let data = tokio::fs::read(&path)
-        .await
-        .with_context(|| format!("reading {}", path.display()))?;
-    let record: serde_json::Value =
-        serde_json::from_slice(&data).with_context(|| format!("reading {}", path.display()))?;
-    let blobs: Vec<&str> = record["blobs"]
-        .as_array()
-        .and_then(|blobs| blobs.iter().map(serde_json::Value::as_str).collect())
-        .with_context(|| format!("{}: `blobs` is not a list of ids", path.display()))?;
-    if blobs.len() > MAX_BLOBS {
-        bail!("{} lists more than {MAX_BLOBS} blobs", path.display());
-    }
-    let mut entries = Vec::with_capacity(blobs.len());
-    for blob in blobs {
-        let mut id = [0; 32];
-        hex::decode_to_slice(blob, &mut id).context("a blob id in a commitment record")?;
-        let leaves = store
-            .challenge_leaves(&tenant.owner, &id, None)
-            .await
-            .with_context(|| format!("the committed blob {blob}"))?;
-        entries.push(Entry {
-            blob_id: id,
-            root: merkle::root(&leaves).context("an empty blob")?,
-            leaves: leaves.len() as u64,
-        });
-    }
-    let sums = Sums::new(entries).context("a commitment record with no blob, or one twice")?;
-    let commitment = sums.commitment();
-    if commitment.root != terms.root || commitment.leaves != terms.leaves {
+fn sums(records: &Records, tenant: &Tenant, terms: &Terms) -> Result<Sums> {
+    let sums = records
+        .sums(&tenant.owner, &terms.root)
+        .with_context(|| format!("the commitment of {}", hex::encode(tenant.account)))?;
+    if sums.commitment().leaves != terms.leaves {
         bail!(
-            "{} does not give the commitment the chain holds",
-            path.display()
+            "the chain holds another size for the commitment of {}",
+            hex::encode(tenant.account)
         );
     }
     Ok(sums)
@@ -108,14 +89,61 @@ async fn sums(store: &Store, records: &Path, tenant: &Tenant, terms: &Terms) -> 
 /// Reads one round and, if the node is challenged in it, what it must prove
 /// and to whom.
 struct Node {
-    store: Arc<Store>,
+    records: Arc<Records>,
     chain: Arc<dyn ChainVerifier>,
+    identity: Arc<dyn IdentityManager>,
     account: [u8; 32],
     tenants: Vec<Tenant>,
-    records: PathBuf,
+    min_leaves: u64,
 }
 
 impl Node {
+    /// Accepts the proposals whose list the node holds, and lets go of the
+    /// lists the chain needs no more.
+    async fn settle(&self, round: u64, height: u64) -> Result<()> {
+        let chain = self.chain.as_ref();
+        let window = round / WINDOW_ROUNDS;
+        for tenant in &self.tenants {
+            let mut needed =
+                storage_duty::roots_in_use(chain, &self.account, &tenant.account, window).await?;
+            let proposal = storage_duty::proposal(chain, &self.account, &tenant.account)
+                .await?
+                .filter(|proposal| u64::from(proposal.expires_at) > height);
+            needed.extend(proposal.map(|proposal| proposal.terms.root));
+            self.records.keep(&tenant.owner, &needed)?;
+            let Some(proposal) = proposal else {
+                continue;
+            };
+            let who = hex::encode(tenant.account);
+            if proposal.terms.leaves < self.min_leaves {
+                debug!(tenant = %who, "a proposed commitment is below storage.commitment_min_bytes");
+                continue;
+            }
+            match self
+                .records
+                .accept(&tenant.owner, &proposal.terms.root, proposal.terms.leaves)
+                .await
+            {
+                Ok(()) => {
+                    storage_duty::accept_commitment(
+                        chain,
+                        self.identity.as_ref(),
+                        &self.account,
+                        &tenant.account,
+                        &proposal,
+                    )
+                    .await?;
+                    info!(tenant = %who, "storage commitment accepted; waiting for the chain");
+                }
+                Err(RecordError::Unknown) => {
+                    debug!(tenant = %who, "a proposal names terms this node has no list for");
+                }
+                Err(error) => warn!(tenant = %who, %error, "a proposal was not accepted"),
+            }
+        }
+        Ok(())
+    }
+
     async fn duty(&self, genesis: [u8; 32], round: u64) -> Result<Option<(Duty, Vec<Validator>)>> {
         let chain = self.chain.as_ref();
         let window = round / WINDOW_ROUNDS;
@@ -147,7 +175,7 @@ impl Node {
             held.push(Held {
                 tenant: tenant.account,
                 owner: tenant.owner,
-                sums: sums(&self.store, &self.records, tenant, &terms).await?,
+                sums: sums(&self.records, tenant, &terms)?,
             });
         }
         let validators = storage_duty::members(chain, &self.account, round)
@@ -170,14 +198,17 @@ impl Node {
     }
 }
 
-/// Answers the challenges in the background until the process ends.
+/// Accepts commitments and answers challenges in the background until the
+/// process ends.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn(
     responder: Arc<Responder>,
-    store: Arc<Store>,
+    records: Arc<Records>,
     chain: Arc<dyn ChainVerifier>,
+    identity: Arc<dyn IdentityManager>,
     account: [u8; 32],
     tenants: Vec<Tenant>,
-    records: PathBuf,
+    min_leaves: u64,
     round_blocks: u64,
 ) -> Result<()> {
     if tenants.is_empty() {
@@ -188,34 +219,45 @@ pub(crate) fn spawn(
         "answering storage challenges (ADR-080)"
     );
     let node = Node {
-        store,
+        records,
         chain,
+        identity,
         account,
         tenants,
-        records,
+        min_leaves,
     };
     tokio::spawn(async move {
         // The last round looked at: each is attended once.
         let mut looked = None;
         // A duty that cannot be read is tried again, and said once per round.
         let mut told = None;
+        // Proposals are looked at once per round.
+        let mut settled = None;
         loop {
             tokio::time::sleep(LOOK_EVERY).await;
             let now = async {
                 node.chain.readiness().await?;
                 let genesis = node.chain.signing_genesis_hash().await?;
                 let head = node.chain.finalized_head().await?;
-                Ok::<_, agent_chain::verifier::ChainError>((genesis, head.number / round_blocks))
+                Ok::<_, agent_chain::verifier::ChainError>((genesis, head.number))
             };
-            let (genesis, round) = match now.await {
+            let (genesis, height) = match now.await {
                 Ok(now) => now,
                 Err(error) => {
                     warn!(%error, "storage challenge: the chain could not be read");
                     continue;
                 }
             };
+            let round = height / round_blocks;
             if looked == Some(round) {
                 continue;
+            }
+            if settled != Some(round) {
+                settled = Some(round);
+                if let Err(error) = node.settle(round, height).await {
+                    let error = format!("{error:#}");
+                    warn!(round, %error, "storage commitments could not be settled");
+                }
             }
             match node.duty(genesis, round).await {
                 Ok(None) => looked = Some(round),

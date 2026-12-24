@@ -43,6 +43,19 @@ An S3 client can use the same storage through a gateway on your machine: see [S3
 - A `get` that is killed outright leaves a partial plaintext file `.download-*` beside `--out`.
 - The S3 gateway writes what it is about to send to a private temporary directory beside the bucket indexes and deletes it after the answer. Deleted is not overwritten: the plaintext may stay on the disk until the space is reused, so keep that disk encrypted.
 
+## Have a node challenged (ADR-080)
+
+A commitment records on chain what a node holds for you, and validators then ask the node to prove that it still does. It is for test networks: what is paid and what is held from you are not settled.
+
+```bash
+tenantctl object commit $base --root root.seed --nodes $nodes --wallet wallet.key --max-deposit <units>
+```
+
+- For each node of `--nodes`, the command downloads every object the index has on it, computes the terms of the commitment from those bytes, has the node record the same list, and proposes the terms on chain. The wallet pays the fee and a deposit; the command stops if the deposit is above `--max-deposit`, which has no default.
+- The node operator has to give your account in its tenant list. The node accepts within a round if the commitment reaches its minimum size.
+- Run it again after storing or removing objects. While a commitment stands, `rm` and `prune` cannot delete the objects it covers.
+- `tenantctl object uncommit --key storage.key --chain $chain --nodes $nodes --wallet wallet.key` ends the commitments from the next window, or withdraws a proposal that is still pending. Run it again after that window to get the deposit back, then `prune`.
+
 ## Repair without being there
 
 Nothing repairs itself on a node, and only you can: the index and the keys are yours. `repair --all` checks every object of an index and restores the copies that were lost. Leave it running on a machine that stays on:

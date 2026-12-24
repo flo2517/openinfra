@@ -202,6 +202,9 @@ pub struct StorageSettings {
     /// The runtime's round length in blocks, which the challenge windows
     /// count in.
     pub challenge_round_blocks: u64,
+    /// The smallest commitment the node accepts, in bytes of challenge leaves.
+    /// It has no default: with `challenges` on it has to be set.
+    pub commitment_min_bytes: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -236,6 +239,7 @@ impl Default for StorageSettings {
             allow_private_address: false,
             challenges: false,
             challenge_round_blocks: 100,
+            commitment_min_bytes: None,
         }
     }
 }

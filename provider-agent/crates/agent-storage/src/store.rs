@@ -66,6 +66,8 @@ pub struct Limits {
 pub enum StoreError {
     #[error("this tenant key is not listed on this node")]
     UnknownTenant,
+    #[error("the blob is under a storage commitment, which has to end first")]
+    Committed,
     #[error("an empty blob is not allowed")]
     EmptyBlob,
     #[error("the blob is {size} bytes, below the minimum of {min}")]
@@ -127,6 +129,8 @@ pub struct Store {
     limits: Limits,
     usage: Mutex<Usage>,
     temporary: AtomicU64,
+    /// The blobs under an accepted commitment, which are not deleted.
+    committed: Mutex<HashMap<TenantKey, HashSet<Hash>>>,
 }
 
 fn create_private_dir(path: &Path) -> io::Result<()> {
@@ -298,6 +302,7 @@ impl Store {
             limits,
             usage: Mutex::new(usage),
             temporary: AtomicU64::new(0),
+            committed: Mutex::default(),
         }))
     }
 
@@ -580,12 +585,34 @@ impl Store {
         Ok(out)
     }
 
+    /// Replaces the blobs of `tenant` that must stay, with what `list` gives
+    /// while no delete runs.
+    pub(crate) fn hold_committed<E>(
+        &self,
+        tenant: &TenantKey,
+        list: impl FnOnce() -> Result<HashSet<Hash>, E>,
+    ) -> Result<(), E> {
+        let mut committed = self
+            .committed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        committed.insert(*tenant, list()?);
+        Ok(())
+    }
+
     /// Removes a blob. `false` if it was not held.
     pub fn delete(&self, tenant: &TenantKey, id: &Hash) -> Result<bool, StoreError> {
         if !self.allows(tenant) {
             return Err(StoreError::UnknownTenant);
         }
         let path = self.blob_path(tenant, id);
+        let committed = self
+            .committed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if committed.get(tenant).is_some_and(|held| held.contains(id)) {
+            return Err(StoreError::Committed);
+        }
         let mut usage = self.usage();
         let size = match fs::metadata(&path) {
             Ok(metadata) => disk_bytes(metadata.len()),

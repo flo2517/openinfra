@@ -23,12 +23,13 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	StorageNodeService_PutBlob_FullMethodName        = "/openinfra.storage.v1.StorageNodeService/PutBlob"
-	StorageNodeService_GetBlob_FullMethodName        = "/openinfra.storage.v1.StorageNodeService/GetBlob"
-	StorageNodeService_ChallengeBlob_FullMethodName  = "/openinfra.storage.v1.StorageNodeService/ChallengeBlob"
-	StorageNodeService_DeleteBlob_FullMethodName     = "/openinfra.storage.v1.StorageNodeService/DeleteBlob"
-	StorageNodeService_PutGrantedBlob_FullMethodName = "/openinfra.storage.v1.StorageNodeService/PutGrantedBlob"
-	StorageNodeService_ListNamedBlobs_FullMethodName = "/openinfra.storage.v1.StorageNodeService/ListNamedBlobs"
+	StorageNodeService_PutBlob_FullMethodName          = "/openinfra.storage.v1.StorageNodeService/PutBlob"
+	StorageNodeService_GetBlob_FullMethodName          = "/openinfra.storage.v1.StorageNodeService/GetBlob"
+	StorageNodeService_ChallengeBlob_FullMethodName    = "/openinfra.storage.v1.StorageNodeService/ChallengeBlob"
+	StorageNodeService_DeleteBlob_FullMethodName       = "/openinfra.storage.v1.StorageNodeService/DeleteBlob"
+	StorageNodeService_PutGrantedBlob_FullMethodName   = "/openinfra.storage.v1.StorageNodeService/PutGrantedBlob"
+	StorageNodeService_ListNamedBlobs_FullMethodName   = "/openinfra.storage.v1.StorageNodeService/ListNamedBlobs"
+	StorageNodeService_RecordCommitment_FullMethodName = "/openinfra.storage.v1.StorageNodeService/RecordCommitment"
 )
 
 // StorageNodeServiceClient is the client API for StorageNodeService service.
@@ -61,6 +62,11 @@ type StorageNodeServiceClient interface {
 	// Lists the caller's named blobs under a prefix, in byte order of the names.
 	// It returns no contents, and cannot prove that nothing was left out.
 	ListNamedBlobs(ctx context.Context, in *ListNamedBlobsRequest, opts ...grpc.CallOption) (*ListNamedBlobsResponse, error)
+	// ADR-080 §2: keeps the list of the caller's blobs that a commitment covers,
+	// and returns the terms the node computes from its own disk. The tenant
+	// proposes exactly those on chain; the node accepts them there. Recording is
+	// not accepting.
+	RecordCommitment(ctx context.Context, in *RecordCommitmentRequest, opts ...grpc.CallOption) (*RecordCommitmentResponse, error)
 }
 
 type storageNodeServiceClient struct {
@@ -146,6 +152,16 @@ func (c *storageNodeServiceClient) ListNamedBlobs(ctx context.Context, in *ListN
 	return out, nil
 }
 
+func (c *storageNodeServiceClient) RecordCommitment(ctx context.Context, in *RecordCommitmentRequest, opts ...grpc.CallOption) (*RecordCommitmentResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RecordCommitmentResponse)
+	err := c.cc.Invoke(ctx, StorageNodeService_RecordCommitment_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // StorageNodeServiceServer is the server API for StorageNodeService service.
 // All implementations must embed UnimplementedStorageNodeServiceServer
 // for forward compatibility.
@@ -176,6 +192,11 @@ type StorageNodeServiceServer interface {
 	// Lists the caller's named blobs under a prefix, in byte order of the names.
 	// It returns no contents, and cannot prove that nothing was left out.
 	ListNamedBlobs(context.Context, *ListNamedBlobsRequest) (*ListNamedBlobsResponse, error)
+	// ADR-080 §2: keeps the list of the caller's blobs that a commitment covers,
+	// and returns the terms the node computes from its own disk. The tenant
+	// proposes exactly those on chain; the node accepts them there. Recording is
+	// not accepting.
+	RecordCommitment(context.Context, *RecordCommitmentRequest) (*RecordCommitmentResponse, error)
 	mustEmbedUnimplementedStorageNodeServiceServer()
 }
 
@@ -203,6 +224,9 @@ func (UnimplementedStorageNodeServiceServer) PutGrantedBlob(grpc.ClientStreaming
 }
 func (UnimplementedStorageNodeServiceServer) ListNamedBlobs(context.Context, *ListNamedBlobsRequest) (*ListNamedBlobsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListNamedBlobs not implemented")
+}
+func (UnimplementedStorageNodeServiceServer) RecordCommitment(context.Context, *RecordCommitmentRequest) (*RecordCommitmentResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method RecordCommitment not implemented")
 }
 func (UnimplementedStorageNodeServiceServer) mustEmbedUnimplementedStorageNodeServiceServer() {}
 func (UnimplementedStorageNodeServiceServer) testEmbeddedByValue()                            {}
@@ -304,6 +328,24 @@ func _StorageNodeService_ListNamedBlobs_Handler(srv interface{}, ctx context.Con
 	return interceptor(ctx, in, info, handler)
 }
 
+func _StorageNodeService_RecordCommitment_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RecordCommitmentRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(StorageNodeServiceServer).RecordCommitment(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: StorageNodeService_RecordCommitment_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(StorageNodeServiceServer).RecordCommitment(ctx, req.(*RecordCommitmentRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // StorageNodeService_ServiceDesc is the grpc.ServiceDesc for StorageNodeService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -322,6 +364,10 @@ var StorageNodeService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ListNamedBlobs",
 			Handler:    _StorageNodeService_ListNamedBlobs_Handler,
+		},
+		{
+			MethodName: "RecordCommitment",
+			Handler:    _StorageNodeService_RecordCommitment_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

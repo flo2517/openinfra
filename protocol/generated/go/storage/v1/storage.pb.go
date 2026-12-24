@@ -25,6 +25,105 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+type RecordCommitmentRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Each 32 bytes, none twice, at least one.
+	BlobIds       [][]byte `protobuf:"bytes,1,rep,name=blob_ids,json=blobIds,proto3" json:"blob_ids,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RecordCommitmentRequest) Reset() {
+	*x = RecordCommitmentRequest{}
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[0]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RecordCommitmentRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RecordCommitmentRequest) ProtoMessage() {}
+
+func (x *RecordCommitmentRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[0]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RecordCommitmentRequest.ProtoReflect.Descriptor instead.
+func (*RecordCommitmentRequest) Descriptor() ([]byte, []int) {
+	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{0}
+}
+
+func (x *RecordCommitmentRequest) GetBlobIds() [][]byte {
+	if x != nil {
+		return x.BlobIds
+	}
+	return nil
+}
+
+type RecordCommitmentResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The root of the commitment tree, 32 bytes.
+	RootHash []byte `protobuf:"bytes,1,opt,name=root_hash,json=rootHash,proto3" json:"root_hash,omitempty"`
+	// Its number of 4 KiB challenge leaves.
+	LeafCount     uint64 `protobuf:"varint,2,opt,name=leaf_count,json=leafCount,proto3" json:"leaf_count,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RecordCommitmentResponse) Reset() {
+	*x = RecordCommitmentResponse{}
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RecordCommitmentResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RecordCommitmentResponse) ProtoMessage() {}
+
+func (x *RecordCommitmentResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RecordCommitmentResponse.ProtoReflect.Descriptor instead.
+func (*RecordCommitmentResponse) Descriptor() ([]byte, []int) {
+	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *RecordCommitmentResponse) GetRootHash() []byte {
+	if x != nil {
+		return x.RootHash
+	}
+	return nil
+}
+
+func (x *RecordCommitmentResponse) GetLeafCount() uint64 {
+	if x != nil {
+		return x.LeafCount
+	}
+	return 0
+}
+
 type PutBlobHeader struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// 32 bytes.
@@ -36,7 +135,7 @@ type PutBlobHeader struct {
 
 func (x *PutBlobHeader) Reset() {
 	*x = PutBlobHeader{}
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[0]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -48,7 +147,7 @@ func (x *PutBlobHeader) String() string {
 func (*PutBlobHeader) ProtoMessage() {}
 
 func (x *PutBlobHeader) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[0]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -61,7 +160,7 @@ func (x *PutBlobHeader) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PutBlobHeader.ProtoReflect.Descriptor instead.
 func (*PutBlobHeader) Descriptor() ([]byte, []int) {
-	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{0}
+	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *PutBlobHeader) GetBlobId() []byte {
@@ -91,7 +190,7 @@ type PutBlobRequest struct {
 
 func (x *PutBlobRequest) Reset() {
 	*x = PutBlobRequest{}
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[1]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -103,7 +202,7 @@ func (x *PutBlobRequest) String() string {
 func (*PutBlobRequest) ProtoMessage() {}
 
 func (x *PutBlobRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[1]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -116,7 +215,7 @@ func (x *PutBlobRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PutBlobRequest.ProtoReflect.Descriptor instead.
 func (*PutBlobRequest) Descriptor() ([]byte, []int) {
-	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{1}
+	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *PutBlobRequest) GetPart() isPutBlobRequest_Part {
@@ -171,7 +270,7 @@ type PutBlobResponse struct {
 
 func (x *PutBlobResponse) Reset() {
 	*x = PutBlobResponse{}
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[2]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -183,7 +282,7 @@ func (x *PutBlobResponse) String() string {
 func (*PutBlobResponse) ProtoMessage() {}
 
 func (x *PutBlobResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[2]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -196,7 +295,7 @@ func (x *PutBlobResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PutBlobResponse.ProtoReflect.Descriptor instead.
 func (*PutBlobResponse) Descriptor() ([]byte, []int) {
-	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{2}
+	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *PutBlobResponse) GetBlobId() []byte {
@@ -224,7 +323,7 @@ type GetBlobRequest struct {
 
 func (x *GetBlobRequest) Reset() {
 	*x = GetBlobRequest{}
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[3]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -236,7 +335,7 @@ func (x *GetBlobRequest) String() string {
 func (*GetBlobRequest) ProtoMessage() {}
 
 func (x *GetBlobRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[3]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -249,7 +348,7 @@ func (x *GetBlobRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetBlobRequest.ProtoReflect.Descriptor instead.
 func (*GetBlobRequest) Descriptor() ([]byte, []int) {
-	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{3}
+	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *GetBlobRequest) GetBlobId() []byte {
@@ -278,7 +377,7 @@ type GetBlobHeader struct {
 
 func (x *GetBlobHeader) Reset() {
 	*x = GetBlobHeader{}
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[4]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -290,7 +389,7 @@ func (x *GetBlobHeader) String() string {
 func (*GetBlobHeader) ProtoMessage() {}
 
 func (x *GetBlobHeader) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[4]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -303,7 +402,7 @@ func (x *GetBlobHeader) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetBlobHeader.ProtoReflect.Descriptor instead.
 func (*GetBlobHeader) Descriptor() ([]byte, []int) {
-	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{4}
+	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *GetBlobHeader) GetSizeBytes() uint64 {
@@ -333,7 +432,7 @@ type GetBlobResponse struct {
 
 func (x *GetBlobResponse) Reset() {
 	*x = GetBlobResponse{}
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[5]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -345,7 +444,7 @@ func (x *GetBlobResponse) String() string {
 func (*GetBlobResponse) ProtoMessage() {}
 
 func (x *GetBlobResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[5]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -358,7 +457,7 @@ func (x *GetBlobResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetBlobResponse.ProtoReflect.Descriptor instead.
 func (*GetBlobResponse) Descriptor() ([]byte, []int) {
-	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{5}
+	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *GetBlobResponse) GetPart() isGetBlobResponse_Part {
@@ -414,7 +513,7 @@ type ChallengeBlobRequest struct {
 
 func (x *ChallengeBlobRequest) Reset() {
 	*x = ChallengeBlobRequest{}
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[6]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -426,7 +525,7 @@ func (x *ChallengeBlobRequest) String() string {
 func (*ChallengeBlobRequest) ProtoMessage() {}
 
 func (x *ChallengeBlobRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[6]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -439,7 +538,7 @@ func (x *ChallengeBlobRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChallengeBlobRequest.ProtoReflect.Descriptor instead.
 func (*ChallengeBlobRequest) Descriptor() ([]byte, []int) {
-	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{6}
+	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *ChallengeBlobRequest) GetBlobId() []byte {
@@ -474,7 +573,7 @@ type ChallengeBlobResponse struct {
 
 func (x *ChallengeBlobResponse) Reset() {
 	*x = ChallengeBlobResponse{}
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[7]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -486,7 +585,7 @@ func (x *ChallengeBlobResponse) String() string {
 func (*ChallengeBlobResponse) ProtoMessage() {}
 
 func (x *ChallengeBlobResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[7]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -499,7 +598,7 @@ func (x *ChallengeBlobResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChallengeBlobResponse.ProtoReflect.Descriptor instead.
 func (*ChallengeBlobResponse) Descriptor() ([]byte, []int) {
-	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{7}
+	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *ChallengeBlobResponse) GetLeaf() []byte {
@@ -525,7 +624,7 @@ type DeleteBlobRequest struct {
 
 func (x *DeleteBlobRequest) Reset() {
 	*x = DeleteBlobRequest{}
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[8]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -537,7 +636,7 @@ func (x *DeleteBlobRequest) String() string {
 func (*DeleteBlobRequest) ProtoMessage() {}
 
 func (x *DeleteBlobRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[8]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -550,7 +649,7 @@ func (x *DeleteBlobRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteBlobRequest.ProtoReflect.Descriptor instead.
 func (*DeleteBlobRequest) Descriptor() ([]byte, []int) {
-	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{8}
+	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *DeleteBlobRequest) GetBlobId() []byte {
@@ -570,7 +669,7 @@ type DeleteBlobResponse struct {
 
 func (x *DeleteBlobResponse) Reset() {
 	*x = DeleteBlobResponse{}
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[9]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -582,7 +681,7 @@ func (x *DeleteBlobResponse) String() string {
 func (*DeleteBlobResponse) ProtoMessage() {}
 
 func (x *DeleteBlobResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[9]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -595,7 +694,7 @@ func (x *DeleteBlobResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteBlobResponse.ProtoReflect.Descriptor instead.
 func (*DeleteBlobResponse) Descriptor() ([]byte, []int) {
-	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{9}
+	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *DeleteBlobResponse) GetDeleted() bool {
@@ -622,7 +721,7 @@ type ReadGrant struct {
 
 func (x *ReadGrant) Reset() {
 	*x = ReadGrant{}
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[10]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -634,7 +733,7 @@ func (x *ReadGrant) String() string {
 func (*ReadGrant) ProtoMessage() {}
 
 func (x *ReadGrant) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[10]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -647,7 +746,7 @@ func (x *ReadGrant) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadGrant.ProtoReflect.Descriptor instead.
 func (*ReadGrant) Descriptor() ([]byte, []int) {
-	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{10}
+	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *ReadGrant) GetBody() []byte {
@@ -690,7 +789,7 @@ type ReadGrantBody struct {
 
 func (x *ReadGrantBody) Reset() {
 	*x = ReadGrantBody{}
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[11]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -702,7 +801,7 @@ func (x *ReadGrantBody) String() string {
 func (*ReadGrantBody) ProtoMessage() {}
 
 func (x *ReadGrantBody) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[11]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -715,7 +814,7 @@ func (x *ReadGrantBody) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadGrantBody.ProtoReflect.Descriptor instead.
 func (*ReadGrantBody) Descriptor() ([]byte, []int) {
-	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{11}
+	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *ReadGrantBody) GetGenesisHash() []byte {
@@ -771,7 +870,7 @@ type GrantedBlob struct {
 
 func (x *GrantedBlob) Reset() {
 	*x = GrantedBlob{}
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[12]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -783,7 +882,7 @@ func (x *GrantedBlob) String() string {
 func (*GrantedBlob) ProtoMessage() {}
 
 func (x *GrantedBlob) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[12]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -796,7 +895,7 @@ func (x *GrantedBlob) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GrantedBlob.ProtoReflect.Descriptor instead.
 func (*GrantedBlob) Descriptor() ([]byte, []int) {
-	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{12}
+	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *GrantedBlob) GetBlobId() []byte {
@@ -833,7 +932,7 @@ type WriteGrant struct {
 
 func (x *WriteGrant) Reset() {
 	*x = WriteGrant{}
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[13]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -845,7 +944,7 @@ func (x *WriteGrant) String() string {
 func (*WriteGrant) ProtoMessage() {}
 
 func (x *WriteGrant) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[13]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -858,7 +957,7 @@ func (x *WriteGrant) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WriteGrant.ProtoReflect.Descriptor instead.
 func (*WriteGrant) Descriptor() ([]byte, []int) {
-	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{13}
+	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *WriteGrant) GetBody() []byte {
@@ -897,7 +996,7 @@ type PutGrantedBlobHeader struct {
 
 func (x *PutGrantedBlobHeader) Reset() {
 	*x = PutGrantedBlobHeader{}
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[14]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -909,7 +1008,7 @@ func (x *PutGrantedBlobHeader) String() string {
 func (*PutGrantedBlobHeader) ProtoMessage() {}
 
 func (x *PutGrantedBlobHeader) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[14]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -922,7 +1021,7 @@ func (x *PutGrantedBlobHeader) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PutGrantedBlobHeader.ProtoReflect.Descriptor instead.
 func (*PutGrantedBlobHeader) Descriptor() ([]byte, []int) {
-	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{14}
+	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *PutGrantedBlobHeader) GetGrant() *WriteGrant {
@@ -966,7 +1065,7 @@ type PutGrantedBlobRequest struct {
 
 func (x *PutGrantedBlobRequest) Reset() {
 	*x = PutGrantedBlobRequest{}
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[15]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -978,7 +1077,7 @@ func (x *PutGrantedBlobRequest) String() string {
 func (*PutGrantedBlobRequest) ProtoMessage() {}
 
 func (x *PutGrantedBlobRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[15]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -991,7 +1090,7 @@ func (x *PutGrantedBlobRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PutGrantedBlobRequest.ProtoReflect.Descriptor instead.
 func (*PutGrantedBlobRequest) Descriptor() ([]byte, []int) {
-	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{15}
+	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *PutGrantedBlobRequest) GetPart() isPutGrantedBlobRequest_Part {
@@ -1047,7 +1146,7 @@ type PutGrantedBlobResponse struct {
 
 func (x *PutGrantedBlobResponse) Reset() {
 	*x = PutGrantedBlobResponse{}
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[16]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1059,7 +1158,7 @@ func (x *PutGrantedBlobResponse) String() string {
 func (*PutGrantedBlobResponse) ProtoMessage() {}
 
 func (x *PutGrantedBlobResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[16]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1072,7 +1171,7 @@ func (x *PutGrantedBlobResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PutGrantedBlobResponse.ProtoReflect.Descriptor instead.
 func (*PutGrantedBlobResponse) Descriptor() ([]byte, []int) {
-	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{16}
+	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *PutGrantedBlobResponse) GetBlobId() []byte {
@@ -1110,7 +1209,7 @@ type ListNamedBlobsRequest struct {
 
 func (x *ListNamedBlobsRequest) Reset() {
 	*x = ListNamedBlobsRequest{}
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[17]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1122,7 +1221,7 @@ func (x *ListNamedBlobsRequest) String() string {
 func (*ListNamedBlobsRequest) ProtoMessage() {}
 
 func (x *ListNamedBlobsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[17]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1135,7 +1234,7 @@ func (x *ListNamedBlobsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListNamedBlobsRequest.ProtoReflect.Descriptor instead.
 func (*ListNamedBlobsRequest) Descriptor() ([]byte, []int) {
-	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{17}
+	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *ListNamedBlobsRequest) GetPrefix() string {
@@ -1173,7 +1272,7 @@ type NamedBlob struct {
 
 func (x *NamedBlob) Reset() {
 	*x = NamedBlob{}
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[18]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1185,7 +1284,7 @@ func (x *NamedBlob) String() string {
 func (*NamedBlob) ProtoMessage() {}
 
 func (x *NamedBlob) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[18]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1198,7 +1297,7 @@ func (x *NamedBlob) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NamedBlob.ProtoReflect.Descriptor instead.
 func (*NamedBlob) Descriptor() ([]byte, []int) {
-	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{18}
+	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *NamedBlob) GetName() string {
@@ -1249,7 +1348,7 @@ type ListNamedBlobsResponse struct {
 
 func (x *ListNamedBlobsResponse) Reset() {
 	*x = ListNamedBlobsResponse{}
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[19]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1261,7 +1360,7 @@ func (x *ListNamedBlobsResponse) String() string {
 func (*ListNamedBlobsResponse) ProtoMessage() {}
 
 func (x *ListNamedBlobsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[19]
+	mi := &file_openinfra_storage_v1_storage_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1274,7 +1373,7 @@ func (x *ListNamedBlobsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListNamedBlobsResponse.ProtoReflect.Descriptor instead.
 func (*ListNamedBlobsResponse) Descriptor() ([]byte, []int) {
-	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{19}
+	return file_openinfra_storage_v1_storage_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *ListNamedBlobsResponse) GetEntries() []*NamedBlob {
@@ -1302,7 +1401,13 @@ var File_openinfra_storage_v1_storage_proto protoreflect.FileDescriptor
 
 const file_openinfra_storage_v1_storage_proto_rawDesc = "" +
 	"\n" +
-	"\"openinfra/storage/v1/storage.proto\x12\x14openinfra.storage.v1\"G\n" +
+	"\"openinfra/storage/v1/storage.proto\x12\x14openinfra.storage.v1\"4\n" +
+	"\x17RecordCommitmentRequest\x12\x19\n" +
+	"\bblob_ids\x18\x01 \x03(\fR\ablobIds\"V\n" +
+	"\x18RecordCommitmentResponse\x12\x1b\n" +
+	"\troot_hash\x18\x01 \x01(\fR\brootHash\x12\x1d\n" +
+	"\n" +
+	"leaf_count\x18\x02 \x01(\x04R\tleafCount\"G\n" +
 	"\rPutBlobHeader\x12\x17\n" +
 	"\ablob_id\x18\x01 \x01(\fR\x06blobId\x12\x1d\n" +
 	"\n" +
@@ -1393,7 +1498,7 @@ const file_openinfra_storage_v1_storage_proto_rawDesc = "" +
 	"\x16ListNamedBlobsResponse\x129\n" +
 	"\aentries\x18\x01 \x03(\v2\x1f.openinfra.storage.v1.NamedBlobR\aentries\x12\x12\n" +
 	"\x04more\x18\x02 \x01(\bR\x04more\x12)\n" +
-	"\x10finalized_height\x18\x03 \x01(\x04R\x0ffinalizedHeight2\xef\x04\n" +
+	"\x10finalized_height\x18\x03 \x01(\x04R\x0ffinalizedHeight2\xe2\x05\n" +
 	"\x12StorageNodeService\x12X\n" +
 	"\aPutBlob\x12$.openinfra.storage.v1.PutBlobRequest\x1a%.openinfra.storage.v1.PutBlobResponse(\x01\x12X\n" +
 	"\aGetBlob\x12$.openinfra.storage.v1.GetBlobRequest\x1a%.openinfra.storage.v1.GetBlobResponse0\x01\x12h\n" +
@@ -1401,7 +1506,8 @@ const file_openinfra_storage_v1_storage_proto_rawDesc = "" +
 	"\n" +
 	"DeleteBlob\x12'.openinfra.storage.v1.DeleteBlobRequest\x1a(.openinfra.storage.v1.DeleteBlobResponse\x12m\n" +
 	"\x0ePutGrantedBlob\x12+.openinfra.storage.v1.PutGrantedBlobRequest\x1a,.openinfra.storage.v1.PutGrantedBlobResponse(\x01\x12k\n" +
-	"\x0eListNamedBlobs\x12+.openinfra.storage.v1.ListNamedBlobsRequest\x1a,.openinfra.storage.v1.ListNamedBlobsResponseBIZGgithub.com/openinfra/network/protocol/generated/go/storage/v1;storagev1b\x06proto3"
+	"\x0eListNamedBlobs\x12+.openinfra.storage.v1.ListNamedBlobsRequest\x1a,.openinfra.storage.v1.ListNamedBlobsResponse\x12q\n" +
+	"\x10RecordCommitment\x12-.openinfra.storage.v1.RecordCommitmentRequest\x1a..openinfra.storage.v1.RecordCommitmentResponseBIZGgithub.com/openinfra/network/protocol/generated/go/storage/v1;storagev1b\x06proto3"
 
 var (
 	file_openinfra_storage_v1_storage_proto_rawDescOnce sync.Once
@@ -1415,52 +1521,56 @@ func file_openinfra_storage_v1_storage_proto_rawDescGZIP() []byte {
 	return file_openinfra_storage_v1_storage_proto_rawDescData
 }
 
-var file_openinfra_storage_v1_storage_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
+var file_openinfra_storage_v1_storage_proto_msgTypes = make([]protoimpl.MessageInfo, 22)
 var file_openinfra_storage_v1_storage_proto_goTypes = []any{
-	(*PutBlobHeader)(nil),          // 0: openinfra.storage.v1.PutBlobHeader
-	(*PutBlobRequest)(nil),         // 1: openinfra.storage.v1.PutBlobRequest
-	(*PutBlobResponse)(nil),        // 2: openinfra.storage.v1.PutBlobResponse
-	(*GetBlobRequest)(nil),         // 3: openinfra.storage.v1.GetBlobRequest
-	(*GetBlobHeader)(nil),          // 4: openinfra.storage.v1.GetBlobHeader
-	(*GetBlobResponse)(nil),        // 5: openinfra.storage.v1.GetBlobResponse
-	(*ChallengeBlobRequest)(nil),   // 6: openinfra.storage.v1.ChallengeBlobRequest
-	(*ChallengeBlobResponse)(nil),  // 7: openinfra.storage.v1.ChallengeBlobResponse
-	(*DeleteBlobRequest)(nil),      // 8: openinfra.storage.v1.DeleteBlobRequest
-	(*DeleteBlobResponse)(nil),     // 9: openinfra.storage.v1.DeleteBlobResponse
-	(*ReadGrant)(nil),              // 10: openinfra.storage.v1.ReadGrant
-	(*ReadGrantBody)(nil),          // 11: openinfra.storage.v1.ReadGrantBody
-	(*GrantedBlob)(nil),            // 12: openinfra.storage.v1.GrantedBlob
-	(*WriteGrant)(nil),             // 13: openinfra.storage.v1.WriteGrant
-	(*PutGrantedBlobHeader)(nil),   // 14: openinfra.storage.v1.PutGrantedBlobHeader
-	(*PutGrantedBlobRequest)(nil),  // 15: openinfra.storage.v1.PutGrantedBlobRequest
-	(*PutGrantedBlobResponse)(nil), // 16: openinfra.storage.v1.PutGrantedBlobResponse
-	(*ListNamedBlobsRequest)(nil),  // 17: openinfra.storage.v1.ListNamedBlobsRequest
-	(*NamedBlob)(nil),              // 18: openinfra.storage.v1.NamedBlob
-	(*ListNamedBlobsResponse)(nil), // 19: openinfra.storage.v1.ListNamedBlobsResponse
+	(*RecordCommitmentRequest)(nil),  // 0: openinfra.storage.v1.RecordCommitmentRequest
+	(*RecordCommitmentResponse)(nil), // 1: openinfra.storage.v1.RecordCommitmentResponse
+	(*PutBlobHeader)(nil),            // 2: openinfra.storage.v1.PutBlobHeader
+	(*PutBlobRequest)(nil),           // 3: openinfra.storage.v1.PutBlobRequest
+	(*PutBlobResponse)(nil),          // 4: openinfra.storage.v1.PutBlobResponse
+	(*GetBlobRequest)(nil),           // 5: openinfra.storage.v1.GetBlobRequest
+	(*GetBlobHeader)(nil),            // 6: openinfra.storage.v1.GetBlobHeader
+	(*GetBlobResponse)(nil),          // 7: openinfra.storage.v1.GetBlobResponse
+	(*ChallengeBlobRequest)(nil),     // 8: openinfra.storage.v1.ChallengeBlobRequest
+	(*ChallengeBlobResponse)(nil),    // 9: openinfra.storage.v1.ChallengeBlobResponse
+	(*DeleteBlobRequest)(nil),        // 10: openinfra.storage.v1.DeleteBlobRequest
+	(*DeleteBlobResponse)(nil),       // 11: openinfra.storage.v1.DeleteBlobResponse
+	(*ReadGrant)(nil),                // 12: openinfra.storage.v1.ReadGrant
+	(*ReadGrantBody)(nil),            // 13: openinfra.storage.v1.ReadGrantBody
+	(*GrantedBlob)(nil),              // 14: openinfra.storage.v1.GrantedBlob
+	(*WriteGrant)(nil),               // 15: openinfra.storage.v1.WriteGrant
+	(*PutGrantedBlobHeader)(nil),     // 16: openinfra.storage.v1.PutGrantedBlobHeader
+	(*PutGrantedBlobRequest)(nil),    // 17: openinfra.storage.v1.PutGrantedBlobRequest
+	(*PutGrantedBlobResponse)(nil),   // 18: openinfra.storage.v1.PutGrantedBlobResponse
+	(*ListNamedBlobsRequest)(nil),    // 19: openinfra.storage.v1.ListNamedBlobsRequest
+	(*NamedBlob)(nil),                // 20: openinfra.storage.v1.NamedBlob
+	(*ListNamedBlobsResponse)(nil),   // 21: openinfra.storage.v1.ListNamedBlobsResponse
 }
 var file_openinfra_storage_v1_storage_proto_depIdxs = []int32{
-	0,  // 0: openinfra.storage.v1.PutBlobRequest.header:type_name -> openinfra.storage.v1.PutBlobHeader
-	10, // 1: openinfra.storage.v1.GetBlobRequest.grant:type_name -> openinfra.storage.v1.ReadGrant
-	4,  // 2: openinfra.storage.v1.GetBlobResponse.header:type_name -> openinfra.storage.v1.GetBlobHeader
-	10, // 3: openinfra.storage.v1.ChallengeBlobRequest.grant:type_name -> openinfra.storage.v1.ReadGrant
-	12, // 4: openinfra.storage.v1.ReadGrantBody.blobs:type_name -> openinfra.storage.v1.GrantedBlob
-	13, // 5: openinfra.storage.v1.PutGrantedBlobHeader.grant:type_name -> openinfra.storage.v1.WriteGrant
-	14, // 6: openinfra.storage.v1.PutGrantedBlobRequest.header:type_name -> openinfra.storage.v1.PutGrantedBlobHeader
-	18, // 7: openinfra.storage.v1.ListNamedBlobsResponse.entries:type_name -> openinfra.storage.v1.NamedBlob
-	1,  // 8: openinfra.storage.v1.StorageNodeService.PutBlob:input_type -> openinfra.storage.v1.PutBlobRequest
-	3,  // 9: openinfra.storage.v1.StorageNodeService.GetBlob:input_type -> openinfra.storage.v1.GetBlobRequest
-	6,  // 10: openinfra.storage.v1.StorageNodeService.ChallengeBlob:input_type -> openinfra.storage.v1.ChallengeBlobRequest
-	8,  // 11: openinfra.storage.v1.StorageNodeService.DeleteBlob:input_type -> openinfra.storage.v1.DeleteBlobRequest
-	15, // 12: openinfra.storage.v1.StorageNodeService.PutGrantedBlob:input_type -> openinfra.storage.v1.PutGrantedBlobRequest
-	17, // 13: openinfra.storage.v1.StorageNodeService.ListNamedBlobs:input_type -> openinfra.storage.v1.ListNamedBlobsRequest
-	2,  // 14: openinfra.storage.v1.StorageNodeService.PutBlob:output_type -> openinfra.storage.v1.PutBlobResponse
-	5,  // 15: openinfra.storage.v1.StorageNodeService.GetBlob:output_type -> openinfra.storage.v1.GetBlobResponse
-	7,  // 16: openinfra.storage.v1.StorageNodeService.ChallengeBlob:output_type -> openinfra.storage.v1.ChallengeBlobResponse
-	9,  // 17: openinfra.storage.v1.StorageNodeService.DeleteBlob:output_type -> openinfra.storage.v1.DeleteBlobResponse
-	16, // 18: openinfra.storage.v1.StorageNodeService.PutGrantedBlob:output_type -> openinfra.storage.v1.PutGrantedBlobResponse
-	19, // 19: openinfra.storage.v1.StorageNodeService.ListNamedBlobs:output_type -> openinfra.storage.v1.ListNamedBlobsResponse
-	14, // [14:20] is the sub-list for method output_type
-	8,  // [8:14] is the sub-list for method input_type
+	2,  // 0: openinfra.storage.v1.PutBlobRequest.header:type_name -> openinfra.storage.v1.PutBlobHeader
+	12, // 1: openinfra.storage.v1.GetBlobRequest.grant:type_name -> openinfra.storage.v1.ReadGrant
+	6,  // 2: openinfra.storage.v1.GetBlobResponse.header:type_name -> openinfra.storage.v1.GetBlobHeader
+	12, // 3: openinfra.storage.v1.ChallengeBlobRequest.grant:type_name -> openinfra.storage.v1.ReadGrant
+	14, // 4: openinfra.storage.v1.ReadGrantBody.blobs:type_name -> openinfra.storage.v1.GrantedBlob
+	15, // 5: openinfra.storage.v1.PutGrantedBlobHeader.grant:type_name -> openinfra.storage.v1.WriteGrant
+	16, // 6: openinfra.storage.v1.PutGrantedBlobRequest.header:type_name -> openinfra.storage.v1.PutGrantedBlobHeader
+	20, // 7: openinfra.storage.v1.ListNamedBlobsResponse.entries:type_name -> openinfra.storage.v1.NamedBlob
+	3,  // 8: openinfra.storage.v1.StorageNodeService.PutBlob:input_type -> openinfra.storage.v1.PutBlobRequest
+	5,  // 9: openinfra.storage.v1.StorageNodeService.GetBlob:input_type -> openinfra.storage.v1.GetBlobRequest
+	8,  // 10: openinfra.storage.v1.StorageNodeService.ChallengeBlob:input_type -> openinfra.storage.v1.ChallengeBlobRequest
+	10, // 11: openinfra.storage.v1.StorageNodeService.DeleteBlob:input_type -> openinfra.storage.v1.DeleteBlobRequest
+	17, // 12: openinfra.storage.v1.StorageNodeService.PutGrantedBlob:input_type -> openinfra.storage.v1.PutGrantedBlobRequest
+	19, // 13: openinfra.storage.v1.StorageNodeService.ListNamedBlobs:input_type -> openinfra.storage.v1.ListNamedBlobsRequest
+	0,  // 14: openinfra.storage.v1.StorageNodeService.RecordCommitment:input_type -> openinfra.storage.v1.RecordCommitmentRequest
+	4,  // 15: openinfra.storage.v1.StorageNodeService.PutBlob:output_type -> openinfra.storage.v1.PutBlobResponse
+	7,  // 16: openinfra.storage.v1.StorageNodeService.GetBlob:output_type -> openinfra.storage.v1.GetBlobResponse
+	9,  // 17: openinfra.storage.v1.StorageNodeService.ChallengeBlob:output_type -> openinfra.storage.v1.ChallengeBlobResponse
+	11, // 18: openinfra.storage.v1.StorageNodeService.DeleteBlob:output_type -> openinfra.storage.v1.DeleteBlobResponse
+	18, // 19: openinfra.storage.v1.StorageNodeService.PutGrantedBlob:output_type -> openinfra.storage.v1.PutGrantedBlobResponse
+	21, // 20: openinfra.storage.v1.StorageNodeService.ListNamedBlobs:output_type -> openinfra.storage.v1.ListNamedBlobsResponse
+	1,  // 21: openinfra.storage.v1.StorageNodeService.RecordCommitment:output_type -> openinfra.storage.v1.RecordCommitmentResponse
+	15, // [15:22] is the sub-list for method output_type
+	8,  // [8:15] is the sub-list for method input_type
 	8,  // [8:8] is the sub-list for extension type_name
 	8,  // [8:8] is the sub-list for extension extendee
 	0,  // [0:8] is the sub-list for field type_name
@@ -1471,15 +1581,15 @@ func file_openinfra_storage_v1_storage_proto_init() {
 	if File_openinfra_storage_v1_storage_proto != nil {
 		return
 	}
-	file_openinfra_storage_v1_storage_proto_msgTypes[1].OneofWrappers = []any{
+	file_openinfra_storage_v1_storage_proto_msgTypes[3].OneofWrappers = []any{
 		(*PutBlobRequest_Header)(nil),
 		(*PutBlobRequest_Data)(nil),
 	}
-	file_openinfra_storage_v1_storage_proto_msgTypes[5].OneofWrappers = []any{
+	file_openinfra_storage_v1_storage_proto_msgTypes[7].OneofWrappers = []any{
 		(*GetBlobResponse_Header)(nil),
 		(*GetBlobResponse_Leaf)(nil),
 	}
-	file_openinfra_storage_v1_storage_proto_msgTypes[15].OneofWrappers = []any{
+	file_openinfra_storage_v1_storage_proto_msgTypes[17].OneofWrappers = []any{
 		(*PutGrantedBlobRequest_Header)(nil),
 		(*PutGrantedBlobRequest_Data)(nil),
 	}
@@ -1489,7 +1599,7 @@ func file_openinfra_storage_v1_storage_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_openinfra_storage_v1_storage_proto_rawDesc), len(file_openinfra_storage_v1_storage_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   20,
+			NumMessages:   22,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
