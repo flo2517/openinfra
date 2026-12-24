@@ -189,6 +189,8 @@ type Node struct {
 	autoRepair *AutoRepair
 	// repairLimit bounds the repair routes per caller and per node (QG83).
 	repairLimit repairLimits
+	// presents caches the members' present keys for the repair certificate check (chain reads are bounded).
+	presents presentCache
 	// gate serializes the Append deadline check with its write, and the
 	// held-entry query's height read with its lookup (QR3), so a query never
 	// sees a height newer than the entries it looks at.

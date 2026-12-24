@@ -136,6 +136,17 @@ the missing entries from healthy replicas, in order, and each replayed entry is 
 Open points for review: the height window length, the answer size limit, and whether a body read from a peer is counted as an
 answer or only as a source.
 
+### Chain reads for a repair certificate are bounded (QG98, amendment 2)
+
+The repair caller's certificate is checked against the provider's present key, read from the chain. To keep strangers from
+making the node ask the chain without end:
+
+- A request whose certificate names no member of the replica set is refused with no read.
+- The present key of each member is read at most once every five seconds, shared by all requests, with one read in flight at a time.
+- A cached key is used only while its last successful read is no older than 60 seconds. When a read fails and the last key is
+  older than that, the repair is refused.
+- Test: a thousand forged certificates that name a member cause one read, and a real member still gets through.
+
 ### A replica that lost its disk does not vote again (QG89, QG100, QG101, amendment 2, proposed)
 
 A replica whose disk was lost stays out of the vote. The node has no code that writes its caught-up marker again, and
@@ -178,3 +189,11 @@ Decisions:
 - **Curves** follow the project's list: hybrid post-quantum key exchange first, not X25519 alone (ADR-048).
 
 Open until accepted: the exact certificate fields and their encoding, and the renewal trigger.
+
+## Required before the queues are switched on
+
+- The replacement command (QG100, QG101): the owner replaces a replica that lost its disk with a new provider and key, a new
+  certificate and a new committed replica set. It is a supported command, not a manual step. It is built after the runtime
+  branch, and it is not needed for the repair PRs.
+- TLS on each replica and the matching client setting (amendment 3, QG92 to QG96 and QG103).
+- The five-process proof of repair, run with real programs and real keys (QG99), before the repair path merges.

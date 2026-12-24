@@ -106,9 +106,9 @@ func (n *Node) repairCaller(queueID []byte, replicaSet [][]byte, certRaw []byte,
 	if n.cfg.PresentKey == nil {
 		return nil, status.Error(codes.FailedPrecondition, "no present-key reader: repair refused")
 	}
-	key, err := n.cfg.PresentKey(context.Background(), cert.Provider)
+	key, err := n.presents.get(context.Background(), n.cfg.Now(), cert.Provider, n.cfg.PresentKey)
 	if err != nil {
-		return nil, status.Error(codes.Unavailable, "the provider's present key cannot be read; refusing")
+		return nil, err
 	}
 	if err := queuereplica.Verify(cert, n.cfg.Genesis, cert.Provider, key, n.cfg.Now()); err != nil {
 		return nil, status.Error(codes.PermissionDenied, err.Error())
