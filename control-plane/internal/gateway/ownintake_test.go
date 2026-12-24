@@ -243,3 +243,24 @@ func TestOwnIntakeRefusesANameServedAsALeaseRoute(t *testing.T) {
 		t.Fatalf("a name served as a lease route was taken by a name entry: %d", code)
 	}
 }
+
+// A lease whose route is dropped closes its own-domain names in the same step, through
+// the route builder's hook (the lease-end path).
+func TestALeaseRouteDropClosesItsNames(t *testing.T) {
+	f := newOwnFixture(t)
+	var cut []string
+	f.table = ownname.NewTable(100, 100, func(l uint64) bool { return f.live[l] }, func(n string) { cut = append(cut, n) })
+	in := f.intake(t, true)
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusNoContent {
+		t.Fatalf("declaration answered %d", code)
+	}
+	_, b := builderFor(t, struct{ RouteSource }{}, struct{ EndpointProber }{})
+	b.WithLeaseEnd(func(l uint64) { in.LeaseEnded(l) })
+	b.drop(7)
+	if f.table.Len() != 0 {
+		t.Fatal("a dropped lease route left its name served")
+	}
+	if len(cut) != 1 || cut[0] != "shop.example.com" {
+		t.Fatalf("the name's connections were not cut: %v", cut)
+	}
+}

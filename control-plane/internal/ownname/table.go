@@ -20,7 +20,12 @@ var (
 	ErrNameTaken   = errors.New("ownname: the name is served by another kind of route")
 	ErrNotLive     = errors.New("ownname: the lease's own route is not live")
 	ErrNoSuchEntry = errors.New("ownname: no such name")
+	ErrLeaseFull   = errors.New("ownname: the lease already serves the most names it may")
 )
+
+// MaxNamesPerLease bounds the own-domain names one lease serves (ADR-082 Amendment 1,
+// quotas: at most 5 names per lease).
+const MaxNamesPerLease = 5
 
 // Entry is one own-domain name. It holds a lease, never an address: it works only
 // while that lease's own route is live.
@@ -42,6 +47,7 @@ type Table struct {
 	entries   map[string]Entry
 	kinds     map[string]Kind
 	perTenant map[string]int
+	perLease  map[uint64]int
 }
 
 // NewTable returns an empty table. Nothing is served until the checks have run again
@@ -55,6 +61,7 @@ func NewTable(limitAll, limitPerTenant int, live func(uint64) bool, cut func(str
 		entries:   map[string]Entry{},
 		kinds:     map[string]Kind{},
 		perTenant: map[string]int{},
+		perLease:  map[uint64]int{},
 	}
 }
 
@@ -84,10 +91,23 @@ func (t *Table) Open(name string, e Entry) error {
 		if len(t.entries) >= t.limitAll || t.perTenant[e.Tenant] >= t.limitTen {
 			return ErrTableFull
 		}
+		if t.perLease[e.Lease] >= MaxNamesPerLease {
+			return ErrLeaseFull
+		}
 		t.perTenant[e.Tenant]++
+		t.perLease[e.Lease]++
 		t.kinds[name] = KindOwn
-	} else if old.Tenant != e.Tenant {
-		return ErrNameTaken
+	} else {
+		if old.Tenant != e.Tenant {
+			return ErrNameTaken
+		}
+		if old.Lease != e.Lease {
+			if t.perLease[e.Lease] >= MaxNamesPerLease {
+				return ErrLeaseFull
+			}
+			t.releaseLease(old.Lease)
+			t.perLease[e.Lease]++
+		}
 	}
 	if existed && old.Lease != e.Lease || existed && old.Declaration != e.Declaration {
 		t.cut(name)
@@ -147,6 +167,22 @@ func (t *Table) removeLocked(name string) {
 	if t.perTenant[e.Tenant] == 0 {
 		delete(t.perTenant, e.Tenant)
 	}
+	t.releaseLease(e.Lease)
+}
+
+// releaseLease frees one slot of a lease's name count. Callers hold t.mu.
+func (t *Table) releaseLease(lease uint64) {
+	t.perLease[lease]--
+	if t.perLease[lease] <= 0 {
+		delete(t.perLease, lease)
+	}
+}
+
+// LeaseNames is the number of names the table serves through lease.
+func (t *Table) LeaseNames(lease uint64) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.perLease[lease]
 }
 
 // Len is the number of own-domain names served.

@@ -153,3 +153,47 @@ func TestThePerTenantLimitHoldsAndIsFreedOnClose(t *testing.T) {
 		t.Fatalf("a freed slot was not reusable: %v", err)
 	}
 }
+
+func TestALeaseServesAtMostFiveNames(t *testing.T) {
+	f := newFixture(100, 100)
+	names := []string{"a.example.com", "b.example.com", "c.example.com", "d.example.com", "e.example.com", "f.example.com"}
+	for _, n := range names[:MaxNamesPerLease] {
+		if err := f.t.Open(n, Entry{Tenant: "t", Lease: 1, Declaration: "h"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.t.Open(names[5], Entry{Tenant: "t", Lease: 1, Declaration: "h"}); !errors.Is(err, ErrLeaseFull) {
+		t.Fatalf("a sixth name on one lease was accepted: %v", err)
+	}
+	if err := f.t.Open(names[5], Entry{Tenant: "t", Lease: 2, Declaration: "h"}); err != nil {
+		t.Fatalf("another lease could not take a name: %v", err)
+	}
+	if n := f.t.LeaseNames(1); n != MaxNamesPerLease {
+		t.Fatalf("lease 1 counts %d names", n)
+	}
+}
+
+func TestAMoveCountsAgainstTheNewLeaseOnly(t *testing.T) {
+	f := newFixture(100, 100)
+	for _, n := range []string{"a.example.com", "b.example.com", "c.example.com", "d.example.com", "e.example.com"} {
+		_ = f.t.Open(n, Entry{Tenant: "t", Lease: 1, Declaration: "h"})
+	}
+	_ = f.t.Open("x.example.com", Entry{Tenant: "t", Lease: 2, Declaration: "h"})
+	if err := f.t.Open("x.example.com", Entry{Tenant: "t", Lease: 1, Declaration: "h"}); !errors.Is(err, ErrLeaseFull) {
+		t.Fatalf("a move onto a full lease was accepted: %v", err)
+	}
+	if n := f.t.LeaseNames(2); n != 1 {
+		t.Fatalf("a refused move changed the old lease's count: %d", n)
+	}
+}
+
+func TestClosingANameFreesItsLeaseSlot(t *testing.T) {
+	f := newFixture(100, 100)
+	for _, n := range []string{"a.example.com", "b.example.com", "c.example.com", "d.example.com", "e.example.com"} {
+		_ = f.t.Open(n, Entry{Tenant: "t", Lease: 1, Declaration: "h"})
+	}
+	f.t.CloseName("a.example.com")
+	if err := f.t.Open("f.example.com", Entry{Tenant: "t", Lease: 1, Declaration: "h"}); err != nil {
+		t.Fatalf("a freed slot was not reusable: %v", err)
+	}
+}

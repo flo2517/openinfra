@@ -80,6 +80,13 @@ func NewOwnIntake(cfg OwnIntakeConfig) (*OwnIntake, error) {
 	return in, nil
 }
 
+// LeaseEnded closes every own-domain name that the lease serves, in the same step. The
+// route builder calls it when the lease's route is dropped (WithLeaseEnd), so a name
+// never outlives its lease. It returns the number of names closed.
+func (in *OwnIntake) LeaseEnded(lease uint64) int {
+	return in.cfg.Table.LeaseDown(lease, "the lease's route was dropped")
+}
+
 // Handler returns the HTTP handler. A disabled intake answers 404 for every request.
 func (in *OwnIntake) Handler() http.Handler {
 	if !in.cfg.Enabled {
