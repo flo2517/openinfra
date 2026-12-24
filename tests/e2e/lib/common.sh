@@ -742,6 +742,9 @@ start_extra_controlplane_worker() {
     export AGENT_CLIENT_TLS_CERT_FILE="$repo_root/deployments/local/certs/client.crt"
     export AGENT_CLIENT_TLS_KEY_FILE="$repo_root/deployments/local/certs/client.key"
     export AGENT_CLIENT_TLS_CA_FILE="$repo_root/deployments/local/certs/ca.crt"
+    # Same dev setting as the Compose control-plane service (deployments/docker-compose.yml): the
+    # dev Agents may announce a private Docker address, so an extra worker must accept it too.
+    export OPENINFRA_DEV_ALLOW_INTERNAL_AGENT_ENDPOINTS=true
     exec "$E2E_BIN_DIR/controlplane" >"$work_dir/controlplane.log" 2>&1
   ) &
   local worker_pid=$!

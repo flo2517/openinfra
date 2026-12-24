@@ -34,6 +34,62 @@ func (r *PostgresRepository) ProviderIdentity(ctx context.Context, providerID st
 	return identity, nil
 }
 
+// PruneExpiredChallenges deletes the unconsumed challenges that expired before now.
+func (r *PostgresRepository) PruneExpiredChallenges(ctx context.Context, now time.Time) error {
+	_, err := r.pool.Exec(ctx, `
+		DELETE FROM provider_join_challenges
+		WHERE expires_at < $1 AND consumed_at IS NULL`, now)
+	return err
+}
+
+// DeleteChallenge removes one unconsumed challenge.
+func (r *PostgresRepository) DeleteChallenge(ctx context.Context, challengeID string) (bool, error) {
+	tag, err := r.pool.Exec(ctx, `
+		DELETE FROM provider_join_challenges
+		WHERE challenge_id = $1 AND consumed_at IS NULL`, challengeID)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// EvictOldestChallenges deletes the n oldest unconsumed, unexpired challenges.
+func (r *PostgresRepository) EvictOldestChallenges(ctx context.Context, now time.Time, n int) error {
+	_, err := r.pool.Exec(ctx, `
+		DELETE FROM provider_join_challenges
+		WHERE challenge_id IN (
+			SELECT challenge_id FROM provider_join_challenges
+			WHERE expires_at >= $1 AND consumed_at IS NULL
+			ORDER BY expires_at ASC
+			LIMIT $2)`, now, n)
+	return err
+}
+
+// CountPendingChallenges counts the unconsumed, unexpired challenges, and those for publicKey.
+func (r *PostgresRepository) CountPendingChallenges(ctx context.Context, publicKey []byte, now time.Time) (int, int, error) {
+	var total, forKey int
+	err := r.pool.QueryRow(ctx, `
+		SELECT count(*), count(*) FILTER (WHERE public_key = $1)
+		FROM provider_join_challenges
+		WHERE expires_at >= $2 AND consumed_at IS NULL`, publicKey, now).Scan(&total, &forKey)
+	if err != nil {
+		return 0, 0, err
+	}
+	return total, forKey, nil
+}
+
+// ChallengeByBeginRequest returns the challenge stored for a BeginJoin request id, if any.
+func (r *PostgresRepository) ChallengeByBeginRequest(ctx context.Context, requestID string) (Challenge, bool, error) {
+	challenge, err := r.challengeByBeginRequestID(ctx, requestID)
+	if errors.Is(err, ErrChallengeNotFound) {
+		return Challenge{}, false, nil
+	}
+	if err != nil {
+		return Challenge{}, false, err
+	}
+	return challenge, true, nil
+}
+
 func (r *PostgresRepository) CreateOrGetChallenge(ctx context.Context, candidate Challenge) (Challenge, error) {
 	command, err := r.pool.Exec(ctx, `
 		INSERT INTO provider_join_challenges (

@@ -101,7 +101,7 @@ Provider Agent starts -> loads/creates Ed25519 identity (agent-core::identity)
   -> user submits workload -> internal/scheduler ranks providers
   -> internal/orchestrator drives a Lease + DeployRequest -> Agent's agent-executor runs the
      container via bollard -> real container_id / RUNNING only reported after the Agent confirms
-  -> availability proofs / metrics feed the availability, reputation and rewards pallets on-chain
+  -> validator rounds and metering feed the reputation and rewards pallets on-chain
 ```
 
 ### Where things live
