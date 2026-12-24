@@ -413,21 +413,19 @@ mod tests {
 
         let socket = directory.path().join("ingress").join("relay.sock");
         let me = std::fs::metadata(directory.path()).expect("metadata").uid();
-        // As in a deployment when this runs as root and OPENINFRA_TEST_RELAY_UID names the
-        // relay's user: it enters through the socket folder's group. Otherwise it is this user.
-        let other: Option<u32> = std::env::var("OPENINFRA_TEST_RELAY_UID")
-            .ok()
-            .map(|uid| uid.parse().expect("a user id"));
-        if let Some(group) = other {
-            let folder = socket.parent().expect("a folder");
-            std::fs::create_dir(folder).expect("the socket folder");
-            std::os::unix::fs::chown(folder, None, Some(group)).expect("the relay's group");
-            for (path, mode) in [(directory.path(), 0o711), (folder, 0o710)] {
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-                    .expect("permissions");
-            }
+        // As in a deployment: the relay has a user of its own (it refuses root and the Agent's)
+        // and enters through the socket folder's group. This test therefore runs as root.
+        let relay_uid: u32 = std::env::var("OPENINFRA_TEST_RELAY_UID")
+            .expect("OPENINFRA_TEST_RELAY_UID names the relay's user")
+            .parse()
+            .expect("a user id");
+        let folder = socket.parent().expect("a folder");
+        std::fs::create_dir(folder).expect("the socket folder");
+        std::os::unix::fs::chown(folder, None, Some(relay_uid)).expect("the relay's group");
+        for (path, mode) in [(directory.path(), 0o711), (folder, 0o710)] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+                .expect("permissions");
         }
-        let relay_uid = other.unwrap_or(me);
         let link = RelayLink::listen(&socket, relay_uid, containers).expect("listen");
         // A free loopback port for the relay's P.
         let published = std::net::TcpListener::bind("127.0.0.1:0")
@@ -462,9 +460,7 @@ mod tests {
             .arg("--agent-socket")
             .arg(&socket)
             .kill_on_drop(true);
-        if let Some(uid) = other {
-            command.uid(uid).gid(uid);
-        }
+        command.uid(relay_uid).gid(relay_uid);
         let _relay = command.spawn().expect("start the relay");
 
         let mut page = None;
