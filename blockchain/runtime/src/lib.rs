@@ -1069,8 +1069,8 @@ parameter_types! {
     pub const MinValidatorStake: u64 = 1_000;
     pub const ValidatorUnbondingPeriod: u32 = DAYS; // ~1 day
     pub const MaxValidatorSubmissionsPerRound: u32 = 32;
-    // Three submissions is the smallest number whose median no single one
-    // decides (ADR-011 Amendment 2).
+    // Two seats of five may be silent. Each then counts for the score the
+    // provider has (ADR-011 Amendment 3), so three that agree still set it.
     pub const ValidatorMinQuorum: u32 = 3;
     pub const ValidatorTargetCommitteeSize: u32 = 5;
     pub const MaxNetworkValidators: u32 = 256;
