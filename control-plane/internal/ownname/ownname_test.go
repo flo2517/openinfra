@@ -289,3 +289,24 @@ func TestAClockSetBackCloses(t *testing.T) {
 		t.Fatal("a time later than now kept the route")
 	}
 }
+
+func TestDN16EndedRouteClosesAtOnce(t *testing.T) {
+	// The routed declaration is no longer in the list (ended, withdrawn, lease closed).
+	// Its route closes at once, and the buyer whose string is present opens in the same round.
+	bh := hashOf(30)
+	buyerOnly := decls(three(silent(), silent(), silent()), three(present(bh), present(bh), silent()), hashOf(31), bh)
+	buyerOnly = buyerOnly[1:] // the seller is no longer declared
+	st := DecideName(NameState{Routed: "seller", LastAgreed: t0}, t0.Add(time.Minute), buyerOnly)
+	if st.Routed != "buyer" {
+		t.Fatalf("routed %q, want buyer in the same round (the ended route must not wait 24 hours)", st.Routed)
+	}
+}
+
+func TestDN16EndedRouteWithNoOneElseCloses(t *testing.T) {
+	none := decls(three(silent(), silent(), silent()), three(silent(), silent(), silent()), hashOf(32), hashOf(33))
+	none = none[:0]
+	st := DecideName(NameState{Routed: "seller", LastAgreed: t0}, t0.Add(time.Minute), none)
+	if st.Routed != "" {
+		t.Fatalf("routed %q after its declaration ended, want closed at once", st.Routed)
+	}
+}
