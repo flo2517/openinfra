@@ -150,14 +150,36 @@ func VerifyForward(encoded []byte, pin Pin) (*Sealed, error) {
 	if err := compositesig.Verify(pin.ProducerKey, ProducerContext, core, s.ProducerSignature); err != nil {
 		return nil, fmt.Errorf("forward: original producer signature: %w", err)
 	}
+	// QG16: the producer's signature covers the hash only, so the ciphertext itself must be
+	// checked against the hash the original commits to, as openReceived does for a normal entry.
+	if Hash(s.Ciphertext) != s.Original.CiphertextHash {
+		return nil, errors.New("forward: ciphertext does not match the original's ciphertext hash")
+	}
 	return s, nil
 }
 
-// CheckOuter verifies that the outer entry commits to the encoded sealed body
-// it is sent with.
-func CheckOuter(outer queueentry.Entry, encoded []byte) error {
+// CheckOuter verifies that the outer entry commits to the encoded sealed body and says
+// what it should: it is the consumer's own entry, in the dead-letter queue of the
+// consumer and the body's source (QG17), with the original's payload hash and group.
+func CheckOuter(outer queueentry.Entry, encoded []byte, consumer [32]byte) error {
 	if outer.CiphertextHash != Hash(encoded) {
 		return errors.New("outer entry does not commit to the sealed body")
+	}
+	s, err := Decode(encoded)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(outer.QueueID, QueueID(consumer, s.SourceOwner, s.SourceQueueID)) {
+		return errors.New("outer entry is not in the dead-letter queue of this consumer and source")
+	}
+	if outer.ProducerKey != consumer {
+		return errors.New("outer entry is not signed by the consumer")
+	}
+	if outer.PayloadHash != s.Original.PayloadHash {
+		return errors.New("outer entry does not carry the original's payload hash")
+	}
+	if !bytes.Equal(outer.Group, s.Original.Group) {
+		return errors.New("outer entry does not carry the original's group")
 	}
 	return nil
 }
