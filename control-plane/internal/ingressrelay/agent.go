@@ -188,7 +188,12 @@ func (l *link) read() {
 				return
 			}
 			// A refused line ends only that line (LH33): an expired or refused line does not end the link.
-			if err := l.relay.SetLine(line); err != nil && !errors.Is(err, ErrRefused) && !errors.Is(err, ErrMalformed) {
+			if err := l.relay.SetLine(line); err != nil {
+				// RL1: a refused line replaces nothing, so the old line of that gateway goes too.
+				if errors.Is(err, ErrRefused) || errors.Is(err, ErrMalformed) {
+					l.relay.RemoveGateway(line.Lease, line.Gateway)
+					break
+				}
 				return
 			}
 		case "remove":
@@ -238,6 +243,11 @@ func (l *link) Check(ctx context.Context, lease uint64, containerID, containerAd
 	}
 	err := writeFrame(l.conn, wireMsg{Op: "check", ID: id, Lease: lease, ContainerID: containerID, ContainerAddr: containerAddr})
 	_ = l.conn.SetWriteDeadline(time.Time{})
+	if err != nil {
+		// RL2: a partial frame would shift everything after it, so the link is closed; the read
+		// loop then marks the relay lost.
+		_ = l.conn.Close()
+	}
 	l.wmu.Unlock()
 	if err != nil {
 		return false, err
