@@ -294,6 +294,7 @@ The tenant's `repair`, which reads every copy in full, stays the only way to fin
 | Validators learn and flood a node's address | Only committee members of a challenged node | Stated in §5 |
 | Offline node | Scored 0; the day is not paid | No planned-maintenance state (§7) |
 | Strangers connect to a validator's listener | Only a key the registry lists, for a node assigned to it, gets past TLS | Floods before TLS ends, as on any public port |
+| Strangers behind a node's own address take its places on a listener | A new connection of a source at its bound takes the place of its oldest one that has proved nothing | A shared address is the node's risk: it is scored as not connecting |
 
 ## Open points
 

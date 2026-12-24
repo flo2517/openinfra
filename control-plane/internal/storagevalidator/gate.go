@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -28,7 +29,8 @@ const (
 )
 
 // gate is the listener. A connection past a bound is closed at once, never left
-// to wait.
+// to wait: the oldest one of its own source that has proved nothing, if there
+// is one, or else the new one.
 type gate struct {
 	net.Listener
 	max, perSource int
@@ -38,6 +40,9 @@ type gate struct {
 	mu      sync.Mutex
 	pending int
 	sources map[netip.Prefix]int
+	// waiting are the pending connections of each narrowest source, oldest
+	// first.
+	waiting map[netip.Prefix][]*guest
 	nodes   map[[32]byte]*guest
 	// known are the sources that have completed a handshake before: a quarter
 	// of the places is kept for them. Each has the admission that saw it last.
@@ -47,7 +52,8 @@ type gate struct {
 
 func newGate(inner net.Listener, max, perSource int, full func()) *gate {
 	return &gate{Listener: inner, max: max, perSource: perSource, full: full,
-		sources: map[netip.Prefix]int{}, nodes: map[[32]byte]*guest{}, known: map[netip.Prefix]uint64{}}
+		sources: map[netip.Prefix]int{}, waiting: map[netip.Prefix][]*guest{},
+		nodes: map[[32]byte]*guest{}, known: map[netip.Prefix]uint64{}}
 }
 
 // guest is one accepted connection.
@@ -108,19 +114,32 @@ func (g *gate) Accept() (net.Conn, error) {
 			bound -= g.max / 4
 		}
 		full := g.pending >= bound
-		if !full && g.roomFor(sources) {
+		// A node that shares its address with a stranger is not kept out by
+		// connections that say nothing: its own takes the oldest one's place.
+		var evicted *guest
+		if held := g.waiting[sources[0]]; (full || !g.roomFor(sources)) && len(held) > 0 {
+			evicted = held[0]
+			g.leave(evicted)
+		}
+		if evicted != nil || !full && g.roomFor(sources) {
+			accepted := &guest{Conn: conn, gate: g, sources: sources, pending: true}
 			g.pending++
 			for _, source := range sources {
 				g.sources[source]++
 			}
+			g.waiting[sources[0]] = append(g.waiting[sources[0]], accepted)
 			g.mu.Unlock()
-			return &guest{Conn: conn, gate: g, sources: sources, pending: true}, nil
+			if evicted != nil {
+				_ = evicted.Conn.Close()
+			}
+			return accepted, nil
 		}
 		g.mu.Unlock()
-		_ = conn.Close()
+		// Noted before the connection closes: whoever sees it closed finds it.
 		if full {
 			g.full()
 		}
+		_ = conn.Close()
 	}
 }
 
@@ -135,6 +154,10 @@ func (g *gate) leave(c *guest) {
 		if g.sources[source]--; g.sources[source] == 0 {
 			delete(g.sources, source)
 		}
+	}
+	own := c.sources[0]
+	if g.waiting[own] = slices.DeleteFunc(g.waiting[own], func(held *guest) bool { return held == c }); len(g.waiting[own]) == 0 {
+		delete(g.waiting, own)
 	}
 }
 
