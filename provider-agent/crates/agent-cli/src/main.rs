@@ -2033,6 +2033,11 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         };
         // A database whose end had no tenant keeps its volume with no entry: each start names it.
         executor.warn_unowned_database_volumes();
+        // Test-only build: the database volumes are kept for 60 seconds, not 7 days. This build is for the
+        // host test suite; say so at every start.
+        if agent_core::local_state::SHORT_RETENTION_BUILD {
+            warn!("TEST BUILD: database volume retention is 60 seconds (test-short-retention); do not run this build with real tenant data");
+        }
         // ADR-077: with the mirror on, lease end removes its references, and start-up
         // removes the stale ones (J5). A failure here is logged, not a start-up refusal.
         let executor = match image_layers.as_ref() {

@@ -189,8 +189,21 @@ impl WorkloadPhase {
     }
 }
 
-/// ADR-075 Amendment 1: how long a database's volume is kept after its lease ends (7 days).
-pub const DATABASE_VOLUME_RETENTION_SECS: i64 = 7 * 24 * 3600;
+/// ADR-075 Amendment 1: how long a database's volume is kept after its lease ends (7 days). With the
+/// test-only `test-short-retention` feature, 60 seconds: a build for the host test suite only.
+pub const DATABASE_VOLUME_RETENTION_SECS: i64 = if cfg!(feature = "test-short-retention") {
+    60
+} else {
+    7 * 24 * 3600
+};
+
+/// Whether this build shortens the retention (the test-only feature). The Agent says so at start.
+pub const SHORT_RETENTION_BUILD: bool = cfg!(feature = "test-short-retention");
+
+// A release build must never carry the short retention: the feature is for the host test suite's build,
+// which runs with debug assertions on. Refuse to compile otherwise.
+#[cfg(all(feature = "test-short-retention", not(debug_assertions)))]
+compile_error!("test-short-retention is a test-only feature: it cannot be part of a release build");
 
 /// ADR-075 Amendment 1: a database's volume kept after its lease ends. `retained_until` is `None`
 /// while the placement is pending; the lease-end stop sets it.
