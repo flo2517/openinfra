@@ -220,8 +220,9 @@ jobs:
             sudo tail -n 40 "$dir/dockerd.log" || true
             exit 1
           fi
-          findmnt -no OPTIONS "$dir/mnt" | grep -q pquota \
-            || { echo "::error::the quota mount has no pquota option"; exit 1; }
+          # The kernel reports the project quota as prjquota; pquota is its mount-time alias.
+          findmnt -no OPTIONS "$dir/mnt" | grep -qE '(^|,)(p|prj)quota(,|$)' \
+            || { echo "::error::the quota mount has no project quota option"; exit 1; }
           echo "OPENINFRA_QUOTA_DAEMON=1" >> "$GITHUB_ENV"
           echo "The one Docker daemon runs on the quota mount ($dir/mnt/data)"
 
