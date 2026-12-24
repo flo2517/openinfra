@@ -568,14 +568,23 @@ The gateway cannot be the way the Agent learns a declaration: the gateway finds 
 record, and that record exists only once the Agent knows the declaration. So the tenant gives the declaration to the
 Agent directly, through the mailbox of the lease:
 
-- The tenant's tool signs one declaration per gateway, and renews it. It puts the declaration in the mailbox of the
-  lease on a route of its own, next to the log grant (`/envelopes/{lease_id}/ingress`), sealed to the Agent's key, so the
-  mailbox learns neither the gateway's name nor the declaration.
-- Only the lease's consumer writes. One size limit: 8 KiB per declaration. At most 4 declarations per lease. Off by default.
-- The Agent pulls them with its other envelopes. It checks each one, the cheap checks first and the composite signature
-  last: the gateway named, the genesis, the consumer of the lease, the expiry and the revision. It keeps the highest revision
-  per (lease, gateway), fills its table, opens the port and publishes the record.
-- A withdrawal arrives the same way, so it does not wait for the expiry.
+- The tenant's tool signs one declaration per gateway, and renews it. It puts each one in the mailbox of the
+  lease on a route of its own, next to the log grant: `/envelopes/{lease_id}/ingress/{slot}`, with slot 0 to 3
+  (at most four declarations per lease). The content is sealed to the Agent's key, so the mailbox learns neither
+  the gateway's name nor the declaration.
+- The frame is the signed bytes `scheme || signature || slot (1) || revision (LE u64) || not_after (LE u64) ||
+  sealed`. The signature covers the genesis, the lease, the slot, the revision, not_after and the digest of the
+  sealed part, so a frame cannot move to another slot or lease. The frame signature and the PUT signature both
+  verify against the lease's consumer, before anything is stored. Any other writer is refused.
+- A slot takes a frame only with a revision later than the slot's floor. The floor is kept while the lease lives,
+  also after the frame expires, so an old declaration cannot come back. A withdrawal is a later revision of the
+  same slot and stays until the lease ends or its not_after, whichever is first; a withdrawal's not_after should
+  be the longest the route allows.
+- One size limit: 8 KiB per declaration. Off by default: the route answers 404 until the mailbox is configured.
+- The Agent reads the four slots with its other envelopes. It checks each frame, the cheap checks first and the
+  composite signature last: the gateway named, the genesis, the consumer of the lease, the expiry and the revision.
+  If two slots name the same gateway, it takes the later revision, keeps the highest revision per (lease, gateway),
+  fills its table, opens the port and publishes the record.
 - One lease has one container port C: a declaration for another gateway with another port is refused, because the
   record carries one container_port.
 
