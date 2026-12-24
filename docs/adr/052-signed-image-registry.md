@@ -391,10 +391,10 @@ written as a behaviour, not as a mock.
   submission path does not validate the digest form (Context, "Digest pins"), and that no
   registry-host allowlist exists in `agent-executor`. Both should be checked by the implementing PR.
 
-## Amendment 1: image pulls run outside the Agent's operation lock (Proposed)
+## Amendment 1: image pulls run outside the Agent's operation lock (Accepted 2026-12-24, decided by the coordinator under Florian's delegation for technical ADRs)
 
-Status: Proposed. Written with the change in `provider-agent/crates/agent-executor/src/lib.rs`
-(`deploy_pulling_outside_lock`). It takes effect when accepted.
+Status: Accepted. Written with the change in `provider-agent/crates/agent-executor/src/lib.rs`
+(`deploy_pulling_outside_lock`, `begin_deploy`), and in effect with that change.
 
 Before this amendment the whole deploy ran under `operation_lock`, the image pull included. A pull
 that hung (a registry that accepts the connection and never answers) held the lock for up to the
@@ -404,16 +404,18 @@ deadline.
 The order of operations for a deploy is now:
 
 1. Under the lock: the request checks, the tenant grant, the volume checks, and the reservation of
-   the workload's record. A deploy of a workload that already has a pull in flight is refused, and
-   that refusal does not touch the record. Pull slots are checked here too (see 3).
-2. Outside the lock: the image pull (`prepare_image`), bounded by a deadline (240 s, the pull's own
+   the workload's record. The reservation holds the workload's place while its image comes in. A
+   workload that cannot pull now, or whose pull is already in flight, is refused as busy before
+   anything is reserved or written (see 3).
+2. Outside the lock: the image pull (`prepare_image`), bounded by a deadline (240 s; the pull's own
    180 s timeout sits inside it). A Stop of the workload cancels this pull.
-3. Limits: at most 4 pulls in flight on an Agent, and at most 2 of them for one tenant (the
-   tenant key is the tenant account, or none for a workload without a tenant). A workload refused
-   by a limit is closed as failed, unless a Stop has already closed it.
-4. Under the lock again: `deploy_locked` runs its usual checks before anything is created. A
-   workload stopped during the pull is refused as already stopped, and a workload whose record
-   changed is refused rather than created. The digest check is the same one `create` always made.
+3. Limits: at most 4 pulls in flight on an Agent, and at most 2 of them for one tenant (the tenant
+   key is the tenant account, or none for a workload without a tenant). A workload refused by a
+   limit is refused as busy (`BusyRefusal`, sent to the Control Plane as `ResourceExhausted`). Nothing
+   is written for it: its record is not touched, and a later deployment starts over.
+4. Under the lock again: `deploy_locked` runs its usual checks before anything is created. A workload
+   stopped during the pull is refused as already stopped, and a workload whose record changed is
+   refused rather than created. The digest check is the same one `create` always made.
 
 The Agent's event loop takes the place of a deployment (step 1, `Executor::begin_deploy`) and then
 hands steps 2 to 4 to a task of their own, so it takes its next event before the pull ends. A failed
@@ -421,14 +423,15 @@ deploy releases its tenant's network under the lock, as before.
 
 Rules this sets:
 
-- A pull holds its reservation, so a second workload cannot take the Agent's last place while
-  the first one's image comes in.
+- A pull holds its reservation, so a second workload cannot take the Agent's last place while the
+  first one's image comes in.
 - A Stop does not wait for a pull. It cancels its own workload's pull and then takes the lock. This
-  holds for the Stop RPC and for stops the event loop takes after a deployment's place is taken
-  (step 1). A stop of a workload whose place is not yet taken finds nothing to cancel: its deploy
-  has not reserved, so nothing is pulled for it either.
-- Two deployments of one workload never run at once: the second is refused while the first is in
-  flight.
+  holds for container workloads only: a VM's stop is not covered by this amendment (PQ8). It holds
+  for the Stop RPC and for stops the event loop takes after a deployment's place is taken (step 1).
+  A stop of a workload whose place is not yet taken finds nothing to cancel, and its deploy has not
+  reserved, so nothing is pulled for it either.
+- Two deployments of one workload never run at once: the second is refused as busy while the first
+  is in flight, and the first one's record is not touched.
 - A failed pull closes the record as `Failed` unless a Stop closed it first.
 
 Clarifications the limits do not cover:
@@ -436,18 +439,22 @@ Clarifications the limits do not cover:
 - The limits are not a defence against a silent registry. A pull that never answers holds its slot
   until its 240 s deadline. Four such pulls on one Agent refuse every other deployment there until
   then. A per-owner progress timeout and an eviction rule are not in this amendment; they belong to a
-  follow-up before a real network.
+  follow-up before a real network (PQ3).
 - A deployment that needs no pull (its image is already on the host) still takes a slot when the
-  Agent checks it. Looking for the image first is a follow-up.
+  Agent checks it. Looking for the image first is part of that same follow-up.
 - The tenant key is the tenant account for a deployment that carries one. A deployment without a
   tenant, which includes every deployment that reaches the Agent over gRPC in this version, uses the
   same key: they share one share of 2 pulls for the Agent.
 
-Tests (in `agent-executor`): a Stop finishes while another tenant's pull hangs; a Stop cancels its
-own pull and the later deployment is refused, with nothing created; a second workload cannot
-overbook the Agent while a pull holds its place, and the refused one never pulls; a second
-deployment of a workload with a pull in flight is refused without touching the first.
+Tests (in `agent-executor`, `agent-api`, and the Control Plane's orchestrator): a Stop finishes while
+another tenant's pull hangs; a Stop cancels its own pull and the later deployment is refused, with
+nothing created; a second workload cannot overbook the Agent while a pull holds its place, and the
+refused one never pulls and leaves no record; a second deployment of a workload with a pull in flight
+is busy and leaves the first one's record alone; a deploy's place is taken before its pull, so a stop
+behind it is not held; the Deploy RPC answers a busy refusal with `ResourceExhausted`; the Control
+Plane waits for a busy refusal without counting an attempt, and a busy-refused workload deploys once a
+slot is free.
 
-Not done here: a queue of pulls waiting for a slot. A pull refused by a limit is sent back as busy
-(ResourceExhausted) and waited for by the Control Plane without counting an attempt, in the follow-up
-that reuses the registrar busy wait.
+Not done here: a queue of pulls waiting for a slot. A pull refused by a limit is waited for by the
+Control Plane through the busy wait this amendment adds (`AGENT_BUSY`, bounded by the same limit as
+the registrar's busy wait).
