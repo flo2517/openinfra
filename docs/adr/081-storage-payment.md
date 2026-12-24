@@ -87,6 +87,24 @@ has only two good copies until the move.
 
 Logs on top, 1 GB reserved in 3 copies for 30 days: 90 more, 990 in all.
 
+## Conditions before any storage pay
+
+Decided by the repository owner on 2026-12-24:
+
+1. **A node has 90 days to claim a proven day.** After that it loses the pay and the money returns to the
+   tenant.
+2. **No storage is paid before there are at least 5 validators held by 5 different people.**
+
+Neither is enforced today: nothing is paid, and the claim and the refund are not built. **The chain cannot
+check that validators belong to different people**: an account that bonds can register a validator, and one
+person can hold several. A count alone does not meet the second condition.
+
+**Proposed, not decided:** storage pay counts only the ratings of validators that have been admitted to
+governance (ADR-049), needs at least 5 of them, and stays off until a governance vote turns it on, after the
+people behind those 5 have been checked.
+
+This has to be settled before any storage pay (issue #1355).
+
 ## Consequences
 
 - Runtime change in `pallet-storage`: deals, claims, proven days. It waits its turn behind the runtime work
