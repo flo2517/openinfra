@@ -401,6 +401,14 @@ that hung (a registry that accepts the connection and never answers) held the lo
 pull timeout, so a Stop of another workload on the same Agent waited behind it and could miss its
 deadline.
 
+CP2b (the Agent's pull limits, as they stand now): a deploy whose image must be pulled is answered at once
+with the pulling message while its pull runs in the background, and the Control Plane reads that answer as its own
+busy kind. A failed background pull is kept for the next ask as a counted failure. A pull that no ask comes for is
+cancelled, and its record is withdrawn when this deployment created it. When others wait, a pull that makes too
+little progress gives its place up. One of the places is kept for tenants proven on this Agent (their deployment
+started here and has run for a while); a tenant that is not proven, or has no tenant (the gRPC path), may take the
+rest.
+
 The order of operations for a deploy is now:
 
 1. Under the lock: the request checks, the tenant grant, the volume checks, and the reservation of
