@@ -984,16 +984,20 @@ fn image_layers_switch_for_start(
     })
 }
 
-/// The image-wide entry limit (ADR-077, archive limits), from
-/// OPENINFRA_AGENT_IMAGE_LAYERS_MAX_ENTRIES. Unset means the library default.
 /// ADR-077: the most bytes one image may unpack to, from OPENINFRA_AGENT_IMAGE_UNPACKED_BYTES
-/// (10 GiB by default). A zero or unreadable value keeps the default.
+/// (10 GiB by default). A zero or unreadable value keeps the default, and says so in the log
+/// (IL39), where the entry limit refuses to start.
 fn image_layers_unpacked_bytes() -> u64 {
-    env::var("OPENINFRA_AGENT_IMAGE_UNPACKED_BYTES")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .filter(|bytes| *bytes > 0)
-        .unwrap_or(agent_core::layer_fetch::DEFAULT_UNPACKED_CAP_BYTES)
+    let Ok(raw) = env::var("OPENINFRA_AGENT_IMAGE_UNPACKED_BYTES") else {
+        return agent_core::layer_fetch::DEFAULT_UNPACKED_CAP_BYTES;
+    };
+    match raw.trim().parse::<u64>() {
+        Ok(bytes) if bytes > 0 => bytes,
+        _ => {
+            warn!(value = %raw, "image layers: OPENINFRA_AGENT_IMAGE_UNPACKED_BYTES is not a positive number; the default is used");
+            agent_core::layer_fetch::DEFAULT_UNPACKED_CAP_BYTES
+        }
+    }
 }
 
 /// ADR-077: the disk floor the image must leave above its room, from the executor's floor setting
@@ -1005,6 +1009,8 @@ fn image_layers_disk_floor(dir: &std::path::Path) -> u64 {
     agent_executor::disk_floor_for(agent_executor::disk_floor_setting(), total)
 }
 
+/// The image-wide entry limit (ADR-077, archive limits), from
+/// OPENINFRA_AGENT_IMAGE_LAYERS_MAX_ENTRIES. Unset means the library default.
 fn image_layers_max_entries() -> Option<u64> {
     env::var("OPENINFRA_AGENT_IMAGE_LAYERS_MAX_ENTRIES")
         .ok()
@@ -1164,9 +1170,6 @@ impl agent_chain::partial::Sampler for SampleWithExecutor {
     }
 }
 
-/// ADR-077: starts the loopback OCI mirror when `OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR`
-/// is true. The bind must be loopback (default 127.0.0.1:5055). Until the layer fetch
-/// fills a store (piece 4), the mirror serves no blobs.
 /// ADR-077 I2: the function fetch over the configured layer source, answering liveness from the
 /// records. Without a liveness answer every lease reads as Unknown, which is NotYet: nothing is
 /// fetched or tied. `None` when no source directory is configured.
@@ -1222,6 +1225,9 @@ fn image_layer_factory(
     Some(agent_core::layer_fetch::fixed_sources(sources))
 }
 
+/// ADR-077: starts the loopback OCI mirror when `OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR`
+/// is true. The bind must be loopback (default 127.0.0.1:5055). Until the layer fetch
+/// fills a store (piece 4), the mirror serves no blobs.
 async fn start_image_layers_mirror(
     blob_dir: PathBuf,
     pull_mode: bool,
@@ -1844,6 +1850,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             Some((_, records)) => executor.with_image_layers(records.clone()),
             None => executor,
         };
+        executor.publish_docker_root().await;
         if let Err(error) = executor.reconcile_image_layers().await {
             warn!(%error, "image layers: start-up cleanup failed");
         }

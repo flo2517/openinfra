@@ -297,9 +297,14 @@ pub struct LeaseLayers {
     /// Declared bytes of the downloads in progress (ID2): counted against the disk limit
     /// while they run, so two downloads cannot both pass the check.
     downloading_bytes: u64,
-    /// Unpacked limits of the pulls running now (the room each one may unpack to). Counted as held
-    /// by the room check, so two pulls at once cannot each count the same free room.
-    unpacking_bytes: u64,
+    /// Bytes held on Docker's disk: a layer fetch's exact unpacked size plus its compressed copy,
+    /// held from its walk until its Docker pull ends, and an ordinary pull's largest size while it
+    /// runs. Counted by every room check on that disk, so two pulls at once cannot both count the
+    /// same free room.
+    docker_held: u64,
+    /// The folder of Docker's data root: the disk Docker unpacks to. Set once the Agent reads it;
+    /// None until then, when the layer folder's disk is used.
+    docker_root: Option<std::path::PathBuf>,
     /// ADR-077 ID4: the background fetches of the delivery path (one per lease at a time).
     fetches: FetchSlots,
 }
@@ -899,20 +904,29 @@ impl LeaseLayers {
         self.downloading_bytes
     }
 
-    /// The unpacked limits of the pulls running now (see `reserve_unpacking`).
-    pub fn unpacking_bytes(&self) -> u64 {
-        self.unpacking_bytes
+    /// The bytes held on Docker's disk now (see `reserve_docker`).
+    pub fn docker_held(&self) -> u64 {
+        self.docker_held
     }
 
-    /// Reserves the unpacked limit one pull may run to, while it runs. Given back with
-    /// `release_unpacking` when the pull ends, however it ends.
-    pub fn reserve_unpacking(&mut self, bytes: u64) {
-        self.unpacking_bytes = self.unpacking_bytes.saturating_add(bytes);
+    /// Holds `bytes` on Docker's disk until the matching `release_docker`.
+    pub fn reserve_docker(&mut self, bytes: u64) {
+        self.docker_held = self.docker_held.saturating_add(bytes);
     }
 
-    /// Gives back an unpacked limit reserved by `reserve_unpacking`.
-    pub fn release_unpacking(&mut self, bytes: u64) {
-        self.unpacking_bytes = self.unpacking_bytes.saturating_sub(bytes);
+    /// Gives back bytes held by `reserve_docker`.
+    pub fn release_docker(&mut self, bytes: u64) {
+        self.docker_held = self.docker_held.saturating_sub(bytes);
+    }
+
+    /// The folder of Docker's data root, when the Agent has read it.
+    pub fn docker_root(&self) -> Option<&std::path::Path> {
+        self.docker_root.as_deref()
+    }
+
+    /// Sets the folder of Docker's data root: the disk the unpacked layers go to.
+    pub fn set_docker_root(&mut self, root: std::path::PathBuf) {
+        self.docker_root = Some(root);
     }
 
     /// Counts these digests as in use while a fetch needs them.
