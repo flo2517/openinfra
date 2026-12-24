@@ -19,6 +19,55 @@ service QueueService {
   rpc HeldEntry(HeldEntryRequest) returns (HeldEntryResponse);
   // ADR-084 amendment 1: the node's replica certificate, read-only.
   rpc ReplicaCertificate(ReplicaCertificateRequest) returns (ReplicaCertificateResponse);
+  // QG56: a healthy replica's signed answer that it holds one entry (no body), for a repair.
+  // Callers: the queue's producer or a provider of its replica set, signed (ADR-084 §3).
+  rpc RepairAnswer(RepairAnswerRequest) returns (RepairAnswerResponse);
+  // QG56: bodies of a run of entries for a repair, bounded by count and bytes. Same callers.
+  rpc RepairRead(RepairReadRequest) returns (RepairReadResponse);
+}
+
+// QG56: a behind replica asks one healthy replica about one sequence. The challenge is the
+// behind replica's own random value, used once (ADR-084 Amendment 2).
+message RepairAnswerRequest {
+  bytes queue_id = 1;
+  bytes producer_key = 2;   // 32 bytes
+  uint64 sequence = 3;
+  bytes challenge = 4;      // 32 bytes
+}
+
+// found is false when this replica does not hold the sequence; then nothing else is set.
+message RepairAnswerResponse {
+  bool found = 1;
+  bytes entry_hash = 2;     // 32 bytes
+  uint64 height = 3;        // finalized height the answer was read at
+  bytes replica_key = 4;    // 32 bytes, the node key that signs
+  bytes provider = 5;       // 32 bytes, the provider account the node key is listed under
+  bytes signature = 6;      // 64 bytes over RepairAnswerMessage
+}
+
+message RepairReadRequest {
+  bytes queue_id = 1;
+  bytes producer_key = 2;
+  uint64 from_sequence = 3;
+  uint32 max_entries = 4;   // the node caps this too
+  uint32 max_bytes = 5;     // the node caps this too; a body larger than the cap ends the run
+}
+
+// The entries from from_sequence on, in order, with no hole. A body is only as trusted as
+// its producer signature and entry hash, which the behind replica checks itself.
+message RepairReadResponse {
+  repeated RepairBody bodies = 1;
+}
+
+message RepairBody {
+  uint64 sequence = 1;
+  bytes prev_entry_hash = 2;
+  bytes group = 3;
+  bytes payload_hash = 4;
+  bytes ciphertext_hash = 5;
+  uint64 deadline = 6;
+  bytes producer_signature = 7;
+  bytes ciphertext = 8;
 }
 
 message AppendRequest {

@@ -31,6 +31,8 @@ const (
 	QueueService_DeadLetterRead_FullMethodName     = "/openinfra.queue.v1.QueueService/DeadLetterRead"
 	QueueService_HeldEntry_FullMethodName          = "/openinfra.queue.v1.QueueService/HeldEntry"
 	QueueService_ReplicaCertificate_FullMethodName = "/openinfra.queue.v1.QueueService/ReplicaCertificate"
+	QueueService_RepairAnswer_FullMethodName       = "/openinfra.queue.v1.QueueService/RepairAnswer"
+	QueueService_RepairRead_FullMethodName         = "/openinfra.queue.v1.QueueService/RepairRead"
 )
 
 // QueueServiceClient is the client API for QueueService service.
@@ -47,6 +49,11 @@ type QueueServiceClient interface {
 	HeldEntry(ctx context.Context, in *HeldEntryRequest, opts ...grpc.CallOption) (*HeldEntryResponse, error)
 	// ADR-084 amendment 1: the node's replica certificate, read-only.
 	ReplicaCertificate(ctx context.Context, in *ReplicaCertificateRequest, opts ...grpc.CallOption) (*ReplicaCertificateResponse, error)
+	// QG56: a healthy replica's signed answer that it holds one entry (no body), for a repair.
+	// Callers: the queue's producer or a provider of its replica set, signed (ADR-084 §3).
+	RepairAnswer(ctx context.Context, in *RepairAnswerRequest, opts ...grpc.CallOption) (*RepairAnswerResponse, error)
+	// QG56: bodies of a run of entries for a repair, bounded by count and bytes. Same callers.
+	RepairRead(ctx context.Context, in *RepairReadRequest, opts ...grpc.CallOption) (*RepairReadResponse, error)
 }
 
 type queueServiceClient struct {
@@ -127,6 +134,26 @@ func (c *queueServiceClient) ReplicaCertificate(ctx context.Context, in *Replica
 	return out, nil
 }
 
+func (c *queueServiceClient) RepairAnswer(ctx context.Context, in *RepairAnswerRequest, opts ...grpc.CallOption) (*RepairAnswerResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RepairAnswerResponse)
+	err := c.cc.Invoke(ctx, QueueService_RepairAnswer_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *queueServiceClient) RepairRead(ctx context.Context, in *RepairReadRequest, opts ...grpc.CallOption) (*RepairReadResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RepairReadResponse)
+	err := c.cc.Invoke(ctx, QueueService_RepairRead_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // QueueServiceServer is the server API for QueueService service.
 // All implementations must embed UnimplementedQueueServiceServer
 // for forward compatibility.
@@ -141,6 +168,11 @@ type QueueServiceServer interface {
 	HeldEntry(context.Context, *HeldEntryRequest) (*HeldEntryResponse, error)
 	// ADR-084 amendment 1: the node's replica certificate, read-only.
 	ReplicaCertificate(context.Context, *ReplicaCertificateRequest) (*ReplicaCertificateResponse, error)
+	// QG56: a healthy replica's signed answer that it holds one entry (no body), for a repair.
+	// Callers: the queue's producer or a provider of its replica set, signed (ADR-084 §3).
+	RepairAnswer(context.Context, *RepairAnswerRequest) (*RepairAnswerResponse, error)
+	// QG56: bodies of a run of entries for a repair, bounded by count and bytes. Same callers.
+	RepairRead(context.Context, *RepairReadRequest) (*RepairReadResponse, error)
 	mustEmbedUnimplementedQueueServiceServer()
 }
 
@@ -171,6 +203,12 @@ func (UnimplementedQueueServiceServer) HeldEntry(context.Context, *HeldEntryRequ
 }
 func (UnimplementedQueueServiceServer) ReplicaCertificate(context.Context, *ReplicaCertificateRequest) (*ReplicaCertificateResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ReplicaCertificate not implemented")
+}
+func (UnimplementedQueueServiceServer) RepairAnswer(context.Context, *RepairAnswerRequest) (*RepairAnswerResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method RepairAnswer not implemented")
+}
+func (UnimplementedQueueServiceServer) RepairRead(context.Context, *RepairReadRequest) (*RepairReadResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method RepairRead not implemented")
 }
 func (UnimplementedQueueServiceServer) mustEmbedUnimplementedQueueServiceServer() {}
 func (UnimplementedQueueServiceServer) testEmbeddedByValue()                      {}
@@ -319,6 +357,42 @@ func _QueueService_ReplicaCertificate_Handler(srv interface{}, ctx context.Conte
 	return interceptor(ctx, in, info, handler)
 }
 
+func _QueueService_RepairAnswer_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RepairAnswerRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(QueueServiceServer).RepairAnswer(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: QueueService_RepairAnswer_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(QueueServiceServer).RepairAnswer(ctx, req.(*RepairAnswerRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _QueueService_RepairRead_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RepairReadRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(QueueServiceServer).RepairRead(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: QueueService_RepairRead_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(QueueServiceServer).RepairRead(ctx, req.(*RepairReadRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // QueueService_ServiceDesc is the grpc.ServiceDesc for QueueService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -353,6 +427,14 @@ var QueueService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ReplicaCertificate",
 			Handler:    _QueueService_ReplicaCertificate_Handler,
+		},
+		{
+			MethodName: "RepairAnswer",
+			Handler:    _QueueService_RepairAnswer_Handler,
+		},
+		{
+			MethodName: "RepairRead",
+			Handler:    _QueueService_RepairRead_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},
