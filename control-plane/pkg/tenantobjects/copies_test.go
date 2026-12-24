@@ -391,3 +391,15 @@ func TestAPruneDuringARepairLeavesNoUnbackedHolder(t *testing.T) {
 		t.Fatalf("%+v %v, %d blobs", pruned, err, fourth.count())
 	}
 }
+
+func TestTheNoteOfAFailedCopyStaysForPrune(t *testing.T) {
+	f := newFixture(t, 3)
+	f.nodes[0].set(func() { f.nodes[0].refusePuts = true })
+	f.put(t, f.store, "one", "two of three", false)
+	if e := f.copiesOf(t, "one"); len(e.Holders) != WriteQuorum {
+		t.Fatalf("holders %v", e.Holders)
+	}
+	if pruned, err := f.store.Prune(context.Background()); err != nil || pruned.Cleared != 1 {
+		t.Fatalf("%+v %v", pruned, err)
+	}
+}

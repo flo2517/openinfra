@@ -202,12 +202,8 @@ func (s *Store) replicateCopies(ctx context.Context, loaded *index, source *seal
 		holders, copies = append(holders, holder), append(copies, ref)
 	}
 	if len(holders) >= WriteQuorum {
-		// A node that did not take its copy is not asked about it again.
-		for _, a := range attempted {
-			if !slices.Contains(holders, a.nodes[0]) {
-				loaded.setLeftover(a.blob, nil)
-			}
-		}
+		// The note of a node that failed stays: its copy may have landed, and
+		// no entry names it. `prune` asks the node.
 		return holders, copies, failed, nil
 	}
 	// A failed upload may still have landed: ask every node tried.
