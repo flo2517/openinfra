@@ -232,6 +232,63 @@ impl VmmSecurityPolicy {
     }
 }
 
+/// VH2: the numeric ids of the account the VMM runs as. An unknown account is refused
+/// at connect, so the Agent never starts with a VMM it cannot hand its files to.
+pub(crate) fn account_ids(user: &str, group: &str) -> Result<(u32, u32), ExecutorError> {
+    let user_c = std::ffi::CString::new(user).map_err(|_| {
+        ExecutorError::InvalidRequest(format!("the VMM account name {user:?} has a NUL"))
+    })?;
+    let group_c = std::ffi::CString::new(group).map_err(|_| {
+        ExecutorError::InvalidRequest(format!("the VMM group name {group:?} has a NUL"))
+    })?;
+    // SAFETY: getpwnam/getgrnam return a pointer into static storage or null; the id is
+    // read straight away, before any other lookup can replace that storage.
+    let passwd = unsafe { libc::getpwnam(user_c.as_ptr()) };
+    if passwd.is_null() {
+        return Err(ExecutorError::Engine(format!(
+            "the VMM account {user} does not exist"
+        )));
+    }
+    let uid = unsafe { (*passwd).pw_uid };
+    let group_entry = unsafe { libc::getgrnam(group_c.as_ptr()) };
+    if group_entry.is_null() {
+        return Err(ExecutorError::Engine(format!(
+            "the VMM group {group} does not exist"
+        )));
+    }
+    let gid = unsafe { (*group_entry).gr_gid };
+    Ok((uid, gid))
+}
+
+/// VH2: hands `path` (a file or folder this Agent just created) to the VMM account with
+/// the given mode. Refuses a symbolic link, since the change would follow it.
+fn hand_to_vmm(path: &Path, owner: (u32, u32), mode: u32) -> Result<(), ExecutorError> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
+        ExecutorError::Engine(format!(
+            "reading {} to hand it to the VMM: {error}",
+            path.display()
+        ))
+    })?;
+    if metadata.file_type().is_symlink() {
+        return Err(ExecutorError::Engine(format!(
+            "refusing to hand {} to the VMM: it is a symbolic link",
+            path.display()
+        )));
+    }
+    if (metadata.uid(), metadata.gid()) != owner {
+        std::os::unix::fs::chown(path, Some(owner.0), Some(owner.1)).map_err(|error| {
+            ExecutorError::Engine(format!(
+                "handing {} to the VMM account: {error}",
+                path.display()
+            ))
+        })?;
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|error| {
+        ExecutorError::Engine(format!("setting the mode of {}: {error}", path.display()))
+    })
+}
+
 /// Spawns (and can kill) the `cloud-hypervisor` subprocess for one VM --
 /// abstracted the same way `CommandRunner` abstracts `tc`, so
 /// `CloudHypervisorEngine`'s lifecycle logic is testable without actually
@@ -397,6 +454,9 @@ pub struct CloudHypervisorEngine {
     binary: PathBuf,
     sockets_dir: PathBuf,
     firmware_path: PathBuf,
+    /// VH2: the numeric owner of the VMM account, to which every file the VMM must
+    /// read or write is handed. `None` only in tests that run no VMM.
+    vmm_owner: Option<(u32, u32)>,
     spawner: Arc<dyn VmmProcessSpawner>,
     transport_factory: TransportFactory,
     /// Handle string (the VM's API-socket path, doubling as
@@ -431,11 +491,13 @@ impl CloudHypervisorEngine {
         sockets_dir: PathBuf,
         firmware_path: PathBuf,
         security_policy: VmmSecurityPolicy,
-    ) -> Self {
-        Self::with_parts(
+    ) -> Result<Self, ExecutorError> {
+        let owner = account_ids(&security_policy.user, &security_policy.group)?;
+        Ok(Self::with_parts(
             binary,
             sockets_dir,
             firmware_path,
+            Some(owner),
             Arc::new(SystemVmmProcessSpawner::new(security_policy)),
             Arc::new(|socket_path: PathBuf| -> Arc<dyn VmmTransport> {
                 Arc::new(UnixSocketTransport::new(socket_path))
@@ -445,7 +507,7 @@ impl CloudHypervisorEngine {
             ))),
             RateLimiter::new(Arc::new(crate::rate_limit::SystemCommandRunner)),
             PathBuf::from("/"),
-        )
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -453,6 +515,7 @@ impl CloudHypervisorEngine {
         binary: PathBuf,
         sockets_dir: PathBuf,
         firmware_path: PathBuf,
+        vmm_owner: Option<(u32, u32)>,
         spawner: Arc<dyn VmmProcessSpawner>,
         transport_factory: TransportFactory,
         tap_backend: Arc<dyn TapBackend>,
@@ -463,6 +526,7 @@ impl CloudHypervisorEngine {
             binary,
             sockets_dir,
             firmware_path,
+            vmm_owner,
             spawner,
             transport_factory,
             processes: Mutex::new(HashMap::new()),
@@ -515,6 +579,7 @@ impl CloudHypervisorEngine {
             PathBuf::from("cloud-hypervisor"),
             Self::fresh_test_sockets_dir(),
             PathBuf::from("/usr/share/cloud-hypervisor/CLOUDHV.fd"),
+            None,
             spawner,
             transport_factory,
             tap_backend,
@@ -549,6 +614,10 @@ impl CloudHypervisorEngine {
                 ExecutorError::Engine(format!("creating VM sockets dir: {error}"))
             })?;
         }
+        // VH2: the folder is the VMM's to write its sockets in, so it goes to the VMM account.
+        if let (Some(owner), Some(folder)) = (self.vmm_owner, socket_path.parent()) {
+            hand_to_vmm(folder, owner, 0o750)?;
+        }
         // VH4: the copy must fit the free space. A qcow2 copy never grows past the
         // virtual size, which is already bounded above.
         let needed = std::fs::metadata(&spec.image_path)
@@ -573,6 +642,10 @@ impl CloudHypervisorEngine {
             .map_err(|error| {
                 ExecutorError::Engine(format!("copying the VM image for {}: {error}", spec.name))
             })?;
+        // VH2: the copy is read and written by the VMM, so the VMM account owns it.
+        if let Some(owner) = self.vmm_owner {
+            hand_to_vmm(&disk_path, owner, 0o600)?;
+        }
         let process = self.spawner.spawn(&self.binary, socket_path).await?;
         let transport = (self.transport_factory)(socket_path.to_path_buf());
         let memory_bytes = spec.memory_mb.checked_mul(MIB).ok_or_else(|| {
@@ -1250,6 +1323,32 @@ mod tests {
 
     /// Each VM boots its own copy of the image, so a guest cannot change
     /// the image another VM boots. Removing the VM removes its copy.
+    /// VH2: an account the Agent cannot resolve is refused, not silently left out.
+    #[test]
+    fn an_unknown_vmm_account_is_refused_at_connect() {
+        assert!(account_ids("openinfra-no-such-account-x", "root").is_err());
+        assert!(account_ids("root", "openinfra-no-such-group-x").is_err());
+    }
+
+    /// VH2: a file is handed to the given owner with the given mode, and a link is refused.
+    #[test]
+    fn a_file_is_handed_to_the_vmm_account_and_a_link_is_refused() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("copy.disk.qcow2");
+        std::fs::write(&file, b"x").expect("file");
+        let meta = std::fs::metadata(&file).expect("meta");
+        hand_to_vmm(&file, (meta.uid(), meta.gid()), 0o600).expect("hand over");
+        assert_eq!(
+            std::fs::metadata(&file).expect("meta").permissions().mode() & 0o777,
+            0o600
+        );
+
+        let link = dir.path().join("link.disk.qcow2");
+        std::os::unix::fs::symlink(&file, &link).expect("link");
+        assert!(hand_to_vmm(&link, (meta.uid(), meta.gid()), 0o600).is_err());
+    }
+
     #[tokio::test]
     async fn each_vm_gets_its_own_copy_of_the_image_and_remove_deletes_it() {
         let (engine, _transport) = engine_with_fake_transport();
