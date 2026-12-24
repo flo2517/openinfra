@@ -457,6 +457,13 @@ pub fn build_server_config(
 // in this repository.
 pub use agent_tls::install_default_crypto_provider;
 
+/// TCP keepalive on each accepted socket: after this much idle time the
+/// kernel starts probing, one probe per interval, and an unanswered probe
+/// resets the connection. This covers a peer that vanished between calls,
+/// where the HTTP/2 pings are not sent.
+pub const TCP_KEEPALIVE_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+pub const TCP_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// HTTP/2 keepalive for the Agent's gRPC server. A ping that is not
 /// answered within the timeout closes the connection, so a peer that has
 /// vanished gives its place in the connection count back. tonic 0.12 sends
@@ -682,6 +689,12 @@ pub fn incoming_with_limits(
                     continue;
                 }
             };
+            let keepalive = socket2::TcpKeepalive::new()
+                .with_time(TCP_KEEPALIVE_IDLE)
+                .with_interval(TCP_KEEPALIVE_INTERVAL);
+            if let Err(error) = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive) {
+                warn!(%error, "mTLS listener: TCP keepalive could not be set");
+            }
             let acceptor = acceptor.clone();
             let sender = sender.clone();
             let portals = portals.clone();
@@ -940,6 +953,13 @@ mod tests {
             .expect("the Control Plane is admitted while the others are refused")
             .expect("the stream stays open")
             .expect("no error");
+        let tcp = &control_plane.stream.get_ref().0;
+        let socket = socket2::SockRef::from(tcp);
+        assert!(
+            socket.keepalive().unwrap(),
+            "an accepted socket has TCP keepalive on, so a vanished peer is noticed"
+        );
+        assert_eq!(socket.keepalive_time().unwrap(), TCP_KEEPALIVE_IDLE);
 
         drop((first, control_plane));
     }
