@@ -27,15 +27,16 @@ docker() {
   esac
 }
 
+digest="sha256:5cec3fc171c87218698e85a52af7087de727372aae264a787b8112901a5b0092"
 failures=0
 check() { # check <name> <expected-rc> <expected registry, or empty> <expected number of pulls>
   local name="$1" want_rc="$2" want="$3" want_pulls="$4" rc pulls image
-  printf 'executor:\n  isolation_probe_image: busybox@sha256:0\n' >"$work/config.yaml"
+  printf 'executor:\n  isolation_probe_image: another-image\n' >"$work/config.yaml"
   : >"$work/pulls"
   probe_from_public_registry "$work/config.yaml" 2>"$work/err"; rc=$?
   pulls="$(wc -l <"$work/pulls")"
   image="$(sed -n 's/^  isolation_probe_image: //p' "$work/config.yaml")"
-  if [[ "$rc" != "$want_rc" || "$pulls" != "$want_pulls" ]] || { [[ -n "$want" ]] && [[ "$image" != "$want"/*@sha256:* ]]; }; then
+  if [[ "$rc" != "$want_rc" || "$pulls" != "$want_pulls" ]] || { [[ -n "$want" ]] && [[ "$image" != "$want"/*@"$digest" ]]; }; then
     echo "FAIL $name: rc=$rc pulls=$pulls image=$image"; cat "$work/err"; failures=$((failures + 1))
   else
     echo "ok   $name"
