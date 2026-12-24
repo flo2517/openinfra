@@ -3434,6 +3434,23 @@ mod event_head_tests {
 pub const DATABASE_RECORD_PREFIX: &str = "pgdb-";
 
 /// Whether a local-state record belongs to a managed database rather than a workload.
+/// DP44: the secret folder that holds a managed database's CA key. It is named from the database's
+/// workload uuid (as text), so the executor can erase it at the lease's end without agent-pgdb.
+/// agent-pgdb's `database_ca_secret_key` returns this same name (its test checks it).
+pub fn database_ca_folder(workload_uuid: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("openinfra-database-ca:{workload_uuid}").as_bytes());
+    let h: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "pgdb-{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
+}
+
 pub fn is_database_record_id(workload_id: &str) -> bool {
     workload_id.starts_with(DATABASE_RECORD_PREFIX)
 }

@@ -1393,6 +1393,7 @@ impl BollardEngine {
                 &id,
                 Some(RemoveContainerOptions {
                     force: true,
+                    v: true,
                     ..Default::default()
                 }),
             )
@@ -3215,6 +3216,16 @@ impl DockerExecutor {
     fn erase_secrets(&self, workload_id: &str) {
         if let Err(error) = self.secret_store.erase(workload_id) {
             error!(%workload_id, %error, "failed to erase the workload's secrets");
+        }
+        // DP44: a managed database's CA key lives in its own folder, named from the database's id.
+        if agent_core::local_state::is_database_record_id(workload_id) {
+            let uuid = workload_id
+                .strip_prefix(agent_core::local_state::DATABASE_RECORD_PREFIX)
+                .unwrap_or(workload_id);
+            let ca = agent_core::local_state::database_ca_folder(uuid);
+            if let Err(error) = self.secret_store.erase(&ca) {
+                error!(%workload_id, %error, "failed to erase the database's CA key");
+            }
         }
     }
 
@@ -6735,6 +6746,43 @@ mod tests {
 
     fn new_request() -> DeployRequest {
         request(Uuid::new_v4(), Uuid::new_v4())
+    }
+
+    /// DP44: the lease-end erase removes a database's own folder and its CA key folder, and nothing else.
+    #[test]
+    fn the_erase_at_a_databases_end_removes_its_ca_folder_and_keeps_a_neighbour() {
+        let root = tempfile::tempdir().expect("secrets root");
+        let directory = tempfile::tempdir().expect("directory");
+        let settings = ExecutorSettings {
+            secrets_dir: root.path().to_path_buf(),
+            ..Default::default()
+        };
+        let engine = Arc::new(FakeEngine::default());
+        let executor =
+            DockerExecutor::with_engine(engine, open_local_state(directory.path()), settings)
+                .expect("executor");
+
+        let database = Uuid::new_v4();
+        let database_id = format!("pgdb-{database}");
+        let ca = agent_core::local_state::database_ca_folder(&database.to_string());
+        let neighbour = Uuid::new_v4().to_string();
+        for folder in [database_id.as_str(), ca.as_str(), neighbour.as_str()] {
+            let dir = root.path().join(folder);
+            std::fs::create_dir_all(&dir).expect("folder");
+            std::fs::write(dir.join("file"), b"secret").expect("file");
+        }
+
+        executor.erase_secrets(&database_id);
+
+        assert!(
+            !root.path().join(&database_id).exists(),
+            "the database folder stays"
+        );
+        assert!(!root.path().join(&ca).exists(), "the CA key folder stays");
+        assert!(
+            root.path().join(&neighbour).join("file").exists(),
+            "a neighbour's folder was erased"
+        );
     }
 
     #[tokio::test]
@@ -13656,52 +13704,6 @@ mod start_gate_tests {
 }
 
 #[cfg(test)]
-mod il4_reference_tests {
-    use super::removable_mirror_reference;
-
-    const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-
-    #[test]
-    fn a_loopback_mirror_name_with_a_digest_is_removable() {
-        assert!(removable_mirror_reference(&format!(
-            "127.0.0.1:5055/lease/app@{DIGEST}"
-        )));
-        assert!(removable_mirror_reference("127.0.0.1:5055/lease/app"));
-    }
-
-    #[test]
-    fn only_a_pinned_reference_under_this_agents_mirror_passes_as_a_mirror_image() {
-        use super::pinned_mirror_parts;
-        let mirror = "127.0.0.1:5055";
-        assert!(pinned_mirror_parts(&format!("{mirror}/app/web@{DIGEST}"), mirror).is_some());
-        for bad in [
-            format!("127.0.0.1:6000/app@{DIGEST}"),
-            format!("evil.example:5055/app@{DIGEST}"),
-            format!("{mirror}/app"),
-            format!("{mirror}/app@sha256:XYZ"),
-            format!("{mirror}/../app@{DIGEST}"),
-        ] {
-            assert!(pinned_mirror_parts(&bad, mirror).is_none(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn anything_else_never_reaches_docker() {
-        for bad in [
-            "evil.example:80/app",
-            "127.0.0.1:5055/../etc",
-            "127.0.0.1:5055/a b",
-            "127.0.0.1:5055/a/../b",
-            "127.0.0.1:5055/app@sha256:XYZ",
-            "127.0.0.1:5055/app?x=1",
-            "app",
-            "",
-        ] {
-            assert!(!removable_mirror_reference(bad), "{bad}");
-        }
-    }
-}
-
 mod passwd_uid_tests {
     use super::passwd_uid;
 
@@ -13758,5 +13760,52 @@ mod passwd_uid_tests {
     fn another_file_is_refused() {
         let archive = tar_entry("group", b'0', PASSWD);
         assert!(passwd_uid(&archive, "postgres").is_err());
+    }
+}
+
+#[cfg(test)]
+mod il4_reference_tests {
+    use super::removable_mirror_reference;
+
+    const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn a_loopback_mirror_name_with_a_digest_is_removable() {
+        assert!(removable_mirror_reference(&format!(
+            "127.0.0.1:5055/lease/app@{DIGEST}"
+        )));
+        assert!(removable_mirror_reference("127.0.0.1:5055/lease/app"));
+    }
+
+    #[test]
+    fn only_a_pinned_reference_under_this_agents_mirror_passes_as_a_mirror_image() {
+        use super::pinned_mirror_parts;
+        let mirror = "127.0.0.1:5055";
+        assert!(pinned_mirror_parts(&format!("{mirror}/app/web@{DIGEST}"), mirror).is_some());
+        for bad in [
+            format!("127.0.0.1:6000/app@{DIGEST}"),
+            format!("evil.example:5055/app@{DIGEST}"),
+            format!("{mirror}/app"),
+            format!("{mirror}/app@sha256:XYZ"),
+            format!("{mirror}/../app@{DIGEST}"),
+        ] {
+            assert!(pinned_mirror_parts(&bad, mirror).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn anything_else_never_reaches_docker() {
+        for bad in [
+            "evil.example:80/app",
+            "127.0.0.1:5055/../etc",
+            "127.0.0.1:5055/a b",
+            "127.0.0.1:5055/a/../b",
+            "127.0.0.1:5055/app@sha256:XYZ",
+            "127.0.0.1:5055/app?x=1",
+            "app",
+            "",
+        ] {
+            assert!(!removable_mirror_reference(bad), "{bad}");
+        }
     }
 }
