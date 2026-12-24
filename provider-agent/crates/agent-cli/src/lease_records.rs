@@ -111,6 +111,7 @@ pub fn live_specs(
                 return None;
             }
             Some(LeaseSpec {
+                container_port: 0,
                 lease_id: *lease_id,
                 provider: account,
                 genesis,
