@@ -4647,6 +4647,29 @@ impl DockerExecutor {
             if record.phase == WorkloadPhase::Stopping {
                 continue;
             }
+            // DP61: a tenant record whose container is a running managed database gets its security groups
+            // back on an Agent restart, as the database's start does. The rule that nothing runs without its
+            // groups holds here too: a failure stops the container and marks the record Failed.
+            if !agent_core::local_state::is_database_record_id(&record.workload_id)
+                && record.phase == WorkloadPhase::Running
+                && record.security_group_rules.is_some()
+                && record
+                    .container_id
+                    .as_ref()
+                    .is_some_and(|c| database_containers.contains(c))
+            {
+                let container_id = record.container_id.clone().unwrap_or_default();
+                record.security_groups_applied = false;
+                if let Err(error) = self
+                    .apply_security_groups_or_fail(&mut record, &container_id)
+                    .await
+                {
+                    warn!(workload_id = %record.workload_id, %error, "a managed database's groups are not back after a restart; its record is Failed");
+                    record.phase = WorkloadPhase::Failed;
+                }
+                self.save_workload(&record)?;
+                continue;
+            }
             // DP56: a managed database that is down is started again by its start loop, which starts only
             // Starting or Running records; marking it Failed here would end it for good.
             if agent_core::local_state::is_database_record_id(&record.workload_id)
@@ -14716,6 +14739,53 @@ mod tests {
         assert!(executor.managed_started(&container_id).await.is_err());
         let record = executor.state.workload(&workload_id).expect("record");
         assert_eq!(record.phase, WorkloadPhase::Failed);
+    }
+
+    /// DP61: after an Agent restart, a running managed database gets its tenant record's security groups
+    /// back: the groups are applied again on recovery, not left to the start.
+    #[tokio::test]
+    async fn dp61_a_running_database_gets_its_groups_back_after_a_restart() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = request_with_security_context(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Some(agent_api::proto::PortSecurityContext {
+                rules: vec![proto_rule("ingress", "tcp", 443, 443, "0.0.0.0/0")],
+            }),
+        );
+        let container_id = executor.deploy(request).await.expect("deploy");
+        let calls = || engine.security_group_calls.lock().expect("calls").len();
+        assert_eq!(calls(), 1);
+        let ordinary = executor
+            .state
+            .workloads()
+            .expect("records")
+            .into_iter()
+            .find(|r| r.container_id.as_deref() == Some(container_id.as_str()))
+            .expect("the deployed record");
+        let mut database = ordinary.clone();
+        database.workload_id = format!("pgdb-{}", Uuid::new_v4());
+        executor
+            .state
+            .reserve_workload(&database, 10)
+            .expect("reserve");
+        executor.state.store_workload(&database).expect("store");
+
+        executor.recover().await.expect("recover");
+
+        assert_eq!(
+            calls(),
+            2,
+            "the running database's groups are applied again after the restart"
+        );
+        let record = executor
+            .state
+            .workload(&ordinary.workload_id)
+            .expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Running);
+        assert!(record.security_groups_applied);
     }
 
     /// DP56: after an Agent restart, a managed database that is down is left to the database's start loop,
