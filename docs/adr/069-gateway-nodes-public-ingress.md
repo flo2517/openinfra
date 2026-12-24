@@ -34,7 +34,7 @@ Replica routing (ADR-056 §2–§3) needs exactly this role: a public address fo
 
 - A route exists only if (a) the lease is `Active` on finalized chain state, and (b) the tenant has declared public ingress for that workload in a signed spec revision (the opt-in that ADR-012 §2's gateway row names).
 - The route table is derived (ADR-056 §3): each gateway rebuilds it from finalized state and signed observations. Two gateways given the same inputs produce the same table, and any party can recompute it.
-- **Revocation bound:** a lease that leaves `Active`, or a revoked caller key (ADR-067 §4), removes the route at the next finalized read. The bound is stated as an open question (the recommended value: at most 2 finalized blocks plus one table refresh).
+- **Revocation bound:** a lease that leaves `Active`, or a revoked caller key (ADR-067 §4), removes the route at the next refresh that reads the finalized view. The refresh runs every 10 s, so the bound is the block that shows the change plus one refresh. A view that stops advancing or lags behind the chain closes all routes sooner (see "What opens and what closes").
 
 ### 4. Abuse and amplification
 
@@ -328,7 +328,7 @@ Opening: a route opens only when rules 1 to 7 hold. A missing or expired record 
 
 Closing, and when:
 
-- The lease is not Active, or its end has passed (chain): the route is refused at the next refresh, and open connections are closed. The bound is two finalized blocks plus one refresh, as ADR-069 §4 requires.
+- The lease is not Active, or its end has passed (chain): the route is refused at the next refresh, and open connections are closed. The route is refused at the next refresh that reads the finalized view, a stalled or lagging view closes all routes by the rules in "What opens and what closes".
 - A newer valid record gives another address: open connections are closed at the next refresh.
 - The chain view is too old: more than 20 blocks behind the finalized head, or the finalized head has not advanced for 60 s. No new connection, and open connections are closed at that limit. A gateway kept from the chain cannot tell how far behind it is, so both halves are needed; without this, it would keep a revoked route open.
 - The provider's present key changed: no new connection until a record under the new key is held. Open connections are closed if none is held within 300 s.
@@ -634,7 +634,7 @@ still running with the same address. A stop, restart or replacement of the conta
 The proxy closes the lease's connections at once, and stops accepting, when any of these happens: the lease leaves Active
 or passes its end; the tenant stops the workload; the declaration expires or is replaced; the gateway leaves the registry
 or changes its key; the Agent's chain view is 20 finalized blocks behind or has made no progress for 60 s. Order: stop
-accepting, close connections, then stop the container. Bound: two finalized blocks plus one refresh.
+accepting, close connections, then stop the container. Bound: the refresh after the finalized block that shows the change (the refresh runs every 10 s); a view that stalls for 60 s or lags more than 90 s by the gateway's clock closes the routes at once.
 
 ### 7. Limits
 
