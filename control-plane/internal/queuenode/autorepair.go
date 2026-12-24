@@ -159,6 +159,12 @@ func (a *AutoRepair) repairOne(ctx context.Context, b *behindChain) {
 		a.mu.Unlock()
 		a.logf("queue repair: FORK at sequence %d. Local entry %x, signature %x. Quorum entry %x, signature %x. Both kept on disk; the repair stops here and does not choose.",
 			fork.Sequence, fork.LocalHash, fork.LocalSignature, fork.QuorumHash, fork.QuorumSignature)
+	case errors.Is(err, ErrNotHeld):
+		// QG84: no quorum holds the sequence. Retrying cannot change that, so the chain is dropped and reported.
+		a.mu.Lock()
+		delete(a.behind, k)
+		a.mu.Unlock()
+		a.logf("queue repair: stopped at sequence %d, no quorum holds it (removed by retention or never stored): %v", from, err)
 	default:
 		a.mu.Lock()
 		b.attempts++

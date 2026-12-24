@@ -74,6 +74,11 @@ type RepairReport struct {
 	Last     uint64 // highest sequence stored or confirmed present
 }
 
+// ErrNotHeld reports that at least W peers answered that they do not hold a sequence, so no quorum
+// holds it. It is final for this replica (QG84): it was removed by retention everywhere, or never
+// stored, and no repair can bring it back. The replica must not loop on it.
+var ErrNotHeld = errors.New("repair: no quorum holds this sequence (removed by retention or never stored); not repairable here")
+
 // ErrRepairFork reports that a healthy replica quorum holds a different entry at a sequence the
 // replica already has. Both entries are kept on disk as a fork proof; nothing is chosen.
 type ErrRepairFork struct {
@@ -170,12 +175,16 @@ func (r *Repairer) fetch(ctx context.Context, queueID []byte, producer [32]byte,
 	}
 	q := RepairQuery{QueueID: queueID, Producer: producer, Sequence: seq, Challenge: challenge, ReplicaSet: r.ReplicaSet, Certificate: r.CallerCert}
 	var answers []queuestore.RepairAnswer
+	notHeld := 0 // peers that answered, and said they hold no such entry
 	var bodies []RepairBody
 	var bodyPeers []RepairPeer
 	for _, p := range r.Peers {
 		pctx, pcancel := context.WithTimeout(ctx, RepairPeerTimeout) // QG90: a slow peer costs its own timeout only
 		a, found, err := p.Answer(pctx, q)
 		pcancel()
+		if err == nil && !found {
+			notHeld++
+		}
 		if err != nil || !found {
 			continue
 		}
@@ -183,6 +192,9 @@ func (r *Repairer) fetch(ctx context.Context, queueID []byte, producer [32]byte,
 		bodyPeers = append(bodyPeers, p)
 	}
 	if len(answers) < r.W {
+		if notHeld >= r.W {
+			return queuestore.AcceptedRepair{}, fmt.Errorf("%w (sequence %d)", ErrNotHeld, seq)
+		}
 		return queuestore.AcceptedRepair{}, fmt.Errorf("repair: %d answers for sequence %d, need %d", len(answers), seq, r.W)
 	}
 	var lastErr error

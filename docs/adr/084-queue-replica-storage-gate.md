@@ -136,6 +136,20 @@ the missing entries from healthy replicas, in order, and each replayed entry is 
 Open points for review: the height window length, the answer size limit, and whether a body read from a peer is counted as an
 answer or only as a source.
 
+### Caught up again after a lost disk (QG89, amendment 2, proposed)
+
+A replica whose disk was lost does not vote until it is caught up again. The durable marker is written only by the one-time init
+of a new replica, and it is removed when the tips show that the store is not what was confirmed. A replica that lost its disk
+therefore has no way back to voting, even after a repair. This rule gives one:
+
+- A replica is caught up again only when every admitted queue and producer it holds or is told of has been repaired to the end of
+  its quorum chain: the repair reached a sequence that no quorum holds (ErrNotHeld, QG84), with no fork and no chain left pending.
+- Only the node writes the marker, and only after that check. A chain that stopped on a fork, or gave up, keeps the replica from
+  voting until the fork is resolved by its owner.
+- Until the marker is written, the replica answers repair requests (it holds entries) but signs no confirmation.
+
+Implementation of this rule is the next step; it is not in this branch.
+
 ## Amendment 3: TLS for the queue nodes (QG77, design, proposed)
 
 The queue node listens on loopback without TLS (QG77). This amendment is the design for the first real network. No code follows
