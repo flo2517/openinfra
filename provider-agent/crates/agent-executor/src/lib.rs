@@ -10266,6 +10266,40 @@ mod tests {
         assert!(engine.stopped.lock().expect("stopped").contains(&container));
     }
 
+    /// DP67: a paused database (Fenced) is retained by its tenant's stop like a running one: its keys go, its
+    /// volume is kept for the retention period.
+    #[tokio::test]
+    async fn dp67_a_paused_database_is_retained_by_the_tenants_stop() {
+        let directory = tempfile::tempdir().expect("directory");
+        let secrets = tempfile::tempdir().expect("secrets");
+        let engine = Arc::new(FakeEngine::default());
+        let (tenant, database, _container, executor) =
+            tenant_with_a_database_sharing_its_container(
+                secrets.path(),
+                directory.path(),
+                engine.clone(),
+            )
+            .await;
+        let mut db = executor.state.workload(&database).expect("db");
+        db.phase = WorkloadPhase::Fenced;
+        executor.state.store_workload(&db).expect("store");
+
+        executor.stop(&tenant).await.expect("tenant stop");
+
+        assert_eq!(
+            executor.state.workload(&database).expect("db").phase,
+            WorkloadPhase::Retained
+        );
+        assert!(
+            database_keys_gone(secrets.path(), &database),
+            "a paused database's keys stay"
+        );
+        assert!(
+            retained_until(&executor, &database).is_some(),
+            "a paused database's volume has no deadline"
+        );
+    }
+
     /// DP58 item 2: a lease's end erases the database's keys and keeps its volume.
     #[tokio::test]
     async fn dp58_a_lease_end_erases_the_retained_databases_keys() {
