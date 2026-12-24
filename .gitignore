@@ -62,3 +62,6 @@ __pycache__/
 
 # Compiled binary from `go build ./cmd/tenantctl` in the control-plane directory
 /control-plane/tenantctl
+
+# Built command binary (a go build of ./cmd/gateway run from control-plane writes here)
+/control-plane/gateway

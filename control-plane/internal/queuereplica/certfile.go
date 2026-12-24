@@ -64,3 +64,12 @@ func LoadCertificate(path string) (Certificate, error) {
 	}
 	return ParseCertificate(raw)
 }
+
+// MarshalCertificate encodes a certificate in the file format ParseCertificate reads.
+func MarshalCertificate(c Certificate) ([]byte, error) {
+	return json.Marshal(certFile{
+		Genesis: hex.EncodeToString(c.Genesis[:]), Provider: hex.EncodeToString(c.Provider[:]),
+		NodeKey: hex.EncodeToString(c.NodeKey[:]), Purpose: c.Purpose,
+		IssuedAt: c.IssuedAt, NotAfter: c.NotAfter, Signature: hex.EncodeToString(c.Signature[:]),
+	})
+}

@@ -65,7 +65,7 @@ pub struct LeaseLogSession {
     /// Each stream's index in `numbers` and its marker file, for the bound's exact count (SG52).
     markers: Vec<(usize, std::path::PathBuf)>,
     /// Each stream's index, whether it had sealed history, and its positions at the start (SG52).
-    restart: Vec<(usize, bool, Positions)>,
+    restart: Mutex<Vec<(usize, bool, bool, Positions)>>,
     /// The restart's time: lines Docker logged up to it are not offered again without a position.
     restart_now: DockerTime,
     store: Arc<GrantedStore>,
@@ -131,6 +131,7 @@ where
                 (
                     index,
                     stream_writer.writer.recorded_last().is_some(),
+                    stream_writer.writer.positions_known(),
                     stream_writer.writer.positions().clone(),
                 )
             })
@@ -141,7 +142,7 @@ where
         numbers: [AtomicU64::new(numbers[0]), AtomicU64::new(numbers[1])],
         reserved: Mutex::new(numbers),
         markers,
-        restart,
+        restart: Mutex::new(restart),
         restart_now,
         store,
         running: Vec::new(),
@@ -247,14 +248,27 @@ impl LeaseLogSession {
         let Some(index) = stream_index(stream) else {
             return Restart::Gap;
         };
-        match self.restart.iter().find(|(i, _, _)| *i == index) {
-            Some((_, false, _)) => Restart::Fresh,
-            Some((_, true, positions)) => match positions.get(container) {
+        let Ok(restart) = self.restart.lock() else {
+            return Restart::Gap;
+        };
+        match restart.iter().find(|(i, _, _, _)| *i == index) {
+            // No sealed history: every line is new.
+            Some((_, false, _, _)) => Restart::Fresh,
+            // History, but the positions could not be read: the container's place is unknown.
+            Some((_, true, false, _)) => Restart::Gap,
+            // The positions were read: a container with no entry never sealed a line (SG60), so it
+            // is offered from its first line.
+            Some((_, true, true, positions)) => match positions.get(container) {
                 Some(at) => Restart::From(at.clone()),
-                None => Restart::Gap,
+                None => Restart::Fresh,
             },
             None => Restart::Gap,
         }
+    }
+
+    /// How many numbers a stream has issued so far, gaps included (SG59).
+    pub fn issued(&self, stream: Stream) -> u64 {
+        stream_index(stream).map_or(0, |index| self.numbers[index].load(Ordering::SeqCst))
     }
 
     /// The restart's time (SG52).
@@ -855,8 +869,8 @@ mod tests {
         }
         assert_eq!(
             session.restart_for(Stream::Stdout, "c2"),
-            Restart::Gap,
-            "another container has no position here"
+            Restart::Fresh,
+            "the positions were read and c2 never sealed a line, so it is offered from its first line (SG60)"
         );
         session.stop();
     }
