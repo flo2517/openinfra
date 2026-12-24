@@ -302,12 +302,20 @@ func quorumTransport(p *queuequorum.SignedProducer, out io.Writer) func(context.
 		for _, n := range res.Acked {
 			acked[n] = true
 		}
+		pending := map[string]bool{}
+		for _, n := range res.Pending {
+			pending[n] = true
+		}
 		var missing []string
 		for _, r := range p.Replicas {
 			if acked[r.Name] {
 				continue
 			}
 			reason := "no answer"
+			if pending[r.Name] {
+				// The quorum was reached first; this replica may still confirm (QG75).
+				reason = "still running when the quorum was reached, not counted"
+			}
 			if err, ok := res.Failed[r.Name]; ok && err != nil {
 				reason = err.Error()
 			}
@@ -405,18 +413,26 @@ func runQueueCheckReplicas(args []string, out io.Writer) error {
 	}
 	now := time.Now()
 	for i, r := range routes {
+		// QG78: say which key the certificate was checked under. Without a present key for this
+		// provider the check uses its account key, which is wrong for a rotated provider.
 		key := r.entry.Provider
+		keySource := "account key (no present key given for this provider)"
 		if pk, ok := present[hex.EncodeToString(r.entry.Provider[:])]; ok {
 			k, err := queueHex32("present key", pk)
 			if err != nil {
 				return fmt.Errorf("replica %d: %w", i, err)
 			}
 			key = k
+			keySource = "present key from --present-keys-file"
 		}
 		if err := queuereplica.Verify(r.entry.Cert, genesis, r.entry.Provider, key, now); err != nil {
-			return fmt.Errorf("replica %d (%s): certificate: %w", i, hex.EncodeToString(r.entry.Provider[:4]), err)
+			hint := ""
+			if keySource != "present key from --present-keys-file" {
+				hint = "; it was checked under the account key. A provider that has rotated its key must be listed in --present-keys-file (provider hex to present key hex)"
+			}
+			return fmt.Errorf("replica %d (%s): certificate under the %s: %w%s", i, hex.EncodeToString(r.entry.Provider[:4]), keySource, err, hint)
 		}
-		fmt.Fprintf(out, "replica %d: provider %s at %s, lease %d: ok\n", i, hex.EncodeToString(r.entry.Provider[:]), r.url, r.lease)
+		fmt.Fprintf(out, "replica %d: provider %s at %s, lease %d: ok, certificate checked under the %s\n", i, hex.EncodeToString(r.entry.Provider[:]), r.url, r.lease, keySource)
 	}
 	fmt.Fprintf(out, "replicas: %d ok (form, genesis, dates and signature checked)\n", len(routes))
 	return nil
