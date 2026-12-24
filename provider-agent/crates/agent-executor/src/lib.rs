@@ -2596,7 +2596,8 @@ pub struct DockerExecutor {
     /// Told when a workload's container runs and when it ends (ADR-053). `None` = no observer.
     observer: Option<Arc<dyn WorkloadObserver>>,
     /// The workloads the observer was told are running, so an end is told once.
-    observed: std::sync::Mutex<HashSet<String>>,
+    /// workload -> the container id the observer was last told (SG44: a new id is a new container).
+    observed: std::sync::Mutex<std::collections::HashMap<String, String>>,
     /// Volumes whose deletion is in progress: no deploy may mount them.
     deleting_volumes: VolumeSet,
     /// #146: per-workload usage accumulators between `usage_summary` calls.
@@ -2714,38 +2715,69 @@ impl DockerExecutor {
             Running(u64, String),
             Ended,
         }
-        // The observer is called without the lock, so it may take its own locks.
-        let told = {
+        // The observer is called without the lock, so it may take its own locks. SG44: a container
+        // Docker created again for the same workload is a new container: the old one is told ended
+        // and the new one running, so the observer never keeps a stale id.
+        let told: Vec<Told> = {
             let mut observed = self.observed.lock().unwrap_or_else(|p| p.into_inner());
             match record.phase {
+                // LM1: a managed database never starts a log session (its output may hold query
+                // text), whatever its phase.
+                WorkloadPhase::Running
+                    if agent_core::local_state::is_database_record_id(&workload_id) =>
+                {
+                    Vec::new()
+                }
                 WorkloadPhase::Running => match (
                     record.lease_id.parse::<u64>(),
                     record.container_id.as_deref(),
                 ) {
-                    (Ok(lease), Some(container)) if observed.insert(workload_id.clone()) => {
-                        Some(Told::Running(lease, container.to_string()))
+                    (Ok(lease), Some(container)) => {
+                        if observed.get(&workload_id).map(String::as_str) == Some(container) {
+                            Vec::new()
+                        } else {
+                            let mut events = Vec::new();
+                            if observed
+                                .insert(workload_id.clone(), container.to_string())
+                                .is_some()
+                            {
+                                events.push(Told::Ended);
+                            }
+                            events.push(Told::Running(lease, container.to_string()));
+                            events
+                        }
                     }
-                    _ => None,
+                    _ => Vec::new(),
                 },
-                WorkloadPhase::Stopped | WorkloadPhase::Failed | WorkloadPhase::Lost => {
-                    observed.remove(&workload_id).then_some(Told::Ended)
+                // LM1: a retained or fenced database ends its session like a stop.
+                WorkloadPhase::Stopped
+                | WorkloadPhase::Failed
+                | WorkloadPhase::Lost
+                | WorkloadPhase::Retained
+                | WorkloadPhase::Fenced => {
+                    if observed.remove(&workload_id).is_some() {
+                        vec![Told::Ended]
+                    } else {
+                        Vec::new()
+                    }
                 }
-                _ => None,
+                _ => Vec::new(),
             }
         };
-        let outcome = match told {
-            Some(Told::Running(lease, container)) => {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    observer.running(&workload_id, lease, &container)
-                }))
+        for event in told {
+            let outcome = match event {
+                Told::Running(lease, container) => {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        observer.running(&workload_id, lease, &container)
+                    }))
+                }
+                Told::Ended => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    observer.ended(&workload_id)
+                })),
+            };
+            if outcome.is_err() {
+                warn!(%workload_id, "the workload observer panicked; the executor carries on");
             }
-            Some(Told::Ended) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                observer.ended(&workload_id)
-            })),
-            None => return,
-        };
-        if outcome.is_err() {
-            warn!(%workload_id, "the workload observer panicked; the executor carries on");
         }
     }
 
@@ -2790,7 +2822,7 @@ impl DockerExecutor {
             operation_lock: std::sync::Arc::new(Mutex::new(())),
             pulls: Default::default(),
             observer: None,
-            observed: std::sync::Mutex::new(HashSet::new()),
+            observed: std::sync::Mutex::new(std::collections::HashMap::new()),
             deleting_volumes: VolumeSet::default(),
             usage_meters: Default::default(),
             sampling: Default::default(),
@@ -2819,7 +2851,7 @@ impl DockerExecutor {
             operation_lock: std::sync::Arc::new(Mutex::new(())),
             pulls: Default::default(),
             observer: None,
-            observed: std::sync::Mutex::new(HashSet::new()),
+            observed: std::sync::Mutex::new(std::collections::HashMap::new()),
             deleting_volumes: VolumeSet::default(),
             usage_meters: Default::default(),
             sampling: Default::default(),
@@ -8235,6 +8267,98 @@ mod tests {
             "{log:?}"
         );
         assert_eq!(log[1], format!("ended {workload}"));
+    }
+
+    #[tokio::test]
+    async fn a_recreated_container_is_told_ended_then_running() {
+        // SG44: Docker lost the container and the same delivery created another one. The observer
+        // must not keep the old id: it is told the old container ended, then the new one running.
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let told = Arc::new(Told::default());
+        let executor = executor(engine.clone(), directory.path(), 2).with_observer(told.clone());
+        let request = numbered_request("44");
+        let workload = request.workload_id.clone();
+        executor.deploy(request).await.expect("deploy");
+        let mut record = executor
+            .state
+            .workloads()
+            .expect("workloads")
+            .into_iter()
+            .find(|record| record.workload_id == workload)
+            .expect("the record");
+        record.container_id = Some("recreated-container".to_string());
+        executor.save_workload(&record).expect("save");
+        // Saving the same container again is not a new container: nothing more is told.
+        executor.save_workload(&record).expect("save");
+
+        let log = told.0.lock().expect("told").clone();
+        assert_eq!(log.len(), 3, "running, ended, running: {log:?}");
+        assert!(
+            log[0].starts_with(&format!("running {workload} 44 ")),
+            "{log:?}"
+        );
+        assert_eq!(log[1], format!("ended {workload}"));
+        assert_eq!(
+            log[2],
+            format!("running {workload} 44 recreated-container"),
+            "{log:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_database_record_never_starts_a_log_session() {
+        // LM1: a managed database's output may hold query text, so its running record is never
+        // told to the observer, even with a container id.
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let told = Arc::new(Told::default());
+        let executor = executor(engine.clone(), directory.path(), 2).with_observer(told.clone());
+        let request = numbered_request("46");
+        executor.deploy(request.clone()).await.expect("deploy");
+        let mut record = executor
+            .state
+            .workloads()
+            .expect("workloads")
+            .into_iter()
+            .find(|record| record.workload_id == request.workload_id)
+            .expect("the record");
+        record.workload_id = "pgdb-46".to_string();
+        record.container_id = Some("database-container".to_string());
+        record.phase = WorkloadPhase::Running;
+        executor.notify_observer(&record);
+        let log = told.0.lock().expect("told").clone();
+        assert!(
+            log.iter().all(|line| !line.contains("pgdb-46")),
+            "a database was told to the observer: {log:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fenced_workload_is_told_ended() {
+        // LM1: a fenced (paused) record is not a live container: its session ends.
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let told = Arc::new(Told::default());
+        let executor = executor(engine.clone(), directory.path(), 2).with_observer(told.clone());
+        let request = numbered_request("47");
+        let workload = request.workload_id.clone();
+        executor.deploy(request).await.expect("deploy");
+        let mut record = executor
+            .state
+            .workloads()
+            .expect("workloads")
+            .into_iter()
+            .find(|record| record.workload_id == workload)
+            .expect("the record");
+        record.phase = WorkloadPhase::Fenced;
+        executor.save_workload(&record).expect("save");
+        let log = told.0.lock().expect("told").clone();
+        assert_eq!(
+            log.last().map(String::as_str),
+            Some(format!("ended {workload}").as_str()),
+            "{log:?}"
+        );
     }
 
     #[tokio::test]
