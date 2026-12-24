@@ -235,6 +235,19 @@ pub struct PgDatabaseAdmission {
 }
 
 impl PgDatabaseAdmission {
+    /// DP43: one write-gate pass over every database: stops a database whose fence refuses writes,
+    /// and starts again one the fence allows (DP15). The gate reads each database's epoch from the
+    /// shared board, the one the epoch timer fills, so `epochs` is not used here.
+    pub async fn gate_pass(
+        &self,
+        memory: &mut crate::caller::GateMemory,
+        now_ms: u64,
+    ) -> Result<crate::caller::GatePass, crate::PgError> {
+        let unused = EpochSnapshot::new();
+        let path = self.path(&unused);
+        crate::caller::recheck_write_gate(self.engine.as_ref(), &path, now_ms, memory).await
+    }
+
     fn path<'a>(&'a self, epochs: &'a EpochSnapshot) -> crate::caller::DatabasePath<'a> {
         crate::caller::DatabasePath {
             me: self.me.clone(),
