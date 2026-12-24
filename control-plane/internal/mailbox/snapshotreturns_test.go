@@ -201,7 +201,7 @@ func TestASequenceNotAboveTheNewestIsRefused(t *testing.T) {
 
 func TestTheSameBytesSentAgainAreAnsweredAsStored(t *testing.T) {
 	// A lost answer looks the same to the sender as a refusal, so the same record is answered
-	// as stored. Nothing changes: the record is held once (MN21).
+	// as stored. Nothing changes: the record is held once.
 	store := NewSnapshotReturnStore(8)
 	if err := store.Put(7, 5, []byte{1, 2}, [32]byte{}, 500, 1000); err != nil {
 		t.Fatal(err)
