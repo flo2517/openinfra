@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -72,6 +73,22 @@ type ProviderDirectory interface {
 // Agent confirmed its deploy, for the provider's activate_lease to reach
 // finalized storage before the step is retried (ADR-045 Amendment 2).
 const leaseActiveTimeout = 90 * time.Second
+
+// deployStepTimeout bounds the Agent's deploy confirmation in the DEPLOYING step.
+const deployStepTimeout = 75 * time.Second
+
+// rowClaimDuration is how long a worker keeps a claimed row before another may
+// take it back. It must outlast one pass over a row: the DEPLOYING pass waits up
+// to deployStepTimeout and then leaseActiveTimeout, 165 s in all, which the old
+// two-minute claim did not cover. A worker that crashes leaves its row for this
+// long before another worker takes it back.
+const rowClaimDuration = 5 * time.Minute
+
+// defaultParallelism is how many rows one Control Plane works on at once. The
+// claim is exclusive in the database (FOR UPDATE SKIP LOCKED with
+// worker_lease_until), so two goroutines never hold the same row. Parallelism
+// lets a stop be claimed while another row's slow step is still running.
+const defaultParallelism = 4
 
 type LeaseRegistrar interface {
 	// EnsureLeaseCreated creates the lease (signed by the bridge account,
@@ -177,7 +194,9 @@ type Worker struct {
 	interval, blockTime time.Duration
 	workerID            string
 	claimDuration       time.Duration
-	retryPolicy         RetryPolicy
+	// parallelism is how many rows this worker processes at once.
+	parallelism int
+	retryPolicy RetryPolicy
 	// onChain is the optional on-chain scheduling path (ADR-038 §7/§8): nil
 	// means the Control-Plane-side flag is off and SCHEDULING always ranks
 	// off-chain.
@@ -233,7 +252,7 @@ func (p RetryPolicy) withDefaults() RetryPolicy {
 // rank providers at all" the way there is for "we have no live reputation
 // signal" or "no WireGuard overlay in this environment".
 func NewWorker(store PersistentStore, directory ProviderDirectory, leases LeaseRegistrar, dispatcher AgentDispatcher, ranker *scheduler.Ranker) *Worker {
-	return &Worker{store: store, directory: directory, leases: leases, dispatcher: dispatcher, ranker: ranker, interval: time.Second, blockTime: 3 * time.Second, workerID: uuid.NewString(), claimDuration: 2 * time.Minute, retryPolicy: DefaultRetryPolicy()}
+	return &Worker{store: store, directory: directory, leases: leases, dispatcher: dispatcher, ranker: ranker, interval: time.Second, blockTime: 3 * time.Second, workerID: uuid.NewString(), claimDuration: rowClaimDuration, parallelism: defaultParallelism, retryPolicy: DefaultRetryPolicy()}
 }
 
 // SetRetryPolicy overrides the default RetryPolicy. A setter, like
@@ -291,7 +310,21 @@ func (w *Worker) SetVolumeAttachments(volumes VolumeAttachments) { w.volumes = v
 func (w *Worker) SetSecurityGroupResolver(resolver SecurityGroupResolver) {
 	w.securityGroups = resolver
 }
+
+// Run works on claimed rows until ctx ends, with w.parallelism goroutines.
 func (w *Worker) Run(ctx context.Context) {
+	var wg sync.WaitGroup
+	for range w.parallelism {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w.runLoop(ctx)
+		}()
+	}
+	wg.Wait()
+}
+
+func (w *Worker) runLoop(ctx context.Context) {
 	ticker := time.NewTicker(w.interval)
 	defer ticker.Stop()
 	for {
@@ -305,6 +338,7 @@ func (w *Worker) Run(ctx context.Context) {
 		}
 	}
 }
+
 func (w *Worker) processOne(ctx context.Context) error {
 	item, err := w.store.ClaimNext(ctx, w.workerID, w.claimDuration)
 	if err != nil {
@@ -476,7 +510,7 @@ func (w *Worker) processOne(ctx context.Context) error {
 				boundFixedIP = fixedIP
 			}
 		}
-		deployCtx, cancel := context.WithTimeout(ctx, 75*time.Second)
+		deployCtx, cancel := context.WithTimeout(ctx, deployStepTimeout)
 		defer cancel()
 		containerID, err := w.dispatcher.DeployAndConfirm(deployCtx, provider.RegisteredProvider, request)
 		if err != nil {

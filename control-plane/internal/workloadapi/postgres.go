@@ -449,7 +449,8 @@ func (r *PostgresRepository) ClaimNext(ctx context.Context, workerID string, lea
 		WHERE state IN ('REQUESTED','SCHEDULING','LEASE_PENDING','LEASED','DEPLOYING','STOPPING')
 		  AND (next_attempt_at IS NULL OR next_attempt_at <= now())
 		  AND (worker_lease_until IS NULL OR worker_lease_until <= now())
-		ORDER BY created_at
+		-- A stop goes first: its container keeps running until it is claimed.
+		ORDER BY (state = 'STOPPING') DESC, created_at
 		FOR UPDATE SKIP LOCKED
 		LIMIT 1
 	)
