@@ -81,6 +81,10 @@ pub trait OnLeaseTerminal<AccountId, BlockNumber> {
     /// scheduling-side end inside pallet-scheduling itself -- an
     /// abandoned lease never reaches a terminal arm here.
     fn release_scheduling(lease_id: u64);
+
+    /// `lease_id` was closed before it ever started. Unlike the calls above,
+    /// no work was done under it, so its escrow owes the provider nothing.
+    fn closed_unstarted(lease_id: u64);
 }
 
 pub trait WeightInfo {
@@ -100,6 +104,7 @@ pub trait WeightInfo {
     /// it (registered under `pallet_openinfra_lease`, which the Benchmarks
     /// CI job already runs).
     fn request_completion() -> Weight;
+    fn close_unstarted_lease() -> Weight;
 }
 
 impl WeightInfo for () {
@@ -121,12 +126,16 @@ impl WeightInfo for () {
     fn request_completion() -> Weight {
         Weight::zero()
     }
+    fn close_unstarted_lease() -> Weight {
+        Weight::zero()
+    }
 }
 
 #[frame_support::pallet]
 pub mod pallet {
     use super::{OnLeaseTerminal, ProviderLookup, WeightInfo, RESERVED_ID_BASE};
     use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
+    use frame_support::sp_runtime::traits::Saturating;
     use frame_support::{
         ensure,
         pallet_prelude::*,
@@ -189,6 +198,9 @@ pub mod pallet {
         type OnLeaseTerminal: OnLeaseTerminal<Self::AccountId, BlockNumberFor<Self>>;
         #[pallet::constant]
         type MaxDuration: Get<BlockNumberFor<Self>>;
+        /// Blocks after which anyone may close a lease that never started.
+        #[pallet::constant]
+        type UnstartedTimeout: Get<BlockNumberFor<Self>>;
         type WeightInfo: WeightInfo;
     }
 
@@ -220,6 +232,9 @@ pub mod pallet {
             lease_id: LeaseId,
             reason_hash: [u8; 32],
         },
+        /// A lease that never started was closed. It stays `Created`, its
+        /// `end` is this block and it can no longer be activated.
+        LeaseClosedUnstarted { lease_id: LeaseId },
     }
 
     #[pallet::error]
@@ -245,6 +260,9 @@ pub mod pallet {
         LeaseEnded,
         /// Ids from `RESERVED_ID_BASE` upward belong to on-chain scheduling.
         LeaseIdReserved,
+        /// Only the consumer may close an unstarted lease before
+        /// `UnstartedTimeout`.
+        UnstartedTimeoutNotElapsed,
     }
 
     impl<T: Config> Pallet<T> {
@@ -609,6 +627,38 @@ pub mod pallet {
                 );
                 Ok(LeaseState::Completed)
             })
+        }
+
+        /// ADR-045 Amendment 9: closes a lease of `create_lease` that never
+        /// started. Its consumer may at any time, anyone once it is
+        /// `UnstartedTimeout` blocks old. The lease keeps its state, as an
+        /// abandoned or cancelled scheduled lease does, so the escrow still
+        /// reads it as never started, and what the consumer reserved there
+        /// goes back at once.
+        ///
+        /// A lease of the scheduling pallet has its own two calls, which also
+        /// settle its deposit and its capacity.
+        #[pallet::call_index(7)]
+        #[pallet::weight(T::WeightInfo::close_unstarted_lease())]
+        pub fn close_unstarted_lease(origin: OriginFor<T>, lease_id: LeaseId) -> DispatchResult {
+            let caller = ensure_signed(origin)?;
+            ensure!(lease_id < RESERVED_ID_BASE, Error::<T>::LeaseIdReserved);
+            let lease = Leases::<T>::get(lease_id).ok_or(Error::<T>::LeaseNotFound)?;
+            ensure!(
+                lease.state == LeaseState::Created,
+                Error::<T>::InvalidStateTransition
+            );
+            let now = frame_system::Pallet::<T>::block_number();
+            ensure!(now < lease.end, Error::<T>::LeaseEnded);
+            ensure!(
+                lease.consumer == caller
+                    || now >= lease.start.saturating_add(T::UnstartedTimeout::get()),
+                Error::<T>::UnstartedTimeoutNotElapsed
+            );
+            Self::close_unstarted(lease_id);
+            T::OnLeaseTerminal::closed_unstarted(lease_id);
+            Self::deposit_event(Event::LeaseClosedUnstarted { lease_id });
+            Ok(())
         }
     }
 }

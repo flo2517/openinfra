@@ -581,6 +581,46 @@ mod lease {
         );
     }
 
+    /// ADR-045 Amendment 9: a lease of `create_lease` with a funded escrow,
+    /// closed by another account once it is old enough.
+    #[benchmark]
+    fn close_unstarted_lease() {
+        setup_candidates::<T>(1);
+        let provider = pallet_scheduling::SchedulableProviders::<T>::get()[0].clone();
+        let caller = whitelisted_caller::<T::AccountId>();
+        let consumer: T::AccountId = account("consumer", 0, 0);
+        T::endow_account(&consumer, BENCH_ENDOWMENT);
+        let lease_id = 1;
+        assert_ok!(pallet_openinfra_lease::Pallet::<T>::create_lease(
+            RawOrigin::Signed(consumer.clone()).into(),
+            lease_id,
+            provider.clone(),
+            [1; 32],
+            <T as pallet_openinfra_lease::Config>::MaxDuration::get(),
+        ));
+        let limits = pallet_escrow::UsageLimits {
+            cpu_millicores: 1_000,
+            ram_mb: 1_024,
+            storage_gb: 1,
+            network_mb_per_second: 1,
+        };
+        crate::fund_lease_escrow::<T>(&consumer, lease_id, provider, limits);
+        frame_system::Pallet::<T>::set_block_number(
+            frame_system::Pallet::<T>::block_number()
+                + <T as pallet_openinfra_lease::Config>::UnstartedTimeout::get(),
+        );
+
+        #[extrinsic_call]
+        _(RawOrigin::Signed(caller), lease_id);
+
+        assert_eq!(
+            pallet_escrow::Escrows::<T>::get(lease_id)
+                .expect("the escrow stays on record")
+                .state,
+            pallet_escrow::EscrowState::Refunded
+        );
+    }
+
     /// An `Active` scheduled lease that is also a mesh member, so that a
     /// terminal transition removes the delivery locators, releases the
     /// capacity and leaves the network. Returns (consumer, lease id).

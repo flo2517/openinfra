@@ -831,3 +831,53 @@ mailbox, and only the pull path opens it.
 
 - Test 6 reads: "superseded by Amendment 5; the pull-path tests above cover the property".
 - Rollback (ADR-012 §7) is unchanged: the push path keeps its v1 behaviour until it is removed.
+
+## Amendment 9: a lease of `create_lease` that never started can be closed (Proposed, 2026-12-24)
+
+Refs #1116.
+
+### The gap
+
+A lease the scheduler created has two ways out before it starts: the tenant's `cancel_unstarted_lease`
+(Amendment 7) and anyone's `abandon_unstarted_lease`. Both read its scheduling record. A lease of
+`create_lease` has no such record, and no call closes it before its `end`.
+
+What such a lease holds, checked in the code and in the tests:
+
+| Held | Scheduled lease | Lease of `create_lease` |
+| --- | --- | --- |
+| Provider's CPU, RAM, storage, GPU | yes | no |
+| Scheduling deposit, pending slot | yes | no |
+| The tenant's escrow, if funded | yes | yes, until `RefundWindow` after the funding |
+
+It can also still be activated until `end`.
+
+### The rule
+
+A new signed call, `Lease::close_unstarted_lease(lease_id)`, accepted when all of these hold:
+
+1. The id is below 2^32 (`create_lease`'s range). A scheduled lease keeps its own two calls.
+2. The lease is `Created` and its `end` has not come.
+3. The caller is its consumer, or the lease is at least `UnstartedTimeout` blocks old. The runtime sets
+   `UnstartedTimeout` to `DeploymentTimeout` (4096 blocks, about 3.4 h), so both kinds of lease wait the
+   same time.
+
+It sets `end` to the current block and keeps the state `Created`, as abandoning and cancelling do.
+`activate_lease` and `fund_escrow` then refuse the lease. The state is not `Completed` or `Expired`: those two
+mean that the lease ran, and the escrow would accept statements for it.
+
+A `Funded` escrow is closed in the same dispatch and the reservation returns to the payer. A `Disputed` one
+keeps its ruling. While escrow is paused no money moves, and the tenant takes the refund itself afterwards.
+
+The caller pays the normal fee. Nothing is burned: nobody else's capacity was held.
+
+### What this does not change
+
+No storage changes and there is no migration. A lease whose `end` passed by itself needs no closing: it can no
+longer be activated, and its escrow is refundable after the window.
+
+### Tests
+
+The consumer closes at once, anyone else only from the timeout on. Refused for a scheduled id, an `Active`,
+`Disputed` or `Completed` lease, one past its `end`, and a second time. The escrow comes back whole and the
+provider receives nothing; a paused escrow is refundable later; a disputed one is untouched.

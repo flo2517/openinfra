@@ -67,6 +67,8 @@ struct HookState {
     /// shape (the real deposit/pending semantics are
     /// pallet-scheduling's own job to verify).
     scheduling_releases: std::collections::HashSet<u64>,
+    /// The lease ids `closed_unstarted` was called with, in order.
+    closed_unstarted: Vec<u64>,
 }
 
 thread_local! {
@@ -119,6 +121,9 @@ impl OnLeaseTerminal<AccountId, u64> for FakeOnLeaseTerminal {
     fn release_scheduling(lease_id: u64) {
         HOOK_STATE.with(|s| s.borrow_mut().scheduling_releases.insert(lease_id));
     }
+    fn closed_unstarted(lease_id: u64) {
+        HOOK_STATE.with(|s| s.borrow_mut().closed_unstarted.push(lease_id));
+    }
 }
 
 frame_support::ord_parameter_types! {
@@ -145,6 +150,9 @@ impl WeightInfo for TestWeightInfo {
     fn request_completion() -> Weight {
         Weight::from_parts(10_000, 0)
     }
+    fn close_unstarted_lease() -> Weight {
+        Weight::from_parts(10_000, 0)
+    }
 }
 
 impl Config for Test {
@@ -154,6 +162,7 @@ impl Config for Test {
     type ProviderLookup = EligibleProviders;
     type OnLeaseTerminal = FakeOnLeaseTerminal;
     type MaxDuration = ConstU64<100>;
+    type UnstartedTimeout = ConstU64<8>;
     type WeightInfo = TestWeightInfo;
 }
 
@@ -897,5 +906,84 @@ fn request_completion_takes_a_started_lease_once() {
             Lease::request_completion(RuntimeOrigin::signed(1), 404),
             Error::<Test>::LeaseNotFound
         );
+    });
+}
+
+#[test]
+fn an_unstarted_lease_closes_for_its_consumer_at_once_and_for_anyone_later() {
+    new_test_ext().execute_with(|| {
+        reset_hooks();
+        let close =
+            |who, lease_id| Lease::close_unstarted_lease(RuntimeOrigin::signed(who), lease_id);
+        let closed = || HOOK_STATE.with(|s| s.borrow().closed_unstarted.clone());
+        create(); // Lease 7, blocks 10 to 30.
+        assert_ok!(Lease::create_lease(
+            RuntimeOrigin::signed(1),
+            8,
+            2,
+            [3; 32],
+            20
+        ));
+
+        // Before the timeout only the consumer may: not the provider, not
+        // another account.
+        System::set_block_number(17);
+        for other in [2, 50] {
+            assert_noop!(close(other, 7), Error::<Test>::UnstartedTimeoutNotElapsed);
+        }
+        assert_ok!(close(1, 7));
+        System::assert_last_event(Event::LeaseClosedUnstarted { lease_id: 7 }.into());
+        let lease = Lease::leases(7).unwrap();
+        assert_eq!((lease.state, lease.end), (LeaseState::Created, 17));
+        assert_noop!(
+            Lease::activate_lease(RuntimeOrigin::signed(2), 7),
+            Error::<Test>::LeaseEnded
+        );
+        assert_noop!(close(1, 7), Error::<Test>::LeaseEnded);
+
+        // From the timeout on, anyone.
+        System::set_block_number(18);
+        assert_ok!(close(50, 8));
+        assert_eq!(closed(), [7, 8]);
+        HOOK_STATE.with(|s| {
+            let st = s.borrow();
+            assert_eq!((st.releases, st.terminal_records), (0, 0));
+        });
+    });
+}
+
+#[test]
+fn only_an_unstarted_lease_of_create_lease_closes_that_way() {
+    new_test_ext().execute_with(|| {
+        reset_hooks();
+        let close = |lease_id| Lease::close_unstarted_lease(RuntimeOrigin::signed(1), lease_id);
+        assert_noop!(close(7), Error::<Test>::LeaseNotFound);
+        assert_noop!(
+            Lease::close_unstarted_lease(RuntimeOrigin::root(), 7),
+            DispatchError::BadOrigin
+        );
+        let scheduled = crate::RESERVED_ID_BASE;
+        assert_ok!(Lease::create_lease_internal(1, scheduled, 2, [3; 32], 20));
+        assert_noop!(close(scheduled), Error::<Test>::LeaseIdReserved);
+
+        create();
+        assert_ok!(set_state(7, LeaseState::Active));
+        assert_noop!(close(7), Error::<Test>::InvalidStateTransition);
+        assert_ok!(set_state(7, LeaseState::Disputed));
+        assert_noop!(close(7), Error::<Test>::InvalidStateTransition);
+        assert_ok!(set_state(7, LeaseState::Completed));
+        assert_noop!(close(7), Error::<Test>::InvalidStateTransition);
+
+        // One whose term ran out by itself is closed already.
+        assert_ok!(Lease::create_lease(
+            RuntimeOrigin::signed(1),
+            9,
+            2,
+            [3; 32],
+            20
+        ));
+        System::set_block_number(30);
+        assert_noop!(close(9), Error::<Test>::LeaseEnded);
+        HOOK_STATE.with(|s| assert!(s.borrow().closed_unstarted.is_empty()));
     });
 }

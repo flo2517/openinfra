@@ -221,9 +221,10 @@ impl FinalityTracker {
 /// (ADR-049 Amendment 7). 41/26 -> 42/27: submit_proof is removed (ADR-047
 /// Amendment 6); this Agent never signed it. 42/27 -> 43/28: storage
 /// commitments and the validators' service addresses (ADR-080); this Agent
-/// signs none of their calls yet.
-pub const EXPECTED_SPEC_VERSION: u32 = 43;
-pub const EXPECTED_TRANSACTION_VERSION: u32 = 28;
+/// signs none of their calls yet. 43/28 -> 44/29: pallet-lease's
+/// close_unstarted_lease (ADR-045 Amendment 9); this Agent never signs it.
+pub const EXPECTED_SPEC_VERSION: u32 = 44;
+pub const EXPECTED_TRANSACTION_VERSION: u32 = 29;
 
 /// The runtime version pair an Agent build was compiled for (see
 /// [`EXPECTED_SPEC_VERSION`]/[`EXPECTED_TRANSACTION_VERSION`]): what a source

@@ -186,10 +186,26 @@ pub fn no_delivery() -> pallet_scheduling::BoundedDelivery {
 /// Funds an escrow on `lease_id`, scheduled by `consumer`.
 pub fn fund_scheduled_escrow<T: Config>(consumer: &T::AccountId, lease_id: u64) {
     let record = pallet_scheduling::ScheduledLeases::<T>::get(lease_id).expect("setup recorded");
+    let limits = pallet_escrow::UsageLimits {
+        cpu_millicores: record.cpu,
+        ram_mb: record.ram,
+        storage_gb: record.storage,
+        network_mb_per_second: 1,
+    };
+    fund_lease_escrow::<T>(consumer, lease_id, record.provider, limits);
+}
+
+/// Funds an escrow of the smallest amount on `consumer`'s lease.
+pub fn fund_lease_escrow<T: Config>(
+    consumer: &T::AccountId,
+    lease_id: u64,
+    provider: T::AccountId,
+    limits: pallet_escrow::UsageLimits,
+) {
     frame_support::assert_ok!(pallet_escrow::Pallet::<T>::fund_escrow(
         frame_system::RawOrigin::Signed(consumer.clone()).into(),
         lease_id,
-        record.provider,
+        provider,
         <T as pallet_escrow::Config>::MinEscrowAmount::get(),
         pallet_escrow::PriceSchedule {
             cpu_core_second: 1,
@@ -198,12 +214,7 @@ pub fn fund_scheduled_escrow<T: Config>(consumer: &T::AccountId, lease_id: u64) 
             network_mb: 0,
         },
         1,
-        pallet_escrow::UsageLimits {
-            cpu_millicores: record.cpu,
-            ram_mb: record.ram,
-            storage_gb: record.storage,
-            network_mb_per_second: 1,
-        },
+        limits,
     ));
 }
 

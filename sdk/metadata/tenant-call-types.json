@@ -13,7 +13,8 @@
     {"pallet": "Lease", "pallet_index": 12, "name": "expire_lease", "index": 4, "args": [{"name": "lease_id", "type": 6}]},
     {"pallet": "Lease", "pallet_index": 12, "name": "dispute_lease", "index": 5, "args": [{"name": "lease_id", "type": 6}, {"name": "reason_hash", "type": 1}]},
     {"pallet": "Lease", "pallet_index": 12, "name": "resolve_lease_dispute", "index": 6, "args": [{"name": "lease_id", "type": 6}]},
-    {"pallet": "Lease", "pallet_index": 12, "name": "request_completion", "index": 2, "args": [{"name": "lease_id", "type": 6}]}
+    {"pallet": "Lease", "pallet_index": 12, "name": "request_completion", "index": 2, "args": [{"name": "lease_id", "type": 6}]},
+    {"pallet": "Lease", "pallet_index": 12, "name": "close_unstarted_lease", "index": 7, "args": [{"name": "lease_id", "type": 6}]}
   ],
   "types": {
     "0": {"kind": "composite", "path": "sp_core::crypto::AccountId32", "fields": [{"name": "", "type": 1}]},

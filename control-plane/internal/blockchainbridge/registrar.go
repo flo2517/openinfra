@@ -522,8 +522,10 @@ const (
 	// The bridge never signed it.
 	// spec_version 42 -> 43, transaction_version 27 -> 28: storage commitments and the validators' service
 	// addresses (ADR-080). The bridge signs none of their calls.
-	supportedSpecVersion        = 43
-	supportedTransactionVersion = 28
+	// spec_version 43 -> 44, transaction_version 28 -> 29: pallet-lease's close_unstarted_lease, which
+	// the bridge does not sign.
+	supportedSpecVersion        = 44
+	supportedTransactionVersion = 29
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0
