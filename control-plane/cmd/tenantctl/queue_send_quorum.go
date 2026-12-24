@@ -1,15 +1,19 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc"
@@ -40,6 +44,7 @@ type replicasFile struct {
 type replicaFileEntry struct {
 	Provider    string          `json:"provider"`    // 64 hex characters: the provider's account
 	URL         string          `json:"url"`         // host:port of the replica's queue service
+	LeaseID     uint64          `json:"lease_id"`    // the lease the tenant holds on this replica's provider (QG64)
 	Certificate json.RawMessage `json:"certificate"` // the replica certificate, as the Agent wrote it
 }
 
@@ -47,6 +52,7 @@ type replicaFileEntry struct {
 type replicaRoute struct {
 	entry queuequorum.ReplicaEntry
 	url   string
+	lease uint64
 }
 
 // loadReplicasFile reads the replica list. Every error names the entry and the reason,
@@ -77,6 +83,9 @@ func loadReplicasFile(path string) ([]replicaRoute, error) {
 		if err := checkReplicaURL(e.URL); err != nil {
 			return nil, fmt.Errorf("replica %d (%s): %w", i, e.Provider[:8], err)
 		}
+		if e.LeaseID == 0 {
+			return nil, fmt.Errorf("replica %d (%s): lease_id is required: the node accepts only the lease of its own provider", i, e.Provider[:8])
+		}
 		cert, err := queuereplica.ParseCertificate(e.Certificate)
 		if err != nil {
 			return nil, fmt.Errorf("replica %d (%s): certificate: %w", i, e.Provider[:8], err)
@@ -87,6 +96,7 @@ func loadReplicasFile(path string) ([]replicaRoute, error) {
 		out = append(out, replicaRoute{
 			entry: queuequorum.ReplicaEntry{Provider: provider, Key: cert.NodeKey, Cert: cert, URL: e.URL},
 			url:   e.URL,
+			lease: e.LeaseID,
 		})
 	}
 	return out, nil
@@ -144,6 +154,8 @@ type quorumSendSetup struct {
 }
 
 func (q *quorumSendSetup) close() {
+	// Let the calls still running after the quorum finish before the process exits (QG66).
+	q.producer.Drain(maxQueueTimeout)
 	for _, c := range q.conns {
 		_ = c.Close()
 	}
@@ -154,13 +166,20 @@ func (q *quorumSendSetup) close() {
 // listed, each entry is checked, and fewer than W usable replicas refuses here.
 func openQuorumSend(ctx context.Context, bundle *queueregistry.Bundle, routes []replicaRoute,
 	chainURL string, trust bool, pinsDir string, hasEntries, firstSend bool,
-	walletPath string, acceptGenesis bool, edSeed []byte, genesis [32]byte, leaseID uint64, ttl time.Duration, now func() time.Time) (*quorumSendSetup, error) {
+	walletPath string, acceptGenesis bool, edSeed []byte, genesis [32]byte, ttl time.Duration, now func() time.Time) (*quorumSendSetup, error) {
 	if err := checkStoredGenesis(walletPath, genesis, acceptGenesis); err != nil {
 		return nil, err
 	}
+	if len(routes) == 0 {
+		return nil, errors.New("the replica list is empty")
+	}
 	key := ed25519.NewKeyFromSeed(edSeed)
-	sign := func(provider [32]byte, method string, body []byte) (map[string]string, error) {
-		return callerauth.SignedHeaders(key, genesis, provider, method, leaseID, ttl, now(), callerauth.GRPCFrame(body))
+	sign := func(provider [32]byte, lease uint64, method string, body []byte) (map[string]string, error) {
+		return callerauth.SignedHeaders(key, genesis, provider, method, lease, ttl, now(), callerauth.GRPCFrame(body))
+	}
+	leaseOf := map[[32]byte]uint64{}
+	for _, r := range routes {
+		leaseOf[r.entry.Provider] = r.lease
 	}
 	if err := bundle.Verify(); err != nil {
 		return nil, fmt.Errorf("--bundle-file: %w", err)
@@ -172,8 +191,15 @@ func openQuorumSend(ctx context.Context, bundle *queueregistry.Bundle, routes []
 	if err := checkChainTrust(endpoints, trust, os.Stderr); err != nil {
 		return nil, err
 	}
+	if len(endpoints) > 1 {
+		// The chain reads go to the first endpoint only (QG69): say so, rather than imply a failover.
+		fmt.Fprintf(os.Stderr, "warning: %d chain endpoints given; the reads use the first one only\n", len(endpoints))
+	}
 	rpc, err := blockchainbridge.NewRPCClient(endpoints[0], &http.Client{Timeout: 10 * time.Second})
 	if err != nil {
+		return nil, err
+	}
+	if err := checkRPCGenesis(queueregistry.NewHTTPRPC(endpoints[0]), genesis); err != nil {
 		return nil, err
 	}
 	reg, err := blockchainbridge.NewReadOnlyRegistrar(rpc)
@@ -197,6 +223,9 @@ func openQuorumSend(ctx context.Context, bundle *queueregistry.Bundle, routes []
 	resolved, err := queuequorum.ResolveReplicas(ctx, genesis, bundle.QueueID, bundle.Policy, entries, reader, now(), queuequorum.SignedW)
 	if err != nil {
 		return nil, err
+	}
+	if bundle.Version != resolved.Snapshot.Record.Version {
+		return nil, fmt.Errorf("the bundle is version %d, the chain's record is version %d: refusing (QG67)", bundle.Version, resolved.Snapshot.Record.Version)
 	}
 	if d := now().Sub(resolved.Snapshot.BlockTime); d > maxClockSkew || d < -maxClockSkew {
 		return nil, fmt.Errorf("the producer's clock is %s away from the finalized block's time: refusing to run", d)
@@ -226,7 +255,7 @@ func openQuorumSend(ctx context.Context, bundle *queueregistry.Bundle, routes []
 		}
 		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds),
 			grpc.WithUnaryInterceptor(callerAuthInterceptor(func(method string, body []byte) (map[string]string, error) {
-				return sign(r.Provider, method, body)
+				return sign(r.Provider, leaseOf[r.Provider], method, body)
 			})))
 		if err != nil {
 			setup.close()
@@ -246,9 +275,10 @@ func openQuorumSend(ctx context.Context, bundle *queueregistry.Bundle, routes []
 	return setup, nil
 }
 
-// quorumTransport turns the pending AppendRequest into a quorum append. A nil error means the
-// quorum (W of R) confirmed the entry; the answer is then "stored".
-func quorumTransport(p *queuequorum.SignedProducer) func(context.Context, *queuev1.AppendRequest) (string, error) {
+// quorumTransport turns the pending AppendRequest into a quorum append. A quorum (W of R)
+// confirmed is a success, even with a replica that answered a different entry at this sequence
+// (QG65): that replica is named in a warning. Without a quorum the send fails and stays pending.
+func quorumTransport(p *queuequorum.SignedProducer, out io.Writer) func(context.Context, *queuev1.AppendRequest) (string, error) {
 	return func(ctx context.Context, req *queuev1.AppendRequest) (string, error) {
 		e, err := entryFromRequest(req)
 		if err != nil {
@@ -258,11 +288,32 @@ func quorumTransport(p *queuequorum.SignedProducer) func(context.Context, *queue
 		if err != nil {
 			return "", err
 		}
-		if len(res.Forked) > 0 {
-			return "", fmt.Errorf("replicas %v hold another entry at this sequence (a fork); the queue stays stuck", res.Forked)
+		for _, name := range res.Forked {
+			fmt.Fprintf(out, "warning: replica %s answered a different entry at this sequence (a fork); the quorum of %d stored the entry\n", name, len(res.Acked))
 		}
 		return "stored", nil
 	}
+}
+
+// checkRPCGenesis compares the chain's own genesis block hash with the one the command was given
+// (QG69), as the other signing commands do.
+func checkRPCGenesis(rpc queueregistry.RPC, want [32]byte) error {
+	raw, err := rpc.Call("chain_getBlockHash", 0)
+	if err != nil {
+		return fmt.Errorf("read the chain's genesis: %w", err)
+	}
+	var hash string
+	if err := json.Unmarshal(raw, &hash); err != nil {
+		return fmt.Errorf("read the chain's genesis: %w", err)
+	}
+	got, err := hex.DecodeString(strings.TrimPrefix(hash, "0x"))
+	if err != nil || len(got) != 32 {
+		return errors.New("read the chain's genesis: not a 32-byte hash")
+	}
+	if !bytes.Equal(got, want[:]) {
+		return fmt.Errorf("the node reports genesis %x, but --genesis-hex is %x: refusing to send", got, want)
+	}
+	return nil
 }
 
 func entryFromRequest(req *queuev1.AppendRequest) (queueentry.Entry, error) {

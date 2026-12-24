@@ -7,10 +7,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -142,12 +142,22 @@ func writeCertFile(t *testing.T, path string, c queuereplica.Certificate) {
 	}
 }
 
+// dialOpts changes one replica's calls for a test: a delay before each call, and a count of
+// the calls that completed.
+type dialOpts struct {
+	delay time.Duration
+	done  *atomic.Int32
+}
+
 // signedDial dials one replica; each call carries the tenant's signed headers for that replica.
-func signedDial(t *testing.T, addr string, key ed25519.PrivateKey, genesis, provider [32]byte) *grpc.ClientConn {
+func signedDial(t *testing.T, addr string, key ed25519.PrivateKey, genesis, provider [32]byte, opts dialOpts) *grpc.ClientConn {
 	t.Helper()
 	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn,
-			invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+			invoker grpc.UnaryInvoker, opts2 ...grpc.CallOption) error {
+			if opts.delay > 0 {
+				time.Sleep(opts.delay)
+			}
 			msg := req.(proto.Message)
 			body, err := proto.Marshal(msg)
 			if err != nil {
@@ -161,7 +171,11 @@ func signedDial(t *testing.T, addr string, key ed25519.PrivateKey, genesis, prov
 			for k, v := range headers {
 				pairs = append(pairs, k, v)
 			}
-			return invoker(metadata.AppendToOutgoingContext(ctx, pairs...), method, req, reply, cc, opts...)
+			err = invoker(metadata.AppendToOutgoingContext(ctx, pairs...), method, req, reply, cc, opts2...)
+			if err == nil && opts.done != nil {
+				opts.done.Add(1)
+			}
+			return err
 		}))
 	if err != nil {
 		t.Fatal(err)
@@ -170,7 +184,26 @@ func signedDial(t *testing.T, addr string, key ed25519.PrivateKey, genesis, prov
 	return conn
 }
 
-func TestFiveRealNodesConfirmAndToleranceIsTwo(t *testing.T) {
+// fiveEnv is a running five-node queue with a producer on it, as tenantctl queue send builds one.
+type fiveEnv struct {
+	nodes      []*replicaNode
+	sp         *queuequorum.SignedProducer
+	producer   *compositesig.PrivateKey
+	queueID    [32]byte
+	genesis    [32]byte
+	owner      [32]byte
+	commitment [32]byte
+	rec        queueregistry.Record
+	reader     fakeKeysReader
+	tenant     ed25519.PrivateKey
+	done       []*atomic.Int32
+	prev       [32]byte
+}
+
+// newFive starts five real replicas and a producer for them. producerVersion is the version the
+// producer holds; the chain's record is version 1. far, when >= 0, delays that replica's calls.
+func newFive(t *testing.T, producerVersion uint32, far int) *fiveEnv {
+	t.Helper()
 	genesis := [32]byte{7}
 	ownerKey, err := compositesig.GenerateKey(compositesig.Composite65)
 	if err != nil {
@@ -190,8 +223,6 @@ func TestFiveRealNodesConfirmAndToleranceIsTwo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The replica set is the five providers' accounts. The providers' keys come first, so the
-	// bundle carries the set; startFiveNodes then makes each provider's key file and certificate.
 	provKeys := make([]ed25519.PrivateKey, queuequorum.SignedReplicas)
 	accounts := make([][32]byte, queuequorum.SignedReplicas)
 	for i := range provKeys {
@@ -212,6 +243,8 @@ func TestFiveRealNodesConfirmAndToleranceIsTwo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var qid32 [32]byte
+	copy(qid32[:], queueID[:])
 	commitment := tenantclient.QueueCommitment(queueID[:], owner, replicaSet, policyHash)
 	bundle, err := queueregistry.NewBundle(ownerKey, nonce, 1, policy, replicaSet)
 	if err != nil {
@@ -221,8 +254,6 @@ func TestFiveRealNodesConfirmAndToleranceIsTwo(t *testing.T) {
 	reg := fakeRegistry{rec: rec, height: 100}
 	nodes := startFiveNodes(t, genesis, reg, fakeLeases{consumer: consumer}, bundle, provKeys)
 
-	// The producer side: resolve the list against the record, then dial each replica with the
-	// tenant's signed headers. This is the path tenantctl queue send takes after it reads files.
 	keys := map[[32]byte][32]byte{}
 	entries := make([]queuequorum.ReplicaEntry, 0, len(nodes))
 	byProvider := map[[32]byte]*replicaNode{}
@@ -232,80 +263,160 @@ func TestFiveRealNodesConfirmAndToleranceIsTwo(t *testing.T) {
 		byProvider[n.provider] = n
 	}
 	reader := fakeKeysReader{rec: rec, keys: keys, height: 100}
-	ctx := context.Background()
-	resolved, err := queuequorum.ResolveReplicas(ctx, genesis, queueID[:], policy, entries, reader, time.Now(), queuequorum.SignedW)
+	resolved, err := queuequorum.ResolveReplicas(context.Background(), genesis, queueID[:], policy, entries, reader, time.Now(), queuequorum.SignedW)
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
+	env := &fiveEnv{nodes: nodes, producer: producerKey, queueID: qid32, genesis: genesis, owner: owner,
+		commitment: commitment, rec: rec, reader: reader, tenant: tenantPriv}
 	for i := range resolved.Replicas {
 		r := &resolved.Replicas[i]
 		n := byProvider[r.Provider]
-		r.Client = queuev1.NewQueueServiceClient(signedDial(t, n.addr, tenantPriv, genesis, n.provider))
+		idx := -1
+		for j, m := range nodes {
+			if m == n {
+				idx = j
+			}
+		}
+		done := &atomic.Int32{}
+		env.done = append(env.done, done)
+		opts := dialOpts{done: done}
+		if idx == far {
+			opts.delay = 300 * time.Millisecond
+		}
+		r.Client = queuev1.NewQueueServiceClient(signedDial(t, n.addr, tenantPriv, genesis, n.provider, opts))
 	}
-	pins, err := queuequorum.OpenPins(t.TempDir(), genesis, queueID[:], 1, false)
+	pins, err := queuequorum.OpenPins(t.TempDir(), genesis, queueID[:], producerVersion, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	pins.AllowNewVersion()
-	sp, err := queuequorum.NewSignedProducer(true, genesis, queueID[:], owner, commitment, 1, resolved.Replicas, queuequorum.SignedW, pins, reader)
+	sp, err := queuequorum.NewSignedProducer(true, genesis, queueID[:], owner, commitment, producerVersion, resolved.Replicas, queuequorum.SignedW, pins, reader)
 	if err != nil {
 		t.Fatal(err)
 	}
+	env.sp = sp
+	return env
+}
 
-	producerPub := producerKey.PublicKey()
-	var prev [32]byte
-	send := func(seq uint64, payload string) (queuequorum.SignedResult, error) {
-		t.Helper()
-		ct := []byte("ciphertext-" + payload)
-		e := queueentry.Entry{QueueID: queueID[:], ProducerKey: compositesig.ShortID(producerPub), Sequence: seq,
-			PrevEntryHash: prev, PayloadHash: sha256.Sum256([]byte(payload)), CiphertextHash: sha256.Sum256(ct), Deadline: 1000}
-		core, err := queueentry.CoreBytes(e)
-		if err != nil {
-			t.Fatal(err)
-		}
-		sig, err := producerKey.Sign("openinfra-queue-entry-v1", core)
-		if err != nil {
-			t.Fatal(err)
-		}
-		res, err := sp.Append(ctx, e, producerPub, sig, ct)
-		if err == nil {
-			h, err := queueentry.EntryHash(e)
-			if err != nil {
-				t.Fatal(err)
-			}
-			prev = h
-		}
-		return res, err
+// send appends one entry through the producer, as the quorum transport does.
+func (env *fiveEnv) send(t *testing.T, seq uint64, payload string) (queuequorum.SignedResult, error) {
+	t.Helper()
+	ct := []byte("ciphertext-" + payload)
+	producerPub := env.producer.PublicKey()
+	e := queueentry.Entry{QueueID: env.queueID[:], ProducerKey: compositesig.ShortID(producerPub), Sequence: seq,
+		PrevEntryHash: env.prev, PayloadHash: sha256.Sum256([]byte(payload)), CiphertextHash: sha256.Sum256(ct), Deadline: 1000}
+	core, err := queueentry.CoreBytes(e)
+	if err != nil {
+		t.Fatal(err)
 	}
+	sig, err := env.producer.Sign("openinfra-queue-entry-v1", core)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := env.sp.Append(context.Background(), e, producerPub, sig, ct)
+	if err == nil {
+		h, err := queueentry.EntryHash(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env.prev = h
+	}
+	return res, err
+}
 
-	// All five up: confirmed by all of them.
-	res, err := send(1, "one")
+func TestFiveRealNodesConfirmAndToleranceIsTwo(t *testing.T) {
+	env := newFive(t, 1, -1)
+	// All five up: confirmed (the producer returns at W, QG52).
+	res, err := env.send(t, 1, "one")
 	if err != nil {
 		t.Fatalf("five up: %v", err)
 	}
-	// The producer returns at W confirmations (QG52), so five up means at least W, not all five.
 	if len(res.Acked) < queuequorum.SignedW {
 		t.Fatalf("five up: acked %d, want at least %d; failed %v", len(res.Acked), queuequorum.SignedW, res.Failed)
 	}
-
 	// Two down: still confirmed by three, which is W.
-	nodes[0].node.Close()
-	nodes[1].node.Close()
-	res, err = send(2, "two")
+	env.nodes[0].node.Close()
+	env.nodes[1].node.Close()
+	res, err = env.send(t, 2, "two")
 	if err != nil {
 		t.Fatalf("two down must still confirm: %v", err)
 	}
 	if len(res.Acked) < queuequorum.SignedW {
 		t.Fatalf("two down: acked %d, want at least %d; failed %v", len(res.Acked), queuequorum.SignedW, res.Failed)
 	}
-
 	// Three down: refused, not confirmed.
-	nodes[2].node.Close()
-	if _, err := send(3, "three"); err == nil {
+	env.nodes[2].node.Close()
+	if _, err := env.send(t, 3, "three"); err == nil {
 		t.Fatal("three down must refuse the send")
 	}
-	_ = errors.New
-	_ = os.Getenv
-	_ = hex.EncodeToString
-	_ = queuestore.Config{}
+}
+
+// QG65: one replica that answers a different entry at a sequence is a fork; the quorum still
+// stores the entry, and the fork is reported by name rather than failing the send.
+func TestOneForkDoesNotStopTheQueue(t *testing.T) {
+	env := newFive(t, 1, -1)
+	if _, err := env.send(t, 1, "one"); err != nil {
+		t.Fatal(err)
+	}
+	// Give replica 0 a different entry at sequence 2, signed by the same producer.
+	var liarPrev [32]byte
+	liarEntry := queueentry.Entry{QueueID: env.queueID[:], ProducerKey: compositesig.ShortID(env.producer.PublicKey()), Sequence: 2,
+		PrevEntryHash: env.prev, PayloadHash: sha256.Sum256([]byte("liar")), CiphertextHash: sha256.Sum256([]byte("liar-ct")), Deadline: 1000}
+	_ = liarPrev
+	core, err := queueentry.CoreBytes(liarEntry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := env.producer.Sign("openinfra-queue-entry-v1", core)
+	if err != nil {
+		t.Fatal(err)
+	}
+	liar := queuev1.NewQueueServiceClient(signedDial(t, env.nodes[0].addr, env.tenant, env.genesis, env.nodes[0].provider, dialOpts{}))
+	if _, err := liar.Append(context.Background(), &queuev1.AppendRequest{QueueId: env.queueID[:],
+		ProducerKey: liarEntry.ProducerKey[:], Sequence: 2, PrevEntryHash: env.prev[:], PayloadHash: liarEntry.PayloadHash[:],
+		CiphertextHash: liarEntry.CiphertextHash[:], Deadline: 1000, CompositePublicKey: env.producer.PublicKey(),
+		ProducerSignature: sig, Ciphertext: []byte("liar-ct")}); err != nil {
+		t.Fatalf("the liar's own entry must store: %v", err)
+	}
+	res, err := env.send(t, 2, "two")
+	if err != nil {
+		t.Fatalf("a quorum with one fork must succeed: %v", err)
+	}
+	if len(res.Acked) < queuequorum.SignedW {
+		t.Fatalf("the quorum must still confirm, acked %d", len(res.Acked))
+	}
+	// The producer returns at W, so a fork that answers after the return is not in res.Forked;
+	// the producer logs it by name (QG57). A fork that arrives first is in res.Forked, and the
+	// transport names it in the warning. Either way the send succeeds.
+	if len(res.Forked) > 0 && res.Forked[0] != hex.EncodeToString(env.nodes[0].provider[:]) {
+		t.Fatalf("a fork must name replica 0, got %v", res.Forked)
+	}
+	env.sp.Drain(5 * time.Second)
+}
+
+// QG66: the producer returns at W, but a slow replica's call must finish before the caller exits.
+func TestFarReplicaFinishesBeforeTheCallerExits(t *testing.T) {
+	env := newFive(t, 1, 4)
+	res, err := env.send(t, 1, "one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Acked) < queuequorum.SignedW {
+		t.Fatalf("acked %d", len(res.Acked))
+	}
+	if !env.sp.Drain(5 * time.Second) {
+		t.Fatal("the in-flight calls did not finish in time")
+	}
+	if env.done[4].Load() != 1 {
+		t.Fatalf("the far replica finished %d calls after drain, want 1", env.done[4].Load())
+	}
+}
+
+// QG67: a producer that holds another version than the chain's record refuses to send.
+func TestStaleVersionRefusesTheSend(t *testing.T) {
+	env := newFive(t, 2, -1)
+	if _, err := env.send(t, 1, "one"); err == nil {
+		t.Fatal("a version the chain does not hold must refuse the send")
+	}
 }

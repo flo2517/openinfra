@@ -377,9 +377,6 @@ func runQueueSend(args []string, out io.Writer) error {
 
 	var transport func(context.Context, *queuev1.AppendRequest) (string, error)
 	if quorum {
-		if *leaseID == 0 {
-			return errors.New("--lease-id is required with --replicas-file")
-		}
 		routes, err := loadReplicasFile(*replicasPath)
 		if err != nil {
 			return err
@@ -395,14 +392,16 @@ func runQueueSend(args []string, out io.Writer) error {
 		if dir == "" {
 			dir = filepath.Dir(*walletPath)
 		}
-		hasEntries := st.Sequence > 0 || st.Pending != nil
-		setup, err := openQuorumSend(ctx, bundle, routes, *chainRPC, *trustRPC, dir, hasEntries, *firstSend,
-			*walletPath, *acceptGenesis, edSeed, genesis, *leaseID, *ttl, time.Now)
+		// Pins are written before anything is sent, so a pending first entry with no pin file was
+		// never sent: it is not a reason to refuse (QG68).
+		hasEntries := st.Sequence > 0
+		setup, err := openQuorumSend(ctx, bundle, routes, *chainRPC, *trustRPC, dir, hasEntries, *firstSend || st.Sequence == 0,
+			*walletPath, *acceptGenesis, edSeed, genesis, *ttl, time.Now)
 		if err != nil {
 			return err
 		}
 		defer setup.close()
-		transport = quorumTransport(setup.producer)
+		transport = quorumTransport(setup.producer, out)
 	} else {
 		qf := &queueFlags{wallet: *walletPath, agent: *agent, genesisHex: *genesisHex, acceptGenesis: *acceptGenesis,
 			providerHex: *providerHex, leaseID: *leaseID, ttl: *ttl,

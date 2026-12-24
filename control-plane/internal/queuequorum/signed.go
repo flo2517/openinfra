@@ -74,6 +74,9 @@ type KeyReader interface {
 // replica has one lane (QG56): an entry is sent to a replica only after the previous call to it
 // has returned, bounded by one timeout, and at most MaxWaiting entries are held per replica (QG60).
 type SignedProducer struct {
+	// inflight counts the replica calls Append started, including those still running after
+	// Append returned at its quorum (QG66). Drain waits for them.
+	inflight   sync.WaitGroup
 	Genesis    [32]byte
 	QueueID    []byte
 	Owner      [32]byte
@@ -243,7 +246,11 @@ func (p *SignedProducer) Append(ctx context.Context, e queueentry.Entry, produce
 			continue
 		}
 		started++
-		go p.sendOne(callCtx, r, req, entryHash, e.Sequence, results)
+		p.inflight.Add(1)
+		go func(r SignedReplica) {
+			defer p.inflight.Done()
+			p.sendOne(callCtx, r, req, entryHash, e.Sequence, results)
+		}(r)
 	}
 
 	var replies []queuestore.ReplicaReply
@@ -274,6 +281,22 @@ func (p *SignedProducer) Append(ctx context.Context, e queueentry.Entry, produce
 	sortResult(&res)
 	return res, fmt.Errorf("%w: %d valid signed confirmations, need %d; failed %s; forked %v",
 		queuestore.ErrNoQuorum, len(res.Acked), p.W, failedNames(res.Failed), res.Forked)
+}
+
+// Drain waits up to wait for the replica calls Append left running after it reached its quorum
+// (QG66). A caller that exits before Drain returns cuts those calls; each has its own time limit.
+func (p *SignedProducer) Drain(wait time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		p.inflight.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return true
+	case <-time.After(wait):
+		return false
+	}
 }
 
 // sendOne runs in its own goroutine. It waits for the replica's lane (QG56), refuses at once when
@@ -320,6 +343,9 @@ func (p *SignedProducer) checkSnapshot(snap Snapshot) error {
 	}
 	if snap.Record.Commitment != p.Commitment {
 		return errors.New("the queue's commitment on the finalized chain is not the one this producer holds (QG61)")
+	}
+	if snap.Record.Version != p.Version {
+		return fmt.Errorf("the queue's version on the finalized chain is %d, this producer holds %d (QG67)", snap.Record.Version, p.Version)
 	}
 	if skew := p.now().Sub(snap.BlockTime); skew > MaxClockSkew || skew < -MaxClockSkew {
 		return fmt.Errorf("the finalized block's time is %s from the producer's clock: refusing (QG63)", skew)
