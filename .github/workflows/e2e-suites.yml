@@ -171,7 +171,7 @@ jobs:
           [[ ${#names[@]} -gt 0 ]] || { echo "e2e-suites: no suites requested" >&2; exit 1; }
           onchain=false
           for n in "${names[@]}"; do
-            case "$n" in 60-*|70-*|86-*|90-*|91-*|99-*) onchain=true ;; esac
+            case "$n" in 60-*|70-*|86-*|90-*|91-*|98-*|99-*) onchain=true ;; esac
           done
           # Suite 90 places its K9 workload on the Compose Agent, and the chain can
           # only choose an Agent with an offer: pull mode publishes one.
@@ -506,7 +506,7 @@ jobs:
           done
           onchain=false
           for n in "${names[@]}"; do
-            case "$n" in 60-*|70-*|86-*|90-*|91-*|99-*) onchain=true ;; esac
+            case "$n" in 60-*|70-*|86-*|90-*|91-*|98-*|99-*) onchain=true ;; esac
           done
           # Suite 90 places its K9 workload on the Compose Agent, and the chain can
           # only choose an Agent with an offer: pull mode publishes one.
