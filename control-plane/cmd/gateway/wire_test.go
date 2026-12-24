@@ -31,6 +31,11 @@ func (f *fakeChain) ReadHead(context.Context) (string, error) { return f.head, n
 func (f *fakeChain) HeaderNumberAt(context.Context, string) (uint64, error) {
 	return f.number, nil
 }
+
+// ChainTimeAt is the chain's clock for these tests: a fixed instant, so a view is not stale by the clock.
+func (f *fakeChain) ChainTimeAt(context.Context, string) (time.Time, error) {
+	return time.Now(), nil
+}
 func (f *fakeChain) ReplicaLeasesAt(context.Context, string, [32]byte, [32]byte) ([]uint64, bool, error) {
 	return []uint64{7}, true, nil
 }

@@ -125,6 +125,13 @@ pub fn resolvers(resolv_conf: &str) -> Vec<IpAddr> {
 /// the previous table in one transaction. `allow` opens ranges to workloads,
 /// both on the host and beyond it; `dns` opens port 53 only.
 pub fn ruleset(allow: &[Cidr], dns: &[IpAddr]) -> String {
+    ruleset_for_vms(allow, dns, None)
+}
+
+/// VH16: `vm_uids` is the id range the VMs' VMMs run as. A VMM runs on the host, so the workload
+/// rules for containers do not cover it: its own traffic is refused by uid. A guest reaches the host
+/// only through its tap, which the forward and input rules already refuse.
+pub fn ruleset_for_vms(allow: &[Cidr], dns: &[IpAddr], vm_uids: Option<(u32, u32)>) -> String {
     let mut shared = vec!["ct state established,related accept".to_string()];
     for server in dns {
         shared.push(format!(
@@ -173,10 +180,19 @@ pub fn ruleset(allow: &[Cidr], dns: &[IpAddr]) -> String {
             rules.join("\n    ")
         )
     };
+    let output = vm_uids
+        .map(|(first, last)| {
+            format!(
+                "  chain output {{\n    type filter hook output priority filter - 10; policy accept;\n    \
+                 meta skuid {first}-{last} {reject}\n  }}\n"
+            )
+        })
+        .unwrap_or_default();
     format!(
-        "table inet {TABLE_NAME}\ndelete table inet {TABLE_NAME}\ntable inet {TABLE_NAME} {{\n{}{}}}\n",
+        "table inet {TABLE_NAME}\ndelete table inet {TABLE_NAME}\ntable inet {TABLE_NAME} {{\n{}{}{}}}\n",
         chain("forward", &forward),
-        chain("input", &input)
+        chain("input", &input),
+        output
     )
 }
 
@@ -265,5 +281,21 @@ mod tests {
         assert_eq!(found, vec!["192.168.1.1".parse::<IpAddr>().expect("ip")]);
         assert!(ruleset(&[], &found)
             .contains("meta l4proto { tcp, udp } ip daddr 192.168.1.1 th dport 53 accept"));
+    }
+}
+
+#[cfg(test)]
+mod vm_uid_tests {
+    use super::*;
+
+    // VH16: the VMMs' uid range is refused on the output chain; without the range there is no such chain.
+    #[test]
+    fn the_vm_uid_range_is_refused_on_output_and_absent_without_it() {
+        let with = ruleset_for_vms(&[], &[], Some((1_500_000_000, 1_500_000_063)));
+        assert!(with.contains("chain output"));
+        assert!(
+            with.contains("meta skuid 1500000000-1500000063 reject with icmpx admin-prohibited")
+        );
+        assert!(!ruleset(&[], &[]).contains("chain output"));
     }
 }

@@ -107,10 +107,12 @@ func (g *gate) Accept() (net.Conn, error) {
 			return &guest{Conn: conn, gate: g, sources: sources, pending: true}, nil
 		}
 		g.mu.Unlock()
-		_ = conn.Close()
+		// The refusal is recorded before the close can be seen: a node that saw its
+		// connection closed must find the refusal already counted.
 		if full {
 			g.full()
 		}
+		_ = conn.Close()
 	}
 }
 

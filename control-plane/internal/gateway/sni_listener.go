@@ -382,8 +382,6 @@ func (l *SNIListener) handle(client net.Conn) {
 	// It is an absolute cap on the connection's life; idle and lifetime limits of
 	// the route are then enforced by the splice.
 	_ = client.SetReadDeadline(time.Now().Add(defaultSNIMaxLifetime))
-
-	_ = client.SetReadDeadline(time.Now().Add(defaultSNIMaxLifetime))
 	sc, gw, ok := l.admitRoute(name, src, client)
 	if !ok {
 		return // unknown, withdrawn, stopped or over a cap: silent, like a malformed hello
@@ -391,7 +389,7 @@ func (l *SNIListener) handle(client net.Conn) {
 	defer l.release(sc)
 	_ = client.SetReadDeadline(time.Now().Add(gw.cfg.MaxLifetime))
 
-	lease, target, err := gw.pickTarget()
+	lease, target, gen, err := gw.pickTarget()
 	if err != nil {
 		return
 	}
@@ -405,6 +403,13 @@ func (l *SNIListener) handle(client net.Conn) {
 		return
 	}
 	defer backend.Close()
+	// Tracked like a plain connection: a lease dropped or re-addressed while this one is open
+	// closes it, and a drop during the dial refuses it (the gateway's connection rules).
+	pc, ok := gw.track(lease, gen, target.Endpoint, client, backend)
+	if !ok {
+		return
+	}
+	defer gw.untrack(pc)
 	// The signed opening comes before the ClientHello is forwarded (Amendment 5, section 3).
 	if target.ContainerPort != 0 {
 		if err := performOpening(backend, gw.cfg.TransportKey, gw.cfg.GatewayAccount, target.Genesis, lease, target); err != nil {

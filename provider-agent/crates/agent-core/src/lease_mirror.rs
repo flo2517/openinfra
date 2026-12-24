@@ -500,8 +500,14 @@ async fn handle(
         other => other,
     };
     match decision {
-        Decision::Status(code) => write_status(stream, code).await,
-        Decision::Lookup { .. } => write_status(stream, 404).await,
+        Decision::Status(code) => {
+            tracing::info!(method, code, "image layers mirror: request refused");
+            write_status(stream, code).await
+        }
+        Decision::Lookup { .. } => {
+            tracing::info!(method, code = 404, "image layers mirror: no such digest");
+            write_status(stream, 404).await
+        }
         Decision::Serve {
             blob,
             digest,
@@ -509,6 +515,13 @@ async fn handle(
         } => {
             // K3: the length comes from the opened handle, and exactly that many bytes are sent.
             let len = blob.size;
+            tracing::info!(
+                method,
+                %digest,
+                len,
+                media = manifest_media_type.as_deref().unwrap_or("-"),
+                "image layers mirror: served"
+            );
             let file = tokio::fs::File::from_std(blob.file);
             let mut head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nDocker-Content-Digest: {digest}\r\nConnection: close\r\n"

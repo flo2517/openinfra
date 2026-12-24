@@ -401,6 +401,17 @@ that hung (a registry that accepts the connection and never answers) held the lo
 pull timeout, so a Stop of another workload on the same Agent waited behind it and could miss its
 deadline.
 
+CP2b (the Agent's pull limits, as they stand now): a deploy whose image must be pulled is answered at once
+with the pulling message while its pull runs in the background, and the Control Plane reads that answer as its own
+busy kind. A failed background pull is kept for the next ask as a counted failure. A background pull that no ask
+comes for in 90 s is cancelled, and its record is withdrawn when this deployment created it; a pull awaited inline
+(the chain path) is never cancelled for lack of asks. A tenant refused a place waits in a bounded line, and keeps its
+turn while it asks again within 90 s of its last ask. When others wait, a pull that moves too few bytes while it
+downloads gives its place up. One of the places is kept for a tenant proven on this Agent: one whose workload has
+been Running for ten minutes on a lease confirmed on chain, read from the stored records, so a workload started and
+stopped at once proves nothing. A proven tenant holds one pull of that place at a time. A tenant that is not proven,
+or has no tenant (the gRPC path), may take the other places.
+
 The order of operations for a deploy is now:
 
 1. Under the lock: the request checks, the tenant grant, the volume checks, and the reservation of
@@ -441,6 +452,12 @@ Clarifications the limits do not cover:
   left the download phase, Docker's verify and extract get 120 s of silence. The 240 s deadline still
   bounds the whole pull. The 30 s rule was read in Docker's source for the containerd image store and
   in the classic store's event rule; it is not yet measured on every image store (open point below).
+  The same 30 s limit covers the wait for the first event: a registry that sends no
+  status within 30 s of the request is given up at 30 s, before Docker's own timeout (about 70 s on a
+  registry that never answers). A healthy registry that takes more than 30 s to answer is given up the
+  same way. That attempt ends as an Agent refusal (AGENT_DEPLOY_FAILED), and the Control Plane retries
+  the deploy after 5 s. The workload ends FAILED for the tenant only when the Control Plane's attempt cap
+  is reached (default 10, issue #138), not on the first slow answer.
 - When all 4 slots are taken, a newcomer may take the place of the oldest pull older than 60 s of the
   tenant holding the most pulls, if that tenant holds at least two and more than the newcomer does
   (PQ3c, PQ10). A tenant's only pull is never evicted. The place is given only once the newcomer holds

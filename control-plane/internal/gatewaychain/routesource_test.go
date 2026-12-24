@@ -41,6 +41,11 @@ func (f *fakeRouteChain) HeaderNumberAt(context.Context, string) (uint64, error)
 	return f.number, f.headNumErr
 }
 
+// ChainTimeAt is the chain's clock for these tests: the test clock's now, so a view is never stale.
+func (f *fakeRouteChain) ChainTimeAt(context.Context, string) (time.Time, error) {
+	return time.Unix(1_700_000_000, 0), nil
+}
+
 type fakeRecords struct {
 	wire map[uint64][]byte
 }

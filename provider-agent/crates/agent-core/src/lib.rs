@@ -1107,6 +1107,10 @@ pub struct ExecutorSettings {
     /// refuses to start unless the operator names a file that exists.
     #[serde(default)]
     pub vm_firmware: Option<PathBuf>,
+    /// VH11: write the guest's serial console to `api.serial.log` in its folder. Off by default:
+    /// the file has no size limit. The Agent-path proof turns it on.
+    #[serde(default)]
+    pub vm_serial_log: bool,
     /// The supplementary group granting `/dev/kvm` access (conventionally
     /// `kvm` on most distributions' udev rules).
     #[serde(default = "default_vmm_kvm_group")]
@@ -1193,6 +1197,7 @@ impl Default for ExecutorSettings {
             setpriv_binary: default_setpriv_binary(),
             vm_id_range: None,
             vm_firmware: None,
+            vm_serial_log: false,
             vmm_kvm_group: default_vmm_kvm_group(),
         }
     }
