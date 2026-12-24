@@ -1,7 +1,10 @@
 //! The ADR-080 vectors the Go package writes: the same trees, proofs and leaf
 //! choice here.
 
-use agent_storage::challenge::{Blob, Challenge, Commitment, Step, Tree, LEAF_BYTES};
+use agent_storage::challenge::{
+    answer_statement, challenge_statement, tls_statement, Blob, Challenge, Commitment, Step, Tree,
+    LEAF_BYTES,
+};
 use serde_json::Value;
 
 fn hash(value: &Value) -> [u8; 32] {
@@ -15,13 +18,17 @@ fn number(value: &Value) -> u64 {
     value.as_u64().unwrap()
 }
 
-#[test]
-fn shared_vectors() {
+fn file() -> Value {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../../sdk/vectors/storage-challenge.json"
     );
-    let file: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
+fn shared_vectors() {
+    let file = file();
     assert_eq!(number(&file["leaf_bytes"]), LEAF_BYTES as u64);
 
     let mut commitments = Vec::new();
@@ -131,5 +138,38 @@ fn nothing_and_the_same_blob_twice_are_refused() {
     assert_eq!(
         agent_storage::challenge::deadline(257),
         std::time::Duration::from_secs(20)
+    );
+}
+
+#[test]
+fn the_statements_are_those_of_the_shared_vectors() {
+    let file = file();
+    let s = &file["statements"];
+    let c = &file["challenge"];
+    let challenge = Challenge {
+        genesis: hash(&c["genesis"]),
+        seed: hash(&c["seed"]),
+        node: hash(&c["node"]),
+        validator: hash(&c["validator"]),
+        nonce: hash(&c["nonce"]),
+    };
+    let signed = challenge_statement(&challenge, number(&s["round"]), number(&s["time_unix"]));
+    assert_eq!(hex::encode(&signed), s["challenge"].as_str().unwrap());
+    let mut leaves = [0; 32];
+    leaves[0] = 7;
+    assert_eq!(
+        hex::encode(answer_statement(&signed, &[6; 64], &leaves)),
+        s["answer"].as_str().unwrap()
+    );
+    let mut tls_key = [0; 32];
+    tls_key[0] = 8;
+    assert_eq!(
+        hex::encode(tls_statement(
+            &challenge.genesis,
+            &challenge.validator,
+            &tls_key,
+            number(&s["expires_unix"])
+        )),
+        s["tls"].as_str().unwrap()
     );
 }

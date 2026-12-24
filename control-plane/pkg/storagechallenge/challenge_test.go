@@ -1,6 +1,7 @@
 package storagechallenge
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -176,6 +177,19 @@ type vectorFile struct {
 		Nonce     string         `json:"nonce"`
 		Samples   []vectorSample `json:"samples"`
 	} `json:"challenge"`
+	Statements vectorStatements `json:"statements"`
+}
+
+// vectorStatements are the bytes signed for the challenge above, in round
+// Round at time TimeUnix, with a validator signature of 64 bytes of 6, leaves
+// hashing to 7, a TLS key of 8 and an expiry of ExpiresUnix.
+type vectorStatements struct {
+	Round       uint64 `json:"round"`
+	TimeUnix    uint64 `json:"time_unix"`
+	ExpiresUnix uint64 `json:"expires_unix"`
+	Challenge   string `json:"challenge"`
+	Answer      string `json:"answer"`
+	TLS         string `json:"tls"`
 }
 
 type vectorCommitment struct {
@@ -251,6 +265,13 @@ func vectors(t *testing.T) vectorFile {
 	for _, s := range samples {
 		out.Challenge.Samples = append(out.Challenge.Samples, vectorSample{s.Commitment, s.Leaf})
 	}
+	st := vectorStatements{Round: 9, TimeUnix: 1_700_000_000, ExpiresUnix: 1_700_003_600}
+	signed := ChallengeStatement(challenge, st.Round, st.TimeUnix)
+	signature := bytes.Repeat([]byte{6}, 64)
+	st.Challenge = hex.EncodeToString(signed)
+	st.Answer = hex.EncodeToString(AnswerStatement(signed, signature, Hash{7}))
+	st.TLS = hex.EncodeToString(TLSStatement(challenge.Genesis, challenge.Validator, Hash{8}, st.ExpiresUnix))
+	out.Statements = st
 	return out
 }
 
