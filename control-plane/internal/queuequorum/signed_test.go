@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/openinfra/network/internal/queueentry"
+	"github.com/openinfra/network/internal/queueregistry"
 	"github.com/openinfra/network/internal/queuereplica"
 	"github.com/openinfra/network/internal/queuestore"
 	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
@@ -66,19 +67,22 @@ func (f *fakeQueueClient) Append(ctx context.Context, in *queuev1.AppendRequest,
 		Signature: ed25519.Sign(f.priv, msg)}, nil
 }
 
-// fakeKeys is the finalized key reader: an account signs for itself unless a present key is set.
-// height is what the reader reports; a fixed height models a frozen head (QG59).
+// fakeKeys is the finalized reader: an account signs for itself unless a present key is set. The
+// record defaults to a registered queue with the fixture's commitment; height and blockTime model
+// the head (QG59, QG63).
 type fakeKeys struct {
-	present map[[32]byte][32]byte
-	fail    map[[32]byte]bool
-	height  uint64
+	present   map[[32]byte][32]byte
+	fail      map[[32]byte]bool
+	height    uint64
+	blockTime time.Time
+	record    *queueregistry.Record
 }
 
-func (k *fakeKeys) KeysAtFinalized(_ context.Context, accounts [][32]byte) (uint64, map[[32]byte][32]byte, error) {
+func (k *fakeKeys) Read(_ context.Context, accounts [][32]byte, _, _ [32]byte) (Snapshot, error) {
 	out := map[[32]byte][32]byte{}
 	for _, a := range accounts {
 		if k.fail[a] {
-			return 0, nil, errors.New("finalized read failed")
+			return Snapshot{}, errors.New("finalized read failed")
 		}
 		if v, ok := k.present[a]; ok {
 			out[a] = v
@@ -86,8 +90,18 @@ func (k *fakeKeys) KeysAtFinalized(_ context.Context, accounts [][32]byte) (uint
 			out[a] = a
 		}
 	}
-	return k.height, out, nil
+	bt := k.blockTime
+	if bt.IsZero() {
+		bt = time.Now()
+	}
+	rec := queueregistry.Record{Found: true, Commitment: fixtureCommitment, Version: 1}
+	if k.record != nil {
+		rec = *k.record
+	}
+	return Snapshot{Height: k.height, BlockTime: bt, Keys: out, Record: rec}, nil
 }
+
+var fixtureCommitment = [32]byte{42}
 
 type signedFixture struct {
 	genesis  [32]byte
@@ -148,7 +162,7 @@ func (f *signedFixture) issue(acct ed25519.PrivateKey, provider, nodeKey [32]byt
 
 func (f *signedFixture) producer(t *testing.T, enabled bool) (*SignedProducer, error) {
 	t.Helper()
-	return NewSignedProducer(enabled, f.genesis, []byte("q"), 1, f.replicas, SignedW, f.pins, f.keys)
+	return NewSignedProducer(enabled, f.genesis, []byte("q"), [32]byte{9}, fixtureCommitment, 1, f.replicas, SignedW, f.pins, f.keys)
 }
 
 func TestSignedAppendConfirmsWithWSignedReplies(t *testing.T) {
@@ -235,20 +249,20 @@ func TestSignedProducerIsOffByDefaultAndNeedsItsPinsAndKeys(t *testing.T) {
 	if _, err := f.producer(t, false); !errors.Is(err, ErrSignedDisabled) {
 		t.Fatalf("the signed fan-out must be off unless enabled: %v", err)
 	}
-	if _, err := NewSignedProducer(true, f.genesis, []byte("q"), 1, f.replicas, SignedW, nil, f.keys); err == nil {
+	if _, err := NewSignedProducer(true, f.genesis, []byte("q"), [32]byte{9}, fixtureCommitment, 1, f.replicas, SignedW, nil, f.keys); err == nil {
 		t.Fatal("enabled without pins must be refused (QG37)")
 	}
-	if _, err := NewSignedProducer(true, f.genesis, []byte("q"), 1, f.replicas, SignedW, f.pins, nil); err == nil {
+	if _, err := NewSignedProducer(true, f.genesis, []byte("q"), [32]byte{9}, fixtureCommitment, 1, f.replicas, SignedW, f.pins, nil); err == nil {
 		t.Fatal("enabled without a finalized key reader must be refused (QG27)")
 	}
 }
 
 func TestSignedProducerRefusesOtherProfilesAndThinSets(t *testing.T) {
 	f := newSignedFixture(t)
-	if _, err := NewSignedProducer(true, f.genesis, []byte("q"), 1, f.replicas[:3], 3, f.pins, f.keys); err == nil {
+	if _, err := NewSignedProducer(true, f.genesis, []byte("q"), [32]byte{9}, fixtureCommitment, 1, f.replicas[:3], 3, f.pins, f.keys); err == nil {
 		t.Fatal("R=3 is not the ADR-084 profile (QG53)")
 	}
-	if _, err := NewSignedProducer(true, f.genesis, []byte("q"), 1, f.replicas, 1, f.pins, f.keys); err == nil {
+	if _, err := NewSignedProducer(true, f.genesis, []byte("q"), [32]byte{9}, fixtureCommitment, 1, f.replicas, 1, f.pins, f.keys); err == nil {
 		t.Fatal("W=1 is not the ADR-084 profile (QG53)")
 	}
 	same := append([]SignedReplica(nil), f.replicas...)
@@ -256,7 +270,7 @@ func TestSignedProducerRefusesOtherProfilesAndThinSets(t *testing.T) {
 		same[i].Provider = [32]byte{1}
 		same[i].Cert.Provider = [32]byte{1}
 	}
-	if _, err := NewSignedProducer(true, f.genesis, []byte("q"), 1, same, SignedW, f.pins, f.keys); err == nil {
+	if _, err := NewSignedProducer(true, f.genesis, []byte("q"), [32]byte{9}, fixtureCommitment, 1, same, SignedW, f.pins, f.keys); err == nil {
 		t.Fatal("a set with one provider can never confirm W=3 (QG54)")
 	}
 }
@@ -347,7 +361,7 @@ func TestAnotherQueuesEntryIsRefusedBeforeAnySend(t *testing.T) {
 func TestFirstPinAboveSequenceOneNeedsTheExplicitNewVersion(t *testing.T) {
 	f := newSignedFixture(t)
 	pins, _ := OpenPins(t.TempDir(), f.genesis, []byte("q"), 1, false)
-	p, err := NewSignedProducer(true, f.genesis, []byte("q"), 1, f.replicas, SignedW, pins, f.keys)
+	p, err := NewSignedProducer(true, f.genesis, []byte("q"), [32]byte{9}, fixtureCommitment, 1, f.replicas, SignedW, pins, f.keys)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -368,6 +382,7 @@ func TestAFrozenHeadRefusesToVote(t *testing.T) {
 		t.Fatalf("the first read sets the head: %v", err)
 	}
 	clock = clock.Add(StallLimit + time.Second)
+	f.keys.blockTime = clock
 	if _, err := p.Append(context.Background(), f.entry, f.sig, f.ct); err == nil || !strings.Contains(err.Error(), "QG59") {
 		t.Fatalf("a head frozen past the limit must refuse to vote: %v", err)
 	}
@@ -380,6 +395,7 @@ func TestAMovingHeadKeepsVoting(t *testing.T) {
 	p.now = func() time.Time { return clock }
 	for i := uint64(1); i <= 3; i++ {
 		f.keys.height = i
+		f.keys.blockTime = clock
 		clock = clock.Add(StallLimit)
 		if _, err := p.Append(context.Background(), f.entry, f.sig, f.ct); err != nil {
 			t.Fatalf("a moving head must keep voting: %v", err)
@@ -418,6 +434,45 @@ func TestAReplicaHoldingTooManyEntriesIsBehindAtOnce(t *testing.T) {
 	}
 }
 
+func TestAHeadThatGoesBackRefusesToVote(t *testing.T) {
+	f := newSignedFixture(t)
+	p, _ := f.producer(t, true)
+	f.keys.height = 100
+	if _, err := p.Append(context.Background(), f.entry, f.sig, f.ct); err != nil {
+		t.Fatal(err)
+	}
+	f.keys.height = 90
+	if _, err := p.Append(context.Background(), f.entry, f.sig, f.ct); err == nil || !strings.Contains(err.Error(), "went back") {
+		t.Fatalf("a head going back must refuse (QG63): %v", err)
+	}
+}
+
+func TestAStaleBlockTimeRefusesToVote(t *testing.T) {
+	f := newSignedFixture(t)
+	f.keys.blockTime = time.Now().Add(-time.Hour)
+	p, _ := f.producer(t, true)
+	if _, err := p.Append(context.Background(), f.entry, f.sig, f.ct); err == nil || !strings.Contains(err.Error(), "QG63") {
+		t.Fatalf("a block an hour old must refuse (QG63): %v", err)
+	}
+}
+
+func TestAnUnregisteredOrRetiredOrChangedQueueRefusesToVote(t *testing.T) {
+	cases := map[string]queueregistry.Record{
+		"not registered":   {},
+		"retired":          {Found: true, Commitment: fixtureCommitment, Retired: true},
+		"other commitment": {Found: true, Commitment: [32]byte{7}},
+	}
+	for label, rec := range cases {
+		f := newSignedFixture(t)
+		rec := rec
+		f.keys.record = &rec
+		p, _ := f.producer(t, true)
+		if _, err := p.Append(context.Background(), f.entry, f.sig, f.ct); err == nil || !strings.Contains(err.Error(), "QG61") {
+			t.Fatalf("%s must refuse to vote (QG61): %v", label, err)
+		}
+	}
+}
+
 func TestClockFarFromTheChainRefusesToRun(t *testing.T) {
 	f := newSignedFixture(t)
 	p, _ := f.producer(t, true)
@@ -433,7 +488,7 @@ func TestDuplicateReplicaNameRefuses(t *testing.T) {
 	f := newSignedFixture(t)
 	same := append([]SignedReplica(nil), f.replicas...)
 	same[1].Name = same[0].Name
-	if _, err := NewSignedProducer(true, f.genesis, []byte("q"), 1, same, SignedW, f.pins, f.keys); err == nil {
+	if _, err := NewSignedProducer(true, f.genesis, []byte("q"), [32]byte{9}, fixtureCommitment, 1, same, SignedW, f.pins, f.keys); err == nil {
 		t.Fatal("two replicas with one name must be refused (QG53)")
 	}
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/openinfra/network/internal/queueentry"
 	"github.com/openinfra/network/internal/queuereplica"
 	"github.com/openinfra/network/internal/queuestore"
+	"github.com/openinfra/network/pkg/tenantclient"
 	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -39,7 +40,10 @@ const (
 	DefaultReplicaTimeout = 10 * time.Second
 	MaxWaiting            = 16
 	StallLimit            = 2 * time.Minute
-	keyReadTimeout        = 3 * time.Second
+	// MaxClockSkew bounds how far the producer's clock and the finalized block's time may differ
+	// on every append (QG63). A head whose time stands still shows up here too.
+	MaxClockSkew   = 5 * time.Minute
+	keyReadTimeout = 3 * time.Second
 )
 
 // SignedReplica is one queue node reached over gRPC. A reply counts only when ConfirmAppend
@@ -53,6 +57,10 @@ type SignedReplica struct {
 	Key      [32]byte
 	Provider [32]byte
 	Cert     queuereplica.Certificate
+	// Unavailable is the reason this replica cannot vote at all, found when the list was
+	// resolved (a stale entry, or no client for its address). It stays in the set: R is never
+	// lowered (QG62).
+	Unavailable error
 }
 
 // KeyReader reads the present keys of several accounts at one finalized head (QG59). It returns
@@ -66,15 +74,17 @@ type KeyReader interface {
 // replica has one lane (QG56): an entry is sent to a replica only after the previous call to it
 // has returned, bounded by one timeout, and at most MaxWaiting entries are held per replica (QG60).
 type SignedProducer struct {
-	Genesis  [32]byte
-	QueueID  []byte
-	Version  uint32
-	Replicas []SignedReplica
-	W        int
-	Pins     *Pins
-	Keys     KeyReader
-	Timeout  time.Duration
-	now      func() time.Time
+	Genesis    [32]byte
+	QueueID    []byte
+	Owner      [32]byte
+	Commitment [32]byte // the queue's registry commitment, recomputed from the list (QG61)
+	Version    uint32
+	Replicas   []SignedReplica
+	W          int
+	Pins       *Pins
+	Reader     SnapshotReader
+	Timeout    time.Duration
+	now        func() time.Time
 
 	mu         sync.Mutex
 	lastHeight uint64
@@ -94,7 +104,7 @@ type SignedResult struct {
 // this chain, queue and version (QG37, QG58) and a key reader (QG27). It refuses any set that is
 // not the W=3 of R=5 profile, a repeated name or node key, a certificate for another key, provider
 // or chain, and a set with fewer distinct providers than W (QG53, QG54).
-func NewSignedProducer(enabled bool, genesis [32]byte, queueID []byte, version uint32, replicas []SignedReplica, w int, pins *Pins, keys KeyReader) (*SignedProducer, error) {
+func NewSignedProducer(enabled bool, genesis [32]byte, queueID []byte, owner, commitment [32]byte, version uint32, replicas []SignedReplica, w int, pins *Pins, reader SnapshotReader) (*SignedProducer, error) {
 	if !enabled {
 		return nil, ErrSignedDisabled
 	}
@@ -104,20 +114,19 @@ func NewSignedProducer(enabled bool, genesis [32]byte, queueID []byte, version u
 	if !pins.Binds(genesis, queueID, version) {
 		return nil, errors.New("the pin file is bound to another chain, queue or version (QG58)")
 	}
-	if keys == nil {
-		return nil, errors.New("signed producer needs a finalized key reader (QG27)")
+	if reader == nil {
+		return nil, errors.New("signed producer needs a finalized snapshot reader (QG27, QG59)")
 	}
 	if len(replicas) != SignedReplicas || w != SignedW {
 		return nil, fmt.Errorf("the signed profile is W=%d of R=%d (ADR-084 rule 6), got W=%d of R=%d", SignedW, SignedReplicas, w, len(replicas))
 	}
 	names := map[string]bool{}
-	nodeKeys := map[[32]byte]bool{}
 	providers := map[[32]byte]bool{}
 	pending := map[string]*atomic.Int32{}
 	lanes := map[string]chan struct{}{}
 	for _, r := range replicas {
-		if r.Client == nil {
-			return nil, fmt.Errorf("replica %s has no client", r.Name)
+		if r.Client == nil && r.Unavailable == nil {
+			return nil, fmt.Errorf("replica %s has no client and no reason (QG62)", r.Name)
 		}
 		if names[r.Name] {
 			return nil, fmt.Errorf("replica name %q is listed twice (QG53)", r.Name)
@@ -126,10 +135,11 @@ func NewSignedProducer(enabled bool, genesis [32]byte, queueID []byte, version u
 		if r.Cert.NodeKey != r.Key || r.Cert.Provider != r.Provider || r.Cert.Genesis != genesis {
 			return nil, fmt.Errorf("replica %s: its certificate names another key, provider or chain (QG27)", r.Name)
 		}
-		if nodeKeys[r.Key] {
-			return nil, fmt.Errorf("replica %s: its node key is listed twice", r.Name)
+		// A node key may be listed for two providers: ConfirmAppend counts it only for the provider
+		// the node signs for (QG62).
+		if providers[r.Provider] {
+			return nil, fmt.Errorf("replica %s: its provider is listed twice (QG53)", r.Name)
 		}
-		nodeKeys[r.Key] = true
 		providers[r.Provider] = true
 		pending[r.Name] = new(atomic.Int32)
 		lanes[r.Name] = make(chan struct{}, 1)
@@ -137,8 +147,8 @@ func NewSignedProducer(enabled bool, genesis [32]byte, queueID []byte, version u
 	if len(providers) < w {
 		return nil, fmt.Errorf("the set has %d distinct providers, fewer than W=%d: it could never confirm (QG54)", len(providers), w)
 	}
-	return &SignedProducer{Genesis: genesis, QueueID: append([]byte(nil), queueID...), Version: version,
-		Replicas: replicas, W: w, Pins: pins, Keys: keys, Timeout: DefaultReplicaTimeout, now: time.Now,
+	return &SignedProducer{Genesis: genesis, QueueID: append([]byte(nil), queueID...), Owner: owner, Commitment: commitment,
+		Version: version, Replicas: replicas, W: w, Pins: pins, Reader: reader, Timeout: DefaultReplicaTimeout, now: time.Now,
 		pending: pending, lanes: lanes}, nil
 }
 
@@ -185,20 +195,21 @@ func (p *SignedProducer) Append(ctx context.Context, e queueentry.Entry, signatu
 		return res, err
 	}
 
-	// QG59: every provider's present key at one finalized head, with a time limit.
+	// QG59, QG61, QG63: every key, the queue record and the block time at one finalized head.
 	accounts := make([][32]byte, 0, len(p.Replicas))
 	for _, r := range p.Replicas {
 		accounts = append(accounts, r.Provider)
 	}
-	keyCtx, cancel := context.WithTimeout(ctx, keyReadTimeout)
-	height, keys, err := p.Keys.KeysAtFinalized(keyCtx, accounts)
+	readCtx, cancel := context.WithTimeout(ctx, keyReadTimeout)
+	snap, err := p.Reader.Read(readCtx, accounts, p.Owner, queueIDHash(p.Owner, p.QueueID))
 	cancel()
 	if err != nil {
-		return res, fmt.Errorf("finalized keys not readable: nothing was sent: %w", err)
+		return res, fmt.Errorf("finalized read not available: nothing was sent: %w", err)
 	}
-	if err := p.checkHead(height); err != nil {
+	if err := p.checkSnapshot(snap); err != nil {
 		return res, err
 	}
+	keys := snap.Keys
 
 	now := p.now()
 	req := &queuev1.AppendRequest{
@@ -222,6 +233,10 @@ func (p *SignedProducer) Append(ctx context.Context, e queueentry.Entry, signatu
 	callCtx := context.WithoutCancel(ctx) // a caller's cancel does not stop a node from storing
 	started := 0
 	for _, r := range p.Replicas {
+		if r.Unavailable != nil {
+			res.Failed[r.Name] = r.Unavailable
+			continue
+		}
 		if err := p.checkReplica(r, keys, now); err != nil {
 			res.Failed[r.Name] = err
 			continue
@@ -291,21 +306,40 @@ func (p *SignedProducer) sendOne(ctx context.Context, r SignedReplica, req *queu
 	results <- asked{name: r.Name, reply: reply}
 }
 
-// checkHead refuses a finalized head that has not moved for StallLimit (QG59): a frozen head hides
-// a rotation for as long as it lasts.
-func (p *SignedProducer) checkHead(height uint64) error {
+// checkSnapshot refuses to vote on a snapshot that is not the queue's current, live state: the
+// record must be registered, not retired, and carry the commitment this producer was built with
+// (QG61); the block time must be close to the producer's clock (QG63); and the head must not go
+// back or stand still past StallLimit (QG63).
+func (p *SignedProducer) checkSnapshot(snap Snapshot) error {
+	if !snap.Record.Found {
+		return errors.New("the queue is not registered on the finalized chain (QG61)")
+	}
+	if snap.Record.Retired {
+		return errors.New("the queue is retired on the finalized chain (QG61)")
+	}
+	if snap.Record.Commitment != p.Commitment {
+		return errors.New("the queue's commitment on the finalized chain is not the one this producer holds (QG61)")
+	}
+	if skew := p.now().Sub(snap.BlockTime); skew > MaxClockSkew || skew < -MaxClockSkew {
+		return fmt.Errorf("the finalized block's time is %s from the producer's clock: refusing (QG63)", skew)
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.now()
-	if p.lastMove.IsZero() || height != p.lastHeight {
-		p.lastHeight = height
+	switch {
+	case snap.Height < p.lastHeight:
+		return fmt.Errorf("the finalized head went back from %d to %d: refusing (QG63)", p.lastHeight, snap.Height)
+	case p.lastMove.IsZero() || snap.Height > p.lastHeight:
+		p.lastHeight = snap.Height
 		p.lastMove = now
-		return nil
-	}
-	if now.Sub(p.lastMove) > StallLimit {
-		return fmt.Errorf("the finalized head has been at %d for %s: refusing to vote on possibly stale keys (QG59)", height, now.Sub(p.lastMove))
+	case now.Sub(p.lastMove) > StallLimit:
+		return fmt.Errorf("the finalized head has been at %d for %s: refusing to vote on possibly stale keys (QG59)", snap.Height, now.Sub(p.lastMove))
 	}
 	return nil
+}
+
+func queueIDHash(owner [32]byte, queueID []byte) [32]byte {
+	return tenantclient.QueueIDHash(owner, queueID)
 }
 
 // checkReplica is the per-append gate of QG27 and QG37: the certificate must verify under the
