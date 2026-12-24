@@ -92,7 +92,7 @@ func (f readbackFixture) fetch(i uint32) ([]byte, error) {
 // A summary that reads back under the order is signed as a manifest the tenant's key verifies.
 func TestBuildManifestReadsBackEveryChunkBeforeItSigns(t *testing.T) {
 	f := newReadbackFixture(t)
-	m, man, sig, err := BuildManifest(f.order, f.key, f.dek, f.summary, 500, f.fetch)
+	m, man, sig, err := BuildManifest(f.order, f.key, f.dek, f.summary, 500, 1<<40, f.fetch)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +122,7 @@ func TestBuildManifestRefusesASummaryThatDoesNotMatchTheOrder(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newReadbackFixture(t)
 			mutate(&f)
-			if _, _, _, err := BuildManifest(f.order, f.key, f.dek, f.summary, 500, f.fetch); !errors.Is(err, ErrSummaryOrder) {
+			if _, _, _, err := BuildManifest(f.order, f.key, f.dek, f.summary, 500, 1<<40, f.fetch); !errors.Is(err, ErrSummaryOrder) {
 				t.Fatalf("accepted a summary that does not match the order: %v", err)
 			}
 		})
@@ -140,20 +140,20 @@ func TestBuildManifestRefusesAChunkThatDoesNotReadBack(t *testing.T) {
 	}
 	missing := func(uint32) ([]byte, error) { return nil, nil }
 
-	if _, _, _, err := BuildManifest(f.order, f.key, f.dek, f.summary, 500, flipped); !errors.Is(err, ErrChunkDigest) {
+	if _, _, _, err := BuildManifest(f.order, f.key, f.dek, f.summary, 500, 1<<40, flipped); !errors.Is(err, ErrChunkDigest) {
 		t.Fatalf("a flipped byte was accepted: %v", err)
 	}
-	if _, _, _, err := BuildManifest(f.order, f.key, f.dek, f.summary, 500, missing); !errors.Is(err, ErrChunkMissing) {
+	if _, _, _, err := BuildManifest(f.order, f.key, f.dek, f.summary, 500, 1<<40, missing); !errors.Is(err, ErrChunkMissing) {
 		t.Fatalf("a missing chunk was accepted: %v", err)
 	}
 	wrongRoot := f.summary
 	wrongRoot.ContentRoot[0] ^= 1
-	if _, _, _, err := BuildManifest(f.order, f.key, f.dek, wrongRoot, 500, f.fetch); !errors.Is(err, ErrContentRoot) {
+	if _, _, _, err := BuildManifest(f.order, f.key, f.dek, wrongRoot, 500, 1<<40, f.fetch); !errors.Is(err, ErrContentRoot) {
 		t.Fatalf("a wrong root was accepted: %v", err)
 	}
 	wrongDEK := f.dek
 	wrongDEK[0] ^= 1
-	if _, _, _, err := BuildManifest(f.order, f.key, wrongDEK, f.summary, 500, f.fetch); !errors.Is(err, ErrBlockAuth) {
+	if _, _, _, err := BuildManifest(f.order, f.key, wrongDEK, f.summary, 500, 1<<40, f.fetch); !errors.Is(err, ErrBlockAuth) {
 		t.Fatalf("a wrong DEK was accepted: %v", err)
 	}
 }
@@ -161,7 +161,7 @@ func TestBuildManifestRefusesAChunkThatDoesNotReadBack(t *testing.T) {
 // A stream that is not an archive is refused: restore could never read it, so it is not signed.
 func TestBuildManifestRefusesAStreamThatIsNotAnArchive(t *testing.T) {
 	f := newReadbackFixtureWith(t, []byte("not an archive: restore could never read this"))
-	if _, _, _, err := BuildManifest(f.order, f.key, f.dek, f.summary, 500, f.fetch); !errors.Is(err, ErrBadRecord) {
+	if _, _, _, err := BuildManifest(f.order, f.key, f.dek, f.summary, 500, 1<<40, f.fetch); !errors.Is(err, ErrBadRecord) {
 		t.Fatalf("a stream that is not an archive was signed: %v", err)
 	}
 }
@@ -172,7 +172,7 @@ func TestBuildManifestRefusesAnEntryThatRestoreWouldRefuse(t *testing.T) {
 		{Path: RootPath, Kind: KindDir, Mode: 0o755},
 		{Path: "suid", Kind: KindFile, Mode: 0o4755, Data: []byte("x")},
 	}))
-	if _, _, _, err := BuildManifest(f.order, f.key, f.dek, f.summary, 500, f.fetch); !errors.Is(err, ErrBadRecord) {
+	if _, _, _, err := BuildManifest(f.order, f.key, f.dek, f.summary, 500, 1<<40, f.fetch); !errors.Is(err, ErrBadRecord) {
 		t.Fatalf("a setuid entry was signed: %v", err)
 	}
 }
@@ -187,7 +187,7 @@ func TestBuildManifestSignsTheChunkListItChecked(t *testing.T) {
 		sum.Chunks[0].CiphertextDigest[0] ^= 1
 		return b, err
 	}
-	m, _, _, err := BuildManifest(f.order, f.key, f.dek, sum, 500, fetch)
+	m, _, _, err := BuildManifest(f.order, f.key, f.dek, sum, 500, 1<<40, fetch)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +199,7 @@ func TestBuildManifestSignsTheChunkListItChecked(t *testing.T) {
 // A finalized height of 0 is not a height the tenant can sign; it is refused.
 func TestBuildManifestRefusesAFinalizedHeightOfZero(t *testing.T) {
 	f := newReadbackFixture(t)
-	if _, _, _, err := BuildManifest(f.order, f.key, f.dek, f.summary, 0, f.fetch); !errors.Is(err, ErrNoFinalizedHead) {
+	if _, _, _, err := BuildManifest(f.order, f.key, f.dek, f.summary, 0, 1<<40, f.fetch); !errors.Is(err, ErrNoFinalizedHead) {
 		t.Fatalf("a finalized height of 0 was signed: %v", err)
 	}
 }
@@ -207,15 +207,31 @@ func TestBuildManifestRefusesAFinalizedHeightOfZero(t *testing.T) {
 // The commit salt is drawn for each manifest, never supplied or left at zero.
 func TestBuildManifestDrawsAFreshCommitSalt(t *testing.T) {
 	f := newReadbackFixture(t)
-	a, _, _, err := BuildManifest(f.order, f.key, f.dek, f.summary, 500, f.fetch)
+	a, _, _, err := BuildManifest(f.order, f.key, f.dek, f.summary, 500, 1<<40, f.fetch)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, _, _, err := BuildManifest(f.order, f.key, f.dek, f.summary, 500, f.fetch)
+	b, _, _, err := BuildManifest(f.order, f.key, f.dek, f.summary, 500, 1<<40, f.fetch)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if a.CommitSalt == ([32]byte{}) || a.CommitSalt == b.CommitSalt {
 		t.Fatal("the commit salt must be drawn fresh for each manifest")
+	}
+}
+
+// A summary that names a stream longer than the caller's maximum is refused before any chunk is fetched.
+func TestBuildManifestRefusesAStreamLongerThanTheCallerAllows(t *testing.T) {
+	f := newReadbackFixture(t)
+	fetches := 0
+	counting := func(i uint32) ([]byte, error) {
+		fetches++
+		return f.fetch(i)
+	}
+	if _, _, _, err := BuildManifest(f.order, f.key, f.dek, f.summary, 500, f.summary.StreamLen-1, counting); !errors.Is(err, ErrStreamTooLarge) {
+		t.Fatalf("a longer stream was accepted: %v", err)
+	}
+	if fetches != 0 {
+		t.Fatalf("%d chunks were fetched for a stream that was refused", fetches)
 	}
 }
