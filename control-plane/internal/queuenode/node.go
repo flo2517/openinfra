@@ -77,7 +77,7 @@ const (
 )
 
 // replayPaths are the operations that consume a signed request.
-var replayPaths = map[string]bool{PathReceive: true, PathAck: true, PathRepairAnswer: true, PathRepairRead: true}
+var replayPaths = map[string]bool{PathReceive: true, PathAck: true}
 
 // LeaseChecker reads the consumer of a lease from finalized chain state. The
 // production implementation is a bounded chain reader with the node's own RPC

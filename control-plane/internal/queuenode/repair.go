@@ -59,10 +59,8 @@ func (l *repairLimits) allow(now time.Time, caller [32]byte) bool {
 // repairCaller is the check every repair route shares: the queue must be admitted, the request's
 // replica set must be the one the admission committed to, and the caller must be one of its
 // providers. The producer's own caller identity is not checked here yet (open point).
-func (n *Node) repairCaller(queueID []byte, replicaSet [][]byte, caller [32]byte) (*queueregistry.Admitted, error) {
-	if !n.repairLimit.allow(n.cfg.Now(), caller) {
-		return nil, status.Error(codes.ResourceExhausted, "repair requests are rate limited")
-	}
+func (n *Node) repairCaller(queueID []byte, replicaSet [][]byte, req callerauth.Request) (*queueregistry.Admitted, error) {
+	caller := req.Account
 	// QG83: the membership check runs on the admitted record in memory, before any chain read.
 	if n.cfg.Admissions == nil {
 		return nil, status.Error(codes.PermissionDenied, "no queue admission is configured")
@@ -94,6 +92,14 @@ func (n *Node) repairCaller(queueID []byte, replicaSet [][]byte, caller [32]byte
 	if !listed {
 		return nil, status.Error(codes.PermissionDenied, "caller is not a provider of this queue's replica set")
 	}
+	// QG91: membership first, then the limit, then the replay record. A stranger never spends the
+	// limit or fills the replay log, so only the set's own providers can use up their window.
+	if !n.repairLimit.allow(n.cfg.Now(), caller) {
+		return nil, status.Error(codes.ResourceExhausted, "repair requests are rate limited")
+	}
+	if err := n.replay.take(replayKey(req), req.ExpiresAt, uint64(n.cfg.Now().Unix())); err != nil {
+		return nil, status.Error(codes.PermissionDenied, err.Error())
+	}
 	if err := a.Current(n.cfg.Registry); err != nil {
 		return nil, admitError(err)
 	}
@@ -111,7 +117,7 @@ func (n *Node) doRepairAnswer(msg []byte, caller callerauth.Request) (proto.Mess
 	if len(b.ProducerKey) != 32 || len(b.Challenge) != 32 || len(b.QueueId) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "producer_key and challenge must be 32 bytes, queue_id set")
 	}
-	if _, err := n.repairCaller(b.QueueId, b.ReplicaSet, caller.Account); err != nil {
+	if _, err := n.repairCaller(b.QueueId, b.ReplicaSet, caller); err != nil {
 		return nil, err
 	}
 	// QG85: an expired certificate answers nothing, as it confirms nothing.
@@ -157,7 +163,7 @@ func (n *Node) doRepairRead(msg []byte, caller callerauth.Request) (proto.Messag
 	if len(b.ProducerKey) != 32 || len(b.QueueId) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "producer_key must be 32 bytes, queue_id set")
 	}
-	if _, err := n.repairCaller(b.QueueId, b.ReplicaSet, caller.Account); err != nil {
+	if _, err := n.repairCaller(b.QueueId, b.ReplicaSet, caller); err != nil {
 		return nil, err
 	}
 	maxEntries := int(b.MaxEntries)
