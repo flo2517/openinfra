@@ -264,9 +264,11 @@ func replaceHeld(l *snapshotReturnLease, i int, raw []byte) error {
 	return nil
 }
 
-// sameRecordAfterRotation reports whether two records differ only in the provider key id and the
-// signature: the fixed fields before the key id are equal, and so are the sealed tails. Both must
-// decode, so a record the mailbox cannot read is never replaced.
+// sameRecordAfterRotation reports whether raw is the held record signed again under a different key: the
+// fixed fields before the key id are equal, the key ids differ, and the sealed tails are equal. Both must
+// decode, so a record the mailbox cannot read is never replaced. The mailbox checks only the Ed25519 half of
+// a signature, so the key id is what tells a rotation apart from other bytes: a record under the same key id
+// with other bytes is never a replacement.
 func sameRecordAfterRotation(held, raw []byte) bool {
 	a, err := decodeSnapshotReturn(held)
 	if err != nil {
@@ -278,6 +280,9 @@ func sameRecordAfterRotation(held, raw []byte) bool {
 	}
 	keyIDAt := snapshotReturnFixedLen - 32
 	if !bytes.Equal(a.fixed[:keyIDAt], b.fixed[:keyIDAt]) {
+		return false
+	}
+	if bytes.Equal(a.fixed[keyIDAt:], b.fixed[keyIDAt:]) {
 		return false
 	}
 	sealedAt := snapshotReturnFixedLen + compositesig.Composite65.SignatureSize()

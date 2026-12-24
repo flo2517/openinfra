@@ -410,3 +410,33 @@ func TestAReplacementThatChangesASignedFieldIsRefused(t *testing.T) {
 		}
 	}
 }
+
+// A record under the same key as the held one is never a replacement, even when only its signature bytes
+// differ. The mailbox checks only the Ed25519 half, so a flipped byte in the ML-DSA half passes the signature
+// check; it must still be refused, and the held record must stay as it was.
+func TestAChangedSignatureUnderTheSameKeyIsRefusedAndTheHeldRecordStays(t *testing.T) {
+	key, err := compositesig.GenerateKey(compositesig.Composite65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain := returnChain(t, key, 500, LeaseStateActive)
+	base := newReturnServer(t, chain, 8)
+	good := signedReturn(t, key, chain.genesis, 7, 1)
+	if got := putReturn(t, base, 7, good); got != http.StatusOK {
+		t.Fatalf("PUT = %d, want 200", got)
+	}
+	bad := append([]byte(nil), good...)
+	bad[snapshotReturnFixedLen+100] ^= 1
+	if got := putReturn(t, base, 7, bad); got != http.StatusConflict {
+		t.Fatalf("a changed signature under the same key = %d, want 409", got)
+	}
+	resp, err := http.Get(base + "/snapshot-returns/7/1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	got, _ := io.ReadAll(resp.Body)
+	if !bytes.Equal(got, good) {
+		t.Fatal("the held record was replaced by a record under the same key")
+	}
+}
