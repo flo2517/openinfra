@@ -2609,6 +2609,58 @@ mod lease_image_tests {
         assert!(registry.read().unwrap().serves_manifest(key(), &digest));
     }
 
+    /// A factory whose part had a node left out, over one source.
+    struct PartialFactory {
+        source: SourceRef,
+    }
+
+    impl LayerSourceFactory for PartialFactory {
+        fn sources_for(
+            &self,
+            _tenant: crate::TenantAccount,
+            _lease: u64,
+        ) -> Result<Vec<SourceRef>, SourceError> {
+            Ok(vec![self.source.clone()])
+        }
+
+        fn left_out(&self, _tenant: crate::TenantAccount, _lease: u64) -> bool {
+            true
+        }
+    }
+
+    /// IL22: a missing object of a lease with a node left out gets the clock of an unreachable
+    /// node: no refusal after six tries. Without the fix the sixth try refuses for good.
+    #[test]
+    fn a_missing_object_with_a_node_left_out_waits_like_an_unreachable_node() {
+        use crate::function_tie::FunctionImageFetch;
+        let (manifest_digest, mut store, layer) = image();
+        store.remove(&layer);
+        let dir = tempfile::tempdir().unwrap();
+        let fetch = LayerFunctionFetch {
+            sources: Arc::new(PartialFactory { source: src(store) }),
+            dest_dir: dir.path().to_path_buf(),
+            limits: limits(),
+            registry: Arc::new(RwLock::new(LeaseLayers::new())),
+            live: Arc::new(|_, _| LiveRead::Live),
+        };
+        let k = key();
+        for _ in 0..(crate::lease_layers::MAX_MISSING_TRIES + 4) {
+            let result = fetch.fetch_for_function_cancellable(
+                k.tenant,
+                k.lease,
+                &manifest_digest,
+                &AtomicBool::new(false),
+            );
+            assert!(
+                matches!(
+                    result,
+                    Err(crate::function_tie::FunctionFetchError::NotYet(_))
+                ),
+                "a node left out must not refuse a missing object: {result:?}"
+            );
+        }
+    }
+
     /// IL17: the function sweep's fetch is unbounded: a blob that is only late is not yet, and
     /// the sweep's own rule decides the end. Without the fix the sixth try refuses for good.
     #[test]
@@ -2653,9 +2705,21 @@ mod lease_image_tests {
             live: Arc::new(|_, _| LiveRead::Live),
         };
         let k = key();
-        let _ = fetch.answer(k, k.lease, FunctionFetch::Unreachable("down".into()), true);
+        let _ = fetch.answer(
+            k,
+            k.lease,
+            FunctionFetch::Unreachable("down".into()),
+            true,
+            false,
+        );
         for _ in 0..3 {
-            let answer = fetch.answer(k, k.lease, FunctionFetch::Stalled("slow".into()), true);
+            let answer = fetch.answer(
+                k,
+                k.lease,
+                FunctionFetch::Stalled("slow".into()),
+                true,
+                false,
+            );
             assert!(matches!(
                 answer,
                 crate::function_tie::FunctionFetchError::NotYet(_)
@@ -3002,6 +3066,12 @@ pub trait LayerSourceFactory: Send + Sync {
         tenant: crate::TenantAccount,
         lease: u64,
     ) -> Result<Vec<SourceRef>, SourceError>;
+
+    /// Whether a storage node of this lease's part was left out (IL22): an object missing from
+    /// the rest may be on that node, so it waits the clock of an unreachable node. Default: no.
+    fn left_out(&self, _tenant: crate::TenantAccount, _lease: u64) -> bool {
+        false
+    }
 }
 
 /// A fixed list of sources, the same for every deployment (the dev folder source).
@@ -3063,6 +3133,7 @@ impl LayerFunctionFetch {
                 SourceError::Refuse(reason) => E::Refused(reason),
             })?;
         let live = || (self.live)(tenant, lease);
+        let partial = self.sources.left_out(tenant, lease);
         fetch_for_function_cancellable(
             key,
             manifest_digest,
@@ -3073,7 +3144,7 @@ impl LayerFunctionFetch {
             &live,
             cancel,
         )
-        .map_err(|outcome| self.answer(key, lease, outcome, bounded))
+        .map_err(|outcome| self.answer(key, lease, outcome, bounded, partial))
     }
 
     /// The answer to one fetch's outcome (IL11, IL16, IL17, IL18).
@@ -3083,6 +3154,7 @@ impl LayerFunctionFetch {
         lease: u64,
         outcome: FunctionFetch,
         bounded: bool,
+        partial: bool,
     ) -> crate::function_tie::FunctionFetchError {
         use crate::function_tie::FunctionFetchError as E;
         if !bounded {
@@ -3096,6 +3168,14 @@ impl LayerFunctionFetch {
                 | FunctionFetch::Stalled(reason) => E::NotYet(reason),
             };
         }
+        // IL22: with a node of the part left out, a missing object may be on that node: it gets
+        // the clock of an unreachable node, and so the bound of time.
+        let outcome = match outcome {
+            FunctionFetch::Missing(reason) if partial => FunctionFetch::Unreachable(format!(
+                "a storage node of the part was left out: {reason}"
+            )),
+            other => other,
+        };
         if !matches!(
             outcome,
             FunctionFetch::Unreachable(_) | FunctionFetch::Stalled(_)

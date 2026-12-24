@@ -28,6 +28,9 @@ pub struct StorageLayerFactory {
     provider: Option<[u8; 32]>,
     seed: [u8; 32],
     runtime: tokio::runtime::Handle,
+    /// Leases whose part had a storage node left out (IL22): their missing objects get the clock
+    /// of an unreachable node, since the node left out may hold them.
+    left_out: std::sync::Mutex<std::collections::BTreeSet<agent_core::lease_layers::LeaseKey>>,
 }
 
 impl StorageLayerFactory {
@@ -46,6 +49,7 @@ impl StorageLayerFactory {
             provider,
             seed,
             runtime,
+            left_out: Default::default(),
         }
     }
 
@@ -71,8 +75,7 @@ impl StorageLayerFactory {
 
     /// One deployment's sources. A mailbox that does not answer, or a part not published yet, is
     /// `Retry` (LY11). An invalid or refused part is `Refuse`, and the reason names the rule.
-    async fn sources(&self, lease: u64) -> Result<Vec<SourceRef>, SourceError> {
-        let retry = |reason: &str| SourceError::Retry(reason.to_string());
+    async fn sources(&self, lease: u64) -> Result<(Vec<SourceRef>, bool), SourceError> {
         let refuse = |reason: &str| SourceError::Refuse(reason.to_string());
         let delivery = self.delivery.as_ref().ok_or_else(|| {
             refuse("this Agent has no delivery component, so no image-layers part can be read")
@@ -94,48 +97,8 @@ impl StorageLayerFactory {
             ));
         }
         let grant = decode_read_grant(&part.grant).map_err(SourceError::Refuse)?;
-        // IL20: one node that cannot be used is left out and logged; the others hold the same
-        // image. Only when none is left does the part wait (see `keep_usable`).
-        let mut collected: Vec<(String, Result<NodeTarget, String>)> =
-            Vec::with_capacity(part.nodes.len());
-        for node in &part.nodes {
-            let address = match agent_chain::storage_node_key::check_node_address_with(
-                &node.address,
-                self.allow_non_public,
-            ) {
-                Ok(address) => address,
-                Err(reason) => {
-                    collected.push((node.address.clone(), Err(reason)));
-                    continue;
-                }
-            };
-            let public_key = match agent_chain::storage_node_key::storage_node_key(
-                verifier.as_ref(),
-                &node.account,
-            )
-            .await
-            {
-                Ok(key) => key,
-                Err(agent_chain::storage_node_key::NodeKeyError::Chain) => {
-                    return Err(retry("the storage node's key could not be read yet"))
-                }
-                Err(_) => {
-                    collected.push((
-                        node.address.clone(),
-                        Err("it is not in the finalized registry".to_string()),
-                    ));
-                    continue;
-                }
-            };
-            collected.push((
-                node.address.clone(),
-                Ok(NodeTarget {
-                    address: address.to_string(),
-                    public_key,
-                }),
-            ));
-        }
-        let nodes = keep_usable(lease, collected)?;
+        let (nodes, left_out) =
+            usable_nodes(verifier.as_ref(), &part.nodes, self.allow_non_public, lease).await?;
         let locators = part
             .layers
             .iter()
@@ -152,14 +115,17 @@ impl StorageLayerFactory {
             })
             .collect();
         let identity = ed25519_client_identity(&self.seed).map_err(SourceError::Refuse)?;
-        Ok(lease_image_sources(
-            nodes,
-            &identity,
-            grant,
-            &locators,
-            IMAGE_READ_BUDGET,
-            ReadTimeouts::default(),
-            self.runtime.clone(),
+        Ok((
+            lease_image_sources(
+                nodes,
+                &identity,
+                grant,
+                &locators,
+                IMAGE_READ_BUDGET,
+                ReadTimeouts::default(),
+                self.runtime.clone(),
+            ),
+            left_out > 0,
         ))
     }
 }
@@ -167,19 +133,37 @@ impl StorageLayerFactory {
 impl LayerSourceFactory for StorageLayerFactory {
     fn sources_for(
         &self,
-        _tenant: TenantAccount,
+        tenant: TenantAccount,
         lease: u64,
     ) -> Result<Vec<SourceRef>, SourceError> {
         // The fetch runs on a blocking thread, and the part is read on the runtime. The scoped
         // thread is outside the runtime, so block_on there cannot nest.
-        std::thread::scope(|scope| {
+        let (sources, left_out) = std::thread::scope(|scope| {
             scope
                 .spawn(|| self.runtime.block_on(self.sources(lease)))
                 .join()
                 .map_err(|_| {
                     SourceError::Retry("the image-layers part lookup stopped".to_string())
                 })?
-        })
+        })?;
+        // IL22: a lease with a storage node left out is remembered, so its missing objects get the
+        // clock of an unreachable node (see `left_out`).
+        if let Ok(mut set) = self.left_out.lock() {
+            let key = agent_core::lease_layers::LeaseKey { tenant, lease };
+            if left_out {
+                set.insert(key);
+            } else {
+                set.remove(&key);
+            }
+        }
+        Ok(sources)
+    }
+
+    fn left_out(&self, tenant: TenantAccount, lease: u64) -> bool {
+        self.left_out
+            .lock()
+            .map(|set| set.contains(&agent_core::lease_layers::LeaseKey { tenant, lease }))
+            .unwrap_or(false)
     }
 }
 
@@ -216,29 +200,6 @@ pub struct OrdinaryImagePrepare {
     blob_dir: std::path::PathBuf,
     /// Failed pulls per lease (IL12): the same limit the functions use.
     failed_pulls: Arc<std::sync::Mutex<std::collections::BTreeMap<u64, u32>>>,
-    /// Fetches refused for a storage node address that is not public, per lease. Bounded: an
-    /// address can change with a new signed record, so it is tried again, then refused for good.
-    address_refusals: Arc<std::sync::Mutex<std::collections::BTreeMap<u64, u32>>>,
-}
-
-/// Tries for a storage node address that is not public before the deployment is refused.
-pub const MAX_ADDRESS_TRIES: u32 = 5;
-
-/// The outcome of a fetch that was refused for a non-public storage node address: `tries` counts
-/// the refusals of this lease so far, this one included. Below the bound it is a retry; at the
-/// bound it is a final refusal that names the address.
-pub fn address_refusal_outcome(
-    tries: u32,
-    reason: String,
-) -> agent_core::function_tie::FunctionFetchError {
-    use agent_core::function_tie::FunctionFetchError as E;
-    if tries >= MAX_ADDRESS_TRIES {
-        E::Refused(format!(
-            "a storage node address stayed non-public after {tries} tries: {reason}"
-        ))
-    } else {
-        E::NotYet(reason)
-    }
 }
 
 impl OrdinaryImagePrepare {
@@ -256,7 +217,6 @@ impl OrdinaryImagePrepare {
             mirror,
             blob_dir,
             failed_pulls: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
-            address_refusals: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
         }
     }
 
@@ -309,7 +269,6 @@ impl agent_api::specdelivery::ImageLayersPrepare for OrdinaryImagePrepare {
                 let pull = Arc::clone(&self.pull);
                 let records = Arc::clone(&self.records);
                 let failed_pulls = Arc::clone(&self.failed_pulls);
-                let address_refusals = Arc::clone(&self.address_refusals);
                 let digest = manifest_digest.to_string();
                 let blob_dir = self.blob_dir.clone();
                 let mirror = self.mirror.clone();
@@ -371,19 +330,6 @@ impl agent_api::specdelivery::ImageLayersPrepare for OrdinaryImagePrepare {
                                 }
                             }
                         },
-                        Ok(Err(agent_core::function_tie::FunctionFetchError::Refused(reason)))
-                            if reason.starts_with("the node address is not public") =>
-                        {
-                            let tries = address_refusals
-                                .lock()
-                                .map(|mut m| {
-                                    let entry = m.entry(lease_id).or_insert(0);
-                                    *entry += 1;
-                                    *entry
-                                })
-                                .unwrap_or(1);
-                            Err(address_refusal_outcome(tries, reason))
-                        }
                         Ok(Err(error)) => Err(error),
                         Err(_) => Err(agent_core::function_tie::FunctionFetchError::NotYet(
                             "the image layers fetch stopped".to_string(),
@@ -734,29 +680,6 @@ mod start_sweep_tests {
 }
 
 #[cfg(test)]
-mod address_refusal_tests {
-    use super::*;
-    use agent_core::function_tie::FunctionFetchError as E;
-
-    #[test]
-    fn a_non_public_storage_address_is_tried_again_then_refused_for_good() {
-        for tries in 1..MAX_ADDRESS_TRIES {
-            assert!(matches!(
-                address_refusal_outcome(tries, "the node address is not public: loopback".into()),
-                E::NotYet(_)
-            ));
-        }
-        match address_refusal_outcome(
-            MAX_ADDRESS_TRIES,
-            "the node address is not public: loopback".into(),
-        ) {
-            E::Refused(reason) => assert!(reason.contains("stayed non-public after 5 tries")),
-            other => panic!("expected a final refusal, got {other:?}"),
-        }
-    }
-}
-
-#[cfg(test)]
 mod prepare_download_tests {
     use super::*;
     use agent_api::specdelivery::ImageLayersPrepare;
@@ -864,9 +787,185 @@ pub fn keep_usable<T>(
     Ok(kept)
 }
 
+/// IL20: the nodes of a part that can be used now, with their keys read at the finalized head, and
+/// how many were left out. A node is left out when its address is not public or it is not an
+/// active provider in the finalized registry. A chain read that fails is a retry for the whole part.
+pub async fn usable_nodes(
+    verifier: &dyn agent_chain::ChainVerifier,
+    nodes: &[agent_chain::image_layers_part::NodeEntry],
+    allow_non_public: bool,
+    lease: u64,
+) -> Result<(Vec<NodeTarget>, usize), SourceError> {
+    let mut collected: Vec<(String, Result<NodeTarget, String>)> = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let address = match agent_chain::storage_node_key::check_node_address_with(
+            &node.address,
+            allow_non_public,
+        ) {
+            Ok(address) => address,
+            Err(reason) => {
+                collected.push((node.address.clone(), Err(reason)));
+                continue;
+            }
+        };
+        let public_key =
+            match agent_chain::storage_node_key::storage_node_key(verifier, &node.account).await {
+                Ok(key) => key,
+                Err(agent_chain::storage_node_key::NodeKeyError::Chain) => {
+                    return Err(SourceError::Retry(
+                        "the storage node's key could not be read yet".to_string(),
+                    ))
+                }
+                Err(_) => {
+                    collected.push((
+                        node.address.clone(),
+                        Err("it is not an active provider in the finalized registry".to_string()),
+                    ));
+                    continue;
+                }
+            };
+        collected.push((
+            node.address.clone(),
+            Ok(NodeTarget {
+                address: address.to_string(),
+                public_key,
+            }),
+        ));
+    }
+    let left_out = collected
+        .iter()
+        .filter(|(_, outcome)| outcome.is_err())
+        .count();
+    Ok((keep_usable(lease, collected)?, left_out))
+}
+
 #[cfg(test)]
 mod usable_node_tests {
     use super::*;
+
+    use agent_chain::image_layers_part::NodeEntry;
+    use agent_chain::verifier::ExpectedRuntimeVersion;
+    use agent_chain::{ChainError, ChainVerifier, FinalizedHead, LagStatus, RuntimeVersionInfo};
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    /// A chain that answers the provider registry from a map, or fails every read.
+    struct Registry {
+        records: HashMap<Vec<u8>, Vec<u8>>,
+        fail: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl ChainVerifier for Registry {
+        fn source_name(&self) -> &'static str {
+            "usable-node-test"
+        }
+        async fn finalized_head(&self) -> Result<FinalizedHead, ChainError> {
+            unimplemented!("not read by these tests")
+        }
+        async fn runtime_version(&self) -> Result<RuntimeVersionInfo, ChainError> {
+            unimplemented!("not read by these tests")
+        }
+        async fn lag_status(&self) -> Result<LagStatus, ChainError> {
+            unimplemented!("not read by these tests")
+        }
+        async fn read_storage_finalized(&self, key: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
+            if self.fail {
+                return Err(ChainError::NotSynced("test: reads disabled".into()));
+            }
+            Ok(self.records.get(key).cloned())
+        }
+        async fn read_storage_keys_paged(
+            &self,
+            _prefix: &[u8],
+            _count: u32,
+            _start_key: Option<&[u8]>,
+        ) -> Result<Vec<Vec<u8>>, ChainError> {
+            unimplemented!("not read by these tests")
+        }
+        async fn signing_genesis_hash(&self) -> Result<[u8; 32], ChainError> {
+            unimplemented!("not read by these tests")
+        }
+        async fn account_nonce(&self, _account: &[u8; 32]) -> Result<u64, ChainError> {
+            unimplemented!("not read by these tests")
+        }
+        async fn submit_extrinsic(&self, _extrinsic: &[u8]) -> Result<(), ChainError> {
+            unimplemented!("not read by these tests")
+        }
+        fn expected_runtime_version(&self) -> ExpectedRuntimeVersion {
+            unimplemented!("not read by these tests")
+        }
+        fn max_finality_lag(&self) -> u64 {
+            unimplemented!("not read by these tests")
+        }
+        fn max_finality_stale(&self) -> Duration {
+            unimplemented!("not read by these tests")
+        }
+    }
+
+    /// A provider record as the registry stores it: the key at 32..64, the status at 64. Status 0
+    /// is active; 4 is removed.
+    fn record(key: u8, status: u8) -> Vec<u8> {
+        let mut bytes = vec![0u8; 65];
+        bytes[32..64].fill(key);
+        bytes[64] = status;
+        bytes
+    }
+
+    fn registry_of(entries: &[(u8, u8, u8)], fail: bool) -> Registry {
+        // (account byte, key byte, status)
+        let records = entries
+            .iter()
+            .map(|(account, key, status)| {
+                (
+                    agent_chain::bond::providers_storage_key(&[*account; 32]),
+                    record(*key, *status),
+                )
+            })
+            .collect();
+        Registry { records, fail }
+    }
+
+    fn node(account: u8, address: &str) -> NodeEntry {
+        NodeEntry {
+            account: [account; 32],
+            address: address.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_removed_node_and_a_non_public_one_are_left_out_and_the_good_one_serves_with_its_key()
+    {
+        let chain = registry_of(&[(1, 0x11, 4), (2, 0x22, 0), (3, 0x33, 0)], false);
+        let nodes = vec![
+            node(1, "1.1.1.1:9000"),
+            node(2, "8.8.8.8:9000"),
+            node(3, "10.0.0.1:9000"),
+        ];
+        let (kept, left_out) = usable_nodes(&chain, &nodes, false, 7)
+            .await
+            .expect("one usable node serves");
+        assert_eq!(left_out, 2);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].address, "8.8.8.8:9000");
+        assert_eq!(kept[0].public_key, [0x22; 32], "the good node's own key");
+    }
+
+    #[tokio::test]
+    async fn a_function_whose_only_node_is_removed_waits() {
+        let chain = registry_of(&[(1, 0x11, 4)], false);
+        let nodes = vec![node(1, "1.1.1.1:9000")];
+        let result = usable_nodes(&chain, &nodes, false, 7).await;
+        assert!(matches!(result, Err(SourceError::Retry(_))), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn a_failing_chain_read_is_a_retry_for_the_part() {
+        let chain = registry_of(&[(2, 0x22, 0)], true);
+        let nodes = vec![node(2, "8.8.8.8:9000")];
+        let result = usable_nodes(&chain, &nodes, false, 7).await;
+        assert!(matches!(result, Err(SourceError::Retry(_))), "{result:?}");
+    }
 
     #[test]
     fn a_part_with_one_node_gone_is_served_by_the_others() {
