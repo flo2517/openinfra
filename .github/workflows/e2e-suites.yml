@@ -26,7 +26,7 @@ on:
       suites:
         description: >-
           Single mode: suite numbers to run, in order, separated by spaces.
-          Allowed: 40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 93 94 95 96 97 98 99.
+          Allowed: 40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 93 94 95 96 97 98 99 101.
           Suites 60, 70, 86, 90, 91 and 99 need the on-chain scheduling flag, which
           this workflow sets for the whole run. Suite 90 also puts the Compose
           Agent in pull mode.
@@ -92,7 +92,7 @@ jobs:
           DEFAULT_MODE: ${{ inputs.agent_chain_mode }}
         run: |
           set -euo pipefail
-          allowed="00 10 20 40 50 60 70 71 75 76 80 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99"
+          allowed="00 10 20 40 50 60 70 71 75 76 80 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 101"
           lines=()
           IFS=',' read -r -a groups <<< "$GROUPS"
           [[ ${#groups[@]} -gt 0 ]] || { echo "e2e-suites: no groups given" >&2; exit 1; }
@@ -158,7 +158,7 @@ jobs:
           chain_mode: ${{ inputs.agent_chain_mode }}
         run: |
           set -euo pipefail
-          allowed="00 10 20 40 50 60 70 71 75 76 80 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99"
+          allowed="00 10 20 40 50 60 70 71 75 76 80 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 101"
           names=()
           for token in $REQUESTED; do
             case " $allowed " in
@@ -494,7 +494,7 @@ jobs:
           chain_mode: ${{ matrix.mode }}
         run: |
           set -euo pipefail
-          allowed="00 10 20 40 50 60 70 71 75 76 80 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99"
+          allowed="00 10 20 40 50 60 70 71 75 76 80 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 101"
           names=()
           for token in $SUITES; do
             case " $allowed " in
