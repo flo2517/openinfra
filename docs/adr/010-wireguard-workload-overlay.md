@@ -25,8 +25,11 @@ temporary file only for the configure operation.
 The orchestrator calls Attach only after finalized on-chain lease confirmation
 and Agent Docker RUNNING confirmation. If attachment fails, the peer is removed
 and the attachment is retried on the same container; the workload is reported as
-failed after the last attempt. The container is not stopped for it: a stop is
-final for the Agent and deletes the workload's volumes. RUNNING is never
+failed after the last attempt. A full stop is never sent for it, because the
+Agent then deletes the workload's volumes. After the last attempt the container
+is stopped with its volumes kept (`StopKeepingData`, ADR-028), so its use ends
+there. An Agent too old for that call refuses it, and the container then runs
+until the tenant's stop or the lease's end. RUNNING is never
 persisted with a partial overlay, so with an overlay configured only the
 orchestrator sets it, never an Agent's heartbeat. Stop
 revokes the namespace attachment and peer before the Lease is completed.
