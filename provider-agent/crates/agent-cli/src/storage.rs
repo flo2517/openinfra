@@ -240,6 +240,7 @@ pub(crate) async fn start(
     if config.storage.challenges {
         match &chain {
             Some(chain) => {
+                agent_chain::storage_duty::check_challenge_clock(chain.as_ref()).await?;
                 let min_leaves = crate::storage_challenge::minimum_leaves(&config.storage)?;
                 // Private validator addresses are dialled only on a test
                 // network, as the chain spec says it is one.

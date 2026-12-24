@@ -31,7 +31,7 @@ const readTries = 5
 // share them out; one a week late is anyone's (nobody is paid for it).
 const (
 	// dayRounds is the runtime's DAY_ROUNDS.
-	dayRounds       = 288
+	dayRounds       = storagechallenge.DayRounds
 	removalsPerPass = 16
 	dayPagesPerPass = 16
 )

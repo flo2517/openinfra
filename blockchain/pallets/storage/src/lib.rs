@@ -33,7 +33,9 @@ pub use pallet::*;
 
 pub mod commitments;
 
-#[cfg(test)]
+// The tests are of a release's clock: some look for a window that draws nobody,
+// which `fast-challenges` has none of.
+#[cfg(all(test, not(feature = "fast-challenges")))]
 mod tests;
 
 use frame_support::weights::Weight;
@@ -449,6 +451,16 @@ pub mod pallet {
         ProposalNotExpired,
         /// Nothing the call could remove is old enough.
         NothingToRemove,
+    }
+
+    #[pallet::hooks]
+    impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
+        /// Test builds only: see [`FAST_CHALLENGES_KEY`].
+        #[cfg(feature = "fast-challenges")]
+        fn on_initialize(_: BlockNumberFor<T>) -> Weight {
+            frame_support::storage::unhashed::put(FAST_CHALLENGES_KEY, &true);
+            T::DbWeight::get().writes(1)
+        }
     }
 
     #[pallet::call]

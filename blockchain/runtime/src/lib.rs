@@ -1081,7 +1081,11 @@ parameter_types! {
     // own copy, so `round = block_number / RoundLength` means the same
     // thing on both sides at every block boundary. At this runtime's
     // ~3s block time that is a ~5-minute round.
-    pub const ValidatorRoundLength: u64 = 100;
+    pub const ValidatorRoundLength: u64 = if cfg!(feature = "fast-challenges") {
+        20
+    } else {
+        100
+    };
     // ~30 minutes to contest a closed round.
     pub const ValidatorDisputeWindow: u32 = 30 * MINUTES;
     // ADR-047 Amendment 3: the bond a dispute reserves, the same order as
@@ -1231,7 +1235,11 @@ parameter_types! {
     pub const CommitmentProposalLifetime: u32 = 28_800;
     /// ADR-080 §2: how long the chain can still tell what a day of storage came
     /// to, and so how long a day can be claimed. Set by the owner (2026-12-24).
-    pub const StorageRetentionDays: u64 = 90;
+    pub const StorageRetentionDays: u64 = if cfg!(feature = "fast-challenges") {
+        1
+    } else {
+        90
+    };
     /// ADR-080 §4: a challenge asks at least 13 leaves of 4 KiB per commitment,
     /// so this bounds what one validator asks of a node at 13 MiB.
     pub const MaxCommitmentsPerNode: u32 = 256;
@@ -3603,6 +3611,23 @@ mod tests {
     fn the_default_build_pins_the_adr_049_governance_periods() {
         assert_eq!(GovernanceVotingPeriod::get(), 3_600);
         assert_eq!(GovernanceExecutionDelay::get(), 28_800);
+    }
+
+    /// The storage challenge clock of a release (ADR-080). Only the
+    /// `fast-challenges` feature, for test stacks, may shorten it.
+    #[cfg(not(feature = "fast-challenges"))]
+    #[test]
+    fn the_default_build_pins_the_storage_challenge_clock() {
+        use pallet_storage::commitments::{CHALLENGE_ONE_IN, DAY_ROUNDS, FAST_CHALLENGES_KEY};
+        assert_eq!(ValidatorRoundLength::get(), 100);
+        assert_eq!(StorageRetentionDays::get(), 90);
+        assert_eq!((CHALLENGE_ONE_IN, DAY_ROUNDS), (12, 288));
+        sp_io::TestExternalities::default().execute_with(|| {
+            <BucketStorage as frame_support::traits::OnInitialize<u32>>::on_initialize(1);
+            assert!(!frame_support::storage::unhashed::exists(
+                FAST_CHALLENGES_KEY
+            ));
+        });
     }
 
     /// Every block-counted window lasts, at this runtime's real slot time, the
@@ -9754,6 +9779,7 @@ mod tests {
     }
 
     mod duties;
+    #[cfg(not(feature = "fast-challenges"))]
     mod storage_challenges;
     mod threats;
 }

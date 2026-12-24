@@ -732,6 +732,14 @@ start_provider_agent() {
       || { log "config.yaml: chain_mode was not set to ${E2E_AGENT_CHAIN_MODE}"; return 1; }
   fi
 
+  # A suite whose daemon has to know the chain is a test network (suite 105: it
+  # then dials validators on private addresses) gives its chain spec here.
+  if [[ -n "${E2E_AGENT_CHAIN_SPEC:-}" ]]; then
+    sed -i "s|^  chain_spec_path: .*|  chain_spec_path: ${E2E_AGENT_CHAIN_SPEC}|" "$work_dir/config.yaml"
+    grep -q "^  chain_spec_path: ${E2E_AGENT_CHAIN_SPEC}$" "$work_dir/config.yaml" \
+      || { log "config.yaml: chain_spec_path was not set"; return 1; }
+  fi
+
   eval "$(agent_server_tls_env)"
   # `exec` here, not `cd ... && agent-cli start`: without it, bash forks a
   # subshell process to run this pipeline and $! below would be *that*
