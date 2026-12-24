@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"github.com/openinfra/network/internal/queueentry"
 	"github.com/openinfra/network/internal/queuenode"
 	"github.com/openinfra/network/internal/queuequorum"
+	"github.com/openinfra/network/internal/queuereplica"
 	"github.com/openinfra/network/internal/queuestore"
 	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
 )
@@ -20,20 +22,23 @@ import (
 // grpcRepairPeer asks one real queue node over its signed gRPC route. down makes it unreachable;
 // lieBody makes its bodies fail the hash check.
 type grpcRepairPeer struct {
-	name    string
-	client  queuev1.QueueServiceClient
-	down    bool
-	lieBody bool
+	name     string
+	provider [32]byte
+	client   queuev1.QueueServiceClient
+	down     bool
+	lieBody  bool
 }
 
 func (p *grpcRepairPeer) Name() string { return p.name }
+
+func (p *grpcRepairPeer) Provider() [32]byte { return p.provider }
 
 func (p *grpcRepairPeer) Answer(ctx context.Context, q queuenode.RepairQuery) (queuestore.RepairAnswer, bool, error) {
 	if p.down {
 		return queuestore.RepairAnswer{}, false, errors.New("unreachable")
 	}
 	resp, err := p.client.RepairAnswer(ctx, &queuev1.RepairAnswerRequest{QueueId: q.QueueID, ProducerKey: q.Producer[:],
-		Sequence: q.Sequence, Challenge: q.Challenge[:], ReplicaSet: q.ReplicaSet})
+		Sequence: q.Sequence, Challenge: q.Challenge[:], ReplicaSet: q.ReplicaSet, ReplicaCertificate: q.Certificate})
 	if err != nil {
 		return queuestore.RepairAnswer{}, false, err
 	}
@@ -46,6 +51,7 @@ func (p *grpcRepairPeer) Answer(ctx context.Context, q queuenode.RepairQuery) (q
 	copy(a.EntryHash[:], resp.EntryHash)
 	a.Height = resp.Height
 	a.Signature = resp.Signature
+	a.Certificate = resp.ReplicaCertificate
 	return a, true, nil
 }
 
@@ -54,7 +60,7 @@ func (p *grpcRepairPeer) Read(ctx context.Context, q queuenode.RepairQuery) ([]q
 		return nil, errors.New("unreachable")
 	}
 	resp, err := p.client.RepairRead(ctx, &queuev1.RepairReadRequest{QueueId: q.QueueID, ProducerKey: q.Producer[:],
-		FromSequence: q.Sequence, MaxEntries: q.MaxEntries, MaxBytes: q.MaxBytes, ReplicaSet: q.ReplicaSet})
+		FromSequence: q.Sequence, MaxEntries: q.MaxEntries, MaxBytes: q.MaxBytes, ReplicaSet: q.ReplicaSet, ReplicaCertificate: q.Certificate})
 	if err != nil {
 		return nil, err
 	}
@@ -98,31 +104,38 @@ func repairSetup(t *testing.T, n int) (*fiveEnv, *queuestore.Store, *queuenode.R
 		a := a
 		set = append(set, a[:])
 	}
-	nodeKey := map[[32]byte][32]byte{}
-	for _, nd := range env.nodes {
-		nodeKey[nd.provider] = nd.nodeKey
+	// The behind replica's caller: a node key, certified by its provider's key (ADR-084 Amendment 2).
+	callerPub, callerPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
 	}
+	var callerNode [32]byte
+	copy(callerNode[:], callerPub)
+	c := queuereplica.Certificate{Genesis: env.genesis, Provider: env.accounts[0], NodeKey: callerNode,
+		Purpose: queuereplica.Purpose, IssuedAt: uint64(time.Now().Add(-time.Minute).Unix()), NotAfter: uint64(time.Now().Add(time.Hour).Unix())}
+	copy(c.Signature[:], ed25519.Sign(env.provKeys[0], queuereplica.Message(c)))
+	callerCert, err := queuereplica.MarshalCertificate(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.callerKey = callerPriv
 	var peers []*grpcRepairPeer
 	var repPeers []queuenode.RepairPeer
 	for i := 1; i < len(env.nodes); i++ {
 		nd := env.nodes[i]
-		p := &grpcRepairPeer{name: nd.addr, client: queuev1.NewQueueServiceClient(
-			signedDial(t, nd.addr, env.provKeys[0], env.genesis, nd.provider, nd.lease, dialOpts{}))}
+		p := &grpcRepairPeer{name: nd.addr, provider: nd.provider, client: queuev1.NewQueueServiceClient(
+			signedDial(t, nd.addr, callerPriv, env.genesis, nd.provider, nd.lease, dialOpts{}))}
 		peers = append(peers, p)
 		repPeers = append(repPeers, p)
 	}
 	r := &queuenode.Repairer{
 		Store: store, Genesis: env.genesis, Self: env.accounts[0], W: queuequorum.SignedW,
 		Book: queuestore.NewChallengeBook(), Peers: repPeers, ReplicaSet: set,
-		PresentKey: func(p [32]byte) ([32]byte, error) {
-			k, ok := nodeKey[p]
-			if !ok {
-				return [32]byte{}, errors.New("no present key")
-			}
-			return k, nil
-		},
-		Producers: [][]byte{env.producer.PublicKey()},
-		Head:      func() (uint64, error) { return 100, nil },
+		// QG99: the present key of a provider is its account key, which certifies the node key.
+		PresentKey: func(p [32]byte) ([32]byte, error) { return p, nil },
+		Producers:  [][]byte{env.producer.PublicKey()},
+		Head:       func() (uint64, error) { return 100, nil },
+		CallerCert: callerCert,
 	}
 	return env, store, r, peers
 }
@@ -172,10 +185,8 @@ func TestFiveRepairIgnoresAKeyRotatedSinceTheSend(t *testing.T) {
 	pk := producerShortOf(env)
 	// Provider of node 1 rotated: its present key is new; it still answers with the old node key.
 	rotated := func(p [32]byte) ([32]byte, error) {
-		for _, nd := range env.nodes {
-			if nd.provider == p && nd != env.nodes[1] {
-				return nd.nodeKey, nil
-			}
+		if p != env.nodes[1].provider {
+			return p, nil
 		}
 		var fresh [32]byte
 		rand.Read(fresh[:])
@@ -261,4 +272,26 @@ func TestFiveRepairKeepsBothEntriesOnAFork(t *testing.T) {
 
 func producerShortOf(env *fiveEnv) [32]byte {
 	return compositesig.ShortID(env.producer.PublicKey())
+}
+
+// The real client (queuenode.DialGRPCPeer) repairs a fresh replica over the five real nodes.
+func TestFiveRepairOverTheRealPeerClient(t *testing.T) {
+	env, store, r, _ := repairSetup(t, 3)
+	var real []queuenode.RepairPeer
+	for _, nd := range env.nodes[1:] {
+		p, err := queuenode.DialGRPCPeer(nd.addr, nd.provider, env.callerKey, env.genesis)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = p.Close() })
+		real = append(real, p)
+	}
+	r.Peers = real
+	pk := producerShortOf(env)
+	if _, err := r.Repair(context.Background(), env.queueID[:], pk, 1, 3); err != nil {
+		t.Fatalf("Repair over the real client: %v", err)
+	}
+	if store.Tip(env.queueID[:], pk) != 3 {
+		t.Fatalf("tip %d, want 3", store.Tip(env.queueID[:], pk))
+	}
 }

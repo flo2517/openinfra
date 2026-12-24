@@ -1,6 +1,7 @@
 package queuenode
 
 import (
+	"context"
 	"errors"
 
 	"crypto/ed25519"
@@ -64,22 +65,26 @@ func admitFor(queueID []byte, producer []byte, consumer [32]byte) fakeAdmissions
 }
 
 type fixture struct {
-	signer     *queuereplica.NodeSigner
-	cert       *queuereplica.Certificate
-	node       *Node
-	conn       *grpc.ClientConn
-	genesis    [32]byte
-	provider   [32]byte
-	caller     ed25519.PrivateKey
-	account    [32]byte
-	producer   *compositesig.PrivateKey
-	queueID    []byte
-	now        time.Time
-	store      *queuestore.Store
-	replay     string
-	leases     fakeLeases
-	admissions fakeAdmissions
-	registry   queueregistry.Chain
+	signer       *queuereplica.NodeSigner
+	cert         *queuereplica.Certificate
+	node         *Node
+	presentReads int // chain reads of a member's present key (the repair cache test counts them)
+	conn         *grpc.ClientConn
+	genesis      [32]byte
+	provider     [32]byte
+	caller       ed25519.PrivateKey
+	account      [32]byte
+	producer     *compositesig.PrivateKey
+	queueID      []byte
+	now          time.Time
+	store        *queuestore.Store
+	replay       string
+	leases       fakeLeases
+	admissions   fakeAdmissions
+	registry     queueregistry.Chain
+	// repairKey signs repair requests; repairCert is its provider-signed replica certificate.
+	repairKey  ed25519.PrivateKey
+	repairCert []byte
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -125,6 +130,7 @@ func (f *fixture) start(t *testing.T) {
 		Genesis: f.genesis, Provider: f.provider, Now: func() time.Time { return f.now },
 		ReplayDir: f.replay, Admissions: f.admissions, Registry: f.registry,
 		Signer: f.signer, Certificate: f.cert,
+		PresentKey: func(_ context.Context, a [32]byte) ([32]byte, error) { f.presentReads++; return a, nil },
 	})
 	if err != nil {
 		t.Fatal(err)

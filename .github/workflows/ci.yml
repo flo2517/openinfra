@@ -1182,6 +1182,33 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/prune-caches.sh v1-bench-rust ci.yml e2e-suites.yml
 
+  # Keeps only the newest Rust build cache of each main job. It runs after the
+  # jobs, because Swatinem/rust-cache saves in its post step, after the job's
+  # last step, as the benchmark prune above explains. Each main push saves a new
+  # entry of about 0.8 to 2.9 GB; without this the repository's 10 GB cache limit
+  # evicts the node entry the E2E runs need.
+  prune-rust-cache:
+    name: Keep the newest Rust build caches
+    needs: [provider-agent, blockchain]
+    if: github.ref == 'refs/heads/main' && needs.provider-agent.result == 'success' && needs.blockchain.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Delete the older Rust build caches of provider-agent and blockchain
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash .github/scripts/prune-caches.sh v0-rust-provider-agent- ci.yml e2e-suites.yml
+          bash .github/scripts/prune-caches.sh v2-rust-blockchain- ci.yml e2e-suites.yml
+
   console:
     # ADR-063 (CR9): the web console's tests and the vendored SDK drift check
     # were run by hand only. This job runs them when the console or the TypeScript

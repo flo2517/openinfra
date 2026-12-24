@@ -166,14 +166,14 @@ type Repository interface {
 	// reads are used.
 	ChargeChainRead(ctx context.Context, challengeID string, max int) (bool, error)
 	// RecordCertificate stores a serial the Control Plane issued to providerID with the counter the issuing join proved.
-	RecordCertificate(ctx context.Context, serial, providerID string, rotations uint64) error
+	RecordCertificate(ctx context.Context, serial, providerID string, rotations uint64, expiresAt time.Time) error
 	// CertificateRecord returns the provider and counter a serial was issued with, and whether it is on record.
 	CertificateRecord(ctx context.Context, serial string) (providerID string, rotations uint64, found bool, err error)
 	// ProviderRotations returns the provider's stored counter, failing when its stored key state is not in force.
 	ProviderRotations(ctx context.Context, providerID string) (uint64, error)
 	// RenewCertificateRecord stores newSerial with the counter of currentSerial, in one transaction that locks the provider's
 	// row and refuses unless that counter equals the provider's present counter.
-	RenewCertificateRecord(ctx context.Context, providerID, currentSerial, newSerial string) error
+	RenewCertificateRecord(ctx context.Context, providerID, currentSerial, newSerial string, expiresAt time.Time) error
 	// HighestKeyBlock returns the highest block at which a stored provider's key was read, or 0 when none is stored.
 	HighestKeyBlock(context.Context) (uint64, error)
 	// CompleteJoin and ActivateProvider return ErrProviderRevoked, and change
@@ -921,12 +921,17 @@ func (s *Service) CompleteJoin(ctx context.Context, request *controlplanev1.Comp
 		if !now.Before(challenge.ExpiresAt) {
 			return nil, repositoryError(ErrChallengeExpired)
 		}
+		// a static identity (chain-verified, its name not a provider id) gets no leaf: nothing would name it, and the
+		// Agent would throw it away.
+		if peerID, _, chainVerified, ok := pki.PeerIdentity(ctx, s.ca); ok && chainVerified && !pki.IsProviderID(peerID) {
+			return response, nil
+		}
 		issued, err := s.ca.IssueLeaf(completed.ProviderID, ed25519.PublicKey(request.TlsPublicKey), now, pki.DefaultLeafTTL)
 		if err != nil {
 			slog.Error("leaf certificate issuance failed", "provider_id", completed.ProviderID, "error", err)
 			return nil, status.Error(codes.Internal, "certificate issuance failed")
 		}
-		if err := s.repository.RecordCertificate(ctx, issued.Serial, completed.ProviderID, challenge.Rotations); err != nil {
+		if err := s.repository.RecordCertificate(ctx, issued.Serial, completed.ProviderID, challenge.Rotations, issued.ExpiresAt); err != nil {
 			slog.Error("leaf certificate record failed", "provider_id", completed.ProviderID, "error", err)
 			return nil, status.Error(codes.Internal, "certificate record failed")
 		}

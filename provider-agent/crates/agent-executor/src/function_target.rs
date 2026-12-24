@@ -340,7 +340,7 @@ impl DockerFunctionPull {
             .await
             .map_err(|error| PullError::Failed(format!("inspecting the pulled image: {error}")))?;
         let digests = inspected.repo_digests.unwrap_or_default();
-        if daemon_holds_digest(&digests, digest) {
+        if daemon_holds_reference(&digests, &reference) {
             Ok(reference)
         } else {
             Err(PullError::Mismatch(format!(
@@ -462,12 +462,10 @@ impl agent_core::invocation_service::FunctionRegistry for DockerFunctionRegistry
     }
 }
 
-/// Whether one of the daemon's repo digests (`repo@sha256:<hex>`, the repository being wherever the
-/// image was pulled from) names the declared digest. The declared value may be the reference
-/// (`name@sha256:<hex>`): only its digest part is compared.
-fn daemon_holds_digest(repo_digests: &[String], declared: &str) -> bool {
-    let wanted = format!("@{}", agent_core::layer_fetch::manifest_digest_of(declared));
-    repo_digests.iter().any(|entry| entry.ends_with(&wanted))
+/// FN17: whether the daemon holds exactly the reference this Agent pulled: this mirror's address, this
+/// lease's own name and the digest. A digest alone would also match a copy under another repository name.
+fn daemon_holds_reference(repo_digests: &[String], reference: &str) -> bool {
+    repo_digests.iter().any(|entry| entry == reference)
 }
 
 /// The digest a function declares, as `Digest` reads it. A declaration carries the reference
@@ -793,21 +791,16 @@ mod live_tests {
     }
 
     #[test]
-    fn the_daemon_match_compares_the_digest_not_the_declared_name() {
+    fn the_daemon_match_needs_this_mirrors_exact_reference() {
         let hex = "76a72d5cd34dd8bf25fee8099ab48c1cff83d0fc47dd32515265b3e5ceb2c2d1";
-        let held = vec![format!(
-            "127.0.0.1:32929/d8ecef748f7d1e72913c945932fffb16@sha256:{hex}"
-        )];
-        assert!(super::daemon_holds_digest(
-            &held,
-            &format!("e2e-function@sha256:{hex}")
-        ));
-        assert!(super::daemon_holds_digest(&held, &format!("sha256:{hex}")));
-        let other = "0".repeat(64);
-        assert!(!super::daemon_holds_digest(
-            &held,
-            &format!("e2e-function@sha256:{other}")
-        ));
+        let name = "d8ecef748f7d1e72913c945932fffb16";
+        let own = format!("127.0.0.1:5055/{name}@sha256:{hex}");
+        let held = vec![own.clone()];
+        assert!(super::daemon_holds_reference(&held, &own));
+        let other_name = format!("127.0.0.1:5055/{}@sha256:{hex}", "0".repeat(32));
+        assert!(!super::daemon_holds_reference(&held, &other_name));
+        let other_mirror = format!("127.0.0.1:6000/{name}@sha256:{hex}");
+        assert!(!super::daemon_holds_reference(&held, &other_mirror));
     }
 }
 
