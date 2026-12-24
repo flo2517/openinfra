@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
+use sled::transaction::{ConflictableTransactionError, TransactionError};
+use sled::Transactional;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 use thiserror::Error;
 
@@ -35,6 +38,10 @@ const LEGACY_BOND_SATISFIED_KEY: &[u8] = b"bond_satisfied_observed";
 const WORKLOAD_TREE: &str = "workloads-v1";
 const EVENT_HEAD_TREE: &str = "event_heads";
 const PENDING_ATTESTATION_TREE: &str = "pending_attestations";
+/// ADR-039 Amendment 7: running workloads the Agent stopped at the end of their
+/// term, whose signed STOPPED entry is not queued yet. Workload id -> lease id.
+const TERM_END_TREE: &str = "term-ends-v2";
+const TERM_OVER_TREE: &str = "terms-seen-over-v1";
 const EVENT_OUTBOX_TREE: &str = "event_outbox";
 const EVENT_REFUSED_TREE: &str = "event_refused";
 const METERING_TREE: &str = "metering-cursors-v1";
@@ -57,6 +64,16 @@ const RUNNING_SINCE_TREE: &str = "running-since-v1";
 /// Workloads the Control Plane gave up on: no deployment may start them, not
 /// even one that was waiting. Key = workload id, with or without a record.
 const GIVEN_UP_TREE: &str = "given-up-workloads-v1";
+/// VH37: the key of the VM settings record in the database.
+const VM_SETTINGS_KEY: &[u8] = b"vm_settings";
+
+/// VH37: the VM settings a VM's uid, address and folder come from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmSettingsRecord {
+    pub id_range: Option<String>,
+    pub subnet: Option<String>,
+    pub sockets_dir: String,
+}
 // ADR-029 Amendment 1: the Agent's own record of the release_payout calls it
 // sent, so a restart neither re-sends one that may still land nor resets the
 // fee budget. Keys are scoped to the chain's genesis.
@@ -77,6 +94,8 @@ const COMMITMENT_TREE: &str = "lease-commitments-v1";
 /// Key = workload id; value = the chain the record named before.
 const LEASE_MISSING_TREE: &str = "lease-missing-v1";
 const RETENTION_TREE: &str = "database-volume-retention-v1";
+/// DP76: a database whose container was ever created. Kept apart from the retention entries.
+const CREATED_TREE: &str = "database-container-created-v1";
 /// DP15: databases the write gate stopped (ADR-076). Key = workload id; the reason is kept apart
 /// from a tenant's own stop, which is never in this tree.
 const GATE_STOP_TREE: &str = "database-gate-stop-v1";
@@ -183,6 +202,9 @@ pub struct VolumeRetention {
     pub volume_bytes: i64,
 }
 
+/// Every retention entry by workload id, an undecodable one as its own error (DP80c).
+pub type RetentionEntries = Vec<(String, Result<VolumeRetention, LocalStateError>)>;
+
 /// ADR-033 §3: which execution model owns a `WorkloadRecord`. Docker
 /// (`max_workloads`) and VM (`max_vm_workloads`) capacity are counted
 /// independently -- see `reserve_workload`'s `runtime` parameter -- since
@@ -257,6 +279,13 @@ pub struct SecurityGroupRule {
     pub port_range_min: Option<u16>,
     pub port_range_max: Option<u16>,
     pub remote_ip_prefix: String,
+}
+
+/// The new end of a lease, and whether it moved for the first time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MovedLeaseEnd {
+    pub end: i64,
+    pub first: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -334,6 +363,10 @@ pub struct WorkloadRecord {
     /// fabricate" principle for locally-synthesized authority.
     #[serde(default)]
     pub lease_end: Option<i64>,
+    /// ADR-028 Amendment 1: the first `lease_end`, kept once the end has been
+    /// moved later. `None` while it never moved.
+    #[serde(default)]
+    pub first_lease_end: Option<i64>,
     /// ADR-054 §4: the Agent-local GPU refs assigned to this workload. They
     /// stay held until the record is `Stopped` or `Failed`.
     #[serde(default)]
@@ -694,6 +727,11 @@ pub struct LocalState {
     event_outbox: sled::Tree,
     event_refused: sled::Tree,
     pending_attestations: sled::Tree,
+    term_ends: sled::Tree,
+    /// The leases whose end the finalized chain has shown, by workload.
+    terms_seen_over: sled::Tree,
+    /// Off unless something writes the entries the marks ask for.
+    marks_term_ends: AtomicBool,
     metering_totals: sled::Tree,
     closing: sled::Tree,
     retired: sled::Tree,
@@ -707,6 +745,7 @@ pub struct LocalState {
     lease_missing: sled::Tree,
     chain: RwLock<ChainScope>,
     retention: sled::Tree,
+    created: sled::Tree,
     gate_stops: sled::Tree,
     group_claims: sled::Tree,
     workload_lock: Mutex<()>,
@@ -717,6 +756,7 @@ fn commitment_key(record: &WorkloadRecord) -> String {
 }
 
 impl LocalState {
+    /// Waits a short time for the directory's lock: see [`open_database`].
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LocalStateError> {
         // The store holds the Agent's TLS private key (ADR-027 §5).
         crate::keyfile::ensure_private_directory(path.as_ref()).map_err(|error| {
@@ -725,7 +765,7 @@ impl LocalState {
                 error: error.to_string(),
             }
         })?;
-        let database = sled::open(path)?;
+        let database = open_database(path.as_ref())?;
         let workloads = database.open_tree(WORKLOAD_TREE)?;
         let metering = database.open_tree(METERING_TREE)?;
         let functions = database.open_tree(FUNCTION_TREE)?;
@@ -735,6 +775,8 @@ impl LocalState {
         let event_outbox = database.open_tree(EVENT_OUTBOX_TREE)?;
         let event_refused = database.open_tree(EVENT_REFUSED_TREE)?;
         let pending_attestations = database.open_tree(PENDING_ATTESTATION_TREE)?;
+        let term_ends = database.open_tree(TERM_END_TREE)?;
+        let terms_seen_over = database.open_tree(TERM_OVER_TREE)?;
         let metering_totals = database.open_tree(METERING_TOTALS_TREE)?;
         let closing = database.open_tree(CLOSING_TREE)?;
         let retired = database.open_tree(RETIRED_TREE)?;
@@ -747,6 +789,7 @@ impl LocalState {
         let commitments = database.open_tree(COMMITMENT_TREE)?;
         let lease_missing = database.open_tree(LEASE_MISSING_TREE)?;
         let retention = database.open_tree(RETENTION_TREE)?;
+        let created = database.open_tree(CREATED_TREE)?;
         let gate_stops = database.open_tree(GATE_STOP_TREE)?;
         let group_claims = database.open_tree(GROUP_CLAIM_TREE)?;
         Ok(Self {
@@ -760,6 +803,9 @@ impl LocalState {
             event_outbox,
             event_refused,
             pending_attestations,
+            term_ends,
+            terms_seen_over,
+            marks_term_ends: AtomicBool::new(false),
             metering_totals,
             closing,
             retired,
@@ -773,6 +819,7 @@ impl LocalState {
             lease_missing,
             chain: RwLock::new(ChainScope::Off),
             retention,
+            created,
             gate_stops,
             group_claims,
             workload_lock: Mutex::new(()),
@@ -1278,6 +1325,112 @@ impl LocalState {
         Ok(())
     }
 
+    /// From here on, a workload stopped at the end of its term is marked.
+    pub fn enable_term_end_marks(&self) {
+        self.marks_term_ends.store(true, Ordering::Relaxed);
+    }
+
+    /// The finalized chain shows that the term of a workload's lease is over.
+    pub fn note_term_over(&self, workload_id: &str, lease_id: u64) -> Result<(), LocalStateError> {
+        if !self.marks_term_ends.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let lease_id = lease_id.to_be_bytes();
+        let noted = self
+            .terms_seen_over
+            .insert(workload_id.as_bytes(), &lease_id)?;
+        if noted.as_deref() != Some(&lease_id[..]) {
+            self.database.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Test seam: every later write to this tree fails, as on a bad disk.
+    /// Production code never calls this.
+    #[doc(hidden)]
+    pub fn drop_tree_for_tests(&self, name: &str) {
+        assert!(self.database.drop_tree(name).expect("drop the tree"));
+    }
+
+    /// ADR-039 Amendment 7: this running workload is about to be stopped because
+    /// its term is over. Nothing is marked when no entry would be written, nor
+    /// before the finalized chain has shown the end of its lease: the Agent's
+    /// clock may be ahead, and the entry would then name an end that the
+    /// workload did not reach (ADR-028 Amendment 2).
+    pub fn mark_term_end(&self, record: &WorkloadRecord) -> Result<(), LocalStateError> {
+        let Ok(lease_id) = record.lease_id.parse::<u64>() else {
+            return Ok(());
+        };
+        let lease_id = lease_id.to_be_bytes();
+        let key = record.workload_id.as_bytes();
+        if !self.marks_term_ends.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if self.terms_seen_over.get(key)?.as_deref() != Some(&lease_id[..]) {
+            tracing::warn!(
+                workload_id = %record.workload_id,
+                lease_id = %record.lease_id,
+                "the workload is stopped before the finalized chain showed the end of its lease: \
+                 this stop gets no signed entry. Check that the chain can be read and that this \
+                 machine's clock is right"
+            );
+            return Ok(());
+        }
+        self.term_ends.insert(key, &lease_id)?;
+        self.database.flush()?;
+        Ok(())
+    }
+
+    /// The marked workloads, with their leases.
+    pub fn term_ends(&self) -> Result<Vec<(String, u64)>, LocalStateError> {
+        let mut out = Vec::new();
+        for item in self.term_ends.iter() {
+            let (key, value) = item?;
+            let lease_id: [u8; 8] = value
+                .as_ref()
+                .try_into()
+                .map_err(|_| LocalStateError::CorruptEventHead("term end mark".to_string()))?;
+            out.push((
+                String::from_utf8_lossy(&key).into_owned(),
+                u64::from_be_bytes(lease_id),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Drops a mark whose lease did not end by its term.
+    pub fn clear_term_end(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        self.term_ends.remove(workload_id.as_bytes())?;
+        self.terms_seen_over.remove(workload_id.as_bytes())?;
+        self.database.flush()?;
+        Ok(())
+    }
+
+    /// Turns a mark into a pending attestation in one transaction, so a crash
+    /// leaves one or the other, never both. `None` when there is no mark.
+    pub fn queue_term_end(
+        &self,
+        workload_id: &str,
+        record: &[u8],
+    ) -> Result<Option<u64>, LocalStateError> {
+        let id = self.database.generate_id()?;
+        let queued = (&self.term_ends, &self.pending_attestations)
+            .transaction(|(marks, pending)| {
+                if marks.remove(workload_id.as_bytes())?.is_none() {
+                    return Ok(false);
+                }
+                pending.insert(&id.to_be_bytes(), record)?;
+                Ok::<_, ConflictableTransactionError<std::convert::Infallible>>(true)
+            })
+            .map_err(|error| match error {
+                TransactionError::Storage(error) => LocalStateError::Storage(error),
+                TransactionError::Abort(never) => match never {},
+            })?;
+        self.terms_seen_over.remove(workload_id.as_bytes())?;
+        self.database.flush()?;
+        Ok(queued.then_some(id))
+    }
+
     /// Every pending attestation, oldest first.
     pub fn pending_attestations(&self) -> Result<Vec<(u64, Vec<u8>)>, LocalStateError> {
         let mut out = Vec::new();
@@ -1509,6 +1662,24 @@ impl LocalState {
         self.workloads.remove(workload_id.as_bytes())?;
         self.workloads.flush()?;
         Ok(true)
+    }
+
+    /// VH37: the VM settings the VMs were started under (the uid range, the subnet and the sockets
+    /// folder). A VM's uid, address and folder come from them, so a change while a VM is not
+    /// stopped is refused at start.
+    pub fn vm_settings(&self) -> Result<Option<VmSettingsRecord>, LocalStateError> {
+        match self.database.get(VM_SETTINGS_KEY)? {
+            Some(encoded) => Ok(Some(serde_json::from_slice(&encoded)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// VH37: records the VM settings this Agent starts its VMs under.
+    pub fn store_vm_settings(&self, record: &VmSettingsRecord) -> Result<(), LocalStateError> {
+        self.database
+            .insert(VM_SETTINGS_KEY, serde_json::to_vec(record)?)?;
+        self.database.flush()?;
+        Ok(())
     }
 
     pub fn retire_workload(&self, workload_id: &str) -> Result<(), LocalStateError> {
@@ -1884,6 +2055,19 @@ impl LocalState {
     /// later deploy cannot swap in another tenant's TSI key.
     /// Records a pending database placement's volume (ADR-075 Amendment 1), before anything is
     /// created. A later lease-end stop sets its deadline with `retain_volume_until`.
+    /// DP76: records that a container was created for this database. A database whose container is later
+    /// gone still ran, so its volume keeps the retention period.
+    pub fn note_container_created(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        self.created.insert(workload_id.as_bytes(), &[1u8][..])?;
+        self.created.flush()?;
+        Ok(())
+    }
+
+    /// DP76: whether a container was ever created for this database on this Agent.
+    pub fn container_was_created(&self, workload_id: &str) -> Result<bool, LocalStateError> {
+        Ok(self.created.get(workload_id.as_bytes())?.is_some())
+    }
+
     pub fn begin_volume_retention(
         &self,
         workload_id: &str,
@@ -2022,6 +2206,21 @@ impl LocalState {
     }
 
     /// The retained-volume entries, with their workload ids.
+    /// DP80c: every retention entry, an undecodable one as its own error, so that one bad entry does not stop
+    /// the rest from being read.
+    pub fn volume_retention_entries(&self) -> Result<RetentionEntries, LocalStateError> {
+        let mut out = Vec::new();
+        for item in self.retention.iter() {
+            let (key, value) = item?;
+            let workload_id = String::from_utf8_lossy(&key).into_owned();
+            out.push((
+                workload_id,
+                serde_json::from_slice(&value).map_err(LocalStateError::from),
+            ));
+        }
+        Ok(out)
+    }
+
     pub fn volume_retentions(&self) -> Result<Vec<(String, VolumeRetention)>, LocalStateError> {
         let mut out = Vec::new();
         for item in self.retention.iter() {
@@ -2160,12 +2359,56 @@ impl LocalState {
         };
         // The caller's copy may be older than the moment the chain was named.
         let mut record = record.clone();
-        record.chain = serde_json::from_slice::<WorkloadRecord>(&stored)?.chain;
+        let stored: WorkloadRecord = serde_json::from_slice(&stored)?;
+        record.chain = stored.chain;
+        // Or older than the last move of the lease's end.
+        if stored.first_lease_end.is_some() && stored.lease_id == record.lease_id {
+            record.first_lease_end = stored.first_lease_end;
+            record.lease_end = record.lease_end.max(stored.lease_end);
+        }
         self.note_running(&record)?;
         self.workloads
             .insert(record.workload_id.as_bytes(), serde_json::to_vec(&record)?)?;
         self.workloads.flush()?;
         Ok(())
+    }
+
+    /// ADR-028 Amendment 1: moves the end of a workload's lease later, to at most
+    /// `longest` seconds after its first estimate. Never earlier. `None` when
+    /// nothing changed.
+    pub fn postpone_lease_end(
+        &self,
+        workload_id: &str,
+        lease_id: &str,
+        end: i64,
+        longest: i64,
+    ) -> Result<Option<MovedLeaseEnd>, LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let Some(encoded) = self.workloads.get(workload_id.as_bytes())? else {
+            return Err(LocalStateError::WorkloadNotFound(workload_id.to_string()));
+        };
+        let mut record: WorkloadRecord = serde_json::from_slice(&encoded)?;
+        let Some(current) = record.lease_end else {
+            return Ok(None);
+        };
+        let first = record.first_lease_end.unwrap_or(current);
+        let end = end.min(first.saturating_add(longest));
+        if record.lease_id != lease_id || record.phase.is_over() || end <= current {
+            return Ok(None);
+        }
+        let moved = MovedLeaseEnd {
+            end,
+            first: record.first_lease_end.is_none(),
+        };
+        record.first_lease_end = Some(first);
+        record.lease_end = Some(end);
+        self.workloads
+            .insert(workload_id.as_bytes(), serde_json::to_vec(&record)?)?;
+        self.workloads.flush()?;
+        Ok(Some(moved))
     }
 
     /// Records what a verified deploy left on the workload it just started.
@@ -2216,8 +2459,9 @@ impl LocalState {
                 is_database_record_id(&record.workload_id)
                     && record.lease_id == lease_id
                     && matches!(
+                        // DP67: a paused database (Fenced) is retained too; its container is already stopped.
                         record.phase,
-                        WorkloadPhase::Starting | WorkloadPhase::Running
+                        WorkloadPhase::Starting | WorkloadPhase::Running | WorkloadPhase::Fenced
                     )
             })
             .map(|record| record.workload_id)
@@ -2444,56 +2688,51 @@ impl LocalState {
     }
 }
 
-/// Longest `LocalState::open_bounded` waits for sled's asynchronous release
-/// of the database-file lock before it returns the contention error (#283).
+/// Longest [`open_database`] waits for the database-file lock (#283).
 const LOCK_RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Pause between retries while the database-file lock is still held.
 const LOCK_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
 
-impl LocalState {
-    /// Opens the store like [`LocalState::open`], but waits a bounded time for
-    /// sled's asynchronous release of the database-file lock (#283).
-    ///
-    /// sled releases its exclusive lock on the db file only after a queued
-    /// write task finishes, so a drop-then-reopen in the same process can see
-    /// `WouldBlock` for a moment. Only that contention error is retried, and
-    /// only until [`LOCK_RELEASE_WAIT`]. Every other error, and a lock that is
-    /// never released, is returned at once. One handle per process remains
-    /// the real fix; this is the safety net for the paths that still reopen.
-    ///
-    /// The retry blocks the calling thread, so keep it off busy async paths.
-    pub fn open_bounded(path: impl AsRef<Path>) -> Result<Self, LocalStateError> {
-        let path = path.as_ref();
-        let deadline = std::time::Instant::now() + LOCK_RELEASE_WAIT;
-        loop {
-            match Self::open(path) {
-                Ok(state) => return Ok(state),
-                Err(err)
-                    if is_sled_db_lock_contention(&err) && std::time::Instant::now() < deadline =>
-                {
-                    std::thread::sleep(LOCK_RETRY_PAUSE);
-                }
-                Err(err) => return Err(err),
+/// Opens a sled database. Every store of the Agent is opened here.
+///
+/// sled frees its exclusive lock on the db file only after a queued write task
+/// finishes, so a store that was just dropped can still look open for a moment
+/// (#283). Only that refusal is retried, and only until [`LOCK_RELEASE_WAIT`].
+///
+/// The retry blocks the calling thread, so keep it off busy async paths.
+pub(crate) fn open_database(path: &Path) -> Result<sled::Db, sled::Error> {
+    let deadline = std::time::Instant::now() + LOCK_RELEASE_WAIT;
+    loop {
+        match sled::open(path) {
+            Err(err) if is_lock_refusal(&err) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(LOCK_RETRY_PAUSE);
             }
+            result => return result,
         }
     }
 }
 
-/// The contention signal sled surfaces through `LocalStateError`: its failed
-/// `try_lock_exclusive` reads `could not acquire lock on "<path>": ... WouldBlock`,
-/// wrapped as `local state storage failed: ...`. The inner `io::Error` has no
-/// discriminating kind, so the text is the only precise signal. If sled rewords
-/// it, the retry never engages and the open fails as before; it cannot fail silently.
-fn is_sled_db_lock_contention(err: &LocalStateError) -> bool {
-    matches!(err, LocalStateError::Storage(_)) && err.to_string().contains("could not acquire lock")
+impl LocalState {
+    /// The same as [`LocalState::open`], which waits too.
+    pub fn open_bounded(path: impl AsRef<Path>) -> Result<Self, LocalStateError> {
+        Self::open(path)
+    }
+}
+
+/// sled's failed `try_lock_exclusive` reads `could not acquire lock on "<path>":
+/// ... WouldBlock`. The inner `io::Error` has no discriminating kind, so the text
+/// is the only precise signal. If sled rewords it, the retry never engages and the
+/// open fails as before; it cannot fail silently.
+fn is_lock_refusal(err: &sled::Error) -> bool {
+    err.to_string().contains("could not acquire lock")
 }
 
 /// Whether `err` means another process holds the state directory's lock. The
 /// running Agent holds it for its whole life, so a bond step that finds it held
 /// knows the Agent is there to record the marker on its next tick.
 pub fn is_lock_held_elsewhere(err: &LocalStateError) -> bool {
-    is_sled_db_lock_contention(err)
+    matches!(err, LocalStateError::Storage(error) if is_lock_refusal(error))
 }
 
 #[cfg(test)]
@@ -2783,6 +3022,7 @@ mod tests {
             egress_mbps: 0,
             rate_limited: false,
             lease_end: Some(1_700_000_000),
+            first_lease_end: None,
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
@@ -2834,6 +3074,7 @@ mod tests {
             egress_mbps: 0,
             rate_limited: false,
             lease_end: Some(1_700_000_000),
+            first_lease_end: None,
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
@@ -2883,6 +3124,7 @@ mod tests {
             egress_mbps: 0,
             rate_limited: false,
             lease_end: Some(1_700_000_000),
+            first_lease_end: None,
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
@@ -2943,6 +3185,7 @@ mod tests {
             egress_mbps: 0,
             rate_limited: false,
             lease_end: Some(1_700_000_000),
+            first_lease_end: None,
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
@@ -2995,6 +3238,7 @@ mod tests {
             egress_mbps: 0,
             rate_limited: false,
             lease_end: Some(1_700_000_000),
+            first_lease_end: None,
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
@@ -3018,6 +3262,7 @@ mod tests {
             egress_mbps: 0,
             rate_limited: false,
             lease_end: Some(1_700_000_000),
+            first_lease_end: None,
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
@@ -3240,6 +3485,7 @@ mod tests {
             egress_mbps: 0,
             rate_limited: false,
             lease_end: Some(1_700_000_000),
+            first_lease_end: None,
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
@@ -3273,6 +3519,10 @@ mod tests {
                 )
                 .expect("retention");
         }
+        // DP67: the database is paused by the gate (Fenced) when its tenant's stop comes; it is retained too.
+        let mut paused = state.workload(db).expect("db");
+        paused.phase = WorkloadPhase::Fenced;
+        state.store_workload(&paused).expect("store");
         let retained = state.retain_databases_of_lease("7", 42).expect("retain");
         assert_eq!(retained, vec![db.to_string()]);
         assert_eq!(
@@ -3506,6 +3756,86 @@ mod event_head_tests {
     const OLD_CHAIN: [u8; 32] = [0xaa; 32];
     const NEW_CHAIN: [u8; 32] = [0xbb; 32];
 
+    #[test]
+    fn a_term_end_mark_becomes_one_pending_entry_also_after_a_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state");
+        {
+            let state = LocalState::open(&path).expect("open");
+            state.mark_term_end(&leased("w1", "7")).unwrap();
+            assert!(
+                state.term_ends().unwrap().is_empty(),
+                "no one writes entries"
+            );
+            state.enable_term_end_marks();
+            state
+                .mark_term_end(&leased("w1", "not-a-chain-lease"))
+                .unwrap();
+            for not_this_term in [("w1", 6), ("w2", 7)] {
+                state
+                    .note_term_over(not_this_term.0, not_this_term.1)
+                    .unwrap();
+                state.mark_term_end(&leased("w1", "7")).unwrap();
+            }
+            assert!(
+                state.term_ends().unwrap().is_empty(),
+                "the end was not seen before the stop"
+            );
+            state.note_term_over("w1", 7).unwrap();
+        }
+        {
+            // Restarted between seeing the end and the stop.
+            let state = LocalState::open_bounded(&path).expect("reopen");
+            state.enable_term_end_marks();
+            state.mark_term_end(&leased("w1", "7")).unwrap();
+        }
+        let state = LocalState::open_bounded(&path).expect("reopen");
+        assert_eq!(state.term_ends().unwrap(), [("w1".to_string(), 7)]);
+        let id = state
+            .queue_term_end("w1", b"entry")
+            .unwrap()
+            .expect("queued");
+        assert_eq!(
+            state.pending_attestations().unwrap(),
+            [(id, b"entry".to_vec())]
+        );
+        assert!(state.term_ends().unwrap().is_empty());
+        assert_eq!(state.queue_term_end("w1", b"entry").unwrap(), None);
+        assert_eq!(state.pending_attestations().unwrap().len(), 1);
+    }
+
+    /// ADR-028 Amendment 1.
+    #[test]
+    fn a_leases_end_moves_later_within_its_bound_also_after_a_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state");
+        let mut old = leased("w1", "7");
+        old.lease_end = Some(1_000);
+        let end = |state: &LocalState| state.workload("w1").unwrap().lease_end;
+        let moved = |state: &LocalState, lease: &str, to: i64| {
+            state
+                .postpone_lease_end("w1", lease, to, 500)
+                .unwrap()
+                .map(|moved| (moved.end, moved.first))
+        };
+        {
+            let state = LocalState::open(&path).expect("open");
+            state.reserve_workload(&old, 1).unwrap();
+            assert_eq!(moved(&state, "7", 999), None, "never earlier");
+            assert_eq!(moved(&state, "8", 1_200), None, "another lease");
+            assert_eq!(moved(&state, "7", 1_200), Some((1_200, true)));
+            // A copy read before the move is written back.
+            state.store_workload(&old).unwrap();
+            assert_eq!(end(&state), Some(1_200));
+        }
+        let state = LocalState::open_bounded(&path).expect("reopen");
+        assert_eq!(moved(&state, "7", 1_800), Some((1_500, false)));
+        assert_eq!(moved(&state, "7", 9_000), None, "the bound counts once");
+        old.phase = WorkloadPhase::Stopped;
+        state.store_workload(&old).unwrap();
+        assert_eq!(end(&state), Some(1_500));
+    }
+
     fn leased(workload_id: &str, lease_id: &str) -> WorkloadRecord {
         WorkloadRecord {
             tenant: None,
@@ -3524,6 +3854,7 @@ mod event_head_tests {
             egress_mbps: 0,
             rate_limited: false,
             lease_end: Some(1_700_000_000),
+            first_lease_end: None,
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,

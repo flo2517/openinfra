@@ -22,7 +22,7 @@ func fixedBinding(value []byte) func(context.Context) ([]byte, error) {
 
 func boundRequest(t *testing.T, k agentKeys, begin *controlplanev1.BeginJoinResponse, exporter []byte) *controlplanev1.CompleteJoinRequest {
 	t.Helper()
-	msg := signedBytes(begin)
+	msg := signedBytes(k, begin)
 	sig, err := k.composite.Sign(JoinBoundCompositeContext, append(bytes.Clone(msg), exporter...))
 	if err != nil {
 		t.Fatal(err)
@@ -33,7 +33,7 @@ func boundRequest(t *testing.T, k agentKeys, begin *controlplanev1.BeginJoinResp
 }
 
 func TestJoinBoundContextIsPinned(t *testing.T) {
-	if JoinBoundCompositeContext != "openinfra/join-tls/v1" {
+	if JoinBoundCompositeContext != "openinfra/join-tls/v2" {
 		t.Fatalf("JoinBoundCompositeContext = %q", JoinBoundCompositeContext)
 	}
 }
@@ -89,7 +89,7 @@ func TestChannelBindingFlagCannotBeFlippedToDowngradeOrUpgrade(t *testing.T) {
 		service, _ := newCompositeService()
 		service.channelBinding = fixedBinding(exporter)
 		begin, _ := compositeBegin(t, service, k, k.composite.PublicKey())
-		msg := signedBytes(begin)
+		msg := signedBytes(k, begin)
 		sig, _ := k.composite.Sign(JoinCompositeContext, msg)
 		request := completeRequest(begin, ed25519.Sign(k.ed, msg), sig)
 		request.TlsChannelBinding = true
@@ -128,7 +128,7 @@ func TestChannelBindingWithoutCompositeKeyIsRejected(t *testing.T) {
 	service.channelBinding = fixedBinding(bytes.Repeat([]byte{7}, 32))
 	k := newAgentKeys(t)
 	begin, _ := compositeBegin(t, service, k, nil)
-	msg := signedBytes(begin)
+	msg := signedBytes(k, begin)
 	request := completeRequest(begin, ed25519.Sign(k.ed, msg), nil)
 	request.TlsChannelBinding = true
 	if _, err := service.CompleteJoin(context.Background(), request); status.Code(err) != codes.InvalidArgument {

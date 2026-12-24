@@ -3,8 +3,8 @@ COMPOSE_EXTRA ?=
 # The Compose Provider Agent's chain mode (ADR-044 Amendment 2): off, verify or
 # pull. `pull` is the default: the Agent finds its work on the finalized chain
 # and is paid through its own statements. `off` is an explicit rollback
-# (`make dev-up AGENT_CHAIN_MODE=off`): that provider is not paid, and it never
-# activates a lease, so the Control Plane fails its workloads (LEASE_NOT_ACTIVE).
+# (`make dev-up AGENT_CHAIN_MODE=off`): that provider is not paid, and it
+# publishes no offer and refuses new workloads (ADR-044 Amendment 8).
 AGENT_CHAIN_MODE ?= pull
 # Resolve the Go toolchain from PATH first: hosted runners (and some dev
 # machines) do not install Go under /usr/local/go, which made dev-up's
@@ -136,6 +136,16 @@ dev-up:
 	if [ -n "$$agent_services" ]; then \
 		docker compose --env-file .env -f deployments/docker-compose.yml $(COMPOSE_EXTRA) up -d --build $$agent_services; \
 	fi
+	# A join reads the Provider Agent's own chain in every chain mode, so the chain spec is
+	# exported now, before any Agent config is written. The Agent's first start exits without the
+	# spec (its entrypoint writes config.yaml only with one), so it is restarted here: from now on
+	# its config carries the chain section, with chain_mode off until the switch below moves it.
+	deployments/scripts/export-dev-agent-chain-spec.sh || { \
+		echo "dev-up: could not export the Provider Agent's chain spec (see above): a join cannot read its chain without it. Rerun make dev-up once the cause is addressed." >&2; \
+		exit 1; \
+	}
+	agents=$$(docker compose --env-file .env -f deployments/docker-compose.yml $(COMPOSE_EXTRA) config --services | grep '^provider-agent' | tr '\n' ' ' || true); \
+	docker compose --env-file .env -f deployments/docker-compose.yml $(COMPOSE_EXTRA) restart $$agents || exit 1
 	test -x deployments/scripts/bootstrap-network-validators.sh
 	# Runs after the core services are up and healthy, so a failure here is
 	# not "nothing came up" -- postgres/redis/blockchain-node/control-plane
@@ -275,8 +285,8 @@ dev-up:
 			exit 1; \
 		fi; \
 	}; \
-	run_agent_step register; \
-	run_agent_step bond; \
+	( run_agent_step register ) || { echo "dev-up: the register step failed once; the Agent's own join may have placed it, so it is checked again after 20 s." >&2; sleep 20; run_agent_step register; }; \
+	( run_agent_step bond ) || { echo "dev-up: the bond step failed once; the Agent's own join may have placed it, so it is checked again after 20 s." >&2; sleep 20; run_agent_step bond; }; \
 	agent_account=$$(docker compose --env-file .env -f deployments/docker-compose.yml $(COMPOSE_EXTRA) exec -T provider-agent /usr/local/bin/openinfra-agent account 2>/dev/null | tr -d '[:space:]'); \
 	if [ -z "$$agent_account" ]; then \
 		echo "dev-up: could not read the compose Provider Agent's chain account ('agent-cli account', run inside its container)." >&2; \
@@ -295,7 +305,7 @@ dev-up:
 		echo "dev-up: rerun \`make dev-up\` once the cause is addressed; no need to \`make dev-clean\` first." >&2; \
 		exit 1; \
 	}; \
-	run_agent_step activate; \
+	( run_agent_step activate ) || { echo "dev-up: the activate step failed once; the Agent may have activated itself, so it is checked again after 20 s." >&2; sleep 20; run_agent_step activate; }; \
 	chain_mode_changed=0; \
 	if [ "$(AGENT_CHAIN_MODE)" != "off" ]; then \
 		echo "dev-up: stopping provider-agent while its config changes..."; \

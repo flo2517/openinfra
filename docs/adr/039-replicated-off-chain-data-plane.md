@@ -948,7 +948,7 @@ Before a real network: one workload per lease at ingest, and a maximum size per 
 
 Tests required. RUNNING then STOPPED stored for an unrecorded workload; a lease held by another provider, an absent lease, no anchor, a workload id that is not a canonical UUID, and `WORKLOAD_LIFECYCLE` are each refused; a recorded workload never reads the chain; an unreachable chain records no rejection; a fork block, a block above the finalized head and a record of the wrong length give no provider.
 
-## Amendment 5 — a notice before a planned stop (Proposed, 2026-12-23)
+## Amendment 5 — a notice before a planned stop (Accepted, 2026-12-23)
 
 Status: Accepted, decided by the coordinator under Florian's delegation. This amendment adds a signed NOTICE entry. It changes no existing entry, layout or reader rule.
 
@@ -979,6 +979,33 @@ Tests. The Rust payloads are pinned by the shared vector file `provider-agent/cr
 
 Open questions for the accepting reviewer. (a) Should the Agent also write a notice when a stop is planned by the Control Plane (a drain)? (b) Should the push path write LEASE_END as well, or is pull-only acceptable while pull is the default?
 
+### Measured delays (2026-12-24)
+
+This section adds no rule. It records what was measured, says what makes each delay, and says what a tenant can and cannot count on today.
+
+**Measured.** E2E suite 104, [run 51628188134](https://github.com/flo2517/openinfra/actions/runs/51628188134), one pass per cause, on the development chain with blocks of 3 seconds. The tenant reads the notice in the exported log through `observe` while the container runs. These are single measurements on a test stack, not bounds.
+
+| Cause | Setting | Notice read | Container seen stopped | Read to stop | Planned time to stop |
+| --- | --- | --- | --- | --- | --- |
+| `LEASE_END` | a term of 100 blocks | at block 264, for a planned stop at block 361 (97 blocks before) | by block 399 | 406 s | 38 blocks, about 2 minutes |
+| `ESCROW_EXHAUSTED` | a wait of 90 s, set for the test | 89 s before the planned time | 126 s after the read | 126 s | 37 s |
+
+The default wait of one hour was not measured.
+
+**What makes each delay.**
+- `LEASE_END`. The notice is written when the workload starts, so the delay is what is left of the term at that moment. The Agent stops the container at its own estimate of the end block's time plus 2 minutes (ADR-028 §3), and looks every 15 seconds. The estimate counts 3 seconds for each remaining block. When this was measured it was made once, at the start; since ADR-028 Amendment 1 it is made again every minute while the chain can be read.
+- `ESCROW_EXHAUSTED`. The Agent looks at each running workload's escrow, then waits 60 seconds before the next look. The notice is written at the first look that finds the escrow exhausted, so up to about a minute after that happens. The planned time, on the Agent's clock, is that moment plus `chain.exhausted_stop_secs` (one hour by default). The stop comes at the first look after the wait, so up to about a minute after the planned time, plus the time the reads and the stop take.
+- For both, the entry must also be signed and accepted by a Control Plane before the tenant can read it. The Agent reads the chain to sign it, and retries a Control Plane that does not answer, at most 30 seconds apart. An outage of either takes its whole length off the tenant's delay.
+
+**What a tenant can count on.**
+- `LEASE_END`: the block that the notice names is the lease's `end` on the chain, which the tenant can also read there without the notice. The delay is the term itself, with no minimum: a short lease gives a short delay.
+- `ESCROW_EXHAUSTED`: the notice names the time from which the Agent may stop the workload for this cause. A restart of the Agent starts the wait again (point 4), which makes the stop later, never earlier. The tenant cannot refill the escrow to keep the workload: the chain takes one funding for a lease and has no call that adds to it. Point 4a covers a refill for the day such a call exists.
+
+**What a tenant cannot count on.**
+- A minimum delay for an exhausted escrow. The wait is the provider's own setting. No rule sets its lowest value, and nothing shows it to the tenant before the notice. With `0` the Agent neither warns nor stops for this cause.
+- The end block as the earliest stop, in every case. Slow blocks alone no longer bring the stop before it (ADR-028 Amendment 1). Three cases still can: the chain stands still or cannot be read near the end, its blocks take more than twice the planned 3 seconds on average, or the provider's own clock runs ahead of the chain's by more than 2 minutes.
+- A notice at all. It needs an Agent with attestation on, in `chain_mode` verify or pull for an escrow and on the pull path for a term (see "Not in this amendment"). Its absence proves nothing (point 3).
+- A notice of any other stop. A stop that the tenant, the Control Plane or a failure causes has no notice, and can come before a planned one.
 
 ## Amendment 6 — the stop reasons the Agent writes (Proposed, 2026-12-23)
 
@@ -992,7 +1019,7 @@ Decision.
    The reader finds the entry from the tenant's spec: it computes the spec's commitment (`sha256("openinfra-spec-v2\0" || spec_bytes)`, the same value the scheduling record carries on the tenant-signed path) and names the subject from it. The commitment is pinned by the shared vector file `testdata/spec-hash-v2.json`, which the Go and Rust sides both read. No change on chain.
 3. `PROVIDER_FAULT` is not written by this amendment. The coordinator decided this: the reason carries a penalty from the bond (ADR-029 §4), so the rule is a money rule and stays with the repository owner. See open question (a).
 4. `GOVERNANCE` is not written, and this is a limit. No on-chain mechanism ends a lease through governance: `pallet-lease` has no governance stop call, and the governance pallet runs only its allowlisted root calls. An entry cannot be written for a stop that has no mechanism.
-5. `TENANT_REQUESTED` and `LEASE_ENDED` are unchanged: no writer, and the reader reports them as before.
+5. `TENANT_REQUESTED` and `LEASE_ENDED` are unchanged: no writer, and the reader reports them as before. (`LEASE_ENDED` has both since Amendment 7.)
 
 Limits of the ABANDONED entry, stated in the release notes.
 - An abandonment that lands in a process that restarted before the abandonment was seen writes no entry: the scheduling record was already gone, so the Agent has no hash to file it under.
@@ -1008,3 +1035,34 @@ Upgrade notes. Update the readers (observe and attestobserve) before the Agents:
 Open questions for the accepting reviewer. Question (a) stays with the repository owner, because it carries a penalty from the bond.
 (a) PROVIDER_FAULT. Proposal, not decided: write it only when the Agent's own enforcement fails on a running workload and the Agent stops that workload itself (for example, its security rules can no longer be applied). Leave a container that exits by itself unwritten until a rule separates a failure of the tenant's program from a failure of the host. The owner decides the rule because the reason carries a bond penalty (ADR-029 §4).
 (b) Should a restart before the abandonment is seen (and so before the hash is read) write the entry from the chain's scheduling record, if the record is still there when the watcher next looks? Today it writes nothing in that case.
+
+## Amendment 7 — a signed stop entry when a lease's term ends (Accepted 2026-12-24, decided by the coordinator under the repository owner's delegation for technical decisions)
+
+Status: Accepted, decided by the coordinator under the repository owner's delegation for technical decisions, 2026-12-24. Changes point 5 of Amendment 6 for `LEASE_ENDED` only. No payload, layout, signature or ingest rule changes, and nothing changes on chain.
+
+Context. When a lease's term ends, the Agent stops the container and writes nothing. The tenant reads a `LEASE_END` notice (Amendment 5), then a log whose last lifecycle entry still says RUNNING. A stop with no signed entry is a hole in the log.
+
+Why it had no writer, and why that no longer holds. Amendment 3 defined `LEASE_ENDED` and its K9 check, and listed as built that "the lease-expiry sweep and the closing write nothing". Amendment 6 kept that unchanged and gave no reason beyond its own rule: a reason is written only where the Agent itself knows the cause. The sweep does not know it. It stops on the Agent's clock, at an estimate of the end block's time plus two minutes, also when the chain cannot be read, so an entry written at that moment could name an end the chain has not reached. This amendment keeps the rule: the entry is written after a finalized read shows the end, not when the sweep stops the container.
+
+Decision.
+1. **What stops the container does not change.** The sweep still stops it on the clock, connected or not (ADR-028 §3).
+2. **The entry waits for the chain.** After a stop at the end of the term, the Agent writes STOPPED with `LEASE_ENDED` only when one finalized read shows all of these: the finalized head is at or past the lease's `end`; the lease names this provider; its state is Active, Disputed or Expired. A Created lease never gets it (its `end` may have been pulled in by an abandonment or a cancel). A Completed lease never gets it: its reason is `LEASE_COMPLETED`, by that reason's own rule. ADR-028 Amendments 1 and 2 add a condition: the finalized chain had shown the end before the stop. Payload: `{"layout":2,"state":"STOPPED","stop_reason":"LEASE_ENDED"}`.
+   The entry's anchor is a second read of the chain, possibly answered by another node. It is never below the lease's `end`: when the head read for it is, nothing is signed and the entry waits. An entry signed there would never pass point 6, and an entry is never signed twice.
+3. **Which stops.** Only the stop of a container (or VM) that was RUNNING: the Agent asks the engine just before it stops it, and in doubt it marks nothing. The sweep also cleans up workloads that crashed earlier; those did not stop because the term ended, and get no entry. Two paths can mark: the sweep's stop at the end of the term, and the pull watcher's stop of a lease that reads Expired. Never a managed database's own record, nor a workload of another chain.
+4. **Once, also after a restart.** The Agent leaves a durable mark just before the stop, and the entry needs the workload's record to say Stopped. Every 15 seconds, and at start, a pass reads the chain for each mark. The mark and the entry in the Agent's durable queue are exchanged in one local transaction, so a crash leaves one or the other, never both. The mark is dropped when the lease turns out to be Completed, Created or another provider's. A chain that cannot be read leaves it for the next pass.
+5. **Where.** `chain_mode` verify and pull, with attestation on. An Agent in `off` reads no chain and writes no entry.
+6. **The reader checks the chain, never the label.** `observe` passes `LEASE_ENDED` by the check Amendment 3 point 3 defines: in the export, read at the entry's anchor, the lease's `end` is at or before the anchor's block number, and its state is not Created. A Completed lease does not pass either, so the two reasons never both pass for one stop: this tightens the check of point 3. Any other reading is `not verified`. An honest entry passes, since its anchor is never below the end (point 2).
+7. **Who asked.** Nobody asks for the end of a term. For a `LEASE_ENDED` entry that passes, `observe` reports `who_asked` as `nobody: the term ended` and does not count it against the verdict. The other conditions of `verified` (a scheduling call signed by the consumer, a verified commitment, entries signed by the lease's provider, a lease not disputed) stay as they are.
+
+What a pass means. The chain says the term was over at the anchor. It does not prove when the container stopped, nor that it ran until the end: a provider that stopped early and waited for the end block before signing would pass too. `observe` prints that in the result of the check itself, next to the verdict. This limit exists for every stop reason (Amendment 3 point 3).
+
+Where a hole stays. A lease completed between its end and the entry (the chain was not read for a long time, or the escrow was closed first) gets no entry at all: `LEASE_COMPLETED` is written only for a container that the pull watcher stopped itself. `observe` reads it as `not known`, which proves no fault of either party and rules none out (ADR-028 Amendment 2). A lease completed after the entry was queued and before it was signed gets its entry, and reads `not verified`. When the Control Plane also asks for the stop, its own entry may come first, and the reader shows the first one.
+
+Upgrade. Update the readers before the Agents. An older reader accepts the entry and says `not verified`; nothing is refused. A workload that ended before the upgrade has no mark and gets no entry.
+
+Tests.
+- Agent: a workload that crashed before the end, seen or not yet seen by the Agent, gets no mark; the head one block before `end` writes nothing and keeps the mark; an anchor read below `end` signs nothing, then one entry is signed; an unreadable chain writes nothing and keeps the mark; a mark survives a restart and becomes one pending entry, once; Created, Completed, and another provider's lease give none; an Active, a Disputed and an Expired lease at `end` give one, with the exact payload bytes.
+- Reader: `end` after the anchor, a Created lease and a Completed lease are `not verified`; Active, Expired at or past `end` pass; a disputed lease keeps the overall reading `not verified`; `who_asked` is not counted for a pass.
+- E2E: suite 104 row 1 requires NOTICE before STOPPED, and `LEASE_ENDED` passed by `observe`.
+
+Later. Once the runtime keeps the reason and the block of each lease's end (the step after storage challenges), the reader should prefer that record to the lease's `end`. Nothing here depends on it.

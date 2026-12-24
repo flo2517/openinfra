@@ -61,6 +61,7 @@ pub mod metering;
 pub mod observation_chain;
 pub mod observation_head;
 pub mod observation_pipeline;
+pub mod observation_positions;
 pub mod observation_seal;
 pub mod offer;
 pub mod order_channel;
@@ -84,6 +85,7 @@ pub mod source_light;
 pub mod source_operator;
 pub mod ss58;
 pub mod storage_directory;
+pub mod storage_duty;
 pub mod storage_mailboxes;
 pub mod storage_node_key;
 pub mod submit;
@@ -138,6 +140,8 @@ pub fn multiaddr_is_adr048_compliant(multiaddr: &str) -> bool {
 /// undetected.
 #[derive(Debug, Clone)]
 pub struct ChainSpecDocument {
+    /// The spec's `chainType` is `Development` or `Local`: a test network.
+    pub development: bool,
     /// The spec's `name` field (e.g. "OpenInfra Local Testnet").
     pub name: String,
     /// The spec's `id` field (e.g. "openinfra-local").
@@ -310,7 +314,12 @@ impl ChainSpecDocument {
         let sanitized_json = serde_json::to_string(&value)
             .map_err(|error| ChainError::ChainSpec(format!("re-serialize chain spec: {error}")))?;
 
+        let development = matches!(
+            value.get("chainType").and_then(serde_json::Value::as_str),
+            Some("Development" | "Local")
+        );
         Ok(Self {
+            development,
             name,
             id,
             state_root_hash,
@@ -399,9 +408,10 @@ pub async fn build_verifier(
 ///
 /// The `off` promise is untouched by this: the DAEMON's chain machinery
 /// still goes through [`build_verifier`], which builds nothing in `off` mode
-/// (required test 9 / ADR-044 §8's release-N posture). This function is only
-/// ever called by the operator's explicit one-shot commands -- an action the
-/// operator initiated, not a daemon reflex -- and it fails closed on any
+/// (required test 9 / ADR-044 §8's release-N posture). This function is
+/// called by the operator's explicit one-shot commands, and by a daemon that
+/// starts in `off` for one thing: to withdraw the offer left on the chain
+/// ([`offer::withdraw_left_offer`], ADR-044 Amendment 8). It fails closed on any
 /// source the mode-gated path would have refused (an unconfigured or remote
 /// source is a loud config error here too).
 pub async fn build_verifier_any_mode(

@@ -202,6 +202,20 @@ pub struct StorageSettings {
     /// Publish an `advertised_address` that is private or loopback: for a test
     /// network only. Off by default.
     pub allow_private_address: bool,
+    /// Answer the storage challenges of the validators (ADR-080): off by
+    /// default, and it needs a `chain_mode` other than `off`. Each tenant to
+    /// answer for needs its `account`.
+    pub challenges: bool,
+    /// The runtime's round length in blocks, which the challenge windows
+    /// count in.
+    pub challenge_round_blocks: u64,
+    /// The smallest commitment the node accepts, in bytes of challenge leaves.
+    /// It has no default: with `challenges` on it has to be set.
+    pub commitment_min_bytes: Option<u64>,
+    /// The most bytes the recorded leaves of answered challenges take, outside
+    /// `quota_bytes`: 2 GiB by default. Each validator has the same share of
+    /// it, at most a fifth, and its oldest leaves make room.
+    pub answers_max_bytes: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -216,6 +230,10 @@ pub struct StorageTenant {
     /// accepted (ADR-068 Amendment 1).
     #[serde(default)]
     pub grant_key_id: Option<String>,
+    /// The tenant's chain account, 64 hex digits, whose commitments on this
+    /// node are challenged.
+    #[serde(default)]
+    pub account: Option<String>,
 }
 
 impl Default for StorageSettings {
@@ -230,6 +248,10 @@ impl Default for StorageSettings {
             write_grants: false,
             advertised_address: None,
             allow_private_address: false,
+            challenges: false,
+            challenge_round_blocks: 100,
+            commitment_min_bytes: None,
+            answers_max_bytes: 2 << 30,
         }
     }
 }
@@ -577,7 +599,8 @@ impl ControlPlaneSettings {
 }
 
 /// Issue #228 Phase A (ADR-044 §8, design §3.5): the Agent's chain access
-/// mode. `off` is today's behaviour and the default; `verify` is Phase A's
+/// mode. `off` is the default: no offer and no new workload (ADR-044 Amendment
+/// 8), while storage, the join and the one-shot commands work; `verify` is Phase A's
 /// verified-push mode (slice 2 wires it into the deploy path); `pull` is
 /// Phase B (ADR-044 §4, issue #228): verify's checks and confirmations PLUS
 /// the finalized-chain watch loop and the fail-closed abandon path

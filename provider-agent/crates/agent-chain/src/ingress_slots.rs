@@ -452,13 +452,39 @@ impl SlotFloors {
             f.write_all(&bytes)?;
             f.sync_all()?;
             fs::rename(&tmp, &self.path)?;
-            if let Some(dir) = self.path.parent() {
-                fs::File::open(dir)?.sync_all()?;
-            }
+            fs::File::open(agent_core::keyfile::folder_of(&self.path))?.sync_all()?;
             Ok(())
         };
         write().map_err(|e| SlotError::Floor(e.to_string()))
     }
+}
+
+/// RA10 (#793): a declaration is sealed to the encryption key the gateway read when it was written, and that key
+/// may have been replaced since. The current key is tried first, then each replaced key, newest first. Only a
+/// key that does not open the declaration (`SlotError::Open`) moves on to the next one; every other refusal
+/// is final, so a replaced key never changes a verdict that the current key would give.
+#[allow(clippy::too_many_arguments)]
+pub fn read_slot_with_keys(
+    frame: &[u8],
+    consumer: &[u8; 32],
+    genesis: &[u8; 32],
+    lease_id: u64,
+    slot: u8,
+    now: u64,
+    head_block: u64,
+    private_key: &PrivateKey,
+    previous: &[PrivateKey],
+    floors: &mut SlotFloors,
+) -> Result<ReadOutcome, SlotError> {
+    for key in std::iter::once(private_key).chain(previous.iter()) {
+        match read_slot(
+            frame, consumer, genesis, lease_id, slot, now, head_block, key, floors,
+        ) {
+            Err(SlotError::Open) => continue,
+            other => return other,
+        }
+    }
+    Err(SlotError::Open)
 }
 
 fn fixed_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
@@ -800,6 +826,63 @@ pub(crate) mod tests {
         assert!(parse_declaration(&version).is_err());
     }
 
+    /// RA10 (#793): a declaration sealed to the key the Agent held before a rotation is read after it, from the
+    /// replaced keys. Only a key that does not open the declaration moves on; a key nobody replaced still refuses.
+    #[test]
+    fn a_declaration_sealed_before_a_rotation_is_read_with_the_replaced_key() {
+        let v = vector("ingress-tenant-go.json");
+        let consumer = hex32(&v, "consumer");
+        let genesis = hex32(&v, "genesis");
+        let lease = v["lease"].as_u64().unwrap();
+        let slot = v["slot"].as_u64().unwrap() as u8;
+        let frame = hex::decode(v["frame"].as_str().unwrap()).unwrap();
+        let replaced = hybridkem::PrivateKey::from_seed(
+            &hex::decode(v["agent_private"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        let current = hybridkem::PrivateKey::from_seed(&[9; 32]).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("tenant-slot-rotated-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("floors.json");
+        let _ = std::fs::remove_file(&path);
+        let mut floors = SlotFloors::open(&path).unwrap();
+
+        let outcome = read_slot_with_keys(
+            &frame,
+            &consumer,
+            &genesis,
+            lease,
+            slot,
+            1_000,
+            0,
+            &current,
+            std::slice::from_ref(&replaced),
+            &mut floors,
+        )
+        .unwrap();
+        assert!(
+            matches!(outcome, ReadOutcome::Declared(_)),
+            "a declaration sealed to a replaced key must still be read"
+        );
+
+        // A key nobody replaced does not open it, and it is still refused.
+        let mut floors = SlotFloors::open(&dir.join("other.json")).unwrap();
+        let refused = read_slot_with_keys(
+            &frame,
+            &consumer,
+            &genesis,
+            lease,
+            slot,
+            1_000,
+            0,
+            &current,
+            &[],
+            &mut floors,
+        );
+        assert!(matches!(refused, Err(SlotError::Open)));
+    }
+
     /// The declaration the tenant tool (tenantctl ingress publish) writes, opened by the Agent's
     /// own key and read with the Agent's reader, the way the Agent reads a slot.
     #[test]
@@ -1107,5 +1190,25 @@ pub(crate) mod tests {
         let (_, gateway_key) = hybridkem::generate_keypair().expect("keypair");
         let refused = open_declaration(&gateway_key, &d.genesis, d.lease, slot, &checked.sealed);
         assert!(matches!(refused, Err(SlotError::Open)), "{refused:?}");
+    }
+}
+
+/// A floor file with a bare name has an empty parent. Saving it must sync the current folder.
+#[cfg(test)]
+mod bare_name_tests {
+    use super::*;
+
+    #[test]
+    fn a_floor_file_with_a_bare_name_is_saved() {
+        struct Removed(std::path::PathBuf);
+        impl Drop for Removed {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let name = format!("floors-bare-{}.json", std::process::id());
+        let _cleanup = Removed(name.clone().into());
+        let floors = SlotFloors::open(Path::new(&name)).expect("open");
+        floors.save().expect("saved for a bare name");
     }
 }

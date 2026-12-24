@@ -102,7 +102,7 @@ func slotTestProvider(t *testing.T) (agentmanager.SchedulableProvider, []byte) {
 		t.Fatal(err)
 	}
 	provider := agentmanager.SchedulableProvider{
-		RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", PublicKey: make([]byte, 32)},
+		RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", Account: make([]byte, 32), PublicKey: make([]byte, 32)},
 		Capabilities:       &sharedv1.ResourceCapability{CpuAvailable: 2, RamAvailableMb: 1024},
 	}
 	return provider, definition
