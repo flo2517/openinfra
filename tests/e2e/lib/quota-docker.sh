@@ -52,6 +52,6 @@ mdb_quota_docker_stop() {
   fi
   sleep 2
   sudo -n umount "$dir/mnt" >/dev/null 2>&1 || true
-  rm -rf "$dir"
+  sudo -n rm -rf "$dir" >/dev/null 2>&1 || rm -rf "$dir"
   MDB_QUOTA_DIR=""
 }
