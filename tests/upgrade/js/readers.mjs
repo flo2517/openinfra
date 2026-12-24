@@ -3,7 +3,7 @@
 import { execFileSync } from 'child_process';
 import { u8aToHex } from '@polkadot/util';
 import { decodeAddress } from '@polkadot/util-crypto';
-import { connect, PORT, K, W, state } from './lib.mjs';
+import { connect, PORT, K, W, state, height, until } from './lib.mjs';
 import { report } from './check.mjs';
 const tools = process.argv[2];
 const api = await connect();
@@ -31,6 +31,13 @@ const same = (what, got, want) => {
     bad.push(`${what}: reader ${JSON.stringify(got)}, chain ${JSON.stringify(want)}`);
 };
 const leases = (await api.query.lease.leases.entries()).map(([k, v]) => [k.args[0].toString(), v.unwrap()]);
+// The readers look at the finalized head: it has to reach what was read here.
+const now = await height(api);
+await until(
+  `block ${now} to be final`,
+  async () => (await api.rpc.chain.getHeader(await api.rpc.chain.getFinalizedHead())).number.toNumber() >= now,
+  30,
+);
 const accounts = Object.values(K).map((k) => u8aToHex(k.publicKey).slice(2));
 const round = state.get().badRounds[0];
 // Go
