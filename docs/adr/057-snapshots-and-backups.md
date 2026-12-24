@@ -589,7 +589,7 @@ sealed_i := AEAD_Seal(block_key, nonce_i, block_i, aad_i)      (4096 + 16 bytes)
 - Chunks: every chunk holds exactly 256 consecutive sealed blocks, except the last, which holds the rest. Its `ciphertext_len` is `blocks × 4112`. Its `ciphertext_digest` is SHA-256 of the chunk ciphertext. A reader checks the length of every chunk against this cut before it decrypts anything, and refuses a manifest that cuts differently.
 - Bounds: `1 ≤ stream_len ≤ 2^40`. A reader refuses other values before any count is computed.
 
-**D. Manifest signature (§3.3, changed).** The manifest bytes are the encoded manifest as stored. Its encoding stays open until the protobuf surface is accepted (ADR-055 G8).
+**D. Manifest signature (§3.3, changed).** The manifest bytes are the encoded manifest as stored. Its encoding is fixed by Amendment 2 (closes ADR-055 G8 for snapshots).
 
 ```
 manifest_hash  := SHA-256(manifest_bytes)
@@ -615,7 +615,7 @@ signature      := compositesig.Sign(ctx = "openinfra-snapshot-manifest-v1", msg 
 
 **F. Open points, not decided here.** Extraction rules on restore (ADR-057 §5) are a separate slice, with their own conditions: the stream is hostile input; links are never resolved while writing; the volume is mounted only after the content root is verified. The Agent-side archiver must open the volume by handle, not by path. Restore output is staging until `Open` returns nil.
 
-## Amendment 2 (Proposed): fixed manifest encoding (closes ADR-055 G8 for snapshots)
+## Amendment 2 (Accepted): fixed manifest encoding (closes ADR-055 G8 for snapshots)
 
 Status: Accepted by the repository owner on 2026-12-21 (decision card answer). Written for the security review's condition M1: the verifier must decode the summary from the very bytes that were signed, and must not take it from the caller. A protobuf message would need a consumer analysis and a canonical-encoding rule; a fixed byte layout needs neither, so this amendment uses one. Implementation: `control-plane/pkg/tenantsnapshot/manifest_v1.go` (`ManifestV1.Encode`, `DecodeManifestV1`, `OpenSnapshot`).
 
@@ -886,3 +886,45 @@ Only then does the tenant sign the manifest (§4.1 step 4).
 **A record made before a key rotation.** A record is signed under the provider's composite key as it is when the pass returns it. If the provider rotates its key (ADR-049 Amendment 6) after the mailbox holds the record, the mailbox checks the Ed25519 half of any new record under the key present on the finalized chain (rule 1). A record that the Agent signs again under the present key replaces the held record at the same sequence when every signed field except `provider_key_id` is equal and the sealed tail is the same. The replacement keeps the place, the lease's highest sequence does not change, and the bytes are counted once. Any other record at a held sequence is refused. The tenant accepts a record only under the composite key whose blake2b-256 is `provider_key_id` (rule 6), so a record under a key that was rotated away never opens. If no record under the present key is held, the snapshot has no manifest, and the tenant reports it `PENDING_FINALITY` or fails it, as rule 8 says. The tenant does not sign a manifest from a record it cannot verify. A record is kept for the seven days of rule 5 only while the mailbox takes it.
 
 **The lease taken directly on chain.** A tenant that takes its lease directly on chain, without the Control Plane, has no Cinder record, so it cannot read the volume UUID the volume id needs (rule 9). In v1, snapshots are refused for such leases: the Agent refuses an order whose volume id it cannot match to a volume, and the tenant is told so before it orders. Offering snapshots for them needs the volume UUID on the on-chain lease, which is a separate decision.
+
+## Amendment 9 (Accepted 2026-12-24, decided by the coordinator under the repository owner's delegation): the pass summary
+
+Status: **Accepted**, decided by the coordinator under the repository owner's delegation for purely technical ADR texts. It changes the plaintext of the sealed return record of Amendment 8 and the checks the tenant's client makes before it signs. It changes no signed bytes of the manifest, the order or the commitment.
+
+## Why
+
+Amendment 8 has the Agent return the unsigned manifest, sealed to the tenant. The Agent cannot fill every manifest field: `commit_salt` is drawn by the tenant (§4.3), and `created_at_block` is the finalized height the tenant observes. So the Agent returns the facts of the pass, a **pass summary**, and the tenant's client builds and signs the manifest from them. The container of Amendment 8 is kept as it is: its fields, signature, nonce, key, padding and retention are unchanged.
+
+## The rule
+
+1. **The summary has its own format.** The sealed plaintext is the pass summary, which starts with its own magic `OISNAPSM`. It is never read as a manifest, and a manifest (magic `OISNAPMF`) is never read as a summary.
+
+2. **Only the facts of the pass.** The summary holds the snapshot id, the chain genesis, the lease id, the order sequence, the volume id, the stream length, the content root, the pass salt the Agent drew for the pass, the consistency, and the chunk list. It holds nothing the tenant can compute itself: not `commit_salt`, not `created_at_block`, and not the tenant key id or the tenant public key, which come from the order.
+
+3. **The consistency really achieved.** The summary states the consistency the pass achieved. The tenant refuses a summary whose consistency differs from the one in its order.
+
+4. **Read back and decrypt before signing.** The tenant's client reads back and decrypts every chunk, and recomputes the content root, before it signs. This replaces the looser "verifies stored chunks" wording above. The rule that the signature is made only after the checks is unchanged.
+
+5. **Shared vectors.** The Rust encoder (`provider-agent/crates/agent-snapshot/src/pass_summary.rs`) and the Go encoder (`control-plane/pkg/tenantsnapshot/summary_v1.go`) pin the same bytes for two vectors, one chunk and two chunks, in their tests. A change to either encoder must change both and the vectors.
+
+## The layout
+
+Little-endian throughout:
+
+`magic[8] "OISNAPSM" | u16 format=1 | snapshot_id[32] | chain_genesis[32] | u64 lease_id | u64 order_sequence | volume_id[32] | u8 serialization=1 | u32 block_size=4096 | u64 stream_len | content_root[32] | pass_salt[32] | u8 consistency | u8 reserved=0 | u32 chunk_count | chunk_count × (u32 index | ciphertext_digest[32] | u64 ciphertext_len)`
+
+A decoder refuses a wrong magic or format, a serialization, block size, consistency or reserved byte it does not know, a stream length out of range, a chunk count that is not the canonical cut of the stream, a chunk whose index is not its position, and trailing bytes. An encoder refuses exactly what the decoder refuses.
+
+## What the tenant's client checks before it signs
+
+1. It opens the return record and decodes the summary (rule 1).
+2. The chain genesis, lease id, snapshot id, order sequence and volume id match its own order.
+3. The consistency is the order's (rule 3).
+4. The chunks are the canonical cut of `stream_len`: their count, their indexes in order, and their ciphertext lengths.
+5. It reads back and decrypts every chunk, and recomputes the content root (rule 4), and each ciphertext digest matches the summary.
+6. Only then does it fill `commit_salt` and `created_at_block` (no higher than the finalized head it reads), encode the manifest with its own key id and public key, and sign it under its TSI key (§3.3, §4.1 step 4).
+
+## Not decided here
+
+- The mailbox route. The return record's container and the blob path of Amendment 8 rule 2 apply unchanged to a summary too large for an entry.
+- The retention of the summary after the tenant has committed the signed manifest. Amendment 8's seven days apply until it is decided.

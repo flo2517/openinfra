@@ -22,6 +22,7 @@ pub mod ledger;
 pub mod order;
 pub mod order_loop;
 pub mod order_mailbox;
+pub mod pass_summary;
 pub mod pause;
 pub mod return_record;
 pub mod run;
