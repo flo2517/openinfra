@@ -2217,8 +2217,9 @@ impl LocalState {
                 is_database_record_id(&record.workload_id)
                     && record.lease_id == lease_id
                     && matches!(
+                        // DP67: a paused database (Fenced) is retained too; its container is already stopped.
                         record.phase,
-                        WorkloadPhase::Starting | WorkloadPhase::Running
+                        WorkloadPhase::Starting | WorkloadPhase::Running | WorkloadPhase::Fenced
                     )
             })
             .map(|record| record.workload_id)
@@ -3269,6 +3270,10 @@ mod tests {
                 )
                 .expect("retention");
         }
+        // DP67: the database is paused by the gate (Fenced) when its tenant's stop comes; it is retained too.
+        let mut paused = state.workload(db).expect("db");
+        paused.phase = WorkloadPhase::Fenced;
+        state.store_workload(&paused).expect("store");
         let retained = state.retain_databases_of_lease("7", 42).expect("retain");
         assert_eq!(retained, vec![db.to_string()]);
         assert_eq!(
