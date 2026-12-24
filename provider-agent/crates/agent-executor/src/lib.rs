@@ -3843,23 +3843,15 @@ impl DockerExecutor {
         // ADR-075 Amendment 1: a database keeps its volume for the retention period. The deadline is
         // recorded first, so a crash after this point still leaves the record to be finished on the
         // next pass; only then is the volume left alone.
-        let retained = agent_core::local_state::is_database_record_id(workload_id)
-            && self
-                .state
-                .retain_volume_until(
-                    workload_id,
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|duration| duration.as_secs() as i64)
-                        .unwrap_or(0)
-                        .saturating_add(agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS),
-                )?
-                .is_some();
-        if !retained {
+        if agent_core::local_state::is_database_record_id(workload_id) {
+            // The one end function writes the retention before anything else changes.
+            self.end_database_volume(&record, true)?;
+        } else {
             self.drop_workload_volumes(workload_id).await?;
         }
         // DP26: a tenant's stop or the lease's end is final and overrides a gate pause: the gate's mark goes.
         self.state.clear_gate_stop(workload_id)?;
+        let retained = agent_core::local_state::is_database_record_id(workload_id);
         record.phase = if retained {
             WorkloadPhase::Retained
         } else {
@@ -4149,15 +4141,14 @@ impl DockerExecutor {
             }
         }
         self.erase_secrets(workload_id);
-        let kept = ran
-            && agent_core::local_state::is_database_record_id(workload_id)
-            && self
-                .state
-                .retain_volume_until(workload_id, retention_deadline())?
-                .is_some();
-        if !kept {
-            self.drop_workload_volumes(workload_id).await?;
+        if agent_core::local_state::is_database_record_id(workload_id) {
+            // The retention is written first; a database that may have run keeps its volume.
             self.end_database_volume(&record, ran)?;
+            if !ran {
+                self.drop_workload_volumes(workload_id).await?;
+            }
+        } else {
+            self.drop_workload_volumes(workload_id).await?;
         }
         record.container_id = None;
         record.phase = WorkloadPhase::Stopped;
@@ -5576,13 +5567,17 @@ impl DockerExecutor {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |duration| duration.as_secs() as i64);
-            self.state.retain_volume_until(
-                workload_id,
-                record
-                    .lease_end
-                    .map_or(now, |end| end.max(now))
-                    .saturating_add(agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS),
-            )?;
+            let until = record
+                .lease_end
+                .map_or(now, |end| end.max(now))
+                .saturating_add(agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS);
+            if !self
+                .state
+                .end_database_retention(workload_id, record.tenant, true, until)?
+            {
+                self.state.note_unowned_database_volume(workload_id)?;
+                warn!(%workload_id, "a disputed database has no tenant and no retention entry; its volume is kept");
+            }
             self.stop_locked(workload_id).await?;
             return Ok(ran);
         }
@@ -10852,6 +10847,62 @@ mod tests {
     /// jump forwards and backwards, and host times that jump, no volume that a database used is deleted
     /// before seven days have passed on the chain since its first reading after the end, and before the host
     /// deadline written at the end. A volume the sweep keeps is never counted as deleted.
+    /// The dispute path for a database (DP88): a disputed database is stopped at once and its container removed,
+    /// and its volume stays with the full retention, counted from the lease's end. The helper builds the record
+    /// by hand; the placement's own path is tested in the database crate.
+    #[tokio::test]
+    async fn a_disputed_database_is_stopped_and_keeps_its_volume_for_the_full_retention() {
+        let directory = tempfile::tempdir().expect("directory");
+        let secrets = tempfile::tempdir().expect("secrets");
+        let engine = Arc::new(FakeEngine::default());
+        let (_tenant, database, container, executor) =
+            tenant_with_a_database_sharing_its_container(
+                secrets.path(),
+                directory.path(),
+                engine.clone(),
+            )
+            .await;
+        let mut db = executor.state.workload(&database).expect("db");
+        db.lease_end = Some(now_unix() + 3_600);
+        executor.state.store_workload(&db).expect("store");
+
+        executor
+            .stop_keeping_volumes(&database)
+            .await
+            .expect("dispute stop");
+
+        assert!(
+            removed(&engine).contains(&container),
+            "the disputed container was not removed"
+        );
+        assert!(
+            removed(&engine).iter().all(|id| id != &database),
+            "the container is still there"
+        );
+        assert!(
+            dropped_volumes(&engine).is_empty(),
+            "a disputed database lost its volume"
+        );
+        let entry = executor
+            .state
+            .volume_retentions()
+            .expect("read")
+            .into_iter()
+            .find(|(id, _)| id == &database)
+            .map(|(_, entry)| entry)
+            .expect("retention");
+        assert_eq!(
+            entry.chain_period_secs,
+            retention_secs(),
+            "a disputed database gets the full chain period"
+        );
+        let deadline = entry.retained_until.expect("deadline");
+        assert!(
+            deadline >= now_unix() + 3_600 + retention_secs() - 60,
+            "the deadline is not counted from the lease's end"
+        );
+    }
+
     #[tokio::test]
     async fn random_sequences_never_delete_a_used_volume_before_seven_days_on_both_clocks() {
         // A small linear congruential generator: the sequences repeat for a given seed, so a failure can be
@@ -11108,14 +11159,11 @@ mod tests {
         let mut db = executor.state.workload(&database).expect("db");
         db.phase = WorkloadPhase::Fenced;
         executor.state.store_workload(&db).expect("store");
-        executor
+        // The one end function sets the deadline; a database that never ran has no period.
+        assert!(executor
             .state
-            .retain_volume_until(&database, 1)
-            .expect("deadline");
-        executor
-            .state
-            .set_volume_chain_period(&database, 0)
-            .expect("period");
+            .end_database_retention(&database, None, false, 1)
+            .expect("deadline"));
         let clock = FixedClock::at(Some(1_000));
         executor.chain_clock = Some(clock.clone());
         assert!(executor

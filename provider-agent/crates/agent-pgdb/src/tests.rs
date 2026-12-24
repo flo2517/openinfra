@@ -3129,7 +3129,9 @@ mod caller_tests {
                     },
                 )
                 .unwrap();
-            p.state.retain_volume_until(&id, LEASE_END).unwrap();
+            p.state
+                .end_database_retention(&id, None, true, LEASE_END)
+                .unwrap();
         }
         let r = place(
             &engine,

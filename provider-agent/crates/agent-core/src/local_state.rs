@@ -2095,29 +2095,6 @@ impl LocalState {
         Ok(())
     }
 
-    /// Sets the retention deadline of a pending entry, once. A deadline already set stays.
-    pub fn retain_volume_until(
-        &self,
-        workload_id: &str,
-        until_unix: i64,
-    ) -> Result<Option<VolumeRetention>, LocalStateError> {
-        let _guard = self
-            .workload_lock
-            .lock()
-            .map_err(|_| LocalStateError::LockPoisoned)?;
-        let Some(bytes) = self.retention.get(workload_id.as_bytes())? else {
-            return Ok(None);
-        };
-        let mut entry: VolumeRetention = serde_json::from_slice(&bytes)?;
-        if entry.retained_until.is_none() {
-            entry.retained_until = Some(until_unix);
-            self.retention
-                .insert(workload_id.as_bytes(), serde_json::to_vec(&entry)?)?;
-            self.retention.flush()?;
-        }
-        Ok(Some(entry))
-    }
-
     /// Records a database volume whose end had no tenant and no retention entry: the volume is kept, and
     /// each start reports it.
     pub fn note_unowned_database_volume(&self, workload_id: &str) -> Result<(), LocalStateError> {
@@ -2140,6 +2117,26 @@ impl LocalState {
             ));
         }
         Ok(out)
+    }
+
+    /// DP89: a database that starts again forgets its old end: its deadline and its chain reading go, so the
+    /// next end writes a new one instead of keeping the earlier, shorter one.
+    pub fn clear_volume_end(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let Some(bytes) = self.retention.get(workload_id.as_bytes())? else {
+            return Ok(());
+        };
+        let mut entry: VolumeRetention = serde_json::from_slice(&bytes)?;
+        entry.retained_until = None;
+        entry.chain_until = None;
+        entry.chain_period_secs = 0;
+        self.retention
+            .insert(workload_id.as_bytes(), serde_json::to_vec(&entry)?)?;
+        self.retention.flush()?;
+        Ok(())
     }
 
     /// DP87: forgets that a container was created, once its volume is gone, so a later entry does not
@@ -2203,29 +2200,6 @@ impl LocalState {
         self.unowned.remove(workload_id.as_bytes())?;
         self.unowned.flush()?;
         Ok(true)
-    }
-
-    /// DP77: sets how long the volume is kept once the chain reads it as ended. A deadline already set stays.
-    pub fn set_volume_chain_period(
-        &self,
-        workload_id: &str,
-        period_secs: i64,
-    ) -> Result<(), LocalStateError> {
-        let _guard = self
-            .workload_lock
-            .lock()
-            .map_err(|_| LocalStateError::LockPoisoned)?;
-        let Some(bytes) = self.retention.get(workload_id.as_bytes())? else {
-            return Ok(());
-        };
-        let mut entry: VolumeRetention = serde_json::from_slice(&bytes)?;
-        if entry.chain_until.is_none() {
-            entry.chain_period_secs = period_secs;
-            self.retention
-                .insert(workload_id.as_bytes(), serde_json::to_vec(&entry)?)?;
-            self.retention.flush()?;
-        }
-        Ok(())
     }
 
     /// DP77: anchors the volume's end in the finalized chain's time: the first reading after the end plus its
