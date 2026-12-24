@@ -94,3 +94,32 @@ func TestMarkStoppedWithoutLeaseRefusesStaleClaimsAndLeasedRows(t *testing.T) {
 		t.Fatalf("open leases = %v, %v: the worker ended this one", open, err)
 	}
 }
+
+// TestAStopRequestIsAcceptedForAFailedWorkloadThatKeepsItsLease is the server
+// half of LJ9: a failed workload keeps its lease and its quota place, so the
+// tenant's stop must be accepted. The state stays FAILED (the lease release
+// path then ends the lease), and the stop request is recorded.
+func TestAStopRequestIsAcceptedForAFailedWorkloadThatKeepsItsLease(t *testing.T) {
+	ctx, pool := newCapacityTestPool(t)
+	repository := workloadapi.NewPostgresRepository(pool)
+	item := insertSchedulingWorkload(t, ctx, pool, 1000, 512, 10)
+	if _, err := pool.Exec(ctx, `UPDATE workloads SET state = 'FAILED', lease_id = $2 WHERE workload_id = $1`,
+		item.WorkloadID, int64(workloadapi.OnChainLeaseFirstID)+11); err != nil {
+		t.Fatal(err)
+	}
+	requestID := uuid.NewString()
+	stopped, err := repository.RequestStop(ctx, item.WorkloadID, requestID, item.OwnerID, time.Now())
+	if err != nil {
+		t.Fatalf("RequestStop on a FAILED workload with a lease: %v", err)
+	}
+	if stopped.State != "FAILED" || stopped.StopRequestID != requestID {
+		t.Fatalf("RequestStop = state %q stop %q, want FAILED with the request recorded", stopped.State, stopped.StopRequestID)
+	}
+	got, err := repository.Get(ctx, item.WorkloadID, item.OwnerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != "FAILED" || got.StopRequestID != requestID || got.LeaseID == "" {
+		t.Fatalf("stored = state %q stop %q lease %q, want FAILED, the request, and the lease kept", got.State, got.StopRequestID, got.LeaseID)
+	}
+}
