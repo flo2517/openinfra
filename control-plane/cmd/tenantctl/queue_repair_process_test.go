@@ -258,6 +258,15 @@ func TestQueueRepairAcrossRealProcesses(t *testing.T) {
 			n.stop()
 		}
 	}()
+	// On failure, print every node's log, so that a failing run shows what each replica did.
+	defer func() {
+		if !t.Failed() {
+			return
+		}
+		for i, n := range nodes {
+			t.Logf("node %d log:\n%s", i, n.log())
+		}
+	}()
 
 	replicasPath := filepath.Join(dir, "replicas.json")
 	var entries []map[string]any
