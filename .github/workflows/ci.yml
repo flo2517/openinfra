@@ -138,7 +138,17 @@ jobs:
           #     directory boundary (specversion_drift_test.go), so a runtime
           #     version bump with no Go change must still re-run this job.
           #   - tests/e2e/tools/chainverify/**: tested by a step below.
-          if grep -qE "^(control-plane|protocol|tests/e2e/tools/chainverify)/" "${CHANGED_FILE}" ||
+          #   - Makefile and deployments/**: the Go tests read the dev stack's
+          #     Makefile, Compose file and funding scripts directly (the
+          #     fundersigner tests). #1303 changed only the Makefile, and this
+          #     job then skipped every step and reported green, so main broke.
+          #   - blockchain/pallets/scheduling/src/** and
+          #     provider-agent/crates/agent-chain/** and agent-core/testdata/**:
+          #     the Go tests read these sources and fixtures across the
+          #     directory boundary (onchainscheduling_test, roundseed_test and
+          #     the cross-language vector tests).
+          if grep -qE "^(control-plane|protocol|tests/e2e/tools/chainverify|deployments|blockchain/pallets/scheduling/src|provider-agent/crates/agent-chain|provider-agent/crates/agent-core/testdata)/" "${CHANGED_FILE}" ||
+             grep -qxF "Makefile" "${CHANGED_FILE}" ||
              grep -qxF "blockchain/runtime/src/lib.rs" "${CHANGED_FILE}"; then
             echo "Relevant paths changed: running in full."
             echo "run=true" >> "${GITHUB_OUTPUT}"
