@@ -2,8 +2,11 @@
 
 ## Status
 
-Proposed (2026-12-22), text revised 2026-12-24 after a security read. Settles gate G2 of ADR-055 for
-objects. Refs #58.
+Accepted, except the amounts left to the repository owner (2026-12-24), decided by the coordinator under
+their delegation, on the text revised after a security read. The owner's: the deposits, the penalty on the
+bond, pay counted by window and for the paying tenant's data, the 90 days, and the minimum number of
+validators (see "Open points"). Nothing that depends on them is paid or slashed until decided. Settles gate
+G2 of ADR-055 for objects. Refs #58.
 
 The repository owner decided one point on 2026-12-22: a day without proof is not paid (ADR-081). Whether a
 failed challenge also costs part of the provider's bond is **open** (§6). The other points that change what
