@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -373,7 +374,7 @@ func (r *PostgresRepository) RequestStop(ctx context.Context, workloadID, reques
 		default:
 			state = "STOPPING"
 		}
-		command, updateErr := tx.Exec(ctx, `UPDATE workloads SET stop_request_id=$2, stop_requested_at=$3, state=$4, version=version+1, updated_at=$3, next_attempt_at=NULL, error_code=NULL, last_error=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND stop_request_id IS NULL`, workloadID, requestID, now, state)
+		command, updateErr := tx.Exec(ctx, `UPDATE workloads SET stop_request_id=$2, stop_requested_at=$3, state=$4, version=version+1, updated_at=$3, attempt_count=0, next_attempt_at=NULL, error_code=NULL, last_error=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND stop_request_id IS NULL`, workloadID, requestID, now, state)
 		if updateErr != nil {
 			var postgresError *pgconn.PgError
 			if errors.As(updateErr, &postgresError) && postgresError.Code == "23505" {
@@ -387,6 +388,7 @@ func (r *PostgresRepository) RequestStop(ctx context.Context, workloadID, reques
 		stored.State = state
 		stored.StopRequestID = requestID
 		stored.UpdatedAt = now
+		stored.AttemptCount = 0
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return Workload{}, err
@@ -422,7 +424,7 @@ func (r *PostgresRepository) RequestStopByProject(ctx context.Context, workloadI
 		default:
 			state = "STOPPING"
 		}
-		command, updateErr := tx.Exec(ctx, `UPDATE workloads SET stop_request_id=$2, stop_requested_at=$3, state=$4, version=version+1, updated_at=$3, next_attempt_at=NULL, error_code=NULL, last_error=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND stop_request_id IS NULL`, workloadID, requestID, now, state)
+		command, updateErr := tx.Exec(ctx, `UPDATE workloads SET stop_request_id=$2, stop_requested_at=$3, state=$4, version=version+1, updated_at=$3, attempt_count=0, next_attempt_at=NULL, error_code=NULL, last_error=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND stop_request_id IS NULL`, workloadID, requestID, now, state)
 		if updateErr != nil {
 			var postgresError *pgconn.PgError
 			if errors.As(updateErr, &postgresError) && postgresError.Code == "23505" {
@@ -436,6 +438,7 @@ func (r *PostgresRepository) RequestStopByProject(ctx context.Context, workloadI
 		stored.State = state
 		stored.StopRequestID = requestID
 		stored.UpdatedAt = now
+		stored.AttemptCount = 0
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return Workload{}, err
@@ -990,10 +993,23 @@ func (r *PostgresRepository) MarkLeased(ctx context.Context, item Workload, leas
 
 const retryLaterSQL = `UPDATE workloads SET attempt_count=attempt_count+1, next_attempt_at=now()+$2::interval, error_code=$3, last_error=$4, updated_at=now(),version=version+1,worker_id=NULL,worker_lease_until=NULL WHERE workload_id=$1 AND state IN ('REQUESTED','SCHEDULING','LEASE_PENDING','LEASED','DEPLOYING','STOPPING') AND version=$5 AND worker_id=$6 AND worker_lease_until>now()`
 
-func (r *PostgresRepository) RetryLater(ctx context.Context, item Workload, code, message string, delay time.Duration) error {
-	if len(message) > 512 {
-		message = message[:512]
+// storedTextLimit is the most characters of an error text a row keeps.
+const storedTextLimit = 512
+
+// storedText makes an error text PostgreSQL accepts: no NUL byte, valid UTF-8,
+// and at most storedTextLimit characters. An Agent chooses its error text, so
+// it is not trusted to be clean. Cutting bytes could split a character, and
+// PostgreSQL refuses that, so the cut is by characters.
+func storedText(message string) string {
+	message = strings.ToValidUTF8(strings.ReplaceAll(message, "\x00", ""), "\uFFFD")
+	if runes := []rune(message); len(runes) > storedTextLimit {
+		message = string(runes[:storedTextLimit])
 	}
+	return message
+}
+
+func (r *PostgresRepository) RetryLater(ctx context.Context, item Workload, code, message string, delay time.Duration) error {
+	message = storedText(message)
 	if r.eventLog == nil {
 		command, err := r.pool.Exec(ctx, retryLaterSQL, item.WorkloadID, delay.String(), code, message, item.Version, item.WorkerID)
 		if err != nil {
@@ -1036,9 +1052,7 @@ func (r *PostgresRepository) RetryLater(ctx context.Context, item Workload, code
 const markFailedSQL = `UPDATE workloads SET state='FAILED', attempt_count=attempt_count+1, next_attempt_at=NULL, error_code=$2, last_error=$3, updated_at=now(), version=version+1, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND state IN ('REQUESTED','SCHEDULING','LEASE_PENDING','LEASED','DEPLOYING','STOPPING') AND version=$4 AND worker_id=$5 AND worker_lease_until>now()`
 
 func (r *PostgresRepository) MarkFailed(ctx context.Context, item Workload, code, message string) error {
-	if len(message) > 512 {
-		message = message[:512]
-	}
+	message = storedText(message)
 	if r.eventLog == nil {
 		command, err := r.pool.Exec(ctx, markFailedSQL, item.WorkloadID, code, message, item.Version, item.WorkerID)
 		if err != nil {
