@@ -415,8 +415,9 @@ No pull has a total time limit while it moves bytes and nobody waits for its pla
 is ended busy, not counted, after 10 minutes (the Control Plane gives up its own wait at 30). Only one such cut, or
 one slow cut, is taken per 30 seconds across all pulls, the oldest first, so one waiter ends one pull. No pull may run
 longer than 90 minutes: the chain drops an unstarted lease 4096 blocks after scheduling, which is at least 102
-minutes at the fastest legal block cadence. Each pull is bounded in size: it is refused once it has moved 10 GiB,
-compressed; that refusal is final, since the same image is never smaller. The Docker disk keeps a floor of the larger
+minutes at the fastest legal block cadence. Each pull is bounded in size: it is refused once its layers announce, or it has moved, more than 10 GiB,
+compressed; that refusal is final, since the same image is never smaller. A provider may set the bound with
+OPENINFRA_AGENT_MAX_IMAGE_PULL_BYTES (a positive number of bytes; any other value keeps 10 GiB). The Docker disk keeps a floor of the larger
 of 10 GiB and 10 percent of the disk: a pull does not start unless the disk keeps that floor plus 10 GiB, and a pull
 that brings the disk under the floor is ended busy, the newest first. An Agent that cannot see the disk keeps the
 180 s limit on each pull. The give-up texts are one shared vector (protocol/testvectors/pull_given_up.json).
