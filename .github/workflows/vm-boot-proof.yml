@@ -96,12 +96,14 @@ jobs:
           uname -r
           grep -E 'CONFIG_SECURITY_LANDLOCK|landlock' /boot/config-"$(uname -r)" 2>/dev/null || true
           cat /sys/kernel/security/lsm 2>/dev/null || true
-      - name: Check the Landlock rule syntax of this cloud-hypervisor (read-only and invalid access)
+      - name: Check which Landlock access values this cloud-hypervisor accepts
         run: |
           cd "$RUNNER_TEMP/vm"
-          # The rules list is last: --landlock-rules takes several values.
-          echo "--- access=[r]"; timeout 5 ./cloud-hypervisor --kernel /bin/true --landlock --landlock-rules path=/tmp,access=[r]; echo "rc=$?"
-          echo "--- access=[x]"; timeout 5 ./cloud-hypervisor --kernel /bin/true --landlock --landlock-rules path=/tmp,access=[x]; echo "rc=$?"
+          for a in rw r w '' ro read; do
+            echo "--- access=[$a]"
+            timeout 5 ./cloud-hypervisor --kernel /bin/true --landlock --landlock-rules "path=/tmp,access=[$a]" 2>&1 | head -4 || true
+          done
+          echo "--- default (no access)"; timeout 5 ./cloud-hypervisor --kernel /bin/true --landlock --landlock-rules path=/tmp 2>&1 | head -4 || true
       - name: Boot one VM with cloud-hypervisor and wait for the marker on its serial port
         run: |
           cd "$RUNNER_TEMP/vm"
