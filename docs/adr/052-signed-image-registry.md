@@ -524,7 +524,7 @@ The rule for a pull that someone waits for:
 - A pull that still runs at 20 minutes while someone waits ends at once, counted as given up, with the text "did not
   finish within 20 minutes while others waited; this provider is too busy or too slow for this image now; try
   another provider; the place is given up". It does not wait for the cut gap.
-- A pull that nobody waits for is not ended, and a waiter that comes after 20 minutes gets a busy answer, not a count.
+- A pull that nobody waits for is not ended. A waiter that comes after 20 minutes gets a busy answer, not a count, unless its pull is the one that had the ten more minutes: that pull's end at 20 minutes is counted.
 
 The rule for a waiter: a waiter counts for a pull when a cut of that pull could let it in, that is, when its own account's share of pulls is not full, or when the waiter and the pull are both gRPC pulls (no tenant). A pull with less than half the disk floor free ends at its next tick, with no cut gap. An Agent that cannot read the free space of Docker's root folder logs one warning and checks no disk for pulls; in Compose the provider container does not mount that folder, so this is the case there. An Agent that refuses a pull for lack of free space logs one line when the refusal starts, and logs again only after a pull has been admitted.
 
