@@ -88,16 +88,36 @@ fn wait_until(what: &str, timeout: Duration, mut check: impl FnMut() -> bool) {
     }
 }
 
-/// On a timeout, the guest's own boot output, so a failure says what the guest did.
+/// On a timeout, the guest's own boot output, so a failure says what the guest did: the lines
+/// about cloud-init, the network and the proof's own units, then the end of the log.
 fn serial_tail(sockets: &Path, id: &str) -> String {
     let log = sockets.join(key_of(id)).join("api.serial.log");
     match std::fs::read_to_string(&log) {
         Ok(text) => {
-            let lines: Vec<&str> = text.lines().collect();
-            let from = lines.len().saturating_sub(120);
+            let plain: String = text.chars().filter(|c| *c != '\u{1b}').collect();
+            let lines: Vec<&str> = plain.lines().collect();
+            let about = |line: &&str| {
+                [
+                    "cloud-init",
+                    "openinfra",
+                    "ens",
+                    "enp",
+                    "eth",
+                    "network",
+                    "Failed",
+                    "failed",
+                    "error",
+                ]
+                .iter()
+                .any(|word| line.contains(word))
+            };
+            let relevant: Vec<&str> = lines.iter().copied().filter(about).collect();
+            let from = lines.len().saturating_sub(60);
             format!(
-                "serial log ({} lines), last 120:\n{}",
+                "serial log ({} lines). Relevant lines ({}):\n{}\nLast 60 lines:\n{}",
                 lines.len(),
+                relevant.len(),
+                relevant.join("\n"),
                 lines[from..].join("\n")
             )
         }
