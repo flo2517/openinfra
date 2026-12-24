@@ -1038,6 +1038,7 @@ start_chain_mode_agent() {
     # The dev opt-in for loopback mailbox locators (chain.allow_non_public_locators_dev, default
     # false, never for production), set only by a suite that names it (suite 101, as suite 76 does).
     if [[ "${E2E_AGENT_ALLOW_NON_PUBLIC_LOCATORS:-}" == "1" ]]; then
+      sed -i '/^  allow_non_public_locators_dev:/d' config.yaml
       sed -i '/^chain:/a\  allow_non_public_locators_dev: true' config.yaml
       grep -q "^  allow_non_public_locators_dev: true$" config.yaml || { echo "config.yaml: the dev locator opt-in was not written" >&2; exit 1; }
     fi
