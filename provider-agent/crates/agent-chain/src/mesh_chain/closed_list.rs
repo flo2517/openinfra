@@ -1,11 +1,15 @@
 //! ADR-065 §8, with Amendment 2: the storage the mesh reads on the chain, and the one
 //! call it sends. A read or a call that is not on this list needs its ADR first.
 //!
-//! The test runs every adapter read and the publish call against the test chain and
-//! checks what reached it: each read is one of the five allowed items, nothing is
-//! read by listing keys, and the only extrinsic is `Mesh.publish_mesh_key`.
+//! The test runs every adapter read, the peer mailbox's read of the lease's locators,
+//! and the publish call against the test chain, and checks what reached it: each read
+//! is one of the six allowed items, nothing is read by listing keys, and the only
+//! extrinsic is `Mesh.publish_mesh_key`.
 
 use super::*;
+use crate::delivery::DeliveryOptions;
+use crate::mesh_exchange::PeerMailbox;
+use crate::peer_mailbox::HttpPeerMailbox;
 use crate::testutil::TestChain;
 use agent_core::identity::Ed25519IdentityManager;
 
@@ -55,12 +59,32 @@ async fn the_mesh_reads_only_the_allowed_storage_and_sends_only_publish() {
     mesh.lease(at, 7).await.unwrap();
     mesh.provider(at, 7).await.unwrap();
     mesh.publish_mesh_key(7, Key([4; 32])).await.unwrap();
+    // The peer mailbox names the lease's delivery locators the same way (ADR-065 §8).
+    // The lease names none, so the mailbox has no candidate and the call fails; the
+    // read of `DeliveryLocators` is what the test checks.
+    let mailbox_identity =
+        Ed25519IdentityManager::generate(dir.path().join("mailbox.key")).unwrap();
+    let mailbox = HttpPeerMailbox::new(
+        chain.clone(),
+        Arc::new(mailbox_identity),
+        &[],
+        DeliveryOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        mailbox.get(7).await.is_err(),
+        "a lease that names no mailbox has no candidate"
+    );
 
-    // The five items ADR-065 §8 and Amendment 2 allow, by their hashed prefix.
+    // The six items, by their hashed prefix. ADR-065 §8 allows the membership and
+    // the keys of the mesh, the providers' encryption keys and the lease's delivery
+    // locators; Amendment 2 adds `Keys.CurrentKey`. `Lease.Leases` comes from ADR-044
+    // §2, which §8 extends.
     let allowed = [
         item_of(&membership_key(0)),
         item_of(&network_key(&[0; 32], &[0; 32])),
         item_of(&codec::encryption_keys_storage_key(&[0; 32])),
+        item_of(&codec::delivery_locators_storage_key(0)),
         item_of(&codec::map_storage_key("Keys", "CurrentKey", &[0; 32])),
         item_of(&codec::leases_storage_key(0)),
     ];
@@ -80,6 +104,7 @@ async fn the_mesh_reads_only_the_allowed_storage_and_sends_only_publish() {
         "Mesh.Memberships",
         "Mesh.Networks",
         "ProviderRegistry.EncryptionKeys",
+        "Scheduling.DeliveryLocators",
         "Keys.CurrentKey",
         "Lease.Leases",
     ]) {
