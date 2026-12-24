@@ -501,9 +501,20 @@ ALTER TABLE providers DROP COLUMN IF EXISTS key_unknown_block;
 Rolling this back loses the read times and the unknown marks. A provider whose key in force is
 unknown would then be accepted again under the key it had. Roll back only while no provider is marked unknown.
 
-## 000044: join challenges record account, rotations and join version
+## 000044_join_v2_challenges.sql
 
-Roll back only with no join challenge open. Challenges are short-lived, so this is safe once they have expired.
+Roll back only with no join challenge open. Challenges are short-lived, so this is safe once they have expired. A challenge begun
+with these columns would lose its account, counter and join version.
+
+```sql
+BEGIN;
+ALTER TABLE provider_join_challenges
+    DROP COLUMN IF EXISTS chain_reads,
+    DROP COLUMN IF EXISTS join_version,
+    DROP COLUMN IF EXISTS rotations,
+    DROP COLUMN IF EXISTS account;
+COMMIT;
+```
 
 ```sql
 BEGIN;
@@ -514,7 +525,7 @@ ALTER TABLE provider_join_challenges DROP COLUMN IF EXISTS chain_reads;
 COMMIT;
 ```
 
-## 000045: the record of issued provider certificates
+## 000045_provider_certificates.sql
 
 Rolling back removes every record. Afterwards a certificate that names a provider is no longer checked against one, so roll back only as a whole step, never to keep such a check off.
 
