@@ -132,8 +132,10 @@ func ConnectAgent(path string, expectedUID uint32) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	if dir.Mode().Perm()&0o077 != 0 {
-		return nil, errors.New("ingressrelay: the socket directory is readable by others")
+	// AW12: the directory is 0710 (the relay's group may enter it, nobody else reaches the socket):
+	// group write and any access for others are refused.
+	if dir.Mode().Perm()&0o027 != 0 {
+		return nil, errors.New("ingressrelay: the socket directory is open to others or writable by its group")
 	}
 	st, err := os.Stat(path)
 	if err != nil {
