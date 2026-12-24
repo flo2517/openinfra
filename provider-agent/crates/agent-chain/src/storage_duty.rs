@@ -15,7 +15,29 @@ const ACCEPT_COMMITMENT_CALL_INDEX: u8 = 6;
 /// Rounds in a window, and one window out of how many is a challenge, on
 /// average: pallet-storage's `WINDOW_ROUNDS` and `CHALLENGE_ONE_IN`.
 pub const WINDOW_ROUNDS: u64 = 3;
-pub const CHALLENGE_ONE_IN: u64 = 12;
+pub const CHALLENGE_ONE_IN: u64 = if cfg!(feature = "fast-challenges") {
+    1
+} else {
+    12
+};
+
+/// Refuses, in an Agent built with `fast-challenges`, a chain whose runtime was
+/// not: only that runtime writes this key. A release build asks for nothing.
+pub async fn check_challenge_clock<V: ChainVerifier + ?Sized>(chain: &V) -> Result<(), ChainError> {
+    if cfg!(feature = "fast-challenges")
+        && chain
+            .read_storage_finalized(b":openinfra:fast-challenges")
+            .await?
+            .is_none()
+    {
+        return Err(ChainError::UnsupportedMode(
+            "this Agent is built with `fast-challenges`, for a test chain whose runtime has it too; \
+             this chain has not"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
 /// The runtime's `ValidatorTargetCommitteeSize`.
 pub const COMMITTEE_SIZE: usize = 5;
 
