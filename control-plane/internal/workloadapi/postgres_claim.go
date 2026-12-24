@@ -46,6 +46,13 @@ func (r *PostgresRepository) ClaimWork(ctx context.Context, workerID string, lea
 		  AND (worker_lease_until IS NULL OR worker_lease_until <= now())
 		  AND (owner_id IS NULL OR owner_id::text <> ALL($3::text[]))
 		  AND (provider_id IS NULL OR provider_id = '' OR provider_id <> ALL($4::text[]))
+		  AND (state = 'STOPPING' OR NOT EXISTS (
+			SELECT 1 FROM workloads AS other
+			WHERE other.owner_id = workloads.owner_id
+			  AND other.provider_id = workloads.provider_id
+			  AND other.workload_id <> workloads.workload_id
+			  AND other.error_code = 'AGENT_PULLING'
+			  AND other.state IN ('REQUESTED','SCHEDULING','LEASE_PENDING','LEASED','DEPLOYING')))
 		ORDER BY created_at
 		FOR UPDATE SKIP LOCKED
 		LIMIT 1
