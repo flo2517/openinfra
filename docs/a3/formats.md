@@ -4,6 +4,15 @@ Status: accepted by the coordinator for coding, after security's text review. Th
 statement, the endpoint record and the join. Each carries a version inside the signed bytes. A reader refuses any other version with
 a message that tells the operator to update the Agent. No Agent can choose an older format once it has the new one.
 
+What is implemented in this part:
+- Join, protocol version 2 (section 3), with the certificate record and its counter (section 4).
+- The Control Plane refuses a provider's certificate whose counter is not the provider's current counter, and a certificate that
+  is not on record for its provider.
+- The Agent's chain reads for the join: genesis, key in force and counter, from its own chain.
+
+What is not implemented yet, and comes in the next parts: the provider key statement, version 2 (section 1), and the endpoint
+record, version 2 (section 2). Until then both are read in the versions they have today. Section 5 covers the join only.
+
 ## 0. Rules that hold for all three
 
 - Only the chain sets the rotation counter. The Agent reads the key and the counter at the finalized head for its own account, checks
@@ -17,7 +26,7 @@ a message that tells the operator to update the Agent. No Agent can choose an ol
 - Accounts are the identity. Provider id = sha256(account). The key in force is the account's present key on the chain.
 - Records and statements have a finite life. An endpoint record expires one day after it is signed.
 
-## 1. Provider key statement, version 2
+## 1. Provider key statement, version 2 (not implemented yet)
 
 Signed with the composite key (Ed25519 plus ML-DSA-65). Context: `openinfra/provider-key-statement/v2`.
 
@@ -45,7 +54,7 @@ Readers of the statement, all updated in the same change:
   still ask the operator.
 - provider-agent: agent-core/src/provider_key_statement.rs, agent-chain/src/challenge_answer.rs, and the provider-key-statement command.
 
-## 2. Endpoint record, format version 2
+## 2. Endpoint record, format version 2 (not implemented yet)
 
 Domain: `openinfra-endpoint-record-v2\0`. Version 1 keeps its own domain, so the two never verify as each other.
 
@@ -114,17 +123,31 @@ Where the chain is read, and what is checked:
 
 ## 4. Certificates
 
-The Control Plane stores, in its database, the account and the rotation counter each client certificate was issued under, next to the
-certificate's serial number. On every RPC that presents a certificate, the certificate's counter must equal the provider's current
-counter. A lower counter is refused on every RPC, including the certificate-only ones.
+The Control Plane stores, in its database, the provider and the rotation counter each client certificate was issued under, next to the
+certificate's serial number. On every RPC that presents a certificate, the certificate must be on record for its provider, and its
+counter must equal the provider's current counter. A counter that differs in either direction is refused on every RPC, including the
+certificate-only ones.
 
-A certificate issued before this migration has no known counter. It is treated as not valid for the present key, so the Agent joins
-again by itself. The Agent's own test covers this case.
+A certificate issued before this migration has no record. It is refused with the message that the Agent must join again, so the Agent
+must join again by hand until the automatic rejoin is in place (section 6).
 
 ## 5. Test vectors
 
-One committed file, read by the Go tests and the Rust tests: `control-plane/testdata/a3-formats.json`. Each vector carries the field values
-in hex, the expected body bytes, and the expected signed message bytes. Negative vectors cover: a version 1 statement or record or join,
-an unknown version, a counter mismatch, an account mismatch, a join with a retired key, a pending account joining without a composite key,
-a join for another chain, and a record filed under a key rather than an account. Both sides must produce the same bytes for every
-positive vector.
+One committed file, read by the Go tests: `control-plane/testdata/a3-formats.json`. For now it holds the join's positive vectors only:
+each carries the field values in hex, the expected body bytes, and the expected signed message bytes. Both sides must produce the same
+bytes for every positive vector. Vectors for the statement and the endpoint record, and the negative vectors (a version 1 statement,
+record or join, an unknown version, a counter mismatch, an account mismatch, a join with a retired key, a pending account joining
+without a composite key, a join for another chain, a record filed under a key rather than an account), come with their parts.
+
+## 6. Upgrading an Agent that is not updated
+
+An Agent that runs the version before this change cannot join the new Control Plane's certificates by itself yet. Its certificate has no
+record, so it is refused. Upgrade in this order:
+
+1. Update every Control Plane (and every portal that issues certificates) first. An old one issues certificates without a record.
+2. For each Provider Agent, one at a time: stop the Agent, update it, run `join` once, then start it again. `join` stores the new
+   certificate; the Agent's identity and its own config are kept.
+3. Check that the Agent heartbeats again before you go on to the next one.
+
+Rolling back and applying the migration again has the same effect as a Control Plane that was never updated: every certificate must be
+joined again.

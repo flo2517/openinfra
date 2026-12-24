@@ -306,3 +306,10 @@ To add a fourth instance, copy one of `provider-agent-2`/`provider-agent-3`'s bl
 ## A wrong chain node stored a block far ahead
 
 The Control Plane keeps the highest block it has read for any provider's key in force, and refuses any join whose chain head is older than that block. If a node once reported a head far ahead of the real chain, the stored block stays ahead: no join is accepted and no fresh key in force is stored until the real chain reaches that block again. Once the real chain gets there, joins resume and the stored state recovers on the next read. Do not work around this by editing the database: point the Control Plane at the real chain, wait for it to reach the stored block, and retry the join.
+
+## Upgrading an Agent to the new certificate record
+
+Update every Control Plane first, and every portal that issues certificates: an older one issues certificates without a record, and the
+Agent that gets one is refused. Then, for each Agent, one at a time: stop the Agent, update it, run `join` once (it stores the new
+certificate and keeps the Agent's identity and config), and start the Agent again. Check that it heartbeats again before you go on to
+the next one. A certificate that has no record is refused until its Agent joins again; the automatic rejoin comes in a later release.
