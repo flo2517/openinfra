@@ -339,6 +339,13 @@ func (s *Server) putSnapshotOrder(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "mailbox: lease is not Active; snapshot orders are refused")
 		return
 	}
+	if over, err := leaseOver(r.Context(), s.validator, facts); err != nil {
+		writeError(w, http.StatusServiceUnavailable, "mailbox: the finalized chain is unavailable; refusing")
+		return
+	} else if over {
+		writeError(w, http.StatusConflict, "mailbox: lease has ended; snapshot orders are refused")
+		return
+	}
 	genesis, err := s.validator.Genesis(r.Context())
 	if err != nil {
 		s.log.Warn("snapshot order PUT validation failed (genesis unavailable); refusing", "lease_id", leaseID)
@@ -437,6 +444,15 @@ func (s *Server) sweepSnapshotOrders(ctx context.Context, chain ChainValidator) 
 			continue
 		}
 		if !exists || facts.State != LeaseStateActive {
+			s.orders.DeleteLease(leaseID)
+			continue
+		}
+		over, err := leaseOver(ctx, chain, facts)
+		if err != nil {
+			s.log.Warn("sweep: snapshot order end check failed; retrying on the next sweep", "lease_id", leaseID, "err", err)
+			continue
+		}
+		if over {
 			s.orders.DeleteLease(leaseID)
 		}
 	}
