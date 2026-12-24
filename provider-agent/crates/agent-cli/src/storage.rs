@@ -13,6 +13,7 @@ use agent_core::{
 };
 use agent_inventory::{InventoryManager, SystemResources};
 use agent_storage::{
+    attend::Responder,
     lease::{Leases, Seen},
     server::{serve, tls_config},
     service::{Service, Timeouts},
@@ -212,6 +213,7 @@ pub(crate) async fn start(
     identity: &Arc<Ed25519IdentityManager>,
     chain: Option<Arc<dyn ChainVerifier>>,
 ) -> Result<()> {
+    let tenant_accounts = crate::storage_challenge::tenant_accounts(&config.storage)?;
     let limits = limits(&config.storage)?;
     let tenants: HashSet<TenantKey> = limits.tenants.keys().copied().collect();
     let mut public_key = [0; 32];
@@ -233,6 +235,33 @@ pub(crate) async fn start(
         .with_context(|| format!("opening the storage directory {}", path.display()))?;
     // `start` runs once per process; a second store would keep its own count.
     let _ = RUNNING.set(Arc::clone(&store));
+    if config.storage.challenges {
+        match &chain {
+            Some(chain) => {
+                // Private validator addresses are dialled only on a test
+                // network, as the chain spec says it is one.
+                let test_network = agent_chain::configured_chain_spec(&config.chain)?
+                    .is_some_and(|spec| spec.development);
+                crate::storage_challenge::spawn(
+                    Arc::new(Responder::new(
+                        Arc::clone(identity),
+                        public_key,
+                        Arc::clone(&store),
+                        test_network,
+                    )),
+                    Arc::clone(&store),
+                    Arc::clone(chain),
+                    identity.account().await.context("the provider account")?,
+                    tenant_accounts,
+                    path.join("commitments"),
+                    config.storage.challenge_round_blocks,
+                )?;
+            }
+            None => warn!(
+                "storage.challenges is on but chain.chain_mode is off: no challenge is answered"
+            ),
+        }
+    }
     let mut service = Service::new(
         store,
         config.storage.max_concurrent_streams,
@@ -290,6 +319,7 @@ mod tests {
             enabled: true,
             quota_bytes: 5 * GB,
             tenants: vec![StorageTenant {
+                account: None,
                 public_key: "ab".repeat(32),
                 quota_bytes: GB,
                 grant_key_id: Some("cd".repeat(32)),

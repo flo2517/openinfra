@@ -15,6 +15,7 @@ mod network_mailboxes;
 mod network_policy;
 mod pki;
 mod storage;
+mod storage_challenge;
 mod tenant_listener;
 
 use agent_api::{

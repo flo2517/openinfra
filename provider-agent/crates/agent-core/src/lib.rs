@@ -195,6 +195,13 @@ pub struct StorageSettings {
     /// Publish an `advertised_address` that is private or loopback: for a test
     /// network only. Off by default.
     pub allow_private_address: bool,
+    /// Answer the storage challenges of the validators (ADR-080): off by
+    /// default, and it needs a `chain_mode` other than `off`. Each tenant to
+    /// answer for needs its `account`.
+    pub challenges: bool,
+    /// The runtime's round length in blocks, which the challenge windows
+    /// count in.
+    pub challenge_round_blocks: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -209,6 +216,10 @@ pub struct StorageTenant {
     /// accepted (ADR-068 Amendment 1).
     #[serde(default)]
     pub grant_key_id: Option<String>,
+    /// The tenant's chain account, 64 hex digits, whose commitments on this
+    /// node are challenged.
+    #[serde(default)]
+    pub account: Option<String>,
 }
 
 impl Default for StorageSettings {
@@ -223,6 +234,8 @@ impl Default for StorageSettings {
             write_grants: false,
             advertised_address: None,
             allow_private_address: false,
+            challenges: false,
+            challenge_round_blocks: 100,
         }
     }
 }
