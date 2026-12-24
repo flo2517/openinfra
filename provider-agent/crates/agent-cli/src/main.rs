@@ -4802,6 +4802,9 @@ mod log_colour_tests {
         let debug = log_filter(Some("debug"));
         assert!(debug.would_enable("agent_cli", &Level::DEBUG));
     }
+#[cfg(test)]
+mod log_colour_tests {
+    use super::log_colour_enabled;
 
     #[test]
     fn colour_only_on_a_terminal_and_without_no_color() {
@@ -4828,6 +4831,7 @@ async fn main() -> Result<()> {
                 .with_filter(log_filter(rust_log.as_deref())),
         )
         .init();
+    tracing_subscriber::fmt().with_ansi(colour).init();
     // Must run before any TLS config is built (mtls::build_server_config,
     // or handle_join/handle_heartbeat's ClientTlsConfig) -- see
     // mtls::install_default_crypto_provider's doc comment for why this
