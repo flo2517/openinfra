@@ -1697,6 +1697,8 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     };
     // Managed databases share the executor's operation lock with the gate (DP27).
     let managed_operations = docker_executor.operation_lock();
+    // The managed databases' start step runs on the Docker executor (ADR-058, ADR-035 §3).
+    let managed_executor = Arc::clone(&docker_executor);
     // ADR-028 §3: reuses the same 15s cadence as the heartbeat loop above
     // (no new timer). Runs unconditionally, connected or not -- see
     // DockerExecutor::enforce_lease_expiry's own doc comment for why this
@@ -1943,6 +1945,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     ) {
                         let admission = managed_database_admission(
                             Arc::clone(&managed_operations),
+                            Arc::clone(&managed_executor),
                             &config.executor,
                             verifier,
                             &local_state,
@@ -5630,8 +5633,20 @@ fn missing_chown_right() -> Option<&'static str> {
 /// The database admission the delivery uses when managed databases are on (see the switch above). It reads
 /// the chain through the Agent's verifier, takes the same policy and limits as the executor, and holds the
 /// executor's operation lock for the database gate.
+/// The security-group step of a managed database start: the tenant's groups, then Running (agent-pgdb
+/// `started`, executor `managed_started`).
+struct TenantGroupsHook(Arc<DockerExecutor>);
+
+#[async_trait::async_trait]
+impl agent_pgdb::started::StartedHook for TenantGroupsHook {
+    async fn started(&self, container_id: &str) -> Result<(), String> {
+        self.0.managed_started(container_id).await
+    }
+}
+
 async fn managed_database_admission(
     operations: Arc<tokio::sync::Mutex<()>>,
+    executor: Arc<DockerExecutor>,
     settings: &agent_core::ExecutorSettings,
     verifier: &Arc<dyn agent_chain::verifier::ChainVerifier>,
     local_state: &Arc<LocalState>,
@@ -5659,6 +5674,11 @@ async fn managed_database_admission(
         agent_pgdb::epoch_source::VerifierChain(Arc::clone(verifier)),
     );
     const MIB: i64 = 1024 * 1024;
+    // Every start of a managed database goes through the tenant's groups (fail closed: the hook is set).
+    let engine = agent_pgdb::started::GuardedEngine::new(
+        Arc::new(engine),
+        Some(Arc::new(TenantGroupsHook(executor))),
+    );
     let admission = Arc::new(agent_pgdb::epoch_source::PgDatabaseAdmission {
         engine: Arc::new(engine),
         store: agent_executor::SecretStore::new(settings.secrets_dir.clone()),

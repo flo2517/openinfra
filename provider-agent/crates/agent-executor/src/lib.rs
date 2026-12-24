@@ -4432,6 +4432,51 @@ impl DockerExecutor {
     pub fn operation_lock(&self) -> std::sync::Arc<Mutex<()>> {
         std::sync::Arc::clone(&self.operation_lock)
     }
+
+    /// The step after a managed database's container has started and is running (ADR-058, ADR-035 §3):
+    /// its tenant's security groups, then Running. The same order as an ordinary start (the container
+    /// runs, then its groups, then Running). Called only from the database engine's start, which holds
+    /// the operation lock (DP27), so this does not take it. A start gives the container a new interface,
+    /// so the groups are owed again, even after a restart by Docker or by the Agent. A failure leaves
+    /// the tenant record Failed: the start loop does not start it again, and the container is stopped
+    /// with its data kept.
+    pub async fn managed_started(&self, container_id: &str) -> Result<(), String> {
+        let mut record = self
+            .state
+            .workloads()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .find(|r| {
+                r.container_id.as_deref() == Some(container_id)
+                    && !agent_core::local_state::is_database_record_id(&r.workload_id)
+            })
+            .ok_or_else(|| format!("no tenant record names {container_id}: nothing is started"))?;
+        if !matches!(
+            record.phase,
+            WorkloadPhase::Starting | WorkloadPhase::Running
+        ) {
+            return Err(format!(
+                "the tenant record of {container_id} is {:?}: nothing is started",
+                record.phase
+            ));
+        }
+        record.phase = WorkloadPhase::Starting;
+        record.security_groups_applied = false;
+        self.save_workload(&record)
+            .map_err(|error| error.to_string())?;
+        if let Err(error) = self
+            .apply_security_groups_or_fail(&mut record, container_id)
+            .await
+        {
+            record.phase = WorkloadPhase::Failed;
+            let _ = self.save_workload(&record);
+            return Err(error.to_string());
+        }
+        record.phase = WorkloadPhase::Running;
+        self.save_workload(&record)
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
 }
 
 #[async_trait]
