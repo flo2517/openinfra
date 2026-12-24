@@ -48,9 +48,11 @@ log "2. Hybrid TLS group on the PostgreSQL 18 server (plain X25519 refused)"
 bash "$repo_root/tests/e2e/checks/pg18-hybrid-check-v2.sh" "$MDB_PG18_IMAGE" || fail "hybrid TLS check"
 
 log "3. Placement refusals, then the real create, attach and remove path"
-(cd "$repo_root/provider-agent" && cargo test --workspace -- placement refused) >/dev/null || fail "placement refusals"
+cargo_log_dir="${E2E_LOG_DIR:-${RUNNER_TEMP:-/tmp}/e2e-logs}/93-managed-database-host"
+mkdir -p "$cargo_log_dir"
+(cd "$repo_root/provider-agent" && cargo test --workspace -- placement refused) >"$cargo_log_dir/cargo-placement.log" 2>&1 || fail "placement refusals (see cargo-placement.log)"
 (cd "$repo_root/provider-agent" && OPENINFRA_PGDB_TEST_IMAGE="$MDB_PG18_IMAGE" \
-  cargo test --workspace -- --ignored real_path) >/dev/null || fail "real path create, attach, remove"
+  cargo test --workspace -- --ignored real_path) >"$cargo_log_dir/cargo-real-path.log" 2>&1 || fail "real path create, attach, remove (see cargo-real-path.log)"
 
 log "4. Source database on the tenant network, then a consistent base backup"
 docker network create "$net" >/dev/null
