@@ -137,15 +137,19 @@ impl VmmTransport for UnixSocketTransport {
         let request = builder.body(Body::from(body_bytes)).map_err(|error| {
             ExecutorError::Engine(format!("building cloud-hypervisor API request: {error}"))
         })?;
-        let response = client.request(request).await.map_err(|error| {
-            ExecutorError::Engine(format!(
-                "calling cloud-hypervisor API at {}: {error}",
-                self.socket_path.display()
-            ))
-        })?;
-        let status = response.status().as_u16();
-        let bytes = hyper::body::to_bytes(response.into_body())
+        let response = tokio::time::timeout(API_TIMEOUT, client.request(request))
             .await
+            .map_err(|_| timed_out(&self.socket_path))?
+            .map_err(|error| {
+                ExecutorError::Engine(format!(
+                    "calling cloud-hypervisor API at {}: {error}",
+                    self.socket_path.display()
+                ))
+            })?;
+        let status = response.status().as_u16();
+        let bytes = tokio::time::timeout(API_TIMEOUT, hyper::body::to_bytes(response.into_body()))
+            .await
+            .map_err(|_| timed_out(&self.socket_path))?
             .map_err(|error| {
                 ExecutorError::Engine(format!("reading cloud-hypervisor API response: {error}"))
             })?;
@@ -727,9 +731,21 @@ impl CloudHypervisorEngine {
     ) -> Result<u32, ExecutorError> {
         let folder = socket_path.parent().unwrap_or(Path::new("/"));
         let root = folder.parent().unwrap_or(Path::new("/"));
-        // A slot file a crashed create left for this name holds nothing the VM uses.
-        let slot_path = super::network::slot_file(root, &vm_key(&spec.name));
+        let key = vm_key(&spec.name);
+        let slot_path = super::network::slot_file(root, &key);
+        let name_path = name_file(root, &key);
+        // VH13: the key is 32 bits of a hash, and a workload id is the tenant's choice, so another
+        // name can hash to a key a live VM holds. That VM's records are not ours to remove.
+        if let Ok(held_by) = std::fs::read_to_string(&name_path) {
+            if held_by != spec.name {
+                return Err(ExecutorError::InvalidRequest(format!(
+                    "the VM key {key} is held by another workload; the create is refused"
+                )));
+            }
+        }
+        // A slot or name file a crashed create left for this same name holds nothing the VM uses.
         let _ = std::fs::remove_file(&slot_path);
+        let _ = std::fs::remove_file(&name_path);
         let slot = super::network::lowest_free_slot(root, network.subnet.slot_capacity())?;
         use std::io::Write as _;
         let recorded = super::disk::create_new_no_follow(&slot_path)
@@ -738,6 +754,14 @@ impl CloudHypervisorEngine {
             let _ = std::fs::remove_file(&slot_path);
             return Err(ExecutorError::Engine(format!(
                 "recording the VM slot: {error}"
+            )));
+        }
+        let named = super::disk::create_new_no_follow(&name_path)
+            .and_then(|mut file| file.write_all(spec.name.as_bytes()));
+        if let Err(error) = named {
+            let _ = std::fs::remove_file(&slot_path);
+            return Err(ExecutorError::Engine(format!(
+                "recording the VM's name: {error}"
             )));
         }
         Ok(slot)
@@ -847,9 +871,11 @@ impl CloudHypervisorEngine {
         match std::fs::remove_dir(folder) {
             Ok(()) => {
                 let _ = std::fs::remove_file(&slot_path);
+                let _ = std::fs::remove_file(name_file(root, &name));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let _ = std::fs::remove_file(&slot_path);
+                let _ = std::fs::remove_file(name_file(root, &name));
             }
             Err(error) => warn!(
                 %name,
@@ -1024,6 +1050,17 @@ fn unreachable_vmm(handle: &str, error: ExecutorError) -> ExecutorError {
     }
 }
 
+/// VH14: how long the VMM may take to answer one API request before it is treated as hung.
+const API_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn timed_out(socket_path: &Path) -> ExecutorError {
+    ExecutorError::Engine(format!(
+        "cloud-hypervisor API at {} did not answer within {}s",
+        socket_path.display(),
+        API_TIMEOUT.as_secs()
+    ))
+}
+
 /// The API socket's file name inside a VM's folder.
 pub(crate) const API_SOCKET_FILE: &str = "api.sock";
 
@@ -1089,6 +1126,11 @@ pub(crate) fn is_vm_key(handle: &str) -> bool {
         && handle[6..]
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// VH13: the file that names the workload a VM key belongs to, in the sockets root.
+fn name_file(root: &Path, key: &str) -> PathBuf {
+    root.join(format!("{key}.name"))
 }
 
 /// WK10: the handle of a VM is its folder's name, its key.
@@ -1237,23 +1279,19 @@ impl VmEngine for CloudHypervisorEngine {
     async fn remove(&self, handle: &str) -> Result<(), ExecutorError> {
         let socket = self.socket_for_handle(handle)?;
         let transport = (self.transport_factory)(socket.clone());
-        let (status, response) = match transport.request(Method::PUT, "/vm.delete", None).await {
-            Ok(answer) => answer,
-            // No VMM left to ask: go on and clean up what it left behind.
-            Err(error) => match unreachable_vmm(&socket.to_string_lossy(), error) {
-                ExecutorError::NotFound(_) => (404, Vec::new()),
-                other => return Err(other),
-            },
-        };
-        // 404 ("VM information is not available because the VM is not
-        // created") is treated as already-removed, the same
-        // remove-is-idempotent posture `BollardEngine::remove`'s
-        // `force: true` already gives the Docker side.
-        if status != 204 && status != 404 {
-            return Err(ExecutorError::Engine(format!(
-                "cloud-hypervisor vm.delete returned HTTP {status}: {}",
-                String::from_utf8_lossy(&response)
-            )));
+        // VH14: vm.delete is asked, but the VMM is then killed whatever it answers (a VMM that
+        // hangs or answers an error would otherwise hold the slot and the lease for ever).
+        match transport.request(Method::PUT, "/vm.delete", None).await {
+            Ok((204 | 404, _)) => {}
+            Ok((status, response)) => warn!(
+                %handle,
+                status,
+                body = %String::from_utf8_lossy(&response),
+                "vm.delete failed; the VMM is killed instead"
+            ),
+            Err(error) => {
+                warn!(%handle, %error, "vm.delete did not complete; the VMM is killed instead")
+            }
         }
         if let Some(mut process) = self.processes.lock().await.remove(handle) {
             if let Err(error) = process.kill().await {
@@ -2229,6 +2267,76 @@ mod tests {
         assert_eq!(status, 200);
         let value: serde_json::Value = serde_json::from_slice(&body).expect("json body");
         assert_eq!(value["state"], "Running");
+    }
+
+    /// The engine with a VM network (a subnet, and ids for its slots), so slot and name records are kept.
+    fn with_a_network(mut engine: CloudHypervisorEngine) -> CloudHypervisorEngine {
+        engine.network = Some(VmNetwork {
+            subnet: super::super::network::VmSubnet::parse("10.200.0.0/24", 4).expect("subnet"),
+            runner: Arc::new(FakeCommandRunner::default()),
+            ids: super::super::ids::IdRange::parse("1500000000-1500000003").expect("ids"),
+        });
+        std::fs::create_dir_all(&engine.sockets_dir).expect("sockets root");
+        engine
+    }
+
+    /// Two workload names whose keys collide: 32 bits of a hash, so a search finds one quickly.
+    fn colliding_names() -> (String, String) {
+        let mut seen = HashMap::new();
+        for i in 0..2_000_000u32 {
+            let name = format!("openinfra-collide-{i}");
+            if let Some(earlier) = seen.insert(vm_key(&name), name.clone()) {
+                return (earlier, name);
+            }
+        }
+        panic!("no colliding names in the first two million");
+    }
+
+    // VH13: a second workload whose key a live VM holds is refused, and the live VM's records stay.
+    #[tokio::test]
+    async fn a_key_held_by_another_workload_is_refused_and_its_records_are_kept() {
+        let (first_name, second_name) = colliding_names();
+        let (engine, _transport, _tap_backend, _runner) = engine_with_networking_fakes();
+        let engine = with_a_network(engine);
+        let mut first = spec();
+        first.name = first_name.clone();
+        let mut second = spec();
+        second.name = second_name;
+        engine.create(&first).await.expect("first create");
+
+        let root = engine.sockets_dir.clone();
+        let key = vm_key(&first_name);
+        let slot_before =
+            std::fs::read_to_string(super::super::network::slot_file(&root, &key)).expect("slot");
+        let refused = engine.create(&second).await;
+        assert!(
+            matches!(refused, Err(ExecutorError::InvalidRequest(_))),
+            "{refused:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(super::super::network::slot_file(&root, &key)).expect("slot"),
+            slot_before
+        );
+        assert_eq!(
+            std::fs::read_to_string(name_file(&root, &key)).expect("name"),
+            first_name
+        );
+    }
+
+    // VH14: a VMM that will not delete (here it answers an error) is killed anyway, and the
+    // remove still completes, so its slot and lease are not held for ever.
+    #[tokio::test]
+    async fn a_vmm_that_will_not_delete_is_still_removed_and_its_slot_freed() {
+        let (engine, transport, _tap_backend, _runner) = engine_with_networking_fakes();
+        let engine = with_a_network(engine);
+        let handle = engine.create(&spec()).await.expect("create");
+        transport.respond("/vm.delete", 500, b"busy".to_vec());
+        engine
+            .remove(&handle)
+            .await
+            .expect("remove completes when vm.delete answers an error");
+        assert!(!super::super::network::slot_file(&engine.sockets_dir, &handle).exists());
+        assert!(!name_file(&engine.sockets_dir, &handle).exists());
     }
 }
 

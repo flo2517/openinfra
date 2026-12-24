@@ -52,3 +52,6 @@ deployments/testnet/material/
 
 # Local go build output of the admin command (never commit)
 /control-plane/controlplane-admin
+
+__pycache__/
+*.pyc

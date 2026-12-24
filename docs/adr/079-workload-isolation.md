@@ -249,8 +249,18 @@ with their own addressing.
     same attempts succeed without Landlock; (b) a uid probe shows that with distinct uids a VM cannot
     connect to, read from, or signal another VM, with or without Landlock, and that all three work when
     the uids are shared.
-9. **Start and stop.** The guard is loaded before the VMM starts; a failed load, or any later failed
-   step, removes what was done. Remove deletes the guard tables, the seed, the guard file, the serial
+9. **Start, stop and restart.** The guard is loaded before the VMM starts; a failed load, or any later failed
+   step, removes what was done. A restarted Agent does not refuse its own VM taps as an overlap: a tap
+   that lies inside the VM subnet and carries a VM key is the Agent's own (VH12). Removing a VM does not
+   depend on the Agent's memory of it. The VMM may be one an earlier Agent started, so the remove kills
+   every process running as the slot's uid, waits until none is left, and only then frees the slot.
+   If one will not go, the slot record is kept (VH12). The tap is detached by its name, which is the VM
+   key, whether or not this Agent holds its map entry (VH12).
+   A VM key is 32 bits of a hash, so two workload names can share one. The name is recorded beside the
+   slot, and a create whose key holds another name is refused; the live VM's records are not touched
+   (VH13). Every request to a VMM has a time limit. A VMM that does not answer, or answers an error to
+   vm.delete, is killed anyway, and the remove completes (VH14). The stop path still asks the VMM to shut
+   down first, so a graceful stop stays graceful. Remove deletes the guard tables, the seed, the guard file, the serial
    log, the copy, the API socket and its lock (cloud-hypervisor writes `<socket>.lock`, which a killed
    VMM does not remove), the slot record and the folder. A folder that still holds a file keeps its
    slot record, so the uid is not reused.
@@ -260,7 +270,10 @@ with their own addressing.
     with "VM is already created". The Agent then sends `vm.boot` only when the VM is not running. The
     firmware is `OPENINFRA_AGENT_VM_FIRMWARE`, a file the Agent checks at start; v55 requires `--firmware`
     or `--kernel` on the command line. The API is served under `/api/v1/`. The serial output goes to
-    `api.serial.log` in the VM's folder, so a failed boot can be read without a console.
+    `api.serial.log` in the VM's folder only when the operator sets `OPENINFRA_AGENT_VM_SERIAL_LOG=1`
+    (VH11): the file has no size limit, so it is a debug setting, not the default. Otherwise the serial
+    console is discarded. The handle the Agent hands out for a VM is its VM key, never a host path, so the
+    workload id has the same form as every other id (WK10).
 14. **Agent-path proof.** On the boot-proof runner, the Agent itself deploys a guest image (cloud-init on,
     an HTTP server on port 8080 and an isolation probe). The proof checks that the guest answers HTTP,
     that stop leaves nothing behind (no VMM, tap, guard table, folder or slot record), that a second start
