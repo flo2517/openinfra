@@ -426,3 +426,9 @@ DROP TABLE IF EXISTS schema_migrations;
 ```sql
 ALTER TABLE api_keys DROP COLUMN IF EXISTS subject_scope;
 ```
+
+## 000036_stop_deferred_lease.sql
+
+```sql
+ALTER TABLE workloads DROP COLUMN IF EXISTS lease_close_deferred;
+```
