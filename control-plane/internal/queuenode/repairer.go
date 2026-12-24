@@ -161,7 +161,9 @@ func (r *Repairer) fetch(ctx context.Context, queueID []byte, producer [32]byte,
 	var bodies []RepairBody
 	var bodyPeers []RepairPeer
 	for _, p := range r.Peers {
-		a, found, err := p.Answer(ctx, q)
+		pctx, pcancel := context.WithTimeout(ctx, RepairPeerTimeout) // QG90: a slow peer costs its own timeout only
+		a, found, err := p.Answer(pctx, q)
+		pcancel()
 		if err != nil || !found {
 			continue
 		}
@@ -175,7 +177,9 @@ func (r *Repairer) fetch(ctx context.Context, queueID []byte, producer [32]byte,
 	for _, p := range bodyPeers {
 		bq := q
 		bq.MaxEntries = 1
-		bs, err := p.Read(ctx, bq)
+		bctx, bcancel := context.WithTimeout(ctx, RepairPeerTimeout)
+		bs, err := p.Read(bctx, bq)
+		bcancel()
 		if err != nil || len(bs) == 0 || bs[0].Entry.Sequence != seq {
 			lastErr = fmt.Errorf("peer %s gave no body for sequence %d: %v", p.Name(), seq, err)
 			continue
