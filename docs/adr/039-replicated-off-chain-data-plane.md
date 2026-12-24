@@ -1093,3 +1093,23 @@ Limits.
 Upgrade. The exporter and `observe` go together: `observe` refuses an export of format 3.
 
 Tests. The exporter gives each of the six reasons, refuses an unknown one, and finds the scheduling call without its record. `observe` passes an abandoned lease (as `never started`) and a governance ruling, and passes neither under another reason, without a reason, or with an end after the anchor. When the consumer's request is in the terminal block but the chain recorded another reason, the consumer is not named. A RUNNING entry or a notice for a lease that never started is `not verified`. An anchor and a head that disagree are refused.
+
+## Amendment 9 — a REFUSED entry: why the Agent refused a lease before it started (Proposed)
+
+Status: Proposed, 2026-12-24. Decided by the coordinator for the design; acceptance waits for the security read, and no code path writes the entry until then.
+
+Context. A lease the Agent refuses before it starts has no RUNNING entry, so the tenant sees only "not attested". The tenant needs to know the reason, and the reason must come from the Agent's signed log, not from the chain.
+
+Rules.
+
+1. **A new entry, `REFUSED`, layout 2.** Its payload is `{"layout":2,"reason":CODE,"state":"REFUSED"}`, keys sorted, nothing else. It is a notice, not a lifecycle state, like `NOTICE` (Amendment 5): the reader lists it and does not change the state of the lease.
+2. **A closed list of codes:** `LAYERS_OFF`, `IMAGE_REFUSED`, `IMAGE_TOO_LARGE`, `NO_ROOM`, `DATABASE_REFUSED`, `SECRET_REFUSED`, `OTHER`. A code outside the list is not a canonical entry and the reader refuses it.
+3. **Only a final refusal is written, once per lease.** `NO_ROOM` only when the room check is final ("the image can never fit above the disk floor"). `IMAGE_TOO_LARGE` only for an image the Agent can never accept. `IMAGE_REFUSED` only when the Agent found a digest or signature mismatch itself, never when a registry did not answer.
+4. **Nothing else goes in the entry.** No path, host name, size, Docker text or operating-system text.
+5. **The reader.** A refused lease with no RUNNING entry reads as refused, with the code and its text. `REFUSED` and `RUNNING` for the same lease is never verified. A log that cannot be read gives no reason at all, and the reader says that; it never says "not refused".
+6. **Writing is never blocking.** The Agent records the entry through the same non-blocking path as `NOTICE`. If the queue is full or the entry cannot be encoded, the refusal still goes to the tenant as before and the entry is logged as not recorded.
+7. **Upgrade order.** Readers and Control Planes first, then Agents. The reader is strict (Amendment 3), so a reader that predates this amendment refuses the whole log when it meets a `REFUSED` entry. That is a known, accepted cost: there is no public network yet. An Agent is never told to wait for a Control Plane that has not been updated: its refusal entries are sent the same way a `NOTICE` is, and a failure there does not stop the entries after it.
+
+Where a hole stays. A refusal whose entry was not recorded (queue full, or the Agent stopped first) reads as "no reason available". It does not prove that no refusal happened.
+
+Not in this amendment. The Agent does not yet write `REFUSED` at its refusal paths: the encoder and the reader exist and are tested, the write-side wiring is the next slice.

@@ -25,6 +25,14 @@ type Payload struct {
 	Cause            string // NOTICE: ESCROW_EXHAUSTED or LEASE_END
 	PlannedStopUnix  uint64 // NOTICE ESCROW_EXHAUSTED: the planned stop, Unix seconds on the Agent's clock
 	PlannedStopBlock uint64 // NOTICE LEASE_END: the block at which the lease's term ends
+	RefusedReason    string // REFUSED: a code from RefusedReasons
+}
+
+// RefusedReasons is the closed list of REFUSED reason codes (ADR-039 Amendment 9).
+// A code outside it is not a canonical entry.
+var RefusedReasons = map[string]bool{
+	"LAYERS_OFF": true, "IMAGE_REFUSED": true, "IMAGE_TOO_LARGE": true, "NO_ROOM": true,
+	"DATABASE_REFUSED": true, "SECRET_REFUSED": true, "OTHER": true,
 }
 
 // ErrPayload is returned for any payload that is not exactly one layout 2 value.
@@ -78,6 +86,18 @@ func DecodePayload(raw []byte) (Payload, error) {
 			return Payload{}, fmt.Errorf("%w: stop reason %q is not known", ErrPayload, p.StopReason)
 		}
 		canonical = fmt.Sprintf(`{"layout":2,"state":"STOPPED","stop_reason":"%s"}`, p.StopReason)
+	case "REFUSED":
+		// ADR-039 Amendment 9: the Agent refused the lease before it started, for
+		// one closed reason. It is a notice, not a lifecycle state, like NOTICE.
+		p.State = state
+		p.RefusedReason = unquote(fields["reason"])
+		if !RefusedReasons[p.RefusedReason] {
+			return Payload{}, fmt.Errorf("%w: refused reason %q is not known", ErrPayload, p.RefusedReason)
+		}
+		if len(fields) != 3 {
+			return Payload{}, fmt.Errorf("%w: a REFUSED entry carries its reason and nothing else", ErrPayload)
+		}
+		canonical = fmt.Sprintf(`{"layout":2,"reason":"%s","state":"REFUSED"}`, p.RefusedReason)
 	case "NOTICE":
 		// ADR-039 Amendment 5: a stop the Agent has planned. It is not a lifecycle
 		// state; the observer reports it beside the lifecycle.
