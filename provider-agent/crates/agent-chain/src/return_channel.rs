@@ -21,6 +21,9 @@ pub enum PutAnswer {
     Taken,
     /// The mailbox refuses for good: sending the same entry again cannot change the answer.
     Refused(u16),
+    /// The mailbox holds a different entry at this sequence (409): it neither takes this one nor will
+    /// take it later, so the sender stops waiting for it. The copy it holds is not forgotten.
+    Held,
     /// The mailbox did not take the entry now; sending it later may succeed. The text says why.
     Later(String),
 }
@@ -245,6 +248,7 @@ impl ReturnChannel {
         match response.status().as_u16() {
             200 | 204 => PutAnswer::Taken,
             status if status_is_final(status) => PutAnswer::Refused(status),
+            409 => PutAnswer::Held,
             status => PutAnswer::Later(format!("mailbox answered HTTP {status}")),
         }
     }
