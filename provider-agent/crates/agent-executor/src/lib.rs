@@ -16380,15 +16380,6 @@ mod tests {
         );
     }
 
-    /// The workloads marked at the end of their term, with their leases.
-    pub(crate) fn marks_of(state: &LocalState) -> Vec<(String, u64)> {
-        let marks = state.term_ends().expect("marks");
-        marks
-            .into_iter()
-            .map(|(id, lease, _)| (id, lease))
-            .collect()
-    }
-
     /// ADR-039 Amendment 7: only a container that runs when the sweep stops it stopped because
     /// the term ended. One that crashed before, seen or not yet seen by the Agent, did not.
     #[tokio::test]
@@ -16398,6 +16389,7 @@ mod tests {
             ("crashed", false),
             ("failed", false),
             ("off", false),
+            ("end not seen", false),
         ] {
             let directory = tempfile::tempdir().expect("directory");
             let engine = Arc::new(FakeEngine::default());
@@ -16427,6 +16419,11 @@ mod tests {
                 record.phase = WorkloadPhase::Failed;
             }
             executor.state.store_workload(&record).expect("store");
+            let seen = if case == "end not seen" { 6 } else { 7 };
+            executor
+                .state
+                .note_term_over(&workload_id, seen)
+                .expect("note");
             let at = |seconds| UNIX_EPOCH + std::time::Duration::from_secs(seconds);
             executor
                 .enforce_lease_expiry(at(1_700_000_100))
@@ -16442,7 +16439,11 @@ mod tests {
             } else {
                 vec![]
             };
-            assert_eq!(marks_of(&executor.state), expected, "{case}");
+            assert_eq!(
+                executor.state.term_ends().expect("marks"),
+                expected,
+                "{case}"
+            );
         }
     }
 
@@ -16772,29 +16773,107 @@ mod tests {
 
     /// ADR-028 Amendment 1. A term of 1200 blocks, one hour as planned, passes on
     /// a virtual clock with the two loops of the Agent. Each case gives the
-    /// second and the block at which the container stops.
+    /// second and the block at which the container stops, and whether that stop
+    /// is marked as the end of the term.
     #[tokio::test]
     async fn a_container_runs_to_its_leases_end_block_when_blocks_are_slow() {
         use agent_chain::codec::LeaseState::{Active, Created, Disputed};
         const NEVER: u64 = u64::MAX;
         let ours = [0x11; 32];
-        for (case, block_ms, stops_at, readable, provider, state, second, block) in [
-            ("as planned", 3_000, NEVER, true, ours, Active, 3_720, 1_240),
+        for (case, block_ms, stops_at, readable, provider, state, ahead, second, block, marked) in [
+            (
+                "as planned",
+                3_000,
+                NEVER,
+                true,
+                ours,
+                Active,
+                0,
+                3_720,
+                1_240,
+                true,
+            ),
             // The rule of ADR-028 §3 alone: 270 blocks are lost.
-            ("unreadable", 4_000, NEVER, false, ours, Active, 3_720, 930),
-            ("slow", 4_000, NEVER, true, ours, Active, 4_905, 1_226),
-            ("disputed", 4_000, NEVER, true, ours, Disputed, 4_905, 1_226),
+            (
+                "unreadable",
+                4_000,
+                NEVER,
+                false,
+                ours,
+                Active,
+                0,
+                3_720,
+                930,
+                false,
+            ),
+            (
+                "slow", 4_000, NEVER, true, ours, Active, 0, 4_905, 1_226, true,
+            ),
+            (
+                "disputed", 4_000, NEVER, true, ours, Disputed, 0, 4_905, 1_226, true,
+            ),
             // Block 600 came at 2400 s, with 600 blocks left at 3 s each.
-            ("stalled", 4_000, 600, true, ours, Active, 4_320, 600),
+            (
+                "stalled", 4_000, 600, true, ours, Active, 0, 4_320, 600, false,
+            ),
             // Twice the planned term, and the two minutes.
-            ("very slow", 9_000, NEVER, true, ours, Active, 7_320, 813),
-            ("fast", 2_000, NEVER, true, ours, Active, 3_720, 1_860),
-            ("another's", 4_000, NEVER, true, [9; 32], Active, 3_720, 930),
-            ("not started", 4_000, NEVER, true, ours, Created, 3_720, 930),
+            (
+                "very slow",
+                9_000,
+                NEVER,
+                true,
+                ours,
+                Active,
+                0,
+                7_320,
+                813,
+                false,
+            ),
+            (
+                "fast", 2_000, NEVER, true, ours, Active, 0, 3_720, 1_860, true,
+            ),
+            // A clock one hour ahead of the chain stops it before a tenth of the term.
+            (
+                "clock ahead",
+                3_000,
+                NEVER,
+                true,
+                ours,
+                Active,
+                3_600,
+                120,
+                40,
+                false,
+            ),
+            (
+                "another's",
+                4_000,
+                NEVER,
+                true,
+                [9; 32],
+                Active,
+                0,
+                3_720,
+                930,
+                false,
+            ),
+            (
+                "not started",
+                4_000,
+                NEVER,
+                true,
+                ours,
+                Created,
+                0,
+                3_720,
+                930,
+                false,
+            ),
         ] {
             let directory = tempfile::tempdir().expect("directory");
             let engine = Arc::new(FakeEngine::default());
             let executor = executor(engine.clone(), directory.path(), 1);
+            executor.state.enable_term_end_marks();
             let mut request = request(Uuid::new_v4(), Uuid::new_v4());
             request.lease_id = "7".to_string();
             request.lease_end = Some(prost_types::Timestamp {
@@ -16829,7 +16908,8 @@ mod tests {
                 if elapsed % 60 == 0 {
                     clock.poll().await;
                 }
-                let now = UNIX_EPOCH + std::time::Duration::from_secs(CHAIN_START + elapsed);
+                let now =
+                    UNIX_EPOCH + std::time::Duration::from_secs(CHAIN_START + elapsed + ahead);
                 if !executor
                     .enforce_lease_expiry(now)
                     .await
@@ -16841,7 +16921,66 @@ mod tests {
                 }
             }
             assert_eq!(stopped_at, Some((second, block)), "{case}");
+            // Signed later only when the end block was seen before the stop.
+            assert_eq!(
+                !executor.state.term_ends().expect("marks").is_empty(),
+                marked,
+                "{case}"
+            );
         }
+    }
+
+    /// ADR-028 Amendment 2: the Agent sees the end block, restarts, and only then
+    /// stops the container, with no chain to read any more.
+    #[tokio::test]
+    async fn a_restart_between_the_end_block_and_the_stop_keeps_the_mark() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let mut request = request(Uuid::new_v4(), Uuid::new_v4());
+        request.lease_id = "7".to_string();
+        request.lease_end = Some(prost_types::Timestamp {
+            seconds: CHAIN_START as i64 + 3_600,
+            nanos: 0,
+        });
+        let workload_id = request.workload_id.clone();
+        {
+            let executor = executor(engine.clone(), directory.path(), 1);
+            executor.state.enable_term_end_marks();
+            executor.deploy(request).await.expect("deploy");
+            let chain = SlowChain {
+                lease: agent_chain::codec::Lease {
+                    provider: [0x11; 32],
+                    consumer: [0x22; 32],
+                    resource_hash: [0x33; 32],
+                    start: 0,
+                    end: 1_200,
+                    state: agent_chain::codec::LeaseState::Active,
+                },
+                block_ms: 3_000,
+                stops_at: u64::MAX,
+                readable: true,
+                elapsed_ms: 3_600_000.into(),
+            };
+            agent_api::leaseclock::LeaseClock::new(
+                Arc::new(chain),
+                Arc::clone(&executor.state),
+                [0x11; 32],
+            )
+            .poll()
+            .await;
+        }
+        let restarted = executor(engine, directory.path(), 1);
+        restarted.state.enable_term_end_marks();
+        restarted.recover().await.expect("recover");
+        let now = UNIX_EPOCH + std::time::Duration::from_secs(CHAIN_START + 3_720);
+        assert_eq!(
+            restarted.enforce_lease_expiry(now).await.expect("sweep"),
+            vec![workload_id.clone()]
+        );
+        assert_eq!(
+            restarted.state.term_ends().expect("marks"),
+            vec![(workload_id, 7)]
+        );
     }
 
     #[tokio::test]

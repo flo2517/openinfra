@@ -365,6 +365,64 @@ func TestTheEndOfATermIsCheckedAgainstTheLeasesEnd(t *testing.T) {
 	}
 }
 
+// ADR-028 Amendment 2: an Agent that did not see the end of a term writes no entry, and the reader blames nobody.
+func TestATermThatEndedWithNoStopEntryIsNotKnown(t *testing.T) {
+	p := newSigner(t)
+	entries := chainOf(p, testLease, anchorHash, [2]string{"RUNNING", verifiedRunningJSON})
+	for _, tc := range []struct {
+		name, state, end, terminal string
+		notKnown, refused          bool
+	}{
+		{"active past its end", "active", "100", "none", true, false},
+		{"expired", "expired", "50", "none", true, false},
+		{"completed after its end", "completed", "50", "51", true, false},
+		{"completed before its end", "completed", "50", "49", false, true},
+		{"still running", "active", "101", "none", false, false},
+		{"never started", "created", "50", "none", false, false},
+	} {
+		export := goodExport(p.PublicKey())
+		export.State, export.HeadState, export.End, export.Answer = tc.state, tc.state, tc.end, "not-verified"
+		export.TerminalBlock, export.HeadTerminalBlock = tc.terminal, tc.terminal
+		got, err := Observe(entries, export, opts(p.PublicKey()))
+		if (err != nil) != tc.refused {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if tc.refused {
+			continue
+		}
+		if (got.StopReasonCheck == TermEndNotKnown) != tc.notKnown || got.Verdict != VerdictNotVerified {
+			t.Errorf("%s: check %q, verdict %s", tc.name, got.StopReasonCheck, got.Verdict)
+		}
+	}
+}
+
+// A file cut before its signed STOPPED entry can't be told from one that never had it, so the reading must say so.
+func TestALogCutBeforeItsStopEntryReadsAsNotKnown(t *testing.T) {
+	p := newSigner(t)
+	whole := chainOf(p, testLease, anchorHash,
+		[2]string{"RUNNING", verifiedRunningJSON},
+		[2]string{"STOPPED", `{"layout":2,"state":"STOPPED","stop_reason":"LEASE_ENDED"}`})
+	export := goodExport(p.PublicKey())
+	export.State, export.HeadState, export.End, export.Answer = "expired", "expired", "50", "not-verified"
+	export.TerminalBlock, export.HeadTerminalBlock = "none", "none"
+	got, err := Observe(whole, export, opts(p.PublicKey()))
+	if err != nil || got.StopReason != "LEASE_ENDED" {
+		t.Fatalf("the whole log must show its stop: %+v, %v", got, err)
+	}
+	got, err = Observe(whole[:1], export, opts(p.PublicKey()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.StopReasonCheck != TermEndNotKnown || got.Verdict != VerdictNotVerified {
+		t.Fatalf("check %q, verdict %s", got.StopReasonCheck, got.Verdict)
+	}
+	for _, want := range []string{"last entries were removed reads the same", "rules none out"} {
+		if !strings.Contains(got.StopReasonCheck, want) {
+			t.Errorf("the reading must say %q: %s", want, got.StopReasonCheck)
+		}
+	}
+}
+
 func TestAnExportOfAnotherLastEntryIsRefused(t *testing.T) {
 	p := newSigner(t)
 	entries := chainOf(p, testLease, anchorHash, [2]string{"RUNNING", runningJSON})
