@@ -95,3 +95,43 @@ func TestBusyWaitWritesOneEventPerWait(t *testing.T) {
 		t.Fatalf("three refusals of one wait wrote %d BUSY_WAIT entries, want 1", busy)
 	}
 }
+
+// NL8: a wait counts only while the workload's error code is still REGISTRAR_BUSY. A
+// success clears that code, so an old busy_since left behind must not start a new wait
+// already past its limit: the next refusal starts a fresh one.
+func TestAStaleWaitStartIsReplacedAfterASuccess(t *testing.T) {
+	ctx, pool := newCapacityTestPool(t)
+	repository := workloadapi.NewPostgresRepository(pool)
+	item := insertSchedulingWorkload(t, ctx, pool, 1000, 512, 10)
+
+	if err := repository.RetryBusy(ctx, item, "registrar busy", 0); err != nil {
+		t.Fatalf("RetryBusy: %v", err)
+	}
+	// Simulate the old wait, two hours back, and then a success: every success transition
+	// sets error_code to NULL, which is what is recorded here.
+	if _, err := pool.Exec(ctx, `UPDATE workloads SET busy_since = now() - interval '2 hours' WHERE workload_id = $1`, item.WorkloadID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE workloads SET error_code = NULL WHERE workload_id = $1`, item.WorkloadID); err != nil {
+		t.Fatal(err)
+	}
+	if _, waiting, err := repository.BusyWaitSince(ctx, item.WorkloadID); err != nil || waiting {
+		t.Fatalf("after a success the old wait still counts (waiting %v, err %v)", waiting, err)
+	}
+
+	// The next busy refusal starts a new wait now, not the two-hour-old one.
+	claimed, err := repository.ClaimNext(ctx, "worker-after-success", time.Minute)
+	if err != nil {
+		t.Fatalf("ClaimNext: %v", err)
+	}
+	if err := repository.RetryBusy(ctx, claimed, "registrar busy again", 0); err != nil {
+		t.Fatalf("RetryBusy after the success: %v", err)
+	}
+	since, waiting, err := repository.BusyWaitSince(ctx, item.WorkloadID)
+	if err != nil || !waiting {
+		t.Fatalf("BusyWaitSince after the new refusal = %v, %v, %v; want a wait", since, waiting, err)
+	}
+	if time.Since(since) > time.Minute {
+		t.Fatalf("the new wait started %s ago, want now: the stale start was resumed", time.Since(since))
+	}
+}
