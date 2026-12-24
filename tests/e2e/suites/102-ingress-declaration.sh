@@ -181,8 +181,16 @@ restart_pull_agent() {
   register_cleanup "kill $! >/dev/null 2>&1 || true"
 }
 restart_pull_agent
-wait_until 60 1 "the Agent's relay socket" test -S "$relay_socket" \
-  || { tail -n 40 "$agent_dir/start.log" >&2; fail "the Agent did not open its relay socket"; }
+wait_until 60 1 "the Agent's relay socket" test -S "$relay_socket" || {
+  # Say why: the folder the Agent binds in (owner, group, mode), the Agent's process, and its own logs.
+  log "relay folder $relay_dir: owner:group mode $(stat -c '%U:%G %a' "$relay_dir" 2>&1)"
+  log "the Agent's process: $(ps -o user=,group=,args= -p "$(cat "$agent_dir/agent.pid" 2>/dev/null)" 2>/dev/null | cut -c1-160)"
+  log "the Agent's stdout and stderr (agent-start.log):"
+  tail -n 40 "$stack_dir/agent-start.log" >&2 2>/dev/null || true
+  log "the Agent's own log (start.log):"
+  tail -n 40 "$agent_dir/start.log" >&2 2>/dev/null || true
+  fail "the Agent did not open its relay socket (folder owner, group and mode are logged above)"
+}
 # The relay is a process of its own user, on the one published port of this lease (one relay, one lease).
 ( relay_as "$relay_user" "$relay_bin_dir/ingressrelay" --listen "127.0.0.1:${relay_port}" \
     --agent-socket "$relay_socket" --agent-uid "$agent_uid" ) >"$stack_dir/relay.log" 2>&1 &
