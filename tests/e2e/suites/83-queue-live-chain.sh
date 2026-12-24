@@ -203,6 +203,25 @@ if [[ -z "${QUEUE83_LEASE_ID:-}" ]]; then
 
 fi
 
+# --- the lease must be Active at the finalized head, on this run's own provider ----
+# A lease can be scheduled to another provider still registered on a shared chain, or
+# still be pending. Wait for Active; fail at once if the provider is not this run's Agent.
+lease_wait_deadline=$(( $(date +%s) + 240 ))
+while :; do
+  status_out="$("$tenantctl" status --chain "$chain" --lease-id "$lease" 2>&1 || true)"
+  lease_state="$(sed -n 's/^state: *//p' <<<"$status_out" | head -1)"
+  lease_provider="$(sed -n 's/^provider: *//p' <<<"$status_out" | head -1)"
+  if [[ -n "$lease_provider" && "$lease_provider" != "$provider_id" ]]; then
+    fail "lease $lease went to provider $lease_provider, not this run's Agent $provider_id (a provider from an earlier run on this chain)"
+  fi
+  [[ "$lease_state" == "Active" ]] && break
+  if (( $(date +%s) > lease_wait_deadline )); then
+    fail "lease $lease is not Active at the finalized head after 240s (last: state=${lease_state:-?}, provider=${lease_provider:-?})"
+  fi
+  sleep 3
+done
+log "lease $lease is Active at the finalized head on provider $provider_id"
+
 # --- the messages --------------------------------------------------------------
 common=(--wallet "$tenant_seed" --agent "$queue_agent" --genesis-hex "$genesis"
   --provider-hex "$provider_id" --lease-id "$lease" --queue-id-hex "$queue_id")
