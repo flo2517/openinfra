@@ -792,6 +792,17 @@ impl CloudHypervisorEngine {
         let _ = std::fs::remove_file(&name_path);
         let _ = std::fs::remove_file(&slot_path);
         let slot = super::network::lowest_free_slot(root, network.subnet.slot_capacity())?;
+        // VH37 (uid): a VM left on disk by an Agent with other settings may still run under this
+        // slot's uid, whose state folder this Agent does not know. Nothing of this create is written
+        // and nothing is touched: the create is refused until that process is gone.
+        if let Some((uid, _)) = self.owner_for(Some(slot))? {
+            let running = processes_running_as(uid);
+            if !running.is_empty() {
+                return Err(ExecutorError::Engine(format!(
+                    "uid {uid} of slot {slot} still runs processes {running:?} that are not known to this Agent; the create is refused"
+                )));
+            }
+        }
         use std::io::Write as _;
         // VH31: synced, so a power cut leaves a whole record or none.
         let recorded = super::disk::create_new_no_follow(&slot_path).and_then(|mut file| {
