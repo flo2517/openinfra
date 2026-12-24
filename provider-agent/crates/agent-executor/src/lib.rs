@@ -1011,7 +1011,10 @@ impl BollardEngine {
                     Ok(None) => return Ok(()),
                     Ok(Some(event)) => {
                         let info = event.map_err(|error| {
-                            ExecutorError::Engine(format!("pulling image {image}: {error}"))
+                            ExecutorError::Engine(format!(
+                                "pulling image {image}: {}",
+                                function_target::pull_error_detail(&error)
+                            ))
                         })?;
                         if progress.observe(&info) {
                             deadline = tokio::time::Instant::now() + progress.limit();

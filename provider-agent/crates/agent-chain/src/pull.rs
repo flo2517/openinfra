@@ -97,7 +97,7 @@ use std::time::Duration;
 
 use agent_core::local_state::{LocalState, WorkloadPhase};
 use async_trait::async_trait;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::abandon::AbandonSubmitter;
 use crate::codec::{self, LeaseState, SchedulingRecord};
@@ -201,6 +201,9 @@ struct WatcherState {
     /// On-chain leases logged once as delivery-refused (named refusal:
     /// hash mismatch, terminal lease, hook refusal).
     delivery_refused: HashSet<u64>,
+    /// The last refusal reason logged per lease. A new reason is logged when it changes, so a
+    /// lease that moves from one refusal to another is not hidden behind the first.
+    last_refusal: HashMap<u64, String>,
     /// On-chain leases logged once as delivery-attempt-failed (a chain read
     /// or decode error inside the delivery component: transient-looking,
     /// retried every cycle, logged once per lease per process lifetime).
@@ -600,6 +603,13 @@ impl PullWatcher {
         // a reorg can never make the watcher act on a lease that
         // disappears).
         let head = self.verifier.finalized_head().await?;
+        // Every cycle names the finalized head it read, so a frozen or late
+        // view shows in the log next to the refusals it causes.
+        debug!(
+            finalized_number = head.number,
+            finalized_hash = %format!("0x{}", hex::encode(head.hash)),
+            "pull watcher: scan at the finalized head"
+        );
         if head.number <= self.lock_state().last_scanned {
             return Ok(outcome);
         }
@@ -846,6 +856,18 @@ impl PullWatcher {
                 }
                 Ok(DeliveryOutcome::Refused(reason)) => {
                     outcome.delivery_refused += 1;
+                    // Logged again only when the reason changes: the warning below
+                    // prints once per lease, so a later, different reason would
+                    // otherwise stay hidden.
+                    let changed = self
+                        .lock_state()
+                        .last_refusal
+                        .insert(lease_id, reason.to_string())
+                        .as_deref()
+                        != Some(reason.as_ref());
+                    if changed {
+                        info!(lease_id, %reason, "pull watcher: spec delivery refusal changed");
+                    }
                     if self.mark_once(&WatcherSetsRef::DeliveryRefused, lease_id) {
                         warn!(
                             lease_id,
