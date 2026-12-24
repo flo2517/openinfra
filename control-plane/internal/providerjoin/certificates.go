@@ -109,14 +109,14 @@ func (s *Service) RenewCertificate(ctx context.Context, request *controlplanev1.
 	if err != nil {
 		return nil, status.Error(codes.Internal, "certificate issuance failed")
 	}
-	if err := s.repository.RenewCertificateRecord(ctx, request.ProviderId, request.CurrentCertificateSerial, issued.Serial); err != nil {
+	if err := s.repository.RenewCertificateRecord(ctx, request.ProviderId, request.CurrentCertificateSerial, issued.Serial, issued.ExpiresAt); err != nil {
 		if errors.Is(err, ErrCertificateStale) {
-			return nil, status.Error(codes.FailedPrecondition, "the key has rotated since this certificate was issued: the Agent must join again")
+			return nil, pki.JoinAgainRefusalWithCode(ctx, codes.FailedPrecondition, "the key has rotated since this certificate was issued")
 		}
 		if errors.Is(err, ErrCertificateNotRecorded) {
-			return nil, status.Error(codes.Unauthenticated, "the certificate is not on record: the Agent must join again")
+			return nil, pki.JoinAgainRefusal(ctx, "the certificate is not on record")
 		}
-		return nil, status.Error(codes.Internal, "certificate record failed")
+		return nil, pki.TryLaterFault("certificate record is unavailable")
 	}
 	return &controlplanev1.RenewCertificateResponse{
 		CertificatePem:       issued.CertificatePEM,
