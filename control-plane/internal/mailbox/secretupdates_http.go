@@ -31,7 +31,8 @@ import (
 // Active (Created, Completed, Expired or Disputed), 403 for a signature that does
 // not verify as the consumer's, 409 for a stale version or a `not_after_block`
 // below the finalized head, 413 for an oversize body, 409 when the per-lease
-// secret count is reached, and 503 when the store is at its bound.
+// secret count is reached, 429 when the lease or its consumer holds its share of
+// bytes, and 503 when the store or the mailbox is at its bound.
 //
 // The mailbox refuses and drops updates past `not_after_block` so that it holds
 // nothing it cannot deliver. The Agent still checks the deadline itself.
@@ -145,15 +146,20 @@ func (s *Server) putSecretUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, ErrUpdateExpired.Error())
 		return
 	}
-	if err := s.secrets.Put(leaseID, sid, version, notAfter, tsiSig, body); err != nil {
+	err = s.admit(len(body)+len(tsiSig), func() error {
+		return s.secrets.Put(leaseID, facts.Consumer, sid, version, notAfter, tsiSig, body)
+	})
+	if err != nil {
 		switch err {
+		case ErrSecretShare:
+			writeError(w, http.StatusTooManyRequests, err.Error())
 		case ErrUpdateStale:
 			writeError(w, http.StatusConflict, err.Error())
 		case ErrUpdateTooLarge:
 			writeError(w, http.StatusRequestEntityTooLarge, err.Error())
 		case ErrTooManySecrets:
 			writeError(w, http.StatusConflict, err.Error())
-		case ErrSecretStoreFull:
+		case ErrSecretStoreFull, ErrByteBudget:
 			writeError(w, http.StatusServiceUnavailable, err.Error())
 		default:
 			writeError(w, http.StatusInternalServerError, "mailbox: secret update not stored")
@@ -195,13 +201,13 @@ func validTSISignatureLen(n int) bool {
 }
 
 // ConfigureSecretUpdates sets the secret update store's bounds: the leases with
-// a pending update and the bytes held for all of them. It replaces the store, so
-// it is called before the server serves.
-func (s *Server) ConfigureSecretUpdates(maxLeases, maxBytes int) error {
-	if maxLeases < 1 || maxBytes < 1 {
+// a pending update, the bytes held for all of them and the share of one consumer
+// account. It replaces the store, so it is called before the server serves.
+func (s *Server) ConfigureSecretUpdates(maxLeases, maxBytes, maxPerConsumer int) error {
+	if maxLeases < 1 || maxBytes < 1 || maxPerConsumer < 1 {
 		return errors.New("mailbox: the secret update bounds must be at least 1")
 	}
-	s.secrets = newSecretUpdateStore(maxLeases, maxBytes)
+	s.secrets = newSecretUpdateStore(maxLeases, maxBytes, maxPerConsumer)
 	return nil
 }
 
@@ -209,18 +215,18 @@ func (s *Server) ConfigureSecretUpdates(maxLeases, maxBytes int) error {
 // every lease that is over. A failed chain read keeps what is held until the
 // next sweep. Returns the number of updates dropped as expired plus the number
 // of leases dropped.
-func (s *Server) sweepSecretUpdates(ctx context.Context) int {
+func (s *Server) sweepSecretUpdates(ctx context.Context, chain ChainValidator) int {
 	if len(s.secrets.LeaseIDs()) == 0 {
 		return 0
 	}
 	deleted := 0
-	if head, err := s.validator.FinalizedBlock(ctx); err != nil {
+	if head, err := chain.FinalizedBlock(ctx); err != nil {
 		s.log.Warn("sweep: secret update expiry check failed; retrying on the next sweep", "err", err)
 	} else {
 		deleted += s.secrets.DeleteExpired(head)
 	}
 	for _, leaseID := range s.secrets.LeaseIDs() {
-		facts, exists, err := s.validator.Lease(ctx, leaseID)
+		facts, exists, err := chain.Lease(ctx, leaseID)
 		if err != nil {
 			s.log.Warn("sweep: secret update check failed; retrying on the next sweep", "lease_id", leaseID, "err", err)
 			continue

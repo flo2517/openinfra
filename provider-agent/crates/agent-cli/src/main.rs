@@ -478,10 +478,20 @@ async fn handle_activate() -> Result<()> {
     }
 }
 
-/// `agent-cli account`: prints the chain account (bare 64-char hex, the
-/// form `controlplane-admin fund-account` and the dev funding script take).
-/// Purely local -- the identity key is read, its public half printed; no
-/// chain access, any mode.
+/// The `host:port` the storage record carries. An address that no tenant would
+/// dial is refused: published, it would serve nobody and show the inside of the
+/// operator's network for good.
+fn storage_address(advertised: &str, allow_private: bool) -> anyhow::Result<String> {
+    let address = agent_core::endpoint_publisher::record_endpoint(advertised)
+        .map_err(|error| anyhow::anyhow!("storage.advertised_address: {error}"))?;
+    anyhow::ensure!(
+        allow_private || agent_core::lease_endpoint_record::is_public(&address),
+        "storage.advertised_address: {address} is not a public address, so no tenant would use it; \
+         set storage.allow_private_address only on a test network"
+    );
+    Ok(address)
+}
+
 /// ADR-068 Amendment 3: with `storage.advertised_address` set, signs the
 /// address and keeps it in the mailboxes. Nothing is published without it.
 async fn publish_storage_address(
@@ -493,8 +503,7 @@ async fn publish_storage_address(
     let Some(advertised) = config.storage.advertised_address.as_deref() else {
         return Ok(());
     };
-    let address = agent_core::endpoint_publisher::record_endpoint(advertised)
-        .map_err(|error| anyhow::anyhow!("storage.advertised_address: {error}"))?;
+    let address = storage_address(advertised, config.storage.allow_private_address)?;
     let settings = endpoint_publish::Settings::load(published_mailboxes)?;
     let (Some(settings), Some(verifier)) = (settings, chain) else {
         tracing::error!(
@@ -530,6 +539,10 @@ async fn publish_storage_address(
     Ok(())
 }
 
+/// `agent-cli account`: prints the chain account (bare 64-char hex, the
+/// form `controlplane-admin fund-account` and the dev funding script take).
+/// Purely local -- the identity key is read, its public half printed; no
+/// chain access, any mode.
 async fn handle_account() -> Result<()> {
     let config = load_config()?;
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
@@ -1193,6 +1206,34 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     )?);
     let inventory_manager = Arc::new(InventoryManager::new());
     let local_state = Arc::new(LocalState::open(&config.executor.state_path)?);
+    // ADR-075 Amendment 2: the epoch timer reads the finalized epoch of every managed database this
+    // Agent holds. Behind OPENINFRA_AGENT_MANAGED_DATABASES, off by default: with the switch off nothing
+    // is read.
+    if let Some(verifier) = chain_verifier.clone() {
+        let switch = agent_pgdb::epoch_source::managed_databases_switch(
+            std::env::var(agent_pgdb::epoch_source::MANAGED_DATABASES_ENV)
+                .ok()
+                .as_deref(),
+        );
+        if switch {
+            match verifier.signing_genesis_hash().await {
+                Ok(genesis) => {
+                    let _timer = agent_pgdb::epoch_source::start_epoch_timer(
+                        true,
+                        verifier,
+                        genesis,
+                        Arc::new(agent_pgdb::epoch_source::EpochBoard::new()),
+                        local_state.clone(),
+                        std::time::Duration::from_secs(5),
+                    );
+                    info!("the managed database epoch timer is on");
+                }
+                Err(error) => {
+                    warn!(%error, "the managed database epoch timer could not read the genesis hash")
+                }
+            }
+        }
+    }
     // Every provider-signed write is for this account, the one the provider
     // was registered under; the identity key signs for it (ADR-044 §1.2,
     // and through `act_as` once rotated). Derived once, whenever a verifier
@@ -1794,9 +1835,14 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                 Duration::from_secs(config.chain.exhausted_stop_secs),
             );
             if let Some(emitter) = provider_events.as_ref() {
-                watch = watch.with_notices(
-                    Arc::clone(emitter) as Arc<dyn agent_api::escrowwatch::NoticeSink>
-                );
+                watch =
+                    watch
+                        .with_notices(
+                            Arc::clone(emitter) as Arc<dyn agent_api::escrowwatch::NoticeSink>
+                        )
+                        .with_stops(
+                            Arc::clone(emitter) as Arc<dyn agent_api::escrowwatch::StopSink>
+                        );
             }
             tokio::spawn(watch.run());
         }
@@ -1804,11 +1850,19 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
 
     if config.chain.chain_mode == agent_core::ChainMode::Pull {
         if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
-            let abandon_submitter = Arc::new(agent_chain::abandon::AbandonSubmitter::new(
-                Arc::clone(verifier),
-                identity_manager.clone(),
-                account,
-            ));
+            // ADR-039 Amendment 6: an abandonment is written to the signed log
+            // when attestation is on.
+            let abandon_submitter = Arc::new(
+                agent_chain::abandon::AbandonSubmitter::with_timing_and_sink(
+                    Arc::clone(verifier),
+                    identity_manager.clone(),
+                    account,
+                    agent_chain::submit::SubmitTiming::default(),
+                    provider_events.as_ref().map(|emitter| {
+                        Arc::clone(emitter) as Arc<dyn agent_chain::abandon::AbandonedSink>
+                    }),
+                ),
+            );
             // The delivery component: the Agent's X-Wing seed opens the
             // envelopes; the operator-configured mailboxes (config) are
             // polled IN ADDITION to each lease's on-chain delivery locators
@@ -2023,7 +2077,14 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
 
     // ADR-068: the storage node, on its own port with its own TLS policy,
     // in dev mode too. A node that cannot start stops the Agent's start.
+    if !config.storage.enabled && config.storage.advertised_address.is_some() {
+        warn!("storage.advertised_address is set but storage.enabled is not: nothing is published");
+    }
     if config.storage.enabled {
+        // Checked before the node serves: a published address is for good.
+        if let Some(advertised) = config.storage.advertised_address.as_deref() {
+            storage_address(advertised, config.storage.allow_private_address)?;
+        }
         storage::start(&config, &identity_manager, chain_verifier.clone()).await?;
         publish_storage_address(
             &config,
@@ -3540,6 +3601,7 @@ async fn workload_bandwidth_usage(
     agent_executor::collect_workload_bandwidth(state, &engine)
         .await
         .into_iter()
+        .filter(|(workload_id, _)| !agent_core::local_state::is_database_record_id(workload_id))
         .filter_map(|(workload_id, reading)| {
             let window_started_at = match reading
                 .window_started_at
@@ -3589,6 +3651,9 @@ fn workload_status_summary(state: &LocalState) -> Vec<controlplanev1::WorkloadSt
     };
     workloads
         .into_iter()
+        // DP13/DP10: a managed database's record is not a tenant workload; the Control Plane has no
+        // workload of that id, so it is left out of the heartbeat instead of confusing its view.
+        .filter(|record| !agent_core::local_state::is_database_record_id(&record.workload_id))
         .map(|record| controlplanev1::WorkloadStatusSummary {
             workload_id: record.workload_id,
             phase: map_workload_phase(record.phase) as i32,
@@ -3614,6 +3679,10 @@ fn map_workload_phase(
         WorkloadPhase::Stopped => Wire::Stopped,
         WorkloadPhase::Failed => Wire::Failed,
         WorkloadPhase::Lost => Wire::Lost,
+        // A retained database volume is an ended database: the Control Plane sees it as stopped.
+        WorkloadPhase::Retained => Wire::Stopped,
+        // DP26: a database the write gate paused is not running; the Control Plane sees it as stopped.
+        WorkloadPhase::Fenced => Wire::Stopped,
     }
 }
 
@@ -4398,6 +4467,23 @@ mod provider_events_flag_tests {
         assert!(!provider_events_flag(Some("1")));
         assert!(!provider_events_flag(Some("TRUE")));
         assert!(provider_events_flag(Some("true")));
+    }
+}
+
+#[cfg(test)]
+mod storage_address_tests {
+    use super::storage_address;
+
+    #[test]
+    fn a_private_storage_address_is_published_only_on_a_test_network() {
+        assert_eq!(
+            storage_address("https://Node.Example.org:50060/", false).unwrap(),
+            "node.example.org:50060"
+        );
+        for private in ["127.0.0.1:50060", "192.168.1.10:50060", "localhost:50060"] {
+            assert!(storage_address(private, false).is_err(), "{private}");
+            assert_eq!(storage_address(private, true).unwrap(), private);
+        }
     }
 }
 

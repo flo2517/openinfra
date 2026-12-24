@@ -43,6 +43,7 @@ pub mod codec;
 pub mod delivery;
 pub mod eclipse;
 pub mod encryption;
+pub mod epoch_reader;
 pub mod gateway_registry;
 pub mod granted_store;
 pub mod hybridkem;

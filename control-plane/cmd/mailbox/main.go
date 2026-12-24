@@ -72,10 +72,18 @@ func run(args []string) error {
 	tlsCert := flags.String("tls-cert", "", "with --tls-listen: the PEM certificate chain, with Ed25519 keys only (ADR-048)")
 	tlsKey := flags.String("tls-key", "", "with --tls-listen: the certificate's PEM private key")
 	maxLeases := flags.Int("max-leases", 1024, "the held-lease bound: Puts beyond it are refused (503), bounding the mailbox's resource use")
+	imageLayers := flags.Bool("image-layers", false, "serve the image-layers route (/envelopes/{lease_id}/image-layers, ADR-077). Off by default: the route answers 404 and nothing is stored")
+	logGrants := flags.Bool("log-grants", false, "serve the log-grant route (/envelopes/{lease_id}/log-grant, ADR-068 Amendment 2). Off by default: the route answers 404 and nothing is stored")
+	logGrantLeases := flags.Int("log-grants-max-leases", 1024, "with --log-grants: the log-grant store's held-lease bound. Puts beyond it are refused (503)")
+	logGrantsPerConsumer := flags.Int("log-grants-per-consumer", 16, "with --log-grants: the parts one consumer account may hold at once (429 past it)")
+	maxHeldBytes := flags.Int("max-held-bytes", mailbox.DefaultMaxHeldBytes, "the byte budget shared by every store but the endpoint and lease endpoint records. Puts beyond it are refused (503)")
+	putsPerSource := flags.Int("puts-per-source", mailbox.DefaultPutsPerSourcePerMinute, "the PUTs one source address may send in a minute (429 past it); 0 removes the limit, for a mailbox behind a proxy that limits on its own")
+	chainCache := flags.Duration("chain-cache", 3*time.Second, "how long a lease read from the chain is reused by the requests that follow; 0 reads every time")
 	layersLeases := flags.Int("layers-max-leases", 1024, "the image-layers store's held-lease bound (ADR-077 LY6b): a part lasts for the whole lease, so this defaults to the spec store's bound. Puts beyond it are refused (503)")
 	layersPerConsumer := flags.Int("layers-per-consumer", 16, "the image-layers parts one consumer account may hold at once (ADR-077 LY6b): a consumer past it is refused (429)")
 	secretsLeases := flags.Int("secrets-max-leases", mailbox.DefaultMaxSecretLeases, "the secret update store's held-lease bound (ADR-051 §4). Puts beyond it are refused (503)")
-	secretsBytes := flags.Int("secrets-max-bytes", mailbox.DefaultMaxSecretBytes, "the secret update store's bound on the bytes held for all leases. Puts beyond it are refused (503)")
+	secretsBytes := flags.Int("secrets-max-bytes", mailbox.DefaultMaxSecretBytes, "the secret update store's bound on the bytes held for all leases. Puts beyond it are refused (503). One lease may hold 8 times this divided by --secrets-max-leases, and never less than 16 secrets of 64 KiB")
+	secretsPerConsumer := flags.Int("secrets-bytes-per-consumer", mailbox.DefaultMaxSecretBytesPerConsumer, "the secret update bytes one consumer account may hold at once (429 past it)")
 	snapshotOrders := flags.Bool("snapshot-orders", false, "serve the snapshot order route (/snapshot-orders/). Off by default: the route answers 404 and nothing is stored until the snapshot caller exists (ADR-057)")
 	peerRecords := flags.Bool("peer-records", false, "serve the mesh peer record route (/peer-records/, ADR-065 §3): meshed providers PUT records sealed to each other and GET their own. Refused signatures are limited by source address, so no proxy may sit in front. Off by default: the route answers 404 and nothing is stored")
 	endpointWarmup := flags.Duration("endpoint-warmup", 6*time.Minute, "with --endpoint-records: a GET for an unknown provider answers 404 only once the mailbox could accept that provider's record for this long, and 503 before: the time counts from the first provider list read that has it, after a start, an outage, a join or a key rotation, since Agents resend every 300 s (RR10a, RR10c, RR15). 0 disables it, for dev only")
@@ -115,11 +123,24 @@ func run(args []string) error {
 		return fmt.Errorf("chain RPC client: %w", err)
 	}
 	store := mailbox.NewStore(*maxLeases)
-	server := mailbox.NewServer(store, mailbox.NewRPCValidator(rpc), logger)
-	if err := server.ConfigureLayers(*layersLeases, *layersPerConsumer); err != nil {
+	server := mailbox.NewServer(store, mailbox.NewCachingValidator(mailbox.NewRPCValidator(rpc), *chainCache), logger)
+	if *imageLayers {
+		if err := server.ConfigureLayers(*layersLeases, *layersPerConsumer); err != nil {
+			return err
+		}
+	}
+	if *logGrants {
+		if err := server.ConfigureLogGrants(*logGrantLeases, *logGrantsPerConsumer); err != nil {
+			return err
+		}
+	}
+	if err := server.ConfigureSecretUpdates(*secretsLeases, *secretsBytes, *secretsPerConsumer); err != nil {
 		return err
 	}
-	if err := server.ConfigureSecretUpdates(*secretsLeases, *secretsBytes); err != nil {
+	if err := server.ConfigureByteBudget(*maxHeldBytes); err != nil {
+		return err
+	}
+	if err := server.ConfigurePutLimit(*putsPerSource); err != nil {
 		return err
 	}
 	if *snapshotOrders {

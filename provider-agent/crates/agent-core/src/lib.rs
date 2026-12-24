@@ -191,6 +191,9 @@ pub struct StorageSettings {
     /// they can find it (ADR-068 Amendment 3). Unset, nothing is published.
     /// A published address is public for good.
     pub advertised_address: Option<String>,
+    /// Publish an `advertised_address` that is private or loopback: for a test
+    /// network only. Off by default.
+    pub allow_private_address: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -218,6 +221,7 @@ impl Default for StorageSettings {
             tenants: Vec::new(),
             write_grants: false,
             advertised_address: None,
+            allow_private_address: false,
         }
     }
 }

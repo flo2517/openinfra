@@ -154,6 +154,30 @@ pub fn check_lease_address(r: &LeaseRecord, allow_loopback: bool) -> Result<(), 
     }
 }
 
+/// Whether a `host:port` can be reached from the Internet: a public unicast
+/// address, or a DNS name that is not a local one. A name is not looked up.
+pub fn is_public(host_port: &str) -> bool {
+    if let Ok(sock) = host_port.parse::<SocketAddr>() {
+        return match sock.ip() {
+            IpAddr::V4(v4) => !v4.is_loopback() && !refused_v4(v4),
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(_) => false,
+                None => !v6.is_loopback() && !refused_v6(v6),
+            },
+        };
+    }
+    let Some((host, _)) = host_port.rsplit_once(':') else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    let host = host.strip_suffix('.').unwrap_or(&host);
+    // A single label is a name of the local network alone.
+    host.contains('.')
+        && ![".localhost", ".local", ".internal", ".home.arpa"]
+            .iter()
+            .any(|suffix| host.ends_with(suffix))
+}
+
 fn in_v4(a: Ipv4Addr, net: [u8; 4], bits: u32) -> bool {
     let mask = if bits == 0 {
         0
@@ -435,6 +459,41 @@ mod address_fixture_tests {
                 refused, want,
                 "{addr}: refused = {refused}, fixture says {want}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod is_public_tests {
+    use super::is_public;
+
+    #[test]
+    fn only_addresses_a_tenant_would_dial_are_public() {
+        for public in [
+            "8.8.8.8:50060",
+            "[2606:4700::1111]:1",
+            "node.example.org:50060",
+        ] {
+            assert!(is_public(public), "{public}");
+        }
+        for private in [
+            "127.0.0.1:50060",
+            "10.0.0.1:1",
+            "192.168.1.2:1",
+            "169.254.0.1:1",
+            "100.64.0.1:1",
+            "0.0.0.0:1",
+            "[::1]:1",
+            "[fe80::1]:1",
+            "[fd00::1]:1",
+            "[::ffff:8.8.8.8]:1",
+            "localhost:1",
+            "storage:1",
+            "node.local:1",
+            "node.home.arpa.:1",
+            "nothing",
+        ] {
+            assert!(!is_public(private), "{private}");
         }
     }
 }

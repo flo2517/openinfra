@@ -287,10 +287,10 @@ func (s *Server) putLayers(w http.ResponseWriter, r *http.Request, store *Layers
 		writeError(w, http.StatusBadRequest, ErrLayersLifetime.Error())
 		return
 	}
-	if err := store.Put(leaseID, body, notAfter, facts.Consumer); err != nil {
+	if err := s.admit(len(body), func() error { return store.Put(leaseID, body, notAfter, facts.Consumer) }); err != nil {
 		status := http.StatusConflict
 		switch {
-		case errors.Is(err, ErrStoreFull):
+		case errors.Is(err, ErrStoreFull), errors.Is(err, ErrByteBudget):
 			status = http.StatusServiceUnavailable
 		case errors.Is(err, ErrLayersConsumerLimit):
 			status = http.StatusTooManyRequests
@@ -317,7 +317,7 @@ func (s *Server) getLayers(w http.ResponseWriter, r *http.Request, store *Layers
 		writeError(w, http.StatusNotFound, "the layer part has expired")
 		return
 	}
-	deleted, err := s.deleteLayersIfDone(r.Context(), store, leaseID)
+	deleted, err := s.deleteLayersIfDone(r.Context(), s.validator, store, leaseID)
 	if err != nil {
 		s.log.Warn("GetLayers deletion check failed (chain unavailable); serving the part anyway", "lease_id", leaseID, "err", err)
 	} else if deleted {
@@ -332,7 +332,7 @@ func (s *Server) getLayers(w http.ResponseWriter, r *http.Request, store *Layers
 
 // deleteLayersIfDone deletes the held part when the lease has ended (Completed, Expired, or gone)
 // or its not_after has passed. Confirmation does not end it: the part lives until the lease ends.
-func (s *Server) deleteLayersIfDone(ctx context.Context, store *LayersStore, leaseID uint64) (bool, error) {
+func (s *Server) deleteLayersIfDone(ctx context.Context, chain ChainValidator, store *LayersStore, leaseID uint64) (bool, error) {
 	_, notAfter, held := store.Get(leaseID)
 	if !held {
 		return false, nil
@@ -340,7 +340,7 @@ func (s *Server) deleteLayersIfDone(ctx context.Context, store *LayersStore, lea
 	if notAfter <= uint64(time.Now().Unix()) {
 		return store.DeleteIfUnchanged(leaseID, notAfter), nil
 	}
-	facts, exists, err := s.validator.Lease(ctx, leaseID)
+	facts, exists, err := chain.Lease(ctx, leaseID)
 	if err != nil {
 		return false, err
 	}
@@ -351,11 +351,14 @@ func (s *Server) deleteLayersIfDone(ctx context.Context, store *LayersStore, lea
 }
 
 // sweepLayers is the layers half of SweepOnce: it drops expired parts and parts of ended leases.
-func (s *Server) sweepLayers(ctx context.Context) int {
+func (s *Server) sweepLayers(ctx context.Context, chain ChainValidator) int {
 	deleted := 0
 	for _, store := range []*LayersStore{s.layers, s.logGrants} {
+		if store == nil {
+			continue
+		}
 		for _, leaseID := range store.LeaseIDs() {
-			didDelete, err := s.deleteLayersIfDone(ctx, store, leaseID)
+			didDelete, err := s.deleteLayersIfDone(ctx, chain, store, leaseID)
 			if err != nil {
 				s.log.Warn("sweep: layer part check failed; retrying on the next sweep", "lease_id", leaseID, "err", err)
 				continue
@@ -368,8 +371,9 @@ func (s *Server) sweepLayers(ctx context.Context) int {
 	return deleted
 }
 
-// ConfigureLayers sets the layers store's bounds (LY6b): the held-lease bound and the
-// parts per consumer. It replaces the store, so it is called before the server serves.
+// ConfigureLayers serves the image-layers route with these bounds (LY6b): the held-lease
+// bound and the parts per consumer. Off until called: the route answers 404. It replaces
+// the store, so it is called before the server serves.
 func (s *Server) ConfigureLayers(maxLeases, maxPerOwner int) error {
 	if maxLeases < 1 || maxPerOwner < 1 {
 		return errors.New("mailbox: the layer part bounds must be at least 1")
@@ -378,8 +382,8 @@ func (s *Server) ConfigureLayers(maxLeases, maxPerOwner int) error {
 	return nil
 }
 
-// ConfigureLogGrants sets the log-grant store's bounds. Its own store, so a log grant never
-// counts against the image layers' bounds, and the reverse.
+// ConfigureLogGrants serves the log-grant route with these bounds; off until called. Its
+// own store, so a log grant never counts against the image layers' bounds, and the reverse.
 func (s *Server) ConfigureLogGrants(maxLeases, maxPerOwner int) error {
 	if maxLeases < 1 || maxPerOwner < 1 {
 		return errors.New("mailbox: the log grant part bounds must be at least 1")

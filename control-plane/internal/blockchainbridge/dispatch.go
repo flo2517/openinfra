@@ -26,6 +26,7 @@ var governanceErrorNames = []string{
 	"ExecutionWindowClosed", "ThresholdNoLongerMet", "CallUndecodable",
 	"WrongCallWeight", "NotExpired", "ProposalIdOverflow", "NotAdmitted",
 	"AlreadyAdmitted", "Halted", "TooManyMembers", "StillActive",
+	"RuntimeChanged",
 }
 
 // dispatchErrorNames are sp_runtime::DispatchError's variants in order.

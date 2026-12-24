@@ -56,12 +56,111 @@ use agent_chain::delivery::{VerifiedSpec, VerifiedSpecHandler};
 use agent_chain::submit::ConfirmationSubmitter;
 use agent_chain::verifier::ChainVerifier;
 use agent_core::local_state::{LocalState, VerifiedDeploy};
+use agent_core::tenant::TenantAccount;
 use async_trait::async_trait;
 use prost::Message as _;
 use tracing::{info, warn};
 
-use crate::proto::{DeployRequest, ResourceLimits};
+use crate::proto::{DatabaseBlock, DeployRequest, ResourceLimits};
 use crate::Executor;
+
+/// The lease a database block is admitted under, taken from the verified lease (DP11): its id, its
+/// tenant (the account that signed the spec) and its end. The tenant's workload id is not part of
+/// it, so an admission can never be keyed by a name the tenant chose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedDatabaseLease {
+    pub lease_id: String,
+    pub tenant: TenantAccount,
+    pub lease_end_unix: i64,
+}
+
+#[async_trait]
+pub trait DatabaseAdmission: Send + Sync {
+    /// Admits (or refuses) the block for the verified lease. `Ok(true)` means this call created the
+    /// database; `Ok(false)` means it was already there from an earlier delivery of the spec (DP19).
+    async fn admit(
+        &self,
+        block: &DatabaseBlock,
+        lease: &VerifiedDatabaseLease,
+    ) -> Result<bool, String>;
+
+    /// Undoes an admission whose workload deploy failed (DP14): the database placed for this lease
+    /// is stopped and its volume is removed, or it is refused if it cannot be undone.
+    async fn withdraw(&self, lease: &VerifiedDatabaseLease) -> Result<(), String>;
+}
+
+/// The decision for a spec's database block. `None` in the spec means nothing to decide. A block
+/// is refused when no admission is wired, and otherwise goes to the admission with the verified
+/// lease.
+pub async fn decide_database_block(
+    admission: Option<&dyn DatabaseAdmission>,
+    block: Option<&DatabaseBlock>,
+    lease: &VerifiedDatabaseLease,
+) -> Result<bool, String> {
+    match (admission, block) {
+        (_, None) => Ok(false),
+        // ADR-075 Amendment 1: reuse of a retained volume is refused until its path is accepted.
+        (_, Some(block)) if !block.reuse_lease_id.is_empty() => Err(
+            "this spec asks to reuse a retained database volume (ADR-075 Amendment 1); reuse is \
+             refused until its path is accepted, so nothing was created"
+                .into(),
+        ),
+        (None, Some(_)) => Err(
+            "this spec carries a managed database block (ADR-058): the database path is not \
+             enabled on this Agent, so nothing was created"
+                .into(),
+        ),
+        (Some(admission), Some(block)) => admission.admit(block, lease).await,
+    }
+}
+
+/// DP8: the database's CPU and memory, added to the workload's own, must fit the on-chain
+/// commitment. Figures round up, so a partial unit counts as a whole one. The storage figure is
+/// checked against the commitment's storage too.
+fn check_database_within_commitment(
+    block: &crate::proto::DatabaseBlock,
+    workload: Option<&ResourceLimits>,
+    scheduled: &agent_chain::codec::SchedulingRecord,
+    lease_id: u64,
+) -> Result<(), String> {
+    const MIB: u128 = 1024 * 1024;
+    const GIB: u128 = 1024 * 1024 * 1024;
+    let workload_millicores = workload
+        .map(|l| (f64::from(l.cpu_cores) * 1000.0).round().max(0.0) as u128)
+        .unwrap_or(0);
+    let database_millicores = u128::try_from(block.nano_cpus.max(0))
+        .unwrap_or(0)
+        .div_ceil(1_000_000);
+    if workload_millicores + database_millicores > u128::from(scheduled.cpu) {
+        return Err(format!(
+            "the workload and the database need {} millicores together, above the on-chain \
+             commitment of {} millicores for lease {lease_id}",
+            workload_millicores + database_millicores,
+            scheduled.cpu
+        ));
+    }
+    let workload_mb = workload.map(|l| l.memory_mb.max(0) as u128).unwrap_or(0);
+    let database_mb = u128::try_from(block.memory_bytes.max(0))
+        .unwrap_or(0)
+        .div_ceil(MIB);
+    if workload_mb + database_mb > u128::from(scheduled.ram) {
+        return Err(format!(
+            "the workload and the database need {} MB together, above the on-chain commitment \
+             of {} MB for lease {lease_id}",
+            workload_mb + database_mb,
+            scheduled.ram
+        ));
+    }
+    let database_gb = u128::from(block.storage_bytes).div_ceil(GIB);
+    if database_gb > u128::from(scheduled.storage) {
+        return Err(format!(
+            "the database storage of {database_gb} GB is above the on-chain commitment of {} GB \
+             for lease {lease_id}",
+            scheduled.storage
+        ));
+    }
+    Ok(())
+}
 
 /// The block-time mirror for the lease_end estimate (module doc): the
 /// runtime's Aura slot duration in milliseconds (MinimumPeriodTimesTwo =
@@ -119,6 +218,8 @@ pub struct SpecDeliveryHandler {
     /// Makes an ordinary deploy's image from the lease's layers (ADR-077, field 17). Unset while the
     /// image layers source is off: such a spec is then refused with that reason.
     image_layers: Option<Arc<dyn ImageLayersPrepare>>,
+    /// The managed-database admission (ADR-058 §1). Unset: a database block is refused.
+    database: Option<Arc<dyn DatabaseAdmission>>,
 }
 
 /// ADR-077 (field 17): makes an ordinary deploy's image available from the lease's layers, and
@@ -152,6 +253,9 @@ pub trait ImageLayersPrepare: Send + Sync {
 /// emitter implements it; tests use a recorder.
 pub trait RunningAttestor: Send + Sync {
     fn record_running(&self, workload_id: &str, lease_id: u64, payload: Vec<u8>);
+
+    /// A NOTICE entry (ADR-039 Amendment 5). Default: nothing recorded.
+    fn record_notice(&self, _workload_id: &str, _lease_id: u64, _payload: Vec<u8>) {}
 }
 
 /// The caps on delivered functions (ADR-061 Stage 1, config `functions`).
@@ -177,6 +281,11 @@ impl SpecDeliveryHandler {
 
     /// Records each pull deploy's RUNNING state through `attestor`. Without it
     /// nothing is written.
+    pub fn with_database_admission(mut self, admission: Arc<dyn DatabaseAdmission>) -> Self {
+        self.database = Some(admission);
+        self
+    }
+
     pub fn with_attestor(mut self, attestor: Arc<dyn RunningAttestor>) -> Self {
         self.attestor = Some(attestor);
         self
@@ -217,6 +326,7 @@ impl SpecDeliveryHandler {
             exhausted_for: None,
             attestor: None,
             image_layers: None,
+            database: None,
         }
     }
 
@@ -618,10 +728,14 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             .read_confirmation(lease_id)
             .await
             .map_err(|error| format!("chain read failed: {error}"))?;
-        let records = self
+        // DP14: a database recorded under this lease is not one of the lease's workloads.
+        let records: Vec<_> = self
             .local_state
             .workloads_for_lease(&request.lease_id)
-            .map_err(|error| format!("local state read failed: {error}"))?;
+            .map_err(|error| format!("local state read failed: {error}"))?
+            .into_iter()
+            .filter(|record| !agent_core::local_state::is_database_record_id(&record.workload_id))
+            .collect();
         if confirmation != 0
             && !records
                 .iter()
@@ -699,12 +813,32 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         // path does: the executor persisted the lease_id -> container
         // record BEFORE returning, so the submission can never precede the
         // durable mapping.
+        // ADR-058 (tenant side, amendment 3), after every lease check (DP6): a database block is
+        // decided only for a spec that passed them, so nothing is created for a refused spec.
+        let database_lease = VerifiedDatabaseLease {
+            lease_id: lease_id.to_string(),
+            tenant,
+            lease_end_unix: request.lease_end.as_ref().map(|t| t.seconds).unwrap_or(0),
+        };
+        if let Some(block) = request.database.as_ref() {
+            check_database_within_commitment(block, request.limits.as_ref(), &scheduled, lease_id)?;
+        }
+        // DP19: only a database this call created is withdrawn when the deploy fails; one placed by an
+        // earlier delivery of the same spec is left alone.
+        let database_created_here = decide_database_block(
+            self.database.as_deref(),
+            request.database.as_ref(),
+            &database_lease,
+        )
+        .await
+        .map_err(|reason| format!("the spec's database block is refused: {reason}"))?;
+        // Deploy through the same executor, then refuse or record. IL11: a refused deploy keeps the
+        // prepared layers for the next try, unless the request itself is refused for good, in which
+        // case they are given back.
         let deployed = self
             .executor
             .deploy_for_tenant(request.clone(), tenant)
             .await;
-        // IL11: a refused deploy keeps the prepared layers for the next try, unless the request
-        // itself is refused for good, in which case they are given back.
         if let (Some(prepare), Err(error)) = (prepared.as_ref(), deployed.as_ref()) {
             let final_reason = self
                 .executor
@@ -712,8 +846,20 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                 .then(|| format!("executor refused the deploy: {error}"));
             prepare.deploy_refused(tenant, lease_id, final_reason).await;
         }
-        let container_id =
-            deployed.map_err(|error| format!("executor refused the deploy: {error}"))?;
+        let container_id = match deployed {
+            Ok(container_id) => container_id,
+            Err(error) => {
+                // DP14: a database placed for this spec is undone when the workload's deploy fails.
+                if let (Some(admission), true) = (self.database.as_deref(), database_created_here) {
+                    if let Err(undo) = admission.withdraw(&database_lease).await {
+                        return Err(format!(
+                            "executor refused the deploy: {error}; the database could not be withdrawn: {undo}"
+                        ));
+                    }
+                }
+                return Err(format!("executor refused the deploy: {error}"));
+            }
+        };
         info!(
             lease_id,
             workload_id = %request.workload_id,
@@ -750,7 +896,16 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                     &container_id,
                     crate::attestation_payload::Commitment::Verified(lease.resource_hash),
                 ) {
-                    Ok(payload) => attestor.record_running(&request.workload_id, lease_id, payload),
+                    Ok(payload) => {
+                        attestor.record_running(&request.workload_id, lease_id, payload);
+                        // ADR-039 Amendment 5: the term's end is known now, so the
+                        // tenant can read the planned stop before it happens.
+                        attestor.record_notice(
+                            &request.workload_id,
+                            lease_id,
+                            crate::attestation_payload::lease_end_notice(u64::from(lease.end)),
+                        );
+                    }
                     Err(reason) => warn!(
                         lease_id,
                         "deploy succeeded but the attestation was refused ({reason}): not attested"
@@ -1489,13 +1644,24 @@ mod tests {
         );
     }
 
-    /// Records each RUNNING state the handler asks to write (ADR-039 Amendment 1).
+    /// Records each RUNNING state (`.0`) and each NOTICE (`.1`) the handler asks
+    /// to write (ADR-039 Amendments 1 and 5).
     #[derive(Default)]
-    struct RecordingAttestor(std::sync::Mutex<Vec<(String, u64, Vec<u8>)>>);
+    struct RecordingAttestor(
+        std::sync::Mutex<Vec<(String, u64, Vec<u8>)>>,
+        std::sync::Mutex<Vec<(String, u64, Vec<u8>)>>,
+    );
 
     impl super::RunningAttestor for RecordingAttestor {
         fn record_running(&self, workload_id: &str, lease_id: u64, payload: Vec<u8>) {
             self.0
+                .lock()
+                .unwrap()
+                .push((workload_id.to_string(), lease_id, payload));
+        }
+
+        fn record_notice(&self, workload_id: &str, lease_id: u64, payload: Vec<u8>) {
+            self.1
                 .lock()
                 .unwrap()
                 .push((workload_id.to_string(), lease_id, payload));
@@ -1555,6 +1721,16 @@ mod tests {
             payload.contains("\"state\":\"RUNNING\"")
                 && payload.contains("\"commitment_status\":\"verified\""),
             "{payload}"
+        );
+        // ADR-039 Amendment 5: the same deploy also names its planned stop, the
+        // lease's own end block, once.
+        let notices = attestor.1.lock().unwrap();
+        assert_eq!(notices.len(), 1, "one LEASE_END notice for one deploy");
+        assert_eq!(notices[0].0, "tenant-wl-1");
+        assert_eq!(notices[0].1, 4294967303);
+        assert_eq!(
+            String::from_utf8(notices[0].2.clone()).unwrap(),
+            r#"{"cause":"LEASE_END","layout":2,"planned_stop_block":5000,"state":"NOTICE"}"#
         );
     }
 
