@@ -28,6 +28,10 @@ pub const FRAME_HEADER_LEN: usize = 1 + 64 + 1 + 8 + 8;
 /// One declaration, as the mailbox bounds it (section 3a: 8 KiB).
 pub const MAX_FRAME_BYTES: usize = 8 << 10;
 
+/// Most gateways one lease may name in the floor file (LH38). A new gateway past this is refused;
+/// rows already kept are not dropped.
+pub const MAX_GATEWAYS_PER_LEASE: usize = 4;
+
 const FRAME_DOMAIN: &[u8] = b"openinfra-ingress-declaration-part-sig-v1\0";
 const SEAL_DOMAIN: &[u8] = b"openinfra/ingress-declaration-seal/v1\0";
 const SCHEME_ED25519: u8 = 0;
@@ -65,6 +69,8 @@ pub enum SlotError {
     Mismatch,
     #[error("the slot floor could not be saved: {0}")]
     Floor(String),
+    #[error("the lease already has the most gateways the Agent keeps floors for")]
+    TooManyGateways,
 }
 
 /// The bytes the consumer signs in a frame: the domain, the genesis, the lease, the slot, the
@@ -361,8 +367,17 @@ impl SlotFloors {
         revision: u64,
         digest: [u8; 32],
     ) -> Result<(), SlotError> {
+        let key = (lease_id, *gateway);
+        if !self.gateways.contains_key(&key)
+            && self.gateways.keys().filter(|(l, _)| *l == lease_id).count()
+                >= MAX_GATEWAYS_PER_LEASE
+        {
+            return Err(SlotError::TooManyGateways);
+        }
+        // LH36: the gateway floor only moves up, whichever slot the revision came from.
+        let gateway_revision = self.gateway_floor(lease_id, gateway).max(revision);
         let old_slot = self.slots.insert((lease_id, slot), (revision, digest));
-        let old_gw = self.gateways.insert((lease_id, *gateway), revision);
+        let old_gw = self.gateways.insert(key, gateway_revision);
         if let Err(e) = self.save() {
             match old_slot {
                 Some(v) => self.slots.insert((lease_id, slot), v),
@@ -467,15 +482,21 @@ pub fn read_slot(
     d.verify()
         .map_err(|e| SlotError::Declaration(e.to_string()))?;
 
+    let gateway_floor = floors.gateway_floor(lease_id, &d.gateway);
+    match standing {
+        // LH36: a declaration older than the gateway's newest, from any slot, is refused whether
+        // it declares or withdraws.
+        Standing::New if f.revision <= gateway_floor => return Err(SlotError::Stale),
+        // LH37: a copy of the slot's own declaration is current only while it is the gateway's newest.
+        Standing::Same if f.revision != gateway_floor => return Err(SlotError::Stale),
+        _ => {}
+    }
     let withdrawn = f.not_after <= now || d.expiry <= head_block;
     if withdrawn {
         floors.accept(lease_id, slot, &d.gateway, f.revision, digest)?;
         return Ok(ReadOutcome::Withdrawn);
     }
     if standing == Standing::New {
-        if f.revision <= floors.gateway_floor(lease_id, &d.gateway) {
-            return Err(SlotError::Stale);
-        }
         floors.accept(lease_id, slot, &d.gateway, f.revision, digest)?;
     }
     Ok(ReadOutcome::Declared(Box::new(d)))
@@ -836,6 +857,74 @@ mod tests {
         assert!(
             got.is_err(),
             "a copy at the gateway's floor revision in another slot is refused (LH22)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_gateway_floor_never_moves_down() {
+        let (dir, mut floors) = temp_floors("gw-floor-down");
+        let gw = [7u8; 32];
+        floors.accept(9, 0, &gw, 8, [1; 32]).unwrap();
+        floors.accept(9, 1, &gw, 3, [2; 32]).unwrap();
+        assert_eq!(
+            floors.gateway_floor(9, &gw),
+            8,
+            "a lower revision lowered the gateway floor (LH36)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lease_keeps_floors_for_at_most_four_gateways() {
+        let (dir, mut floors) = temp_floors("gw-cap");
+        for i in 0..MAX_GATEWAYS_PER_LEASE as u8 {
+            floors.accept(9, 0, &[i; 32], 1, [0; 32]).unwrap();
+        }
+        assert_eq!(
+            floors.accept(9, 0, &[9; 32], 1, [0; 32]),
+            Err(SlotError::TooManyGateways)
+        );
+        floors.accept(9, 0, &[0; 32], 2, [0; 32]).unwrap();
+        assert_eq!(floors.gateway_floor(9, &[0; 32]), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_copy_of_a_slot_below_the_gateway_floor_is_stale() {
+        let (d, frame, private) = sealed_frame(4_000_000_000);
+        let (dir, mut floors) = temp_floors("same-below-gw");
+        read_slot(
+            &frame,
+            &d.account,
+            &d.genesis,
+            d.lease,
+            0,
+            1_000,
+            100,
+            &private,
+            &mut floors,
+        )
+        .unwrap();
+        // A later declaration for the same gateway lands in another slot.
+        floors
+            .accept(d.lease, 1, &d.gateway, d.revision + 5, [9; 32])
+            .unwrap();
+        let again = read_slot(
+            &frame,
+            &d.account,
+            &d.genesis,
+            d.lease,
+            0,
+            1_000,
+            100,
+            &private,
+            &mut floors,
+        );
+        assert_eq!(
+            again.err(),
+            Some(SlotError::Stale),
+            "an older copy came back as declared (LH37)"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
