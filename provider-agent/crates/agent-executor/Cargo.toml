@@ -48,6 +48,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 test-support = []
 
 [dev-dependencies]
+tokio = { version = "1.0", features = ["test-util"] }
 tempfile = "3"
 # ADR-028 §3: only tests build DeployRequest.lease_end literals directly;
 # production code reads the field through the value the caller already
