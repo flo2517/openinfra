@@ -10672,7 +10672,6 @@ mod tests {
         let executor = executor(engine.clone(), directory.path(), 8);
         executor.set_refusal_sink(sink.clone());
         let req = refusal_request();
-        let workload = req.workload_id.clone();
         engine.refuse_pulls_too_large(&req.image);
         executor
             .deploy_pulling_outside_lock(req.clone(), Some(tenant(1)))
