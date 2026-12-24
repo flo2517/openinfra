@@ -177,6 +177,9 @@ impl ScanOutcome {
 /// from the chain.
 #[derive(Debug, Default)]
 struct WatcherState {
+    /// PQ13: the scheduled lease the last pass handled; the next pass starts after it, so the same
+    /// leases are not always first in line for a deploy task.
+    last_scheduled_served: Option<u64>,
     /// Lease id to the next restart of its kept container.
     restarts: HashMap<u64, RestartBackoff>,
     /// The finalized block number of the last completed scan.
@@ -544,7 +547,22 @@ impl PullWatcher {
         // processed here; double-processing would log/act twice for one
         // lease).
         let mut handled: HashSet<u64> = HashSet::new();
+        // PQ13: the pass starts after the last lease it served, so a lease that waits for a task
+        // slot is not passed over by the same leases every time.
+        let mut ordered: Vec<(u64, Vec<u8>)> = Vec::with_capacity(scheduled_keys.len());
         for key in &scheduled_keys {
+            match codec::lease_id_from_map_key(key) {
+                Ok(lease_id) => ordered.push((lease_id, key.clone())),
+                // A malformed key is refused in the loop below, with its own log line.
+                Err(_) => ordered.push((u64::MAX, key.clone())),
+            }
+        }
+        ordered.sort_by_key(|(lease_id, _)| *lease_id);
+        let last_served = self.lock_state().last_scheduled_served;
+        let start = last_served.map_or(0, |last| ordered.partition_point(|(id, _)| *id <= last));
+        ordered.rotate_left(start);
+        let rotated: Vec<Vec<u8>> = ordered.into_iter().map(|(_, key)| key).collect();
+        for key in &rotated {
             let lease_id = match codec::lease_id_from_map_key(key) {
                 Ok(lease_id) => lease_id,
                 Err(error) => {
@@ -569,6 +587,7 @@ impl PullWatcher {
                 continue;
             }
             outcome.scheduled_seen += 1;
+            self.lock_state().last_scheduled_served = Some(lease_id);
             self.process_scheduled(lease_id, &record, head.number, &mut outcome)
                 .await?;
         }
@@ -635,6 +654,15 @@ impl PullWatcher {
         head_number: u64,
         outcome: &mut ScanOutcome,
     ) -> Result<(), ChainError> {
+        // PQ14: a lease whose deploy runs in a task is not judged here. Its deployment timeout and its
+        // kept layers belong to that deploy until the task ends.
+        if self
+            .delivery
+            .as_ref()
+            .is_some_and(|delivery| delivery.is_deploying(lease_id))
+        {
+            return Ok(());
+        }
         // -- Dual-mode dedupe (ADR-044 §4/§6): a lease this Agent already
         // deployed (any durable record for it) is never re-dispatched. This
         // is the watcher-side half of "pushed DeployRequest + pulled lease
@@ -763,8 +791,9 @@ impl PullWatcher {
                     outcome.specs_delivered += 1;
                     return Ok(());
                 }
-                Ok(DeliveryOutcome::InFlight) => {
-                    // A deploy of this lease is in its task, or every task slot is taken.
+                Ok(DeliveryOutcome::InFlight) | Ok(DeliveryOutcome::Backoff) => {
+                    // A deploy of this lease is in its task, or every task slot is taken, or its
+                    // last deploy failed and the wait is not over (PQ15).
                     return Ok(());
                 }
                 Ok(DeliveryOutcome::Refused(reason)) => {
@@ -1048,6 +1077,17 @@ impl PullWatcher {
     fn local_record_state(&self, lease_id: u64) -> LocalRecordState {
         match self.local_state.workloads_for_lease(&lease_id.to_string()) {
             Ok(records) if records.is_empty() => LocalRecordState::Absent,
+            // PQ15: a record that failed before any container existed is not a deployment; the lease
+            // is tried again (after the delivery's wait), not left tracked forever.
+            Ok(records)
+                if records.iter().all(|record| {
+                    record.phase == WorkloadPhase::Failed
+                        && record.container_id.is_none()
+                        && record.vm_handle.is_none()
+                }) =>
+            {
+                LocalRecordState::Absent
+            }
             Ok(_) => LocalRecordState::Present,
             Err(error) => {
                 warn!(
@@ -2350,13 +2390,23 @@ mod tests {
         assert!(fx.handler.specs.lock().unwrap().is_empty());
 
         // The hook recovering makes the next cycle deliver (the refusal is
-        // per-attempt, not a latched state).
+        // per-attempt, not a latched state). PQ15: after a failed deploy the lease waits, so the
+        // next cycle is still a backoff, and the retry comes once the first wait is over.
         fx.handler
             .fail
             .store(false, std::sync::atomic::Ordering::SeqCst);
         fx.chain
             .finalized_number
             .store(101, std::sync::atomic::Ordering::SeqCst);
+        let early = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(
+            early.specs_delivered, 0,
+            "a failed lease waits before its next try"
+        );
+        tokio::time::sleep(crate::delivery::RETRY_FIRST + Duration::from_millis(200)).await;
+        fx.chain
+            .finalized_number
+            .store(102, std::sync::atomic::Ordering::SeqCst);
         let outcome = fx.watcher.scan_once().await.expect("scan");
         assert_eq!(outcome.specs_delivered, 1, "the next cycle delivers");
         until_settled(&fx.watcher, 7).await;

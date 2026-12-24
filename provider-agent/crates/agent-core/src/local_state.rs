@@ -1460,8 +1460,8 @@ impl LocalState {
     /// [`Self::reserve_workload`], whatever its phase. Persisted before the
     /// caller removes anything or sends the lease's closing call.
     /// Takes back the record a deployment created for itself, when that deployment gave up its image
-    /// pull before any container or VM existed (PQ9), so the record holds no slot. A record with a
-    /// container or a VM is never removed here. Returns whether a record was removed.
+    /// pull before any container or VM existed (PQ9), so the record holds no slot. Only a record still
+    /// Provisioning, with no container or VM, is removed (PQ17). Returns whether a record was removed.
     pub fn withdraw_unstarted(&self, workload_id: &str) -> Result<bool, LocalStateError> {
         let _guard = self
             .workload_lock
@@ -1471,7 +1471,12 @@ impl LocalState {
             return Ok(false);
         };
         let record: WorkloadRecord = serde_json::from_slice(&encoded)?;
-        if record.container_id.is_some() || record.vm_handle.is_some() {
+        // PQ17: only a record still being provisioned is taken back. A Stop that wrote Stopping or
+        // Stopped is a recorded decision and stays.
+        if record.phase != WorkloadPhase::Provisioning
+            || record.container_id.is_some()
+            || record.vm_handle.is_some()
+        {
             return Ok(false);
         }
         self.workloads.remove(workload_id.as_bytes())?;
