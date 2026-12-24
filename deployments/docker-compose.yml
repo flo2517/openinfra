@@ -327,6 +327,11 @@ services:
       PING: "1"
       POST: "1"
       VERSION: "1"
+      # The Agent lists, reads, creates and deletes workload volumes (/volumes/*).
+      # Without this flag a stop removes the container but cannot check or delete
+      # its volumes, and does not finish. The proxy cannot allow only some of
+      # these calls.
+      VOLUMES: "1"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     networks:

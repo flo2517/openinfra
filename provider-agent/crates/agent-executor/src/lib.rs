@@ -796,6 +796,33 @@ impl BollardEngine {
         }
     }
 
+    /// Says at start, not only at the first stop, that no volume can be deleted.
+    async fn report_volume_access(&self) {
+        if let Err(error) = self.workload_volumes(WORKLOAD_ID_LABEL).await {
+            error!(%error, "the volumes of stopped workloads cannot be deleted, so their stops will not finish");
+        }
+    }
+
+    /// The names of the volumes that carry this label.
+    async fn workload_volumes(&self, label: &str) -> Result<Vec<String>, ExecutorError> {
+        let filters = HashMap::from([("label".to_string(), vec![label.to_string()])]);
+        let volumes = self
+            .docker
+            .list_volumes(Some(bollard::volume::ListVolumesOptions { filters }))
+            .await
+            .map_err(|error| {
+                ExecutorError::Engine(format!(
+                    "Docker did not list the volumes (a socket proxy has to allow its volume calls): {error}"
+                ))
+            })?;
+        Ok(volumes
+            .volumes
+            .unwrap_or_default()
+            .into_iter()
+            .map(|volume| volume.name)
+            .collect())
+    }
+
     pub fn connect() -> Result<Self, ExecutorError> {
         Self::connect_with_gate(agent_core::gate::Gate::new())
     }
@@ -1839,22 +1866,14 @@ impl ContainerEngine for BollardEngine {
     }
 
     async fn remove_workload_volumes(&self, workload_id: &str) -> Result<(), ExecutorError> {
-        let filters = HashMap::from([(
-            "label".to_string(),
-            vec![format!("{WORKLOAD_ID_LABEL}={workload_id}")],
-        )]);
-        let volumes = self
-            .docker
-            .list_volumes(Some(bollard::volume::ListVolumesOptions { filters }))
-            .await
-            .map_err(container_error)?;
+        let label = format!("{WORKLOAD_ID_LABEL}={workload_id}");
         // One that stays does not keep the others.
         let mut result = Ok(());
-        for volume in volumes.volumes.unwrap_or_default() {
+        for name in self.workload_volumes(&label).await? {
             // Never forced: Docker keeps a volume a container still uses.
             match self
                 .docker
-                .remove_volume(&volume.name, None)
+                .remove_volume(&name, None)
                 .await
                 .map_err(container_error)
             {
@@ -2395,6 +2414,7 @@ impl DockerExecutor {
             .with_probe_image(settings.isolation_probe_image.clone())
             .with_mirror(mirror);
         engine.report_version().await;
+        engine.report_volume_access().await;
         let executor = Self {
             engine: Arc::new(engine),
             state,
@@ -3004,9 +3024,12 @@ impl DockerExecutor {
         self.engine
             .remove_workload_volumes(workload_id)
             .await
-            .inspect_err(
-                |error| warn!(%workload_id, %error, "failed to remove a workload's leftover volumes"),
-            )
+            .map_err(|error| {
+                warn!(%workload_id, %error, "failed to remove a workload's leftover volumes");
+                ExecutorError::Engine(format!(
+                    "the workload's container is gone, but its volumes were not all deleted and their data is still on this host: {error}"
+                ))
+            })
     }
 
     fn disk_quota(&self) -> Result<DiskQuota, ExecutorError> {
@@ -8042,10 +8065,19 @@ mod tests {
             set(&engine.fail_volumes, true);
 
             for _ in 0..2 {
-                executor
+                let error = executor
                     .stop(&workload_id)
                     .await
                     .expect_err("a volume stays");
+                assert!(
+                    error.to_string().contains("data is still on this host"),
+                    "{error}"
+                );
+                assert!(!engine
+                    .observations
+                    .lock()
+                    .expect("lock")
+                    .contains_key(&container));
                 let record = executor.state.workload(&workload_id).expect("record");
                 assert!(!record.phase.is_over(), "{phase:?} {container_left}");
             }

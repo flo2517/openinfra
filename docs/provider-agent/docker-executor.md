@@ -114,6 +114,25 @@ bridge that namespace's `eth0` happens to be attached to.
 the Agent to create/inspect this network through the proxy; `CONTAINERS`/`POST` alone are not
 enough (each resource category is an independent allow-list in tecnativa's proxy).
 
+### What a socket proxy has to allow
+
+An operator who runs their own socket proxy allows the same calls:
+
+| Flag | What the Agent does with it |
+| --- | --- |
+| `CONTAINERS`, `POST` | create, start, read, stop and remove workload containers; `POST` covers every call that changes something |
+| `IMAGES` | pull, read and remove images |
+| `NETWORKS` | create, read and remove the workload networks |
+| `VOLUMES` | list, read, create and delete workload volumes |
+| `INFO`, `VERSION`, `PING`, `EVENTS` | check the host, and notice a container that stops |
+
+`VOLUMES` is what lets a tenant's data be deleted. Without it a stop still stops and removes the
+container, but the Agent answers that the data is still on the host, and the stop is asked again until
+the volumes are gone. The Agent also logs an error when it starts. The flag opens every `/volumes`
+call, `prune` included, which the Agent does not use: tecnativa's proxy has no finer setting. A proxy
+that has one only needs `GET /volumes`, `GET /volumes/{name}`, `POST /volumes/create` and
+`DELETE /volumes/{name}`.
+
 For `OPENINFRA_TEST_DOCKER_IMAGE` above: use an image whose *own default command* keeps running
 (e.g. `registry.k8s.io/pause`) for `docker_integration_applies_mandatory_controls` and
 `docker_integration_veth_resolution_survives_the_isolated_network`, which go through the real
