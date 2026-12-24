@@ -508,3 +508,12 @@ slot is free.
 Not done here: a queue of pulls waiting for a slot. A pull refused by a limit is waited for by the
 Control Plane through the busy wait this amendment adds (`AGENT_BUSY`, bounded by the same limit as
 the registrar's busy wait).
+
+Measured on the CI runner (run 51586973088, Docker on ubuntu-24.04, a 1 GiB data root): a pull cut after
+some layers finished does not keep them. The next try downloads and extracts those layers again, and the disk is
+given back in full at each cut. The measurement test measure_a_cut_pull_does_not_keep_its_finished_layers asserts
+this fact, and turns red if Docker starts to keep finished layers.
+
+A very large image on a slow line may not finish while others wait: a pull is cut at 10 minutes when someone
+waits, and it starts again from zero, so an image that needs more than that on a busy provider can fail, and the
+Control Plane's limits decide what the customer sees.
