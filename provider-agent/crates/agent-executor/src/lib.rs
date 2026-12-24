@@ -254,6 +254,12 @@ pub trait ContainerEngine: Send + Sync {
         futures_util::stream::pending().boxed()
     }
     async fn remove(&self, container_id: &str) -> Result<(), ExecutorError>;
+    /// Removes a container believed never to have started, without forcing: Docker refuses while it
+    /// runs, so a start still under way keeps its container (#1307, UC1). The default forces, as `remove`
+    /// does; the Docker engine overrides it.
+    async fn remove_unless_running(&self, container_id: &str) -> Result<(), ExecutorError> {
+        self.remove(container_id).await
+    }
     /// Removes a container and leaves its volumes on the host.
     async fn remove_keeping_volumes(&self, container_id: &str) -> Result<(), ExecutorError>;
     /// Untags one image reference (ADR-077 J3). Never forced: Docker refuses while a
@@ -2369,6 +2375,21 @@ impl ContainerEngine for BollardEngine {
             .map_err(container_error)
     }
 
+    async fn remove_unless_running(&self, container_id: &str) -> Result<(), ExecutorError> {
+        self.docker
+            .remove_container(
+                container_id,
+                Some(RemoveContainerOptions {
+                    force: false,
+                    // As `remove`: its anonymous volumes go with it; named ones stay.
+                    v: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .map_err(container_error)
+    }
+
     async fn remove_workload_volumes(&self, workload_id: &str) -> Result<(), ExecutorError> {
         let label = format!("{WORKLOAD_ID_LABEL}={workload_id}");
         // One that stays does not keep the others.
@@ -3936,7 +3957,7 @@ impl DockerExecutor {
             Ok(true) => {
                 // Not `discard_container`: that also drops what an earlier
                 // container of this workload left.
-                match self.engine.remove(&container_id).await {
+                match self.engine.remove_unless_running(&container_id).await {
                     Ok(()) | Err(ExecutorError::NotFound(_)) => record.container_id = None,
                     Err(error) => {
                         warn!(%container_id, %error, "failed to remove a container that never started");
@@ -4457,6 +4478,11 @@ impl DockerExecutor {
                         // empty container is removed, with its volumes kept, and the deployment is tried again.
                         if self.killed_before_start(&record).await {
                             self.abandon_failed_start(&mut record).await;
+                            // The container is gone, so its secrets are not needed again: erased as on
+                            // every other failure before a run (UC2). The retry sends them again.
+                            if record.container_id.is_none() {
+                                self.erase_secrets(&record.workload_id);
+                            }
                         }
                         record.phase = WorkloadPhase::Failed;
                     }
@@ -7270,6 +7296,21 @@ mod tests {
                 .get(container_id)
                 .cloned()
                 .ok_or_else(|| ExecutorError::NotFound(container_id.to_string()))
+        }
+
+        async fn remove_unless_running(&self, container_id: &str) -> Result<(), ExecutorError> {
+            let running = self
+                .observations
+                .lock()
+                .expect("observations lock")
+                .get(container_id)
+                .is_some_and(|observation| observation.running);
+            if running {
+                return Err(ExecutorError::Engine(
+                    "cannot remove a running container".to_string(),
+                ));
+            }
+            self.remove(container_id).await
         }
 
         async fn remove(&self, container_id: &str) -> Result<(), ExecutorError> {
@@ -11386,12 +11427,17 @@ mod tests {
         engine: &Arc<FakeEngine>,
         directory: &std::path::Path,
         req: DeployRequest,
+        secret_store: Option<SecretStore>,
     ) -> (String, String) {
         let workload_id = req.workload_id.clone();
         engine
             .hang_starts
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        let executor = Arc::new(executor(engine.clone(), directory, 1));
+        let mut built = executor(engine.clone(), directory, 1);
+        if let Some(store) = secret_store {
+            built.secret_store = store;
+        }
+        let executor = Arc::new(built);
         let deploy = tokio::spawn({
             let executor = executor.clone();
             async move { executor.deploy(req).await }
@@ -11422,7 +11468,7 @@ mod tests {
         let engine = Arc::new(FakeEngine::default());
         let req = request(Uuid::new_v4(), Uuid::new_v4());
         let (workload_id, unstarted) =
-            killed_between_create_and_start(&engine, directory.path(), req.clone()).await;
+            killed_between_create_and_start(&engine, directory.path(), req.clone(), None).await;
 
         let restarted = executor(engine.clone(), directory.path(), 1);
         restarted.recover().await.expect("recover");
@@ -11451,6 +11497,76 @@ mod tests {
             "one container runs after the retry: {started:?}"
         );
         assert_ne!(started[0], unstarted);
+    }
+
+    /// #1307 UC1: a container whose start lands while the Agent removes it is kept. Docker refuses the removal
+    /// of a running container, so the record keeps its id and the retry does not start a second one.
+    #[tokio::test]
+    async fn a_container_whose_start_lands_during_its_removal_is_kept() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let req = request(Uuid::new_v4(), Uuid::new_v4());
+        let (workload_id, unstarted) =
+            killed_between_create_and_start(&engine, directory.path(), req, None).await;
+        engine
+            .observations
+            .lock()
+            .expect("observations lock")
+            .get_mut(&unstarted)
+            .expect("the container")
+            .running = true;
+
+        let restarted = executor(engine.clone(), directory.path(), 1);
+        let mut record = crate::routing_tests::record(&workload_id, WorkloadRuntime::Container);
+        record.phase = WorkloadPhase::Starting;
+        record.container_id = Some(unstarted.clone());
+        restarted.abandon_failed_start(&mut record).await;
+
+        assert_eq!(
+            record.container_id,
+            Some(unstarted.clone()),
+            "a running container is not removed"
+        );
+        assert!(!engine.removed.lock().expect("removed").contains(&unstarted));
+    }
+
+    /// #1307 UC2: the secrets of a container removed before its start are erased, as on every other failure
+    /// before a run. The retry sends them again.
+    #[tokio::test]
+    async fn a_container_removed_before_its_start_erases_its_secrets() {
+        let directory = tempfile::tempdir().expect("directory");
+        let secrets_root = tempfile::tempdir().expect("secrets root");
+        std::fs::set_permissions(
+            secrets_root.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .expect("owner-only secrets root");
+        let engine = Arc::new(FakeEngine::default());
+        let workload_id = Uuid::new_v4();
+        let mut req = request(workload_id, Uuid::new_v4());
+        req.secrets = vec![secret("db-password", "CANARY-VALUE-456")];
+        let (_, unstarted) = killed_between_create_and_start(
+            &engine,
+            directory.path(),
+            req.clone(),
+            Some(SecretStore::allowing_disk(secrets_root.path())),
+        )
+        .await;
+        let secrets_dir = secrets_root.path().join(workload_id.to_string());
+        assert!(
+            secrets_dir.exists(),
+            "the secrets are on disk before recovery"
+        );
+
+        let mut restarted = executor(engine.clone(), directory.path(), 1);
+        restarted.secret_store = SecretStore::allowing_disk(secrets_root.path());
+        restarted.recover().await.expect("recover");
+
+        assert!(engine.removed.lock().expect("removed").contains(&unstarted));
+        assert!(
+            !secrets_dir.exists(),
+            "the removed container's secrets are erased (UC2)"
+        );
     }
 
     #[tokio::test]
@@ -11491,7 +11607,7 @@ mod tests {
         let engine = Arc::new(FakeEngine::default());
         let req = request(Uuid::new_v4(), Uuid::new_v4());
         let (workload_id, unstarted) =
-            killed_between_create_and_start(&engine, directory.path(), req).await;
+            killed_between_create_and_start(&engine, directory.path(), req, None).await;
         engine
             .fail_never_started
             .store(true, std::sync::atomic::Ordering::Relaxed);
