@@ -168,39 +168,3 @@ func TestAutoRepairStopsForGoodWhenNoQuorumHoldsTheSequence(t *testing.T) {
 		t.Fatal("the stop was not reported")
 	}
 }
-
-// QG89: a replica that lost its disk restores its marker only when every chain reached its quorum end.
-func TestRecoverRestoresOnlyAtTheQuorumEnd(t *testing.T) {
-	w, a, _ := autoFixture(t, 3)
-	chains := []ChainID{{QueueID: w.queueID, Producer: w.producerKey()}}
-	restored := false
-	if err := a.Recover(context.Background(), chains, func() error { restored = true; return nil }); err != nil {
-		t.Fatalf("Recover: %v", err)
-	}
-	if !restored {
-		t.Fatal("the marker was not restored at the quorum end")
-	}
-	if a.Store.Tip(w.queueID, w.producerKey()) != 3 {
-		t.Fatalf("tip %d after recover, want 3", a.Store.Tip(w.queueID, w.producerKey()))
-	}
-}
-
-func TestRecoverDoesNotRestoreOverAFork(t *testing.T) {
-	w, a, _ := autoFixture(t, 3)
-	orig := w.chain[0].Entry
-	fork := orig
-	fork.Group = []byte("forked")
-	ct := []byte("forked-body")
-	fork.CiphertextHash = sha256Of(ct)
-	core, _ := queueentry.CoreBytes(fork)
-	sig, _ := w.producer.Sign(appendContext, core)
-	if err := a.Store.Append(fork, sig, ct); err != nil {
-		t.Fatal(err)
-	}
-	restored := false
-	err := a.Recover(context.Background(), []ChainID{{QueueID: w.queueID, Producer: w.producerKey()}},
-		func() error { restored = true; return nil })
-	if err == nil || restored {
-		t.Fatalf("a chain with a fork restored the marker: err=%v restored=%v", err, restored)
-	}
-}

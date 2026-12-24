@@ -9,7 +9,7 @@ use agent_core::challenge_gate::GatewayEntry;
 
 use crate::delivery::IngressSlotFetch;
 use crate::hybridkem::PrivateKey;
-use crate::ingress_slots::{read_slot, DeclaredSlot, ReadOutcome, SlotFloors};
+use crate::ingress_slots::{read_slot_with_keys, DeclaredSlot, ReadOutcome, SlotFloors};
 use crate::published_ports::SlotLines;
 use crate::relay_link::RelayLink;
 use crate::relay_wire::RelayLine;
@@ -117,6 +117,7 @@ pub async fn plan(
     now: u64,
     head_block: u64,
     private_key: &PrivateKey,
+    previous: &[PrivateKey],
     floors: &mut SlotFloors,
     public_ip: &str,
     ports: &mut crate::published_ports::PublishedPorts,
@@ -132,7 +133,7 @@ pub async fn plan(
     for (i, frame) in fetch.frames.iter().enumerate() {
         let Some(frame) = frame else { continue };
         let slot = i as u8;
-        let ds = match read_slot(
+        let ds = match read_slot_with_keys(
             frame,
             &fetch.consumer,
             &fetch.genesis,
@@ -141,6 +142,7 @@ pub async fn plan(
             now,
             head_block,
             private_key,
+            previous,
             floors,
         ) {
             Err(e) => {
@@ -272,6 +274,8 @@ pub struct PassInput<'a> {
     pub now: u64,
     pub head_block: u64,
     pub private_key: &'a PrivateKey,
+    /// The encryption keys this Agent replaced, newest first (RA10).
+    pub previous: &'a [PrivateKey],
     pub floors: &'a mut SlotFloors,
     pub ports: &'a mut crate::published_ports::PublishedPorts,
     /// The Agent's public IP literal; the published address is this with the lease's port P.
@@ -294,6 +298,7 @@ pub async fn pass(
         input.now,
         input.head_block,
         input.private_key,
+        input.previous,
         input.floors,
         input.public_ip,
         input.ports,
@@ -488,6 +493,7 @@ mod tests {
             1_000,
             100,
             private,
+            &[],
             floors,
             "203.0.113.7",
             &mut ports,
@@ -566,6 +572,7 @@ mod tests {
                 now: 1_000,
                 head_block: 100,
                 private_key: &private,
+                previous: &[],
                 floors: &mut floors,
                 ports: &mut ports,
                 public_ip: "203.0.113.7",
@@ -633,6 +640,7 @@ mod tests {
             1_000,
             100,
             &private,
+            &[],
             &mut floors,
             "203.0.113.7",
             &mut ports,
@@ -669,6 +677,7 @@ mod tests {
             1_000,
             100,
             &private,
+            &[],
             &mut floors,
             "203.0.113.7",
             &mut ports,
@@ -703,6 +712,7 @@ mod tests {
             1_000,
             100,
             &private,
+            &[],
             &mut floors,
             "203.0.113.7",
             &mut ports,
@@ -736,6 +746,7 @@ mod tests {
             1_000,
             100,
             &private,
+            &[],
             &mut floors,
             "203.0.113.7",
             &mut ports,
@@ -774,6 +785,7 @@ mod tests {
             1_000,
             100,
             &private,
+            &[],
             &mut floors,
             "203.0.113.7",
             &mut ports,
@@ -810,6 +822,7 @@ mod tests {
             1_000,
             100,
             &private,
+            &[],
             &mut floors,
             "203.0.113.7",
             &mut ports,
@@ -854,6 +867,7 @@ mod tests {
             1_000,
             100,
             &private,
+            &[],
             &mut floors,
             "203.0.113.7",
             &mut ports,
@@ -910,6 +924,7 @@ mod tests {
                         now: 1_000,
                         head_block: 100,
                         private_key: &tenant.private,
+                        previous: &[],
                         floors: &mut floors,
                         ports: &mut ports,
                         public_ip: "203.0.113.7",
@@ -971,6 +986,7 @@ mod tests {
             1_000,
             100,
             &private,
+            &[],
             &mut floors,
             "2001:db8::1",
             &mut ports,
@@ -1006,6 +1022,7 @@ mod tests {
             1_000,
             100,
             &key,
+            &[],
             &mut floors,
             "203.0.113.7",
             &mut ports,
@@ -1038,6 +1055,7 @@ mod tests {
             1_000,
             100,
             &key,
+            &[],
             &mut floors,
             "203.0.113.7",
             &mut ports,

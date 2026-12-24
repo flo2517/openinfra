@@ -77,7 +77,7 @@ func newProviderEventService(t *testing.T, identity ProviderIdentity, lookupErr 
 	t.Helper()
 	ca := newFixtureCA(t)
 	repository := identityRepository{memoryRepository: newMemoryRepository(), identity: identity, err: lookupErr}
-	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.SetCertificateAuthority(ca)
 	if sink != nil {
 		service.SetProviderEventSink(sink)

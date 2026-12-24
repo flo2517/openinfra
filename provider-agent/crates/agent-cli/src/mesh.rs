@@ -157,6 +157,8 @@ pub struct ExchangeParts {
     pub identity: Arc<dyn IdentityManager>,
     /// The X-Wing key records to this provider are sealed to.
     pub decryption_key: PrivateKey,
+    /// The keys this Agent replaced: records sealed to them are still read (RA10, #793).
+    pub previous: agent_chain::previous_keys::PreviousKeys,
     /// The operator's mailboxes and address policy, as for spec delivery.
     pub mailboxes: Vec<String>,
     pub mailbox_ca: Vec<Vec<u8>>,
@@ -172,6 +174,7 @@ pub fn configured(
     account: Option<AccountId>,
     local_state: Arc<LocalState>,
     decryption_key: Option<PrivateKey>,
+    previous: agent_chain::previous_keys::PreviousKeys,
 ) -> anyhow::Result<Option<Mesh>> {
     if !config.mesh.enabled {
         return Ok(None);
@@ -203,6 +206,7 @@ pub fn configured(
             verifier: Arc::clone(verifier),
             identity,
             decryption_key,
+            previous,
             mailboxes: config.chain.mailboxes.clone(),
             mailbox_ca: config.chain.mailbox_ca_bundles()?,
             allow_non_public_locators_dev: config.chain.allow_non_public_locators_dev,
@@ -237,7 +241,8 @@ impl Mesh {
             address_rule(self.allow_non_public_dev),
             self.directory.join(EXCHANGE_FILE),
         )
-        .with_context(|| format!("mesh state in {}", self.directory.display()))?;
+        .with_context(|| format!("mesh state in {}", self.directory.display()))?
+        .with_previous_keys(parts.previous);
         let chain = self.chain.clone();
         // Refusing to start is the loud answer to a state that cannot be read;
         // the helper then removes the interfaces nobody looks after.

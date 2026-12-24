@@ -136,19 +136,32 @@ the missing entries from healthy replicas, in order, and each replayed entry is 
 Open points for review: the height window length, the answer size limit, and whether a body read from a peer is counted as an
 answer or only as a source.
 
-### Caught up again after a lost disk (QG89, amendment 2, proposed)
+### Chain reads for a repair certificate are bounded (QG98, amendment 2)
 
-A replica whose disk was lost does not vote until it is caught up again. The durable marker is written only by the one-time init
-of a new replica, and it is removed when the tips show that the store is not what was confirmed. A replica that lost its disk
-therefore has no way back to voting, even after a repair. This rule gives one:
+The repair caller's certificate is checked against the provider's present key, read from the chain. To keep strangers from
+making the node ask the chain without end:
 
-- A replica is caught up again only when every admitted queue and producer it holds or is told of has been repaired to the end of
-  its quorum chain: the repair reached a sequence that no quorum holds (ErrNotHeld, QG84), with no fork and no chain left pending.
-- Only the node writes the marker, and only after that check. A chain that stopped on a fork, or gave up, keeps the replica from
-  voting until the fork is resolved by its owner.
-- Until the marker is written, the replica answers repair requests (it holds entries) but signs no confirmation.
+- A request whose certificate names no member of the replica set is refused with no read.
+- The present key of each member is read at most once every five seconds, shared by all requests, with one read in flight at a time.
+- A cached key is used only while its last successful read is no older than 60 seconds. When a read fails and the last key is
+  older than that, the repair is refused.
+- Test: a thousand forged certificates that name a member cause one read, and a real member still gets through.
 
-Implementation of this rule is the next step; it is not in this branch.
+### A replica that lost its disk does not vote again (QG89, QG100, QG101, amendment 2, proposed)
+
+A replica whose disk was lost stays out of the vote. The node has no code that writes its caught-up marker again, and
+the restore code that would have done so was removed (QG100, QG101): a replica that lost its disk cannot get its vote back
+by repairing itself. The first version gives one way only:
+
+- The owner replaces such a replica with another one: a new provider and node key, a new certificate, and the replica set
+  committed on chain (a new queue or a new bundle version, as the owner's admission requires). The lost replica is no longer
+  in the set and never votes again. A replica that is only behind is repaired by the repair loop, not replaced.
+- A replica that was lost is never signed up again under its old key or old certificate.
+- Until the owner replaces it, the replica answers repair requests (it holds entries) and signs no confirmation.
+
+Open: no `tenantctl` command does this replacement today. The owner's step is to publish the new commitment, and that command
+does not exist yet, so the replacement is a manual, not a supported, step until it is built. This is the QG89 answer for the
+first version.
 
 ## Amendment 3: TLS for the queue nodes (QG77, design, proposed)
 
@@ -168,8 +181,19 @@ Decisions:
   operator chose, and never automatically after a key theft. A theft is handled by the operator.
 - **Check after connecting** (QG95). The client checks the certificate again once the connection is up, so a connection does not
   outlive a rotation. If the chain cannot be read at that point, the client refuses.
+- **Check at an interval** (QG103). The client also checks the certificate again at a regular interval while the connection is
+  open, not only on connecting. The interval is set by the design before the first real network; a certificate that fails the
+  check closes the connection.
 - **Public listening** (QG96) is a separate option, off by default, with per-caller and per-node limits and a load test before it
   is switched on. Opening a port is the owner's decision.
 - **Curves** follow the project's list: hybrid post-quantum key exchange first, not X25519 alone (ADR-048).
 
 Open until accepted: the exact certificate fields and their encoding, and the renewal trigger.
+
+## Required before the queues are switched on
+
+- The replacement command (QG100, QG101): the owner replaces a replica that lost its disk with a new provider and key, a new
+  certificate and a new committed replica set. It is a supported command, not a manual step. It is built after the runtime
+  branch, and it is not needed for the repair PRs.
+- TLS on each replica and the matching client setting (amendment 3, QG92 to QG96 and QG103).
+- The five-process proof of repair, run with real programs and real keys (QG99), before the repair path merges.

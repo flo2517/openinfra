@@ -90,6 +90,9 @@ type Config struct {
 	Key ed25519.PrivateKey
 	// Now is the clock; nil is time.Now.
 	Now func() time.Time
+	// OnFull is told each time the listener turned a connection away for lack
+	// of room, which the operator should know. It must not block.
+	OnFull func()
 }
 
 // Validator holds the challenges of the rounds in progress.
@@ -156,6 +159,16 @@ func New(cfg Config) (*Validator, error) {
 	}, nil
 }
 
+// Account is the account the validator challenges as.
+func (v *Validator) Account() Hash { return v.cfg.Account }
+
+// PublicKey is the public half of the key it signs with.
+func (v *Validator) PublicKey() Hash {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return Hash(v.cfg.Key[ed25519.SeedSize:])
+}
+
 // SetKey takes the account's new current key.
 func (v *Validator) SetKey(key ed25519.PrivateKey) error {
 	if len(key) != ed25519.PrivateKeySize {
@@ -168,6 +181,9 @@ func (v *Validator) SetKey(key ed25519.PrivateKey) error {
 }
 
 func (v *Validator) turnedAway() {
+	if v.cfg.OnFull != nil {
+		v.cfg.OnFull()
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	at := v.cfg.Now()

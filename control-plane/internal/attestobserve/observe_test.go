@@ -318,6 +318,111 @@ func TestAnExpiredLeaseIsNotVerifiedNotCut(t *testing.T) {
 	}
 }
 
+// ADR-039 Amendment 7, point 6: the chain decides, never the label.
+func TestTheEndOfATermIsCheckedAgainstTheLeasesEnd(t *testing.T) {
+	p := newSigner(t)
+	entries := chainOf(p, testLease, anchorHash, [2]string{"RUNNING", verifiedRunningJSON},
+		[2]string{"STOPPED", `{"layout":2,"state":"STOPPED","stop_reason":"LEASE_ENDED"}`})
+	for _, tc := range []struct {
+		name, state, end string
+		passes, verified bool
+	}{
+		{"active at its end", "active", "100", true, true},
+		{"expired", "expired", "50", true, true},
+		{"one block early", "active", "101", false, false},
+		{"completed", "completed", "50", false, false},
+		{"never started", "created", "50", false, false},
+		{"disputed, so not final", "disputed", "50", true, false},
+	} {
+		export := goodExport(p.PublicKey())
+		export.State, export.HeadState, export.End = tc.state, tc.state, tc.end
+		export.Answer = "not-verified"
+		if tc.state != "completed" {
+			export.TerminalBlock, export.HeadTerminalBlock = "none", "none"
+		}
+		got, err := Observe(entries, export, opts(p.PublicKey()))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if strings.HasPrefix(got.StopReasonCheck, "passes") != tc.passes || (got.Verdict == VerdictVerified) != tc.verified {
+			t.Errorf("%s: check %q, verdict %s, reasons %v", tc.name, got.StopReasonCheck, got.Verdict, got.Reasons)
+		}
+		if tc.passes && (got.WhoAsked != TermEnded || !strings.Contains(got.StopReasonCheck, "does not prove")) {
+			t.Errorf("%s: who asked %q, check %q", tc.name, got.WhoAsked, got.StopReasonCheck)
+		}
+	}
+	// The other conditions still hold: a term the tenant did not schedule is not verified.
+	export := goodExport(p.PublicKey())
+	export.State, export.HeadState, export.End = "active", "active", "50"
+	export.TerminalBlock, export.HeadTerminalBlock = "none", "none"
+	export.Scope, export.Answer = "custodial", "not-verified"
+	got, err := Observe(entries, export, opts(p.PublicKey()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Verdict == VerdictVerified {
+		t.Fatalf("a custodial lease must not be verified: %+v", got)
+	}
+}
+
+// ADR-028 Amendment 2: an Agent that did not see the end of a term writes no entry, and the reader blames nobody.
+func TestATermThatEndedWithNoStopEntryIsNotKnown(t *testing.T) {
+	p := newSigner(t)
+	entries := chainOf(p, testLease, anchorHash, [2]string{"RUNNING", verifiedRunningJSON})
+	for _, tc := range []struct {
+		name, state, end, terminal string
+		notKnown, refused          bool
+	}{
+		{"active past its end", "active", "100", "none", true, false},
+		{"expired", "expired", "50", "none", true, false},
+		{"completed after its end", "completed", "50", "51", true, false},
+		{"completed before its end", "completed", "50", "49", false, true},
+		{"still running", "active", "101", "none", false, false},
+		{"never started", "created", "50", "none", false, false},
+	} {
+		export := goodExport(p.PublicKey())
+		export.State, export.HeadState, export.End, export.Answer = tc.state, tc.state, tc.end, "not-verified"
+		export.TerminalBlock, export.HeadTerminalBlock = tc.terminal, tc.terminal
+		got, err := Observe(entries, export, opts(p.PublicKey()))
+		if (err != nil) != tc.refused {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if tc.refused {
+			continue
+		}
+		if (got.StopReasonCheck == TermEndNotKnown) != tc.notKnown || got.Verdict != VerdictNotVerified {
+			t.Errorf("%s: check %q, verdict %s", tc.name, got.StopReasonCheck, got.Verdict)
+		}
+	}
+}
+
+// A file cut before its signed STOPPED entry can't be told from one that never had it, so the reading must say so.
+func TestALogCutBeforeItsStopEntryReadsAsNotKnown(t *testing.T) {
+	p := newSigner(t)
+	whole := chainOf(p, testLease, anchorHash,
+		[2]string{"RUNNING", verifiedRunningJSON},
+		[2]string{"STOPPED", `{"layout":2,"state":"STOPPED","stop_reason":"LEASE_ENDED"}`})
+	export := goodExport(p.PublicKey())
+	export.State, export.HeadState, export.End, export.Answer = "expired", "expired", "50", "not-verified"
+	export.TerminalBlock, export.HeadTerminalBlock = "none", "none"
+	got, err := Observe(whole, export, opts(p.PublicKey()))
+	if err != nil || got.StopReason != "LEASE_ENDED" {
+		t.Fatalf("the whole log must show its stop: %+v, %v", got, err)
+	}
+	got, err = Observe(whole[:1], export, opts(p.PublicKey()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.StopReasonCheck != TermEndNotKnown || got.Verdict != VerdictNotVerified {
+		t.Fatalf("check %q, verdict %s", got.StopReasonCheck, got.Verdict)
+	}
+	for _, want := range []string{"last entries were removed reads the same", "rules none out"} {
+		if !strings.Contains(got.StopReasonCheck, want) {
+			t.Errorf("the reading must say %q: %s", want, got.StopReasonCheck)
+		}
+	}
+}
+
 func TestAnExportOfAnotherLastEntryIsRefused(t *testing.T) {
 	p := newSigner(t)
 	entries := chainOf(p, testLease, anchorHash, [2]string{"RUNNING", runningJSON})
@@ -548,5 +653,20 @@ func TestASnapshotThatNamesTheWrongEntryIsRefused(t *testing.T) {
 	entries = append(entries, bad)
 	if _, err := Observe(entries, goodExport(p.PublicKey()), opts(p.PublicKey())); err == nil {
 		t.Fatal("a snapshot that does not name the entry it covers must be refused")
+	}
+}
+
+// #800: each stop reason K9 cannot check says why, and a provider's own statement never passes.
+func TestUnverifiedStopReasonsSayWhy(t *testing.T) {
+	for _, reason := range []string{"PROVIDER_STATEMENT", "PROVIDER_FAULT", "ABANDONED", "GOVERNANCE", "TENANT_REQUESTED"} {
+		got := unverifiedStopReason(reason)
+		if !strings.HasPrefix(got, "not verified") {
+			t.Fatalf("%s must be not verified, got %q", reason, got)
+		}
+	}
+	for _, reason := range []string{"PROVIDER_STATEMENT", "PROVIDER_FAULT"} {
+		if !strings.Contains(unverifiedStopReason(reason), "never proof of a fault") {
+			t.Fatalf("%s must say a provider's statement is not proof, got %q", reason, unverifiedStopReason(reason))
+		}
 	}
 }

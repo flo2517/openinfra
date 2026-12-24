@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -21,12 +22,15 @@ const (
 	maxPending = 1024
 	// maxPendingPerSource bounds those of one IPv4 address or IPv6 /64.
 	maxPendingPerSource = 4
+	// maxKnownSources bounds the memory of the sources seen before.
+	maxKnownSources = 4096
 	// handshakeTimeout is how long a connection has to prove who it is.
 	handshakeTimeout = 3 * time.Second
 )
 
 // gate is the listener. A connection past a bound is closed at once, never left
-// to wait.
+// to wait: the oldest one of its own source that has proved nothing, if there
+// is one, or else the new one.
 type gate struct {
 	net.Listener
 	max, perSource int
@@ -36,12 +40,20 @@ type gate struct {
 	mu      sync.Mutex
 	pending int
 	sources map[netip.Prefix]int
+	// waiting are the pending connections of each narrowest source, oldest
+	// first.
+	waiting map[netip.Prefix][]*guest
 	nodes   map[[32]byte]*guest
+	// known are the sources that have completed a handshake before: a quarter
+	// of the places is kept for them. Each has the admission that saw it last.
+	known    map[netip.Prefix]uint64
+	admitted uint64
 }
 
 func newGate(inner net.Listener, max, perSource int, full func()) *gate {
 	return &gate{Listener: inner, max: max, perSource: perSource, full: full,
-		sources: map[netip.Prefix]int{}, nodes: map[[32]byte]*guest{}}
+		sources: map[netip.Prefix]int{}, waiting: map[netip.Prefix][]*guest{},
+		nodes: map[[32]byte]*guest{}, known: map[netip.Prefix]uint64{}}
 }
 
 // guest is one accepted connection.
@@ -97,14 +109,30 @@ func (g *gate) Accept() (net.Conn, error) {
 		}
 		sources := sourcesOf(conn.RemoteAddr())
 		g.mu.Lock()
-		full := g.pending >= g.max
-		if !full && g.roomFor(sources) {
+		bound := g.max
+		if _, seen := g.known[sources[0]]; !seen {
+			bound -= g.max / 4
+		}
+		full := g.pending >= bound
+		// A node that shares its address with a stranger is not kept out by
+		// connections that say nothing: its own takes the oldest one's place.
+		var evicted *guest
+		if held := g.waiting[sources[0]]; (full || !g.roomFor(sources)) && len(held) > 0 {
+			evicted = held[0]
+			g.leave(evicted)
+		}
+		if evicted != nil || !full && g.roomFor(sources) {
+			accepted := &guest{Conn: conn, gate: g, sources: sources, pending: true}
 			g.pending++
 			for _, source := range sources {
 				g.sources[source]++
 			}
+			g.waiting[sources[0]] = append(g.waiting[sources[0]], accepted)
 			g.mu.Unlock()
-			return &guest{Conn: conn, gate: g, sources: sources, pending: true}, nil
+			if evicted != nil {
+				_ = evicted.Conn.Close()
+			}
+			return accepted, nil
 		}
 		g.mu.Unlock()
 		// The refusal is recorded before the close can be seen: a node that saw its
@@ -128,6 +156,10 @@ func (g *gate) leave(c *guest) {
 			delete(g.sources, source)
 		}
 	}
+	own := c.sources[0]
+	if g.waiting[own] = slices.DeleteFunc(g.waiting[own], func(held *guest) bool { return held == c }); len(g.waiting[own]) == 0 {
+		delete(g.waiting, own)
+	}
 }
 
 // admit records that a connection holds a node's key. The newest connection of a
@@ -135,12 +167,31 @@ func (g *gate) leave(c *guest) {
 func (g *gate) admit(c *guest, key [32]byte) {
 	g.mu.Lock()
 	g.leave(c)
+	// Only a key the registry lists reaches here, so strangers add nothing.
+	g.remember(c.sources[0])
 	older := g.nodes[key]
 	g.nodes[key], c.key = c, &key
 	g.mu.Unlock()
 	if older != nil {
 		_ = older.Close()
 	}
+}
+
+// remember keeps a source as known, in place of the one seen longest ago when
+// there is no room. g.mu is held.
+func (g *gate) remember(source netip.Prefix) {
+	if _, seen := g.known[source]; !seen && len(g.known) >= maxKnownSources {
+		var oldest netip.Prefix
+		at := g.admitted + 1
+		for known, last := range g.known {
+			if last < at {
+				oldest, at = known, last
+			}
+		}
+		delete(g.known, oldest)
+	}
+	g.admitted++
+	g.known[source] = g.admitted
 }
 
 func (c *guest) Close() error {
