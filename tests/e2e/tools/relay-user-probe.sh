@@ -20,11 +20,15 @@ relay_folder_make "$dir" "$relay_user"
 agent_py='
 import os, socket, sys
 path = sys.argv[1]
-if os.path.exists(path):
-    os.unlink(path)
+print("agent: start as uid", os.getuid(), "gid", os.getgid(), "groups", sorted(os.getgroups()), flush=True)
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.bind(path)
+try:
+    s.bind(path)
+except OSError as e:
+    print("agent: bind failed:", e, flush=True)
+    raise
 os.chmod(path, 0o660)
+print("agent: bound", path, flush=True)
 s.listen(1)
 c, _ = s.accept()
 c.sendall(b"agent-says-hello\n")
@@ -43,6 +47,10 @@ if [[ ! -S "$sock" ]]; then
   echo "--- folder: $(ls -ld "$dir" 2>&1)" >&2
   echo "--- group $relay_user: $(getent group "$relay_user" 2>&1)" >&2
   echo "--- agent process: $(ps -o pid,user,group,args -p "$agent_pid" 2>&1 || true)" >&2
+  for child in $(pgrep -P "$agent_pid" 2>/dev/null || true); do
+    echo "--- child $child: $(grep -E '^(State|Uid|Gid|Groups)' "/proc/$child/status" 2>/dev/null | tr '\n' ' ')" >&2
+  done
+  echo "--- folder listing: $(ls -la "$dir" 2>&1 | tr '\n' ' ')" >&2
   echo "--- agent output:" >&2
   cat "$agent_log" >&2 || true
   exit 1
