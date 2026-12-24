@@ -2198,13 +2198,21 @@ impl LocalState {
         if entry.retained_until.is_none() {
             entry.retained_until = Some(until_if_unset);
         }
-        if entry.chain_until.is_none() {
-            let period = if ran || entry.chain_period_secs > 0 {
-                DATABASE_VOLUME_RETENTION_SECS
-            } else {
-                0
-            };
+        // DP88: the chain clock keeps the longest period, counted from its anchor. An anchor already set is
+        // moved by the new period, so the chain and the host protect the data until the same date.
+        let anchor = entry
+            .chain_until
+            .map(|until| until - entry.chain_period_secs);
+        let period = if ran || entry.chain_period_secs > 0 {
+            DATABASE_VOLUME_RETENTION_SECS
+        } else {
+            0
+        };
+        if period > entry.chain_period_secs {
             entry.chain_period_secs = period;
+            if let Some(anchor) = anchor {
+                entry.chain_until = Some(anchor.saturating_add(period));
+            }
         }
         self.retention
             .insert(workload_id.as_bytes(), serde_json::to_vec(&entry)?)?;
@@ -4265,6 +4273,35 @@ mod end_retention_tests {
         assert_eq!(
             entry.chain_period_secs, DATABASE_VOLUME_RETENTION_SECS,
             "a later never-ran end shortened the retention"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// DP88: an end that comes after the chain's reading was anchored must give the chain clock the same
+    /// period as the host clock. A database first ended without a run (no period) and anchored, then disputed
+    /// (a run), keeps the full chain period from its anchor, not the zero period it was anchored with.
+    #[test]
+    fn a_later_run_end_gives_the_anchored_chain_clock_the_full_period() {
+        let dir = std::env::temp_dir().join(format!("end-retention-{}", uuid_like()));
+        let state = LocalState::open(&dir).expect("state");
+        let id = "pgdb-00000000-0000-0000-0000-000000000003";
+        assert!(state
+            .end_database_retention(id, Some([4u8; 32]), false, 1_000)
+            .expect("never-ran end"));
+        state.anchor_volume_chain(id, 100).expect("anchor");
+        assert!(state
+            .end_database_retention(id, None, true, 2_000)
+            .expect("disputed end"));
+        let (_, entry) = state
+            .volume_retentions()
+            .expect("read")
+            .into_iter()
+            .find(|(entry_id, _)| entry_id == id)
+            .expect("entry");
+        assert_eq!(
+            entry.chain_until,
+            Some(100 + DATABASE_VOLUME_RETENTION_SECS),
+            "the chain clock keeps the zero period it was anchored with"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

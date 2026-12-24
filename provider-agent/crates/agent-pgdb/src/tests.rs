@@ -3640,6 +3640,33 @@ mod start_pass_tests {
         assert_eq!(starts(&h.engine), 1);
     }
 
+    /// DP89: a database that starts again forgets its old end, at the start loop itself: a deadline and
+    /// chain reading written by an earlier end must not survive the start.
+    #[tokio::test]
+    async fn dp89_the_start_loop_forgets_the_old_end() {
+        let h = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+        });
+        h.state
+            .end_database_retention(DATABASE_ID, Some([1u8; 32]), true, 5_000)
+            .expect("an earlier end writes a deadline");
+        let before = h.state.volume_retentions().expect("read retention");
+        assert_eq!(before[0].1.retained_until, Some(5_000));
+
+        let pass = h
+            .admission
+            .start_pass(&mut Default::default(), &gate_allowing(), Instant::now())
+            .await;
+        assert_eq!(pass.started, vec![DATABASE_ID.to_string()]);
+        let after = h.state.volume_retentions().expect("read retention");
+        assert_eq!(
+            after[0].1.retained_until, None,
+            "the start loop kept the old deadline"
+        );
+    }
+
     /// DP54: a database of another chain is not started, and not written to by the gate, until the
     /// operator confirms the change.
     #[tokio::test]
