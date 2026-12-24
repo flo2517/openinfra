@@ -4348,6 +4348,7 @@ impl agent_chain::pull::LeaseActions for ExecutorLeaseActions {
         self.executor
             .stop_keeping_volumes(workload_id)
             .await
+            .map(|_stopped_now| ())
             .map_err(|error| error.to_string())
     }
 

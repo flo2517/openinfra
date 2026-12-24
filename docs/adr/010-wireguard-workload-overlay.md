@@ -31,7 +31,8 @@ is stopped with its volumes kept (`StopKeepingData`, ADR-028), so its use ends
 there. The same holds whenever the Control Plane gives up after a deployment was
 sent, since the container may run even if the answer was lost. The stop is
 recorded with the failure, and sent at each sweep (15 seconds) in which the
-provider has a fresh heartbeat, until the Agent answers. An Agent too old for
+provider has a fresh heartbeat, until the Agent answers. Providers are asked side by
+side, so one that does not answer delays only its own stops. An Agent too old for
 that call refuses it; the Control Plane logs it once and does not ask again, and
 the container then runs until the tenant's stop or the lease's end. RUNNING is
 never persisted with a partial overlay, so with an overlay configured only the

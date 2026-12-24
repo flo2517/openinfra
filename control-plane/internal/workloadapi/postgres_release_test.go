@@ -229,3 +229,31 @@ func TestGivingUpAfterADeployRecordsAStopThatKeepsTheData(t *testing.T) {
 		t.Fatalf("due = %v, want a finished stop to stay finished", got)
 	}
 }
+
+// One provider's backlog must not hide another provider's stops.
+func TestKeepDataStopsAreListedPerProvider(t *testing.T) {
+	ctx, pool := newCapacityTestPool(t)
+	repository := workloadapi.NewPostgresRepository(pool)
+	insertProvider(t, ctx, pool, "provider-b")
+	for i := int64(1); i <= 5; i++ {
+		id := insertWorkloadWithLease(t, ctx, pool, "FAILED", i)
+		provider := "provider-a"
+		if i == 5 {
+			provider = "provider-b"
+		}
+		if _, err := pool.Exec(ctx, `UPDATE workloads SET provider_id=$2, keep_data_stop_due_at=now() + $3 * interval '1 second' WHERE workload_id=$1`, id, provider, i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stops, err := repository.ListKeepDataStops(ctx, []string{"provider-a", "provider-b"}, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var providers []string
+	for _, stop := range stops {
+		providers = append(providers, stop.ProviderID)
+	}
+	if want := []string{"provider-a", "provider-a", "provider-b"}; !slices.Equal(providers, want) {
+		t.Fatalf("providers = %v, want %v", providers, want)
+	}
+}

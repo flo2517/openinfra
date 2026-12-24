@@ -245,8 +245,9 @@ pub trait Executor: Send + Sync {
     }
     /// Stops a workload for good and keeps its container and its volumes: they
     /// go at the lease's end or the tenant's stop. For a disputed lease, and
-    /// for a deployment the Control Plane gave up on.
-    async fn stop_keeping_volumes(&self, _workload_id: &str) -> anyhow::Result<()> {
+    /// for a deployment the Control Plane gave up on. Returns whether it was
+    /// stopped now: not when it was over already, nor when a stop is under way.
+    async fn stop_keeping_volumes(&self, _workload_id: &str) -> anyhow::Result<bool> {
         anyhow::bail!("this executor cannot stop a workload and keep its data")
     }
     /// Makes a stopped, failed or lost workload final, before its lease is
@@ -1233,26 +1234,51 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
         }
     }
 
-    /// A workload that no longer runs, or that is unknown, is left as it is.
+    /// A workload that no longer runs is left as it is. No deployment that
+    /// comes later, or that was still waiting, starts it.
     async fn stop_keeping_data(
         &self,
         request: Request<StopKeepingDataRequest>,
     ) -> Result<Response<StopKeepingDataResponse>, Status> {
         let workload_id = request.into_inner().workload_id;
-        let Ok(before) = self.local_state.workload(&workload_id) else {
-            return Err(Status::not_found("workload not found"));
+        if workload_id.is_empty() || workload_id.len() > 64 {
+            return Err(Status::invalid_argument("invalid workload id"));
+        }
+        // Before the record is read: from here on, one that is missing stays so.
+        self.local_state
+            .give_up_workload(&workload_id)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let before = match self.local_state.workload(&workload_id) {
+            Ok(record) => record,
+            Err(LocalStateError::WorkloadNotFound(_)) => {
+                return Err(Status::not_found("workload not found"));
+            }
+            Err(error) => return Err(Status::internal(error.to_string())),
         };
         info!("gRPC: StopKeepingData received for workload {workload_id}");
-        if let Err(error) = self.executor.stop_keeping_volumes(&workload_id).await {
-            return Ok(Response::new(StopKeepingDataResponse {
+        let refused = |error: String| {
+            Ok(Response::new(StopKeepingDataResponse {
                 success: false,
-                error: error.to_string(),
-            }));
+                error,
+            }))
+        };
+        let stopped_now = match self.executor.stop_keeping_volumes(&workload_id).await {
+            Ok(stopped_now) => stopped_now,
+            Err(error) => return refused(error.to_string()),
+        };
+        // An earlier stop has not finished, so the container may still run: the
+        // caller has to ask again.
+        if self
+            .local_state
+            .workload(&workload_id)
+            .is_ok_and(|record| record.phase == agent_core::local_state::WorkloadPhase::Stopping)
+        {
+            return refused("an earlier stop of this workload has not finished".to_string());
         }
         if let (Some(emitter), Ok(lease_id), true) = (
             self.provider_events.as_ref(),
             before.lease_id.parse::<u64>(),
-            before.phase.consumes_capacity(),
+            stopped_now,
         ) {
             // As for `stop`: the container stopped because the Control Plane asked.
             let payload = crate::attestation_payload::stopped(
@@ -1872,9 +1898,9 @@ mod tests {
         async fn stop(&self, _workload_id: &str) -> anyhow::Result<()> {
             unimplemented!("not exercised by MeasureBandwidth tests")
         }
-        async fn stop_keeping_volumes(&self, workload_id: &str) -> anyhow::Result<()> {
+        async fn stop_keeping_volumes(&self, workload_id: &str) -> anyhow::Result<bool> {
             anyhow::ensure!(workload_id != "refused", "refused by the test executor");
-            Ok(())
+            Ok(workload_id == "w1")
         }
         async fn get_status(&self, _workload_id: &str) -> anyhow::Result<WorkloadStatus> {
             unimplemented!("not exercised by MeasureBandwidth tests")
@@ -2248,6 +2274,7 @@ mod tests {
             ("w1", "9", WorkloadPhase::Running),
             ("refused", "10", WorkloadPhase::Running),
             ("w2", "11", WorkloadPhase::Failed),
+            ("stopping", "12", WorkloadPhase::Stopping),
         ] {
             server
                 .local_state
@@ -2264,10 +2291,22 @@ mod tests {
         };
 
         assert!(!stop("refused").await.expect("answer").into_inner().success);
+        // Its container may still run, so the caller has to ask again.
+        let under_way = stop("stopping").await.expect("answer").into_inner();
+        assert!(!under_way.success && !under_way.error.is_empty());
         assert!(stop("w2").await.expect("answer").into_inner().success);
         assert!(stop("w1").await.expect("answer").into_inner().success);
         let unknown = stop("unknown").await.expect_err("unknown workload");
         assert_eq!(unknown.code(), tonic::Code::NotFound);
+        // A deployment that was still waiting, with a record or without one,
+        // starts nothing after the answer.
+        for (workload_id, lease_id) in [("w1", "9"), ("w2", "11"), ("unknown", "13")] {
+            let waiting = workload_record(workload_id, lease_id, WorkloadPhase::Provisioning);
+            assert!(matches!(
+                server.local_state.reserve_workload(&waiting, 8),
+                Err(LocalStateError::WorkloadGivenUp(_))
+            ));
+        }
 
         settle(&events, 1).await;
         let sent = events.0.lock().unwrap();
