@@ -2487,7 +2487,6 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                             // above is the endpoint record's own key, not this one.
                             let fingerprint = lease_identity.composite_identity()?.short_id();
                             info!(fingerprint = %hex::encode(fingerprint), "lease record key fingerprint (BLAKE2b-256 of the composite public key)");
-                            info!(fingerprint = %hex::encode(fingerprint), "lease record key fingerprint (BLAKE2b-256 of the composite public key)");
                             let store_path = PathBuf::from(format!(
                                 "{}-lease-signed-at",
                                 lease_state_path.display()
