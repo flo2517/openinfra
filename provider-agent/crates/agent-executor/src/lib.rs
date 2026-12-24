@@ -3205,6 +3205,15 @@ fn disk_floor(total: u64) -> u64 {
 /// The smallest floor any setting can give. A floor below it would let pulls fill the Docker disk.
 const DISK_FLOOR_HARD_MIN: u64 = 2 * 1024 * 1024 * 1024;
 
+/// IL40 fallback (ADR-077): the Docker disk room a provider needs for its ordinary pulls at once, each
+/// holding its largest pull, plus one layered image. Docker does not say how much an unpacked layer will
+/// take, so the room is a provider's own figure, not a measured one.
+pub fn docker_room_needed(floor: u64, one_image: u64) -> u64 {
+    floor
+        .saturating_add((MAX_PULLS_IN_FLIGHT as u64).saturating_mul(max_pull_bytes_setting()))
+        .saturating_add(one_image)
+}
+
 /// The free space a disk of `total` bytes keeps: the provider's OPENINFRA_AGENT_DISK_FLOOR when set (bytes, never
 /// under DISK_FLOOR_HARD_MIN), otherwise the default of `disk_floor`.
 pub fn disk_floor_for(setting: Option<u64>, total: u64) -> u64 {
@@ -4161,6 +4170,17 @@ impl DockerExecutor {
     pub fn with_image_layers(mut self, layers: ImageLayerRecords) -> Self {
         self.image_layers = Some(layers);
         self
+    }
+
+    /// IL40 fallback: with the layers on, the bytes the Docker disk must have when the Agent starts, when
+    /// it has fewer. `None` when the disk is big enough, or the Agent cannot read it.
+    pub async fn docker_room_shortfall_at_start(&self) -> Option<u64> {
+        self.image_layers.as_ref()?;
+        let root = self.engine.docker_root().await?;
+        let (_, total) = agent_core::layer_fetch::filesystem_space(&root).ok()?;
+        let floor = disk_floor_for(self.disk_floor_setting, total);
+        let needed = docker_room_needed(floor, agent_core::layer_fetch::DEFAULT_UNPACKED_CAP_BYTES);
+        (total < needed).then_some(needed)
     }
 
     /// IL35, IL42: tells the layer room where Docker unpacks, and that disk's floor, so its room is
@@ -20459,6 +20479,20 @@ mod confirmed_probe_tests {
         assert_eq!(
             confirmed_probe_root(false, Path::new("/var/lib/openinfra-docker-probe")),
             None
+        );
+    }
+}
+
+#[cfg(test)]
+mod docker_room_guide_tests {
+    use super::*;
+
+    #[test]
+    fn the_docker_room_a_provider_needs_is_the_floor_plus_four_pulls_and_one_image() {
+        let one_pull = max_pull_bytes_setting();
+        assert_eq!(
+            docker_room_needed(2 << 30, 1 << 30),
+            (2 << 30) + 4 * one_pull + (1 << 30)
         );
     }
 }

@@ -2049,6 +2049,13 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         if let Err(error) = executor.reconcile_image_layers().await {
             warn!(%error, "image layers: start-up cleanup failed");
         }
+        // IL40 fallback: a Docker disk below floor + four ordinary pulls + one image is a warning, not a refusal.
+        if let Some(needed) = executor.docker_room_shortfall_at_start().await {
+            warn!(
+                needed,
+                "image layers are on, but Docker's disk is smaller than the room four ordinary pulls at once and one image need: layer pulls wait until ordinary pulls end. Free disk needed: the floor, plus 4 x OPENINFRA_AGENT_MAX_IMAGE_PULL_BYTES, plus one image at the default unpacked cap of 10 GiB. The figure uses the defaults (10 GiB per pull, 10 GiB per image) and leaves out the image's compressed copy; images already stored are not counted. See the provider guide"
+            );
+        }
         Arc::new(executor)
     };
     let watched_executor = Arc::clone(&docker_executor);
