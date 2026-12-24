@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# Local DNSSEC test resolvers for the own-domain checks (ADR-082 Amendment 1), suite 109.
+#
+# One signed zone ($own_zone) is served by nsd on 127.0.0.4:5353. Three unbound instances on
+# 127.0.0.1, 127.0.0.2 and 127.0.0.3 (ports 8530 to 8532) validate it, with the zone's KSK as a
+# static trust anchor, and serve DNS over TLS with one test certificate issued by a test CA. The
+# gateway names the three as three operators (--own-operator), so nothing depends on a real domain.
+#
+# good.<zone> is signed. bad.<zone> is added after signing, so it has no signature in a signed
+# zone, and a validating resolver answers SERVFAIL for it. Those are the start check's two names.
+#
+# Sets: own_resolvers_dir, own_zone, own_ca_file, own_server_name, own_dot_addrs (three host:port).
+# Needs nsd, unbound, bind9utils (dnssec-keygen, dnssec-signzone, dnssec-dsfromkey) and openssl.
+own_resolvers_start() {
+  local dir="$1" zone="$2" i addr ksk ds_line ds_rdata
+  own_zone="$zone"
+  own_resolvers_dir="$dir"
+  own_ca_file="$dir/ca.crt"
+  own_server_name="resolver.$zone"
+  own_dot_addrs=("127.0.0.1:8530" "127.0.0.2:8531" "127.0.0.3:8532")
+  mkdir -p "$dir/zone" "$dir/unbound" "$dir/nsd"
+
+  # The test CA and the resolvers' certificate (the SAN is the name the gateway checks).
+  openssl req -x509 -newkey ed25519 -nodes -keyout "$dir/ca.key" -out "$dir/ca.crt" -days 2 \
+    -subj "/CN=e2e own-domain test CA" -addext "basicConstraints=critical,CA:TRUE" 2>/dev/null || return 1
+  openssl req -newkey ed25519 -nodes -keyout "$dir/tls.key" -out "$dir/tls.csr" \
+    -subj "/CN=$own_server_name" 2>/dev/null || return 1
+  openssl x509 -req -in "$dir/tls.csr" -CA "$dir/ca.crt" -CAkey "$dir/ca.key" -CAcreateserial -days 2 \
+    -extfile <(printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\n' "$own_server_name") \
+    -out "$dir/tls.crt" 2>/dev/null || return 1
+
+  # The signed zone. The KSK's DS record is the resolvers' trust anchor.
+  cat >"$dir/zone/$zone.db" <<ZONE
+\$ORIGIN $zone.
+\$TTL 60
+@ IN SOA ns.$zone. hostmaster.$zone. 1 3600 600 86400 60
+@ IN NS ns.$zone.
+ns IN A 127.0.0.4
+good IN TXT "v=oi4 h=0000"
+ZONE
+  (
+    cd "$dir/zone" || exit 1
+    ksk="$(dnssec-keygen -q -a ECDSAP256SHA256 -f KSK -n ZONE "$zone")" || exit 1
+    dnssec-keygen -q -a ECDSAP256SHA256 -n ZONE "$zone" >/dev/null || exit 1
+    dnssec-signzone -A -3 - -N increment -o "$zone" -f "$zone.signed" "$zone.db" >/dev/null || exit 1
+    # bad.<zone> is added after signing: no RRSIG, so a validator refuses it (SERVFAIL).
+    printf 'bad IN TXT "v=oi4 h=1111"\n' >>"$zone.signed"
+    dnssec-dsfromkey -2 "$ksk.key" >"$dir/ds.txt" || exit 1
+  ) || return 1
+  # dnssec-dsfromkey prints "<zone> IN DS <keytag> <alg> <digest type> <digest>".
+  read -r _owner _class _type ds_rdata <"$dir/ds.txt" || return 1
+  ds_line="$zone. IN DS $ds_rdata"
+
+  cat >"$dir/nsd/nsd.conf" <<NSD
+server:
+  ip-address: 127.0.0.4
+  port: 5353
+  zonesdir: "$dir/zone"
+  database: ""
+  pidfile: "$dir/nsd/nsd.pid"
+  logfile: "$dir/nsd/nsd.log"
+  username: "$(id -un)"
+  verbosity: 0
+zone:
+  name: "$zone"
+  zonefile: "$zone.signed"
+NSD
+  nsd -c "$dir/nsd/nsd.conf" -d >"$dir/nsd/stdout.log" 2>&1 &
+  own_nsd_pid=$!
+
+  for i in 0 1 2; do
+    addr="${own_dot_addrs[$i]%:*}"
+    cat >"$dir/unbound/r$i.conf" <<UB
+server:
+  interface: $addr
+  port: $((5300 + i))
+  tls-port: $((8530 + i))
+  tls-service-key: "$dir/tls.key"
+  tls-service-cert: "$dir/tls.crt"
+  access-control: 127.0.0.0/8 allow
+  do-not-query-localhost: no
+  trust-anchor: "$ds_line"
+  chroot: ""
+  directory: "$dir/unbound"
+  username: "$(id -un)"
+  logfile: "$dir/unbound/r$i.log"
+  use-syslog: no
+  pidfile: "$dir/unbound/r$i.pid"
+forward-zone:
+  name: "$zone."
+  forward-addr: 127.0.0.4@5353
+UB
+    unbound -c "$dir/unbound/r$i.conf" || return 1
+  done
+  return 0
+}
+
+own_resolvers_stop() {
+  local f
+  for f in "$own_resolvers_dir"/unbound/*.pid "$own_resolvers_dir"/nsd/nsd.pid; do
+    [[ -f "$f" ]] && kill "$(cat "$f")" 2>/dev/null || true
+  done
+  return 0
+}
