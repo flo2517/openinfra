@@ -694,6 +694,19 @@ func (s *recordingStore) ClaimNext(_ context.Context, workerID string, _ time.Du
 	s.item.WorkerID = workerID
 	return s.item, nil
 }
+
+func (s *recordingStore) ClaimNextStopping(_ context.Context, workerID string, _ time.Duration) (workloadapi.Workload, error) {
+	if s.item.State != "STOPPING" {
+		return workloadapi.Workload{}, workloadapi.ErrNotFound
+	}
+	s.claimWorker = workerID
+	s.item.WorkerID = workerID
+	return s.item, nil
+}
+
+func (s *recordingStore) RenewClaim(context.Context, string, string, time.Duration) error {
+	return nil
+}
 func (s *recordingStore) record(action string, item workloadapi.Workload) {
 	s.action, s.mutated = action, item
 }

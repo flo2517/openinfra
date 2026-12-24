@@ -37,6 +37,8 @@ type ReputationSource interface {
 
 type PersistentStore interface {
 	ClaimNext(context.Context, string, time.Duration) (workloadapi.Workload, error)
+	ClaimNextStopping(context.Context, string, time.Duration) (workloadapi.Workload, error)
+	RenewClaim(ctx context.Context, workloadID, workerID string, lease time.Duration) error
 	BeginScheduling(context.Context, workloadapi.Workload) error
 	AssignLease(context.Context, workloadapi.Workload, string, [32]byte, workloadapi.ProviderCapacity) (uint64, error)
 	// AssignOnChainLease is AssignLease's counterpart for a placement the
@@ -77,17 +79,20 @@ const leaseActiveTimeout = 90 * time.Second
 // deployStepTimeout bounds the Agent's deploy confirmation in the DEPLOYING step.
 const deployStepTimeout = 75 * time.Second
 
-// rowClaimDuration is how long a worker keeps a claimed row before another may
-// take it back. It must outlast one pass over a row: the DEPLOYING pass waits up
-// to deployStepTimeout and then leaseActiveTimeout, 165 s in all, which the old
-// two-minute claim did not cover. A worker that crashes leaves its row for this
-// long before another worker takes it back.
-const rowClaimDuration = 5 * time.Minute
+// rowClaimDuration is how long a claim lasts without renewal. A worker that
+// crashes stops renewing, and its rows are taken back within this long. A
+// living worker renews every renewInterval while it works on a row, so a
+// step of any length (a DEPLOYING pass can take 165 s) keeps its claim.
+const rowClaimDuration = time.Minute
 
-// defaultParallelism is how many rows one Control Plane works on at once. The
-// claim is exclusive in the database (FOR UPDATE SKIP LOCKED with
-// worker_lease_until), so two goroutines never hold the same row. Parallelism
-// lets a stop be claimed while another row's slow step is still running.
+// renewInterval is how often a working worker renews its claim. It is well
+// inside rowClaimDuration, so one missed renewal does not lose the claim.
+const renewInterval = 20 * time.Second
+
+// defaultParallelism is how many goroutines one Control Plane runs. One of
+// them takes only stops, so a stop is never held back by rows in a step; the
+// rest take any row. The claim is exclusive in the database (FOR UPDATE SKIP
+// LOCKED with worker_lease_until), so no two goroutines hold the same row.
 const defaultParallelism = 4
 
 type LeaseRegistrar interface {
@@ -194,6 +199,7 @@ type Worker struct {
 	interval, blockTime time.Duration
 	workerID            string
 	claimDuration       time.Duration
+	renewInterval       time.Duration
 	// parallelism is how many rows this worker processes at once.
 	parallelism int
 	retryPolicy RetryPolicy
@@ -252,7 +258,7 @@ func (p RetryPolicy) withDefaults() RetryPolicy {
 // rank providers at all" the way there is for "we have no live reputation
 // signal" or "no WireGuard overlay in this environment".
 func NewWorker(store PersistentStore, directory ProviderDirectory, leases LeaseRegistrar, dispatcher AgentDispatcher, ranker *scheduler.Ranker) *Worker {
-	return &Worker{store: store, directory: directory, leases: leases, dispatcher: dispatcher, ranker: ranker, interval: time.Second, blockTime: 3 * time.Second, workerID: uuid.NewString(), claimDuration: rowClaimDuration, parallelism: defaultParallelism, retryPolicy: DefaultRetryPolicy()}
+	return &Worker{store: store, directory: directory, leases: leases, dispatcher: dispatcher, ranker: ranker, interval: time.Second, blockTime: 3 * time.Second, workerID: uuid.NewString(), claimDuration: rowClaimDuration, renewInterval: renewInterval, parallelism: defaultParallelism, retryPolicy: DefaultRetryPolicy()}
 }
 
 // SetRetryPolicy overrides the default RetryPolicy. A setter, like
@@ -314,21 +320,26 @@ func (w *Worker) SetSecurityGroupResolver(resolver SecurityGroupResolver) {
 // Run works on claimed rows until ctx ends, with w.parallelism goroutines.
 func (w *Worker) Run(ctx context.Context) {
 	var wg sync.WaitGroup
-	for range w.parallelism {
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		w.runLoop(ctx, w.processStopOne)
+	}()
+	for range max(w.parallelism-1, 1) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			w.runLoop(ctx)
+			w.runLoop(ctx, w.processOne)
 		}()
 	}
 	wg.Wait()
 }
 
-func (w *Worker) runLoop(ctx context.Context) {
+func (w *Worker) runLoop(ctx context.Context, process func(context.Context) error) {
 	ticker := time.NewTicker(w.interval)
 	defer ticker.Stop()
 	for {
-		if err := w.processOne(ctx); err != nil && !errors.Is(err, workloadapi.ErrNotFound) && !errors.Is(err, context.Canceled) {
+		if err := process(ctx); err != nil && !errors.Is(err, workloadapi.ErrNotFound) && !errors.Is(err, context.Canceled) {
 			slog.Error("workload orchestration step failed", "error", err)
 		}
 		select {
@@ -344,6 +355,26 @@ func (w *Worker) processOne(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	return w.processClaimed(ctx, item)
+}
+
+// processStopOne is processOne for the worker reserved for stops.
+func (w *Worker) processStopOne(ctx context.Context) error {
+	item, err := w.store.ClaimNextStopping(ctx, w.workerID, w.claimDuration)
+	if err != nil {
+		return err
+	}
+	return w.processClaimed(ctx, item)
+}
+
+// processClaimed runs one step of a claimed row. While the step runs, the claim
+// is renewed, so a long step keeps its row and a crashed worker's row is taken
+// back within rowClaimDuration.
+func (w *Worker) processClaimed(ctx context.Context, item workloadapi.Workload) error {
+	renewCtx, stopRenewing := context.WithCancel(ctx)
+	defer stopRenewing()
+	go w.renewClaim(renewCtx, item.WorkloadID)
+
 	switch item.State {
 	case "REQUESTED":
 		return w.store.BeginScheduling(ctx, item)
@@ -943,4 +974,24 @@ func canonicalResourceHash(definition []byte, image string) [32]byte {
 	var result [32]byte
 	copy(result[:], hash.Sum(nil))
 	return result
+}
+
+// renewClaim keeps the claim on one row until ctx ends. It stops early, and
+// logs it, when the claim is lost: another worker may hold the row from then on.
+func (w *Worker) renewClaim(ctx context.Context, workloadID string) {
+	ticker := time.NewTicker(w.renewInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if err := w.store.RenewClaim(ctx, workloadID, w.workerID, w.claimDuration); err != nil {
+			if !errors.Is(err, context.Canceled) {
+				slog.Warn("workload claim not renewed", "workload_id", workloadID, "error", err)
+			}
+			return
+		}
+	}
 }

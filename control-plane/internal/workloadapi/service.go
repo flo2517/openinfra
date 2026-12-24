@@ -22,7 +22,9 @@ import (
 
 var (
 	ErrNotFound = errors.New("workload not found")
-	ErrConflict = errors.New("workload idempotency conflict")
+	// ErrClaimLost means the worker's claim on a row expired before it could be renewed.
+	ErrClaimLost = errors.New("workload claim lost")
+	ErrConflict  = errors.New("workload idempotency conflict")
 	// ErrCapacityExceeded means the chosen provider's declared total
 	// capacity is already fully claimed by other open workloads at the
 	// moment of commit. Distinct from ErrConflict (an optimistic-lock or

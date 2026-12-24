@@ -440,16 +440,31 @@ func (r *PostgresRepository) byRequestID(ctx context.Context, requestID string) 
 	return scanWorkload(r.pool.QueryRow(ctx, selectWorkload+` WHERE request_id=$1`, requestID))
 }
 
+// ClaimNext claims the next due row. A stop goes first: its container keeps
+// running until it is claimed.
 func (r *PostgresRepository) ClaimNext(ctx context.Context, workerID string, lease time.Duration) (Workload, error) {
+	return r.claim(ctx, workerID, lease, false)
+}
+
+// ClaimNextStopping claims only a due stop. A worker reserved for stops uses
+// it, so that no step of another row can hold a stop back.
+func (r *PostgresRepository) ClaimNextStopping(ctx context.Context, workerID string, lease time.Duration) (Workload, error) {
+	return r.claim(ctx, workerID, lease, true)
+}
+
+func (r *PostgresRepository) claim(ctx context.Context, workerID string, lease time.Duration, onlyStopping bool) (Workload, error) {
 	if workerID == "" || lease <= 0 {
 		return Workload{}, errors.New("worker id and positive claim duration are required")
 	}
+	stateFilter := `state IN ('REQUESTED','SCHEDULING','LEASE_PENDING','LEASED','DEPLOYING','STOPPING')`
+	if onlyStopping {
+		stateFilter = `state = 'STOPPING'`
+	}
 	query := `WITH candidate AS (
 		SELECT workload_id FROM workloads
-		WHERE state IN ('REQUESTED','SCHEDULING','LEASE_PENDING','LEASED','DEPLOYING','STOPPING')
+		WHERE ` + stateFilter + `
 		  AND (next_attempt_at IS NULL OR next_attempt_at <= now())
 		  AND (worker_lease_until IS NULL OR worker_lease_until <= now())
-		-- A stop goes first: its container keeps running until it is claimed.
 		ORDER BY (state = 'STOPPING') DESC, created_at
 		FOR UPDATE SKIP LOCKED
 		LIMIT 1
@@ -460,6 +475,22 @@ func (r *PostgresRepository) ClaimNext(ctx context.Context, workerID string, lea
 	WHERE w.workload_id=candidate.workload_id
 	RETURNING ` + returningWorkload
 	return scanWorkload(r.pool.QueryRow(ctx, query, workerID, lease.String()))
+}
+
+// RenewClaim extends a claim the worker still holds. It fails with
+// ErrClaimLost once the claim has expired and the row may belong to another
+// worker, so the worker stops renewing and does not write over it.
+func (r *PostgresRepository) RenewClaim(ctx context.Context, workloadID, workerID string, lease time.Duration) error {
+	command, err := r.pool.Exec(ctx, `UPDATE workloads SET worker_lease_until=now()+$3::interval
+		WHERE workload_id=$1 AND worker_id=$2 AND worker_lease_until > now()`,
+		workloadID, workerID, lease.String())
+	if err != nil {
+		return err
+	}
+	if command.RowsAffected() != 1 {
+		return ErrClaimLost
+	}
+	return nil
 }
 
 const markDeployingSQL = `UPDATE workloads SET state='DEPLOYING',version=version+1,updated_at=now(),worker_id=NULL,worker_lease_until=NULL WHERE workload_id=$1 AND state='LEASED' AND lease_id=$2 AND version=$3 AND worker_id=$4 AND worker_lease_until>now()`
