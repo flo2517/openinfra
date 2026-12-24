@@ -11,8 +11,9 @@ a message that tells the operator to update the Agent. No Agent can choose an ol
   counts it up by itself.
 - A restored disk with an old key is refused: the chain says the key is replaced, and the Agent stops and says so. A restored disk
   with the current key and an old counter is harmless, because the chain's value is used.
-- An Agent that follows no chain (chain mode off) always sends 0 as its counter. It joins only an account that has never rotated,
-  and the join response carries no counter.
+- Every Agent reads its key and counter at the finalized head of its own chain, once for each join attempt, and signs the genesis
+  of that chain. In chain mode off it opens that connection for the join only, as the bond step does. The Control Plane's answer
+  is never a source of the genesis, the key or the counter, and the join response carries no counter.
 - Accounts are the identity. Provider id = sha256(account). The key in force is the account's present key on the chain.
 - Records and statements have a finite life. An endpoint record expires one day after it is signed.
 

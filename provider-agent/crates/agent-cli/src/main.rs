@@ -40,6 +40,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use mtls::ValidatorAllowlist;
 use prost::Message;
+use sha2::{Digest, Sha256};
 use std::{
     env, fs,
     future::Future,
@@ -52,14 +53,94 @@ use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-const JOIN_DOMAIN: &[u8] = b"openinfra-join-v1\0";
+/// Join message version 2 (ADR-045 Amendment 9 §3, formats §3): the only version a Control Plane accepts.
+const JOIN_DOMAIN: &[u8] = b"openinfra-join-v2\0";
+const JOIN_VERSION: u32 = 2;
 /// ADR-050 stage 1: composite signature context of the CompleteJoin
 /// challenge; must equal providerjoin.JoinCompositeContext on the Control Plane.
-const JOIN_COMPOSITE_CONTEXT: &str = "openinfra/join/v1";
+const JOIN_COMPOSITE_CONTEXT: &str = "openinfra/join/v2";
 /// ADR-050 stage 1 (RFC 9266): the context of the join composite signature when
 /// it also covers the TLS exporter value of the connection carrying it.
 /// Mirrors providerjoin.JoinBoundCompositeContext on the Control Plane.
-const JOIN_BOUND_COMPOSITE_CONTEXT: &str = "openinfra/join-tls/v1";
+const JOIN_BOUND_COMPOSITE_CONTEXT: &str = "openinfra/join-tls/v2";
+
+/// The message both halves of a join sign (formats §3): the join domain, the chain genesis, the challenge nonce (32
+/// bytes), the account, the key in force, the counter, the join version (u32, big-endian), the digest of the composite
+/// key (of nothing when there is none), the TLS key (zeros when there is none) and the digest of the agent endpoint.
+/// Every integer is big-endian. The Control Plane builds the same bytes (providerjoin.JoinMessage).
+#[derive(Clone, Copy)]
+struct JoinMessageFields<'a> {
+    genesis: &'a [u8; 32],
+    nonce: &'a [u8],
+    account: &'a [u8; 32],
+    public_key: &'a [u8; 32],
+    rotations: u64,
+    composite_public_key: &'a [u8],
+    tls_public_key: &'a [u8],
+    agent_endpoint: &'a str,
+}
+
+fn join_message_v2(fields: JoinMessageFields<'_>) -> Result<Vec<u8>> {
+    let JoinMessageFields {
+        genesis,
+        nonce,
+        account,
+        public_key,
+        rotations,
+        composite_public_key,
+        tls_public_key,
+        agent_endpoint,
+    } = fields;
+    let nonce: [u8; 32] = nonce
+        .try_into()
+        .context("the challenge nonce is not 32 bytes: the join is refused")?;
+    let tls: [u8; 32] = if tls_public_key.is_empty() {
+        [0; 32]
+    } else {
+        tls_public_key
+            .try_into()
+            .context("the TLS public key is not 32 bytes")?
+    };
+    let mut message = Vec::with_capacity(JOIN_DOMAIN.len() + 6 * 32 + 8 + 4);
+    message.extend_from_slice(JOIN_DOMAIN);
+    message.extend_from_slice(genesis);
+    message.extend_from_slice(&nonce);
+    message.extend_from_slice(account);
+    message.extend_from_slice(public_key);
+    message.extend_from_slice(&rotations.to_be_bytes());
+    message.extend_from_slice(&JOIN_VERSION.to_be_bytes());
+    message.extend_from_slice(&Sha256::digest(composite_public_key));
+    message.extend_from_slice(&tls);
+    message.extend_from_slice(&Sha256::digest(agent_endpoint.as_bytes()));
+    Ok(message)
+}
+
+/// ADR-045 Amendment 9 §3: the counter the chain shows for the account, read with the key in force at one
+/// finalized head. The head is read before and after the two reads, so they share it; a head that moved is read again.
+/// A key in force that is not this Agent's own refuses the join: the Agent does not sign for a key the chain has replaced.
+async fn read_join_rotations(
+    verifier: &dyn agent_chain::ChainVerifier,
+    account: [u8; 32],
+    own_key: [u8; 32],
+) -> Result<u64> {
+    for _ in 0..3 {
+        let before = verifier.finalized_head().await?;
+        let present = agent_chain::rotation::present_key(verifier, &account).await?;
+        let rotations = agent_chain::rotation::rotations_of(verifier, &account).await?;
+        let after = verifier.finalized_head().await?;
+        if before.number != after.number || before.hash != after.hash {
+            continue;
+        }
+        if present != own_key {
+            anyhow::bail!(
+                "this key is not the key in force of the account on the chain: the account has rotated, \
+                 so this key cannot join; the join is refused"
+            );
+        }
+        return Ok(rotations);
+    }
+    anyhow::bail!("the finalized head kept moving while the join read the chain: retry the join")
+}
 
 /// The composite join signature, and whether it is channel-bound. Bound
 /// (`signed || exporter`, under the bound context) only when the Control Plane
@@ -3247,8 +3328,20 @@ async fn handle_join(dev: bool) -> Result<()> {
         }
     };
 
+    // The join takes its genesis, key in force and counter from the Agent's own chain, in every chain mode, through one
+    // connection for the whole join, as the bond step does. The Control Plane's answer is never a source (formats §3).
+    let join_chain = agent_chain::build_verifier_any_mode(&config.chain)
+        .await
+        .context("the join needs this Agent's chain for its genesis, key and counter")?;
+    let own_key: [u8; 32] = public_key
+        .as_slice()
+        .try_into()
+        .context("this Agent's public key is not 32 bytes")?;
+
     let mut joined_response = None;
     for attempt in 1..=JOIN_MAX_ATTEMPTS {
+        // The key in force and the counter, read at one finalized head for this attempt (ADR-045 Amendment 9 §3).
+        let rotations = read_join_rotations(join_chain.as_ref(), account, own_key).await?;
         let mut begin_request = tonic::Request::new(controlplanev1::BeginJoinRequest {
             request_id: Uuid::new_v4().to_string(),
             public_key: public_key.clone(),
@@ -3256,6 +3349,9 @@ async fn handle_join(dev: bool) -> Result<()> {
             agent_version: config.agent.agent_version.clone(),
             agent_endpoint: config.agent.advertised_endpoint.clone(),
             composite_public_key: composite_identity.public_key(),
+            account: account.to_vec(),
+            rotations,
+            join_version: JOIN_VERSION,
         });
         begin_request.set_timeout(Duration::from_secs(10));
         let challenge = match client.begin_join(begin_request).await {
@@ -3263,9 +3359,23 @@ async fn handle_join(dev: bool) -> Result<()> {
             Err(status) => return Err(status.into()),
         };
 
-        let mut signed = Vec::with_capacity(JOIN_DOMAIN.len() + challenge.challenge_nonce.len());
-        signed.extend_from_slice(JOIN_DOMAIN);
-        signed.extend_from_slice(&challenge.challenge_nonce);
+        // The genesis is this Agent's own chain's: an answer that names another one does not change what is signed.
+        let genesis = join_chain.signing_genesis_hash().await?;
+        let tls_public_key: Vec<u8> = bootstrap
+            .as_ref()
+            .map(|keypair| keypair.public_key_raw.to_vec())
+            .unwrap_or_default();
+        let composite_public_key = composite_identity.public_key();
+        let signed = join_message_v2(JoinMessageFields {
+            genesis: &genesis,
+            nonce: &challenge.challenge_nonce,
+            account: &account,
+            public_key: &own_key,
+            rotations,
+            composite_public_key: &composite_public_key,
+            tls_public_key: &tls_public_key,
+            agent_endpoint: &config.agent.advertised_endpoint,
+        })?;
         let signature = identity.sign(&signed).await?;
         // The exporter value is read after BeginJoin, so the connection it
         // belongs to is the one that carried BeginJoin and will carry CompleteJoin.
@@ -5288,7 +5398,7 @@ mod tests {
     /// vectors are pinned to.
     #[test]
     fn join_challenge_composite_signature_uses_the_shared_context() {
-        assert_eq!(JOIN_COMPOSITE_CONTEXT, "openinfra/join/v1");
+        assert_eq!(JOIN_COMPOSITE_CONTEXT, "openinfra/join/v2");
         let directory = tempfile::tempdir().unwrap();
         let identity =
             Ed25519IdentityManager::generate(directory.path().join("identity.key")).unwrap();
@@ -5311,7 +5421,7 @@ mod tests {
     /// other case the unbound form is kept (dual-accept, mixed versions).
     #[test]
     fn join_composite_signature_binds_only_when_supported_and_known() {
-        assert_eq!(JOIN_BOUND_COMPOSITE_CONTEXT, "openinfra/join-tls/v1");
+        assert_eq!(JOIN_BOUND_COMPOSITE_CONTEXT, "openinfra/join-tls/v2");
         let directory = tempfile::tempdir().unwrap();
         let identity =
             Ed25519IdentityManager::generate(directory.path().join("identity.key")).unwrap();
@@ -6263,5 +6373,108 @@ mod image_layers_room_settings_tests {
         if std::env::var("OPENINFRA_AGENT_IMAGE_UNPACKED_BYTES").is_err() {
             assert_eq!(image_layers_unpacked_bytes(), 10 * 1024 * 1024 * 1024);
         }
+    }
+}
+
+/// The join message is checked against the vectors the Control Plane wrote (formats §5), not against itself.
+#[cfg(test)]
+mod a3_formats_vectors {
+    use super::*;
+
+    const VECTORS: &str = include_str!("../../../../control-plane/testdata/a3-formats.json");
+
+    fn bytes_of(value: &serde_json::Value) -> Vec<u8> {
+        hex::decode(value.as_str().expect("hex string")).expect("valid hex")
+    }
+
+    #[test]
+    fn the_join_message_matches_the_control_plane_vectors() {
+        let file: serde_json::Value = serde_json::from_str(VECTORS).expect("vectors parse");
+        assert_eq!(
+            file["join_domain"].as_str().unwrap(),
+            hex::encode(JOIN_DOMAIN)
+        );
+        assert_eq!(
+            file["composite_context"].as_str().unwrap(),
+            JOIN_COMPOSITE_CONTEXT
+        );
+        assert_eq!(
+            file["bound_composite_context"].as_str().unwrap(),
+            JOIN_BOUND_COMPOSITE_CONTEXT
+        );
+        let joins = file["joins"].as_array().expect("joins");
+        assert!(!joins.is_empty());
+        for vector in joins {
+            let genesis: [u8; 32] = bytes_of(&vector["chain_genesis"]).try_into().unwrap();
+            let account: [u8; 32] = bytes_of(&vector["account"]).try_into().unwrap();
+            let key: [u8; 32] = bytes_of(&vector["public_key"]).try_into().unwrap();
+            let nonce = bytes_of(&vector["challenge_nonce"]);
+            let composite = bytes_of(&vector["composite_public_key"]);
+            let tls = bytes_of(&vector["tls_public_key"]);
+            let endpoint = vector["agent_endpoint"].as_str().unwrap();
+            let rotations = vector["rotations"].as_u64().unwrap();
+            assert_eq!(
+                vector["join_version"].as_u64().unwrap(),
+                JOIN_VERSION as u64
+            );
+            let got = join_message_v2(JoinMessageFields {
+                genesis: &genesis,
+                nonce: &nonce,
+                account: &account,
+                public_key: &key,
+                rotations,
+                composite_public_key: &composite,
+                tls_public_key: &tls,
+                agent_endpoint: endpoint,
+            })
+            .expect("message");
+            assert_eq!(
+                hex::encode(&got),
+                vector["signed_message"].as_str().unwrap(),
+                "{}",
+                vector["name"]
+            );
+            assert_eq!(got.len(), JOIN_DOMAIN.len() + 7 * 32 + 12);
+        }
+    }
+
+    #[test]
+    fn a_challenge_nonce_that_is_not_32_bytes_is_refused_before_signing() {
+        let genesis = [0x11; 32];
+        let account = [0x33; 32];
+        for length in [0usize, 31, 33] {
+            let nonce = vec![0x22; length];
+            let refused = join_message_v2(JoinMessageFields {
+                genesis: &genesis,
+                nonce: &nonce,
+                account: &account,
+                public_key: &account,
+                rotations: 0,
+                composite_public_key: &[],
+                tls_public_key: &[],
+                agent_endpoint: "",
+            });
+            assert!(refused.is_err(), "a {length}-byte nonce was signed");
+        }
+    }
+
+    #[test]
+    fn an_absent_tls_key_signs_as_zeros() {
+        let genesis = [0x11; 32];
+        let account = [0x33; 32];
+        let nonce = [0x22; 32];
+        let fields = |tls: &'static [u8]| JoinMessageFields {
+            genesis: &genesis,
+            nonce: &nonce,
+            account: &account,
+            public_key: &account,
+            rotations: 0,
+            composite_public_key: &[],
+            tls_public_key: tls,
+            agent_endpoint: "",
+        };
+        let absent = join_message_v2(fields(&[])).unwrap();
+        let zeros = join_message_v2(fields(&[0; 32])).unwrap();
+        assert_eq!(absent, zeros);
     }
 }
