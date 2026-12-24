@@ -1,0 +1,439 @@
+package queuequorum
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"errors"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/openinfra/network/internal/queueentry"
+	"github.com/openinfra/network/internal/queuereplica"
+	"github.com/openinfra/network/internal/queuestore"
+	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// fakeQueueClient answers Append as a queue node would.
+type fakeQueueClient struct {
+	queuev1.QueueServiceClient
+	priv     ed25519.PrivateKey // the node key
+	genesis  [32]byte
+	mode     string // "sign", "unsigned", "error", "sign-other-provider", "forked", "hang"
+	provider [32]byte
+	hang     chan struct{}
+	calls    atomic.Int32
+}
+
+func (f *fakeQueueClient) Append(ctx context.Context, in *queuev1.AppendRequest, _ ...grpc.CallOption) (*queuev1.AppendResponse, error) {
+	f.calls.Add(1)
+	switch f.mode {
+	case "error":
+		return nil, errors.New("node unreachable")
+	case "forked":
+		return nil, status.Error(codes.AlreadyExists, "a different entry exists at this sequence")
+	case "hang":
+		select {
+		case <-f.hang:
+		case <-ctx.Done():
+		}
+		return nil, errors.New("hung")
+	case "stuck":
+		<-f.hang // ignores the caller's deadline: the call stays in flight (QG56)
+		return nil, errors.New("stuck")
+	}
+	e := queueentry.Entry{QueueID: in.QueueId, Sequence: in.Sequence, Group: in.Group,
+		PayloadHash: [32]byte(in.PayloadHash), CiphertextHash: [32]byte(in.CiphertextHash),
+		Deadline: in.Deadline, ProducerKey: [32]byte(in.ProducerKey), PrevEntryHash: [32]byte(in.PrevEntryHash)}
+	h, err := queueentry.EntryHash(e)
+	if err != nil {
+		return nil, err
+	}
+	if f.mode == "unsigned" {
+		return &queuev1.AppendResponse{Result: "stored"}, nil
+	}
+	signFor := f.provider
+	if f.mode == "sign-other-provider" {
+		signFor[0] ^= 0xff
+	}
+	msg := queuestore.ConfirmMessage(f.genesis, signFor, h, in.Sequence, queuestore.StatusConfirmed)
+	return &queuev1.AppendResponse{Result: "stored", Status: uint32(queuestore.StatusConfirmed),
+		Signature: ed25519.Sign(f.priv, msg)}, nil
+}
+
+// fakeKeys is the finalized key reader: an account signs for itself unless a present key is set.
+// height is what the reader reports; a fixed height models a frozen head (QG59).
+type fakeKeys struct {
+	present map[[32]byte][32]byte
+	fail    map[[32]byte]bool
+	height  uint64
+}
+
+func (k *fakeKeys) KeysAtFinalized(_ context.Context, accounts [][32]byte) (uint64, map[[32]byte][32]byte, error) {
+	out := map[[32]byte][32]byte{}
+	for _, a := range accounts {
+		if k.fail[a] {
+			return 0, nil, errors.New("finalized read failed")
+		}
+		if v, ok := k.present[a]; ok {
+			out[a] = v
+		} else {
+			out[a] = a
+		}
+	}
+	return k.height, out, nil
+}
+
+type signedFixture struct {
+	genesis  [32]byte
+	entry    queueentry.Entry
+	sig, ct  []byte
+	replicas []SignedReplica
+	clients  []*fakeQueueClient
+	accounts []ed25519.PrivateKey
+	keys     *fakeKeys
+	pins     *Pins
+}
+
+func newSignedFixture(t *testing.T) *signedFixture {
+	t.Helper()
+	f := &signedFixture{genesis: [32]byte{1}, ct: []byte("sealed payload"), keys: &fakeKeys{present: map[[32]byte][32]byte{}, fail: map[[32]byte]bool{}}}
+	f.entry = queueentry.Entry{QueueID: []byte("q"), ProducerKey: [32]byte{7}, Sequence: 1,
+		Group: []byte("g"), PayloadHash: [32]byte{9}, CiphertextHash: sha256.Sum256(f.ct), Deadline: 500}
+	f.sig = []byte("producer signature")
+	for i := 0; i < SignedReplicas; i++ {
+		acctPub, acctPriv, err := ed25519.GenerateKey(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nodePub, nodePriv, err := ed25519.GenerateKey(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var provider, nodeKey [32]byte
+		copy(provider[:], acctPub)
+		copy(nodeKey[:], nodePub)
+		c := &fakeQueueClient{priv: nodePriv, genesis: f.genesis, mode: "sign", provider: provider, hang: make(chan struct{})}
+		f.clients = append(f.clients, c)
+		f.accounts = append(f.accounts, acctPriv)
+		f.replicas = append(f.replicas, SignedReplica{Name: string(rune('a' + i)), Client: c, Key: nodeKey, Provider: provider,
+			Cert: f.issue(acctPriv, provider, nodeKey, time.Now().Add(-time.Minute), time.Now().Add(time.Hour))})
+	}
+	pins, err := OpenPins(t.TempDir(), f.genesis, []byte("q"), 1, false)
+	pins.AllowNewVersion()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.pins = pins
+	t.Cleanup(func() {
+		for _, c := range f.clients {
+			close(c.hang)
+		}
+	})
+	return f
+}
+
+// issue signs a certificate for nodeKey under the provider's account key (the present key).
+func (f *signedFixture) issue(acct ed25519.PrivateKey, provider, nodeKey [32]byte, from, until time.Time) queuereplica.Certificate {
+	c := queuereplica.Certificate{Genesis: f.genesis, Provider: provider, NodeKey: nodeKey,
+		Purpose: queuereplica.Purpose, IssuedAt: uint64(from.Unix()), NotAfter: uint64(until.Unix())}
+	copy(c.Signature[:], ed25519.Sign(acct, queuereplica.Message(c)))
+	return c
+}
+
+func (f *signedFixture) producer(t *testing.T, enabled bool) (*SignedProducer, error) {
+	t.Helper()
+	return NewSignedProducer(enabled, f.genesis, []byte("q"), 1, f.replicas, SignedW, f.pins, f.keys)
+}
+
+func TestSignedAppendConfirmsWithWSignedReplies(t *testing.T) {
+	f := newSignedFixture(t)
+	p, err := f.producer(t, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := p.Append(context.Background(), f.entry, f.sig, f.ct)
+	if err != nil {
+		t.Fatalf("three signed durable replies must confirm W=3: %v", err)
+	}
+	if len(res.Acked) < SignedW {
+		t.Fatalf("the result must name the acknowledgements: %+v", res)
+	}
+}
+
+func TestSignedAppendRefusesBelowWAndNamesTheFailures(t *testing.T) {
+	f := newSignedFixture(t)
+	f.clients[0].mode = "unsigned"
+	f.clients[1].mode = "error"
+	f.clients[2].mode = "forked"
+	p, _ := f.producer(t, true)
+	_, err := p.Append(context.Background(), f.entry, f.sig, f.ct)
+	if !errors.Is(err, queuestore.ErrNoQuorum) {
+		t.Fatalf("two votes cannot meet W=3: %v", err)
+	}
+	for _, want := range []string{"b: node unreachable", "forked [c]", "valid signed confirmations, need 3"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("the error must name the failures (%q): %v", want, err)
+		}
+	}
+}
+
+func TestSignedAppendReturnsAtWWithoutWaitingForAHungReplica(t *testing.T) {
+	f := newSignedFixture(t)
+	f.clients[4].mode = "hang" // one provider accepts the call and never answers (QG52)
+	p, _ := f.producer(t, true)
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Append(context.Background(), f.entry, f.sig, f.ct)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("W other replies must confirm without the hung one: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the append waited for the hung replica (QG52)")
+	}
+}
+
+func TestSignedAppendTransportErrorAndWrongProviderAreNoVotes(t *testing.T) {
+	f := newSignedFixture(t)
+	f.clients[0].mode = "error"
+	f.clients[1].mode = "sign-other-provider"
+	p, _ := f.producer(t, true)
+	if _, err := p.Append(context.Background(), f.entry, f.sig, f.ct); err != nil {
+		t.Fatalf("three honest replicas of five must still confirm W=3: %v", err)
+	}
+	f.clients[2].mode = "error"
+	p2, _ := f.producer(t, true)
+	if _, err := p2.Append(context.Background(), f.entry, f.sig, f.ct); !errors.Is(err, queuestore.ErrNoQuorum) {
+		t.Fatalf("with only two honest replicas W=3 is refused: %v", err)
+	}
+}
+
+func TestSignedAppendRefusesMismatchedCiphertextBeforeSending(t *testing.T) {
+	f := newSignedFixture(t)
+	p, _ := f.producer(t, true)
+	if _, err := p.Append(context.Background(), f.entry, f.sig, []byte("another")); err == nil {
+		t.Fatal("a ciphertext that does not match the entry must be refused")
+	}
+	for _, c := range f.clients {
+		if c.calls.Load() != 0 {
+			t.Fatal("nothing may be sent when the ciphertext does not match")
+		}
+	}
+}
+
+func TestSignedProducerIsOffByDefaultAndNeedsItsPinsAndKeys(t *testing.T) {
+	f := newSignedFixture(t)
+	if _, err := f.producer(t, false); !errors.Is(err, ErrSignedDisabled) {
+		t.Fatalf("the signed fan-out must be off unless enabled: %v", err)
+	}
+	if _, err := NewSignedProducer(true, f.genesis, []byte("q"), 1, f.replicas, SignedW, nil, f.keys); err == nil {
+		t.Fatal("enabled without pins must be refused (QG37)")
+	}
+	if _, err := NewSignedProducer(true, f.genesis, []byte("q"), 1, f.replicas, SignedW, f.pins, nil); err == nil {
+		t.Fatal("enabled without a finalized key reader must be refused (QG27)")
+	}
+}
+
+func TestSignedProducerRefusesOtherProfilesAndThinSets(t *testing.T) {
+	f := newSignedFixture(t)
+	if _, err := NewSignedProducer(true, f.genesis, []byte("q"), 1, f.replicas[:3], 3, f.pins, f.keys); err == nil {
+		t.Fatal("R=3 is not the ADR-084 profile (QG53)")
+	}
+	if _, err := NewSignedProducer(true, f.genesis, []byte("q"), 1, f.replicas, 1, f.pins, f.keys); err == nil {
+		t.Fatal("W=1 is not the ADR-084 profile (QG53)")
+	}
+	same := append([]SignedReplica(nil), f.replicas...)
+	for i := range same {
+		same[i].Provider = [32]byte{1}
+		same[i].Cert.Provider = [32]byte{1}
+	}
+	if _, err := NewSignedProducer(true, f.genesis, []byte("q"), 1, same, SignedW, f.pins, f.keys); err == nil {
+		t.Fatal("a set with one provider can never confirm W=3 (QG54)")
+	}
+}
+
+func TestSignedReplicaWhoseCertificateEndedDoesNotVote(t *testing.T) {
+	f := newSignedFixture(t)
+	for i := 0; i < 3; i++ {
+		f.replicas[i].Cert = f.issue(f.accounts[i], f.replicas[i].Provider, f.replicas[i].Key,
+			time.Now().Add(-2*time.Hour), time.Now().Add(-time.Hour))
+	}
+	p, _ := f.producer(t, true)
+	if _, err := p.Append(context.Background(), f.entry, f.sig, f.ct); !errors.Is(err, queuestore.ErrNoQuorum) {
+		t.Fatalf("three replicas past their certificate end cannot confirm W=3: %v", err)
+	}
+}
+
+func TestPresentKeyRotationStopsTheOldCertificateVoting(t *testing.T) {
+	f := newSignedFixture(t)
+	// Provider 0 rotated its present key on chain; its certificate was signed by the old one.
+	var rotated [32]byte
+	rotated[0] = 77
+	f.keys.present[f.replicas[0].Provider] = rotated
+	p, _ := f.producer(t, true)
+	res, err := p.Append(context.Background(), f.entry, f.sig, f.ct)
+	if err != nil {
+		t.Fatalf("the three remaining honest replicas must still confirm W=3: %v (%+v)", err, res)
+	}
+	if _, ok := res.Failed["a"]; !ok {
+		t.Fatal("a certificate under the old key must not vote after rotation (QG27)")
+	}
+	if len(res.Failed) != 1 {
+		t.Fatalf("only the rotated provider may fail: %+v", res.Failed)
+	}
+}
+
+func TestSignedAppendNamesOnlyVerifiedRepliesAsAcked(t *testing.T) {
+	f := newSignedFixture(t)
+	f.clients[0].mode = "unsigned" // answers without a signature (QG57)
+	p, _ := f.producer(t, true)
+	res, err := p.Append(context.Background(), f.entry, f.sig, f.ct)
+	if err != nil {
+		t.Fatalf("four honest replicas must confirm: %v", err)
+	}
+	for _, n := range res.Acked {
+		if n == "a" {
+			t.Fatalf("an unsigned reply must not be named as acknowledged: %+v", res)
+		}
+	}
+}
+
+func TestSlowReplicaIsBehindInsteadOfOvertaken(t *testing.T) {
+	f := newSignedFixture(t)
+	f.clients[4].mode = "stuck" // replica e never answers its first call
+	p, _ := f.producer(t, true)
+	p.Timeout = 200 * time.Millisecond
+	if _, err := p.Append(context.Background(), f.entry, f.sig, f.ct); err != nil {
+		t.Fatalf("the first entry must confirm without e: %v", err)
+	}
+	second := f.entry
+	second.Sequence = 2
+	res, err := p.Append(context.Background(), second, f.sig, f.ct)
+	if err != nil {
+		t.Fatalf("the second entry must confirm on a, b, c, d: %v", err)
+	}
+	_ = res
+	// e must not receive the second entry while its first call is in flight (QG56): one call only.
+	time.Sleep(400 * time.Millisecond)
+	if n := f.clients[4].calls.Load(); n != 1 {
+		t.Fatalf("replica e was sent %d entries while its first call was in flight; want 1 (QG56)", n)
+	}
+}
+
+func TestAnotherQueuesEntryIsRefusedBeforeAnySend(t *testing.T) {
+	f := newSignedFixture(t)
+	p, _ := f.producer(t, true)
+	other := f.entry
+	other.QueueID = []byte("another-queue")
+	if _, err := p.Append(context.Background(), other, f.sig, f.ct); err == nil {
+		t.Fatal("an entry of another queue must be refused (QG58)")
+	}
+	for _, c := range f.clients {
+		if c.calls.Load() != 0 {
+			t.Fatal("nothing may be sent for another queue")
+		}
+	}
+}
+
+func TestFirstPinAboveSequenceOneNeedsTheExplicitNewVersion(t *testing.T) {
+	f := newSignedFixture(t)
+	pins, _ := OpenPins(t.TempDir(), f.genesis, []byte("q"), 1, false)
+	p, err := NewSignedProducer(true, f.genesis, []byte("q"), 1, f.replicas, SignedW, pins, f.keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	later := f.entry
+	later.Sequence = 2
+	if _, err := p.Append(context.Background(), later, f.sig, f.ct); err == nil {
+		t.Fatal("a version with no pins must not take sequence 2 without the explicit act (QG58)")
+	}
+}
+
+func TestAFrozenHeadRefusesToVote(t *testing.T) {
+	f := newSignedFixture(t)
+	clock := time.Now()
+	f.keys.height = 7
+	p, _ := f.producer(t, true)
+	p.now = func() time.Time { return clock }
+	if _, err := p.Append(context.Background(), f.entry, f.sig, f.ct); err != nil {
+		t.Fatalf("the first read sets the head: %v", err)
+	}
+	clock = clock.Add(StallLimit + time.Second)
+	if _, err := p.Append(context.Background(), f.entry, f.sig, f.ct); err == nil || !strings.Contains(err.Error(), "QG59") {
+		t.Fatalf("a head frozen past the limit must refuse to vote: %v", err)
+	}
+}
+
+func TestAMovingHeadKeepsVoting(t *testing.T) {
+	f := newSignedFixture(t)
+	clock := time.Now()
+	p, _ := f.producer(t, true)
+	p.now = func() time.Time { return clock }
+	for i := uint64(1); i <= 3; i++ {
+		f.keys.height = i
+		clock = clock.Add(StallLimit)
+		if _, err := p.Append(context.Background(), f.entry, f.sig, f.ct); err != nil {
+			t.Fatalf("a moving head must keep voting: %v", err)
+		}
+	}
+}
+
+func TestAKeyReadFailureSendsNothing(t *testing.T) {
+	f := newSignedFixture(t)
+	f.keys.fail[f.replicas[0].Provider] = true
+	p, _ := f.producer(t, true)
+	if _, err := p.Append(context.Background(), f.entry, f.sig, f.ct); err == nil {
+		t.Fatal("when the finalized keys cannot be read at one head, nothing is sent")
+	}
+	for _, c := range f.clients {
+		if c.calls.Load() != 0 {
+			t.Fatal("nothing may be sent when the keys are not read")
+		}
+	}
+}
+
+func TestAReplicaHoldingTooManyEntriesIsBehindAtOnce(t *testing.T) {
+	f := newSignedFixture(t)
+	f.clients[4].mode = "stuck"
+	p, _ := f.producer(t, true)
+	p.Timeout = 5 * time.Second
+	p.pending[f.replicas[4].Name].Store(MaxWaiting) // the lane already holds the maximum
+	start := time.Now()
+	res, _ := p.Append(context.Background(), f.entry, f.sig, f.ct)
+	if time.Since(start) > 2*time.Second {
+		t.Fatal("a replica at its waiting limit must be reported behind at once (QG60)")
+	}
+	_ = res
+	if f.clients[4].calls.Load() != 0 {
+		t.Fatal("a replica at its waiting limit must not be sent the entry")
+	}
+}
+
+func TestClockFarFromTheChainRefusesToRun(t *testing.T) {
+	f := newSignedFixture(t)
+	p, _ := f.producer(t, true)
+	if err := p.CheckClock(time.Now().Add(-time.Hour), 5*time.Minute); err == nil {
+		t.Fatal("a clock an hour off the finalized block must refuse to run")
+	}
+	if err := p.CheckClock(time.Now(), 5*time.Minute); err != nil {
+		t.Fatalf("a clock in step must run: %v", err)
+	}
+}
+
+func TestDuplicateReplicaNameRefuses(t *testing.T) {
+	f := newSignedFixture(t)
+	same := append([]SignedReplica(nil), f.replicas...)
+	same[1].Name = same[0].Name
+	if _, err := NewSignedProducer(true, f.genesis, []byte("q"), 1, same, SignedW, f.pins, f.keys); err == nil {
+		t.Fatal("two replicas with one name must be refused (QG53)")
+	}
+}

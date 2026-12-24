@@ -521,14 +521,15 @@ func (n *Node) doAppend(msg []byte, _ callerauth.Request) (proto.Message, error)
 // signConfirmation fills the signed fields of an append reply. Without a signer, or
 // when the node may not confirm, the fields stay empty and the reply never votes.
 func (n *Node) signConfirmation(resp *queuev1.AppendResponse, e queueentry.Entry) {
-	if n.cfg.Signer == nil {
+	if n.cfg.Signer == nil || n.cfg.Certificate == nil {
+		// Without the certificate the node does not know which provider it signs for (QG47).
 		return
 	}
 	hash, err := queueentry.EntryHash(e)
 	if err != nil {
 		return
 	}
-	st, sig, err := n.cfg.Signer.SignConfirmation(n.cfg.Genesis, hash, e.Sequence, true, n.cfg.Store.CaughtUp())
+	st, sig, err := n.cfg.Signer.SignConfirmation(n.cfg.Genesis, n.cfg.Certificate.Provider, hash, e.Sequence, true, n.cfg.Store.CaughtUp())
 	if err != nil {
 		return
 	}
