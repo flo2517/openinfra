@@ -13,7 +13,7 @@ use agent_core::observation::{DockerTime, Record, Stream};
 
 use crate::granted_store::{Backoff, Expiry, GrantedStore, Putter};
 use crate::observation_chain::{BatchWriter, ChainError};
-use crate::observation_pipeline::write_marker;
+use crate::observation_pipeline::{read_marker, reserve_marker, resume_from, write_marker};
 use crate::observation_pipeline::{
     spawn_with_heads, HeightSource, Offer, PipelineConfig, PipelineError, PipelineSender,
     PipelineSlots, Running,
@@ -58,6 +58,9 @@ pub struct LeaseLogSession {
     /// The next sequence number of each stream (stdout, stderr). Shared by every container of the
     /// lease, so the numbers go on across containers and restarts (SG52).
     numbers: [AtomicU64; 2],
+    /// The highest number each stream may issue, as the marker reserves it (SG52). Held while a
+    /// number is issued, so no number goes out unreserved.
+    reserved: Mutex<[u64; 2]>,
     /// Each stream's index in `numbers` and its marker file, for the bound's exact count (SG52).
     markers: Vec<(usize, std::path::PathBuf)>,
     store: Arc<GrantedStore>,
@@ -96,10 +99,18 @@ where
             return Err(SessionError::Writer(error));
         }
     };
+    // Where each stream resumes: after the last recorded line, or past what a killed run may have
+    // issued (SG52). The pipeline declares the same range from the same marker.
     let mut numbers = [0u64; 2];
     for stream_writer in &writers {
         if let Some(index) = stream_index(stream_writer.stream) {
-            numbers[index] = stream_writer.writer.next_sequence();
+            let previous = read_marker(&stream_writer.marker);
+            numbers[index] = resume_from(
+                previous,
+                stream_writer.stream,
+                stream_writer.writer.next_sequence(),
+            )
+            .start;
         }
     }
     let markers = writers
@@ -110,6 +121,7 @@ where
         .collect();
     let mut session = LeaseLogSession {
         numbers: [AtomicU64::new(numbers[0]), AtomicU64::new(numbers[1])],
+        reserved: Mutex::new(numbers),
         markers,
         store,
         running: Vec::new(),
@@ -138,8 +150,22 @@ where
             }
         }
     }
+    // The reservations of this run are written once the pipelines are running: from here each
+    // stream's numbers below the marker's reservation are the only ones this run may issue (SG52).
+    for (index, path) in &session.markers {
+        let start = session.numbers[*index].load(Ordering::SeqCst);
+        if let Err(error) = reserve_marker(path, start) {
+            session.stop();
+            return Err(SessionError::Writer(error));
+        }
+        session.reserved.lock().unwrap_or_else(|p| p.into_inner())[*index] = start;
+    }
     Ok(Some(session))
 }
+
+/// How many numbers one reservation covers (SG52). A kill loses at most this many issued numbers
+/// beyond what was sealed, all declared in one unknown-count gap.
+const RESERVE_BLOCK: u64 = 256;
 
 /// The slot of a log stream in a session's numbers. Metrics are not logs, so they have none.
 fn stream_index(stream: Stream) -> Option<usize> {
@@ -162,7 +188,22 @@ impl LeaseLogSession {
         payload: Vec<u8>,
     ) -> Option<u64> {
         let index = stream_index(stream)?;
-        let sequence = self.numbers[index].fetch_add(1, Ordering::SeqCst);
+        let mut reserved = self.reserved.lock().ok()?;
+        let sequence = self.numbers[index].load(Ordering::SeqCst);
+        if sequence >= reserved[index] {
+            // Reserve a block before its first number goes out. A marker that cannot be written
+            // refuses the line: no number is used for it.
+            let path = self
+                .markers
+                .iter()
+                .find(|(i, _)| *i == index)
+                .map(|(_, path)| path)?;
+            let to = sequence.saturating_add(RESERVE_BLOCK);
+            reserve_marker(path, to).ok()?;
+            reserved[index] = to;
+        }
+        self.numbers[index].store(sequence + 1, Ordering::SeqCst);
+        drop(reserved);
         let record = Record {
             stream,
             sequence,
@@ -342,6 +383,8 @@ impl<T> SessionRegistry<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::observation_pipeline::{Marker, Resume};
+    use agent_core::observation::GapRecord;
     use std::time::{Duration, Instant};
 
     use agent_core::composite::{CompositeKeyPair, ParamSet};
@@ -578,5 +621,92 @@ mod tests {
             None
         );
         session.stop();
+    }
+
+    #[tokio::test]
+    async fn a_block_is_reserved_before_its_first_number_goes_out() {
+        let dir = tempfile::tempdir().unwrap();
+        create_stream(dir.path(), LEASE, Stream::Stdout).unwrap();
+        let (recipient, _secret) = generate_keypair().unwrap();
+        let signer = Arc::new(CompositeKeyPair::generate(ParamSet::Composite65).unwrap());
+        let slots = PipelineSlots::new(4);
+        let marker = dir.path().join("marker");
+        let session = start_session(spec(true, true, NeverAnswers), &slots, |store| {
+            let writer = BatchWriter::open(
+                store,
+                dir.path().to_path_buf(),
+                true,
+                recipient.clone(),
+                GENESIS,
+                Arc::clone(&signer),
+            )?;
+            Ok(vec![StreamWriter {
+                stream: Stream::Stdout,
+                writer,
+                marker: marker.clone(),
+            }])
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(read_marker(&marker).reserved_to, Some(0));
+        session.offer_line(Stream::Stdout, 1_000, None, b"one".to_vec());
+        assert_eq!(read_marker(&marker).reserved_to, Some(256));
+        for _ in 0..300 {
+            session.offer_line(Stream::Stdout, 1_000, None, b"more".to_vec());
+        }
+        assert_eq!(read_marker(&marker).reserved_to, Some(512));
+        session.stop();
+    }
+
+    #[test]
+    fn a_clean_end_resumes_after_its_last_offered_line_with_an_exact_count() {
+        let previous = Marker {
+            exact: true,
+            last_offered: Some(19),
+            reserved_to: None,
+        };
+        let resume = resume_from(previous, Stream::Stdout, 15);
+        assert_eq!(resume.start, 20);
+        assert_eq!(
+            resume.gap,
+            Some(GapRecord {
+                stream: Stream::Stdout,
+                first_sequence: 15,
+                last_sequence: 19,
+                dropped_records: 5,
+                dropped_bytes: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn a_killed_run_resumes_past_its_reservation_with_an_unknown_gap() {
+        let previous = Marker {
+            exact: false,
+            last_offered: None,
+            reserved_to: Some(256),
+        };
+        let resume = resume_from(previous, Stream::Stdout, 200);
+        assert_eq!(resume.start, 256);
+        let gap = resume.gap.expect("the reserved range is declared");
+        assert!(gap.is_unknown());
+        assert_eq!((gap.first_sequence, gap.last_sequence), (200, 255));
+    }
+
+    #[test]
+    fn a_killed_run_with_nothing_reserved_beyond_the_chain_has_no_gap() {
+        let previous = Marker {
+            exact: false,
+            last_offered: None,
+            reserved_to: Some(200),
+        };
+        let resume = resume_from(previous, Stream::Stdout, 200);
+        assert_eq!(
+            resume,
+            Resume {
+                start: 200,
+                gap: None
+            }
+        );
     }
 }
