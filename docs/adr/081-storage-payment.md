@@ -103,6 +103,11 @@ person can hold several. A count alone does not meet the second condition.
 governance (ADR-049), needs at least 5 of them, and stays off until a governance vote turns it on, after the
 people behind those 5 have been checked.
 
+**If one person holds all five,** the count is met and the chain sees nothing wrong. What the proposal puts
+in the way is that pay is off: it is asked for only once the repository owner has checked that five different
+people hold the seats. A seat is given only to a person checked the same way, because whoever holds most of
+the seats also wins that vote.
+
 This has to be settled before any storage pay (issue #1355).
 
 ## Consequences
