@@ -116,7 +116,7 @@ log "PQ13 proof: the third tenant reached RUNNING ${fast_waited} s after its sub
 
 # The hung pulls now end on their own. Each must fail with the first-event error, about 30 s after
 # its first attempt, and not by a cancel from this suite (the cleanup runs after these checks).
-slow_gave_up() { [[ "$(state_of "$(slow_key_for "$1")" "${slow_ids[$1]}")" == FAILED ]]; }
+slow_gave_up() { [[ "$(state_of "$slow_key_1" "${slow_ids[$1]}")" == FAILED ]]; }
 cp_container="$(service_container_id control-plane)"
 for i in "${!slow_ids[@]}"; do
   wid="${slow_ids[$i]}"
