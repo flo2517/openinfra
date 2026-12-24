@@ -60,3 +60,135 @@ pub fn check_live(
     }
     Ok(body.expiry_height)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_chain::image_layers_part::NodeEntry;
+    use agent_storage::storagev1::WriteGrant;
+    use serde_json::Value;
+
+    /// The shared vectors: the accepted grant of the test writer (sdk/vectors/storage-write-grant.json).
+    fn vectors() -> Value {
+        serde_json::from_str(include_str!(
+            "../../../../sdk/vectors/storage-write-grant.json"
+        ))
+        .expect("the vectors are JSON")
+    }
+
+    fn hex_bytes(value: &Value) -> Vec<u8> {
+        hex::decode(value.as_str().expect("a hex string")).expect("hex")
+    }
+
+    /// The part around the accepted grant: lease 42, agent a1…, three nodes, expiry 123456.
+    fn accepted_part() -> LogGrantPart {
+        let vectors = vectors();
+        let case = vectors["cases"]
+            .as_array()
+            .expect("cases")
+            .iter()
+            .find(|case| case["expect"] == "ok")
+            .expect("an accepted case");
+        let nodes = vectors["terms"]["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .map(|node| NodeEntry {
+                account: hex_bytes(node).try_into().expect("32 bytes"),
+                address: "127.0.0.1:9".to_string(),
+            })
+            .collect();
+        LogGrantPart {
+            not_after_unix: 2_000_000_000,
+            grant: WriteGrant {
+                body: hex_bytes(&case["body"]),
+                public_key: hex_bytes(&vectors["public_key"]),
+                signature: hex_bytes(&case["signature"]),
+            },
+            nodes,
+            recipient: vec![0; 32],
+        }
+    }
+
+    fn agent() -> [u8; 32] {
+        hex_bytes(&vectors()["terms"]["agent"])
+            .try_into()
+            .expect("32 bytes")
+    }
+
+    const LEASE: u64 = 42;
+    const EXPIRY: u64 = 123_456;
+    const NOW: u64 = 1_900_000_000;
+
+    #[test]
+    fn a_live_grant_is_accepted_below_its_expiry_height() {
+        let part = accepted_part();
+        assert_eq!(
+            check_live(&part, LEASE, &agent(), Some(EXPIRY - 1), NOW),
+            Ok(EXPIRY)
+        );
+    }
+
+    #[test]
+    fn a_grant_is_expired_at_its_expiry_height() {
+        let part = accepted_part();
+        assert_eq!(
+            check_live(&part, LEASE, &agent(), Some(EXPIRY), NOW),
+            Err(GrantRefusal::Expired)
+        );
+    }
+
+    #[test]
+    fn no_finalized_height_means_no_write() {
+        let part = accepted_part();
+        assert_eq!(
+            check_live(&part, LEASE, &agent(), None, NOW),
+            Err(GrantRefusal::NoFinalizedHeight)
+        );
+    }
+
+    #[test]
+    fn the_clock_can_only_shorten_the_grant() {
+        let mut part = accepted_part();
+        part.not_after_unix = 1_000;
+        assert_eq!(
+            check_live(&part, LEASE, &agent(), Some(1), NOW),
+            Err(GrantRefusal::Expired)
+        );
+    }
+
+    #[test]
+    fn a_grant_for_another_lease_or_agent_is_refused() {
+        let part = accepted_part();
+        assert_eq!(
+            check_live(&part, LEASE + 1, &agent(), Some(1), NOW),
+            Err(GrantRefusal::OtherLease)
+        );
+        let mut other = agent();
+        other[0] ^= 1;
+        assert_eq!(
+            check_live(&part, LEASE, &other, Some(1), NOW),
+            Err(GrantRefusal::OtherAgent)
+        );
+    }
+
+    #[test]
+    fn fewer_than_a_write_quorum_of_nodes_is_refused() {
+        let mut part = accepted_part();
+        part.nodes.truncate(WRITE_QUORUM - 1);
+        assert_eq!(
+            check_live(&part, LEASE, &agent(), Some(1), NOW),
+            Err(GrantRefusal::NotEnoughNodes)
+        );
+    }
+
+    #[test]
+    fn a_changed_grant_is_refused_by_its_signature() {
+        let mut part = accepted_part();
+        part.grant.body[0] ^= 1;
+        assert!(matches!(
+            check_live(&part, LEASE, &agent(), Some(1), NOW),
+            Err(GrantRefusal::Invalid(_))
+        ));
+    }
+}
