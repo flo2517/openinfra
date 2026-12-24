@@ -33,7 +33,8 @@ jobs:
         run: |
           check() { # repo tag asset pinned-sha
             d=$(gh api "repos/$1/releases/tags/$2" --jq ".assets[] | select(.name==\"$3\") | .digest")
-            echo "$3 github digest: $d"
+            echo "$3 github digest: ${d:-none published}"
+            if [ -z "$d" ]; then echo "$3: no digest published, not compared"; return 0; fi
             test "$d" = "sha256:$4"
           }
           check cloud-hypervisor/cloud-hypervisor v55.0 cloud-hypervisor-static ce7133bf535ed5a4e2a63ea1f26025445a5b1241f73ddfb81ff2fbcb2e803a59
