@@ -243,7 +243,7 @@ dev-up:
 	# its gRPC port (the healthcheck) -- and the bounded wait proves the
 	# promise: the Agent healthy AND a provider ACTIVE in Postgres (the
 	# authoritative store -- NODE_STATUS_ACTIVE = 2).
-	@identity_file="$(CURDIR)/deployments/local/agent${OPENINFRA_AGENT_STATE_SUFFIX:-}/identity.key"; \
+	@identity_file="$(CURDIR)/deployments/local/agent$${OPENINFRA_AGENT_STATE_SUFFIX:-}/identity.key"; \
 	i=0; \
 	while [ ! -s "$$identity_file" ] && [ $$i -lt 30 ]; do sleep 2; i=$$((i + 1)); done; \
 	if [ ! -s "$$identity_file" ]; then \
@@ -262,7 +262,7 @@ dev-up:
 		step_output=$$(docker run --rm --network host --user "$$(id -u):$$(id -g)" \
 			-v "$$bond_work:/work" \
 			-v "$$identity_file:/work/identity.key:ro" \
-			-v "$(CURDIR)/deployments/local/agent${OPENINFRA_AGENT_STATE_SUFFIX:-}/.openinfra-state:/work/state" \
+			-v "$(CURDIR)/deployments/local/agent$${OPENINFRA_AGENT_STATE_SUFFIX:-}/.openinfra-state:/work/state" \
 			-w /work \
 			--entrypoint /usr/local/bin/openinfra-agent \
 			"$$agent_image" $$step 2>&1); \
@@ -334,7 +334,7 @@ dev-up:
 		echo "dev-up: rerun \`make dev-up\` once the cause is addressed; no need to \`make dev-clean\` first." >&2; \
 		exit 1; \
 	fi; \
-	if [ "$(AGENT_CHAIN_MODE)" != "off" ] && ! grep -q '^  chain_mode: $(AGENT_CHAIN_MODE)$$' "$(CURDIR)/deployments/local/agent/config.yaml"; then \
+	if [ "$(AGENT_CHAIN_MODE)" != "off" ] && ! grep -q '^  chain_mode: $(AGENT_CHAIN_MODE)$$' "$(CURDIR)/deployments/local/agent$${OPENINFRA_AGENT_STATE_SUFFIX:-}/config.yaml"; then \
 		echo "dev-up: the compose Provider Agent is ACTIVE, but its config does not read chain_mode $(AGENT_CHAIN_MODE) (deployments/local/agent/config.yaml)." >&2; \
 		exit 1; \
 	fi; \
@@ -366,7 +366,11 @@ dev-clean:
 	# The next dev-up makes a new funder. Its account is in the genesis state,
 	# so the new chain has a genesis hash of its own: with the old one, signed
 	# messages and the Agent's records of the old chain would still fit it.
-	rm -f deployments/local/certs/funder-key.pem deployments/local/certs/funder-public.hex
+	@if [ "$(OPENINFRA_PORT_OFFSET)" = "0" ]; then \
+		rm -f deployments/local/certs/funder-key.pem deployments/local/certs/funder-public.hex; \
+	else \
+		echo "dev-clean: offset $(OPENINFRA_PORT_OFFSET): the funder key is shared with the default stack and is kept."; \
+	fi
 
 e2e:
 	test -x tests/e2e/run.sh
