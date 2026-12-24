@@ -9427,7 +9427,8 @@ mod tests {
         let directory = tempfile::tempdir().expect("directory");
         let engine = Arc::new(FakeEngine::default());
         let executor = tenant_executor(engine.clone(), directory.path());
-        let (workload_id, _id) = a_failed_tenant_workload(&engine, &executor, ruled_request()).await;
+        let (workload_id, _id) =
+            a_failed_tenant_workload(&engine, &executor, ruled_request()).await;
         engine.ruled.lock().expect("ruled").clear();
         engine.limited.lock().expect("limited").clear();
         let owner = tenant(1).account();
