@@ -45,10 +45,13 @@ Host B needs a distribution at least as recent as host A's: the binaries are cop
 The node's RPC (9944) and the Agents' gRPC (50131) listen on loopback only. Host A must also be
 able to reach `<A>` itself (true when the address is on its interface, as on most rented servers).
 
-**Open these ports to the other machine only.** This is a development chain: its block producer
-signs with the public `//Alice` key, so anyone who reaches port 30333 can take part in it, and the
-mailbox is a test one over plain http (what it holds is sealed to its recipient). For
-example, with `ufw` on host A (and the matching UDP rule on host B):
+**These ports are for the other machine only.** This is a development chain: its block producer
+signs with the public `//Alice` key, so whoever reaches port 30333 can take part in it, and the
+mailbox is a test one over plain http (what it holds is sealed to its recipient). While it runs,
+the script drops whatever reaches ports 30333 and 28099 of host A from anywhere but `<B>` and host
+A itself (an nftables table, `openinfra_two_host`, that `down` removes). `<B>` must therefore be
+the address host A sees host B come from. A firewall that already refuses incoming traffic still
+has to let host B in, for example with `ufw` on host A (and the matching UDP rule on host B):
 
 ```bash
 sudo ufw allow from <B> to any port 30333 proto tcp
@@ -108,7 +111,7 @@ tests/two-host/k8.sh down --peer user@B
 
 It stops the processes the run started, removes its workload containers and the Agent's
 `openinfra-isolated` network, the helpers' `/run/openinfra-two-host`, the `openinfra_isolation`
-nftables table if the run created it, the firewall rule of row 5 and `/var/tmp/openinfra-two-host`
+nftables table if the run created it, the table `openinfra_two_host`, the firewall rule of row 5 and `/var/tmp/openinfra-two-host`
 on both machines.
 
 What stays, to remove by hand if wanted: the Docker images it pulled, the binaries in
