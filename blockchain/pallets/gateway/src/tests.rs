@@ -147,6 +147,46 @@ fn deregister_releases_exactly_the_held_bond() {
 }
 
 #[test]
+fn an_update_replaces_the_endpoint_and_key_and_leaves_the_bond() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        set_bond(10);
+        assert_noop!(
+            Gateway::update(RuntimeOrigin::signed(1), endpoint(b"b:2"), [8; 32]),
+            Error::<Test>::NotRegistered
+        );
+        assert_ok!(Gateway::register(
+            RuntimeOrigin::signed(1),
+            endpoint(b"a:1"),
+            KEY
+        ));
+        set_bond(50);
+        assert_noop!(
+            Gateway::update(RuntimeOrigin::signed(1), endpoint(b""), [8; 32]),
+            Error::<Test>::EmptyEndpoint
+        );
+        assert_ok!(Gateway::update(
+            RuntimeOrigin::signed(1),
+            endpoint(b"b:2"),
+            [8; 32]
+        ));
+        let record = Gateways::<Test>::get(1).expect("registered");
+        assert_eq!(record.endpoint, endpoint(b"b:2"));
+        assert_eq!(record.transport_key, [8; 32]);
+        assert_eq!((record.bond, held(1)), (10, 10));
+        System::assert_last_event(
+            Event::GatewayUpdated {
+                gateway: 1,
+                transport_key: [8; 32],
+            }
+            .into(),
+        );
+        assert_ok!(Gateway::deregister(RuntimeOrigin::signed(1)));
+        assert_eq!(held(1), 0);
+    });
+}
+
+#[test]
 fn deregister_without_a_registration_is_refused() {
     new_test_ext().execute_with(|| {
         assert_noop!(

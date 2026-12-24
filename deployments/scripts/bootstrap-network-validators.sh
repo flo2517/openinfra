@@ -47,7 +47,7 @@ FUND_AMOUNT=$((VALIDATOR_STAKE + VALIDATOR_FEE_FLOAT))
 # Issue #312 (bridge-signer nonce contention): the funding transfers below
 # sign with the dev FUNDER key -- the dedicated genesis-endowed account
 # generate-dev-certs.sh generates next to the bridge key -- not with the
-# bridge/sudo key, so funding no longer races the Control Plane's own
+# bridge key, so funding no longer races the Control Plane's own
 # bridge-key submissions for one account's nonce sequence. The funder is
 # an ordinary account (no sudo, no pallet origin); the chain spec endows
 # its public half at genesis (OPENINFRA_DEV_FUNDER_PUBLIC_KEY_FILE).

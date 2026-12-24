@@ -93,17 +93,18 @@ node_net="$(docker inspect --format '{{range $k,$v := .NetworkSettings.Networks}
 fresh_name="e2e-84-fresh-$RANDOM$RANDOM"
 register_cleanup "docker rm -f $fresh_name >/dev/null 2>&1 || true"
 register_cleanup "docker logs --tail 300 $fresh_name >&2 2>&1 || true"
-# The genesis of openinfra-dev is built from three dev key files (sudo, funder,
-# governance members), and the node refuses to start without them (its chain
+# The genesis of openinfra-dev is built from four dev key files (sudo, bridge,
+# funder, governance members), and the node refuses to start without them (its chain
 # spec reads them from OPENINFRA_DEV_*_FILE). The full node must build the same
 # genesis as the authority, so it gets the same files, mounted and named the
 # way export-agent-chain-spec.sh mounts them. Run 51285943474 showed the node
 # exiting at start with "OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE is required".
 chain_key_dir="$repo_root/deployments/local/chain"
-sudo_key_file="${OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE:-$chain_key_dir/bridge-public.hex}"
+sudo_key_file="${OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE:-$chain_key_dir/sudo-public.hex}"
+bridge_key_file="${OPENINFRA_DEV_BRIDGE_PUBLIC_KEY_FILE:-$chain_key_dir/bridge-public.hex}"
 funder_key_file="${OPENINFRA_DEV_FUNDER_PUBLIC_KEY_FILE:-$chain_key_dir/funder-public.hex}"
 members_file="${OPENINFRA_DEV_GOVERNANCE_MEMBERS_FILE:-$chain_key_dir/governance-members.hex}"
-for key_file in "$sudo_key_file" "$funder_key_file" "$members_file"; do
+for key_file in "$sudo_key_file" "$bridge_key_file" "$funder_key_file" "$members_file"; do
   [[ -f "$key_file" ]] || fail "row 2: genesis key file not found: $key_file (the authority's genesis needs it)"
 done
 # The image's entrypoint is the authority script (it needs a seed), so the
@@ -112,9 +113,11 @@ done
 # runs as a non-root user, so the base path is under /tmp (/data is not writable).
 docker run -d --name "$fresh_name" --network "$node_net" -p 127.0.0.1::9944 \
   -e OPENINFRA_DEV_SUDO_PUBLIC_KEY_FILE=/run/sudo-key.hex \
+  -e OPENINFRA_DEV_BRIDGE_PUBLIC_KEY_FILE=/run/bridge-key.hex \
   -e OPENINFRA_DEV_FUNDER_PUBLIC_KEY_FILE=/run/funder-key.hex \
   -e OPENINFRA_DEV_GOVERNANCE_MEMBERS_FILE=/run/governance-members.hex \
   -v "$sudo_key_file:/run/sudo-key.hex:ro" \
+  -v "$bridge_key_file:/run/bridge-key.hex:ro" \
   -v "$funder_key_file:/run/funder-key.hex:ro" \
   -v "$members_file:/run/governance-members.hex:ro" \
   -e BOOT="/dns4/blockchain-node/tcp/30333/p2p/$peer_id" \

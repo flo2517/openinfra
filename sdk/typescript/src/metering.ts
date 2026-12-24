@@ -1,12 +1,15 @@
 // The bytes a provider Agent signs for a metering statement (ADR-029 §6), so
 // that a tenant can check a statement itself. The six counters are totals
-// since the lease began, not figures for the period alone (Amendment 1).
+// since the lease began, not figures for the period alone (Amendment 1). The
+// genesis hash binds a statement to its chain (Amendment 3).
 
 import { concat } from "./bytes.js";
 
-const DOMAIN = "openinfra-metering-v2\0";
+const DOMAIN = "openinfra-metering-v3\0";
 
 export interface MeteringStatement {
+  /** Genesis block hash of the lease's chain, 32 bytes. */
+  genesisHash: Uint8Array;
   workloadId: string;
   leaseId: string;
   sequence: bigint;
@@ -46,8 +49,12 @@ function lengthPrefixed(text: string): Uint8Array {
 }
 
 export function meteringSignedBytes(statement: MeteringStatement): Uint8Array {
+  if (statement.genesisHash.length !== 32) {
+    throw new RangeError("a genesis hash is 32 bytes");
+  }
   return concat(
     new TextEncoder().encode(DOMAIN),
+    statement.genesisHash,
     lengthPrefixed(statement.workloadId),
     lengthPrefixed(statement.leaseId),
     u64be(statement.sequence),

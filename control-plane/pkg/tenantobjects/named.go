@@ -1,9 +1,11 @@
 package tenantobjects
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -217,4 +219,33 @@ func (s *Store) DeleteNamed(ctx context.Context, address NodeAddress, names []st
 		startAfter = max(listed[len(listed)-1].Name, justBefore(wanted[next]))
 	}
 	return deleted, report(nil)
+}
+
+// CheckNamedIDs checks, before anything is deleted, that the node holds the bytes the tenant has for
+// each name: want maps an object name to the blob id of its local bytes. A name the node lists with
+// another id is an error; a name the node does not list is left for the deletion to report (SG28).
+func (s *Store) CheckNamedIDs(ctx context.Context, address NodeAddress, want map[string]Hash) error {
+	prefixes := map[string]bool{}
+	for name := range want {
+		prefixes[name[:strings.LastIndex(name, "/")+1]] = true
+	}
+	for _, prefix := range slices.Sorted(maps.Keys(prefixes)) {
+		startAfter := ""
+		for {
+			page, err := s.ListNamed(ctx, address, prefix, startAfter)
+			if err != nil {
+				return fmt.Errorf("check the names of %s on %s: %w", prefix, address, err)
+			}
+			for _, object := range page.Objects {
+				if id, ok := want[object.Name]; ok && !bytes.Equal(object.BlobID, id[:]) {
+					return fmt.Errorf("%s holds other bytes under %s than the tenant's: nothing is deleted", address, object.Name)
+				}
+				startAfter = object.Name
+			}
+			if !page.More || len(page.Objects) == 0 {
+				break
+			}
+		}
+	}
+	return nil
 }
