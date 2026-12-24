@@ -85,6 +85,30 @@ pub fn advance(before: &Positions, records: &[Record], stamps: &[Option<LineStam
     after
 }
 
+/// The position of one line after `previous`, the last line of its container and stream (SG59). The
+/// same rule as [`advance`]: a line at the same time counts on, any other line starts at one.
+pub fn position_after(
+    previous: Option<&LinePos>,
+    time: DockerTime,
+    stream: agent_core::observation::Stream,
+    payload: &[u8],
+) -> LinePos {
+    let stream_index = match stream {
+        agent_core::observation::Stream::Stdout => 0,
+        agent_core::observation::Stream::Stderr => 1,
+        agent_core::observation::Stream::Metrics => 2,
+    };
+    let count = match previous {
+        Some(pos) if pos.time == time => pos.count + 1,
+        _ => 1,
+    };
+    LinePos {
+        time,
+        count,
+        hash: line_hash(time, stream_index, payload),
+    }
+}
+
 /// The positions file: the positions before and after the newest batch, with the recorded
 /// sequence each one matches.
 #[derive(Debug, Clone, PartialEq, Eq)]
