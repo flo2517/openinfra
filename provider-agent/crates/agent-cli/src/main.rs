@@ -12,6 +12,7 @@ mod ingress_glue;
 mod lease_records;
 mod log_grant;
 mod log_observer;
+mod log_starter;
 mod mesh;
 mod mtls;
 mod network_mailboxes;

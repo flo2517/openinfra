@@ -62,7 +62,7 @@ pub fn check_live(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use agent_chain::image_layers_part::NodeEntry;
     use agent_storage::storagev1::WriteGrant;
@@ -81,7 +81,7 @@ mod tests {
     }
 
     /// The part around the accepted grant: lease 42, agent a1…, three nodes, expiry 123456.
-    fn accepted_part() -> LogGrantPart {
+    pub(crate) fn accepted_part() -> LogGrantPart {
         let vectors = vectors();
         let case = vectors["cases"]
             .as_array()
@@ -110,15 +110,15 @@ mod tests {
         }
     }
 
-    fn agent() -> [u8; 32] {
+    pub(crate) fn agent() -> [u8; 32] {
         hex_bytes(&vectors()["terms"]["agent"])
             .try_into()
             .expect("32 bytes")
     }
 
-    const LEASE: u64 = 42;
-    const EXPIRY: u64 = 123_456;
-    const NOW: u64 = 1_900_000_000;
+    pub(crate) const LEASE: u64 = 42;
+    pub(crate) const EXPIRY: u64 = 123_456;
+    pub(crate) const NOW: u64 = 1_900_000_000;
 
     #[test]
     fn a_live_grant_is_accepted_below_its_expiry_height() {
