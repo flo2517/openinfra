@@ -239,3 +239,30 @@ func TestSubmitGroupRefusesAChainWithSchedulingSwitchedOff(t *testing.T) {
 		t.Fatalf("nothing may be submitted while scheduling is off: %v", chain.submitted)
 	}
 }
+
+// The commitment's test vectors, computed independently with SHA-256 over the
+// domain tag ("openinfra-replica-group-v1" and one NUL byte, 27 bytes), a one-byte
+// replica count, and each 32-byte spec hash in replica order.
+func TestGroupCommitmentMatchesTheIndependentVectors(t *testing.T) {
+	a := [32]byte{}
+	b := [32]byte{}
+	for i := range a {
+		a[i] = 0x11
+		b[i] = 0x22
+	}
+	cases := []struct {
+		name   string
+		hashes [][32]byte
+		want   string
+	}{
+		{"one replica", [][32]byte{a}, "939b524fa2dacf3cdfdde05624c854973febec7010bc54d47e562778aca67c89"},
+		{"two replicas", [][32]byte{a, b}, "9ebb5e8869187db34ee6b00ca557c531ec4bc24513d4303418316e4229573110"},
+		{"two replicas, swapped", [][32]byte{b, a}, "7928b47ad6cf979469ac4f81cdcfacb8749062b2029c17e19d3b1892733a23fa"},
+	}
+	for _, c := range cases {
+		got := GroupCommitment(c.hashes)
+		if hex.EncodeToString(got[:]) != c.want {
+			t.Fatalf("%s: got %x, want %s", c.name, got, c.want)
+		}
+	}
+}

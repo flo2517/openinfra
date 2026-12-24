@@ -183,7 +183,7 @@ func runScheduleGroup(args []string, out, errOut io.Writer) error {
 	fmt.Fprintf(out, "locators:      %s\n", strings.Join(locators, ", "))
 	fmt.Fprintf(out, "deposit:       %d per replica, %d in total (held per lease, released when the lease ends)\n", perReplica, total)
 	fmt.Fprintf(out, "free balance:  %d\n", free)
-	fmt.Fprintln(out, "transaction fee: not shown (this client does not compute the runtime's fee)")
+	fmt.Fprintln(out, "transaction fee: added by the chain on top of the deposit; not shown (this client does not compute it)")
 	if free < total {
 		return fmt.Errorf("the free balance %d cannot hold the %d deposit: fund the account first (tenantctl balance; deployments/scripts/fund-dev-providers.sh)", free, total)
 	}

@@ -1,10 +1,12 @@
 package blockchainbridge
 
 // ADR-038 Amendment 1 (ADR-056 Phase 1): the Go mirror of pallet-scheduling's
-// schedule_replica_group call encoding. Encoding only. This bridge does not
-// submit replica groups yet: the runtime call is not on a live chain until the
-// runtime PR lands, and the submission path waits for that. The encoder is
-// pinned by a golden vector so the layout cannot drift silently.
+// schedule_replica_group call encoding. The runtime call is live (spec 36 added
+// it; main is at spec 42). This file encodes the call and reads the group record.
+// The tenant client submits groups (pkg/tenantclient's SubmitGroup, tenantctl
+// schedule-group). This Control Plane bridge does not submit groups yet
+// (ScheduleReplicaGroup is not wired into the orchestrator). The encoder is pinned
+// by a golden vector so the layout cannot drift silently.
 //
 // Call layout (pallet-scheduling's #[pallet::call_index(5)]):
 //
