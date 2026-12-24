@@ -135,6 +135,15 @@ func runImages(args []string, stdout, stderr io.Writer) error {
 		if err := checkConfigDiffIDs(configPath, len(layers)); err != nil {
 			return err
 		}
+		diffIDs, err := configDiffIDs(configPath)
+		if err != nil {
+			return err
+		}
+		// The layers are checked by value and put in the image's order before anything is pushed.
+		layers, err = orderLayersByDiffIDs(layers, diffIDs)
+		if err != nil {
+			return err
+		}
 		pushed = append([]imagelayers.Layer{*configLayer}, layers...)
 	}
 	manifest, err := imagelayers.PushLayers(ctx, objectStoreAdapter{store: store}, pushed, nodes)
