@@ -205,6 +205,19 @@ mod tests {
     }
 
     #[test]
+    fn the_line_ends_at_the_frame_not_after_in_unix_seconds_never_a_block() {
+        let ds = declared();
+        let line = line_for(&ds, 7, [2; 32], Some(&entry()), Some(&container())).unwrap();
+        // The relay's expires is Unix seconds; the declaration's expiry is a block number.
+        assert_eq!(line.expires, ds.not_after as i64);
+        assert_ne!(
+            line.expires, ds.declaration.expiry as i64,
+            "a block number was sent as the end"
+        );
+        assert!(line.expires > 1_000_000_000, "the end is not a Unix time");
+    }
+
+    #[test]
     fn no_registry_entry_or_no_container_means_no_line() {
         let ds = declared();
         assert!(line_for(&ds, 7, [2; 32], None, Some(&container())).is_err());
