@@ -3756,10 +3756,11 @@ impl DockerExecutor {
         }
     }
 
-    /// ADR-044 Amendment 6. The workload is left as a failed one that nothing
+    /// For a disputed lease (ADR-044 Amendment 6) and for `StopKeepingData`.
+    /// The workload is left as a failed one that nothing
     /// starts again: its container and volumes go with [`Self::stop_locked`],
     /// at the tenant's stop or the lease's end, or with the closing.
-    async fn stop_disputed_locked(&self, workload_id: &str) -> Result<()> {
+    async fn stop_keeping_volumes_locked(&self, workload_id: &str) -> Result<()> {
         let mut record = self.state.workload(workload_id)?;
         // Over already, or a stop is under way.
         if !record.phase.consumes_capacity() || record.phase == WorkloadPhase::Stopping {
@@ -3767,7 +3768,7 @@ impl DockerExecutor {
         }
         if agent_core::local_state::is_database_record_id(workload_id) {
             // Its volume outlives the stop (ADR-075 Amendment 1). The retention
-            // counts from the lease's end, not from the dispute.
+            // counts from the lease's end, not from now.
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |duration| duration.as_secs() as i64);
@@ -3789,7 +3790,7 @@ impl DockerExecutor {
         self.erase_secrets(workload_id);
         record.phase = WorkloadPhase::Failed;
         self.save_workload(&record)?;
-        info!(%workload_id, "stopped a workload whose lease is disputed; its data is kept");
+        info!(%workload_id, "stopped a workload for good; its data is kept");
         Ok(())
     }
 
@@ -4528,9 +4529,9 @@ impl Executor for DockerExecutor {
         result
     }
 
-    async fn stop_disputed(&self, workload_id: &str) -> Result<()> {
+    async fn stop_keeping_volumes(&self, workload_id: &str) -> Result<()> {
         let _guard = self.operation_lock.lock().await;
-        self.stop_disputed_locked(workload_id).await
+        self.stop_keeping_volumes_locked(workload_id).await
     }
 
     async fn retire(&self, workload_id: &str) -> Result<bool> {
@@ -4899,9 +4900,11 @@ impl Executor for RoutingExecutor {
         self.executor_for(runtime)?.stop(workload_id).await
     }
 
-    async fn stop_disputed(&self, workload_id: &str) -> Result<()> {
+    async fn stop_keeping_volumes(&self, workload_id: &str) -> Result<()> {
         let runtime = self.runtime_of(workload_id);
-        self.executor_for(runtime)?.stop_disputed(workload_id).await
+        self.executor_for(runtime)?
+            .stop_keeping_volumes(workload_id)
+            .await
     }
 
     async fn retire(&self, workload_id: &str) -> Result<bool> {
@@ -7504,8 +7507,14 @@ mod tests {
             let workload_id = request.workload_id.clone();
             let id = executor.deploy(request).await.expect("deploy");
 
-            executor.stop_disputed(&workload_id).await.expect("stopped");
-            executor.stop_disputed(&workload_id).await.expect("again");
+            executor
+                .stop_keeping_volumes(&workload_id)
+                .await
+                .expect("stopped");
+            executor
+                .stop_keeping_volumes(&workload_id)
+                .await
+                .expect("again");
             executor
                 .enforce_lease_expiry(UNIX_EPOCH + Duration::from_secs(lease_end as u64 - 1))
                 .await

@@ -601,7 +601,10 @@ been read as a promise of two new calls. This amendment says what it requires.
    does not: the container is stopped for good, and its volumes stay until the tenant's stop, the
    ruling or the lease's end, because a dispute is what a tenant opens when a workload went wrong.
    This is accepted by the coordinator under the owner's delegation, 2026-12-24. The provider is not
-   paid for the disk it holds in that time: storage is not measured today, for any workload. A signed "stopped" would decide nothing the lease state does not already
+   paid for the disk it holds in that time: storage is not measured today, for any workload.
+   **The tenant cannot read that data.** The container never starts again, and a snapshot needs an
+   `Active` lease. A tenant that needs its data copies it before it disputes. Every client that offers
+   `dispute_lease` says so before the tenant signs; none offers it today. A signed "stopped" would decide nothing the lease state does not already
    say.
 4. **No new extrinsic, no new storage read.** The Agent's write set stays that of §2 and
    Amendment 1.
