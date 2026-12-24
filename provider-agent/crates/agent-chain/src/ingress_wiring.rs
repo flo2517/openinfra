@@ -21,10 +21,9 @@ use crate::relay_wire::{remove_frame, set_frame, RelayLine};
 pub struct RunningContainer {
     pub name: String,
     pub id: String,
-    /// The address the relay dials: the container's address on this host, host:port.
-    pub dial_addr: String,
-    /// The port the tenant declared inside the container (C).
-    pub container_port: u16,
+    /// The container's one address on its own network, as a literal IP. The port is the declared
+    /// container port C, taken from the declaration, never from here.
+    pub address: String,
 }
 
 pub trait RunningContainers: Send + Sync {
@@ -45,32 +44,42 @@ pub struct SlotPlan {
     pub refused: Vec<String>,
 }
 
-/// The line for one accepted declaration. No registry entry for its gateway, or no running
-/// container, means no line (the coordinator's rule for this wiring).
+/// The line for one accepted declaration (ADR-069 Amendment 5, section 3). The published address
+/// is the Agent's own host:P from its configured range (`published`). The container's address is
+/// the container's literal IP with the declared container port C, which is the declaration's port.
+/// No registry entry for its gateway, or no running container, means no line.
 pub fn line_for(
     ds: &DeclaredSlot,
     lease: u64,
     provider: [u8; 32],
+    published: &str,
     gateway: Option<&GatewayEntry>,
     container: Option<&RunningContainer>,
 ) -> Result<RelayLine, String> {
     let entry = gateway.ok_or("the gateway has no registry entry; no line")?;
     let c = container.ok_or("no container of this lease is running here; no line")?;
-    // RW4: the dial address is a literal ip:port, and its port is the container port.
-    let addr: std::net::SocketAddr = c
-        .dial_addr
+    // RW4: the container is a literal IP, and its port is the declared container port.
+    let ip: std::net::IpAddr = c
+        .address
         .parse()
-        .map_err(|_| "the container's address is not a literal ip:port; no line")?;
-    if addr.port() != c.container_port {
-        return Err("the container's address port is not its declared port; no line".into());
+        .map_err(|_| "the container's address is not a literal IP; no line")?;
+    let container_port = ds.declaration.port;
+    if container_port == 0 {
+        return Err("the declaration names no container port; no line".into());
+    }
+    let published_addr: std::net::SocketAddr = published
+        .parse()
+        .map_err(|_| "the published address is not a literal host:port; no line")?;
+    if published_addr.port() == 0 {
+        return Err("the published port is zero; no line".into());
     }
     let d = &ds.declaration;
     Ok(RelayLine {
         lease,
-        host_port: c.dial_addr.clone(),
-        container: c.name.clone(),
+        host_port: published.to_string(),
+        container: std::net::SocketAddr::new(ip, container_port).to_string(),
         container_id: c.id.clone(),
-        container_port: c.container_port,
+        container_port,
         genesis: d.genesis,
         provider,
         gateway: d.gateway,
@@ -91,6 +100,7 @@ pub fn plan(
     head_block: u64,
     private_key: &PrivateKey,
     floors: &mut SlotFloors,
+    published: &str,
     gateway_entry: &dyn Fn(&[u8; 32]) -> Option<GatewayEntry>,
     containers: &dyn RunningContainers,
 ) -> SlotPlan {
@@ -116,7 +126,14 @@ pub fn plan(
             Ok(ReadOutcome::Declared(ds)) => {
                 let entry = gateway_entry(&ds.declaration.gateway);
                 let container = containers.running(lease);
-                match line_for(&ds, lease, provider, entry.as_ref(), container.as_ref()) {
+                match line_for(
+                    &ds,
+                    lease,
+                    provider,
+                    published,
+                    entry.as_ref(),
+                    container.as_ref(),
+                ) {
                     Ok(line) => out.actions.push(RelayAction::Set(Box::new(line))),
                     Err(why) => out.refused.push(format!("slot {slot}: {why}")),
                 }
@@ -177,6 +194,8 @@ mod tests {
         }
     }
 
+    const PUBLISHED: &str = "203.0.113.7:20443";
+
     fn entry() -> GatewayEntry {
         GatewayEntry {
             transport_key: [0x77; 32],
@@ -188,26 +207,50 @@ mod tests {
         RunningContainer {
             name: "web".into(),
             id: "abc123".into(),
-            dial_addr: "10.0.0.5:8080".into(),
-            container_port: 8080,
+            address: "10.0.0.5".into(),
         }
     }
 
     #[test]
     fn a_declaration_with_its_gateway_and_container_gives_the_line() {
         let ds = declared();
-        let line = line_for(&ds, 7, [2; 32], Some(&entry()), Some(&container())).unwrap();
+        let line = line_for(
+            &ds,
+            7,
+            [2; 32],
+            PUBLISHED,
+            Some(&entry()),
+            Some(&container()),
+        )
+        .unwrap();
         assert_eq!(line.gateway, ds.declaration.gateway);
+        assert_eq!(
+            line.host_port, PUBLISHED,
+            "the published address is the Agent's own host:P"
+        );
+        assert_eq!(
+            line.container,
+            format!("10.0.0.5:{}", ds.declaration.port),
+            "the container is its literal IP with the declared port C"
+        );
+        assert_eq!(line.container_port, ds.declaration.port);
         assert_eq!(line.gateway_key, [0x77; 32]);
         assert_eq!(line.digest, ds.payload_digest);
         assert_eq!(line.expires, 4_000_000_000);
-        assert_eq!(line.container_port, 8080);
     }
 
     #[test]
     fn the_line_ends_at_the_frame_not_after_in_unix_seconds_never_a_block() {
         let ds = declared();
-        let line = line_for(&ds, 7, [2; 32], Some(&entry()), Some(&container())).unwrap();
+        let line = line_for(
+            &ds,
+            7,
+            [2; 32],
+            PUBLISHED,
+            Some(&entry()),
+            Some(&container()),
+        )
+        .unwrap();
         // The relay's expires is Unix seconds; the declaration's expiry is a block number.
         assert_eq!(line.expires, ds.not_after as i64);
         assert_ne!(
@@ -220,8 +263,25 @@ mod tests {
     #[test]
     fn no_registry_entry_or_no_container_means_no_line() {
         let ds = declared();
-        assert!(line_for(&ds, 7, [2; 32], None, Some(&container())).is_err());
-        assert!(line_for(&ds, 7, [2; 32], Some(&entry()), None).is_err());
+        assert!(line_for(&ds, 7, [2; 32], PUBLISHED, None, Some(&container())).is_err());
+        assert!(line_for(&ds, 7, [2; 32], PUBLISHED, Some(&entry()), None).is_err());
+        let named = RunningContainer {
+            address: "web".into(),
+            ..container()
+        };
+        assert!(
+            line_for(&ds, 7, [2; 32], PUBLISHED, Some(&entry()), Some(&named)).is_err(),
+            "RW4: a name is no address"
+        );
+        assert!(line_for(
+            &ds,
+            7,
+            [2; 32],
+            "not-an-address",
+            Some(&entry()),
+            Some(&container())
+        )
+        .is_err());
     }
 
     struct Fixed(Option<RunningContainer>);
@@ -250,6 +310,7 @@ mod tests {
             100,
             &key,
             &mut floors,
+            PUBLISHED,
             &|_| None,
             &Fixed(None),
         );
@@ -284,7 +345,15 @@ mod tests {
         });
         let mine = std::fs::metadata(&path).unwrap().uid();
         let mut conn = connect(&path, mine).unwrap();
-        let line = line_for(&declared(), 7, [2; 32], Some(&entry()), Some(&container())).unwrap();
+        let line = line_for(
+            &declared(),
+            7,
+            [2; 32],
+            PUBLISHED,
+            Some(&entry()),
+            Some(&container()),
+        )
+        .unwrap();
         let actions = vec![
             RelayAction::Set(Box::new(line)),
             RelayAction::Remove {
