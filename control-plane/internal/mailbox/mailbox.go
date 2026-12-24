@@ -429,7 +429,10 @@ type Server struct {
 	// logGrants holds the log-grant parts (ADR-068 Amendment 2), one per lease.
 	// Nil unless ConfigureLogGrants was called.
 	logGrants *LayersStore
-	secrets   *SecretUpdateStore
+	// ingress holds the declaration slots (ADR-069 Amendment 5, section 3a), up to four per
+	// lease. Nil unless ConfigureIngress was called.
+	ingress *IngressStore
+	secrets *SecretUpdateStore
 	// orders is nil unless EnableSnapshotOrders was called: with the route off the
 	// snapshot order mailbox holds nothing and answers 404 like any unknown path.
 	orders *SnapshotOrderStore
@@ -499,6 +502,14 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc(peerRecordsPathBase, s.peerRecords)
 	}
 	mux.HandleFunc("/envelopes/", func(w http.ResponseWriter, r *http.Request) {
+		if leaseID, slot, ok := IngressPath(r.URL.Path); ok {
+			if s.ingress == nil {
+				http.NotFound(w, r)
+				return
+			}
+			s.ingressRoute(w, r, leaseID, slot)
+			return
+		}
 		if strings.HasSuffix(r.URL.Path, LayersPathSuffix) {
 			if s.layers == nil {
 				http.NotFound(w, r)
@@ -726,6 +737,7 @@ func (s *Server) SweepOnce(ctx context.Context) int {
 	deleted := s.sweepSnapshotOrders(ctx, chain)
 	deleted += s.sweepPeerRecords(ctx, chain)
 	deleted += s.sweepLayers(ctx, chain)
+	deleted += s.sweepIngress(ctx, chain)
 	deleted += s.sweepSecretUpdates(ctx, chain)
 	for _, leaseID := range s.store.LeaseIDs() {
 		didDelete, err := s.deleteIfDone(ctx, chain, leaseID)

@@ -713,16 +713,22 @@ pub struct ChainSettings {
     #[serde(default = "default_float_threshold")]
     pub float_threshold: u64,
     /// ADR-045 §4's operator-configured mailboxes (issue #229 slice 2):
-    /// base URLs (`http://host[:port]`) the pull watcher polls IN ADDITION
+    /// base URLs (`http://host[:port]` or `https://host[:port]`) the pull
+    /// watcher polls IN ADDITION
     /// to the lease's own on-chain `delivery` locators. Empty (the default)
     /// = poll only the locators the tenant named in `schedule_workload`.
     /// Validated at construction (agent-chain's `SpecDelivery::new`): a
     /// malformed entry is a startup refusal, never a silently-skipped
-    /// mailbox. This Agent dials `http://` only (the envelope's security
-    /// does not ride the transport; an `https://` locator is refused loudly
-    /// -- ADR-048's no-implicit-transport-default posture).
+    /// mailbox. An `https://` entry is verified against `mailbox_ca_files`
+    /// alone (ADR-048: TLS 1.3, Ed25519 certificates); an on-chain locator is
+    /// `http://` only. The secret-sync pass does not dial `https://` yet.
     #[serde(default)]
     pub mailboxes: Vec<String>,
+    /// The PEM certificates that vouch for the `https://` entries of
+    /// `mailboxes`: one file for each mailbox, in the same order, or one for
+    /// all of them.
+    #[serde(default)]
+    pub mailbox_ca_files: Vec<PathBuf>,
     /// Issue #300 (ADR-045 §4's "a locator names a public service
     /// endpoint"): the explicit dev/E2E opt-in that lets the lease's
     /// ON-CHAIN delivery locators name NON-PUBLIC addresses (loopback,
@@ -917,6 +923,21 @@ fn default_float_threshold() -> u64 {
     DEFAULT_FLOAT_THRESHOLD
 }
 
+impl ChainSettings {
+    /// What `mailbox_ca_files` hold, in order.
+    pub fn mailbox_ca_bundles(&self) -> std::io::Result<Vec<Vec<u8>>> {
+        self.mailbox_ca_files
+            .iter()
+            .map(|path| {
+                std::fs::read(path).map_err(|error| {
+                    let what = format!("chain.mailbox_ca_files {}: {error}", path.display());
+                    std::io::Error::new(error.kind(), what)
+                })
+            })
+            .collect()
+    }
+}
+
 impl Default for ChainSettings {
     fn default() -> Self {
         Self {
@@ -933,6 +954,7 @@ impl Default for ChainSettings {
             verification_timeout_secs: default_verification_timeout_secs(),
             float_threshold: default_float_threshold(),
             mailboxes: Vec::new(),
+            mailbox_ca_files: Vec::new(),
             allow_non_public_locators_dev: false,
             encryption_key_path: default_encryption_key_path(),
             bond_amount: None,
