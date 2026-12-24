@@ -117,3 +117,24 @@ func TestAProviderThatDoesNotAnswerDelaysNoOther(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A provider that answers slowly has one deadline for all its stops.
+func TestASlowProviderHasOneTurnPerSweep(t *testing.T) {
+	store := &keepDataStops{}
+	for _, id := range []string{"1", "2", "3", "4", "5"} {
+		store.due = append(store.due, workloadapi.KeepDataStop{WorkloadID: id, ProviderID: "a"})
+	}
+	client := &keepDataClient{wait: func(string) { time.Sleep(30 * time.Millisecond) }}
+	directory := staticDirectory{{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "a"}}}
+	stopper := NewKeepDataStopper(store, directory, client)
+	stopper.turn = 40 * time.Millisecond
+	if err := stopper.Sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if sent := len(client.sent); sent == 0 || sent == 5 {
+		t.Fatalf("sent %d of 5 stops in one turn", sent)
+	}
+	if len(store.due) != 5-len(client.sent) {
+		t.Fatalf("%d stops left after %d were answered", len(store.due), len(client.sent))
+	}
+}
