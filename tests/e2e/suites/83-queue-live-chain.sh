@@ -139,6 +139,28 @@ else
 
 fi
 
+# --- the candidate set: the suite's own pull Agent must be the only schedulable provider
+# The Compose Agents are stopped and their heartbeat TTL must expire (suite 70's fixture).
+# Otherwise the chain may give the lease to a Compose Agent, whose address policy refuses
+# this suite's loopback mailbox, so the lease stays Created.
+declare -a stopped_services=()
+for svc in provider-agent provider-agent-2 provider-agent-3; do
+  "${compose[@]}" ps --status running --services 2>/dev/null | grep -qx "$svc" || continue
+  "${compose[@]}" stop "$svc" >/dev/null \
+    || fail "could not stop $svc -- the suite's candidate-set fixture needs it down"
+  svc_provider_id="$(psql_exec "SELECT provider_id FROM providers WHERE agent_endpoint='https://${svc}:50052' ORDER BY registered_at DESC LIMIT 1;" | tr -d '[:space:]' || true)"
+  if [[ "$svc_provider_id" =~ ^[0-9a-f]{64}$ ]]; then
+    wait_until 120 5 "provider $svc's heartbeat TTL expires (drops it from the schedulable directory)" \
+      heartbeat_ttl_expired "$svc_provider_id" \
+      || fail "provider $svc's heartbeat never expired after stop -- is it really stopped?"
+  fi
+  stopped_services+=("$svc")
+done
+if [[ ${#stopped_services[@]} -gt 0 ]]; then
+  register_cleanup "${compose[*]} start ${stopped_services[*]} >/dev/null 2>&1 || true"
+  log "stopped for this suite: ${stopped_services[*]} (cleanup restores them)"
+fi
+
 if [[ -z "${QUEUE83_LEASE_ID:-}" ]]; then
   # --- the lease: suite 70's path (tenantctl submit, the pull Agent deploys) ----
   workload_id="$(uuidgen)"
