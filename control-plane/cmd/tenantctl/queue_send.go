@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -281,11 +282,23 @@ func runQueueSend(args []string, out io.Writer) error {
 	deadline := fs.Uint64("deadline-block", 0, "the finalized block by which the message must be consumed")
 	ttl := fs.Duration("ttl", 5*time.Minute, "how long the signed request may live (at most 5m)")
 	firstSend := fs.Bool("first-send", false, "allow the first send for this queue (no state file yet)")
+	replicasPath := fs.String("replicas-file", "", "the queue's five replicas (provider, url, certificate); sends to a quorum of W=3 (ADR-084)")
+	bundlePath := fs.String("bundle-file", "", "the owner's signed setup bundle for this queue (needed with --replicas-file)")
+	chainRPC := fs.String("chain", "", "the chain's JSON-RPC endpoint (loopback, or remote with --trust-rpc); needed with --replicas-file")
+	trustRPC := fs.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint (prints a warning on every run)")
+	pinsDir := fs.String("pins-dir", "", "directory of the queue's pin file (default: the wallet's directory)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *walletPath == "" || *agent == "" || *queueIDHex == "" || *consumerKeyFile == "" || *deadline == 0 {
-		return errors.New("missing required flags: --wallet, --agent, --queue-id-hex, --consumer-key-file and --deadline-block")
+	if *walletPath == "" || *queueIDHex == "" || *consumerKeyFile == "" || *deadline == 0 {
+		return errors.New("missing required flags: --wallet, --queue-id-hex, --consumer-key-file and --deadline-block")
+	}
+	if (*agent == "") == (*replicasPath == "") {
+		return errors.New("pass exactly one of --replicas-file (the replicated send, a confirmed write at W=3 of R=5) or --agent (one Agent: a single copy, NOT a confirmed write)")
+	}
+	quorum := *replicasPath != ""
+	if quorum && (*bundlePath == "" || *chainRPC == "") {
+		return errors.New("--replicas-file needs --bundle-file and --chain")
 	}
 	queueID, err := hex.DecodeString(*queueIDHex)
 	if err != nil || len(queueID) == 0 {
@@ -356,24 +369,56 @@ func runQueueSend(args []string, out io.Writer) error {
 	}
 
 	producerKey := compositesig.ShortID(ck.PublicKey())
-	qf := &queueFlags{wallet: *walletPath, agent: *agent, genesisHex: *genesisHex, acceptGenesis: *acceptGenesis,
-		providerHex: *providerHex, leaseID: *leaseID, ttl: *ttl,
-		queueID: *queueIDHex, producerHex: hex.EncodeToString(producerKey[:])}
-	if err := qf.check(); err != nil {
-		return err
-	}
 	seal := func(producer [32]byte, sequence uint64) ([]byte, [32]byte, error) {
 		return queuepayload.Seal(consumer, queueID, producer, sequence, plaintext)
 	}
-	transport := func(_ context.Context, req *queuev1.AppendRequest) (string, error) {
-		var resp queuev1.AppendResponse
-		if err := callQueue(qf, "Append", req, &resp); err != nil {
-			return "", err
-		}
-		return resp.Result, nil
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), maxQueueTimeout)
 	defer cancel()
+
+	var transport func(context.Context, *queuev1.AppendRequest) (string, error)
+	if quorum {
+		if *leaseID == 0 {
+			return errors.New("--lease-id is required with --replicas-file")
+		}
+		routes, err := loadReplicasFile(*replicasPath)
+		if err != nil {
+			return err
+		}
+		bundle, err := readBundleFile(*bundlePath)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(bundle.QueueID, queueID) {
+			return errors.New("--bundle-file is for another queue")
+		}
+		dir := *pinsDir
+		if dir == "" {
+			dir = filepath.Dir(*walletPath)
+		}
+		hasEntries := st.Sequence > 0 || st.Pending != nil
+		setup, err := openQuorumSend(ctx, bundle, routes, *chainRPC, *trustRPC, dir, hasEntries, *firstSend,
+			*walletPath, *acceptGenesis, edSeed, genesis, *leaseID, *ttl, time.Now)
+		if err != nil {
+			return err
+		}
+		defer setup.close()
+		transport = quorumTransport(setup.producer)
+	} else {
+		qf := &queueFlags{wallet: *walletPath, agent: *agent, genesisHex: *genesisHex, acceptGenesis: *acceptGenesis,
+			providerHex: *providerHex, leaseID: *leaseID, ttl: *ttl,
+			queueID: *queueIDHex, producerHex: hex.EncodeToString(producerKey[:])}
+		if err := qf.check(); err != nil {
+			return err
+		}
+		fmt.Fprintln(out, "warning: --agent sends to one copy only: this is not a confirmed write (a quorum needs W=3 of R=5, use --replicas-file)")
+		transport = func(_ context.Context, req *queuev1.AppendRequest) (string, error) {
+			var resp queuev1.AppendResponse
+			if err := callQueue(qf, "Append", req, &resp); err != nil {
+				return "", err
+			}
+			return resp.Result, nil
+		}
+	}
 	seq, result, err := sendEntry(ctx, statePath, ck, queueID, []byte(*group), *deadline, seal, transport)
 	if err != nil {
 		return err
