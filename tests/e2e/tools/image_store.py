@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pulls the E2E runs' small shared images once, and serves them to Docker as a Docker Hub mirror.
 
-  image_store.py fetch <dir> <name@sha256:...>...   for linux/amd64, from the first registry that answers
+  image_store.py fetch <dir> <name@digest>...   for linux/amd64, from the first registry that answers
   image_store.py serve <dir> [port] [address]       on 127.0.0.1 unless another address is given
 
 Some 30 jobs of a run each pulled the same images, until a registry's anonymous limit refused them
