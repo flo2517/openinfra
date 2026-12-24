@@ -89,6 +89,12 @@ jobs:
           sudo grep -q 'instance-id: wl-mount-check' /mnt/seedcheck/meta-data
           sudo grep -q 'gateway4: 10.0.0.1' /mnt/seedcheck/network-config
           sudo umount /mnt/seedcheck
+      - name: Print the API socket options and the kernel version
+        run: |
+          uname -r
+          cd "$RUNNER_TEMP/vm"
+          ./cloud-hypervisor --help | grep -i -A3 'api-socket' || echo "no api-socket option"
+
       - name: Print the Landlock options of this cloud-hypervisor
         run: |
           cd "$RUNNER_TEMP/vm"
