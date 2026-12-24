@@ -267,6 +267,28 @@ pub async fn present_key<V: ChainVerifier + ?Sized>(
     }
 }
 
+/// `Keys::Rotations[account]` at the finalized head: how many times the account has rotated, 0 before the first.
+pub async fn rotations_of<V: ChainVerifier + ?Sized>(
+    verifier: &V,
+    account: &[u8; 32],
+) -> Result<u64, ChainError> {
+    match verifier
+        .read_storage_finalized(&map_storage_key("Keys", "Rotations", account))
+        .await?
+    {
+        None => Ok(0),
+        Some(bytes) => {
+            let counter = u32::from_le_bytes(
+                bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| ChainError::Source("Keys.Rotations is not a u32".to_owned()))?,
+            );
+            Ok(u64::from(counter))
+        }
+    }
+}
+
 /// `Keys::act_as(identity, call)`: `call` dispatched as `identity`.
 pub fn act_as_call(identity: &[u8; 32], call: &[u8]) -> Vec<u8> {
     let mut wrapped = Vec::with_capacity(2 + 32 + call.len());

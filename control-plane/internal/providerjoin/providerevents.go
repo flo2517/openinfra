@@ -1,6 +1,7 @@
 package providerjoin
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -103,7 +104,11 @@ func (s *Service) SubmitProviderEvent(ctx context.Context, request *controlplane
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	identity, err := s.repository.ProviderIdentity(ctx, peerProviderID)
+	// The key in force is checked by the event log below, against the signer of the entry. A signer that is not the
+	// key in force is refused there, so this lookup only needs the identity and the refresh it may cause.
+	identity, _, err := s.identityWithRefresh(ctx, peerProviderID, func(publicKey []byte) bool {
+		return bytes.Equal(publicKey, entry.SignerPublicKey[:])
+	})
 	if err != nil {
 		return nil, repositoryError(err)
 	}

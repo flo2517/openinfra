@@ -14,7 +14,7 @@ import (
 func TestBusyRecordKeepsTheAttemptCount(t *testing.T) {
 	ctx, pool := newTestPool(t)
 	repo := providerjoin.NewPostgresRepository(pool)
-	service := providerjoin.NewService(repo, noHeartbeats{}, &countingRegistrar{})
+	service := newExternalJoinService(repo, noHeartbeats{}, &countingRegistrar{})
 
 	_, edKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
