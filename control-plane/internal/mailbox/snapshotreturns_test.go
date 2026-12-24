@@ -334,3 +334,111 @@ func TestAMalformedRecordIsRefusedBeforeItsSignature(t *testing.T) {
 		t.Fatalf("the good record decodes: %v", err)
 	}
 }
+
+func TestTheDefaultLeasesPerProviderIsTwoHundredFiftySix(t *testing.T) {
+	if got := NewSnapshotReturnStore(1024).maxPerProvider; got != 256 {
+		t.Fatalf("the default leases per provider = %d, want 256", got)
+	}
+}
+
+func TestTheLeasesPerProviderIsAnOperatorSettingWithinTheLeaseBound(t *testing.T) {
+	key, _ := compositesig.GenerateKey(compositesig.Composite65)
+	chain := returnChain(t, key, 500, 1)
+	s := NewServer(NewStore(8), chain, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err := s.ConfigureSnapshotReturnLeasesPerProvider(4); err == nil {
+		t.Fatal("configuring the leases per provider with the route off must fail")
+	}
+	s.EnableSnapshotReturns(chain, chain.genesis, 8)
+	// A quarter of the 8-lease bound is 2: 0 and 3 are refused, 2 is accepted.
+	for _, bad := range []int{0, 3} {
+		if err := s.ConfigureSnapshotReturnLeasesPerProvider(bad); err == nil {
+			t.Fatalf("leases per provider %d must be refused", bad)
+		}
+	}
+	if err := s.ConfigureSnapshotReturnLeasesPerProvider(2); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.returns.store.maxPerProvider; got != 2 {
+		t.Fatalf("leases per provider = %d, want 2", got)
+	}
+}
+
+func TestOneProviderAtItsLimitLeavesRoomForAnother(t *testing.T) {
+	store := NewSnapshotReturnStore(8)
+	store.maxPerProvider = 2
+	greedy := [32]byte{0x01}
+	other := [32]byte{0x02}
+	for _, lease := range []uint64{1, 2} {
+		if err := store.Put(lease, 1, []byte{1}, greedy, 500, 1000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Put(3, 1, []byte{1}, greedy, 500, 1000); err != ErrReturnProviderLeases {
+		t.Fatalf("a provider past its limit = %v, want ErrReturnProviderLeases", err)
+	}
+	// Another provider still gets places: the total is not full.
+	for _, lease := range []uint64{4, 5} {
+		if err := store.Put(lease, 1, []byte{1}, other, 500, 1000); err != nil {
+			t.Fatalf("another provider's lease %d = %v, want nil", lease, err)
+		}
+	}
+}
+
+func TestTheRouteTotalDefaultsToFourThousandNinetySix(t *testing.T) {
+	if DefaultMaxSnapshotReturnLeases != 4096 {
+		t.Fatalf("the default route total = %d, want 4096", DefaultMaxSnapshotReturnLeases)
+	}
+	if got := DefaultMaxSnapshotReturnLeases / 4; got < DefaultSnapshotReturnLeasesPerProvider {
+		t.Fatalf("a quarter of the total = %d, below the default per-provider %d", got, DefaultSnapshotReturnLeasesPerProvider)
+	}
+}
+
+func TestTheByteSharesAndTotalAreTheDefaults(t *testing.T) {
+	if DefaultSnapshotReturnBytesPerProvider != 16<<20 || DefaultSnapshotReturnBytesTotal != 128<<20 {
+		t.Fatalf("byte limits = %d per provider and %d in all, want 16 MiB and 128 MiB",
+			DefaultSnapshotReturnBytesPerProvider, DefaultSnapshotReturnBytesTotal)
+	}
+	store := NewSnapshotReturnStore(8)
+	if store.maxBytesPerProvider != DefaultSnapshotReturnBytesPerProvider || store.maxBytesTotal != DefaultSnapshotReturnBytesTotal {
+		t.Fatal("a new store must take the default byte limits")
+	}
+}
+
+func TestOneProviderIsHeldToItsByteShare(t *testing.T) {
+	store := NewSnapshotReturnStore(8)
+	store.maxBytesPerProvider = 10
+	greedy := [32]byte{0x01}
+	other := [32]byte{0x02}
+	if err := store.Put(1, 1, make([]byte, 6), greedy, 500, 1000); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(2, 1, make([]byte, 6), greedy, 500, 1000); err != ErrReturnProviderBytes {
+		t.Fatalf("a provider past its byte share = %v, want ErrReturnProviderBytes", err)
+	}
+	if err := store.Put(3, 1, make([]byte, 6), other, 500, 1000); err != nil {
+		t.Fatalf("another provider within its share = %v, want nil", err)
+	}
+}
+
+func TestTheRouteTotalBytesAreBounded(t *testing.T) {
+	store := NewSnapshotReturnStore(8)
+	store.maxBytesTotal = 10
+	if err := store.Put(1, 1, make([]byte, 6), [32]byte{0x01}, 500, 1000); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(2, 1, make([]byte, 6), [32]byte{0x02}, 500, 1000); err != ErrReturnStoreBytes {
+		t.Fatalf("the route past its byte total = %v, want ErrReturnStoreBytes", err)
+	}
+}
+
+func TestARecordRefusedForBytesTakesNoPlace(t *testing.T) {
+	// The refused first record must not leave an empty lease holding one of the few places.
+	store := NewSnapshotReturnStore(1)
+	store.maxBytesTotal = 4
+	if err := store.Put(7, 1, make([]byte, 5), [32]byte{0x01}, 500, 1000); err != ErrReturnStoreBytes {
+		t.Fatalf("an oversize first record = %v, want ErrReturnStoreBytes", err)
+	}
+	if err := store.Put(8, 1, make([]byte, 2), [32]byte{0x02}, 500, 1000); err != nil {
+		t.Fatalf("the place after a refused record = %v, want nil", err)
+	}
+}
