@@ -833,7 +833,6 @@ mod backup_job_tests {
             &good_placement(),
             0,
             "pg-host",
-            "backup_job",
             std::path::PathBuf::from("/tmp/unused"),
         )
         .await
@@ -862,7 +861,6 @@ mod backup_job_tests {
             &good_placement(),
             0,
             "pg-host",
-            "backup_job",
             std::path::PathBuf::from("/tmp/unused"),
         )
         .await
@@ -889,7 +887,6 @@ mod backup_job_tests {
             &good_placement(),
             0,
             "pg-host",
-            "backup_job",
             std::path::PathBuf::from("/tmp/unused"),
         )
         .await

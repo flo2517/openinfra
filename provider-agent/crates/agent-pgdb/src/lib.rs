@@ -280,24 +280,6 @@ fn base64_len(bytes: usize) -> usize {
     bytes.div_ceil(3) * 4
 }
 
-/// The files the database needs in its secret mount before it may start (DP16 revision 3). A missing
-/// file refuses the start; the database is not started without its access file and TLS material.
-pub fn check_start_files(secrets_dir: &std::path::Path) -> Result<(), PgError> {
-    for name in [
-        PASSWORD_SECRET_NAME,
-        HBA_FILE_NAME,
-        SERVER_CERT_NAME,
-        SERVER_KEY_NAME,
-    ] {
-        if !secrets_dir.join(name).is_file() {
-            return Err(PgError::Refused(format!(
-                "the database does not start: {name} is missing from its secret mount"
-            )));
-        }
-    }
-    Ok(())
-}
-
 #[derive(Debug, Error)]
 pub enum PgError {
     /// The same spec for the same lease was already placed (DP14): nothing new is created.
@@ -573,7 +555,7 @@ pub mod epoch_source;
 pub mod rotate;
 pub mod rules;
 /// The access file, the init SQL and the server command live only in `rules` (the reviewed copy, ADR-058 amendment 4, BR1).
-pub use rules::{hba_conf, init_sql, server_command};
+pub use rules::{check_start_files, hba_conf, init_sql, server_command};
 
 #[cfg(test)]
 mod tests;
@@ -618,24 +600,6 @@ mod access_tests {
             .iter()
             .any(|a| a == &format!("hba_file={SECRETS_MOUNT_PATH}/pg_hba.conf")));
         assert!(cmd.iter().any(|a| a == "ssl=on"));
-    }
-
-    #[test]
-    fn a_missing_file_refuses_the_start() {
-        let dir = std::env::temp_dir().join(format!("pgdb-start-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("dir");
-        assert!(check_start_files(&dir).is_err());
-        for name in [
-            PASSWORD_SECRET_NAME,
-            HBA_FILE_NAME,
-            SERVER_CERT_NAME,
-            SERVER_KEY_NAME,
-        ] {
-            std::fs::write(dir.join(name), b"x").expect("write");
-        }
-        assert!(check_start_files(&dir).is_ok());
-        std::fs::remove_file(dir.join(SERVER_KEY_NAME)).expect("remove");
-        assert!(check_start_files(&dir).is_err());
     }
 }
 
