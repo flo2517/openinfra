@@ -25,6 +25,7 @@ const (
 	ProviderAgentService_SolveChallenge_FullMethodName    = "/openinfra.agent.v1.ProviderAgentService/SolveChallenge"
 	ProviderAgentService_Deploy_FullMethodName            = "/openinfra.agent.v1.ProviderAgentService/Deploy"
 	ProviderAgentService_Stop_FullMethodName              = "/openinfra.agent.v1.ProviderAgentService/Stop"
+	ProviderAgentService_StopKeepingData_FullMethodName   = "/openinfra.agent.v1.ProviderAgentService/StopKeepingData"
 	ProviderAgentService_GetWorkloadStatus_FullMethodName = "/openinfra.agent.v1.ProviderAgentService/GetWorkloadStatus"
 	ProviderAgentService_StreamMetrics_FullMethodName     = "/openinfra.agent.v1.ProviderAgentService/StreamMetrics"
 	ProviderAgentService_MeasureBandwidth_FullMethodName  = "/openinfra.agent.v1.ProviderAgentService/MeasureBandwidth"
@@ -42,6 +43,12 @@ type ProviderAgentServiceClient interface {
 	SolveChallenge(ctx context.Context, in *SolveChallengeRequest, opts ...grpc.CallOption) (*SolveChallengeResponse, error)
 	Deploy(ctx context.Context, in *DeployRequest, opts ...grpc.CallOption) (*DeployResponse, error)
 	Stop(ctx context.Context, in *StopRequest, opts ...grpc.CallOption) (*StopResponse, error)
+	// Stops a workload for good and keeps its container and its volumes until a
+	// Stop or the lease's end. Stop deletes them. This is an RPC of its own, not
+	// a field of StopRequest: an Agent that does not know a field ignores it and
+	// would delete the data, while one that does not know this RPC refuses the
+	// call and changes nothing.
+	StopKeepingData(ctx context.Context, in *StopKeepingDataRequest, opts ...grpc.CallOption) (*StopKeepingDataResponse, error)
 	GetWorkloadStatus(ctx context.Context, in *GetWorkloadStatusRequest, opts ...grpc.CallOption) (*GetWorkloadStatusResponse, error)
 	StreamMetrics(ctx context.Context, in *StreamMetricsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[StreamMetricsResponse], error)
 	// ADR-015: independent bandwidth throughput measurement. A dedicated RPC,
@@ -140,6 +147,16 @@ func (c *providerAgentServiceClient) Stop(ctx context.Context, in *StopRequest, 
 	return out, nil
 }
 
+func (c *providerAgentServiceClient) StopKeepingData(ctx context.Context, in *StopKeepingDataRequest, opts ...grpc.CallOption) (*StopKeepingDataResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(StopKeepingDataResponse)
+	err := c.cc.Invoke(ctx, ProviderAgentService_StopKeepingData_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *providerAgentServiceClient) GetWorkloadStatus(ctx context.Context, in *GetWorkloadStatusRequest, opts ...grpc.CallOption) (*GetWorkloadStatusResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(GetWorkloadStatusResponse)
@@ -209,6 +226,12 @@ type ProviderAgentServiceServer interface {
 	SolveChallenge(context.Context, *SolveChallengeRequest) (*SolveChallengeResponse, error)
 	Deploy(context.Context, *DeployRequest) (*DeployResponse, error)
 	Stop(context.Context, *StopRequest) (*StopResponse, error)
+	// Stops a workload for good and keeps its container and its volumes until a
+	// Stop or the lease's end. Stop deletes them. This is an RPC of its own, not
+	// a field of StopRequest: an Agent that does not know a field ignores it and
+	// would delete the data, while one that does not know this RPC refuses the
+	// call and changes nothing.
+	StopKeepingData(context.Context, *StopKeepingDataRequest) (*StopKeepingDataResponse, error)
 	GetWorkloadStatus(context.Context, *GetWorkloadStatusRequest) (*GetWorkloadStatusResponse, error)
 	StreamMetrics(*StreamMetricsRequest, grpc.ServerStreamingServer[StreamMetricsResponse]) error
 	// ADR-015: independent bandwidth throughput measurement. A dedicated RPC,
@@ -264,6 +287,9 @@ func (UnimplementedProviderAgentServiceServer) Deploy(context.Context, *DeployRe
 }
 func (UnimplementedProviderAgentServiceServer) Stop(context.Context, *StopRequest) (*StopResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Stop not implemented")
+}
+func (UnimplementedProviderAgentServiceServer) StopKeepingData(context.Context, *StopKeepingDataRequest) (*StopKeepingDataResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method StopKeepingData not implemented")
 }
 func (UnimplementedProviderAgentServiceServer) GetWorkloadStatus(context.Context, *GetWorkloadStatusRequest) (*GetWorkloadStatusResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetWorkloadStatus not implemented")
@@ -409,6 +435,24 @@ func _ProviderAgentService_Stop_Handler(srv interface{}, ctx context.Context, de
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ProviderAgentService_StopKeepingData_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(StopKeepingDataRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ProviderAgentServiceServer).StopKeepingData(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ProviderAgentService_StopKeepingData_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ProviderAgentServiceServer).StopKeepingData(ctx, req.(*StopKeepingDataRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _ProviderAgentService_GetWorkloadStatus_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(GetWorkloadStatusRequest)
 	if err := dec(in); err != nil {
@@ -522,6 +566,10 @@ var ProviderAgentService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Stop",
 			Handler:    _ProviderAgentService_Stop_Handler,
+		},
+		{
+			MethodName: "StopKeepingData",
+			Handler:    _ProviderAgentService_StopKeepingData_Handler,
 		},
 		{
 			MethodName: "GetWorkloadStatus",

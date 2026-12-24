@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/openinfra/network/internal/queueregistry"
+	"log"
 	"net"
 	"strconv"
 	"sync"
@@ -43,6 +44,7 @@ import (
 	"github.com/openinfra/network/internal/callerauth"
 	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/queueentry"
+	"github.com/openinfra/network/internal/queuereplica"
 	"github.com/openinfra/network/internal/queuestore"
 	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
 )
@@ -50,15 +52,16 @@ import (
 // The RPC paths. The caller signs the path (ADR-067), so each route accepts
 // exactly the one path it serves.
 const (
-	ServiceName        = "openinfra.queue.v1.QueueService"
-	PathAppend         = "/" + ServiceName + "/Append"
-	PathReceive        = "/" + ServiceName + "/Receive"
-	PathAck            = "/" + ServiceName + "/Ack"
-	PathDeadLetters    = "/" + ServiceName + "/DeadLetters"
-	PathDeadLetterRead = "/" + ServiceName + "/DeadLetterRead"
-	appendContext      = "openinfra-queue-entry-v1"
-	maxMessageBytes    = 1 << 20
-	frameHeaderBytes   = 5
+	ServiceName            = "openinfra.queue.v1.QueueService"
+	PathAppend             = "/" + ServiceName + "/Append"
+	PathReplicaCertificate = "/" + ServiceName + "/ReplicaCertificate"
+	PathReceive            = "/" + ServiceName + "/Receive"
+	PathAck                = "/" + ServiceName + "/Ack"
+	PathDeadLetters        = "/" + ServiceName + "/DeadLetters"
+	PathDeadLetterRead     = "/" + ServiceName + "/DeadLetterRead"
+	appendContext          = "openinfra-queue-entry-v1"
+	maxMessageBytes        = 1 << 20
+	frameHeaderBytes       = 5
 )
 
 // Caller metadata headers, as the Agent gate forwards them (see authz.rs).
@@ -104,6 +107,12 @@ type Config struct {
 	// Registry is the chain read behind the admission and its freshness check.
 	// A failed read refuses.
 	Registry queueregistry.Chain
+	// Signer signs this node's confirmations (ADR-084 amendment 1). Nil: replies are
+	// unsigned and never vote.
+	Signer *queuereplica.NodeSigner
+	// Certificate is the provider's certificate for Signer's key, served by
+	// ReplicaCertificate. Nil: not served.
+	Certificate *queuereplica.Certificate
 }
 
 // AdmissionStore returns the admission for a queue, if the owner has handed
@@ -223,6 +232,31 @@ func New(cfg Config) (*Node, error) {
 	if cfg.Store == nil || cfg.Leases == nil {
 		return nil, ErrNoStore
 	}
+	if cfg.Signer != nil {
+		// QG34: the tips and the key live apart from the store, so an old store copy
+		// cannot bring its own tips back.
+		if dir, state := cfg.Store.Dirs(); dir == state {
+			return nil, ErrSharedStateDir
+		}
+	}
+	if cfg.Signer != nil && cfg.Certificate != nil {
+		// The certificate must name the key the node signs with, for this chain.
+		if cfg.Certificate.NodeKey != cfg.Signer.PublicKey() || cfg.Certificate.Genesis != cfg.Genesis {
+			return nil, errors.New("queuenode: the replica certificate does not match the node's key or chain")
+		}
+		// QG32: the provider account must be this node's, and an end date near at hand is
+		// logged, since a certificate that ends stops the node from voting.
+		if cfg.Certificate.Provider != cfg.Provider {
+			return nil, errors.New("queuenode: the replica certificate names another provider")
+		}
+		now := time.Now()
+		if cfg.Now != nil {
+			now = cfg.Now()
+		}
+		if left := time.Unix(int64(cfg.Certificate.NotAfter), 0).Sub(now); left < 48*time.Hour {
+			log.Printf("queuenode: the replica certificate ends in %s; renew it or the node stops voting", left.Round(time.Minute))
+		}
+	}
 	host, _, err := net.SplitHostPort(cfg.ListenAddr)
 	if err != nil {
 		return nil, fmt.Errorf("queuenode: listen address: %w", err)
@@ -294,6 +328,7 @@ func (n *Node) serviceDesc() *grpc.ServiceDesc {
 			{MethodName: "DeadLetters", Handler: n.unary(PathDeadLetters, n.doDeadLetters)},
 			{MethodName: "DeadLetterRead", Handler: n.unary(PathDeadLetterRead, n.doDeadLetterRead)},
 			{MethodName: "HeldEntry", Handler: n.heldEntryHandler()},
+			{MethodName: "ReplicaCertificate", Handler: n.replicaCertificateHandler()},
 		},
 	}
 }
@@ -463,10 +498,11 @@ func (n *Node) doAppend(msg []byte, _ callerauth.Request) (proto.Message, error)
 	if e.Deadline <= height {
 		return nil, status.Error(codes.FailedPrecondition, "the entry's deadline has passed")
 	}
+	resp := &queuev1.AppendResponse{Result: "stored"}
 	if err := n.cfg.Store.Append(e, b.ProducerSignature, b.Ciphertext); err != nil {
 		switch {
 		case errors.Is(err, queuestore.ErrAlreadyStored):
-			return &queuev1.AppendResponse{Result: "already_stored"}, nil
+			resp.Result = "already_stored"
 		case errors.Is(err, queuestore.ErrFork):
 			return nil, status.Error(codes.AlreadyExists, err.Error())
 		case errors.Is(err, queuestore.ErrResourceExhausted):
@@ -475,7 +511,57 @@ func (n *Node) doAppend(msg []byte, _ callerauth.Request) (proto.Message, error)
 			return nil, status.Error(codes.Internal, err.Error())
 		}
 	}
-	return &queuev1.AppendResponse{Result: "stored"}, nil
+	// QG30: the entry is durable because the store returned nil (its Append fsyncs
+	// before it answers) or already held it, and caught up because the store says
+	// so. The node passes these answers on; it decides neither.
+	n.signConfirmation(resp, e)
+	return resp, nil
+}
+
+// signConfirmation fills the signed fields of an append reply. Without a signer, or
+// when the node may not confirm, the fields stay empty and the reply never votes.
+func (n *Node) signConfirmation(resp *queuev1.AppendResponse, e queueentry.Entry) {
+	if n.cfg.Signer == nil {
+		return
+	}
+	hash, err := queueentry.EntryHash(e)
+	if err != nil {
+		return
+	}
+	st, sig, err := n.cfg.Signer.SignConfirmation(n.cfg.Genesis, hash, e.Sequence, true, n.cfg.Store.CaughtUp())
+	if err != nil {
+		return
+	}
+	key := n.cfg.Signer.PublicKey()
+	resp.ReplicaKey = key[:]
+	resp.Status = uint32(st)
+	resp.Signature = sig
+}
+
+// replicaCertificateHandler serves ReplicaCertificate without caller headers: the
+// certificate is public, and the producer checks it against the registry itself.
+func (n *Node) replicaCertificateHandler() grpc.MethodHandler {
+	return func(_ any, _ context.Context, dec func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
+		var msg []byte
+		if err := dec(&msg); err != nil {
+			return nil, status.Error(codes.InvalidArgument, "malformed message")
+		}
+		if len(msg) > maxMessageBytes {
+			return nil, status.Error(codes.InvalidArgument, "message too large")
+		}
+		return n.doReplicaCertificate()
+	}
+}
+
+func (n *Node) doReplicaCertificate() (proto.Message, error) {
+	c := n.cfg.Certificate
+	if c == nil {
+		return nil, status.Error(codes.FailedPrecondition, "this node holds no replica certificate")
+	}
+	return &queuev1.ReplicaCertificateResponse{
+		Genesis: c.Genesis[:], Provider: c.Provider[:], NodeKey: c.NodeKey[:],
+		Purpose: c.Purpose, IssuedAt: c.IssuedAt, NotAfter: c.NotAfter, Signature: c.Signature[:],
+	}, nil
 }
 
 // finalHeight reads the chain's finalized height and raises the floor to it.

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -177,6 +178,25 @@ func (c *mockChain) dispatch(method string, params []any) (any, error) {
 		binary.LittleEndian.PutUint32(value, c.nonces[[32]byte(key[48:])])
 		return "0x" + hex.EncodeToString(value), nil
 
+	case "system_accountNextIndex":
+		// The pool's next index: the finalized nonce plus the extrinsics of this account still
+		// pending. The fake seals on demand, so a pending extrinsic holds its nonce until then.
+		text, ok := params[0].(string)
+		if !ok {
+			return nil, fmt.Errorf("system_accountNextIndex needs an address")
+		}
+		account, err := ss58Decode(text)
+		if err != nil {
+			return nil, err
+		}
+		next := c.nonces[account]
+		for _, raw := range c.pending {
+			if signer, ok := extrinsicSigner(raw); ok && signer == account {
+				next++
+			}
+		}
+		return next, nil
+
 	case "author_submitExtrinsic":
 		raw, err := hexParam(params, 0)
 		if err != nil {
@@ -200,4 +220,36 @@ func hexParam(params []any, index int) ([]byte, error) {
 		return nil, fmt.Errorf("parameter %d is not a string", index)
 	}
 	return hex.DecodeString(strings.TrimPrefix(value, "0x"))
+}
+
+// ss58Decode returns the 32-byte account of an SS58 address (prefix 42, as SS58Account writes it).
+func ss58Decode(text string) ([32]byte, error) {
+	raw, err := base58DecodeTest(text)
+	if err != nil || len(raw) != 1+32+2 {
+		return [32]byte{}, fmt.Errorf("not an SS58 address: %q", text)
+	}
+	return [32]byte(raw[1:33]), nil
+}
+
+// base58DecodeTest reverses base58Encode with the same alphabet (test only).
+func base58DecodeTest(text string) ([]byte, error) {
+	n := new(big.Int)
+	base := big.NewInt(58)
+	for _, ch := range text {
+		idx := strings.IndexRune(ss58Alphabet, ch)
+		if idx < 0 {
+			return nil, fmt.Errorf("character %q is not base58", ch)
+		}
+		n.Mul(n, base)
+		n.Add(n, big.NewInt(int64(idx)))
+	}
+	raw := n.Bytes()
+	zeros := 0
+	for _, ch := range text {
+		if ch != rune(ss58Alphabet[0]) {
+			break
+		}
+		zeros++
+	}
+	return append(make([]byte, zeros), raw...), nil
 }

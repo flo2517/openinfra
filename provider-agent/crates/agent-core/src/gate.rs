@@ -6,13 +6,18 @@
 //! the gate compares volume names exactly. The one host bind the Agent makes, the
 //! ADR-051 secrets directory, is never a volume a pass reads, so it is not compared.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 /// A start refused because the container is held, or mounts a volume a pass reads.
 #[derive(Debug, thiserror::Error)]
 #[error("container {0} is paused for a snapshot pass, or mounts a volume that one reads, and cannot be started or resumed until the pass ends")]
 pub struct GateRefused(pub String);
+
+/// A volume a pass wants is still in use by a start that has not answered yet.
+#[derive(Debug, thiserror::Error)]
+#[error("a container start on volume {0} has not answered yet; the pass is refused and pauses nothing until it has")]
+pub struct StartInFlight(pub String);
 
 /// The volumes a container being started mounts, by Docker volume name. The caller
 /// must say which it is: `NoVolumes` is a claim that the container mounts none, so
@@ -49,6 +54,33 @@ pub struct Gate {
 struct Held {
     containers: BTreeSet<String>,
     volumes: BTreeSet<String>,
+    /// Starts past their check and not yet answered by Docker, per volume.
+    starting: BTreeMap<String, usize>,
+}
+
+/// Counts a start as in flight on its volumes until it is dropped. The start path
+/// holds it from the gate check until Docker has answered.
+pub struct StartGuard {
+    held: Arc<Mutex<Held>>,
+    volumes: Vec<String>,
+}
+
+impl Drop for StartGuard {
+    fn drop(&mut self) {
+        let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
+        for name in &self.volumes {
+            let remaining = match held.starting.get_mut(name) {
+                Some(n) => {
+                    *n -= 1;
+                    *n
+                }
+                None => continue,
+            };
+            if remaining == 0 {
+                held.starting.remove(name);
+            }
+        }
+    }
 }
 
 impl Gate {
@@ -77,8 +109,44 @@ impl Gate {
         Ok(())
     }
 
+    /// Checks the container and its volumes, and when they pass, counts the start as in
+    /// flight on each volume until the guard drops. A pass cannot take one of those
+    /// volumes while the guard is alive.
+    pub fn begin_start(
+        &self,
+        container: &str,
+        volumes: &[&str],
+    ) -> Result<StartGuard, GateRefused> {
+        let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
+        let blocked = held.containers.contains(container)
+            || volumes.iter().any(|v| held.volumes.contains(*v));
+        if blocked {
+            return Err(GateRefused(container.to_owned()));
+        }
+        let names: Vec<String> = volumes.iter().map(|v| (*v).to_owned()).collect();
+        for name in &names {
+            *held.starting.entry(name.clone()).or_insert(0) += 1;
+        }
+        Ok(StartGuard {
+            held: Arc::clone(&self.held),
+            volumes: names,
+        })
+    }
+
+    /// Holds one volume for a pass, before the pass lists its writers. Refused while a
+    /// start is in flight on it, because that start may create a writer the list does
+    /// not show yet.
+    pub fn hold_volume(&self, volume: &str) -> Result<(), StartInFlight> {
+        let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
+        if held.starting.get(volume).is_some_and(|n| *n > 0) {
+            return Err(StartInFlight(volume.to_owned()));
+        }
+        held.volumes.insert(volume.to_owned());
+        Ok(())
+    }
+
     /// Holds the containers and the volume for one pass. Called by the snapshot pass
-    /// only; the start path calls `check_start`.
+    /// only; the start path calls `begin_start`.
     pub fn hold(&self, ids: &[String], volume: &str) {
         let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
         held.containers.extend(ids.iter().cloned());
@@ -108,5 +176,37 @@ mod tests {
         assert!(gate.check_start("db", &[]).is_err());
         gate.release_all(&["db".to_string()], "pg-data");
         assert!(gate.check_start("new", &["pg-data"]).is_ok());
+    }
+
+    #[test]
+    fn a_start_in_flight_refuses_the_volume_hold_until_it_answers() {
+        let gate = Gate::new();
+        let guard = gate.begin_start("c1", &["vol"]).unwrap();
+        assert!(
+            gate.hold_volume("vol").is_err(),
+            "a pass cannot take a volume a start is on"
+        );
+        drop(guard);
+        assert!(gate.hold_volume("vol").is_ok());
+        assert!(
+            gate.begin_start("c2", &["vol"]).is_err(),
+            "a start after the hold is refused"
+        );
+        gate.release_all(&[], "vol");
+        assert!(gate.begin_start("c2", &["vol"]).is_ok());
+    }
+
+    #[test]
+    fn two_starts_on_one_volume_keep_it_busy_until_both_answer() {
+        let gate = Gate::new();
+        let first = gate.begin_start("c1", &["vol"]).unwrap();
+        let second = gate.begin_start("c2", &["vol"]).unwrap();
+        drop(first);
+        assert!(
+            gate.hold_volume("vol").is_err(),
+            "the second start is still in flight"
+        );
+        drop(second);
+        assert!(gate.hold_volume("vol").is_ok());
     }
 }

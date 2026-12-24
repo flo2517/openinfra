@@ -9,7 +9,6 @@
 package queuestore
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -49,7 +48,10 @@ var crcTable = crc32.MakeTable(crc32.Castagnoli)
 
 // Config controls the store. The zero value is disabled.
 type Config struct {
-	Enabled         bool
+	Enabled bool
+	// StateDir holds the tip records (QG31): beside the node's key, not beside the
+	// segments, so losing the queue directory does not lose the record. Empty: Dir.
+	StateDir        string
 	Dir             string
 	MaxSegmentBytes int64
 	MaxQueueBytes   int64
@@ -118,6 +120,8 @@ type Store struct {
 	cfg    Config
 	mu     sync.Mutex
 	chains map[string]*chain // key: queueHex/producerHex
+	tips   map[string]tipRec // QG31: the durable tip per chain, from the state directory
+	lost   bool              // QG31: the tips show entries this directory does not hold
 	queues map[string]int64  // queueHex -> bytes
 	leases map[leaseKey]*leaseState
 	lfiles map[string]fsFile // queueHex -> leases.log
@@ -160,12 +164,16 @@ func Open(cfg Config) (*Store, error) {
 		cfg.Now = time.Now
 	}
 	s := &Store{cfg: cfg, chains: map[string]*chain{}, queues: map[string]int64{},
-		leases: map[leaseKey]*leaseState{}, lfiles: map[string]fsFile{}}
+		leases: map[leaseKey]*leaseState{}, lfiles: map[string]fsFile{}, tips: map[string]tipRec{}}
 	if err := s.load(); err != nil {
 		s.Close()
 		return nil, err
 	}
 	if err := s.loadLeases(); err != nil {
+		s.Close()
+		return nil, err
+	}
+	if err := s.checkTips(); err != nil {
 		s.Close()
 		return nil, err
 	}
@@ -224,11 +232,17 @@ func (s *Store) Append(e queueentry.Entry, signature, ciphertext []byte) error {
 		if err != nil {
 			return err
 		}
-		if oldHash == entryHash && bytes.Equal(old.Ciphertext, ciphertext) && bytes.Equal(old.Signature, signature) {
+		if oldHash == entryHash {
+			// The same entry, perhaps signed again (composite signatures are hedged):
+			// no conflict, so nothing is recorded (QG19). The tip is ensured, since a
+			// confirmation needs it on disk (QG31).
+			if err := s.ensureTip(e.QueueID, e.ProducerKey, e.Sequence, entryHash); err != nil {
+				return err
+			}
 			return ErrAlreadyStored
 		}
 		// ADR-084 S3: the conflicting entry is kept durably as the proof of the fork.
-		if err := s.recordFork(e, signature, ciphertext); err != nil {
+		if err := s.recordFork(old, e, signature); err != nil {
 			return fmt.Errorf("%w; the rejection record was not written: %v", ErrFork, err)
 		}
 		return ErrFork
@@ -243,6 +257,13 @@ func (s *Store) Append(e queueentry.Entry, signature, ciphertext []byte) error {
 	frame := encodeFrame(e, signature, ciphertext, now.Unix())
 	if s.queues[qh]+int64(len(frame)) > s.cfg.MaxQueueBytes {
 		return ErrResourceExhausted
+	}
+	if tip == 0 {
+		// QG39: the chain's first record (sequence 0) is durable before its first
+		// segment exists, so a kill between the two is not a lost vote.
+		if err := s.ensureTip(e.QueueID, e.ProducerKey, 0, [32]byte{}); err != nil {
+			return err
+		}
 	}
 	seg, err := s.activeSegment(c, qh, e.ProducerKey, int64(len(frame)))
 	if err != nil {
@@ -265,6 +286,9 @@ func (s *Store) Append(e queueentry.Entry, signature, ciphertext []byte) error {
 	c.tipHash = entryHash
 	c.bytes += int64(len(frame))
 	s.queues[qh] += int64(len(frame))
+	if err := s.ensureTip(e.QueueID, e.ProducerKey, e.Sequence, entryHash); err != nil {
+		return fmt.Errorf("record tip: %w", err)
+	}
 	return nil
 }
 
@@ -317,6 +341,11 @@ func (s *Store) Sweep() (int, error) {
 		}
 		for len(c.segs) > 1 && c.segs[0].newest < cutoff && s.segmentAckedByAll(c, pk, consumers) {
 			seg := c.segs[0]
+			// QG40: the first retained sequence is durable before the file goes, so a
+			// missing oldest file is seen at open as expiry, never as a lost chain.
+			if err := s.writeChainTip(qid, pk, c.tipSeq, c.tipHash, c.firstSeq+uint64(seg.count)); err != nil {
+				return removed, err
+			}
 			if err := seg.f.Close(); err != nil {
 				return removed, err
 			}
@@ -337,6 +366,7 @@ func (s *Store) Sweep() (int, error) {
 			s.freedSegments++
 		}
 	}
+	removed += s.sweepForkRecords(cutoff)
 	return removed, nil
 }
 

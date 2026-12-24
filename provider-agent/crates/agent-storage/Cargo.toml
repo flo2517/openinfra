@@ -24,6 +24,7 @@ x509-parser = "0.16"
 tonic = { version = "0.12", features = ["tls"] }
 prost = "0.13"
 sha2 = "0.10"
+ed25519-dalek = "2.1"
 hex = "0.4"
 hyper-util = { version = "0.1", features = ["tokio"] }
 tower-service = "0.3"

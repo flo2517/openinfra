@@ -469,14 +469,10 @@ impl<S: BatchStore> BatchWriter<S> {
         genesis: [u8; 32],
         signer: std::sync::Arc<CompositeKeyPair>,
     ) -> Result<Self, ChainError> {
-        let path = dir.join(STATE_FILE);
-        if !path.exists() {
-            return Err(ChainError::NoState);
-        }
-        let value: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
-        let state = ChainState::from_json(&value)?;
-        // SG41: a second writer on the same folder would start its own segments at sequence 0, which
-        // a reader takes for a fork. The lock is released when this writer drops.
+        // SG41/SG43: the lock is taken before the state is read. A second writer on the same folder
+        // would start its own segments at sequence 0, which a reader takes for a fork; reading the
+        // state first lets a writer that closes in between leave this one with an old state.
+        // The lock is released when this writer drops.
         let lock_file = fs::OpenOptions::new()
             .create(true)
             .write(true)
@@ -485,6 +481,12 @@ impl<S: BatchStore> BatchWriter<S> {
         fs2::FileExt::try_lock_exclusive(&lock_file).map_err(|_| {
             ChainError::Store("the stream folder is already open for writing".to_string())
         })?;
+        let path = dir.join(STATE_FILE);
+        if !path.exists() {
+            return Err(ChainError::NoState);
+        }
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let state = ChainState::from_json(&value)?;
         let mut writer = Self {
             lock: StreamLock { _file: lock_file },
             store,

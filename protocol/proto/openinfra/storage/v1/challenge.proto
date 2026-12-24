@@ -1,0 +1,81 @@
+syntax = "proto3";
+
+// The blob challenge of ADR-080. The storage node dials each validator of its
+// committee at the validator's service address, over TLS 1.3 with a client
+// certificate of its current key, and answers what the validator asks down that
+// connection.
+package openinfra.storage.v1;
+
+option go_package = "github.com/openinfra/network/protocol/generated/go/storage/v1;storagev1";
+
+// Served by a validator. The byte strings that are signed or hashed are defined
+// in control-plane/pkg/storagechallenge.
+service StorageChallengeService {
+  // One challenge of one round. The node opens it and says which round; the
+  // validator sends one challenge; the node sends a leaf for each sample, in
+  // order, and then its signature.
+  rpc Attend(stream AttendRequest) returns (stream AttendResponse);
+}
+
+message AttendRequest {
+  oneof part {
+    AttendHello hello = 1;
+    ChallengeAnswer answer = 2;
+    AnswerSignature signature = 3;
+  }
+}
+
+message AttendHello {
+  uint64 round = 1;
+}
+
+message AttendResponse {
+  StorageChallenge challenge = 1;
+}
+
+message StorageChallenge {
+  uint64 round = 1;
+  // 32 random bytes, the validator's own.
+  bytes nonce = 2;
+  // The validator's clock, in seconds since 1970.
+  uint64 time_unix = 3;
+  // The commitments sampled, ordered by tenant: the node checks them against
+  // what it reads from the chain.
+  repeated SampledCommitment commitments = 4;
+  // The validator's signature of the challenge statement.
+  bytes signature = 5;
+  // What binds the TLS key of this connection to the validator's account.
+  ValidatorTlsStatement tls = 6;
+}
+
+message SampledCommitment {
+  bytes tenant = 1;
+  bytes root_hash = 2;
+  uint64 leaf_count = 3;
+}
+
+message ValidatorTlsStatement {
+  uint64 expires_unix = 1;
+  bytes signature = 2;
+}
+
+// The proof of one sample.
+message ChallengeAnswer {
+  bytes leaf = 1;
+  // From the leaf to its blob's challenge root.
+  repeated bytes blob_path = 2;
+  uint64 blob_leaves = 3;
+  // From the blob's entry to the commitment root.
+  repeated CommitmentStep path = 4;
+}
+
+message CommitmentStep {
+  bytes hash = 1;
+  uint64 leaves = 2;
+  bool left = 3;
+}
+
+message AnswerSignature {
+  // The node's signature of the answer statement.
+  bytes signature = 1;
+}

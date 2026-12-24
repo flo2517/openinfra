@@ -859,7 +859,7 @@ including suspension and a slash (test `a_standing_offer_alone_never_makes_a_pro
 or slashed provider with a standing offer is never chosen and drops out of the mirror. Liveness ("is the Agent
 reachable now") was never a consensus fact (ADR-038 §1); the old reconciler's offline withdrawal was a Control Plane
 approximation, and an unreachable provider's lease is handled by the existing unconfirmed-deploy path. `remove_offer`
-stays an operator decision, like releasing a bond. (2) *`chain_mode: off`.* The default scheduler (off-chain ranking
+stays an operator decision, like releasing a bond (`agent-cli pause`, ADR-044 Amendment 7). (2) *`chain_mode: off`.* The default scheduler (off-chain ranking
 from Postgres and Redis heartbeats) never reads offers, and `OnChainSchedulingEnabled` is false by default, so
 default and dev deployments keep their place in the market. Only on-chain scheduling reads offers, so the Agent also
 publishes its offer once at the end of `join` (best effort, any `chain_mode`), and the daemon loop keeps it in sync in
@@ -1328,3 +1328,56 @@ must read the present key, and `KeyHistory` for older entries.
   to whoever stole it, so after a theft the tenants also change the secrets in those deliveries.
 - Consensus keys (Aura, GRANDPA) are not rotated here. With no session pallet, only a runtime upgrade
   changes them.
+
+## Amendment 7: the result of a vote stays on chain (Accepted, 2026-12-23, issue #795)
+
+Accepted by the coordinator under Florian's delegation (a technical choice, no money and no power moves).
+
+A proposal leaves the state when it is executed or expires, and only its events say how it ended. A
+reader that did not follow the chain, or a node that pruned the block, cannot show what was decided.
+An index kept by the Control Plane would show it, but nobody could check that index against finalized
+state. So the chain keeps the results itself, within a fixed size.
+
+### What is kept
+
+`pallet-governance` writes one `EndedProposal` in the same call that removes the proposal:
+
+| Field | Content |
+|---|---|
+| `proposal_id` | the id of the proposal |
+| `call_index` | pallet index and call index of the proposed call, in the runtime of `created_at` |
+| `call_hash` | the hash the events carry |
+| `outcome` | `Executed`, `Failed` with the error, `Expired` or `Outdated` |
+| `approvals`, `rejections` | the votes cast |
+| `created_at`, `ended_at` | block of the proposal, block of its end |
+
+- `Executed` and `Failed` say whether the call ran as `Root` (§7's named calls).
+- `Outdated` is a proposal removed after a runtime upgrade (Amendment 4's addendum). `Expired` is any other whose
+  window closed. There is no `Cancelled`: no call withdraws a proposal.
+- The counts are the votes cast, not the tally: a voter that has left the electorate since is still in
+  them. The threshold is checked on the electorate at execution, as before.
+- The call itself is not copied. It is in the `propose` extrinsic of block `created_at`, and its hash checks it.
+  A voter's own choice stays in the `VoteCast` events.
+- No personal data, as in §9: the archive does not even name an account.
+
+### Bounds
+
+- The last 256 proposals that had been approved, and the last 256 that had not, in two separate rings.
+  The oldest entry of a ring is overwritten. About 80 bytes an entry, 40 KB in all.
+- **Two rings, because expiring is free.** One validator may keep letting its own four proposals expire.
+  In a single ring it would push every decision out in about a week. An entry of the approved ring needs two thirds of the
+  electorate.
+- `EndedProposalCount` counts the ends of each ring. The n-th entry, from 0, is in slot `n % 256`, so a reader finds
+  the newest one without listing the map.
+
+### Consequences
+
+- `execute` and `expire` do one more read and two more writes. No call changes, so a signed transaction
+  keeps its form.
+- No migration: what ended before this version is not in the archive. Its events remain in the blocks.
+- An error in `Failed` is numbered by the runtime of `ended_at`.
+- Changing the size of the rings moves the slots, so it needs a migration.
+
+Tests required: each outcome is archived with its counts and blocks; an approved proposal nobody executed is
+in the approved ring; the oldest entry goes first; proposals one validator lets expire push out no
+approved one; the runtime archives a real executed call under its own index.

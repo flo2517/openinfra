@@ -25,6 +25,7 @@ import (
 	"github.com/openinfra/network/internal/callerauth"
 	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/queueentry"
+	"github.com/openinfra/network/internal/queuereplica"
 	"github.com/openinfra/network/internal/queuestore"
 	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
 )
@@ -63,6 +64,8 @@ func admitFor(queueID []byte, producer []byte, consumer [32]byte) fakeAdmissions
 }
 
 type fixture struct {
+	signer     *queuereplica.NodeSigner
+	cert       *queuereplica.Certificate
 	node       *Node
 	conn       *grpc.ClientConn
 	genesis    [32]byte
@@ -121,6 +124,7 @@ func (f *fixture) start(t *testing.T) {
 		Enabled: true, ListenAddr: "127.0.0.1:0", Store: f.store, Leases: f.leases,
 		Genesis: f.genesis, Provider: f.provider, Now: func() time.Time { return f.now },
 		ReplayDir: f.replay, Admissions: f.admissions, Registry: f.registry,
+		Signer: f.signer, Certificate: f.cert,
 	})
 	if err != nil {
 		t.Fatal(err)

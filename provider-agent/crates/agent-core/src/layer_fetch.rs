@@ -3401,6 +3401,22 @@ mod layer_deploy_tests {
         ));
     }
 
+    /// FN13g: a PAX record that sizes the next entry, followed by a global header, is refused at
+    /// the record. Read as a skipped record, the global header would hide the sized entry from the
+    /// count while the unpacker still writes its bytes.
+    #[test]
+    fn a_pax_size_record_followed_by_a_global_header_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut entries = pax_file("size=2048");
+        entries.extend(tar_header_named(b"g", 0, b'g').to_vec());
+        entries.extend(tar_file(b"f", &[9u8; 2048]));
+        let layer = write_layer(&dir, "pax-then-global", &archive(&[entries]));
+        assert!(refused(
+            count_layer(&layer, MIB),
+            "a PAX record is not allowed"
+        ));
+    }
+
     /// FN13f: a directory, a symlink or a hardlink that carries data is refused. The data would be
     /// skipped over by one reader and parsed as entries by another.
     #[test]

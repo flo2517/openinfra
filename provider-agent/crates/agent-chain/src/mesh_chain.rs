@@ -456,3 +456,7 @@ mod tests {
         assert_eq!(call[10..], [4; 32]);
     }
 }
+
+// ADR-065 §8: the storage the mesh may read and the one call it may send.
+#[cfg(test)]
+mod closed_list;

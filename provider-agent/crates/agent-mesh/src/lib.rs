@@ -6,6 +6,7 @@
 //! touches interfaces and network namespaces.
 
 pub mod addressing;
+pub mod cadence;
 pub mod controller;
 pub mod dial;
 pub mod docker;

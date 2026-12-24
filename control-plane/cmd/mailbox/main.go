@@ -85,6 +85,10 @@ func run(args []string) error {
 	secretsBytes := flags.Int("secrets-max-bytes", mailbox.DefaultMaxSecretBytes, "the secret update store's bound on the bytes held for all leases. Puts beyond it are refused (503). One lease may hold 8 times this divided by --secrets-max-leases, and never less than 16 secrets of 64 KiB")
 	secretsPerConsumer := flags.Int("secrets-bytes-per-consumer", mailbox.DefaultMaxSecretBytesPerConsumer, "the secret update bytes one consumer account may hold at once (429 past it)")
 	snapshotOrders := flags.Bool("snapshot-orders", false, "serve the snapshot order route (/snapshot-orders/). Off by default: the route answers 404 and nothing is stored until the snapshot caller exists (ADR-057)")
+	snapshotReturns := flags.Bool("snapshot-returns", false, "serve the snapshot return route (/snapshot-returns/, ADR-057 Amendment 8). Off by default: the route answers 404 and nothing is stored until the Agent sends returns. It needs the chain RPC")
+	snapshotReturnsMaxLeases := flags.Int("snapshot-returns-max-leases", mailbox.DefaultMaxSnapshotReturnLeases, "with --snapshot-returns: how many leases the return route holds records for in all (at least 4). One provider's share is a quarter of this at most")
+	snapshotReturnsPerProvider := flags.Int("snapshot-returns-leases-per-provider", mailbox.DefaultSnapshotReturnLeasesPerProvider, "with --snapshot-returns: how many leases one provider may hold return places for at once (from 1 up to a quarter of --snapshot-returns-max-leases). The byte budget stays the real limit")
+	snapshotOrdersHighest := flags.String("snapshot-orders-highest", "", "with --snapshot-orders: the file that keeps each lease's highest sequence across restarts. Required with --snapshot-orders: a restart must not reopen a sequence that was used")
 	peerRecords := flags.Bool("peer-records", false, "serve the mesh peer record route (/peer-records/, ADR-065 §3): meshed providers PUT records sealed to each other and GET their own. Refused signatures are limited by source address, so no proxy may sit in front. Off by default: the route answers 404 and nothing is stored")
 	endpointWarmup := flags.Duration("endpoint-warmup", 6*time.Minute, "with --endpoint-records: a GET for an unknown provider answers 404 only once the mailbox could accept that provider's record for this long, and 503 before: the time counts from the first provider list read that has it, after a start, an outage, a join or a key rotation, since Agents resend every 300 s (RR10a, RR10c, RR15). 0 disables it, for dev only")
 	endpointRecords := flags.Bool("endpoint-records", false, "serve the endpoint-record route (/endpoint-records/, ADR-013 amendment §2): providers PUT their signed endpoint records and validators GET them. Off by default: the route answers 404 and nothing is stored")
@@ -92,12 +96,18 @@ func run(args []string) error {
 	leaseRecords := flags.Bool("lease-records", false, "serve the signed lease endpoint record route (/lease-endpoint-records/, ADR-069 Amendment 3): Agents PUT their signed record for each lease, registered gateways GET it signed. Off by default: the route answers 404 and nothing is stored. Needs --lease-mailbox-id")
 	leaseMailboxID := flags.String("lease-mailbox-id", "", "with --lease-records: the public base URL this mailbox is served at, exactly as gateways and Agents are configured to name it (normalised to lower case, no final slash). Gateways sign it into every read")
 	leaseDevHTTP := flags.Bool("lease-dev-http", false, "with --lease-records: serve the signed read over plain http to a loopback connection only. Dev only; production is https. Not behind a proxy on this machine: a proxy that ends TLS makes every request look loopback, so expose --tls-listen instead")
+	ingressDecls := flags.Bool("ingress-declarations", false, "serve the declaration route (/envelopes/{lease_id}/ingress/{slot}, ADR-069 Amendment 5, 3a): a tenant's signed route declarations for its gateways, in four slots per lease. Off by default: the route answers 404 and nothing is stored")
+	ingressLeases := flags.Int("ingress-max-leases", 1024, "with --ingress-declarations: the declaration store's held-lease bound. Puts beyond it are refused (503)")
+	ingressPerConsumer := flags.Int("ingress-per-consumer", 16, "with --ingress-declarations: the leases one consumer account may hold declarations for at once (429 past it)")
 	sweepSeconds := flags.Int("sweep-secs", 30, "the deletion sweep's cadence in seconds (0 disables the background sweep; the lazy per-Get deletion still runs)")
 	flags.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: mailbox --chain <json-rpc-endpoint> [--listen addr] [--max-leases n] [--sweep-secs n] [--tls-listen addr --tls-cert file --tls-key file]")
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if err := checkIngressSweep(*ingressDecls, *sweepSeconds); err != nil {
 		return err
 	}
 	if *chainEndpoint == "" {
@@ -124,6 +134,11 @@ func run(args []string) error {
 	}
 	store := mailbox.NewStore(*maxLeases)
 	server := mailbox.NewServer(store, mailbox.NewCachingValidator(mailbox.NewRPCValidator(rpc), *chainCache), logger)
+	if *ingressDecls {
+		if err := server.ConfigureIngress(*ingressLeases, *ingressPerConsumer); err != nil {
+			return err
+		}
+	}
 	if *imageLayers {
 		if err := server.ConfigureLayers(*layersLeases, *layersPerConsumer); err != nil {
 			return err
@@ -144,7 +159,27 @@ func run(args []string) error {
 		return err
 	}
 	if *snapshotOrders {
-		server.EnableSnapshotOrders(mailbox.DefaultMaxSnapshotLeases)
+		if *snapshotOrdersHighest == "" {
+			return errors.New("--snapshot-orders needs --snapshot-orders-highest: the highest sequence per lease must survive a restart")
+		}
+		if err := server.EnableSnapshotOrdersDurable(mailbox.DefaultMaxSnapshotLeases, *snapshotOrdersHighest); err != nil {
+			return err
+		}
+	}
+	if *snapshotReturns {
+		genesisCtx, genesisCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		genesis, err := chainGenesis(genesisCtx, rpc)
+		genesisCancel()
+		if err != nil {
+			return fmt.Errorf("read the chain genesis for the snapshot returns: %w", err)
+		}
+		if *snapshotReturnsMaxLeases < 4 {
+			return errors.New("--snapshot-returns-max-leases must be at least 4")
+		}
+		server.EnableSnapshotReturns(mailbox.NewRPCValidator(rpc), genesis, *snapshotReturnsMaxLeases)
+		if err := server.ConfigureSnapshotReturnLeasesPerProvider(*snapshotReturnsPerProvider); err != nil {
+			return err
+		}
 	}
 	if *leaseRecords {
 		if *leaseMailboxID == "" {
@@ -334,4 +369,13 @@ func chainGenesis(ctx context.Context, rpc *blockchainbridge.RPCClient) ([32]byt
 	}
 	copy(genesis[:], b)
 	return genesis, nil
+}
+
+// checkIngressSweep refuses --ingress-declarations with --sweep-secs 0 (LH42): with no background
+// sweep, an ended lease's frames leave only when somebody reads a slot that still holds one (LH21).
+func checkIngressSweep(declarations bool, sweepSeconds int) error {
+	if declarations && sweepSeconds == 0 {
+		return errors.New("--ingress-declarations needs the background sweep: refuse --sweep-secs 0 with it (an ended lease's declarations would wait for a read)")
+	}
+	return nil
 }

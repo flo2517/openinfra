@@ -173,9 +173,7 @@ async function loadOpenRounds(){
     }
   }catch(error){warning.hidden=false;warning.textContent='Impossible de charger les rounds ouverts.'}
 }
-// #107: earnings (pallet-rewards) and availability proofs
-// (pallet-availability) had no data path at all until
-// /api/v1/provider/{id}/onchain -- the last two provider bullets of #14.
+// #107: earnings (pallet-rewards), from /api/v1/provider/{id}/onchain.
 // Driven by the same provider_id control as the two tables above, for the
 // reason given there: a second input would let the panels drift onto
 // different providers while looking like one view.
@@ -186,7 +184,7 @@ async function loadProviderOnChain(){
   const unknown='—';
   // Reset to "unknown" rather than leaving the previous provider's
   // figures on screen while the next request is in flight.
-  for(const id of ['onchain-points','onchain-availability','onchain-samples','onchain-sequence','onchain-observed','onchain-hash'])$(id).textContent=unknown;
+  $('onchain-points').textContent=unknown;
   if(!providerId)return;
   try{
     const response=await fetch(window.openinfraApiUrl(`/api/v1/provider/${encodeURIComponent(providerId)}/onchain`));
@@ -197,53 +195,65 @@ async function loadProviderOnChain(){
     // tell a provider it has earned nothing, which is a much stronger
     // claim than "we could not ask".
     $('onchain-points').textContent=data.earnings.available?data.earnings.reward_points:'lecture indisponible';
-    const proof=data.proof;
-    if(!proof.available){
-      $('onchain-availability').textContent='lecture indisponible';
-    }else if(!proof.found){
-      // A provider that has never submitted a proof is a normal state,
-      // not a failure and not 0 % availability.
-      $('onchain-availability').textContent='aucune preuve soumise';
-    }else{
-      $('onchain-availability').textContent=(proof.availability_bps/100).toFixed(2)+' %';
-      $('onchain-samples').textContent=`${proof.successful_samples}/${proof.total_samples}`;
-      $('onchain-sequence').textContent=proof.sequence;
-      $('onchain-observed').textContent=`#${proof.observed_at_block}`;
-      $('onchain-hash').textContent=proof.payload_hash;
-    }
-    if(data.partial){warning.hidden=false;warning.textContent='Lecture partielle — au moins une des deux sources on-chain n\'a pas pu être lue.'}
-  }catch(error){warning.hidden=false;warning.textContent='Impossible de lire les gains et preuves on-chain de ce provider.'}
+    if(data.partial){warning.hidden=false;warning.textContent='Les gains on-chain n\'ont pas pu être lus.'}
+  }catch(error){warning.hidden=false;warning.textContent='Impossible de lire les gains on-chain de ce provider.'}
 }
 function loadValidatorViews(){loadValidatorScores();loadOpenRounds();loadProviderOnChain()}
 $('score-load').addEventListener('click',loadValidatorViews);
 $('score-provider-id').addEventListener('keydown',e=>{if(e.key==='Enter')loadValidatorViews()});
 
-// #795 governance: the live proposals and their votes, read from finalized
-// storage by /api/v1/governance/proposals. Loaded on page load and on demand
-// (not on the 10 s poll): each proposal id in the window is a chain read.
-const governanceStatusLabels={voting:'vote en cours',approved:'approuvée, en attente d\'exécution'};
+// #795 governance: the live proposals and the results of the ended ones, from
+// GET /api/v1/governance (finalized chain state). Everything from the chain is
+// written with textContent, never as HTML. Loaded on page load and on demand,
+// not on the 10 s poll: each read costs the node several storage lookups.
+const governanceStageLabels={voting:'vote en cours',timelocked:'approuvée, délai avant exécution',executable:'exécutable',closed:'fermée, en attente de retrait',outdated:'périmée après une mise à jour'};
+const governanceOutcomeLabels={executed:'exécutée',failed:'échouée',expired:'expirée',outdated:'périmée après une mise à jour'};
 // Shortens a 0x account for a table cell; the full value stays in the JSON.
 function shortAccount(hex){return hex.length>14?`${hex.slice(0,8)}…${hex.slice(-4)}`:hex}
-function governanceVotesCell(p){
-  if(!p.votes.length)return'aucun vote';
-  return p.votes.map(v=>`${shortAccount(v.voter)} ${v.approve?'pour':'contre'}`).join(', ');
+function governanceVotesCell(votes){
+  if(!votes||!votes.length)return'aucun vote';
+  return votes.map(v=>`${shortAccount(v.validator)} ${v.approve?'pour':'contre'}`).join(', ');
 }
+function governanceCallCell(p){return p.call?`${p.call} (${shortAccount(p.call_hash)})`:shortAccount(p.call_hash)}
+function governanceLiveBlocks(p){
+  const parts=[`créée au bloc #${p.created_at_block}`,`vote jusqu'au bloc #${p.voting_ends_at_block}`];
+  if(p.executable_at_block)parts.push(`exécutable au bloc #${p.executable_at_block}`);
+  if(p.expires_at_block)parts.push(`expire au bloc #${p.expires_at_block}`);
+  return parts.join(', ');
+}
+// Each cell carries its column name, so a narrow screen can show the name
+// beside the value instead of a sideways-scrolling table.
+const governanceLiveLabels=['Proposition','Étape','Appel','Votes','Blocs'];
+const governanceEndedLabels=['Proposition','Résultat','Appel','Votes','Blocs'];
+function governanceRow(values,labels){const tr=row(values);[...tr.children].forEach((td,i)=>{td.dataset.label=labels[i]});return tr}
 async function loadGovernance(){
-  const warning=$('governance-warning');const rows=$('governance-rows');const scan=$('governance-scan');
-  warning.hidden=true;warning.textContent='';scan.textContent='';rows.replaceChildren();
+  const warning=$('governance-warning');const liveRows=$('governance-rows');const endedRows=$('governance-ended-rows');const scan=$('governance-scan');
+  warning.hidden=true;warning.textContent='';scan.textContent='';liveRows.replaceChildren();endedRows.replaceChildren();text('governance-note','');
   try{
-    const response=await fetch(window.openinfraApiUrl('/api/v1/governance/proposals'));
-    if(!response.ok)throw new Error(`HTTP ${response.status}`);
+    const response=await fetch(window.openinfraApiUrl('/api/v1/governance'));
+    if(!response.ok){
+      const body=await response.json().catch(()=>({}));
+      const error=new Error(`HTTP ${response.status}`);error.reason=body.reason||'';throw error;
+    }
     const data=await response.json();
-    text('governance-closed-note',data.closed_note);
-    scan.textContent=data.next_proposal_id===0?'Aucune proposition n\'a encore été créée.':`Identifiants ${data.scanned_from} à ${data.next_proposal_id-1} lus au bloc ${shortAccount(data.finalized_block_hash)}.`;
-    if(!data.proposals.length){rows.append(row(['Aucune proposition vivante dans la fenêtre lue','—','—','—','—']));return}
-    for(const p of data.proposals){
-      const execWindow=p.status==='approved'?`exécutable au bloc #${p.executable_at_block}, expire au bloc #${p.expires_at_block}`:'—';
-      rows.append(row([`#${p.id} (créée au bloc #${p.created_at_block})`,governanceStatusLabels[p.status]||p.status,`pallet ${p.call_pallet_index} · appel ${p.call_index}`,`${p.approvals} pour / ${p.votes.length} vote(s) : ${governanceVotesCell(p)}`,execWindow]));
+    scan.textContent=`Lu au bloc #${data.finalized_block} (${data.generated_at}).`;
+    text('governance-note',data.ended_total>data.ended.length
+      ?`Les résultats les plus anciens ont été retirés de la chaîne : ${data.ended.length} affichés sur ${data.ended_total}.`
+      :'Les propositions terminées gardent leur résultat sur la chaîne.');
+    if(!data.live.length)liveRows.append(governanceRow(['Aucune proposition vivante','—','—','—','—'],governanceLiveLabels));
+    for(const p of data.live){
+      liveRows.append(governanceRow([`#${p.proposal_id}`,governanceStageLabels[p.stage]||p.stage,governanceCallCell(p),`${p.votes.filter(v=>v.approve).length} pour / ${p.votes.length} vote(s) : ${governanceVotesCell(p.votes)}`,governanceLiveBlocks(p)],governanceLiveLabels));
+    }
+    if(!data.ended.length)endedRows.append(governanceRow(['Aucune proposition terminée','—','—','—','—'],governanceEndedLabels));
+    for(const p of data.ended){
+      const outcome=(governanceOutcomeLabels[p.outcome]||p.outcome)+(p.error?` : ${p.error}`:'');
+      endedRows.append(governanceRow([`#${p.proposal_id}`,outcome,p.call?`${p.call} (${shortAccount(p.call_hash)})`:shortAccount(p.call_hash),`${p.approvals} pour / ${p.rejections} contre`,`créée au bloc #${p.created_at_block}, terminée au bloc #${p.ended_at_block}`],governanceEndedLabels));
     }
   }catch(error){
-    warning.hidden=false;warning.textContent='Propositions de gouvernance indisponibles — ne pas confondre avec zéro proposition.';
+    warning.hidden=false;
+    warning.textContent=error.reason==='runtime_without_history'
+      ?'Ce réseau tourne une version qui ne garde pas encore l\'historique des propositions terminées. Les propositions terminées ne sont donc pas affichées. Ce n\'est pas zéro proposition.'
+      :'La chaîne ne répond pas pour le moment : l\'historique de gouvernance ne peut pas être lu. Ce n\'est pas zéro proposition.';
   }
 }
 $('governance-refresh').addEventListener('click',loadGovernance);

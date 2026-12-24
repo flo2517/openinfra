@@ -46,6 +46,8 @@ runtime | row_37_24 | 37 24 | ok
 runtime | row_38_25 | 38 25 | ok
 runtime | row_39_26 | 39 26 | ok
 runtime | row_40_26 | 40 26 | ok
+runtime | row_41_26 | 41 26 | ok
+runtime | row_42_27 | 42 27 | ok
 runtime | unknown_tx_19 | 29 19 | refused
 runtime | spec_no_runtime_has_99 | 99 21 | refused
 lease | captured_completed | 7140e57d23f46311e200fec9a01a096024ebe303979030403951a291860699883e127217861cd4abcb00e5339d8c291f7e19f8713c4dcca8aa0c1af66e8cc3cc817852c9aba745e369fd3ebe65dd1f7d64bfe1cb714e243381f3fa609d0d60f51c0100003c4f000002 | ok 2 284 20284

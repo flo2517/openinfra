@@ -488,7 +488,11 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // migration: governance's RuntimeSince is written by its upgrade hook.
     // 39 -> 40: a metering statement names its chain (ADR-029 Amendment 3). No
     // call, storage or transaction version changes, and no migration.
-    spec_version: 40,
+    // 40 -> 41: governance keeps the results of ended proposals (ADR-049
+    // Amendment 7), in new storage. No call changes and no migration.
+    // 41 -> 42: submit_proof and its storage are removed, with a migration that
+    // clears it (ADR-047 Amendment 6).
+    spec_version: 42,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -656,7 +660,8 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // (24), pallet-epoch (25) and pallet-gateway (26), declare_offer_gpu, and
     // gpu_count in both schedule calls.
     // 25 -> 26: network-validator's clear_round and the gateway's update.
-    transaction_version: 26,
+    // 26 -> 27: submit_proof leaves the call space. No other call is re-encoded.
+    transaction_version: 27,
     system_version: 1,
 };
 
@@ -1053,7 +1058,6 @@ parameter_types! {
     pub const MaxLeaseDuration: u32 = 1_000_000;
     pub const DefaultReputation: u32 = 500;
     pub const MaxReputation: u32 = 1_000;
-    pub const MaxProofAge: u32 = 1_000;
     pub const MaxRewardResourceUnits: u64 = 1_000_000_000;
     pub const MaxRewardDuration: u64 = 10_000_000;
     pub const MinValidatorStake: u64 = 1_000;
@@ -1104,7 +1108,7 @@ parameter_types! {
     pub const EscrowDisputeLapse: u32 = 7 * DAYS;
     pub const EscrowDisputeDeposit: u64 = 10;
     // ADR-029 §1/§6: safety cap on a single evidence record's claimed
-    // period_end - period_start, mirroring MaxProofAge's shape. Not the
+    // period_end - period_start. Not the
     // expected reporting cadence (that is #20's own, much shorter,
     // metering-interval concern) -- this only bounds how large one
     // complete_and_payout call's claimed period may be.
@@ -1285,6 +1289,8 @@ impl frame_system::Config for Runtime {
         migrations::MigrateResourceOfferGpu,
         migrations::MigrateEscrowStorageVersion,
         migrations::MigrateValidatorChallenges,
+        // After MigrateValidatorChallenges (needs version 1).
+        migrations::MigrateAvailabilityProofs,
         migrations::MigrateEscrowPeriodBlock,
         migrations::MigrateValidatorRoundSets,
         migrations::MigrateGovernanceMembers,
@@ -2164,16 +2170,8 @@ impl pallet_reputation::ProviderInspector<interface::AccountId> for RegisteredPr
 }
 
 /// Bridges `pallet-network-validator`'s registry into the narrow
-/// `NetworkValidatorInspector` traits `availability`/`reputation` each
-/// declare, mirroring `RegisteredProviderInspector` above (ADR-011).
+/// `NetworkValidatorInspector` trait `reputation` declares, mirroring `RegisteredProviderInspector` above (ADR-011).
 pub struct ActiveValidatorLookup;
-impl pallet_availability::NetworkValidatorInspector<interface::AccountId>
-    for ActiveValidatorLookup
-{
-    fn is_active(validator: &interface::AccountId) -> bool {
-        NetworkValidator::is_active(validator)
-    }
-}
 impl pallet_reputation::NetworkValidatorInspector<interface::AccountId> for ActiveValidatorLookup {
     fn is_active(validator: &interface::AccountId) -> bool {
         NetworkValidator::is_active(validator)
@@ -2371,16 +2369,11 @@ impl pallet_openinfra_rewards::Config for Runtime {
     type WeightInfo = RewardsWeightInfo;
 }
 
-/// Measured (`AvailabilityBench`): a refunded heartbeat, and a proof with the
-/// longest signature.
+/// Measured (`AvailabilityBench`): a refunded heartbeat.
 pub struct AvailabilityWeightInfo;
 impl pallet_availability::WeightInfo for AvailabilityWeightInfo {
     fn submit_heartbeat() -> Weight {
         measured(31_000_000, 3_788, 6, 4)
-    }
-
-    fn submit_proof() -> Weight {
-        measured(44_000_000, 3_899, 8, 5)
     }
 }
 
@@ -2437,19 +2430,9 @@ impl pallet_epoch::Config for Runtime {
 }
 
 impl pallet_availability::Config for Runtime {
-    // ADR-047 §3 (issue #231 slice 2/6): ChallengeOrigin is GONE with
-    // issue_challenge -- root no longer issues on-chain challenges;
-    // validator rounds (ADR-011) are the challenge mechanism. (Was
-    // EnsureRoot: the Control Plane bridge acting alone.)
-    // Was EnsureRoot; ADR-011 moves proof submission to signed,
-    // registry-checked Network Validator accounts.
-    type ProofOrigin = pallet_availability::EnsureActiveValidator<Runtime>;
     type ProviderInspector = RegisteredProviderInspector;
-    type ValidatorInspector = ActiveValidatorLookup;
-    type MaxProofAge = MaxProofAge;
     // ADR-046 §2 (issue #230): the heartbeat duty-refund window.
     type HeartbeatRefundInterval = HeartbeatRefundInterval;
-    type MaxProofSamples = frame::traits::ConstU32<10_000>;
     type WeightInfo = AvailabilityWeightInfo;
 }
 
@@ -2702,6 +2685,9 @@ parameter_types! {
     // stage D) is far larger and needs its own preimage mechanism, which
     // ADR-049 §7 leaves to that stage.
     pub const GovernanceMaxCallSize: u32 = 4_096;
+    // Ended proposals kept on chain, approved ones and others apart (ADR-049
+    // Amendment 7).
+    pub const GovernanceMaxEndedProposals: u32 = 256;
 }
 
 /// `pallet-governance`'s weights: measured (`GovernanceBench`, 256 bonded
@@ -2739,15 +2725,15 @@ impl pallet_governance::WeightInfo for GovernanceWeightInfo {
 
     fn execute() -> Weight {
         measured(
-            1_806_000_000,
-            33_239 + Self::SUSPENDED_PROOF,
-            264 + Self::SUSPENDED_READS,
-            4,
+            1_870_000_000,
+            33_281 + Self::SUSPENDED_PROOF,
+            265 + Self::SUSPENDED_READS,
+            6,
         )
     }
 
     fn expire() -> Weight {
-        measured(56_000_000, 4_508, 7, 4)
+        measured(80_000_000, 12_933, 8, 6)
     }
 
     fn admit_validator() -> Weight {
@@ -2773,6 +2759,7 @@ impl pallet_governance::Config for Runtime {
     type MinActiveValidators = GovernanceMinActiveValidators;
     type MaxCallSize = GovernanceMaxCallSize;
     type MaxVotes = MaxNetworkValidators;
+    type MaxEndedProposals = GovernanceMaxEndedProposals;
     type WeightInfo = GovernanceWeightInfo;
 }
 
@@ -7645,6 +7632,62 @@ mod tests {
     /// every extrinsic's fee is at least 1, so `can_withdraw_fee` fails
     /// for a zero-balance signer -- no extrinsic is free, and the
     /// anti-spam gate (fees price block space) holds from unit one.
+    /// ADR-046 §1 (issue #230): the signer side of the Control Plane's bridge
+    /// flow. The dev genesis endows the bridge account (chain_spec.rs), and a
+    /// funded signer goes through the same extension every signed call uses. It
+    /// validates and pays exactly the computed fee, so the fee does not stop the
+    /// bridge's calls. A funded account stands in for the bridge, as in the other
+    /// fee tests.
+    #[test]
+    fn a_funded_bridge_signer_validates_and_pays_its_fee() {
+        use polkadot_sdk::sp_runtime::BuildStorage;
+
+        let bridge = interface::AccountId::from([4_u8; 32]);
+        let mut storage = frame_system::GenesisConfig::<Runtime>::default()
+            .build_storage()
+            .unwrap();
+        pallet_balances::GenesisConfig::<Runtime> {
+            balances: vec![(bridge.clone(), 1_000_000)],
+            ..Default::default()
+        }
+        .assimilate_storage(&mut storage)
+        .unwrap();
+        let mut ext: sp_io::TestExternalities = storage.into();
+        ext.execute_with(|| {
+            System::set_block_number(1);
+            let call =
+                RuntimeCall::ProviderRegistry(pallet_provider_registry::Call::register_provider {
+                    public_key: [4_u8; 32],
+                });
+            let info = frame_support::dispatch::DispatchInfo::default();
+            let fee_ext = pallet_transaction_payment::ChargeTransactionPayment::<Runtime>::from(0);
+            let (_validity, val, origin) = fee_ext
+                .validate(
+                    RuntimeOrigin::signed(bridge.clone()),
+                    &call,
+                    &info,
+                    0,
+                    (),
+                    &TxBaseImplication(&call),
+                    TransactionSource::External,
+                )
+                .expect("a funded bridge signer validates");
+
+            let expected = pallet_transaction_payment::Pallet::<Runtime>::compute_fee(0, &info, 0);
+            assert!(expected > 0, "no signed call is free");
+
+            let before = Balances::free_balance(&bridge);
+            let _pre = fee_ext
+                .prepare(val, &origin, &call, &info, 0)
+                .expect("prepare withdraws for a funded bridge signer");
+            assert_eq!(
+                before.saturating_sub(Balances::free_balance(&bridge)),
+                expected,
+                "the bridge signer pays exactly the computed fee"
+            );
+        });
+    }
+
     #[test]
     fn unfunded_account_is_rejected_at_validation() {
         use polkadot_sdk::sp_runtime::BuildStorage;
@@ -8283,6 +8326,7 @@ mod tests {
                 provider: provider.clone(),
                 status: pallet_provider_registry::ProviderStatus::Verified,
             });
+            let proposed_index = [call.encode()[0], call.encode()[1]];
             assert_noop!(
                 Governance::propose(
                     RuntimeOrigin::signed(interface::AccountId::from([77u8; 32])),
@@ -8362,6 +8406,17 @@ mod tests {
                 "the executed proposal verified the provider"
             );
             assert!(pallet_governance::Proposals::<Runtime>::get(0).is_none());
+
+            // Amendment 7: its result stays readable.
+            let ended = pallet_governance::EndedProposals::<Runtime>::get((true, 0))
+                .expect("the executed proposal is archived");
+            assert_eq!(ended.call_index, proposed_index);
+            assert_eq!((ended.approvals, ended.rejections), (3, 0));
+            assert_eq!((ended.created_at, ended.ended_at), (1, executable_at));
+            assert_eq!(
+                ended.outcome,
+                pallet_governance::ProposalOutcome::Executed { as_root: false }
+            );
         });
     }
 
@@ -8421,7 +8476,6 @@ mod tests {
         }
         const GOVERNANCE: [bool; 3] = [true, false, false];
         const EMERGENCY: [bool; 3] = [false, true, false];
-        const NONE_OF_THEM: [bool; 3] = [false, false, false];
 
         macro_rules! matrix {
             ($($pallet:ident :: $origin:ident => $expected:expr,)*) => {{
@@ -8451,8 +8505,6 @@ mod tests {
                 pallet_provider_slashing::SlashAppealOrigin => GOVERNANCE,
                 pallet_gateway::UpdateOrigin => GOVERNANCE,
                 pallet_escrow::PauseOrigin => EMERGENCY,
-                // An active validator's own signature.
-                pallet_availability::ProofOrigin => NONE_OF_THEM,
             }
         });
 
@@ -9558,5 +9610,6 @@ mod tests {
         }
     }
 
+    mod duties;
     mod threats;
 }

@@ -6,8 +6,8 @@
 // Spec 38 (ADR-054) added the GPU fields to an offer and to schedule_workload. The
 // decoders and the vendored encoder follow that layout only, so an older chain is
 // not verified: an older entry would show wrong offers and prepare wrong calls.
-// Specs 39 and 40 change none of the calls and storage that the console reads.
-export const VERIFIED_SPEC_VERSIONS = Object.freeze([38, 39, 40]);
+// Specs 39 to 42 change none of the calls and storage that the console reads.
+export const VERIFIED_SPEC_VERSIONS = Object.freeze([38, 39, 40, 41, 42]);
 
 // checkRuntime reads the chain's spec_version and reports whether it is verified.
 export async function checkRuntime(rpc) {

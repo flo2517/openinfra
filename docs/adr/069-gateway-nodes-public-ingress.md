@@ -597,7 +597,14 @@ Agent directly, through the mailbox of the lease:
   also after the frame expires, so an old declaration cannot come back. A withdrawal is a later revision of the
   same slot and stays until the lease ends or its not_after, whichever is first; a withdrawal's not_after should
   be the longest the route allows.
-- One size limit: 8 KiB per declaration. Off by default: the route answers 404 until the mailbox is configured.
+- One size limit: 8 KiB per frame, sealed. The sealed declaration is a binary payload with one exact encoding:
+  version 1; label_len and label; suffix (16); lease (u64 BE) and port (u16 BE); genesis, account and gateway
+  (32 each); revision and expiry (u64 BE); composite_key_len (u16 BE) and the key; signature_len (u16 BE) and the
+  signature. Nothing may follow the last field, and any other version or length is refused. Only the Composite65
+  key is accepted for a declaration, so the largest declaration (a 63-byte label) is 5564 bytes as a payload and
+  stays under the limit once sealed. The composite signature covers the message the declaration defines, and the
+  frame signature covers the sealed bytes exactly as they are sent; nothing is re-encoded before it is checked.
+  Go and Rust share the vectors. Off by default: the route answers 404 until the mailbox is configured.
 - The Agent reads the four slots with its other envelopes. It checks each frame, the cheap checks first and the
   composite signature last: the gateway named, the genesis, the consumer of the lease, the expiry and the revision.
   If two slots name the same gateway, it takes the later revision, keeps the highest revision per (lease, gateway),
@@ -713,3 +720,33 @@ a relay asking for a proof of a text outside the table; a socket from another ui
 File: `docs/adr/069-amendment-5-vectors.json`. Produced by a script that builds the bytes from the layout above
 and signs them with OpenSSL, independently of the Go and Rust code. Inputs are test keys only. Go and Rust must
 reproduce every vector byte for byte before any code merges.
+
+## Amendment 6 (Accepted): challenge frame and relay answer
+
+Accepted, decided by the coordinator under the owner's delegation for technical ADRs. Security cleared the relay and gateway side in #1195 at 6bb4595c. The Agent side is not shipped yet, so point 8 is the rule until it is. Refs #54 (gateway nodes).
+
+## Context
+
+Amendment 1 (accepted) proves endpoint ownership with a signed challenge. Two gaps stop it from working through the relay: the gateway's probe had no framing byte that a relay could tell from an opening, and the probe did not sign the challenge, while the Agent's challenge gate refuses unsigned challenges.
+
+## Decision
+
+1. **Framing.** A challenge starts with the kind byte `0x01`. An opening starts with `0x02` and is unchanged. An unknown first byte closes the connection with no answer. A version that does not know `0x01` must never take it for a stream opening.
+2. **Frame layout.** `0x01 | gateway account (32) | expires (u64 BE) | message length (u16 BE) | message | gateway signature (64)`. The message length is checked before any allocation and is capped at the longest valid message (146 + 64 bytes).
+3. **Message.** `nonce (32) | genesis (32) | provider account (32) | lease (u64 BE) | finalized block (u64 BE) | block hash (32) | address length (u16 BE) | address`. The address is 1 to 64 bytes and must match the length exactly.
+4. **Signature.** The gateway signs `domain | gateway account | transport key | expires (u64 BE) | message` with Ed25519, where the domain is `openinfra/gateway-challenge-auth/v2\0`. It is distinct from the opening's domain tag, so a signature for one cannot stand for the other.
+5. **Expiry.** The gateway sets `expires` 30 seconds ahead. The relay refuses a frame that is already expired or more than 60 seconds ahead of its own clock, so a provider clock some seconds behind the gateway's still accepts it.
+6. **Relay check, then Agent check.** The relay does not trust its own checks alone. It refuses a frame unless: the lease has a line for this gateway account that the relay runs now (not expired, not lost); the frame's address is the host:port that line publishes; the genesis and the provider account match the line; and the gateway's signature verifies under the line's transport key. Only then does it ask the Agent. The Agent does not trust the relay, and checks again: the genesis and the account are its own; the lease is one it runs now; the address is the host:port it published for that lease (not one of its other leases); the expiry is in range; the gateway's transport key is read by the Agent itself from finalized state, and the signature verifies under it; the nonce has not been seen; and its own per-gateway and total limits allow it. Only then does it sign the fixed structure. The relay never holds the Agent's key and never forwards a challenge byte to the container.
+7. **Limits.** The frame must arrive within 2 s and the Agent's answer within 3 s. Answers are limited per source prefix (60 a minute), per gateway account (60 a minute) and in total (600 a minute). A refused challenge does not reach the Agent. A frame whose signature the relay has already answered is refused until its own expiry, so a replay spends no share. Empty limiter entries are deleted.
+8. **Unknown ops.** An Agent that receives an op it does not know MUST answer `ok: false` with its id and keep the link open. This relay runs with an Agent only when that Agent ships the `answer` op.
+
+## Consequences
+
+- The gateway's probe changes wire format. Probes from an older gateway are closed by the relay, not answered.
+- Go and Rust must share the vectors in `internal/gateway/testdata/gateway-auth-go.json`. The Rust side (`challenge_gate.rs`, the v2 message) is a separate patch.
+
+## Tests required
+
+- Relay: a valid challenge is answered and the container is never checked; wrong address, expired, bad signature, unknown lease and unknown first byte all get no answer; the per-source limit holds.
+- Gateway: the probe's frame round-trips and the auth vector is pinned.
+- Agent (Rust, separate patch): one refusal for each check of point 6 (genesis, account, lease not running, another lease's address, expiry, the gateway's key as the Agent reads it, signature, nonce, limits); an unknown op that keeps the link open (point 8); and a check that is answered in time while a challenge is being signed.
