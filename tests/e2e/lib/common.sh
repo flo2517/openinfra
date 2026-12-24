@@ -593,6 +593,30 @@ withdraw_agent_offer() {
   fi
 }
 
+# set_agent_chain_source <work_dir> <source> -- sets the chain source of an `agent-cli init`'d config.yaml. A join reads
+# its own chain in every chain mode, so each Agent a suite joins needs one. Only operator_node is wired here: the dev node
+# on loopback, the source every bonded-join suite uses. Fails at once, with the reason, when no source is given or when the
+# source is not one this helper knows, and leaves config.yaml unchanged in both cases. chain_mode is not touched.
+set_agent_chain_source() {
+  local work_dir="$1" source="${2:-}"
+  if [[ -z "$source" ]]; then
+    log "set_agent_chain_source: no chain source given for $work_dir: a join reads the Agent's own chain in every chain mode, so pass operator_node"
+    return 1
+  fi
+  if [[ "$source" != "operator_node" ]]; then
+    log "set_agent_chain_source: unknown chain source '$source' for $work_dir (only operator_node is wired here)"
+    return 1
+  fi
+  local substrate_rpc_url="${SUBSTRATE_RPC_URL:-http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)}"
+  (
+    cd "$work_dir" || exit 1
+    sed -i "s/^  source: light_client$/  source: operator_node/" config.yaml
+    sed -i "s|^  operator_node_endpoint: ''$|  operator_node_endpoint: '$substrate_rpc_url'|" config.yaml
+    grep -q "^  source: operator_node$" config.yaml || { echo "config.yaml: chain source was not flipped" >&2; exit 1; }
+    grep -q "^  operator_node_endpoint: '$substrate_rpc_url'$" config.yaml || { echo "config.yaml: operator endpoint was not set" >&2; exit 1; }
+  ) || { log "could not point the agent in $work_dir at the dev node"; return 1; }
+}
+
 # prepare_agent_for_bonded_join <work_dir> <label> -- points an `agent-cli
 # init`'d work dir's chain source at the dev node (operator_node, loopback) and
 # funds the Agent's account via the explicit dev script, so the join flow can
@@ -604,13 +628,7 @@ withdraw_agent_offer() {
 prepare_agent_for_bonded_join() {
   local work_dir="$1" label="$2"
   local substrate_rpc_url="${SUBSTRATE_RPC_URL:-http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)}"
-  (
-    cd "$work_dir" || exit 1
-    sed -i "s/^  source: light_client$/  source: operator_node/" config.yaml
-    sed -i "s|^  operator_node_endpoint: ''$|  operator_node_endpoint: '$substrate_rpc_url'|" config.yaml
-    grep -q "^  source: operator_node$" config.yaml || { echo "config.yaml: chain source was not flipped" >&2; exit 1; }
-    grep -q "^  operator_node_endpoint: '$substrate_rpc_url'$" config.yaml || { echo "config.yaml: operator endpoint was not set" >&2; exit 1; }
-  ) || { log "could not point the agent in $work_dir at the dev node"; return 1; }
+  set_agent_chain_source "$work_dir" operator_node || return 1
   local agent_account fund_output
   agent_account="$(cd "$work_dir" && "$E2E_BIN_DIR/agent-cli" account)" || {
     log "agent-cli account failed for $work_dir"
