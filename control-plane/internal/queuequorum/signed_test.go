@@ -203,15 +203,29 @@ func TestSignedAppendReturnsAtWWithoutWaitingForAHungReplica(t *testing.T) {
 	f := newSignedFixture(t)
 	f.clients[4].mode = "hang" // one provider accepts the call and never answers (QG52)
 	p, _ := f.producer(t, true)
-	done := make(chan error, 1)
+	done := make(chan SignedResult, 1)
 	go func() {
-		_, err := p.Append(context.Background(), f.entry, f.pub, f.sig, f.ct)
-		done <- err
+		res, err := p.Append(context.Background(), f.entry, f.pub, f.sig, f.ct)
+		if err != nil {
+			t.Errorf("W other replies must confirm without the hung one: %v", err)
+		}
+		done <- res
 	}()
 	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("W other replies must confirm without the hung one: %v", err)
+	case res := <-done:
+		// QG75: the hung replica is still running, so it is pending, not a failed or silent one.
+		hung := f.replicas[4].Name
+		pendingHung := false
+		for _, n := range res.Pending {
+			if n == hung {
+				pendingHung = true
+			}
+		}
+		if !pendingHung || len(res.Acked) < 3 {
+			t.Fatalf("the hung replica must be pending when the quorum returns: %+v", res)
+		}
+		if _, failed := res.Failed[f.replicas[4].Name]; failed {
+			t.Fatalf("a replica still running must not be counted as failed: %+v", res)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the append waited for the hung replica (QG52)")
