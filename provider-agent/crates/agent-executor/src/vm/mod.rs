@@ -419,6 +419,12 @@ impl VmExecutor {
                 }
             }
         }
+        // The record is Starting from here, so the deploy in progress is
+        // visible to the state while its image downloads.
+        if record.phase != WorkloadPhase::Starting {
+            record.phase = WorkloadPhase::Starting;
+            self.state.store_workload(&record)?;
+        }
         Ok(None)
     }
 
