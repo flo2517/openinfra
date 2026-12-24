@@ -81,6 +81,8 @@ pub enum PauseError {
     OtherWorkload(String),
     #[error("container {0} started to mount the volume after the pauses; the pass is refused and publishes nothing")]
     WriterAppeared(String),
+    #[error("a container start on volume {0} has not answered yet; the pass is refused and pauses nothing")]
+    StartInFlight(String),
     #[error("the read needed longer than the {0:?} pause ceiling, so the pass failed and publishes nothing; this volume needs a longer ceiling than the Agent allows")]
     CeilingExceeded(Duration),
     #[error("container {0} is paused for a snapshot pass, or mounts a volume that one reads, and cannot be started or resumed until the pass ends")]
@@ -272,7 +274,9 @@ pub fn read_in_one_moment<T, E: Display>(
     // PZ11: the volume is held by name before the writers are listed, in every
     // branch, so no container can start on it between the list and the read. It is
     // released when this function returns.
-    gate.hold(&[], volume_name);
+    // PZ12: refused while a start on the volume has not answered Docker yet.
+    gate.hold_volume(volume_name)
+        .map_err(|e| PauseError::StartInFlight(e.0))?;
     let _volume_hold = VolumeHold {
         gate,
         volume: volume_name,
@@ -811,6 +815,44 @@ mod tests {
         .unwrap();
         assert_eq!(*paused.probe_seen.lock().unwrap(), vec![true, true]);
         assert!(paused.pause_calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_start_in_flight_refuses_the_pass_and_pauses_nothing() {
+        // PZ12: a start past its check, not yet answered by Docker, must stop the pass
+        // before it pauses or reads anything.
+        let (_d, record, volume) = setup();
+        let gate = Gate::new();
+        let rt = Fake::with(&["db"], &[]);
+        let _start = gate.begin_start("new", &["vol"]).unwrap();
+        let flush = FlushSeen {
+            rt: rt.clone(),
+            all_paused: AtomicBool::new(false),
+        };
+        let read_ran = AtomicBool::new(false);
+        let err = read_in_one_moment(
+            rt.as_ref(),
+            &flush,
+            &gate,
+            &record,
+            one_volume(&volume),
+            Duration::from_secs(5),
+            || {
+                read_ran.store(true, Ordering::SeqCst);
+                Ok::<_, String>(())
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, PauseError::StartInFlight(ref v) if v == "vol"),
+            "{err:?}"
+        );
+        assert!(!read_ran.load(Ordering::SeqCst), "the read did not run");
+        assert!(
+            rt.pause_calls.lock().unwrap().is_empty(),
+            "nothing was paused"
+        );
+        assert!(!record.exists(), "no record was written");
     }
 
     #[test]

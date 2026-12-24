@@ -1,6 +1,6 @@
 //! The Docker side of the one-moment read (ADR-057 Amendment 6): finds the
 //! containers that mount a volume, and pauses and resumes them. It starts none:
-//! the start path asks [`Gate::check_start`], then the executor's engine, which
+//! the start path asks [`Gate::begin_start`], then the executor's engine, which
 //! checks the network policy (ADR-079).
 //!
 //! Only running or paused containers can write, so only those are considered. A

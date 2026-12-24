@@ -1553,8 +1553,11 @@ impl ContainerEngine for BollardEngine {
         container_id: &str,
         mounts: agent_core::gate::StartMounts<'_>,
     ) -> Result<(), ExecutorError> {
-        self.gate
-            .check_start(container_id, mounts.names())
+        // PZ12: the start counts as in flight from the gate check until Docker has
+        // answered, so a pass cannot take the volume in between.
+        let _starting = self
+            .gate
+            .begin_start(container_id, mounts.names())
             .map_err(|e| ExecutorError::Engine(e.to_string()))?;
         // ADR-079: whoever asks, a container starts only on a network the
         // policy covers at that moment.
