@@ -43,6 +43,7 @@ type wireLine struct {
 	Gateway       string `json:"gateway"`
 	GatewayKey    string `json:"gateway_key"`
 	Digest        string `json:"digest"`
+	Expires       int64  `json:"expires,omitempty"`
 }
 
 func writeFrame(w io.Writer, m wireMsg) error {
@@ -90,6 +91,7 @@ func lineFromWire(w wireLine) (Line, error) {
 	var l Line
 	var err error
 	l.Lease, l.HostPort, l.Container, l.ContainerID, l.ContainerPort = w.Lease, w.HostPort, w.Container, w.ContainerID, w.ContainerPort
+	l.Expires = w.Expires
 	if l.Genesis, err = decodeHex32(w.Genesis); err != nil {
 		return l, err
 	}
@@ -166,7 +168,7 @@ func Attach(conn net.Conn, lim Limits) *Relay {
 
 func (l *link) read() {
 	defer func() {
-		l.relay.CloseAll()
+		l.relay.MarkLost()
 		l.conn.Close()
 	}()
 	for {
