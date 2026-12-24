@@ -24,7 +24,7 @@ The obligations, stated so that implementations don't rediscover them:
 - Modifying smoldot itself, or adding another GPL dependency anywhere, needs a new owner decision.
   This acceptance does not extend to them.
 
-**Amendment 8 (Proposed, 2026-12-24)** says what `chain_mode: off` does: no offer and no new workload (see
+**Amendment 8 (Accepted, 2026-12-24)** says what `chain_mode: off` does: no offer and no new workload (see
 "Amendment 8" below).
 
 **Amendment 7 (Accepted, 2026-12-24)** adds `remove_offer` to the Agent's write set, signed only while the operator
@@ -682,7 +682,9 @@ A provider that dies without warning withdraws nothing. Its offer stays, and the
 - A paused Agent reports nothing free and unchanged totals.
 - The call index matches the pallet source.
 
-## Amendment 8 — `chain_mode: off` takes no new work (Proposed, 2026-12-24)
+## Amendment 8 — `chain_mode: off` takes no new work (Accepted, 2026-12-24)
+
+Accepted by the coordinator under the repository owner's delegation for technical decisions (2026-12-21).
 
 Since ADR-045 Amendment 2 only the provider's own Agent activates its lease. An Agent in `off` never does, so a
 workload placed on it could not reach `RUNNING`: it failed with `LEASE_NOT_ACTIVE` after minutes of tries. Yet such an
