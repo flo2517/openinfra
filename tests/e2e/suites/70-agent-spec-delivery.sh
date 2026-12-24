@@ -478,7 +478,9 @@ PY
   [[ "$new_lease" =~ ^[0-9]+$ ]] && grep -q "delivery:.*HTTP 200" "$new_out" \
     || { cat "$new_out" >&2; fail "row E3: the new-key lease was not delivered (see $new_out)"; }
   wait_until 180 3 "the Agent to deploy the spec sealed to the new key" deployed_from_spec "$new_workload" \
-    || fail "row E3: the Agent did not open the spec sealed to the new key after the erasure (see $agent_dir/start.log)"
+    || { grep -E "$new_lease" "$agent_dir/start.log" | tail -20 >&2 || true
+         echo "row E3: the Agent's log, last 200 lines:" >&2; tail -n 200 "$agent_dir/start.log" >&2 || true
+         fail "row E3: the Agent did not open the spec sealed to the new key after the erasure (see $agent_dir/start.log)"; }
   echo "row E3  spec sealed to the new key after the erasure: PASS (lease $new_lease, container deployed)"
 fi
 
