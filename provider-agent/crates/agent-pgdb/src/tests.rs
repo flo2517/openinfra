@@ -19,11 +19,25 @@ struct FakeEngine {
     volume_sizes: Mutex<Vec<Option<i64>>>,
 }
 
+/// The uid the fake engine reports for the postgres user. As root it is the official image's 999; as
+/// any other user the secret store can only chown to the process's own uid, so that is reported.
+fn fake_server_uid() -> u32 {
+    use std::os::unix::fs::MetadataExt as _;
+    let uid = std::fs::metadata("/proc/self")
+        .map(|m| m.uid())
+        .unwrap_or(0);
+    if uid == 0 {
+        999
+    } else {
+        uid
+    }
+}
+
 #[async_trait]
 impl ContainerEngine for FakeEngine {
     /// The test image is the official postgres image, whose server user is 999 (the uid it is built with).
     async fn image_user_uid(&self, _image: &str, user: &str) -> Result<Option<u32>, ExecutorError> {
-        Ok((user == "postgres").then_some(999))
+        Ok((user == "postgres").then_some(fake_server_uid()))
     }
 
     async fn remove_keeping_volumes(
@@ -2312,7 +2326,7 @@ async fn the_tenant_files_reach_the_mount_and_the_server_key_is_0400_owned_by_th
     let key = std::fs::metadata(dir.join(crate::SERVER_KEY_NAME)).unwrap();
     assert_eq!(key.permissions().mode() & 0o777, 0o400);
     // The fake engine reports the postgres user as 999 (see `image_user_uid` above).
-    assert_eq!(key.uid(), 999);
+    assert_eq!(key.uid(), fake_server_uid());
 }
 
 #[tokio::test]
