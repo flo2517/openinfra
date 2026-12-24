@@ -403,7 +403,7 @@ Whoever takes the provider's disk, or a copy of it, can read the secrets, becaus
 ### The rules
 
 1. **RB1, binding.** The copy is bound to the workload id, the lease, the chain's genesis and the hash of the signed spec. It is checked at restore; a copy under another binding is refused.
-2. **RB2, erasure.** Copy and key are erased before a clean stop is confirmed, and at the lease's end. A stopped workload that is not yet at the end of its lease keeps them, so it can start again.
+2. **RB2, erasure.** Copy and key are erased before a clean stop is confirmed, and at the lease's end.
 3. **RB3, rotation.** A rotation rewrites the copy first, then the tmpfs. A reboot in between finds the new copy.
 4. **RB4, restore.** A restore happens only once the finalized lease is seen active on the chain.
 5. **RB5, backups.** The key folder stays out of backups and snapshots. Backups and snapshots copy volumes only.
