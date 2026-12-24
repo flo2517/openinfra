@@ -109,7 +109,9 @@ type OwnIntake struct {
 	cfg     OwnIntakeConfig
 	handler http.Handler
 
-	mu sync.Mutex
+	mu       sync.Mutex
+	lookups  map[string][]time.Time // DN31: lookup starts per account, the last minute
+	inflight chan struct{}          // DN31: lookups running now
 	// decideMu serializes the decision: the count of pairs, the open or replace of the name,
 	// and the record of the floor happen as one step (DN35). Network lookups run outside it.
 	decideMu sync.Mutex
@@ -146,7 +148,23 @@ type ownDecl struct {
 	H       string            `json:"h"`       // hex: the record hash (DN19)
 	Expiry  uint64            `json:"expiry"`
 	State   ownname.NameState `json:"state"`
+	// KeyChanged is when the present key first stopped matching the declared key (DN40),
+	// in unix seconds; zero when it matches.
+	KeyChanged int64 `json:"key_changed,omitempty"`
 }
+
+// KeyChangeGrace is how long a name already open stays served after its account's present
+// key changes, while its lease runs (DN40): the customer can sign again with the new key.
+const KeyChangeGrace = 24 * time.Hour
+
+// maxLookupsPerAccountMinute bounds the DNS lookups one account can start in a minute (DN31).
+const maxLookupsPerAccountMinute = 6
+
+// maxLookupsInFlight bounds the DNS lookups running at once (DN31).
+const maxLookupsInFlight = 8
+
+// lookupTimeout bounds one record lookup of the periodic check (DN39).
+const lookupTimeout = 10 * time.Second
 
 // ownStateFile is what is kept on disk: the floor and the declarations, together.
 type ownStateFile struct {
@@ -164,10 +182,12 @@ func NewOwnIntake(cfg OwnIntakeConfig) (*OwnIntake, error) {
 	if cfg.Leases == nil || cfg.Head == nil || cfg.Table == nil {
 		return nil, ErrOwnIntakeConfig
 	}
-	in := &OwnIntake{cfg: cfg, revisions: map[string]ownRev{}, decls: map[string]ownDecl{}}
+	in := &OwnIntake{cfg: cfg, revisions: map[string]ownRev{}, decls: map[string]ownDecl{},
+		lookups: map[string][]time.Time{}, inflight: make(chan struct{}, maxLookupsInFlight)}
 	if cfg.StatePath != "" {
 		in.load()
 	}
+	in.restore()
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v2/ingress", in.serve)
 	in.handler = mux
@@ -181,9 +201,11 @@ func (in *OwnIntake) LeaseEnded(lease uint64) int {
 	in.decideMu.Lock()
 	defer in.decideMu.Unlock()
 	in.mu.Lock()
+	var gone []string
 	for name, d := range in.decls {
 		if d.Lease == lease {
 			delete(in.decls, name)
+			gone = append(gone, name)
 		}
 	}
 	for k, r := range in.revisions {
@@ -193,8 +215,53 @@ func (in *OwnIntake) LeaseEnded(lease uint64) int {
 	}
 	in.saveLocked()
 	in.mu.Unlock()
+	// DN36: a name whose entry went is not served without its checks, whichever lease still holds it.
+	for _, name := range gone {
+		in.cfg.Table.CloseName(name)
+	}
 	return in.cfg.Table.LeaseDown(lease, "the lease ended on the finalized chain")
 }
+
+// restore opens again every name that was routed when the state was last saved (DN38): after a
+// restart the table is empty, and without this the first to post would take a name that the
+// loaded entry still holds.
+func (in *OwnIntake) restore() {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	for name, d := range in.decls {
+		if d.State.Routed != "" && d.State.Routed == d.H {
+			_ = in.cfg.Table.Open(name, ownname.Entry{Tenant: d.Account, Lease: d.Lease, Declaration: d.H})
+		}
+	}
+}
+
+// takeLookup starts one DNS lookup for an account (DN31): at most maxLookupsPerAccountMinute
+// in a minute per account, and at most maxLookupsInFlight at once. The caller releases the slot.
+func (in *OwnIntake) takeLookup(account string) int {
+	now := in.now()
+	in.mu.Lock()
+	recent := in.lookups[account][:0]
+	for _, t := range in.lookups[account] {
+		if now.Sub(t) < time.Minute {
+			recent = append(recent, t)
+		}
+	}
+	if len(recent) >= maxLookupsPerAccountMinute {
+		in.lookups[account] = recent
+		in.mu.Unlock()
+		return http.StatusTooManyRequests
+	}
+	in.lookups[account] = append(recent, now)
+	in.mu.Unlock()
+	select {
+	case in.inflight <- struct{}{}:
+		return 0
+	default:
+		return http.StatusServiceUnavailable
+	}
+}
+
+func (in *OwnIntake) releaseLookup() { <-in.inflight }
 
 // Handler returns the HTTP handler. A disabled intake answers 404 for every request.
 func (in *OwnIntake) Handler() http.Handler {
@@ -309,7 +376,16 @@ func (in *OwnIntake) serve(w http.ResponseWriter, r *http.Request) {
 		copy(oldH[:], raw)
 		wants = append(wants, oldH)
 	}
+	if in.cfg.RecordCheck == nil {
+		w.WriteHeader(http.StatusAccepted) // no record check is wired: accepted, nothing opened
+		return
+	}
+	if code := in.takeLookup(accountHex); code != 0 {
+		w.WriteHeader(code)
+		return
+	}
 	outs := in.cfg.RecordCheck(ctx, "_openinfra."+d.FullName, wants)
+	in.releaseLookup()
 	if len(outs) != len(wants) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
@@ -585,11 +661,20 @@ func (in *OwnIntake) sweepOne(ctx context.Context, name string, number uint64) {
 		return
 	}
 	end := func() {
-		in.cfg.Table.CloseName(name)
+		// DN37: end only the declaration that was read, under the decision lock, so a
+		// withdrawal or hand-over that came in during the lookup is not undone.
+		in.decideMu.Lock()
+		defer in.decideMu.Unlock()
 		in.mu.Lock()
+		cur, ok := in.decls[name]
+		if !ok || cur.H != d.H {
+			in.mu.Unlock()
+			return
+		}
 		delete(in.decls, name)
 		in.saveLocked()
 		in.mu.Unlock()
+		in.cfg.Table.CloseName(name)
 	}
 	if d.Expiry <= number {
 		end()
@@ -611,9 +696,32 @@ func (in *OwnIntake) sweepOne(ctx context.Context, name string, number uint64) {
 		return
 	}
 	if hex.EncodeToString(present[:]) != d.Key {
-		end() // the key the declaration was signed with is no longer the account's present key (DN30)
+		// DN30 and DN40: the declared key is no longer the account's present key. The name stays
+		// served for KeyChangeGrace from the first sight of the change, while the lease runs.
+		now := in.now().Unix()
+		since := now
+		in.mu.Lock()
+		if cur, ok := in.decls[name]; ok && cur.H == d.H {
+			if cur.KeyChanged == 0 {
+				cur.KeyChanged = now
+				in.decls[name] = cur
+				in.saveLocked()
+			}
+			since = cur.KeyChanged
+		}
+		in.mu.Unlock()
+		if now-since >= int64(KeyChangeGrace.Seconds()) {
+			end()
+		}
 		return
 	}
+	in.mu.Lock()
+	if cur, ok := in.decls[name]; ok && cur.H == d.H && cur.KeyChanged != 0 {
+		cur.KeyChanged = 0
+		in.decls[name] = cur
+		in.saveLocked()
+	}
+	in.mu.Unlock()
 	raw, err := hex.DecodeString(d.H)
 	if err != nil || len(raw) != 32 {
 		end()
@@ -621,7 +729,12 @@ func (in *OwnIntake) sweepOne(ctx context.Context, name string, number uint64) {
 	}
 	var h [32]byte
 	copy(h[:], raw)
-	outs := in.cfg.RecordCheck(ctx, "_openinfra."+name, [][32]byte{h})
+	if in.cfg.RecordCheck == nil {
+		return // DN39: nothing is checked, so nothing changes; a nil call would stop the process
+	}
+	lctx, cancel := context.WithTimeout(ctx, lookupTimeout)
+	outs := in.cfg.RecordCheck(lctx, "_openinfra."+name, [][32]byte{h})
+	cancel()
 	if len(outs) != 1 {
 		return
 	}
@@ -653,6 +766,7 @@ func (in *OwnIntake) sweepOne(ctx context.Context, name string, number uint64) {
 func (in *OwnIntake) Run(ctx context.Context) {
 	t := time.NewTicker(SweepInterval)
 	defer t.Stop()
+	in.Sweep(ctx)
 	for {
 		select {
 		case <-ctx.Done():

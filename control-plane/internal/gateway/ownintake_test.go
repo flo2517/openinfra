@@ -777,3 +777,61 @@ func TestOwnIntakeSweepEndsALeaseOnlyOnAClearAnswer(t *testing.T) {
 		t.Fatalf("a clear answer did not call LeaseOver: %v", f.overHooks)
 	}
 }
+
+// DN38: after a restart the names that were routed are open again, so the first to post cannot
+// take one that its loaded entry still holds.
+func TestOwnIntakeRestartRestoresRoutedNames(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	in.cfg.StatePath = t.TempDir() + "/own.json"
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusNoContent {
+		t.Fatalf("setup answered %d", code)
+	}
+	cfg := in.cfg
+	cfg.Table = ownname.NewTable(100, 100, 100, "gateway.test", func(uint64) bool { return true }, func(string) {})
+	again, err := NewOwnIntake(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := again.cfg.Table.Holder("shop.example.com"); !ok {
+		t.Fatal("a routed name was not open after the restart")
+	}
+}
+
+// DN40: a changed present key keeps a name served for KeyChangeGrace, then ends it.
+func TestOwnIntakeKeyChangeKeepsTheNameForTheGrace(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusNoContent {
+		t.Fatalf("setup answered %d", code)
+	}
+	var other [32]byte
+	other[0] = 0x77
+	f.presentKey = other
+	in.Sweep(context.Background())
+	if _, _, ok := f.table.Holder("shop.example.com"); !ok {
+		t.Fatal("the name closed at once on a key change")
+	}
+	later := time.Now().Add(KeyChangeGrace + time.Hour)
+	in.cfg.Now = func() time.Time { return later }
+	in.Sweep(context.Background())
+	if _, _, ok := f.table.Holder("shop.example.com"); ok {
+		t.Fatal("the name stayed open past the grace")
+	}
+}
+
+// DN31: one account cannot start more lookups in a minute than its budget.
+func TestOwnIntakeLookupBudgetPerAccount(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	codes := []int{}
+	for i := 0; i < maxLookupsPerAccountMinute+1; i++ {
+		codes = append(codes, in.takeLookup("acct"))
+		if codes[i] == 0 {
+			in.releaseLookup()
+		}
+	}
+	if codes[maxLookupsPerAccountMinute] != http.StatusTooManyRequests {
+		t.Fatalf("lookup past the budget answered %v", codes)
+	}
+}
