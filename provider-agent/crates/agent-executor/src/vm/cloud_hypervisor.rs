@@ -1344,6 +1344,25 @@ impl VmEngine for CloudHypervisorEngine {
         })
     }
 
+    async fn kill(&self, handle: &str) -> Result<(), ExecutorError> {
+        self.socket_for_handle(handle)?;
+        if let Some(process) = self.processes.lock().await.get_mut(handle) {
+            process.kill().await?;
+        }
+        if self.network.is_some() {
+            if let Ok(text) =
+                std::fs::read_to_string(super::network::slot_file(&self.sockets_dir, handle))
+            {
+                if let Ok(slot) = text.trim().parse::<u32>() {
+                    if let Some((uid, _)) = self.owner_for(Some(slot))? {
+                        kill_processes_of_uid(uid).await?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn remove(&self, handle: &str) -> Result<(), ExecutorError> {
         let socket = self.socket_for_handle(handle)?;
         let transport = (self.transport_factory)(socket.clone());

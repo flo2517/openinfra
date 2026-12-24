@@ -88,6 +88,9 @@ pub trait VmEngine: Send + Sync {
     async fn stop(&self, handle: &str) -> Result<(), ExecutorError>;
     async fn inspect(&self, handle: &str) -> Result<VmObservation, ExecutorError>;
     async fn remove(&self, handle: &str) -> Result<(), ExecutorError>;
+    /// Kills the VM's VMM and every process of its uid, and keeps what the VM leaves behind: its
+    /// folder, its slot and its tap. For a VM whose data must stay but whose shutdown does not answer.
+    async fn kill(&self, handle: &str) -> Result<(), ExecutorError>;
     /// ADR-033 §5: this workload's cumulative bandwidth counters, read
     /// from its tap device -- the VM equivalent of
     /// `ContainerEngine::bandwidth`. See
@@ -727,7 +730,12 @@ impl VmExecutor {
         if let (true, Some(handle)) = (stops, record.vm_handle.as_deref()) {
             match self.shut_down(handle).await {
                 Ok(()) | Err(ExecutorError::NotFound(_)) => {}
-                Err(error) => return Err(error),
+                // VH-hung: a VMM that does not answer is killed, and its folder, slot and tap are kept
+                // for the data that stays.
+                Err(error) => {
+                    warn!(%workload_id, %handle, %error, "shutdown failed; the VMM is killed and the data kept");
+                    self.engine.kill(handle).await?;
+                }
             }
         }
         if stops || self.state.kept_until(workload_id)?.is_none() {
@@ -782,6 +790,12 @@ impl VmExecutor {
                 continue;
             }
             let Some(handle) = record.vm_handle.clone() else {
+                // An Agent killed between spawn and record can leave a VMM with no handle. Its VM is
+                // removed by the name its key holds (VH19), so it does not run past its lease.
+                {
+                    let _guard = self.operation_lock.lock().await;
+                    self.remove_unrecorded(&record.workload_id).await?;
+                }
                 if record.phase.consumes_capacity() {
                     record.phase = WorkloadPhase::Failed;
                     self.state.store_workload(&record)?;
@@ -1105,6 +1119,7 @@ mod tests {
         started: StdMutex<Vec<String>>,
         stopped: StdMutex<Vec<String>>,
         removed: StdMutex<Vec<String>>,
+        killed: StdMutex<Vec<String>>,
         observations: StdMutex<HashMap<String, VmObservation>>,
         next_id: StdMutex<u64>,
         // ADR-033 §5: every rate_limit() call this engine received, in
@@ -1198,6 +1213,14 @@ mod tests {
             self.removed
                 .lock()
                 .expect("removed lock")
+                .push(handle.to_string());
+            Ok(())
+        }
+
+        async fn kill(&self, handle: &str) -> Result<(), ExecutorError> {
+            self.killed
+                .lock()
+                .expect("killed lock")
                 .push(handle.to_string());
             Ok(())
         }
@@ -1578,6 +1601,53 @@ mod tests {
             .await
             .expect("A's removal");
         assert_eq!(*engine.removed.lock().expect("removed"), vec![key]);
+    }
+
+    // An Agent killed between spawn and record leaves a VMM with no handle. recover() removes it by
+    // the name its key holds, so the VMM does not run past its lease, and closes the record.
+    #[tokio::test]
+    async fn recover_removes_an_orphan_vmm_by_its_name() {
+        let directory = tempfile::tempdir().expect("directory");
+        let cache = tempfile::tempdir().expect("cache");
+        let engine = Arc::new(FakeVmEngine::default());
+        let (bytes, digest) = image_fixture();
+        let vm_executor = executor(
+            engine.clone(),
+            directory.path(),
+            bytes,
+            1,
+            cache.path().to_path_buf(),
+        );
+        let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        vm_executor.deploy(request.clone()).await.expect("deploy");
+        let key = handle_for_workload(&request.workload_id);
+        let mut record = vm_executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        record.vm_handle = None;
+        record.phase = WorkloadPhase::Starting;
+        vm_executor.state.store_workload(&record).expect("store");
+        let root = vm_executor.settings.vm_sockets_dir.clone();
+        std::fs::create_dir_all(&root).expect("sockets root");
+        std::fs::write(
+            cloud_hypervisor::name_file(&root, &key),
+            format!("openinfra-{}", request.workload_id),
+        )
+        .expect("name record");
+        engine.removed.lock().expect("removed").clear();
+
+        vm_executor.recover().await.expect("recover");
+
+        assert_eq!(*engine.removed.lock().expect("removed"), vec![key]);
+        assert_eq!(
+            vm_executor
+                .state
+                .workload(&request.workload_id)
+                .expect("record")
+                .phase,
+            WorkloadPhase::Failed
+        );
     }
 
     #[tokio::test]

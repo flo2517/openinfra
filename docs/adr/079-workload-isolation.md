@@ -245,7 +245,8 @@ with their own addressing.
     them all before the slot is freed, and a process that will not stop keeps the slot record (VH12).
     A VM key is a hash of the workload name, so the slot record also names its workload, and a key held
     by another name is refused (VH13). A create that finds an old record of its own name stops every
-    process of that uid first, and so does a failed create, before its tap and slot are released (VH12). A stop or a remove without a recorded handle removes a VM only when the name recorded for its key is this workload's (VH19).
+    process of that uid first, and so does a failed create, before its tap and slot are released (VH12). A stop or a remove without a recorded handle removes a VM only when the name recorded for its key is this workload's (VH19). A restarted Agent removes a VM of a record without a handle by the name rule too, so an orphan VMM does not
+   run past its lease. A shutdown that fails for a VM whose data stays kills its VMM and keeps its folder, slot and tap.
 11. **Capabilities.** The VMM is started with no capability at all (`--inh-caps=-all`,
     `--bounding-set=-all`) and with `no_new_privs`. Its tap is owned by its uid, so it opens the tap
     without `CAP_NET_ADMIN`. Its access to `/dev/kvm` is the `kvm` group.
