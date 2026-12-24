@@ -115,7 +115,7 @@ func (s *PostgresBandwidthUsageStore) RecordUsage(ctx context.Context, providerI
 		SELECT $1, e.workload_id, e.ingress_bytes_total, e.egress_bytes_total, e.window_started_at, now()
 		FROM unnest($2::uuid[], $3::bigint[], $4::bigint[], $5::timestamptz[])
 			AS e(workload_id, ingress_bytes_total, egress_bytes_total, window_started_at)
-		JOIN workloads w ON w.workload_id = e.workload_id
+		JOIN workloads w ON w.workload_id = e.workload_id AND w.provider_id = $1
 		ON CONFLICT (provider_id, workload_id) DO UPDATE SET
 			ingress_bytes_total = EXCLUDED.ingress_bytes_total,
 			egress_bytes_total = EXCLUDED.egress_bytes_total,

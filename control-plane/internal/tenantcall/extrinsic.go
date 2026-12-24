@@ -187,7 +187,7 @@ func isBare(raw []byte) bool {
 // blockReaderRow reports the rows whose block reader has the pallet list above:
 // spec 32 and 33 with tx 21 (the list is the same; #720 changes no call).
 func blockReaderRow(spec, tx uint32) bool {
-	return (tx == 21 && (spec == 32 || spec == 33)) || (tx == 22 && (spec == 34 || spec == 35)) || (tx == 23 && spec == 36) || (tx == 24 && spec == 37) || (tx == 25 && spec == 38) || (tx == 26 && (spec == 39 || spec == 40 || spec == 41))
+	return (tx == 21 && (spec == 32 || spec == 33)) || (tx == 22 && (spec == 34 || spec == 35)) || (tx == 23 && spec == 36) || (tx == 24 && spec == 37) || (tx == 25 && spec == 38) || (tx == 26 && (spec == 39 || spec == 40 || spec == 41)) || (tx == 27 && spec == 42)
 }
 
 // ReadBlockFor turns a block's raw extrinsics into the reader's input for one

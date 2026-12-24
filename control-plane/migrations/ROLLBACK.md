@@ -100,6 +100,11 @@ DROP INDEX IF EXISTS workloads_failed_onchain_lease_idx;
 ALTER TABLE workloads DROP COLUMN IF EXISTS lease_released_at;
 ```
 
+## 000035_lease_release_checked.sql
+```sql
+ALTER TABLE workloads DROP COLUMN IF EXISTS lease_checked_at;
+```
+
 ## 000028_event_log_composite_signature.sql
 ```sql
 ALTER TABLE event_log DROP COLUMN IF EXISTS composite_signature;
@@ -414,7 +419,7 @@ DROP TABLE IF EXISTS schema_migrations;
 ALTER TABLE api_keys DROP COLUMN IF EXISTS subject_scope;
 ```
 
-## 000035_stop_deferred_lease.sql
+## 000036_stop_deferred_lease.sql
 
 ```sql
 ALTER TABLE workloads DROP COLUMN IF EXISTS lease_close_deferred;

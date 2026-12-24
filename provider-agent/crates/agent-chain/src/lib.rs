@@ -63,6 +63,7 @@ pub mod partial;
 pub mod payout;
 pub mod peer_mailbox;
 pub mod peer_record;
+pub mod previous_keys;
 pub mod pull;
 pub mod register;
 pub mod rotation;

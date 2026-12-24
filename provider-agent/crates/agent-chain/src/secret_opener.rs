@@ -9,11 +9,12 @@
 use agent_core::secret_rotation::{EnvelopeOpener, Failed};
 
 use crate::hybridkem::{self, PrivateKey};
+use crate::previous_keys::PreviousKeys;
 
 /// Opens SecretUpdate envelopes with the provider's X-Wing private key.
 pub struct ProviderEnvelopeOpener {
     key: PrivateKey,
-    previous: Vec<PrivateKey>,
+    previous: PreviousKeys,
 }
 
 impl ProviderEnvelopeOpener {
@@ -22,12 +23,13 @@ impl ProviderEnvelopeOpener {
     pub fn new(key: PrivateKey) -> Self {
         Self {
             key,
-            previous: Vec::new(),
+            previous: PreviousKeys::default(),
         }
     }
 
-    /// Also try the keys replaced by rotations, for what was sealed to them.
-    pub fn with_previous(mut self, previous: Vec<PrivateKey>) -> Self {
+    /// Also try the keys replaced by rotations, for what was sealed to them. The
+    /// store is shared with the other holders, so a reload reaches this one too.
+    pub fn with_previous(mut self, previous: PreviousKeys) -> Self {
         self.previous = previous;
         self
     }
@@ -35,8 +37,9 @@ impl ProviderEnvelopeOpener {
 
 impl EnvelopeOpener for ProviderEnvelopeOpener {
     fn open(&self, info: &[u8], envelope: &[u8]) -> Result<Vec<u8>, Failed> {
+        let previous = self.previous.current();
         std::iter::once(&self.key)
-            .chain(&self.previous)
+            .chain(previous.iter())
             .find_map(|key| hybridkem::open(key, info, envelope).ok())
             .ok_or(Failed)
     }

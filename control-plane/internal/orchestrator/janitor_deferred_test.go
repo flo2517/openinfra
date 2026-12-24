@@ -67,3 +67,27 @@ func TestADeferredStopLeaseIsMarkedDoneOnceItIsCompleted(t *testing.T) {
 		t.Fatalf("released = %v, want [w]", store.released)
 	}
 }
+
+// checkRecordingStore records which deferred leases a sweep looked at without finishing.
+type checkRecordingStore struct {
+	deferredStopStore
+	checked []string
+}
+
+func (c *checkRecordingStore) MarkLeaseChecked(_ context.Context, workloadID string) error {
+	c.checked = append(c.checked, workloadID)
+	return nil
+}
+
+// A deferred lease that is not finished is marked checked, so the next sweep
+// reads the others first instead of the same oldest rows.
+func TestAnUnfinishedDeferredStopLeaseIsMarkedCheckedForRotation(t *testing.T) {
+	store := &checkRecordingStore{deferredStopStore: deferredStopStore{deferred: []workloadapi.FailedLease{{WorkloadID: "w", LeaseID: 1<<32 + 9}}}}
+	releaser := &completionReleaser{err: blockchainbridge.ErrLeaseNotActivated}
+	if err := NewLeaseJanitor(store, releaser, 0).Sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.checked) != 1 || store.checked[0] != "w" {
+		t.Fatalf("checked = %v, want [w]", store.checked)
+	}
+}
