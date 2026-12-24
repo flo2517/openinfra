@@ -161,6 +161,8 @@ func VerifyForward(encoded []byte, pin Pin) (*Sealed, error) {
 // CheckOuter verifies that the outer entry commits to the encoded sealed body and says
 // what it should: it is the consumer's own entry, in the dead-letter queue of the
 // consumer and the body's source (QG17), with the original's payload hash and group.
+// consumer is the consumer's present signing key, not its account: after a key rotation
+// the outer entry is signed by the key the consumer holds now.
 func CheckOuter(outer queueentry.Entry, encoded []byte, consumer [32]byte) error {
 	if outer.CiphertextHash != Hash(encoded) {
 		return errors.New("outer entry does not commit to the sealed body")
