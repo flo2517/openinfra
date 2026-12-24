@@ -36,35 +36,47 @@ func configDiffIDs(configPath string) ([]string, error) {
 	return config.RootFS.DiffIDs, nil
 }
 
+// uncompressedSize returns the bytes a layer unpacks to, under the same bound and member rule.
+func uncompressedSize(path string) (int64, error) {
+	_, size, err := uncompressed(path)
+	return size, err
+}
+
 // uncompressedDigest hashes the content of one gzip layer, streamed, as Docker does for a
 // diff id. A layer with more than one gzip member is refused: Docker reads one member per
 // layer, so the extra bytes would not be the layer Docker sees.
 func uncompressedDigest(path string) (string, error) {
+	digest, _, err := uncompressed(path)
+	return digest, err
+}
+
+// uncompressed streams a layer once and returns its diff id and its uncompressed size.
+func uncompressed(path string) (string, int64, error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	defer file.Close()
 	buffered := bufio.NewReader(file)
 	zr, err := gzip.NewReader(buffered)
 	if err != nil {
-		return "", fmt.Errorf("not a gzip layer: %w", err)
+		return "", 0, fmt.Errorf("not a gzip layer: %w", err)
 	}
 	zr.Multistream(false)
 	hash := sha256.New()
 	n, err := io.Copy(hash, io.LimitReader(zr, layerUncompressedCap+1))
 	if err != nil {
-		return "", fmt.Errorf("gzip: %w", err)
+		return "", 0, fmt.Errorf("gzip: %w", err)
 	}
 	if n > layerUncompressedCap {
-		return "", fmt.Errorf("the uncompressed layer is above %d bytes", layerUncompressedCap)
+		return "", 0, fmt.Errorf("the uncompressed layer is above %d bytes", layerUncompressedCap)
 	}
 	if _, err := buffered.Peek(1); err == nil {
-		return "", errors.New("the layer holds more than one gzip member")
+		return "", 0, errors.New("the layer holds more than one gzip member")
 	} else if !errors.Is(err, io.EOF) {
-		return "", err
+		return "", 0, err
 	}
-	return "sha256:" + hex.EncodeToString(hash.Sum(nil)), nil
+	return "sha256:" + hex.EncodeToString(hash.Sum(nil)), n, nil
 }
 
 // orderLayersByDiffIDs matches the layer files to the config's rootfs.diff_ids by the value of
@@ -97,6 +109,48 @@ func orderLayersByDiffIDs(layers []imagelayers.Layer, diffIDs []string) ([]image
 		ordered = append(ordered, layer)
 	}
 	return ordered, nil
+}
+
+// unpackedWarnBytes is the unpacked size of one image at which publish warns. An Agent accepts
+// 1 GiB of unpacked layers per image by default (layer_fetch DEFAULT_UNPACKED_CAP_BYTES), so an image
+// above it can be refused on the provider. A warning here reaches the customer at publish.
+const unpackedWarnBytes int64 = 1 << 30
+
+// unpackedTotal is the bytes the layers unpack to, one count per position the config names, since
+// the Agent counts a repeated layer at each position.
+func unpackedTotal(ordered []imagelayers.Layer) (int64, error) {
+	var total int64
+	for _, layer := range ordered {
+		size, err := uncompressedSize(layer.Path)
+		if err != nil {
+			return 0, fmt.Errorf("layer %s: %w", layer.Digest, err)
+		}
+		total += size
+	}
+	return total, nil
+}
+
+// unpackedWarning is the line publish prints when the image is above the Agent's default, or "".
+func unpackedWarning(total int64) string {
+	if total <= unpackedWarnBytes {
+		return ""
+	}
+	return fmt.Sprintf("warning: the image unpacks to %d bytes (%.2f GiB). An Agent accepts 1 GiB of unpacked layers per image by default, so a provider may refuse this image. A provider can raise its limit.", total, float64(total)/float64(1<<30))
+}
+
+// leftOutLayers names the layer files the config does not name: they are not pushed.
+func leftOutLayers(layers []imagelayers.Layer, ordered []imagelayers.Layer) []imagelayers.Layer {
+	used := make(map[string]bool, len(ordered))
+	for _, layer := range ordered {
+		used[layer.Digest] = true
+	}
+	var out []imagelayers.Layer
+	for _, layer := range layers {
+		if !used[layer.Digest] {
+			out = append(out, layer)
+		}
+	}
+	return out
 }
 
 // uniqueLayers returns each digest once, in the order it first appears: a layer the image

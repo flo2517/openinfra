@@ -1,5 +1,5 @@
 // Package tenantdbkeys makes the tenant's material for one managed database (ADR-075 Amendment 1,
-// DP16 revision 4, sections 2, 3 and 7): a fresh Ed25519 root and server certificate, a random password,
+// DP16 revision 4, sections 2, 3 and 7): a fresh Ed25519 self-signed server certificate, a random password,
 // its SCRAM-SHA-256 verifier, the server key pin, and the connection string the tenant uses.
 //
 // Nothing here prints or logs a secret. Files are created 0600 and are never overwritten.
@@ -35,9 +35,8 @@ const NameSuffix = "pgdb.openinfra.internal"
 // ScramIterations is the SCRAM iteration count the verifier uses (PostgreSQL's default).
 const ScramIterations = 4096
 
-// CertLifetime is the lifetime of the database's root and server certificates. It is long on purpose: each
-// database has its own root, whose private key is discarded after the server certificate is signed, and
-// nothing renews these certificates. A shorter lifetime would end a database whose lease is longer than the
+// CertLifetime is the lifetime of the database's server certificate. It is long on purpose: nothing renews
+// this certificate in this stage. A shorter lifetime would end a database whose lease is longer than the
 // certificate, so expiry protects nothing here. Trust rests on the pinned server key, not on the date.
 const CertLifetime = 10 * 365 * 24 * time.Hour
 
@@ -54,7 +53,8 @@ func ValidWorkloadID(id string) bool {
 type Material struct {
 	// Name is the database's DNS name, covered by the server certificate.
 	Name string
-	// RootCertPEM is the database's own root certificate, the tenant's sslrootcert.
+	// RootCertPEM is the database's own trust anchor, the tenant's sslrootcert: the same self-signed
+	// certificate as ServerCertPEM.
 	RootCertPEM []byte
 	// ServerCertPEM and ServerKeyPEM are the server's certificate chain and key (secret).
 	ServerCertPEM []byte
@@ -75,32 +75,6 @@ func Generate(workloadID string, now time.Time) (Material, error) {
 	}
 	name := workloadID + "." + NameSuffix
 
-	rootPub, rootPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return Material{}, fmt.Errorf("tenantdbkeys: root key: %w", err)
-	}
-	rootSerial, err := randomSerial()
-	if err != nil {
-		return Material{}, err
-	}
-	rootTemplate := &x509.Certificate{
-		SerialNumber:          rootSerial,
-		Subject:               pkix.Name{CommonName: "openinfra managed database root " + workloadID},
-		NotBefore:             now.Add(-time.Minute),
-		NotAfter:              now.Add(CertLifetime),
-		IsCA:                  true,
-		BasicConstraintsValid: true,
-		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
-	}
-	rootDER, err := x509.CreateCertificate(rand.Reader, rootTemplate, rootTemplate, rootPub, rootPriv)
-	if err != nil {
-		return Material{}, fmt.Errorf("tenantdbkeys: root certificate: %w", err)
-	}
-	rootCert, err := x509.ParseCertificate(rootDER)
-	if err != nil {
-		return Material{}, fmt.Errorf("tenantdbkeys: root certificate: %w", err)
-	}
-
 	serverPub, serverPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return Material{}, fmt.Errorf("tenantdbkeys: server key: %w", err)
@@ -109,16 +83,21 @@ func Generate(workloadID string, now time.Time) (Material, error) {
 	if err != nil {
 		return Material{}, err
 	}
+	// Self-signed: the certificate is its own trust anchor, so the tenant's sslrootcert and the job's
+	// sslrootcert are the same certificate. It is not a CA (IsCA false), and it is only for server
+	// authentication.
 	serverTemplate := &x509.Certificate{
-		SerialNumber: serverSerial,
-		Subject:      pkix.Name{CommonName: name},
-		DNSNames:     []string{name},
-		NotBefore:    now.Add(-time.Minute),
-		NotAfter:     now.Add(CertLifetime),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		SerialNumber:          serverSerial,
+		Subject:               pkix.Name{CommonName: name},
+		DNSNames:              []string{name},
+		NotBefore:             now.Add(-time.Minute),
+		NotAfter:              now.Add(CertLifetime),
+		BasicConstraintsValid: true,
+		IsCA:                  false,
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
-	serverDER, err := x509.CreateCertificate(rand.Reader, serverTemplate, rootCert, serverPub, rootPriv)
+	serverDER, err := x509.CreateCertificate(rand.Reader, serverTemplate, serverTemplate, serverPub, serverPriv)
 	if err != nil {
 		return Material{}, fmt.Errorf("tenantdbkeys: server certificate: %w", err)
 	}
@@ -144,7 +123,7 @@ func Generate(workloadID string, now time.Time) (Material, error) {
 
 	return Material{
 		Name:          name,
-		RootCertPEM:   pemBlock("CERTIFICATE", rootDER),
+		RootCertPEM:   pemBlock("CERTIFICATE", serverDER),
 		ServerCertPEM: pemBlock("CERTIFICATE", serverDER),
 		ServerKeyPEM:  pemBlock("PRIVATE KEY", keyDER),
 		ServerKeyPin:  spki[:],

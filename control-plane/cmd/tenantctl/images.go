@@ -148,6 +148,16 @@ func runImages(args []string, stdout, stderr io.Writer) error {
 		for _, layer := range ordered {
 			order = append(order, layer.Digest)
 		}
+		for _, layer := range leftOutLayers(layers, ordered) {
+			fmt.Fprintf(stderr, "left out: %s is not named by --config, so it is not part of the image\n", layer.Digest)
+		}
+		total, err := unpackedTotal(ordered)
+		if err != nil {
+			return err
+		}
+		if warning := unpackedWarning(total); warning != "" {
+			fmt.Fprintln(stderr, warning)
+		}
 		pushed = append([]imagelayers.Layer{*configLayer}, uniqueLayers(ordered)...)
 	}
 	manifest, err := imagelayers.PushLayers(ctx, objectStoreAdapter{store: store}, pushed, nodes)
