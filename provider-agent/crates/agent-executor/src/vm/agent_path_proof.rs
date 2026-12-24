@@ -360,3 +360,148 @@ async fn deploy_serve_stop_restart_and_isolation() {
     assert!(traces.is_empty(), "after stopping all: {traces:?}");
     eprintln!("proof: nothing left after stopping all three");
 }
+
+/// The VMM process of VM `name`, by its API socket path. None when no such process runs.
+fn vmm_pid(sockets: &Path, name: &str) -> Option<u32> {
+    let socket = sockets.join(key_of(name)).join(API_SOCKET_FILE);
+    let out = Command::new("pgrep")
+        .args(["-f", &socket.to_string_lossy()])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// VH17: what the kernel says about the real VMM while it runs. Its real uid is the slot's uid
+/// (START + slot), no capability is left in its bounding set, no_new_privs is set, and seccomp
+/// is on. Returns every line that does not hold; empty is the answer.
+fn vmm_proc_problems(pid: u32, expected_uid: u32) -> Vec<String> {
+    let status = match std::fs::read_to_string(format!("/proc/{pid}/status")) {
+        Ok(text) => text,
+        Err(error) => return vec![format!("cannot read /proc/{pid}/status: {error}")],
+    };
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .map(|rest| rest.trim().to_string())
+            .unwrap_or_default()
+    };
+    let mut problems = Vec::new();
+    let uid = field("Uid:");
+    if !uid
+        .split_whitespace()
+        .next()
+        .is_some_and(|real| real == expected_uid.to_string())
+    {
+        problems.push(format!(
+            "Uid is {uid}, expected the slot uid {expected_uid}"
+        ));
+    }
+    if field("CapBnd:") != "0000000000000000" {
+        problems.push(format!("CapBnd is {}, expected none", field("CapBnd:")));
+    }
+    if field("NoNewPrivs:") != "1" {
+        problems.push(format!(
+            "NoNewPrivs is {}, expected 1",
+            field("NoNewPrivs:")
+        ));
+    }
+    if field("Seccomp:") == "0" || field("Seccomp:").is_empty() {
+        problems.push(format!(
+            "Seccomp is {}, expected a filter",
+            field("Seccomp:")
+        ));
+    }
+    problems
+}
+
+/// VH17 and the Agent restart: the real VMM runs with the Agent's own restrictions, and an Agent
+/// that starts again with the VM still running finds the same VM (same process), serves it, and
+/// stops it with nothing left.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, KVM, cloud-hypervisor, firmware, an isolation table and the proof image: run by the boot-proof workflow"]
+async fn the_vmm_is_confined_and_survives_an_agent_restart() {
+    let sockets = PathBuf::from(required("OPENINFRA_VM_PROOF_SOCKETS_DIR"));
+    let subnet_text = required("OPENINFRA_AGENT_VM_SUBNET");
+    let subnet = network::VmSubnet::parse(&subnet_text, 2).expect("the subnet");
+    let sha256 = required("OPENINFRA_VM_PROOF_IMAGE_SHA256");
+    let id_range = required("OPENINFRA_AGENT_VM_ID_RANGE");
+    let uid_start: u32 = id_range
+        .split('-')
+        .next()
+        .and_then(|start| start.parse().ok())
+        .expect("the uid range start");
+
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let state = Arc::new(LocalState::open(state_dir.path()).expect("state"));
+    let settings = || ExecutorSettings {
+        vm_enabled: true,
+        max_vm_workloads: 2,
+        vm_sockets_dir: sockets.clone(),
+        cloud_hypervisor_binary: PathBuf::from(required("OPENINFRA_VM_PROOF_CLOUD_HYPERVISOR")),
+        vm_subnet: Some(subnet_text.clone()),
+        vm_id_range: Some(id_range.clone()),
+        vm_firmware: Some(PathBuf::from(required("OPENINFRA_AGENT_VM_FIRMWARE"))),
+        vm_serial_log: true,
+        vm_disk_limit_bytes: 10 << 30,
+        ..ExecutorSettings::default()
+    };
+    let fetcher = || {
+        Arc::new(LocalImage {
+            path: PathBuf::from(required("OPENINFRA_VM_PROOF_IMAGE")),
+            sha256: sha256.clone(),
+        })
+    };
+
+    let id = "5f0c2a10-0000-4000-8000-00000000000d";
+    let mut executor = VmExecutor::connect(state.clone(), settings())
+        .await
+        .expect("the VM backend starts");
+    executor.image_fetcher = fetcher();
+    executor.deploy(request(id, &sha256)).await.expect("deploy");
+    let slot = slot_of(&sockets, id);
+    let guest = SocketAddr::from((guest_address(&subnet, slot), GUEST_PORT));
+    wait_until("the guest's HTTP answer", BOOT_TIMEOUT, || {
+        http_get(guest).is_some_and(|body| body.contains(SERVED))
+    });
+    let pid = vmm_pid(&sockets, id).expect("the VMM process");
+    let problems = vmm_proc_problems(pid, uid_start + slot);
+    assert!(problems.is_empty(), "the VMM is not confined: {problems:?}");
+    eprintln!(
+        "proof: VMM {pid} runs as uid {} with its confinement",
+        uid_start + slot
+    );
+
+    // The Agent goes away without stopping anything, as after a kill. The VMM keeps running.
+    drop(executor);
+    assert_eq!(
+        vmm_pid(&sockets, id),
+        Some(pid),
+        "the VMM survives the Agent"
+    );
+
+    // The Agent starts again. Its start-up checks find the VM, which is the same process.
+    let mut restarted = VmExecutor::connect(state.clone(), settings())
+        .await
+        .expect("the VM backend starts again");
+    restarted.image_fetcher = fetcher();
+    assert_eq!(
+        vmm_pid(&sockets, id),
+        Some(pid),
+        "the restarted Agent keeps the same VM"
+    );
+    wait_until("the guest answers after the restart", BOOT_TIMEOUT, || {
+        http_get(guest).is_some_and(|body| body.contains(SERVED))
+    });
+    eprintln!("proof: after the restart {id} is the same VMM {pid} and serves again");
+
+    restarted.stop(id).await.expect("stop");
+    let left = traces_left(&sockets, id, slot, &key_of(id));
+    assert!(left.is_empty(), "after stop: {left:?}");
+    eprintln!("proof: nothing left after stop of {id}");
+}
